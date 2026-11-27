@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use crate::search::index::{flag, Entry, Index, NONE, ROOT};
 
 pub mod act;
+#[cfg(test)]
+pub mod made_up;
 pub mod map;
 
 /// A map and a set hashed as `Quick` hashes: what a drive's every folder and file is looked up in as it is surveyed
@@ -150,8 +152,12 @@ pub struct Places {
 }
 
 impl Places {
-    /// As this PC has them.
+    /// As this PC has them (or as they are taken to be: see `pretend`).
     pub fn of_this_pc() -> Places {
+        #[cfg(test)]
+        if let Some(places) = PRETENDED_PLACES.lock().unwrap().clone() {
+            return places;
+        }
         use windows::Win32::UI::Shell::{
             FOLDERID_AppDataProgramData, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_LocalAppDataLow, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
             FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_RoamingAppData, FOLDERID_UserProfiles, FOLDERID_Videos, FOLDERID_Windows, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
@@ -189,6 +195,18 @@ impl Places {
             all
         });
         Places { windows: known(&FOLDERID_Windows), kept, onedrive }
+    }
+}
+
+/// The places taken to be this PC's (see `Places::pretend`).
+#[cfg(test)]
+static PRETENDED_PLACES: std::sync::Mutex<Option<Places>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+impl Places {
+    /// This PC's places taken to be `places`, with the drives made up (see `search::pretend_drives`); none: its own.
+    pub fn pretend(places: Option<Places>) {
+        *PRETENDED_PLACES.lock().unwrap() = places;
     }
 }
 

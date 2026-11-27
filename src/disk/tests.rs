@@ -1,8 +1,6 @@
 use super::*;
-use crate::search::index::{Changes, Item, Stat};
+use crate::disk::made_up::{drive, File, Folder, FILE};
 
-const FILE: u32 = 0x20;
-const FOLDER: u32 = 0x10;
 const HIDDEN_SYSTEM: u32 = 0x2 | 0x4;
 const CLOUD: u32 = 0x40_0000;
 
@@ -12,72 +10,24 @@ const GB: u64 = 1 << 30;
 const NOW: i64 = 133_800_000_000_000_000;
 const OLD: i64 = NOW - 2 * 365 * 864_000_000_000;
 
-/// A thing a folder holds: a file (its size, when written, its attributes) or a folder (what it holds).
-enum Thing {
-    File(&'static str, u64, i64, u32),
-    Folder(&'static str, Vec<Thing>),
-}
-use Thing::{File, Folder};
-
-/// The index of a drive holding `things` at its root.
-fn drive(things: Vec<Thing>) -> Index {
-    let mut index = Index::new(1, true);
-    let mut id = 10;
-    let mut folders = vec![(ROOT, things)];
-    while !folders.is_empty() {
-        let mut items_of = Vec::new();
-        let mut inner = Vec::new();
-        for (folder, things) in folders.drain(..) {
-            let mut items = Vec::new();
-            for thing in things {
-                id += 1;
-                match thing {
-                    File(name, size, written, attributes) => items.push(Item { name: name.encode_utf16().collect(), id, attributes, tag: 0, stat: Stat { written, size } }),
-                    Folder(name, held) => {
-                        items.push(Item { name: name.encode_utf16().collect(), id, attributes: FOLDER, tag: 0, stat: Stat::default() });
-                        inner.push((folder, name, held));
-                    }
-                }
-            }
-            items_of.push((folder, items));
-        }
-        let before = index.children(&items_of.iter().map(|(folder, _)| *folder).collect());
-        let mut changes = Changes::default();
-        for (folder, items) in &items_of {
-            index.list(*folder, items, before.get(folder).map_or(&[], Vec::as_slice), &mut changes);
-        }
-        index.finish(changes);
-        for (folder, name, held) in inner {
-            let mut place = None;
-            index.each_in(folder, |at, entry| {
-                if entry.folder() && index.name(at) == std::ffi::OsStr::new(name) {
-                    place = Some(at);
-                }
-            });
-            folders.push((place.unwrap(), held));
-        }
-    }
-    index
-}
-
 fn pc() -> Index {
     drive(vec![
-        Folder("Windows", vec![File("notepad.exe", MB, NOW, FILE), Folder("Temp", vec![File("log.txt", 100 << 10, NOW, FILE)]), Folder("System32", vec![File("kernel.dll", 50 * MB, OLD, FILE)])]),
+        Folder("Windows".into(), vec![File("notepad.exe".into(), MB, NOW, FILE), Folder("Temp".into(), vec![File("log.txt".into(), 100 << 10, NOW, FILE)]), Folder("System32".into(), vec![File("kernel.dll".into(), 50 * MB, OLD, FILE)])]),
         Folder(
-            "Users",
+            "Users".into(),
             vec![Folder(
-                "me",
+                "me".into(),
                 vec![
-                    Folder("Videos", vec![File("a.mp4", 2 * GB, OLD, FILE)]),
-                    Folder("Downloads", vec![File("setup.exe", 300 * MB, NOW, FILE), File("old.zip", 3 * GB / 2, OLD, FILE)]),
-                    Folder("OneDrive", vec![File("cloud.docx", 10 * MB, NOW, FILE | CLOUD), File("local.pdf", 5 * MB, NOW, FILE)]),
-                    Folder("AppData", vec![Folder("Local", vec![Folder("Temp", vec![File("t.tmp", 10 * MB, NOW, FILE)])])]),
+                    Folder("Videos".into(), vec![File("a.mp4".into(), 2 * GB, OLD, FILE)]),
+                    Folder("Downloads".into(), vec![File("setup.exe".into(), 300 * MB, NOW, FILE), File("old.zip".into(), 3 * GB / 2, OLD, FILE)]),
+                    Folder("OneDrive".into(), vec![File("cloud.docx".into(), 10 * MB, NOW, FILE | CLOUD), File("local.pdf".into(), 5 * MB, NOW, FILE)]),
+                    Folder("AppData".into(), vec![Folder("Local".into(), vec![Folder("Temp".into(), vec![File("t.tmp".into(), 10 * MB, NOW, FILE)])])]),
                 ],
             )],
         ),
-        Folder("Games", vec![Folder("X", vec![File("data.bin", 4 * GB, NOW, FILE)])]),
-        Folder("$Recycle.Bin", vec![Folder("S-1", vec![File("$R1.zip", 5 * GB, OLD, FILE)])]),
-        File("pagefile.sys", 16 * GB, NOW, FILE | HIDDEN_SYSTEM),
+        Folder("Games".into(), vec![Folder("X".into(), vec![File("data.bin".into(), 4 * GB, NOW, FILE)])]),
+        Folder("$Recycle.Bin".into(), vec![Folder("S-1".into(), vec![File("$R1.zip".into(), 5 * GB, OLD, FILE)])]),
+        File("pagefile.sys".into(), 16 * GB, NOW, FILE | HIDDEN_SYSTEM),
     ])
 }
 

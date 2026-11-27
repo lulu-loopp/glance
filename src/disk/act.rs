@@ -43,6 +43,10 @@ pub fn drives() -> Vec<Drive> {
 
 /// How large the drive at `root` is, and how much of it is free (to anyone: as Explorer tells it).
 pub fn space(root: &str) -> (u64, u64) {
+    #[cfg(test)]
+    if let Some((_, _, total, free)) = pretended(root) {
+        return (total, free);
+    }
     let (mut total, mut free) = (0u64, 0u64);
     let _ = unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(&HSTRING::from(root), None, Some(&mut total), Some(&mut free)) };
     (total, free)
@@ -50,6 +54,10 @@ pub fn space(root: &str) -> (u64, u64) {
 
 /// The drive at `root`'s name: its label, or, with none, what Explorer calls one with none.
 fn label(root: &str) -> String {
+    #[cfg(test)]
+    if let Some((_, label, ..)) = pretended(root) {
+        return label;
+    }
     let mut name = [0u16; 261];
     let read = unsafe { windows::Win32::Storage::FileSystem::GetVolumeInformationW(&HSTRING::from(root), Some(&mut name), None, None, None, None) };
     let named = String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(0)]);
@@ -57,6 +65,21 @@ fn label(root: &str) -> String {
         return named;
     }
     crate::update::language().pick("本地磁盘", "Local Disk").to_string()
+}
+
+/// Drives as if they were this PC's (see `search::pretend_drives`): each's root, label, size and what is free of it.
+#[cfg(test)]
+static PRETENDED: std::sync::Mutex<Vec<(String, String, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// The drives told of taken to be `drives` (their roots, labels, sizes and what is free); none: this PC's own.
+#[cfg(test)]
+pub fn pretend(drives: Vec<(String, String, u64, u64)>) {
+    *PRETENDED.lock().unwrap() = drives;
+}
+
+#[cfg(test)]
+fn pretended(root: &str) -> Option<(String, String, u64, u64)> {
+    PRETENDED.lock().unwrap().iter().find(|(path, ..)| path.eq_ignore_ascii_case(root)).cloned()
 }
 
 /// `act` run on a thread of its own, the shell's (COM's, single-threaded) set up for it.
