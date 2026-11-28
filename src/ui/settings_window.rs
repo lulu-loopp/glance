@@ -7277,9 +7277,9 @@ You can disconnect here at any time, and the original status line command will b
         let took = began.elapsed();
         if took > SLOW_FRAME {
             let ms = |d: Duration| d.as_secs_f32() * 1000.0;
-            let (given, ended, handed, card) = (surface.took.given, surface.took.ended, surface.took.handed, gfx.drawing_on());
+            let (given, ended, handed, spent, card) = (surface.took.given, surface.took.ended, surface.took.handed, surface.took.spent, gfx.drawing_on());
             crate::widget::note_sparingly("settings frame", || {
-                format!("settings: a frame took {:.1} ms (its surface given in {:.1}, painted {:.1} (its drawing ended in {:.1}), handed to the compositor {:.1}, {card})", ms(took), ms(given), ms(took.saturating_sub(given + handed)), ms(ended), ms(handed))
+                format!("settings: a frame took {:.1} ms (its surface given in {:.1}, painted {:.1} (its drawing ended in {:.1}; of it {spent}), handed to the compositor {:.1}, {card})", ms(took), ms(given), ms(took.saturating_sub(given + handed)), ms(ended), ms(handed))
             });
         }
         self.surface = Some(surface);
