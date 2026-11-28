@@ -520,8 +520,11 @@ mod tests {
     }
 
     /// Waits up to five seconds for `done`.
+    /// Whether `done` comes true within half a minute, looked at every 50 ms: as soon as it does when it does. (The
+    /// watcher reads in the background, behind all else: with every core busy running the other tests, five seconds
+    /// were sometimes not enough, and the test failed while it worked.)
     fn soon(done: impl Fn() -> bool) -> bool {
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(30);
         while Instant::now() < until {
             if done() {
                 return true;

@@ -273,6 +273,7 @@ impl Capture {
     /// or another: its memory written again, not another taken for each
     /// frame, or for each scale a panel is sized through).
     pub fn bitmap_into(&self, dc: &ID2D1DeviceContext, px: f32, into: Option<&ID2D1Bitmap1>) -> Result<ID2D1Bitmap1> {
+        let _spending = super::gfx::spending(super::gfx::Spend::Behind);
         let properties = D2D1_BITMAP_PROPERTIES1 {
             // Opaque whatever its alpha bytes say (see `take`).
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },

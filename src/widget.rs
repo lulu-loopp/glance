@@ -639,11 +639,8 @@ pub(crate) fn lifted_shadow(lift: f32) -> Lifted {
 /// What `draw` draws placed by `local`, the frame placed as it was after (what is drawn next is placed from there:
 /// the readings' layers place themselves by the frame's place, and `local` again, see `render::PanelLayers::draw_on`).
 fn drawn_in(frame: &gfx::Frame, local: Matrix3x2, draw: impl FnOnce()) {
-    let mut was = Matrix3x2::default();
-    unsafe { frame.dc.GetTransform(&mut was) };
-    unsafe { frame.dc.SetTransform(&(local * was)) };
+    let _local = frame.moved(local);
     draw();
-    unsafe { frame.dc.SetTransform(&was) };
 }
 
 /// What `draw` draws, seen through as much as `opacity` says (1: as it is).
@@ -5449,7 +5446,7 @@ impl Widget {
             let (form, card) = (self.content.key(), self.gfx.drawing_on());
             let took = self.frame_took;
             note_sparingly("slow", || {
-                format!("widget: a frame took {:.1} ms: laid out {:.1}, the desktop taken {:.1}, drawn {:.1} (its surface given in {:.1}, painted {:.1} (its drawing ended in {:.1}), handed to the compositor {:.1}; {form}, {card})", ms(whole), ms(laid_out), ms(taken - laid_out), ms(whole - taken), ms(took.given), ms(took.painted), ms(took.ended), ms(took.handed))
+                format!("widget: a frame took {:.1} ms: laid out {:.1}, the desktop taken {:.1}, drawn {:.1} (its surface given in {:.1}, painted {:.1} (its drawing ended in {:.1}; of it {}), handed to the compositor {:.1}; {form}, {card})", ms(whole), ms(laid_out), ms(taken - laid_out), ms(whole - taken), ms(took.given), ms(took.painted), ms(took.ended), took.spent, ms(took.handed))
             });
         }
         // (The lyrics gliding to the next line are drawn every frame too, and the glass easing to how frosted it is.)

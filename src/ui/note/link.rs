@@ -375,13 +375,10 @@ impl Linking {
                 let (wx, _, ww, _) = in_window(&field.bounds());
                 middle(wanted, typed, theme.text3, (wx, y, ww, tall), Align::Start);
             }
-            let mut was = windows_numerics::Matrix3x2::default();
-            unsafe {
-                frame.dc.GetTransform(&mut was);
-                frame.dc.SetTransform(&(windows_numerics::Matrix3x2::translation(window.0, window.1) * was));
+            {
+                let _in_window = frame.moved(windows_numerics::Matrix3x2::translation(window.0, window.1));
+                frame.in_pixels(|target| field.draw(target));
             }
-            frame.in_pixels(|target| field.draw(target));
-            unsafe { frame.dc.SetTransform(&was) };
             if let (true, true, Some((cx, cy, cw, ch))) = (focused, caret_on, field.caret()) {
                 frame.fill(theme.text, window.0 + cx as f32 / scale, window.1 + cy as f32 / scale, (cw as f32 / scale).max(1.2), ch as f32 / scale);
             }

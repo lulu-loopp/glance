@@ -608,6 +608,25 @@ fn placed(opening: &Opening) -> (RECT, f32) {
     (placed_in(opening, screen.rcWork, scale), scale)
 }
 
+/// How tall the sound's page is made for what it lists, `listed` DIPs tall, at `scale` (physical px): every pixel
+/// of it, none cut short by rounding.
+fn sound_tall(listed: f32, scale: f32) -> i32 {
+    (listed * scale).ceil() as i32
+}
+
+/// How large the page is in its window `size` (physical px) with room `inset` (DIPs) round it at `scale`, in DIPs:
+/// its own pixels, the room round it being whole pixels as the window was made with (see `open`).
+fn page_area(size: (u32, u32), inset: f32, scale: f32) -> (f32, f32) {
+    let room = 2 * (inset * scale).round() as u32;
+    (size.0.saturating_sub(room) as f32 / scale, size.1.saturating_sub(room) as f32 / scale)
+}
+
+/// How far what is `listed` DIPs tall scrolls in a page `height` DIPs tall at `scale`: in whole pixels, as the page
+/// was made (see `sound_tall`), so a page made for all it lists scrolls not at all.
+fn listed_past(listed: f32, height: f32, scale: f32) -> f32 {
+    ((listed * scale).ceil() - (height * scale).round()).max(0.0) / scale
+}
+
 /// Where the page `opening` asks for is in `room` (a screen's work area, physical px) at `scale` (see `placed`): never
 /// wider or taller than the room (on a narrow screen at a large scale, a page beside the panel was wider than the
 /// screen, and placing it within it failed, ending Glance).
@@ -615,7 +634,7 @@ fn placed_in(opening: &Opening, room: RECT, scale: f32) -> RECT {
     // (The sound's page as wide as a column of the panel, as tall as what it lists, along what it opens from where its
     // row is: see `Page::Sound`.)
     let (wide, sound) = match opening.page {
-        Page::Sound { along, .. } => (super::outputs::WIDTH, Some((along, (super::outputs::height_of(&crate::audio::mixer()) * scale).round() as i32))),
+        Page::Sound { along, .. } => (super::outputs::WIDTH, Some((along, sound_tall(super::outputs::height_of(&crate::audio::mixer()), scale)))),
         _ => (WIDTH, None),
     };
     let (wide, gap) = ((wide * scale).round() as i32, (GAP * scale).round() as i32);
@@ -1691,7 +1710,7 @@ impl Beside {
         let Some(mut surface) = self.surface.take() else { return };
         let gfx = self.gfx.clone();
         let inset = self.inset;
-        let area = (size.0 as f32 / self.scale - 2.0 * inset, size.1 as f32 / self.scale - 2.0 * inset);
+        let area = page_area(size, inset, self.scale);
         if self.going.is_none() {
             self.look_behind();
         }
@@ -1717,13 +1736,8 @@ impl Beside {
             }
         }
         let drawn = surface.draw(&gfx, size, self.scale, |frame| {
-            let mut was = windows_numerics::Matrix3x2::default();
-            unsafe {
-                frame.dc.GetTransform(&mut was);
-                frame.dc.SetTransform(&(appear.matrix() * windows_numerics::Matrix3x2::translation(inset, inset) * was));
-            }
+            let _placed = frame.moved(appear.matrix() * windows_numerics::Matrix3x2::translation(inset, inset));
             frame.faded(appear.opacity, || self.paint(frame, area));
-            unsafe { frame.dc.SetTransform(&was) };
         });
         if drawn.is_ok() {
             self.surface = Some(surface);
@@ -1847,7 +1861,7 @@ impl Beside {
         let accent = self.accent();
         // What it lists past its height (on a screen too short for all of it: see `placed_in`) scrolled to by the
         // wheel (see `WM_MOUSEWHEEL`), a thin thumb where the view is, as the list's; what is pressed where it is drawn.
-        self.scroll_most = (super::outputs::height_of(&crate::audio::mixer()) - height).max(0.0);
+        self.scroll_most = listed_past(super::outputs::height_of(&crate::audio::mixer()), height, self.scale);
         self.scroll = self.scroll.clamp(0.0, self.scroll_most);
         let scroll = self.scroll;
         let pointer = self.pointer.map(|(x, y)| (x, y + scroll));
@@ -2548,6 +2562,35 @@ mod tests {
             let page = placed_in(&opening, room, 3.5);
             assert!(page.left >= room.left && page.right <= room.right && page.top >= room.top && page.bottom <= room.bottom, "{side:?}: {:?}", (page.left, page.top, page.right, page.bottom));
         }
+    }
+
+    /// The sound's page made for what it lists, in every skin, at any scale: nothing to scroll, so no thumb drawn
+    /// down its side (the page, sized to whole pixels, and its room round it rounded each its own way, came out a
+    /// pixel or so shorter than what it lists, and a thumb as tall as the page showed down its right edge).
+    #[test]
+    fn the_sound_s_page_holds_what_it_lists() {
+        use super::super::theme::{Skin, Theme};
+        use super::{listed_past, page_area, sound_tall};
+        let mut short = Vec::new();
+        for skin in [Skin::Glass, Skin::Paper, Skin::Fluent] {
+            let inset = Theme::new(skin, false).margin;
+            for step in 0..=250 {
+                let scale = 1.0 + step as f32 / 100.0;
+                for (outputs, apps) in [(1, 0), (2, 3), (4, 5), (5, 9), (7, 12)] {
+                    let listed = super::super::outputs::height(outputs, apps);
+                    let room = (inset * scale).round() as u32;
+                    let tall = sound_tall(listed, scale) as u32;
+                    let (_, height) = page_area((300, tall + 2 * room), inset, scale);
+                    if listed_past(listed, height, scale) > 0.0 {
+                        short.push((skin, scale, outputs, apps));
+                    }
+                }
+            }
+        }
+        assert!(short.is_empty(), "{} made short, as {:?}", short.len(), &short[..short.len().min(5)]);
+        // (What a short screen cuts off still scrolls.)
+        let listed = super::super::outputs::height(7, 12);
+        assert!(listed_past(listed, listed - 100.0, 1.5) > 99.0);
     }
 
     /// A note's page left for another note pressed on the panel: its going, asked for as it was left, comes after the

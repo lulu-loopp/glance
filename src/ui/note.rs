@@ -1889,13 +1889,10 @@ impl Writing {
             }
         }
         frame.unclip();
-        let mut was = windows_numerics::Matrix3x2::default();
-        unsafe {
-            frame.dc.GetTransform(&mut was);
-            frame.dc.SetTransform(&(windows_numerics::Matrix3x2::translation(window.0, window.1) * was));
+        {
+            let _in_window = frame.moved(windows_numerics::Matrix3x2::translation(window.0, window.1));
+            frame.in_pixels(|target| self.editor.draw(target));
         }
-        frame.in_pixels(|target| self.editor.draw(target));
-        unsafe { frame.dc.SetTransform(&was) };
         frame.clip(left, top, right - left, bottom - top);
         // (A cell written in: its words its box's, drawn over where the table leaves them out, where they are now.)
         let open = self.cell_now();
@@ -1912,9 +1909,8 @@ impl Writing {
             frame.table(laid, inks, x, y, (top, bottom), written_in, (open.is_none() && from < to).then_some((chosen_ink, &chosen as &dyn Fn(usize, usize) -> bool)));
         }
         if let Some((inside, ..)) = &open {
-            unsafe { frame.dc.SetTransform(&(windows_numerics::Matrix3x2::translation(window.0, window.1) * was)) };
+            let _in_window = frame.moved(windows_numerics::Matrix3x2::translation(window.0, window.1));
             frame.in_pixels(|target| inside.draw(target));
-            unsafe { frame.dc.SetTransform(&was) };
         }
         // (Each where it is drawn or would be: one only partly in the box drawn as far as it is, as a note shown draws it.)
         for rule in &self.shown.rules {

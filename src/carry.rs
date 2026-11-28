@@ -739,9 +739,7 @@ fn paint_tile(frame: &Frame, look: crate::ui::menu::Look, frosted: bool, parts: 
             }
         });
     }
-    let mut placed = Matrix3x2::default();
-    unsafe { frame.dc.GetTransform(&mut placed) };
-    unsafe { frame.dc.SetTransform(&(Matrix3x2::translation(PAD, PAD) * placed)) };
+    let _inside = frame.moved(Matrix3x2::translation(PAD, PAD));
     match home {
         Some(home) => {
             let (as_lifted, as_home) = looks_of(lifted);
@@ -754,7 +752,6 @@ fn paint_tile(frame: &Frame, look: crate::ui::menu::Look, frosted: bool, parts: 
         }
         None => crate::ui::morph::draw(frame, parts),
     }
-    unsafe { frame.dc.SetTransform(&placed) };
 }
 
 /// Things carried together, all in their places, the one on top from where the frame is placed (`tiles`: what was drawn
@@ -763,13 +760,10 @@ fn paint_tile(frame: &Frame, look: crate::ui::menu::Look, frosted: bool, parts: 
 #[cfg(test)]
 pub(crate) fn paint_stack(frame: &Frame, look: crate::ui::menu::Look, tiles: &[(&[Part], (f32, f32))], lift: f32, count: Option<usize>) {
     let shown = tiles.len().min(SHOWN);
-    let mut placed = Matrix3x2::default();
-    unsafe { frame.dc.GetTransform(&mut placed) };
     for (at, (parts, plate)) in tiles.iter().enumerate().take(shown).rev() {
-        unsafe { frame.dc.SetTransform(&(slot(at, shown, *plate, Matrix3x2::identity()) * placed)) };
+        let _slot = frame.moved(slot(at, shown, *plate, Matrix3x2::identity()));
         faded(frame, seen_of(at, shown, 1.0), || paint_tile(frame, look, false, parts, None, *plate, lift, 1.0));
     }
-    unsafe { frame.dc.SetTransform(&placed) };
     if let Some(count) = count {
         paint_count(frame, look, count, count_at(tiles[0].1, shown - 1));
     }

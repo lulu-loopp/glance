@@ -2246,6 +2246,9 @@ struct Ui {
     offer_failed: bool,
     /// The pairing code opens the page at this PC's IPv6 address (for a phone on another network), not its IPv4 one.
     pair_v6: bool,
+    /// This PC has both addresses, as the last pairing offered said (see `Offer::either`): kept while the next is asked
+    /// for, so the stage stays laid as it was and only its code changes.
+    pair_either: bool,
     app_code: Option<Option<crate::phone::Code>>,
     app_asked: Option<std::thread::JoinHandle<Option<crate::phone::Code>>>,
     phones: Vec<crate::phone::Phone>,
@@ -2594,6 +2597,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             offering: None,
             offer_failed: false,
             pair_v6: false,
+            pair_either: false,
             app_code: None,
             app_asked: None,
             phones_written: crate::phone::phones_written(),
@@ -3831,8 +3835,8 @@ impl Ui {
         self.next_frame = Instant::now();
     }
 
-    /// The menu of where what devices nearby send goes, under its button: the station, or a folder (chosen in Windows'
-    /// chooser), the one it goes to now ticked. (One at a time: up, or the chooser up, nothing more.)
+    /// The list of where what devices nearby send goes, under its button: the station, or a folder (chosen in Windows'
+    /// chooser), the one it goes to now marked. (One at a time: up, or the chooser up, nothing more.)
     fn open_kept_menu(&mut self) {
         if self.menu.is_some() || self.choosing_kept.is_some() {
             return;
@@ -3844,12 +3848,8 @@ impl Ui {
             super::menu::Item::new(pick(lang, "中转站", "Station"), Some(super::menu::Mark::Icon(Icon::Inbox)), !folder, false),
             super::menu::Item::new(pick(lang, "选择文件夹…", "Choose a folder…"), Some(super::menu::Mark::Icon(Icon::Folder)), folder, false),
         ];
-        let mut at = windows::Win32::Foundation::POINT { x: (rect.x * self.scale).round() as i32, y: ((rect.y + rect.h + 4.0) * self.scale).round() as i32 };
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut at);
-        }
         let look = super::menu::Look { skin: None, dark: self.dark, frost: 1.0, zoom: 1.0 };
-        self.menu = super::menu::Menu::open_at(items, look, at, false, false);
+        self.menu = super::menu::Menu::open_picker(items, look, self.on_screen(rect), false);
         self.menu_of = MenuOf::KeptIn;
     }
 
@@ -3859,20 +3859,26 @@ impl Ui {
         matches!(field, Field::TodoDayAt)
     }
 
-    /// The menu of `field`'s choices (see `in_menu`) under its button, the one chosen ticked. (One at a time, as the
-    /// other menu.)
+    /// The list of `field`'s choices (see `in_menu`) under its button, the one chosen marked. (One at a time, as the
+    /// other list.)
     fn open_choice_menu(&mut self, field: Field) {
         if self.menu.is_some() || self.choosing_kept.is_some() {
             return;
         }
         let Some(rect) = self.targets.iter().find(|(_, target)| *target == Target::ChoiceMenu(field)).map(|(rect, _)| *rect) else { return };
-        let mut at = windows::Win32::Foundation::POINT { x: (rect.x * self.scale).round() as i32, y: ((rect.y + rect.h + 4.0) * self.scale).round() as i32 };
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut at);
-        }
         let look = super::menu::Look { skin: None, dark: self.dark, frost: 1.0, zoom: 1.0 };
-        self.menu = super::menu::Menu::open_list(self.choice_menu(field), look, at, false);
+        self.menu = super::menu::Menu::open_picker(self.choice_menu(field), look, self.on_screen(rect), false);
         self.menu_of = MenuOf::Choice(field);
+    }
+
+    /// Where `rect` (the window's DIPs) is on the screen (physical px).
+    fn on_screen(&self, rect: Rect) -> RECT {
+        let px = |dips: f32| (dips * self.scale).round() as i32;
+        let mut corner = windows::Win32::Foundation::POINT::default();
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut corner);
+        }
+        RECT { left: corner.x + px(rect.x), top: corner.y + px(rect.y), right: corner.x + px(rect.x + rect.w), bottom: corner.y + px(rect.y + rect.h) }
     }
 
     /// The items of `field`'s menu: each of its choices, the one chosen ticked.
@@ -5398,7 +5404,8 @@ impl Ui {
                 "Everything below is sent to Glance (glancepc.com): your description, the screenshots you add, and the diagnostics at the bottom (this PC's hardware, the values Glance reads, and Glance's recent log). No files, accounts or network addresses.",
             ),
             own: Some(super::ask::Own {
-                words: pick(lang, "问题描述（选填）", "Description (optional)"),
+                words: pick(lang, "问题描述", "Description"),
+                needed: true,
                 hint: pick(lang, "例如：主板温度未显示，或风扇转速与其他软件不一致", "For example: the motherboard temperature is missing, or a fan speed differs from another program"),
                 pictures: pick(lang, "截图（选填，最多 3 张）", "Screenshots (optional, up to 3)"),
                 add: pick(lang, "添加截图", "Add screenshot"),
@@ -7031,9 +7038,9 @@ You can disconnect here at any time, and the original status line command will b
         let took = began.elapsed();
         if took > SLOW_FRAME {
             let ms = |d: Duration| d.as_secs_f32() * 1000.0;
-            let (given, ended, handed, card) = (surface.took.given, surface.took.ended, surface.took.handed, gfx.drawing_on());
+            let (given, ended, handed, spent, card) = (surface.took.given, surface.took.ended, surface.took.handed, surface.took.spent, gfx.drawing_on());
             crate::widget::note_sparingly("settings frame", || {
-                format!("settings: a frame took {:.1} ms (its surface given in {:.1}, painted {:.1} (its drawing ended in {:.1}), handed to the compositor {:.1}, {card})", ms(took), ms(given), ms(took.saturating_sub(given + handed)), ms(ended), ms(handed))
+                format!("settings: a frame took {:.1} ms (its surface given in {:.1}, painted {:.1} (its drawing ended in {:.1}; of it {spent}), handed to the compositor {:.1}, {card})", ms(took), ms(given), ms(took.saturating_sub(given + handed)), ms(ended), ms(handed))
             });
         }
         self.surface = Some(surface);
@@ -8586,16 +8593,19 @@ You can disconnect here at any time, and the original status line command will b
     /// The preview: the panel as it will look over the desktop, running live.
     /// The devices' page's stage in `area` (the window's DIPs, its frame drawn): what it shows chosen at its top (the
     /// pairing code, or the code that leads to the phone app), the code in its white square under that, and how it is
-    /// used under that; the pairing code with when it is offered anew (see `keep_offer`).
-    fn paint_adding(&mut self, frame: &Frame, palette: &Palette, area: Rect, now: Instant) {
+    /// used under that; the pairing code with when it is offered anew (see `keep_offer`). Gives where what it shows ends.
+    fn paint_adding(&mut self, frame: &Frame, palette: &Palette, area: Rect, now: Instant) -> f32 {
         let lang = self.lang;
         let hovered = self.hovered_now.clone();
         let hint = Font::new(Family::Segoe, HINT, 400.0);
         let cx = area.x + area.w / 2.0;
         frame.clip(area.x, area.y, area.w, area.h);
         let running = self.remote || self.nearby_on;
-        // The page may be opened at this PC's IPv6 address or its IPv4 one, as chosen under the code.
-        let either = self.stage_shows == CodeFor::Pairing && self.offer.as_ref().is_some_and(|(offer, _)| offer.either);
+        // The page may be opened at this PC's IPv6 address or its IPv4 one, as chosen under the code. (As the last code
+        // said, while the next is asked for: switched, only the code changes.)
+        let either = self.stage_shows == CodeFor::Pairing && running && self.pair_either;
+        // When the code shown, or the one asked for, began to last (it is counted from when it was asked for).
+        let counted_from = self.offer.as_ref().map(|(_, at)| *at).or_else(|| self.offering.as_ref().map(|(at, _)| *at));
         // How it is used: by an Android phone, and by an iPhone.
         let steps = match self.stage_shows {
             CodeFor::Pairing => [
@@ -8628,7 +8638,7 @@ You can disconnect here at any time, and the original status line command will b
         let steps_tall: f32 = steps.iter().enumerate().map(|(at, (_, words))| named_tall(at) + frame.gfx.wrapped_height(words, hint, steps_w - 28.0) + 12.0).sum();
         let under = match self.stage_shows {
             CodeFor::Pairing if running && self.offer_failed => 32.0,
-            CodeFor::Pairing if self.offer.is_some() => 42.0,
+            CodeFor::Pairing if counted_from.is_some() => 42.0,
             CodeFor::Pairing => 0.0,
             CodeFor::App => 20.0,
         };
@@ -8685,8 +8695,8 @@ You can disconnect here at any time, and the original status line command will b
                 y += 32.0;
             }
             CodeFor::Pairing => {
-                if let Some((_, at)) = &self.offer {
-                    let left = crate::phone::OFFER_LASTS.saturating_sub(now.duration_since(*at)).as_secs();
+                if let Some(at) = counted_from {
+                    let left = crate::phone::OFFER_LASTS.saturating_sub(now.duration_since(at)).as_secs();
                     let said = match lang {
                         Lang::Zh => format!("{} 分 {:02} 秒后刷新", left / 60, left % 60),
                         Lang::En => format!("Refreshes in {}:{:02}", left / 60, left % 60),
@@ -8722,6 +8732,7 @@ You can disconnect here at any time, and the original status line command will b
             y += named + frame.gfx.wrapped_height(words, hint, width - 28.0) + 12.0;
         }
         frame.unclip();
+        y
     }
 
     /// The pairing on the devices' page's stage kept as it is to be: offered as the page shows with a helper running
@@ -8745,6 +8756,9 @@ You can disconnect here at any time, and the original status line command will b
             let (asked_at, offering) = self.offering.take().unwrap();
             let offer = offering.join().ok().flatten();
             self.offer_failed = offer.is_none();
+            if let Some(offer) = &offer {
+                self.pair_either = offer.either;
+            }
             // (It lasts from when it was asked for, a moment before the remote began to count.)
             self.offer = offer.map(|offer| (offer, asked_at));
             self.next_frame = now;
@@ -9432,6 +9446,7 @@ mod pictures {
             })
             .collect();
         ui.offer = Some((crate::phone::Offer { id: "made up".into(), code: crate::phone::Code(cells), v6: false, either: true }, Instant::now() - Duration::from_secs(98)));
+        ui.pair_either = true;
         // Found nearby: two trusted already (not listed among those found), and two not.
         let found = |fingerprint: &str, alias: &str, model: &str, kind: &str, glance: bool| crate::nearby::Device { fingerprint: fingerprint.into(), alias: alias.into(), model: Some(model.into()), kind: Some(kind.into()), glance };
         crate::nearby::pretend_devices(vec![
@@ -9456,6 +9471,7 @@ mod pictures {
         crate::pictured(info, Vec::new());
         let gfx = gfx::held().unwrap();
         let hwnd = make(gfx.clone(), None, None).unwrap();
+        let _gone = Gone(hwnd);
         let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         let scale = with_ui(|ui| ui.scale).unwrap();
@@ -9542,6 +9558,7 @@ mod pictures {
         crate::pictured(info, history);
         let gfx = gfx::held().unwrap();
         let hwnd = make(gfx.clone(), None, None).unwrap();
+        let _gone = Gone(hwnd);
         let area = Rect { x: 0.0, y: 0.0, w: 700.0, h: 900.0 };
         // The panel the preview shows, as large as the AI page shows it with the form `form` chosen, and the dock's
         // size as designed for the sources it docks there.
@@ -9607,6 +9624,7 @@ mod pictures {
         }
         let gfx = gfx::held().unwrap();
         let hwnd = make(gfx.clone(), None, None).unwrap();
+        let _gone = Gone(hwnd);
         let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         let shown = [
@@ -9946,6 +9964,7 @@ mod pictures {
     fn how_soon_it_is_pictured() {
         use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
         let (_device, hwnd) = pretended();
+        let _gone = Gone(hwnd);
         let out = std::path::PathBuf::from(format!("{}/target/genie-wait", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         for round in 0..2 {
@@ -9985,11 +10004,13 @@ mod pictures {
     #[test]
     fn the_settings_are_at_the_page_asked_for_from_their_first_frame() {
         let (gfx, hwnd) = pretended();
+        let _gone = Gone(hwnd);
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
         }
         for (to, page) in [(To::Overlay, Page::Monitor), (To::Workbench, Page::Workbench), (To::Reports, Page::Reports), (To::Updates, Page::General)] {
             let hwnd = make(gfx.clone(), None, Some(to)).unwrap();
+            let _gone = Gone(hwnd);
             let at = with_ui(|ui| ui.page).unwrap();
             // (Closed before what is asserted: a window left open as the test thread ends gives its device back as the
             // thread's own data goes, under the loader's lock, where the graphics driver may wait for ever.)
@@ -10006,6 +10027,7 @@ mod pictures {
     #[test]
     fn a_notice_is_shown_till_read() {
         let (_gfx, hwnd) = pretended();
+        let _gone = Gone(hwnd);
         // (The window closed before what failed is told: see `the_settings_are_at_the_page_asked_for_from_their_first_frame`.)
         let outcome = std::panic::catch_unwind(|| {
             let app = crate::app();
@@ -10068,6 +10090,7 @@ mod pictures {
     #[test]
     fn web_search_is_chosen_with_search() {
         let (gfx, hwnd) = pretended();
+        let _gone = Gone(hwnd);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let search = format!("{WORKBENCH}search");
             let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
@@ -10120,12 +10143,56 @@ mod pictures {
         }
     }
 
+    /// Switching where the pairing code opens the page changes the code alone: while the code at the other address is
+    /// asked for, the switch stays beside the iPhone's step and what says when the code is offered anew stays under it,
+    /// the stage laid as it was. (The code was taken away, the stage drawn up without them, then down again.)
+    #[test]
+    fn switching_the_address_changes_the_code_alone() {
+        let (gfx, hwnd) = pretended();
+        let _gone = Gone(hwnd);
+        let offer = |v6: bool| crate::phone::Offer { id: "made up".into(), code: crate::phone::Code(vec![vec![true; 21]; 21]), v6, either: true };
+        let ends = || {
+            with_ui(|ui| {
+                let (cw, ch) = ui.client();
+                let palette = ui.palette.clone();
+                let area = Rect { x: 0.0, y: 0.0, w: 520.0, h: ch };
+                let mut end = 0.0;
+                gfx.draw_offscreen(((cw * ui.scale) as u32, (ch * ui.scale) as u32), ui.scale, |frame| end = ui.paint_adding(frame, &palette, area, Instant::now())).unwrap();
+                end
+            })
+            .unwrap()
+        };
+        with_ui(|ui| {
+            ui.turn_to(Page::Devices);
+            ui.remote = true;
+            ui.stage_shows = CodeFor::Pairing;
+            // (As `keep_offer` takes a code come.)
+            ui.offer = Some((offer(false), Instant::now()));
+            ui.pair_either = true;
+        });
+        let offered = ends();
+        // Switched to IPv6: the code at IPv4 taken back, the one at IPv6 asked for (as `keep_offer` does).
+        with_ui(|ui| {
+            ui.choose(Field::PairBy, 1);
+            assert!(ui.pair_v6);
+            ui.offer = None;
+            ui.offering = Some((Instant::now(), std::thread::spawn(|| None)));
+        });
+        assert_eq!(ends(), offered, "while the code at IPv6 is asked for");
+        with_ui(|ui| {
+            ui.offering = None;
+            ui.offer = Some((offer(true), Instant::now()));
+        });
+        assert_eq!(ends(), offered, "with the code at IPv6");
+    }
+
     /// The hour all-day to-dos are told at is chosen in a menu under a button saying it, in the to-do's card: each hour
-    /// of the day, from 00:00 to 23:00 (it was 06:00 to 22:00), the one chosen ticked, not six hours side by side. Chosen there, it is kept; one written by
-    /// hand that is none of them is said on the button, none ticked.
+    /// of the day, from 00:00 to 23:00 (it was 06:00 to 22:00), the one chosen marked, not six hours side by side. Chosen there, it is kept; one written by
+    /// hand that is none of them is said on the button, none marked.
     #[test]
     fn the_all_day_hour_is_chosen_from_a_menu() {
         let (gfx, hwnd) = pretended();
+        let _gone = Gone(hwnd);
         // (The window closed before what failed is told: see `the_settings_are_at_the_page_asked_for_from_their_first_frame`.)
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let todo = format!("{WORKBENCH}todo");
@@ -10195,6 +10262,7 @@ mod pictures {
     #[test]
     fn a_workbench_without_charts_sets_no_pace() {
         let (gfx, hwnd) = pretended();
+        let _gone = Gone(hwnd);
         let creep = |page: Page| {
             with_ui(|ui| ui.turn_to(page));
             with_ui(|ui| {
@@ -10221,6 +10289,18 @@ mod pictures {
         assert_eq!(super::creeping(None), Duration::from_millis(250));
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+    }
+
+    /// A window made for a test, destroyed however the test ends: one left as its thread ends holds the test up, never
+    /// failed.
+    struct Gone(HWND);
+
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+            }
         }
     }
 
@@ -10276,6 +10356,7 @@ mod pictures {
     #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
     fn draws_a_report_s_thread() {
         let (gfx, hwnd) = pretended();
+        let _gone = Gone(hwnd);
         let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         let report = crate::reports::list().into_iter().find(|report| report.id == "KQRH9F").unwrap();
@@ -10305,6 +10386,7 @@ mod pictures {
     #[ignore = "puts a window up on this PC's desktop"]
     fn shows_a_report_s_thread() {
         let (_gfx, hwnd) = pretended();
+        let _gone = Gone(hwnd);
         with_ui(|ui| {
             ui.dark = std::env::var("DARK").is_ok();
             if std::env::var("EN").is_ok() {
