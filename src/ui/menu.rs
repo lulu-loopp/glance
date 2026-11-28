@@ -248,10 +248,14 @@ const DETAIL: f32 = 12.0;
 const SUB_OVER: f32 = 2.0;
 const RULE: f32 = 9.0;
 const INSET: f32 = 4.0;
-/// The most values a list to pick one from shows at once (see `Menu::open_list`): an odd count, the one ticked in the
+/// The most values a list to pick one from shows at once (see `Menu::open_picker`): an odd count, the one ticked in the
 /// middle with as many on either side.
 pub const LIST_ROWS: usize = 9;
 const RADIUS: f32 = 8.0;
+/// How far under (or over) its button a list to pick from opens (DIPs).
+const PICKER_GAP: f32 = 4.0;
+/// The bar that marks the value picked in a list to pick one from (see `Sheet::picks`): how wide and how tall (DIPs).
+const PICKED: (f32, f32) = (3.0, 16.0);
 const ICON: f32 = 16.0;
 /// Where its words start: past the marks before them, or (no choice of it with one) as far in as its ticks are from its
 /// other side. How wide it is at the least, with marks.
@@ -345,19 +349,17 @@ impl Menu {
         Menu::open_showing(items, look, at, above, with_the_panel, None)
     }
 
-    /// As `open_at`, a list of values to pick one from under the button that says the one picked (the hour all-day
-    /// to-dos are told at): no more than `LIST_ROWS` of them shown at once, the rest turned through, the one ticked in
-    /// the middle. (Shown all, as tall as its screen, it reached far past its button and looked out of place.)
-    pub fn open_list(items: Vec<Item<'static>>, look: Look, at: POINT, with_the_panel: bool) -> Option<Menu> {
-        Menu::open_showing(items, look, at, false, with_the_panel, Some(LIST_ROWS))
-    }
-
-    /// Shows `items` under a button at `button` (physical px), its right edge with the button's, `gap` (physical px)
-    /// below it; over it where there is no room under it.
-    pub fn open_under(items: Vec<Item<'static>>, look: Look, button: RECT, gap: i32, with_the_panel: bool) -> Option<Menu> {
-        let at = POINT { x: button.right, y: button.bottom + gap };
-        let menu = Menu::made(items, look, at, Window::activating(), with_the_panel, None, |(w, h), margin, _, work| {
-            let left = button.right - w + margin;
+    /// A list of `items` to pick one value from, under the button at `button` (physical px) that says the one picked, as
+    /// Windows 11's drop-down lists are: from its left edge, at least as wide as it, the one picked marked by the
+    /// accent's bar (see `Sheet::picks`); over it where there is no room under it. No more than `most` shown at once
+    /// (`LIST_ROWS` for a long one: the hour all-day to-dos are told at), the rest turned through, the one picked in
+    /// the middle. (Ticked at the right of a menu as wide as its words, a list looked unlike the disk view's and
+    /// Windows'. Shown all, as tall as its screen, a long one reached far past its button.)
+    pub fn open_picker(items: Vec<Item<'static>>, look: Look, button: RECT, with_the_panel: bool) -> Option<Menu> {
+        let most = (items.len() > LIST_ROWS).then_some(LIST_ROWS);
+        let menu = Menu::made(items, look, POINT { x: button.left, y: button.bottom }, Window::activating(), with_the_panel, most, Some(button.right - button.left), |(_, h), margin, scale, work| {
+            let gap = (PICKER_GAP * scale).round() as i32;
+            let left = button.left - margin;
             let top = if button.bottom + gap + h - 2 * margin > work.bottom { button.top - gap - h + margin } else { button.bottom + gap - margin };
             (left, top)
         })?;
@@ -367,7 +369,7 @@ impl Menu {
     /// As `open_at`, no more than `most` of its choices shown at once, where it is given.
     fn open_showing(items: Vec<Item<'static>>, look: Look, at: POINT, above: bool, with_the_panel: bool, most: Option<usize>) -> Option<Menu> {
         // At the pointer, turned back where it would leave its screen.
-        let menu = Menu::made(items, look, at, Window::activating(), with_the_panel, most, |(w, h), margin, _, work| {
+        let menu = Menu::made(items, look, at, Window::activating(), with_the_panel, most, None, |(w, h), margin, _, work| {
             let mut left = at.x - margin;
             if left + w - margin > work.right {
                 left = at.x - w + margin;
@@ -400,7 +402,8 @@ impl Menu {
     /// A menu of `items` in `look`, its window (`window`) made, drawn and put where `place` says from its size and the
     /// room round its sheet for its shadow (physical px), the scale it is drawn at and the work area of the screen
     /// `at` is on (its top left corner, kept on that screen), and shown, not yet in front. None where it could not be.
-    fn made(items: Vec<Item<'static>>, look: Look, at: POINT, window: windows::core::Result<Window>, with_the_panel: bool, most: Option<usize>, place: impl FnOnce((i32, i32), i32, f32, RECT) -> (i32, i32)) -> Option<Menu> {
+    #[allow(clippy::too_many_arguments)]
+    fn made(items: Vec<Item<'static>>, look: Look, at: POINT, window: windows::core::Result<Window>, with_the_panel: bool, most: Option<usize>, picker: Option<i32>, place: impl FnOnce((i32, i32), i32, f32, RECT) -> (i32, i32)) -> Option<Menu> {
         let contact = crate::mouse::monitor_at(at)?;
         // (On the device for its screen: see `gfx::on_screen`.)
         let gfx = gfx::for_area(contact.monitor).ok()?;
@@ -416,6 +419,11 @@ impl Menu {
         };
         let scale = look.px(contact.scale);
         let mut sheet = Sheet::new(&gfx, &items, look);
+        // (A list to pick from: at least as wide as the button it opens from, `picker` physical px.)
+        if let Some(button) = picker {
+            sheet.picks = true;
+            sheet.width = sheet.width.max(button as f32 / scale);
+        }
         let room = surface.room(look);
         let work = contact.work;
         // (No taller than its screen's work area: more choices than fit are turned through, the one ticked in view.)
@@ -622,7 +630,7 @@ impl Menu {
         let Some(row) = row.filter(|row| !self.items[*row].more.is_empty() && self.items[*row].open()) else { return };
         let Some(beside) = self.row_on_screen(row) else { return };
         let (inset, over) = ((INSET * self.scale).round() as i32, (SUB_OVER * self.scale).round() as i32);
-        let sub = Menu::made(self.items[row].more.clone(), self.look, POINT { x: beside.right, y: beside.top }, Window::new(), self.with_the_panel, None, |(w, _), margin, _, work| {
+        let sub = Menu::made(self.items[row].more.clone(), self.look, POINT { x: beside.right, y: beside.top }, Window::new(), self.with_the_panel, None, None, |(w, _), margin, _, work| {
             // Beside the menu's sheet, its first choice level with the one it is opened from: on its right, or its
             // left where the right would leave the screen.
             let right = beside.right - over - margin;
@@ -785,6 +793,9 @@ pub struct Sheet {
     bottoms: Vec<f32>,
     pub shown: f32,
     scroll: f32,
+    /// A list to pick one value from under the button that says it (see `Menu::open_picker`): the one picked marked by
+    /// the accent's bar before it, as Windows 11's drop-down lists mark it, not ticked as a menu's choice that is on.
+    picks: bool,
 }
 
 impl Sheet {
@@ -805,7 +816,7 @@ impl Sheet {
             .collect();
         let bottoms: Vec<f32> = tops.iter().zip(items).map(|(top, item)| top + item.tall()).collect();
         let height = bottoms.last().copied().unwrap_or(INSET) + INSET;
-        Sheet { width, height, text_left, tops, bottoms, shown: height, scroll: 0.0 }
+        Sheet { width, height, text_left, tops, bottoms, shown: height, scroll: 0.0, picks: false }
     }
 
     /// No more than `most` of its rows shown at once (as many as there are, where there are no more), the next row's
@@ -903,7 +914,9 @@ impl Sheet {
                 let (ink_top, ink_bottom) = frame.ink(detail, font);
                 frame.text(detail, font, seen(colours.icon), self.text_left, middle + 9.0 - (ink_top + ink_bottom) / 2.0, width - self.text_left - 36.0, Align::Start);
             }
-            if item.checked {
+            if item.checked && self.picks {
+                frame.fill_rounded(seen(super::theme::accent(look.dark)), INSET, middle - PICKED.1 / 2.0, PICKED.0, PICKED.1, PICKED.0 / 2.0);
+            } else if item.checked {
                 frame.icon(Icon::Check, Point { x: width - INSET - 18.0, y: middle }, ICON, seen(colours.text));
             }
             if !item.more.is_empty() {
@@ -1062,6 +1075,39 @@ mod sized {
                 for (x, y) in [(left, top), (left + 48, top + 28), (left + 95, top + 55)] {
                     let at = (y * 200 + x) * 4;
                     assert_eq!(black[at..at + 4], white[at..at + 4], "{skin:?}, dark {dark}, at {x}, {y}");
+                }
+            }
+        }
+    }
+
+    /// In a list to pick one value from (see `Menu::open_picker`) the value picked is marked by the accent's bar at its
+    /// left, as the disk view's lists and Windows' drop-down lists mark it, and is ticked at its right no more; a menu's
+    /// choice that is on is still ticked. (The settings' lists were ticked: unlike the disk view's.)
+    #[test]
+    fn a_list_marks_the_value_picked_with_a_bar() {
+        use super::super::theme::Skin;
+        let _device = gfx::held().unwrap();
+        let gfx = gfx::Gfx::new().expect("graphics");
+        for skin in [None, Some(Skin::Glass), Some(Skin::Paper)] {
+            for dark in [false, true] {
+                let look = Look { skin, dark, frost: 1.0, zoom: 1.0 };
+                let accent = super::super::theme::accent(dark);
+                let items = [Item::new("09:00", None, true, false), Item::new("10:00", None, false, false)];
+                for picks in [true, false] {
+                    let mut sheet = Sheet::new(&gfx, &items, look);
+                    sheet.picks = picks;
+                    let (w, h) = (sheet.width.ceil() as usize, sheet.height.ceil() as usize);
+                    let pixels = gfx.draw_offscreen((w as u32, h as u32), 1.0, |frame| sheet.paint_choices(frame, &items, look, false)).unwrap();
+                    let middle = |row: usize| ((sheet.tops[row] + sheet.bottoms[row]) / 2.0) as usize;
+                    let near_accent = |x: usize, y: usize| {
+                        let at = (y * w + x) * 4;
+                        let (b, g, r, a) = (pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]);
+                        a > 200 && [(r, accent.r), (g, accent.g), (b, accent.b)].iter().all(|(seen, wanted)| (f32::from(*seen) / 255.0 - wanted).abs() < 0.08)
+                    };
+                    let bar = |row: usize| near_accent(INSET as usize + 1, middle(row));
+                    // Inked anywhere in the room a tick takes at its right.
+                    let ticked = |row: usize| (w - INSET as usize - 26..w - INSET as usize - 10).any(|x| (middle(row) - 6..middle(row) + 6).any(|y| pixels[(y * w + x) * 4 + 3] > 100));
+                    assert_eq!((bar(0), bar(1), ticked(0), ticked(1)), (picks, false, !picks, false), "{skin:?}, dark {dark}, picks {picks}");
                 }
             }
         }
