@@ -537,6 +537,8 @@ pub fn open(owner: HWND, told: u32, thread: Thread, talk: &Talk) -> Option<HWND>
     let showing = super::super::life::Showing::of(&gfx);
     let own = OwnText {
         words: String::new(),
+        // (What is added to a report may be fresh diagnostics alone: the report already says what went wrong.)
+        needed: false,
         hint: talk.hint.into(),
         pictures: String::new(),
         add: talk.add.into(),
@@ -648,6 +650,8 @@ pub fn close(window: HWND) {
 pub fn pictured(gfx: &Rc<Gfx>, thread: Thread, talk: &Talk, scale: f32) -> ((u32, u32), Vec<u8>) {
     let own = OwnText {
         words: String::new(),
+        // (What is added to a report may be fresh diagnostics alone: the report already says what went wrong.)
+        needed: false,
         hint: talk.hint.into(),
         pictures: String::new(),
         add: talk.add.into(),
@@ -686,7 +690,7 @@ mod tests {
     fn what_is_written_stands_while_it_is_sent() {
         let _device = crate::ui::gfx::held().unwrap();
         let gfx = Rc::new(Gfx::new().expect("graphics"));
-        let own = OwnText { words: String::new(), hint: String::new(), pictures: String::new(), add: String::new(), ways: String::new(), paste: String::new(), waiting: String::new(), kinds: String::new() };
+        let own = OwnText { words: String::new(), needed: false, hint: String::new(), pictures: String::new(), add: String::new(), ways: String::new(), paste: String::new(), waiting: String::new(), kinds: String::new() };
         let mut dialog = Dialog::new(gfx.clone(), false, "", "", Some(own));
         dialog.option = Some((String::new(), false));
         let state = State::Writing;

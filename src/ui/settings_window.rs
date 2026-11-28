@@ -2305,6 +2305,9 @@ struct Ui {
     offer_failed: bool,
     /// The pairing code opens the page at this PC's IPv6 address (for a phone on another network), not its IPv4 one.
     pair_v6: bool,
+    /// This PC has both addresses, as the last pairing offered said (see `Offer::either`): kept while the next is asked
+    /// for, so the stage stays laid as it was and only its code changes.
+    pair_either: bool,
     app_code: Option<Option<crate::phone::Code>>,
     app_asked: Option<std::thread::JoinHandle<Option<crate::phone::Code>>>,
     phones: Vec<crate::phone::Phone>,
@@ -2655,6 +2658,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             offering: None,
             offer_failed: false,
             pair_v6: false,
+            pair_either: false,
             app_code: None,
             app_asked: None,
             phones_written: crate::phone::phones_written(),
@@ -3935,8 +3939,8 @@ impl Ui {
         self.next_frame = Instant::now();
     }
 
-    /// The menu of where what devices nearby send goes, under its button: the station, or a folder (chosen in Windows'
-    /// chooser), the one it goes to now ticked. (One at a time: up, or the chooser up, nothing more.)
+    /// The list of where what devices nearby send goes, under its button: the station, or a folder (chosen in Windows'
+    /// chooser), the one it goes to now marked. (One at a time: up, or the chooser up, nothing more.)
     fn open_kept_menu(&mut self) {
         if self.menu.is_some() || self.choosing_kept.is_some() {
             return;
@@ -3948,12 +3952,8 @@ impl Ui {
             super::menu::Item::new(pick(lang, "中转站", "Station"), Some(super::menu::Mark::Icon(Icon::Inbox)), !folder, false),
             super::menu::Item::new(pick(lang, "选择文件夹…", "Choose a folder…"), Some(super::menu::Mark::Icon(Icon::Folder)), folder, false),
         ];
-        let mut at = windows::Win32::Foundation::POINT { x: (rect.x * self.scale).round() as i32, y: ((rect.y + rect.h + 4.0) * self.scale).round() as i32 };
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut at);
-        }
         let look = super::menu::Look { skin: None, dark: self.dark, frost: 1.0, zoom: 1.0 };
-        self.menu = super::menu::Menu::open_at(items, look, at, false, false);
+        self.menu = super::menu::Menu::open_picker(items, look, self.on_screen(rect), false);
         self.menu_of = MenuOf::KeptIn;
     }
 
@@ -3963,20 +3963,26 @@ impl Ui {
         matches!(field, Field::TodoDayAt)
     }
 
-    /// The menu of `field`'s choices (see `in_menu`) under its button, the one chosen ticked. (One at a time, as the
-    /// other menu.)
+    /// The list of `field`'s choices (see `in_menu`) under its button, the one chosen marked. (One at a time, as the
+    /// other list.)
     fn open_choice_menu(&mut self, field: Field) {
         if self.menu.is_some() || self.choosing_kept.is_some() {
             return;
         }
         let Some(rect) = self.targets.iter().find(|(_, target)| *target == Target::ChoiceMenu(field)).map(|(rect, _)| *rect) else { return };
-        let mut at = windows::Win32::Foundation::POINT { x: (rect.x * self.scale).round() as i32, y: ((rect.y + rect.h + 4.0) * self.scale).round() as i32 };
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut at);
-        }
         let look = super::menu::Look { skin: None, dark: self.dark, frost: 1.0, zoom: 1.0 };
-        self.menu = super::menu::Menu::open_list(self.choice_menu(field), look, at, false);
+        self.menu = super::menu::Menu::open_picker(self.choice_menu(field), look, self.on_screen(rect), false);
         self.menu_of = MenuOf::Choice(field);
+    }
+
+    /// Where `rect` (the window's DIPs) is on the screen (physical px).
+    fn on_screen(&self, rect: Rect) -> RECT {
+        let px = |dips: f32| (dips * self.scale).round() as i32;
+        let mut corner = windows::Win32::Foundation::POINT::default();
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut corner);
+        }
+        RECT { left: corner.x + px(rect.x), top: corner.y + px(rect.y), right: corner.x + px(rect.x + rect.w), bottom: corner.y + px(rect.y + rect.h) }
     }
 
     /// The items of `field`'s menu: each of its choices, the one chosen ticked.
@@ -5538,7 +5544,8 @@ impl Ui {
                 "Everything below is sent to Glance (glancepc.com): your description, the screenshots you add, and the diagnostics at the bottom (this PC's hardware, the values Glance reads, and Glance's recent log). No files, accounts or network addresses.",
             ),
             own: Some(super::ask::Own {
-                words: pick(lang, "问题描述（选填）", "Description (optional)"),
+                words: pick(lang, "问题描述", "Description"),
+                needed: true,
                 hint: pick(lang, "例如：主板温度未显示，或风扇转速与其他软件不一致", "For example: the motherboard temperature is missing, or a fan speed differs from another program"),
                 pictures: pick(lang, "截图（选填，最多 3 张）", "Screenshots (optional, up to 3)"),
                 add: pick(lang, "添加截图", "Add screenshot"),
@@ -8871,16 +8878,19 @@ You can disconnect here at any time, and the original status line command will b
     /// The preview: the panel as it will look over the desktop, running live.
     /// The devices' page's stage in `area` (the window's DIPs, its frame drawn): what it shows chosen at its top (the
     /// pairing code, or the code that leads to the phone app), the code in its white square under that, and how it is
-    /// used under that; the pairing code with when it is offered anew (see `keep_offer`).
-    fn paint_adding(&mut self, frame: &Frame, palette: &Palette, area: Rect, now: Instant) {
+    /// used under that; the pairing code with when it is offered anew (see `keep_offer`). Gives where what it shows ends.
+    fn paint_adding(&mut self, frame: &Frame, palette: &Palette, area: Rect, now: Instant) -> f32 {
         let lang = self.lang;
         let hovered = self.hovered_now.clone();
         let hint = Font::new(Family::Segoe, HINT, 400.0);
         let cx = area.x + area.w / 2.0;
         frame.clip(area.x, area.y, area.w, area.h);
         let running = self.remote || self.nearby_on;
-        // The page may be opened at this PC's IPv6 address or its IPv4 one, as chosen under the code.
-        let either = self.stage_shows == CodeFor::Pairing && self.offer.as_ref().is_some_and(|(offer, _)| offer.either);
+        // The page may be opened at this PC's IPv6 address or its IPv4 one, as chosen under the code. (As the last code
+        // said, while the next is asked for: switched, only the code changes.)
+        let either = self.stage_shows == CodeFor::Pairing && running && self.pair_either;
+        // When the code shown, or the one asked for, began to last (it is counted from when it was asked for).
+        let counted_from = self.offer.as_ref().map(|(_, at)| *at).or_else(|| self.offering.as_ref().map(|(at, _)| *at));
         // How it is used: by an Android phone, and by an iPhone.
         let steps = match self.stage_shows {
             CodeFor::Pairing => [
@@ -8913,7 +8923,7 @@ You can disconnect here at any time, and the original status line command will b
         let steps_tall: f32 = steps.iter().enumerate().map(|(at, (_, words))| named_tall(at) + frame.gfx.wrapped_height(words, hint, steps_w - 28.0) + 12.0).sum();
         let under = match self.stage_shows {
             CodeFor::Pairing if running && self.offer_failed => 32.0,
-            CodeFor::Pairing if self.offer.is_some() => 42.0,
+            CodeFor::Pairing if counted_from.is_some() => 42.0,
             CodeFor::Pairing => 0.0,
             CodeFor::App => 20.0,
         };
@@ -8970,8 +8980,8 @@ You can disconnect here at any time, and the original status line command will b
                 y += 32.0;
             }
             CodeFor::Pairing => {
-                if let Some((_, at)) = &self.offer {
-                    let left = crate::phone::OFFER_LASTS.saturating_sub(now.duration_since(*at)).as_secs();
+                if let Some(at) = counted_from {
+                    let left = crate::phone::OFFER_LASTS.saturating_sub(now.duration_since(at)).as_secs();
                     let said = match lang {
                         Lang::Zh => format!("{} 分 {:02} 秒后刷新", left / 60, left % 60),
                         Lang::En => format!("Refreshes in {}:{:02}", left / 60, left % 60),
@@ -9007,6 +9017,7 @@ You can disconnect here at any time, and the original status line command will b
             y += named + frame.gfx.wrapped_height(words, hint, width - 28.0) + 12.0;
         }
         frame.unclip();
+        y
     }
 
     /// The pairing on the devices' page's stage kept as it is to be: offered as the page shows with a helper running
@@ -9030,6 +9041,9 @@ You can disconnect here at any time, and the original status line command will b
             let (asked_at, offering) = self.offering.take().unwrap();
             let offer = offering.join().ok().flatten();
             self.offer_failed = offer.is_none();
+            if let Some(offer) = &offer {
+                self.pair_either = offer.either;
+            }
             // (It lasts from when it was asked for, a moment before the remote began to count.)
             self.offer = offer.map(|offer| (offer, asked_at));
             self.next_frame = now;
@@ -9880,6 +9894,7 @@ mod pictures {
             })
             .collect();
         ui.offer = Some((crate::phone::Offer { id: "made up".into(), code: crate::phone::Code(cells), v6: false, either: true }, Instant::now() - Duration::from_secs(98)));
+        ui.pair_either = true;
         // Found nearby: two trusted already (not listed among those found), and two not.
         let found = |fingerprint: &str, alias: &str, model: &str, kind: &str, glance: bool| crate::nearby::Device { fingerprint: fingerprint.into(), alias: alias.into(), model: Some(model.into()), kind: Some(kind.into()), glance, pairs: false };
         crate::nearby::pretend_devices(vec![
@@ -10627,9 +10642,51 @@ mod pictures {
         }
     }
 
+    /// Switching where the pairing code opens the page changes the code alone: while the code at the other address is
+    /// asked for, the switch stays beside the iPhone's step and what says when the code is offered anew stays under it,
+    /// the stage laid as it was. (The code was taken away, the stage drawn up without them, then down again.)
+    #[test]
+    fn switching_the_address_changes_the_code_alone() {
+        let gfx = pretended();
+        let offer = |v6: bool| crate::phone::Offer { id: "made up".into(), code: crate::phone::Code(vec![vec![true; 21]; 21]), v6, either: true };
+        let ends = || {
+            with_ui(|ui| {
+                let (cw, ch) = ui.client();
+                let palette = ui.palette.clone();
+                let area = Rect { x: 0.0, y: 0.0, w: 520.0, h: ch };
+                let mut end = 0.0;
+                gfx.draw_offscreen(((cw * ui.scale) as u32, (ch * ui.scale) as u32), ui.scale, |frame| end = ui.paint_adding(frame, &palette, area, Instant::now())).unwrap();
+                end
+            })
+            .unwrap()
+        };
+        with_ui(|ui| {
+            ui.turn_to(Page::Devices);
+            ui.remote = true;
+            ui.stage_shows = CodeFor::Pairing;
+            // (As `keep_offer` takes a code come.)
+            ui.offer = Some((offer(false), Instant::now()));
+            ui.pair_either = true;
+        });
+        let offered = ends();
+        // Switched to IPv6: the code at IPv4 taken back, the one at IPv6 asked for (as `keep_offer` does).
+        with_ui(|ui| {
+            ui.choose(Field::PairBy, 1);
+            assert!(ui.pair_v6);
+            ui.offer = None;
+            ui.offering = Some((Instant::now(), std::thread::spawn(|| None)));
+        });
+        assert_eq!(ends(), offered, "while the code at IPv6 is asked for");
+        with_ui(|ui| {
+            ui.offering = None;
+            ui.offer = Some((offer(true), Instant::now()));
+        });
+        assert_eq!(ends(), offered, "with the code at IPv6");
+    }
+
     /// The hour all-day to-dos are told at is chosen in a menu under a button saying it, in the to-do's card: each hour
-    /// of the day, from 00:00 to 23:00 (it was 06:00 to 22:00), the one chosen ticked, not six hours side by side. Chosen there, it is kept; one written by
-    /// hand that is none of them is said on the button, none ticked.
+    /// of the day, from 00:00 to 23:00 (it was 06:00 to 22:00), the one chosen marked, not six hours side by side. Chosen there, it is kept; one written by
+    /// hand that is none of them is said on the button, none marked.
     #[test]
     fn the_all_day_hour_is_chosen_from_a_menu() {
         let gfx = pretended();

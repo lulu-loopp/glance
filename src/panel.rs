@@ -5738,7 +5738,8 @@ impl<'a> Panel<'a> {
     }
 
     /// The list of the PCs its bar shows, opened at the name of the one shown: each with how busy it is (as its hello
-    /// told; this PC's as it reads), not reached said so, the one shown ticked; then the devices' page.
+    /// told; this PC's as it reads), not reached said so, the one shown marked (a list to pick from, see
+    /// `Menu::open_picker`); then the devices' page.
     fn pcs_menu(&self) -> Option<(crate::ui::menu::Menu, MenuFor)> {
         use crate::ui::icons::Icon;
         use crate::ui::menu::{Item, Mark};
@@ -5761,7 +5762,7 @@ impl<'a> Panel<'a> {
             choices.push(Some(paired.fingerprint.clone()));
         }
         items.push(Item::new(lang.pick("管理设备", "Manage devices"), Some(Mark::Icon(Icon::Settings)), false, true));
-        let open = crate::ui::menu::Menu::open_under(items, self.menu_look(), self.on_screen(Hit::PcName)?, 4, true)?;
+        let open = crate::ui::menu::Menu::open_picker(items, self.menu_look(), self.on_screen(Hit::PcName)?, true)?;
         Some((open, MenuFor::Pcs(choices)))
     }
 }

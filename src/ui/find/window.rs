@@ -796,7 +796,7 @@ impl Finder {
         Some((moved.iter().map(|by| by.map(|by| by * left)).collect(), up))
     }
 
-    /// The menu of the orders, under its button: each, the one chosen ticked and the way it goes said, the way each
+    /// The list of the orders, under its button: each, the one chosen marked and the way it goes said, the way each
     /// other goes first said under it.
     fn sort_menu(&mut self) {
         let Some(r) = self.hits.iter().find(|(_, hit)| *hit == Hit::Sort).map(|(r, _)| *r) else { return };
@@ -816,7 +816,7 @@ impl Finder {
         let (room, scale) = (self.room, self.scale);
         let px = |dips: f32| (dips * scale).round() as i32;
         let button = RECT { left: self.rect.left + px(room + r.x), top: self.rect.top + px(room + r.y), right: self.rect.left + px(room + r.x + r.w), bottom: self.rect.top + px(room + r.y + r.h) };
-        if let Some(menu) = Menu::open_under(items, Look::of(self.skin, self.dark), button, px(4.0), false) {
+        if let Some(menu) = Menu::open_picker(items, Look::of(self.skin, self.dark), button, false) {
             self.menu = Some((menu, MenuOf::Sort));
             self.draw();
         }

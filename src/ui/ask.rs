@@ -73,6 +73,8 @@ pub struct Asked<'a> {
 /// the file chooser lists them.
 pub struct Own<'a> {
     pub words: &'a str,
+    /// Nothing is sent till words are written (a report of diagnostics alone does not say what went wrong).
+    pub needed: bool,
     pub hint: &'a str,
     pub pictures: &'a str,
     pub add: &'a str,
@@ -86,6 +88,7 @@ pub struct Own<'a> {
 #[derive(Clone)]
 struct OwnText {
     words: String,
+    needed: bool,
     hint: String,
     pictures: String,
     add: String,
@@ -479,8 +482,16 @@ impl Dialog {
         if self.sent.is_some() {
             stops.push(Hit::Sent);
         }
-        stops.extend([Hit::Yes, Hit::No]);
+        if self.may_say_yes() {
+            stops.push(Hit::Yes);
+        }
+        stops.push(Hit::No);
         stops
+    }
+
+    /// Whether it may be answered yes: not while the words it needs are not written (see `Own::needed`).
+    fn may_say_yes(&self) -> bool {
+        !self.own.as_ref().is_some_and(|own| own.needed && self.typing.string().trim().is_empty())
     }
 
     fn focus_on(&mut self, hit: Hit) {
@@ -530,6 +541,7 @@ impl Dialog {
         match hit {
             Hit::Yes | Hit::No if self.conversation.is_some() => self.tell(hit == Hit::Yes),
             Hit::Turn => self.tell_turn(),
+            Hit::Yes if !self.may_say_yes() => {}
             Hit::Yes => self.answer = Some(true),
             Hit::No => self.answer = Some(false),
             Hit::Add => unsafe {
@@ -790,7 +802,8 @@ impl Dialog {
         let across = (inner - 8.0) / 2.0;
         let top = footer + (FOOTER - BUTTON) / 2.0;
         let (yes, no) = (self.yes.clone(), self.no.clone());
-        self.button(frame, c, Rect { x: PAD, y: top, w: across, h: BUTTON }, &yes, Hit::Yes, true, true);
+        let may = self.may_say_yes();
+        self.button(frame, c, Rect { x: PAD, y: top, w: across, h: BUTTON }, &yes, Hit::Yes, true, may);
         self.button(frame, c, Rect { x: PAD + across + 8.0, y: top, w: across, h: BUTTON }, &no, Hit::No, false, true);
         self.drawn_whole();
     }
@@ -1198,6 +1211,7 @@ pub fn show(owner: HWND, asked: &Asked) -> Option<Said> {
     let _showing = super::life::Showing::of(&gfx);
     let own = asked.own.as_ref().map(|own| OwnText {
         words: own.words.into(),
+        needed: own.needed,
         hint: own.hint.into(),
         pictures: own.pictures.into(),
         add: own.add.into(),
@@ -1366,6 +1380,30 @@ mod tests {
         assert!(typing.string().ends_with('a'));
     }
 
+    /// A report that needs words is not sent without them: its button greyed and passed over by the keyboard, neither
+    /// a click nor Ctrl+Enter sending it, till something other than spaces is written. One that does not need them
+    /// is sent as it is.
+    #[test]
+    fn what_needs_words_is_not_sent_without_them() {
+        let _device = crate::ui::gfx::held().unwrap();
+        let gfx = std::rc::Rc::new(crate::ui::gfx::Gfx::new().unwrap());
+        let own = |needed: bool| super::OwnText { words: "问题描述".into(), needed, hint: String::new(), pictures: String::new(), add: String::new(), ways: String::new(), paste: String::new(), waiting: String::new(), kinds: String::new() };
+        let mut dialog = super::Dialog::new(gfx.clone(), false, "发送诊断信息", "", Some(own(true)));
+        dialog.activate(super::Hit::Yes);
+        assert_eq!(dialog.answer, None);
+        assert!(!dialog.stops().contains(&super::Hit::Yes));
+        dialog.typing = typed("  ");
+        dialog.activate(super::Hit::Yes);
+        assert_eq!(dialog.answer, None, "spaces alone");
+        dialog.typing = typed("主板温度未显示");
+        assert!(dialog.stops().contains(&super::Hit::Yes));
+        dialog.activate(super::Hit::Yes);
+        assert_eq!(dialog.answer, Some(true));
+        let mut dialog = super::Dialog::new(gfx, false, "发送诊断信息", "", Some(own(false)));
+        dialog.activate(super::Hit::Yes);
+        assert_eq!(dialog.answer, Some(true));
+    }
+
     /// Puts the window up for a few seconds, to be looked at: `cargo test -- --ignored shows_the_window`.
     #[test]
     #[ignore = "puts a window up on this PC's desktop"]
@@ -1384,7 +1422,7 @@ mod tests {
             super::POINTER_FOR_TEST.set(std::env::var("POINTER").ok().and_then(|at| at.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))));
             super::GIVEN_FOR_TEST.set(std::env::var("PICTURES").map(|paths| paths.split(';').map(str::to_string).collect()).unwrap_or_default());
             let text = (0..60).map(|line| format!("Line {line} of what is sent")).collect::<Vec<_>>().join("\n");
-            let own = super::Own { words: "你想说的话（可不填）", hint: "比如：主板温度没有显示；风扇转速和别的软件里看到的不一样", pictures: "截图（可不添，最多 3 张）", add: "添加截图", ways: "点击选择、拖进窗口，或按 Ctrl+V 粘贴", paste: "粘贴剪贴板里的截图", waiting: "剪贴板里有截图，按 Ctrl+V 即可粘贴", kinds: "图片" };
+            let own = super::Own { words: "问题描述", needed: std::env::var("OPTION").is_err(), hint: "比如：主板温度没有显示；风扇转速和别的软件里看到的不一样", pictures: "截图（可不添，最多 3 张）", add: "添加截图", ways: "点击选择、拖进窗口，或按 Ctrl+V 粘贴", paste: "粘贴剪贴板里的截图", waiting: "剪贴板里有截图，按 Ctrl+V 即可粘贴", kinds: "图片" };
             let asked = super::Asked { title: "发送诊断信息", intro: "下面是将要发送给 Glance（glancepc.com）的全部内容：你写的话、你添加的截图，和最下面的诊断信息。不包含你的文件、账号或网络地址。", own: Some(own), option: std::env::var("OPTION").is_ok().then_some("附上当前的诊断信息"), sent: Some(("诊断信息", &text)), from_end: std::env::var("FROM_END").is_ok(), yes: "发送", no: "取消", dark };
             assert!(super::show(owner, &asked).is_none());
         }
