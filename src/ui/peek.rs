@@ -101,6 +101,9 @@ enum Says {
     /// The device of sending `job` asks for a PIN: what it calls itself, what is sent (said), and how many PINs given it
     /// turned down.
     Pin { job: u64, to: String, what: String, tried: u32 },
+    /// A Glance PC asks to pair (see `pcs`): what pairing lets the two do, as many lines of it as are shown and how tall
+    /// they are (DIPs), and the digits to compare.
+    Pair { asked: crate::pcs::PairAsked, told: String, tall: f32 },
 }
 
 /// What came from a device: files (how many, and whether all are pictures), or words sent as a message.
@@ -405,7 +408,10 @@ impl Peek {
         // (A device sent to asking for a PIN: the earliest sending's first.)
         let pin = nearby.sendings.iter().filter_map(|(job, sending)| if let crate::nearby::Sending::Pin { tried } = sending { Some((*job, *tried)) } else { None }).min_by_key(|(job, _)| *job);
         let lang = look().2;
-        let wanted = if let Some(asking) = nearby.asks.first() {
+        // (A PC asking to pair first: it is asked for a minute only.)
+        let wanted = if let Some(asked) = nearby.pair_asks.first() {
+            pair_said(asked, lang)
+        } else if let Some(asking) = nearby.asks.first() {
             Some(Says::Ask(asking.clone()))
         } else if let Some((job, tried)) = pin {
             let outgoing = nearby.outgoing.get(&job);
@@ -628,6 +634,10 @@ impl Peek {
             }
             (Spot::Accept | Spot::Decline, Says::Ask(asking)) => {
                 crate::nearby::answer(asking.id, spot == Spot::Accept, spot == Spot::Accept && asking.from.verified && self.trust.1);
+                None
+            }
+            (Spot::Accept | Spot::Decline, Says::Pair { asked, .. }) => {
+                crate::pcs::answer(&asked.id, spot == Spot::Accept);
                 None
             }
             (Spot::Accept, Says::Pin { .. }) => {
@@ -980,6 +990,27 @@ fn came_of(items: &[crate::station::shelf::Item], id: u64) -> Option<Says> {
     Some(Says::Came { id, from: from.alias.clone(), kind: from.kind.clone(), got })
 }
 
+/// A PC asking to pair, as the notice says it: what pairing lets the two do, in the skin's small words, as many lines as
+/// it takes (`PAIR_LINES` at most).
+fn pair_said(asked: &crate::pcs::PairAsked, lang: Lang) -> Option<Says> {
+    let (skin, dark, _) = look();
+    let (told, tall) = gfx::at_pointer().ok()?.wrapped_within(pair_told(lang), Theme::new(skin, dark).small, WIDE - 2.0 * PAD, PAIR_LINES);
+    Some(Says::Pair { asked: asked.clone(), told, tall })
+}
+
+/// What pairing lets the two PCs do, as the notice of a PC asking says.
+fn pair_told(lang: Lang) -> &'static str {
+    lang.pick(
+        "配对后，两台电脑可以互相查看读数、搜索文件和查看磁盘，互相发来的文件直接接收。确认下面的数字与那台电脑上显示的相同。",
+        "Once paired, the two PCs can view each other's readings, files and drives, and accept each other's files automatically. Make sure that PC shows the same digits.",
+    )
+}
+
+/// The most lines what pairing does is told in, and how tall the digits are written and their row.
+const PAIR_LINES: u32 = 5;
+const DIGITS: f32 = 26.0;
+const DIGITS_ROW: f32 = 40.0;
+
 /// How wide words that came are written beside their mark (DIPs).
 const WORDS_WIDE: f32 = WIDE - 2.0 * PAD - THUMB - 12.0;
 /// The most characters of words that came looked at to show (more never fit in `WORDS_LINES` lines).
@@ -1126,6 +1157,7 @@ fn tall(says: &Says) -> f32 {
         Says::Came { got: Got::Words { tall, .. }, .. } => PAD + (tall + WORDS_GAP + COPY_ROW).max(THUMB) + PAD,
         Says::Came { .. } => PAD + THUMB + PAD,
         Says::Pin { .. } => PAD + HEAD + SPACE + FIELD + FIELD_LINE + SPACE + BUTTON + PAD,
+        Says::Pair { tall, .. } => PAD + HEAD + SPACE + tall + SPACE + DIGITS_ROW + SPACE + BUTTON + PAD,
     }
 }
 
@@ -1219,6 +1251,10 @@ fn words(says: &Says, lang: Lang) -> (String, String) {
             Lang::Zh => (format!("{to} 需要 PIN 码"), "请输入对方设置的 PIN 码".to_string()),
             Lang::En => (format!("{to} requires a PIN"), "Enter the PIN set on that device".to_string()),
         },
+        Says::Pair { asked, .. } => match lang {
+            Lang::Zh => (format!("{} 请求配对", asked.from.alias), format!("Glance 电脑 · {}", asked.from.address)),
+            Lang::En => (format!("{} wants to pair", asked.from.alias), format!("Glance PC · {}", asked.from.address)),
+        },
     }
 }
 
@@ -1306,6 +1342,26 @@ fn paint(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, (over, trust, aw
                 y += TRUST_ROW + SPACE;
             }
             buttons(canvas, theme, (accent, plate.highlight), title_font, y, [lang.pick("拒绝", "Decline"), lang.pick("接收", "Accept")], over, spots);
+        }
+        Says::Pair { asked, told, tall } => {
+            // The PC: its mark, who asks and from where; what pairing does; the digits, large, three and three; the
+            // answers.
+            let centre = Point { x: PAD + HEAD / 2.0, y: PAD + HEAD / 2.0 };
+            canvas.fill_circle(theme.track, centre, HEAD / 2.0);
+            canvas.icon(super::view::device_mark(Some("desktop")), centre, 17.0, plate.icon);
+            let left = PAD + HEAD + 10.0;
+            canvas.text(&title, title_font, theme.text, left, PAD + 1.0, inner - HEAD - 10.0, Align::Start);
+            canvas.text(&under, theme.small, theme.text2, left, PAD + 19.0, inner - HEAD - 10.0, Align::Start);
+            let mut y = PAD + HEAD + SPACE;
+            frame.text_wrapped(told, theme.small, theme.text2, PAD, y, inner);
+            y += tall + SPACE;
+            let (first, last) = asked.code.split_at(asked.code.len() / 2);
+            let digits = format!("{first} {last}");
+            let font = Font { size: DIGITS, weight: 600.0, ..theme.body };
+            let digits_w = canvas.measure(&digits, font);
+            canvas.text(&digits, font, theme.text, PAD + (inner - digits_w) / 2.0, canvas.line_in(font, y, DIGITS_ROW), digits_w + 1.0, Align::Start);
+            y += DIGITS_ROW + SPACE;
+            buttons(canvas, theme, (accent, plate.highlight), title_font, y, [lang.pick("拒绝", "Decline"), lang.pick("允许", "Allow")], over, spots);
         }
         Says::Pin { what, tried, .. } => {
             // The device's asking: a padlock, its name, what to write.
@@ -1647,6 +1703,12 @@ mod pictures {
             let (shown, tall) = gfx.wrapped_within(words, theme.body, WORDS_WIDE, WORDS_LINES);
             Got::Words { link, shown, tall }
         };
+        // (A PC asking to pair, its words laid out as `pair_said` lays them out, in the glass skin's small words.)
+        let pair_asked = |lang: Lang| {
+            let asked = crate::pcs::PairAsked { id: "p".into(), from: crate::pcs::Asker { fingerprint: "CD".into(), alias: "DESKTOP-9950X".into(), address: "10.0.0.19".parse().unwrap() }, code: "482913".into() };
+            let (told, tall) = gfx.wrapped_within(pair_told(lang), theme.small, WIDE - 2.0 * PAD, PAIR_LINES);
+            Says::Pair { asked, told, tall }
+        };
         let states = [
             ("ask", Says::Ask(Asking { id: 1, from: sender(true), files: vec![photo.clone()] }), (Some(Spot::Accept), true, false, false)),
             ("ask-many", Says::Ask(Asking { id: 2, from: sender(false), files: many }), (None, false, false, false)),
@@ -1660,6 +1722,8 @@ mod pictures {
             ("came-text-copied", Says::Came { id: 9, from: "Galaxy Z Fold6".into(), kind: Some("mobile".into()), got: said(false, "Moved to room 3") }, (None, false, false, true)),
             ("pin", Says::Pin { job: 1, to: "iPhone 15".into(), what: "IMG_2041.jpg · 3.4 MB".into(), tried: 0 }, (Some(Spot::Accept), false, false, false)),
             ("pin-wrong", Says::Pin { job: 1, to: "iPhone 15".into(), what: "IMG_2041.jpg · 3.4 MB".into(), tried: 1 }, (None, false, false, false)),
+            ("pair", pair_asked(Lang::Zh), (Some(Spot::Accept), false, false, false)),
+            ("pair-en", pair_asked(Lang::En), (None, false, false, false)),
         ];
         let mut written = Typing::most(PIN_MOST);
         written.put(&"1234".encode_utf16().collect::<Vec<u16>>());
@@ -1686,7 +1750,7 @@ mod pictures {
                                     &"pin-wrong" => Some(Field { typing: &wrong, keys: true, caret: false, shaken: -4.0, trying: false }),
                                     _ => None,
                                 };
-                                paint(frame, &theme, Lang::Zh, says, *state, false, field.as_ref(), &mut Vec::new(), &mut Vec::new());
+                                paint(frame, &theme, if *label == "pair-en" { Lang::En } else { Lang::Zh }, says, *state, false, field.as_ref(), &mut Vec::new(), &mut Vec::new());
                             })
                             .unwrap();
                         if pass == 1 {

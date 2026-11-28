@@ -5,7 +5,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_LAYER_PARAMETERS1};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use super::canvas::Canvas;
@@ -178,6 +179,22 @@ impl PanelLayers {
         let halo = (theme.skin == Skin::Glass).then_some(theme.legibility);
         let content = Matrix3x2::translation(ax, ay) * local;
         let drawn = picture.small.map_or((layout.width(), layout.height()), |(_, drawn)| drawn);
+        let mut parent = Matrix3x2::default();
+        unsafe { frame.dc.GetTransform(&mut parent) };
+        // Another PC's readings not current (see `PcStatus::dim`): its lanes dimmed, over the bar and above it, the bar
+        // as it is. (The same picture of them drawn twice, kept once.)
+        let dim = scene.pcs.is_some_and(|pcs| pcs.remote() && pcs.status.dim()) && picture.small.is_none();
+        let bar = layout.bar();
+        if dim {
+            unsafe { frame.dc.SetTransform(&(content * parent)) };
+            frame.clip(-drawn.0, -drawn.1, 3.0 * drawn.0, drawn.1 + bar.y);
+            let everything = D2D_RECT_F { left: -f32::MAX, top: -f32::MAX, right: f32::MAX, bottom: f32::MAX };
+            let layer = D2D1_LAYER_PARAMETERS1 { contentBounds: everything, opacity: DIMMED, ..Default::default() };
+            unsafe {
+                frame.dc.PushLayer(&layer, None);
+                frame.dc.SetTransform(&parent);
+            }
+        }
         self.content.draw(frame, content_key, content, (0.0, 0.0, drawn.0, drawn.1), scale, halo, |frame| {
             match picture.small {
                 Some((small, drawn)) => hits = Some(forms::paint(frame, scene, small, drawn)),
@@ -187,12 +204,24 @@ impl PanelLayers {
         })?;
         // The lanes' charts, drawn afresh every frame.
         if picture.small.is_none() {
-            let mut parent = Matrix3x2::default();
+            unsafe { frame.dc.SetTransform(&(content * parent)) };
+            view::paint(frame, scene, picture.lanes, layout, Pass::Plots);
+            unsafe { frame.dc.SetTransform(&parent) };
+        }
+        if dim {
             unsafe {
-                frame.dc.GetTransform(&mut parent);
+                frame.dc.PopLayer();
                 frame.dc.SetTransform(&(content * parent));
             }
-            view::paint(frame, scene, picture.lanes, layout, Pass::Plots);
+            frame.unclip();
+            frame.clip(bar.x, bar.y, bar.w, bar.h);
+            unsafe { frame.dc.SetTransform(&parent) };
+            self.content.draw(frame, content_key, content, (0.0, 0.0, drawn.0, drawn.1), scale, halo, |frame| {
+                hits = Some(view::paint(frame, scene, picture.lanes, layout, Pass::Content));
+                Ok(())
+            })?;
+            unsafe { frame.dc.SetTransform(&(content * parent)) };
+            frame.unclip();
             unsafe { frame.dc.SetTransform(&parent) };
         }
         Ok(Drawn { hits, grounded })
@@ -230,6 +259,64 @@ fn content_key(picture: &Picture, scale: f32) -> u64 {
         (small, drawn.0.to_bits(), drawn.1.to_bits()).hash(&mut key);
     }
     key.finish()
+}
+
+/// How strongly another PC's readings show while they are not current (see `view::PcStatus::dim`).
+pub const DIMMED: f32 = 0.45;
+
+/// A panel turned to another PC: what it showed sliding out to one side as what it shows now comes in from the other,
+/// over `widget::MORPH`; the bar, which stays, turning from how it was into how it is (its long dot moving to the PC
+/// shown). Readings not current are drawn as dimmed as they are at rest. (Nothing to press mid-slide.)
+pub struct Slide {
+    began: Instant,
+    /// Turned to the next PC: what showed goes out to the left, the next comes in from the right; else the other way.
+    ahead: bool,
+    /// What showed, as it was drawn.
+    from: Vec<Part>,
+    layer: Layer,
+}
+
+impl Slide {
+    /// Slides from `from` (what showed, recorded), to the next PC (`ahead`) or the one before, from `now`.
+    pub fn new(now: Instant, ahead: bool, from: Vec<Part>) -> Slide {
+        Slide { began: now, ahead, from, layer: Layer::default() }
+    }
+
+    /// How far it has slid as of `now` (eased); none once it is done.
+    pub fn at(&self, now: Instant) -> Option<f32> {
+        let t = now.saturating_duration_since(self.began).as_secs_f32() / crate::widget::MORPH.as_secs_f32();
+        (t < 1.0).then(|| super::morph::ease(t))
+    }
+
+    /// Draws `picture` slid `t` of the way in: the skin's ground as it is now (in `layers`), over it what showed and what
+    /// shows now. Its arguments as `PanelLayers::draw`'s.
+    pub fn draw(&mut self, frame: &Frame, picture: &Picture, layers: &mut PanelLayers, local: Matrix3x2, scale: f32, t: f32) -> Result<Drawn> {
+        let grounded = layers.draw_ground(frame, picture, local, scale)?;
+        let now_drawn = record(frame, picture.scene, picture.lanes, picture.layout, None, 1.0, (0.0, 0.0));
+        let dimmed = |parts: Vec<Part>, dim: bool| if dim { parts.iter().map(|part| part.faded(DIMMED)).collect() } else { parts };
+        let now_dim = picture.scene.pcs.is_some_and(|pcs| pcs.remote() && pcs.status.dim());
+        let (bar_from, from): (Vec<Part>, Vec<Part>) = self.from.iter().cloned().partition(Part::of_bar);
+        let (bar_to, to): (Vec<Part>, Vec<Part>) = now_drawn.into_iter().partition(Part::of_bar);
+        let width = picture.layout.width();
+        let away = if self.ahead { -width } else { width };
+        // (The bar stays: what is on it turns where it is. The names take turns, the one going gone before the other
+        // comes, two names over each other being neither.)
+        let is_name = |part: &Part| part.key.as_deref() == Some(view::PC_NAME);
+        let (name_from, bar_from): (Vec<Part>, Vec<Part>) = bar_from.into_iter().partition(is_name);
+        let (name_to, bar_to): (Vec<Part>, Vec<Part>) = bar_to.into_iter().partition(is_name);
+        let mut parts = super::morph::between(&bar_from, &bar_to, t);
+        parts.extend(name_from.iter().map(|part| part.faded((1.0 - 2.0 * t).max(0.0))));
+        parts.extend(name_to.iter().map(|part| part.faded((2.0 * t - 1.0).max(0.0))));
+        parts.extend(from.iter().map(|part| part.moved((away * t, 0.0))));
+        parts.extend(dimmed(to, now_dim).iter().map(|part| part.moved((-away * (1.0 - t), 0.0))));
+        let halo = (picture.scene.theme.skin == Skin::Glass).then_some(picture.scene.theme.legibility);
+        let content = Matrix3x2::translation(picture.at.0, picture.at.1) * local;
+        self.layer.draw(frame, t.to_bits() as u64 + 1, content, (0.0, 0.0, width, picture.layout.height()), scale, halo, |frame| {
+            super::morph::draw(frame, &parts);
+            Ok(())
+        })?;
+        Ok(Drawn { hits: None, grounded })
+    }
 }
 
 /// What a picture's readings draw, recorded as named parts (see `morph`):
@@ -440,7 +527,7 @@ mod tests {
         let seen = Seen::of(&history);
         let lanes = [view::Lane::empty("station", &theme)];
         let layout = Layout::with_columns(vec![200.0], 1, &theme);
-        let at_rest = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: super::super::text::Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(Hit::Shelf(1)), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let at_rest = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: super::super::text::Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(Hit::Shelf(1)), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let key = |scene: &Scene| super::content_key(&Picture { scene, lanes: &lanes, layout: &layout, small: None, size: (300.0, 200.0), at: (0.0, 0.0), edge: None, backdrop: None, frost: 1.0, rough: false }, 1.0);
         let rest = key(&at_rest);
         assert_eq!(key(&Scene { pen_ms: 500.0, ..at_rest }), rest, "only the charts follow the pen: kept");

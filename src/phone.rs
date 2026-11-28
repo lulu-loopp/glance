@@ -410,7 +410,7 @@ fn phones_of(list: &[serde_json::Value]) -> Vec<Phone> {
 }
 
 /// Where the remote keeps what it was told for this user, the phones paired among it.
-fn remote_config() -> Option<PathBuf> {
+pub fn remote_config() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|roaming| PathBuf::from(roaming).join("dev.weiyi.glance.remote").join("config.json"))
 }
 
@@ -493,6 +493,18 @@ fn flags_of(config: Option<&serde_json::Value>) -> (bool, bool, bool) {
     (flag("/remote", true), flag("/nearby/on", false), flag("/nearby/send", false))
 }
 
+/// Whether the helper runs nearby transfer for PCs paired (or removed and still to be told so), as it keeps them.
+fn pcs_kept() -> bool {
+    let config: Option<serde_json::Value> = remote_config().and_then(|path| std::fs::read_to_string(path).ok()).and_then(|text| serde_json::from_str(&text).ok());
+    crate::pcs::kept_in(config.as_ref())
+}
+
+/// The helper run, and the firewall opened, as what it runs for is kept now (after a PC was paired or removed, say):
+/// nothing it runs for changed by it.
+pub fn settle() {
+    set(None, None, None);
+}
+
 /// Turns the remote on or off (see `set`): whether it is on then.
 pub fn turn(on: bool) -> bool {
     set(Some(on), None, None).0
@@ -569,8 +581,10 @@ fn set(remote: Option<bool>, nearby: Option<bool>, send: Option<bool>) -> (bool,
     let _ = asked(&helper, &["remote", word(remote)]);
     let _ = asked(&helper, &["nearby", word(nearby)]);
     let _ = asked(&helper, &["nearby", "send", word(send)]);
-    open_firewall(&helper, remote || nearby, nearby || send);
-    let is_on = elevation::set_remote(&helper, remote || nearby || send);
+    // (Run for the PCs paired too: they view this PC, and it them, while nothing else is on.)
+    let pcs = pcs_kept();
+    open_firewall(&helper, remote || nearby, nearby || send || pcs);
+    let is_on = elevation::set_remote(&helper, remote || nearby || send || pcs);
     // Ended while it kept the screens dark its own way, it has not put them back: it is asked to now.
     if !is_on {
         let _ = asked(&helper, &["restore"]);
@@ -590,6 +604,8 @@ pub struct Nearby {
     pub others_refused: bool,
     /// The devices added by their addresses (see `nearby::add`).
     pub added: Vec<Added>,
+    /// The Glance PCs paired with this one, in the order they were paired.
+    pub paired: Vec<crate::pcs::Paired>,
 }
 
 /// A device added by its address (on another network, say, where it is not found nearby): its certificate's

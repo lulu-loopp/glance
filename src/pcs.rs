@@ -1,0 +1,551 @@
+//! Other Glance PCs paired with this one (see `docs/multi-pc.md`), Glance's side: pairing as the user sees it, this
+//! PC's readings told to the helper while a paired PC views it, and the readings of the PCs this PC's panels show,
+//! each kept apart from this PC's own (nothing of this PC's is touched by them).
+//!
+//! The helper does the asking (it holds this PC's certificate and the port): what it tells comes by the nearby pipes
+//! (see `nearby::heard`), and what it is told goes by them too (`nearby::command`).
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::panel::History;
+use crate::reading::{Sample, StaticInfo};
+use crate::ui::seen::Seen;
+
+/// The longest chart span the panel draws (as `panel::LONGEST_SPAN`): a PC viewed keeps its samples of it.
+const LONGEST_SPAN_MS: u64 = 300_000;
+/// The most a line of samples told to the helper may be let grow to (it takes lines of 8 MB).
+const MOST_LINE: usize = 4 << 20;
+
+// ---- Pairing ----
+
+/// A PC asking to pair with this one, as the helper tells: the certificate it presented, what it calls itself, where
+/// it asks from.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Asker {
+    pub fingerprint: String,
+    pub alias: String,
+    pub address: IpAddr,
+}
+
+/// A pairing asked of this PC, its digits shown to the user to allow or decline (see `answer`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairAsked {
+    pub id: String,
+    pub from: Asker,
+    pub code: String,
+}
+
+/// How a pairing this PC asks for goes (see `pair`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Pairing {
+    Reaching,
+    /// The digits to compare: the user confirms them (`confirm`).
+    Code { code: String },
+    /// Confirmed here: the other PC's user is to allow it.
+    Waiting,
+    Paired,
+    Declined,
+    /// The other PC is pairing with another.
+    Busy,
+    Cancelled,
+    Failed { why: String },
+}
+
+impl Pairing {
+    /// Whether it is over.
+    pub fn over(&self) -> bool {
+        matches!(self, Pairing::Paired | Pairing::Declined | Pairing::Busy | Pairing::Cancelled | Pairing::Failed { .. })
+    }
+}
+
+/// A Glance PC paired with this one, as the helper keeps it: its certificate's fingerprint, what it calls itself,
+/// whether it may view this PC and whether its files are taken without asking, since when it is paired and when it
+/// last viewed this PC (seconds since 1970, none: 0), where it was last reached (the address that last answered first).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Paired {
+    pub fingerprint: String,
+    pub alias: String,
+    pub view_me: bool,
+    pub files: bool,
+    pub since: u64,
+    pub viewed: u64,
+    pub addresses: Vec<SocketAddr>,
+}
+
+impl Default for Paired {
+    fn default() -> Self {
+        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new() }
+    }
+}
+
+/// The PCs paired with this one, as the helper keeps them, in the order they were paired (read where it keeps them,
+/// not asked: none kept, none).
+pub fn paired() -> Vec<Paired> {
+    let config: Option<Value> = crate::phone::remote_config().and_then(|path| std::fs::read_to_string(path).ok()).and_then(|text| serde_json::from_str(&text).ok());
+    paired_of(config.as_ref())
+}
+
+/// The PCs paired, as `paired` reads them, read again only where the helper wrote what it keeps since they were last
+/// read (each panel's bar asks for them as it is drawn).
+pub fn listed() -> Arc<Vec<Paired>> {
+    static LISTED: Mutex<Option<(Option<SystemTime>, Arc<Vec<Paired>>)>> = Mutex::new(None);
+    let written = crate::phone::phones_written();
+    let mut listed = LISTED.lock().unwrap();
+    match &*listed {
+        Some((read, paired)) if *read == written => paired.clone(),
+        _ => {
+            let paired = Arc::new(paired());
+            *listed = Some((written, paired.clone()));
+            paired
+        }
+    }
+}
+
+/// What this PC is called, as nearby transfer tells the others.
+pub fn own_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())
+}
+
+fn paired_of(config: Option<&Value>) -> Vec<Paired> {
+    config.and_then(|config| config.pointer("/nearby/paired")).and_then(|paired| serde_json::from_value(paired.clone()).ok()).unwrap_or_default()
+}
+
+/// Whether PCs are kept paired, or removed and still to be told so: the helper runs nearby transfer for them.
+pub fn kept_in(config: Option<&Value>) -> bool {
+    let listed = |at: &str| config.and_then(|config| config.pointer(at)).and_then(Value::as_array).is_some_and(|list| !list.is_empty());
+    listed("/nearby/paired") || listed("/nearby/unpaired")
+}
+
+/// Pairing `job` (see `nearby::job`) with the Glance PC of `fingerprint`, found nearby or added by its address: how it
+/// goes shown (`nearby::Shown::pairings`). The helper not there, it failed at once.
+pub fn pair(job: u64, fingerprint: &str) {
+    crate::nearby::change(|shown| {
+        shown.pairings.insert(job, Pairing::Reaching);
+    });
+    if !crate::nearby::command(&json!({ "kind": "pair", "job": job, "fingerprint": fingerprint })) {
+        crate::nearby::change(|shown| {
+            shown.pairings.insert(job, Pairing::Failed { why: "the helper is not there".into() });
+        });
+    }
+}
+
+/// The digits of pairing `job` confirmed.
+pub fn confirm(job: u64) -> bool {
+    crate::nearby::command(&json!({ "kind": "pair_confirm", "job": job }))
+}
+
+/// Pairing `job` given up (the dialog closed): no longer shown, and cancelled where it goes on.
+pub fn give_up(job: u64) {
+    let mut going = false;
+    crate::nearby::change(|shown| going = shown.pairings.remove(&job).is_some_and(|state| !state.over()));
+    if going {
+        crate::nearby::cancel(job);
+    }
+}
+
+/// The user's answer to the pairing `id` asked of this PC.
+pub fn answer(id: &str, allow: bool) {
+    crate::nearby::change(|shown| shown.pair_asks.retain(|asked| asked.id != id));
+    crate::nearby::command(&json!({ "kind": "pair_answer", "id": id, "allow": allow }));
+}
+
+/// The paired PC of `fingerprint` removed (here, and told so there): no longer viewed by any panel.
+pub fn unpair(fingerprint: &str) -> bool {
+    {
+        let mut viewed = VIEWED.lock().unwrap();
+        viewed.retain(|_, pc| !pc.eq_ignore_ascii_case(fingerprint));
+    }
+    MACHINES.lock().unwrap().retain(|pc, _| !pc.eq_ignore_ascii_case(fingerprint));
+    tell_viewed();
+    crate::nearby::command(&json!({ "kind": "unpair", "fingerprint": fingerprint }))
+}
+
+/// Each paired PC said hello now (the PC list opening): how each answers told as it does (see `Machine::hello`).
+pub fn hello() -> bool {
+    crate::nearby::command(&json!({ "kind": "hello" }))
+}
+
+// ---- This PC viewed ----
+
+/// What the helper was last told of this PC while it is watched: its interval and hardware (as JSON), sent again
+/// where either changed.
+struct Telling {
+    interval_ms: u64,
+    info: String,
+}
+
+/// While a paired PC views this one: what was told of it. Held while a sample is told, so that the history is told
+/// whole before any new sample, and none between.
+static WATCHED: Mutex<Option<Telling>> = Mutex::new(None);
+
+/// Whether a paired PC views this one now: what only the panel shows is read each sample meanwhile (see the sampler's
+/// `refresh_slow`).
+pub fn watched() -> bool {
+    WATCHED.lock().unwrap().is_some()
+}
+
+/// The helper says a paired PC views this one (`on`), or none does any longer: this PC's hardware, interval and
+/// history told it at once where one does, its samples as they come after.
+pub fn watch(on: bool) {
+    let mut watched = WATCHED.lock().unwrap();
+    if !on {
+        *watched = None;
+        return;
+    }
+    let app = crate::app();
+    let interval_ms = app.settings.lock().unwrap().interval().as_millis() as u64;
+    let info = serde_json::to_string(&*app.info()).expect("the hardware is told");
+    if !crate::nearby::command(&machine_line(&info, interval_ms)) {
+        *watched = None;
+        return;
+    }
+    let history = app.controller.history.samples();
+    for line in sample_lines(history.iter().map(|sample| &**sample)) {
+        crate::nearby::command(&line);
+    }
+    crate::nearby::command(&json!({ "kind": "history_done" }));
+    *watched = Some(Telling { interval_ms, info });
+}
+
+fn machine_line(info: &str, interval_ms: u64) -> Value {
+    json!({ "kind": "machine", "info": serde_json::from_str::<Value>(info).unwrap_or_default(), "interval_ms": interval_ms })
+}
+
+/// `samples` told as lines no longer than `MOST_LINE` each (but one sample longer alone).
+fn sample_lines<'a>(samples: impl Iterator<Item = &'a Sample>) -> Vec<Value> {
+    // (A line's words round its samples, and the comma after each but the last.)
+    let round = json!({ "kind": "samples", "samples": [] }).to_string().len();
+    let mut lines = Vec::new();
+    let (mut line, mut size) = (Vec::new(), round);
+    for sample in samples {
+        let value = serde_json::to_value(sample).expect("a sample is told");
+        let length = value.to_string().len() + usize::from(!line.is_empty());
+        if !line.is_empty() && size + length > MOST_LINE {
+            lines.push(json!({ "kind": "samples", "samples": std::mem::take(&mut line) }));
+            size = round;
+        }
+        size += length;
+        line.push(value);
+    }
+    if !line.is_empty() {
+        lines.push(json!({ "kind": "samples", "samples": line }));
+    }
+    lines
+}
+
+/// A sample this PC read (`sample`, as `info` and `interval_ms` read it), told to the helper while this PC is watched:
+/// its interval and hardware told again first where either changed.
+pub fn sampled(sample: &Sample, info: &StaticInfo, interval_ms: u64) {
+    let mut watched = WATCHED.lock().unwrap();
+    let Some(telling) = watched.as_mut() else { return };
+    let info = serde_json::to_string(info).expect("the hardware is told");
+    if telling.interval_ms != interval_ms || telling.info != info {
+        crate::nearby::command(&machine_line(&info, interval_ms));
+        *telling = Telling { interval_ms, info };
+    }
+    for line in sample_lines(std::iter::once(sample)) {
+        crate::nearby::command(&line);
+    }
+}
+
+/// The helper gone: no PC views this one through it.
+pub fn helper_gone() {
+    *WATCHED.lock().unwrap() = None;
+}
+
+// ---- The PCs this PC views ----
+
+/// How viewing a paired PC goes, as the helper tells.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Viewing {
+    #[default]
+    Reaching,
+    Reached,
+    Lost,
+    Unreached,
+    Refused { why: String },
+    NotRunning,
+}
+
+/// How busy a paired PC is, as its hello told (where it lets this PC view it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Loads {
+    pub cpu: Option<f32>,
+    pub gpu: Option<f32>,
+}
+
+/// How a paired PC last answered its hello: reached or not, whether it lets this PC view it, how busy it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hello {
+    pub reached: bool,
+    pub view: bool,
+    pub loads: Option<Loads>,
+}
+
+/// A paired PC as this PC knows it: its hardware and interval (once it told them), its samples of the longest chart
+/// span (this PC's clock), what they have shown, how viewing it goes and when its last sample came, and how it last
+/// answered its hello.
+#[derive(Default)]
+pub struct Machine {
+    pub info: Option<Arc<StaticInfo>>,
+    pub interval_ms: u64,
+    pub history: Arc<History>,
+    pub seen: Seen,
+    pub viewing: Viewing,
+    pub came: Option<Instant>,
+    pub hello: Option<Hello>,
+}
+
+impl Machine {
+    /// Whether its readings are current: viewed, reached, and a sample come within three of its intervals (5 s at
+    /// least).
+    pub fn current(&self) -> bool {
+        let within = Duration::from_millis((self.interval_ms * 3).max(5_000));
+        self.viewing == Viewing::Reached && self.came.is_some_and(|came| came.elapsed() < within)
+    }
+
+    /// How many samples of it are kept: its longest chart span's, and some.
+    fn keep(&self) -> usize {
+        (LONGEST_SPAN_MS / self.interval_ms.max(100)) as usize + 16
+    }
+}
+
+/// How long a PC shown is waited on before its page says it does not answer.
+pub const ANSWER_WITHIN: Duration = Duration::from_secs(3);
+
+/// How the PC a panel shows is, as `machine` knows it (none: nothing known of it yet), shown since `since`, at `now`:
+/// one that lets this PC view it, or answers it, said so on its page (with its readings or not); its readings coming,
+/// current; its readings come since it was shown and stopped, lost; else with readings of it from before, those, dimmed,
+/// till new ones come; with none, being reached. Not answered within `ANSWER_WITHIN`, or not reached, unreached.
+pub fn status(machine: Option<&Machine>, since: Instant, now: Instant) -> crate::ui::view::PcStatus {
+    use crate::ui::view::PcStatus;
+    let waited = now.saturating_duration_since(since) >= ANSWER_WITHIN;
+    let Some(machine) = machine else { return if waited { PcStatus::Unreached } else { PcStatus::Connecting } };
+    match machine.viewing {
+        Viewing::Refused { .. } => return PcStatus::Refused,
+        Viewing::NotRunning => return PcStatus::NotRunning,
+        _ => {}
+    }
+    if machine.current() {
+        return PcStatus::Current;
+    }
+    let readings = machine.info.is_some() && machine.history.latest().is_some();
+    if readings && machine.came.is_some_and(|came| came >= since) {
+        return PcStatus::Lost;
+    }
+    match (waited || machine.viewing == Viewing::Unreached, readings) {
+        (true, _) => PcStatus::Unreached,
+        (false, true) => PcStatus::Stale,
+        (false, false) => PcStatus::Connecting,
+    }
+}
+
+/// Whether a paired PC is taken for reached, its dot full (see `view::PcDot`): its readings coming; else as it last
+/// answered its hello (reached, and letting this PC view it), or (none answered) as viewing it last went; nothing known
+/// of it, it is.
+pub fn reached(machine: Option<&Machine>) -> bool {
+    machine.is_none_or(|machine| {
+        machine.current()
+            || match machine.hello {
+                Some(hello) => hello.reached && hello.view,
+                None => !matches!(machine.viewing, Viewing::Unreached | Viewing::Refused { .. } | Viewing::NotRunning),
+            }
+    })
+}
+
+/// The paired PCs this PC knows, each by its fingerprint (as the helper names it).
+static MACHINES: std::sync::LazyLock<Mutex<HashMap<String, Machine>>> = std::sync::LazyLock::new(Mutex::default);
+
+/// What is known of the paired PC `pc` now, as `look` sees it (none known: nothing looked at).
+pub fn machine<T>(pc: &str, look: impl FnOnce(&Machine) -> T) -> Option<T> {
+    let machines = MACHINES.lock().unwrap();
+    machines.iter().find(|(known, _)| known.eq_ignore_ascii_case(pc)).map(|(_, machine)| look(machine))
+}
+
+fn changing(pc: &str, change: impl FnOnce(&mut Machine)) {
+    {
+        let mut machines = MACHINES.lock().unwrap();
+        let key = machines.keys().find(|known| known.eq_ignore_ascii_case(pc)).cloned().unwrap_or_else(|| pc.to_string());
+        change(machines.entry(key).or_default());
+    }
+    crate::nearby::told();
+}
+
+/// The helper told a PC viewed's hardware and interval (`info`, as that PC's Glance serializes it).
+pub fn machine_told(pc: &str, info: Value, interval_ms: u64) {
+    match serde_json::from_value::<StaticInfo>(info) {
+        Ok(info) => changing(pc, |machine| {
+            machine.info = Some(Arc::new(info));
+            machine.interval_ms = interval_ms;
+        }),
+        Err(error) => crate::journal::note(format!("pcs: the hardware {pc} told is not understood ({error})")),
+    }
+}
+
+/// The helper told samples of a PC viewed, oldest first: kept (none older than the last kept), what they show taken in.
+pub fn samples_told(pc: &str, samples: Vec<Value>) {
+    let samples: Vec<Sample> = samples.into_iter().filter_map(|sample| serde_json::from_value(sample).map_err(|error| crate::journal::note(format!("pcs: a sample {pc} told is not understood ({error})"))).ok()).collect();
+    if samples.is_empty() {
+        return;
+    }
+    changing(pc, |machine| {
+        let keep = machine.keep();
+        for sample in samples {
+            if machine.history.latest().is_some_and(|last| last.t >= sample.t) {
+                continue;
+            }
+            machine.seen.note(&sample);
+            machine.history.push(sample, keep);
+        }
+        machine.came = Some(Instant::now());
+    });
+}
+
+/// The helper told how viewing a PC goes.
+pub fn viewing_told(pc: &str, state: Viewing) {
+    // (Refused as not paired, the helper removed it: so is what this PC knew of it.)
+    if matches!(&state, Viewing::Refused { why } if why == "not paired") {
+        MACHINES.lock().unwrap().retain(|known, _| !known.eq_ignore_ascii_case(pc));
+        VIEWED.lock().unwrap().retain(|_, viewed| !viewed.eq_ignore_ascii_case(pc));
+        tell_viewed();
+        crate::nearby::told();
+        return;
+    }
+    changing(pc, |machine| machine.viewing = state);
+}
+
+/// The helper told how a paired PC answered its hello.
+pub fn hello_told(pc: &str, hello: Hello) {
+    changing(pc, |machine| machine.hello = Some(hello));
+}
+
+/// The PC each panel shows, where it shows another than this one (by the panel's number).
+static VIEWED: std::sync::LazyLock<Mutex<HashMap<usize, String>>> = std::sync::LazyLock::new(Mutex::default);
+
+/// Panel `panel` shows `pc` from now (none: this PC): the helper told which PCs are viewed now.
+pub fn show(panel: usize, pc: Option<&str>) {
+    {
+        let mut viewed = VIEWED.lock().unwrap();
+        let was = viewed.get(&panel).cloned();
+        match pc {
+            Some(pc) => viewed.insert(panel, pc.to_string()),
+            None => viewed.remove(&panel),
+        };
+        if was.as_deref() == pc {
+            return;
+        }
+    }
+    // (Viewed anew: reached afresh, its samples kept.)
+    if let Some(pc) = pc {
+        changing(pc, |machine| machine.viewing = Viewing::Reaching);
+    }
+    tell_viewed();
+}
+
+/// The helper told the PCs viewed now (again as it comes: see `nearby::serve`).
+pub fn tell_viewed() {
+    let mut pcs: Vec<String> = VIEWED.lock().unwrap().values().cloned().collect();
+    pcs.sort();
+    pcs.dedup();
+    crate::nearby::command(&json!({ "kind": "view", "pcs": pcs }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The PCs paired are read as the helper keeps them, what is not said of one as a PC paired is (it may view this
+    /// PC, and its files are taken); PCs kept, or still to be told they were removed, have nearby transfer run.
+    #[test]
+    fn the_pcs_paired_are_read_as_the_helper_keeps_them() {
+        let config = json!({ "nearby": { "paired": [{ "fingerprint": "AB", "alias": "Lab", "view_me": false }, { "fingerprint": "CD", "alias": "Study" }] } });
+        let paired = paired_of(Some(&config));
+        assert_eq!(paired.iter().map(|paired| (paired.alias.as_str(), paired.view_me, paired.files)).collect::<Vec<_>>(), [("Lab", false, true), ("Study", true, true)]);
+        assert!(kept_in(Some(&config)));
+        assert!(kept_in(Some(&json!({ "nearby": { "paired": [], "unpaired": [{ "fingerprint": "AB" }] } }))));
+        assert!(!kept_in(Some(&json!({ "nearby": { "paired": [] } }))));
+        assert!(!kept_in(None));
+    }
+
+    /// Samples are told in lines no longer than a line may be, every sample once, in order.
+    #[test]
+    fn samples_are_told_in_lines_short_enough() {
+        let sample = crate::ui::view::tests::sample(Some(3.2), None, None);
+        let one = serde_json::to_value(&sample).unwrap().to_string().len();
+        let many: Vec<Sample> = (0..(MOST_LINE / one * 3)).map(|at| Sample { t: at as u64, ..sample.clone() }).collect();
+        let lines = sample_lines(many.iter());
+        assert!(lines.len() >= 3);
+        assert!(lines.iter().all(|line| line.to_string().len() <= MOST_LINE));
+        let told: Vec<u64> = lines.iter().flat_map(|line| line["samples"].as_array().unwrap().iter().map(|sample| sample["t"].as_u64().unwrap())).collect();
+        assert_eq!(told, (0..many.len() as u64).collect::<Vec<_>>());
+    }
+
+    /// The PC a panel shows: being reached till it answers (`ANSWER_WITHIN`), unreached after; its readings coming,
+    /// current; stopped while it was shown, lost; shown again with readings from before, those, dimmed, till new ones
+    /// come; refused or not running said so, readings or not. Its dot full while it is taken for reached.
+    #[test]
+    fn the_pc_shown_is_as_its_readings_and_its_answers_say() {
+        use crate::ui::view::PcStatus;
+        let shown = Instant::now();
+        let later = shown + ANSWER_WITHIN;
+        assert_eq!((status(None, shown, shown), status(None, shown, later)), (PcStatus::Connecting, PcStatus::Unreached));
+        let base = crate::ui::view::tests::sample(Some(3.2), None, None);
+        let mut machine = Machine { interval_ms: 1000, ..Default::default() };
+        assert_eq!(status(Some(&machine), shown, shown), PcStatus::Connecting);
+        machine.viewing = Viewing::Unreached;
+        assert_eq!(status(Some(&machine), shown, shown), PcStatus::Unreached);
+        assert!(!reached(Some(&machine)));
+        // (Its readings come: current, and reached.)
+        machine.info = Some(Arc::new(crate::ui::view::tests::info()));
+        machine.history.push(base.clone(), 10);
+        machine.viewing = Viewing::Reached;
+        machine.came = Some(Instant::now());
+        assert_eq!(status(Some(&machine), shown, Instant::now()), PcStatus::Current);
+        assert!(reached(Some(&machine)));
+        // (Stopped: lost, as they came while it was shown; shown again since, from before, dimmed, then unreached.)
+        machine.viewing = Viewing::Lost;
+        assert_eq!(status(Some(&machine), shown, Instant::now()), PcStatus::Lost);
+        let again = Instant::now() + Duration::from_millis(5);
+        machine.viewing = Viewing::Reaching;
+        assert_eq!(status(Some(&machine), again, again), PcStatus::Stale);
+        assert_eq!(status(Some(&machine), again, again + ANSWER_WITHIN), PcStatus::Unreached);
+        machine.viewing = Viewing::Refused { why: "not allowed".into() };
+        assert_eq!(status(Some(&machine), again, again), PcStatus::Refused);
+        machine.viewing = Viewing::NotRunning;
+        assert_eq!(status(Some(&machine), again, again), PcStatus::NotRunning);
+        // (Its hello said: as it said, while its readings do not come.)
+        machine.hello = Some(Hello { reached: true, view: false, loads: None });
+        assert!(!reached(Some(&machine)));
+        machine.hello = Some(Hello { reached: true, view: true, loads: None });
+        assert!(reached(Some(&machine)));
+        assert!(reached(None));
+    }
+
+    /// A PC viewed keeps its samples in order (none older than the last), its longest chart span's, and what they
+    /// showed; its readings are current while it is reached and samples come.
+    #[test]
+    fn a_pc_viewed_keeps_its_samples_apart() {
+        let base = crate::ui::view::tests::sample(Some(3.2), None, None);
+        let pc = "TEST-KEEPS";
+        let value = |t: u64| serde_json::to_value(Sample { t, ..base.clone() }).unwrap();
+        changing(pc, |machine| machine.interval_ms = 1000);
+        samples_told(pc, (0..400).map(|second| value(second * 1000)).collect());
+        samples_told(pc, vec![value(5_000)]);
+        let (count, last, current) = machine(pc, |machine| (machine.history.samples().len(), machine.history.latest().map(|sample| sample.t), machine.current())).unwrap();
+        assert_eq!((count, last, current), (316, Some(399_000), false));
+        viewing_told(pc, Viewing::Reached);
+        assert!(machine(pc, Machine::current).unwrap());
+        // (Not this PC's: its own history untouched.)
+        MACHINES.lock().unwrap().remove(pc);
+    }
+}

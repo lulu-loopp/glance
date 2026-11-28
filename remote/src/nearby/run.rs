@@ -569,6 +569,25 @@ mod tests {
         assert_eq!(added.addresses[0], at("10.0.2.1:53320"));
     }
 
+    /// A PC paired is no longer trusted nor kept as added by its address: it is kept paired, at the address it answered
+    /// at first, then those it was added with.
+    #[test]
+    fn a_pc_paired_takes_the_place_of_its_trust_and_its_addition() {
+        let at = |text: &str| -> SocketAddr { text.parse().unwrap() };
+        let mut kept = Kept {
+            trusted: vec![super::super::Trusted { fingerprint: "ab".into(), ..Default::default() }, super::super::Trusted { fingerprint: "CD".into(), ..Default::default() }],
+            added: vec![Added { fingerprint: "AB".into(), addresses: vec![at("10.0.0.1:53320"), at("10.0.0.2:53320")], ..Added::default() }, Added { fingerprint: "EF".into(), ..Added::default() }],
+            ..Kept::default()
+        };
+        kept.pair("AB", "Desk", Some(at("10.0.0.2:53320")));
+        assert_eq!(kept.trusted.iter().map(|trusted| trusted.fingerprint.as_str()).collect::<Vec<_>>(), ["CD"]);
+        assert_eq!(kept.added.iter().map(|added| added.fingerprint.as_str()).collect::<Vec<_>>(), ["EF"]);
+        assert_eq!(kept.paired.len(), 1);
+        assert_eq!((kept.paired[0].fingerprint.as_str(), kept.paired[0].alias.as_str()), ("AB", "Desk"));
+        assert_eq!(kept.paired[0].addresses, [at("10.0.0.2:53320"), at("10.0.0.1:53320")]);
+        assert!(kept.paired[0].view_me && kept.paired[0].files);
+    }
+
     /// The PC's name is the one the helper keeps, nearby too.
     #[test]
     fn nearby_is_called_by_the_pcs_name() {

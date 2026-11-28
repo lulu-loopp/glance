@@ -144,6 +144,8 @@ mod reports;
 mod station;
 #[cfg(windows)]
 mod nearby;
+#[cfg(windows)]
+mod pcs;
 
 mod lunar;
 mod notes;
@@ -405,6 +407,12 @@ pub(crate) fn show_reports(place: Option<windows::Win32::Foundation::RECT>) {
 pub(crate) fn show_updates(place: Option<windows::Win32::Foundation::RECT>) {
     app().controller.dismiss();
     ui::settings_window::open_at_updates(place);
+}
+
+/// The settings shown at the devices' page, poured out of `place`: from the panel's list of the PCs paired.
+pub(crate) fn show_devices(place: Option<windows::Win32::Foundation::RECT>) {
+    app().controller.dismiss();
+    ui::settings_window::open_at_devices(place);
 }
 
 /// The settings shown at the workbench's page (the station's choices are there), poured out of `place`.
@@ -740,7 +748,8 @@ pub fn run() {
                 link::Want {
                     interval_ms: settings.interval().as_millis() as u32,
                     // (What changes slowly is read afresh while something shows it; else now and then.)
-                    refresh_slow: controller.is_shown() || controller.widget_processes() || ui::settings_window::is_seen(),
+                    // (A paired PC viewing this one sees what the panel would: see `pcs`.)
+                    refresh_slow: controller.is_shown() || controller.widget_processes() || ui::settings_window::is_seen() || pcs::watched(),
                     wsl: ui::prefs::module_on(&settings.view, "wsl") || alone(&settings, "wsl"),
                     docker: ui::prefs::module_on(&settings.view, "docker") || alone(&settings, "docker"),
                 }
@@ -762,6 +771,7 @@ pub fn run() {
                 if let Some(told) = &mut told {
                     told.tell(&sample, &app().info());
                 }
+                pcs::sampled(&sample, &app().info(), want.interval_ms as u64);
                 controller.record(sample);
             }
         }

@@ -440,19 +440,21 @@ impl Views {
     }
 }
 
-/// Samples told to Glance in lines under `MOST_LINE`, each sample's time moved by `offset` (ms: how far the PC's
-/// clock is behind this one's).
+/// Samples told to Glance in lines no longer than `MOST_LINE` (but one sample longer alone), each sample's time moved
+/// by `offset` (ms: how far the PC's clock is behind this one's).
 fn tell_samples(told: &dyn Told, pc: &str, samples: Vec<Value>, offset: i64) {
+    // (A line's words round its samples, and the comma after each but the last.)
+    let round = serde_json::to_string(&Event::Samples { pc: pc.to_string(), samples: Vec::new() }).map_or(0, |line| line.len());
     let mut line: Vec<Value> = Vec::new();
-    let mut size = 0;
+    let mut size = round;
     for mut sample in samples {
         if let Some(t) = sample.get("t").and_then(Value::as_u64) {
             sample["t"] = json!(t.saturating_add_signed(offset));
         }
-        let length = sample.to_string().len();
+        let length = sample.to_string().len() + usize::from(!line.is_empty());
         if !line.is_empty() && size + length > MOST_LINE {
             told.tell(Event::Samples { pc: pc.to_string(), samples: std::mem::take(&mut line) });
-            size = 0;
+            size = round;
         }
         size += length;
         line.push(sample);
@@ -576,5 +578,43 @@ fn view(receiver: &Receiver, pc: &str, stop: &AtomicBool) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What Glance is told, kept.
+    #[derive(Default)]
+    struct Kept(Mutex<Vec<Event>>);
+
+    impl Told for Kept {
+        fn ask(&self, _: &super::super::Asked) -> Option<super::super::Answer> {
+            None
+        }
+
+        fn withdraw(&self) {}
+
+        fn tell(&self, event: Event) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    /// A PC's samples are told to Glance in lines no longer than a line may be, each sample once, in order, its time
+    /// moved by how far that PC's clock is.
+    #[test]
+    fn samples_are_told_in_lines_short_enough() {
+        let sample = |t: u64| json!({ "t": t, "cpu": 12.5, "processes": (0..20).map(|at| json!({ "name": format!("process {at}"), "cpu": 1.0 })).collect::<Vec<_>>() });
+        let one = sample(0).to_string().len();
+        let samples: Vec<Value> = (0..(MOST_LINE / one * 3) as u64).map(sample).collect();
+        let count = samples.len() as u64;
+        let kept = Kept::default();
+        tell_samples(&kept, "AB", samples, 1000);
+        let events = kept.0.into_inner().unwrap();
+        assert!(events.len() >= 3);
+        assert!(events.iter().all(|event| serde_json::to_string(event).unwrap().len() <= MOST_LINE));
+        let told: Vec<u64> = events.iter().flat_map(|event| match event { Event::Samples { samples, .. } => samples.iter().map(|sample| sample["t"].as_u64().unwrap()).collect::<Vec<_>>(), _ => Vec::new() }).collect();
+        assert_eq!(told, (0..count).map(|t| t + 1000).collect::<Vec<_>>());
     }
 }

@@ -383,7 +383,12 @@ impl Kept {
     pub fn pair(&mut self, fingerprint: &str, alias: &str, at: Option<SocketAddr>) {
         self.trusted.retain(|trusted| !trusted.fingerprint.eq_ignore_ascii_case(fingerprint));
         let was = self.paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint)).map(|at| self.paired.remove(at));
+        // (Added by its address, it is kept paired with them, its addresses known.)
+        let added = self.added.iter().position(|added| added.fingerprint.eq_ignore_ascii_case(fingerprint)).map(|at| self.added.remove(at));
         let mut paired = Paired { fingerprint: fingerprint.to_ascii_uppercase(), alias: alias.to_string(), since: seconds(), ..was.unwrap_or_default() };
+        if let Some(added) = added.filter(|added| !added.addresses.is_empty()) {
+            paired.reached_at(added.addresses[0], &added.addresses[1..]);
+        }
         if let Some(at) = at {
             paired.reached_at(at, &[]);
         }

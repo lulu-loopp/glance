@@ -455,6 +455,9 @@ impl Controller {
             }
         }
         let keep = self.config.lock().unwrap().history;
+        // (Counted into its minute too, where a day of them is kept for AI tools: see `agent::history`. This PC's
+        // alone: another's viewed is kept apart, see `pcs`.)
+        crate::agent::history::heard(&sample);
         self.history.push(sample, keep);
         // Told once the sample is there to be drawn.
         if started || ended {
@@ -1726,7 +1729,7 @@ impl Controller {
                     let hit = panels[at].hit_at(lparam_point(msg.lParam)).unwrap();
                     panels[at].click(lparam_point(msg.lParam));
                     self.end_menu(&mut menu, None, &mut panels, &mut menu_of, &mut widgets, &mut overlay);
-                    menu = lane_menu(hit, panels[at].tab, true, panels[at].menu_look(), None);
+                    menu = if hit == Hit::PcName { panels[at].pcs_menu() } else { lane_menu(hit, panels[at].tab, true, panels[at].menu_look(), None) };
                     menu_of = Some(MenuOn::Panel(at));
                     keep_menu_above(&menu, &mut overlay);
                 }
@@ -2065,6 +2068,9 @@ enum MenuFor {
     Tag(u32, String, Vec<crate::station::TagChoice>),
     /// The tags of a thing on the station's lane, and what each row does (see `station::tags_menu`).
     Tags(crate::station::Thing, Vec<crate::station::TagsChoice>),
+    /// The PCs a panel's bar shows (see `Panel::pcs_menu`): the one each row shows (none: this PC), the devices' page
+    /// after them.
+    Pcs(Vec<Option<String>>),
 }
 
 /// The menu a button of the station's lane opens where the pointer is (`hit`, the page `tab` shown, see
@@ -2246,6 +2252,16 @@ impl Controller {
                     self.overlay_chosen(overlay.chose(row), place, panels);
                 }
             }
+            MenuFor::Pcs(shows) => match choice {
+                Some(row) if row < shows.len() => {
+                    if let Some(panel) = menu_panel.and_then(|at| panels.get_mut(at)) {
+                        let shown = panel.pcs_shown.as_ref().map_or(0, |pcs| pcs.shown);
+                        panel.turn_to(shows[row].clone(), row > shown);
+                    }
+                }
+                Some(_) => crate::show_devices(place),
+                None => {}
+            },
             MenuFor::Station(id, choices, on) => match (choice.and_then(|row| choices.get(row)), on) {
                 // Looked at larger where it was chosen: on the widget, or on the panel.
                 (Some(crate::station::Choice::Preview), on) => {
@@ -2860,6 +2876,20 @@ struct Panel<'a> {
     was_sized: bool,
     /// Laid out anew in other columns, it turns into the new layout (see `render::Turn`).
     turn: render::Turn,
+    /// The PC paired with this one it shows (see `pcs`), by its fingerprint: none, this PC. Since when, and how tall its
+    /// page is (DIPs: the readings', as it came).
+    pc: Option<String>,
+    pc_since: Instant,
+    pc_tall: u32,
+    /// The PCs its bar showed as it was last drawn (none paired: none).
+    pcs_shown: Option<view::Pcs>,
+    /// What it showed as it was turned to another PC, to slide from as it is next drawn; and the slide under way.
+    slide_from: Option<SlideFrom>,
+    slide: Option<render::Slide>,
+    /// What its opening was laid out for: the PC it shows, and whether that PC's page (see `arrange_lanes`).
+    laid_for: Option<(Option<String>, bool)>,
+    /// A touchpad's swipe turning it to another PC (see `wheel_pcs`).
+    swipe: Swipe,
     /// What it drew as a thing was carried off its station (see `render::Away`).
     away: render::Away,
     /// What its station showed as it was last drawn, and the lanes it was drawn with, laid out how: changed since
@@ -3018,6 +3048,14 @@ impl<'a> Panel<'a> {
             corner: (0.0, 0.0),
             was_sized: false,
             turn: render::Turn::default(),
+            pc: None,
+            pc_since: Instant::now(),
+            pc_tall: 0,
+            pcs_shown: None,
+            slide_from: None,
+            slide: None,
+            laid_for: None,
+            swipe: Swipe::default(),
             away: render::Away::default(),
             station_was: None,
             bar: view::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
@@ -3231,6 +3269,12 @@ impl<'a> Panel<'a> {
             // A new opening is laid out for what the machine shows now.
             self.opening = None;
             self.held = None;
+            // (On this PC: see `dismiss`. The PCs paired asked how they are, for its list of them.)
+            self.slide = None;
+            self.slide_from = None;
+            if self.part == Part::Monitor && !crate::pcs::listed().is_empty() {
+                crate::pcs::hello();
+            }
             let work = contact.work;
             let anchor = match self.controller.config.lock().unwrap().anchor {
                 Anchor::Pointer => cursor,
@@ -3474,6 +3518,10 @@ impl<'a> Panel<'a> {
         self.end_drag();
         // (Opened again, it starts from what it shows then.)
         self.station_was = None;
+        // (It opens on this PC: the one it showed no longer viewed by it.)
+        if self.pc.take().is_some() {
+            crate::pcs::show(self.window.hwnd.0 as usize, None);
+        }
         // (Going back to its own size: there at once, and kept.)
         self.step_restore(Instant::now(), true);
         self.let_go_todo();
@@ -4529,7 +4577,8 @@ impl<'a> Panel<'a> {
                 self.music_size();
             }
             Part::Monitor | Part::Workbench | Part::Ai => {
-                self.arrange_lanes();
+                let readings = self.readings(Instant::now());
+                self.arrange_lanes(&readings);
             }
         }
     }
@@ -4573,14 +4622,20 @@ impl<'a> Panel<'a> {
 
     /// The panel's lanes, laid out (once each opening, and held), and the
     /// window placed for them.
-    fn arrange_lanes(&mut self) -> (Vec<view::Lane>, Layout) {
+    fn arrange_lanes(&mut self, readings: &Readings) -> (Vec<view::Lane>, Layout) {
         // (At the edge it is laid out for now: it may have been let go at another since the settings last changed.)
         self.drawn.across = self.lays_across();
         let controller = self.controller;
-        let info = controller.info();
-        let now = controller.seen.lock().unwrap().clone();
-        let samples = controller.history.samples();
-        let samples = &samples[..];
+        // Drawn from another than it was laid out for (another PC; a PC's page in place of its readings, or its readings
+        // in place of its page): laid out anew, holding nothing of what that showed.
+        let from = (self.pc.clone(), readings.pcs.as_ref().is_some_and(|pcs| pcs.status.page()));
+        if self.laid_for.as_ref() != Some(&from) {
+            self.opening = None;
+            self.held = None;
+            self.laid_for = Some(from);
+        }
+        let info = readings.info.clone();
+        let now = readings.seen.clone();
         let contact = self.placement.as_ref().unwrap().contact;
         let work = (
             (contact.work.right - contact.work.left) as f32 / contact.scale,
@@ -4599,7 +4654,7 @@ impl<'a> Panel<'a> {
         // closed by its head, a model or a session more): laid out anew, holding what it held. (What they show is not
         // readings that join a lane as they fit: each is shown whole, or drawn over the lane under it.)
         if self.part == Part::Ai && self.opening.is_some() {
-            let probe = scene(controller, &info, &self.drawn, &self.theme, self.lang, self.scrolls, self.tab, self.hover, self.pinned, samples, &now);
+            let probe = scene_from(controller, readings, &self.drawn, &self.theme, self.lang, self.scrolls, self.tab, self.hover, self.pinned, &now);
             if view::heights(&probe) != self.ai_heights {
                 if let Some(opening) = self.opening.take() {
                     self.held = Some(opening.seen);
@@ -4610,7 +4665,7 @@ impl<'a> Panel<'a> {
         if let Some(opening) = &mut self.opening {
             // What the machine has shown since joins its lane where it fits (each lane measured holding what it would
             // hold).
-            let probe = scene(controller, &info, prefs, theme, lang, scroll, tab, hover, pinned, samples, &now);
+            let probe = scene_from(controller, readings, prefs, theme, lang, scroll, tab, hover, pinned, &now);
             let height = |id: &str, seen: &Seen, detail| view::lane_height(&probe, id, seen, detail);
             opening.grow(&now, &info, height);
             // A lane come or gone since (the devices' as the first joins or the last leaves, Docker's, WSL's, a
@@ -4628,7 +4683,7 @@ impl<'a> Panel<'a> {
                     Some(held) => held.join(&now, &info),
                     None => now,
                 };
-                let scene = scene(controller, &info, prefs, theme, lang, scroll, tab, hover, pinned, samples, &now);
+                let scene = scene_from(controller, readings, prefs, theme, lang, scroll, tab, hover, pinned, &now);
                 let heights = view::heights(&scene);
                 if self.part == Part::Ai {
                     self.ai_heights = heights.clone();
@@ -4651,7 +4706,7 @@ impl<'a> Panel<'a> {
                 self.opening.insert(arrange::Opening::new(theme, self.edge, &lanes, wide, shows, work, self.columns, self.size, want, now.clone()))
             }
         };
-        let mut lanes = view::lanes(&scene(controller, &info, prefs, theme, lang, scroll, tab, hover, pinned, samples, &opening.seen));
+        let mut lanes = view::lanes(&scene_from(controller, readings, prefs, theme, lang, scroll, tab, hover, pinned, &opening.seen));
         view::todo::write_in(&mut lanes, &crate::ui::todo::field(self.window.hwnd, Instant::now()).0);
         let (layout, zoom, size) = (opening.layout.clone(), opening.zoom, opening.size);
         // The AI component's dock has no bar: its pin and its settings in a row outside it, as the strip of what plays
@@ -4738,7 +4793,12 @@ impl<'a> Panel<'a> {
             return;
         }
         self.step_restore(now, false);
-        let (lanes, layout) = self.arrange_lanes();
+        self.follow_pcs();
+        let readings = self.readings(now);
+        // (A PC's page due to say it does not answer; readings from before, to be taken for not coming.)
+        let pc_due = readings.pcs.as_ref().filter(|pcs| matches!(pcs.status, view::PcStatus::Connecting | view::PcStatus::Stale)).map(|_| self.pc_since + crate::pcs::ANSWER_WITHIN);
+        self.pcs_shown = readings.pcs.clone();
+        let (lanes, layout) = self.arrange_lanes(&readings);
         let laid_out = began.elapsed();
         let (zoom, small) = self.opening.as_ref().map_or((1.0, None), |opening| (opening.zoom, opening.small().map(|small| (small, opening.size))));
         // Laid out in other columns (sized, or the readings grown): it turns into the new layout (see `render::Turn`).
@@ -4767,8 +4827,6 @@ impl<'a> Panel<'a> {
         }
 
         let controller = self.controller;
-        let info = controller.info();
-        let history = controller.history.samples();
         let seen = &self.opening.as_ref().unwrap().seen;
         // The knob under the pointer, and the one held (the slider in hand's).
         let held = self.sliding.and_then(|sliding| self.hits.iter().map(|hit| hit.4).find(|hit| hit.slider() == Some(sliding)));
@@ -4799,7 +4857,8 @@ impl<'a> Panel<'a> {
         if let Some(due) = naming_due {
             self.next_frame = self.next_frame.min(due);
         }
-        let scene = Scene { thumbs: &self.thumbs, settings_lit: self.settings_lit(), hint, sound_open: crate::ui::beside::sound_up_for(self.window.hwnd), naming: naming.as_ref(), ..scene(controller, &info, &self.drawn, &self.theme, self.lang, self.scrolls, self.tab, self.hover_shown(), self.pinned, &history, seen) };
+        let scene = Scene { thumbs: &self.thumbs, settings_lit: self.settings_lit(), hint, sound_open: crate::ui::beside::sound_up_for(self.window.hwnd), naming: naming.as_ref(), ..scene_from(controller, &readings, &self.drawn, &self.theme, self.lang, self.scrolls, self.tab, self.hover_shown(), self.pinned, seen) };
+        let remote = scene.remote();
         let edge = (!self.floating()).then_some(self.edge);
         // What it turns from keeps to the side the panel keeps to: the corner held as it is sized, else its edge.
         let (keeps_right, keeps_bottom) = match placement.held {
@@ -4831,6 +4890,14 @@ impl<'a> Panel<'a> {
         let station_now = crate::station::Drawn::now();
         let station_was = self.station_was.replace((station_now.clone(), lanes.clone(), layout.clone())).filter(|(was, ..)| station_now.moved_from(was) && !reduced_motion());
         let away = &mut self.away;
+        // Turned to another PC since it was last drawn: what showed then, drawn as it slides away (see `render::Slide`).
+        let slide_from = self.slide_from.take();
+        let old = slide_from.as_ref().map(|from| {
+            let scene = scene_from(controller, &from.readings, &self.drawn, &self.theme, self.lang, view::Scrolls::default(), self.tab, None, self.pinned, &from.seen);
+            let lanes = view::lanes(&scene);
+            (scene, lanes)
+        });
+        let slide = &mut self.slide;
         let surface = self.surface.as_mut().unwrap();
         surface.offset(offset);
         let drawing = began.elapsed();
@@ -4872,14 +4939,24 @@ impl<'a> Panel<'a> {
                 }
                 None => turn,
             };
-            drawn = Some(match turn {
+            // (What showed, kept to the side the panel keeps to, as dimmed as it was.)
+            if let (Some(from), Some((old_scene, old_lanes))) = (&slide_from, &old) {
+                let (old_w, old_h) = (from.layout.width(), from.layout.height());
+                let at = (if keeps_right { width - old_w } else if centred { (width - old_w) / 2.0 } else { 0.0 }, if keeps_bottom { height - old_h } else { 0.0 });
+                let dim = old_scene.pcs.is_some_and(|pcs| pcs.remote() && pcs.status.dim());
+                let parts = render::record(frame, old_scene, old_lanes, &from.layout, None, 1.0, at).into_iter().map(|part| if dim && !part.of_bar() { part.faded(render::DIMMED) } else { part }).collect();
+                *slide = Some(render::Slide::new(now, from.ahead, parts));
+            }
+            let sliding = slide.as_ref().and_then(|slide| slide.at(now));
+            drawn = Some(match (sliding, turn) {
+                (Some(t), _) => slide.as_mut().unwrap().draw(frame, &picture, layers, local, px, t),
                 // Turning: what it turns from kept to the side the panel keeps to.
-                Some(t) => turning.draw(frame, &picture, layers, local, px, t, |old, old_zoom| {
+                (None, Some(t)) => turning.draw(frame, &picture, layers, local, px, t, |old, old_zoom| {
                     let k = old_zoom / zoom;
                     let (old_w, old_h) = (old.width() * k, old.height() * k);
                     (if keeps_right { width - old_w } else if centred { (width - old_w) / 2.0 } else { 0.0 }, if keeps_bottom { height - old_h } else { 0.0 })
                 }),
-                None => layers.draw(frame, &picture, local, px),
+                (None, None) => layers.draw(frame, &picture, local, px),
             });
             // (Not shown, a frame part of which failed: see `Frame::fail`.)
             if let Some(Err(error)) = &drawn {
@@ -4899,7 +4976,7 @@ impl<'a> Panel<'a> {
                 unsafe { frame.dc.PopLayer() };
             }
         });
-        drop(history);
+        drop(readings);
         let (drew, took) = (began.elapsed(), surface.took);
         let drawn = match (painted, drawn) {
             (Ok(()), Some(Ok(drawn))) => drawn,
@@ -4946,6 +5023,10 @@ impl<'a> Panel<'a> {
         if let Some(hits) = hits {
             // (Its buttons over what is under them.)
             self.hits = rack_hits.into_iter().chain(hits).collect();
+            // Another PC shown: nothing in it acts on either PC, nor is lit as though it would (see `remote_takes`).
+            if remote {
+                self.hits.retain(|hit| remote_takes(hit.4));
+            }
             self.faces = faces;
             choices_moving = view::show_choice(&mut self.scrolls, &mut self.choice_shown, &self.hits, self.tab.there(&crate::station::run::shown()));
             self.follow_settings();
@@ -4958,13 +5039,20 @@ impl<'a> Panel<'a> {
 
         // At rest only the charts move, a plot's width over its span: the
         // panel is drawn again when they have crept a quarter of a pixel (or, with none, four times a second).
-        let moving = thumbs_moving || settings_window::bounce(self.settings_from).is_some() || !self.shift.done(now) || !self.opacity.done(now) || lists_moving || choices_moving || crate::ui::view::gliding_drawn() || self.turn.turning(now) || self.restoring.is_some();
+        let sliding = self.slide.as_ref().is_some_and(|slide| slide.at(now).is_some());
+        if !sliding {
+            self.slide = None;
+        }
+        let moving = thumbs_moving || settings_window::bounce(self.settings_from).is_some() || !self.shift.done(now) || !self.opacity.done(now) || lists_moving || choices_moving || crate::ui::view::gliding_drawn() || self.turn.turning(now) || self.restoring.is_some() || sliding;
         self.next_frame = if moving {
             now
         } else {
             let speed = layout.plot_width(&self.theme, &lanes).map(|width| width * px / self.prefs.chart_seconds as f32);
             now + settings_window::creeping(speed)
         };
+        if let Some(due) = pc_due {
+            self.next_frame = self.next_frame.min(due);
+        }
         // (Sooner, the preview's shortcut due to be said, or coming in.)
         if let Some(due) = self.hint.due(now) {
             self.next_frame = self.next_frame.min(due);
@@ -5347,7 +5435,7 @@ impl<'a> Panel<'a> {
             // What a press does, said under what says so (a drive's row, the line that switches players). Nothing while
             // a thing is dragged off a station's lane: the pointer is the drag's, and nothing here would hear it go
             // to take it away.
-            match (hover.and_then(|hit| Some((hit, says(hit, self.lang, &self.hits)?))), self.placement.as_ref()) {
+            match (hover.and_then(|hit| Some((hit, self.pc_says(hit).or_else(|| says(hit, self.lang, &self.hits))?))), self.placement.as_ref()) {
                 (Some((hit, said)), Some(placement)) if !crate::station::drag::under_way() => {
                     if let Some(&(x, y, w, h, _)) = self.hits.iter().find(|one| one.4 == hit) {
                         let on_screen = |dx: f32, dy: f32| ((placement.window.left as f32 + (self.corner.0 + dx) * placement.px).round() as i32, (placement.window.top as f32 + (self.corner.1 + dy) * placement.px).round() as i32);
@@ -5407,6 +5495,12 @@ impl<'a> Panel<'a> {
                 }
             },
             Some(Hit::Ai(source)) => view::ai::toggle(source),
+            Some(Hit::Pc(at)) => {
+                let shown = self.pcs_shown.as_ref().map_or(0, |pcs| pcs.shown);
+                self.show_dot(at as usize, at as usize > shown);
+            }
+            Some(Hit::PcRetry) => self.retry_pc(),
+            Some(Hit::PcHome) => self.turn_to(None, false),
             Some(Hit::Settings) => {
                 self.settings_from = self.on_screen(Hit::Settings);
                 crate::show_settings(self.settings_from);
@@ -5493,10 +5587,179 @@ impl<'a> Panel<'a> {
             return;
         }
         let client = POINT { x: screen.x - window.left, y: screen.y - window.top };
+        // PCs paired: the wheel over the bar turns to another; a swipe across the panel does, where nothing under it
+        // scrolls across.
+        if self.pcs_shown.is_some() && !across && self.on_bar(client) {
+            self.wheel_pcs(delta, false);
+            return;
+        }
         let under: Vec<Hit> = self.hits_at(client).collect();
         if view::wheel(&mut self.scrolls, &under, delta, across) {
             self.next_frame = Instant::now();
+        } else if across && self.pcs_shown.is_some() {
+            self.wheel_pcs(delta, true);
         }
+    }
+
+    /// The wheel turned by `delta` over the bar, or (`across`) a swipe across the panel: the next PC reached shown (the
+    /// wheel down, a swipe to the right), or the one before. A wheel's notch turns one PC; a touchpad, which turns in
+    /// small steps, turns one as they add up to a notch, and no more till it rests (`SWIPE_REST`): a fling turns one.
+    fn wheel_pcs(&mut self, delta: i16, across: bool) {
+        let now = Instant::now();
+        let forward = if across { delta as i32 } else { -(delta as i32) };
+        if self.swipe.at.is_none_or(|at| now.saturating_duration_since(at) >= SWIPE_REST) {
+            self.swipe = Swipe::default();
+        }
+        self.swipe.at = Some(now);
+        let ahead = if forward.abs() >= NOTCH {
+            forward > 0
+        } else {
+            if self.swipe.turned {
+                return;
+            }
+            self.swipe.sum += forward;
+            if self.swipe.sum.abs() < NOTCH {
+                return;
+            }
+            self.swipe.turned = true;
+            self.swipe.sum > 0
+        };
+        if let Some(to) = self.pcs_shown.as_ref().and_then(|pcs| pcs.turned(ahead)) {
+            self.show_dot(to, ahead);
+        }
+    }
+
+    /// Shows the PC of dot `at` on its bar (see `view::Pcs`: 0, this PC), sliding to it as to the next (`ahead`) or
+    /// the one before.
+    fn show_dot(&mut self, at: usize, ahead: bool) {
+        match at {
+            0 => self.turn_to(None, ahead),
+            at => {
+                if let Some(pc) = crate::pcs::listed().get(at - 1).map(|paired| paired.fingerprint.clone()) {
+                    self.turn_to(Some(pc), ahead);
+                }
+            }
+        }
+    }
+
+    /// Shows `pc` (none: this PC) from now, sliding to it from what it showed as to the next PC (`ahead`) or the one
+    /// before (at once, motion reduced): the helper told which PCs are viewed, and it laid out anew for what it shows;
+    /// a page in place of the readings as tall as they were.
+    fn turn_to(&mut self, pc: Option<String>, ahead: bool) {
+        let same = |a: &Option<String>, b: &Option<String>| a.as_deref().map(str::to_ascii_uppercase) == b.as_deref().map(str::to_ascii_uppercase);
+        if same(&self.pc, &pc) {
+            return;
+        }
+        let now = Instant::now();
+        let was = self.opening.as_ref().map(|opening| (opening.layout.clone(), opening.seen.clone()));
+        if let Some((layout, seen)) = was {
+            let (top, bottom) = layout.lanes().iter().fold((f32::MAX, 0.0f32), |(top, bottom), lane| (top.min(lane.y), bottom.max(lane.y + lane.h)));
+            self.pc_tall = (bottom - top - self.theme.pad_top - self.theme.pad_bottom).max(0.0).round() as u32;
+            if !reduced_motion() && self.is_open() {
+                let readings = self.readings(now);
+                self.slide_from = Some(SlideFrom { readings, layout, seen, ahead });
+            }
+        }
+        crate::pcs::show(self.window.hwnd.0 as usize, pc.as_deref());
+        self.pc = pc;
+        self.pc_since = now;
+        self.scrolls.reset();
+        self.hover = None;
+        self.unsay();
+        self.turn.release();
+        self.next_frame = now;
+    }
+
+    /// The PC shown reached afresh (its page's Retry): asked for as if it were shown anew.
+    fn retry_pc(&mut self) {
+        let Some(pc) = self.pc.clone() else { return };
+        let panel = self.window.hwnd.0 as usize;
+        crate::pcs::show(panel, None);
+        crate::pcs::show(panel, Some(&pc));
+        self.pc_since = Instant::now();
+        self.next_frame = self.pc_since;
+    }
+
+    /// The PC shown unpaired since (removed here or by it), or the panel turned to show another part: back on this PC.
+    fn follow_pcs(&mut self) {
+        let Some(pc) = &self.pc else { return };
+        if self.part != Part::Monitor || !crate::pcs::listed().iter().any(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)) {
+            self.turn_to(None, false);
+        }
+    }
+
+    /// What its readings are drawn from at `now`: the PC it shows (see `pcs::status`), its readings where it has them
+    /// to show; this PC's own, for this PC, a PC's page, and the other parts. The PCs its bar shows with them, where
+    /// any is paired.
+    fn readings(&self, now: Instant) -> Readings {
+        let controller = self.controller;
+        let own = |pcs: Option<view::Pcs>| Readings { info: controller.info(), samples: controller.history.samples(), seen: controller.seen.lock().unwrap().clone(), interval: None, pcs, prefs: None };
+        if self.part != Part::Monitor {
+            return own(None);
+        }
+        let paired = crate::pcs::listed();
+        if paired.is_empty() {
+            return own(None);
+        }
+        let mut dots = vec![view::PcDot { name: crate::pcs::own_name(), reached: true }];
+        dots.extend(paired.iter().map(|paired| view::PcDot { name: paired.alias.clone(), reached: crate::pcs::machine(&paired.fingerprint, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true) }));
+        let shown = self.pc.as_ref().and_then(|pc| paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
+        let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0 })) };
+        let since = self.pc_since;
+        let known = crate::pcs::machine(pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms));
+        let status = known.as_ref().map_or_else(|| crate::pcs::status(None, since, now), |known| known.0);
+        let pcs = view::Pcs { dots, shown: at + 1, status, tall: self.pc_tall };
+        match known {
+            Some((status, Some(info), samples, seen, interval_ms)) if !status.page() && !samples.is_empty() => {
+                // (At the edge it is laid out for now, as `arrange_lanes` has this PC's.)
+                let mut prefs = remote_prefs(&self.drawn, &info);
+                prefs.across = self.lays_across();
+                Readings { prefs: Some(prefs), info, samples, seen, interval: Some(Duration::from_millis(interval_ms.max(1))), pcs: Some(pcs) }
+            }
+            _ => own(Some(pcs)),
+        }
+    }
+
+    /// What is said over its PCs as the pointer comes over them (see `says`): each dot's PC by its name; the name of the
+    /// one shown, where its readings stopped coming, that they did.
+    fn pc_says(&self, hit: Hit) -> Option<String> {
+        let pcs = self.pcs_shown.as_ref()?;
+        match hit {
+            Hit::Pc(at) => pcs.dots.get(at as usize).map(|dot| dot.name.clone()),
+            Hit::PcName if pcs.status == view::PcStatus::Lost => Some(match self.lang {
+                Lang::Zh => format!("与 {} 的连接已断开，正在重试", pcs.name()),
+                Lang::En => format!("Lost connection to {}. Retrying.", pcs.name()),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The list of the PCs its bar shows, opened at the name of the one shown: each with how busy it is (as its hello
+    /// told; this PC's as it reads), not reached said so, the one shown ticked; then the devices' page.
+    fn pcs_menu(&self) -> Option<(crate::ui::menu::Menu, MenuFor)> {
+        use crate::ui::icons::Icon;
+        use crate::ui::menu::{Item, Mark};
+        let pcs = self.pcs_shown.as_ref()?;
+        let lang = self.lang;
+        let loads = |cpu: Option<f32>, gpu: Option<f32>| {
+            let said: Vec<String> = [("CPU", cpu), ("GPU", gpu)].into_iter().filter_map(|(what, load)| Some(format!("{what} {:.0}%", load?))).collect();
+            (!said.is_empty()).then(|| said.join(" · "))
+        };
+        let own = self.controller.history.latest().and_then(|latest| loads(latest.cpu, latest.gpus.iter().filter_map(|gpu| gpu.usage).reduce(f32::max)));
+        let mut items = vec![Item { detail: own.map(Into::into), ..Item::new(pcs.dots[0].name.clone(), Some(Mark::Icon(Icon::Monitor)), pcs.shown == 0, false) }];
+        let mut choices = vec![None];
+        for (at, paired) in crate::pcs::listed().iter().enumerate() {
+            let detail = match crate::pcs::machine(&paired.fingerprint, |machine| machine.hello).flatten() {
+                Some(hello) if !hello.reached => Some(lang.pick("未连接", "Not connected").to_string()),
+                Some(hello) => hello.loads.filter(|_| hello.view).and_then(|told| loads(told.cpu, told.gpu)),
+                None => None,
+            };
+            items.push(Item { detail: detail.map(Into::into), ..Item::new(paired.alias.clone(), Some(Mark::Icon(Icon::Monitor)), pcs.shown == at + 1, false) });
+            choices.push(Some(paired.fingerprint.clone()));
+        }
+        items.push(Item::new(lang.pick("管理设备", "Manage devices"), Some(Mark::Icon(Icon::Settings)), false, true));
+        let open = crate::ui::menu::Menu::open_under(items, self.menu_look(), self.on_screen(Hit::PcName)?, 4, true)?;
+        Some((open, MenuFor::Pcs(choices)))
     }
 }
 
@@ -5526,8 +5789,6 @@ impl History {
 
     /// `sample` added, the oldest let go so that no more than `keep` are kept.
     pub fn push(&self, sample: Sample, keep: usize) {
-        // (Counted into its minute too, where a day of them is kept for AI tools: see `agent::history`.)
-        crate::agent::history::heard(&sample);
         let sample = Arc::new(sample);
         let mut now = self.now.lock().unwrap();
         let from = (now.len() + 1).saturating_sub(keep);
@@ -5572,8 +5833,91 @@ fn scene<'s>(
         music_apart: false,
         sound_open: false,
         hint: None,
-        naming: None,
+        naming: None, pcs: None,
     }
+}
+
+/// What a panel's readings are drawn from (see `Panel::readings`): this PC's, or those of a PC paired with it, as they
+/// are now; its interval, another PC's (its charts drawn by it; none: this PC's); the PCs its bar shows; and the
+/// choices it is drawn by, made for another PC's hardware (none: the panel's own).
+struct Readings {
+    info: Arc<StaticInfo>,
+    samples: Samples,
+    seen: Seen,
+    interval: Option<Duration>,
+    pcs: Option<view::Pcs>,
+    prefs: Option<Prefs>,
+}
+
+/// What a panel showed as it was turned to another PC, laid out how and holding what, to slide from to the next
+/// (`ahead`) or the one before (see `render::Slide`).
+struct SlideFrom {
+    readings: Readings,
+    layout: Layout,
+    seen: Seen,
+    ahead: bool,
+}
+
+/// A touchpad's swipe across a panel, turning it to another PC (see `Panel::wheel_pcs`): how far it has turned since it
+/// began, when it last turned, and whether it turned the panel already.
+#[derive(Clone, Copy, Default)]
+struct Swipe {
+    sum: i32,
+    at: Option<Instant>,
+    turned: bool,
+}
+
+/// A wheel's notch, and how long a touchpad rests between two swipes.
+const NOTCH: i32 = 120;
+const SWIPE_REST: Duration = Duration::from_millis(250);
+
+/// What the readings are drawn with from `readings` (see `scene`): its PCs, its charts by its interval, by the choices
+/// made for its hardware.
+#[allow(clippy::too_many_arguments)]
+fn scene_from<'s>(controller: &'s Controller, readings: &'s Readings, prefs: &'s Prefs, theme: &'s Theme, lang: Lang, scrolls: view::Scrolls, tab: view::Tab, hover: Option<Hit>, pinned: bool, seen: &'s Seen) -> Scene<'s> {
+    let mut drawn = scene(controller, &readings.info, readings.prefs.as_ref().unwrap_or(prefs), theme, lang, scrolls, tab, hover, pinned, &readings.samples, seen);
+    drawn.pcs = readings.pcs.as_ref();
+    if let Some(interval) = readings.interval {
+        let own = controller.config.lock().unwrap().interval;
+        drawn.pen_ms += own.as_secs_f64() * 1000.0 - interval.as_secs_f64() * 1000.0;
+    }
+    drawn
+}
+
+/// The choices `prefs` made for another PC's hardware (`info`): its GPUs' lanes in place of this PC's, where this PC's
+/// are among them, each as this PC's of its slot is chosen (else as this PC's first; this PC with none, on); the rest
+/// as they are.
+fn remote_prefs(prefs: &Prefs, info: &StaticInfo) -> Prefs {
+    use crate::ui::prefs::ModuleEntry;
+    let gpu = |entry: &ModuleEntry| entry.id.starts_with("gpu:");
+    let mut prefs = prefs.clone();
+    let modules = std::mem::take(&mut prefs.modules);
+    let like = modules.iter().find(|entry| gpu(entry)).cloned();
+    let theirs: Vec<ModuleEntry> = info
+        .gpu_modules()
+        .map(|id| {
+            modules.iter().find(|entry| entry.id == id).cloned().unwrap_or_else(|| match &like {
+                Some(like) => ModuleEntry { id, ..like.clone() },
+                None => ModuleEntry { id, on: true, items: Default::default() },
+            })
+        })
+        .collect();
+    // (Where this PC's first was; with none, after the CPU's.)
+    let at = match modules.iter().position(gpu) {
+        Some(first) => modules[..first].iter().filter(|entry| !gpu(entry)).count(),
+        None => modules.iter().position(|entry| entry.id == "cpu").map_or(0, |cpu| cpu + 1),
+    };
+    let mut kept: Vec<ModuleEntry> = modules.into_iter().filter(|entry| !gpu(entry)).collect();
+    kept.splice(at.min(kept.len())..at.min(kept.len()), theirs);
+    prefs.modules = kept;
+    prefs
+}
+
+/// Whether what `hit` is takes a press, or is lit, while another PC is shown: the pin, the settings, the PCs on the
+/// bar and a PC's page; the lists' scrolling, the processes' order and what tells a name whole. (All else acts on this
+/// PC, or on the other: nothing does.)
+fn remote_takes(hit: Hit) -> bool {
+    matches!(hit, Hit::Pin | Hit::Settings | Hit::Pc(_) | Hit::PcName | Hit::PcRetry | Hit::PcHome | Hit::List(..) | Hit::Bar(..) | Hit::Pages(..) | Hit::NextPage(..) | Hit::Thread(_) | Hit::Shortened | Hit::Sort(_))
 }
 
 /// What a desktop widget's readings are drawn with at this moment, of the machine `info` says (`Controller::info`).
@@ -6096,6 +6440,115 @@ mod tests {
     }
 
     use super::*;
+
+    /// The PCs on the panel's bar, drawn: this PC shown, another (its readings coming, from before and dimmed, stopped
+    /// with the red dot by its name), the pages of one being reached, not reached, not letting this PC view it and not
+    /// running Glance, and halfway through a slide from this PC to another; in two skins, light and dark (in
+    /// `target/pcs`).
+    #[test]
+    #[cfg(feature = "studio")]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn draws_the_pcs_on_the_bar_and_their_pages() {
+        use crate::ui::theme::Skin;
+        use crate::ui::view::{PcDot, PcStatus, Pcs};
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        let gfx = gfx::held().unwrap();
+        let out = std::path::PathBuf::from(format!("{}/target/pcs", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        let mut known = vec!["cpu".to_string()];
+        known.extend(info.gpu_modules());
+        known.extend(["memory", "network", "time"].map(String::from));
+        let prefs = Prefs::resolve(&serde_json::Value::Null, &known);
+        let history: Vec<Arc<Sample>> = (0..120).map(|at| Arc::new(crate::studio::made_up(&info, 1_760_000_000_000.0 + at as f64 * 1000.0, at as u64, 0.4, None))).collect();
+        let seen = Seen::of(&history);
+        let pen = history.last().unwrap().t as f64 - 1000.0 - PEN_LAG_MS;
+        let dots = vec![PcDot { name: "DESKTOP-9950X".into(), reached: true }, PcDot { name: "WEIYI-270KP".into(), reached: true }, PcDot { name: "LAB-PC".into(), reached: false }];
+        let scale = 2.0;
+        for skin in [Skin::Fluent, Skin::Glass] {
+            for dark in [false, true] {
+                let theme = Theme::new(skin, dark);
+                macro_rules! scene_of {
+                    ($pcs:expr, $lang:expr) => {
+                        Scene { music_apart: false, hint: None, thumbs: &crate::ui::view::RESTING, info: &info, prefs: &prefs, theme: &theme, lang: $lang, history: &history, seen: &seen, pen_ms: pen, scrolls: view::Scrolls::default(), tab: view::Tab::default(), hover: None, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some($pcs) }
+                    };
+                }
+                let laid = |scene: &Scene| {
+                    let lanes = view::lanes(scene);
+                    let layout = Layout::with_columns(lanes.iter().map(|lane| lane.height(&theme)).collect(), 1, &theme);
+                    (lanes, layout)
+                };
+                let here = Pcs { dots: dots.clone(), shown: 0, status: PcStatus::Here, tall: 0 };
+                let (here_lanes, here_layout) = laid(&scene_of!(&here, Lang::Zh));
+                let tall = (here_layout.lanes().iter().map(|lane| lane.y + lane.h).fold(0.0, f32::max) - here_layout.lanes()[0].y - theme.pad_top - theme.pad_bottom).round() as u32;
+                for (name, lang, shown, status, sliding) in [
+                    ("here", Lang::Zh, 0, PcStatus::Here, false),
+                    ("there", Lang::Zh, 1, PcStatus::Current, false),
+                    ("stale", Lang::Zh, 1, PcStatus::Stale, false),
+                    ("lost", Lang::Zh, 1, PcStatus::Lost, false),
+                    ("connecting", Lang::Zh, 2, PcStatus::Connecting, false),
+                    ("unreached", Lang::Zh, 2, PcStatus::Unreached, false),
+                    ("refused-en", Lang::En, 2, PcStatus::Refused, false),
+                    ("not-running", Lang::Zh, 2, PcStatus::NotRunning, false),
+                    ("sliding", Lang::Zh, 1, PcStatus::Current, true),
+                ] {
+                    let pcs = Pcs { dots: dots.clone(), shown, status, tall };
+                    let scene = scene_of!(&pcs, lang);
+                    let (lanes, layout) = laid(&scene);
+                    let (width, height) = (layout.width().max(here_layout.width()), layout.height().max(here_layout.height()));
+                    let size = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
+                    let here_scene = scene_of!(&here, Lang::Zh);
+                    let pixels = gfx
+                        .draw_offscreen(size, scale, |frame| {
+                            let mut layers = PanelLayers::default();
+                            let picture = render::Picture { scene: &scene, lanes: &lanes, layout: &layout, small: None, size: (layout.width(), layout.height()), at: (0.0, 0.0), edge: None, backdrop: None, frost: 0.4, rough: false };
+                            if sliding {
+                                let from = render::record(frame, &here_scene, &here_lanes, &here_layout, None, 1.0, (0.0, 0.0));
+                                render::Slide::new(Instant::now(), true, from).draw(frame, &picture, &mut layers, Matrix3x2::identity(), scale, 0.5).unwrap();
+                            } else {
+                                layers.draw(frame, &picture, Matrix3x2::identity(), scale).unwrap();
+                            }
+                        })
+                        .unwrap();
+                    let theme_name = if dark { "dark" } else { "light" };
+                    crate::studio::save_png(&out.join(format!("{skin:?}-{theme_name}-{name}.png")), size.0, size.1, &pixels).unwrap();
+                }
+            }
+        }
+    }
+
+    /// Another PC shown, only its bar's and page's buttons, the pin and the settings, and what scrolls or orders a list
+    /// take a press: nothing acts on either PC.
+    #[test]
+    fn nothing_acts_while_another_pc_is_shown() {
+        for hit in [Hit::Pin, Hit::Settings, Hit::Pc(1), Hit::PcName, Hit::PcRetry, Hit::PcHome, Hit::Sort(crate::ui::prefs::ProcessSort::Cpu), Hit::Shortened] {
+            assert!(remote_takes(hit), "{hit:?}");
+        }
+        for hit in [Hit::Game, Hit::Overlay, Hit::Drive('C'), Hit::Folder(1), Hit::Volume, Hit::Outputs, Hit::Search, Hit::NewNote, Hit::Full, Hit::AddApp] {
+            assert!(!remote_takes(hit), "{hit:?}");
+        }
+    }
+
+    /// Another PC's choices: its GPUs' lanes where this PC's were, each as this PC's of its slot is chosen, else as this
+    /// PC's first; this PC with none, after the CPU's, on.
+    #[test]
+    fn another_pc_s_gpus_are_chosen_as_this_pc_s() {
+        use crate::ui::prefs::ModuleEntry;
+        let entry = |id: &str, on: bool| ModuleEntry { id: id.into(), on, items: Default::default() };
+        let mut info = crate::ui::view::tests::info();
+        let gpu = info.gpus[0].clone();
+        info.gpus = (0..3).map(|slot| crate::reading::GpuInfo { slot, ..gpu.clone() }).collect();
+        let shown = |prefs: &Prefs| prefs.modules.iter().map(|entry| (entry.id.clone(), entry.on)).collect::<Vec<_>>();
+        let pair = |id: &str, on: bool| (id.to_string(), on);
+        let mut prefs = Prefs::default();
+        prefs.modules = vec![entry("cpu", true), entry("gpu:1", true), entry("gpu:0", false), entry("memory", true)];
+        assert_eq!(shown(&remote_prefs(&prefs, &info)), [pair("cpu", true), pair("gpu:0", false), pair("gpu:1", true), pair("gpu:2", true), pair("memory", true)]);
+        prefs.modules = vec![entry("cpu", true), entry("memory", true)];
+        assert_eq!(shown(&remote_prefs(&prefs, &info)), [pair("cpu", true), pair("gpu:0", true), pair("gpu:1", true), pair("gpu:2", true), pair("memory", true)]);
+    }
 
     /// The samples drawn from are held as they were taken while a new one comes and others are taken: a drawing however
     /// long keeps neither the sampler nor another drawing waiting (the settings' preview held the history's read lock

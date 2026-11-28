@@ -335,6 +335,8 @@ const TO_GUIDE: u32 = WM_APP + 46;
 const TO_UPDATES: u32 = WM_APP + 48;
 /// Asked to turn to the disk organizer's page (what it is to show kept by it: see `disk::take_asked`).
 const TO_DISK: u32 = WM_APP + 54;
+/// Asked to turn to the devices' page: from the panel's list of the PCs paired.
+const TO_DEVICES: u32 = WM_APP + 55;
 const GUIDE_TOLD: u32 = WM_APP + 47;
 /// What the window of a report's thread tells it (see `ask::thread::open`): the user sent what they wrote there,
 /// closed the report or opened it again, or closed the window. Kept as told (`THREAD_SEND`, `THREAD_TURN`,
@@ -423,6 +425,11 @@ pub fn open_at_disk(place: Option<RECT>) {
     open_at(Asked { to: Some(To::Disk), place });
 }
 
+/// Opens the window (as `open`) at the devices' page: from the panel's list of the PCs paired (管理设备).
+pub fn open_at_devices(place: Option<RECT>) {
+    open_at(Asked { to: Some(To::Devices), place });
+}
+
 /// What was given to send to devices nearby (from Explorer's Send to), till the window takes it (see `To::Send`).
 static TO_SEND: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
@@ -451,6 +458,8 @@ enum To {
     Send,
     /// The disk organizer's page, showing what it was asked to (see `open_at_disk`).
     Disk,
+    /// The devices' page (see `open_at_devices`).
+    Devices,
 }
 
 impl Asked {
@@ -472,6 +481,7 @@ impl To {
             Some(To::Updates) => 5,
             Some(To::Send) => 6,
             Some(To::Disk) => 7,
+            Some(To::Devices) => 8,
         }
     }
 
@@ -484,6 +494,7 @@ impl To {
             5 => Some(To::Updates),
             6 => Some(To::Send),
             7 => Some(To::Disk),
+            8 => Some(To::Devices),
             _ => None,
         }
     }
@@ -501,6 +512,7 @@ fn open_at(asked: Asked) {
             Some(To::Updates) => Some(TO_UPDATES),
             Some(To::Send) => Some(send::TO_SEND_PAGE),
             Some(To::Disk) => Some(TO_DISK),
+            Some(To::Devices) => Some(TO_DEVICES),
             None => None,
         };
         if let Some(message) = message {
@@ -1513,6 +1525,27 @@ enum Known {
     Trusted(String),
     /// A device added by its address, by its fingerprint.
     Added(String),
+    /// A Glance PC paired (see `pcs`), by its fingerprint.
+    Pc(String),
+}
+
+/// What a paired PC's switch turns: whether it may view this PC, and whether its files are taken without asking.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PcMay {
+    View,
+    Files,
+}
+
+/// The dialog a PC is paired in, over the devices' page while it shows (see `Ui::paint_pairing`): which pairing (see
+/// `nearby::job`), with which PC (by its fingerprint, and as it calls itself), how it goes as the helper last told,
+/// the digits once they came (kept while the other PC is waited for), and whether the user confirmed them.
+struct PairDialog {
+    job: u64,
+    fingerprint: String,
+    alias: String,
+    state: crate::pcs::Pairing,
+    code: Option<String>,
+    confirmed: bool,
 }
 
 /// What a row that leads to the devices' page counts: the phones paired, or every device whose files are taken
@@ -1693,6 +1726,19 @@ enum Target {
     OpenPhone(String),
     /// Turns what the phone of that id may do.
     PhoneMay(String, crate::phone::May),
+    /// Opens or closes the card of the paired PC of that fingerprint (see `pc_card`).
+    OpenPc(String),
+    /// Turns what the paired PC of that fingerprint may do.
+    PcMay(String, PcMay),
+    /// Removes the paired PC of that fingerprint (here and there), once the user agrees.
+    RemovePc(String),
+    /// Pairs with the Glance PC of that fingerprint (found nearby, trusted or added by its address): the dialog opens.
+    PairWith(String),
+    /// In the pairing dialog: the digits confirmed, and the dialog closed (the pairing given up where it goes on).
+    PairConfirm,
+    PairClose,
+    /// Round the pairing dialog: what is under it, which a press there does nothing to.
+    Shade,
     /// Trusts the device found nearby of that fingerprint (once it proves its certificate).
     TrustFound(String),
     /// Turns to the devices' page.
@@ -1818,6 +1864,10 @@ enum Row {
     Device(Known),
     PhoneMay(String, crate::phone::May),
     Unpair(String),
+    /// In a paired PC's card opened (see `pc_card`): its switches, and when it was paired, viewed this PC and was
+    /// reached, with its removal.
+    PcMay(String, PcMay),
+    PcRemove(String),
     /// A device found nearby that this PC does not know yet (by its certificate's fingerprint).
     Found(String),
     /// How many of them there are, and the way to the devices' page (from the remote's and nearby transfer's).
@@ -1849,9 +1899,11 @@ impl Row {
         match self {
             Row::Module(id) => Some((id.clone(), true)),
             Row::Device(Known::Phone(id)) => Some((phone_card(id), true)),
+            Row::Device(Known::Pc(fingerprint)) => Some((pc_card(fingerprint), true)),
             Row::Item(id, _) | Row::ModuleChoice(id, _) | Row::AiKey(id, _) => Some((id.clone(), false)),
             Row::AddFolder | Row::Folder(_) => Some((STORAGE.into(), false)),
             Row::PhoneMay(id, _) | Row::Unpair(id) => Some((phone_card(id), false)),
+            Row::PcMay(fingerprint, _) | Row::PcRemove(fingerprint) => Some((pc_card(fingerprint), false)),
             _ => None,
         }
     }
@@ -1866,6 +1918,9 @@ const FOLDER_PICTURE: f32 = 28.0;
 
 /// How tall a group's name is, above its rows.
 const GROUP: f32 = 28.0;
+/// The pairing dialog: how wide it is, and the room round what is in it.
+const PAIR_DIALOG: f32 = 440.0;
+const PAIR_PAD: f32 = 24.0;
 /// The room the site's notice's icon takes left of its words: the icon, and as far again as a row's controls are
 /// apart.
 const NOTICE_ICON_ROOM: f32 = 28.0;
@@ -2199,6 +2254,10 @@ struct Ui {
     found: Vec<crate::nearby::Device>,
     trusting: HashMap<String, Option<String>>,
     announced_at: Option<Instant>,
+    /// The devices nearby that can be paired (Glance PCs: see `pcs`), by their fingerprints, as last found; and the
+    /// pairing dialog, while one is open.
+    pairable: Vec<String>,
+    pairing: Option<PairDialog>,
     /// Whether the remote has the program it sets lights by; that being
     /// fetched or taken away just now (on another thread: it takes a
     /// while), and whether the last fetching failed.
@@ -2570,6 +2629,8 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             found: Vec::new(),
             trusting: HashMap::new(),
             announced_at: None,
+            pairable: Vec::new(),
+            pairing: None,
             reading_switches: Some(std::thread::spawn(|| (crate::source::autostart(), crate::phone::on(), crate::phone::nearby_on()))),
             // (As its helper says, asked as the window opens: see `remote_asked`.)
             remote_lights: false,
@@ -2837,6 +2898,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             with_ui(|ui| ui.turn_as_asked(To::Disk));
             LRESULT(0)
         }
+        TO_DEVICES => {
+            with_ui(|ui| ui.turn_as_asked(To::Devices));
+            LRESULT(0)
+        }
         // What the disk organizer's threads read and did.
         crate::ui::disk::SHOWN => {
             with_ui(|ui| ui.disk.as_mut().map(crate::ui::disk::Organizer::take_shown));
@@ -3100,6 +3165,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 }
                 ui.let_go();
                 ui.withdraw_offer();
+                ui.end_pairing();
             });
             // (All it drew with goes: see `life`.)
             if let Some(mut ui) = UI.with(|cell| cell.borrow_mut().take()) {
@@ -3516,9 +3582,9 @@ impl Ui {
         rows.extend([Row::Addresses, Row::Choice(Field::NearbyOthers), Row::Switch(Switch::NearbyNotice), Row::NearbyFolder, Row::Manage(Managed::Trusted)]);
     }
 
-    /// The devices' page's rows: this PC's name; the phones paired (one opened, its switches and its unpairing in its
-    /// card); the devices trusted that are no paired phone's, and those added by their addresses, where there are any;
-    /// the devices found nearby that this PC does not know. (A phone is added on the page's stage: see `paint_adding`.) With no helper beside this
+    /// The devices' page's rows: this PC's name; the devices paired, the phones then the PCs (one opened, its switches and
+    /// its unpairing in its card); the devices trusted that are no paired phone's, and those added by their addresses,
+    /// where there are any; the devices found nearby that this PC does not know. (A phone is added on the page's stage: see `paint_adding`.) With no helper beside this
     /// Glance, only why.
     fn device_rows(&self, rows: &mut Vec<Row>) {
         let lang = self.lang;
@@ -3527,9 +3593,9 @@ impl Ui {
             return;
         }
         rows.push(Row::PcName);
-        rows.push(Row::Group(pick(lang, "已配对的手机", "Paired phones")));
-        if self.phones.is_empty() {
-            rows.push(Row::Note(pick(lang, "还没有配对的手机", "No paired phones")));
+        rows.push(Row::Group(pick(lang, "已配对的设备", "Paired devices")));
+        if self.phones.is_empty() && self.paired_pcs().is_empty() {
+            rows.push(Row::Note(pick(lang, "还没有配对的设备", "No paired devices")));
         }
         for phone in &self.phones {
             rows.push(Row::Device(Known::Phone(phone.id.clone())));
@@ -3540,12 +3606,20 @@ impl Ui {
                 rows.push(Row::Unpair(phone.id.clone()));
             }
         }
+        for pc in self.paired_pcs() {
+            rows.push(Row::Device(Known::Pc(pc.fingerprint.clone())));
+            if self.opened(&pc_card(&pc.fingerprint)) > 0.0 {
+                rows.push(Row::PcMay(pc.fingerprint.clone(), PcMay::View));
+                rows.push(Row::PcMay(pc.fingerprint.clone(), PcMay::Files));
+                rows.push(Row::PcRemove(pc.fingerprint.clone()));
+            }
+        }
         let trusted: Vec<Row> = self.known().into_iter().filter(|known| matches!(known, Known::Trusted(_))).map(Row::Device).collect();
         if !trusted.is_empty() {
             rows.push(Row::Group(pick(lang, "已信任的设备", "Trusted devices")));
             rows.extend(trusted);
         }
-        let added: Vec<Row> = self.nearby.iter().flat_map(|nearby| nearby.added.iter()).map(|added| Row::Device(Known::Added(added.fingerprint.clone()))).collect();
+        let added: Vec<Row> = self.nearby.iter().flat_map(|nearby| nearby.added.iter()).filter(|added| self.paired_pc(&added.fingerprint).is_none()).map(|added| Row::Device(Known::Added(added.fingerprint.clone()))).collect();
         if !added.is_empty() {
             rows.push(Row::Group(pick(lang, "按地址添加的设备", "Devices added by address")));
             rows.extend(added);
@@ -3557,12 +3631,40 @@ impl Ui {
         rows.extend(self.found.iter().map(|device| Row::Found(device.fingerprint.clone())));
     }
 
-    /// The devices this PC knows, in the order they are listed: the phones paired, then the devices trusted that are
-    /// no paired phone's.
+    /// The devices this PC knows, in the order they are listed: the phones paired, the PCs paired, then the devices
+    /// trusted that are no paired phone's nor PC's.
     fn known(&self) -> Vec<Known> {
         let phones = self.phones.iter().map(|phone| Known::Phone(phone.id.clone()));
-        let trusted = self.nearby.iter().flat_map(|nearby| nearby.trusted.iter()).filter(|trusted| trusted.phone.is_none()).map(|trusted| Known::Trusted(trusted.fingerprint.clone()));
-        phones.chain(trusted).collect()
+        let pcs = self.paired_pcs().iter().map(|pc| Known::Pc(pc.fingerprint.clone()));
+        let trusted = self.nearby.iter().flat_map(|nearby| nearby.trusted.iter()).filter(|trusted| trusted.phone.is_none() && self.paired_pc(&trusted.fingerprint).is_none()).map(|trusted| Known::Trusted(trusted.fingerprint.clone()));
+        phones.chain(pcs).chain(trusted).collect()
+    }
+
+    /// The PCs paired, as the helper last said them, in the order they were paired.
+    fn paired_pcs(&self) -> &[crate::pcs::Paired] {
+        self.nearby.as_ref().map_or(&[], |nearby| &nearby.paired)
+    }
+
+    /// The PC paired of that fingerprint.
+    fn paired_pc(&self, fingerprint: &str) -> Option<&crate::pcs::Paired> {
+        self.paired_pcs().iter().find(|pc| pc.fingerprint.eq_ignore_ascii_case(fingerprint))
+    }
+
+    /// Whether the device of that fingerprint, found nearby, can be paired (a Glance PC: see `pcs`).
+    fn pairs(&self, fingerprint: &str) -> bool {
+        self.pairable.iter().any(|pairable| pairable.eq_ignore_ascii_case(fingerprint))
+    }
+
+    /// What a paired PC's switch for `may` is called, and what it says.
+    fn pc_may_words(&self, may: PcMay) -> (&'static str, &'static str) {
+        let lang = self.lang;
+        match may {
+            PcMay::View => (
+                pick(lang, "可以查看本机", "Can view this PC"),
+                pick(lang, "它可以查看本机的监控读数、搜索文件和查看磁盘，不能更改", "It can view this PC's readings, search its files and look at its drives, but can't change anything"),
+            ),
+            PcMay::Files => (pick(lang, "直接接收文件", "Accept files automatically"), pick(lang, "关闭后，这台电脑发来的文件每次询问", "When off, you are asked each time this PC sends files")),
+        }
     }
 
     /// The phone paired of that id, as the phones were last read.
@@ -3586,6 +3688,7 @@ impl Ui {
     fn device_icon(&self, known: &Known) -> Icon {
         match known {
             Known::Phone(_) => Icon::Smartphone,
+            Known::Pc(_) => Icon::Monitor,
             Known::Trusted(fingerprint) => Icon::of_device(self.trusted(fingerprint).and_then(|trusted| trusted.kind.as_deref())),
             Known::Added(fingerprint) => Icon::of_device(self.added(fingerprint).and_then(|added| added.kind.as_deref())),
         }
@@ -3639,6 +3742,7 @@ impl Ui {
                 self.turn_to(Page::Nearby);
             }
             To::Disk => self.turn_to(Page::Disk),
+            To::Devices => self.turn_to(Page::Devices),
         }
     }
 
@@ -3746,7 +3850,7 @@ impl Ui {
                     (if after_heading { 8.0 } else { ROW_GAP }, self.words_height(&row).max(ROW) + lines as f32 * ADDRESS_LINE)
                 }
                 // (Inside the card of the phone above them, right under its row, as a module's items are.)
-                Row::PhoneMay(..) | Row::Unpair(_) | Row::AddFolder | Row::Folder(_) => (0.0, self.words_height(&row).max(ROW)),
+                Row::PhoneMay(..) | Row::Unpair(_) | Row::PcMay(..) | Row::PcRemove(_) | Row::AddFolder | Row::Folder(_) => (0.0, self.words_height(&row).max(ROW)),
                 _ => (if after_heading { 8.0 } else { ROW_GAP }, self.words_height(&row).max(ROW)),
             };
             y += before;
@@ -4144,10 +4248,11 @@ impl Ui {
             },
             // (Its words where a module's item's are, left of its switch: see `paint_list`.)
             Row::PhoneMay(_, may) => (Cow::Borrowed(self.phone_may_words(*may).1), width - ROW_SIDE - 40.0 - 16.0 - ITEM_INSET),
+            Row::PcMay(_, may) => (Cow::Borrowed(self.pc_may_words(*may).1), width - ROW_SIDE - 40.0 - 16.0 - ITEM_INSET),
             // (Where it is, under its name, between its picture and its buttons: see `paint_list`.)
             Row::Folder(path) => (Cow::Owned(path.clone()), width - ITEM_INSET - FOLDER_PICTURE - 2.0 * FOLDER_BUTTON - 12.0 - ROW_SIDE - CHEVRON_ROOM),
             // (Its words beside its icon, left of its chevron, as a module's: see `paint_list`.)
-            Row::Device(Known::Phone(_)) => match self.button_row(row, Instant::now()) {
+            Row::Device(Known::Phone(_) | Known::Pc(_)) => match self.button_row(row, Instant::now()) {
                 Some((_, word, _)) => (Cow::Owned(word), width - ROW_SIDE - CHEVRON_ROOM - 12.0 - ITEM_INSET),
                 None => return 0.0,
             },
@@ -4157,7 +4262,7 @@ impl Ui {
                     // (A device's words, and its unpairing's, where a module's are.)
                     let icon = match row {
                         Row::Notice => NOTICE_ICON_ROOM,
-                        Row::Found(_) | Row::Device(_) | Row::Unpair(_) => ITEM_INSET - ROW_SIDE,
+                        Row::Found(_) | Row::Device(_) | Row::Unpair(_) | Row::PcRemove(_) => ITEM_INSET - ROW_SIDE,
                         Row::AddFolder => ITEM_INSET - ROW_SIDE + CHEVRON_ROOM,
                         _ => 0.0,
                     };
@@ -4437,6 +4542,19 @@ impl Ui {
                 }
                 (name, said.join(" · "), Vec::new())
             }
+            // A PC paired: what it is, and what it may do (it opens to that, as a phone's row).
+            Row::Device(Known::Pc(fingerprint)) => {
+                let pc = self.paired_pc(fingerprint)?;
+                let name = if pc.alias.is_empty() { p("未命名的电脑", "Unnamed PC") } else { pc.alias.clone() };
+                let mut said = vec![pick(lang, "Glance 电脑", "Glance PC")];
+                if pc.view_me {
+                    said.push(pick(lang, "可查看本机", "Can view this PC"));
+                }
+                if pc.files {
+                    said.push(pick(lang, "直接接收文件", "Accepts files automatically"));
+                }
+                (name, said.join(" · "), Vec::new())
+            }
             Row::Device(Known::Trusted(fingerprint)) => {
                 let trusted = self.trusted(fingerprint)?;
                 let name = if trusted.alias.is_empty() { p("未命名的设备", "Unnamed device") } else { trusted.alias.clone() };
@@ -4446,7 +4564,11 @@ impl Ui {
                     (since, Lang::Zh) => format!("{said} · {}起", day_said(lang, since)),
                     (since, Lang::En) => format!("{said} · since {}", day_said(lang, since)),
                 };
-                (name, detail, vec![(p("移除", "Remove"), Target::Untrust(fingerprint.clone()), Button::Plain)])
+                let mut buttons = vec![(p("移除", "Remove"), Target::Untrust(fingerprint.clone()), Button::Plain)];
+                if self.pairs(fingerprint) {
+                    buttons.push((p("配对", "Pair"), Target::PairWith(fingerprint.clone()), Button::Plain));
+                }
+                (name, detail, buttons)
             }
             // A device added by its address: whose it is and where it was last reached.
             Row::Device(Known::Added(fingerprint)) => {
@@ -4454,13 +4576,23 @@ impl Ui {
                 let name = if added.alias.is_empty() { p("未命名的设备", "Unnamed device") } else { added.alias.clone() };
                 let maker = maker(lang, added.glance, added.kind.as_deref());
                 let detail = added.addresses.first().map_or_else(|| maker.to_string(), |at| format!("{maker} · {}", crate::nearby::said_at(*at)));
-                (name, detail, vec![(p("移除", "Remove"), Target::DropAdded(fingerprint.clone()), Button::Plain)])
+                let mut buttons = vec![(p("移除", "Remove"), Target::DropAdded(fingerprint.clone()), Button::Plain)];
+                if self.pairs(fingerprint) {
+                    buttons.push((p("配对", "Pair"), Target::PairWith(fingerprint.clone()), Button::Plain));
+                }
+                (name, detail, buttons)
             }
             Row::Unpair(id) => (
                 p("解除配对", "Unpair"),
                 String::new(),
                 vec![(p("解除配对", "Unpair"), Target::Unpair(id.clone()), Button::Plain)],
             ),
+            // A PC paired's card's last row: when it was paired, when it last viewed this PC and where it was last
+            // reached, said small where a row's name is, and its removal.
+            Row::PcRemove(fingerprint) => {
+                let pc = self.paired_pc(fingerprint)?;
+                (pc_said(lang, pc, crate::station::now_ms()), String::new(), vec![(p("移除", "Remove"), Target::RemovePc(fingerprint.clone()), Button::Plain)])
+            }
             // A device found: whose it is (Glance's, or LocalSend's), what, and what trusting it does; being trusted,
             // checked first.
             Row::Found(fingerprint) => {
@@ -4471,6 +4603,14 @@ impl Ui {
                     Lang::Zh => format!("{} · {what}。信任后，它发来的文件直接接收", maker(lang, device.glance, device.kind.as_deref())),
                     Lang::En => format!("{} · {what}. Once trusted, its files are accepted automatically", maker(lang, device.glance, device.kind.as_deref())),
                 };
+                // (A Glance PC that can be paired is paired, not trusted.)
+                if device.pairs {
+                    let detail = match lang {
+                        Lang::Zh => format!("Glance 电脑 · {what}。配对后，两台电脑可以互相查看读数和文件，它发来的文件直接接收"),
+                        Lang::En => format!("Glance PC · {what}. Once paired, the two PCs can view each other's readings and files, and its files are accepted automatically"),
+                    };
+                    return Some((name, detail, vec![(p("配对", "Pair"), Target::PairWith(fingerprint.clone()), Button::Plain)]));
+                }
                 let trust = |text: String, kind: Button| vec![(text, Target::TrustFound(fingerprint.clone()), kind)];
                 match self.trusting.get(fingerprint) {
                     Some(None) => (name, detail, trust(p("正在验证", "Verifying"), Button::Quiet)),
@@ -6459,6 +6599,70 @@ You can disconnect here at any time, and the original status line command will b
                 let open = !self.expanded.contains(&card);
                 self.set_open(&card, open, false);
             }
+            Target::OpenPc(fingerprint) => {
+                let card = pc_card(&fingerprint);
+                let open = !self.expanded.contains(&card);
+                self.set_open(&card, open, false);
+            }
+            // Shown turned at once, the helper told (and as it then says).
+            Target::PcMay(fingerprint, may) => {
+                let Some(pc) = self.nearby.as_mut().and_then(|nearby| nearby.paired.iter_mut().find(|pc| pc.fingerprint == fingerprint)) else { return };
+                let (word, on) = match may {
+                    PcMay::View => {
+                        pc.view_me ^= true;
+                        ("view", pc.view_me)
+                    }
+                    PcMay::Files => {
+                        pc.files ^= true;
+                        ("files", pc.files)
+                    }
+                };
+                self.ask_nearby(vec!["paired".into(), fingerprint, word.into(), if on { "on" } else { "off" }.into()]);
+            }
+            // Asked first: removed, the two PCs no longer view each other, on either side, and its files are asked
+            // about again.
+            Target::RemovePc(fingerprint) => {
+                let lang = self.lang;
+                let name = self.paired_pc(&fingerprint).map(|pc| pc.alias.clone()).filter(|name| !name.is_empty()).unwrap_or_else(|| pick(lang, "未命名的电脑", "Unnamed PC").to_string());
+                let title = match lang {
+                    Lang::Zh => format!("移除“{name}”？"),
+                    Lang::En => format!("Remove “{name}”?"),
+                };
+                let asked = super::ask::Asked {
+                    title: &title,
+                    intro: pick(
+                        lang,
+                        "移除后，两台电脑都不能再查看对方，发来的文件也需要重新确认。如需重新使用，请再次配对。",
+                        "After removing it, neither PC can view the other, and files it sends need approval again. To use it again, pair again.",
+                    ),
+                    own: None,
+                    option: None,
+                    sent: None,
+                    from_end: false,
+                    yes: pick(lang, "移除", "Remove"),
+                    no: pick(lang, "取消", "Cancel"),
+                    dark: self.dark,
+                };
+                if super::ask::show(self.hwnd, &asked).is_some() {
+                    self.set_open(&pc_card(&fingerprint), false, true);
+                    if let Some(nearby) = self.nearby.as_mut() {
+                        nearby.paired.retain(|pc| pc.fingerprint != fingerprint);
+                    }
+                    std::thread::spawn(move || {
+                        crate::pcs::unpair(&fingerprint);
+                        crate::phone::settle();
+                    });
+                }
+            }
+            Target::PairWith(fingerprint) => self.begin_pairing(fingerprint),
+            Target::PairConfirm => {
+                if let Some(pairing) = self.pairing.as_mut().filter(|pairing| pairing.code.is_some() && !pairing.confirmed) {
+                    pairing.confirmed = true;
+                    crate::pcs::confirm(pairing.job);
+                }
+            }
+            Target::PairClose => self.end_pairing(),
+            Target::Shade => {}
             // Shown turned at once; the helper told on its thread (one asking at a time: a press while it is asked is
             // not taken), and the phones read again as it answers.
             Target::PhoneMay(id, may) => {
@@ -6548,6 +6752,10 @@ You can disconnect here at any time, and the original status line command will b
     /// Every focus stop, in the order the list shows them (scrolled out of
     /// view or not).
     fn stops(&self) -> Vec<Target> {
+        // (The pairing dialog over the page: its buttons alone, as they are drawn.)
+        if let Some(pairing) = &self.pairing {
+            return self.pairing_buttons(pairing).into_iter().rev().filter(|(_, _, kind)| !kind.quiet()).map(|(_, target, _)| target).collect();
+        }
         let pages = NAV_ITEMS.iter().filter_map(|item| match item {
             NavItem::Page(page) => Some(Target::Nav(*page)),
             NavItem::Components | NavItem::Rule => None,
@@ -6610,7 +6818,10 @@ You can disconnect here at any time, and the original status line command will b
                 Row::AgentConfig => vec![Target::AgentConfig],
                 Row::PcName => vec![Target::PcName],
                 Row::Device(Known::Phone(id)) => vec![Target::OpenPhone(id)],
+                Row::Device(Known::Pc(fingerprint)) => vec![Target::OpenPc(fingerprint)],
+                Row::Device(Known::Trusted(fingerprint)) if self.pairs(&fingerprint) => vec![Target::PairWith(fingerprint.clone()), Target::Untrust(fingerprint)],
                 Row::Device(Known::Trusted(fingerprint)) => vec![Target::Untrust(fingerprint)],
+                Row::Device(Known::Added(fingerprint)) if self.pairs(&fingerprint) => vec![Target::PairWith(fingerprint.clone()), Target::DropAdded(fingerprint)],
                 Row::Device(Known::Added(fingerprint)) => vec![Target::DropAdded(fingerprint)],
                 Row::Addresses if self.nearby_on => self.my_addresses().unwrap_or_default().into_iter().map(|(_, given)| Target::CopyAddress(given)).collect(),
                 Row::Addresses => vec![],
@@ -6618,6 +6829,10 @@ You can disconnect here at any time, and the original status line command will b
                 Row::PhoneMay(id, may) if self.expanded.contains(&phone_card(&id)) => vec![Target::PhoneMay(id, may)],
                 Row::Unpair(id) if self.expanded.contains(&phone_card(&id)) => vec![Target::Unpair(id)],
                 Row::PhoneMay(..) | Row::Unpair(_) => vec![],
+                Row::PcMay(fingerprint, may) if self.expanded.contains(&pc_card(&fingerprint)) => vec![Target::PcMay(fingerprint, may)],
+                Row::PcRemove(fingerprint) if self.expanded.contains(&pc_card(&fingerprint)) => vec![Target::RemovePc(fingerprint)],
+                Row::PcMay(..) | Row::PcRemove(_) => vec![],
+                Row::Found(fingerprint) if self.found_device(&fingerprint).is_some_and(|device| device.pairs) => vec![Target::PairWith(fingerprint)],
                 Row::Found(fingerprint) if self.trusting.get(&fingerprint) == Some(&None) => vec![],
                 Row::Found(fingerprint) => vec![Target::TrustFound(fingerprint)],
                 Row::Manage(_) => vec![Target::Manage],
@@ -6653,6 +6868,24 @@ You can disconnect here at any time, and the original status line command will b
         }
         if self.renaming.is_some() && !alt && self.rename_key(key, shift) {
             return true;
+        }
+        // The pairing dialog over the page: Esc closes it, and Enter confirms its digits where none of its buttons has
+        // the focus (Tab goes round them: see `stops`).
+        if self.pairing.is_some() && !alt {
+            match key {
+                VK_ESCAPE => {
+                    self.end_pairing();
+                    return true;
+                }
+                VK_RETURN if self.focus.is_none() => {
+                    if !repeat {
+                        self.activate(Target::PairConfirm);
+                    }
+                    self.next_frame = Instant::now();
+                    return true;
+                }
+                _ => {}
+            }
         }
         // On the organizer's page: Esc closes a menu or a card it has up, else shows the folder above, and at a drive's
         // root closes the window as anywhere; Backspace shows the folder above.
@@ -6790,6 +7023,8 @@ You can disconnect here at any time, and the original status line command will b
             (Row::Unpair(a), Target::Unpair(b)) | (Row::Device(Known::Phone(a)), Target::OpenPhone(b)) | (Row::Device(Known::Trusted(a)), Target::Untrust(b)) | (Row::Device(Known::Added(a)), Target::DropAdded(b)) | (Row::Found(a), Target::TrustFound(b)) => a == b,
             (Row::Addresses, Target::CopyAddress(_)) => true,
             (Row::PhoneMay(a, s), Target::PhoneMay(b, t)) => a == b && s == t,
+            (Row::PcMay(a, s), Target::PcMay(b, t)) => a == b && s == t,
+            (Row::Device(Known::Pc(a)), Target::OpenPc(b)) | (Row::PcRemove(a), Target::RemovePc(b)) | (Row::Device(Known::Trusted(a) | Known::Added(a)) | Row::Found(a), Target::PairWith(b)) => a == b,
             (Row::PcName, Target::PcName) | (Row::NearbyFolder, Target::OpenStation | Target::KeptIn) => true,
             (Row::MyReports, Target::MyReports) => true,
             (Row::Report(a), Target::Thread(b)) => a == b,
@@ -6820,6 +7055,10 @@ You can disconnect here at any time, and the original status line command will b
 
     fn wheel(&mut self, delta: i16) {
         let Some((x, y)) = self.pointer else { return };
+        // (Nothing under the pairing dialog moves.)
+        if self.pairing.is_some() {
+            return;
+        }
         if let Some(disk) = self.disk.as_mut().filter(|_| self.page == Page::Disk && x >= NAV) {
             disk.wheel(delta);
             return;
@@ -7297,6 +7536,7 @@ You can disconnect here at any time, and the original status line command will b
             self.next_frame = self.next_frame.min(now + Duration::from_secs(1));
         }
         self.keep_offer(now);
+        self.keep_pairing(now);
         // The devices found nearby, as the helper last found them (those this PC knows already listed above them), and
         // those being trusted, taken while the devices' page shows: the devices nearby asked to say themselves as it
         // opens and now and then while it shows (one that came since says itself, one that went is forgotten).
@@ -7304,7 +7544,13 @@ You can disconnect here at any time, and the original status line command will b
             let shown = crate::nearby::shown();
             // (Those trusted, and those added by their addresses, are listed in their own groups, a paired phone's page
             // open among the phones.)
-            let known: Vec<&str> = self.nearby.iter().flat_map(|nearby| nearby.trusted.iter().map(|trusted| trusted.fingerprint.as_str()).chain(nearby.added.iter().map(|added| added.fingerprint.as_str()))).collect();
+            let known: Vec<&str> = self.nearby.iter().flat_map(|nearby| nearby.trusted.iter().map(|trusted| trusted.fingerprint.as_str()).chain(nearby.added.iter().map(|added| added.fingerprint.as_str())).chain(nearby.paired.iter().map(|pc| pc.fingerprint.as_str()))).collect();
+            // (A Glance PC that can be paired, found or reached by its address: paired, not trusted.)
+            let pairable: Vec<String> = shown.devices.iter().filter(|device| device.pairs).map(|device| device.fingerprint.clone()).collect();
+            if pairable != self.pairable {
+                self.pairable = pairable;
+                self.next_frame = now;
+            }
             let found: Vec<crate::nearby::Device> = shown.devices.into_iter().filter(|device| !crate::nearby::web_page(&device.fingerprint) && !known.iter().any(|known| known.eq_ignore_ascii_case(&device.fingerprint))).collect();
             if found != self.found || shown.trusting != self.trusting {
                 self.found = found;
@@ -7363,6 +7609,7 @@ You can disconnect here at any time, and the original status line command will b
             self.paint_list(frame, &palette, now, height);
         }
         unsafe { frame.dc.PopAxisAlignedClip() };
+        self.paint_pairing(frame, &palette, width, height);
         self.paint_played_pointer(frame);
         creep
     }
@@ -7720,8 +7967,12 @@ You can disconnect here at any time, and the original status line command will b
                     card(frame, palette, left, y, width, extent, palette.card);
                     let cy = y + row_height / 2.0;
                     let mut right = left + width - ROW_SIDE;
-                    if let Known::Phone(id) = &known {
-                        let key = phone_card(id);
+                    let opens = match &known {
+                        Known::Phone(id) => Some(phone_card(id)),
+                        Known::Pc(fingerprint) => Some(pc_card(fingerprint)),
+                        Known::Trusted(_) | Known::Added(_) => None,
+                    };
+                    if let Some(key) = opens {
                         let turn = self.animate(format!("chevron:{key}"), if self.expanded.contains(&key) { 180.0 } else { 0.0 }, SLIDE, now, false);
                         let cx = right - 6.0;
                         frame.place(Matrix3x2::rotation_around(turn, Vector2 { X: cx, Y: cy }));
@@ -7734,8 +7985,10 @@ You can disconnect here at any time, and the original status line command will b
                     }
                     frame.icon(self.device_icon(&known), Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
                     field_label(frame, palette, &name, Some(&detail), label, hint, left + ITEM_INSET, cy, right - 8.0 - left - ITEM_INSET);
-                    if let Known::Phone(id) = known {
-                        self.targets.push((Rect { x: left, y, w: width, h: row_height }, Target::OpenPhone(id)));
+                    match known {
+                        Known::Phone(id) => self.targets.push((Rect { x: left, y, w: width, h: row_height }, Target::OpenPhone(id))),
+                        Known::Pc(fingerprint) => self.targets.push((Rect { x: left, y, w: width, h: row_height }, Target::OpenPc(fingerprint))),
+                        Known::Trusted(_) | Known::Added(_) => {}
                     }
                 }
                 // In a phone's card, each under a hairline across it as a module's items are, their words where those
@@ -7757,6 +8010,38 @@ You can disconnect here at any time, and the original status line command will b
                     if usable {
                         self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                     }
+                }
+                Row::PcMay(fingerprint, may) => {
+                    fill(frame, palette.rule, left + 1.0, y, width - 2.0, 1.0, 0.0);
+                    let (name, word) = self.pc_may_words(may);
+                    let on = self.paired_pc(&fingerprint).is_some_and(|pc| match may {
+                        PcMay::View => pc.view_me,
+                        PcMay::Files => pc.files,
+                    });
+                    let switch_left = left + width - ROW_SIDE - 40.0;
+                    let cy = y + row_height / 2.0;
+                    field_label(frame, palette, name, Some(word), label, hint, left + ITEM_INSET, cy, switch_left - 16.0 - left - ITEM_INSET);
+                    let target = Target::PcMay(fingerprint.clone(), may);
+                    let pressed = self.pressed == Some(target.clone());
+                    self.toggle(frame, palette, format!("pc:{fingerprint}:{may:?}"), on, true, switch_left, cy, now, pressed);
+                    if usable {
+                        self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
+                    }
+                }
+                // (What it says, small, in its name's place.)
+                Row::PcRemove(_) => {
+                    let Some((said, _, buttons)) = self.button_row(&row, now) else { continue };
+                    fill(frame, palette.rule, left + 1.0, y, width - 2.0, 1.0, 0.0);
+                    let cy = y + row_height / 2.0;
+                    let mut right = left + width - ROW_SIDE;
+                    let targets = self.targets.len();
+                    for (text, target, kind) in buttons {
+                        right = self.button(frame, palette, &text, right, cy, target, kind, &hovered) - 8.0;
+                    }
+                    if !usable {
+                        self.targets.truncate(targets);
+                    }
+                    text_centred(frame, &said, hint, palette.text2, left + ITEM_INSET, cy, right - 8.0 - left - ITEM_INSET, Align::Start);
                 }
                 Row::Unpair(_) => {
                     let Some((name, detail, buttons)) = self.button_row(&row, now) else { continue };
@@ -8771,6 +9056,133 @@ You can disconnect here at any time, and the original status line command will b
         }
     }
 
+    /// The pairing dialog opened for the Glance PC of `fingerprint`, and the pairing asked for (a dialog open already:
+    /// as it is).
+    fn begin_pairing(&mut self, fingerprint: String) {
+        if self.pairing.is_some() {
+            return;
+        }
+        let alias = [self.found_device(&fingerprint).map(|device| &device.alias), self.trusted(&fingerprint).map(|trusted| &trusted.alias), self.added(&fingerprint).map(|added| &added.alias)]
+            .into_iter()
+            .flatten()
+            .find(|alias| !alias.is_empty())
+            .cloned()
+            .unwrap_or_else(|| pick(self.lang, "未命名的电脑", "Unnamed PC").to_string());
+        let job = crate::nearby::job();
+        crate::pcs::pair(job, &fingerprint);
+        self.pairing = Some(PairDialog { job, fingerprint, alias, state: crate::pcs::Pairing::Reaching, code: None, confirmed: false });
+        self.focus = None;
+        self.next_frame = Instant::now();
+    }
+
+    /// The pairing dialog closed, its pairing given up where it still goes on.
+    fn end_pairing(&mut self) {
+        if let Some(pairing) = self.pairing.take() {
+            crate::pcs::give_up(pairing.job);
+        }
+        self.focus = None;
+        self.next_frame = Instant::now();
+    }
+
+    /// The pairing dialog kept as the helper tells its pairing goes, looked at ten times a second while it is open:
+    /// paired, it closes, the PC's card opened among the devices paired (as the helper then says them).
+    fn keep_pairing(&mut self, now: Instant) {
+        let Some(pairing) = self.pairing.as_mut() else { return };
+        if let Some(state) = crate::nearby::shown().pairings.get(&pairing.job).filter(|state| **state != pairing.state) {
+            if let crate::pcs::Pairing::Code { code } = state {
+                pairing.code = Some(code.clone());
+            }
+            pairing.state = state.clone();
+            self.next_frame = now;
+        }
+        if pairing.state == crate::pcs::Pairing::Paired {
+            let fingerprint = pairing.fingerprint.clone();
+            self.end_pairing();
+            self.set_open(&pc_card(&fingerprint), true, false);
+            self.ask_nearby(Vec::new());
+            return;
+        }
+        self.next_frame = self.next_frame.min(now + Duration::from_millis(100));
+    }
+
+    /// The pairing dialog's buttons, from its right: the one that closes it (cancelling the pairing while it goes on),
+    /// and till the digits are confirmed, the one that confirms them (pressed only once they show).
+    fn pairing_buttons(&self, pairing: &PairDialog) -> Vec<(&'static str, Target, Button)> {
+        let lang = self.lang;
+        if pairing.state.over() {
+            return vec![(pick(lang, "关闭", "Close"), Target::PairClose, Button::Plain)];
+        }
+        // (Confirmed, only the other PC is waited for: no more to confirm.)
+        let cancel = (pick(lang, "取消", "Cancel"), Target::PairClose, Button::Plain);
+        match pairing.state {
+            crate::pcs::Pairing::Code { .. } if !pairing.confirmed => vec![cancel, (pick(lang, "配对", "Pair"), Target::PairConfirm, Button::Accent)],
+            crate::pcs::Pairing::Reaching => vec![cancel, (pick(lang, "配对", "Pair"), Target::PairConfirm, Button::Quiet)],
+            _ => vec![cancel],
+        }
+    }
+
+    /// The pairing dialog over the whole window, all under it shaded and out of reach: with which PC, how the pairing
+    /// goes, the digits to compare (large, from when they come till it is over), and its buttons.
+    fn paint_pairing(&mut self, frame: &Frame, palette: &Palette, width: f32, height: f32) {
+        let Some(pairing) = self.pairing.as_ref() else { return };
+        let lang = self.lang;
+        let alias = &pairing.alias;
+        let title = match lang {
+            Lang::Zh => format!("与 {alias} 配对"),
+            Lang::En => format!("Pair with {alias}"),
+        };
+        let said = |zh: String, en: String| if lang == Lang::Zh { zh } else { en };
+        let line = match &pairing.state {
+            crate::pcs::Pairing::Reaching => pick(lang, "正在连接", "Connecting").to_string(),
+            crate::pcs::Pairing::Code { .. } if !pairing.confirmed => said(format!("确认下面的数字与 {alias} 上显示的相同"), format!("Make sure {alias} shows the same digits")),
+            crate::pcs::Pairing::Code { .. } | crate::pcs::Pairing::Waiting => said(format!("等待 {alias} 允许"), format!("Waiting for {alias} to allow")),
+            crate::pcs::Pairing::Declined => said(format!("{alias} 拒绝了配对"), format!("{alias} declined")),
+            crate::pcs::Pairing::Busy => said(format!("{alias} 正在与其他设备配对"), format!("{alias} is pairing with another device")),
+            crate::pcs::Pairing::Paired | crate::pcs::Pairing::Cancelled | crate::pcs::Pairing::Failed { .. } => pick(lang, "未能配对", "Couldn't pair").to_string(),
+        };
+        // (Three and three, as both PCs show them.)
+        let digits = pairing.code.as_ref().filter(|_| !pairing.state.over()).map(|code| {
+            let (first, last) = code.split_at(code.len() / 2);
+            format!("{first} {last}")
+        });
+        let buttons = self.pairing_buttons(pairing);
+        let hovered = self.hovered_now.clone();
+        self.targets.clear();
+        fill(frame, Color::hex(0x000000, if self.dark { 0.45 } else { 0.3 }), 0.0, 0.0, width, height, 0.0);
+        let (title_font, hint, digits_font) = (Font::new(Family::SegoeDisplay, 18.0, 600.0), Font::new(Family::Segoe, HINT, 400.0), Font::new(Family::SegoeDisplay, 34.0, 600.0));
+        let w = PAIR_DIALOG.min(width - 32.0);
+        let inner = w - 2.0 * PAIR_PAD;
+        let line_tall = frame.gfx.wrapped_height(&line, hint, inner);
+        let h = PAIR_PAD + 24.0 + 8.0 + line_tall + if digits.is_some() { 16.0 + 44.0 } else { 0.0 } + 24.0 + 32.0 + PAIR_PAD;
+        let (x, y) = ((width - w) / 2.0, ((height - h) / 2.0).max(16.0));
+        Canvas::shadow(frame, Color::hex(0x000000, 0.28), x, y, w, h, 8.0, 24.0, 8.0);
+        // (On a ground of its own, lighter than the window's in dark, as Windows' dialogs are.)
+        fill(frame, Color::hex(if self.dark { 0x2B2B2B } else { 0xF9F9F9 }, 1.0), x, y, w, h, 8.0);
+        stroke_inside(frame, Rect { x, y, w, h }, 8.0, palette.card_stroke);
+        let mut at = y + PAIR_PAD;
+        text_centred(frame, &title, title_font, palette.text, x + PAIR_PAD, at + 12.0, inner, Align::Start);
+        at += 24.0 + 8.0;
+        frame.text_wrapped(&line, hint, palette.text2, x + PAIR_PAD, at, inner);
+        at += line_tall;
+        if let Some(digits) = &digits {
+            at += 16.0;
+            let digits_w = frame.gfx.measure(digits, digits_font);
+            text_centred(frame, digits, digits_font, palette.text, x + (w - digits_w) / 2.0, at + 22.0, digits_w + 1.0, Align::Start);
+            at += 44.0;
+        }
+        at += 24.0;
+        let mut right = x + w - PAIR_PAD;
+        for (text, target, kind) in buttons {
+            right = self.button(frame, palette, text, right, at + 16.0, target, kind, &hovered) - 8.0;
+        }
+        if self.keyboard {
+            if let Some((r, _)) = self.focus.as_ref().and_then(|focus| self.targets.iter().find(|(_, target)| target == focus)) {
+                stroke_outside(frame, Rect { x: r.x - 1.0, y: r.y - 1.0, w: r.w + 2.0, h: r.h + 2.0 }, 5.0, palette.text, 2.0);
+            }
+        }
+        self.targets.push((Rect { x: 0.0, y: 0.0, w: width, h: height }, Target::Shade));
+    }
+
     /// The pairing offered on the devices' page's stage taken back, and one being asked for once it comes (on a thread
     /// of their own): the page is left, or the window closes.
     fn withdraw_offer(&mut self) {
@@ -8947,7 +9359,7 @@ You can disconnect here at any time, and the original status line command will b
         let measure = Theme::new(skin, false);
         // The preview shows what the panel would hold if it opened now.
         let seen = app.controller.seen.lock().unwrap().clone();
-        let probe = Scene { music_apart: false, hint: None, thumbs: &crate::ui::view::RESTING, info: &app.info(), prefs, theme: &measure, lang, history: samples, seen: &seen, pen_ms: pen, scrolls: crate::ui::view::Scrolls::default(), tab: crate::ui::view::Tab::default(), hover: None, pinned: false, overlay: crate::app().controller.overlay_wanted(), buttons: true, newer: update::available().is_some(), settings_lit: None, sound_open: false, naming: None };
+        let probe = Scene { music_apart: false, hint: None, thumbs: &crate::ui::view::RESTING, info: &app.info(), prefs, theme: &measure, lang, history: samples, seen: &seen, pen_ms: pen, scrolls: crate::ui::view::Scrolls::default(), tab: crate::ui::view::Tab::default(), hover: None, pinned: false, overlay: crate::app().controller.overlay_wanted(), buttons: true, newer: update::available().is_some(), settings_lit: None, sound_open: false, naming: None, pcs: None };
         let lanes = view::lanes(&probe);
         let heights: Vec<f32> = lanes.iter().map(|lane| lane.height(&measure)).collect();
         // (Quick launch as its rail, as the panel lays it out.)
@@ -9026,7 +9438,7 @@ You can disconnect here at any time, and the original status line command will b
         // backdrop, and how frosted glass is.
         let behind = RECT { left: pos.0 as i32, top: pos.1 as i32, right: (pos.0 + pw) as i32, bottom: (pos.1 + ph) as i32 };
         let (theme, frost) = self.stage.look(skin, prefs.theme, behind);
-        let scene = Scene { music_apart: false, hint: None, thumbs: &crate::ui::view::RESTING, info: &app.info(), prefs, theme: &theme, lang, history: samples, seen: &seen, pen_ms: pen, scrolls: crate::ui::view::Scrolls::default(), tab: crate::ui::view::Tab::default(), hover: None, pinned: false, overlay: crate::app().controller.overlay_wanted(), buttons: true, newer: update::available().is_some(), settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, thumbs: &crate::ui::view::RESTING, info: &app.info(), prefs, theme: &theme, lang, history: samples, seen: &seen, pen_ms: pen, scrolls: crate::ui::view::Scrolls::default(), tab: crate::ui::view::Tab::default(), hover: None, pinned: false, overlay: crate::app().controller.overlay_wanted(), buttons: true, newer: update::available().is_some(), settings_lit: None, sound_open: false, naming: None, pcs: None };
         let lanes = view::lanes(&scene);
 
         let framed = area;
@@ -9305,6 +9717,41 @@ fn phone_card(id: &str) -> String {
     format!("phone:{id}")
 }
 
+/// What the card of the PC paired of `fingerprint` is known by among the cards that open (see `phone_card`).
+fn pc_card(fingerprint: &str) -> String {
+    format!("pc:{}", fingerprint.to_ascii_uppercase())
+}
+
+/// What a paired PC's card says of it, at `now` (ms since 1970): when it was paired, when it last viewed this PC (where
+/// it has), and where it was last reached (where it was).
+fn pc_said(lang: Lang, pc: &crate::pcs::Paired, now: u64) -> String {
+    // (Its day and time: "今天 20:15", "Today 20:15" told after a word as "today 20:15".)
+    let when = |at: u64| {
+        let said = crate::ui::text::day_time(at * 1000, now, lang);
+        match lang {
+            Lang::Zh => said,
+            Lang::En => ["Today", "Yesterday"].iter().find_map(|day| said.strip_prefix(day).map(|rest| format!("{}{rest}", day.to_lowercase()))).unwrap_or(said),
+        }
+    };
+    let mut said = Vec::new();
+    if pc.since > 0 {
+        said.push(match lang {
+            Lang::Zh => format!("{} 配对", when(pc.since)),
+            Lang::En => format!("Paired {}", when(pc.since)),
+        });
+    }
+    if pc.viewed > 0 {
+        said.push(match lang {
+            Lang::Zh => format!("{} 查看过本机", when(pc.viewed)),
+            Lang::En => format!("Viewed this PC {}", when(pc.viewed)),
+        });
+    }
+    if let Some(at) = pc.addresses.first() {
+        said.push(at.ip().to_string());
+    }
+    said.join(" · ")
+}
+
 /// Whose a device is, as its page says it: Glance's on a phone or a PC, or LocalSend's.
 fn maker(lang: Lang, glance: bool, kind: Option<&str>) -> &'static str {
     match (glance, kind) {
@@ -9407,6 +9854,7 @@ mod pictures {
             ],
             others_refused: false,
             added: Vec::new(),
+            paired: Vec::new(),
         });
         // The phones paired: one with the app, one by its browser that only sees how this PC is (the first opened).
         let phone = |id: &str, name: &str, control: bool, web: bool| crate::phone::Phone { id: id.into(), name: name.into(), control, files: !web, web };
@@ -9433,7 +9881,7 @@ mod pictures {
             .collect();
         ui.offer = Some((crate::phone::Offer { id: "made up".into(), code: crate::phone::Code(cells), v6: false, either: true }, Instant::now() - Duration::from_secs(98)));
         // Found nearby: two trusted already (not listed among those found), and two not.
-        let found = |fingerprint: &str, alias: &str, model: &str, kind: &str, glance: bool| crate::nearby::Device { fingerprint: fingerprint.into(), alias: alias.into(), model: Some(model.into()), kind: Some(kind.into()), glance };
+        let found = |fingerprint: &str, alias: &str, model: &str, kind: &str, glance: bool| crate::nearby::Device { fingerprint: fingerprint.into(), alias: alias.into(), model: Some(model.into()), kind: Some(kind.into()), glance, pairs: false };
         crate::nearby::pretend_devices(vec![
             found("BB", "MacBook Air", "macOS", "desktop", false),
             found("AA", "Galaxy Z Fold6", "Samsung", "mobile", true),
@@ -9455,7 +9903,8 @@ mod pictures {
         let info = crate::metrics::Sampler::new().info.clone();
         crate::pictured(info, Vec::new());
         let gfx = gfx::held().unwrap();
-        let hwnd = make(gfx.clone(), None, None).unwrap();
+        let window = Made(make(gfx.clone(), None, None).unwrap());
+        let hwnd = window.0;
         let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         let scale = with_ui(|ui| ui.scale).unwrap();
@@ -9493,7 +9942,7 @@ mod pictures {
                     }
                     crate::nearby::pretend_addresses(Some(crate::nearby::Me { port: 53320, addresses: vec![me("以太网", "2408:8207:2461:9e30:8e06:5faa:54d2:b4c7"), me("以太网", "10.21.134.57"), me("WLAN", "172.20.8.31")] }), kept.clone());
                     // (The first added found nearby, the second not answering.)
-                    let found = |fingerprint: &str, alias: &str, model: &str, kind: &str, glance: bool| crate::nearby::Device { fingerprint: fingerprint.into(), alias: alias.into(), model: Some(model.into()), kind: Some(kind.into()), glance };
+                    let found = |fingerprint: &str, alias: &str, model: &str, kind: &str, glance: bool| crate::nearby::Device { fingerprint: fingerprint.into(), alias: alias.into(), model: Some(model.into()), kind: Some(kind.into()), glance, pairs: false };
                     crate::nearby::pretend_devices(vec![found("AA", "Galaxy Z Fold6", "Samsung", "mobile", true), found("DD", "Xiaomi 14", "Xiaomi", "mobile", true), found("FF", "实验室电脑", "Windows", "desktop", true)]);
                     ui.lang = if case == "narrow-en" { Lang::En } else { Lang::Zh };
                     if !case.is_empty() && !case.starts_with("narrow") {
@@ -9524,8 +9973,86 @@ mod pictures {
                 });
             }
         }
+    }
+
+    /// PCs paired, drawn: the devices' page with a PC paired (its card open: its switches, when it was paired and viewed
+    /// this PC, where it was reached), a Glance PC trusted before pairing was there and one found nearby, each with
+    /// Pair; and the pairing dialog over it as the pairing goes (connecting, the digits, waiting for the other PC,
+    /// declined, the other PC busy, failed), in English too. In both themes.
+    #[test]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn draws_pairing_pcs() {
+        use crate::pcs::Pairing;
+        let _pretending = crate::pretending();
         unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        crate::pictured(info, Vec::new());
+        let gfx = gfx::held().unwrap();
+        let window = Made(make(gfx.clone(), None, None).unwrap());
+        let hwnd = window.0;
+        let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        let scale = with_ui(|ui| ui.scale).unwrap();
+        // (Paired yesterday evening, viewed this PC an hour ago: as said at the time it is drawn.)
+        let now = crate::station::now_ms() / 1000;
+        let paired = crate::pcs::Paired { fingerprint: "KK".into(), alias: "WEIYI-270KP".into(), since: now - 20 * 3600, viewed: now - 3600, addresses: vec!["10.0.0.144:53320".parse().unwrap()], ..Default::default() };
+        let found = |fingerprint: &str, alias: &str, model: &str, kind: &str, glance: bool, pairs: bool| crate::nearby::Device { fingerprint: fingerprint.into(), alias: alias.into(), model: Some(model.into()), kind: Some(kind.into()), glance, pairs };
+        let dialog = |state: Pairing, code: bool, confirmed: bool| PairDialog { job: 1, fingerprint: "LL".into(), alias: "LAB-PC".into(), state, code: code.then(|| "482913".to_string()), confirmed };
+        let code = || Pairing::Code { code: "482913".into() };
+        for dark in [false, true] {
+            for (name, lang, pairing) in [
+                ("pcs-devices", Lang::Zh, None),
+                ("pcs-devices-en", Lang::En, None),
+                ("pair-reaching", Lang::Zh, Some(dialog(Pairing::Reaching, false, false))),
+                ("pair-code", Lang::Zh, Some(dialog(code(), true, false))),
+                ("pair-code-en", Lang::En, Some(dialog(code(), true, false))),
+                ("pair-waiting", Lang::Zh, Some(dialog(Pairing::Waiting, true, true))),
+                ("pair-declined", Lang::Zh, Some(dialog(Pairing::Declined, true, true))),
+                ("pair-busy", Lang::Zh, Some(dialog(Pairing::Busy, false, false))),
+                ("pair-failed-en", Lang::En, Some(dialog(Pairing::Failed { why: "timed out".into() }, true, false))),
+            ] {
+                unsafe {
+                    let _ = SetWindowPos(hwnd, None, 0, 0, (SIZE.0 * scale) as i32, (SIZE.1 * scale) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                with_ui(|ui| {
+                    ui.turn_to(Page::Devices);
+                    pretend_nearby(ui, true);
+                    ui.palette = Palette::new(dark);
+                    ui.dark = dark;
+                    ui.lang = lang;
+                    if let Some(nearby) = ui.nearby.as_mut() {
+                        nearby.paired = vec![paired.clone()];
+                    }
+                    ui.set_open(&phone_card("p1"), false, true);
+                    ui.set_open(&pc_card("KK"), true, true);
+                    // (书房电脑, trusted, can be paired now; LAB-PC is found nearby.)
+                    // (Set as the window takes them while it shows: it is not shown here.)
+                    ui.found = vec![found("LL", "LAB-PC", "Windows", "desktop", true, true), found("EE", "iPad", "iPadOS", "mobile", false, false)];
+                    ui.pairable = vec!["CC".into(), "LL".into()];
+                    // (In English, scrolled down to those trusted and found.)
+                    let down = if name == "pcs-devices-en" { 480.0 } else { 0.0 };
+                    (ui.scroll, ui.scroll_target) = (down, down);
+                    ui.pairing = pairing;
+                });
+                for _ in 0..6 {
+                    with_ui(|ui| ui.draw(Instant::now()));
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
+                let size = ((cw * scale).round() as u32, (ch * scale).round() as u32);
+                let pixels = gfx.draw_offscreen(size, scale, |frame| {
+                    with_ui(|ui| {
+                        fill(frame, ui.palette.window, 0.0, 0.0, cw, ch, 0.0);
+                        ui.paint(frame, Instant::now())
+                    });
+                })
+                .unwrap();
+                let theme = if dark { "dark" } else { "light" };
+                crate::studio::save_png(&out.join(format!("{name}-{theme}.png")), size.0, size.1, &pixels).unwrap();
+                with_ui(|ui| ui.pairing = None);
+            }
         }
     }
 
@@ -9541,7 +10068,7 @@ mod pictures {
         let history = (0..10).map(|i| crate::studio::made_up(&info, now_ms - (10 - i) as f64 * 1000.0, i as u64, 0.4, None)).collect();
         crate::pictured(info, history);
         let gfx = gfx::held().unwrap();
-        let hwnd = make(gfx.clone(), None, None).unwrap();
+        let _window = Made(make(gfx.clone(), None, None).unwrap());
         let area = Rect { x: 0.0, y: 0.0, w: 700.0, h: 900.0 };
         // The panel the preview shows, as large as the AI page shows it with the form `form` chosen, and the dock's
         // size as designed for the sources it docks there.
@@ -9564,9 +10091,6 @@ mod pictures {
         let (card, _) = staged(crate::settings::AiForm::Card);
         let (dock, designed) = staged(crate::settings::AiForm::Dock);
         // (Its window gone first: a test ended with it still up does not end.)
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-        }
         assert!(designed.0 > 0.0 && designed.1 > 0.0);
         // Its dock, shaped as the dock is (however large the preview draws it), not its card.
         assert!((dock.w / dock.h - designed.0 / designed.1).abs() < 0.01, "dock {:?} designed {designed:?}", (dock.w, dock.h));
@@ -9606,7 +10130,8 @@ mod pictures {
             ], crate::settings::ShelfView::Cards);
         }
         let gfx = gfx::held().unwrap();
-        let hwnd = make(gfx.clone(), None, None).unwrap();
+        let window = Made(make(gfx.clone(), None, None).unwrap());
+        let hwnd = window.0;
         let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         let shown = [
@@ -9934,9 +10459,6 @@ mod pictures {
                 });
             }
         }
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-        }
     }
 
     /// How soon the window, shown cloaked to pour out, can be pictured as it is: pictured at once, after a frame of the
@@ -9945,7 +10467,8 @@ mod pictures {
     #[ignore = "makes a window of this session's (cloaked) and writes pictures to look at"]
     fn how_soon_it_is_pictured() {
         use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
-        let (_device, hwnd) = pretended();
+        let device = pretended();
+        let hwnd = device.hwnd();
         let out = std::path::PathBuf::from(format!("{}/target/genie-wait", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         for round in 0..2 {
@@ -9974,9 +10497,6 @@ mod pictures {
                 let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
             }
         }
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-        }
     }
 
     /// Asked for at a page (the overlay's, the workbench's, the reports', the updates'), the window is at it as it is
@@ -9984,18 +10504,12 @@ mod pictures {
     /// not drawn till shown: see `draw`.)
     #[test]
     fn the_settings_are_at_the_page_asked_for_from_their_first_frame() {
-        let (gfx, hwnd) = pretended();
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-        }
+        let mut gfx = pretended();
+        gfx.close();
         for (to, page) in [(To::Overlay, Page::Monitor), (To::Workbench, Page::Workbench), (To::Reports, Page::Reports), (To::Updates, Page::General)] {
-            let hwnd = make(gfx.clone(), None, Some(to)).unwrap();
+            let window = Made(make(gfx.clone(), None, Some(to)).unwrap());
             let at = with_ui(|ui| ui.page).unwrap();
-            // (Closed before what is asserted: a window left open as the test thread ends gives its device back as the
-            // thread's own data goes, under the loader's lock, where the graphics driver may wait for ever.)
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-            }
+            drop(window);
             assert_eq!(at, page);
         }
     }
@@ -10005,8 +10519,7 @@ mod pictures {
     /// it. Opened at from its notification, the window is at the updates, the notice marked.
     #[test]
     fn a_notice_is_shown_till_read() {
-        let (_gfx, hwnd) = pretended();
-        // (The window closed before what failed is told: see `the_settings_are_at_the_page_asked_for_from_their_first_frame`.)
+        let _gfx = pretended();
         let outcome = std::panic::catch_unwind(|| {
             let app = crate::app();
             app.change(|settings| {
@@ -10054,9 +10567,6 @@ mod pictures {
             assert_eq!(targets, vec![Target::NoticeRead]);
         });
         crate::notice::pretend(None);
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-        }
         if let Err(failed) = outcome {
             std::panic::resume_unwind(failed);
         }
@@ -10067,7 +10577,7 @@ mod pictures {
     /// Chinese.
     #[test]
     fn web_search_is_chosen_with_search() {
-        let (gfx, hwnd) = pretended();
+        let gfx = pretended();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let search = format!("{WORKBENCH}search");
             let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
@@ -10112,9 +10622,6 @@ mod pictures {
                 .unwrap();
             }
         }));
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-        }
         if let Err(failed) = outcome {
             std::panic::resume_unwind(failed);
         }
@@ -10125,8 +10632,7 @@ mod pictures {
     /// hand that is none of them is said on the button, none ticked.
     #[test]
     fn the_all_day_hour_is_chosen_from_a_menu() {
-        let (gfx, hwnd) = pretended();
-        // (The window closed before what failed is told: see `the_settings_are_at_the_page_asked_for_from_their_first_frame`.)
+        let gfx = pretended();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let todo = format!("{WORKBENCH}todo");
             with_ui(|ui| {
@@ -10181,9 +10687,6 @@ mod pictures {
             .unwrap();
             assert_eq!(crate::app().settings.lock().unwrap().todo_day_at, "09:00");
         }));
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-        }
         if let Err(failed) = outcome {
             std::panic::resume_unwind(failed);
         }
@@ -10194,7 +10697,7 @@ mod pictures {
     /// chart's, too narrow for one, and the time till the next frame came out below nothing: Glance stopped.
     #[test]
     fn a_workbench_without_charts_sets_no_pace() {
-        let (gfx, hwnd) = pretended();
+        let gfx = pretended();
         let creep = |page: Page| {
             with_ui(|ui| ui.turn_to(page));
             with_ui(|ui| {
@@ -10219,14 +10722,53 @@ mod pictures {
         });
         assert_eq!(creep(Page::Workbench), None);
         assert_eq!(super::creeping(None), Duration::from_millis(250));
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+    }
+
+    /// A window of a test's, destroyed as this goes, however the test went: left open as the test thread ends, it gives
+    /// its device back as the thread's own data goes, under the loader's lock, where the graphics driver may wait for
+    /// ever (the test hung the run instead of failing).
+    struct Made(HWND);
+
+    impl Drop for Made {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+            }
+        }
+    }
+
+    /// What `pretended` made, held while its test runs: the window (see `Made`), going first, then the device, then the
+    /// lock on what tests pretend (Glance pictured, its reports and notices, its settings), so that no test pretends
+    /// otherwise meanwhile.
+    struct Pretended {
+        window: Option<Made>,
+        gfx: gfx::Held,
+        _pretending: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Pretended {
+        /// The window, while it is (see `close`).
+        fn hwnd(&self) -> HWND {
+            self.window.as_ref().expect("the window not closed").0
+        }
+
+        /// The window destroyed now.
+        fn close(&mut self) {
+            self.window = None;
+        }
+    }
+
+    impl std::ops::Deref for Pretended {
+        type Target = Rc<Gfx>;
+        fn deref(&self) -> &Rc<Gfx> {
+            &self.gfx
         }
     }
 
     /// Glance pictured with made-up readings, the settings window made (not shown), and reports sent from here
     /// pretended (see `reports::pretend`), the first carrying pictures taken of that window: the device, the window.
-    fn pretended() -> (gfx::Held, HWND) {
+    fn pretended() -> Pretended {
+        let pretending = crate::pretending();
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
@@ -10237,6 +10779,7 @@ mod pictures {
         crate::reports::pretend(now_ms, &[]);
         let gfx = gfx::held().unwrap();
         let hwnd = make(gfx.clone(), None, None).unwrap();
+        let gfx = Pretended { window: Some(Made(hwnd)), gfx, _pretending: pretending };
         // Pictures taken of the window's pages, as a user takes them of what is wrong.
         let scale = with_ui(|ui| ui.scale).unwrap();
         let mut taken = Vec::new();
@@ -10266,7 +10809,7 @@ mod pictures {
             ui.turn_to(Page::Reports);
             ui.followed = crate::reports::list();
         });
-        (gfx, hwnd)
+        gfx
     }
 
     /// A report's thread as its window draws it (see `ask::thread`), in Chinese and in English, light and dark,
@@ -10275,7 +10818,7 @@ mod pictures {
     #[test]
     #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
     fn draws_a_report_s_thread() {
-        let (gfx, hwnd) = pretended();
+        let gfx = pretended();
         let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         let report = crate::reports::list().into_iter().find(|report| report.id == "KQRH9F").unwrap();
@@ -10292,9 +10835,6 @@ mod pictures {
             let ((w, h), pixels) = super::super::ask::thread::pictured(&gfx, thread_of(lang, &reopened), &thread_talk(lang, false), scale);
             crate::studio::save_png(&out.join(format!("thread-{said}-reopened.png")), w, h, &pixels).unwrap();
         }
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-        }
     }
 
     /// Opens a report's thread (its latest reply and fix not yet read) in its window on this PC's desktop, for `FOR`
@@ -10304,7 +10844,7 @@ mod pictures {
     #[test]
     #[ignore = "puts a window up on this PC's desktop"]
     fn shows_a_report_s_thread() {
-        let (_gfx, hwnd) = pretended();
+        let _gfx = pretended();
         with_ui(|ui| {
             ui.dark = std::env::var("DARK").is_ok();
             if std::env::var("EN").is_ok() {
@@ -10326,9 +10866,6 @@ mod pictures {
             std::thread::sleep(Duration::from_millis(15));
         }
         with_ui(|ui| ui.close_thread());
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-        }
     }
 }
 

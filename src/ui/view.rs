@@ -268,6 +268,13 @@ impl Address {
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum Hit {
     Settings,
+    /// A PC's dot on the bar (see `Pcs`), by its place there: a press shows it.
+    Pc(u8),
+    /// The name of the PC shown on the bar: a press opens the list of them.
+    PcName,
+    /// On a PC's page (see `PcStatus::page`): reaching it again, and turning back to this PC.
+    PcRetry,
+    PcHome,
     /// One of the network's addresses, a press copying it (see `Address`).
     Address(Address),
     Pin,
@@ -457,7 +464,7 @@ impl Hit {
 
     /// Whether a press on it opens a menu (the station's head's buttons, a thing's tags', a tag's).
     pub fn opens_menu(self) -> bool {
-        matches!(self, Hit::StationView | Hit::StationPages | Hit::TagThing(_) | Hit::TagMore(_))
+        matches!(self, Hit::StationView | Hit::StationPages | Hit::TagThing(_) | Hit::TagMore(_) | Hit::PcName)
     }
 
     /// The thing on the station's lane it is a button of, as a press on that finds it (`items`: what is on the station).
@@ -1017,6 +1024,8 @@ pub struct Scene<'a> {
     pub sound_open: bool,
     /// A name written in where it shows on it (see `ui::naming`), as it is now.
     pub naming: Option<&'a naming::NameWritten>,
+    /// The PCs its bar shows, where others are paired with this one (see `Pcs`): none, it shows this PC's alone.
+    pub pcs: Option<&'a Pcs>,
 }
 
 impl Scene<'_> {
@@ -1025,8 +1034,8 @@ impl Scene<'_> {
     /// each is now: what a picture of the readings kept serves again by.
     pub fn hash_drawn(&self, key: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
-        let Scene { info: _, prefs: _, theme: _, history: _, seen: _, pen_ms: _, lang, scrolls, tab, hover, hint, thumbs, pinned, overlay, buttons, newer, settings_lit, music_apart, sound_open, naming } = self;
-        (lang, scrolls.bits(), tab, hover, pinned, overlay, buttons, newer, music_apart, sound_open, naming).hash(key);
+        let Scene { info: _, prefs: _, theme: _, history: _, seen: _, pen_ms: _, lang, scrolls, tab, hover, hint, thumbs, pinned, overlay, buttons, newer, settings_lit, music_apart, sound_open, naming, pcs } = self;
+        (lang, scrolls.bits(), tab, hover, pinned, overlay, buttons, newer, music_apart, sound_open, naming, pcs).hash(key);
         // (The preview's shortcut as it comes in, the settings' button as it grows: each frame of it.)
         hint.map(|(hit, shown, says)| (hit, shown.to_bits(), says)).hash(key);
         settings_lit.map(f32::to_bits).hash(key);
@@ -1036,6 +1045,99 @@ impl Scene<'_> {
 
     fn latest(&self) -> &Sample {
         self.history.last().unwrap()
+    }
+
+    /// Whether it shows a PC paired with this one, not this PC (see `Pcs`): nothing in it acts on either.
+    pub fn remote(&self) -> bool {
+        self.pcs.is_some_and(Pcs::remote)
+    }
+}
+
+/// The PCs a panel's bar shows where others are paired with this one (see `pcs`): each, this one first and the others
+/// in the order they were paired; which of them the panel shows; and how that one is.
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub struct Pcs {
+    pub dots: Vec<PcDot>,
+    pub shown: usize,
+    pub status: PcStatus,
+    /// How tall its page is (DIPs, whole), where it shows one in place of the readings (see `PcStatus::page`): as tall
+    /// as the readings were as it came.
+    pub tall: u32,
+}
+
+/// A PC on the bar: what it is called, and whether it was reached (its dot full; a PC not reached, hollow).
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub struct PcDot {
+    pub name: String,
+    pub reached: bool,
+}
+
+/// How the PC a panel shows is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PcStatus {
+    /// This PC.
+    Here,
+    /// Another, its readings coming.
+    Current,
+    /// Another, its readings come before, shown dimmed till new ones come.
+    Stale,
+    /// Another, its readings stopped coming while it was shown: dimmed, and a red dot by its name.
+    Lost,
+    /// Another not viewed yet: its page says it is being reached.
+    Connecting,
+    /// Another that does not answer: its page says so.
+    Unreached,
+    /// Another that answers but does not let this PC view it.
+    Refused,
+    /// Another where Glance does not run.
+    NotRunning,
+}
+
+impl PcStatus {
+    /// Whether a page saying how it is shows in place of its readings.
+    pub fn page(self) -> bool {
+        matches!(self, PcStatus::Connecting | PcStatus::Unreached | PcStatus::Refused | PcStatus::NotRunning)
+    }
+
+    /// Whether its readings are dimmed: not current.
+    pub fn dim(self) -> bool {
+        matches!(self, PcStatus::Stale | PcStatus::Lost)
+    }
+}
+
+impl Pcs {
+    /// Whether it shows another PC than this one.
+    pub fn remote(&self) -> bool {
+        self.shown != 0
+    }
+
+    /// What the PC shown is called.
+    pub fn name(&self) -> &str {
+        &self.dots[self.shown].name
+    }
+
+    /// The PC the wheel or a swipe turns to from the one shown, `ahead` (to the next) or back: the nearest that way that
+    /// was reached, round past the last to the first; none where none other was.
+    pub fn turned(&self, ahead: bool) -> Option<usize> {
+        let count = self.dots.len();
+        (1..count).map(|step| if ahead { (self.shown + step) % count } else { (self.shown + count - step) % count }).find(|&at| self.dots[at].reached)
+    }
+}
+
+/// The lanes a panel showing another PC shows of it, of those its choices show: its readings alone. (What plays, the
+/// time, the AI tools, the workbench's, the game's (its mode is this PC's) are this PC's own: not shown of another.)
+pub const REMOTE_LANES: [&str; 12] = ["cpu", "memory", "network", "disk", "processes", "storage", "board", "battery", "docker", "devices", "wsl", "system"];
+
+/// The lane of a PC's page (see `PcStatus::page`).
+pub const PC_LANE: &str = "pc";
+
+/// The lanes `scene` shows, in their order: as its choices show them (`lane_ids`); showing another PC, those of them it
+/// has of it (and its GPUs'), or its page alone in place of them.
+pub fn shown_ids(scene: &Scene) -> Vec<String> {
+    match scene.pcs.filter(|pcs| pcs.remote()) {
+        Some(pcs) if pcs.status.page() => vec![PC_LANE.to_string()],
+        Some(_) => lane_ids(scene.prefs).into_iter().filter(|id| REMOTE_LANES.contains(&id.as_str()) || id.starts_with("gpu:")).collect(),
+        None => lane_ids(scene.prefs),
     }
 }
 
@@ -1187,6 +1289,8 @@ enum Block {
     Bench(Bench),
     /// The search box, and the keys that open search from anywhere (none where none are set).
     Search { keys: String },
+    /// A PC's page in place of its readings (see `PcStatus::page`): what it is called, how it is, how tall the page is.
+    PcPage { name: String, status: PcStatus, tall: f32 },
     /// The to-dos (see `todo`), their list in room `tall` high.
     Todo { lane: todo::TodoLane, tall: f32 },
     /// What the AI component shows (see `ai`).
@@ -3285,6 +3389,7 @@ impl Block {
             Block::StuckNote(_) => STUCK_NOTE.1,
             Block::Bench(_) => BENCH,
             Block::Search { .. } => SEARCH_BOX,
+            Block::PcPage { tall, .. } => *tall,
             Block::Todo { lane, tall } => todo::height(lane, *tall),
             Block::Ai(block) => block.height(),
             Block::Folders { rows, divided, .. } => folders::height(rows, *divided),
@@ -3324,6 +3429,7 @@ impl Hash for Block {
             Block::Tabs { tab, count, copies, recent, view } => (tab, count, copies, recent, view).hash(state),
             Block::Bench(what) => what.hash(state),
             Block::Search { keys } => keys.hash(state),
+            Block::PcPage { name, status, tall } => (name, status, tall.to_bits()).hash(state),
             Block::Notes { notes, view, tall } => (notes, view, tall.to_bits()).hash(state),
             Block::Todo { lane, tall } => (lane, tall.to_bits()).hash(state),
             Block::Ai(block) => block.hash(state),
@@ -3579,7 +3685,7 @@ impl Lane {
 /// The lanes of the modules that are on and have something to show, each
 /// showing as much as `detail` says for it.
 pub fn lanes_at(scene: &Scene, detail: impl Fn(&str) -> Detail) -> Vec<Lane> {
-    lane_ids(scene.prefs).into_iter().filter_map(|id| Some(Lane { blocks: lane(scene, &id, detail(&id))?, ink: scene.theme.ink(&id), id })).collect()
+    shown_ids(scene).into_iter().filter_map(|id| Some(Lane { blocks: lane(scene, &id, detail(&id))?, ink: scene.theme.ink(&id), id })).collect()
 }
 
 /// How far below the head a row of the devices' rings starts.
@@ -3811,13 +3917,13 @@ pub fn heights(scene: &Scene) -> Vec<(String, [f32; 3])> {
     let pads = scene.theme.pad_top + scene.theme.pad_bottom;
     let height = |id: &str, detail: Detail| lane(scene, id, detail).map(|blocks| pads + blocks.iter().map(Block::height).sum::<f32>());
     let told = |id: &str| lane(scene, id, Detail::Full).map(|blocks| pads + blocks.iter().map(Block::told_height).sum::<f32>());
-    lane_ids(scene.prefs).into_iter().filter_map(|id| Some(([height(&id, Detail::Full)?, height(&id, Detail::Compact)?, told(&id)?], id))).map(|(heights, id)| (id, heights)).collect()
+    shown_ids(scene).into_iter().filter_map(|id| Some(([height(&id, Detail::Full)?, height(&id, Detail::Compact)?, told(&id)?], id))).map(|(heights, id)| (id, heights)).collect()
 }
 
 /// How much shorter than designed each lane of `heights` may be drawn (its list at its foot given way to
 /// `LIST_LEAST`; none for a lane with no list at its foot), in the same order (see `Layout::giving`).
 pub fn gives(scene: &Scene) -> Vec<f32> {
-    lane_ids(scene.prefs)
+    shown_ids(scene)
         .into_iter()
         .filter_map(|id| {
             let blocks = lane(scene, &id, Detail::Full)?;
@@ -3907,6 +4013,11 @@ pub fn board_sensor(name: &str, group: &str, lang: Lang) -> String {
 /// The blocks of module `id`'s lane: all of it, or (`Compact`) none of the
 /// rows below its figure and chart.
 fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
+    // (A PC's page has no readings of it to draw from.)
+    if id == PC_LANE {
+        let pcs = scene.pcs.filter(|pcs| pcs.remote() && pcs.status.page())?;
+        return Some(vec![Block::PcPage { name: pcs.name().to_string(), status: pcs.status, tall: (pcs.tall as f32).max(PC_PAGE_LEAST) }]);
+    }
     let (s, prefs, lang, info) = (scene.latest(), scene.prefs, scene.lang, scene.info);
     let hot_load = super::prefs::HOT_LOAD;
     let hot_temp = prefs.hot_temp;
@@ -4264,11 +4375,12 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
         "storage" => {
             // The drives switched on (see `Prefs::shows`), and the folders told of; neither, no lane.
             let drives: Vec<&String> = scene.seen.volumes.iter().filter(|name| on(&format!("volumes:{name}"))).collect();
-            let rows = folders::rows(lang);
+            // (The folders told of are this PC's: not shown of another.)
+            let rows = if scene.remote() { Vec::new() } else { folders::rows(lang) };
             if drives.is_empty() && rows.is_empty() {
                 return None;
             }
-            let over = crate::station::run::shown().folders_over;
+            let over = !scene.remote() && crate::station::run::shown().folders_over;
             let aside = if over { folders::dropping(lang) } else { String::new() };
             let mut blocks = vec![head(lang.pick("存储", "Storage"), "", aside, false)];
             let divided = !drives.is_empty();
@@ -5203,6 +5315,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             Block::StuckNote(_) => "stuck",
             Block::Bench(_) => "bench",
             Block::Search { .. } => "search",
+            Block::PcPage { .. } => "pc",
             Block::Todo { .. } => "todo",
             Block::Ai(_) => "ai",
             Block::Folders { .. } => "folders",
@@ -5648,6 +5761,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 paint_bench(frame, scene, ink, room, area, what, Shape::of((room.2, room.3)), hits);
             }
             (Block::Search { keys }, Pass::Content) => paint_search(frame, scene, area, keys, hits),
+            (Block::PcPage { name, status, .. }, Pass::Content) => paint_pc_page(frame, scene, area, name, *status, hits),
             (Block::Notes { notes, view, tall }, Pass::Content) => {
                 paint_notes(frame, scene, (left, y + SHELF_GAP, width), notes, *view, *tall + spare, hits);
             }
@@ -7561,13 +7675,169 @@ fn paint_bar(frame: &dyn Canvas, scene: &Scene, layout: &Layout, hits: &mut Vec<
     }
     let label = if scene.lang == Lang::Zh { format!("已开机 {uptime}") } else { format!("Up {uptime}") };
     let start = bar.x + theme.bar_pad.0;
-    frame.text(&label, theme.small, theme.text2, start, frame.line_in(theme.small, bar.y, bar.h), game - 8.0 - start, Align::Start);
+    // Another PC shown: the game mode and the overlay are this PC's, their buttons not shown.
+    let buttons: &[(f32, Hit)] = if scene.remote() { &[(pin, Hit::Pin), (settings, Hit::Settings)] } else { &[(game, Hit::Game), (overlay, Hit::Overlay), (pin, Hit::Pin), (settings, Hit::Settings)] };
+    // (What the bar's middle holds keeps to the left of where this PC's buttons begin, all four of them, another PC shown
+    // too: it stays where it was as the panel turns from one PC to another.)
+    let end = game - 8.0;
+    match scene.pcs {
+        // PCs paired: their dots and the name of the one shown in the middle, the uptime at the left where it fits
+        // whole beside them (a narrow panel folds it away first; a PC's page has none to say).
+        // (Each thing on it a part of its own: as the panel turns from one PC to another the dots slide, the names take
+        // turns and the buttons only this PC has go, the rest staying as they are.)
+        Some(pcs) => {
+            let from = paint_pcs(frame, scene, pcs, bar, (start, end), hits);
+            let label_w = frame.measure(&label, theme.small);
+            if !pcs.status.page() && start + label_w + PCS_GAP <= from {
+                frame.key("bar/uptime");
+                frame.text(&label, theme.small, theme.text2, start, frame.line_in(theme.small, bar.y, bar.h), label_w + 1.0, Align::Start);
+            }
+        }
+        None => frame.text(&label, theme.small, theme.text2, start, frame.line_in(theme.small, bar.y, bar.h), end - start, Align::Start),
+    }
     // The overlay's: a window with a trace in it, lit while it is on.
     // And the game button before it, lit while a game shows (found, or asked for by hand), as a widget's is.
-    for (left, hit) in [(game, Hit::Game), (overlay, Hit::Overlay), (pin, Hit::Pin), (settings, Hit::Settings)] {
+    for &(left, hit) in buttons {
+        if scene.pcs.is_some() {
+            frame.key(match hit {
+                Hit::Game => "bar/game",
+                Hit::Overlay => "bar/overlay",
+                Hit::Pin => "bar/pin",
+                _ => "bar/settings",
+            });
+        }
         hits.push(panel_button(frame, scene, hit, left, top));
     }
     frame.key("");
+}
+
+/// The parts of the bar its PCs' dots and the name of the one shown are (see `paint_bar`): the bar's own all begin
+/// with `bar`.
+pub const PC_DOTS: &str = "bar/dots";
+pub const PC_NAME: &str = "bar/name";
+
+/// A PC's dot on the bar across, the shown one's length, the gap between them, and the room between them all and the
+/// uptime (DIPs).
+const PC_DOT: f32 = 6.0;
+const PC_DOT_SHOWN: f32 = 16.0;
+const PC_DOT_GAP: f32 = 6.0;
+const PCS_GAP: f32 = 12.0;
+/// The widest the name of the PC shown is written (DIPs): a longer one shortened.
+const PC_NAME_MOST: f32 = 140.0;
+/// The least a PC's page is tall (DIPs): what it says, and its buttons.
+const PC_PAGE_LEAST: f32 = 150.0;
+/// The chevron after the name of the PC shown, and the room before it (DIPs).
+const CHEVRON: f32 = 12.0;
+const CHEVRON_GAP: f32 = 4.0;
+/// A button on a PC's page: how tall, and how much wider than its words (DIPs).
+const PC_BUTTON: f32 = 30.0;
+const PC_BUTTON_PAD: f32 = 32.0;
+
+/// The PCs of `pcs` on the bar, in the middle of `bar` and within `room` (its left and right): a dot for each (the one
+/// shown long, one not reached hollow), each pressed to show its PC; and the name of the one shown, with a chevron
+/// (pressed, the list of them opens), and a red dot after it where its readings stopped coming. Where the dots begin.
+fn paint_pcs(frame: &dyn Canvas, scene: &Scene, pcs: &Pcs, bar: Rect, (left, right): (f32, f32), hits: &mut Vec<HitBox>) -> f32 {
+    let theme = scene.theme;
+    let font = theme.small;
+    let count = pcs.dots.len();
+    let dots_w = count.saturating_sub(1) as f32 * (PC_DOT + PC_DOT_GAP) + PC_DOT_SHOWN;
+    let lost = pcs.status == PcStatus::Lost;
+    let after = CHEVRON_GAP + CHEVRON + if lost { CHEVRON_GAP + PC_DOT } else { 0.0 };
+    // (Room for the longest name of them and the red dot, whichever PC is shown and however it is: the dots stay where
+    // they are as the panel turns from one PC to another, the name written after them.)
+    let after_most = CHEVRON_GAP + CHEVRON + CHEVRON_GAP + PC_DOT;
+    let room = (right - left - dots_w - PC_DOT_GAP * 2.0 - after_most).max(0.0).min(PC_NAME_MOST);
+    let name = fitted(frame, pcs.name(), font, room);
+    let name_w = frame.measure(&name, font);
+    let names_w = pcs.dots.iter().map(|dot| frame.measure(&fitted(frame, &dot.name, font, room), font)).fold(0.0, f32::max);
+    let whole = dots_w + PC_DOT_GAP * 2.0 + names_w + after_most;
+    // (In the middle of the bar; nearer its start where the buttons would be reached.)
+    let from = (bar.x + (bar.w - whole) / 2.0).min(right - whole).max(left);
+    let middle = bar.y + bar.h / 2.0;
+    let mut x = from;
+    frame.key(PC_DOTS);
+    for (at, dot) in pcs.dots.iter().enumerate() {
+        let shown = at == pcs.shown;
+        let wide = if shown { PC_DOT_SHOWN } else { PC_DOT };
+        let hit = Hit::Pc(at as u8);
+        let lit = scene.hover == Some(hit);
+        let ink = if shown || lit { theme.text } else { theme.text3 };
+        if dot.reached || shown {
+            frame.fill_rounded(ink, x, middle - PC_DOT / 2.0, wide, PC_DOT, PC_DOT / 2.0);
+        } else {
+            frame.stroke_rounded(Fill::Solid(ink), x + 0.6, middle - PC_DOT / 2.0 + 0.6, wide - 1.2, PC_DOT - 1.2, PC_DOT / 2.0, 1.2);
+        }
+        // (Pressed a little round it: a dot alone is too small to find.)
+        hits.push((x - PC_DOT_GAP / 2.0, bar.y, wide + PC_DOT_GAP, bar.h, hit));
+        x += wide + PC_DOT_GAP;
+    }
+    let name_x = from + dots_w + PC_DOT_GAP * 2.0;
+    let named_w = name_w + after;
+    let lit = scene.hover == Some(Hit::PcName);
+    let plate = BUTTON.min(bar.h);
+    frame.key(PC_NAME);
+    if lit {
+        frame.fill_rounded(theme.hover, name_x - PC_DOT_GAP, middle - plate / 2.0, named_w + 2.0 * PC_DOT_GAP, plate, theme.control_radius.min(plate / 2.0));
+    }
+    frame.text(&name, font, theme.text, name_x, frame.line_in(font, bar.y, bar.h), name_w + 1.0, Align::Start);
+    frame.icon(Icon::ChevronDown, Point { x: name_x + name_w + CHEVRON_GAP + CHEVRON / 2.0, y: middle }, CHEVRON, if lit { theme.text } else { theme.text2 });
+    if lost {
+        frame.key("bar/lost");
+        frame.fill_circle(theme.signal, Point { x: name_x + name_w + CHEVRON_GAP + CHEVRON + CHEVRON_GAP + PC_DOT / 2.0, y: middle }, PC_DOT / 2.0);
+    }
+    hits.push((name_x - PC_DOT_GAP, middle - plate / 2.0, named_w + 2.0 * PC_DOT_GAP, plate, Hit::PcName));
+    from
+}
+
+/// A PC's page, in the lane `area`: its mark, what keeps it from showing its readings (or that it is being reached),
+/// and (but while it is being reached) Retry and View this PC.
+fn paint_pc_page(frame: &dyn Canvas, scene: &Scene, area: Rect, name: &str, status: PcStatus, hits: &mut Vec<HitBox>) {
+    let (theme, lang) = (scene.theme, scene.lang);
+    let said = match (status, lang) {
+        (PcStatus::Connecting, Lang::Zh) => format!("正在连接 {name}"),
+        (PcStatus::Connecting, Lang::En) => format!("Connecting to {name}"),
+        (PcStatus::Unreached, Lang::Zh) => format!("无法连接 {name}"),
+        (PcStatus::Unreached, Lang::En) => format!("Can't reach {name}"),
+        (PcStatus::Refused, Lang::Zh) => format!("{name} 不允许本机查看"),
+        (PcStatus::Refused, Lang::En) => format!("{name} doesn't allow this PC to view it"),
+        (PcStatus::NotRunning, Lang::Zh) => format!("{name} 上的 Glance 未运行"),
+        (PcStatus::NotRunning, Lang::En) => format!("Glance isn't running on {name}"),
+        _ => return,
+    };
+    let answers = status != PcStatus::Connecting;
+    let (mark, gap) = (32.0, 14.0);
+    let line = theme.body.size * 1.5;
+    let whole = mark + gap + line + if answers { gap + 4.0 + PC_BUTTON } else { 0.0 };
+    let (inner_x, inner_w) = (area.x + theme.pad_x, area.w - 2.0 * theme.pad_x);
+    let centre = inner_x + inner_w / 2.0;
+    let mut y = area.y + (area.h - whole) / 2.0;
+    frame.icon(Icon::Monitor, Point { x: centre, y: y + mark / 2.0 }, mark, theme.text3);
+    y += mark + gap;
+    let said = fitted(frame, &said, theme.body, inner_w);
+    let said_w = frame.measure(&said, theme.body);
+    frame.text(&said, theme.body, theme.text, centre - said_w / 2.0, frame.line_in(theme.body, y, line), said_w + 1.0, Align::Start);
+    y += line + gap + 4.0;
+    if !answers {
+        return;
+    }
+    let font = theme.small;
+    let buttons = [(Hit::PcRetry, lang.pick("重试", "Retry")), (Hit::PcHome, lang.pick("查看本机", "View this PC"))];
+    let widths = buttons.map(|(_, said)| frame.measure(said, font) + PC_BUTTON_PAD);
+    let mut x = centre - (widths[0] + widths[1] + 8.0) / 2.0;
+    let accent = super::theme::accent(theme.dark);
+    let round = theme.control_radius.max(6.0);
+    for ((hit, said), wide) in buttons.into_iter().zip(widths) {
+        let lit = scene.hover == Some(hit);
+        let (ground, words) = if hit == Hit::PcRetry { (accent, ink_on(accent)) } else { (theme.track, theme.text) };
+        frame.fill_rounded(if lit { ground.alpha(0.82) } else { ground }, x, y, wide, PC_BUTTON, round);
+        if lit && hit == Hit::PcHome {
+            frame.fill_rounded(theme.hover, x, y, wide, PC_BUTTON, round);
+        }
+        let said_w = frame.measure(said, font);
+        frame.text(said, font, words, x + (wide - said_w) / 2.0, frame.line_in(font, y, PC_BUTTON), said_w + 1.0, Align::Start);
+        hits.push((x, y, wide, PC_BUTTON, hit));
+        x += wide + 8.0;
+    }
 }
 
 /// One of the panel's own buttons (the game's, the overlay's, the pin, the settings), as its bar and a rail's foot
@@ -8556,7 +8826,7 @@ otepad.exe", "Notepad"),
                 let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
                 let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
                 let seen = Seen::of(history);
-                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(Hit::App(crate::station::apps::number_of(r"C:\Windows\explorer.exe"))), thumbs: &RESTING, pinned: true, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(Hit::App(crate::station::apps::number_of(r"C:\Windows\explorer.exe"))), thumbs: &RESTING, pinned: true, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                 let lanes = vec![
                     Lane { id: "station".into(), blocks: station_lane(true, Tab::default(), Lang::Zh), ink: theme.ink("station") },
                     Lane { id: "apps".into(), blocks: apps_lane(true, false, &theme, Lang::Zh), ink: theme.ink("apps") },
@@ -8612,7 +8882,7 @@ otepad.exe", "Notepad"),
                     let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
                     let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(Some(4200.0), None, None))]));
                     let seen = Seen::of(history);
-                    let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: history[0].t as f64, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                    let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: history[0].t as f64, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                     let made = |ids: &[&str]| -> Vec<Lane> { ids.iter().filter_map(|id| Some(Lane { id: id.to_string(), blocks: lane(&scene, id, Detail::Full)?, ink: theme.ink(id) })).collect() };
                     let bench = made(&["search", "time", "station", "notes", "apps"]);
                     let readings = made(&["cpu", "memory"]);
@@ -8677,7 +8947,7 @@ otepad.exe", "Notepad"),
                     let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
                     let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(Some(4200.0), None, None))]));
                     let seen = Seen::of(history);
-                    let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: history[0].t as f64, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                    let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: history[0].t as f64, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                     // Each widget: its lanes, its shape, its size, where it is, and how far its notes are turned (pages).
                     type Widget<'a> = (Vec<&'a str>, Shape, (f32, f32), (f32, f32), f32);
                     let mut widgets: Vec<Widget> = Vec::new();
@@ -8761,7 +9031,7 @@ otepad.exe", "Notepad"),
                 let (info, prefs) = (info(), Prefs::default());
                 let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
                 let seen = Seen::of(history);
-                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                 let lanes: Vec<Lane> = [("ai:today", false), ("ai:claude", false), ("ai:codex", false), ("ai:codex", true), ("ai:qwen", true), ("ai:deepseek", false), ("ai:glm", false), ("ai:kimi", false), ("ai:minimax", false)]
                     .into_iter()
                     .map(|(id, open)| Lane { id: id.into(), blocks: ai::lane_of(id, &prefs, Lang::Zh, Some(&usage), now, Some(open)).unwrap(), ink: theme.ink(id) })
@@ -8840,7 +9110,7 @@ otepad.exe", "Notepad"),
                     let info = info();
                     let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
                     let seen = Seen::of(history);
-                    let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                    let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                     let lane_at = |detail: Detail| Lane { id: AI_LANE.into(), blocks: ai::together(&held, Lang::Zh, Some(&usage), now, detail, |source| source == ai::Source::Codex, &theme).unwrap(), ink: theme.ink(AI_LANE) };
                     let full = lane_at(Detail::Full);
                     // (And as a top edge's panel lays it out across, Codex opened.)
@@ -8987,7 +9257,7 @@ otepad.exe", "Notepad"),
         let info = info();
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let lane_at = |detail: Detail, opened: Option<ai::Source>| Lane { id: AI_LANE.into(), blocks: ai::together(&held, Lang::Zh, Some(&usage), now, detail, |source| Some(source) == opened, &theme).unwrap(), ink: theme.ink(AI_LANE) };
         let dock = ai::dock_size(true, 4, true);
         let down = ai::dock_size(false, 4, true);
@@ -9060,7 +9330,7 @@ otepad.exe", "Notepad"),
         let seen = Seen::of(history);
         for skin in [Skin::Glass, Skin::Paper, Skin::Fluent] {
             let theme = Theme::new(skin, false);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let heights = heights(&scene);
             let lanes: Vec<(&str, crate::ui::arrange::Heights)> = heights.iter().map(|(id, height)| (id.as_str(), *height)).collect();
             let ids: Vec<String> = heights.iter().map(|(id, _)| id.clone()).collect();
@@ -9081,7 +9351,7 @@ otepad.exe", "Notepad"),
         let (info, prefs) = (info(), Prefs::default());
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let (usage, now) = (ai::tests::lanes::accounts(), ai::tests::lanes::NOON);
         let held = Prefs::resolve(&serde_json::Value::Null, &[]).holding(crate::settings::Part::Ai);
         let mut blocks: Vec<Block> = ["ai:today", "ai:claude", "ai:codex", "ai:qwen", "ai:deepseek", "ai:glm", "ai:kimi", "ai:minimax"]
@@ -9175,7 +9445,7 @@ otepad.exe", "Notepad"),
         let info = info();
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let hits = paint(&Nothing, &scene, &[across], &layout, Pass::Content);
         let heads: Vec<(f32, f32, f32)> = [ai::Source::Claude, ai::Source::Codex].map(|source| hits.iter().find(|hit| hit.4 == Hit::Ai(source)).map(|hit| (hit.0, hit.1, hit.2)).unwrap()).to_vec();
         let lane = layout.lanes()[0];
@@ -9200,7 +9470,7 @@ otepad.exe", "Notepad"),
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
         let prefs = Prefs::default();
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let slot = |source| ai::Slot { flag: None, faint: false, left: false, source, used: Some(0.4), figure: "40%".into(), label: String::new(), resets: String::new(), windows: Vec::new() };
         let dock = ai::Dock { today: Some("20 万".into()), slots: vec![slot(ai::Source::Claude), slot(ai::Source::Codex)], at_work: vec![ai::Source::Codex], working: 1 };
         let rich = ai::Rich::default();
@@ -9243,7 +9513,7 @@ otepad.exe", "Notepad"),
             let seen = Seen::of(history);
             let shown = ["ai:today", "ai:claude", "ai:codex"].map(|id| serde_json::json!({ "id": id, "on": true }));
             let held = Prefs::resolve(&serde_json::json!({ "ai": shown }), &[]).holding(crate::settings::Part::Ai);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let (usage, now) = (ai::tests::lanes::day(), ai::tests::lanes::NOON);
             let shaped = ai::together(&held, lang, Some(&usage), now, Detail::Shape(Shape::Across), |_| false, &theme).unwrap();
             let [Block::Ai(ai::AiBlock::Shaped { dock, mounted, rich, .. })] = shaped.as_slice() else { panic!("not shaped") };
@@ -9291,7 +9561,7 @@ otepad.exe", "Notepad"),
         let seen = Seen::of(history);
         let shown = ["ai:today", "ai:claude", "ai:codex"].map(|id| serde_json::json!({ "id": id, "on": true }));
         let held = Prefs::resolve(&serde_json::json!({ "ai": shown }), &[]).holding(crate::settings::Part::Ai);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let (usage, now) = (ai::tests::lanes::day(), ai::tests::lanes::NOON);
         let shaped = ai::together(&held, lang, Some(&usage), now, Detail::Shape(Shape::Across), |_| false, &theme).unwrap();
         let [Block::Ai(ai::AiBlock::Shaped { dock, mounted, rich, .. })] = shaped.as_slice() else { panic!("not shaped") };
@@ -9350,7 +9620,7 @@ otepad.exe", "Notepad"),
         let seen = Seen::of(history);
         let shown = ["ai:today", "ai:claude", "ai:codex"].map(|id| serde_json::json!({ "id": id, "on": true }));
         let held = Prefs::resolve(&serde_json::json!({ "ai": shown }), &[]).holding(crate::settings::Part::Ai);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let (usage, now) = (ai::tests::lanes::day(), ai::tests::lanes::NOON);
         let shaped = ai::together(&held, Lang::Zh, Some(&usage), now, Detail::Shape(Shape::Across), |_| false, &theme).unwrap();
         let [Block::Ai(ai::AiBlock::Shaped { dock, mounted, rich, .. })] = shaped.as_slice() else { panic!("not shaped") };
@@ -9428,7 +9698,7 @@ otepad.exe", "Notepad"),
         let seen = Seen::of(history);
         let shown = ["ai:today", "ai:claude", "ai:codex"].map(|id| serde_json::json!({ "id": id, "on": true }));
         let held = Prefs::resolve(&serde_json::json!({ "ai": shown }), &[]).holding(crate::settings::Part::Ai);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let (usage, now) = (ai::tests::lanes::day(), ai::tests::lanes::NOON);
         let shaped = ai::together(&held, Lang::Zh, Some(&usage), now, Detail::Shape(Shape::Least), |_| false, &theme).unwrap();
         let [Block::Ai(ai::AiBlock::Shaped { dock, mounted, rich, .. })] = shaped.as_slice() else { panic!("not shaped") };
@@ -9577,7 +9847,7 @@ otepad.exe", "Notepad"),
         assert_eq!(dock.slots.len(), 3);
         let titles: Vec<String> = dock.slots.iter().map(|slot| slot.source.name(Lang::Zh).to_string()).collect();
         let drawn = |size: (f32, f32), scrolls: Scrolls| {
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let said = Said::default();
             let mut hits = Vec::new();
             ai::paint_shaped(&said, &scene, theme.ink(AI_LANE), (dock, mounted, rich), (0.0, 0.0, size.0, size.1), &mut hits);
@@ -9672,7 +9942,7 @@ otepad.exe", "Notepad"),
         let shaped = ai::together(&held, Lang::Zh, Some(&usage), now, Detail::Shape(Shape::Least), |_| false, &theme).unwrap();
         let [Block::Ai(ai::AiBlock::Shaped { dock, mounted, rich, .. })] = shaped.as_slice() else { panic!("not shaped") };
         assert_eq!(dock.slots.len(), 3);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         // What it draws: its texts, how many sources' rings, and whether it is turned through.
         let drawn = |(w, h): (f32, f32)| {
             let said = Said::default();
@@ -9735,7 +10005,7 @@ otepad.exe", "Notepad"),
         let (usage, now) = (ai::tests::lanes::day(), ai::tests::lanes::NOON);
         let shaped = ai::together(&held, Lang::Zh, Some(&usage), now, Detail::Shape(Shape::Least), |_| false, &theme).unwrap();
         let [Block::Ai(ai::AiBlock::Shaped { dock, mounted, rich, .. })] = shaped.as_slice() else { panic!("not shaped") };
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         // The heads of its parts (today's, then each source's by name) where they are drawn, and everything drawn.
         let heads = ["AI 用量".to_string()].into_iter().chain(dock.slots.iter().map(|slot| slot.source.name(Lang::Zh).to_string())).collect::<Vec<String>>();
         let drawn = |(w, h): (f32, f32)| {
@@ -9798,7 +10068,7 @@ otepad.exe", "Notepad"),
         // (Drawn under its keys, "ai:today", and as its figure where none of the sources' is the same.)
         let today_in = |keys: &[String]| keys.iter().any(|key| key.starts_with("ai:today"));
         assert!(!dock.slots.iter().any(|slot| slot.figure == figure));
-        let scene = |prefs, scrolls| Scene { music_apart: false, hint: None, info: &info, prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = |prefs, scrolls| Scene { music_apart: false, hint: None, info: &info, prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         // Its docks, each as large as it is sized for: one spot fewer, no "Today" among them.
         for across in [true, false] {
             let room = ai::dock_size(across, dock.slots.len(), false);
@@ -9861,7 +10131,7 @@ otepad.exe", "Notepad"),
                 for slot in &mut dock.slots {
                     slot.label = lang.pick("每周剩余", "Weekly left").into();
                 }
-                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &held, theme: &theme, lang, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                 for w in (60..=420).step_by(20) {
                     for h in (40..=320).step_by(20) {
                         let (w, h) = (w as f32, h as f32);
@@ -10041,7 +10311,7 @@ otepad.exe", "Notepad"),
             let shown = ["ai:claude", "ai:codex"].map(|id| serde_json::json!({ "id": id, "on": true }));
             Prefs::resolve(&serde_json::json!({ "ai": shown, "aiLeft": left }), &[]).holding(crate::settings::Part::Ai)
         };
-        let scene = |prefs| Scene { music_apart: false, hint: None, info: &info, prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = |prefs| Scene { music_apart: false, hint: None, info: &info, prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         // Codex's windows: five hours 62% used, 0.6 of it gone by; a week 95% used; a day started again, none used.
         let windows = |prefs: &Prefs| match ai::lane_of("ai:codex", prefs, Lang::Zh, Some(&usage), now, Some(false)).unwrap().as_slice() {
             [_, Block::Ai(block @ ai::AiBlock::Windows(windows))] => (block.clone(), windows.clone()),
@@ -10093,7 +10363,7 @@ otepad.exe", "Notepad"),
         let (info, prefs) = (info(), Prefs::default());
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let slot = |source| ai::Slot { flag: None, faint: false, left: false, source, used: Some(0.4), figure: "40%".into(), label: String::new(), resets: String::new(), windows: Vec::new() };
         let dock = ai::Dock { today: Some("20 万".into()), slots: vec![slot(ai::Source::Claude), slot(ai::Source::Codex)], at_work: vec![ai::Source::Codex], working: 1 };
         let spots = |hits: Vec<HitBox>| hits.into_iter().map(|(x, y, w, h, hit)| (hit, (x, y, w, h))).collect::<Vec<_>>();
@@ -10133,7 +10403,7 @@ otepad.exe", "Notepad"),
             let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["time".to_string()]));
             let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
             let seen = Seen::of(history);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let lane = Lane { id: "time".into(), blocks: vec![Block::Sound { level: 100, muted: false, output: None, open: false }, Block::Progress { at: 225, length: 225, seekable: true }], ink: theme.ink("time") };
             let (w, h) = (COLUMN_WIDTH, lane.height(&theme) + 16.0);
             let pixels = gfx.draw_offscreen(((w * 2.0) as u32, (h * 2.0) as u32), 2.0, |frame| {
@@ -10174,7 +10444,7 @@ otepad.exe", "Notepad"),
         let prefs = Prefs::resolve(&serde_json::Value::Null, &["disk".to_string()]);
         for skin in [Skin::Paper, Skin::Fluent, Skin::Glass] {
             let theme = Theme::new(skin, true);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let lane = Lane { id: "disk".into(), blocks: lane(&scene, "disk", Detail::Full).unwrap(), ink: theme.ink("disk") };
             for w in [COLUMN_WIDTH, 300.0] {
                 let h = lane.height(&theme) + 16.0;
@@ -10217,7 +10487,7 @@ otepad.exe", "Notepad"),
         let seen = Seen::of(history);
         let prefs = Prefs::resolve(&serde_json::Value::Null, &["devices".to_string(), "memory".to_string()]);
         let theme = Theme::new(Skin::Glass, false);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         // A device's row as a drafted form draws it from (`left`, `top`), `width` across: its icon and name where a
         // label goes, then a bar of its charge and its figure at the end ("bars", as a drive's row in Storage), or its
         // figure where a value goes ("facts", as a module's facts). Low, the signal colour, charging, a bolt.
@@ -10338,7 +10608,7 @@ otepad.exe", "Notepad"),
         prefs.set_item("network", "address", true);
         prefs.set_item("network", "gateway", true);
         let theme = Theme::new(Skin::Glass, true);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let start = std::time::Instant::now();
         Address::Gateway.noted_copied(start);
         for ms in [0u64, 40, 80, 120, 160, 200, 240, 1000, 1300, 1380, 1440, 1500] {
@@ -10398,7 +10668,7 @@ otepad.exe", "Notepad"),
             let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
             let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
             let seen = Seen::of(history);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(Hit::Note(crate::notes::number_of("c.md"))), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(Hit::Note(crate::notes::number_of("c.md"))), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             for (column, view) in views.iter().enumerate() {
                 let mut blocks = notes_lane(true, Lang::Zh);
                 if let Some(Block::Notes { view: shown, .. }) = blocks.last_mut() {
@@ -10511,7 +10781,7 @@ otepad.exe", "Notepad"),
                     };
                     // (What is under the pointer with the preview's shortcut said on it, as after a rest there.)
                     let hint = hover.map(|hit| (hit, 1.0, "Ctrl+Q"));
-                    let scene = Scene { music_apart: false, hint, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                    let scene = Scene { music_apart: false, hint, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                     let lane = Lane { id: "station".into(), blocks: station_lane(true, tab, Lang::Zh), ink: theme.ink("station") };
                     let area = Rect { x, y, w: lane_w, h: lane.height(&theme) };
                     paint_lane(frame, &scene, &lane, area, (0.0, 0.0), Pass::Content, &mut Vec::new());
@@ -10592,7 +10862,7 @@ otepad.exe", "Notepad"),
                     let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
                     let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
                     let seen = Seen::of(history);
-                    let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: hovered(column), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                    let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: hovered(column), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                     let lane = Lane { id: "station".into(), blocks: station_lane(true, Tab::default(), Lang::Zh), ink: theme.ink("station") };
                     let area = Rect { x, y, w: lane_w, h: lane.height(&theme) };
                     paint_lane(frame, &scene, &lane, area, (0.0, 0.0), Pass::Content, &mut Vec::new());
@@ -10651,7 +10921,7 @@ otepad.exe", "Notepad"),
         prefs.set_item("network", "address", true);
         prefs.set_item("network", "gateway", true);
         let facts = |history: &'static [Arc<Sample>], seen: &Seen| {
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let blocks = lane(&scene, "network", Detail::Full).unwrap();
             blocks.into_iter().find_map(|block| if let Block::Facts { rows, presses, .. } = block { Some((rows.into_iter().map(|(name, value, _)| format!("{name}: {value}")).collect::<Vec<_>>(), presses)) } else { None }).unwrap()
         };
@@ -10703,7 +10973,7 @@ otepad.exe", "Notepad"),
             for name in off {
                 prefs.set_item("disk", name, false);
             }
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let blocks = lane(&scene, "disk", Detail::Full).unwrap();
             let rows = blocks.into_iter().find_map(|block| if let Block::Columns { rows, .. } = block { Some(rows) } else { None }).unwrap();
             // Each row's cells, by column: "" for an empty one.
@@ -10768,7 +11038,7 @@ otepad.exe", "Notepad"),
             crate::folders::pretend(folders.to_vec());
             let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["storage".to_string()]));
             let seen = Seen::of(history);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let lane = Lane { id: "storage".into(), blocks: lane(&scene, "storage", Detail::Full)?, ink: theme.ink("storage") };
             let (width, tall) = (COLUMN_WIDTH, lane.height(&theme));
             let mut hits = Vec::new();
@@ -10854,7 +11124,7 @@ otepad.exe", "Notepad"),
                         crate::station::run::pretend_folders_over(*over);
                         let seen = Seen::of(history);
                         let hover = hover.map(|at| Hit::Folder(crate::folders::number_of(&told[at].path)));
-                        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                         let Some(blocks) = lane(&scene, "storage", Detail::Full) else { continue };
                         let lane = Lane { id: "storage".into(), blocks, ink: theme.ink("storage") };
                         let tall = lane.height(&theme);
@@ -10864,7 +11134,7 @@ otepad.exe", "Notepad"),
                     // Its cards: over a week, and since less; not there.
                     crate::folders::pretend(folders());
                     let seen = Seen::of(history);
-                    let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                    let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                     let mut top = y;
                     for (at, x) in [(2, 4.0), (5, 4.0), (1, 5.0)] {
                         let x = x * (lane_w + 36.0) + 24.0;
@@ -10989,7 +11259,7 @@ otepad.exe", "Notepad"),
                         let mut scrolls = Scrolls::default();
                         scrolls.set(List::Choices, *across);
                         frame.fill_rounded(ground, x, y, lane_w, lane_h, theme.radius);
-                        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls, tab: *tab, hover: *hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls, tab: *tab, hover: *hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                         let lane = Lane { id: "station".into(), blocks: station_lane(true, *tab, Lang::Zh), ink: theme.ink("station") };
                         frame.clip(x, y, lane_w, lane_h);
                         paint_lane(frame, &scene, &lane, Rect { x, y, w: lane_w, h: lane.height(&theme) }, (0.0, 0.0), Pass::Content, &mut Vec::new());
@@ -11070,7 +11340,7 @@ otepad.exe", "Notepad"),
         use crate::station::{recent::{Entry, Key}, shelf::{Item, What}, Thing};
         let (info, prefs, theme, history) = (info(), Prefs::resolve(&serde_json::Value::Null, &[]), Theme::new(Skin::Glass, true), [Arc::new(sample(None, None, None))]);
         let seen = Seen::of(&history);
-        let scene = |hover| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = |hover| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let items = |copied: bool| [1, 2, 3].map(|id: u64| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned: id == 1, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 });
         let entry = |file: u128| Entry::File(Key { drive: 'C', file });
         let folder = crate::station::folder::Folder::own();
@@ -11121,7 +11391,7 @@ otepad.exe", "Notepad"),
         use crate::station::{recent::{Entry, Key}, shelf::{Item, What}};
         let (info, prefs, theme, history) = (info(), Prefs::resolve(&serde_json::Value::Null, &[]), Theme::new(Skin::Glass, true), [Arc::new(sample(None, None, None))]);
         let seen = Seen::of(&history);
-        let scene = |hover: Hit| Scene { music_apart: false, hint: Some((hover, 1.0, "Ctrl+Q")), info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(hover), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = |hover: Hit| Scene { music_apart: false, hint: Some((hover, 1.0, "Ctrl+Q")), info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(hover), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let items = |copied: bool| [1, 2, 3].map(|id: u64| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 });
         let entry = |file: u128| Entry::File(Key { drive: 'C', file });
         let folder = crate::station::folder::Folder::own();
@@ -11186,7 +11456,7 @@ otepad.exe", "Notepad"),
             for shows in shapes(page) {
                 for refused in [false, true] {
                     let written = NameWritten { of, text: "新名字.txt".encode_utf16().collect(), caret: 3, anchor: 0, caret_on: true, said: refused.then(|| "此位置已有同名的项目".to_string()) };
-                    let scene = Scene { music_apart: false, hint: Some((hit, 1.0, "Ctrl+Q")), info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: page, hover: Some(hit), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&written) };
+                    let scene = Scene { music_apart: false, hint: Some((hit, 1.0, "Ctrl+Q")), info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: page, hover: Some(hit), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&written), pcs: None };
                     let (said, mut hits) = (Said::default(), Vec::new());
                     let held = items(page == Tab::Copies(Default::default()));
                     let tiles: Vec<Tile> = held.iter().map(|item| Tile::of(item, &[], &folder, Lang::Zh, 0)).collect();
@@ -11234,7 +11504,7 @@ otepad.exe", "Notepad"),
         let page = LanePage::of(tab, Groups::default(), ShelfView::List, &shown, &[], Lang::Zh);
         let drawn = |text: &str| {
             let written = NameWritten { of: Named::Tag(1), text: text.encode_utf16().collect(), caret: 0, anchor: 0, caret_on: true, said: None };
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&written) };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&written), pcs: None };
             let (said, mut hits) = (Said::default(), Vec::new());
             paint_choices(&said, &scene, (0.0, 0.0, 324.0), &page, &mut hits);
             let texts: Vec<String> = said.3.borrow().iter().map(|(text, ..)| text.clone()).collect();
@@ -11255,7 +11525,7 @@ otepad.exe", "Notepad"),
         // (On the choice's own ground: no field's ground under the words, over the choice's.)
         use crate::ui::morph::{Op, Recorder};
         let written = NameWritten { of: Named::Tag(1), text: "工作".encode_utf16().collect(), caret: 0, anchor: 2, caret_on: true, said: None };
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&written) };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&written), pcs: None };
         let recorder = Recorder::new(&Nothing, 1.0, (0.0, 0.0));
         paint_choices(&recorder, &scene, (0.0, 0.0, 324.0), &page, &mut Vec::new());
         let ops: Vec<Op> = recorder.parts().into_iter().flat_map(|part| part.ops).collect();
@@ -11273,7 +11543,7 @@ otepad.exe", "Notepad"),
         let apps = vec![("记事本".to_string(), "shell:notepad-for-naming".to_string()), ("文档".to_string(), "shell:documents-for-naming".to_string())];
         let number = crate::station::apps::number_of(&apps[0].1);
         let written = NameWritten { of: Named::App(number), text: "笔记".encode_utf16().collect(), caret: 2, anchor: 0, caret_on: true, said: None };
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&written) };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&written), pcs: None };
         for named in [true, false] {
             let (said, mut hits) = (Said::default(), Vec::new());
             paint_apps(&said, &scene, (0.0, 0.0, 324.0), &apps, apps_tall(1, named), named, false, &mut hits);
@@ -11334,7 +11604,7 @@ otepad.exe", "Notepad"),
         let drawn = |filter: Filter, tags: u32, across: f32| {
             let mut scrolls = Scrolls::default();
             scrolls.set(List::Choices, across);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::Copies(filter), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::Copies(filter), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let items = vec![Item { id: 1, what: What::Text { text: "a".into() }, added_ms: 1, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: (1..=tags).collect(), held: false, freed_ms: 0 }];
             let shown = Shown { items, tags: (1..=tags).map(|id| Tag { id, name: format!("标签名称{id}") }).collect(), ..Default::default() };
             let page = LanePage::of(Tab::Copies(filter), Groups::default(), ShelfView::List, &shown, &[], Lang::Zh);
@@ -11504,7 +11774,7 @@ otepad.exe", "Notepad"),
                         let mut dots = super::super::thumb::Dots::new();
                         dots.mark_chosen(chosen.clone());
                         frame.fill_rounded(ground, x, y, lane_w, lane_h, theme.radius);
-                        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: *tab, hover: *hover, thumbs: &dots, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: *tab, hover: *hover, thumbs: &dots, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                         let lane = Lane { id: "station".into(), blocks: station_lane(true, *tab, Lang::Zh), ink: theme.ink("station") };
                         frame.clip(x, y, lane_w, lane_h);
                         paint_lane(frame, &scene, &lane, Rect { x, y, w: lane_w, h: lane.height(&theme) }, (0.0, 0.0), Pass::Content, &mut Vec::new());
@@ -11515,7 +11785,7 @@ otepad.exe", "Notepad"),
                         let x = (columns.len() + at) as f32 * (lane_w + 24.0) + 12.0;
                         crate::station::run::pretend(items(), *view);
                         let tab = if matches!(together[0], Hit::Copied(_)) { Tab::Copies(Default::default()) } else { Tab::default() };
-                        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                         let lane = Lane { id: "station".into(), blocks: station_lane(true, tab, Lang::Zh), ink: theme.ink("station") };
                         let mut hits = Vec::new();
                         let area = Rect { x: 0.0, y: 0.0, w: lane_w, h: lane.height(&theme) };
@@ -11681,7 +11951,7 @@ otepad.exe", "Notepad"),
         read.threads_ghz = vec![Some(5.0), Some(4.5), Some(5.4), Some(4.2)];
         let history = leak(vec![read]);
         let seen = Box::leak(Box::new(Seen::of(history)));
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let cpu = lane(&scene, "cpu", Detail::Full).unwrap();
         let tags: Vec<&String> = cpu.iter().filter_map(|block| if let Block::Threads(cells) = block { Some(cells.iter().map(|(_, _, tag)| tag)) } else { None }).flatten().collect();
         assert_eq!(tags[2], "Thread 3 · 5.40 GHz · 10%");
@@ -11691,7 +11961,7 @@ otepad.exe", "Notepad"),
     fn shows_each_kind_of_cores_clock() {
         let (info, prefs, theme) = (info(), Prefs::default(), Theme::new(Skin::Paper, false));
         let leak = |history: Vec<Sample>| -> &'static [Arc<Sample>] { Box::leak(history.into_iter().map(Arc::new).collect()) };
-        let scene = |history: &'static [Arc<Sample>]| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = |history: &'static [Arc<Sample>]| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         // Big and little cores: each kind's clock, in place of the one clock.
         let mut hybrid = sample(None, None, None);
         hybrid.kinds_ghz = vec![Some(5.2), None];
@@ -11704,7 +11974,7 @@ otepad.exe", "Notepad"),
     #[test]
     fn keeps_a_reading_in_place_while_it_is_missing() {
         let (info, prefs, theme) = (info(), Prefs::default(), Theme::new(Skin::Paper, false));
-        let scene = |history: &'static [Arc<Sample>]| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = |history: &'static [Arc<Sample>]| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let leak = |history: Vec<Sample>| -> &'static [Arc<Sample>] { Box::leak(history.into_iter().map(Arc::new).collect()) };
         // The GPU's clock, the battery and a fan read a moment ago, and not now.
         let history = leak(vec![sample(Some(1350.0), Some(80), Some(900.0)), sample(None, None, None)]);
@@ -11729,7 +11999,7 @@ otepad.exe", "Notepad"),
     #[test]
     fn a_gpu_asleep_says_so() {
         let (info, prefs, theme) = (info(), Prefs::default(), Theme::new(Skin::Paper, false));
-        let scene = |history: &'static [Arc<Sample>], lang| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = |history: &'static [Arc<Sample>], lang| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let leak = |history: Vec<Sample>| -> &'static [Arc<Sample>] { Box::leak(history.into_iter().map(Arc::new).collect()) };
         let asleep = || {
             let mut read = sample(Some(1350.0), None, None);
@@ -11752,7 +12022,7 @@ otepad.exe", "Notepad"),
     fn tells_readings_apart_by_what_they_are_of() {
         use crate::reading::{CpuSensors, DriveTemperature};
         let (info, prefs, theme) = (info(), Prefs::default(), Theme::new(Skin::Paper, false));
-        let scene = |history: &'static [Arc<Sample>]| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = |history: &'static [Arc<Sample>]| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let leak = |history: Vec<Sample>| -> &'static [Arc<Sample>] { Box::leak(history.into_iter().map(Arc::new).collect()) };
         let with = |ccds: Vec<(usize, f32)>, drives: Vec<(u32, f32)>| {
             let mut s = sample(None, None, None);
@@ -11770,7 +12040,7 @@ otepad.exe", "Notepad"),
         two.drives = vec!["NVMe".into(), "SATA".into()];
         two.drive_ids = vec![0, 1];
         let history = leak(vec![with(Vec::new(), vec![(0, 35.0)])]);
-        let scene_two = Scene { music_apart: false, hint: None, info: &two, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene_two = Scene { music_apart: false, hint: None, info: &two, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let disk = facts(&lane(&scene_two, "disk", Detail::Full).unwrap());
         assert_eq!(&disk[..2], [("NVMe".to_string(), "35 °C".to_string()), ("SATA".to_string(), UNREAD.to_string())]);
         // The first chiplet missed this time: the second's reading stays its own.
@@ -11795,7 +12065,7 @@ otepad.exe", "Notepad"),
         let running = || with(WslSample::Running { distros: Some(vec!["Ubuntu".into()]), cpu: Some(3.0), used: Some(1 << 30), total: Some(1 << 33), gpu: None }, DockerSample::Running { context: "default".into(), containers: Vec::new() });
         let stopped = || with(WslSample::Stopped, DockerSample::Stopped { context: "default".into() });
         let shown = |seen: &'static Seen, history: &'static [Arc<Sample>]| {
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             lanes(&scene).into_iter().map(|lane| lane.id).filter(|id| id == "wsl" || id == "docker").collect::<Vec<_>>()
         };
         let seen_of = |history: &'static [Arc<Sample>]| -> &'static Seen { Box::leak(Box::new(Seen::of(history))) };
@@ -11829,7 +12099,7 @@ otepad.exe", "Notepad"),
             s
         };
         let cpu_fans = |prefs: &Prefs, history: &'static [Arc<Sample>]| {
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             facts(&lane(&scene, "cpu", Detail::Full).unwrap()).into_iter().filter(|(_, value)| value.ends_with("RPM") || value == UNREAD).collect::<Vec<_>>()
         };
         let prefs = Prefs::default();
@@ -11954,7 +12224,7 @@ seven".into()));
         use crate::ui::morph::{Op, Part, Recorder};
         let (info, prefs, theme, history) = (info(), Prefs::resolve(&serde_json::Value::Null, &[]), Theme::new(Skin::Glass, true), [Arc::new(sample(None, None, None))]);
         let seen = Seen::of(&history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let items = |pinned: bool| (1..=4u64).map(|id| Item { id, what: What::Text { text: format!("text {id}") }, added_ms: id, pinned: id == 2 && pinned, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 }).collect::<Vec<_>>();
         let drawn = |pinned: bool| {
             crate::station::run::pretend(items(pinned), ShelfView::Cards);
@@ -12005,7 +12275,7 @@ seven".into()));
             s.devices = devices;
             s
         };
-        let scene = |history: &'static [Arc<Sample>]| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = |history: &'static [Arc<Sample>]| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let drawn = |devices: Vec<DeviceSample>, detail| lane(&scene(leak(vec![with(devices)])), "devices", detail).map(|blocks| blocks.into_iter().find_map(|block| if let Block::Devices { rings, full, .. } = block { Some((rings, full)) } else { None }).unwrap());
         // None connected: no lane.
         assert!(lanes(&scene(leak(vec![with(Vec::new())]))).iter().all(|lane| lane.id != "devices"));
@@ -12105,7 +12375,7 @@ seven".into()));
         let (info, theme) = (info(), Theme::new(Skin::Paper, false));
         let prefs = Prefs::resolve(&serde_json::json!({}), &["devices".to_string()]);
         let history: &'static [Arc<Sample>] = Box::leak(vec![Arc::new(sample(None, None, None))].into_boxed_slice());
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let devices = [device("a", DeviceKind::Headphones, 100, false), device("b", DeviceKind::Keyboard, 42, false), device("c", DeviceKind::Mouse, 40, false), device("d", DeviceKind::Gamepad, 70, false)];
         let recorder = Recorder::new(&Nothing, 1.0, (0.0, 0.0));
         paint_devices(&recorder, &scene, theme.ink("devices"), &devices, Devices::Named(3), (10.0, 0.0, 648.0), &|_| {});
@@ -12431,7 +12701,7 @@ seven".into()));
         let seen = Seen::of(history);
         let drawn = |settings_open: bool| {
             let settings_lit = settings_open.then_some(1.0);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit, sound_open: false, naming: None, pcs: None };
             let icons = Icons(Default::default(), Default::default());
             panel_button(&icons, &scene, Hit::Settings, 0.0, 0.0);
             (icons.0.into_inner(), icons.1.get())
@@ -12450,7 +12720,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["time".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let drawn = |done: f32| {
             let glide = Glide { done, was: "the line before".into() };
             let lane = Lane { id: "time".into(), blocks: vec![Block::Lyric { line: "the line sung".into(), under: String::new(), said: false, glide }], ink: theme.ink("time") };
@@ -12474,7 +12744,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let long = "Bliss_v2.1.1_(Chocapic13_Shaders_edit).zip";
         let saved = |id: u64, name: &str| crate::station::shelf::Item {
             id,
@@ -12598,7 +12868,7 @@ seven".into()));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
         let drawn = |hover: Option<Hit>| {
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let lane = Lane { id: "station".into(), blocks: station_lane(true, tab, Lang::En), ink };
             let recorder = Recorder::new(&Nothing, 1.0, (0.0, 0.0));
             let mut hits = Vec::new();
@@ -12712,7 +12982,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         for view in [ShelfView::List, ShelfView::Cards] {
             let mut hits = Vec::new();
             paint_recent(&Nothing, &scene, theme.ink("station"), (0.0, 0.0, 324.0), &rows, &recent_page(view), STATION_TALL, false, &mut hits);
@@ -12730,7 +13000,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let ink = theme.ink("station");
         let tile = |id: u64| Tile { id, label: format!("{id}"), about: String::new(), face: Face::Link, pinned: false, when: None, tags: Vec::new(), badge: None, part: None, group: Grouped::Alone };
         let first = |hits: &[HitBox], x: f32, y: f32| hits.iter().find(|(hx, hy, w, h, _)| x >= *hx && x < hx + w && y >= *hy && y < hy + h).map(|hit| hit.4);
@@ -12766,7 +13036,7 @@ seven".into()));
         for _ in 0..200 {
             scrolls.ease(1.0, 0.1);
         }
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let ink = theme.ink("station");
         let tile = |id: u64| Tile { id, label: format!("{id}"), about: String::new(), face: Face::Link, pinned: false, when: None, tags: Vec::new(), badge: None, part: None, group: Grouped::Alone };
         let many: Vec<Tile> = (1..=40).map(tile).collect();
@@ -12809,7 +13079,7 @@ seven".into()));
             let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
             let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
             let seen = Seen::of(history);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::Copies(Default::default()), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::Copies(Default::default()), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let (mut wide, mut narrow) = (Vec::new(), Vec::new());
             paint_tabs(&Nothing, &scene, (0.0, 0.0, COLUMN_WIDTH - 2.0 * theme.pad_x), Tab::Copies(Default::default()), 3, true, true, ShelfView::List, &mut wide);
             // (Measured here as so many DIPs a character, narrower than Chinese is: narrower than the least, for that.)
@@ -12833,7 +13103,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let heights: Vec<f32> = heights(&scene).iter().map(|(_, h)| h[0]).collect();
         let designed = Layout::with_columns(heights.clone(), 1, &theme).giving(gives(&scene));
         assert!(designed.least_height() < designed.height());
@@ -12953,7 +13223,7 @@ seven".into()));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
         let theme = Theme::new(Skin::Glass, false);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let apps: Vec<(String, String)> = ["C:/pressed-a.exe", "C:/pressed-b.exe"].iter().map(|target| (target.to_string(), target.to_string())).collect();
         let mut hits = Vec::new();
         paint_apps(&Nothing, &scene, (0.0, 0.0, 300.0), &apps, apps_tall(APP_ROWS, true), true, false, &mut hits);
@@ -13051,7 +13321,7 @@ seven".into()));
             let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
             let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
             let seen = Seen::of(history);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             for held in [&ids[..1], &ids[1..2], &ids[2..3], &ids[3..4], &ids[4..], &ids[..]] {
                 for w in [40.0, 56.0, 80.0, 130.0, 200.0, 420.0] {
                     for h in [40.0, 56.0, 80.0, 130.0, 260.0, 500.0] {
@@ -13086,7 +13356,7 @@ seven".into()));
                 let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
                 let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
                 let seen = Seen::of(history);
-                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                 let lanes: Vec<Lane> = ["station"].iter().filter_map(|id| Some(Lane { id: id.to_string(), blocks: lane(&scene, id, Detail::Full)?, ink: theme.ink(id) })).collect();
                 let heights: Vec<f32> = lanes.iter().map(|lane| lane.height(&theme)).collect();
                 let layout = Layout::with_columns(heights, 1, &theme);
@@ -13097,6 +13367,60 @@ seven".into()));
                 assert_eq!(first, Some(Hit::StationView), "{skin:?} {tab:?}");
             }
         }
+    }
+
+    /// Another PC shown: its readings' lanes alone (its GPUs' with them), none of what only this PC can say; a PC's
+    /// page alone in their place, as tall as it was given, Retry and View this PC on it. The bar shows the PCs' dots
+    /// and the name of the one shown; showing another, without the game's and the overlay's buttons. The wheel turns
+    /// past PCs not reached, round past the last.
+    #[test]
+    fn a_pc_shown_shows_its_readings_alone_and_its_bar_its_pcs() {
+        let _pretending = crate::pretending();
+        let theme = Theme::new(Skin::Fluent, false);
+        let ids = ["cpu", "gpu:0", "memory", "time", "storage", "system"].map(String::from);
+        let (info, mut prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &ids));
+        prefs.modules.iter_mut().for_each(|entry| entry.on = true);
+        let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
+        let seen = Seen::of(history);
+        let dot = |name: &str, reached| PcDot { name: name.into(), reached };
+        let pcs = |shown, status| Pcs { dots: vec![dot("HERE", true), dot("LAB", false), dot("STUDY", true)], shown, status, tall: 240 };
+        let (here, there, page) = (pcs(0, PcStatus::Here), pcs(2, PcStatus::Current), pcs(1, PcStatus::Unreached));
+        let scene = |pcs: Option<&Pcs>| -> Vec<(Vec<String>, Vec<Hit>)> {
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs };
+            let lanes = lanes(&scene);
+            let heights: Vec<f32> = lanes.iter().map(|lane| lane.height(&theme)).collect();
+            let layout = Layout::with_columns(vec![heights.iter().sum::<f32>()], 1, &theme);
+            let hits = paint(&Nothing, &scene, &lanes, &layout, Pass::Content).into_iter().map(|hit| hit.4).collect();
+            vec![(shown_ids(&scene), hits)]
+        };
+        let [(ids_here, hits_here)] = &scene(Some(&here))[..] else { unreachable!() };
+        let [(ids_there, hits_there)] = &scene(Some(&there))[..] else { unreachable!() };
+        let [(ids_page, hits_page)] = &scene(Some(&page))[..] else { unreachable!() };
+        assert_eq!(ids_here, &lane_ids(&prefs));
+        assert_eq!(ids_there, &["cpu", "gpu:0", "memory", "storage", "system"]);
+        assert_eq!(ids_page, &[PC_LANE]);
+        for hits in [hits_here, hits_there, hits_page] {
+            assert!([Hit::Pc(0), Hit::Pc(1), Hit::Pc(2), Hit::PcName, Hit::Pin, Hit::Settings].iter().all(|hit| hits.contains(hit)), "{hits:?}");
+        }
+        assert!(hits_here.contains(&Hit::Game) && hits_here.contains(&Hit::Overlay));
+        assert!(!hits_there.contains(&Hit::Game) && !hits_there.contains(&Hit::Overlay));
+        assert!(hits_page.contains(&Hit::PcRetry) && hits_page.contains(&Hit::PcHome) && !hits_there.contains(&Hit::PcRetry));
+        // (The page as tall as it was given.)
+        let page_scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(&page) };
+        assert_eq!(heights(&page_scene), [(PC_LANE.to_string(), [240.0 + theme.pad_top + theme.pad_bottom; 3])]);
+        // (LAB not reached: passed by, round the end; none other reached, none.)
+        assert_eq!((here.turned(true), here.turned(false), there.turned(true), there.turned(false)), (Some(2), Some(2), Some(0), Some(0)));
+        let alone = Pcs { dots: vec![dot("HERE", true), dot("LAB", false)], ..here.clone() };
+        assert_eq!(alone.turned(true), None);
+        // (The dots where they were whichever PC is shown, in a panel too narrow to have them in the bar's middle
+        // beside this PC's four buttons: another PC's two leave them be.)
+        let narrow = Layout::with_columns(vec![600.0], 1, &theme);
+        let dots_at = |pcs: &Pcs| {
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(pcs) };
+            let lanes = lanes(&scene);
+            paint(&Nothing, &scene, &lanes, &narrow, Pass::Content).into_iter().find(|hit| hit.4 == Hit::Pc(0)).map(|hit| hit.0).unwrap()
+        };
+        assert_eq!(dots_at(&here), dots_at(&there));
     }
 
     /// The panel's rail: a point at each of its places finds that place (what the panel takes one held to go to),
@@ -13115,7 +13439,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["time".to_string(), "apps".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: moving, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: moving, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let lanes: Vec<Lane> = ["time", "apps"].iter().filter_map(|id| Some(Lane { id: id.to_string(), blocks: lane(&scene, id, Detail::Full)?, ink: theme.ink(id) })).collect();
         let heights: Vec<f32> = lanes.iter().map(|lane| lane.height(&theme)).collect();
         let layout = Layout::with_columns(vec![heights[0].max(600.0)], 1, &theme).with_rail(1, RailSide::Start, RAIL_LEAST);
@@ -13140,7 +13464,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["time".to_string(), "apps".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         for named in [false, true] {
             crate::station::apps::pretend_named(named);
             let lanes: Vec<Lane> = ["time", "apps"].iter().filter_map(|id| Some(Lane { id: id.to_string(), blocks: lane(&scene, id, Detail::Full)?, ink: theme.ink(id) })).collect();
@@ -13184,7 +13508,7 @@ seven".into()));
         let items: Vec<Item> = (1..=3).map(|id: u64| Item { id, what: What::Text { text: format!("文字{id}") }, added_ms: id, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 }).collect();
         let tiles: Vec<(Tile, Hit)> = items.iter().map(|item| (Tile::of(item, &[], &folder, Lang::Zh, 0), Hit::Shelf(item.id))).collect();
         let written = NameWritten { of: Named::Item(1), text: "新名字".encode_utf16().collect(), caret: 3, anchor: 0, caret_on: true, said: None };
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(Hit::Shelf(3)), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&written) };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(Hit::Shelf(3)), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&written), pcs: None };
         let bench = Bench::Station { tiles, tab: Tab::default() };
         // (Named under them; named at the foot alone; named nowhere.)
         for (room, shows) in [((300.0, 260.0), "under"), ((120.0, 200.0), "foot"), ((300.0, 70.0), "nowhere")] {
@@ -13215,7 +13539,7 @@ seven".into()));
             assert_eq!(texts.iter().filter(|text| *text == "新名字").count(), usize::from(shows != "nowhere"), "{shows}: {texts:?}");
             // Refused, why said on its picture, under it or at the foot alike. (Said nowhere: Enter seemed to do nothing.)
             let refused = NameWritten { of: Named::Item(1), text: "新名字".encode_utf16().collect(), caret: 3, anchor: 0, caret_on: true, said: Some("此位置已有同名的项目".into()) };
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(Hit::Shelf(3)), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&refused) };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(Hit::Shelf(3)), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&refused), pcs: None };
             let said = Said::default();
             paint_bench(&said, &scene, theme.ink("station"), (0.0, 0.0, room.0, room.1), Rect { x: 0.0, y: 0.0, w: room.0, h: room.1 }, &bench, Shape::of(room), &mut Vec::new());
             let texts: Vec<String> = said.3.borrow().iter().map(|(text, ..)| text.clone()).collect();
@@ -13235,7 +13559,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["time".to_string(), "apps".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let apps = crate::station::apps::named();
         let said_on = |hits: &[HitBox]| apps.iter().map(|(_, target)| named(hits, Hit::App(crate::station::apps::number_of(target)), Lang::En)).collect::<Vec<_>>();
         for named_under in [false, true] {
@@ -13264,7 +13588,7 @@ seven".into()));
         let apps: Vec<(String, String)> = (0..4).map(|at| (format!("{at}"), format!("C:/{at}.exe"))).collect();
         let order: Vec<String> = apps.iter().map(|(_, target)| target.clone()).collect();
         let still: &'static super::super::thumb::Dots<Hit> = Box::leak(Box::new(super::super::thumb::Dots::new()));
-        let scene = |thumbs: &'static super::super::thumb::Dots<Hit>| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = |thumbs: &'static super::super::thumb::Dots<Hit>| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let mut hits = Vec::new();
         paint_apps(&Nothing, &scene(still), (0.0, 0.0, 300.0), &apps, apps_tall(APP_ROWS, true), true, false, &mut hits);
         let at_rest: Vec<(f32, f32)> = (0..4).map(|at| hits.iter().find(|hit| hit.4 == Hit::App(crate::station::apps::number_of(&format!("C:/{at}.exe")))).map(|hit| (hit.0, hit.1)).unwrap()).collect();
@@ -13295,7 +13619,7 @@ seven".into()));
         let apps: Vec<(String, String)> = (0..4).map(|at| (format!("{at}"), format!("C:/{at}.exe"))).collect();
         let order: Vec<String> = apps.iter().map(|(_, target)| target.clone()).collect();
         let still: &'static super::super::thumb::Dots<Hit> = Box::leak(Box::new(super::super::thumb::Dots::new()));
-        let scene = |thumbs: &'static super::super::thumb::Dots<Hit>| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = |thumbs: &'static super::super::thumb::Dots<Hit>| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let room = (0.0, 0.0, 300.0, 90.0);
         let paint = |thumbs| {
             let mut hits = Vec::new();
@@ -13335,7 +13659,7 @@ seven".into()));
         let seen = Seen::of(history);
         let notes: Vec<NoteCard> = (0..13).map(|at| NoteCard { number: at, title: format!("{at}"), lines: vec!["a".into()], when: String::new(), colour: Default::default(), held: super::Held::Not }).collect();
         let pressed = |scrolls: Scrolls| {
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let mut hits = Vec::new();
             paint_notes(&Nothing, &scene, (0.0, 0.0, 320.0), &notes, crate::settings::NotesView::Deck, NOTES_TALL, &mut hits);
             hits.iter().filter_map(|hit| if let Hit::Note(at) = hit.4 { Some(at) } else { None }).collect::<Vec<_>>()
@@ -13368,7 +13692,7 @@ seven".into()));
             // (Dressed as a widget dresses it: no room round its lane, its page all of it.)
             let mut theme = Theme::new(skin, false);
             (theme.pad_x, theme.pad_top, theme.pad_bottom, theme.outer) = (0.0, 0.0, 0.0, (0.0, 0.0, 0.0));
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             for (w, h) in [STUCK_NOTE, (300.0, 520.0), STUCK_NOTE_LEAST] {
                 let lane = Lane { id: format!("{STUCK_NOTE_LANE}a.md"), blocks: vec![stuck_note(&note, Lang::Zh, 60_000)], ink: theme.ink("notes") };
                 let recorder = Recorder::new(&Nothing, 1.0, (0.0, 0.0));
@@ -13413,7 +13737,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["notes".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let card = |held| NoteCard { number: 1, title: "Title".into(), lines: vec!["line".into()], when: "now".into(), colour: Default::default(), held };
         let room = (10.0, 20.0, 170.0, 104.0);
         type Paint = fn(&dyn Canvas, &Scene, &NoteCard, (f32, f32, f32, f32), bool);
@@ -13445,7 +13769,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let ink = theme.ink("station");
         // (Its own number: none other drawn meanwhile is held so.)
         let id = 0x5EED_0001;
@@ -13512,7 +13836,7 @@ seven".into()));
         for skin in [Skin::Paper, Skin::Glass, Skin::Fluent] {
             for dark in [true, false] {
                 let theme = Theme::new(skin, dark);
-                let scene = |thumbs: &'static super::super::thumb::Dots<Hit>| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+                let scene = |thumbs: &'static super::super::thumb::Dots<Hit>| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                 let scene = &scene;
                 let ink = theme.ink("station");
                 let mark = match skin {
@@ -13556,7 +13880,7 @@ seven".into()));
         let width = COLUMN_WIDTH - 32.0;
         for skin in [Skin::Paper, Skin::Glass, Skin::Fluent] {
             let theme = Theme::new(skin, false);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &dots, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &dots, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             for view in [ShelfView::Cards, ShelfView::Large] {
                 let recorder = Recorder::new(&Nothing, 1.0, (0.0, 0.0));
                 paint_shelf(&recorder, &scene, theme.ink("station"), (0.0, 0.0, width), &tiles, &LanePage::default(), Shows::View(view), STATION_TALL, None, false, &mut Vec::new());
@@ -13705,7 +14029,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let id = 0x5EED_0031;
         let rows = [Tile { id, label: "Copied".into(), about: String::new(), face: Face::Link, pinned: false, when: None, tags: Vec::new(), badge: None, part: None, group: Grouped::Alone }];
         let drawn = || {
@@ -13773,7 +14097,7 @@ seven".into()));
             let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["time".to_string()]));
             let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
             let seen = Seen::of(history);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let lane = Lane { id: "time".into(), blocks: vec![Block::Sound { level: 100, muted: false, output: None, open: false }, Block::Progress { at: 3725, length: 3725, seekable: true }], ink: theme.ink("time") };
             let (reach, mut hits) = (Reach::default(), Vec::new());
             paint_lane(&reach, &scene, &lane, Rect { x: 0.0, y: 0.0, w: COLUMN_WIDTH, h: 200.0 }, (0.0, 0.0), Pass::Content, &mut hits);
@@ -13795,7 +14119,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["notes".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let notes: Vec<NoteCard> = (0..30).map(|at| NoteCard { number: at, title: format!("{at}"), lines: vec!["a".into()], when: String::new(), colour: Default::default(), held: super::Held::Not }).collect();
         let lane = Lane { id: "notes".into(), blocks: vec![head("Notes", String::from("15"), "", false), Block::Notes { notes, view: crate::settings::NotesView::List, tall: NOTES_TALL }], ink: theme.ink("notes") };
         let area = Rect { x: 0.0, y: 0.0, w: COLUMN_WIDTH, h: 700.0 };
@@ -13844,7 +14168,7 @@ seven".into()));
                 let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
                 let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
                 let seen = Seen::of(history);
-                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: false, newer: false, settings_lit: None, sound_open: false, naming: None };
+                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: false, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                 let lane = Lane { id: "ai:today".into(), blocks: ai::today_card(Lang::Zh, None), ink: theme.ink("ai:today") };
                 let layout = Layout::with_columns(vec![lane.height(&theme)], 1, &theme);
                 let area = layout.lanes()[0];
@@ -13895,7 +14219,7 @@ seven".into()));
             let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
             let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
             let seen = Seen::of(history);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let width = COLUMN_WIDTH - 2.0 * theme.pad_x;
             let mut hits = Vec::new();
             paint_tabs(&Nothing, &scene, (0.0, 0.0, width), Tab::default(), 128, true, true, ShelfView::Cards, &mut hits);
@@ -13989,7 +14313,7 @@ seven".into()));
             let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["apps".to_string()]));
             let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
             let seen = Seen::of(history);
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let width = COLUMN_WIDTH - 2.0 * theme.pad_x;
             let across = ((width / APP_CELL_W) as usize).max(1);
             // As many as fill the first row but the place to add more: it on the same row; one more: on a second.
@@ -14014,7 +14338,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["apps".to_string()]));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let apps: Vec<(String, String)> = (0..40).map(|at| (format!("{at}"), format!("C:/{at}.exe"))).collect();
         let lane = Lane { id: "apps".into(), blocks: vec![head("Quick launch", "", "", false), Block::Apps { apps: apps.clone(), rows: apps_rows(apps.len(), &theme), named: true, over: false }], ink: theme.ink("apps") };
         let natural = theme.pad_top + theme.pad_bottom + lane.blocks.iter().map(Block::height).sum::<f32>();
@@ -14089,7 +14413,7 @@ seven".into()));
         for list in [List::Processes, List::Shelf, List::Copies, List::Recent, List::Apps] {
             scrolls.set(list, scroll);
         }
-        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let mut lists = Vec::new();
         let processes = vec![Lane { id: "processes".into(), blocks: lane(&scene, "processes", Detail::Full).unwrap(), ink: theme.ink("processes") }];
         let layout = Layout::with_columns(vec![processes[0].height(&theme)], 1, &theme);

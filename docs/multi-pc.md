@@ -28,7 +28,7 @@ The existing page is kept. Its groups, in order:
 1. **已配对的设备 / Paired devices** (was 已配对的手机). Phones first, as now, then PCs in the order they were paired.
    A PC's row opens like a phone's. Opened, it shows:
    - the switch 可以查看本机 / Can view this PC, on by default;
-   - the switch 直接接收文件 / Receive files directly, on by default;
+   - the switch 直接接收文件 / Accept files automatically, on by default;
    - one line: when it was paired, when it last viewed this PC, and the address it was last reached at;
    - 移除 / Remove.
 2. **已信任的设备 / Trusted devices**, as now (LocalSend devices, and Glance devices trusted before pairing existed).
@@ -58,7 +58,8 @@ With no PC paired the bar is as it is now. With one or more:
   drawn long. A PC not reached is a hollow dot. A narrow panel folds the uptime away first.
 - Switching: the mouse wheel over the bar, a horizontal swipe of the touchpad over the panel, or a click on a dot.
   PCs not reached are skipped by the wheel and the swipe (a click on a hollow dot still tries it).
-- The whole page slides sideways to the next PC, its height animating with it. A PC whose readings came before is
+- The whole page slides sideways to the next PC (the bar stays, its long dot moving to the PC shown; the panel takes
+  its new size at once, as it does when its columns change). A PC whose readings came before is
   drawn with them, dimmed, till new ones come. A PC not viewed yet this session shows "正在连接 X / Connecting to X"
   in a page as high as this PC's, till its first readings come.
 - No answer within 3 s: the page says "无法连接 X / Can't reach X" with 重试 / Retry and 查看本机 / View this PC. The
@@ -233,11 +234,12 @@ Chinese written directly (see the glance-writer skill), English as Windows' sett
 | Devices group | 已配对的设备 | Paired devices |
 | Nearby row button | 配对 | Pair |
 | PC row switch | 可以查看本机 | Can view this PC |
-| PC row switch | 直接接收文件 | Receive files directly |
+| PC row switch | 直接接收文件 | Accept files automatically |
 | PC row line | 今天 20:15 配对 · 今天 20:31 查看过本机 · 10.0.0.144 | Paired today 20:15 · Viewed this PC today 20:31 · 10.0.0.144 |
 | PC row line, never viewed | 今天 20:15 配对 · 10.0.0.144 | Paired today 20:15 · 10.0.0.144 |
 | Dialog title | 与 X 配对 | Pair with X |
-| Dialog line | 确认下面的数字与那台电脑上显示的相同。 | Make sure X shows the same digits. |
+| Dialog line | 确认下面的数字与 X 上显示的相同 | Make sure X shows the same digits |
+| Dialog buttons | 取消 · 配对（确认后只有取消，结束后为关闭） | Cancel · Pair (Cancel alone once confirmed, Close once over) |
 | Dialog, waiting | 正在连接 | Connecting |
 | Dialog, after confirm | 等待 X 允许 | Waiting for X to allow |
 | Dialog, declined | X 拒绝了配对 | X declined |
@@ -252,6 +254,9 @@ Chinese written directly (see the glance-writer skill), English as Windows' sett
 | Panel, first time | 正在连接 X | Connecting to X |
 | Dialog, busy | X 正在与其他设备配对 | X is pairing with another device |
 | PC list | 管理设备 | Manage devices |
+| PC list, a PC's load | CPU 12% · GPU 30% | CPU 12% · GPU 30% |
+| PC list, not reached | 未连接 | Not connected |
+| A dot's hover card | the PC's name | the PC's name |
 
 ## Tests
 

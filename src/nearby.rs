@@ -63,6 +63,9 @@ pub struct Device {
     /// It said it is Glance's (a PC's or a phone's), not only LocalSend's.
     #[serde(default)]
     pub glance: bool,
+    /// It said it can be paired (a Glance PC: see `pcs`).
+    #[serde(default)]
+    pub pairs: bool,
 }
 
 /// Where other devices reach this PC (see `Told::Me`): the port it receives on, and each network's address, its IPv6
@@ -205,6 +208,26 @@ enum Told {
     Sending { job: u64, state: Sending },
     /// A device found, trusted (what the helper keeps says so now), or why not.
     Trusted { fingerprint: String, why_not: Option<String> },
+    /// A PC asks to pair with this one: the digits for the user to compare, allowed or declined (`pcs::answer`).
+    PairAsked { id: String, from: crate::pcs::Asker, code: String },
+    /// That asking over unanswered.
+    PairUnasked { id: String },
+    /// How pairing `job` goes (see `pcs::pair`).
+    Pairing { job: u64, state: crate::pcs::Pairing },
+    /// A paired PC views this one, or none does any longer (see `pcs::watch`).
+    Watched { on: bool },
+    /// A PC viewed: its hardware and interval, its samples, how viewing it goes, and how it answered its hello (see
+    /// `pcs`).
+    Machine { pc: String, info: serde_json::Value, interval_ms: u64 },
+    Samples { pc: String, samples: Vec<serde_json::Value> },
+    Viewing { pc: String, state: crate::pcs::Viewing },
+    Hello {
+        pc: String,
+        reached: bool,
+        view: bool,
+        #[serde(default)]
+        loads: Option<crate::pcs::Loads>,
+    },
 }
 
 /// A device's sending the user is asked about.
@@ -245,6 +268,9 @@ pub struct Shown {
     /// The devices found that are being trusted (see `trust`), by their fingerprints: none while the helper reaches
     /// one, and why not where it could not be.
     pub trusting: HashMap<String, Option<String>>,
+    /// The pairings PCs ask of this one, to be answered (see `pcs`), and those this PC asks for, by job.
+    pub pair_asks: Vec<crate::pcs::PairAsked>,
+    pub pairings: HashMap<u64, crate::pcs::Pairing>,
 }
 
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
@@ -284,8 +310,13 @@ pub fn pretend_sendings(sendings: HashMap<u64, Sending>) {
     change(|shown| shown.sendings = sendings);
 }
 
-fn change(act: impl FnOnce(&mut Shown)) {
+pub(crate) fn change(act: impl FnOnce(&mut Shown)) {
     act(SHOWN.lock().unwrap().get_or_insert_with(Shown::default));
+    told();
+}
+
+/// Whoever shows what nearby transfer (or a PC viewed, see `pcs`) shows told it changed.
+pub(crate) fn told() {
     if let Some(told) = TOLD.get() {
         told();
     }
@@ -596,7 +627,7 @@ pub fn announce() -> bool {
 }
 
 /// Writes `line` to the helper, if it is there.
-fn command(line: &serde_json::Value) -> bool {
+pub(crate) fn command(line: &serde_json::Value) -> bool {
     let mut down = DOWN.lock().unwrap();
     let Some(pipe) = down.as_mut() else { return false };
     let written = writeln!(pipe, "{line}").and_then(|()| pipe.flush());
@@ -654,6 +685,22 @@ fn heard(told: Told) {
                 shown.trusting.remove(&fingerprint);
             }
         }),
+        Told::PairAsked { id, from, code } => change(|shown| {
+            shown.pair_asks.retain(|asked| asked.id != id);
+            shown.pair_asks.push(crate::pcs::PairAsked { id, from, code });
+        }),
+        Told::PairUnasked { id } => change(|shown| shown.pair_asks.retain(|asked| asked.id != id)),
+        // (Given up here meanwhile: not shown.)
+        Told::Pairing { job, state } => change(|shown| {
+            if let Some(going) = shown.pairings.get_mut(&job) {
+                *going = state;
+            }
+        }),
+        Told::Watched { on } => crate::pcs::watch(on),
+        Told::Machine { pc, info, interval_ms } => crate::pcs::machine_told(&pc, info, interval_ms),
+        Told::Samples { pc, samples } => crate::pcs::samples_told(&pc, samples),
+        Told::Viewing { pc, state } => crate::pcs::viewing_told(&pc, state),
+        Told::Hello { pc, reached, view, loads } => crate::pcs::hello_told(&pc, crate::pcs::Hello { reached, view, loads }),
     }
 }
 
@@ -750,6 +797,8 @@ fn serve() {
         if let (Some(told), Some(telling)) = (copy(up), copy(down)) {
             *DOWN.lock().unwrap() = Some(telling);
             change(|shown| shown.there = true);
+            // (The PCs this PC's panels view, told again: it may have started anew.)
+            crate::pcs::tell_viewed();
             // (What came while it was not linked, taken in now.)
             crate::station::run::ask(crate::station::run::Ask::Arrivals(None));
             listen(told);
@@ -757,6 +806,7 @@ fn serve() {
         // Gone: nothing to tell it, nothing it asked to answer, nothing coming, what it was sending not sent, and the
         // devices it was trying to add not reached.
         *DOWN.lock().unwrap() = None;
+        crate::pcs::helper_gone();
         let going: Vec<u64> = shown().sendings.iter().filter(|(_, state)| !state.over()).map(|(job, _)| *job).collect();
         let left = left_by_helper(shown());
         change(|shown| *shown = left);
@@ -774,11 +824,15 @@ fn serve() {
 /// What is shown once the helper has gone: what was being sent (each told failed after), and how each adding went, one
 /// still tried not reached. Nothing else it told holds.
 fn left_by_helper(shown: Shown) -> Shown {
-    let Shown { sendings, outgoing, mut adding, .. } = shown;
+    let Shown { sendings, outgoing, mut adding, mut pairings, .. } = shown;
     for outcome in adding.values_mut() {
         outcome.get_or_insert(Adding::Unreachable);
     }
-    Shown { sendings, outgoing, adding, ..Shown::default() }
+    // (A pairing going on failed with it.)
+    for state in pairings.values_mut().filter(|state| !state.over()) {
+        *state = crate::pcs::Pairing::Failed { why: "the helper went".into() };
+    }
+    Shown { sendings, outgoing, adding, pairings, ..Shown::default() }
 }
 
 /// The helper's program, beside Glance's.
@@ -963,7 +1017,7 @@ mod tests {
     /// it was added, not found; a paired phone added stays a paired phone.
     #[test]
     fn a_device_added_is_listed_found_or_not() {
-        let device = |fingerprint: &str, alias: &str| Device { fingerprint: fingerprint.into(), alias: alias.into(), model: Some("Windows".into()), kind: Some("desktop".into()), glance: true };
+        let device = |fingerprint: &str, alias: &str| Device { fingerprint: fingerprint.into(), alias: alias.into(), model: Some("Windows".into()), kind: Some("desktop".into()), glance: true, pairs: false };
         let added = |fingerprint: &str, alias: &str, at: &str| crate::phone::Added { fingerprint: fingerprint.into(), alias: alias.into(), glance: true, addresses: vec![at.parse().unwrap()], ..Default::default() };
         let found = [device("AB", "实验室电脑"), device("CD", "Desk")];
         let kept = [added("ab", "实验室电脑", "10.21.140.12:53320"), added("EF", "图书馆电脑", "[2001:da8::9]:53320")];
@@ -980,8 +1034,8 @@ mod tests {
         let phone = |id: &str, name: &str, web: bool| crate::phone::Phone { id: id.into(), name: name.into(), control: true, files: true, web };
         let phones = [phone("a", "Fold", false), phone("b", "iPhone (web)", true)];
         let trusted = [crate::phone::Trusted { fingerprint: "AB".into(), alias: "Fold".into(), kind: Some("mobile".into()), since: 0, phone: Some("a".into()), glance: true }];
-        let page = Device { fingerprint: "web:b".into(), alias: "iPhone (web)".into(), model: None, kind: Some("mobile".into()), glance: true };
-        let desk = Device { fingerprint: "CD".into(), alias: "Desk".into(), model: None, kind: Some("desktop".into()), glance: true };
+        let page = Device { fingerprint: "web:b".into(), alias: "iPhone (web)".into(), model: None, kind: Some("mobile".into()), glance: true, pairs: false };
+        let desk = Device { fingerprint: "CD".into(), alias: "Desk".into(), model: None, kind: Some("desktop".into()), glance: true, pairs: false };
         let listed = |devices: &[Device]| -> Vec<(String, bool, bool)> { targets(devices, &phones, &trusted, &[]).into_iter().map(|target| (target.fingerprint, target.paired, target.found)).collect() };
         assert_eq!(listed(&[desk.clone(), page]), [("AB".into(), true, false), ("web:b".into(), true, true), ("CD".into(), false, true)]);
         assert_eq!(listed(&[desk]), [("AB".into(), true, false), ("CD".into(), false, true)]);

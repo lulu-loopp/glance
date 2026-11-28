@@ -436,6 +436,11 @@ impl Part {
         ops.iter().any(|op| !matches!(op, Op::Clip { .. } | Op::Unclip)).then_some(Part { key: self.key, ops })
     }
 
+    /// Whether it is the panel's bar or a part of it (see `view::paint_bar`).
+    pub fn of_bar(&self) -> bool {
+        self.key.as_deref().is_some_and(|key| key == "bar" || key.starts_with("bar/"))
+    }
+
     pub fn faded(&self, alpha: f32) -> Part {
         Part { key: self.key.clone(), ops: self.ops.iter().map(|op| op.clone().faded(alpha)).collect() }
     }
