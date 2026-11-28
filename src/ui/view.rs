@@ -1065,9 +1065,11 @@ pub struct Pcs {
     pub tall: u32,
 }
 
-/// A PC on the bar: what it is called, and whether it was reached (its dot full; a PC not reached, hollow).
+/// A PC on the bar: which (its fingerprint; none, this PC), what it is called, and whether it was reached (its dot full;
+/// a PC not reached, hollow).
 #[derive(Clone, Debug, PartialEq, Hash)]
 pub struct PcDot {
+    pub pc: Option<String>,
     pub name: String,
     pub reached: bool,
 }
@@ -13382,7 +13384,7 @@ seven".into()));
         prefs.modules.iter_mut().for_each(|entry| entry.on = true);
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
-        let dot = |name: &str, reached| PcDot { name: name.into(), reached };
+        let dot = |name: &str, reached| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached };
         let pcs = |shown, status| Pcs { dots: vec![dot("HERE", true), dot("LAB", false), dot("STUDY", true)], shown, status, tall: 240 };
         let (here, there, page) = (pcs(0, PcStatus::Here), pcs(2, PcStatus::Current), pcs(1, PcStatus::Unreached));
         let scene = |pcs: Option<&Pcs>| -> Vec<(Vec<String>, Vec<Hit>)> {

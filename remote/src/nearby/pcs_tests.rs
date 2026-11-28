@@ -301,6 +301,42 @@ fn a_pc_views_another_and_a_removal_reaches_both() {
 
 /// A pairing kept on one side alone (the other removed it while it was away, and it was never told) goes once the
 /// other answers its hello that it is not paired, but not within 90 s of pairing (the other may not have kept it yet).
+/// A viewing stopped while its PC is being asked tells Glance nothing more as the answer comes (here, a connection
+/// dropped): a viewing begun in its place is not undone by it.
+#[test]
+fn a_viewing_stopped_while_asking_tells_nothing_after() {
+    let a = both("stopped-a", None, Kept::default());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let pc = "0011223344556677";
+    a.kept.lock().unwrap().pair(pc, "Gone", Some(listener.local_addr().unwrap()));
+    let views = pcs::Views::default();
+    views.view(&a.receiver, &[pc.to_string()]);
+    let (held, _) = listener.accept().unwrap();
+    views.view(&a.receiver, &[]);
+    let told_then = a.heard.events.lock().unwrap().len();
+    drop(held);
+    drop(listener);
+    std::thread::sleep(Duration::from_millis(500));
+    let after: Vec<String> = a.heard.events.lock().unwrap()[told_then..].iter().map(|event| format!("{event:?}")).collect();
+    assert!(after.iter().all(|event| !event.contains("Viewing")), "{after:?}");
+}
+
+/// A PC removed while it could not be told, paired with again before it was: the removal let go of, not told, and the
+/// pairing made since kept on both.
+#[test]
+fn a_removal_not_yet_told_leaves_a_pairing_made_since() {
+    let (a, b) = (both("again-a", None, Kept::default()), both("again-b", None, Kept::default()));
+    let b_at = SocketAddr::new(b.device.address, b.device.port);
+    let a_at = SocketAddr::new(a.device.address, a.device.port);
+    let pc = b.receiver.own.fingerprint.clone();
+    a.kept.lock().unwrap().unpaired.push(Unpaired { fingerprint: pc.clone(), addresses: vec![b_at], at: seconds() });
+    a.kept.lock().unwrap().pair(&pc, "Lab", Some(b_at));
+    b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", Some(a_at));
+    a.receiver.hello_all();
+    assert!(a.kept.lock().unwrap().unpaired.is_empty());
+    assert_eq!((a.kept.lock().unwrap().paired.len(), b.kept.lock().unwrap().paired.len()), (1, 1));
+}
+
 #[test]
 fn a_pairing_kept_on_one_side_alone_goes() {
     let (a, b) = (both("alone-a", None, Kept::default()), both("alone-b", None, Kept::default()));

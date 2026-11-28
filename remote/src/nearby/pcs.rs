@@ -414,7 +414,31 @@ pub enum Viewing {
 /// The PCs viewed now, each by its fingerprint, with what stops its viewing.
 #[derive(Default)]
 pub struct Views {
-    going: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    going: Mutex<HashMap<String, Arc<Stop>>>,
+}
+
+/// What stops viewing a PC. What its thread tells Glance is told under its lock, and once it is stopped nothing more is:
+/// a viewing stopped as an answer comes (as Retry stops it and begins another) says nothing after the one begun in
+/// its place.
+#[derive(Default)]
+struct Stop(Mutex<bool>);
+
+impl Stop {
+    fn stop(&self) {
+        *self.0.lock().unwrap() = true;
+    }
+
+    fn stopped(&self) -> bool {
+        *self.0.lock().unwrap()
+    }
+
+    /// `tell` done, unless it is stopped.
+    fn unless_stopped(&self, tell: impl FnOnce()) {
+        let stopped = self.0.lock().unwrap();
+        if !*stopped {
+            tell();
+        }
+    }
 }
 
 impl Views {
@@ -424,7 +448,7 @@ impl Views {
         going.retain(|pc, stop| {
             let kept = pcs.iter().any(|wanted| wanted.eq_ignore_ascii_case(pc));
             if !kept {
-                stop.store(true, Ordering::SeqCst);
+                stop.stop();
             }
             kept
         });
@@ -432,7 +456,7 @@ impl Views {
             if going.keys().any(|going| going.eq_ignore_ascii_case(pc)) {
                 continue;
             }
-            let stop = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(Stop::default());
             going.insert(pc.clone(), stop.clone());
             let (receiver, pc) = (receiver.clone(), pc.clone());
             std::thread::spawn(move || view(&receiver, &pc, &stop));
@@ -440,7 +464,7 @@ impl Views {
     }
 }
 
-/// Samples told to Glance in lines no longer than `MOST_LINE` (but one sample longer alone), each sample's time moved
+/// Samples told to Glance in lines no longer than `MOST_LINE` (one too long alone not told), each sample's time moved
 /// by `offset` (ms: how far the PC's clock is behind this one's).
 fn tell_samples(told: &dyn Told, pc: &str, samples: Vec<Value>, offset: i64) {
     // (A line's words round its samples, and the comma after each but the last.)
@@ -451,7 +475,12 @@ fn tell_samples(told: &dyn Told, pc: &str, samples: Vec<Value>, offset: i64) {
         if let Some(t) = sample.get("t").and_then(Value::as_u64) {
             sample["t"] = json!(t.saturating_add_signed(offset));
         }
-        let length = sample.to_string().len() + usize::from(!line.is_empty());
+        let alone = sample.to_string().len();
+        // (One too long for a line even alone is none Glance could take: let go of, a gap where it was.)
+        if round + alone > MOST_LINE {
+            continue;
+        }
+        let length = alone + usize::from(!line.is_empty());
         if !line.is_empty() && size + length > MOST_LINE {
             told.tell(Event::Samples { pc: pc.to_string(), samples: std::mem::take(&mut line) });
             size = round;
@@ -486,13 +515,13 @@ fn answered(answer: std::io::Result<(u16, Vec<u8>)>) -> Answered {
 
 /// Views the paired PC `pc` till `stop`: its readings asked for again and again, from where it was last reached,
 /// Glance told them and how reaching it goes.
-fn view(receiver: &Receiver, pc: &str, stop: &AtomicBool) {
+fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
     let told = &*receiver.told;
-    let state = |state: Viewing| told.tell(Event::Viewing { pc: pc.to_string(), state });
+    let state = |state: Viewing| stop.unless_stopped(|| told.tell(Event::Viewing { pc: pc.to_string(), state }));
     let ask = |at: SocketAddr, path: &str| send::ask_pinned(&receiver.own, at, pc, "GET", &format!("{API}{path}"), b"", QUIET, MOST_ANSWER);
     let mut reached_once = false;
     state(Viewing::Reaching);
-    while !stop.load(Ordering::SeqCst) {
+    while !stop.stopped() {
         // The first answer, at the first address that gives one.
         let first = receiver.reached_at(pc).into_iter().find_map(|at| {
             let began = now_ms();
@@ -528,21 +557,30 @@ fn view(receiver: &Receiver, pc: &str, stop: &AtomicBool) {
                 continue;
             }
         };
+        let number = |answer: &Value, name: &str| answer.get(name).and_then(Value::as_u64).unwrap_or_default();
+        // (Its hardware too long to tell Glance in a line: an answer not read.)
+        let machine = Event::Machine { pc: pc.to_string(), info: panel.get("info").cloned().unwrap_or_default(), interval_ms: number(&panel, "interval_ms") };
+        if serde_json::to_string(&machine).map_or(true, |line| line.len() > MOST_LINE) {
+            state(if reached_once { Viewing::Lost } else { Viewing::Unreached });
+            std::thread::sleep(AGAIN_LOST);
+            continue;
+        }
         reached_once = true;
         receiver.answered_at(pc, at, &[], None);
         // How far its clock is behind this one's, as it answered (half the way there and back).
         let came = now_ms();
         let offset = |answer: &Value| answer.get("now").and_then(Value::as_u64).map_or(0, |now| (began + came) as i64 / 2 - now as i64);
         let mut skew = offset(&panel);
-        let number = |answer: &Value, name: &str| answer.get(name).and_then(Value::as_u64).unwrap_or_default();
         let (generation, revision) = (number(&panel, "generation"), number(&panel, "revision"));
         let mut next = number(&panel, "next");
-        told.tell(Event::Machine { pc: pc.to_string(), info: panel.get("info").cloned().unwrap_or_default(), interval_ms: number(&panel, "interval_ms") });
         let samples = panel.get("samples").and_then(Value::as_array).cloned().unwrap_or_default();
-        tell_samples(told, pc, samples, skew);
+        stop.unless_stopped(|| {
+            told.tell(machine);
+            tell_samples(told, pc, samples, skew);
+        });
         state(Viewing::Reached);
         // Then what comes after, till it is begun again (its generation over, its hardware told again) or fails.
-        while !stop.load(Ordering::SeqCst) {
+        while !stop.stopped() {
             let began = now_ms();
             match answered(ask(at, &format!("/panel/next?generation={generation}&from={next}"))) {
                 Answered::Read(more) if number(&more, "revision") == revision => {
@@ -553,7 +591,7 @@ fn view(receiver: &Receiver, pc: &str, stop: &AtomicBool) {
                     next = number(&more, "next");
                     let samples = more.get("samples").and_then(Value::as_array).cloned().unwrap_or_default();
                     if !samples.is_empty() {
-                        tell_samples(told, pc, samples, skew);
+                        stop.unless_stopped(|| tell_samples(told, pc, samples, skew));
                     }
                 }
                 Answered::Read(_) | Answered::Again => break,
@@ -616,5 +654,13 @@ mod tests {
         assert!(events.iter().all(|event| serde_json::to_string(event).unwrap().len() <= MOST_LINE));
         let told: Vec<u64> = events.iter().flat_map(|event| match event { Event::Samples { samples, .. } => samples.iter().map(|sample| sample["t"].as_u64().unwrap()).collect::<Vec<_>>(), _ => Vec::new() }).collect();
         assert_eq!(told, (0..count).map(|t| t + 1000).collect::<Vec<_>>());
+        // (One too long for a line alone: not told, those round it told.)
+        let kept = Kept::default();
+        let huge = json!({ "t": 1, "name": "x".repeat(MOST_LINE) });
+        tell_samples(&kept, "AB", vec![sample(0), huge, sample(2)], 0);
+        let events = kept.0.into_inner().unwrap();
+        assert!(events.iter().all(|event| serde_json::to_string(event).unwrap().len() <= MOST_LINE));
+        let told: Vec<u64> = events.iter().flat_map(|event| match event { Event::Samples { samples, .. } => samples.iter().map(|sample| sample["t"].as_u64().unwrap()).collect::<Vec<_>>(), _ => Vec::new() }).collect();
+        assert_eq!(told, [0, 2]);
     }
 }

@@ -103,10 +103,16 @@ pub fn listed() -> Arc<Vec<Paired>> {
         Some((read, paired)) if *read == written => paired.clone(),
         _ => {
             let paired = Arc::new(paired());
+            forget_unlisted(&paired);
             *listed = Some((written, paired.clone()));
             paired
         }
     }
+}
+
+/// What is known of PCs no longer `paired` let go of (removed here or by them), their histories with it.
+fn forget_unlisted(paired: &[Paired]) {
+    MACHINES.lock().unwrap().retain(|pc, _| paired.iter().any(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
 }
 
 /// What this PC is called, as nearby transfer tells the others.
@@ -195,14 +201,15 @@ pub fn watched() -> bool {
 /// The helper says a paired PC views this one (`on`), or none does any longer: this PC's hardware, interval and
 /// history told it at once where one does, its samples as they come after.
 pub fn watch(on: bool) {
-    let mut watched = WATCHED.lock().unwrap();
     if !on {
-        *watched = None;
+        *WATCHED.lock().unwrap() = None;
         return;
     }
+    // (The settings read before `WATCHED` is taken: the sampler holds them as it asks whether this PC is watched.)
     let app = crate::app();
     let interval_ms = app.settings.lock().unwrap().interval().as_millis() as u64;
     let info = serde_json::to_string(&*app.info()).expect("the hardware is told");
+    let mut watched = WATCHED.lock().unwrap();
     if !crate::nearby::command(&machine_line(&info, interval_ms)) {
         *watched = None;
         return;
@@ -351,14 +358,14 @@ pub fn status(machine: Option<&Machine>, since: Instant, now: Instant) -> crate:
 }
 
 /// Whether a paired PC is taken for reached, its dot full (see `view::PcDot`): its readings coming; else as it last
-/// answered its hello (reached, and letting this PC view it), or (none answered) as viewing it last went; nothing known
-/// of it, it is.
+/// answered its hello (reached, and letting this PC view it), or as viewing it last went where that came after (see
+/// `viewing_told`); nothing known of it, it is.
 pub fn reached(machine: Option<&Machine>) -> bool {
     machine.is_none_or(|machine| {
         machine.current()
             || match machine.hello {
                 Some(hello) => hello.reached && hello.view,
-                None => !matches!(machine.viewing, Viewing::Unreached | Viewing::Refused { .. } | Viewing::NotRunning),
+                None => !matches!(machine.viewing, Viewing::Lost | Viewing::Unreached | Viewing::Refused { .. } | Viewing::NotRunning),
             }
     })
 }
@@ -421,7 +428,14 @@ pub fn viewing_told(pc: &str, state: Viewing) {
         crate::nearby::told();
         return;
     }
-    changing(pc, |machine| machine.viewing = state);
+    // (Not reached as viewing it last went: what its hello said before is older.)
+    let failed = matches!(state, Viewing::Lost | Viewing::Unreached | Viewing::Refused { .. } | Viewing::NotRunning);
+    changing(pc, |machine| {
+        if failed {
+            machine.hello = None;
+        }
+        machine.viewing = state;
+    });
 }
 
 /// The helper told how a paired PC answered its hello.
@@ -434,9 +448,10 @@ static VIEWED: std::sync::LazyLock<Mutex<HashMap<usize, String>>> = std::sync::L
 
 /// Panel `panel` shows `pc` from now (none: this PC): the helper told which PCs are viewed now.
 pub fn show(panel: usize, pc: Option<&str>) {
-    {
+    let viewed_already = {
         let mut viewed = VIEWED.lock().unwrap();
         let was = viewed.get(&panel).cloned();
+        let already = pc.is_some_and(|pc| viewed.iter().any(|(other, shown)| *other != panel && shown == pc));
         match pc {
             Some(pc) => viewed.insert(panel, pc.to_string()),
             None => viewed.remove(&panel),
@@ -444,9 +459,11 @@ pub fn show(panel: usize, pc: Option<&str>) {
         if was.as_deref() == pc {
             return;
         }
-    }
-    // (Viewed anew: reached afresh, its samples kept.)
-    if let Some(pc) = pc {
+        already
+    };
+    // (Viewed anew: reached afresh, its samples kept. One another panel views already goes on as it is: the helper
+    // views it already, and says nothing anew of it.)
+    if let Some(pc) = pc.filter(|_| !viewed_already) {
         changing(pc, |machine| machine.viewing = Viewing::Reaching);
     }
     tell_viewed();
@@ -463,6 +480,66 @@ pub fn tell_viewed() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PC whose viewing failed after its hello said it was reached is taken for not reached; a hello after that, as
+    /// it says.
+    #[test]
+    fn what_was_heard_last_of_a_pc_says_whether_it_is_reached() {
+        let _pretending = crate::pretending();
+        let pc = "HEARD-LAST-PC";
+        hello_told(pc, Hello { reached: true, view: true, ..Default::default() });
+        assert_eq!(machine(pc, |machine| reached(Some(machine))), Some(true));
+        viewing_told(pc, Viewing::Unreached);
+        assert_eq!(machine(pc, |machine| reached(Some(machine))), Some(false));
+        hello_told(pc, Hello { reached: true, view: true, ..Default::default() });
+        assert_eq!(machine(pc, |machine| reached(Some(machine))), Some(true));
+        viewing_told(pc, Viewing::Lost);
+        assert_eq!(machine(pc, |machine| reached(Some(machine))), Some(false));
+    }
+
+    /// A PC no longer paired is let go of with all known of it; one paired is kept.
+    #[test]
+    fn a_pc_no_longer_paired_is_let_go_of() {
+        let _pretending = crate::pretending();
+        changing("GONE-PC", |machine| machine.interval_ms = 1000);
+        changing("KEPT-PC", |machine| machine.interval_ms = 1000);
+        let kept: Vec<Paired> = serde_json::from_value(json!([{ "fingerprint": "kept-pc", "alias": "Kept" }])).unwrap();
+        forget_unlisted(&kept);
+        assert_eq!((machine("GONE-PC", |_| ()), machine("KEPT-PC", |_| ())), (None, Some(())));
+        forget_unlisted(&[]);
+    }
+
+    /// A PC another panel shows already, shown in one more, is as it was: the helper views it already and says nothing
+    /// anew of it, so it is not being reached again.
+    #[test]
+    fn a_pc_shown_in_a_second_panel_is_as_it_was() {
+        let _pretending = crate::pretending();
+        let pc = "SECOND-PANEL-PC";
+        show(101, Some(pc));
+        changing(pc, |machine| machine.viewing = Viewing::Reached);
+        show(102, Some(pc));
+        assert_eq!(machine(pc, |machine| machine.viewing.clone()), Some(Viewing::Reached));
+        show(101, None);
+        show(102, None);
+    }
+
+    /// A paired PC beginning to view this one waits on none who holds the settings and asks whether this PC is viewed:
+    /// the sampler does so each sample, and the two waited for each other for ever.
+    #[test]
+    #[cfg(feature = "studio")]
+    fn being_viewed_waits_on_none_holding_the_settings() {
+        let _pretending = crate::pretending();
+        crate::pictured(crate::metrics::Sampler::new().info.clone(), Vec::new());
+        let settings = crate::app().settings.lock().unwrap();
+        let viewing = std::thread::spawn(|| watch(true));
+        std::thread::sleep(Duration::from_millis(100));
+        let (tell, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send(watched()).unwrap());
+        let asked = heard.recv_timeout(Duration::from_secs(2));
+        drop(settings);
+        assert_eq!(asked, Ok(false), "asked whether it is viewed while it began to be");
+        viewing.join().unwrap();
+    }
 
     /// The PCs paired are read as the helper keeps them, what is not said of one as a PC paired is (it may view this
     /// PC, and its files are taken); PCs kept, or still to be told they were removed, have nearby transfer run.
@@ -535,6 +612,7 @@ mod tests {
     /// showed; its readings are current while it is reached and samples come.
     #[test]
     fn a_pc_viewed_keeps_its_samples_apart() {
+        let _pretending = crate::pretending();
         let base = crate::ui::view::tests::sample(Some(3.2), None, None);
         let pc = "TEST-KEEPS";
         let value = |t: u64| serde_json::to_value(Sample { t, ..base.clone() }).unwrap();

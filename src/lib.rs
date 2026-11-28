@@ -217,16 +217,18 @@ pub(crate) fn app() -> &'static App {
 }
 
 /// Glance as pictures of its windows need it, off screen: this machine's names, the settings kept, and `history`
-/// (made up) as what it has read.
+/// (made up) as what it has read. Made once for all the tests, by the first to ask: each after it has its history
+/// read as well (it was let go of, and what a test drew depended on which came first).
 #[cfg(all(test, feature = "studio"))]
 pub(crate) fn pictured(info: StaticInfo, history: Vec<reading::Sample>) {
-    let config = settings::config_dir();
-    let settings = Settings::load(&config);
-    let controller = Arc::new(Controller::new(info, &settings));
+    let app = APP.get_or_init(|| {
+        let config = settings::config_dir();
+        let settings = Settings::load(&config);
+        App { controller: Arc::new(Controller::new(info, &settings)), settings: Mutex::new(settings), config }
+    });
     for sample in history {
-        controller.record(sample);
+        app.controller.record(sample);
     }
-    let _ = APP.set(App { controller, settings: Mutex::new(settings), config });
 }
 
 #[cfg(windows)]

@@ -382,6 +382,8 @@ impl Kept {
     /// (being paired holds that), paired before, its switches and when it last viewed this PC kept.
     pub fn pair(&mut self, fingerprint: &str, alias: &str, at: Option<SocketAddr>) {
         self.trusted.retain(|trusted| !trusted.fingerprint.eq_ignore_ascii_case(fingerprint));
+        // (Removed before and not yet told so: told now, the removal would undo this pairing on the other PC.)
+        self.unpaired.retain(|unpaired| !unpaired.fingerprint.eq_ignore_ascii_case(fingerprint));
         let was = self.paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint)).map(|at| self.paired.remove(at));
         // (Added by its address, it is kept paired with them, its addresses known.)
         let added = self.added.iter().position(|added| added.fingerprint.eq_ignore_ascii_case(fingerprint)).map(|at| self.added.remove(at));

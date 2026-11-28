@@ -5611,7 +5611,9 @@ impl<'a> Panel<'a> {
             self.swipe = Swipe::default();
         }
         self.swipe.at = Some(now);
-        let ahead = if forward.abs() >= NOTCH {
+        // (A wheel's notch turns one PC at once, each notch; across, a swipe turns one however its deltas come, once
+        // till it rests.)
+        let ahead = if !across && forward.abs() >= NOTCH {
             forward > 0
         } else {
             if self.swipe.turned {
@@ -5629,16 +5631,14 @@ impl<'a> Panel<'a> {
         }
     }
 
-    /// Shows the PC of dot `at` on its bar (see `view::Pcs`: 0, this PC), sliding to it as to the next (`ahead`) or
-    /// the one before.
+    /// Shows the PC of dot `at` on its bar as it was drawn (see `view::Pcs`), sliding to it as to the next (`ahead`) or
+    /// the one before: one unpaired since, not at all.
     fn show_dot(&mut self, at: usize, ahead: bool) {
-        match at {
-            0 => self.turn_to(None, ahead),
-            at => {
-                if let Some(pc) = crate::pcs::listed().get(at - 1).map(|paired| paired.fingerprint.clone()) {
-                    self.turn_to(Some(pc), ahead);
-                }
-            }
+        let Some(dot) = self.pcs_shown.as_ref().and_then(|pcs| pcs.dots.get(at)) else { return };
+        match dot.pc.clone() {
+            None => self.turn_to(None, ahead),
+            Some(pc) if crate::pcs::listed().iter().any(|paired| paired.fingerprint.eq_ignore_ascii_case(&pc)) => self.turn_to(Some(pc), ahead),
+            Some(_) => {}
         }
     }
 
@@ -5663,6 +5663,9 @@ impl<'a> Panel<'a> {
         crate::pcs::show(self.window.hwnd.0 as usize, pc.as_deref());
         self.pc = pc;
         self.pc_since = now;
+        // (What the PC shown before drew took presses there: none is taken till the one shown now is drawn, the slide
+        // drawing none.)
+        self.hits.clear();
         self.scrolls.reset();
         self.hover = None;
         self.unsay();
@@ -5701,8 +5704,8 @@ impl<'a> Panel<'a> {
         if paired.is_empty() {
             return own(None);
         }
-        let mut dots = vec![view::PcDot { name: crate::pcs::own_name(), reached: true }];
-        dots.extend(paired.iter().map(|paired| view::PcDot { name: paired.alias.clone(), reached: crate::pcs::machine(&paired.fingerprint, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true) }));
+        let mut dots = vec![view::PcDot { pc: None, name: crate::pcs::own_name(), reached: true }];
+        dots.extend(paired.iter().map(|paired| view::PcDot { pc: Some(paired.fingerprint.clone()), name: paired.alias.clone(), reached: crate::pcs::machine(&paired.fingerprint, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true) }));
         let shown = self.pc.as_ref().and_then(|pc| paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
         let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0 })) };
         let since = self.pc_since;
@@ -6466,7 +6469,7 @@ mod tests {
         let history: Vec<Arc<Sample>> = (0..120).map(|at| Arc::new(crate::studio::made_up(&info, 1_760_000_000_000.0 + at as f64 * 1000.0, at as u64, 0.4, None))).collect();
         let seen = Seen::of(&history);
         let pen = history.last().unwrap().t as f64 - 1000.0 - PEN_LAG_MS;
-        let dots = vec![PcDot { name: "DESKTOP-9950X".into(), reached: true }, PcDot { name: "WEIYI-270KP".into(), reached: true }, PcDot { name: "LAB-PC".into(), reached: false }];
+        let dots = vec![PcDot { pc: None, name: "DESKTOP-9950X".into(), reached: true }, PcDot { pc: Some("AA".into()), name: "WEIYI-270KP".into(), reached: true }, PcDot { pc: Some("BB".into()), name: "LAB-PC".into(), reached: false }];
         let scale = 2.0;
         for skin in [Skin::Fluent, Skin::Glass] {
             for dark in [false, true] {
