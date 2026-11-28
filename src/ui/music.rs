@@ -2139,15 +2139,12 @@ impl Drawing<'_> {
         // Its headshell, along the way the arm ends: white, a slot across it, a line of the cover's colour.
         let along = (head.y - bend.y).atan2(head.x - bend.x).to_degrees();
         let (long, wide) = ((r * 0.2).max(16.0), (r * 0.075).max(7.0));
-        let mut parent = windows_numerics::Matrix3x2::default();
-        unsafe { frame.dc.GetTransform(&mut parent) };
-        let turned = windows_numerics::Matrix3x2::rotation_around(along, windows_numerics::Vector2 { X: head.x, Y: head.y });
-        unsafe { frame.dc.SetTransform(&(turned * parent)) };
+        let turned = frame.moved(windows_numerics::Matrix3x2::rotation_around(along, windows_numerics::Vector2 { X: head.x, Y: head.y }));
         frame.shadow(Color::hex(0x000000, 0.35), head.x - long * 0.3, head.y - wide / 2.0, long, wide, wide * 0.3, 4.0, 2.0);
         frame.fill_rounded(Color::hex(0xF4F4F6, 1.0), head.x - long * 0.3, head.y - wide / 2.0, long, wide, wide * 0.3);
         frame.fill_rounded(Color::hex(0x2A2A2E, 0.85), head.x + long * 0.12, head.y - wide * 0.32, long * 0.08, wide * 0.64, 1.0);
         frame.fill_rounded(colour(self.accent, 1.0), head.x + long * 0.32, head.y - wide * 0.18, long * 0.34, wide * 0.36, wide * 0.18);
-        unsafe { frame.dc.SetTransform(&parent) };
+        drop(turned);
         // Its pivot: a ring of white round a dark hub.
         let ring = (r * 0.075).max(7.0);
         frame.shadow(Color::hex(0x000000, 0.4), pivot.x - ring, pivot.y - ring, 2.0 * ring, 2.0 * ring, ring, 5.0, 2.0);

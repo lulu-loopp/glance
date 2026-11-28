@@ -187,13 +187,8 @@ impl PanelLayers {
         })?;
         // The lanes' charts, drawn afresh every frame.
         if picture.small.is_none() {
-            let mut parent = Matrix3x2::default();
-            unsafe {
-                frame.dc.GetTransform(&mut parent);
-                frame.dc.SetTransform(&(content * parent));
-            }
+            let _content = frame.moved(content);
             view::paint(frame, scene, picture.lanes, layout, Pass::Plots);
-            unsafe { frame.dc.SetTransform(&parent) };
         }
         Ok(Drawn { hits, grounded })
     }

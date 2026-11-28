@@ -2035,26 +2035,14 @@ fn faint<'f>(frame: &'f Frame<'f>, opacity: f32) -> Option<Layer<'f>> {
     Some(Layer(frame))
 }
 
-/// The transform drawn through before (see `shifted`), put back as what this holds is dropped.
-struct Moved<'f>(&'f Frame<'f>, Matrix3x2);
-
-impl Drop for Moved<'_> {
-    fn drop(&mut self) {
-        unsafe { self.0.dc.SetTransform(&self.1) };
-    }
-}
-
 /// What is drawn till what this gives is dropped put `dx`, `dy` further, and (with `scaled`) that many times as large
 /// about its point.
-fn shifted<'f>(frame: &'f Frame<'f>, dx: f32, dy: f32, scaled: Option<(f32, f32, f32)>) -> Moved<'f> {
-    let mut was = Matrix3x2::default();
-    unsafe { frame.dc.GetTransform(&mut was) };
+fn shifted<'f, 'a>(frame: &'f Frame<'a>, dx: f32, dy: f32, scaled: Option<(f32, f32, f32)>) -> crate::ui::gfx::Moved<'f, 'a> {
     let mut about = Matrix3x2::translation(dx, dy);
     if let Some((x, y, scale)) = scaled {
         about = Matrix3x2::translation(-x, -y) * Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: 0.0, M32: 0.0 } * Matrix3x2::translation(x + dx, y + dy);
     }
-    unsafe { frame.dc.SetTransform(&(about * was)) };
-    Moved(frame, was)
+    frame.moved(about)
 }
 
 /// An outline `width` DIPs wide round `e` (inside it), a block's corners or a piece's (all but square), a ring of
