@@ -951,6 +951,7 @@ impl Gfx {
             *used = Instant::now();
             return layout.clone();
         }
+        let _spending = spending(Spend::LaidOut);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let layout = unsafe { self.write.CreateTextLayout(&wide, &self.format(font), width.max(0.0), font.size * 2.0) }
             .expect("text layout");
@@ -1142,7 +1143,10 @@ impl Gfx {
             return Ok(bitmap);
         }
         let now = Instant::now();
-        let bitmap = make()?;
+        let bitmap = {
+            let _spending = spending(Spend::Made);
+            make()?
+        };
         let mut made = self.made.borrow_mut();
         made.insert(key, (bitmap.clone(), now));
         let bytes = |bitmap: &ID2D1Bitmap1| {
@@ -1200,6 +1204,7 @@ impl Gfx {
             ..Default::default()
         };
         let size = D2D_SIZE_U { width: picture.size.0, height: picture.size.1 };
+        let _spending = spending(Spend::Pictures);
         let bitmap = unsafe { dc.CreateBitmap(size, Some(picture.pixels.as_ptr().cast()), picture.size.0 * 4, &properties) }.ok()?;
         self.pictures.borrow_mut().insert(picture.key, (bitmap.clone(), Instant::now()));
         Some(bitmap)
@@ -2526,6 +2531,7 @@ impl<'a> Frame<'a> {
 
     /// Draws `text` in lines `width` wide, the first line's box at `(x, y)` (on a whole pixel: see `text`).
     pub fn text_wrapped(&self, text: &str, font: Font, color: Color, x: f32, y: f32, width: f32) {
+        let _spending = spending(Spend::Words);
         let (x, y) = self.on_pixel(x, y);
         let layout = self.gfx.wrapped(text, font, width);
         unsafe { self.dc.DrawTextLayout(windows_numerics::Vector2 { X: x, Y: y }, &layout, self.brush(color), self.text_snap()) };
@@ -2723,7 +2729,10 @@ impl<'a> Frame<'a> {
                 if shown.rules.iter().any(|rule| rule.start == words.start) {
                     self.rule(inks, left, top + down, width, tall * per);
                 }
-                unsafe { self.dc.DrawTextLayout(windows_numerics::Vector2 { X: left + line.indent, Y: top + down }, &line.layout, self.brush(inks.words), self.text_snap()) };
+                {
+                    let _spending = spending(Spend::Words);
+                    unsafe { self.dc.DrawTextLayout(windows_numerics::Vector2 { X: left + line.indent, Y: top + down }, &line.layout, self.brush(inks.words), self.text_snap()) };
+                }
                 // Each to-do's box, list's dot and quote's bars in its room, on its first row (what stands in for marks
                 // at a line's start begins it), by its baseline (`tall - below` down it).
                 let place = |at: usize| -> Result<f32> {
@@ -2791,6 +2800,7 @@ impl<'a> Frame<'a> {
                 // (In the middle of its row, under the row's line, on a whole pixel.)
                 let down = laid.rows_at[row] + 1.0 + ((laid.laid.rows[row] - 1.0 - tall) / 2.0).round();
                 let along = laid.columns_at[*column] + 1.0 + laid.side;
+                let _spending = spending(Spend::Words);
                 unsafe { self.dc.DrawTextLayout(windows_numerics::Vector2 { X: left + along / per, Y: top + down / per }, layout, self.brush(inks.words), self.text_snap()) };
             }
         }
@@ -2808,6 +2818,7 @@ impl<'a> Frame<'a> {
     /// As `text`, its glyphs where they fall, not put on whole pixels: words moving by less than a pixel a frame
     /// (put on whole pixels, they stood still, then jumped).
     pub fn text_moving(&self, text: &str, font: Font, color: Color, x: f32, y: f32, width: f32, align: Align) {
+        let _spending = spending(Spend::Words);
         let layout = self.gfx.layout(text, font, width, align);
         unsafe {
             self.dc.DrawTextLayout(
@@ -2824,6 +2835,7 @@ impl<'a> Frame<'a> {
     /// Its baseline is what is put on the pixel, once: the top put on one, the baseline below it (Direct2D puts it
     /// on one too) came to a pixel again, and the words stood up to a pixel and a half from where they were placed.
     pub fn text(&self, text: &str, font: Font, color: Color, x: f32, y: f32, width: f32, align: Align) {
+        let _spending = spending(Spend::Words);
         let layout = self.gfx.layout(text, font, width, align);
         let baseline = first_baseline(&layout);
         let (x, line) = self.on_pixel(x, y + baseline);
@@ -3194,6 +3206,123 @@ pub struct Took {
     /// waited for there, on the card or in its driver. The rest is what drawing it took of the processor.
     pub ended: std::time::Duration,
     pub handed: std::time::Duration,
+    /// Of `painted`, what its painting spent on each part of it there is a name for (see `Spend`).
+    pub spent: Spent,
+}
+
+/// A part of painting a frame its time is counted to (see `spending`), for a slow frame's note: what of it was slow.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Spend {
+    /// Words laid out (DirectWrite's layouts made: those kept are not made again).
+    LaidOut,
+    /// Words drawn, as laid out.
+    Words,
+    /// What was drawn so far handed to the card and waited for (Direct2D's `Flush`): a layer's painting, the glow or
+    /// outline under words.
+    Waited,
+    /// Pictures put on the card (a cover, an icon, a thumbnail: those kept are not put again).
+    Pictures,
+    /// The desktop behind (glass, a frosted ground) put where it is drawn from.
+    Behind,
+    /// Layers painted anew into their bitmaps (see `Layer`), their words, pictures and waits counted apart.
+    Layers,
+    /// Bitmaps kept on the device made anew (see `Gfx::made`): glass's maps of how its rims bend what is behind.
+    Made,
+}
+
+impl Spend {
+    const ALL: [Spend; 7] = [Spend::LaidOut, Spend::Words, Spend::Waited, Spend::Pictures, Spend::Behind, Spend::Layers, Spend::Made];
+
+    fn name(self) -> &'static str {
+        match self {
+            Spend::LaidOut => "words laid out",
+            Spend::Words => "words drawn",
+            Spend::Waited => "handed to the card and waited for",
+            Spend::Pictures => "pictures put on the card",
+            Spend::Behind => "the desktop behind put in",
+            Spend::Layers => "layers painted",
+            Spend::Made => "kept bitmaps made",
+        }
+    }
+}
+
+/// What painting a frame spent on each part (see `Spend`): its own time (what is spent within it on another part
+/// counted to that one alone), and how many times it was come to.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Spent([(Duration, u32); Spend::ALL.len()]);
+
+impl Spent {
+    pub fn of(&self, spend: Spend) -> (Duration, u32) {
+        self.0[spend as usize]
+    }
+}
+
+impl std::fmt::Display for Spent {
+    /// Each part come to, as `words laid out 2.5 ms (40)`, apart by commas, `nothing named` where none was.
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let parts: Vec<String> = Spend::ALL
+            .iter()
+            .filter(|spend| self.of(**spend).1 > 0)
+            .map(|spend| {
+                let (took, times) = self.of(*spend);
+                format!("{} {:.1} ms ({times})", spend.name(), took.as_secs_f32() * 1000.0)
+            })
+            .collect();
+        if parts.is_empty() {
+            return f.write_str("nothing named");
+        }
+        f.write_str(&parts.join(", "))
+    }
+}
+
+thread_local! {
+    /// What this thread's painting has spent since `spent_since` (see `Spend`), and the parts it is in now, the latest
+    /// last, each with when it was last counted from.
+    static SPENDING: RefCell<(Spent, Vec<(Spend, Instant)>)> = RefCell::new((Spent::default(), Vec::new()));
+}
+
+/// The time from now till what is returned is let go of counted to `spend` (see `Spent`): what was being counted
+/// stops being counted meanwhile, and goes on as it is let go of.
+pub fn spending(spend: Spend) -> Spending {
+    let now = Instant::now();
+    SPENDING.with(|spending| {
+        let (spent, open) = &mut *spending.borrow_mut();
+        if let Some((outer, since)) = open.last_mut() {
+            spent.0[*outer as usize].0 += now - *since;
+            *since = now;
+        }
+        spent.0[spend as usize].1 += 1;
+        open.push((spend, now));
+    });
+    Spending(spend)
+}
+
+/// A part of painting being counted (see `spending`).
+pub struct Spending(Spend);
+
+impl Drop for Spending {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        SPENDING.with(|spending| {
+            let (spent, open) = &mut *spending.borrow_mut();
+            let Some((spend, since)) = open.pop() else { return };
+            debug_assert_eq!(spend, self.0, "parts of painting counted out of turn");
+            spent.0[spend as usize].0 += now - since;
+            if let Some((_, since)) = open.last_mut() {
+                *since = now;
+            }
+        });
+    }
+}
+
+/// What this thread's painting spends counted from nothing again.
+fn spent_since() {
+    SPENDING.with(|spending| spending.borrow_mut().0 = Spent::default());
+}
+
+/// What this thread's painting has spent since `spent_since`.
+fn spent() -> Spent {
+    SPENDING.with(|spending| spending.borrow().0)
 }
 
 impl Surface {
@@ -3257,10 +3386,12 @@ impl Surface {
         let began = std::time::Instant::now();
         // Drawn apart first, and put on the surface only once drawn whole (see `Frame::apart`): failing, the surface
         // is not touched, and shows what it showed.
-        let (mut given, mut drawn) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let (mut given, mut drawn, mut spent) = (std::time::Duration::ZERO, std::time::Duration::ZERO, Spent::default());
         let frame = Frame::whole(gfx, self.size, scale, |frame| {
             given = began.elapsed();
+            spent_since();
             paint(frame);
+            spent = self::spent();
             drawn = began.elapsed();
         })?;
         let painted = began.elapsed();
@@ -3281,7 +3412,7 @@ impl Surface {
         if let Some(footprint) = &mut self.footprint {
             footprint.shown(showing);
         }
-        self.took = Took { given, painted: painted - given, ended: painted - drawn, handed: began.elapsed() - painted };
+        self.took = Took { given, painted: painted - given, ended: painted - drawn, handed: began.elapsed() - painted, spent };
         Ok(())
     }
 
@@ -3326,7 +3457,7 @@ fn stretch(transform: &Matrix3x2) -> f32 {
 /// Direct2D itself makes of a clip that is turned) were in use, and neither was drawn (D2DERR_LAYER_ALREADY_IN_USE).
 unsafe fn over_its_glow(dc: &ID2D1DeviceContext, drawn: &windows::Win32::Graphics::Direct2D::ID2D1CommandList, halo: Color) -> Result<()> {
     dc.DrawImage(&glow(dc, drawn, halo)?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-    dc.Flush(None, None)?;
+    waited(dc)?;
     dc.DrawImage(drawn, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
     Ok(())
 }
@@ -3352,9 +3483,15 @@ unsafe fn over_its_outline(dc: &ID2D1DeviceContext, drawn: &windows::Win32::Grap
     let rgba = [halo.r, halo.g, halo.b, halo.a];
     outline.SetValue(D2D1_SHADOW_PROP_COLOR.0 as u32, D2D1_PROPERTY_TYPE_VECTOR4, std::slice::from_raw_parts(rgba.as_ptr().cast(), 16))?;
     dc.DrawImage(&outline.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-    dc.Flush(None, None)?;
+    waited(dc)?;
     dc.DrawImage(drawn, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
     Ok(())
+}
+
+/// What was drawn on `dc` so far handed to the card and waited for (see `Spend::Waited`).
+unsafe fn waited(dc: &ID2D1DeviceContext) -> Result<()> {
+    let _spending = spending(Spend::Waited);
+    dc.Flush(None, None)
 }
 
 /// The glow `halo` rings what `drawn` draws with (see `over_its_glow`).
@@ -3410,6 +3547,7 @@ impl Layer {
             return unsafe { Self::draw_through(frame, local, area, halo, paint) };
         }
         if self.bitmap.as_ref().is_none_or(|(shown, _)| *shown != key) {
+            let _spending = spending(Spend::Layers);
             let pixels = D2D_SIZE_U { width: (size.0 * scale).ceil() as u32, height: (size.1 * scale).ceil() as u32 };
             // The same pixels serve while they serve (see `room`): a layer
             // sized frame by frame keeps one bitmap's memory, not one for
@@ -3477,7 +3615,7 @@ impl Layer {
                 dc.PopAxisAlignedClip();
                 // What was painted into it done now, on the card, and whether it could be: what fails there is told
                 // only as the frame ends, after the bitmap would have been kept.
-                let done = dc.Flush(None, None);
+                let done = waited(dc);
                 dc.SetTarget(&target);
                 dc.SetDpi(dpi.0, dpi.1);
                 dc.SetTransform(&transform);
@@ -3862,6 +4000,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What painting spends is counted to the part it is spent in, each part's own time, what is spent within it on
+    /// another part counted to that one alone, with how many times each was come to: so a slow frame's note says what
+    /// of it was slow (a laptop's widget took 50 to 190 ms a frame, all of it in painting, and nothing said where).
+    #[test]
+    fn what_painting_spends_is_counted_to_the_part_it_is_spent_in() {
+        use super::{spending, spent, spent_since, Spend};
+        use std::time::{Duration, Instant};
+        let ms = Duration::from_millis;
+        spent_since();
+        let began = Instant::now();
+        {
+            let _layer = spending(Spend::Layers);
+            std::thread::sleep(ms(10));
+            {
+                let _words = spending(Spend::Words);
+                std::thread::sleep(ms(20));
+                let _laid_out = spending(Spend::LaidOut);
+                std::thread::sleep(ms(10));
+            }
+            std::thread::sleep(ms(10));
+        }
+        let whole = began.elapsed();
+        let spent = spent();
+        let (layers, words, laid_out) = (spent.of(Spend::Layers), spent.of(Spend::Words), spent.of(Spend::LaidOut));
+        assert_eq!((layers.1, words.1, laid_out.1, spent.of(Spend::Waited).1), (1, 1, 1, 0));
+        assert!(layers.0 >= ms(20) && words.0 >= ms(20) && laid_out.0 >= ms(10), "{spent:?}");
+        assert!(layers.0 + words.0 + laid_out.0 <= whole, "counted twice: {spent:?} in {whole:?}");
+        let said = spent.to_string();
+        assert!(said.starts_with("words laid out ") && said.contains("ms (1), words drawn ") && said.contains(", layers painted ") && !said.contains("waited"), "{said}");
+        spent_since();
+        assert_eq!(super::spent().to_string(), "nothing named");
+    }
+
+    /// Words drawn on a frame are counted as drawn, and laid out the first time alone (a layout kept is not made
+    /// again), counted from nothing for each frame.
+    #[test]
+    fn words_drawn_are_counted_as_the_frame_is_painted() {
+        let _device = crate::ui::gfx::held().unwrap();
+        use super::{spent, spent_since, Canvas, Spend};
+        let gfx = super::Gfx::new().expect("graphics");
+        let font = super::Font { size: 12.0, ..crate::ui::theme::Theme::new(crate::ui::theme::Skin::Paper, false).body };
+        let counted = |words: &str| {
+            spent_since();
+            gfx.draw_offscreen((64, 32), 1.0, |frame| frame.text(words, font, super::Color::hex(0, 1.0), 0.0, 0.0, 60.0, super::Align::Start)).unwrap();
+            (spent().of(Spend::Words).1, spent().of(Spend::LaidOut).1)
+        };
+        assert_eq!(counted("counted"), (1, 1));
+        assert_eq!(counted("counted"), (1, 0));
     }
 
     /// What is drawn while a frame is moved (see `Frame::moved`) and places itself (see `place`, `within`) is placed
