@@ -914,7 +914,7 @@ pub fn keep_all() {
 pub fn standing() -> Vec<Standing> {
     #[cfg(test)]
     if let Some(drives) = PRETENDED.lock().unwrap().as_ref() {
-        return drives.iter().map(|(root, index)| Standing { root: root.clone(), ready: true, names: index.names() }).collect();
+        return drives.iter().map(|(root, index)| Standing { root: root.clone(), ready: true, names: index.names(), current: true }).collect();
     }
     let volumes = VOLUMES.lock().unwrap().clone();
     volumes

@@ -812,7 +812,7 @@ fn film_ai(gfx: &Gfx, script: &Script, shot: &Shot, ai: &AiShot, info: &StaticIn
     // Filmed at twenty past three in the afternoon, a working day's spending well along.
     let now = crate::ai::today_start(crate::station::now_ms()) + (15 * 60 + 20) * 60_000;
     crate::station::pretend_now(now);
-    crate::ai::pretend(made_up_usage(now));
+    crate::ai::pretend(made_up_usage(now, lang));
     let mut prefs = Prefs::resolve(&serde_json::Value::Null, &[]).holding(Part::Ai);
     prefs.modules.sort_by_key(|entry| ai.sources.iter().position(|id| *id == entry.id).unwrap_or(usize::MAX));
     prefs.modules.iter_mut().for_each(|entry| entry.on = ai.sources.contains(&entry.id));
@@ -876,8 +876,9 @@ fn film_ai(gfx: &Gfx, script: &Script, shot: &Shot, ai: &AiShot, info: &StaticIn
 }
 
 /// What AI tools spent, made up, at `now` (ms since 1970, an afternoon): a working day of Claude Code and Codex, by model and in
-/// sessions (two at work), their limits as they last told them, and DeepSeek's balance.
-fn made_up_usage(now: u64) -> crate::ai::Usage {
+/// sessions (two at work, their titles as someone speaking `lang` might give them), their limits as they last told them, and
+/// DeepSeek's balance.
+fn made_up_usage(now: u64, lang: Lang) -> crate::ai::Usage {
     use crate::ai::{Balance, Limit, Session, Tokens, Tool, Usage, Window, QUARTER_MS};
     const MINUTE: u64 = 60_000;
     const HOUR: u64 = 60 * MINUTE;
@@ -897,6 +898,7 @@ fn made_up_usage(now: u64) -> crate::ai::Usage {
         let sum: f64 = weights.iter().sum::<f64>().max(1.0);
         weights.iter().map(|weight| (total(tool) as f64 * weight / sum) as u64).collect::<Vec<u64>>()
     };
+    let say = |chinese: &'static str, english: &'static str| if lang == Lang::Zh { chinese } else { english };
     let session = |tool: Tool, id: &str, title: &str, folder: &str, model: &str, ago: u64, spent: u64| {
         let mut session: Session = serde_json::from_value(serde_json::json!({ "tool": tool, "id": id, "title": title, "folder": folder, "model": model, "last": now - ago, "spent": {} })).expect("a session");
         session.spent.insert(crate::ai::quarter(now - ago), spent);
@@ -913,12 +915,12 @@ fn made_up_usage(now: u64) -> crate::ai::Usage {
         quarters: vec![(Tool::Claude, quarters(Tool::Claude, 0.0)), (Tool::Codex, quarters(Tool::Codex, 1.7))],
         spent_today,
         sessions: vec![
-            session(Tool::Claude, "s1", "整理发布说明", "notes-app", "claude-opus-4-6", 2 * MINUTE, 38_000_000),
+            session(Tool::Claude, "s1", say("整理发布说明", "Tidy the release notes"), "notes-app", "claude-opus-4-6", 2 * MINUTE, 38_000_000),
             session(Tool::Codex, "s2", "Review the payment flow", "shop-api", "gpt-5.5-codex", 6 * MINUTE, 52_000_000),
-            session(Tool::Claude, "s3", "重构设置页", "notes-app", "claude-opus-4-6", 50 * MINUTE, 61_000_000),
-            session(Tool::Codex, "s4", "补全单元测试", "shop-api", "gpt-5.5-codex", 3 * HOUR, 24_000_000),
+            session(Tool::Claude, "s3", say("重构设置页", "Refactor the settings page"), "notes-app", "claude-opus-4-6", 50 * MINUTE, 61_000_000),
+            session(Tool::Codex, "s4", say("补全单元测试", "Fill in the unit tests"), "shop-api", "gpt-5.5-codex", 3 * HOUR, 24_000_000),
             session(Tool::Claude, "s5", "Write the onboarding copy", "website", "claude-sonnet-4-6", 5 * HOUR, 17_000_000),
-            session(Tool::Claude, "s6", "排查内存泄漏", "desktop-tool", "claude-opus-4-6", 7 * HOUR, 40_000_000),
+            session(Tool::Claude, "s6", say("排查内存泄漏", "Track down a memory leak"), "desktop-tool", "claude-opus-4-6", 7 * HOUR, 40_000_000),
         ],
         limits: vec![
             limit(Tool::Claude, "claude", Some("max"), vec![Window { minutes: 300, used: 42.0, resets: Some(now + 2 * HOUR + 13 * MINUTE) }, Window { minutes: 10080, used: 63.0, resets: Some(now + 77 * HOUR) }], None, MINUTE),

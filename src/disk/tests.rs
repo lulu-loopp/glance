@@ -296,13 +296,13 @@ fn a_walk_tells_files_by_the_folders_above_where_it_starts() {
 /// nothing more given after.
 #[test]
 fn a_walk_asked_to_stop_stops() {
-    let things = (0..10_000).map(|_| File("a.txt", 1, NOW, FILE)).collect();
-    let index = drive(vec![Folder("many", things)]);
+    let things = (0..10_000).map(|_| File("a.txt".into(), 1, NOW, FILE)).collect();
+    let index = drive(vec![Folder("many".into(), things)]);
     let mut asked = 0;
     let mut met = 0;
     assert!(walk(&index, "C:\\", &places(), ROOT, false, &mut || { asked += 1; asked == 1 }, &mut |_| met += 1).is_none());
     assert_eq!((asked, met), (2, ASKED_EVERY as usize - 2), "asked as it begins, and again a few thousand on");
     // A walk too small to ask on the way is asked as it begins.
-    let small = drive(vec![File("one.txt", 1, NOW, FILE)]);
+    let small = drive(vec![File("one.txt".into(), 1, NOW, FILE)]);
     assert!(walk(&small, "C:\\", &places(), ROOT, false, &mut || false, &mut |_| panic!("nothing met")).is_none());
 }

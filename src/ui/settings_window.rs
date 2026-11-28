@@ -10416,9 +10416,13 @@ mod pictures {
     /// A system drive made up as a PC's might be, near full (1 TB, the C: of a PC used for games, videos and chats),
     /// its files written up to `now` (a file time), the places on that PC (see `disk::Places`, the user 小林), and how much of
     /// it is used.
-    fn made_up_drive(now: i64) -> (crate::search::index::Index, crate::disk::Places, u64) {
+    fn made_up_drive(now: i64, lang: Lang) -> (crate::search::index::Index, crate::disk::Places, u64) {
         use crate::disk::made_up::{drive, File, Folder, Thing, FILE};
         use std::path::PathBuf;
+        // (Its names in `lang`, as a PC whose user speaks it might hold them.)
+        let zh = matches!(lang, Lang::Zh);
+        let say = |chinese: &'static str, english: &'static str| if zh { chinese } else { english };
+        let user = say("小林", "Alex");
         const MB: u64 = 1 << 20;
         const GB: u64 = 1 << 30;
         const DAY: i64 = 864_000_000_000;
@@ -10466,7 +10470,7 @@ mod pictures {
                     folder("Adobe", vec![folder("Adobe Premiere Pro 2025", many(70, &|at| format!("lib{at:02}.dll"), (60, 140), (90, 300))), folder("Adobe Photoshop 2025", many(50, &|at| format!("plugin{at:02}.dll"), (50, 110), (90, 300)))]),
                     folder("Microsoft Office", many(60, &|at| format!("office{at:02}.dll"), (30, 90), (30, 400))),
                     folder("NVIDIA Corporation", many(30, &|at| format!("nv{at:02}.dll"), (30, 80), (20, 90))),
-                    folder("WeGameApps", vec![game("星海纪元", "game.exe", 14, (2, 4)), game("山河行", "launcher.exe", 10, (2, 4))]),
+                    folder(say("WeGameApps", "Epic Games"), vec![game(say("星海纪元", "Skyforge Tactics"), "game.exe", 14, (2, 4)), game(say("山河行", "Long Road"), "launcher.exe", 10, (2, 4))]),
                 ],
             ),
             folder(
@@ -10494,17 +10498,17 @@ mod pictures {
             folder(
                 "Users",
                 vec![folder(
-                    "小林",
+                    user,
                     vec![
                         folder(
                             "Videos",
                             vec![
-                                folder("录屏", many(24, &|at| format!("录屏 2025-{:02}-{:02} {:02}-{:02}.mp4", at % 12 + 1, at % 27 + 1, 20 + at % 4, at * 7 % 60), (1500, 5600), (30, 400))),
-                                folder("旅行 vlog 素材", many(110, &|at| format!("C{:04}.MP4", 1201 + at), (400, 1500), (380, 760))),
-                                folder("成片", many(14, &|at| format!("vlog 第{}期.mp4", at + 1), (800, 2600), (20, 700))),
+                                folder(say("录屏", "Screen recordings"), many(24, &|at| format!("{} 2025-{:02}-{:02} {:02}-{:02}.mp4", say("录屏", "Screen recording"), at % 12 + 1, at % 27 + 1, 20 + at % 4, at * 7 % 60), (1500, 5600), (30, 400))),
+                                folder(say("旅行 vlog 素材", "Travel vlog footage"), many(110, &|at| format!("C{:04}.MP4", 1201 + at), (400, 1500), (380, 760))),
+                                folder(say("成片", "Final cuts"), many(14, &|at| if zh { format!("vlog 第{}期.mp4", at + 1) } else { format!("Vlog episode {}.mp4", at + 1) }, (800, 2600), (20, 700))),
                             ],
                         ),
-                        folder("Pictures", vec![folder("相机导入", vec![folder("JPG", many(4200, &|at| format!("IMG_{:04}.JPG", 1000 + at), (4, 9), (10, 1100))), folder("RAW", many(600, &|at| format!("DSC{:05}.ARW", 2000 + at), (20, 30), (300, 900)))]), folder("Screenshots", many(420, &|at| format!("屏幕截图 {at:03}.png"), (1, 3), (1, 500)))]),
+                        folder("Pictures", vec![folder(say("相机导入", "Camera import"), vec![folder("JPG", many(4200, &|at| format!("IMG_{:04}.JPG", 1000 + at), (4, 9), (10, 1100))), folder("RAW", many(600, &|at| format!("DSC{:05}.ARW", 2000 + at), (20, 30), (300, 900)))]), folder("Screenshots", many(420, &|at| format!("{} {at:03}.png", say("屏幕截图", "Screenshot")), (1, 3), (1, 500)))]),
                         folder("Music", many(260, &|at| format!("track {at:03}.flac"), (20, 45), (200, 1400))),
                         folder(
                             "Documents",
@@ -10518,7 +10522,7 @@ mod pictures {
                                                 "FileStorage",
                                                 vec![
                                                     folder("Video", many(500, &|at| format!("{:08x}.mp4", 0x51a3c0 + at * 37), (10, 70), (3, 1300))),
-                                                    folder("File", many(500, &|at| format!("资料 {at:03}.pdf"), (2, 40), (3, 1300))),
+                                                    folder("File", many(500, &|at| format!("{} {at:03}.pdf", say("资料", "Notes")), (2, 40), (3, 1300))),
                                                     folder("Image", many(3000, &|at| format!("{:08x}.dat", 0x7e1200 + at * 13), (1, 4), (1, 1300))),
                                                 ],
                                             ),
@@ -10526,21 +10530,21 @@ mod pictures {
                                         ],
                                     )],
                                 ),
-                                folder("毕业论文", vec![file("论文终稿.docx", 18 * MB, 520), file("答辩.pptx", 240 * MB, 510), file("数据.xlsx", 36 * MB, 530)]),
-                                folder("工作", many(300, &|at| format!("{}{at:03}.{}", ["周报 ", "方案 ", "报价单 "][at % 3], ["pptx", "pdf", "xlsx"][at % 3]), (1, 30), (2, 600))),
+                                folder(say("毕业论文", "Thesis"), vec![file(say("论文终稿.docx", "Thesis final.docx"), 18 * MB, 520), file(say("答辩.pptx", "Defense.pptx"), 240 * MB, 510), file(say("数据.xlsx", "Data.xlsx"), 36 * MB, 530)]),
+                                folder(say("工作", "Work"), many(300, &|at| format!("{}{at:03}.{}", if zh { ["周报 ", "方案 ", "报价单 "] } else { ["Weekly report ", "Proposal ", "Quote "] }[at % 3], ["pptx", "pdf", "xlsx"][at % 3]), (1, 30), (2, 600))),
                             ],
                         ),
                         folder(
                             "Downloads",
                             vec![
                                 file("Win11_24H2_Chinese_Simplified_x64.iso", 5_800 * MB, 640),
-                                file("课程录播合集.zip", 4_600 * MB, 410),
-                                file("设计素材包.rar", 2_300 * MB, 300),
+                                file(say("课程录播合集.zip", "Course recordings.zip"), 4_600 * MB, 410),
+                                file(say("设计素材包.rar", "Design assets.rar"), 2_300 * MB, 300),
                                 file("ubuntu-24.04-desktop-amd64.iso", 5_900 * MB, 560),
-                                folder("安装包", many(30, &|at| format!("setup_{at:02}.exe"), (80, 900), (5, 900))),
+                                folder(say("安装包", "Installers"), many(30, &|at| format!("setup_{at:02}.exe"), (80, 900), (5, 900))),
                             ],
                         ),
-                        folder("Desktop", vec![file("剪辑工程备份.zip", 3_100 * MB, 90), file("待整理.mp4", 1_700 * MB, 40)]),
+                        folder("Desktop", vec![file(say("剪辑工程备份.zip", "Edit project backup.zip"), 3_100 * MB, 90), file(say("待整理.mp4", "To sort.mp4"), 1_700 * MB, 40)]),
                         folder(
                             "AppData",
                             vec![
@@ -10548,14 +10552,14 @@ mod pictures {
                                     "Local",
                                     vec![
                                         folder("Temp", many(200, &|at| format!("~tmp{at:03}.tmp"), (5, 80), (1, 300))),
-                                        folder("JianyingPro", vec![folder("User Data", vec![folder("Projects", many(50, &|at| format!("草稿 {at:02}.mp4"), (300, 1100), (10, 500)))])]),
+                                        folder(say("JianyingPro", "CapCut"), vec![folder("User Data", vec![folder("Projects", many(50, &|at| format!("{} {at:02}.mp4", say("草稿", "Draft")), (300, 1100), (10, 500)))])]),
                                         folder("Google", vec![folder("Chrome", vec![folder("User Data", many(50, &|at| format!("cache_{at:02}"), (30, 110), (0, 60)))])]),
                                     ],
                                 ),
                                 folder("Roaming", vec![folder("Tencent", many(40, &|at| format!("data{at:02}.db"), (30, 120), (0, 200)))]),
                             ],
                         ),
-                        folder("OneDrive", vec![folder("照片备份", (0..300).map(|at| File(format!("IMG_{:04}.HEIC", 4000 + at), 3 * MB, now - (100 + at as i64) * DAY, FILE | if at % 3 == 0 { 0 } else { CLOUD })).collect()), file("简历.pdf", 2 * MB, 30)]),
+                        folder("OneDrive", vec![folder(say("照片备份", "Photo backup"), (0..300).map(|at| File(format!("IMG_{:04}.HEIC", 4000 + at), 3 * MB, now - (100 + at as i64) * DAY, FILE | if at % 3 == 0 { 0 } else { CLOUD })).collect()), file(say("简历.pdf", "Resume.pdf"), 2 * MB, 30)]),
                     ],
                 )],
             ),
@@ -10565,9 +10569,9 @@ mod pictures {
             windows: Some(PathBuf::from("C:\\Windows")),
             kept: ["Program Files", "Program Files (x86)", "ProgramData", "Users", "Users\\小林", "Users\\小林\\Desktop", "Users\\小林\\Documents", "Users\\小林\\Downloads", "Users\\小林\\Pictures", "Users\\小林\\Videos", "Users\\小林\\Music", "Users\\小林\\AppData\\Roaming", "Users\\小林\\AppData\\Local"]
                 .iter()
-                .map(|path| PathBuf::from(format!("C:\\{path}")))
+                .map(|path| PathBuf::from(format!("C:\\{}", path.replace("小林", user))))
                 .collect(),
-            onedrive: vec![PathBuf::from("C:\\Users\\小林\\OneDrive")],
+            onedrive: vec![PathBuf::from(format!("C:\\Users\\{user}\\OneDrive"))],
         };
         // (What is used: all listed but what is in the cloud alone, and 22 GB the index does not list.)
         fn listed(things: &[Thing]) -> u64 {
@@ -10584,8 +10588,9 @@ mod pictures {
         (drive(things), places, used)
     }
 
-    /// Pictures of the disk organizer for a post about it, into `target/studio/xhs-disk`: a drive made up (see
-    /// `made_up_drive`), the window three times its size, dark and light.
+    /// Pictures of the disk organizer for a post about it and the README, into `target/studio/xhs-disk` (Chinese) and
+    /// `target/studio/xhs-disk-en` (English): a drive made up in each language (see `made_up_drive`), the window three
+    /// times its size, dark and light.
     #[test]
     #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
     fn disk_post() {
@@ -10595,14 +10600,21 @@ mod pictures {
         }
         let info = crate::metrics::Sampler::new().info.clone();
         crate::pictured(info, Vec::new());
-        let (index, places, used) = made_up_drive(crate::disk::now());
+        for lang in [Lang::Zh, Lang::En] {
+            disk_pictures(lang);
+        }
+    }
+
+    /// `disk_post`'s pictures in `lang`.
+    fn disk_pictures(lang: Lang) {
+        let (index, places, used) = made_up_drive(crate::disk::now(), lang);
         const DRIVE: u64 = 1_000_202_039_296;
         crate::search::pretend_drives(Some(vec![("C:\\".into(), index)]));
         crate::disk::Places::pretend(Some(places));
         crate::disk::act::pretend(vec![("C:\\".into(), "Windows".into(), DRIVE, DRIVE - used)]);
         let gfx = gfx::held().unwrap();
         let hwnd = make(gfx.clone(), None, None).unwrap();
-        let out = std::path::PathBuf::from(format!("{}/target/studio/xhs-disk", env!("CARGO_MANIFEST_DIR")));
+        let out = std::path::PathBuf::from(format!("{}/target/studio/xhs-disk{}", env!("CARGO_MANIFEST_DIR"), if matches!(lang, Lang::Zh) { "" } else { "-en" }));
         std::fs::create_dir_all(&out).unwrap();
         // (The window 1180 by 760 DIPs at its screen's scale, pictured at three times its size: parts of it are cut out
         // and shown large.)
@@ -10708,7 +10720,7 @@ mod pictures {
                 Box::new(|| {
                     click(910.0, 201.0);
                     away();
-                    folder("C:\\Users\\小林");
+                    folder(&format!("C:\\Users\\{}", if matches!(lang, Lang::Zh) { "小林" } else { "Alex" }));
                 }),
             ),
             (
@@ -10741,6 +10753,8 @@ mod pictures {
         for (theme, name) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
             with_ui(|ui| {
                 ui.prefs.theme = theme;
+                ui.prefs.language = if matches!(lang, Lang::Zh) { LanguagePref::Zh } else { LanguagePref::En };
+                ui.lang = lang;
                 ui.restyle();
                 ui.turn_to(Page::Disk);
             });

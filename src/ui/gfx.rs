@@ -4040,7 +4040,7 @@ mod tests {
     #[test]
     fn words_drawn_are_counted_as_the_frame_is_painted() {
         let _device = crate::ui::gfx::held().unwrap();
-        use super::{spent, spent_since, Canvas, Spend};
+        use super::{spent, spent_since, Spend};
         let gfx = super::Gfx::new().expect("graphics");
         let font = super::Font { size: 12.0, ..crate::ui::theme::Theme::new(crate::ui::theme::Skin::Paper, false).body };
         let counted = |words: &str| {
