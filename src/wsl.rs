@@ -183,21 +183,12 @@ impl Drop for Wsl {
 
 /// The command line process `pid` was started with.
 fn command_line(pid: u32) -> Option<String> {
-    use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
-    use windows::Win32::Foundation::{CloseHandle, UNICODE_STRING};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = vec![0u64; 512];
-    let mut length = 0u32;
-    let status = unsafe { NtQueryInformationProcess(process, ProcessCommandLineInformation, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut length) };
+    let line = crate::elevation::command_line(process);
     let _ = unsafe { CloseHandle(process) };
-    if status.is_err() {
-        return None;
-    }
-    // A UNICODE_STRING, its characters after it in the same buffer.
-    let text = unsafe { &*(buf.as_ptr() as *const UNICODE_STRING) };
-    let chars = unsafe { std::slice::from_raw_parts(text.Buffer.0, text.Length as usize / 2) };
-    Some(String::from_utf16_lossy(chars))
+    line
 }
 
 /// Whether WSL has a distribution registered for this user.

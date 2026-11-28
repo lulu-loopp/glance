@@ -227,7 +227,7 @@ fn folders_hold(folder: &Path) -> bool {
 
 /// What an install folder may already hold: an earlier Glance (and what an install of it leaves while it runs, or
 /// if it was cut short).
-const INSTALLED: [&str; 14] = [APP, SENSORS, CLI, "glance-remote.exe", "uninstall.exe", "resources", "licenses", OPENRGB, INCOMING, REPLACED, DONE_WITH, TASKS_OFF, TASKS_OFF_NEW, INSTALLING];
+const INSTALLED: [&str; 15] = [APP, SENSORS, CLI, "glance-remote.exe", "uninstall.exe", "resources", "licenses", OPENRGB, INCOMING, REPLACED, DONE_WITH, IN_USE, TASKS_OFF, TASKS_OFF_NEW, INSTALLING];
 /// What an install leaves while it runs (or left, cut short): none of it is an earlier Glance's own files.
 const UNDER_WAY: [&str; 6] = [INCOMING, REPLACED, DONE_WITH, TASKS_OFF, TASKS_OFF_NEW, INSTALLING];
 /// Held, sharing nothing, by the install under way, for the whole of it: another finds it held, and does nothing.
@@ -239,6 +239,10 @@ const INSTALLING: &str = ".installing";
 const DONE_WITH: &str = ".done-with";
 /// Where an install puts the new files, all of them, before any goes in place.
 const INCOMING: &str = ".incoming";
+/// The earlier files an install was done with that a program still runs from (an AI tool's `glance-cli.exe`, which
+/// an install spares), each under a name of its own: taken away at a later install once nothing runs them, or at an
+/// uninstall, which ends them (see `take_away_done_with`).
+const IN_USE: &str = ".in-use";
 /// Where an install moves the files it replaces, till all the new ones are in place (put back if one could not be).
 const REPLACED: &str = ".replaced";
 /// The tasks an install has turned off while it runs, by name, a line each: turned on again after, even if the
@@ -733,9 +737,11 @@ pub fn install_into(folder: &Path, payload: &Path) -> Result<(), InstallFolder> 
         return Err(InstallFolder::Open);
     }
     // Nothing of Glance's runs from it while its files are replaced, and nothing starts one meanwhile; its tasks
-    // as they were once this is done (or has failed).
+    // as they were once this is done (or has failed). All but AI tools' MCP servers (see `serves_ai_tools`), which
+    // their tools do not start again: each one's file is moved as the others are (a running program's may be), and
+    // it goes on asking the new Glance, which serves a client of any version speaking its interface (see `agent`).
     let _tasks = TasksOff::now(&folder).ok_or(InstallFolder::Failed)?;
-    if !end_programs_in(&folder) {
+    if !end_programs_in(&folder, serves_ai_tools) {
         return Err(InstallFolder::Failed);
     }
     put_in_place(payload, &folder).map_err(|_| InstallFolder::Failed)
@@ -781,7 +787,7 @@ fn held_alone(path: &Path) -> std::io::Result<std::fs::File> {
 fn put_in_place(payload: &Path, folder: &Path) -> std::io::Result<()> {
     let (incoming, replaced) = (folder.join(INCOMING), folder.join(REPLACED));
     put_back(folder)?;
-    remove(&folder.join(DONE_WITH))?;
+    take_away_done_with(folder)?;
     remove(&incoming)?;
     std::fs::create_dir(&incoming)?;
     own_as_administrators(&incoming)?;
@@ -826,11 +832,47 @@ fn swap_in(folder: &Path) -> std::io::Result<()> {
     // All in place: the earlier ones no longer to be put back (moved at once, as one), then taken away. (What is
     // left of them, were they not taken now, would be by the next install.)
     let done_with = folder.join(DONE_WITH);
-    remove(&done_with)?;
+    take_away_done_with(folder)?;
     patiently(|| std::fs::rename(&replaced, &done_with))?;
-    let _ = remove(&done_with);
+    let _ = take_away_done_with(folder);
     let _ = remove(&incoming);
     Ok(())
+}
+
+/// Takes away the earlier files an install in `folder` is done with (`DONE_WITH`), and those set aside before
+/// (`IN_USE`) that nothing runs any more. A file a program still runs from (a `glance-cli.exe` the install spared)
+/// cannot be deleted, but can be moved: it is set aside in `IN_USE`, for a later install or an uninstall.
+fn take_away_done_with(folder: &Path) -> std::io::Result<()> {
+    let (done_with, in_use) = (folder.join(DONE_WITH), folder.join(IN_USE));
+    if done_with.is_dir() {
+        for entry in std::fs::read_dir(&done_with)? {
+            let entry = entry?;
+            // (A running program's file is refused as access denied, at once: not waited for, as `remove` would.)
+            if entry.file_type()?.is_file() && std::fs::remove_file(entry.path()).is_err_and(|error| error.raw_os_error() == Some(5)) {
+                set_aside(&entry.path(), &in_use)?;
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&in_use) {
+        // (Each tried once: one still running stays, and the folder with it.)
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+        let _ = std::fs::remove_dir(&in_use);
+    }
+    remove(&done_with)
+}
+
+/// Moves `file` into `in_use` (made administrators' if it is not there), under a name no other there has.
+fn set_aside(file: &Path, in_use: &Path) -> std::io::Result<()> {
+    if !in_use.is_dir() {
+        std::fs::create_dir(in_use)?;
+        own_as_administrators(in_use)?;
+    }
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis());
+    let aside = (0..).map(|count| in_use.join(format!("{stamp}-{count}-{name}"))).find(|aside| aside.symlink_metadata().is_err()).unwrap();
+    std::fs::rename(file, aside)
 }
 
 /// Puts each file moved aside by an install (in `REPLACED`) back in its place, in place of what took it, if any;
@@ -864,16 +906,21 @@ const PROGRAMS: [&str; 4] = [APP, SENSORS, CLI, "glance-remote.exe"];
 /// How long a program of Glance's that was ended is waited for to be gone.
 const ENDED_WITHIN_MS: u32 = 15_000;
 
-/// Ends every program of Glance's running from `folder` (every account's), and waits till each is gone; whether
-/// none is left. Those looked at are only those of Glance's names (no other process is opened, a game's least of
-/// all), and ended only if their file is in `folder`: another copy of Glance elsewhere is left alone. One started
-/// meanwhile is found by the next look.
-fn end_programs_in(folder: &Path) -> bool {
+/// Ends every program of Glance's running from `folder` (every account's) but those `spared` (by the name it was
+/// started as, and the process), and waits till each is gone; whether none is left. Those looked at are only those of Glance's names (no other process is
+/// opened, a game's least of all), and ended only if their file is in `folder`, or set aside in it by an install
+/// (where Windows names a running program's file once it is moved: see `take_away_done_with`): another copy of
+/// Glance elsewhere is left alone. One started meanwhile is found by the next look.
+fn end_programs_in(folder: &Path, spared: fn(&str, HANDLE) -> bool) -> bool {
     use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
     use windows::Win32::Foundation::WAIT_OBJECT_0;
     let Ok(folder) = std::fs::canonicalize(folder) else { return true };
+    let places: Vec<PathBuf> = [IN_USE, DONE_WITH, REPLACED].iter().map(|aside| folder.join(aside)).chain([folder.clone()]).collect();
+    let ours = |name: &str, file: &Path, process: HANDLE| {
+        !spared(name, process) && file.parent().and_then(|parent| std::fs::canonicalize(parent).ok()).is_some_and(|parent| places.contains(&parent))
+    };
     loop {
-        let running = running(|file| file.parent().and_then(|parent| std::fs::canonicalize(parent).ok()).is_some_and(|parent| parent == folder));
+        let running = running(ours);
         if running.is_empty() {
             return true;
         }
@@ -895,9 +942,10 @@ fn end_programs_in(folder: &Path) -> bool {
     }
 }
 
-/// The processes of Glance's programs whose file is as `ours` wants (its path as Windows names it), opened to be ended
-/// and waited for.
-fn running(ours: impl Fn(&Path) -> bool) -> Vec<HANDLE> {
+/// The processes of Glance's programs that `ours` wants, by the name each was started as (which stays: its file may
+/// have been set aside under another), where its file is (its path as Windows names it now) and the process, opened to
+/// be ended and waited for.
+fn running(ours: impl Fn(&str, &Path, HANDLE) -> bool) -> Vec<HANDLE> {
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
     let mut found = Vec::new();
@@ -914,7 +962,7 @@ fn running(ours: impl Fn(&Path) -> bool) -> Vec<HANDLE> {
                     let mut size = path.len() as u32;
                     let named = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut size).is_ok();
                     let file = PathBuf::from(String::from_utf16_lossy(&path[..size as usize]));
-                    if named && ours(&file) {
+                    if named && ours(&name, &file, process) {
                         found.push(process);
                     } else {
                         let _ = CloseHandle(process);
@@ -1092,7 +1140,7 @@ pub fn moved_from(earlier: &Path, now: &Path) -> Result<(), InstallFolder> {
 fn take_out(folder: &Path, forgetting: bool) -> Result<(), InstallFolder> {
     let (folder, held) = held_to_take_out(folder)?;
     // (Its tasks are gone by now: see `remove_all_tasks`.)
-    if !end_programs_in(&folder) {
+    if !end_programs_in(&folder, |_, _| false) {
         return Err(InstallFolder::Failed);
     }
     if forgetting {
@@ -1481,7 +1529,40 @@ pub fn remove_all_tasks(folder: &Path) -> bool {
         }
         delete_task(&name);
     }
-    end_programs_in(folder)
+    end_programs_in(folder, |_, _| false)
+}
+
+/// Whether `process`, started as `name`, serves AI tools: `glance-cli.exe` (an MCP server, or a terminal's query,
+/// over in a moment) or `glance.exe mcp`. Started by the AI tool and not again, it is spared by an install.
+fn serves_ai_tools(name: &str, process: HANDLE) -> bool {
+    name.eq_ignore_ascii_case(CLI) || (name.eq_ignore_ascii_case(APP) && command_line(process).is_some_and(|line| past_program(&line) == "mcp"))
+}
+
+/// What `line` (a command line) holds past the program, as Windows splits the program from it, its ends trimmed.
+fn past_program(line: &str) -> &str {
+    let line = line.trim_start();
+    let rest = match line.strip_prefix('"') {
+        Some(quoted) => quoted.find('"').map_or("", |end| &quoted[end + 1..]),
+        None => line.find([' ', '\t']).map_or("", |end| &line[end..]),
+    };
+    rest.trim()
+}
+
+/// The command line `process` was started with (opened able to query at least limited information).
+pub(crate) fn command_line(process: HANDLE) -> Option<String> {
+    use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+    use windows::Win32::Foundation::UNICODE_STRING;
+    // (Room for the longest a command line may be, 32767 characters, after its UNICODE_STRING.)
+    let mut buffer = vec![0u64; 8194];
+    let mut length = 0u32;
+    let status = unsafe { NtQueryInformationProcess(process, ProcessCommandLineInformation, buffer.as_mut_ptr().cast(), (buffer.len() * 8) as u32, &mut length) };
+    if status.is_err() {
+        return None;
+    }
+    // A UNICODE_STRING, its characters after it in the same buffer.
+    let text = unsafe { &*(buffer.as_ptr() as *const UNICODE_STRING) };
+    let chars = unsafe { std::slice::from_raw_parts(text.Buffer.0, text.Length as usize / 2) };
+    Some(String::from_utf16_lossy(chars))
 }
 
 /// Runs this account's task for the phone remote, if it has one for the
@@ -1798,7 +1879,7 @@ const STOPPED_WITHIN_MS: u32 = 5_000;
 fn stopped(task: &IRegisteredTask, program: &Path) {
     use windows::Win32::System::Threading::WaitForSingleObject;
     // (Opened before it is stopped: what is waited for is that very process, whatever starts after.)
-    let running = running(|file| same_path(file, program));
+    let running = running(|_, file, _| same_path(file, program));
     unsafe {
         let _ = task.Stop(0);
         for process in running {
@@ -2029,6 +2110,61 @@ mod tests {
         swap_in(&folder).unwrap();
         assert_eq!(files_in(&folder), named(&[("glance.exe", "new"), ("kept.txt", "kept"), ("licenses/a.txt", "new"), ("new.exe", "new")]));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A program running from an earlier file (an AI tool's glance-cli, which an install spares) runs on as the new
+    /// file takes its place: the earlier one is set aside in `IN_USE`, beside one an earlier install set aside, and
+    /// what nothing runs any more there is taken away. An install spares them where they are, an uninstall ends them,
+    /// and then the next install takes them away.
+    #[test]
+    fn a_program_running_from_an_earlier_file_runs_on() {
+        let folder = folder_of("in-use", &[]);
+        let (cli, in_use) = (folder.join(CLI), folder.join(IN_USE));
+        let ping = std::path::Path::new(r"C:\Windows\System32\PING.EXE");
+        let start = || Command::new(&cli).args(["-n", "30", "127.0.0.1"]).creation_flags(NO_WINDOW).stdout(std::process::Stdio::null()).spawn().unwrap();
+        // One set aside by an earlier install, still running, and one nothing runs.
+        std::fs::copy(ping, &cli).unwrap();
+        let mut earlier = start();
+        std::fs::create_dir(&in_use).unwrap();
+        patiently(|| std::fs::rename(&cli, in_use.join("1-0-glance-cli.exe"))).unwrap();
+        std::fs::write(in_use.join("0-0-glance-cli.exe"), "ended").unwrap();
+        std::fs::copy(ping, &cli).unwrap();
+        let mut last = start();
+        std::fs::create_dir(folder.join(INCOMING)).unwrap();
+        std::fs::write(folder.join(INCOMING).join(CLI), "new").unwrap();
+        std::fs::create_dir(folder.join(REPLACED)).unwrap();
+        swap_in(&folder).unwrap();
+        let mut aside: Vec<String> = std::fs::read_dir(&in_use).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        aside.sort();
+        assert_eq!(std::fs::read_to_string(&cli).unwrap(), "new");
+        assert_eq!(aside.len(), 2, "{aside:?}");
+        assert!(aside[0] == "1-0-glance-cli.exe" && aside[1].ends_with("-0-glance-cli.exe"), "{aside:?}");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2, "nothing else left: {:?}", std::fs::read_dir(&folder).unwrap().flatten().map(|entry| entry.file_name()).collect::<Vec<_>>());
+        assert!(earlier.try_wait().unwrap().is_none() && last.try_wait().unwrap().is_none(), "both run on");
+        assert!(end_programs_in(&folder, serves_ai_tools));
+        assert!(earlier.try_wait().unwrap().is_none() && last.try_wait().unwrap().is_none(), "spared by an install");
+        assert!(end_programs_in(&folder, |_, _| false));
+        assert!(earlier.try_wait().unwrap().is_some() && last.try_wait().unwrap().is_some(), "ended by an uninstall");
+        take_away_done_with(&folder).unwrap();
+        assert!(!in_use.exists());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// What serves AI tools is told by the name it was started as and, for Glance itself, by its command line.
+    #[test]
+    fn tells_what_serves_ai_tools() {
+        assert_eq!(past_program(r#""C:\Program Files\Glance\glance.exe" mcp"#), "mcp");
+        assert_eq!(past_program(r"D:\Glance\glance.exe mcp "), "mcp");
+        assert_eq!(past_program(r#""C:\Program Files\Glance\glance.exe""#), "");
+        assert_eq!(past_program("glance.exe\t--statusline"), "--statusline");
+        assert_eq!(past_program(r#""C:\mcp\glance.exe" --send mcp"#), "--send mcp");
+        let this = unsafe { GetCurrentProcess() };
+        let line = command_line(this).unwrap();
+        let program = std::env::current_exe().unwrap();
+        assert!(line.contains(&*program.file_name().unwrap().to_string_lossy()), "{line}");
+        assert!(serves_ai_tools("GLANCE-CLI.EXE", this));
+        assert!(!serves_ai_tools("glance.exe", this), "a Glance not started as mcp");
+        assert!(!serves_ai_tools("glance-sensors.exe", this));
     }
 
     /// An install cut short as it put the new files in place: what it had moved aside goes back, in place of what

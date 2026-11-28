@@ -37,7 +37,7 @@ The path is the installed folder's. Glance puts nothing on PATH. In Claude Code 
   `largest-files`, `breakdown`, `search`, `ai-usage` (or a tool's own name). Arguments are the tool's, `_` written
   `-`. A list is `a,b`. A switch stands alone (`--reversed`). `glance-cli.exe --help` lists them.
   Exit codes: 0 done, 1 Glance not running, 2 arguments not read, 3 interface off, 4 the call failed,
-  5 another version of Glance.
+  5 a Glance of another interface.
 - `glance.exe mcp` serves MCP too, for a client set up with Glance itself.
 
 Neither keeps anything: each call is asked of the running Glance on a connection of its own, so a client started
@@ -102,12 +102,26 @@ about a second. The index holds what this Windows user could list when Glance la
 Lines of JSON, at most 256 KiB asked and 2 MiB answered:
 
 1. The client: `{"hello": 1, "glance": "<version>", "client": "glance-cli <version>"}`. Glance answers
-   `{"hello": 1, "glance": "<version>"}`, or `version_mismatch` and closes: the CLI must be the one installed with it.
+   `{"hello": 1, "glance": "<version>"}`, or `version_mismatch` and closes if the client speaks another interface.
+   A client of any version speaking this one is served (see Updates).
 2. Then `{"id", "tool", "args"}`, answered by `{"id", "result"}` or `{"id", "error"}`, one call at a time.
 
 A call has 10 seconds. Two light calls run at once and one heavy (file) call. A call waits for its turn within its
 time. A client closing its connection stops its call: the MCP server does that when a call is cancelled
 (`notifications/cancelled`) or its standard input ends.
+
+## Updates
+
+An update does not end a `glance-cli.exe` that is running: the installer moves its file into `.in-use` in the install
+folder, under a name of its own, and puts the new one in its place. An AI tool's MCP server, started before the update,
+goes on asking the new Glance, which serves any client of interface 1. Files in `.in-use` go at the next install or
+uninstall, once nothing runs them (uninstalling ends them).
+
+Within an interface, calls and what they answer only grow: no call goes, none takes less than it took (an argument
+gone, newly required, its values or bounds narrowed, its default changed), and none answers what its schema then did
+not allow (a field gone or of another kind, a value it did not list). Calls, arguments, fields and failure codes may be
+added (a client tells a code it does not know as `unknown_error`). `src/agent/interface-1.json` holds interface 1 as
+Glance 0.4.14-preview served it, and a test checks every Glance against it. What cannot keep to this is interface 2.
 
 ## History
 
