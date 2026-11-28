@@ -94,7 +94,6 @@ pub struct Sampler {
     /// Docker, while its module is on.
     docker: Option<crate::docker::Docker>,
     query: PDH_HQUERY,
-    cpu_time: Option<PDH_HCOUNTER>,
     cpu_utility: Option<PDH_HCOUNTER>,
     cpu_performance: Option<PDH_HCOUNTER>,
     /// The processor's nominal clock (MHz): what `cpu_performance` is a share of.
@@ -114,8 +113,8 @@ pub struct Sampler {
     drives_written: Option<PDH_HCOUNTER>,
     disk_idle: Option<PDH_HCOUNTER>,
     /// The GPUs' last readings, kept through a momentary counter failure.
-    /// The processors' idle and busy time at the last sample (100 ns units).
-    system_times: Option<(u64, u64)>,
+    /// Each processor's busy time at the last sample (see `Busy`).
+    busy: Option<Busy>,
     processes: ProcessTable,
     slow: Slow,
     adapters: Vec<Adapter>,
@@ -232,7 +231,6 @@ impl Sampler {
             let mut counter = PDH_HCOUNTER::default();
             (unsafe { PdhAddEnglishCounterW(query, path, 0, &mut counter) } == ERROR_SUCCESS.0).then_some(counter)
         };
-        let cpu_time = add(w!(r"\Processor Information(*)\% Processor Time"));
         let cpu_utility = add(w!(r"\Processor Information(_Total)\% Processor Utility"));
         let cpu_performance = add(w!(r"\Processor Information(_Total)\% Processor Performance"));
         // (Not the registry's ~MHz: on Intel's Core Ultra laptops it holds a clock far above the nominal one the
@@ -324,7 +322,6 @@ impl Sampler {
         let sampler = Sampler {
             hardware,
             query,
-            cpu_time,
             cpu_utility,
             cpu_performance,
             cpu_nominal,
@@ -338,7 +335,7 @@ impl Sampler {
             drives_read,
             drives_written,
             disk_idle,
-            system_times: system_times(),
+            busy: Busy::now(),
             processes,
             slow: Slow::default(),
             from_libraries: Vec::new(),
@@ -488,26 +485,15 @@ impl Sampler {
             let written = counter(self.drives_written).and_then(|counter| read_array(counter, &mut self.buf)).unwrap_or_default();
             drive_rates(&read, &written)
         };
-        let mut cpu = None;
-        // Each thread in its processor's place (its group's first, and its
-        // number in the group); one not read this time, or not listed,
-        // stays unread there.
-        let per_thread = counter(self.cpu_time).and_then(|counter| read_array(counter, &mut self.buf));
+        // Each thread's load in its processor's place, and the whole processor's (see `Busy::loads`).
+        let busy = Busy::now();
+        let (cpu, threads) = match (&self.busy, &busy) {
+            (Some(before), Some(now)) => now.loads(before),
+            _ => (None, Vec::new()),
+        };
+        self.busy = busy;
         // Looked up each time: processors can be added while Glance runs.
         let (group_starts, processors) = processor_groups();
-        let mut threads: Vec<Option<f32>> = if per_thread.is_some() { vec![None; processors] } else { Vec::new() };
-        for (name, value) in per_thread.unwrap_or_default() {
-            if name == "_Total" {
-                cpu = value.map(|value| value as f32);
-            } else if let Some((group, index)) = name.split_once(',') {
-                if let (Ok(group), Ok(index)) = (group.parse::<usize>(), index.parse::<usize>()) {
-                    let place = group_starts.get(group).map(|start| start + index);
-                    if let Some(cell) = place.and_then(|place| threads.get_mut(place)) {
-                        *cell = value.map(|value| value as f32);
-                    }
-                }
-            }
-        }
         // The clock now, the nominal clock times the share of it the processors ran at, as Task Manager's speed is; the
         // nominal clock as this machine runs it (see `Reference`). (Without either counter the clock is not read: shown
         // as its nominal, it looked read when it was not.)
@@ -516,15 +502,6 @@ impl Sampler {
         let reference = nominal.map_or(1.0, |nominal| self.reference.scale(nominal));
         // Each thread's clock, and each kind of core's.
         let (kinds_ghz, threads_ghz) = if collected { self.cores.read(&group_starts, processors, reference, &mut self.buf) } else { (Vec::new(), Vec::new()) };
-        // Without the counters, the whole processor's use from the kernel's
-        // own account of its time (and no per-thread grid).
-        let times = system_times();
-        let cpu = cpu.or_else(|| {
-            let ((idle, busy), (idle_before, busy_before)) = (times?, self.system_times?);
-            let total = (idle - idle_before) + (busy - busy_before);
-            (total > 0).then(|| ((busy - busy_before) as f64 / total as f64 * 100.0) as f32)
-        });
-        self.system_times = times;
         let utility = counter(self.cpu_utility).and_then(|c| read_scalar(c, PDH_FMT_DOUBLE_NOCAP100)).map(|utility| utility as f32);
 
         // The driver installed meanwhile: what reads through it, not had without it, opened now.
@@ -1252,8 +1229,20 @@ fn processor_groups() -> (Vec<usize>, usize) {
 /// time, since boot, in 100 ns units: every processor group's, where
 /// GetSystemTimes would count only one group's beyond 64 processors.
 pub(crate) fn system_times() -> Option<(u64, u64)> {
+    processor_times().map(|times| times.iter().fold((0, 0), |(idle, busy), time| (idle + time.idle as u64, busy + time.busy())))
+}
+
+impl ProcessorTimes {
+    /// Its time running anything but its idle thread (kernel and user, less idle), since boot (100 ns units).
+    fn busy(&self) -> u64 {
+        (self.kernel + self.user - self.idle) as u64
+    }
+}
+
+/// Each logical processor's times, in its place (its group's first, and its number in the group), every group's.
+fn processor_times() -> Option<Vec<ProcessorTimes>> {
     use windows::Win32::System::Threading::{GetActiveProcessorCount, GetActiveProcessorGroupCount};
-    let (mut idle, mut busy) = (0u64, 0u64);
+    let mut all = Vec::new();
     for group in 0..unsafe { GetActiveProcessorGroupCount() } {
         let mut times = vec![ProcessorTimes::default(); unsafe { GetActiveProcessorCount(group) } as usize];
         let mut returned = 0u32;
@@ -1270,12 +1259,46 @@ pub(crate) fn system_times() -> Option<(u64, u64)> {
         if status < 0 {
             return None;
         }
-        for time in &times[..returned as usize / size_of::<ProcessorTimes>()] {
-            idle += time.idle as u64;
-            busy += (time.kernel + time.user - time.idle) as u64;
-        }
+        all.extend_from_slice(&times[..returned as usize / size_of::<ProcessorTimes>()]);
     }
-    Some((idle, busy))
+    Some(all)
+}
+
+/// Each logical processor's busy time (see `ProcessorTimes::busy`), in its place, and when it was read.
+///
+/// A processor's load is its busy time over the time between two readings. Not what is left of that time once its
+/// idle time is taken away (the "% Processor Time" counter): a core Windows has parked, or one asleep in a deep idle
+/// state, has its idle time booked as it wakes, so that idle time can be more than the time between the readings,
+/// and the counter is then no reading at all (PDH_CSTATUS_INVALID_DATA, several times a minute on a 270K Plus, its
+/// thread's cell left empty). Busy time is booked on the processor's clock interrupt while it runs, so a processor
+/// that ran nothing has none to book late.
+struct Busy {
+    at: Instant,
+    times: Vec<u64>,
+}
+
+impl Busy {
+    fn now() -> Option<Busy> {
+        let times = processor_times()?;
+        Some(Busy { at: Instant::now(), times: times.iter().map(ProcessorTimes::busy).collect() })
+    }
+
+    /// Each processor's load (percent) since `before`, in its place, and the whole processor's, their average.
+    /// A processor not there `before` (added since) is not read this time. Busy time is booked a clock interrupt at
+    /// a time (15.6 ms), so a processor busy throughout can come to an interrupt more than the time between: its load
+    /// is all of that time, no more.
+    fn loads(&self, before: &Busy) -> (Option<f32>, Vec<Option<f32>>) {
+        let span = self.at.duration_since(before.at).as_nanos() as f64 / 100.0;
+        let threads: Vec<Option<f32>> = self
+            .times
+            .iter()
+            .enumerate()
+            .map(|(at, now)| before.times.get(at).map(|then| (now.saturating_sub(*then) as f64 / span * 100.0).min(100.0) as f32))
+            .collect();
+        let read: Vec<f32> = threads.iter().flatten().copied().collect();
+        let whole = (!read.is_empty()).then(|| read.iter().sum::<f32>() / read.len() as f32);
+        (whole, threads)
+    }
 }
 
 fn valid(status: u32) -> bool {
@@ -2435,6 +2458,41 @@ mod tests {
         println!("{ghz} GHz, its processors' {average} GHz on average, {fastest} at the most");
         assert!((0.4..8.0).contains(&ghz) && ghz <= fastest * 1.05);
         assert!((ghz - average).abs() <= average * 0.25);
+    }
+
+    /// A processor's load is its busy time over the time between two readings: one busy a quarter of a second of a
+    /// second is at 25, one that ran nothing at 0, one booked an interrupt more than the second at all of it, and one
+    /// added since the reading before is not read; the whole processor's is the average of those read.
+    #[test]
+    fn a_processors_load_is_its_busy_time_over_the_time_between() {
+        let at = Instant::now();
+        let second = 10_000_000u64;
+        let before = Busy { at, times: vec![1_000 * second, 5 * second, 7 * second] };
+        let now = Busy { at: at + Duration::from_secs(1), times: vec![1_000 * second + second / 4, 5 * second, 7 * second + second + second / 64, 3] };
+        let (whole, threads) = now.loads(&before);
+        assert_eq!(threads, [Some(25.0), Some(0.0), Some(100.0), None]);
+        assert_eq!(whole, Some(125.0 / 3.0));
+    }
+
+    /// Every logical processor's load is read at every sample, the idle and the parked as well: on a processor whose
+    /// cores Windows parks (the 270K Plus's), a core's idle time is booked as it wakes, more of it than the second the
+    /// sample spans, and a load taken as what is left of that second (the "% Processor Time" counter) was no reading
+    /// at all several times a minute, its thread's cell left empty.
+    #[test]
+    #[ignore = "samples this machine's processors for 40 seconds; run with --ignored"]
+    fn reads_every_processors_load_every_time() {
+        let mut sampler = Sampler::meanwhile();
+        let mut unread = Vec::new();
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let sample = sampler.sample(false, false, false, std::time::Duration::from_secs(1)).expect("a sample");
+            assert!(!sample.threads.is_empty(), "the processors' loads read");
+            assert!(sample.threads.iter().flatten().all(|load| (0.0..=100.0).contains(load)), "{:?}", sample.threads);
+            unread.extend(sample.threads.iter().enumerate().filter(|(_, load)| load.is_none()).map(|(at, _)| at));
+            let loads: Vec<String> = sample.threads.iter().map(|load| load.map_or("-".into(), |load| format!("{load:.0}"))).collect();
+            println!("{:5.1} | {}", sample.cpu.unwrap_or(f32::NAN), loads.join(" "));
+        }
+        assert!(unread.is_empty(), "processors not read: {unread:?}");
     }
 }
 
