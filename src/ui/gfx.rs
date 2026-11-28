@@ -1444,6 +1444,21 @@ impl Drop for Moving<'_, '_> {
     }
 }
 
+/// A frame drawn through a transform as well (see `Frame::moved`), till this is dropped: the transform it was drawn
+/// through before, and where it placed what places itself from.
+pub struct Moved<'f, 'a> {
+    frame: &'f Frame<'a>,
+    was: Matrix3x2,
+    base: Matrix3x2,
+}
+
+impl Drop for Moved<'_, '_> {
+    fn drop(&mut self) {
+        self.frame.base.set(self.base);
+        unsafe { self.frame.dc.SetTransform(&self.was) };
+    }
+}
+
 /// The ink what is chosen of a table is filled with, and which of its cells (row, column) are chosen (see `Frame::table`).
 pub type ChosenCells<'a> = (Color, &'a dyn Fn(usize, usize) -> bool);
 
@@ -2402,6 +2417,19 @@ impl<'a> Frame<'a> {
         paint(self);
         self.base.set(base);
         unsafe { self.dc.SetTransform(&was) };
+    }
+
+    /// Draws from here on through `transform` as well, from where the frame is placed now, till what this gives is
+    /// dropped: then as before. What is drawn meanwhile and places itself (see `place`, `within`) is placed from there
+    /// too. (The transform set on `dc` itself, that was not: a page's contents scrolled through `within` were drawn
+    /// from the surface's corner, past the margin round its plate and cut by it.)
+    pub fn moved(&self, transform: Matrix3x2) -> Moved<'_, 'a> {
+        let (base, mut was) = (self.base.get(), Matrix3x2::default());
+        unsafe { self.dc.GetTransform(&mut was) };
+        let now = transform * was;
+        self.base.set(now);
+        unsafe { self.dc.SetTransform(&now) };
+        Moved { frame: self, was, base }
     }
 
     /// Draws what `paint` draws from the corner the frame is at now: what it places (see `place`, `within`) placed from
@@ -3834,6 +3862,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What is drawn while a frame is moved (see `Frame::moved`) and places itself (see `place`, `within`) is placed
+    /// from where the frame was moved to, and once what moved it is dropped, the frame is placed as before. (A page's
+    /// contents, scrolled through `within` inside the margin round its plate, were drawn from the surface's corner: the
+    /// sound's page lost its first rows and its round marks under its plate's edge.)
+    #[test]
+    fn what_a_moved_frame_places_is_moved_with_it() {
+        let _device = crate::ui::gfx::held().unwrap();
+        use super::{Canvas, Matrix3x2};
+        let red = super::Color::hex(0xFF0000, 1.0);
+        let gfx = super::Gfx::new().expect("graphics");
+        let pixels = gfx
+            .draw_offscreen((64, 64), 1.0, |frame| {
+                frame.within(Matrix3x2::translation(2.0, 3.0), |frame| {
+                    {
+                        let _moved = frame.moved(Matrix3x2::translation(10.0, 6.0));
+                        frame.within(Matrix3x2::translation(3.0, 5.0), |frame| frame.fill(red, 0.0, 0.0, 8.0, 8.0));
+                        {
+                            let _again = frame.moved(Matrix3x2::translation(20.0, 0.0));
+                            frame.place(Matrix3x2::translation(0.0, 30.0));
+                            frame.fill(red, 0.0, 0.0, 4.0, 4.0);
+                        }
+                        frame.fill(red, 40.0, 0.0, 4.0, 4.0);
+                    }
+                    frame.place(Matrix3x2::identity());
+                    frame.fill(red, 0.0, 50.0, 4.0, 4.0);
+                });
+            })
+            .unwrap();
+        let lit = |x0: usize, y0: usize, side: usize| (0..64 * 64).filter(|at| (x0..x0 + side).contains(&(at % 64)) && (y0..y0 + side).contains(&(at / 64)) && pixels[at * 4 + 2] > 200 && pixels[at * 4 + 3] > 200).count();
+        // (2 + 10 + 3, 3 + 6 + 5; 2 + 10 + 20, 3 + 6 + 30; 2 + 10 + 40, 3 + 6; 2, 3 + 50.)
+        assert_eq!((lit(15, 14, 8), lit(32, 39, 4), lit(52, 9, 4), lit(2, 53, 4), lit(0, 0, 64)), (64, 16, 16, 16, 112));
+    }
+
+    /// No transform is set on a frame's device context outside this module but through `Frame::moved` (a transform set
+    /// on it as it is, `within` and `place` do not place from: see `moved`). Putting back one taken before is allowed.
+    #[test]
+    fn transforms_are_set_through_the_frame() {
+        fn sources(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+        let set_through: Vec<String> = found
+            .iter()
+            .filter(|path| !path.ends_with("ui/gfx.rs") && !path.ends_with(r"ui\gfx.rs"))
+            .flat_map(|path| {
+                let text = std::fs::read_to_string(path).unwrap();
+                text.lines().enumerate().filter(|(_, line)| line.contains("SetTransform(&(")).map(|(at, _)| format!("{}:{}", path.display(), at + 1)).collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(set_through.is_empty(), "set on the device context, not through Frame::moved: {set_through:?}");
     }
 
     /// A layer drawn while a window is sized by hand is painted again only where what it shows has changed: one that

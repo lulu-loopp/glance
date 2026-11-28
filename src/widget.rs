@@ -639,11 +639,8 @@ pub(crate) fn lifted_shadow(lift: f32) -> Lifted {
 /// What `draw` draws placed by `local`, the frame placed as it was after (what is drawn next is placed from there:
 /// the readings' layers place themselves by the frame's place, and `local` again, see `render::PanelLayers::draw_on`).
 fn drawn_in(frame: &gfx::Frame, local: Matrix3x2, draw: impl FnOnce()) {
-    let mut was = Matrix3x2::default();
-    unsafe { frame.dc.GetTransform(&mut was) };
-    unsafe { frame.dc.SetTransform(&(local * was)) };
+    let _local = frame.moved(local);
     draw();
-    unsafe { frame.dc.SetTransform(&was) };
 }
 
 /// What `draw` draws, seen through as much as `opacity` says (1: as it is).

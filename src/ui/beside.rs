@@ -1717,13 +1717,8 @@ impl Beside {
             }
         }
         let drawn = surface.draw(&gfx, size, self.scale, |frame| {
-            let mut was = windows_numerics::Matrix3x2::default();
-            unsafe {
-                frame.dc.GetTransform(&mut was);
-                frame.dc.SetTransform(&(appear.matrix() * windows_numerics::Matrix3x2::translation(inset, inset) * was));
-            }
+            let _placed = frame.moved(appear.matrix() * windows_numerics::Matrix3x2::translation(inset, inset));
             frame.faded(appear.opacity, || self.paint(frame, area));
-            unsafe { frame.dc.SetTransform(&was) };
         });
         if drawn.is_ok() {
             self.surface = Some(surface);

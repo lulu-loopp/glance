@@ -179,21 +179,16 @@ impl PanelLayers {
         let halo = (theme.skin == Skin::Glass).then_some(theme.legibility);
         let content = Matrix3x2::translation(ax, ay) * local;
         let drawn = picture.small.map_or((layout.width(), layout.height()), |(_, drawn)| drawn);
-        let mut parent = Matrix3x2::default();
-        unsafe { frame.dc.GetTransform(&mut parent) };
         // Another PC's readings not current (see `PcStatus::dim`): its lanes dimmed, over the bar and above it, the bar
         // as it is. (The same picture of them drawn twice, kept once.)
         let dim = scene.pcs.is_some_and(|pcs| pcs.remote() && pcs.status.dim()) && picture.small.is_none();
         let bar = layout.bar();
         if dim {
-            unsafe { frame.dc.SetTransform(&(content * parent)) };
+            let _content = frame.moved(content);
             frame.clip(-drawn.0, -drawn.1, 3.0 * drawn.0, drawn.1 + bar.y);
             let everything = D2D_RECT_F { left: -f32::MAX, top: -f32::MAX, right: f32::MAX, bottom: f32::MAX };
             let layer = D2D1_LAYER_PARAMETERS1 { contentBounds: everything, opacity: DIMMED, ..Default::default() };
-            unsafe {
-                frame.dc.PushLayer(&layer, None);
-                frame.dc.SetTransform(&parent);
-            }
+            unsafe { frame.dc.PushLayer(&layer, None) };
         }
         self.content.draw(frame, content_key, content, (0.0, 0.0, drawn.0, drawn.1), scale, halo, |frame| {
             match picture.small {
@@ -204,25 +199,22 @@ impl PanelLayers {
         })?;
         // The lanes' charts, drawn afresh every frame.
         if picture.small.is_none() {
-            unsafe { frame.dc.SetTransform(&(content * parent)) };
+            let _content = frame.moved(content);
             view::paint(frame, scene, picture.lanes, layout, Pass::Plots);
-            unsafe { frame.dc.SetTransform(&parent) };
         }
         if dim {
-            unsafe {
-                frame.dc.PopLayer();
-                frame.dc.SetTransform(&(content * parent));
+            unsafe { frame.dc.PopLayer() };
+            {
+                let _content = frame.moved(content);
+                frame.unclip();
+                frame.clip(bar.x, bar.y, bar.w, bar.h);
             }
-            frame.unclip();
-            frame.clip(bar.x, bar.y, bar.w, bar.h);
-            unsafe { frame.dc.SetTransform(&parent) };
             self.content.draw(frame, content_key, content, (0.0, 0.0, drawn.0, drawn.1), scale, halo, |frame| {
                 hits = Some(view::paint(frame, scene, picture.lanes, layout, Pass::Content));
                 Ok(())
             })?;
-            unsafe { frame.dc.SetTransform(&(content * parent)) };
+            let _content = frame.moved(content);
             frame.unclip();
-            unsafe { frame.dc.SetTransform(&parent) };
         }
         Ok(Drawn { hits, grounded })
     }
