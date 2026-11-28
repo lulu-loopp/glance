@@ -11,6 +11,8 @@ pub mod discover;
 pub mod http;
 pub mod link;
 pub mod page;
+pub mod pair;
+pub mod pcs;
 pub mod run;
 pub mod send;
 pub mod tls;
@@ -82,6 +84,9 @@ pub struct Info {
     /// device added by its address is reached at another once that one no longer answers (see `Added`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<SocketAddr>,
+    /// The version of pairing it speaks (see `pair`), as a Glance PC says beside the rest: none, it cannot be paired.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair: Option<u32>,
 }
 
 /// A device known on the network: what it said of itself, where it was, when it was last heard.
@@ -96,6 +101,8 @@ pub struct Device {
     pub https: bool,
     /// It said it is Glance's (see `Info::glance`).
     pub glance: bool,
+    /// It said it can be paired (see `Info::pair`).
+    pub pairs: bool,
     #[serde(skip)]
     pub heard: Instant,
     /// It proved it holds the certificate of its fingerprint where it was heard (it presented it, or was reached
@@ -181,6 +188,24 @@ pub enum Event {
     Sending { job: u64, state: send::State },
     /// A device found nearby that Glance asked to trust (see `link::Command::Trust`): trusted, or why not.
     Trusted { fingerprint: String, why_not: Option<String> },
+    /// A PC asks to pair with this one (see `pair`): its digits shown to the user, to be allowed or declined
+    /// (`link::Command::PairAnswer`).
+    PairAsked { id: String, from: pair::Asker, code: String },
+    /// That asking over unanswered (given up, or the time over): its notice taken back.
+    PairUnasked { id: String },
+    /// A pairing this PC asks for (`link::Command::Pair`): how it goes.
+    Pairing { job: u64, state: pair::State },
+    /// Someone views this PC, or no longer: Glance to tell its readings (`link::Command::Machine`, `Samples`,
+    /// `HistoryDone`) while it is watched.
+    Watched { on: bool },
+    /// A PC viewed (`link::Command::View`, its fingerprint): its hardware and interval, as it told them.
+    Machine { pc: String, info: Value, interval_ms: u64 },
+    /// Its samples, oldest first, their times as this PC's clock has them.
+    Samples { pc: String, samples: Vec<Value> },
+    /// How viewing it goes.
+    Viewing { pc: String, state: pcs::Viewing },
+    /// How a paired PC answered its hello: reached or not, whether it lets this PC view it, its loads where it does.
+    Hello { pc: String, reached: bool, view: bool, loads: Option<Value> },
 }
 
 /// How a device asked to be added by its address went (see `run::Running::add`).
@@ -234,6 +259,42 @@ pub struct Kept {
     /// kept, `MOST_FILE` and no more than the drive holds).
     pub most_file: Option<u64>,
     pub most_sending: Option<u64>,
+    /// The Glance PCs paired with this one (see `Paired`, and `docs/multi-pc.md`).
+    pub paired: Vec<Paired>,
+    /// The PCs removed here that are still to be told so (see `pcs`, and `Receiver::unpair`).
+    pub unpaired: Vec<Unpaired>,
+}
+
+/// A PC removed from those paired here, still to be told so: its certificate's fingerprint, where it was reached,
+/// when it was removed (seconds since 1970).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Unpaired {
+    pub fingerprint: String,
+    pub addresses: Vec<SocketAddr>,
+    pub at: u64,
+}
+
+/// A Glance PC paired with this one, both confirming the same digits (see `pair`): known by the certificate it
+/// presented as it paired, called as it last said, whether it may view this PC (`view_me`) and whether what it sends is
+/// taken without asking (`files`, while receiving is on), since when it is paired and when it last viewed this PC
+/// (seconds since 1970, none: 0), and where it was last reached, the address that last answered first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Paired {
+    pub fingerprint: String,
+    pub alias: String,
+    pub view_me: bool,
+    pub files: bool,
+    pub since: u64,
+    pub viewed: u64,
+    pub addresses: Vec<SocketAddr>,
+}
+
+impl Default for Paired {
+    fn default() -> Self {
+        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new() }
+    }
 }
 
 /// A device whose files are taken without asking: known by the certificate it presented (a device is only ever
@@ -276,28 +337,69 @@ pub struct Added {
 /// The most addresses a device added is kept with.
 const MOST_ADDRESSES: usize = 8;
 
+/// `addresses` as a device reached at `first` (it answered there), and told of `others`, keeps them: `first` first,
+/// then the others, then those known before, each once, `MOST_ADDRESSES` at most. Whether they changed.
+fn reached_first(addresses: &mut Vec<SocketAddr>, first: SocketAddr, others: &[SocketAddr]) -> bool {
+    let mut now = vec![first];
+    for address in others.iter().chain(addresses.iter()) {
+        if !now.contains(address) {
+            now.push(*address);
+        }
+    }
+    now.truncate(MOST_ADDRESSES);
+    let changed = now != *addresses;
+    *addresses = now;
+    changed
+}
+
 impl Added {
     /// Reached at `first` (it answered there), and told at `others` too: `first` first, then the others, then those
     /// known before, each once, `MOST_ADDRESSES` at most. Whether that changed what is kept.
     pub fn reached_at(&mut self, first: SocketAddr, others: &[SocketAddr]) -> bool {
-        let mut addresses = vec![first];
-        for address in others.iter().chain(&self.addresses) {
-            if !addresses.contains(address) {
-                addresses.push(*address);
-            }
-        }
-        addresses.truncate(MOST_ADDRESSES);
-        let changed = addresses != self.addresses;
-        self.addresses = addresses;
-        changed
+        reached_first(&mut self.addresses, first, others)
     }
 }
 
 impl Kept {
-    /// Whether what `sender` sends is taken without asking: it presented the certificate of a device trusted.
+    /// Whether what `sender` sends is taken without asking: it presented the certificate of a device trusted, or of a
+    /// PC paired whose files are taken so.
     pub fn trusts(&self, sender: &Sender) -> bool {
-        sender.verified && self.trusted.iter().any(|trusted| trusted.fingerprint.eq_ignore_ascii_case(&sender.fingerprint))
+        sender.verified && (self.trusted.iter().any(|trusted| trusted.fingerprint.eq_ignore_ascii_case(&sender.fingerprint)) || self.paired_with(&sender.fingerprint).is_some_and(|paired| paired.files))
     }
+
+    /// Whether nearby transfer runs: receiving, wanted to send alone (see `send`), or for the PCs paired (and those
+    /// still to be told they no longer are).
+    pub fn runs(&self) -> bool {
+        self.on || self.send || !self.paired.is_empty() || !self.unpaired.is_empty()
+    }
+
+    /// The PC paired with this one by the certificate of `fingerprint`, if it is.
+    pub fn paired_with(&self, fingerprint: &str) -> Option<&Paired> {
+        self.paired.iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint))
+    }
+
+    /// The PC of `fingerprint`, called `alias`, reached at `at` (where it was), paired from now on: trusted no longer
+    /// (being paired holds that), paired before, its switches and when it last viewed this PC kept.
+    pub fn pair(&mut self, fingerprint: &str, alias: &str, at: Option<SocketAddr>) {
+        self.trusted.retain(|trusted| !trusted.fingerprint.eq_ignore_ascii_case(fingerprint));
+        let was = self.paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint)).map(|at| self.paired.remove(at));
+        let mut paired = Paired { fingerprint: fingerprint.to_ascii_uppercase(), alias: alias.to_string(), since: seconds(), ..was.unwrap_or_default() };
+        if let Some(at) = at {
+            paired.reached_at(at, &[]);
+        }
+        self.paired.push(paired);
+    }
+}
+
+impl Paired {
+    /// Reached at `first`, and told of `others`: kept as a device added by its address keeps them (see
+    /// `Added::reached_at`). Whether that changed what is kept.
+    pub fn reached_at(&mut self, first: SocketAddr, others: &[SocketAddr]) -> bool {
+        reached_first(&mut self.addresses, first, others)
+    }
+}
+
+impl Kept {
 
     /// `sender` trusted from now on, where it presented its certificate (else it cannot be: nothing changes); trusted
     /// already, its name and when it last sent kept.
@@ -442,6 +544,10 @@ pub struct Receiver {
     callers: Mutex<HashMap<IpAddr, usize>>,
     /// The pages of phones paired by the browser that are open, and what is offered them (see `page`).
     pub pages: page::Pages,
+    /// The pairing asked of this PC (see `pair`).
+    pub pairings: pair::Pairings,
+    /// This PC's readings while a paired PC views it (see `pcs`).
+    pub mirror: pcs::Mirror,
 }
 
 /// What goes wrong with a request: its status, and what is said of it.
@@ -463,7 +569,7 @@ impl Receiver {
             }
         }
         let receipts = Receipt::folder(&inbox);
-        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default() })
+        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default() })
     }
 
     /// Serves what comes to `listener`, a thread to each, for as long as it listens.
@@ -534,6 +640,15 @@ impl Receiver {
         let Some(mut head) = http::head(stream, false)? else { return Ok(()) };
         let path = head.path.strip_prefix(API).map(str::to_string);
         let method = head.method.clone();
+        // (What Glance PCs paired ask each other: see `pcs`.)
+        if let Some(path) = head.path.strip_prefix(pair::API).map(str::to_string) {
+            let body = http::Body::of(&mut head, stream, false)?.whole(MOST_JSON)?;
+            return match self.pcs_asked(&method, &path, &head, &body, from, verified.as_deref()) {
+                Ok(Some((status, json))) => http::answer(stream, status, Some(&json)),
+                Ok(None) => http::answer(stream, 200, None),
+                Err((status, said)) => http::answer(stream, status, Some(&json!({ "message": said }).to_string())),
+            };
+        }
         let answered = match (method.as_str(), path.as_deref()) {
             ("POST", Some("/upload")) => {
                 let mut body = http::Body::of(&mut head, stream, false)?;
@@ -581,7 +696,7 @@ impl Receiver {
     /// What this PC says of itself, as an answer to `register` and `info`.
     fn about(&self) -> String {
         let info = &self.me();
-        json!({ "alias": info.alias, "version": VERSION, "deviceModel": info.device_model, "deviceType": info.device_type, "fingerprint": info.fingerprint, "download": false, "glance": true, "addresses": info.addresses }).to_string()
+        json!({ "alias": info.alias, "version": VERSION, "deviceModel": info.device_model, "deviceType": info.device_type, "fingerprint": info.fingerprint, "download": false, "glance": true, "addresses": info.addresses, "pair": pair::VERSION }).to_string()
     }
 
     /// Where other devices reach this PC, as looked at now (`discover::addresses`): kept, and Glance told where it
@@ -683,6 +798,7 @@ impl Receiver {
             port: info.port.unwrap_or(PORT),
             https: info.protocol.as_deref() != Some("http"),
             glance: info.glance,
+            pairs: info.pair.is_some_and(|version| version >= pair::VERSION),
             heard: Instant::now(),
             proven: verified.is_some(),
         };

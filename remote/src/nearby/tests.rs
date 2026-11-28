@@ -6,6 +6,8 @@ use std::sync::Condvar;
 
 #[path = "page_tests.rs"]
 mod page_tests;
+#[path = "pcs_tests.rs"]
+mod pcs_tests;
 
 /// What Glance would be told, and how it answers when asked: at once, or after the user thought `thinks` (none, where
 /// the asking was withdrawn meanwhile).
@@ -47,6 +49,8 @@ struct Both {
     heard: Arc<Heard>,
     kept: Arc<Mutex<Kept>>,
     sender: tls::Own,
+    /// Where the sender's certificate is kept.
+    sender_folder: PathBuf,
     me: Info,
     device: Device,
 }
@@ -73,10 +77,11 @@ fn thinking_on(name: &str, answer: Option<Answer>, thinks: Duration, kept: Kept,
     let receiver = Arc::new(Receiver::new(tls::Own::in_folder(&dir.join("receiver")).unwrap(), info, dir.join("inbox"), told, move || reading.lock().unwrap().clone(), move |change| change(&mut keeping.lock().unwrap())).unwrap());
     let serving = receiver.clone();
     std::thread::spawn(move || serving.serve(listener));
-    let sender = tls::Own::in_folder(&dir.join("sender")).unwrap();
+    let sender_folder = dir.join("sender");
+    let sender = tls::Own::in_folder(&sender_folder).unwrap();
     let me = Info { alias: "Galaxy Z Fold6".into(), device_model: Some("Samsung".into()), device_type: Some("mobile".into()), fingerprint: sender.fingerprint.clone(), port: Some(1), ..Info::default() };
-    let device = Device { fingerprint: receiver.own.fingerprint.clone(), alias: "Glance PC".into(), model: None, kind: None, address: IpAddr::from([127, 0, 0, 1]), port, https: true, glance: true, heard: Instant::now(), proven: false };
-    Both { receiver, heard, kept, sender, me, device }
+    let device = Device { fingerprint: receiver.own.fingerprint.clone(), alias: "Glance PC".into(), model: None, kind: None, address: IpAddr::from([127, 0, 0, 1]), port, https: true, glance: true, pairs: true, heard: Instant::now(), proven: false };
+    Both { receiver, heard, kept, sender, sender_folder, me, device }
 }
 
 /// Files named `names`, each of its own bytes, in a folder of the test's.
@@ -412,7 +417,7 @@ fn asking_for_a_pin(own: &tls::Own) -> Device {
             });
         }
     });
-    Device { fingerprint: own.fingerprint.clone(), alias: "iPhone 15".into(), model: None, kind: Some("mobile".into()), address: IpAddr::from([127, 0, 0, 1]), port, https: true, glance: false, heard: Instant::now(), proven: false }
+    Device { fingerprint: own.fingerprint.clone(), alias: "iPhone 15".into(), model: None, kind: Some("mobile".into()), address: IpAddr::from([127, 0, 0, 1]), port, https: true, glance: false, pairs: false, heard: Instant::now(), proven: false }
 }
 
 /// Gives the PINs in `given`, one each time a PIN is asked for (cancels the sending where none is left), and keeps the

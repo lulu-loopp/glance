@@ -1387,8 +1387,8 @@ fn main() -> std::io::Result<()> {
     let session = sign::hex(&session);
     // (Kept once as this version keeps it: each phone with what it is told from the others by.)
     let _ = Config::change(|_| {});
-    // (Receiving, or wanted to send alone: see `Kept::send`.)
-    if config.nearby.on || config.nearby.send {
+    // (Receiving, wanted to send alone, or PCs paired: see `Kept::runs`.)
+    if config.nearby.runs() {
         if let Err(error) = nearby::run::start(&config.name) {
             journal::note(format!("nearby transfer could not start: {error}"));
         }

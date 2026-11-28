@@ -38,6 +38,24 @@ pub enum Command {
     Trust { fingerprint: String },
     /// Add the device at `address` (an IP address, with a port or not), as asking `job` (told as `Event::Added`).
     Add { job: u64, address: String },
+    /// Pair with the Glance PC whose fingerprint is `fingerprint` (found nearby, or added by its address), as pairing
+    /// `job` (told as `Event::Pairing`; given up as `Cancel`).
+    Pair { job: u64, fingerprint: String },
+    /// The digits of pairing `job` confirmed by the user.
+    PairConfirm { job: u64 },
+    /// The user's answer to the pairing `id` asked of this PC (`Event::PairAsked`).
+    PairAnswer { id: String, allow: bool },
+    /// The paired PC whose fingerprint is `fingerprint` removed, and told so.
+    Unpair { fingerprint: String },
+    /// View the paired PCs `pcs` (their fingerprints), and no other (told as `Event::Machine`, `Samples`, `Viewing`).
+    View { pcs: Vec<String> },
+    /// Say hello to each paired PC now (told as `Event::Hello`).
+    Hello,
+    /// While this PC is watched (`Event::Watched`): its hardware and interval, its samples (its history, then each
+    /// new one), and its history told whole.
+    Machine { info: serde_json::Value, interval_ms: u64 },
+    Samples { samples: Vec<serde_json::Value> },
+    HistoryDone,
 }
 
 /// Something to be sent, and the name the device is told: a file where it is (a folder's files named by their places
@@ -146,8 +164,9 @@ fn runs_glance(number: u32) -> bool {
 }
 
 impl Link {
-    /// Looks for Glance's pipes (a thread), keeps to them while they are there, and hands what Glance asks to `asked`.
-    pub fn start(asked: impl Fn(Command) + Send + Sync + 'static) -> Arc<Link> {
+    /// Looks for Glance's pipes (a thread), keeps to them while they are there, and hands what Glance asks to `asked`,
+    /// `linked` told as Glance comes (true) and goes (false).
+    pub fn start(asked: impl Fn(Command) + Send + Sync + 'static, linked: impl Fn(bool) + Send + Sync + 'static) -> Arc<Link> {
         let link = Arc::new(Link { up: Mutex::new(None), pending: Mutex::default(), next: AtomicU64::new(1) });
         let keeping = link.clone();
         // (Why the pipes were last not kept to: noted once, not each time they are looked for.)
@@ -168,6 +187,7 @@ impl Link {
             noted = None;
             crate::journal::note("nearby: Glance is there to tell");
             *keeping.up.lock().unwrap() = Some(up);
+            linked(true);
             for line in BufReader::new(down).lines() {
                 let Ok(line) = line else { break };
                 match serde_json::from_str::<Command>(&line) {
@@ -183,6 +203,7 @@ impl Link {
             // Gone: nothing is told till it is there again, and what was being asked has no answer.
             *keeping.up.lock().unwrap() = None;
             keeping.pending.lock().unwrap().clear();
+            linked(false);
             crate::journal::note("nearby: Glance is gone");
             std::thread::sleep(LOOKED_FOR_EVERY);
         });

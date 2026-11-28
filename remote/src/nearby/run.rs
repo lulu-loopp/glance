@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::discover::Discovery;
 use super::link::{Command, Link};
-use super::{page, send, tls, Added, Adding, Event, Info, Kept, Receiver, Told};
+use super::{page, pair, pcs, send, tls, Added, Adding, Event, Info, Kept, Receiver, Told};
 use crate::config::Config;
 
 /// How often a receiving gone quiet is looked for.
@@ -34,6 +34,10 @@ pub struct Running {
     told: Arc<Link>,
     /// The sendings going on, each by its number.
     jobs: Mutex<HashMap<u64, Arc<send::Job>>>,
+    /// The pairings this PC asks for, each by its number.
+    pairings: Mutex<HashMap<u64, Arc<pair::Going>>>,
+    /// The paired PCs viewed.
+    views: pcs::Views,
 }
 
 /// The nearby transfer this helper runs, once started.
@@ -57,17 +61,28 @@ pub fn start(name: &str) -> std::io::Result<()> {
     // (Glance's commands reach what is made after the link: handed over once it is.)
     let made: Arc<OnceLock<Arc<Running>>> = Arc::new(OnceLock::new());
     let commanded = made.clone();
-    let link = Link::start(move |command| {
-        if let Some(running) = commanded.get() {
-            running.commanded(command);
-        }
-    });
+    let linking = made.clone();
+    let link = Link::start(
+        move |command| {
+            if let Some(running) = commanded.get() {
+                running.commanded(command);
+            }
+        },
+        // (Glance gone: what it told of its readings let go of, and the PCs it viewed no longer viewed: it says which
+        // again as it comes.)
+        move |there| {
+            if let Some(running) = linking.get().filter(|_| !there) {
+                running.receiver.mirror.gone();
+                running.views.view(&running.receiver, &[]);
+            }
+        },
+    );
     let told: Arc<dyn Told> = link.clone();
     let receiver = Arc::new(Receiver::new(own, info, local_folder().join("inbox"), told, || kept_of(&Config::load()), |change| {
         let _ = Config::change(|config| change(&mut config.nearby));
     })?);
     let discovery = Discovery::start(receiver.clone())?;
-    let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default() });
+    let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default(), pairings: Mutex::default(), views: pcs::Views::default() });
     let _ = made.set(running.clone());
     let _ = RUNNING.set(running);
     crate::journal::note(format!("nearby: on, as \"{}\" on port {port}, fingerprint {}", receiver.me().alias, receiver.info.fingerprint));
@@ -78,6 +93,8 @@ pub fn start(name: &str) -> std::io::Result<()> {
         receiver.expire();
         receiver.let_go_quiet();
         receiver.pages.expire();
+        receiver.pairings.expire(&*receiver.told);
+        receiver.mirror.quiet(&*receiver.told);
         // (The sendings over, a page's among them, let go of: a sending to a device holds its own while it goes.)
         if let Some(running) = RUNNING.get() {
             running.jobs.lock().unwrap().retain(|_, job| Arc::strong_count(job) > 1);
@@ -88,6 +105,11 @@ pub fn start(name: &str) -> std::io::Result<()> {
     std::thread::spawn(move || loop {
         reaching.reach_added();
         std::thread::sleep(REACH_ADDED_EVERY);
+    });
+    let greeting = RUNNING.get().expect("nearby transfer is running").clone();
+    std::thread::spawn(move || loop {
+        greeting.receiver.hello_all();
+        std::thread::sleep(pcs::HELLO_EVERY);
     });
     Ok(())
 }
@@ -171,7 +193,45 @@ impl Running {
                 if let Some(going) = self.jobs.lock().unwrap().get(&job) {
                     going.cancel();
                 }
+                if let Some(going) = self.pairings.lock().unwrap().get(&job) {
+                    going.cancel();
+                }
             }
+            Command::Pair { job, fingerprint } => {
+                let going = Arc::new(pair::Going::default());
+                self.pairings.lock().unwrap().insert(job, going.clone());
+                let running = self.clone();
+                std::thread::spawn(move || {
+                    let receiver = &running.receiver;
+                    let tell = |state: pair::State| running.told.tell(Event::Pairing { job, state });
+                    if let Some((there, alias)) = pair::pair(&receiver.own, &receiver.me().alias, &fingerprint, &receiver.reached_at(&fingerprint), &going, &tell) {
+                        let alias = super::shown_name(&alias);
+                        let _ = Config::change(|config| config.nearby.pair(&fingerprint, &alias, Some(there)));
+                        crate::journal::note(format!("nearby: paired with {alias} ({there})"));
+                        receiver.tell_devices();
+                        tell(pair::State::Paired);
+                    }
+                    running.pairings.lock().unwrap().remove(&job);
+                });
+            }
+            Command::PairConfirm { job } => {
+                if let Some(going) = self.pairings.lock().unwrap().get(&job) {
+                    going.confirm();
+                }
+            }
+            Command::PairAnswer { id, allow } => self.receiver.pairings.answered(&id, allow),
+            Command::Unpair { fingerprint } => {
+                let running = self.clone();
+                std::thread::spawn(move || running.receiver.unpair(&fingerprint));
+            }
+            Command::View { pcs } => self.views.view(&self.receiver, &pcs),
+            Command::Hello => {
+                let running = self.clone();
+                std::thread::spawn(move || running.receiver.hello_all());
+            }
+            Command::Machine { info, interval_ms } => self.receiver.mirror.machine(info, interval_ms),
+            Command::Samples { samples } => self.receiver.mirror.samples(samples),
+            Command::HistoryDone => self.receiver.mirror.history_done(),
             Command::Pin { job, pin } => {
                 if let Some(going) = self.jobs.lock().unwrap().get(&job) {
                     going.give_pin(pin);
@@ -396,11 +456,12 @@ pub fn said(config: &Config) -> serde_json::Value {
         "trusted": kept.trusted,
         "others_refused": kept.others_refused,
         "added": kept.added,
+        "paired": kept.paired,
     })
 }
 
 /// `glance-remote nearby [on | off | send on|off | name NAME | forget FINGERPRINT | drop FINGERPRINT | others ask|refuse
-/// | most FILE SENDING]` (`drop`: a device added by its address no longer kept): what is kept changed as said, then (or with nothing said) said as `said` has it. A name that is none (or
+/// | most FILE SENDING | paired FINGERPRINT view|files on|off]` (`drop`: a device added by its address no longer kept): what is kept changed as said, then (or with nothing said) said as `said` has it. A name that is none (or
 /// nothing at all) names this PC as its computer is.
 pub fn asked(words: &[String]) -> std::io::Result<serde_json::Value> {
     let word = |at: usize| words.get(at).map(String::as_str);
@@ -418,6 +479,20 @@ pub fn asked(words: &[String]) -> std::io::Result<serde_json::Value> {
         }
         (Some("forget"), Some(fingerprint)) => change(&|kept| kept.trusted.retain(|trusted| !trusted.fingerprint.eq_ignore_ascii_case(fingerprint)))?,
         (Some("drop"), Some(fingerprint)) => change(&|kept| kept.added.retain(|added| !added.fingerprint.eq_ignore_ascii_case(fingerprint)))?,
+        // (A paired PC's switches: `paired FINGERPRINT view|files on|off`.)
+        (Some("paired"), Some(fingerprint)) => {
+            let on = word(3) == Some("on");
+            let which = word(2).unwrap_or_default().to_string();
+            change(&|kept| {
+                if let Some(paired) = kept.paired.iter_mut().find(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint)) {
+                    match which.as_str() {
+                        "view" => paired.view_me = on,
+                        "files" => paired.files = on,
+                        _ => {}
+                    }
+                }
+            })?
+        }
         (Some("others"), Some(how)) => {
             let refused = how == "refuse";
             change(&|kept| kept.others_refused = refused)?

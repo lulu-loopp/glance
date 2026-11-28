@@ -84,7 +84,7 @@ impl Pages {
         pages.sort_by_key(|(_, page)| std::cmp::Reverse(page.seen));
         let devices = pages
             .into_iter()
-            .map(|(phone, page)| Device { fingerprint: fingerprint(phone), alias: page.name.clone(), model: None, kind: Some("mobile".into()), address: page.address, port: 0, https: false, glance: true, heard: page.seen, proven: true })
+            .map(|(phone, page)| Device { fingerprint: fingerprint(phone), alias: page.name.clone(), model: None, kind: Some("mobile".into()), address: page.address, port: 0, https: false, glance: true, pairs: false, heard: page.seen, proven: true })
             .collect();
         (devices, closed)
     }

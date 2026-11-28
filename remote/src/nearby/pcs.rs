@@ -1,0 +1,580 @@
+//! What Glance PCs paired with each other ask each other (see `docs/multi-pc.md`, the channel): pairing's steps, a
+//! hello now and then, and the readings of the PC viewed, under `/api/glance/v1` on the nearby listener.
+//!
+//! The PC viewed keeps a mirror of its Glance's readings (`Mirror`) while someone views it, Glance telling it its
+//! history and then each sample. The PC viewing asks for them again and again (`view`), its Glance told what comes.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use super::pair::{self, API};
+use super::{http, send, Event, Receiver, Refused, Told};
+
+/// How long the readings of the longest chart are (the panel's), kept in the mirror.
+const KEPT_FOR_MS: u64 = 300_000;
+/// How long a request for more readings waits for one to come.
+const NEXT_WAITS: Duration = Duration::from_secs(2);
+/// How long a first request waits for Glance's history.
+const HISTORY_WAITS: Duration = Duration::from_secs(2);
+/// No request for this long, the mirror is let go of.
+const UNWATCHED_AFTER: Duration = Duration::from_secs(15);
+/// The most an answer of readings may be.
+const MOST_ANSWER: usize = 32 << 20;
+/// The most a line to Glance of samples is let grow to.
+const MOST_LINE: usize = 4 << 20;
+/// How often each paired PC is said hello.
+pub const HELLO_EVERY: Duration = Duration::from_secs(60);
+/// How long a removed PC is still told it was.
+const TOLD_FOR: u64 = 30 * 24 * 3600;
+/// How long after a request failed the PC viewed is asked again (reached before), and after it refused.
+const AGAIN_LOST: Duration = Duration::from_secs(2);
+const AGAIN_REFUSED: Duration = Duration::from_secs(10);
+/// How long a request is given to be reached and answered, and to answer what waits.
+const QUIET: Duration = Duration::from_secs(10);
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+// ---- The PC viewed: its mirror ----
+
+/// What Glance told of its readings while viewed: of one generation (a first request after none begins another), its
+/// hardware and interval (`revision` counting how often they were told), its samples numbered as they came (the
+/// cursor), and whether its history was told whole yet.
+#[derive(Default)]
+struct Mirrored {
+    generation: u64,
+    watched: bool,
+    revision: u64,
+    info: Option<Value>,
+    interval_ms: u64,
+    samples: VecDeque<(u64, u64, Value)>,
+    next: u64,
+    whole: bool,
+    asked: Option<Instant>,
+    /// When Glance was told it is watched, this generation.
+    told: Option<Instant>,
+}
+
+impl Mirrored {
+    fn last_time(&self) -> Option<u64> {
+        self.samples.back().map(|(_, t, _)| *t)
+    }
+}
+
+/// The readings of this PC as its Glance tells them, kept while someone views it.
+#[derive(Default)]
+pub struct Mirror {
+    kept: Mutex<Mirrored>,
+    came: Condvar,
+}
+
+impl Mirror {
+    /// Someone views: watched where it was not, or where Glance did not tell its history in time when it was told
+    /// (Glance told, a new generation), and its history waited for. Its generation, once the history is whole; else
+    /// none (Glance did not tell it in time).
+    fn wanted(&self, told: &dyn Told) -> Option<u64> {
+        let mut kept = self.kept.lock().unwrap();
+        kept.asked = Some(Instant::now());
+        if !kept.watched || (!kept.whole && kept.told.is_none_or(|at| at.elapsed() >= HISTORY_WAITS)) {
+            let generation = kept.generation + 1;
+            *kept = Mirrored { generation, watched: true, asked: Some(Instant::now()), told: Some(Instant::now()), ..Mirrored::default() };
+            told.tell(Event::Watched { on: true });
+        }
+        let generation = kept.generation;
+        let (kept, _) = self.came.wait_timeout_while(kept, HISTORY_WAITS, |kept| kept.watched && kept.generation == generation && !kept.whole).unwrap();
+        (kept.watched && kept.generation == generation && kept.whole).then_some(generation)
+    }
+
+    /// Glance told its hardware and interval.
+    pub fn machine(&self, info: Value, interval_ms: u64) {
+        let mut kept = self.kept.lock().unwrap();
+        if kept.watched {
+            kept.info = Some(info);
+            kept.interval_ms = interval_ms;
+            kept.revision += 1;
+        }
+        self.came.notify_all();
+    }
+
+    /// Glance told samples (its history, or one new): each numbered as it comes, none older than the last kept (both
+    /// in the history and told new), the last `KEPT_FOR_MS` of them kept.
+    pub fn samples(&self, samples: Vec<Value>) {
+        let mut kept = self.kept.lock().unwrap();
+        if !kept.watched {
+            return;
+        }
+        for sample in samples {
+            let Some(t) = sample.get("t").and_then(Value::as_u64) else { continue };
+            if kept.last_time().is_some_and(|last| t <= last) {
+                continue;
+            }
+            let cursor = kept.next;
+            kept.next += 1;
+            kept.samples.push_back((cursor, t, sample));
+        }
+        while kept.samples.front().is_some_and(|(_, t, _)| kept.last_time().is_some_and(|last| last.saturating_sub(*t) > KEPT_FOR_MS)) {
+            kept.samples.pop_front();
+        }
+        self.came.notify_all();
+    }
+
+    /// Glance's history told whole.
+    pub fn history_done(&self) {
+        let mut kept = self.kept.lock().unwrap();
+        if kept.watched && kept.info.is_some() {
+            kept.whole = true;
+        }
+        self.came.notify_all();
+    }
+
+    /// The first answer (see `panel`): the generation's, as it is now.
+    fn panel(&self, generation: u64) -> Option<String> {
+        let kept = self.kept.lock().unwrap();
+        if !kept.watched || kept.generation != generation {
+            return None;
+        }
+        let samples: Vec<&Value> = kept.samples.iter().map(|(_, _, sample)| sample).collect();
+        Some(json!({ "generation": generation, "revision": kept.revision, "next": kept.next, "now": now_ms(), "info": kept.info, "interval_ms": kept.interval_ms, "samples": samples }).to_string())
+    }
+
+    /// The samples of `generation` from cursor `from` on, waited for up to `NEXT_WAITS` (none came: none): none at all
+    /// where the generation is over (another, or none, now).
+    fn next(&self, generation: u64, from: u64) -> Option<String> {
+        let mut kept = self.kept.lock().unwrap();
+        kept.asked = Some(Instant::now());
+        let (kept, _) = self.came.wait_timeout_while(kept, NEXT_WAITS, |kept| kept.watched && kept.generation == generation && kept.next <= from).unwrap();
+        if !kept.watched || kept.generation != generation {
+            return None;
+        }
+        let samples: Vec<&Value> = kept.samples.iter().filter(|(cursor, _, _)| *cursor >= from).map(|(_, _, sample)| sample).collect();
+        Some(json!({ "revision": kept.revision, "next": kept.next, "now": now_ms(), "samples": samples }).to_string())
+    }
+
+    /// No request for `UNWATCHED_AFTER`: let go of, Glance told (looked at now and then).
+    pub fn quiet(&self, told: &dyn Told) {
+        let mut kept = self.kept.lock().unwrap();
+        if kept.watched && kept.asked.is_none_or(|asked| asked.elapsed() >= UNWATCHED_AFTER) {
+            let generation = kept.generation;
+            *kept = Mirrored { generation, ..Mirrored::default() };
+            told.tell(Event::Watched { on: false });
+            self.came.notify_all();
+        }
+    }
+
+    /// Glance gone from the pipes: what it told let go of (its generation over; one viewing again begins another, and
+    /// Glance, there again, is told it is watched).
+    pub fn gone(&self) {
+        let mut kept = self.kept.lock().unwrap();
+        let generation = kept.generation;
+        *kept = Mirrored { generation, ..Mirrored::default() };
+        self.came.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl Mirror {
+    /// Watched, as a first request makes it (without waiting for Glance).
+    pub fn testing_watch(&self) {
+        let mut kept = self.kept.lock().unwrap();
+        let generation = kept.generation + 1;
+        *kept = Mirrored { generation, watched: true, asked: Some(Instant::now()), ..Mirrored::default() };
+    }
+
+    /// The times of the first and last samples kept, and the cursor of the next to come.
+    pub fn testing_span(&self) -> (u64, u64, u64) {
+        let kept = self.kept.lock().unwrap();
+        (kept.samples.front().map_or(0, |(_, t, _)| *t), kept.last_time().unwrap_or_default(), kept.next)
+    }
+}
+
+// ---- The routes ----
+
+/// What a body names, as text.
+fn said<'a>(body: &'a Value, name: &str) -> &'a str {
+    body.get(name).and_then(Value::as_str).unwrap_or_default()
+}
+
+impl Receiver {
+    /// A request under `/api/glance/v1` (`path`, after it), from `from`, which presented the certificate of
+    /// `verified`, if any: its answer, as `docs/multi-pc.md` says who may ask what.
+    pub(super) fn pcs_asked(&self, method: &str, path: &str, head: &http::Head, body: &[u8], from: IpAddr, verified: Option<&str>) -> Result<Option<(u16, String)>, Refused> {
+        let told = &*self.told;
+        let json = || serde_json::from_slice::<Value>(body).map_err(|_| (400, "not understood"));
+        match (method, path) {
+            ("POST", "/pair/begin") => self.pairings.begin(verified, said(&json()?, "alias"), from, &self.me().alias, told).map(|answer| Some((200, answer.to_string()))),
+            ("POST", "/pair/reveal") => {
+                let body = json()?;
+                self.pairings.reveal(verified, said(&body, "id"), said(&body, "nonce"), &self.own.fingerprint, told).map(|answer| Some((200, answer.to_string())))
+            }
+            ("POST", "/pair/confirm") => {
+                let allowed = self.pairings.confirm(verified, said(&json()?, "id"), told)?;
+                if let Some(asker) = &allowed {
+                    // (Where it is reached: as it is found nearby, its port its own; its addresses come with its hellos.)
+                    let at = self.devices_now().into_iter().find(|device| device.fingerprint.eq_ignore_ascii_case(&asker.fingerprint)).map(|device| SocketAddr::new(device.address, device.port));
+                    (self.keep)(&|kept| kept.pair(&asker.fingerprint, &asker.alias, at));
+                    crate::journal::note(format!("nearby: paired with {} ({})", asker.alias, asker.address));
+                    self.tell_devices();
+                }
+                Ok(Some((200, json!({ "allowed": allowed.is_some() }).to_string())))
+            }
+            ("POST", "/pair/cancel") => self.pairings.cancel(verified, said(&json()?, "id"), told).map(|()| None),
+            _ => {
+                let fingerprint = verified.ok_or((403, "not paired"))?;
+                let kept = (self.kept)();
+                let paired = kept.paired_with(fingerprint).cloned().ok_or((403, "not paired"))?;
+                self.paired_asked(method, path, head, &paired)
+            }
+        }
+    }
+
+    /// A request of the paired PC `paired`.
+    fn paired_asked(&self, method: &str, path: &str, head: &http::Head, paired: &super::Paired) -> Result<Option<(u16, String)>, Refused> {
+        let viewing = |paired: &str| (self.kept)().paired_with(paired).is_some_and(|paired| paired.view_me);
+        match (method, path) {
+            ("POST", "/pair/forget") => {
+                let fingerprint = paired.fingerprint.clone();
+                (self.keep)(&|kept| kept.paired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(&fingerprint)));
+                crate::journal::note(format!("nearby: {} removed the pairing", paired.alias));
+                self.tell_devices();
+                Ok(None)
+            }
+            ("GET", "/hello") => {
+                let loads = paired.view_me.then(crate::reads::read).flatten().map(|figures| json!({ "cpu": figures.pointer("/cpu/load"), "gpu": figures.pointer("/gpu/load") }));
+                Ok(Some((200, json!({ "alias": self.me().alias, "pair": pair::VERSION, "view": paired.view_me, "addresses": self.me().addresses, "loads": loads }).to_string())))
+            }
+            ("GET", "/panel") => {
+                if !paired.view_me {
+                    return Err((403, "not allowed"));
+                }
+                self.viewed_by(paired);
+                let generation = self.mirror.wanted(&*self.told).ok_or((503, "not running"))?;
+                let answer = self.mirror.panel(generation).ok_or((503, "not running"))?;
+                // (A switch turned off while it waited: not answered.)
+                if !viewing(&paired.fingerprint) {
+                    return Err((403, "not allowed"));
+                }
+                Ok(Some((200, answer)))
+            }
+            ("GET", "/panel/next") => {
+                if !paired.view_me {
+                    return Err((403, "not allowed"));
+                }
+                let number = |name: &str| head.query(name).and_then(|value| value.parse::<u64>().ok());
+                let (Some(generation), Some(from)) = (number("generation"), number("from")) else { return Err((400, "no cursor")) };
+                let answer = self.mirror.next(generation, from).ok_or((409, "start again"))?;
+                if !viewing(&paired.fingerprint) {
+                    return Err((403, "not allowed"));
+                }
+                self.viewed_by(paired);
+                Ok(Some((200, answer)))
+            }
+            _ => Err((404, "no such thing")),
+        }
+    }
+
+    /// `paired` views this PC now: kept so (when it last did, written at most once a minute).
+    fn viewed_by(&self, paired: &super::Paired) {
+        let now = super::seconds();
+        if now.saturating_sub(paired.viewed) < 60 {
+            return;
+        }
+        let fingerprint = paired.fingerprint.clone();
+        (self.keep)(&|kept| {
+            if let Some(paired) = kept.paired.iter_mut().find(|kept| kept.fingerprint.eq_ignore_ascii_case(&fingerprint)) {
+                paired.viewed = now;
+            }
+        });
+    }
+
+    /// Where the Glance PC of `fingerprint` is reached over HTTPS: the addresses it was last reached at as paired (the
+    /// one that last answered first), then where it is found nearby, then where it was added by its address.
+    pub fn reached_at(&self, fingerprint: &str) -> Vec<SocketAddr> {
+        let kept = (self.kept)();
+        let mut at: Vec<SocketAddr> = kept.paired_with(fingerprint).map(|paired| paired.addresses.clone()).unwrap_or_default();
+        let found = self.devices_now().into_iter().filter(|device| device.fingerprint.eq_ignore_ascii_case(fingerprint) && device.https).map(|device| SocketAddr::new(device.address, device.port));
+        let added = kept.added.iter().filter(|added| added.fingerprint.eq_ignore_ascii_case(fingerprint) && added.https).flat_map(|added| added.addresses.clone());
+        for there in found.chain(added) {
+            if !at.contains(&there) {
+                at.push(there);
+            }
+        }
+        at
+    }
+
+    /// The paired PC of `fingerprint` reached at `at`, telling of `others`, called `alias`: kept so (where it changed).
+    fn answered_at(&self, fingerprint: &str, at: SocketAddr, others: &[SocketAddr], alias: Option<&str>) {
+        let alias = alias.map(super::shown_name);
+        let changed = AtomicBool::new(false);
+        (self.keep)(&|kept| {
+            let Some(paired) = kept.paired.iter_mut().find(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint)) else { return };
+            let mut moved = paired.reached_at(at, others);
+            if let Some(alias) = alias.as_ref().filter(|alias| **alias != paired.alias) {
+                paired.alias = alias.clone();
+                moved = true;
+            }
+            if moved {
+                changed.store(true, Ordering::SeqCst);
+            }
+        });
+        if changed.load(Ordering::SeqCst) {
+            self.tell_devices();
+        }
+    }
+
+    /// A paired PC answered `not paired` over a connection pinned to it: removed here too, unless it was paired
+    /// within `pair::HELD_FOR` (the other may not have kept the pairing yet).
+    fn not_paired_by(&self, fingerprint: &str) -> bool {
+        let Some(paired) = (self.kept)().paired_with(fingerprint).cloned() else { return false };
+        if super::seconds().saturating_sub(paired.since) < pair::HELD_FOR.as_secs() {
+            return false;
+        }
+        (self.keep)(&|kept| kept.paired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(fingerprint)));
+        crate::journal::note(format!("nearby: {} no longer has this PC paired; removed", paired.alias));
+        self.tell_devices();
+        true
+    }
+
+    /// The paired PC of `fingerprint` removed here (Glance's `Unpair`), and told so (now, and with each hello till it
+    /// is, see `hello_all`).
+    pub fn unpair(&self, fingerprint: &str) {
+        let Some(paired) = (self.kept)().paired_with(fingerprint).cloned() else { return };
+        let at = self.reached_at(fingerprint);
+        (self.keep)(&|kept| {
+            kept.paired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(fingerprint));
+            kept.unpaired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(fingerprint));
+            kept.unpaired.push(super::Unpaired { fingerprint: paired.fingerprint.clone(), addresses: at.clone(), at: super::seconds() });
+        });
+        crate::journal::note(format!("nearby: {} removed", paired.alias));
+        self.tell_devices();
+        self.tell_unpaired();
+    }
+
+    /// The PCs removed here told so, each at the first of its addresses that answers: let go of once it is (answered
+    /// at all), or once it was removed `TOLD_FOR` ago.
+    fn tell_unpaired(&self) {
+        for gone in (self.kept)().unpaired {
+            let told = super::seconds().saturating_sub(gone.at) > TOLD_FOR || gone.addresses.iter().any(|at| send::ask_pinned(&self.own, *at, &gone.fingerprint, "POST", &format!("{API}/pair/forget"), b"{}", QUIET, 1 << 16).is_ok());
+            if told {
+                (self.keep)(&|kept| kept.unpaired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(&gone.fingerprint)));
+            }
+        }
+    }
+
+    /// Each paired PC said hello (Glance told how each answered, see `Event::Hello`), and those removed told so.
+    pub fn hello_all(&self) {
+        for paired in (self.kept)().paired {
+            let answer = self.reached_at(&paired.fingerprint).into_iter().find_map(|at| send::ask_pinned(&self.own, at, &paired.fingerprint, "GET", &format!("{API}/hello"), b"", QUIET, 1 << 16).ok().map(|answer| (at, answer)));
+            let (reached, view, loads) = match answer {
+                Some((at, (200, body))) => {
+                    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let others: Vec<SocketAddr> = body.get("addresses").and_then(|addresses| serde_json::from_value(addresses.clone()).ok()).unwrap_or_default();
+                    self.answered_at(&paired.fingerprint, at, &others, body.get("alias").and_then(Value::as_str));
+                    (true, body.get("view").and_then(Value::as_bool).unwrap_or(false), body.get("loads").cloned().filter(|loads| !loads.is_null()))
+                }
+                Some((_, (403, body))) if said(&serde_json::from_slice(&body).unwrap_or_default(), "message") == "not paired" => {
+                    if self.not_paired_by(&paired.fingerprint) {
+                        continue;
+                    }
+                    (true, false, None)
+                }
+                Some(_) => (true, false, None),
+                None => (false, false, None),
+            };
+            self.told.tell(Event::Hello { pc: paired.fingerprint.clone(), reached, view, loads });
+        }
+        self.tell_unpaired();
+    }
+}
+
+// ---- The PC viewing ----
+
+/// How viewing a paired PC goes, as Glance is told (see `Event::Viewing`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Viewing {
+    Reaching,
+    Reached,
+    /// It was reached, and is no longer: asked again and again.
+    Lost,
+    /// Not reached at any of its addresses.
+    Unreached,
+    /// It answered that this PC may not view it (`not allowed`, or `not paired`).
+    Refused { why: String },
+    /// Its Glance does not run.
+    NotRunning,
+}
+
+/// The PCs viewed now, each by its fingerprint, with what stops its viewing.
+#[derive(Default)]
+pub struct Views {
+    going: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl Views {
+    /// The PCs `pcs` viewed from now (each viewed by a thread of its own, see `view`), the others no longer.
+    pub fn view(&self, receiver: &Arc<Receiver>, pcs: &[String]) {
+        let mut going = self.going.lock().unwrap();
+        going.retain(|pc, stop| {
+            let kept = pcs.iter().any(|wanted| wanted.eq_ignore_ascii_case(pc));
+            if !kept {
+                stop.store(true, Ordering::SeqCst);
+            }
+            kept
+        });
+        for pc in pcs {
+            if going.keys().any(|going| going.eq_ignore_ascii_case(pc)) {
+                continue;
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            going.insert(pc.clone(), stop.clone());
+            let (receiver, pc) = (receiver.clone(), pc.clone());
+            std::thread::spawn(move || view(&receiver, &pc, &stop));
+        }
+    }
+}
+
+/// Samples told to Glance in lines under `MOST_LINE`, each sample's time moved by `offset` (ms: how far the PC's
+/// clock is behind this one's).
+fn tell_samples(told: &dyn Told, pc: &str, samples: Vec<Value>, offset: i64) {
+    let mut line: Vec<Value> = Vec::new();
+    let mut size = 0;
+    for mut sample in samples {
+        if let Some(t) = sample.get("t").and_then(Value::as_u64) {
+            sample["t"] = json!(t.saturating_add_signed(offset));
+        }
+        let length = sample.to_string().len();
+        if !line.is_empty() && size + length > MOST_LINE {
+            told.tell(Event::Samples { pc: pc.to_string(), samples: std::mem::take(&mut line) });
+            size = 0;
+        }
+        size += length;
+        line.push(sample);
+    }
+    if !line.is_empty() {
+        told.tell(Event::Samples { pc: pc.to_string(), samples: line });
+    }
+}
+
+/// What a PC viewed answered, read.
+enum Answered {
+    Read(Value),
+    /// Its generation is over: begun again.
+    Again,
+    Refused(String),
+    NotRunning,
+    Failed,
+}
+
+fn answered(answer: std::io::Result<(u16, Vec<u8>)>) -> Answered {
+    match answer {
+        Ok((200, body)) => serde_json::from_slice(&body).map_or(Answered::Failed, Answered::Read),
+        Ok((409, _)) => Answered::Again,
+        Ok((403, body)) => Answered::Refused(said(&serde_json::from_slice(&body).unwrap_or_default(), "message").to_string()),
+        Ok((503, _)) => Answered::NotRunning,
+        _ => Answered::Failed,
+    }
+}
+
+/// Views the paired PC `pc` till `stop`: its readings asked for again and again, from where it was last reached,
+/// Glance told them and how reaching it goes.
+fn view(receiver: &Receiver, pc: &str, stop: &AtomicBool) {
+    let told = &*receiver.told;
+    let state = |state: Viewing| told.tell(Event::Viewing { pc: pc.to_string(), state });
+    let ask = |at: SocketAddr, path: &str| send::ask_pinned(&receiver.own, at, pc, "GET", &format!("{API}{path}"), b"", QUIET, MOST_ANSWER);
+    let mut reached_once = false;
+    state(Viewing::Reaching);
+    while !stop.load(Ordering::SeqCst) {
+        // The first answer, at the first address that gives one.
+        let first = receiver.reached_at(pc).into_iter().find_map(|at| {
+            let began = now_ms();
+            ask(at, "/panel").ok().map(|answer| (at, began, answer))
+        });
+        let (at, began, answer) = match first {
+            Some(first) => first,
+            None => {
+                state(if reached_once { Viewing::Lost } else { Viewing::Unreached });
+                std::thread::sleep(AGAIN_LOST);
+                continue;
+            }
+        };
+        let panel = match answered(Ok(answer)) {
+            Answered::Read(panel) => panel,
+            Answered::Again | Answered::Failed => {
+                state(if reached_once { Viewing::Lost } else { Viewing::Unreached });
+                std::thread::sleep(AGAIN_LOST);
+                continue;
+            }
+            Answered::Refused(why) => {
+                if why == "not paired" && receiver.not_paired_by(pc) {
+                    state(Viewing::Refused { why });
+                    return;
+                }
+                state(Viewing::Refused { why });
+                std::thread::sleep(AGAIN_REFUSED);
+                continue;
+            }
+            Answered::NotRunning => {
+                state(Viewing::NotRunning);
+                std::thread::sleep(AGAIN_REFUSED);
+                continue;
+            }
+        };
+        reached_once = true;
+        receiver.answered_at(pc, at, &[], None);
+        // How far its clock is behind this one's, as it answered (half the way there and back).
+        let came = now_ms();
+        let offset = |answer: &Value| answer.get("now").and_then(Value::as_u64).map_or(0, |now| (began + came) as i64 / 2 - now as i64);
+        let mut skew = offset(&panel);
+        let number = |answer: &Value, name: &str| answer.get(name).and_then(Value::as_u64).unwrap_or_default();
+        let (generation, revision) = (number(&panel, "generation"), number(&panel, "revision"));
+        let mut next = number(&panel, "next");
+        told.tell(Event::Machine { pc: pc.to_string(), info: panel.get("info").cloned().unwrap_or_default(), interval_ms: number(&panel, "interval_ms") });
+        let samples = panel.get("samples").and_then(Value::as_array).cloned().unwrap_or_default();
+        tell_samples(told, pc, samples, skew);
+        state(Viewing::Reached);
+        // Then what comes after, till it is begun again (its generation over, its hardware told again) or fails.
+        while !stop.load(Ordering::SeqCst) {
+            let began = now_ms();
+            match answered(ask(at, &format!("/panel/next?generation={generation}&from={next}"))) {
+                Answered::Read(more) if number(&more, "revision") == revision => {
+                    let came = now_ms();
+                    if let Some(now) = more.get("now").and_then(Value::as_u64) {
+                        skew = (began + came) as i64 / 2 - now as i64;
+                    }
+                    next = number(&more, "next");
+                    let samples = more.get("samples").and_then(Value::as_array).cloned().unwrap_or_default();
+                    if !samples.is_empty() {
+                        tell_samples(told, pc, samples, skew);
+                    }
+                }
+                Answered::Read(_) | Answered::Again => break,
+                Answered::Refused(why) => {
+                    if why == "not paired" && receiver.not_paired_by(pc) {
+                        state(Viewing::Refused { why });
+                        return;
+                    }
+                    state(Viewing::Refused { why });
+                    std::thread::sleep(AGAIN_REFUSED);
+                    break;
+                }
+                Answered::NotRunning => {
+                    state(Viewing::NotRunning);
+                    std::thread::sleep(AGAIN_REFUSED);
+                    break;
+                }
+                Answered::Failed => {
+                    state(Viewing::Lost);
+                    std::thread::sleep(AGAIN_LOST);
+                    break;
+                }
+            }
+        }
+    }
+}

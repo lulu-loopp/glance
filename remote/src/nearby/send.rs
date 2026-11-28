@@ -156,18 +156,32 @@ fn offered(own: &tls::Own, device: &Device, path: &str, body: &[u8], job: &Job, 
 }
 
 /// Asks `stream` `method` `path` (the API's) of `host`, with `body` (JSON): the answer's status and body.
-fn asked(mut stream: impl Read + Write, method: &str, path: &str, host: &str, body: &[u8]) -> std::io::Result<(u16, Vec<u8>)> {
-    http::ask(&mut stream, method, &format!("{API}{path}"), host, body.len() as u64, true)?;
+fn asked(stream: impl Read + Write, method: &str, path: &str, host: &str, body: &[u8]) -> std::io::Result<(u16, Vec<u8>)> {
+    asked_whole(stream, method, &format!("{API}{path}"), host, body, 1 << 20)
+}
+
+/// Asks `stream` `method` `path` (whole, with its query) of `host`, with `body` (JSON): the answer's status and body,
+/// `most` bytes of it at most (more is an error).
+fn asked_whole(mut stream: impl Read + Write, method: &str, path: &str, host: &str, body: &[u8], most: usize) -> std::io::Result<(u16, Vec<u8>)> {
+    http::ask(&mut stream, method, path, host, body.len() as u64, true)?;
     stream.write_all(body)?;
     stream.flush()?;
     let mut head = http::head(&mut stream, true)?.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no answer"))?;
-    let answer = http::Body::of(&mut head, &mut stream, true)?.whole(1 << 20)?;
+    let answer = http::Body::of(&mut head, &mut stream, true)?.whole(most)?;
     Ok((head.status, answer))
+}
+
+/// Asks the device of `fingerprint` at `at` (over HTTPS, pinned to it, presenting this PC's certificate) `method`
+/// `path` (whole, with its query) with `body` (JSON), waiting `quiet` at most for each piece of the answer: its status
+/// and body, `most` bytes of it at most.
+pub fn ask_pinned(own: &tls::Own, at: SocketAddr, fingerprint: &str, method: &str, path: &str, body: &[u8], quiet: Duration, most: usize) -> std::io::Result<(u16, Vec<u8>)> {
+    let stream = connect(own, at.ip(), at.port(), true, fingerprint, quiet)?;
+    asked_whole(stream, method, path, &http::host_of(at.ip()), body, most)
 }
 
 /// This PC as it tells of itself to another (with its port and protocol, which an answer leaves out).
 fn mine(me: &Info) -> Value {
-    json!({ "alias": me.alias, "version": super::VERSION, "deviceModel": me.device_model, "deviceType": me.device_type, "fingerprint": me.fingerprint, "port": me.port, "protocol": "https", "download": false, "glance": true, "addresses": me.addresses })
+    json!({ "alias": me.alias, "version": super::VERSION, "deviceModel": me.device_model, "deviceType": me.device_type, "fingerprint": me.fingerprint, "port": me.port, "protocol": "https", "download": false, "glance": true, "addresses": me.addresses, "pair": super::pair::VERSION })
 }
 
 /// How reaching a device by its address alone went wrong.

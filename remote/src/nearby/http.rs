@@ -245,6 +245,7 @@ pub fn answer(stream: &mut impl Write, status: u16, json: Option<&str>) -> io::R
         409 => "Conflict",
         422 => "Unprocessable Entity",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let body = json.unwrap_or_default();
