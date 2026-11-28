@@ -1,0 +1,1068 @@
+{
+  "glance": "0.4.14-preview",
+  "interface": 1,
+  "tools": [
+    {
+      "input": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "glance_status",
+      "output": {
+        "properties": {
+          "elevated": {
+            "type": "boolean"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "glance_not_running",
+                  "interface_off",
+                  "version_mismatch",
+                  "request_too_large",
+                  "invalid_argument",
+                  "not_found",
+                  "not_a_folder",
+                  "not_local",
+                  "access_denied",
+                  "index_listing",
+                  "no_readings_yet",
+                  "not_ready",
+                  "timeout",
+                  "cancelled",
+                  "busy",
+                  "result_too_large",
+                  "unknown_tool",
+                  "unknown_error"
+                ],
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "glance": {
+            "type": "string"
+          },
+          "history": {
+            "type": "object"
+          },
+          "interface": {
+            "type": "integer"
+          },
+          "interval_ms": {
+            "type": "integer"
+          },
+          "readings": {
+            "enum": [
+              "sensors",
+              "own",
+              "direct"
+            ],
+            "type": "string"
+          },
+          "search": {
+            "type": "object"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "input": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_hardware",
+      "output": {
+        "properties": {
+          "board": {
+            "type": "string"
+          },
+          "cpu": {
+            "type": "string"
+          },
+          "drives": {
+            "type": "array"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "glance_not_running",
+                  "interface_off",
+                  "version_mismatch",
+                  "request_too_large",
+                  "invalid_argument",
+                  "not_found",
+                  "not_a_folder",
+                  "not_local",
+                  "access_denied",
+                  "index_listing",
+                  "no_readings_yet",
+                  "not_ready",
+                  "timeout",
+                  "cancelled",
+                  "busy",
+                  "result_too_large",
+                  "unknown_tool",
+                  "unknown_error"
+                ],
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "gpus": {
+            "type": "array"
+          },
+          "memory": {
+            "type": "object"
+          },
+          "network_adapter": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threads": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "parts": {
+            "items": {
+              "enum": [
+                "cpu",
+                "gpu",
+                "memory",
+                "network",
+                "disk",
+                "volumes",
+                "sensors",
+                "battery",
+                "game",
+                "devices",
+                "wsl",
+                "docker",
+                "system"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "type": "object"
+      },
+      "name": "get_readings",
+      "output": {
+        "properties": {
+          "error": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "glance_not_running",
+                  "interface_off",
+                  "version_mismatch",
+                  "request_too_large",
+                  "invalid_argument",
+                  "not_found",
+                  "not_a_folder",
+                  "not_local",
+                  "access_denied",
+                  "index_listing",
+                  "no_readings_yet",
+                  "not_ready",
+                  "timeout",
+                  "cancelled",
+                  "busy",
+                  "result_too_large",
+                  "unknown_tool",
+                  "unknown_error"
+                ],
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "t_ms": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "seconds": {
+            "default": 60,
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "series": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "step_ms": {
+            "maximum": 3600000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "series"
+        ],
+        "type": "object"
+      },
+      "name": "get_history",
+      "output": {
+        "properties": {
+          "covered": {
+            "type": "object"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "glance_not_running",
+                  "interface_off",
+                  "version_mismatch",
+                  "request_too_large",
+                  "invalid_argument",
+                  "not_found",
+                  "not_a_folder",
+                  "not_local",
+                  "access_denied",
+                  "index_listing",
+                  "no_readings_yet",
+                  "not_ready",
+                  "timeout",
+                  "cancelled",
+                  "busy",
+                  "result_too_large",
+                  "unknown_tool",
+                  "unknown_error"
+                ],
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "interval_ms": {
+            "type": "integer"
+          },
+          "minutes_until_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "series": {
+            "type": "object"
+          },
+          "t_ms": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "unknown": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "by": {
+            "default": "cpu",
+            "enum": [
+              "cpu",
+              "memory",
+              "io",
+              "gpu"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 10,
+            "maximum": 40,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 260,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "top_processes",
+      "output": {
+        "properties": {
+          "by": {
+            "type": "string"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "glance_not_running",
+                  "interface_off",
+                  "version_mismatch",
+                  "request_too_large",
+                  "invalid_argument",
+                  "not_found",
+                  "not_a_folder",
+                  "not_local",
+                  "access_denied",
+                  "index_listing",
+                  "no_readings_yet",
+                  "not_ready",
+                  "timeout",
+                  "cancelled",
+                  "busy",
+                  "result_too_large",
+                  "unknown_tool",
+                  "unknown_error"
+                ],
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "processes": {
+            "type": "array"
+          },
+          "t_ms": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "input": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_drives",
+      "output": {
+        "properties": {
+          "error": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "glance_not_running",
+                  "interface_off",
+                  "version_mismatch",
+                  "request_too_large",
+                  "invalid_argument",
+                  "not_found",
+                  "not_a_folder",
+                  "not_local",
+                  "access_denied",
+                  "index_listing",
+                  "no_readings_yet",
+                  "not_ready",
+                  "timeout",
+                  "cancelled",
+                  "busy",
+                  "result_too_large",
+                  "unknown_tool",
+                  "unknown_error"
+                ],
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "physical": {
+            "type": "array"
+          },
+          "volumes": {
+            "type": "array"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "largest": {
+            "default": 10,
+            "maximum": 100,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "folder_size",
+      "output": {
+        "properties": {
+          "bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "current": {
+            "type": "boolean"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "glance_not_running",
+                  "interface_off",
+                  "version_mismatch",
+                  "request_too_large",
+                  "invalid_argument",
+                  "not_found",
+                  "not_a_folder",
+                  "not_local",
+                  "access_denied",
+                  "index_listing",
+                  "no_readings_yet",
+                  "not_ready",
+                  "timeout",
+                  "cancelled",
+                  "busy",
+                  "result_too_large",
+                  "unknown_tool",
+                  "unknown_error"
+                ],
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "files": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "largest": {
+            "type": "array"
+          },
+          "path": {
+            "type": "string"
+          },
+          "skipped_folders": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "order": {
+            "default": "size",
+            "enum": [
+              "size",
+              "name",
+              "modified"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "minLength": 3,
+            "type": "string"
+          },
+          "reversed": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "list_folder",
+      "output": {
+        "properties": {
+          "current": {
+            "type": "boolean"
+          },
+          "entries": {
+            "type": "array"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "glance_not_running",
+                  "interface_off",
+                  "version_mismatch",
+                  "request_too_large",
+                  "invalid_argument",
+                  "not_found",
+                  "not_a_folder",
+                  "not_local",
+                  "access_denied",
+                  "index_listing",
+                  "no_readings_yet",
+                  "not_ready",
+                  "timeout",
+                  "cancelled",
+                  "busy",
+                  "result_too_large",
+                  "unknown_tool",
+                  "unknown_error"
+                ],
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "path": {
+            "type": "string"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "extensions": {
+            "items": {
+              "maxLength": 12,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "include_recycle_bin": {
+            "default": false,
+            "type": "boolean"
+          },
+          "include_system": {
+            "default": false,
+            "type": "boolean"
+          },
+          "kinds": {
+            "items": {
+              "enum": [
+                "video",
+                "picture",
+                "music",
+                "document",
+                "archive",
+                "program",
+                "game",
+                "system",
+                "other"
+              ],
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_bytes": {
+            "default": 0,
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "not_modified_days": {
+            "maximum": 36500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "order": {
+            "default": "size",
+            "enum": [
+              "size",
+              "oldest",
+              "newest"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "largest_files",
+      "output": {
+        "properties": {
+          "current": {
+            "type": "boolean"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "glance_not_running",
+                  "interface_off",
+                  "version_mismatch",
+                  "request_too_large",
+                  "invalid_argument",
+                  "not_found",
+                  "not_a_folder",
+                  "not_local",
+                  "access_denied",
+                  "index_listing",
+                  "no_readings_yet",
+                  "not_ready",
+                  "timeout",
+                  "cancelled",
+                  "busy",
+                  "result_too_large",
+                  "unknown_tool",
+                  "unknown_error"
+                ],
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "files": {
+            "type": "array"
+          },
+          "matching": {
+            "type": "object"
+          },
+          "path": {
+            "type": "string"
+          },
+          "skipped_folders": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "extensions": {
+            "default": 20,
+            "maximum": 40,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "disk_breakdown",
+      "output": {
+        "properties": {
+          "by_age": {
+            "type": "array"
+          },
+          "by_extension": {
+            "type": "array"
+          },
+          "by_kind": {
+            "type": "object"
+          },
+          "bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cloud_only_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "current": {
+            "type": "boolean"
+          },
+          "drive": {
+            "type": "object"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "glance_not_running",
+                  "interface_off",
+                  "version_mismatch",
+                  "request_too_large",
+                  "invalid_argument",
+                  "not_found",
+                  "not_a_folder",
+                  "not_local",
+                  "access_denied",
+                  "index_listing",
+                  "no_readings_yet",
+                  "not_ready",
+                  "timeout",
+                  "cancelled",
+                  "busy",
+                  "result_too_large",
+                  "unknown_tool",
+                  "unknown_error"
+                ],
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "files": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "skipped_folders": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 20,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "maximum": 999,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "only": {
+            "enum": [
+              "files",
+              "folders"
+            ],
+            "type": "string"
+          },
+          "order": {
+            "default": "match",
+            "enum": [
+              "match",
+              "modified",
+              "name",
+              "size"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reversed": {
+            "default": false,
+            "type": "boolean"
+          },
+          "under": {
+            "minLength": 3,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search_files",
+      "output": {
+        "properties": {
+          "complete": {
+            "type": "boolean"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "glance_not_running",
+                  "interface_off",
+                  "version_mismatch",
+                  "request_too_large",
+                  "invalid_argument",
+                  "not_found",
+                  "not_a_folder",
+                  "not_local",
+                  "access_denied",
+                  "index_listing",
+                  "no_readings_yet",
+                  "not_ready",
+                  "timeout",
+                  "cancelled",
+                  "busy",
+                  "result_too_large",
+                  "unknown_tool",
+                  "unknown_error"
+                ],
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "folders": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hits": {
+            "type": "array"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "days": {
+            "default": 7,
+            "maximum": 7,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "ai_usage",
+      "output": {
+        "properties": {
+          "dates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "days": {
+            "type": "array"
+          },
+          "error": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "glance_not_running",
+                  "interface_off",
+                  "version_mismatch",
+                  "request_too_large",
+                  "invalid_argument",
+                  "not_found",
+                  "not_a_folder",
+                  "not_local",
+                  "access_denied",
+                  "index_listing",
+                  "no_readings_yet",
+                  "not_ready",
+                  "timeout",
+                  "cancelled",
+                  "busy",
+                  "result_too_large",
+                  "unknown_tool",
+                  "unknown_error"
+                ],
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          "failed": {
+            "type": "array"
+          },
+          "limits": {
+            "type": "array"
+          },
+          "now_ms": {
+            "type": "integer"
+          },
+          "today": {
+            "type": "array"
+          },
+          "unkeyed": {
+            "type": "array"
+          }
+        },
+        "type": "object"
+      }
+    }
+  ]
+}

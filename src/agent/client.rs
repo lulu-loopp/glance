@@ -131,8 +131,9 @@ pub fn call(tool: &str, args: &Value, stop: &Event) -> Result<Value, Failure> {
 mod tests {
     use super::*;
 
-    /// A call asked over the pipe is answered, a failure as one; a client of another Glance is refused before it asks
-    /// anything; a second Glance cannot serve the pipe while one does; and once the interface is off, nothing answers.
+    /// A call asked over the pipe is answered, a failure as one; a client of another Glance's interface is refused
+    /// before it asks anything, one of another Glance speaking this one served; a second Glance cannot serve the pipe
+    /// while one does; and once the interface is off, nothing answers.
     #[test]
     fn calls_are_asked_and_answered_over_the_pipe() {
         let server = super::super::server::Server::start().expect("the pipe made");
@@ -142,9 +143,13 @@ mod tests {
         let second = call("get_history", &json!({ "series": [] }), &stop).unwrap_err();
         assert_eq!(second.code, "invalid_argument", "{}", second.message);
         assert_eq!(call("remove_files", &json!({}), &stop).unwrap_err().code, "unknown_tool");
-        let refused = connect_saying(&json!({ "hello": 1, "glance": "0.0.1" }), &stop).err().unwrap();
+        // A client of another Glance speaking the same interface is served (as an update spares it), one of another
+        // interface refused.
+        let (end, _) = connect_saying(&json!({ "hello": 1, "glance": "0.0.1", "client": "glance-cli 0.0.1" }), &stop).expect("served");
+        drop(end);
+        let refused = connect_saying(&json!({ "hello": 2, "glance": "9.0.0" }), &stop).err().unwrap();
         assert_eq!(refused.code, "version_mismatch");
-        assert!(refused.message.contains("0.0.1"));
+        assert!(refused.message.contains("9.0.0"));
         assert!(super::super::server::Server::start().is_none(), "the name is held");
         server.stop();
         assert!(matches!(call("glance_status", &json!({}), &stop).unwrap_err().code, "glance_not_running" | "interface_off"));
