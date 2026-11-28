@@ -405,4 +405,208 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), tools.len());
     }
+
+    /// Every call of interface 1, as Glance 0.4.14-preview first served it (`interface-1.json`), is answered still as
+    /// a glance-cli of then asks it and reads its answer. An update spares the glance-cli running (an AI tool's MCP
+    /// server: see `elevation::install_into`), and that goes on listing its own calls to the AI tool. So no call goes,
+    /// none takes less than it took (an argument gone, newly required, its values or bounds narrowed, its default
+    /// changed), and none answers what that glance-cli's schema of it does not allow (a field gone or of another kind,
+    /// a value it does not list). Calls, arguments and fields may be added. What cannot keep to this is another
+    /// interface (`INTERFACE`), frozen as released in a file of its own.
+    #[test]
+    fn calls_as_released_are_answered_still() {
+        let released: Value = serde_json::from_str(include_str!("interface-1.json")).unwrap();
+        assert_eq!(released["interface"], json!(super::super::INTERFACE), "another interface: freeze it as released, as interface-1.json is");
+        let now = all();
+        let mut broken = Vec::new();
+        for then in released["tools"].as_array().unwrap() {
+            let name = then["name"].as_str().unwrap();
+            let Some(tool) = now.iter().find(|tool| tool.name == name) else {
+                broken.push(format!("{name} is gone"));
+                continue;
+            };
+            for schema in [&then["input"], &then["output"], &tool.input, &tool.output] {
+                known_keywords(schema, name, &mut broken);
+            }
+            still_takes(&then["input"], &tool.input, name, &mut broken);
+            still_answers(&then["output"], &tool.output, name, &mut broken);
+        }
+        assert!(broken.is_empty(), "a glance-cli of interface 1 would not be answered as it asks:\n{}", broken.join("\n"));
+    }
+
+    /// The check above finds each way a call could stop answering a glance-cli as it asks, and lets pass what only adds.
+    #[test]
+    fn what_would_break_a_glance_cli_is_found() {
+        let then = named("list_folder").unwrap();
+        let changed = |schema: &Value, pointer: &str, value: Option<Value>| {
+            let mut schema = schema.clone();
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            let parent = schema.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+            match value {
+                Some(value) => parent.insert(key.to_string(), value),
+                None => parent.remove(key),
+            };
+            schema
+        };
+        let takes = |input: Value| {
+            let mut broken = Vec::new();
+            still_takes(&then.input, &input, "list_folder", &mut broken);
+            broken.len()
+        };
+        let answers = |output: Value| {
+            let mut broken = Vec::new();
+            still_answers(&then.output, &output, "list_folder", &mut broken);
+            broken.len()
+        };
+        let input = &then.input;
+        assert_eq!(takes(input.clone()), 0);
+        assert_eq!(takes(changed(input, "/properties/order/enum", Some(json!(["size", "name"])))), 1, "a value no longer taken");
+        assert_eq!(takes(changed(input, "/properties/limit/maximum", Some(json!(100)))), 1, "a bound narrowed");
+        assert_eq!(takes(changed(input, "/properties/limit/type", Some(json!("string")))), 1, "another kind");
+        assert_eq!(takes(changed(input, "/properties/reversed", None)), 1, "an argument gone");
+        assert_eq!(takes(changed(input, "/required", Some(json!(["path", "order"])))), 1, "an argument newly required");
+        assert_eq!(takes(changed(input, "/properties/limit/default", Some(json!(50)))), 1, "a default changed");
+        assert_eq!(takes(changed(input, "/properties/depth", Some(json!({ "type": "integer" })))), 0, "an argument added");
+        assert_eq!(takes(changed(input, "/properties/order/enum", Some(json!(["size", "name", "modified", "kind"])))), 0, "a value added");
+        let output = &then.output;
+        assert_eq!(answers(output.clone()), 0);
+        assert_eq!(answers(changed(output, "/properties/current", None)), 1, "a field gone");
+        assert_eq!(answers(changed(output, "/properties/total/type", Some(json!("string")))), 1, "a field of another kind");
+        assert_eq!(answers(changed(output, "/properties/total/minimum", None)), 1, "a bound it no longer keeps");
+        assert_eq!(answers(changed(output, "/properties/kept", Some(json!({ "type": "boolean" })))), 0, "a field added");
+        // (A failure's code a glance-cli does not know, it tells as unknown_error: see `Failure::read`.)
+        assert_eq!(answers(changed(output, "/properties/error/properties/code/enum", Some(json!(["not_found", "moved"])))), 0, "a failure's code added");
+        let status = named("glance_status").unwrap();
+        let mut broken = Vec::new();
+        still_answers(&status.output, &changed(&status.output, "/properties/readings/enum", Some(json!(["sensors", "own", "direct", "remote"]))), "glance_status", &mut broken);
+        assert_eq!(broken.len(), 1, "a value its answer did not list");
+        let mut unread = Vec::new();
+        known_keywords(&changed(input, "/properties/path/pattern", Some(json!("^[A-Z]:"))), "list_folder", &mut unread);
+        assert_eq!(unread.len(), 1, "a keyword the check does not read");
+    }
+
+    /// The JSON Schema keywords the interface's schemas use, all of which the check reads: one it did not (a pattern,
+    /// say) could narrow what a call takes, or widen what it answers, unseen.
+    const KEYWORDS: [&str; 16] = ["type", "enum", "default", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "properties", "required", "additionalProperties", "items", "description", "title"];
+
+    /// Each keyword in `schema` (and the schemas in it) the check does not read, said under `at`.
+    fn known_keywords(schema: &Value, at: &str, broken: &mut Vec<String>) {
+        for (key, value) in schema.as_object().into_iter().flatten() {
+            if !KEYWORDS.contains(&key.as_str()) {
+                broken.push(format!("{at}: {key} is a keyword the check does not read"));
+            }
+            match key.as_str() {
+                "properties" => {
+                    for (name, schema) in value.as_object().into_iter().flatten() {
+                        known_keywords(schema, &format!("{at} {name}"), broken);
+                    }
+                }
+                "items" => known_keywords(value, &format!("{at} items"), broken),
+                _ => {}
+            }
+        }
+    }
+
+    /// Where `now` (a call's arguments) no longer takes what `then` took, or reads an argument left out otherwise.
+    fn still_takes(then: &Value, now: &Value, name: &str, broken: &mut Vec<String>) {
+        covers(now, then, &format!("{name} takes"), broken);
+        for (argument, was) in then["properties"].as_object().into_iter().flatten() {
+            let is = &now["properties"][argument];
+            if is.is_object() && was.get("default") != is.get("default") {
+                broken.push(format!("{name} {argument}: its default was {}, is {}", was["default"], is["default"]));
+            }
+        }
+    }
+
+    /// Where `now` (what a call answers) may answer what `then` did not allow, a failure's code aside.
+    fn still_answers(then: &Value, now: &Value, name: &str, broken: &mut Vec<String>) {
+        let without_error = |schema: &Value| {
+            let mut schema = schema.clone();
+            if let Some(properties) = schema["properties"].as_object_mut() {
+                properties.remove("error");
+            }
+            schema
+        };
+        covers(&without_error(then), &without_error(now), &format!("{name} answers"), broken);
+    }
+
+    /// The types `schema` allows: none named, any.
+    fn types(schema: &Value) -> Vec<&str> {
+        match &schema["type"] {
+            Value::String(one) => vec![one.as_str()],
+            Value::Array(many) => many.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `schema` allows any value (none given is such a schema).
+    fn unconstrained(schema: &Value) -> bool {
+        schema.as_object().is_none_or(|schema| schema.keys().all(|key| matches!(key.as_str(), "description" | "title" | "default")))
+    }
+
+    /// Where `narrow` allows a value `wide` does not (both schemas), each said under `at`.
+    fn covers(wide: &Value, narrow: &Value, at: &str, broken: &mut Vec<String>) {
+        if unconstrained(wide) {
+            return;
+        }
+        let (wide_types, narrow_types) = (types(wide), types(narrow));
+        let typed = |kind: &&str| wide_types.contains(kind) || (*kind == "integer" && wide_types.contains(&"number"));
+        if !wide_types.is_empty() && (narrow_types.is_empty() || !narrow_types.iter().all(typed)) {
+            broken.push(format!("{at}: of type {}, not {}", narrow["type"], wide["type"]));
+        }
+        if let Some(listed) = wide["enum"].as_array() {
+            match narrow["enum"].as_array() {
+                Some(values) => {
+                    for value in values.iter().filter(|value| !listed.contains(value)) {
+                        broken.push(format!("{at}: {value}, not one of {}", wide["enum"]));
+                    }
+                }
+                None => broken.push(format!("{at}: any value, not one of {}", wide["enum"])),
+            }
+        }
+        for least in ["minimum", "minLength", "minItems"] {
+            if let Some(bound) = wide[least].as_f64() {
+                if narrow[least].as_f64().is_none_or(|given| given < bound) {
+                    broken.push(format!("{at}: {least} {}, not {bound}", narrow[least]));
+                }
+            }
+        }
+        for most in ["maximum", "maxLength", "maxItems"] {
+            if let Some(bound) = wide[most].as_f64() {
+                if narrow[most].as_f64().is_none_or(|given| given > bound) {
+                    broken.push(format!("{at}: {most} {}, not {bound}", narrow[most]));
+                }
+            }
+        }
+        if wide["uniqueItems"] == true && narrow["uniqueItems"] != true {
+            broken.push(format!("{at}: items that repeat"));
+        }
+        if !unconstrained(&wide["items"]) {
+            covers(&wide["items"], &narrow["items"], &format!("{at} items"), broken);
+        }
+        let empty = Map::new();
+        let (wide_properties, narrow_properties) = (wide["properties"].as_object().unwrap_or(&empty), narrow["properties"].as_object().unwrap_or(&empty));
+        let closed = |schema: &Value| schema["additionalProperties"] == false;
+        for (property, schema) in wide_properties {
+            match narrow_properties.get(property) {
+                Some(narrowed) => covers(schema, narrowed, &format!("{at} {property}"), broken),
+                // (Never there.)
+                None if closed(narrow) => {}
+                None => covers(schema, &Value::Null, &format!("{at} {property}"), broken),
+            }
+        }
+        if closed(wide) {
+            for property in narrow_properties.keys().filter(|property| !wide_properties.contains_key(*property)) {
+                broken.push(format!("{at}: {property}, which is not allowed"));
+            }
+            if !closed(narrow) {
+                broken.push(format!("{at}: names it does not list"));
+            }
+        }
+        let required = |schema: &Value| schema["required"].as_array().cloned().unwrap_or_default();
+        let narrow_required = required(narrow);
+        for property in required(wide).iter().filter(|property| !narrow_required.contains(property)) {
+            broken.push(format!("{at}: without {property}, which is required"));
+        }
+    }
 }

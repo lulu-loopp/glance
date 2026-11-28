@@ -25,7 +25,7 @@ const COMMANDS: [(&str, &str); 12] = [
 ];
 
 /// What a run ends with: done, Glance not running, the arguments not read, the interface off, the call failed,
-/// Glance of another version.
+/// Glance of another interface.
 pub const DONE: i32 = 0;
 pub const NOT_RUNNING: i32 = 1;
 pub const BAD_ARGUMENTS: i32 = 2;

@@ -230,10 +230,12 @@ fn serve(end: Arc<End>, sid: &str, stop: &Arc<Event>) {
         let _ = unsafe { DisconnectNamedPipe(end.0) };
         return;
     };
-    let speaks = hello["hello"].as_u64();
-    let version = hello["glance"].as_str().unwrap_or_default();
-    if speaks != Some(super::INTERFACE) || version != super::VERSION {
-        let failure = Failure::new("version_mismatch", format!("glance-cli {version} does not match Glance {} running. Use the glance-cli.exe installed with it.", super::VERSION));
+    // A client of any Glance speaking this interface is served: an update spares the glance-cli running (an AI tool's
+    // MCP server, started with an earlier Glance: see `elevation::install_into`), and every call it lists is answered
+    // still (see `tools`).
+    if hello["hello"].as_u64() != Some(super::INTERFACE) {
+        let version = hello["glance"].as_str().unwrap_or_default();
+        let failure = Failure::new("version_mismatch", format!("glance-cli {version} does not speak the interface Glance {} running does. Start the glance-cli.exe installed with it again: reconnect the MCP server.", super::VERSION));
         tell(&end, &failed(None, &failure), stop);
         let _ = unsafe { DisconnectNamedPipe(end.0) };
         return;
