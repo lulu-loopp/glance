@@ -10143,9 +10143,6 @@ mod pictures {
         }
     }
 
-    /// The hour all-day to-dos are told at is chosen in a menu under a button saying it, in the to-do's card: each hour
-    /// of the day, from 00:00 to 23:00 (it was 06:00 to 22:00), the one chosen ticked, not six hours side by side. Chosen there, it is kept; one written by
-    /// hand that is none of them is said on the button, none ticked.
     /// Switching where the pairing code opens the page changes the code alone: while the code at the other address is
     /// asked for, the switch stays beside the iPhone's step and what says when the code is offered anew stays under it,
     /// the stage laid as it was. (The code was taken away, the stage drawn up without them, then down again.)
@@ -10189,6 +10186,9 @@ mod pictures {
         assert_eq!(ends(), offered, "with the code at IPv6");
     }
 
+    /// The hour all-day to-dos are told at is chosen in a menu under a button saying it, in the to-do's card: each hour
+    /// of the day, from 00:00 to 23:00 (it was 06:00 to 22:00), the one chosen marked, not six hours side by side. Chosen there, it is kept; one written by
+    /// hand that is none of them is said on the button, none marked.
     #[test]
     fn the_all_day_hour_is_chosen_from_a_menu() {
         let (gfx, hwnd) = pretended();
