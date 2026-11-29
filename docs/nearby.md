@@ -559,7 +559,7 @@ pills, groups named without counts, no paragraphs of notes under the lists.
     name, "已配对的手机" / "Glance · Windows" / "LocalSend · iPadOS", and 发送 at its right (greyed with nothing chosen,
     or where the device does not receive). Sending: "等待对方接受" or the percent with a quiet ×, a 3 DIP bar in the
     accent along the card's foot (the card's own shape), "已发送" with a tick in the accent; after 4 s 发送 again. A
-    paired phone not receiving is dimmed, "已配对的手机 · 未开启接收".
+    paired phone of the app is sent to found or not (see "Held for a phone"): "等待手机接收" while it is held.
 - **Explorer's 发送到**: a shortcut "Glance 附近传输" ("Glance Nearby" in English) in the installing user's SendTo
   folder (made by the installer, removed by the uninstaller), running `glance.exe --send <paths…>`: settings open at
   附近传输 with those in 已选择. A Glance running already is given the paths by `WM_COPYDATA` to its tray window.
@@ -568,8 +568,8 @@ pills, groups named without counts, no paragraphs of notes under the lists.
   submenus for this.) A copied item goes as the clipboard does: words, a picture as PNG, files.
   - As built: the row sits above the menu's rule (above 移除 or 不再列出这个文件夹). Each device has its kind's icon,
     its name and a line under it: "已配对的手机", "Glance · <model>" or "LocalSend · <model>". Dimmed rows are
-    "未开启接收" (a paired phone not found), "正在发送" (a sending to it under way) and "正在查找附近的设备" (none found
-    yet). Something that may not leave this PC dims the row itself: "此内容不可发送到其他设备".
+    "未连接" (a device added by its address that does not answer), "正在发送" (a sending to it under way) and
+    "正在查找附近的设备" (none found yet). A paired phone of the app is never dimmed (see "Held for a phone"). Something that may not leave this PC dims the row itself: "此内容不可发送到其他设备".
   - The list follows the devices as they are found while the menu is up. A choice in the submenu is told after all
     the menu's own rows (`Menu::sub_choice`).
   - Choosing a device sends through the station's thread (`Ask::SendTo`), its own files held till the sending is over.
@@ -682,3 +682,48 @@ has no app, needs files both ways on the page.
   poll asked after that no longer lists it (a later one of the same number, Glance started again, is another). A
   taking that failed on the way may be taken again while the PC offers it. The remote off on the PC, the page says 手机遥控已关闭 and still sends and receives. Android's
   page offers the app for sharing from other apps and finding the PC as its address changes.
+
+## Held for a phone (2026-11-29)
+
+A tester's phone on a campus network reached the PC (the remote over IPv6, the pairing) but the PC could not reach it:
+nearby sending to it failed. The phone channel already crosses that way, so what the PC cannot deliver it holds, and
+the paired app takes it.
+
+- **Not reached.** The helper sends directly as before. Not reached means the device was not found nearby, or its
+  socket or TLS handshake failed with nothing of it said (a certificate that is not the one trusted counts too: that
+  device is not the phone). The handshake is given 3 s as reaching it is (a device that takes the connection and says
+  nothing is not reached that soon), the 120 s for its user to answer only after. A device that answered and refused,
+  or broke off after taking something, fails as before.
+- **Held.** Not reached, a sending to a device whose certificate is a paired app's (`run::app_of`: the trusted entry
+  of that fingerprint, its phone paired by the app, not a page) is held for that phone (`Pages::hold`, the same offers
+  a page's are, `State::Held`, "等待手机接收" / "Waiting for the phone" in Glance, with ×). Held 10 min untaken, 120 s
+  once its taking began and stopped. A device not paired that way fails as before ("the device was not reached").
+  A phone tells the certificate it receives by and cannot prove it: one that another phone still paired told is not
+  taken from it (`run::trust_phone`), so no paired phone has another's sendings held for itself.
+- **A sending's number is its own.** Glance numbers its sendings on from a number drawn at random below 2^52 as a run
+  first sends (`nearby::first_job`), not from 1 again: the helper and a phone keep a sending by its number past
+  Glance's end, so a restarted Glance's sending is never taken for one the phone had. An offer's listing is at most
+  `LISTED_MOST` (1 MiB, about ten thousand files): a sending listed longer fails, as the app reads one answer of so
+  much at most.
+- **The firewall.** The phones' rule is open while the helper runs for anything, sending alone too (`phone::opened`):
+  a PC that only sends must still let the phone ask for what it holds.
+- **Asked for.** The app asks `GET /v1/take/held`, signed as any phone request: answered at once with a held sending
+  (`incoming`, sealed as the page's: `{job, files: [{id, name, size, type, words}]}`), else after 25 s with null and
+  asked again (a long poll: the helper waits on the offers' `Condvar`). Then it fetches and says done or refuse exactly
+  as the page does (`/v1/take/piece`, `/v1/take/done`, `/v1/take/refuse`). Cancelled from Glance it is offered no more.
+- **The app.** Asks each paired PC on a thread of its own while it receives (in front, or 后台接收 on), started with the
+  receiving and again every minute (`Held.askAll`, for PCs paired since or that stopped answering). Not answered, it
+  waits 30 s and looks for the PC (`Nearby.reach`) before asking again. Answered "no such thing" (an older Glance) or
+  refused, it stops asking that PC. What it is given is received as a trusted sending of that PC's is (the paired PC
+  is trusted): words alone shown as words, files into a receiving with its notification and cancel, turned down where
+  they cannot be kept (no leave, no room). ChaCha20 is written out in `Seal.kt` (minSdk 26 has none built in), tested
+  with RFC 8439's vector.
+- **A taking, by its sending's number** (`Held.Taking`, kept while the app runs, not by the asking thread, kept while
+  it is taken and 10 min after it was last offered): what came whole is not fetched again when it is asked for anew
+  (broken off, or receiving turned off and on), and one cancelled here is turned down as often as it is offered till
+  the PC hears it. All here, the PC is told so while the receiving is still kept up and not idle (asked again for as
+  long as the PC waits, 120 s, unless it is cancelled meanwhile: then turned down), and the receiving ends, once,
+  whichever ends it (a cancel, its idling, or the taking). A file is listed as come, or the receiving cancelled, at
+  once under its lock: a cancelled receiving never lists a file after it ended.
+- **The names.** A paired phone not found is listed by the name it last said nearby (its trusted alias), not the one
+  it was paired by (the app pairs by its model), so it keeps one name found or not.

@@ -5761,6 +5761,7 @@ fn sending_said(sending: &crate::nearby::Sending, lang: Lang) -> String {
     use crate::nearby::Sending;
     match sending {
         Sending::Waiting => lang.pick("等待对方接受", "Waiting for them to accept").into(),
+        Sending::Held => lang.pick("等待手机接收", "Waiting for the phone").into(),
         Sending::Going { done, of } => {
             let per_cent = if *of == 0 { 0 } else { (done.saturating_mul(100) / of).min(100) };
             format!("{} {per_cent}%", lang.pick("正在发送", "Sending"))

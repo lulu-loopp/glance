@@ -137,9 +137,11 @@ object Receiver {
         }
         receiving.value = true
         // The devices added by their addresses told of this phone, now and every minute while it receives (they keep
-        // it found as long again as one heard nearby, and it learns whether they are there).
+        // it found as long again as one heard nearby, and it learns whether they are there). And the PCs paired asked
+        // for what they hold for it (see [Held]): those paired since, and those that stopped answering, asked anew.
         thread(name = "nearby-added-every", isDaemon = true) {
             while (this.serving === serving) {
+                Held.askAll(app)
                 Address.reachAll(app)
                 try {
                     Thread.sleep(REACH_ADDED_EVERY)
@@ -241,6 +243,9 @@ object Receiver {
         serving?.answer(id, take, trust)
     }
 
+    /** What the paired PC [pc] holds for this phone, taken (see [Serving.held]): whether it was. */
+    fun held(pc: Pc, sealing: ByteArray, sending: Held.Sending, taking: Held.Taking): Boolean = serving?.held(pc, sealing, sending, taking) ?: false
+
     /** What is coming, cancelled by this phone's user: what came of it stays. */
     fun cancel() {
         serving?.cancel()
@@ -317,6 +322,8 @@ class Serving(private val context: Context) {
     /** A receiving taken: its id, its sender, its files by their ids, and when anything of it last came. */
     class Session(val id: String, val sender: Sender, val files: Map<String, Incoming>) {
         var touched = SystemClock.elapsedRealtime()
+        /** All of it here, its sender (a PC holding it for this phone) being told so: not idle meanwhile. */
+        var telling = false
         val total = files.values.sumOf { it.offered.size }
         val done get() = files.values.sumOf { if (it.came != null) it.offered.size else it.done }
         val whole get() = files.values.all { it.came != null }
@@ -605,6 +612,163 @@ class Serving(private val context: Context) {
         ended?.let { end(it) }
     }
 
+    /**
+     * What the paired PC [pc] holds for this phone ([sending], see [Held]), taken as what it sends nearby is (it is
+     * paired): each thing fetched in pieces over what they are paired by and opened with [sealing], into a receiving as
+     * one sent here is (its notification, cancelling it here), and the PC told it is all here while the receiving is
+     * still kept up. Words alone are shown as words. What came already ([taking]) is not fetched again. One that cannot
+     * be kept here (no leave to write, no room), or was cancelled here (before the PC heard it is all here), is turned
+     * down. Whether the PC heard how it ended: not while another receiving goes on, nor where it was broken off on the
+     * way (it is asked for again).
+     */
+    fun held(pc: Pc, sealing: ByteArray, sending: Held.Sending, taking: Held.Taking): Boolean {
+        val job = JSONObject().put("job", sending.job)
+        if (taking.cancelled) return refused(pc, job)
+        val piece = { thing: Held.Thing, at: Long -> Seal.open(sealing, pc.fetched("/v1/take/piece", JSONObject().put("job", sending.job).put("file", thing.id).put("at", at))) ?: throw Failure.Unreachable }
+        val left = sending.things.filter { it.id !in taking.came }
+        val words = sending.things.singleOrNull()?.takeIf { it.words }
+        try {
+            if (words != null && left.isNotEmpty()) {
+                val all = java.io.ByteArrayOutputStream()
+                while (all.size() < words.size) all.write(piece(words, all.size().toLong()).takeIf { it.isNotEmpty() } ?: return false)
+                val text = all.toByteArray().decodeToString()
+                val shown = Kept.Came(Kept.number().toLong(), text, text.lineSequence().first().take(80), "text/plain", null, text.length.toLong(), null, pc.name, System.currentTimeMillis())
+                Kept.came(context, listOf(shown))
+                Notices.words(context, pc.name, shown)
+                taking.came.add(words.id)
+            } else if (left.isNotEmpty()) {
+                if (!Store.writable(context) || left.sumOf { it.size } > Store.room()) return refused(pc, job)
+                val sender = Sender(pc.name, null, "desktop", true, Pcs.fingerprints(context)[pc.key].orEmpty(), true, pc.host)
+                val files = left.associate { it.id.toString() to Incoming(Lan.Offered(it.id.toString(), it.name, it.size, it.type, null, null), Store.place(it.name), token()) }
+                val begun = Session(token(), sender, files)
+                synchronized(lock) {
+                    if (session != null || closed) return false
+                    session = begun
+                }
+                // (Kept up in front of the system while it comes, or not taken now.)
+                if (!Receiver.carry(context)) {
+                    synchronized(lock) { if (session === begun) session = null }
+                    return false
+                }
+                Receiver.changed()
+                for (thing in left) {
+                    when (fetched(begun, files.getValue(thing.id.toString())) { at -> piece(thing, at) }) {
+                        Fetched.WHOLE -> taking.came.add(thing.id)
+                        // (Ended here as it was cancelled: what came of it is listed there.)
+                        Fetched.CANCELLED -> {
+                            taking.cancelled = true
+                            return refused(pc, job)
+                        }
+                        // What came of it stays: the rest is asked for again.
+                        Fetched.BROKEN -> {
+                            ended(begun)
+                            return false
+                        }
+                    }
+                }
+                synchronized(lock) { begun.telling = true }
+                val told = acknowledged(pc, job) { synchronized(lock) { session === begun } }
+                ended(begun)
+                if (told == null) {
+                    taking.cancelled = true
+                    return refused(pc, job)
+                }
+                return told
+            }
+            return acknowledged(pc, job) { true } ?: false
+        } catch (failure: Failure) {
+            return false
+        }
+    }
+
+    /** The sending of [pc] that [job] says turned down: whether the PC heard. */
+    private fun refused(pc: Pc, job: JSONObject): Boolean = try {
+        pc.said("/v1/take/refuse", job)
+        true
+    } catch (failure: Failure) {
+        false
+    }
+
+    /**
+     * [pc] told all of its sending ([job]) is here: asked again while it is not reached, for as long as it waits to
+     * hear it ([Held.TAKEN_MS]), and while it is still taken here ([going]). Whether it heard: none where it was
+     * cancelled here first.
+     */
+    private fun acknowledged(pc: Pc, job: JSONObject, going: () -> Boolean): Boolean? {
+        val until = SystemClock.elapsedRealtime() + Held.TAKEN_MS
+        while (true) {
+            if (!going()) return null
+            try {
+                pc.said("/v1/take/done", job)
+                return true
+            } catch (away: Failure.Unreachable) {
+                if (SystemClock.elapsedRealtime() >= until) return false
+                Thread.sleep(Held.NOT_NOW_MS)
+            } catch (other: Failure) {
+                return false
+            }
+        }
+    }
+
+    /** The receiving [going] ended here, where it was not ended already (cancelled, or idle): once, whichever ends it. */
+    private fun ended(going: Session) {
+        val mine = synchronized(lock) { (session === going).also { if (it) session = null } }
+        if (mine) end(going)
+    }
+
+    /** How fetching a file of what a PC holds went. */
+    private enum class Fetched { WHOLE, BROKEN, CANCELLED }
+
+    /**
+     * [file] of the receiving [going], fetched piece by piece ([piece], from where it is) and written where it is kept,
+     * whole as it was said to be, and listed among what came of it ([Incoming.came]). Cancelled meanwhile, or broken off
+     * on the way, nothing of it is kept. (Whether it came whole or was cancelled is settled at once: a receiving
+     * cancelled lists what came of it as it ends, never a file after.)
+     */
+    private fun fetched(going: Session, file: Incoming, piece: (Long) -> ByteArray): Fetched {
+        val saving = try {
+            Store.open(context, file.place)
+        } catch (failed: Exception) {
+            return Fetched.BROKEN
+        }
+        val size = file.offered.size
+        synchronized(lock) { file.writing = true }
+        try {
+            var done = 0L
+            while (done < size) {
+                val bytes = piece(done)
+                if (bytes.isEmpty() || done + bytes.size > size) throw IOException("not as it was said to be")
+                synchronized(lock) { if (session !== going) throw IOException("cancelled") }
+                saving.output.write(bytes)
+                done += bytes.size
+                synchronized(lock) {
+                    file.done = done
+                    going.touched = SystemClock.elapsedRealtime()
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (now - told >= TELL_EVERY) {
+                    told = now
+                    Receiver.changed()
+                }
+            }
+            synchronized(lock) {
+                if (session !== going) throw IOException("cancelled")
+                Store.finish(context, saving)
+                file.came = Kept.Came(Kept.number().toLong(), null, file.place.name, file.place.type, saving.uri.toString(), size, file.place.shelf.name, going.sender.alias, System.currentTimeMillis())
+                going.touched = SystemClock.elapsedRealtime()
+            }
+            return Fetched.WHOLE
+        } catch (failed: Exception) {
+            Store.abandon(context, saving)
+            return synchronized(lock) {
+                file.done = 0
+                if (session !== going) Fetched.CANCELLED else Fetched.BROKEN
+            }
+        } finally {
+            synchronized(lock) { file.writing = false }
+        }
+    }
+
     /** A device's asking answered (by its id): taken or not, and its device trusted or not. */
     fun answer(id: Int, take: Boolean, trust: Boolean) {
         synchronized(lock) {
@@ -624,7 +788,7 @@ class Serving(private val context: Context) {
     /** A receiving that waited too long for its next file, given up. */
     private fun idled() {
         val ended = synchronized(lock) {
-            session?.takeIf { going -> SystemClock.elapsedRealtime() - going.touched > IDLE && going.files.values.none { it.writing } }?.also { session = null }
+            session?.takeIf { going -> SystemClock.elapsedRealtime() - going.touched > IDLE && going.files.values.none { it.writing } && !going.telling }?.also { session = null }
         }
         ended?.let { end(it) }
     }

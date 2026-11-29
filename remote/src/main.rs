@@ -58,6 +58,9 @@ const MOST_OFFER: usize = 1 << 20;
 const ARRIVING: Duration = Duration::from_secs(5);
 /// How long a piece of a file a page sends is given to come (see `nearby::page::PIECE`).
 const PIECE_ARRIVING: Duration = Duration::from_secs(60);
+/// How long a phone's app asking what is held for it to take waits for one (see `/v1/take/held`): it asks again as it
+/// is answered, so that it hears of one at once, and asks seldom.
+const HELD_WAITS: Duration = Duration::from_secs(25);
 /// How many requests are answered at once, and how many of them one
 /// address may have: more are turned away till those are done.
 const AT_ONCE: usize = 64;
@@ -585,6 +588,14 @@ impl Helper {
                 nearby::run::page_refused(&phone.id, asked.get("job").and_then(Value::as_u64).unwrap_or(0));
                 return Ok(json!({}));
             }
+            // What this PC holds for the app asking to take, where it did not reach it (see `nearby::page::Pages::hold`),
+            // sealed: waited for a while where there is none yet.
+            ("GET", "/v1/take/held") => {
+                let phone = paired(key)?;
+                let held = nearby::run::held_for(&phone.id, HELD_WAITS);
+                let sealing = sealing(key)?;
+                return Ok(json!({ "incoming": held.map_or(Value::Null, |offer| Value::String(sign::hex(&seal::seal(&sealing, offer.to_string().as_bytes())))) }));
+            }
             // What this PC sends a page, all of it there: sent.
             ("POST", "/v1/take/done") => {
                 let phone = paired(key)?;
@@ -599,7 +610,7 @@ impl Helper {
                 let said = |name: &str| asked.get(name).and_then(Value::as_str).unwrap_or_default();
                 let phone = Config::load().phones.into_iter().find(|phone| phone.key == key).map(|phone| phone.id).ok_or((403, "not a paired phone".to_string()))?;
                 if !nearby::run::phone_trusted(&phone, said("fingerprint"), said("alias")).map_err(|error| failed(error.to_string()))? {
-                    return Err((400, "not a certificate's fingerprint".into()));
+                    return Err((400, "not a certificate's fingerprint, or another phone's".into()));
                 }
                 return Ok(nearby::run::told_to_phones());
             }

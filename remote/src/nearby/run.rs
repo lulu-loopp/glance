@@ -153,24 +153,37 @@ impl Running {
                 self.jobs.lock().unwrap().insert(job, going.clone());
                 self.receiver.pages.offer(page::phone_of(&to).expect("a page's"), job, &files, going, self.told.clone());
             }
+            // To a device found, sent to it. To a paired phone's app this PC does not reach (not found, or found where
+            // it answers nothing), held for it to take over what it is paired by (see `page::hold`).
             Command::Send { job, to, files } => {
-                let Some(device) = self.receiver.devices_now().into_iter().find(|device| device.fingerprint.eq_ignore_ascii_case(&to)) else {
-                    self.told.tell(Event::Sending { job, state: send::State::Failed { why: "the device is not nearby".into() } });
-                    return;
-                };
+                let device = self.receiver.devices_now().into_iter().find(|device| device.fingerprint.eq_ignore_ascii_case(&to));
+                let phone = app_of(&Config::load(), &to);
                 let going = Arc::new(send::Job::default());
                 self.jobs.lock().unwrap().insert(job, going.clone());
+                let Some(device) = device else {
+                    match phone {
+                        Some(phone) => self.receiver.pages.hold(&phone, job, &files, going, self.told.clone()),
+                        None => self.told.tell(Event::Sending { job, state: send::State::Failed { why: "the device is not nearby".into() } }),
+                    }
+                    return;
+                };
                 let running = self.clone();
                 std::thread::spawn(move || {
                     let told: Arc<dyn Told> = running.told.clone();
-                    send::send(&running.receiver.own, &running.receiver.me(), &device, &files, job, &told, &going);
-                    running.jobs.lock().unwrap().remove(&job);
+                    if !send::send(&running.receiver.own, &running.receiver.me(), &device, &files, job, &told, &going) {
+                        match phone {
+                            Some(phone) => running.receiver.pages.hold(&phone, job, &files, going, told),
+                            None => told.tell(Event::Sending { job, state: send::State::Failed { why: "the device was not reached".into() } }),
+                        }
+                    }
                 });
             }
+            // (One offered to a page or held for an app is given up at once: nothing goes on that would see it.)
             Command::Cancel { job } => {
                 if let Some(going) = self.jobs.lock().unwrap().get(&job) {
                     going.cancel();
                 }
+                self.receiver.pages.cancel(job);
             }
             Command::Pin { job, pin } => {
                 if let Some(going) = self.jobs.lock().unwrap().get(&job) {
@@ -300,25 +313,44 @@ pub fn kept_of(config: &Config) -> Kept {
     kept
 }
 
+/// The paired phone (its id) whose app told the certificate of `fingerprint` (see `phone_trusted`), as `config` keeps
+/// it: what this PC sends it where it does not reach it is held for it to take (see `page::Pages::hold`).
+pub fn app_of(config: &Config, fingerprint: &str) -> Option<String> {
+    let trusted = config.nearby.trusted.iter().find(|trusted| trusted.fingerprint.eq_ignore_ascii_case(fingerprint))?;
+    let phone = trusted.phone.as_ref()?;
+    config.phones.iter().any(|paired| &paired.id == phone && paired.device.is_some() && !paired.web).then(|| phone.clone())
+}
+
 /// The certificate the paired phone `phone` (by its id) presents when it sends, as it told it over what it is paired
-/// by, trusted for as long as it is paired, as it calls itself (`alias`): whether `fingerprint` is one (a SHA-256, in
-/// hex).
+/// by, trusted for as long as it is paired, as it calls itself (`alias`): whether it is (see `trust_phone`).
 pub fn phone_trusted(phone: &str, fingerprint: &str, alias: &str) -> std::io::Result<bool> {
+    let now = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let mut trusted = false;
+    Config::change(|config| trusted = trust_phone(config, phone, fingerprint, alias, now))?;
+    Ok(trusted)
+}
+
+/// The paired phone `phone` trusted in `config` by the certificate of `fingerprint` it told (under `alias`, `now`, see
+/// `phone_trusted`): whether it was. Not where that is not a certificate's fingerprint, nor where it is another paired
+/// phone's (what is sent to that phone and held would be held for this one: a phone tells what it receives by, it
+/// cannot prove it).
+pub fn trust_phone(config: &mut Config, phone: &str, fingerprint: &str, alias: &str, now: u64) -> bool {
     if fingerprint.len() != 64 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok(false);
+        return false;
     }
     let fingerprint = fingerprint.to_ascii_uppercase();
+    let others = config.nearby.trusted.iter().filter(|trusted| trusted.fingerprint.eq_ignore_ascii_case(&fingerprint)).filter_map(|trusted| trusted.phone.as_deref());
+    if others.filter(|other| *other != phone).any(|other| config.phones.iter().any(|paired| paired.id == other)) {
+        return false;
+    }
     let alias = super::shown_name(alias);
-    Config::change(|config| {
-        let trusted = &mut config.nearby.trusted;
-        // (One phone, one certificate: what it told before goes. Told again, it is trusted since it first was, and
-        // last sent when it did.)
-        let now = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
-        let (last, since) = trusted.iter().find(|trusted| trusted.phone.as_deref() == Some(phone) && trusted.fingerprint.eq_ignore_ascii_case(&fingerprint)).map_or((0, now), |was| (was.last, was.since));
-        trusted.retain(|trusted| trusted.phone.as_deref() != Some(phone) && !trusted.fingerprint.eq_ignore_ascii_case(&fingerprint));
-        trusted.push(super::Trusted { fingerprint: fingerprint.clone(), alias: alias.clone(), kind: Some("mobile".into()), last, since, phone: Some(phone.to_string()), glance: true });
-    })?;
-    Ok(true)
+    let trusted = &mut config.nearby.trusted;
+    // (One phone, one certificate: what it told before goes. Told again, it is trusted since it first was, and last
+    // sent when it did.)
+    let (last, since) = trusted.iter().find(|trusted| trusted.phone.as_deref() == Some(phone) && trusted.fingerprint.eq_ignore_ascii_case(&fingerprint)).map_or((0, now), |was| (was.last, was.since));
+    trusted.retain(|trusted| trusted.phone.as_deref() != Some(phone) && !trusted.fingerprint.eq_ignore_ascii_case(&fingerprint));
+    trusted.push(super::Trusted { fingerprint, alias, kind: Some("mobile".into()), last, since, phone: Some(phone.to_string()), glance: true });
+    true
 }
 
 /// The page of phone `phone` (named `name`) asked how this PC is, from `address`: it may be sent to while it is open
@@ -329,6 +361,18 @@ pub fn page_asked(phone: &str, name: &str, address: std::net::IpAddr) -> Option<
         running.receiver.tell_devices();
     }
     running.receiver.pages.offered_to(phone)
+}
+
+/// What is held for the app of `phone` to take (see `page::Pages::waited_for`), waited for up to `most`: as long,
+/// where nearby transfer does not run (the app asks again as it is answered).
+pub fn held_for(phone: &str, most: Duration) -> Option<serde_json::Value> {
+    match RUNNING.get() {
+        Some(running) => running.receiver.pages.waited_for(phone, most),
+        None => {
+            std::thread::sleep(most);
+            None
+        }
+    }
 }
 
 /// A piece of what this PC sends the page of `phone` (see `page::Pages::piece_of`).

@@ -122,6 +122,9 @@ pub enum Adding {
 pub enum Sending {
     /// Offered: the device's user is to take it.
     Waiting,
+    /// Held for a paired phone this PC did not reach to take, over what it is paired by: it does as its app is opened,
+    /// or receives in the background.
+    Held,
     #[serde(rename = "sending")]
     Going { done: u64, of: u64 },
     Sent,
@@ -140,14 +143,15 @@ pub enum Sending {
 impl Sending {
     /// Whether it is over: sent, or not to be.
     pub fn over(&self) -> bool {
-        !matches!(self, Sending::Waiting | Sending::Going { .. } | Sending::Pin { .. })
+        !matches!(self, Sending::Waiting | Sending::Held | Sending::Going { .. } | Sending::Pin { .. })
     }
 }
 
-/// A sending of this PC's as it was asked for: to which device (what it calls itself, its kind), and what (the first
-/// file's name, how many files, how large all of them are).
+/// A sending of this PC's as it was asked for: to which device (its fingerprint, what it calls itself, its kind), and
+/// what (the first file's name, how many files, how large all of them are).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outgoing {
+    pub fingerprint: String,
     pub to: String,
     pub kind: Option<String>,
     pub first: String,
@@ -335,9 +339,8 @@ pub fn forget_adding(job: u64) {
 
 /// A device this PC may send to: its fingerprint, what it calls itself (a paired phone not found, what it was paired
 /// as; nothing said, empty), its kind and model (as LocalSend says them), whether it is a phone paired with this PC,
-/// whether it is Glance's, whether it is found nearby now (one not found is not reached: a paired phone not
-/// receiving, a device added by its address not answering), and where it was added by its address, the address it
-/// last answered at.
+/// whether it is Glance's, whether it is found nearby now (see `reachable`), and where it was added by its address,
+/// the address it last answered at.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
     pub fingerprint: String,
@@ -348,6 +351,14 @@ pub struct Target {
     pub glance: bool,
     pub found: bool,
     pub added: Option<SocketAddr>,
+}
+
+impl Target {
+    /// Whether it may be sent to now: found nearby, or a phone paired (what this PC does not reach it with is held
+    /// for its app to take, over what it is paired by). A device added by its address not found is not answering.
+    pub fn reachable(&self) -> bool {
+        self.found || self.paired
+    }
 }
 
 /// The devices this PC may send to, as `devices` are found nearby: the phones paired (`phones`), each by the
@@ -361,18 +372,20 @@ pub fn targets(devices: &[Device], phones: &[crate::phone::Phone], trusted: &[cr
     let model = |device: Option<&Device>| device.and_then(|device| device.model.clone()).filter(|model| !model.trim().is_empty());
     let mut targets: Vec<Target> = Vec::new();
     for phone in phones {
-        let fingerprint = if phone.web {
+        let (fingerprint, said) = if phone.web {
             let page = format!("{WEB_PAGE}{}", phone.id);
             if found_of(&page).is_none() {
                 continue;
             }
-            page
+            (page, String::new())
         } else {
-            let Some(fingerprint) = trusted.iter().find(|trusted| trusted.phone.as_deref() == Some(phone.id.as_str())).map(|trusted| trusted.fingerprint.clone()) else { continue };
-            fingerprint
+            let Some(trusted) = trusted.iter().find(|trusted| trusted.phone.as_deref() == Some(phone.id.as_str())) else { continue };
+            (trusted.fingerprint.clone(), trusted.alias.clone())
         };
         let found = found_of(&fingerprint);
-        let name = found.map(|device| device.alias.clone()).filter(|alias| !alias.is_empty()).unwrap_or_else(|| phone.name.clone());
+        // (The name it goes by nearby: as it is found, else as it last said it. The one it was paired by is its
+        // model, as the app pairs, only where it said none.)
+        let name = [found.map(|device| device.alias.clone()).unwrap_or_default(), said].into_iter().find(|alias| !alias.trim().is_empty()).unwrap_or_else(|| phone.name.clone());
         let added = added_at(&fingerprint);
         targets.push(Target { fingerprint, name, kind: Some("mobile".into()), model: model(found), paired: true, glance: true, found: found.is_some(), added });
     }
@@ -407,13 +420,25 @@ pub fn targets_now() -> Vec<Target> {
 
 /// The devices a sending of this PC's goes to now, by their fingerprints (as `shown` says).
 pub fn sending_to(shown: &Shown) -> Vec<String> {
-    shown.outgoing.iter().filter(|(job, _)| shown.sendings.get(job).is_none_or(|state| !state.over())).map(|(_, outgoing)| outgoing.to.clone()).collect()
+    shown.outgoing.iter().filter(|(job, _)| shown.sendings.get(job).is_none_or(|state| !state.over())).map(|(_, outgoing)| outgoing.fingerprint.clone()).collect()
 }
 
-/// A number for a sending of this PC's, none other's.
+/// A number for a sending of this PC's, none other's: of this run's either. The helper and a phone keep a sending by its
+/// number past this Glance's end (one held for a phone, what came of one), so the numbers are counted on from one drawn
+/// at random as the first is wanted (see `first_job`), not from 1 again.
 pub fn job() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    static NEXT: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    NEXT.get_or_init(|| std::sync::atomic::AtomicU64::new(first_job())).fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Where a run's sendings are numbered from: drawn from the system's random numbers, below 2^52 (so its numbers stay
+/// whole in the JavaScript number a page reads them as, 2^53). Two runs' numbers meet by a chance of about one in 2^52
+/// for each sending.
+fn first_job() -> u64 {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut bytes = [0u8; 8];
+    unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok().expect("the system's random numbers");
+    u64::from_le_bytes(bytes) >> 12
 }
 
 /// `files` (each a file where it is or words, and the name the device is told: see `Part`) sent to the device `to`
@@ -426,10 +451,11 @@ pub fn send(job: u64, to: &str, files: &[Part]) {
     }
     let bytes = files.iter().filter_map(Part::size).sum();
     let first = files[0].name().rsplit('/').next().unwrap_or_default().to_string();
+    // (What it is called and what it is, as it is listed: a paired phone not found, as it was paired.)
+    let target = targets_now().into_iter().find(|target| target.fingerprint.eq_ignore_ascii_case(to));
+    let (alias, kind) = target.map_or_else(|| (String::new(), None), |target| (target.name, target.kind));
     change(|shown| {
-        let device = shown.devices.iter().find(|device| device.fingerprint.eq_ignore_ascii_case(to));
-        let (alias, kind) = device.map_or_else(|| (String::new(), None), |device| (device.alias.clone(), device.kind.clone()));
-        shown.outgoing.insert(job, Outgoing { to: alias, kind, first, files: files.len(), bytes });
+        shown.outgoing.insert(job, Outgoing { fingerprint: to.to_string(), to: alias, kind, first, files: files.len(), bytes });
         shown.sendings.insert(job, Sending::Waiting);
     });
     if !command(&send_line(job, to, files)) {
@@ -986,6 +1012,34 @@ mod tests {
         assert_eq!(listed(&[desk.clone(), page]), [("AB".into(), true, false), ("web:b".into(), true, true), ("CD".into(), false, true)]);
         assert_eq!(listed(&[desk]), [("AB".into(), true, false), ("CD".into(), false, true)]);
         assert!(web_page("web:b") && !web_page("AB"));
+        // (The app's phone not found is sent to all the same: what is not reached is held for it to take.)
+        assert!(targets(&[], &phones, &trusted, &[])[0].reachable());
+    }
+
+    /// A paired phone keeps the name it goes by nearby while it is not found (the name it last said, as it is
+    /// trusted), not the one it was paired by (the app pairs by its model): the name it was paired by only where it
+    /// said none.
+    #[test]
+    fn a_paired_phone_not_found_keeps_the_name_it_goes_by() {
+        let phones = [crate::phone::Phone { id: "a".into(), name: "samsung SM-F971U1".into(), control: true, files: true, web: false }];
+        let trusted = |alias: &str| [crate::phone::Trusted { fingerprint: "AB".into(), alias: alias.into(), kind: Some("mobile".into()), since: 0, phone: Some("a".into()), glance: true }];
+        let found = [Device { fingerprint: "ab".into(), alias: "Weiyi 的 Z Fold8".into(), model: None, kind: Some("mobile".into()), glance: true }];
+        let named = |devices: &[Device], alias: &str| targets(devices, &phones, &trusted(alias), &[])[0].name.clone();
+        assert_eq!(named(&found, "Weiyi 的 Z Fold8"), "Weiyi 的 Z Fold8");
+        assert_eq!(named(&[], "Weiyi 的 Z Fold8"), "Weiyi 的 Z Fold8");
+        assert_eq!(named(&[], ""), "samsung SM-F971U1");
+    }
+
+    /// A sending's number is of this run alone: counted on from a number drawn at random (the helper and a phone keep
+    /// a sending by its number past this Glance's end, and the next Glance's must not be taken for it), whole in a
+    /// JavaScript number (a page reads it).
+    #[test]
+    fn a_sending_s_number_is_of_this_run_alone() {
+        let (first, next) = (job(), job());
+        assert!(next > first && next < 1 << 53);
+        let (one, other) = (first_job(), first_job());
+        assert_ne!(one, other);
+        assert!(one < 1 << 52 && other < 1 << 52);
     }
 
     /// What the helper is told to send, as it reads it (see its `link::Command::Send`): each file where it is, and

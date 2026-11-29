@@ -248,7 +248,27 @@ fun Pc.ask(path: String, body: JSONObject? = null): PcState = PcState.from(said(
 fun Pc.said(path: String, body: JSONObject? = null): JSONObject = said(path, body, again = true)
 
 /** The same, waited for [waits] ms at most once connected (where it is only asked whether the PC is there). */
-private fun Pc.said(path: String, body: JSONObject?, again: Boolean, waits: Int = 60000): JSONObject {
+private fun Pc.said(path: String, body: JSONObject?, again: Boolean, waits: Int = 60000): JSONObject =
+    runCatching { JSONObject(answered(path, body, again, waits, MOST).decodeToString()) }.getOrElse { if (it is Failure) throw it else JSONObject() }
+
+/**
+ * The most of what a PC holds for this phone that is read as it is listed (see [held]): the helper's
+ * `page::LISTED_MOST`, sealed, in hex, in its answer.
+ */
+private const val MOST_HELD = 2 * (1024 * 1024 + Seal.NONCE) + 1024
+
+/** What the PC holds for this phone to take, asked for: answered as soon as it holds something, else after a while with none. */
+fun Pc.held(): JSONObject =
+    runCatching { JSONObject(answered("/v1/take/held", null, again = true, waits = 60000, most = MOST_HELD).decodeToString()) }.getOrElse { if (it is Failure) throw it else JSONObject() }
+
+/** The most of a piece of what a PC holds for this phone that is read (see [fetched]): the helper's piece, sealed. */
+private const val MOST_PIECE = 512 * 1024 + Seal.NONCE
+
+/** The bytes the PC answers [path] with (see [ask]): a piece of what it holds for this phone to take, sealed. */
+fun Pc.fetched(path: String, body: JSONObject): ByteArray = answered(path, body, again = true, waits = 60000, most = MOST_PIECE)
+
+/** What the PC answers [path] with, signed as its own, where it does (see [ask]): [most] bytes at most. */
+private fun Pc.answered(path: String, body: JSONObject?, again: Boolean, waits: Int, most: Int): ByteArray {
     val secret = unhex(key)
     val method = if (body == null) "GET" else "POST"
     val sent = body?.toString()?.toByteArray() ?: ByteArray(0)
@@ -289,7 +309,7 @@ private fun Pc.said(path: String, body: JSONObject?, again: Boolean, waits: Int 
                     val read = from.read(some)
                     if (read < 0) break
                     all.write(some, 0, read)
-                    if (all.size() > MOST) throw Failure.Unreachable
+                    if (all.size() > most) throw Failure.Unreachable
                 }
                 all.toByteArray()
             } ?: ByteArray(0)
@@ -304,11 +324,11 @@ private fun Pc.said(path: String, body: JSONObject?, again: Boolean, waits: Int 
             status == 401 && !signed -> throw Failure.Refused
             // Whatever else is not signed is not the PC's.
             !signed -> throw Failure.Unreachable
-            status == 200 -> json
+            status == 200 -> answer
             // Not of now, as the PC has it: asked again, for the run it says it is and by its clock.
             status == 401 && json.optString("error") == "stale" && again -> {
                 told[key] = json.optString("session") to (json.optLong("time") - System.currentTimeMillis() / 1000)
-                said(path, body, again = false, waits)
+                answered(path, body, again = false, waits, most)
             }
             status == 401 -> throw Failure.Refused
             else -> throw Failure.Failed(json.optString("error", status.toString()))

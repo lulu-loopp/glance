@@ -1327,7 +1327,7 @@ mod tests {
         let mut send = Item::new("发送到", Some(Mark::Icon(Icon::Send)), false, false);
         send.more = vec![Item::new("Galaxy Z Fold6", Some(Mark::Icon(Icon::Smartphone)), false, false)];
         let mut away = Item::new("书房电脑", Some(Mark::Icon(Icon::Monitor)), false, false);
-        (away.detail, away.dimmed) = (Some("未开启接收".into()), true);
+        (away.detail, away.dimmed) = (Some("未连接".into()), true);
         let mut paired = Item::new("Galaxy Z Fold6", Some(Mark::Icon(Icon::Smartphone)), false, false);
         paired.detail = Some("已配对的手机".into());
         let items = vec![

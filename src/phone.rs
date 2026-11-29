@@ -549,13 +549,22 @@ pub fn keep_firewall() {
     let Some(helper) = helper() else { return };
     let (remote, nearby, send) = kept_flags();
     let running = elevation::remote_enabled(&helper);
-    open_firewall(&helper, running && (remote || nearby), running && (nearby || send));
+    let (phones, devices) = opened(remote, nearby, send);
+    open_firewall(&helper, running && phones, running && devices);
+}
+
+/// Which of the helper's firewall rules are open (see `open_firewall`) while it runs for phones (`remote`), for
+/// devices nearby to send to it (`nearby`) and to send to them (`send`): phones' while any is (what this PC sends a
+/// paired phone it does not reach is held for the phone to take over what they are paired by), devices' while it
+/// receives or sends.
+fn opened(remote: bool, nearby: bool, send: bool) -> (bool, bool) {
+    (remote || nearby || send, nearby || send)
 }
 
 /// The helper set to run for phones (`remote`), for devices nearby to send to it (`nearby`), and to send to devices
 /// nearby while they may not (`send`), each as asked, or else as it is: told what it runs for, the firewall opened for
-/// it as each needs (closed as none does): to every address for phones while the remote or receiving is on (paired by
-/// a key, from another network too, by IPv6), and for what devices send and ask on the helper's own nearby ports (a device added by its address may be on another
+/// it as each needs (closed as none does): to every address for phones while any is on (paired by a key, from another
+/// network too, by IPv6: see `opened`), and for what devices send and ask on the helper's own nearby ports (a device added by its address may be on another
 /// network, as across a campus: what a device not trusted sends is asked about, wherever it is), and to the local
 /// network on any other it receives on and for their saying they are there,
 /// and its task made and run anew while any is on (so it takes what it was told), else stopped and gone. Whether each
@@ -569,7 +578,8 @@ fn set(remote: Option<bool>, nearby: Option<bool>, send: Option<bool>) -> (bool,
     let _ = asked(&helper, &["remote", word(remote)]);
     let _ = asked(&helper, &["nearby", word(nearby)]);
     let _ = asked(&helper, &["nearby", "send", word(send)]);
-    open_firewall(&helper, remote || nearby, nearby || send);
+    let (phones, devices) = opened(remote, nearby, send);
+    open_firewall(&helper, phones, devices);
     let is_on = elevation::set_remote(&helper, remote || nearby || send);
     // Ended while it kept the screens dark its own way, it has not put them back: it is asked to now.
     if !is_on {
@@ -702,6 +712,16 @@ mod tests {
         assert!(lowered_as_glance_starts(true, || true));
         assert!(!lowered_as_glance_starts(true, || false));
         assert!(!lowered_as_glance_starts(false, || panic!("asked on a desktop")));
+    }
+
+    /// A PC that only sends nearby opens its phones' rule too: what it sends a paired phone it does not reach is held
+    /// for the phone to take over what they are paired by, from another network as much as this one.
+    #[test]
+    fn sending_alone_lets_phones_ask_for_what_is_held() {
+        assert_eq!(opened(false, false, true), (true, true));
+        assert_eq!(opened(true, false, false), (true, false));
+        assert_eq!(opened(false, true, false), (true, true));
+        assert_eq!(opened(false, false, false), (false, false));
     }
 
     #[test]
