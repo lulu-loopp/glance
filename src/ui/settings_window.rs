@@ -3979,6 +3979,12 @@ impl Ui {
         )
     }
 
+    /// Whether where what comes is kept may be opened: a folder chosen, or the station, where the workbench is somewhere
+    /// to be opened (see `Controller::opens_workbench`).
+    fn opens_kept(&self) -> bool {
+        self.settings.nearby_folder.is_some() || crate::app().controller.opens_workbench()
+    }
+
     /// The device trusted of that fingerprint, as nearby transfer was last said.
     fn trusted(&self, fingerprint: &str) -> Option<&crate::phone::Trusted> {
         self.nearby.as_ref()?.trusted.iter().find(|trusted| trusted.fingerprint == fingerprint)
@@ -4498,7 +4504,9 @@ impl Ui {
                         (said, name)
                     }
                 };
-                (p("保存位置", "Save to"), detail, vec![(p("打开", "Open"), Target::OpenStation, quiet(Button::Plain)), (chosen, Target::KeptIn, quiet(Button::Menu))])
+                // (Open: the folder chosen, or the workbench, where the station is, where it is somewhere to open.)
+                let open = self.opens_kept().then(|| (p("打开", "Open"), Target::OpenStation, quiet(Button::Plain)));
+                (p("保存位置", "Save to"), detail, open.into_iter().chain([(chosen, Target::KeptIn, quiet(Button::Menu))]).collect())
             }
             // A folder by its name, where it is under it (a drive's top, by itself).
             Row::RecentFolder(folder) => (
@@ -6528,11 +6536,15 @@ You can disconnect here at any time, and the original status line command will b
             | Target::SendAddressCancel => self.send_press(target),
             Target::KeptIn => self.open_kept_menu(),
             Target::ChoiceMenu(field) => self.open_choice_menu(field),
-            Target::OpenStation => {
-                let folder = self.settings.nearby_folder.clone().unwrap_or_else(|| crate::settings::local_dir().join(crate::station::folder::OWN));
-                let _ = std::fs::create_dir_all(&folder);
-                unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(folder.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
-            }
+            // The folder chosen, else the station: in the workbench, not its folder (Glance's own keeping, which holds
+            // what was copied too).
+            Target::OpenStation => match &self.settings.nearby_folder {
+                Some(folder) => {
+                    let _ = std::fs::create_dir_all(folder);
+                    unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(folder.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+                }
+                None => crate::app().controller.open_station(),
+            },
             // Slid by the pointer, stepped by the arrows; pressing alone does nothing more.
             Target::Grip(_) | Target::Slider(_) => {}
         }
@@ -6628,7 +6640,7 @@ You can disconnect here at any time, and the original status line command will b
                 Row::Found(fingerprint) if self.trusting.get(&fingerprint) == Some(&None) => vec![],
                 Row::Found(fingerprint) => vec![Target::TrustFound(fingerprint)],
                 Row::Manage(_) => vec![Target::Manage],
-                Row::NearbyFolder => vec![Target::KeptIn, Target::OpenStation],
+                Row::NearbyFolder => [Target::KeptIn].into_iter().chain(self.opens_kept().then_some(Target::OpenStation)).collect(),
                 Row::Group(_) => vec![],
                 Row::More(_) => vec![Target::More],
                 Row::Tabs => TABS.iter().map(|tab| Target::Tab(*tab)).collect(),

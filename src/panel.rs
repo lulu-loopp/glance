@@ -311,6 +311,8 @@ pub struct Controller {
     widgets_seen: AtomicBool,
     /// The workbench asked for from a notification, not yet opened, and the to-do to light in it (see `open_todo`).
     todo_asked: Mutex<Option<Option<String>>>,
+    /// The workbench asked for from the settings, to show its station, not yet opened (see `open_station`).
+    station_asked: AtomicBool,
     /// The menu of a file the look shows asked for by a right click on it, not yet up: what it is, where the pointer
     /// was, and how the look is drawn (see `look_menu`).
     look_menu_asked: Mutex<Option<(crate::station::run::Given, POINT, crate::ui::menu::Look)>>,
@@ -334,6 +336,7 @@ impl Controller {
             widget_processes: AtomicBool::new(false),
             widgets_seen: AtomicBool::new(false),
             todo_asked: Mutex::new(None),
+            station_asked: AtomicBool::new(false),
             look_menu_asked: Mutex::new(None),
             look_lifted: Mutex::new(None),
         }
@@ -515,6 +518,24 @@ impl Controller {
     pub fn open_todo(&self, key: Option<String>) {
         *self.todo_asked.lock().unwrap() = Some(key);
         self.post(OPEN_TODO);
+    }
+
+    /// Opens the workbench, where the station is, as a notice opens it (see `open_workbench`), over the settings that
+    /// ask it, from any thread.
+    pub fn open_station(&self) {
+        self.station_asked.store(true, Ordering::Release);
+        self.post(OPEN_TODO);
+    }
+
+    /// Whether the workbench is somewhere to be opened as a notice opens it (see `open_workbench`): kept moved away
+    /// from the edges, or held by an edge of a screen.
+    pub fn opens_workbench(&self) -> bool {
+        let kept = self.config.lock().unwrap().panel_at;
+        let floating = kept.is_some_and(|PanelAt { screen: (x, y), .. }| {
+            let point = POINT { x, y };
+            monitor_at(point).is_some_and(|contact| self.by_hand_at(point, contact).1 == Part::Workbench)
+        });
+        floating || crate::ui::peek::workbench_now().is_some()
     }
 
     /// The menu of `given`, a file the look shows, up at `at` on the screen as `look` (from the look's thread, on a right
@@ -805,6 +826,17 @@ impl Controller {
                 if let Some(key) = asked {
                     crate::ui::todo::light(key);
                     self.open_workbench(&mut panels, &mut last_place, None, now);
+                }
+                // The station asked for from the settings: the workbench over them, as one pressed is (in use), on the
+                // station's page.
+                if self.history.latest().is_some() && self.station_asked.swap(false, Ordering::AcqRel) {
+                    if let Some(at) = self.open_workbench(&mut panels, &mut last_place, None, now) {
+                        let panel = &mut panels[at];
+                        panel.forward = true;
+                        panel.tab = view::Tab::Shelf(Default::default()).again(panel.tab);
+                        crate::station::select::turned(panel.window.hwnd.0 as isize, panel.tab);
+                        panel.next_frame = now;
+                    }
                 }
                 if frame_at.is_some_and(|at| now < at) {
                     // The refresh timer is set for it.
@@ -1213,7 +1245,8 @@ impl Controller {
                         last_place = panels[at].place().or(last_place);
                     }
                 }
-                // The to-dos, from a notification of one: opened as the messages are taken (see `open_todo`).
+                // The to-dos, from a notification of one, or the station, from the settings: opened as the messages
+                // are taken (see `open_todo`, `open_station`).
                 OPEN_TODO => {}
                 // A panel that stays (pinned, or moved away from the edge)
                 // stays, the settings window coming up or not.
@@ -2134,16 +2167,17 @@ impl Controller {
     /// The workbench opened from a notice (pressed at `near`, on its edge) or a notification: the panel moved away from
     /// its edge, where that is the workbench; else at the edge that holds it (see `peek::workbench_now`), at `near`
     /// where that is the edge, else along its middle. Where no edge holds it, nothing (its widgets show what is asked).
-    fn open_workbench<'a>(&'a self, panels: &mut Vec<Panel<'a>>, last_place: &mut Option<(POINT, Edge)>, near: Option<(POINT, Edge)>, now: Instant) {
+    /// The panel it is opened in, where it is.
+    fn open_workbench<'a>(&'a self, panels: &mut Vec<Panel<'a>>, last_place: &mut Option<(POINT, Edge)>, near: Option<(POINT, Edge)>, now: Instant) -> Option<usize> {
         if self.config.lock().unwrap().panel_at.is_some() && self.by_hand_part(panels) == Some(Part::Workbench) {
             let target = self.hand_target(panels, *last_place);
             if !panels[target].is_open() {
                 self.open_by_hand(&mut panels[target], *last_place, now);
             }
             *last_place = panels[target].place().or(*last_place);
-            return;
+            return Some(target);
         }
-        let Some((contact, edge)) = crate::ui::peek::workbench_now() else { return };
+        let (contact, edge) = crate::ui::peek::workbench_now()?;
         let monitor = contact.monitor;
         let middle = match edge {
             Edge::Left => POINT { x: monitor.left, y: (monitor.top + monitor.bottom) / 2 },
@@ -2156,6 +2190,7 @@ impl Controller {
             panels[target].open(at, contact, edge, None, false, now);
         }
         *last_place = Some((at, edge));
+        Some(target)
     }
 
     /// What the panel opened by hand shows, where it is kept moved away from its edge: the one up there, what it shows;

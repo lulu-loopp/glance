@@ -290,3 +290,100 @@ fn a_sending_cancelled_before_the_page_says_it_has_it_is_cancelled() {
     assert_eq!(last(2), Some(send::State::Sent));
     assert_eq!(pages.done("d1", 9), Err((404, "no such sending")));
 }
+
+/// What this PC sends a paired phone's app it did not reach is held for it, whether or not a page of it is open:
+/// told so, and what the app asks for is answered at once while it is held, and waited for while it is not (a hold
+/// coming meanwhile answers it then). Fetched as a page fetches, it is sent once the app has it all. Cancelled by
+/// Glance, it is given up at once, told so, and the app asking meanwhile hears of nothing.
+#[test]
+fn what_is_held_for_an_app_waits_for_it_to_ask() {
+    let both = both("page-held", None, Kept { on: true, ..Kept::default() });
+    let pages = Arc::new(page::Pages::default());
+    let heard = Arc::new(Heard::default());
+    let told: Arc<dyn Told> = heard.clone();
+    let states = |job: u64| -> Vec<send::State> {
+        heard.events.lock().unwrap().iter().filter_map(|event| match event {
+            Event::Sending { job: of, state } if *of == job => Some(state.clone()),
+            _ => None,
+        }).collect()
+    };
+    let paths = files("page-held", &[("photo.jpg", b"a photo")]);
+    let began = Instant::now();
+    assert!(pages.waited_for("a1", Duration::from_millis(200)).is_none());
+    assert!(began.elapsed() >= Duration::from_millis(200), "waited");
+    let waiting = { let pages = pages.clone(); std::thread::spawn(move || pages.waited_for("a1", Duration::from_secs(20))) };
+    std::thread::sleep(Duration::from_millis(100));
+    let began = Instant::now();
+    pages.hold("a1", 1, &paths, Arc::new(send::Job::default()), told.clone());
+    let offered = waiting.join().unwrap().expect("told as it is held");
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert_eq!(offered["job"], 1);
+    assert_eq!(offered["files"][0]["name"], "photo.jpg");
+    assert_eq!(states(1), [send::State::Held]);
+    assert_eq!(pages.waited_for("a1", Duration::from_secs(20)).expect("at once, while held")["job"], 1);
+    pages.hold("a1", 2, &paths, Arc::new(send::Job::default()), told.clone());
+    assert_eq!(states(2), [send::State::Busy]);
+    assert_eq!(pages.piece_of("a1", 1, 0, 0).unwrap(), b"a photo");
+    pages.done("a1", 1).unwrap();
+    assert_eq!(states(1).last(), Some(&send::State::Sent));
+    pages.hold("a1", 3, &paths, Arc::new(send::Job::default()), told.clone());
+    let waiting = { let pages = pages.clone(); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); pages.cancel(3) }) };
+    assert!(pages.offered_to("a1").is_some());
+    waiting.join().unwrap();
+    assert_eq!(states(3).last(), Some(&send::State::Cancelled));
+    assert!(pages.waited_for("a1", Duration::from_millis(50)).is_none(), "nothing held once cancelled");
+    drop(both);
+}
+
+/// What is offered to a phone is told it in one answer: a sending listed longer than that answer may be is not offered,
+/// it fails (the app reads so much at most, see its `Remote.kt`).
+#[test]
+fn a_sending_listed_too_long_for_one_answer_fails() {
+    let pages = page::Pages::default();
+    let heard = Arc::new(Heard::default());
+    let told: Arc<dyn Told> = heard.clone();
+    let long = [link::Outgoing::Words { words: "x".into(), name: "a".repeat(page::LISTED_MOST) }];
+    pages.hold("a1", 1, &long, Arc::new(send::Job::default()), told.clone());
+    assert!(pages.offered_to("a1").is_none());
+    assert!(matches!(heard.events.lock().unwrap().last(), Some(Event::Sending { job: 1, state: send::State::Failed { .. } })));
+    let short = [link::Outgoing::Words { words: "x".into(), name: "a".repeat(page::LISTED_MOST / 2) }];
+    pages.hold("a1", 2, &short, Arc::new(send::Job::default()), told.clone());
+    assert!(pages.offered_to("a1").is_some());
+}
+
+/// A phone tells the certificate it receives by: one another phone still paired told is that phone's, not taken from
+/// it (a paired phone cannot have what is sent to another held for itself). One no longer paired is let go.
+#[test]
+fn a_phone_cannot_take_the_certificate_of_another() {
+    use crate::config::{Config, Phone};
+    let mut config = Config::default();
+    config.phones = vec![Phone { id: "a".into(), ..Default::default() }, Phone { id: "b".into(), ..Default::default() }];
+    let fingerprint = "AB".repeat(32);
+    assert!(run::trust_phone(&mut config, "a", &fingerprint, "Fold", 1));
+    assert!(!run::trust_phone(&mut config, "b", &fingerprint, "Pixel", 2));
+    assert_eq!(config.nearby.trusted.iter().map(|trusted| trusted.phone.clone()).collect::<Vec<_>>(), [Some("a".to_string())]);
+    assert!(run::trust_phone(&mut config, "a", &"CD".repeat(32), "Fold", 3), "its own changed");
+    assert!(run::trust_phone(&mut config, "b", &fingerprint, "Pixel", 4), "let go by a");
+    config.phones.retain(|phone| phone.id != "b");
+    assert!(run::trust_phone(&mut config, "a", &fingerprint, "Fold", 5), "b no longer paired");
+    assert!(!run::trust_phone(&mut config, "a", "not hex", "Fold", 6));
+}
+
+/// What this PC sends is held for a paired phone's app by the certificate it told (see `run::phone_trusted`), while
+/// it is paired, and only an app's: not a page's (it has none), nor a device's trusted otherwise.
+#[test]
+fn what_is_held_goes_to_the_app_of_the_certificate() {
+    use crate::config::{Config, Phone};
+    let trusted = |fingerprint: &str, phone: Option<&str>| Trusted { fingerprint: fingerprint.into(), phone: phone.map(str::to_string), ..Default::default() };
+    let mut config = Config::default();
+    config.nearby.trusted = vec![trusted("AA", Some("app")), trusted("BB", None), trusted("CC", Some("gone")), trusted("DD", Some("web"))];
+    config.phones = vec![
+        Phone { id: "app".into(), device: Some("Pixel".into()), ..Default::default() },
+        Phone { id: "web".into(), device: Some("iPhone".into()), web: true, ..Default::default() },
+    ];
+    assert_eq!(run::app_of(&config, "aa").as_deref(), Some("app"));
+    assert_eq!(run::app_of(&config, "BB"), None);
+    assert_eq!(run::app_of(&config, "CC"), None, "no longer paired");
+    assert_eq!(run::app_of(&config, "DD"), None, "a page's");
+    assert_eq!(run::app_of(&config, "EE"), None);
+}

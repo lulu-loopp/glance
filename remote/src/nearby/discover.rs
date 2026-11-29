@@ -43,15 +43,30 @@ fn networks_of(addresses: &[Address]) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-/// An address another device reaches this PC at: on which network (as Windows names it), the address, and whether
-/// that network leads beyond this PC (it has a gateway: not a virtual machine's network inside it, as WSL's and
-/// Hyper-V's own are, where no other device is).
+/// An address of this PC's: on which network (as Windows names it), the address, and whether another device may
+/// reach this PC at it (see `reachable`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Address {
     pub network: String,
     pub address: IpAddr,
     #[serde(skip)]
-    pub routed: bool,
+    pub reachable: bool,
+}
+
+/// Whether another device may reach this PC at `address`, of a network of Windows' interface type `if_type` (its
+/// `IFTYPE`), with a gateway or not: the network leads beyond this PC (it has a gateway: not a virtual machine's
+/// network inside it, as WSL's and Hyper-V's own are, where no other device is), is not a tunnel into a program on
+/// this PC (a proxy's or a VPN's adapter, which Windows types as a virtual one of its maker's or a tunnel: what goes
+/// in goes to that program, no device is on it), and the address is not one set aside for benchmarking
+/// (198.18.0.0/15, RFC 2544: never a real network's, which proxies give their adapters and the addresses they make
+/// up).
+pub fn reachable(if_type: u32, gateway: bool, address: IpAddr) -> bool {
+    use windows::Win32::NetworkManagement::IpHelper::{IF_TYPE_PROP_VIRTUAL, IF_TYPE_TUNNEL};
+    let benchmarking = match address {
+        IpAddr::V4(v4) => v4.octets()[0] == 198 && v4.octets()[1] & 0xfe == 18,
+        IpAddr::V6(_) => false,
+    };
+    gateway && if_type != IF_TYPE_PROP_VIRTUAL && if_type != IF_TYPE_TUNNEL && !benchmarking
 }
 
 /// An IPv6 address of a network as Windows keeps it: the address, how its prefix and the rest came (Windows'
@@ -104,7 +119,7 @@ pub fn addresses() -> Vec<Address> {
         let this = unsafe { &*adapter };
         if this.OperStatus == IfOperStatusUp && this.IfType != IF_TYPE_SOFTWARE_LOOPBACK {
             let network = unsafe { this.FriendlyName.to_string() }.unwrap_or_default();
-            let routed = !this.FirstGatewayAddress.is_null();
+            let reaches = |address: IpAddr| reachable(this.IfType, !this.FirstGatewayAddress.is_null(), address);
             let (mut v4s, mut v6s) = (Vec::new(), Vec::new());
             let mut unicast = this.FirstUnicastAddress;
             while !unicast.is_null() {
@@ -122,8 +137,8 @@ pub fn addresses() -> Vec<Address> {
                 }
                 unicast = address.Next;
             }
-            found.extend(lasting(&v6s).map(|v6| Address { network: network.clone(), address: IpAddr::V6(v6), routed }));
-            found.extend(v4s.into_iter().map(|v4| Address { network: network.clone(), address: IpAddr::V4(v4), routed }));
+            found.extend(lasting(&v6s).map(|v6| Address { network: network.clone(), address: IpAddr::V6(v6), reachable: reaches(IpAddr::V6(v6)) }));
+            found.extend(v4s.into_iter().map(|v4| Address { network: network.clone(), address: IpAddr::V4(v4), reachable: reaches(IpAddr::V4(v4)) }));
         }
         adapter = this.Next;
     }
@@ -159,10 +174,10 @@ impl Discovery {
         // Its networks, joined as they come, and this PC announced on each new one.
         let watching = discovery.clone();
         std::thread::spawn(move || loop {
-            // (The addresses on networks that lead beyond this PC kept by the receiver, to tell other devices and
+            // (The addresses other devices may reach this PC at kept by the receiver, to tell other devices and
             // Glance; every IPv4 one a network announced on.)
             let addresses = addresses();
-            watching.receiver.addressed(addresses.iter().filter(|address| address.routed).cloned().collect());
+            watching.receiver.addressed(addresses.iter().filter(|address| address.reachable).cloned().collect());
             let now = networks_of(&addresses);
             let new: Vec<Ipv4Addr> = {
                 let mut out = watching.out.lock().unwrap();
@@ -285,5 +300,26 @@ mod tests {
         assert_eq!(lasting(&[made_up, card, dhcp]), Some(dhcp.address));
         assert_eq!(lasting(&[link, local]), None);
         assert_eq!(lasting(&[]), None);
+    }
+
+    /// An address is told to other devices only where they may reach this PC at it: a network card's with a gateway,
+    /// a Wi-Fi's, a dial-up's. Never a network inside this PC (no gateway), a proxy's or a VPN's adapter (Clash's
+    /// "Meta" one, with its gateway, as a user's PC had), nor a benchmarking address on a card of any kind.
+    #[test]
+    fn only_addresses_other_devices_reach_are_told() {
+        // (Windows' IFTYPE: ethernet 6, PPP 23, Wi-Fi 71, a maker's virtual one 53, a tunnel 131.)
+        let at = |text: &str| text.parse::<IpAddr>().unwrap();
+        assert!(reachable(6, true, at("49.52.22.230")));
+        assert!(reachable(71, true, at("10.0.0.213")));
+        assert!(reachable(23, true, at("114.85.1.7")));
+        assert!(reachable(71, true, at("2001:da8:215:3c01::5a2")));
+        assert!(!reachable(6, false, at("172.30.96.1")));
+        assert!(!reachable(53, true, at("198.18.0.1")));
+        assert!(!reachable(53, true, at("172.19.0.1")));
+        assert!(!reachable(131, true, at("2001:0:2851:782c::1")));
+        assert!(!reachable(6, true, at("198.18.0.1")));
+        assert!(!reachable(6, true, at("198.19.255.254")));
+        assert!(reachable(6, true, at("198.20.0.1")));
+        assert!(reachable(6, true, at("198.17.255.254")));
     }
 }

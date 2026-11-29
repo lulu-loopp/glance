@@ -32,6 +32,8 @@ const HELD: Duration = Duration::from_millis(1000);
 pub enum State {
     /// Offered: the device's user is to take it.
     Waiting,
+    /// Held for a paired phone this PC did not reach to take, over what it is paired by (see `page::Pages::hold`).
+    Held,
     Sending { done: u64, of: u64 },
     Sent,
     /// Its user turned it down.
@@ -100,28 +102,44 @@ pub fn connect(own: &tls::Own, address: IpAddr, port: u16, https: bool, fingerpr
 }
 
 /// A connection as `connect` makes it, and its socket's handle, to end what it waits on from elsewhere (valid while
-/// the connection is).
+/// the connection is). Over TLS, its handshake made: one made is to the device of `fingerprint`, which nothing else
+/// at that address could be.
 fn connected(own: &tls::Own, address: IpAddr, port: u16, https: bool, fingerprint: &str, quiet: Duration) -> std::io::Result<(Box<dyn Stream + Send>, RawSocket)> {
     use std::os::windows::io::AsRawSocket;
     let socket = TcpStream::connect_timeout(&SocketAddr::new(address, port), REACH)?;
-    socket.set_read_timeout(Some(quiet))?;
-    socket.set_write_timeout(Some(quiet))?;
     let raw = socket.as_raw_socket();
+    let waits = |socket: &TcpStream, most: Duration| socket.set_read_timeout(Some(most)).and_then(|_| socket.set_write_timeout(Some(most)));
     if !https {
+        waits(&socket, quiet)?;
         return Ok((Box::new(socket), raw));
     }
+    // (The handshake given as long as reaching it: a device that takes the connection and says nothing is not
+    // reached, and that soon. `quiet` is for what its user is given to answer, after.)
+    waits(&socket, REACH)?;
     let config = own.client(fingerprint).map_err(std::io::Error::other)?;
     let tls = rustls::ClientConnection::new(config, rustls::pki_types::ServerName::IpAddress(address.into())).map_err(std::io::Error::other)?;
-    Ok((Box::new(rustls::StreamOwned::new(tls, socket)), raw))
+    let mut stream = rustls::StreamOwned::new(tls, socket);
+    while stream.conn.is_handshaking() {
+        stream.conn.complete_io(&mut stream.sock)?;
+    }
+    waits(&stream.sock, quiet)?;
+    Ok((Box::new(stream), raw))
 }
 
 type RawSocket = std::os::windows::io::RawSocket;
 
+/// How offering a sending to a device went wrong: the device was not reached (nothing answered at its address, or
+/// not as the device of its fingerprint: nothing was offered there), or the offer was broken off on the way.
+enum Unoffered {
+    Unreached(std::io::Error),
+    Broken(std::io::Error),
+}
+
 /// Offers `body` to `device` at `path` (`prepare-upload`), waiting on its user up to `OFFER`: its answer. The
 /// connection is ended where `job` is cancelled meanwhile (what the answer then is, it was cancelled); `held` told once
 /// the device has held it `HELD` unanswered (its user is asked).
-fn offered(own: &tls::Own, device: &Device, path: &str, body: &[u8], job: &Job, held: Option<&(dyn Fn() + Sync)>) -> std::io::Result<(u16, Vec<u8>)> {
-    let (stream, socket) = connected(own, device.address, device.port, device.https, &device.fingerprint, OFFER)?;
+fn offered(own: &tls::Own, device: &Device, path: &str, body: &[u8], job: &Job, held: Option<&(dyn Fn() + Sync)>) -> Result<(u16, Vec<u8>), Unoffered> {
+    let (stream, socket) = connected(own, device.address, device.port, device.https, &device.fingerprint, OFFER).map_err(Unoffered::Unreached)?;
     // (Whether it was answered, held while `held` is told: told first, or not at all.)
     let answered = Mutex::new(false);
     std::thread::scope(|scope| {
@@ -151,7 +169,7 @@ fn offered(own: &tls::Own, device: &Device, path: &str, body: &[u8], job: &Job, 
         });
         let answer = asked(stream, "POST", path, &http::host_of(device.address), body);
         *answered.lock().unwrap() = true;
-        answer
+        answer.map_err(Unoffered::Broken)
     })
 }
 
@@ -287,20 +305,28 @@ pub fn kind_of(name: &str) -> &'static str {
 }
 
 /// Sends `files` to `device` as this PC (`own`, telling of itself as `me`), Glance told how it goes as sending
-/// `number`; given up where `job` is cancelled meanwhile, a PIN the device asks for taken from it (see `Job`).
-pub fn send(own: &tls::Own, me: &Info, device: &Device, files: &[Outgoing], number: u64, told: &Arc<dyn Told>, job: &Job) {
+/// `number`; given up where `job` is cancelled meanwhile, a PIN the device asks for taken from it (see `Job`). Where
+/// the device was not reached at all (nothing of the sending offered there), nothing is told of how it ended, and
+/// false is returned: it may go another way.
+pub fn send(own: &tls::Own, me: &Info, device: &Device, files: &[Outgoing], number: u64, told: &Arc<dyn Told>, job: &Job) -> bool {
     let tell = |state: State| told.tell(Event::Sending { job: number, state });
     let state = match sending(own, me, device, files, job, &tell) {
-        Ok(state) => state,
         // (Its connection ended as it was cancelled: cancelled, however that ended it.)
-        Err(_) if job.cancelled() => State::Cancelled,
+        Ok(None) | Err(_) if job.cancelled() => State::Cancelled,
+        Ok(Some(state)) => state,
+        Ok(None) => {
+            crate::journal::note(format!("nearby: {} ({}) not reached", device.alias, device.address));
+            return false;
+        }
         Err(error) => State::Failed { why: error.to_string() },
     };
     crate::journal::note(format!("nearby: sent {} files to {} ({}): {state:?}", files.len(), device.alias, device.address));
     tell(state);
+    true
 }
 
-fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], job: &Job, tell: &(dyn Fn(State) + Sync)) -> std::io::Result<State> {
+/// How a sending to `device` ended (see `send`): none where the device was not reached.
+fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], job: &Job, tell: &(dyn Fn(State) + Sync)) -> std::io::Result<Option<State>> {
     let host = http::host_of(device.address);
     // What each is: its id (its place), its name, how large it is, what it is; words their own preview, as LocalSend
     // tells text (alone, a message the device shows, answering 204: nothing to upload).
@@ -328,9 +354,14 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
         if job.cancelled() {
             // (The device told, so that it stops asking its user: no session of it is known yet.)
             let _ = connect(own, device.address, device.port, device.https, &device.fingerprint, ANSWER).and_then(|stream| asked(stream, "POST", "/cancel", &host, b""));
-            return Ok(State::Cancelled);
+            return Ok(Some(State::Cancelled));
         }
-        let (status, body) = answer?;
+        let (status, body) = match answer {
+            Ok(answer) => answer,
+            // (Not reached at first: nothing of it is there. Reached once, with a PIN asked for, it is what broke.)
+            Err(Unoffered::Unreached(_)) if pin.is_none() => return Ok(None),
+            Err(Unoffered::Unreached(error) | Unoffered::Broken(error)) => return Err(error),
+        };
         if status != 401 {
             break (status, body);
         }
@@ -340,16 +371,16 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
         tell(State::Pin { tried });
         match job.pin_given(OFFER) {
             Some(given) => pin = Some(given),
-            None if job.cancelled() => return Ok(State::Cancelled),
-            None => return Ok(State::Failed { why: "no PIN was given".into() }),
+            None if job.cancelled() => return Ok(Some(State::Cancelled)),
+            None => return Ok(Some(State::Failed { why: "no PIN was given".into() })),
         }
     };
     match status {
         200 => {}
-        204 => return Ok(State::Sent),
-        403 => return Ok(State::Refused),
-        409 | 429 => return Ok(State::Busy),
-        other => return Ok(State::Failed { why: format!("the offer was answered {other}") }),
+        204 => return Ok(Some(State::Sent)),
+        403 => return Ok(Some(State::Refused)),
+        409 | 429 => return Ok(Some(State::Busy)),
+        other => return Ok(Some(State::Failed { why: format!("the offer was answered {other}") })),
     }
     let answer: Value = serde_json::from_slice(&body).map_err(std::io::Error::other)?;
     let session = answer.get("sessionId").and_then(Value::as_str).ok_or_else(|| std::io::Error::other("no session"))?.to_string();
@@ -374,7 +405,7 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
             if job.cancelled() {
                 drop(stream);
                 let _ = connect(own, device.address, device.port, device.https, &device.fingerprint, ANSWER).and_then(|stream| asked(stream, "POST", &format!("/cancel?sessionId={}", http::escaped(&session)), &host, b""));
-                return Ok(State::Cancelled);
+                return Ok(Some(State::Cancelled));
             }
             let read = from.read(&mut chunk)?;
             if read == 0 {
@@ -391,8 +422,8 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
         let mut head = http::head(&mut stream, true)?.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no answer to a file"))?;
         let _ = http::Body::of(&mut head, &mut stream, true).and_then(|body| body.whole(1 << 16));
         if head.status != 200 {
-            return Ok(State::Failed { why: format!("a file was answered {}", head.status) });
+            return Ok(Some(State::Failed { why: format!("a file was answered {}", head.status) }));
         }
     }
-    Ok(State::Sent)
+    Ok(Some(State::Sent))
 }
