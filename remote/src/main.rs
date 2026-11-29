@@ -910,7 +910,7 @@ fn peer(stream: &TcpStream) -> Option<std::net::IpAddr> {
     stream.peer_addr().ok().map(|from| from.ip().to_canonical())
 }
 
-/// The addresses a phone may reach this PC at: those of each network that leads beyond this PC, its IPv6 address
+/// The addresses a phone may reach this PC at (see `nearby::discover::reachable`), each network's IPv6 address
 /// first (see `nearby::discover::addresses`). Looked at once in a while (phones ask for them every few seconds).
 fn addresses_now() -> Vec<std::net::IpAddr> {
     static SEEN: Mutex<Option<(std::time::Instant, Vec<std::net::IpAddr>)>> = Mutex::new(None);
@@ -919,7 +919,7 @@ fn addresses_now() -> Vec<std::net::IpAddr> {
         return addresses.clone();
     }
     let mut addresses = Vec::new();
-    for address in nearby::discover::addresses().into_iter().filter(|address| address.routed) {
+    for address in nearby::discover::addresses().into_iter().filter(|address| address.reachable) {
         if !addresses.contains(&address.address) {
             addresses.push(address.address);
         }
