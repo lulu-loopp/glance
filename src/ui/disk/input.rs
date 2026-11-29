@@ -334,6 +334,8 @@ impl Organizer {
                 self.filter.old = !self.filter.old;
                 self.ask();
             }
+            Target::ReadDrive => self.read_drive(),
+            Target::StopReading => self.stop_reading(),
             Target::FilterSize => {
                 let under = self.target_rect(&Target::FilterSize);
                 self.menu = Some(Menu { of: MenuOf::Sizes, under, above: false });

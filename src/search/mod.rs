@@ -36,7 +36,7 @@ pub use query::{Hit, Only, Order, Query, Sort};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, LazyLock, Mutex, Once, RwLock};
+use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex, Once, RwLock};
 use std::time::{Duration, Instant};
 use windows::core::HSTRING;
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
@@ -353,8 +353,9 @@ pub fn changed(watch: &Watch) -> bool {
 #[derive(Clone, Debug)]
 pub struct Standing {
     pub root: String,
-    /// Its label (see `Drive::label`).
+    /// Its label (see `Drive::label`), and what it lies on.
     pub label: String,
+    pub backing: crate::drives::Backing,
     /// Whether it is listed whole (else names are still being found), and how many were found as it was listed.
     pub ready: bool,
     pub names: usize,
@@ -437,7 +438,7 @@ fn drives() {
             }
             for root in &roots {
                 if !seats.contains_key(root) {
-                    let seat = Arc::new(Seat { root: root.clone(), there: AtomicBool::new(true), decided: AtomicBool::new(false), searched: AtomicBool::new(false), backing: Mutex::new(None), label: Mutex::new(String::new()) });
+                    let seat = Arc::new(Seat::new(root));
                     let started = std::thread::Builder::new().name(format!("glance: search drive {}", &root[..1])).spawn({
                         let seat = seat.clone();
                         move || sit(&seat)
@@ -464,9 +465,10 @@ fn label_of(root: &str) -> String {
     String::from_utf16_lossy(&label[..label.iter().position(|&c| c == 0).unwrap_or(label.len())])
 }
 
-/// Whether the drive at `root` may yet be searched: the drives not found yet, or it not looked at yet.
+/// Whether the drive at `root` may yet be searched: the drives not found yet, it not looked at yet, or asked to be read
+/// and not opened yet (see `read_drive_asked`).
 fn looking(root: &str) -> bool {
-    !DRIVES_FOUND.load(Ordering::Relaxed) || undecided(root)
+    !DRIVES_FOUND.load(Ordering::Relaxed) || SEATS.lock().unwrap().get(root).is_some_and(|seat| !seat.decided.load(Ordering::Relaxed) || seat.asked_at.lock().unwrap().is_some())
 }
 
 /// A drive's letter, as its thread follows it (see `sit`).
@@ -480,15 +482,118 @@ struct Seat {
     /// What it lies on, and its label, as it was last looked at.
     backing: Mutex<Option<crate::drives::Backing>>,
     label: Mutex<String>,
+    /// Since when it is asked to be read (see `read_drive_asked`), till it is opened, or no longer asked. And how many
+    /// times it was asked to be read no more (see `stop_reading`, counted under `VOLUMES`' hold): a drive opened as
+    /// it was is not followed.
+    asked_at: Mutex<Option<Instant>>,
+    stops: AtomicU64,
+    /// Whether its thread is to look again at once (asked to be read, or no longer), and its waking.
+    woken: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Seat {
+    fn new(root: &str) -> Seat {
+        Seat { root: root.to_string(), there: AtomicBool::new(true), decided: AtomicBool::new(false), searched: AtomicBool::new(false), backing: Mutex::new(None), label: Mutex::new(String::new()), asked_at: Mutex::new(None), stops: AtomicU64::new(0), woken: Mutex::new(false), wake: Condvar::new() }
+    }
+
+    /// Its thread woken to look again at once.
+    fn rouse(&self) {
+        *self.woken.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+
+    /// `DRIVES_EVERY` waited, or till it is roused.
+    fn rest(&self) {
+        let woken = self.woken.lock().unwrap();
+        let (mut woken, _) = self.wake.wait_timeout_while(woken, DRIVES_EVERY, |woken| !*woken).unwrap();
+        *woken = false;
+    }
+}
+
+/// A drive letter as search sees it (see `seen`): its root, its label and what it lies on as it was last looked at,
+/// whether it is searched or asked to be (see `searched`), and whether, asked and not opened yet, it has not answered
+/// for `NOT_ANSWERING`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    pub root: String,
+    pub label: String,
+    pub backing: crate::drives::Backing,
+    pub asked: bool,
+    pub stalled: bool,
+}
+
+/// Every drive letter looked at once, searched or not (nothing of a drive asked: see `drives`), by its root.
+pub fn seen() -> Vec<Seen> {
+    let seats: Vec<Arc<Seat>> = SEATS.lock().unwrap().values().cloned().collect();
+    let mut seen: Vec<Seen> = seats
+        .iter()
+        // (Looked at, or being: its backing known, it may be held opening it, a server slow to answer.)
+        .filter(|seat| seat.there.load(Ordering::Relaxed))
+        .filter_map(|seat| {
+            let backing = (*seat.backing.lock().unwrap())?;
+            let label = seat.label.lock().unwrap().clone();
+            let letter = seat.root.chars().next()?;
+            let asked_at = *seat.asked_at.lock().unwrap();
+            let asked = seat.searched.load(Ordering::Relaxed) || asked_at.is_some() || searched(letter, &label, backing);
+            Some(Seen { root: seat.root.clone(), label, backing, asked, stalled: asked_at.is_some_and(|at| at.elapsed() >= NOT_ANSWERING) })
+        })
+        .collect();
+    seen.sort_by(|a, b| a.root.cmp(&b.root));
+    seen
+}
+
+/// The drive at `root`, one on no disk of this PC's (see `searched`), searched from now on as its user asked: kept in
+/// the settings by its letter and label, its thread roused to open it.
+pub fn read_drive_asked(root: &str) {
+    let Some(seat) = SEATS.lock().unwrap().get(root).cloned() else { return };
+    let Some(letter) = root.chars().next() else { return };
+    let label = seat.label.lock().unwrap().clone();
+    crate::app().change(|settings| {
+        if !settings.search_added_drives.iter().any(|added| added.letter == letter && added.label == label) {
+            settings.search_added_drives.push(crate::settings::AddedDrive { letter, label: label.clone() });
+        }
+    });
+    *seat.asked_at.lock().unwrap() = Some(Instant::now());
+    seat.rouse();
+}
+
+/// The drive at `root` searched no more, as its user asked: taken out of the settings, and let go of at once (its
+/// thread, held by a drive slow to answer, lets go of it as it answers).
+pub fn stop_reading(root: &str) {
+    let Some(letter) = root.chars().next() else { return };
+    let seat = SEATS.lock().unwrap().get(root).cloned();
+    let label = seat.as_ref().map(|seat| seat.label.lock().unwrap().clone());
+    crate::app().change(|settings| settings.search_added_drives.retain(|added| !(added.letter == letter && label.as_ref().is_none_or(|label| *label == added.label))));
+    let gone: Vec<Arc<Volume>> = {
+        let mut volumes = VOLUMES.lock().unwrap();
+        if let Some(seat) = &seat {
+            seat.stops.fetch_add(1, Ordering::SeqCst);
+        }
+        let gone = volumes.iter().filter(|volume| volume.drive.path == root).cloned().collect();
+        volumes.retain(|volume| volume.drive.path != root);
+        gone
+    };
+    for volume in &gone {
+        volume.gone.store(true, Ordering::Relaxed);
+    }
+    // (Let go of, and closed, on a thread of its own: closing what is held of a drive that answers nothing may wait.)
+    if !gone.is_empty() {
+        let _ = std::thread::Builder::new().name(format!("glance: search lets {} go", &root[..1])).spawn(move || {
+            for volume in gone {
+                volume.drive.let_go();
+            }
+        });
+    }
+    if let Some(seat) = seat {
+        *seat.asked_at.lock().unwrap() = None;
+        seat.searched.store(false, Ordering::Relaxed);
+        seat.rouse();
+    }
 }
 
 /// The letters followed, by their roots.
 static SEATS: LazyLock<Mutex<HashMap<String, Arc<Seat>>>> = LazyLock::new(Default::default);
-
-/// Whether the drive at `root` is yet to be looked at (its letter's thread begun, or waiting on it).
-fn undecided(root: &str) -> bool {
-    SEATS.lock().unwrap().get(root).is_some_and(|seat| !seat.decided.load(Ordering::Relaxed))
-}
 
 /// A letter's thread: its drive searched as it comes, where it is (see `searched`: opened, and followed, see `follow`),
 /// looked at again now and then (another put at the letter, let go of as Windows asked to take it out, or no longer
@@ -507,7 +612,9 @@ fn sit(seat: &Seat) {
             } else {
                 // (Asked through the root it holds, not opened anew: what letting it go closes is all it holds. Its
                 // label kept as it is now, for what shows the drive.)
+                let label = seat.label.lock().unwrap().clone();
                 seat.there.load(Ordering::Relaxed)
+                    && seat.backing.lock().unwrap().is_some_and(|backing| searched(letter, &label, backing))
                     && match volume.drive.with_root(drive::volume) {
                         Some(Some((serial, label))) if serial == volume.drive.serial => {
                             *volume.drive.label.lock().unwrap() = label.clone();
@@ -522,6 +629,8 @@ fn sit(seat: &Seat) {
             } else {
                 volume.gone.store(true, Ordering::Relaxed);
                 VOLUMES.lock().unwrap().retain(|other| !Arc::ptr_eq(other, &volume));
+                // (What it held let go of: its watching, waiting on a change that may not come, ended.)
+                volume.drive.let_go();
             }
         }
         {
@@ -538,23 +647,52 @@ fn sit(seat: &Seat) {
             let label = label_of(root);
             *seat.backing.lock().unwrap() = Some(backing);
             *seat.label.lock().unwrap() = label.clone();
-            let open = if searched(letter, &label, backing) { Drive::open(root).ok() } else { None };
+            // (Whether it is wanted asked under the hold its asking is set under, so that one asked meanwhile is not
+            // taken as not. One on no disk asked to be read and not opened yet: since when, so that one slow to answer
+            // is told as not answering.)
+            let stops = seat.stops.load(Ordering::SeqCst);
+            let wanted = {
+                let mut asked_at = seat.asked_at.lock().unwrap();
+                let wanted = searched(letter, &label, backing);
+                *asked_at = if wanted && backing != crate::drives::Backing::Disk { Some(asked_at.unwrap_or_else(Instant::now)) } else { None };
+                wanted
+            };
+            let open = if wanted { Drive::open(root).ok() } else { None };
             if let Some(mut drive) = open {
-                drive.on_disk = backing == crate::drives::Backing::Disk;
+                drive.backing = backing;
                 if !drive.hear_removal() {
                     crate::journal::note(format!("search: {root} followed, its removal not heard (it may not be taken out safely while Glance runs)"));
                 }
                 let index = Index::new(drive.root_id, drive.by_id());
                 let volume = Arc::new(Volume::new(Arc::new(drive), index));
-                VOLUMES.lock().unwrap().push(volume.clone());
-                let following = volume.clone();
-                let _ = std::thread::Builder::new().name(format!("glance: search {}", &root[..1])).spawn(move || follow(&following));
-                followed = Some(volume);
+                // (Asked to be read no more as it was opened: not followed, and let go of here.)
+                let followed_now = {
+                    let mut volumes = VOLUMES.lock().unwrap();
+                    let still = seat.stops.load(Ordering::SeqCst) == stops;
+                    if still {
+                        volumes.push(volume.clone());
+                    }
+                    still
+                };
+                if followed_now {
+                    let following = volume.clone();
+                    let _ = std::thread::Builder::new().name(format!("glance: search {}", &root[..1])).spawn(move || follow(&following));
+                    followed = Some(volume);
+                } else {
+                    volume.drive.let_go();
+                }
             }
+        }
+        // (Asked to be read and let go of meanwhile: not searched, whatever it found as it was slow to answer.)
+        if followed.as_ref().is_some_and(|volume| volume.gone.load(Ordering::Relaxed)) {
+            followed = None;
+        }
+        if followed.is_some() {
+            *seat.asked_at.lock().unwrap() = None;
         }
         seat.searched.store(followed.is_some(), Ordering::Relaxed);
         seat.decided.store(true, Ordering::Relaxed);
-        std::thread::sleep(DRIVES_EVERY);
+        seat.rest();
     }
 }
 
@@ -883,7 +1021,7 @@ fn follow_watch(volume: &Volume, told: &mpsc::Receiver<watch::Seen>, pool: &Arc<
     volume.caught_up();
     let mut pacing = Pacing::new(volume);
     let mut watched = true;
-    let mut relist_at = (!volume.drive.on_disk).then(|| Instant::now() + RELIST_EVERY);
+    let mut relist_at = (volume.drive.backing != crate::drives::Backing::Disk).then(|| Instant::now() + RELIST_EVERY);
     while !volume.away() {
         let seen = if watched {
             told.recv_timeout(JOURNAL_EVERY).map(|seen| coalesce(seen, told))
@@ -1044,7 +1182,7 @@ pub fn standing() -> Vec<Standing> {
             };
             let ready = volume.ready.load(Ordering::Relaxed);
             let (found, since) = volume.drive.progress.told();
-            Standing { root: volume.drive.path.clone(), label: volume.drive.label.lock().unwrap().clone(), ready, names, found, stalled: !ready && since >= NOT_ANSWERING, current: volume.current.load(Ordering::Relaxed) }
+            Standing { root: volume.drive.path.clone(), label: volume.drive.label.lock().unwrap().clone(), backing: volume.drive.backing, ready, names, found, stalled: !ready && since >= NOT_ANSWERING, current: volume.current.load(Ordering::Relaxed) }
         })
         .collect()
 }

@@ -43,9 +43,9 @@ pub struct Drive {
     pub label: Mutex<String>,
     /// How its listing goes (see `Progress`).
     pub progress: Progress,
-    /// Whether it lies on a disk (see `drives::Backing`): one that does not may change where Windows does not see it
-    /// (on its server), so what it is told of its changes is not all that changes.
-    pub on_disk: bool,
+    /// What it lies on (see `drives::Backing`): one on no disk may change where Windows does not see it (on its
+    /// server), so what it is told of its changes is not all that changes.
+    pub backing: crate::drives::Backing,
     /// The root folder's file id.
     pub root_id: u64,
 }
@@ -273,7 +273,7 @@ impl Drive {
             stays: AtomicBool::new(false),
             removed: AtomicBool::new(false),
         };
-        let mut drive = Drive { held: Box::new(held), removal: None, path: path.to_string(), serial: 0, system: String::new(), label: Mutex::new(String::new()), progress: Progress::new(), on_disk: true, root_id: 0 };
+        let mut drive = Drive { held: Box::new(held), removal: None, path: path.to_string(), serial: 0, system: String::new(), label: Mutex::new(String::new()), progress: Progress::new(), backing: crate::drives::Backing::Disk, root_id: 0 };
         let (mut system, mut label) = ([0u16; 32], [0u16; 261]);
         unsafe { GetVolumeInformationByHandleW(root, Some(&mut label), Some(&mut drive.serial), None, None, Some(&mut system))? };
         *drive.label.get_mut().unwrap() = text(&label);
@@ -301,6 +301,13 @@ impl Drive {
         }
         self.removal = Some(heard);
         true
+    }
+
+    /// All held of it let go of, as Windows asking to take it out does (see `Held::let_go`): what is under way on it
+    /// cancelled, its watching ended, its root closed. Waits a while at most, for a drive that answers nothing: not on
+    /// a window's thread.
+    pub fn let_go(&self) {
+        self.held.let_go();
     }
 
     /// Whether what was held of it was let go of (Windows asked to take it out), whether it stays since (the asking
