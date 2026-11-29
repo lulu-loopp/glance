@@ -300,6 +300,14 @@ pub enum Since {
 /// anew, which `Reading::Read` tells the number of (see `read_since`). `read` is told how it is against when it was
 /// read as `since` tells (anew, with none), as it is held.
 pub fn read_drive<R>(root: &str, since: Option<(u64, &Watch)>, read: impl FnOnce(&Index, Since) -> R) -> Reading<R> {
+    #[cfg(test)]
+    if let Some(drives) = PRETENDED.lock().unwrap().as_ref() {
+        let Some((path, _, index)) = drives.iter().find(|(path, ..)| path.eq_ignore_ascii_case(root)) else { return Reading::Nowhere };
+        let Some(id) = index.id(index::ROOT) else { return Reading::Nowhere };
+        // (Never changed: read anew only where nothing of it was read before.)
+        let read = read(index, if since.is_some() { Since::Same } else { Since::Anew });
+        return Reading::Read { read, replaced: 0, watch: Watch { root: path.clone(), id, stamp: 0 } };
+    }
     let volume = VOLUMES.lock().unwrap().iter().find(|volume| volume.drive.path.eq_ignore_ascii_case(root)).cloned();
     match volume {
         Some(volume) => read_volume(&volume, since, read),
@@ -337,6 +345,10 @@ fn read_volume<R>(volume: &Volume, since: Option<(u64, &Watch)>, read: impl FnOn
 /// Whether what was read of a drive's index (`replaced` and `watch`, as `read_drive` told them) may no longer be so:
 /// its drive gone, its index put anew, or anything on it changed since.
 pub fn read_since(replaced: u64, watch: &Watch) -> bool {
+    #[cfg(test)]
+    if PRETENDED.lock().unwrap().is_some() {
+        return false;
+    }
     let volumes = VOLUMES.lock().unwrap();
     volumes.iter().find(|volume| volume.drive.path == watch.root).is_none_or(|volume| volume.read_since(replaced, watch))
 }
@@ -344,6 +356,10 @@ pub fn read_since(replaced: u64, watch: &Watch) -> bool {
 /// Whether anything in the folder `watch` is of may have changed since its size was told (its drive gone, or come again
 /// since, too).
 pub fn changed(watch: &Watch) -> bool {
+    #[cfg(test)]
+    if PRETENDED.lock().unwrap().is_some() {
+        return false;
+    }
     let volumes = VOLUMES.lock().unwrap();
     let Some(volume) = volumes.iter().find(|volume| volume.drive.path == watch.root) else { return true };
     volume.changed(watch)
@@ -378,6 +394,18 @@ pub struct Found {
 }
 
 static VOLUMES: Mutex<Vec<Arc<Volume>>> = Mutex::new(Vec::new());
+
+/// Drives as if they were this PC's, in place of its own (each its root, "C:\\", its label, and its index, on a disk
+/// of this PC's, listed whole and never changing): for the studio's pictures of the disk organizer. None: its own.
+#[cfg(test)]
+static PRETENDED: Mutex<Option<Vec<(String, String, Index)>>> = Mutex::new(None);
+
+/// The drives searched taken to be `drives` (see `PRETENDED`), and the only drive letters seen; none: this PC's own
+/// again.
+#[cfg(test)]
+pub fn pretend_drives(drives: Option<Vec<(String, String, Index)>>) {
+    *PRETENDED.lock().unwrap() = drives;
+}
 /// Whether the drives there are have been found (as `drives` first looked).
 static DRIVES_FOUND: AtomicBool = AtomicBool::new(false);
 
@@ -525,6 +553,10 @@ pub struct Seen {
 
 /// Every drive letter looked at once, searched or not (nothing of a drive asked: see `drives`), by its root.
 pub fn seen() -> Vec<Seen> {
+    #[cfg(test)]
+    if let Some(drives) = PRETENDED.lock().unwrap().as_ref() {
+        return drives.iter().map(|(root, label, _)| Seen { root: root.clone(), label: label.clone(), backing: crate::drives::Backing::Disk, asked: true, stalled: false }).collect();
+    }
     let seats: Vec<Arc<Seat>> = SEATS.lock().unwrap().values().cloned().collect();
     let mut seen: Vec<Seen> = seats
         .iter()
@@ -1168,6 +1200,13 @@ pub fn keep_all() {
 /// How each drive's search stands: its names counted as it is now, or, while its index is being changed (its thread
 /// in the background, maybe waiting for the processors: the window asking is not held for it), as last counted.
 pub fn standing() -> Vec<Standing> {
+    #[cfg(test)]
+    if let Some(drives) = PRETENDED.lock().unwrap().as_ref() {
+        return drives
+            .iter()
+            .map(|(root, label, index)| Standing { root: root.clone(), label: label.clone(), backing: crate::drives::Backing::Disk, ready: true, names: index.names(), found: index.names() as u64, stalled: false, current: true })
+            .collect();
+    }
     let volumes = VOLUMES.lock().unwrap().clone();
     volumes
         .iter()
