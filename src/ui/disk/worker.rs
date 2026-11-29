@@ -19,6 +19,9 @@ use crate::search::Since;
 /// Asked nothing that long, a drive asked to be read ahead is read.
 const LOOKED_AT: Duration = Duration::from_millis(1000);
 const READ_AGAIN_AFTER: Duration = Duration::from_secs(5);
+/// How long a drive's size is waited for (see `disk::space`): one not told by then is read without it, and read again
+/// as it is told.
+const SPACE_WAIT: Duration = Duration::from_secs(1);
 
 /// What the window asks to see: a folder of a drive (by its path), filtered and lit so, for a map about `area` square
 /// DIPs; `serial` tells one asking from the next. Of the folder, all it holds, or what is past the last of `after` in
@@ -171,7 +174,14 @@ fn run(asked: Receiver<Asked>, told: Arc<Mutex<Vec<Told>>>, window: HWND, messag
         let (ask, anew) = match (ask, &last) {
             (Some(ask), _) => (ask, true),
             // Asked nothing: read again as it changed, or as its files are found.
-            (None, Some(last)) if listing || (read_at.elapsed() >= READ_AGAIN_AFTER && kept.as_ref().is_some_and(|kept| crate::search::read_since(kept.replaced, &kept.watch))) => (last.clone(), false),
+            // (Or as its size, not read as it was, is.)
+            (None, Some(last))
+                if listing
+                    || (read_at.elapsed() >= READ_AGAIN_AFTER && kept.as_ref().is_some_and(|kept| crate::search::read_since(kept.replaced, &kept.watch)))
+                    || kept.as_ref().is_some_and(|kept| kept.survey.total == 0 && disk::space::known(&kept.root).is_some()) =>
+            {
+                (last.clone(), false)
+            }
             // Asked nothing for a while, and nothing changed: a drive read ahead (not the one shown), its survey not
             // kept.
             (None, _) => {
@@ -203,7 +213,7 @@ fn run(asked: Receiver<Asked>, told: Arc<Mutex<Vec<Told>>>, window: HWND, messag
 /// at once (by `tell`), as surveying a drive whole takes a while: what is shown moves as it is asked, and is shown as
 /// the drive is now once it is surveyed again.
 fn read(ask: &Ask, places: &Places, kept: &mut Option<Kept>, anew: bool, tell: &mut dyn FnMut(Told)) -> Told {
-    let space = disk::act::space(&ask.root);
+    let space = disk::space::read(&ask.root, std::time::Instant::now() + SPACE_WAIT);
     let mine = kept.take().filter(|kept| kept.root.eq_ignore_ascii_case(&ask.root));
     let since = mine.as_ref().map(|kept| (kept.replaced, &kept.watch));
     let mut survey = None;
@@ -216,10 +226,11 @@ fn read(ask: &Ask, places: &Places, kept: &mut Option<Kept>, anew: bool, tell: &
             tell(Told::Shown(Box::new(shown)));
         }
         let survey = match had {
-            Some(survey) if since == Since::Same => survey,
+            // (Taken anew where the drive's size was not read as it was: it is now.)
+            Some(survey) if since == Since::Same && (survey.total > 0 || space.is_none()) => survey,
             _ => {
                 retaken = had.is_some();
-                survey.insert(Survey::take(index, &ask.root, places, space, disk::now()))
+                survey.insert(Survey::take(index, &ask.root, places, space.map_or((0, 0), |space| (space.total, space.free)), disk::now()))
             }
         };
         shown(index, survey, ask)

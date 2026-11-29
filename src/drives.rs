@@ -283,6 +283,82 @@ pub fn outside(letter: char) -> Option<bool> {
     on.map(|bus| BUSES_OUTSIDE.contains(&bus))
 }
 
+/// What a drive at a letter lies on, as far as Windows tells it (see `backing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backing {
+    /// A disk, this PC's or one plugged into it: its volume tells the storage device it is on (a VHD, a Storage Spaces
+    /// pool, an encrypted container, a drive locked by BitLocker as unlocked, all tell theirs).
+    Disk,
+    /// The network: Windows has it as a network drive (mapped, or a folder of one given a letter).
+    Network,
+    /// Neither can be told: a drive of a program's own file system (WinFsp's, as SSHFS-Win's and rclone's are; a RAM
+    /// disk's), which may hold files from anywhere, a server's as well as this PC's memory.
+    Unknown,
+}
+
+/// What the drive at `letter` lies on (see `Backing`). Asked of its volume opened for its properties only (no access
+/// to its data), as `outside` is, and of where Windows has its letter lead. May wait on the drive's file system: asked
+/// on a thread that may wait.
+pub fn backing(letter: char) -> Backing {
+    backing_at(letter, 0)
+}
+
+fn backing_at(letter: char, depth: usize) -> Backing {
+    const DRIVE_REMOTE: u32 = 4;
+    let root = windows::core::HSTRING::from(format!("{letter}:\\"));
+    if unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&root) } == DRIVE_REMOTE {
+        return Backing::Network;
+    }
+    // (A folder given a letter, as subst gives one: as the drive it is on is. A letter leads to another at most so
+    // many times as there are letters.)
+    match leads_to(letter) {
+        Some(Leads::Letter(other)) if depth < 26 => return backing_at(other, depth + 1),
+        Some(Leads::Letter(_)) => return Backing::Unknown,
+        Some(Leads::Network) => return Backing::Network,
+        None => {}
+    }
+    let path = windows::core::HSTRING::from(format!(r"\\.\{letter}:"));
+    let Ok(handle) = (unsafe { CreateFileW(&path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) }) else {
+        return Backing::Unknown;
+    };
+    let on = bus(handle);
+    let _ = unsafe { CloseHandle(handle) };
+    if on.is_some() {
+        Backing::Disk
+    } else {
+        Backing::Unknown
+    }
+}
+
+/// Where a letter given to a folder leads (see `leads_to`).
+#[derive(Debug, PartialEq, Eq)]
+enum Leads {
+    Letter(char),
+    Network,
+}
+
+/// Where Windows has `letter` lead, where it is given to a folder (as subst gives one): to a folder on another drive by
+/// its letter, or to one on the network. None for a drive's own letter.
+fn leads_to(letter: char) -> Option<Leads> {
+    let mut target = [0u16; 1024];
+    let written = unsafe { windows::Win32::Storage::FileSystem::QueryDosDeviceW(&windows::core::HSTRING::from(format!("{letter}:")), Some(&mut target)) };
+    let target = String::from_utf16_lossy(&target[..target.iter().position(|&c| c == 0).unwrap_or(written as usize)]);
+    leads(&target)
+}
+
+/// Where a letter whose DOS device is `target` leads (see `leads_to`).
+fn leads(target: &str) -> Option<Leads> {
+    let rest = target.strip_prefix(r"\??\")?;
+    if rest.get(..4).is_some_and(|start| start.eq_ignore_ascii_case(r"UNC\")) {
+        return Some(Leads::Network);
+    }
+    let mut chars = rest.chars();
+    match (chars.next(), chars.next()) {
+        (Some(other), Some(':')) if other.is_ascii_alphabetic() => Some(Leads::Letter(other.to_ascii_uppercase())),
+        _ => None,
+    }
+}
+
 /// The bus a drive is on, as STORAGE_BUS_TYPE numbers it.
 fn bus(handle: HANDLE) -> Option<i32> {
     let mut buf = [0u64; 128];
@@ -399,6 +475,36 @@ fn model(handle: HANDLE) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{backing, leads, Backing, Leads};
+
+    /// Where a letter given to a folder leads, by the DOS device Windows tells for it.
+    #[test]
+    fn a_letter_leads_where_its_device_says() {
+        assert_eq!(leads(r"\??\C:\Work\Shared"), Some(Leads::Letter('C')));
+        assert_eq!(leads(r"\??\d:\x"), Some(Leads::Letter('D')));
+        assert_eq!(leads(r"\??\UNC\server\share"), Some(Leads::Network));
+        assert_eq!(leads(r"\??\unc\server\share"), Some(Leads::Network));
+        assert_eq!(leads(r"\Device\HarddiskVolume3"), None);
+        assert_eq!(leads(r"\Device\LanmanRedirector\;Z:0000000000012345\server\share"), None);
+        assert_eq!(leads(""), None);
+    }
+
+    /// The system drive lies on a disk, and so does a folder of it given a letter (as subst gives one).
+    #[test]
+    fn the_system_drive_and_a_folder_of_it_lie_on_a_disk() {
+        use windows::Win32::Storage::FileSystem::{DefineDosDeviceW, DDD_REMOVE_DEFINITION, DEFINE_DOS_DEVICE_FLAGS};
+        let system = std::env::var("SystemDrive").unwrap_or("C:".into()).chars().next().unwrap();
+        assert_eq!(backing(system), Backing::Disk);
+        let folder = std::env::temp_dir();
+        // (A letter not taken, from the first after the floppies' up: the other tests take theirs from the last down.)
+        let free = (b'D'..=b'Z').map(char::from).find(|letter| !std::path::Path::new(&format!(r"{letter}:\")).exists()).unwrap();
+        let device = windows::core::HSTRING::from(format!("{free}:"));
+        unsafe { DefineDosDeviceW(DEFINE_DOS_DEVICE_FLAGS(0), &device, &windows::core::HSTRING::from(folder.as_os_str())) }.unwrap();
+        let told = backing(free);
+        unsafe { DefineDosDeviceW(DDD_REMOVE_DEFINITION, &device, None) }.unwrap();
+        assert_eq!(told, Backing::Disk);
+    }
+
     /// This PC's drives, by their numbers, as Windows lists them:
     /// `cargo test --lib -- --ignored lists_this_pcs_drives --nocapture`.
     #[test]
@@ -558,4 +664,3 @@ mod nvme_tests {
         });
     }
 }
-

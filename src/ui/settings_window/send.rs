@@ -128,14 +128,14 @@ impl Default for Pane {
 type Sizes = (std::sync::mpsc::Sender<(u64, u64)>, std::sync::mpsc::Receiver<(u64, u64)>);
 
 /// A device the pane can send to: its fingerprint, what it is called, its icon, what is said of it (whose it is and
-/// what, and why it does not receive where it does not), and whether it is found nearby now (a phone paired not found
-/// is not receiving).
+/// what, and that it does not answer where it does not), and whether it may be sent to now (see
+/// `nearby::Target::reachable`).
 pub(super) struct SendDevice {
     fingerprint: String,
     name: String,
     icon: Icon,
     detail: String,
-    found: bool,
+    reachable: bool,
 }
 
 /// What dragged into the pane was let go there (see `dragged_in`), till the window takes it.
@@ -287,11 +287,11 @@ impl Ui {
                 };
                 let at = target.added.map(crate::nearby::said_at);
                 let mut said: Vec<&str> = std::iter::once(maker).chain(target.model.as_deref().filter(|_| !target.paired)).chain(at.as_deref()).collect();
-                if !target.found {
-                    said.push(if target.added.is_some() { pick(lang, "未连接", "Not connected") } else { pick(lang, "未开启接收", "Not receiving") });
+                if !target.reachable() {
+                    said.push(pick(lang, "未连接", "Not connected"));
                 }
                 let name = if target.name.is_empty() { pick(lang, "未命名的设备", "Unnamed device").to_string() } else { target.name.clone() };
-                SendDevice { icon: Icon::of_device(target.kind.as_deref()), detail: said.join(" · "), fingerprint: target.fingerprint, name, found: target.found }
+                SendDevice { icon: Icon::of_device(target.kind.as_deref()), detail: said.join(" · "), reachable: target.reachable(), fingerprint: target.fingerprint, name }
             })
             .collect()
     }
@@ -748,6 +748,7 @@ impl Ui {
             Some((_, None)) => Some((Cow::Borrowed(pick(lang, "正在准备", "Getting ready")), false, None, None)),
             Some((job, Some(state))) => Some(match state {
                 Sending::Waiting => (Cow::Borrowed(pick(lang, "等待对方接受", "Waiting for them to accept")), false, Some(*job), None),
+                Sending::Held => (Cow::Borrowed(pick(lang, "等待手机接收", "Waiting for the phone")), false, Some(*job), None),
                 Sending::Going { done, of } => {
                     let part = if *of == 0 { 0.0 } else { (*done as f32 / *of as f32).clamp(0.0, 1.0) };
                     (Cow::Owned(format!("{}%", (part * 100.0).round() as u32)), false, Some(*job), Some(part))
@@ -763,7 +764,7 @@ impl Ui {
         match state {
             // Nothing sent to it lately: what sends to it.
             None => {
-                let kind = if device.found && !self.send.chosen.is_empty() { Button::Plain } else { Button::Quiet };
+                let kind = if device.reachable && !self.send.chosen.is_empty() { Button::Plain } else { Button::Quiet };
                 right = self.button(frame, palette, pick(lang, "发送", "Send"), right, cy, Target::SendTo(device.fingerprint.clone()), kind, hovered) - 8.0;
             }
             Some((said, sent, cancel, part)) => {
@@ -803,7 +804,7 @@ impl Ui {
                 self.next_frame = Instant::now();
             }
         }
-        let (ink, ink2) = if device.found { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
+        let (ink, ink2) = if device.reachable { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
         frame.icon(device.icon, Point { x: left + 22.0, y: cy }, 16.0, ink2);
         field_label_in(frame, (ink, ink2), &device.name, Some(&device.detail), label, hint, left + ITEM_INSET, cy, right - left - ITEM_INSET);
         y + ROW
@@ -1005,11 +1006,11 @@ impl Ui {
 
     /// All that is chosen sent to the device of `fingerprint` (put together on a thread of its own first: pictures
     /// written as files, folders walked, words as words: see `station::send::outgoing`): unless nothing is chosen, it is
-    /// a phone paired that does not receive now, or a sending to it goes on.
+    /// a device added by its address that does not answer, or a sending to it goes on.
     fn send_to(&mut self, fingerprint: String) {
         let shown = crate::nearby::shown();
         let Some(device) = self.send_devices(&shown).into_iter().find(|device| device.fingerprint == fingerprint) else { return };
-        if !device.found || self.send.chosen.is_empty() || self.send.job_to(&fingerprint, &shown).is_some_and(|(_, state)| state.is_none_or(|state| !state.over())) {
+        if !device.reachable || self.send.chosen.is_empty() || self.send.job_to(&fingerprint, &shown).is_some_and(|(_, state)| state.is_none_or(|state| !state.over())) {
             return;
         }
         let job = crate::nearby::job();

@@ -631,6 +631,19 @@ impl Index {
         Some(folder)
     }
 
+    /// The place of the file or folder at `path` (as `place_of` finds a folder's): none where it is not known.
+    pub fn found_at(&self, path: &std::path::Path) -> Option<u32> {
+        let name = path.file_name()?.to_string_lossy().to_lowercase();
+        let folder = self.place_of(path.parent()?)?;
+        let mut found = None;
+        self.each_in(folder, |place, _| {
+            if found.is_none() && self.name(place).to_string_lossy().to_lowercase() == name {
+                found = Some(place);
+            }
+        });
+        found
+    }
+
     /// Whether the entry at `place` is in `folder`, at any depth (not it itself).
     pub fn lies_in(&self, place: u32, folder: u32) -> bool {
         let mut at = place;

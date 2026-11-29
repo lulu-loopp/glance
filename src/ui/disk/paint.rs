@@ -383,7 +383,8 @@ impl Organizer {
         let lang = self.lang;
         let title_font = display(28.0, 600.0);
         frame.text(lang.pick("磁盘整理", "Disk Organizer"), title_font, p.text, PAGE_X, frame.line_in(title_font, TITLE_Y, 44.0), g.page_w - 300.0, Align::Start);
-        let Some(drive) = self.drives.iter().find(|drive| drive.root.eq_ignore_ascii_case(&self.root)).cloned() else { return false };
+        // (A drive whose size is not read yet: its use is told as it is.)
+        let Some(drive) = self.drives.iter().find(|drive| drive.root.eq_ignore_ascii_case(&self.root) && drive.total > 0).cloned() else { return false };
         let used = drive.total.saturating_sub(drive.free);
         let bin = self.shown.as_ref().filter(|shown| shown.root == drive.root).map_or(0, |shown| shown.bin.0);
         let pick: u64 = self.gathered.iter().map(|item| item.bytes).sum::<u64>() + self.pending.as_ref().map_or(0, |pending| pending.items.iter().map(|item| item.bytes).sum());
@@ -527,11 +528,17 @@ impl Organizer {
         let right = PAGE_X + g.page_w;
         // The filters from the right: each pressed while its own filter is on (the preset's two by it too).
         let preset = self.filter.old && self.filter.least == 1 << 30;
-        let buttons: [(Target, Icon, String, bool, bool); 3] = [
+        let mut buttons: Vec<(Target, Icon, String, bool, bool)> = vec![
             (Target::FilterOld, Icon::Clock, lang.pick("超过一年未修改", "Not modified in a year").into(), self.filter.old, false),
             (Target::FilterSize, Icon::BySize, least_text(self.filter.least, lang), self.filter.least > 0, true),
             (Target::FilterPreset, Icon::Archive, lang.pick("大且旧的文件", "Large and old files").into(), preset, false),
         ];
+        // (A drive not read has nothing to filter. One on no disk read as asked may be read no more: its button first.)
+        let drive = self.drives.iter().find(|drive| drive.root.eq_ignore_ascii_case(&self.root)).cloned();
+        let not_read = drive.as_ref().is_some_and(|drive| drive.read == crate::disk::act::Read::Not);
+        if drive.as_ref().is_some_and(|drive| drive.added() && drive.read != crate::disk::act::Read::Not) {
+            buttons.insert(0, (Target::StopReading, Icon::CircleStop, lang.pick("停止读取此盘", "Stop reading this drive").into(), false, false));
+        }
         let font = body(13.0, 400.0);
         let mut x = right;
         let mut placed = Vec::new();
@@ -543,8 +550,10 @@ impl Organizer {
         }
         let tools_left = x;
         for (r, target, icon, label, on, menu) in placed.into_iter().rev() {
-            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
+            let usable = !(not_read && matches!(target, Target::FilterOld | Target::FilterSize | Target::FilterPreset));
+            let lit = self.fade(&target, Look::Hot, usable && *hot == Some(target.clone()), 0.12);
             let pressed = self.fade(&target, Look::On, on, 0.12);
+            let _faint = if usable { None } else { faint(frame, 0.4) };
             button(frame, p, r, 6.0, pressed, 1.06, lit);
             let ink = mix(p.text, p.on_accent, pressed);
             frame.icon(icon, Point { x: r.x + 11.0 + 7.0, y: r.y + r.h / 2.0 }, 14.0, ink);
@@ -552,7 +561,9 @@ impl Organizer {
             if menu {
                 frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 11.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, mix(p.text2, p.on_accent, pressed));
             }
-            self.spot(r, target);
+            if usable {
+                self.spot(r, target);
+            }
         }
         // Back (faint where there is no folder above), then the path.
         let back = Rect { x: PAGE_X, y: top, w: 32.0, h: 32.0 };
@@ -641,11 +652,56 @@ impl Organizer {
     fn paint_map_card(&mut self, frame: &Frame, p: &Palette, g: Geo, now: Instant, dt: f32, hot: &Option<Target>) -> bool {
         let lang = self.lang;
         card(frame, p, g.card);
+        let drive = self.drives.iter().find(|drive| drive.root.eq_ignore_ascii_case(&self.root)).cloned();
+        if let Some(drive) = drive.as_ref().filter(|drive| drive.read == crate::disk::act::Read::Not) {
+            self.paint_not_read(frame, p, g, drive, hot);
+            self.map_at = Rect::default();
+            self.hover = None;
+            return false;
+        }
         let gone = super::EASE.at(self.reading);
         if gone > 0.0 {
             let _faint = faint(frame, gone);
-            let words = if self.listing { lang.pick("正在读取此盘的文件…", "Reading this drive's files…") } else { lang.pick("正在读取…", "Reading…") };
-            centred(frame, words, body(13.0, 400.0), p.text2, g.card.x, frame.line_in(body(13.0, 400.0), g.card.y, g.card.h), g.card.w);
+            // (Its files being found: how many so far, or that it does not answer, as a server on the network may not.)
+            let reading = drive.as_ref().and_then(|drive| match drive.read {
+                crate::disk::act::Read::Reading { found, stalled } if self.listing => Some((found, stalled)),
+                _ => None,
+            });
+            let title_font = body(15.0, 600.0);
+            let words_font = body(13.0, 400.0);
+            let reading_words = lang.pick("正在读取此盘的文件…", "Reading this drive's files…").to_string();
+            let lines: Vec<(String, Font, Color)> = match reading {
+                Some((found, true)) => vec![
+                    (lang.pick("此盘无响应", "This drive is not responding").into(), title_font, p.text),
+                    (
+                        match lang {
+                            Lang::Zh => format!("已读取 {} 个文件，此盘恢复应答后将继续读取", count_text(found)),
+                            Lang::En => format!("{} files read. Reading continues once the drive responds", count_text(found)),
+                        },
+                        words_font,
+                        p.text2,
+                    ),
+                ],
+                Some((found, false)) => vec![
+                    (reading_words, words_font, p.text2),
+                    (
+                        match lang {
+                            Lang::Zh => format!("已读取 {} 个文件", count_text(found)),
+                            Lang::En => format!("{} files read", count_text(found)),
+                        },
+                        words_font,
+                        p.text2,
+                    ),
+                ],
+                None if self.listing => vec![(reading_words, words_font, p.text2)],
+                None => vec![(lang.pick("正在读取…", "Reading…").into(), words_font, p.text2)],
+            };
+            let tall = lines.len() as f32 * 22.0;
+            let mut y = g.card.y + (g.card.h - tall) / 2.0;
+            for (words, font, color) in &lines {
+                centred(frame, words, *font, *color, g.card.x, frame.line_in(*font, y, 22.0), g.card.w);
+                y += 22.0;
+            }
         }
         let Some(shown) = self.shown.clone().filter(|_| gone < 1.0) else {
             self.map_at = Rect::default();
@@ -663,6 +719,53 @@ impl Organizer {
             self.hover = None;
         }
         moving
+    }
+
+    /// The map card of a drive on no disk of this PC's not read (see `act::Read::Not`): what it is, that reading it takes
+    /// a while and is done again, and its reading asked.
+    fn paint_not_read(&mut self, frame: &Frame, p: &Palette, g: Geo, drive: &crate::disk::act::Drive, hot: &Option<Target>) {
+        let lang = self.lang;
+        let (icon, title) = match drive.backing {
+            crate::drives::Backing::Network => (Icon::Globe, lang.pick("此盘位于网络上", "This drive is on the network")),
+            _ => (Icon::Server, lang.pick("此盘不在本机硬盘上", "This drive isn't on this PC's disks")),
+        };
+        let words = lang.pick(
+            "读取此盘的全部文件需要较长时间。读取后，此盘的文件可在搜索和磁盘整理中找到，Glance 每次启动时和每隔一小时都会重新读取一次。",
+            "Reading all of this drive's files takes a while. Once read, its files can be found in search and Disk Organizer, and Glance reads it again each time it starts and every hour.",
+        );
+        let title_font = body(15.0, 600.0);
+        let words_font = body(13.0, 400.0);
+        const LINE: f32 = 21.0;
+        // (Its lines as even as they can be: as narrow as the words go in no more lines, none left nearly empty.)
+        let widest = (g.card.w - 48.0).min(400.0);
+        let count = frame.gfx.wrapped_lines(words, words_font, widest).len();
+        let (mut fits, mut over) = (widest, widest / 2.0);
+        while fits - over > 1.0 {
+            let middle = (fits + over) / 2.0;
+            if frame.gfx.wrapped_lines(words, words_font, middle).len() <= count { fits = middle } else { over = middle }
+        }
+        let lines = frame.gfx.wrapped_lines(words, words_font, fits);
+        let label = lang.pick("读取此盘", "Read this drive");
+        let button_w = frame.measure(label, words_font) + 32.0;
+        // Icon, title, words and button, as one block in the card's middle.
+        let tall = 28.0 + 12.0 + 22.0 + 8.0 + lines.len() as f32 * LINE + 16.0 + BUTTON_H;
+        let mut y = g.card.y + ((g.card.h - tall) / 2.0).max(12.0);
+        let middle = g.card.x + g.card.w / 2.0;
+        frame.icon(icon, Point { x: middle, y: y + 14.0 }, 28.0, p.text2);
+        y += 28.0 + 12.0;
+        centred(frame, title, title_font, p.text, g.card.x, frame.line_in(title_font, y, 22.0), g.card.w);
+        y += 22.0 + 8.0;
+        for line in &lines {
+            centred(frame, line, words_font, p.text2, g.card.x, frame.line_in(words_font, y, LINE), g.card.w);
+            y += LINE;
+        }
+        y += 16.0;
+        let r = Rect { x: middle - button_w / 2.0, y, w: button_w, h: BUTTON_H };
+        let target = Target::ReadDrive;
+        let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
+        button(frame, p, r, 6.0, 1.0, 1.08, lit);
+        centred(frame, label, words_font, p.on_accent, r.x, frame.line_in(words_font, r.y, r.h), r.w);
+        self.spot(r, target);
     }
 
     /// The map card's map and legend, of what is shown (see `paint_map_card`).

@@ -7,14 +7,29 @@ use std::path::{Path, PathBuf};
 
 use windows::core::{HSTRING, PCWSTR};
 
-/// A drive the organizer offers: its root ("C:\\"), its name as Explorer shows it ("Windows (C:)"'s "Windows"), and
-/// how large it is and how much is free.
+/// A drive the organizer offers: its root ("C:\\"), its name as Explorer shows it ("Windows (C:)"'s "Windows"), how
+/// large it is and how much is free (none, 0, till they are read: see `drives`), what it lies on, and how far it is
+/// read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drive {
     pub root: String,
     pub label: String,
     pub total: u64,
     pub free: u64,
+    pub backing: crate::drives::Backing,
+    pub read: Read,
+}
+
+/// How far a drive's files are read (by search: see `search::seen`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Read {
+    /// All of them, kept current.
+    Whole,
+    /// Being read: how many were found so far, and whether it has not answered for a while (see
+    /// `search::Standing::stalled`).
+    Reading { found: u64, stalled: bool },
+    /// None: one on no disk of this PC's, not asked to be read (see `search::read_drive_asked`).
+    Not,
 }
 
 impl Drive {
@@ -26,37 +41,55 @@ impl Drive {
     pub fn low(&self) -> bool {
         self.total > 0 && (self.free as f64) < self.total as f64 * 0.15
     }
+
+    /// Whether it lies on no disk of this PC's, read only as asked (and so to be no longer).
+    pub fn added(&self) -> bool {
+        self.backing != crate::drives::Backing::Disk
+    }
 }
 
-/// The drives searched (whose every file is known: see `search`), by their letters.
+/// The drives searched (whose every file is known: see `search`) and those on no disk of this PC's not asked to be,
+/// by their letters, as search holds them, with their sizes as they were read last (see `space`; none asked of a
+/// drive not read): nothing of a drive waited for, so that a window may ask on its own thread, however slow a drive
+/// is to answer.
 pub fn drives() -> Vec<Drive> {
-    let mut drives: Vec<Drive> = crate::search::standing()
+    offered(crate::search::standing(), &crate::search::seen(), |root| super::space::known(root).map_or((0, 0), |space| (space.total, space.free)))
+}
+
+/// The drives offered (see `drives`) of how search stands (`standing`), the letters it has seen, and their sizes as
+/// `sized` tells them (asked only of a drive searched).
+fn offered(standing: Vec<crate::search::Standing>, seen: &[crate::search::Seen], sized: impl Fn(&str) -> (u64, u64)) -> Vec<Drive> {
+    let mut drives: Vec<Drive> = standing
         .into_iter()
         .map(|standing| {
-            let (total, free) = space(&standing.root);
-            Drive { label: label(&standing.root), root: standing.root, total, free }
+            let (total, free) = sized(&standing.root);
+            let read = if standing.ready { Read::Whole } else { Read::Reading { found: standing.found, stalled: standing.stalled } };
+            Drive { label: label(&standing.label, standing.backing), backing: standing.backing, root: standing.root, total, free, read }
         })
         .collect();
+    // (One on no disk not searched: asked to be and not opened yet, its server slow to answer, or not asked.)
+    for seen in seen.iter().filter(|seen| seen.backing != crate::drives::Backing::Disk) {
+        if drives.iter().any(|drive| drive.root == seen.root) {
+            continue;
+        }
+        let read = if seen.asked { Read::Reading { found: 0, stalled: seen.stalled } } else { Read::Not };
+        drives.push(Drive { root: seen.root.clone(), label: label(&seen.label, seen.backing), total: 0, free: 0, backing: seen.backing, read });
+    }
     drives.sort_by(|a, b| a.root.cmp(&b.root));
     drives
 }
 
-/// How large the drive at `root` is, and how much of it is free (to anyone: as Explorer tells it).
-pub fn space(root: &str) -> (u64, u64) {
-    let (mut total, mut free) = (0u64, 0u64);
-    let _ = unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(&HSTRING::from(root), None, Some(&mut total), Some(&mut free)) };
-    (total, free)
-}
-
-/// The drive at `root`'s name: its label, or, with none, what Explorer calls one with none.
-fn label(root: &str) -> String {
-    let mut name = [0u16; 261];
-    let read = unsafe { windows::Win32::Storage::FileSystem::GetVolumeInformationW(&HSTRING::from(root), Some(&mut name), None, None, None, None) };
-    let named = String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(0)]);
-    if read.is_ok() && !named.trim().is_empty() {
-        return named;
+/// A drive's name: its label, or, with none, what Explorer calls one with none (lying on what `backing` says).
+fn label(label: &str, backing: crate::drives::Backing) -> String {
+    if !label.trim().is_empty() {
+        return label.to_string();
     }
-    crate::update::language().pick("本地磁盘", "Local Disk").to_string()
+    let lang = crate::update::language();
+    match backing {
+        crate::drives::Backing::Network => lang.pick("网络驱动器", "Network Drive"),
+        _ => lang.pick("本地磁盘", "Local Disk"),
+    }
+    .to_string()
 }
 
 /// `act` run on a thread of its own, the shell's (COM's, single-threaded) set up for it.
@@ -185,5 +218,57 @@ pub fn open_page(page: Page) {
             PCWSTR::null(),
             windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drives::Backing;
+    use crate::search::{Seen, Standing};
+
+    fn standing(root: &str, backing: Backing, ready: bool, found: u64, stalled: bool) -> Standing {
+        Standing { root: root.into(), label: "Data".into(), backing, ready, names: found as usize, found, stalled, current: ready }
+    }
+
+    fn seen(root: &str, backing: Backing, asked: bool, stalled: bool) -> Seen {
+        Seen { root: root.into(), label: "ECNU09".into(), backing, asked, stalled }
+    }
+
+    /// A drive on no disk of this PC's is offered though it is not searched, and how far it is read is told: not read
+    /// (its size not asked of it), asked to be and not opened yet (not answering, as it may not), being read, read.
+    /// One searched whose letter is no longer seen (its server gone, its thread held) is still told as on no disk.
+    #[test]
+    fn drives_on_no_disk_are_offered_and_told_how_far_they_are_read() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let sized = |root: &str| {
+            asked.borrow_mut().push(root.to_string());
+            (1 << 40, 1 << 39)
+        };
+        let drives = offered(
+            vec![standing("C:\\", Backing::Disk, true, 900_000, false), standing("W:\\", Backing::Network, true, 12, false), standing("Y:\\", Backing::Unknown, false, 48_213, true)],
+            &[
+                seen("C:\\", Backing::Disk, true, false),
+                seen("D:\\", Backing::Unknown, false, false),
+                seen("E:\\", Backing::Disk, true, false),
+                seen("X:\\", Backing::Network, true, true),
+                seen("Y:\\", Backing::Unknown, true, false),
+            ],
+            sized,
+        );
+        let told: Vec<(&str, Backing, Read, u64)> = drives.iter().map(|drive| (drive.root.as_str(), drive.backing, drive.read, drive.total)).collect();
+        assert_eq!(
+            told,
+            vec![
+                ("C:\\", Backing::Disk, Read::Whole, 1 << 40),
+                ("D:\\", Backing::Unknown, Read::Not, 0),
+                ("W:\\", Backing::Network, Read::Whole, 1 << 40),
+                ("X:\\", Backing::Network, Read::Reading { found: 0, stalled: true }, 0),
+                ("Y:\\", Backing::Unknown, Read::Reading { found: 48_213, stalled: true }, 1 << 40),
+            ]
+        );
+        // (A drive on a disk not searched, its volume not opened, is not offered: as before.)
+        assert_eq!(*asked.borrow(), vec!["C:\\".to_string(), "W:\\".to_string(), "Y:\\".to_string()]);
+        assert!(!drives[0].added() && drives[1].added() && drives[2].added() && drives[4].added());
     }
 }

@@ -4,6 +4,10 @@
 //! into a receiving as any device's (see `Receiver::offered_by_page`). What this PC sends it waits for it to fetch,
 //! piece by piece, while it is open (see `Pages::offer`). The receiver keeps which pages are open and what they are
 //! offered (see `Receiver::pages`).
+//!
+//! A paired phone's app takes what this PC sends it so too, where this PC does not reach it (it is on a network that
+//! reaches this PC but cannot be reached from it, as behind a campus's NAT): held for it, it asks for it over the
+//! phone channel as it receives (see `Pages::hold`, `Pages::waited_for`).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -23,6 +27,12 @@ pub const PIECE: usize = 512 << 10;
 const OPEN_FOR: Duration = Duration::from_secs(8);
 /// What this PC offers a page is given up where the page fetches nothing of it for this long.
 const WAITS: Duration = Duration::from_secs(120);
+/// What this PC holds for a paired phone's app waits this long for the app to begin fetching it (it is opened, or
+/// receives in the background): given up where it does not. Once begun, as a page's.
+pub const HELD_FOR: Duration = Duration::from_secs(10 * 60);
+/// How long what a phone is offered may be listed (see `listing`): it is told in one answer, which the app reads so
+/// much of at most (its `MOST_HELD`, sealed and in hex). A sending listed longer is not offered.
+pub const LISTED_MOST: usize = 1 << 20;
 
 /// The fingerprint a page is known by among the devices sent to (it has no certificate): its phone's id, after `web:`.
 pub fn fingerprint(phone: &str) -> String {
@@ -56,6 +66,8 @@ struct Open {
 pub struct Pages {
     open: Mutex<HashMap<String, Open>>,
     offered: Mutex<HashMap<String, Offer>>,
+    /// Told as anything is offered or given up (what the apps waiting for what is held for them wait on).
+    changed: Condvar,
     answered: Mutex<HashMap<(String, String), Answered>>,
     settled: Condvar,
     withdrawn: Mutex<HashMap<(String, String), Instant>>,
@@ -250,7 +262,8 @@ struct Sent {
 
 /// What this PC sends a page, waiting for the page to fetch it and say it has it all: the sending's number, what it
 /// sends, how much of each the page has fetched, the sending as Glance may cancel it, whom to tell how it goes, when
-/// the page last fetched any of it (or it was offered), and when it was last told how far it is.
+/// the page last fetched any of it (or it was offered), when it was last told how far it is, and how long it waits
+/// for the first of it to be fetched (`WAITS`, or `HELD_FOR` for an app's).
 struct Offer {
     job: u64,
     sent: Vec<Sent>,
@@ -259,11 +272,21 @@ struct Offer {
     told: Arc<dyn Told>,
     moved: Instant,
     progress: Instant,
+    begun: bool,
+    waits: Duration,
 }
 
 impl Offer {
     fn tell(&self, state: State) {
         self.told.tell(Event::Sending { job: self.job, state });
+    }
+
+    /// How it is told to the phone (see `Pages::offered_to`).
+    fn listing(&self) -> Value {
+        json!({
+            "job": self.job,
+            "files": self.sent.iter().enumerate().map(|(at, sent)| json!({ "id": at, "name": sent.name, "size": sent.size, "type": sent.kind, "words": sent.words.is_some() })).collect::<Vec<_>>(),
+        })
     }
 
     fn fetched_all(&self) -> bool {
@@ -273,6 +296,11 @@ impl Offer {
     fn of(&self) -> u64 {
         self.sent.iter().map(|sent| sent.size).sum()
     }
+
+    /// Whether it waited too long for its phone to fetch it (see `Pages::expire`).
+    fn waited_out(&self) -> bool {
+        self.moved.elapsed() > if self.begun { WAITS } else { self.waits }
+    }
 }
 
 impl Pages {
@@ -280,11 +308,24 @@ impl Pages {
     /// `Sent` once it says it has all, see `done`). The page not open, or offered another meanwhile, it fails or is busy
     /// at once.
     pub fn offer(&self, phone: &str, job: u64, files: &[Outgoing], going: Arc<Job>, told: Arc<dyn Told>) {
-        let tell = |state: State| told.tell(Event::Sending { job, state });
         if self.open.lock().unwrap().get(phone).is_none_or(|page| page.seen.elapsed() >= OPEN_FOR) {
-            tell(State::Failed { why: "the page is not open".into() });
+            told.tell(Event::Sending { job, state: State::Failed { why: "the page is not open".into() } });
             return;
         }
+        self.put(phone, job, files, going, told, WAITS, State::Waiting);
+    }
+
+    /// `files` held for the app of the paired phone `phone` to take as sending `job`, where this PC did not reach it:
+    /// told so (`Held`), and fetched as a page fetches what it is offered (see `offer`), as the app asks for it (see
+    /// `waited_for`). Not begun within `HELD_FOR`, it fails. Held another meanwhile, it is busy at once.
+    pub fn hold(&self, phone: &str, job: u64, files: &[Outgoing], going: Arc<Job>, told: Arc<dyn Told>) {
+        self.put(phone, job, files, going, told, HELD_FOR, State::Held);
+    }
+
+    /// `files` offered to `phone`'s page or app as sending `job` (see `offer`, `hold`), its first fetched within
+    /// `waits`: told so as `first`.
+    fn put(&self, phone: &str, job: u64, files: &[Outgoing], going: Arc<Job>, told: Arc<dyn Told>, waits: Duration, first: State) {
+        let tell = |state: State| told.tell(Event::Sending { job, state });
         let mut sent = Vec::new();
         for file in files {
             match file {
@@ -298,32 +339,64 @@ impl Pages {
                 Outgoing::Words { words, name } => sent.push(Sent { path: None, words: Some(words.clone()), name: name.clone(), size: words.len() as u64, kind: "text/plain" }),
             }
         }
+        let fetched = vec![0; sent.len()];
+        let offer = Offer { job, sent, fetched, going, told: told.clone(), moved: Instant::now(), progress: Instant::now(), begun: false, waits };
+        if offer.listing().to_string().len() > LISTED_MOST {
+            tell(State::Failed { why: "too many things to list for a phone at once".into() });
+            return;
+        }
         let mut offered = self.offered.lock().unwrap();
         if offered.contains_key(phone) {
             tell(State::Busy);
             return;
         }
         self.outcomes.lock().unwrap().remove(&(phone.to_string(), job));
-        let fetched = vec![0; sent.len()];
-        crate::journal::note(format!("nearby: {} things offered to the page of {phone}", sent.len()));
-        offered.insert(phone.to_string(), Offer { job, sent, fetched, going, told: told.clone(), moved: Instant::now(), progress: Instant::now() });
-        tell(State::Waiting);
+        crate::journal::note(format!("nearby: {} things offered to the {} of {phone}", offer.sent.len(), if first == State::Held { "app" } else { "page" }));
+        offered.insert(phone.to_string(), offer);
+        self.changed.notify_all();
+        tell(first);
     }
 
     /// What the page of `phone` is offered, as it is told with how this PC is: the sending's number and each thing's id,
     /// name, size and type, and whether it is words (fetched as a file is, and shown). None where nothing is (one
     /// cancelled is given up here and then).
     pub fn offered_to(&self, phone: &str) -> Option<Value> {
+        self.listed(&mut self.offered.lock().unwrap(), phone)
+    }
+
+    /// What is held for the app of `phone` (or offered to its page), as `offered_to` tells it: waited for up to `most`
+    /// where there is none yet (the app asks again as it is answered, so that it hears of what is held at once).
+    pub fn waited_for(&self, phone: &str, most: Duration) -> Option<Value> {
+        let until = Instant::now() + most;
         let mut offered = self.offered.lock().unwrap();
+        loop {
+            if let Some(offer) = self.listed(&mut offered, phone) {
+                return Some(offer);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            offered = self.changed.wait_timeout(offered, left).unwrap().0;
+        }
+    }
+
+    /// What `phone` is offered, of `offered` (see `offered_to`).
+    fn listed(&self, offered: &mut HashMap<String, Offer>, phone: &str) -> Option<Value> {
         let offer = offered.get(phone)?;
         if offer.going.cancelled() {
-            self.close(&mut offered, phone, State::Cancelled);
+            self.close(offered, phone, State::Cancelled);
             return None;
         }
-        Some(json!({
-            "job": offer.job,
-            "files": offer.sent.iter().enumerate().map(|(at, sent)| json!({ "id": at, "name": sent.name, "size": sent.size, "type": sent.kind, "words": sent.words.is_some() })).collect::<Vec<_>>(),
-        }))
+        Some(offer.listing())
+    }
+
+    /// Sending `job`, where it is offered to a page or held for an app, cancelled by Glance: given up now (told so).
+    pub fn cancel(&self, job: u64) {
+        let mut offered = self.offered.lock().unwrap();
+        if let Some(phone) = offered.iter().find(|(_, offer)| offer.job == job).map(|(phone, _)| phone.clone()) {
+            self.close(&mut offered, &phone, State::Cancelled);
+        }
     }
 
     /// The page of `phone` has all of sending `job`: it is sent, unless it was cancelled meanwhile. (Told again, its
@@ -351,6 +424,7 @@ impl Pages {
     fn close(&self, offered: &mut HashMap<String, Offer>, phone: &str, state: State) {
         let offer = offered.remove(phone).expect("offered");
         self.outcomes.lock().unwrap().insert((phone.to_string(), offer.job), (state == State::Sent, Instant::now()));
+        self.changed.notify_all();
         offer.tell(state);
     }
 
@@ -380,6 +454,7 @@ impl Pages {
         let end = from + wanted as u64;
         offer.fetched[at] = offer.fetched[at].max(end);
         offer.moved = Instant::now();
+        offer.begun = true;
         if offer.progress.elapsed() >= PROGRESS_EVERY {
             offer.progress = Instant::now();
             offer.tell(State::Sending { done: offer.fetched.iter().sum(), of: offer.of() });
@@ -395,17 +470,18 @@ impl Pages {
         }
     }
 
-    /// The sendings to pages given up: cancelled (told so), or not fetched from for `WAITS` (failed: the page was
-    /// closed, or its user did not take them). And what pages' requests sent again are answered by, after as long.
+    /// The sendings to pages and apps given up: cancelled (told so), or not fetched from for `WAITS` (failed: the page
+    /// was closed, or its user did not take them), an app's not begun within `HELD_FOR`. And what pages' requests sent
+    /// again are answered by, after as long.
     pub fn expire(&self) {
         self.answered.lock().unwrap().retain(|_, (answer, at)| answer.is_none() || at.elapsed() < WAITS);
         self.withdrawn.lock().unwrap().retain(|_, at| at.elapsed() < WAITS);
         self.finished.lock().unwrap().retain(|_, at| at.elapsed() < WAITS);
         self.outcomes.lock().unwrap().retain(|_, (_, at)| at.elapsed() < WAITS);
         let mut offered = self.offered.lock().unwrap();
-        let over: Vec<String> = offered.iter().filter(|(_, offer)| offer.going.cancelled() || offer.moved.elapsed() > WAITS).map(|(phone, _)| phone.clone()).collect();
+        let over: Vec<String> = offered.iter().filter(|(_, offer)| offer.going.cancelled() || offer.waited_out()).map(|(phone, _)| phone.clone()).collect();
         for phone in over {
-            let state = if offered[&phone].going.cancelled() { State::Cancelled } else { State::Failed { why: "the page did not take it".into() } };
+            let state = if offered[&phone].going.cancelled() { State::Cancelled } else { State::Failed { why: "the phone did not take it".into() } };
             self.close(&mut offered, &phone, state);
         }
     }

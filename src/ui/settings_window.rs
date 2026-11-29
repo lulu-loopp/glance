@@ -4083,6 +4083,12 @@ impl Ui {
         )
     }
 
+    /// Whether where what comes is kept may be opened: a folder chosen, or the station, where the workbench is somewhere
+    /// to be opened (see `Controller::opens_workbench`).
+    fn opens_kept(&self) -> bool {
+        self.settings.nearby_folder.is_some() || crate::app().controller.opens_workbench()
+    }
+
     /// The device trusted of that fingerprint, as nearby transfer was last said.
     fn trusted(&self, fingerprint: &str) -> Option<&crate::phone::Trusted> {
         self.nearby.as_ref()?.trusted.iter().find(|trusted| trusted.fingerprint == fingerprint)
@@ -4638,7 +4644,9 @@ impl Ui {
                         (said, name)
                     }
                 };
-                (p("保存位置", "Save to"), detail, vec![(p("打开", "Open"), Target::OpenStation, quiet(Button::Plain)), (chosen, Target::KeptIn, quiet(Button::Menu))])
+                // (Open: the folder chosen, or the workbench, where the station is, where it is somewhere to open.)
+                let open = self.opens_kept().then(|| (p("打开", "Open"), Target::OpenStation, quiet(Button::Plain)));
+                (p("保存位置", "Save to"), detail, open.into_iter().chain([(chosen, Target::KeptIn, quiet(Button::Menu))]).collect())
             }
             // A folder by its name, where it is under it (a drive's top, by itself).
             Row::RecentFolder(folder) => (
@@ -6732,11 +6740,15 @@ You can disconnect here at any time, and the original status line command will b
             | Target::SendAddressCancel => self.send_press(target),
             Target::KeptIn => self.open_kept_menu(),
             Target::ChoiceMenu(field) => self.open_choice_menu(field),
-            Target::OpenStation => {
-                let folder = self.settings.nearby_folder.clone().unwrap_or_else(|| crate::settings::local_dir().join(crate::station::folder::OWN));
-                let _ = std::fs::create_dir_all(&folder);
-                unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(folder.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
-            }
+            // The folder chosen, else the station: in the workbench, not its folder (Glance's own keeping, which holds
+            // what was copied too).
+            Target::OpenStation => match &self.settings.nearby_folder {
+                Some(folder) => {
+                    let _ = std::fs::create_dir_all(folder);
+                    unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(folder.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+                }
+                None => crate::app().controller.open_station(),
+            },
             // Slid by the pointer, stepped by the arrows; pressing alone does nothing more.
             Target::Grip(_) | Target::Slider(_) => {}
         }
@@ -6843,7 +6855,7 @@ You can disconnect here at any time, and the original status line command will b
                 Row::Found(fingerprint) if self.trusting.get(&fingerprint) == Some(&None) => vec![],
                 Row::Found(fingerprint) => vec![Target::TrustFound(fingerprint)],
                 Row::Manage(_) => vec![Target::Manage],
-                Row::NearbyFolder => vec![Target::KeptIn, Target::OpenStation],
+                Row::NearbyFolder => [Target::KeptIn].into_iter().chain(self.opens_kept().then_some(Target::OpenStation)).collect(),
                 Row::Group(_) => vec![],
                 Row::More(_) => vec![Target::More],
                 Row::Tabs => TABS.iter().map(|tab| Target::Tab(*tab)).collect(),
@@ -10110,6 +10122,75 @@ mod pictures {
         // Its dock, shaped as the dock is (however large the preview draws it), not its card.
         assert!((dock.w / dock.h - designed.0 / designed.1).abs() < 0.01, "dock {:?} designed {designed:?}", (dock.w, dock.h));
         assert!((card.w / card.h - designed.0 / designed.1).abs() > 0.1, "card {:?}", (card.w, card.h));
+    }
+
+    /// The disk organizer turned to a drive on no disk of this PC's (one mounted by a program of its own, one on the
+    /// network) not read, and one being read, and one not answering as it is: in both languages and both themes.
+    #[test]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn draws_drives_not_read() {
+        use crate::disk::act::{Drive, Read};
+        use crate::drives::Backing;
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        crate::pictured(info, Vec::new());
+        let gfx = gfx::held().unwrap();
+        let hwnd = make(gfx.clone(), None, None).unwrap();
+        let _gone = Gone(hwnd);
+        let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        let scale = with_ui(|ui| ui.scale).unwrap();
+        let drive = |root: &str, label: &str, backing: Backing, read: Read| Drive { root: root.into(), label: label.into(), total: if read == Read::Not { 0 } else { 1 << 40 }, free: if read == Read::Not { 0 } else { 640 << 30 }, backing, read };
+        let cases = [
+            ("unknown", Backing::Unknown, Read::Not, false),
+            ("network", Backing::Network, Read::Not, false),
+            ("reading", Backing::Unknown, Read::Reading { found: 48_213, stalled: false }, true),
+            ("stalled", Backing::Unknown, Read::Reading { found: 48_213, stalled: true }, true),
+        ];
+        for (w, h) in [MIN_SIZE, SIZE] {
+            unsafe {
+                let _ = SetWindowPos(hwnd, None, 0, 0, (w * scale) as i32, (h * scale) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            for (lang, dark) in [(Lang::Zh, false), (Lang::Zh, true), (Lang::En, false)] {
+                for (name, backing, read, listing) in cases {
+                    with_ui(|ui| {
+                        ui.lang = lang;
+                        ui.dark = dark;
+                        ui.palette = Palette::new(dark);
+                        ui.turn_to(Page::Disk);
+                        let drives = vec![
+                            drive("C:\\", "Windows", Backing::Disk, Read::Whole),
+                            drive("D:\\", if backing == Backing::Network { "lab-share" } else { "ECNU09" }, backing, read),
+                            drive("E:\\", "Data", Backing::Disk, Read::Whole),
+                        ];
+                        if let Some(disk) = ui.disk.as_mut() {
+                            disk.restyle(dark, lang);
+                            disk.pretend(drives, "D:\\", listing);
+                        }
+                    });
+                    for _ in 0..8 {
+                        with_ui(|ui| ui.draw(Instant::now()));
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                    let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
+                    let size = ((cw * scale).round() as u32, (ch * scale).round() as u32);
+                    let pixels = gfx
+                        .draw_offscreen(size, scale, |frame| {
+                            with_ui(|ui| {
+                                fill(frame, ui.palette.window, 0.0, 0.0, cw, ch, 0.0);
+                                ui.paint(frame, Instant::now())
+                            });
+                        })
+                        .unwrap();
+                    let theme = if dark { "dark" } else { "light" };
+                    let lang = if lang == Lang::Zh { "zh" } else { "en" };
+                    crate::studio::save_png(&out.join(format!("disk-{name}-{lang}-{theme}-{}.png", w as u32)), size.0, size.1, &pixels).unwrap();
+                }
+            }
+        }
     }
 
     #[test]

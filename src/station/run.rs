@@ -1112,12 +1112,12 @@ impl Station {
         }
     }
 
-    /// What is `given` sent to the device nearby of `key` (see `send::key_of`), where it is found: its own files held
+    /// What is `given` sent to the device nearby of `key` (see `send::key_of`), where it may be: its own files held
     /// till the sending is over (see `Ask::Sent`), the strip showing how it goes (see `send::sent_from_menu`), its files
     /// told apart on a thread of their own. Nothing where something of it may not leave this PC, or nothing of it is
     /// there.
     fn send_to(&mut self, given: Vec<Given>, key: u64) {
-        let Some(to) = crate::nearby::targets_now().into_iter().find(|target| target.found && super::send::key_of(&target.fingerprint) == key).map(|target| target.fingerprint) else { return };
+        let Some(to) = crate::nearby::targets_now().into_iter().find(|target| target.reachable() && super::send::key_of(&target.fingerprint) == key).map(|target| target.fingerprint) else { return };
         let leaving: Vec<Leaving> = given.into_iter().filter_map(|given| self.leaving(given)).collect();
         let held: Vec<String> = leaving.iter().flat_map(|one| one.held.iter().cloned()).collect();
         if leaving.is_empty() || leaving.iter().any(|one| one.stays_here) {

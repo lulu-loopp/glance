@@ -15,6 +15,7 @@ use crate::search::index::{flag, Entry, Index, NONE, ROOT};
 
 pub mod act;
 pub mod map;
+pub mod space;
 
 /// A map and a set hashed as `Quick` hashes: what a drive's every folder and file is looked up in as it is surveyed
 /// and listed (by its place, its extension).

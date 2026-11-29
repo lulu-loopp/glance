@@ -491,7 +491,8 @@ pub fn menu_row_again() -> Option<(Vec<Item<'static>>, Vec<u64>)> {
 
 /// The rows of `targets` in a menu's "发送到", and their keys: each with its kind's mark, its name and, under it, what it
 /// is (a paired phone, Glance's or LocalSend's, its model); one being sent to (`busy`, by lowercase fingerprints), or
-/// not reached (a phone not receiving, a device added by its address not answering), dimmed, saying so. None yet: a dimmed row saying they are looked for.
+/// not reachable (a device added by its address not answering: see `Target::reachable`), dimmed, saying so. None yet:
+/// a dimmed row saying they are looked for.
 fn device_rows(targets: &[Target], busy: &[String], lang: Lang) -> (Vec<Item<'static>>, Vec<u64>) {
     if targets.is_empty() {
         let mut looking = Item::new(lang.pick("正在查找附近的设备", "Looking for nearby devices"), Some(Mark::Icon(Icon::Search)), false, false);
@@ -506,10 +507,8 @@ fn device_rows(targets: &[Target], busy: &[String], lang: Lang) -> (Vec<Item<'st
             let maker = if target.glance { "Glance" } else { "LocalSend" };
             let (detail, dimmed) = if busy.contains(&target.fingerprint.to_ascii_lowercase()) {
                 (lang.pick("正在发送", "Sending").to_string(), true)
-            } else if !target.found && target.added.is_some() {
+            } else if !target.reachable() {
                 (lang.pick("未连接", "Not connected").to_string(), true)
-            } else if !target.found {
-                (lang.pick("未开启接收", "Not receiving").to_string(), true)
             } else if target.paired {
                 (lang.pick("已配对的手机", "Paired phone").to_string(), false)
             } else {
@@ -784,7 +783,7 @@ mod tests {
         let said: Vec<(String, String, bool)> = rows.iter().map(|row| (row.label.to_string(), row.detail.as_deref().unwrap_or_default().to_string(), row.dimmed)).collect();
         assert_eq!(
             said,
-            [("Fold".into(), "已配对的手机".into(), false), ("Pixel".into(), "未开启接收".into(), true), ("Study".into(), "正在发送".into(), true), ("未命名的设备".into(), "LocalSend".into(), false)]
+            [("Fold".into(), "已配对的手机".into(), false), ("Pixel".into(), "已配对的手机".into(), false), ("Study".into(), "正在发送".into(), true), ("未命名的设备".into(), "LocalSend".into(), false)]
         );
         assert_eq!(keys, [key_of("aa"), key_of("bb"), key_of("cc"), key_of("dd")]);
         let (rows, keys) = device_rows(&targets[2..3], &[], Lang::Zh);

@@ -855,6 +855,29 @@ impl Gfx {
         (shown, height)
     }
 
+    /// `text` laid out in lines `width` wide (see `wrapped`), each line's words (the space it ends in left out), as the
+    /// text services break it.
+    pub fn wrapped_lines(&self, text: &str, font: Font, width: f32) -> Vec<String> {
+        let layout = self.wrapped(text, font, width);
+        let mut count = 0;
+        let _ = unsafe { layout.GetLineMetrics(None, &mut count) };
+        let mut lines = vec![DWRITE_LINE_METRICS::default(); count as usize];
+        if unsafe { layout.GetLineMetrics(Some(&mut lines), &mut count) }.is_err() {
+            return vec![text.to_string()];
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut at = 0usize;
+        lines
+            .iter()
+            .map(|line| {
+                let end = (at + line.length as usize).min(units.len());
+                let words = String::from_utf16_lossy(&units[at..end - (line.newlineLength as usize).min(end - at)]).trim_end().to_string();
+                at = end;
+                words
+            })
+            .collect()
+    }
+
     /// How tall `text` is laid out in lines `width` wide.
     pub fn wrapped_height(&self, text: &str, font: Font, width: f32) -> f32 {
         let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -4040,7 +4063,7 @@ mod tests {
     #[test]
     fn words_drawn_are_counted_as_the_frame_is_painted() {
         let _device = crate::ui::gfx::held().unwrap();
-        use super::{spent, spent_since, Canvas, Spend};
+        use super::{spent, spent_since, Spend};
         let gfx = super::Gfx::new().expect("graphics");
         let font = super::Font { size: 12.0, ..crate::ui::theme::Theme::new(crate::ui::theme::Skin::Paper, false).body };
         let counted = |words: &str| {

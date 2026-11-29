@@ -317,7 +317,8 @@ fn a_device_registering_is_known_and_answered() {
     assert_eq!(other.alias, "Glance PC");
 }
 
-/// A sender talks only to the receiver of the fingerprint it was told: another certificate is not talked to.
+/// A sender talks only to the receiver of the fingerprint it was told: another certificate is not talked to, and the
+/// device is not reached there (it may be sent to another way: nothing is told of how the sending ended).
 #[test]
 fn a_receiver_of_another_certificate_is_not_sent_to() {
     let both = both("pinned", Some(Answer { take: true, trust: false }), Kept::default());
@@ -325,10 +326,46 @@ fn a_receiver_of_another_certificate_is_not_sent_to() {
     device.fingerprint = "00".repeat(32);
     let states = Arc::new(Heard::default());
     let told: Arc<dyn Told> = states.clone();
-    send::send(&both.sender, &both.me, &device, &files("pinned", &[("a.jpg", b"x")]), 1, &told, &send::Job::default());
-    let last = states.events.lock().unwrap().last().cloned();
-    assert!(matches!(last, Some(Event::Sending { state: send::State::Failed { .. }, .. })), "{last:?}");
+    assert!(!send::send(&both.sender, &both.me, &device, &files("pinned", &[("a.jpg", b"x")]), 1, &told, &send::Job::default()));
+    let told_states: Vec<Event> = states.events.lock().unwrap().clone();
+    assert!(matches!(told_states.as_slice(), [Event::Sending { state: send::State::Waiting, .. }]), "{told_states:?}");
     assert!(both.heard.asked.lock().unwrap().is_empty());
+}
+
+/// A device where nothing answers is not reached: nothing is told of how the sending ended (it may go another way). One
+/// reached that turns it down has it ended so.
+#[test]
+fn a_device_not_answering_is_not_reached() {
+    let both = both("unreached", Some(Answer { take: false, trust: false }), Kept { on: true, ..Kept::default() });
+    let mut away = both.device.clone();
+    // (A port where nothing listens: one taken and let go.)
+    away.port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let states = Arc::new(Heard::default());
+    let told: Arc<dyn Told> = states.clone();
+    assert!(!send::send(&both.sender, &both.me, &away, &files("unreached", &[("a.jpg", b"x")]), 1, &told, &send::Job::default()));
+    assert!(states.events.lock().unwrap().iter().all(|event| matches!(event, Event::Sending { state: send::State::Waiting, .. })));
+    assert!(send::send(&both.sender, &both.me, &both.device, &files("unreached", &[("a.jpg", b"x")]), 2, &told, &send::Job::default()));
+    let last = states.events.lock().unwrap().last().cloned();
+    assert!(matches!(last, Some(Event::Sending { job: 2, state: send::State::Refused })), "{last:?}");
+}
+
+/// A device that takes the connection and says nothing over TLS is not reached, and soon: its handshake is given as
+/// long as reaching it, not the time a device's user has to answer (nor may the sending be cancelled meanwhile).
+#[test]
+fn a_device_silent_on_its_handshake_is_not_reached() {
+    let both = both("silent", None, Kept { on: true, ..Kept::default() });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut silent = both.device.clone();
+    silent.port = listener.local_addr().unwrap().port();
+    // (The connection taken and held, nothing said on it.)
+    let held = std::thread::spawn(move || listener.accept().map(|(stream, _)| stream));
+    let states = Arc::new(Heard::default());
+    let told: Arc<dyn Told> = states.clone();
+    let began = std::time::Instant::now();
+    assert!(!send::send(&both.sender, &both.me, &silent, &files("silent", &[("a.jpg", b"x")]), 1, &told, &send::Job::default()));
+    assert!(began.elapsed() < std::time::Duration::from_secs(10), "{:?}", began.elapsed());
+    assert!(states.events.lock().unwrap().iter().all(|event| matches!(event, Event::Sending { state: send::State::Waiting, .. })));
+    drop(held.join());
 }
 
 /// A device found is trusted only once it proves the certificate it announced: reached pinned to it, it says who it
