@@ -10601,12 +10601,36 @@ mod pictures {
         let info = crate::metrics::Sampler::new().info.clone();
         crate::pictured(info, Vec::new());
         for lang in [Lang::Zh, Lang::En] {
-            disk_pictures(lang);
+            disk_pictures(lang, Pictures::Post);
         }
     }
 
-    /// `disk_post`'s pictures in `lang`.
-    fn disk_pictures(lang: Lang) {
+    /// Pictures of the disk organizer as the website's desk plays it, into `target/studio/desk-disk` (Chinese) and
+    /// `target/studio/desk-disk-en` (English), dark: the drive, a folder's block pointed at and pressed, the large old
+    /// files asked for, and three of them queued by their rows' buttons, one by one.
+    #[test]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn disk_desk() {
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        crate::pictured(info, Vec::new());
+        for lang in [Lang::Zh, Lang::En] {
+            disk_pictures(lang, Pictures::Desk);
+        }
+    }
+
+    /// Which pictures `disk_pictures` makes: a post's (each part of the page, dark and light) or the desk's.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Pictures {
+        Post,
+        Desk,
+    }
+
+    /// `disk_post`'s or `disk_desk`'s pictures in `lang`.
+    fn disk_pictures(lang: Lang, pictures: Pictures) {
         let (index, places, used) = made_up_drive(crate::disk::now(), lang);
         const DRIVE: u64 = 1_000_202_039_296;
         crate::search::pretend_drives(Some(vec![("C:\\".into(), index)]));
@@ -10614,7 +10638,8 @@ mod pictures {
         crate::disk::act::pretend(vec![("C:\\".into(), "Windows".into(), DRIVE, DRIVE - used)]);
         let gfx = gfx::held().unwrap();
         let hwnd = make(gfx.clone(), None, None).unwrap();
-        let out = std::path::PathBuf::from(format!("{}/target/studio/xhs-disk{}", env!("CARGO_MANIFEST_DIR"), if matches!(lang, Lang::Zh) { "" } else { "-en" }));
+        let folder_name = if pictures == Pictures::Post { "xhs-disk" } else { "desk-disk" };
+        let out = std::path::PathBuf::from(format!("{}/target/studio/{folder_name}{}", env!("CARGO_MANIFEST_DIR"), if matches!(lang, Lang::Zh) { "" } else { "-en" }));
         std::fs::create_dir_all(&out).unwrap();
         // (The window 1180 by 760 DIPs at its screen's scale, pictured at three times its size: parts of it are cut out
         // and shown large.)
@@ -10707,7 +10732,23 @@ mod pictures {
             });
             settle();
         };
-        let stage: Vec<(&str, Box<dyn Fn()>)> = vec![
+        // The desk's: each picture what shows once the pointer has done what is said, where the desk's pointer does it
+        // (DIPs in the window). The rows' queue buttons are at their right ends, in the middle of each row.
+        let desk: Vec<(&str, Box<dyn Fn()>)> = vec![
+            ("drive", Box::new(|| {})),
+            ("hover-block", Box::new(|| hover(300.0, 330.0))),
+            ("folder", Box::new(|| click(300.0, 330.0))),
+            ("hover-preset", Box::new(|| hover(1068.0, 151.0))),
+            ("preset", Box::new(|| click(1068.0, 151.0))),
+            ("hover-1", Box::new(|| hover(1000.0, 274.0))),
+            ("add-1", Box::new(|| click(1103.0, 274.0))),
+            ("hover-2", Box::new(|| hover(1000.0, 318.0))),
+            ("add-2", Box::new(|| click(1103.0, 318.0))),
+            ("hover-4", Box::new(|| hover(1000.0, 406.0))),
+            ("add-4", Box::new(|| click(1103.0, 406.0))),
+            ("away", Box::new(|| away())),
+        ];
+        let post: Vec<(&str, Box<dyn Fn()>)> = vec![
             ("drive", Box::new(|| {})),
             ("hover-block", Box::new(|| hover(300.0, 330.0))),
             ("hover-row", Box::new(|| hover(990.0, 273.0))),
@@ -10750,7 +10791,11 @@ mod pictures {
                 }),
             ),
         ];
-        for (theme, name) in [(ThemePref::Dark, "dark"), (ThemePref::Light, "light")] {
+        let (stage, themes) = match pictures {
+            Pictures::Post => (post, &[(ThemePref::Dark, "dark"), (ThemePref::Light, "light")][..]),
+            Pictures::Desk => (desk, &[(ThemePref::Dark, "dark")][..]),
+        };
+        for &(theme, name) in themes {
             with_ui(|ui| {
                 ui.prefs.theme = theme;
                 ui.prefs.language = if matches!(lang, Lang::Zh) { LanguagePref::Zh } else { LanguagePref::En };

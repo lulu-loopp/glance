@@ -152,6 +152,10 @@ struct Shot {
 struct AiShot {
     sources: Vec<String>,
     sizes: Vec<(f32, f32)>,
+    /// The widget and its shadow alone, the desktop round it left clear (its glass still sees the desktop behind it):
+    /// to be laid over the same desktop elsewhere, as the website's desk lays it.
+    #[serde(default)]
+    clear: bool,
 }
 
 /// A device on the station's strip of devices nearby: what it calls itself, its kind (as LocalSend names kinds:
@@ -861,9 +865,11 @@ fn film_ai(gfx: &Gfx, script: &Script, shot: &Shot, ai: &AiShot, info: &StaticIn
         let pixels = gfx
             .draw_offscreen((fw, fh), px, |frame| {
                 let Ok(bitmap) = desktop.bitmap(&frame.dc, px) else { return };
-                frame.place(Matrix3x2::translation(AI_ROOM - at.0, AI_ROOM - at.1));
-                unsafe { frame.dc.DrawBitmap(&bitmap, None, 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
-                frame.origin(0.0, 0.0);
+                if !ai.clear {
+                    frame.place(Matrix3x2::translation(AI_ROOM - at.0, AI_ROOM - at.1));
+                    unsafe { frame.dc.DrawBitmap(&bitmap, None, 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
+                    frame.origin(0.0, 0.0);
+                }
                 let backdrop = Some((&bitmap, Vector2 { X: at.0, Y: at.1 }, desktop.digest, px));
                 let picture = render::Picture { scene: &scene, lanes: &lanes, layout: &layout, small: None, size, at: (0.0, 0.0), edge: None, backdrop, frost, rough: false };
                 let _ = layers.draw(frame, &picture, Matrix3x2::translation(AI_ROOM, AI_ROOM), px);
