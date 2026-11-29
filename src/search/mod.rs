@@ -36,18 +36,24 @@ pub use query::{Hit, Only, Order, Query, Sort};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Once, RwLock};
+use std::sync::{mpsc, Arc, LazyLock, Mutex, Once, RwLock};
 use std::time::{Duration, Instant};
 use windows::core::HSTRING;
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 
-/// GetDriveTypeW's removable and fixed drives (others, the network's and CDs, are not searched).
+/// GetDriveTypeW's removable, fixed and network drives (CDs are not looked at). Of these, only a drive that lies on a
+/// disk is searched unless asked (see `searched`).
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
 
 /// How often the drives there are looked at again, the journal read (or what was told of a drive with none), and an
 /// index kept that changed.
 const DRIVES_EVERY: Duration = Duration::from_secs(5);
+/// How long the drives there are first looked at, at most, before search is told they were (one slow to answer comes
+/// as it does), and how often they are looked at meanwhile.
+const FIRST_LOOK: Duration = Duration::from_secs(10);
+const FIRST_LOOK_EVERY: Duration = Duration::from_millis(100);
 const JOURNAL_EVERY: Duration = Duration::from_secs(1);
 const KEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How much of a journal's records is read at once (the rest at the next turn, a second after).
@@ -57,6 +63,8 @@ const HELD_MOST: usize = 16 << 20;
 /// How long an index not kept (the disk full, or failing) waits to be tried again: twice as long after each time it
 /// fails, up to `KEEP_EVERY`.
 const KEEP_RETRY: Duration = Duration::from_secs(60);
+/// How long a drive being listed finds nothing before it is told as not answering (see `Standing::stalled`).
+const NOT_ANSWERING: Duration = Duration::from_secs(30);
 /// The shortest round of a drive's listing whole (see `sweep`).
 const ROUND_LEAST: Duration = Duration::from_secs(30);
 /// How long Glance quitting waits for the indexes to be kept.
@@ -202,30 +210,48 @@ pub fn rooted(path: &Path) -> Option<(String, PathBuf)> {
     (parts.next() == Some(Component::RootDir)).then(|| (format!("{}:\\", letter.to_ascii_uppercase() as char), parts.as_path().to_path_buf()))
 }
 
-/// Whether `path` is on a drive whose names are found, by its letter (the network not asked).
+/// Whether `path` is on a drive whose names are found, by its letter (nothing of the drive asked: a server that does
+/// not answer is waited for a long while): one fixed in this PC or that can be taken out, not looked at yet or
+/// searched.
 pub fn local(path: &Path) -> bool {
-    rooted(path).is_some_and(|(root, _)| found_on(&root))
+    rooted(path).is_some_and(|(root, _)| {
+        matches!(unsafe { GetDriveTypeW(&HSTRING::from(&root)) }, DRIVE_FIXED | DRIVE_REMOVABLE)
+            && SEATS.lock().unwrap().get(&root).is_none_or(|seat| !seat.decided.load(Ordering::Relaxed) || seat.searched.load(Ordering::Relaxed))
+    })
 }
 
-/// Whether the names on the drive at `root` are found: one fixed in this PC, or one that can be taken out.
+/// Whether the drive at `root` is looked at (see `drives`): one fixed in this PC, one that can be taken out, or one on
+/// the network.
 fn found_on(root: &str) -> bool {
-    matches!(unsafe { GetDriveTypeW(&HSTRING::from(root)) }, DRIVE_FIXED | DRIVE_REMOVABLE)
+    matches!(unsafe { GetDriveTypeW(&HSTRING::from(root)) }, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_REMOTE)
+}
+
+/// Whether a drive at `letter` with `label`, lying on what `backing` tells, is searched: one on a disk, else as asked
+/// (see `settings::AddedDrive`).
+fn searched(letter: char, label: &str, backing: crate::drives::Backing) -> bool {
+    backing == crate::drives::Backing::Disk || crate::app().settings.lock().unwrap().search_added_drives.iter().any(|added| added.letter == letter && added.label == label)
 }
 
 fn held_at(path: &Path, most: usize) -> Holds {
     let Some((root, rest)) = rooted(path) else { return Holds::Nowhere };
-    let volume = {
-        let volumes = VOLUMES.lock().unwrap();
-        if volumes.is_empty() {
-            return Holds::Listing;
-        }
-        volumes.iter().find(|volume| volume.drive.path == root).cloned()
-    };
-    let Some(volume) = volume else { return Holds::Nowhere };
+    let volume = VOLUMES.lock().unwrap().iter().find(|volume| volume.drive.path == root).cloned();
+    let Some(volume) = volume else { return if looking(&root) { Holds::Listing } else { Holds::Nowhere } };
     if !volume.ready.load(Ordering::Relaxed) {
         return Holds::Listing;
     }
     held_on(&volume, &rest, most)
+}
+
+/// Whether the file or folder at `path` is there, as its drive's index tells it (nothing of the drive asked, so that a
+/// window may ask, however slow the drive is to answer): none where its drive is not listed whole, or not searched.
+pub fn there(path: &Path) -> Option<bool> {
+    let (root, rest) = rooted(path)?;
+    let volume = VOLUMES.lock().unwrap().iter().find(|volume| volume.drive.path == root).cloned()?;
+    if !volume.ready.load(Ordering::Relaxed) {
+        return None;
+    }
+    let index = volume.index.read().unwrap();
+    Some(index.found_at(&rest).is_some())
 }
 
 /// What the folder at `rest` of `volume` holds, and told from then on whether it changed.
@@ -274,15 +300,10 @@ pub enum Since {
 /// anew, which `Reading::Read` tells the number of (see `read_since`). `read` is told how it is against when it was
 /// read as `since` tells (anew, with none), as it is held.
 pub fn read_drive<R>(root: &str, since: Option<(u64, &Watch)>, read: impl FnOnce(&Index, Since) -> R) -> Reading<R> {
-    let volume = {
-        let volumes = VOLUMES.lock().unwrap();
-        if volumes.is_empty() {
-            return Reading::Listing;
-        }
-        volumes.iter().find(|volume| volume.drive.path.eq_ignore_ascii_case(root)).cloned()
-    };
+    let volume = VOLUMES.lock().unwrap().iter().find(|volume| volume.drive.path.eq_ignore_ascii_case(root)).cloned();
     match volume {
         Some(volume) => read_volume(&volume, since, read),
+        None if looking(&root.to_ascii_uppercase()) => Reading::Listing,
         None => Reading::Nowhere,
     }
 }
@@ -332,9 +353,15 @@ pub fn changed(watch: &Watch) -> bool {
 #[derive(Clone, Debug)]
 pub struct Standing {
     pub root: String,
-    /// Whether it is listed whole (else names are still being found).
+    /// Its label (see `Drive::label`).
+    pub label: String,
+    /// Whether it is listed whole (else names are still being found), and how many were found as it was listed.
     pub ready: bool,
     pub names: usize,
+    pub found: u64,
+    /// Whether, listed still, it found nothing for `NOT_ANSWERING` (a drive whose server does not answer, as it may
+    /// later).
+    pub stalled: bool,
     /// Whether its index holds its names as they are now, or as they were as Glance last ran (read as kept, what
     /// changed since not found yet).
     pub current: bool,
@@ -391,8 +418,11 @@ pub fn asked() {
     start();
 }
 
-/// The drives there are, looked at now and then: a drive come is searched, one gone is not any more.
+/// The drives there are, looked at now and then: each by a thread of its own (see `seat`), so that a drive slow to
+/// answer (a server on the network that does not) holds none of the others, nor this one, which only sees which
+/// letters there are.
 fn drives() {
+    let begun = Instant::now();
     loop {
         let present = unsafe { GetLogicalDrives() };
         let roots: Vec<String> = (0..26u8)
@@ -400,43 +430,130 @@ fn drives() {
             .map(|bit| format!("{}:\\", (b'A' + bit) as char))
             .filter(|root| found_on(root))
             .collect();
-        // Each drive asked without the list held (this thread alone changes it): a drive slow to answer holds none
-        // searching meanwhile.
-        let followed = VOLUMES.lock().unwrap().clone();
-        let staying: Vec<Arc<Volume>> = followed
-            .into_iter()
-            .filter(|volume| {
-                // (One let go of as Windows asked to take it out is not opened again while it is there: the asking
-                // failed, it is followed anew, and taken out, it is forgotten, to be followed anew as it comes back.)
-                let there = if volume.drive.left() {
-                    !volume.drive.stays() && !volume.drive.removed() && roots.contains(&volume.drive.path)
-                } else {
-                    // (Asked through the root it holds, not opened anew: what letting it go closes is all it holds.)
-                    roots.contains(&volume.drive.path) && volume.drive.with_root(drive::serial) == Some(Some(volume.drive.serial))
-                };
-                if !there {
-                    volume.gone.store(true, Ordering::Relaxed);
+        let all_decided = {
+            let mut seats = SEATS.lock().unwrap();
+            for seat in seats.values() {
+                seat.there.store(roots.contains(&seat.root), Ordering::Relaxed);
+            }
+            for root in &roots {
+                if !seats.contains_key(root) {
+                    let seat = Arc::new(Seat { root: root.clone(), there: AtomicBool::new(true), decided: AtomicBool::new(false), searched: AtomicBool::new(false), backing: Mutex::new(None), label: Mutex::new(String::new()) });
+                    let started = std::thread::Builder::new().name(format!("glance: search drive {}", &root[..1])).spawn({
+                        let seat = seat.clone();
+                        move || sit(&seat)
+                    });
+                    if started.is_ok() {
+                        seats.insert(root.clone(), seat);
+                    }
                 }
-                there
-            })
-            .collect();
-        let mut come = Vec::new();
-        for root in roots {
-            if staying.iter().any(|volume| volume.drive.path == root) {
-                continue;
             }
-            let Ok(mut drive) = Drive::open(&root) else { continue };
-            if !drive.hear_removal() {
-                crate::journal::note(format!("search: {root} followed, its removal not heard (it may not be taken out safely while Glance runs)"));
+            seats.values().all(|seat| seat.decided.load(Ordering::Relaxed))
+        };
+        // (Found once each drive was looked at, or, one slow to answer, after a while: search not held up by it.)
+        if all_decided || begun.elapsed() >= FIRST_LOOK {
+            DRIVES_FOUND.store(true, Ordering::Relaxed);
+        }
+        std::thread::sleep(if DRIVES_FOUND.load(Ordering::Relaxed) { DRIVES_EVERY } else { FIRST_LOOK_EVERY });
+    }
+}
+
+/// The label of the drive at `root`, none where it has none or does not tell it.
+fn label_of(root: &str) -> String {
+    let mut label = [0u16; 261];
+    let _ = unsafe { windows::Win32::Storage::FileSystem::GetVolumeInformationW(&HSTRING::from(root), Some(&mut label), None, None, None, None) };
+    String::from_utf16_lossy(&label[..label.iter().position(|&c| c == 0).unwrap_or(label.len())])
+}
+
+/// Whether the drive at `root` may yet be searched: the drives not found yet, or it not looked at yet.
+fn looking(root: &str) -> bool {
+    !DRIVES_FOUND.load(Ordering::Relaxed) || undecided(root)
+}
+
+/// A drive's letter, as its thread follows it (see `sit`).
+struct Seat {
+    root: String,
+    /// Whether the letter is there, as `drives` last looked.
+    there: AtomicBool,
+    /// Whether its drive was looked at once, and whether it is searched (see `searched`).
+    decided: AtomicBool,
+    searched: AtomicBool,
+    /// What it lies on, and its label, as it was last looked at.
+    backing: Mutex<Option<crate::drives::Backing>>,
+    label: Mutex<String>,
+}
+
+/// The letters followed, by their roots.
+static SEATS: LazyLock<Mutex<HashMap<String, Arc<Seat>>>> = LazyLock::new(Default::default);
+
+/// Whether the drive at `root` is yet to be looked at (its letter's thread begun, or waiting on it).
+fn undecided(root: &str) -> bool {
+    SEATS.lock().unwrap().get(root).is_some_and(|seat| !seat.decided.load(Ordering::Relaxed))
+}
+
+/// A letter's thread: its drive searched as it comes, where it is (see `searched`: opened, and followed, see `follow`),
+/// looked at again now and then (another put at the letter, let go of as Windows asked to take it out, or no longer
+/// to be searched), and forgotten once the letter is gone.
+fn sit(seat: &Seat) {
+    crate::settle::background("search: a drive");
+    let root = &seat.root;
+    let letter = root.chars().next().unwrap_or('C');
+    let mut followed: Option<Arc<Volume>> = None;
+    loop {
+        if let Some(volume) = followed.take() {
+            // (One let go of as Windows asked to take it out is not opened again while it is there: the asking failed,
+            // it is followed anew, and taken out, it is forgotten, to be followed anew as it comes back.)
+            let staying = if volume.drive.left() {
+                !volume.drive.stays() && !volume.drive.removed() && seat.there.load(Ordering::Relaxed)
+            } else {
+                // (Asked through the root it holds, not opened anew: what letting it go closes is all it holds. Its
+                // label kept as it is now, for what shows the drive.)
+                seat.there.load(Ordering::Relaxed)
+                    && match volume.drive.with_root(drive::volume) {
+                        Some(Some((serial, label))) if serial == volume.drive.serial => {
+                            *volume.drive.label.lock().unwrap() = label.clone();
+                            *seat.label.lock().unwrap() = label.clone();
+                            seat.backing.lock().unwrap().is_some_and(|backing| searched(letter, &label, backing))
+                        }
+                        _ => false,
+                    }
+            };
+            if staying {
+                followed = Some(volume);
+            } else {
+                volume.gone.store(true, Ordering::Relaxed);
+                VOLUMES.lock().unwrap().retain(|other| !Arc::ptr_eq(other, &volume));
             }
-            let index = Index::new(drive.root_id, drive.by_id());
-            come.push(Arc::new(Volume::new(Arc::new(drive), index)));
         }
-        *VOLUMES.lock().unwrap() = staying.into_iter().chain(come.iter().cloned()).collect();
-        DRIVES_FOUND.store(true, Ordering::Relaxed);
-        for volume in come {
-            let _ = std::thread::Builder::new().name(format!("glance: search {}", &volume.drive.path[..1])).spawn(move || follow(&volume));
+        {
+            // (Its letter gone: the thread ends, under the hold `drives` looks under, so that the letter come back
+            // has another.)
+            let mut seats = SEATS.lock().unwrap();
+            if !seat.there.load(Ordering::Relaxed) && followed.is_none() {
+                seats.remove(root);
+                return;
+            }
         }
+        if followed.is_none() {
+            let backing = crate::drives::backing(letter);
+            let label = label_of(root);
+            *seat.backing.lock().unwrap() = Some(backing);
+            *seat.label.lock().unwrap() = label.clone();
+            let open = if searched(letter, &label, backing) { Drive::open(root).ok() } else { None };
+            if let Some(mut drive) = open {
+                drive.on_disk = backing == crate::drives::Backing::Disk;
+                if !drive.hear_removal() {
+                    crate::journal::note(format!("search: {root} followed, its removal not heard (it may not be taken out safely while Glance runs)"));
+                }
+                let index = Index::new(drive.root_id, drive.by_id());
+                let volume = Arc::new(Volume::new(Arc::new(drive), index));
+                VOLUMES.lock().unwrap().push(volume.clone());
+                let following = volume.clone();
+                let _ = std::thread::Builder::new().name(format!("glance: search {}", &root[..1])).spawn(move || follow(&following));
+                followed = Some(volume);
+            }
+        }
+        seat.searched.store(followed.is_some(), Ordering::Relaxed);
+        seat.decided.store(true, Ordering::Relaxed);
         std::thread::sleep(DRIVES_EVERY);
     }
 }
@@ -760,12 +877,21 @@ fn coalesce(seen: watch::Seen, told: &mpsc::Receiver<watch::Seen>) -> watch::See
 }
 
 /// A drive with no journal kept current as Windows tells of names changed in its folders.
+/// One whose changes are not all told (its watching failed, or it lies on no disk) listed whole again now and then.
 fn follow_watch(volume: &Volume, told: &mpsc::Receiver<watch::Seen>, pool: &Arc<walk::Pool>, mut keeping: Keeping) {
     // (Listed whole since it was watched.)
     volume.caught_up();
     let mut pacing = Pacing::new(volume);
+    let mut watched = true;
+    let mut relist_at = (!volume.drive.on_disk).then(|| Instant::now() + RELIST_EVERY);
     while !volume.away() {
-        let changed = match told.recv_timeout(JOURNAL_EVERY).map(|seen| coalesce(seen, told)) {
+        let seen = if watched {
+            told.recv_timeout(JOURNAL_EVERY).map(|seen| coalesce(seen, told))
+        } else {
+            std::thread::sleep(JOURNAL_EVERY);
+            Err(mpsc::RecvTimeoutError::Timeout)
+        };
+        let changed = match seen {
             Ok(watch::Seen::Folders(paths)) => {
                 let folders: Vec<u64> = {
                     let index = volume.index.read().unwrap();
@@ -782,14 +908,33 @@ fn follow_watch(volume: &Volume, told: &mpsc::Receiver<watch::Seen>, pool: &Arc<
                 false
             }
             Err(mpsc::RecvTimeoutError::Timeout) => pacing.list(volume, Vec::new(), pool),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            // (Its watching ended: the drive let go of, or Windows does not tell its changes, as of a drive whose file
+            // system tells none.)
+            Err(mpsc::RecvTimeoutError::Disconnected) if volume.away() => return,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                crate::journal::note(format!("search: {} not watched (its changes not told): listed whole again every {} minutes", volume.drive.path, RELIST_EVERY.as_secs() / 60));
+                watched = false;
+                relist_at.get_or_insert_with(|| Instant::now() + RELIST_EVERY);
+                false
+            }
         };
         if changed {
             keeping.changed = true;
         }
+        if relist_at.is_some_and(|at| Instant::now() >= at) {
+            mark_all(volume);
+            sweep(volume, pool, &mut keeping, true);
+            volume.caught_up();
+            pacing = Pacing::new(volume);
+            relist_at = Some(Instant::now() + RELIST_EVERY);
+        }
         keeping.keep(volume, false);
     }
 }
+
+/// How often a drive whose changes are not all told is listed whole again (see `follow_watch`): one on a server,
+/// which listing whole asks much of.
+const RELIST_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// How many names a second a large folder that keeps changing is listed again at, at most: one of 110,000 names
 /// here (the user's temporary files, written to every second) took a tenth of a core listed every second.
@@ -897,7 +1042,9 @@ pub fn standing() -> Vec<Standing> {
                 }
                 Err(_) => volume.names.load(Ordering::Relaxed),
             };
-            Standing { root: volume.drive.path.clone(), ready: volume.ready.load(Ordering::Relaxed), names, current: volume.current.load(Ordering::Relaxed) }
+            let ready = volume.ready.load(Ordering::Relaxed);
+            let (found, since) = volume.drive.progress.told();
+            Standing { root: volume.drive.path.clone(), label: volume.drive.label.lock().unwrap().clone(), ready, names, found, stalled: !ready && since >= NOT_ANSWERING, current: volume.current.load(Ordering::Relaxed) }
         })
         .collect()
 }
@@ -1240,7 +1387,7 @@ mod tests {
         let root = std::env::var("GLANCE_ROOT").expect("GLANCE_ROOT: the drive's root");
         let (index, _) = store::kept_in(std::path::Path::new(&folder), serial).expect("kept");
         let places = crate::disk::Places::of_this_pc();
-        let space = crate::disk::act::space(&root);
+        let space = crate::disk::space::read(&root, std::time::Instant::now() + std::time::Duration::from_secs(10)).map_or((0, 0), |space| (space.total, space.free));
         for _ in 0..3 {
             let started = std::time::Instant::now();
             let survey = crate::disk::Survey::take(&index, &root, &places, space, crate::disk::now());

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use windows::core::{HSTRING, PCWSTR};
 
 /// A drive the organizer offers: its root ("C:\\"), its name as Explorer shows it ("Windows (C:)"'s "Windows"), and
-/// how large it is and how much is free.
+/// how large it is and how much is free (none, 0, till they are read: see `drives`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drive {
     pub root: String,
@@ -28,33 +28,25 @@ impl Drive {
     }
 }
 
-/// The drives searched (whose every file is known: see `search`), by their letters.
+/// The drives searched (whose every file is known: see `search`), by their letters, as search holds them, with their
+/// sizes as they were read last (see `space`): nothing of a drive waited for, so that a window may ask on its own
+/// thread, however slow a drive is to answer.
 pub fn drives() -> Vec<Drive> {
     let mut drives: Vec<Drive> = crate::search::standing()
         .into_iter()
         .map(|standing| {
-            let (total, free) = space(&standing.root);
-            Drive { label: label(&standing.root), root: standing.root, total, free }
+            let space = super::space::known(&standing.root);
+            Drive { label: label(&standing.label), root: standing.root, total: space.map_or(0, |space| space.total), free: space.map_or(0, |space| space.free) }
         })
         .collect();
     drives.sort_by(|a, b| a.root.cmp(&b.root));
     drives
 }
 
-/// How large the drive at `root` is, and how much of it is free (to anyone: as Explorer tells it).
-pub fn space(root: &str) -> (u64, u64) {
-    let (mut total, mut free) = (0u64, 0u64);
-    let _ = unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(&HSTRING::from(root), None, Some(&mut total), Some(&mut free)) };
-    (total, free)
-}
-
-/// The drive at `root`'s name: its label, or, with none, what Explorer calls one with none.
-fn label(root: &str) -> String {
-    let mut name = [0u16; 261];
-    let read = unsafe { windows::Win32::Storage::FileSystem::GetVolumeInformationW(&HSTRING::from(root), Some(&mut name), None, None, None, None) };
-    let named = String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(0)]);
-    if read.is_ok() && !named.trim().is_empty() {
-        return named;
+/// A drive's name: its label, or, with none, what Explorer calls one with none.
+fn label(label: &str) -> String {
+    if !label.trim().is_empty() {
+        return label.to_string();
     }
     crate::update::language().pick("本地磁盘", "Local Disk").to_string()
 }

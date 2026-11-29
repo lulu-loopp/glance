@@ -1053,8 +1053,8 @@ impl Organizer {
                     self.focus = shown.focus.clone();
                     self.after = shown.after.clone();
                 }
-                // (What went is no longer gathered.)
-                self.gathered.retain(|gathered| gathered.path.exists());
+                // (What went is no longer gathered: as the drive's index tells, not asked of the drive on this thread.)
+                self.gathered.retain(|gathered| crate::search::there(&gathered.path) != Some(false));
                 if let Some(drive) = self.drives.iter_mut().find(|drive| drive.root.eq_ignore_ascii_case(&shown.root)) {
                     drive.total = shown.total;
                     drive.free = shown.free;
@@ -1318,10 +1318,8 @@ impl Organizer {
                     self.say(format!("{} {}", count_text(count as u64), lang.pick("项未能移至回收站，可能没有权限或正在使用", "items couldn't be moved to the Recycle Bin (no permission, or in use)")), crate::ui::icons::Icon::Info);
                 }
                 // (What is shown at once as it is now: the drive's change comes in a moment.)
-                if let Some(chosen) = &self.chosen {
-                    if !chosen.exists() {
-                        self.chosen = None;
-                    }
+                if self.chosen.as_ref().is_some_and(|chosen| went.iter().any(|item| chosen.starts_with(&item.path))) {
+                    self.chosen = None;
                 }
             }
             Acted::Released { bytes, marked } => {

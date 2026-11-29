@@ -39,8 +39,39 @@ pub struct Drive {
     /// The volume's serial number and its file system's name, which tell it from another put at the same letter.
     pub serial: u32,
     pub system: String,
+    /// Its label as it was last asked (see `volume`), none where it has none.
+    pub label: Mutex<String>,
+    /// How its listing goes (see `Progress`).
+    pub progress: Progress,
+    /// Whether it lies on a disk (see `drives::Backing`): one that does not may change where Windows does not see it
+    /// (on its server), so what it is told of its changes is not all that changes.
+    pub on_disk: bool,
     /// The root folder's file id.
     pub root_id: u64,
+}
+
+/// How a drive's listing goes: how many names were found on it, and when the last were (or a folder was listed whole;
+/// before any, as it was opened).
+pub struct Progress {
+    found: std::sync::atomic::AtomicU64,
+    moved: Mutex<std::time::Instant>,
+}
+
+impl Progress {
+    fn new() -> Progress {
+        Progress { found: Default::default(), moved: Mutex::new(std::time::Instant::now()) }
+    }
+
+    /// `names` more found now.
+    pub fn found(&self, names: usize) {
+        self.found.fetch_add(names as u64, std::sync::atomic::Ordering::Relaxed);
+        *self.moved.lock().unwrap() = std::time::Instant::now();
+    }
+
+    /// How many names were found, and how long ago it last moved.
+    pub fn told(&self) -> (u64, std::time::Duration) {
+        (self.found.load(std::sync::atomic::Ordering::Relaxed), self.moved.lock().unwrap().elapsed())
+    }
 }
 
 /// What is held open of a drive, let go of as Windows asks to take the drive out.
@@ -242,12 +273,13 @@ impl Drive {
             stays: AtomicBool::new(false),
             removed: AtomicBool::new(false),
         };
-        let mut drive = Drive { held: Box::new(held), removal: None, path: path.to_string(), serial: 0, system: String::new(), root_id: 0 };
-        let mut system = [0u16; 32];
-        unsafe { GetVolumeInformationByHandleW(root, None, Some(&mut drive.serial), None, None, Some(&mut system))? };
+        let mut drive = Drive { held: Box::new(held), removal: None, path: path.to_string(), serial: 0, system: String::new(), label: Mutex::new(String::new()), progress: Progress::new(), on_disk: true, root_id: 0 };
+        let (mut system, mut label) = ([0u16; 32], [0u16; 261]);
+        unsafe { GetVolumeInformationByHandleW(root, Some(&mut label), Some(&mut drive.serial), None, None, Some(&mut system))? };
+        *drive.label.get_mut().unwrap() = text(&label);
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe { GetFileInformationByHandle(root, &mut info)? };
-        drive.system = String::from_utf16_lossy(&system[..system.iter().position(|&c| c == 0).unwrap_or(system.len())]);
+        drive.system = text(&system);
         drive.root_id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
         Ok(drive)
     }
@@ -405,11 +437,16 @@ fn gone(folder: &Folder, error: &Error) -> bool {
     codes.iter().any(|code| error.code() == code.to_hresult())
 }
 
-/// The serial number of the volume `root` (a folder of it opened) is on, where it can be told.
-pub fn serial(root: HANDLE) -> Option<u32> {
-    let mut serial = 0u32;
-    unsafe { GetVolumeInformationByHandleW(root, None, Some(&mut serial), None, None, None) }.ok()?;
-    Some(serial)
+/// The serial number and the label of the volume `root` (a folder of it opened) is on, where they can be told.
+pub fn volume(root: HANDLE) -> Option<(u32, String)> {
+    let (mut serial, mut label) = (0u32, [0u16; 261]);
+    unsafe { GetVolumeInformationByHandleW(root, Some(&mut label), Some(&mut serial), None, None, None) }.ok()?;
+    Some((serial, text(&label)))
+}
+
+/// A name Windows wrote into `wide`, up to its end.
+fn text(wide: &[u16]) -> String {
+    String::from_utf16_lossy(&wide[..wide.iter().position(|&c| c == 0).unwrap_or(wide.len())])
 }
 
 /// A call using a drive's root (see `Drive::with_root`), counted till it ends: the last to end closes a root let go of.

@@ -971,6 +971,9 @@ pub struct Settings {
     /// Drives whose files Recent files does not list (see `HiddenDrive`).
     #[serde(default)]
     pub recent_hidden_drives: Vec<HiddenDrive>,
+    /// Drives searched though they lie on no disk of this PC's, as asked (see `AddedDrive`).
+    #[serde(default)]
+    pub search_added_drives: Vec<AddedDrive>,
     /// Whether Recent files lists only the files in `recent_folders` (and in the folders in them), the folders kept
     /// while it does not.
     #[serde(default)]
@@ -1062,6 +1065,15 @@ pub struct HiddenDrive {
     pub volume: String,
     pub label: String,
     pub letter: char,
+}
+
+/// A drive searched (and shown by the disk organizer) though it lies on no disk this PC tells (see `drives::Backing`),
+/// as its user asked: by its letter and its label, as a drive of a program's own file system has no volume Windows
+/// names, and may be given another serial number each time it is mounted.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AddedDrive {
+    pub letter: char,
+    pub label: String,
 }
 
 /// The station's pages, each shown its own way (see `ShelfView`).
@@ -1207,6 +1219,7 @@ impl Default for Settings {
             station: StationSettings::default(),
             recent_hidden: Vec::new(),
             recent_hidden_drives: Vec::new(),
+            search_added_drives: Vec::new(),
             recent_only: false,
             recent_folders: Vec::new(),
             storage_folders: Vec::new(),

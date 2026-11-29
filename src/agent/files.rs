@@ -21,6 +21,8 @@ fn kind_name(kind: Kind) -> &'static str {
 
 /// How much of an answer its lists may take (bytes, written out): an answer is at most `pipe::ANSWER_MOST`.
 const LISTED_MOST: usize = 3 << 19;
+/// How long a drive's size is waited for (see `disk::space`): one that does not answer by then is told as not read.
+const SPACE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What a list may still take: entries added while they fit.
 struct Budget(usize);
@@ -122,16 +124,24 @@ fn held(index: &Index, root: &str, places: &Places, folder: u32, going: &mut dyn
 pub fn drives() -> Result<Value, Failure> {
     crate::search::asked();
     let standing = crate::search::standing();
-    let volumes: Vec<Value> = disk::act::drives()
+    let drives = disk::act::drives();
+    // (Each drive's size asked at once, then waited for together: one that does not answer holds none of the others,
+    // and the answer no longer than `SPACE_WAIT`.)
+    let until = std::time::Instant::now() + SPACE_WAIT;
+    for drive in &drives {
+        disk::space::known(&drive.root);
+    }
+    let volumes: Vec<Value> = drives
         .into_iter()
         .map(|drive| {
             let index = standing.iter().find(|standing| standing.root == drive.root);
+            let (total, free) = disk::space::read(&drive.root, until).map_or((0, 0), |space| (space.total, space.free));
             json!({
                 "root": drive.root,
                 "label": drive.label,
-                "total_bytes": drive.total,
-                "free_bytes": drive.free,
-                "space_read": drive.total > 0,
+                "total_bytes": total,
+                "free_bytes": free,
+                "space_read": total > 0,
                 "index": if index.is_some_and(|index| index.ready) { "ready" } else { "listing" },
                 "current": index.is_some_and(|index| index.current),
                 "names": index.map_or(0, |index| index.names),
@@ -460,7 +470,7 @@ pub fn disk_breakdown(args: &Args, call: &Call) -> Result<Value, Failure> {
             "skipped_folders": counted.unread,
         });
         if is_root {
-            let (total, free) = disk::act::space(&asked.root);
+            let (total, free) = disk::space::read(&asked.root, std::time::Instant::now() + SPACE_WAIT).map_or((0, 0), |space| (space.total, space.free));
             // (All that files come to there, the Recycle Bin's too, against what Windows says is used: less where hard
             // links are counted once for each name, and compressed or sparse files at their whole size, as Explorer
             // counts them, which the index cannot tell apart.)

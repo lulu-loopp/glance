@@ -49,6 +49,8 @@ pub trait Source: Send + Sync + 'static {
     fn list(&self, folder: &Folder, buffer: &mut [u64], names: &mut dyn FnMut(Names<'_>)) -> Listing;
     fn left(&self) -> bool;
     fn tell_let_go(&self, tell: Weak<dyn Fn() + Send + Sync>);
+    /// `names` more put in (none: a folder listed whole), to be told as its listing goes.
+    fn moved(&self, _names: usize) {}
 }
 
 impl Source for Drive {
@@ -66,6 +68,10 @@ impl Source for Drive {
 
     fn tell_let_go(&self, tell: Weak<dyn Fn() + Send + Sync>) {
         Drive::tell_let_go(self, tell)
+    }
+
+    fn moved(&self, names: usize) {
+        self.progress.found(names);
     }
 }
 
@@ -378,11 +384,13 @@ pub fn round<S: Source>(index: &RwLock<Index>, source: &Arc<S>, folders: &[u32],
                 if let Some(place) = index.folder(id) {
                     let (folder, names) = relisting.entry(id).or_insert_with(|| (index.relisting(place, &before.remove(&id).unwrap_or_default()), 0));
                     *names += items.len();
+                    source.moved(items.len());
                     index.list_part(folder, &items, &mut changes);
                 }
             }
             Handed::Ended(listing) => {
                 pending -= 1;
+                source.moved(0);
                 listed.folders += 1;
                 let begun = relisting.remove(&id);
                 if let Some(place) = index.folder(id) {
