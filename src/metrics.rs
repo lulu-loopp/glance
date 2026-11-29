@@ -35,7 +35,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IF_TABLE2, MIB_IPFORWARDROW,
 };
 use windows::Win32::Networking::WinSock::{IpDadStatePreferred, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA,
@@ -1577,7 +1577,8 @@ fn drive_models(hardware: bool, models: impl FnOnce() -> Vec<(u32, String)>) -> 
     }
 }
 
-/// Space on every fixed drive that is mounted with a letter.
+/// Space on every fixed drive that is mounted with a letter, as it was read last (see `disk::space`: a drive not
+/// answering holds none of the others).
 fn volumes() -> Vec<VolumeSample> {
     let mounted = unsafe { GetLogicalDrives() };
     (0..26u8)
@@ -1589,10 +1590,9 @@ fn volumes() -> Vec<VolumeSample> {
             if unsafe { GetDriveTypeW(root) } != DRIVE_FIXED {
                 return None;
             }
-            let (mut total, mut free) = (0u64, 0u64);
-            // A drive can be present but unreadable (locked BitLocker volume).
-            unsafe { GetDiskFreeSpaceExW(root, None, Some(&mut total), Some(&mut free)) }.ok()?;
-            Some(VolumeSample { name, used: total - free, total })
+            // (None where it is not read yet, or cannot be: a locked BitLocker drive.)
+            let space = crate::disk::space::known(&format!("{name}\\"))?;
+            Some(VolumeSample { name, used: space.total - space.free, total: space.total })
         })
         .collect()
 }

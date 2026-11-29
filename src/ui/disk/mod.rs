@@ -573,6 +573,9 @@ enum Target {
     FilterOld,
     FilterSize,
     FilterPreset,
+    /// A drive on no disk of this PC's: read from now on, or no longer (see `search::read_drive_asked`).
+    ReadDrive,
+    StopReading,
     Map,
     /// The hover tools on the map's block under the pointer: gathered (or told of, a system item's), freed to the cloud.
     AddTool(usize),
@@ -896,6 +899,78 @@ impl Organizer {
         self.ask();
     }
 
+    /// Shown as if search had found `drives`, the one at `root` turned to (nothing read of it yet), its files being
+    /// found where `listing`: for a test's pictures.
+    #[cfg(all(test, feature = "studio"))]
+    pub fn pretend(&mut self, drives: Vec<crate::disk::act::Drive>, root: &str, listing: bool) {
+        self.serial += 1;
+        self.drives = drives;
+        self.root = root.to_string();
+        self.focus = PathBuf::from(root);
+        self.after.clear();
+        self.shown = None;
+        self.laid.clear();
+        self.listing = listing;
+        self.reading = 1.0;
+        self.next_frame = Instant::now();
+    }
+
+    /// How far the drive shown is read (none where there is none).
+    fn drive_read_as(&self) -> Option<crate::disk::act::Read> {
+        self.drives.iter().find(|drive| drive.root.eq_ignore_ascii_case(&self.root)).map(|drive| drive.read)
+    }
+
+    /// The drive shown, one on no disk of this PC's, read from now on as its user asked (see
+    /// `search::read_drive_asked`).
+    fn read_drive(&mut self) {
+        crate::search::read_drive_asked(&self.root);
+        self.drives = crate::disk::act::drives();
+        self.ask();
+    }
+
+    /// The drive shown read no more, as its user asked (see `search::stop_reading`): what was gathered on it goes (what
+    /// waits to go, now), and what was read of it is let go of.
+    fn stop_reading(&mut self) {
+        self.commit_now();
+        self.gathered.clear();
+        self.went = None;
+        crate::search::stop_reading(&self.root);
+        let root = self.root.clone();
+        self.drive_read.retain(|(read, _)| !read.root.eq_ignore_ascii_case(&root));
+        // (A reading of it ahead, under way: not taken as it comes.)
+        if let Some(ahead) = self.ahead.as_mut() {
+            ahead.retain(|ask| !ask.root.eq_ignore_ascii_case(&root));
+        }
+        self.read_above.clear();
+        self.shown = None;
+        self.laid.clear();
+        self.anim = None;
+        self.hover = None;
+        self.focus = PathBuf::from(&root);
+        self.after.clear();
+        self.chosen = None;
+        self.light = None;
+        self.peek = None;
+        self.plate = None;
+        self.menu = None;
+        self.drives = crate::disk::act::drives();
+        self.ask();
+    }
+
+    /// The drive shown gone (taken out): what was read of it let go of, and another shown, or the drives looked for
+    /// till one comes.
+    fn drive_gone(&mut self) {
+        let gone = std::mem::take(&mut self.root);
+        self.drive_read.retain(|(read, _)| !read.root.eq_ignore_ascii_case(&gone));
+        self.read_above.clear();
+        self.shown = None;
+        self.laid.clear();
+        self.next_frame = Instant::now();
+        if !self.drives.is_empty() {
+            self.turn(&Asked::default());
+        }
+    }
+
     /// Whether what is shown is of another drive than the one turned to (its reading awaited).
     fn waiting(&self) -> bool {
         self.shown.as_ref().is_none_or(|shown| !shown.root.eq_ignore_ascii_case(&self.root))
@@ -966,9 +1041,16 @@ impl Organizer {
         false
     }
 
-    /// The reading asked for what is to be shown now.
+    /// The reading asked for what is to be shown now (none of a drive not read: see `act::Read::Not`, what was asked
+    /// before let go of).
     fn ask(&mut self) {
         if self.root.is_empty() {
+            return;
+        }
+        if self.drive_read_as() == Some(crate::disk::act::Read::Not) {
+            self.serial += 1;
+            self.listing = false;
+            self.next_frame = Instant::now();
             return;
         }
         self.serial += 1;
@@ -1010,6 +1092,10 @@ impl Organizer {
     fn take_told(&mut self, told: Told) {
         match told {
             Told::Ahead(shown) => {
+                // (A drive not read, as it was read no more meanwhile: what was read of it not kept.)
+                if self.drives.iter().any(|drive| drive.root.eq_ignore_ascii_case(&shown.root) && drive.read == crate::disk::act::Read::Not) {
+                    return;
+                }
                 let Some(asked) = self.ahead.as_ref().and_then(|ahead| ahead.iter().find(|ask| ask.root.eq_ignore_ascii_case(&shown.root))).cloned() else { return };
                 // (Read since as it is shown: that is kept.)
                 if !self.drive_read.iter().any(|(read, _)| read.root.eq_ignore_ascii_case(&asked.root)) {
@@ -1024,17 +1110,8 @@ impl Organizer {
             Told::Nowhere(_) => {
                 self.listing = false;
                 self.drives = crate::disk::act::drives();
-                // The drive shown gone (taken out): what was read of it let go of, and another shown, or the drives
-                // looked for till one comes.
                 if !self.drives.iter().any(|drive| drive.root.eq_ignore_ascii_case(&self.root)) {
-                    let gone = std::mem::take(&mut self.root);
-                    self.drive_read.retain(|(read, _)| !read.root.eq_ignore_ascii_case(&gone));
-                    self.read_above.clear();
-                    self.shown = None;
-                    self.laid.clear();
-                    if !self.drives.is_empty() {
-                        self.turn(&Asked::default());
-                    }
+                    self.drive_gone();
                 }
             }
             Told::Shown(shown) => {
@@ -1053,8 +1130,8 @@ impl Organizer {
                     self.focus = shown.focus.clone();
                     self.after = shown.after.clone();
                 }
-                // (What went is no longer gathered.)
-                self.gathered.retain(|gathered| gathered.path.exists());
+                // (What went is no longer gathered: as the drive's index tells, not asked of the drive on this thread.)
+                self.gathered.retain(|gathered| crate::search::there(&gathered.path) != Some(false));
                 if let Some(drive) = self.drives.iter_mut().find(|drive| drive.root.eq_ignore_ascii_case(&shown.root)) {
                     drive.total = shown.total;
                     drive.free = shown.free;
@@ -1077,7 +1154,7 @@ impl Organizer {
                     let ahead: Vec<Ask> = self
                         .drives
                         .iter()
-                        .filter(|drive| !drive.root.eq_ignore_ascii_case(&shown.root))
+                        .filter(|drive| !drive.root.eq_ignore_ascii_case(&shown.root) && drive.read != crate::disk::act::Read::Not)
                         .map(|drive| Ask { root: drive.root.clone(), focus: PathBuf::from(&drive.root), after: Vec::new(), light: None, ..asking.clone() })
                         .collect();
                     self.worker.read_ahead(ahead.clone());
@@ -1230,6 +1307,26 @@ impl Organizer {
             self.went = None;
             self.next_frame = now;
         }
+        // The drive shown being read, or not read: looked at again now and then, how far it is read told as it goes
+        // (asked to be read meanwhile, its reading asked).
+        if !self.root.is_empty() && self.drive_read_as().is_some_and(|read| read != crate::disk::act::Read::Whole) {
+            if now >= self.drives_at + DRIVES_EVERY {
+                self.drives_at = now;
+                let was = self.drive_read_as();
+                let drives = crate::disk::act::drives();
+                if drives != self.drives {
+                    self.drives = drives;
+                    self.next_frame = now;
+                    match self.drive_read_as() {
+                        // (Gone, its letter taken away: another shown, as one taken out is.)
+                        None => self.drive_gone(),
+                        Some(read) if was == Some(crate::disk::act::Read::Not) && read != crate::disk::act::Read::Not => self.ask(),
+                        Some(_) => {}
+                    }
+                }
+            }
+            self.next_frame = self.next_frame.min(self.drives_at + DRIVES_EVERY);
+        }
         // No drive shown: looked for again, and turned to the first come.
         if self.root.is_empty() && now >= self.drives_at + DRIVES_EVERY {
             self.drives_at = now;
@@ -1318,10 +1415,8 @@ impl Organizer {
                     self.say(format!("{} {}", count_text(count as u64), lang.pick("项未能移至回收站，可能没有权限或正在使用", "items couldn't be moved to the Recycle Bin (no permission, or in use)")), crate::ui::icons::Icon::Info);
                 }
                 // (What is shown at once as it is now: the drive's change comes in a moment.)
-                if let Some(chosen) = &self.chosen {
-                    if !chosen.exists() {
-                        self.chosen = None;
-                    }
+                if self.chosen.as_ref().is_some_and(|chosen| went.iter().any(|item| chosen.starts_with(&item.path))) {
+                    self.chosen = None;
                 }
             }
             Acted::Released { bytes, marked } => {
