@@ -40,6 +40,21 @@ struct Drive {
 
 static DRIVES: LazyLock<Mutex<HashMap<String, Arc<Drive>>>> = LazyLock::new(Default::default);
 
+/// Drives' sizes as if they were this PC's (see `search::pretend_drives`): each's root and its size.
+#[cfg(test)]
+static PRETENDED: Mutex<Vec<(String, Space)>> = Mutex::new(Vec::new());
+
+/// The drives at the roots in `drives` taken to be as large as told; none: as they are.
+#[cfg(test)]
+pub fn pretend(drives: Vec<(String, Space)>) {
+    *PRETENDED.lock().unwrap() = drives;
+}
+
+#[cfg(test)]
+fn pretended(root: &str) -> Option<Space> {
+    PRETENDED.lock().unwrap().iter().find(|(path, _)| path.eq_ignore_ascii_case(root)).map(|(_, space)| *space)
+}
+
 /// The drive at `root` ("C:\"), as its readings are kept (by its letter).
 fn drive(root: &str) -> Arc<Drive> {
     let key = root.to_ascii_uppercase();
@@ -49,6 +64,10 @@ fn drive(root: &str) -> Arc<Drive> {
 /// What was read last of the drive at `root`, a reading asked anew where it is older than `FRESH`: none waited for.
 /// None where none was read yet, or Windows did not tell it.
 pub fn known(root: &str) -> Option<Space> {
+    #[cfg(test)]
+    if let Some(space) = pretended(root) {
+        return Some(space);
+    }
     let drive = drive(root);
     let mut reading = drive.reading.lock().unwrap();
     ask(root, &drive, &mut reading);
@@ -57,6 +76,10 @@ pub fn known(root: &str) -> Option<Space> {
 
 /// The drive at `root` read now, or as it was last where it does not answer by `until`.
 pub fn read(root: &str, until: Instant) -> Option<Space> {
+    #[cfg(test)]
+    if let Some(space) = pretended(root) {
+        return Some(space);
+    }
     let drive = drive(root);
     let mut reading = drive.reading.lock().unwrap();
     if !ask(root, &drive, &mut reading) {

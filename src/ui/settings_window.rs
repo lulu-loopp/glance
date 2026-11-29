@@ -11005,6 +11005,416 @@ mod pictures {
         }
         with_ui(|ui| ui.close_thread());
     }
+
+    /// A system drive made up as a PC's might be, near full (1 TB, the C: of a PC used for games, videos and chats),
+    /// its files written up to `now` (a file time), the places on that PC (see `disk::Places`, the user 小林), and how much of
+    /// it is used.
+    fn made_up_drive(now: i64, lang: Lang) -> (crate::search::index::Index, crate::disk::Places, u64) {
+        use crate::disk::made_up::{drive, File, Folder, Thing, FILE};
+        use std::path::PathBuf;
+        // (Its names in `lang`, as a PC whose user speaks it might hold them.)
+        let zh = matches!(lang, Lang::Zh);
+        let say = |chinese: &'static str, english: &'static str| if zh { chinese } else { english };
+        let user = say("小林", "Alex");
+        const MB: u64 = 1 << 20;
+        const GB: u64 = 1 << 30;
+        const DAY: i64 = 864_000_000_000;
+        const HIDDEN_SYSTEM: u32 = 0x2 | 0x4;
+        const CLOUD: u32 = 0x40_0000;
+        // (Sizes and times at random, the same each time.)
+        let seed = std::cell::Cell::new(0x2545_F491_4F6C_DD1Du64);
+        let between = |least: u64, most: u64| {
+            let mut x = seed.get();
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            seed.set(x);
+            least + x % (most - least + 1)
+        };
+        let file = |name: &str, bytes: u64, days_ago: i64| File(name.into(), bytes, now - days_ago * DAY, FILE);
+        let folder = |name: &str, things: Vec<Thing>| Folder(name.into(), things);
+        // `count` files named by `name` (from their number), each `least` to `most` MB, written within the days
+        // `from` to `to` ago.
+        let many = |count: usize, name: &dyn Fn(usize) -> String, (least, most): (u64, u64), (from, to): (u64, u64)| -> Vec<Thing> {
+            (0..count).map(|at| File(name(at), between(least * MB, most * MB), now - between(from, to) as i64 * DAY, FILE)).collect()
+        };
+        // A game: its program, and `packs` packs of its data, each `least` to `most` GB.
+        let game = |name: &str, program: &str, packs: usize, (least, most): (u64, u64)| {
+            let mut things: Vec<Thing> = (0..packs).map(|at| File(format!("pak{at:02}.pak"), between(least * GB, most * GB), now - between(60, 400) as i64 * DAY, FILE)).collect();
+            things.push(file(program, 180 * MB, 60));
+            folder(name, things)
+        };
+        let things = vec![
+            folder(
+                "Windows",
+                vec![
+                    folder("WinSxS", many(900, &|at| format!("amd64_component_{at:04}.dll"), (8, 20), (60, 700))),
+                    folder("System32", many(600, &|at| format!("module{at:03}.dll"), (4, 14), (60, 700))),
+                    folder("Installer", many(40, &|at| format!("{:x}.msi", 0x3a7f0 + at), (60, 260), (100, 900))),
+                    folder("SoftwareDistribution", vec![folder("Download", many(12, &|at| format!("windows11.0-kb50{at:02}.msu"), (150, 420), (5, 60)))]),
+                    folder("Temp", many(60, &|at| format!("tmp{at:04}.tmp"), (2, 40), (1, 120))),
+                ],
+            ),
+            File("pagefile.sys".into(), 24 * GB, now - DAY, FILE | HIDDEN_SYSTEM),
+            File("hiberfil.sys".into(), 13 * GB, now - DAY, FILE | HIDDEN_SYSTEM),
+            folder(
+                "Program Files",
+                vec![
+                    folder("Adobe", vec![folder("Adobe Premiere Pro 2025", many(70, &|at| format!("lib{at:02}.dll"), (60, 140), (90, 300))), folder("Adobe Photoshop 2025", many(50, &|at| format!("plugin{at:02}.dll"), (50, 110), (90, 300)))]),
+                    folder("Microsoft Office", many(60, &|at| format!("office{at:02}.dll"), (30, 90), (30, 400))),
+                    folder("NVIDIA Corporation", many(30, &|at| format!("nv{at:02}.dll"), (30, 80), (20, 90))),
+                    folder(say("WeGameApps", "Epic Games"), vec![game(say("星海纪元", "Skyforge Tactics"), "game.exe", 14, (2, 4)), game(say("山河行", "Long Road"), "launcher.exe", 10, (2, 4))]),
+                ],
+            ),
+            folder(
+                "Program Files (x86)",
+                vec![folder(
+                    "Steam",
+                    vec![folder(
+                        "steamapps",
+                        vec![
+                            folder(
+                                "common",
+                                vec![
+                                    game("Starfall Odyssey", "Starfall.exe", 34, (2, 4)),
+                                    game("Rift Racers", "RiftRacers.exe", 16, (2, 4)),
+                                    game("Ironvale", "Ironvale.exe", 11, (2, 4)),
+                                    game("Hollow Lantern", "Lantern.exe", 3, (2, 4)),
+                                ],
+                            ),
+                            folder("shadercache", many(40, &|at| format!("cache{at:02}.bin"), (60, 200), (1, 60))),
+                        ],
+                    )],
+                )],
+            ),
+            folder("ProgramData", vec![folder("Package Cache", many(80, &|at| format!("setup{at:02}.cab"), (20, 70), (100, 800)))]),
+            folder(
+                "Users",
+                vec![folder(
+                    user,
+                    vec![
+                        folder(
+                            "Videos",
+                            vec![
+                                folder(say("录屏", "Screen recordings"), many(24, &|at| format!("{} 2025-{:02}-{:02} {:02}-{:02}.mp4", say("录屏", "Screen recording"), at % 12 + 1, at % 27 + 1, 20 + at % 4, at * 7 % 60), (1500, 5600), (30, 400))),
+                                folder(say("旅行 vlog 素材", "Travel vlog footage"), many(110, &|at| format!("C{:04}.MP4", 1201 + at), (400, 1500), (380, 760))),
+                                folder(say("成片", "Final cuts"), many(14, &|at| if zh { format!("vlog 第{}期.mp4", at + 1) } else { format!("Vlog episode {}.mp4", at + 1) }, (800, 2600), (20, 700))),
+                            ],
+                        ),
+                        folder("Pictures", vec![folder(say("相机导入", "Camera import"), vec![folder("JPG", many(4200, &|at| format!("IMG_{:04}.JPG", 1000 + at), (4, 9), (10, 1100))), folder("RAW", many(600, &|at| format!("DSC{:05}.ARW", 2000 + at), (20, 30), (300, 900)))]), folder("Screenshots", many(420, &|at| format!("{} {at:03}.png", say("屏幕截图", "Screenshot")), (1, 3), (1, 500)))]),
+                        folder("Music", many(260, &|at| format!("track {at:03}.flac"), (20, 45), (200, 1400))),
+                        folder(
+                            "Documents",
+                            vec![
+                                folder(
+                                    "WeChat Files",
+                                    vec![folder(
+                                        "wxid_k2v8m3",
+                                        vec![
+                                            folder(
+                                                "FileStorage",
+                                                vec![
+                                                    folder("Video", many(500, &|at| format!("{:08x}.mp4", 0x51a3c0 + at * 37), (10, 70), (3, 1300))),
+                                                    folder("File", many(500, &|at| format!("{} {at:03}.pdf", say("资料", "Notes")), (2, 40), (3, 1300))),
+                                                    folder("Image", many(3000, &|at| format!("{:08x}.dat", 0x7e1200 + at * 13), (1, 4), (1, 1300))),
+                                                ],
+                                            ),
+                                            folder("Msg", many(20, &|at| format!("MSG{at}.db"), (100, 600), (0, 10))),
+                                        ],
+                                    )],
+                                ),
+                                folder(say("毕业论文", "Thesis"), vec![file(say("论文终稿.docx", "Thesis final.docx"), 18 * MB, 520), file(say("答辩.pptx", "Defense.pptx"), 240 * MB, 510), file(say("数据.xlsx", "Data.xlsx"), 36 * MB, 530)]),
+                                folder(say("工作", "Work"), many(300, &|at| format!("{}{at:03}.{}", if zh { ["周报 ", "方案 ", "报价单 "] } else { ["Weekly report ", "Proposal ", "Quote "] }[at % 3], ["pptx", "pdf", "xlsx"][at % 3]), (1, 30), (2, 600))),
+                            ],
+                        ),
+                        folder(
+                            "Downloads",
+                            vec![
+                                file("Win11_24H2_Chinese_Simplified_x64.iso", 5_800 * MB, 640),
+                                file(say("课程录播合集.zip", "Course recordings.zip"), 4_600 * MB, 410),
+                                file(say("设计素材包.rar", "Design assets.rar"), 2_300 * MB, 300),
+                                file("ubuntu-24.04-desktop-amd64.iso", 5_900 * MB, 560),
+                                folder(say("安装包", "Installers"), many(30, &|at| format!("setup_{at:02}.exe"), (80, 900), (5, 900))),
+                            ],
+                        ),
+                        folder("Desktop", vec![file(say("剪辑工程备份.zip", "Edit project backup.zip"), 3_100 * MB, 90), file(say("待整理.mp4", "To sort.mp4"), 1_700 * MB, 40)]),
+                        folder(
+                            "AppData",
+                            vec![
+                                folder(
+                                    "Local",
+                                    vec![
+                                        folder("Temp", many(200, &|at| format!("~tmp{at:03}.tmp"), (5, 80), (1, 300))),
+                                        folder(say("JianyingPro", "CapCut"), vec![folder("User Data", vec![folder("Projects", many(50, &|at| format!("{} {at:02}.mp4", say("草稿", "Draft")), (300, 1100), (10, 500)))])]),
+                                        folder("Google", vec![folder("Chrome", vec![folder("User Data", many(50, &|at| format!("cache_{at:02}"), (30, 110), (0, 60)))])]),
+                                    ],
+                                ),
+                                folder("Roaming", vec![folder("Tencent", many(40, &|at| format!("data{at:02}.db"), (30, 120), (0, 200)))]),
+                            ],
+                        ),
+                        folder("OneDrive", vec![folder(say("照片备份", "Photo backup"), (0..300).map(|at| File(format!("IMG_{:04}.HEIC", 4000 + at), 3 * MB, now - (100 + at as i64) * DAY, FILE | if at % 3 == 0 { 0 } else { CLOUD })).collect()), file(say("简历.pdf", "Resume.pdf"), 2 * MB, 30)]),
+                    ],
+                )],
+            ),
+            folder("$Recycle.Bin", vec![folder("S-1-5-21-1001", many(30, &|at| format!("$R{at:04}.mp4"), (60, 300), (2, 30)))]),
+        ];
+        let places = crate::disk::Places {
+            windows: Some(PathBuf::from("C:\\Windows")),
+            kept: ["Program Files", "Program Files (x86)", "ProgramData", "Users", "Users\\小林", "Users\\小林\\Desktop", "Users\\小林\\Documents", "Users\\小林\\Downloads", "Users\\小林\\Pictures", "Users\\小林\\Videos", "Users\\小林\\Music", "Users\\小林\\AppData\\Roaming", "Users\\小林\\AppData\\Local"]
+                .iter()
+                .map(|path| PathBuf::from(format!("C:\\{}", path.replace("小林", user))))
+                .collect(),
+            onedrive: vec![PathBuf::from(format!("C:\\Users\\{user}\\OneDrive"))],
+        };
+        // (What is used: all listed but what is in the cloud alone, and 22 GB the index does not list.)
+        fn listed(things: &[Thing]) -> u64 {
+            things
+                .iter()
+                .map(|thing| match thing {
+                    File(_, bytes, _, attributes) if attributes & 0x40_0000 == 0 => *bytes,
+                    File(..) => 0,
+                    Folder(_, within) => listed(within),
+                })
+                .sum()
+        }
+        let used = listed(&things) + 22 * GB;
+        (drive(things), places, used)
+    }
+
+    /// Pictures of the disk organizer for a post about it and the README, into `target/studio/xhs-disk` (Chinese) and
+    /// `target/studio/xhs-disk-en` (English): a drive made up in each language (see `made_up_drive`), the window three
+    /// times its size, dark and light.
+    #[test]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn disk_post() {
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        crate::pictured(info, Vec::new());
+        for lang in [Lang::Zh, Lang::En] {
+            disk_pictures(lang, Pictures::Post);
+        }
+    }
+
+    /// Pictures of the disk organizer as the website's desk plays it, into `target/studio/desk-disk` (Chinese) and
+    /// `target/studio/desk-disk-en` (English), dark: the drive, a folder's block pointed at and pressed, the large old
+    /// files asked for, and three of them queued by their rows' buttons, one by one.
+    #[test]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn disk_desk() {
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        crate::pictured(info, Vec::new());
+        for lang in [Lang::Zh, Lang::En] {
+            disk_pictures(lang, Pictures::Desk);
+        }
+    }
+
+    /// Which pictures `disk_pictures` makes: a post's (each part of the page, dark and light) or the desk's.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Pictures {
+        Post,
+        Desk,
+    }
+
+    /// `disk_post`'s or `disk_desk`'s pictures in `lang`.
+    fn disk_pictures(lang: Lang, pictures: Pictures) {
+        let (index, places, used) = made_up_drive(crate::disk::now(), lang);
+        const DRIVE: u64 = 1_000_202_039_296;
+        crate::search::pretend_drives(Some(vec![("C:\\".into(), "Windows".into(), index)]));
+        crate::disk::Places::pretend(Some(places));
+        crate::disk::space::pretend(vec![("C:\\".into(), crate::disk::space::Space { total: DRIVE, free: DRIVE - used })]);
+        let gfx = gfx::held().unwrap();
+        let hwnd = make(gfx.clone(), None, None).unwrap();
+        let folder_name = if pictures == Pictures::Post { "xhs-disk" } else { "desk-disk" };
+        let out = std::path::PathBuf::from(format!("{}/target/studio/{folder_name}{}", env!("CARGO_MANIFEST_DIR"), if matches!(lang, Lang::Zh) { "" } else { "-en" }));
+        std::fs::create_dir_all(&out).unwrap();
+        // (The window 1180 by 760 DIPs at its screen's scale, pictured at three times its size: parts of it are cut out
+        // and shown large.)
+        let (w, h) = (1180.0, 760.0);
+        let on_screen = with_ui(|ui| ui.scale).unwrap();
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, (w * on_screen) as i32, (h * on_screen) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let scale = 3.0;
+        // The window as it is painted now (the window not shown, painted off screen).
+        let painted = || {
+            let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
+            let size = ((cw * scale).round() as u32, (ch * scale).round() as u32);
+            let pixels = gfx
+                .draw_offscreen(size, scale, |frame| {
+                    with_ui(|ui| {
+                        fill(frame, ui.palette.window, 0.0, 0.0, cw, ch, 0.0);
+                        ui.paint(frame, Instant::now())
+                    });
+                })
+                .unwrap();
+            (size, pixels)
+        };
+        let picture = |name: &str| {
+            let (size, pixels) = painted();
+            crate::studio::save_png(&out.join(format!("{name}.png")), size.0, size.1, &pixels).unwrap();
+        };
+        // Two seconds of frames, as the window would paint them: what comes in as it is first painted (a tag, a card,
+        // the foot as what it holds changes) is in place after.
+        let settle = || {
+            for _ in 0..25 {
+                with_ui(|ui| {
+                    if let Some(disk) = ui.disk.as_mut() {
+                        disk.take_shown();
+                    }
+                    ui.draw(Instant::now())
+                });
+                let _ = painted();
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        };
+        // The pointer moved to (`x`, `y`) (DIPs in the window), or pressed and let go there; a folder turned to; the
+        // pointer gone.
+        let hover = |x: f32, y: f32| {
+            with_ui(|ui| ui.moved(x, y));
+            settle();
+        };
+        let click = |x: f32, y: f32| {
+            with_ui(|ui| {
+                ui.moved(x, y);
+                ui.press_disk(x, y, false);
+                if let Some(disk) = ui.disk.as_mut() {
+                    disk.released(x, y);
+                }
+                ui.disk_pressed = false;
+            });
+            settle();
+        };
+        let folder = |path: &str| {
+            with_ui(|ui| ui.disk.as_mut().unwrap().turn(&crate::ui::disk::Asked { root: Some("C:\\".into()), folder: Some(path.into()), place: None }));
+            settle();
+        };
+        // What is under (`x`, `y`) dragged to the foot, as a hand drags it: gathered there.
+        let gather = |x: f32, y: f32| {
+            with_ui(|ui| {
+                ui.moved(x, y);
+                ui.press_disk(x, y, false);
+            });
+            let (to_x, to_y) = (680.0, 668.0);
+            for step in 1..=12 {
+                let t = step as f32 / 12.0;
+                with_ui(|ui| ui.moved(x + (to_x - x) * t, y + (to_y - y) * t));
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            with_ui(|ui| {
+                if let Some(disk) = ui.disk.as_mut() {
+                    disk.released(to_x, to_y);
+                }
+                ui.disk_pressed = false;
+            });
+            settle();
+        };
+        // (As the window is told the pointer left it.)
+        let away = || {
+            with_ui(|ui| {
+                ui.pointer = None;
+                if let Some(disk) = ui.disk.as_mut() {
+                    disk.left();
+                }
+            });
+            settle();
+        };
+        // The desk's: each picture what shows once the pointer has done what is said, where the desk's pointer does it
+        // (DIPs in the window). The rows' queue buttons are at their right ends, in the middle of each row.
+        let desk: Vec<(&str, Box<dyn Fn()>)> = vec![
+            ("drive", Box::new(|| {})),
+            ("hover-block", Box::new(|| hover(300.0, 330.0))),
+            ("folder", Box::new(|| click(300.0, 330.0))),
+            ("hover-preset", Box::new(|| hover(1068.0, 151.0))),
+            ("preset", Box::new(|| click(1068.0, 151.0))),
+            ("hover-1", Box::new(|| hover(1000.0, 274.0))),
+            ("add-1", Box::new(|| click(1103.0, 274.0))),
+            ("hover-2", Box::new(|| hover(1000.0, 318.0))),
+            ("add-2", Box::new(|| click(1103.0, 318.0))),
+            ("hover-4", Box::new(|| hover(1000.0, 406.0))),
+            ("add-4", Box::new(|| click(1103.0, 406.0))),
+            ("away", Box::new(|| away())),
+        ];
+        let post: Vec<(&str, Box<dyn Fn()>)> = vec![
+            ("drive", Box::new(|| {})),
+            ("hover-block", Box::new(|| hover(300.0, 330.0))),
+            ("hover-row", Box::new(|| hover(990.0, 273.0))),
+            ("types", Box::new(|| click(988.0, 201.0))),
+            ("types-row", Box::new(|| hover(990.0, 273.0))),
+            ("ages", Box::new(|| click(1054.0, 201.0))),
+            ("ages-row", Box::new(|| hover(990.0, 273.0))),
+            (
+                "folder",
+                Box::new(|| {
+                    click(910.0, 201.0);
+                    away();
+                    folder(&format!("C:\\Users\\{}", if matches!(lang, Lang::Zh) { "小林" } else { "Alex" }));
+                }),
+            ),
+            (
+                "preset",
+                Box::new(|| {
+                    away();
+                    click(1068.0, 151.0);
+                    away();
+                }),
+            ),
+            ("preset-row", Box::new(|| hover(990.0, 273.0))),
+            (
+                "gather",
+                Box::new(|| {
+                    gather(990.0, 273.0);
+                    gather(990.0, 317.0);
+                    gather(990.0, 405.0);
+                    away();
+                }),
+            ),
+            (
+                "system",
+                Box::new(|| {
+                    click(1068.0, 151.0);
+                    folder("C:\\");
+                    click(800.0, 430.0);
+                }),
+            ),
+        ];
+        let (stage, themes) = match pictures {
+            Pictures::Post => (post, &[(ThemePref::Dark, "dark"), (ThemePref::Light, "light")][..]),
+            Pictures::Desk => (desk, &[(ThemePref::Dark, "dark")][..]),
+        };
+        for &(theme, name) in themes {
+            with_ui(|ui| {
+                ui.prefs.theme = theme;
+                ui.prefs.language = if matches!(lang, Lang::Zh) { LanguagePref::Zh } else { LanguagePref::En };
+                ui.lang = lang;
+                ui.restyle();
+                ui.turn_to(Page::Disk);
+            });
+            settle();
+            for (step, act) in &stage {
+                act();
+                picture(&format!("{name}-{step}"));
+            }
+            // (The card left open closed, as Esc closes it, and the drive shown from its root.)
+            with_ui(|ui| ui.disk.as_mut().unwrap().escape());
+            away();
+            folder("C:\\");
+        }
+        // (The window gone first: its graphics let go of here, not as the thread ends, and its organizer looking for
+        // the drives no more as they are this PC's again.)
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+        crate::search::pretend_drives(None);
+        crate::disk::Places::pretend(None);
+        crate::disk::space::pretend(Vec::new());
+    }
 }
 
 #[cfg(test)]
