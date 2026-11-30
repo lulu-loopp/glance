@@ -450,13 +450,15 @@ fn app_listed(manifest: &std::path::Path, program: &std::path::Path) -> Option<S
         let factory: IAppxFactory = CoCreateInstance(&AppxFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let stream = SHCreateStreamOnFileEx(&HSTRING::from(manifest.as_os_str()), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, false, None).ok()?;
         let apps = factory.CreateManifestReader(&stream).ok()?.GetApplications().ok()?;
-        while apps.GetHasCurrent().ok()?.as_bool() {
+        // (Each app in turn: moving on says whether there is one more.)
+        let mut more = apps.GetHasCurrent().ok()?.as_bool();
+        while more {
             let app = apps.GetCurrent().ok()?;
             let file = app.GetStringValue(windows::core::w!("Executable")).ok().and_then(taken);
             if file.is_some_and(|file| file.replace('/', "\\").eq_ignore_ascii_case(&program)) {
                 return app.GetAppUserModelId().ok().and_then(taken);
             }
-            apps.MoveNext().ok()?;
+            more = apps.MoveNext().ok()?.as_bool();
         }
         None
     }
