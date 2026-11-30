@@ -481,7 +481,14 @@ fn known(session: &IAudioSessionControl2) -> Option<(String, String, Option<Path
         };
         let file_name = file_name(&path)?;
         let name = crate::media::described(&path).unwrap_or(file_name);
-        Some((path.to_lowercase(), name, crate::media::on_drives(&path).map(PathBuf::from)))
+        // (A packaged app's program pictured as its app, as the Start menu shows it: its file has no picture of its
+        // own.)
+        let on_drive = crate::media::on_drives(&path);
+        let pictured = match on_drive.as_deref().and_then(crate::media::packaged_app) {
+            Some(app) => Some(PathBuf::from(format!(r"shell:AppsFolder\{app}"))),
+            None => on_drive.map(PathBuf::from),
+        };
+        Some((path.to_lowercase(), name, pictured))
     }
 }
 

@@ -14,10 +14,11 @@ use windows::core::{Interface, Result};
 use windows::Media::Control::{GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager, GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status};
 use windows::Media::MediaPlaybackType;
 use windows::Win32::Media::Audio::{eConsole, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
-use windows::core::PCWSTR;
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER, STGM_READ, STGM_SHARE_DENY_NONE};
+use windows::Win32::Storage::Packaging::Appx::{AppxFactory, IAppxFactory};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, QueryDosDeviceW, VerQueryValueW};
-use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
+use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SHCreateStreamOnFileEx, SIGDN_NORMALDISPLAY};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK};
 
 pub struct Playing {
@@ -400,11 +401,55 @@ pub fn named(session: &str) -> Option<(String, String)> {
 }
 
 /// What a program is called, by its file (`path` as a sound's session has it: from the device up): as the Start menu
-/// names it, where it does ("QQ音乐"); else as the file says the program is, in the first language it says it in
-/// (which may be more than its name: "QQ音乐 听我想听").
+/// names it, where it does ("QQ音乐"), a packaged app's program by its app ("Media Player", not its file's
+/// "Microsoft.Media.Player"); else as the file says the program is, in the first language it says it in (which may be
+/// more than its name: "QQ音乐 听我想听").
 pub fn described(path: &str) -> Option<String> {
     static DESCRIBED: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
-    once(&DESCRIBED, path, || on_drives(path).and_then(|path| shown_as(&path)).or_else(|| read_description(path)))
+    once(&DESCRIBED, path, || {
+        on_drives(path).and_then(|path| packaged_app(&path).and_then(|app| shown_as(&app)).or_else(|| shown_as(&path))).or_else(|| read_description(path))
+    })
+}
+
+/// The Start menu's id of the packaged app (one Windows installed from a package, as the Microsoft Store's are) whose
+/// program is the file `path` (on its drive: `C:\Program Files\WindowsApps\Microsoft.ZuneMusic_…\Microsoft.Media.Player.exe`),
+/// as its package's manifest says it (`Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic`), read by Windows' own
+/// reader of manifests. The manifest is in the package's folder, which each of its files is in: the nearest one above
+/// the file is its package's, and the file is one of its apps only where that manifest says so. None where it is no
+/// packaged app's program. Nothing of its process is opened (a game's never is).
+pub fn packaged_app(path: &str) -> Option<String> {
+    static FOUND: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+    once(&FOUND, path, || {
+        let file = std::path::Path::new(path);
+        let package = file.ancestors().skip(1).find(|folder| folder.join("AppxManifest.xml").is_file())?;
+        app_listed(&package.join("AppxManifest.xml"), file.strip_prefix(package).ok()?)
+    })
+}
+
+/// The id of the app the manifest `manifest` lists with `program` (from its package's folder, its case aside) as its
+/// file.
+fn app_listed(manifest: &std::path::Path, program: &std::path::Path) -> Option<String> {
+    let program = program.to_string_lossy().replace('/', "\\");
+    // (A text the reader made, taken and given back.)
+    let taken = |text: PWSTR| unsafe {
+        let taken = text.to_string().ok();
+        CoTaskMemFree(Some(text.0 as *const _));
+        taken
+    };
+    unsafe {
+        let factory: IAppxFactory = CoCreateInstance(&AppxFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateStreamOnFileEx(&HSTRING::from(manifest.as_os_str()), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, false, None).ok()?;
+        let apps = factory.CreateManifestReader(&stream).ok()?.GetApplications().ok()?;
+        while apps.GetHasCurrent().ok()?.as_bool() {
+            let app = apps.GetCurrent().ok()?;
+            let file = app.GetStringValue(windows::core::w!("Executable")).ok().and_then(taken);
+            if file.is_some_and(|file| file.replace('/', "\\").eq_ignore_ascii_case(&program)) {
+                return app.GetAppUserModelId().ok().and_then(taken);
+            }
+            apps.MoveNext().ok()?;
+        }
+        None
+    }
 }
 
 /// `path` from the device up (`\Device\HarddiskVolume3\App\x.exe`) as from its drive (`D:\App\x.exe`), as the Start
@@ -727,4 +772,58 @@ mod tests {
         // (A volume's name with another's in front of it, "...Volume3" and "...Volume31", is not taken for it.)
         assert_eq!(super::on_drives(&format!(r"{device}1\x.exe")), None);
     }
+
+    /// A packaged app's program is known by the app its package's manifest lists it as (the nearest manifest above
+    /// it, read by Windows' own reader): each program by its own app, its case aside. A file none of the package's
+    /// apps is, and one in no package's folder, are no packaged app's.
+    #[test]
+    fn a_packaged_program_is_known_by_its_app() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let package = std::env::temp_dir().join(format!("glance-package-{}", std::process::id()));
+        std::fs::create_dir_all(package.join("Player")).unwrap();
+        std::fs::write(package.join("AppxManifest.xml"), MANIFEST).unwrap();
+        let in_package = |file: &str| package.join(file).to_string_lossy().into_owned();
+        let player = super::packaged_app(&in_package(r"Player\Player.exe")).expect("the player's app");
+        let (family, app) = player.split_once('!').unwrap();
+        // (The family is the package's name and its publisher's id, 13 characters.)
+        assert!(family.starts_with("Glance.TestPlayer_") && family.len() == "Glance.TestPlayer_".len() + 13, "{player}");
+        assert_eq!(app, "Player");
+        assert_eq!(super::packaged_app(&in_package(r"player\PLAYER.EXE")), Some(player.clone()));
+        assert_eq!(super::packaged_app(&in_package("Tray.exe")), Some(format!("{family}!Tray")));
+        assert_eq!(super::packaged_app(&in_package(r"Player\Helper.exe")), None);
+        let alone = std::env::temp_dir().join(format!("glance-no-package-{}", std::process::id()));
+        std::fs::create_dir_all(&alone).unwrap();
+        assert_eq!(super::packaged_app(&alone.join("Player.exe").to_string_lossy()), None);
+        let _ = std::fs::remove_dir_all(&package);
+        let _ = std::fs::remove_dir_all(&alone);
+    }
+
+    const MANIFEST: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap rescap">
+  <Identity Name="Glance.TestPlayer" Publisher="CN=Glance Test" Version="1.0.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Test Player</DisplayName>
+    <PublisherDisplayName>Glance</PublisherDisplayName>
+    <Logo>logo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.22621.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Applications>
+    <Application Id="Player" Executable="Player\Player.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Test Player" Description="Test" BackgroundColor="transparent" Square150x150Logo="logo.png" Square44x44Logo="logo.png" />
+    </Application>
+    <Application Id="Tray" Executable="Tray.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Tray" Description="Test" BackgroundColor="transparent" Square150x150Logo="logo.png" Square44x44Logo="logo.png" AppListEntry="none" />
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>"#;
 }
