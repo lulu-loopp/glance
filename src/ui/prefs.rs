@@ -501,6 +501,13 @@ pub fn ai_found<'a>(found: &[&'a str]) -> Vec<&'a str> {
     lanes
 }
 
+/// Whether the lanes turned on as their sources were first found here, `first` (see `App::follow_ai_found`), have
+/// Claude's limits read through Claude Code's status line put in (see `ai::statusline::follow`): as switching it on by
+/// hand does, where Claude's lane is among them.
+pub fn connects_limits(first: &[String]) -> bool {
+    first.iter().any(|lane| lane == crate::ai::statusline::SOURCE)
+}
+
 /// Whether module `id` shows item `name` in the stored preferences `stored`: as switched there, else as it is
 /// by default.
 pub fn item_on(stored: &serde_json::Value, id: &str, name: &str) -> bool {
@@ -746,6 +753,9 @@ mod tests {
         }
         let said = serde_json::json!({"ai": [{"id": "ai:claude", "on": false}]});
         assert_eq!(ai_as_before(&said), said);
+        // (Claude's turned on as it is found: its limits read through Claude Code's status line, as switched on by hand.)
+        assert!(connects_limits(&[AI_TODAY.to_string(), "ai:claude".to_string()]));
+        assert!(!connects_limits(&[AI_TODAY.to_string(), "ai:codex".to_string()]) && !connects_limits(&[]));
     }
 
     fn known() -> Vec<String> {

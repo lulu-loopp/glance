@@ -4,9 +4,10 @@
 //! line it took the place of (another tool's, as claude-hud's), run by the same shell, whose words are shown as they
 //! were; with none, it shows nothing.
 //!
-//! It is put in Claude Code's settings as the user switches the AI component's Claude source on, and taken out as it
-//! is switched off, then only (see `follow`; on by default, the source puts nothing there till it is switched): its `statusLine` alone is written there, the rest of the file as it was, and what was
-//! there before is kept to be put back.
+//! It is put in Claude Code's settings as the AI component's Claude source is switched on, by the user or as Claude
+//! Code is first found on this PC (see `App::follow_ai_found`), and taken out as it is switched off, then only (see
+//! `follow`): its `statusLine` alone is written there, the rest of the file as it was, and what was there before is
+//! kept to be put back.
 
 use std::io::{Read, Write};
 use std::ops::Range;
@@ -344,7 +345,8 @@ pub fn standing() -> Standing {
     }
 }
 
-/// Claude Code's settings brought to the Claude source's switch, `on`, as the user switches it: Glance its status
+/// Claude Code's settings brought to the Claude source's switch, `on`, as it is switched (by the user, or on as Claude
+/// Code is first found): Glance its status
 /// line, where Claude Code is on this PC, switched on; taken out, the one it took the place of put back, switched off.
 /// How it stands then, or why its settings could not be written.
 pub fn follow(on: bool) -> Result<Standing, String> {

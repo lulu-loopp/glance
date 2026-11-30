@@ -292,9 +292,10 @@ impl App {
     }
 
     /// The lanes of the AI sources found here now for the first time, turned on: once each (see
-    /// `settings::first_found`), the sum of what they spent today with the first of them (see `prefs::ai_found`). A
-    /// source is found by its records on this PC (see `ai::recorded_here`), a provider by its key too (given in Glance,
-    /// or in a variable: read as Glance starts). Whether the settings changed.
+    /// `settings::first_found`), the sum of what they spent today with the first of them (see `prefs::ai_found`), and
+    /// Claude's with its limits read through Claude Code's status line, as switching it on by hand does (see
+    /// `prefs::connects_limits`). A source is found by its records on this PC (see `ai::recorded_here`), a provider by
+    /// its key too (given in Glance, or in a variable: read as Glance starts). Whether the settings changed.
     pub fn follow_ai_found(&self) -> bool {
         let recorded = ai::recorded_here();
         let keyed = |lane: &str| ui::view::ai::provider_of(lane).is_some_and(|provider| provider.fields.iter().all(|field| ai::keys::kept(field.id, field.env) != ai::keys::Kept::None));
@@ -316,6 +317,11 @@ impl App {
                 settings.view = ui::prefs::kept(&prefs, &settings.view);
             }
         });
+        if ui::prefs::connects_limits(&first) {
+            if let Err(error) = ai::statusline::follow(true) {
+                journal::note(format!("Claude Code's status line: putting Glance in as Claude Code was found failed ({error})"));
+            }
+        }
         true
     }
 

@@ -6142,6 +6142,7 @@ impl Ui {
         if crate::app().follow_ai_found() {
             let now = crate::app().settings.lock().unwrap().clone();
             self.take(now);
+            self.claude_limits = crate::ai::statusline::standing();
         }
         self.next_frame = Instant::now();
     }
