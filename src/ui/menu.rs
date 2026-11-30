@@ -873,6 +873,7 @@ impl Sheet {
         let width = self.width;
         let colours = Colours::new(look, frosted);
         let highlight_radius = colours.radius - INSET;
+        let plates = self.plates(look);
         if self.shown < self.height {
             let track = self.shown - 2.0 * INSET;
             let thumb = (track * self.shown / self.height).max(24.0);
@@ -884,11 +885,22 @@ impl Sheet {
             if item.rule_before {
                 frame.fill(colours.rule, 0.0, top - RULE / 2.0 - 0.5, width, 1.0);
             }
-            if lit == Some(i) {
-                frame.fill_rounded(colours.highlight, INSET, top, width - 2.0 * INSET, item.tall(), highlight_radius);
+            match &plates {
+                // (The value picked on its skin's plate, lit as the pointer is over it.)
+                Some(theme) if item.checked => super::view::chosen_plate(frame, theme, (INSET, top, width - 2.0 * INSET, item.tall()), highlight_radius, lit == Some(i)),
+                _ if lit == Some(i) => frame.fill_rounded(colours.highlight, INSET, top, width - 2.0 * INSET, item.tall(), highlight_radius),
+                _ => {}
             }
         }
         frame.unclip();
+    }
+
+    /// The skin whose plate marks the value picked, in a list to pick one from in `look`: glass's and chart paper's, as
+    /// they mark what is chosen on their lanes (see `view::chosen_plate`). Windows 11's and the system's mark it by the
+    /// accent's bar, as Windows' drop-down lists do.
+    fn plates(&self, look: Look) -> Option<super::theme::Theme> {
+        use super::theme::Skin;
+        look.skin.filter(|skin| self.picks && matches!(skin, Skin::Glass | Skin::Paper)).map(|skin| super::theme::Theme::new(skin, look.dark))
     }
 
     /// What is on its sheet: each choice's mark, words and tick.
@@ -915,7 +927,9 @@ impl Sheet {
                 frame.text(detail, font, seen(colours.icon), self.text_left, middle + 9.0 - (ink_top + ink_bottom) / 2.0, width - self.text_left - 36.0, Align::Start);
             }
             if item.checked && self.picks {
-                frame.fill_rounded(seen(super::theme::accent(look.dark)), INSET, middle - PICKED.1 / 2.0, PICKED.0, PICKED.1, PICKED.0 / 2.0);
+                if self.plates(look).is_none() {
+                    frame.fill_rounded(seen(super::theme::accent(look.dark)), INSET, middle - PICKED.1 / 2.0, PICKED.0, PICKED.1, PICKED.0 / 2.0);
+                }
             } else if item.checked {
                 frame.icon(Icon::Check, Point { x: width - INSET - 18.0, y: middle }, ICON, seen(colours.text));
             }
@@ -1080,15 +1094,18 @@ mod sized {
         }
     }
 
-    /// In a list to pick one value from (see `Menu::open_picker`) the value picked is marked by the accent's bar at its
-    /// left, as the disk view's lists and Windows' drop-down lists mark it, and is ticked at its right no more; a menu's
-    /// choice that is on is still ticked. (The settings' lists were ticked: unlike the disk view's.)
+    /// In a list to pick one value from (see `Menu::open_picker`) the value picked is marked as its look marks what is
+    /// chosen: Windows 11's (and the system's) by the accent's bar at its left, as the disk view's lists and Windows'
+    /// drop-down lists mark it, glass and chart paper by the plate they put under what is chosen (see
+    /// `view::chosen_plate`), no bar; it is ticked at its right no more. A menu's choice that is on is still ticked.
+    /// (The settings' lists were ticked: unlike the disk view's. The panel's list of PCs on glass was marked by
+    /// Windows' bar, as nothing else on glass is.)
     #[test]
-    fn a_list_marks_the_value_picked_with_a_bar() {
+    fn a_list_marks_the_value_picked_as_its_look_marks_what_is_chosen() {
         use super::super::theme::Skin;
         let _device = gfx::held().unwrap();
         let gfx = gfx::Gfx::new().expect("graphics");
-        for skin in [None, Some(Skin::Glass), Some(Skin::Paper)] {
+        for skin in [None, Some(Skin::Fluent), Some(Skin::Glass), Some(Skin::Paper)] {
             for dark in [false, true] {
                 let look = Look { skin, dark, frost: 1.0, zoom: 1.0 };
                 let accent = super::super::theme::accent(dark);
@@ -1098,6 +1115,7 @@ mod sized {
                     sheet.picks = picks;
                     let (w, h) = (sheet.width.ceil() as usize, sheet.height.ceil() as usize);
                     let pixels = gfx.draw_offscreen((w as u32, h as u32), 1.0, |frame| sheet.paint_choices(frame, &items, look, false)).unwrap();
+                    let rows = gfx.draw_offscreen((w as u32, h as u32), 1.0, |frame| sheet.paint_rows(frame, &items, look, None, false)).unwrap();
                     let middle = |row: usize| ((sheet.tops[row] + sheet.bottoms[row]) / 2.0) as usize;
                     let near_accent = |x: usize, y: usize| {
                         let at = (y * w + x) * 4;
@@ -1107,7 +1125,11 @@ mod sized {
                     let bar = |row: usize| near_accent(INSET as usize + 1, middle(row));
                     // Inked anywhere in the room a tick takes at its right.
                     let ticked = |row: usize| (w - INSET as usize - 26..w - INSET as usize - 10).any(|x| (middle(row) - 6..middle(row) + 6).any(|y| pixels[(y * w + x) * 4 + 3] > 100));
-                    assert_eq!((bar(0), bar(1), ticked(0), ticked(1)), (picks, false, !picks, false), "{skin:?}, dark {dark}, picks {picks}");
+                    // A plate under the row, past its words and where no tick is.
+                    let plated = |row: usize| rows[(middle(row) * w + w - INSET as usize - 6) * 4 + 3] > 0;
+                    let plates = matches!(skin, Some(Skin::Glass | Skin::Paper));
+                    assert_eq!((bar(0), bar(1), ticked(0), ticked(1)), (picks && !plates, false, !picks, false), "{skin:?}, dark {dark}, picks {picks}");
+                    assert_eq!((plated(0), plated(1)), (picks && plates, false), "{skin:?}, dark {dark}, picks {picks}");
                 }
             }
         }
@@ -1369,4 +1391,59 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         crate::studio::save_png(&out.join("menus.png"), w, h, &pixels).unwrap();
     }
+    /// A list to pick one value from in each look, light and dark, as the panel's list of PCs is: the one picked marked
+    /// as the look marks what is chosen, the row under the pointer lit, the row picked lit in the second of each
+    /// (`cargo test --features studio --lib -- --ignored picker_looks` writes `target/looks/pickers.png`).
+    #[test]
+    #[ignore = "writes a picture to look at"]
+    fn picker_looks() {
+        let _device = crate::ui::gfx::held().unwrap();
+        use super::super::theme::Skin;
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let gfx = gfx::Gfx::new().expect("graphics");
+        let pc = |name: &'static str, detail: &'static str, picked: bool| {
+            let mut item = Item::new(name, Some(Mark::Icon(Icon::Monitor)), picked, false);
+            item.detail = Some(detail.into());
+            item
+        };
+        let mut manage = Item::new("管理设备", Some(Mark::Icon(Icon::Settings)), false, false);
+        manage.rule_before = true;
+        let items = vec![pc("DESKTOP-9950X", "CPU 20% · GPU 86%", true), pc("WEIYI-270KP", "CPU 8% · GPU 85%", false), manage];
+        let looks = [Look { skin: None, dark: false, frost: 1.0, zoom: 1.0 }, Look::of(Skin::Fluent, false), Look::of(Skin::Glass, false), Look::of(Skin::Paper, false), Look { skin: None, dark: true, frost: 1.0, zoom: 1.0 }, Look::of(Skin::Fluent, true), Look::of(Skin::Glass, true), Look::of(Skin::Paper, true)];
+        let sheets: Vec<Sheet> = looks.iter().map(|look| {
+            let mut sheet = Sheet::new(&gfx, &items, *look);
+            sheet.picks = true;
+            sheet
+        }).collect();
+        let widest = sheets.iter().map(|sheet| sheet.width).fold(0.0, f32::max);
+        let room = super::super::theme::room(&super::super::theme::Theme::new(Skin::Glass, false).shadows).max(SHADOW);
+        let (cell_w, cell_h, px) = (widest + 2.0 * room, sheets[0].height + 2.0 * room, 2.0f32);
+        let (w, h) = ((4.0 * cell_w * px) as u32, (4.0 * cell_h * px) as u32);
+        let pixels = gfx.draw_offscreen((w, h), px, |frame| {
+            for (row, ground) in [0x8899AA, 0x8899AA, 0x223344, 0x223344].into_iter().enumerate() {
+                frame.fill(Color::hex(ground, 1.0), 0.0, row as f32 * cell_h, 4.0 * cell_w, cell_h);
+            }
+            for (at, (look, sheet)) in looks.iter().zip(&sheets).enumerate() {
+                for (second, lit) in [Some(1), Some(0)].into_iter().enumerate() {
+                    let (x, y) = ((at % 4) as f32 * cell_w + room, ((at / 4) * 2 + second) as f32 * cell_h + room);
+                    frame.origin(x, y);
+                    if look.skin == Some(Skin::Glass) {
+                        let piece = super::super::view::Rect { x: 0.0, y: 0.0, w: sheet.width, h: sheet.height };
+                        super::super::skins::glass_sheet(frame, &super::super::theme::Theme::new(Skin::Glass, look.dark), piece, Colours::new(*look, true).radius, look.frost).unwrap();
+                        frame.origin(x, y);
+                        sheet.paint_rows(frame, &items, *look, lit, true);
+                        sheet.paint_choices(frame, &items, *look, true);
+                    } else {
+                        sheet.paint(frame, &items, *look, lit, false);
+                    }
+                }
+            }
+        }).expect("drawn");
+        let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        crate::studio::save_png(&out.join("pickers.png"), w, h, &pixels).unwrap();
+    }
 }
+
