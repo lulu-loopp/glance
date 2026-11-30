@@ -2519,7 +2519,7 @@ impl Widgets {
             return;
         }
         // (As a press there acts: see `takes_at`.)
-        let shape = pointer_for(&widget.takes_at(x, y), over.is_some() || on_pill.is_some(), hit, writing.is_some_and(|in_place| in_place.on_menu_button(client, px)));
+        let shape = pointer_for(&widget.takes_at(x, y), over.is_some(), hit, writing.is_some_and(|in_place| in_place.on_menu_button(client, px)));
         widget.window.point(shape);
     }
 
@@ -4824,9 +4824,9 @@ impl Widget {
                     let Some(cursor) = cursor_position() else { return Released::Nothing };
                     let (x, y) = ((cursor.x - self.at.x) as f32 / px, (cursor.y - self.at.y) as f32 / px);
                     crate::perf::mark(|| format!("widget let go at {x:.0},{y:.0} on {:?}", self.button_at(x, y)));
-                    // On its pill: a dot's PC shown, the name the list of them.
-                    if let Some(hit) = self.pill_at(x, y) {
-                        return self.pill_pressed(hit);
+                    // On its pill: nothing (it tells which PC it shows; the wheel or a swipe turns it to another).
+                    if self.pill_at(x, y).is_some() {
+                        return Released::Nothing;
                     }
                     return match self.button_at(x, y) {
                         Some(Button::Pin) => {
@@ -4928,8 +4928,14 @@ impl Widget {
                                 }
                                 // The name of the PC it shows, or its mark: the list of the PCs it may show.
                                 Some(view::Hit::PcName) => return self.box_on_screen(view::Hit::PcName).map_or(Released::Nothing, Released::Pcs),
-                                // A PC's dot on its bar: that PC shown, as its pill's dot does.
-                                Some(view::Hit::Pc(at)) => return self.pill_pressed(pill::Hit::Dot(at as usize)),
+                                // A PC's dot on its bar: that PC shown.
+                                Some(view::Hit::Pc(at)) => {
+                                    let pc = self.pill.as_ref().and_then(|pill| pill.dots.get(at as usize)).map(|dot| dot.pc.clone());
+                                    if let Some(pc) = pc {
+                                        self.switch_pc(pc, None);
+                                    }
+                                    return Released::Changed;
+                                }
                                 Some(hit) if hit.opens_menu() => return Released::Menu(hit),
                                 // A note stuck on the desktop, its card clicked (its head, its foot): written in where
                                 // it is, the caret at its end.
@@ -5880,7 +5886,7 @@ impl Widget {
         // Its pill, as far as it shows (see `ui::pill`); its readings coming in from the side of the PC it turned to.
         let pill = self.pill.as_ref().filter(|_| !carrying).map(|pill| (pill.clone(), self.pill_box(pill)));
         let chrome = self.chrome();
-        let (pill_seen, pill_hover) = (self.pill_shows(), self.pill_hover.filter(|_| self.hover));
+        let pill_seen = self.pill_shows();
         let coming = self.coming.map(|(since, ahead)| {
             let t = morph::ease((now.saturating_duration_since(since).as_secs_f32() / MORPH.as_secs_f32()).min(1.0));
             ((if ahead { COMING } else { -COMING }) * (1.0 - t), t)
@@ -6067,7 +6073,7 @@ impl Widget {
             if let Some((pill, at)) = pill.as_ref().filter(|_| pill_seen > 0.0) {
                 let toward = if at.y > 0.0 { -PILL_RISE } else { PILL_RISE } * (1.0 - pill_seen);
                 frame.place(Matrix3x2::scale(chrome, chrome) * Matrix3x2::translation(margin + at.x, margin + at.y));
-                faded(frame, pill_seen, || pill.paint(frame, (0.0, toward), theme.dark, theme.text3.alpha(0.5), theme.signal, pill_hover));
+                faded(frame, pill_seen, || pill.paint(frame, (0.0, toward), theme.dark, theme.text3.alpha(0.5), theme.signal));
                 frame.place(Matrix3x2::translation(margin, margin));
             }
             frame.origin(0.0, 0.0);
@@ -6314,20 +6320,6 @@ impl Widget {
         RECT { left, top, right, bottom }
     }
 
-    /// Its pill's `hit` pressed: the PC of a dot shown (one not reached too, as the panel's bar does), the name the list of
-    /// the PCs.
-    fn pill_pressed(&mut self, hit: pill::Hit) -> Released {
-        match hit {
-            pill::Hit::Dot(at) => {
-                if let Some(pc) = self.pill.as_ref().and_then(|pill| pill.dots.get(at)).map(|dot| dot.pc.clone()) {
-                    self.switch_pc(pc, None);
-                }
-                Released::Changed
-            }
-            pill::Hit::Name => self.pill_on_screen(hit).map_or(Released::Nothing, Released::Pcs),
-        }
-    }
-
     /// What is said over a PC's dot on its bar (see `Content::bar_names_pcs`): as over its pill's.
     fn bar_says(&self, hit: view::Hit, lang: Lang) -> Option<String> {
         match hit {
@@ -6434,9 +6426,9 @@ impl Widget {
     fn there_says(&self, hit: view::Hit, lang: Lang) -> Option<String> {
         let there = self.there.as_ref()?;
         match hit {
-            view::Hit::PcName if there.shown == view::PcStatus::Lost => view::pc_said(there.status, &there.name, lang),
+            view::Hit::PcName | view::Hit::PcNamed if there.shown == view::PcStatus::Lost => view::pc_said(there.status, &there.name, lang),
             // (A mark alone, a name shortened on a rail: the PC's whole name.)
-            view::Hit::PcName if matches!(&self.content, Content::Readings(readings) if readings.last.as_ref().is_some_and(|last| matches!(last.small, Some(Small::Micro | Small::Rail)))) => Some(there.name.clone()),
+            view::Hit::PcNamed if matches!(&self.content, Content::Readings(readings) if readings.last.as_ref().is_some_and(|last| matches!(last.small, Some(Small::Micro | Small::Rail)))) => Some(there.name.clone()),
             view::Hit::Media(crate::playing::Key::Player, _) => there.players.map(|players| crate::panel::next_player_says(players, lang)),
             _ => None,
         }
@@ -6875,7 +6867,7 @@ mod tests {
         let on_screen = |widget: &Widget| {
             let pill = widget.pill.as_ref().unwrap();
             let at = widget.pill_box(pill);
-            ((at.w * widget.contact.scale * widget.zoom).round(), (at.h * widget.contact.scale * widget.zoom).round())
+            (at.w * widget.contact.scale * widget.zoom, at.h * widget.contact.scale * widget.zoom)
         };
         let mut sizes = Vec::new();
         for zoom in [1.0, 0.6, 1.4] {
@@ -6901,7 +6893,7 @@ mod tests {
         let (free, free_rack) = (apart(&widget), widget.rack());
         drop(widget);
         gfx::let_go();
-        assert!(sizes.iter().all(|size| *size == sizes[0]), "{sizes:?}");
+        assert!(sizes.iter().all(|(button, (w, h))| *button == sizes[0].0 && (w - sizes[0].1 .0).abs() < 0.01 && (h - sizes[0].1 .1).abs() < 0.01), "{sizes:?}");
         assert_eq!((under_rack, over_rack, free_rack), (Rack::Under, Rack::Above, Rack::Above));
         let (y, half, pill) = under;
         assert!(pill.y >= y + half, "{under:?}");

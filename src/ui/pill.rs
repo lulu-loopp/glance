@@ -1,14 +1,15 @@
 //! The pill beside a widget that may show another PC than this one (see `widget::Widget::shows_pcs`), where another is
 //! paired: a dot for each PC, the one it shows long (red where that PC's readings stopped coming, hollow one not
-//! reached), pressed to show its PC; on a widget too small to name the PC it shows (a micro), that PC's name after them,
-//! pressed to open the list of the PCs, as the panel's bar has them. One row as tall as the widget's buttons, in their
-//! plate, outside the widget on the side away from them (past them where there is no room there), while the pointer is
-//! over it and a little after it turned to another PC (see `widget::PILL_STAYS`). (As the mockup the owner approved on
-//! 2026-11-30 showed it, made smaller as the owner asked the same day.)
+//! reached), each PC said over its dot; on a widget too small to name the PC it shows (a micro), that PC's name after
+//! them. It tells which PC the wheel or a swipe turned the widget to, and takes no press: such a widget is turned by them
+//! alone (only all the readings, laid out as the panel is, name the PCs in their bar to be pressed there: see
+//! `widget::Content::bar_names_pcs`). One row as tall as the widget's buttons, in their plate, outside the widget on the
+//! side away from them (past them where there is no room there), while the pointer is over it and a little after it
+//! turned to another PC (see `widget::PILL_STAYS`). (As the mockup the owner approved on 2026-11-30 showed it, made
+//! smaller and left unpressed as the owner asked the same day.)
 
 use super::buttons;
 use super::canvas::{fitted_middle_by, Align, Canvas, Color, Fill, Font, Point};
-use super::icons::Icon;
 use super::view::{PcDot, Rect};
 
 /// How far from the widget it is, how tall it is (as its buttons are: see `buttons::SIZE`), and how far in from its ends
@@ -16,26 +17,21 @@ use super::view::{PcDot, Rect};
 pub const GAP: f32 = 6.0;
 const ROW: f32 = super::buttons::SIZE;
 const PAD: f32 = 9.0;
-/// A dot, the one shown, the room between them; how far over and under a dot a press finds it.
+/// A dot, the one shown, the room between them; how far over and under a dot the pointer is over it.
 const DOT: f32 = 6.0;
 const DOT_SHOWN: f32 = 14.0;
 const DOT_GAP: f32 = 4.0;
 const DOT_REACH: f32 = ROW / 2.0;
-/// With the name after the dots: the room between them and its plate, and how far in from the pill's edges the plate is
-/// (its corners concentric with the pill's).
-const BETWEEN: f32 = 4.0;
-const INSET: f32 = 2.0;
-/// In the name's plate: how far in the name is, the room between what is in it, the red dot after the name where the
-/// PC's readings stopped coming, the chevron, and the room after it.
-const NAME_START: f32 = 7.0;
-const NAME_GAP: f32 = 4.0;
+/// With the name after the dots: the room between them and the name (as from its start to the dots), the red dot after
+/// the name where the PC's readings stopped coming and the room before it, and the room after it all (as before the
+/// dots).
+const BETWEEN: f32 = PAD;
 const LOST_DOT: f32 = 6.0;
-const CHEVRON: f32 = 10.0;
-const NAME_END: f32 = 5.0;
+const NAME_GAP: f32 = 4.0;
 /// The widest its name is written (a longer one shortened in its middle: see `canvas::fitted_middle`).
 const NAME_MOST: f32 = 120.0;
 
-/// What of it a press is on: a PC's dot (by its place), or the name of the one shown.
+/// What of it the pointer is over (said over it): a PC's dot (by its place), or the name of the one shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
     Dot(usize),
@@ -67,7 +63,7 @@ impl Pill {
         let dots_w = dots_width(dots.len());
         let size = match &name {
             None => (dots_w + 2.0 * PAD, ROW),
-            Some((_, width)) => (PAD + dots_w + BETWEEN + plate_width(*width, lost) + INSET, ROW),
+            Some((_, width)) => (PAD + dots_w + BETWEEN + named_width(*width, lost) + PAD, ROW),
         };
         Pill { dots, shown, lost, name, font, size }
     }
@@ -77,11 +73,11 @@ impl Pill {
         ROW / 2.0
     }
 
-    /// The name's plate, from its corner: at its end, `INSET` in.
+    /// Where the name is (and the red dot after it), from its corner: after the dots, its whole height.
     fn name_plate(&self) -> Option<Rect> {
         let (_, width) = self.name.as_ref()?;
-        let w = plate_width(*width, self.lost);
-        Some(Rect { x: self.size.0 - INSET - w, y: INSET, w, h: ROW - 2.0 * INSET })
+        let w = named_width(*width, self.lost);
+        Some(Rect { x: self.size.0 - PAD - w, y: 0.0, w, h: ROW })
     }
 
     /// Where each dot is, from its corner: in a row, as long as the one shown is, in the middle across (with the name,
@@ -120,8 +116,8 @@ impl Pill {
     }
 
     /// Draws it with its corner at `corner`, in its plate on a `dark` ground or a light one (see `buttons::plate`), its
-    /// edge `rim`, a red dot in `signal`; what of it the pointer is over (`hover`) lit.
-    pub fn paint(&self, frame: &dyn Canvas, (x, y): (f32, f32), dark: bool, rim: Color, signal: Color, hover: Option<Hit>) {
+    /// edge `rim`, a red dot in `signal`. (Nothing of it lit under the pointer: it takes no press.)
+    pub fn paint(&self, frame: &dyn Canvas, (x, y): (f32, f32), dark: bool, rim: Color, signal: Color) {
         let (plate, mark) = buttons::plate(dark);
         let (w, h) = self.size;
         let radius = self.radius();
@@ -130,28 +126,21 @@ impl Pill {
         frame.stroke_rounded(Fill::Solid(rim), x, y, w, h, radius, 1.0);
         if let (Some((name, name_w)), Some(at)) = (&self.name, self.name_plate()) {
             frame.key("pill/name");
-            if hover == Some(Hit::Name) {
-                frame.fill_rounded(buttons::toward(plate, mark, true), x + at.x, y + at.y, at.w, at.h, at.h / 2.0);
-            }
             let middle = y + at.y + at.h / 2.0;
-            let mut left = x + at.x + NAME_START;
+            let left = x + at.x;
             frame.text(name, self.font, mark, left, frame.line_in(self.font, y + at.y, at.h), name_w + 1.0, Align::Start);
-            left += name_w + NAME_GAP;
             if self.lost {
                 frame.key("pill/lost");
-                frame.fill_circle(signal, Point { x: left + LOST_DOT / 2.0, y: middle }, LOST_DOT / 2.0);
-                left += LOST_DOT + NAME_GAP;
+                frame.fill_circle(signal, Point { x: left + name_w + NAME_GAP + LOST_DOT / 2.0, y: middle }, LOST_DOT / 2.0);
             }
-            frame.icon(Icon::ChevronDown, Point { x: left + CHEVRON / 2.0, y: middle }, CHEVRON, mark.alpha(0.6));
         }
         for (at, (dot, place)) in self.dots.iter().zip(self.dot_boxes()).enumerate() {
             let shown = at == self.shown;
             frame.key(&format!("pill/dot{at}"));
-            let ink = match (shown, hover == Some(Hit::Dot(at))) {
-                (true, _) if self.lost => signal,
-                (true, _) => mark,
-                (false, true) => mark.alpha(0.6),
-                (false, false) => mark.alpha(0.3),
+            let ink = match shown {
+                true if self.lost => signal,
+                true => mark,
+                false => mark.alpha(0.3),
             };
             if dot.reached || shown {
                 frame.fill_rounded(ink, x + place.x, y + place.y, place.w, place.h, DOT / 2.0);
@@ -168,10 +157,10 @@ fn dots_width(count: usize) -> f32 {
     DOT_SHOWN + count.saturating_sub(1) as f32 * (DOT + DOT_GAP)
 }
 
-/// How wide the name's plate is with a name `name_w` wide, and a red dot after it where the PC's readings stopped
-/// coming (`lost`).
-fn plate_width(name_w: f32, lost: bool) -> f32 {
-    NAME_START + name_w + NAME_GAP + if lost { LOST_DOT + NAME_GAP } else { 0.0 } + CHEVRON + NAME_END
+/// How wide the name is with a name `name_w` wide, and a red dot after it where the PC's readings stopped coming
+/// (`lost`).
+fn named_width(name_w: f32, lost: bool) -> f32 {
+    name_w + if lost { NAME_GAP + LOST_DOT } else { 0.0 }
 }
 
 /// Where a pill `pill` large goes beside a widget `widget` large (DIPs, from the widget's corner): under it (`under`),
@@ -226,16 +215,15 @@ mod tests {
     }
 
     /// On a micro, the PC shown named after the dots (shortened in its middle where it is long), in one row as tall as
-    /// the widget's buttons, in a plate of its own whose corners are concentric with the pill's; a press on it the list of
-    /// the PCs. A red dot after it where the PC's readings stopped coming, the plate wider for it.
+    /// the widget's buttons, as much room after it as before the dots and between them; the pointer over it, the name
+    /// said. A red dot after it where the PC's readings stopped coming, the pill wider for it.
     #[test]
-    fn named_on_a_micro_its_name_opens_the_list() {
+    fn named_on_a_micro_its_name_follows_the_dots() {
         let pill = Pill::new(dots(&[true, true]), 1, false, Some("LAB"), FONT, measure);
         let plate = pill.name_plate().unwrap();
         assert_eq!(pill.size.1, super::super::buttons::SIZE);
-        assert_eq!((plate.x + plate.w, plate.y, plate.h), (pill.size.0 - INSET, INSET, ROW - 2.0 * INSET));
-        assert_eq!(pill.radius() - INSET, plate.h / 2.0);
-        assert_eq!(pill.size.0, PAD + dots_width(2) + BETWEEN + plate.w + INSET);
+        assert_eq!((plate.x + plate.w, plate.y, plate.h, plate.w), (pill.size.0 - PAD, 0.0, ROW, measure("LAB")));
+        assert_eq!(pill.size.0, PAD + dots_width(2) + PAD + plate.w + PAD);
         assert_eq!(pill.hit((plate.x + plate.w / 2.0, plate.y + plate.h / 2.0)), Some(Hit::Name));
         let dot = pill.dot_boxes()[0];
         assert_eq!(pill.hit((dot.x + dot.w / 2.0, dot.y + dot.h / 2.0)), Some(Hit::Dot(0)));
@@ -243,6 +231,7 @@ mod tests {
         assert!(dot.x == PAD && last.x + last.w + BETWEEN == plate.x && dot.y + dot.h / 2.0 == ROW / 2.0);
         let lost = Pill::new(dots(&[true, true]), 1, true, Some("LAB"), FONT, measure);
         assert_eq!(lost.name_plate().unwrap().w, plate.w + LOST_DOT + NAME_GAP);
+        assert_eq!(lost.size.0, pill.size.0 + LOST_DOT + NAME_GAP);
         // (A long name kept to the widest it is written: its start and its end, what tells one PC from another.)
         let long = Pill::new(dots(&[true, true]), 1, false, Some("WORKSTATION-UPSTAIRS-07"), FONT, measure);
         let (name, width) = long.name.clone().unwrap();

@@ -270,9 +270,13 @@ pub enum Hit {
     Settings,
     /// A PC's dot on the bar (see `Pcs`), by its place there: a press shows it.
     Pc(u8),
-    /// The name of the PC shown on the bar, or named in a widget showing another PC (see `paint_name_line`): a press
-    /// opens the list of them.
+    /// The name of the PC shown on the bar (the panel's, or a widget's of all the readings): a press opens the list of
+    /// them.
     PcName,
+    /// The PC a widget showing another names in itself (see `paint_name_line`, `paint_pc_mark`): what keeps its readings
+    /// said over it, or its whole name where it is shortened or marked alone. No press: such a widget is turned to
+    /// another PC by the wheel or a swipe alone (as the owner asked on 2026-11-30).
+    PcNamed,
     /// On a PC's page (see `PcStatus::page`): reaching it again, and turning back to this PC.
     PcRetry,
     PcHome,
@@ -404,7 +408,7 @@ impl Hit {
     /// Whether a press on it does something of its own (and so moves nothing): the process list and the threads'
     /// cells only scroll and show, under the wheel and the pointer.
     pub fn takes_press(self) -> bool {
-        !matches!(self, Hit::List(..) | Hit::Thread(_) | Hit::Station | Hit::AppsArea | Hit::FoldersArea | Hit::Shortened | Hit::Pictured | Hit::AppSlot(_) | Hit::Todo(TodoHit::Row(..)) | Hit::AiSlot(_) | Hit::AiPages(..) | Hit::Choice(..))
+        !matches!(self, Hit::List(..) | Hit::Thread(_) | Hit::Station | Hit::AppsArea | Hit::FoldersArea | Hit::Shortened | Hit::Pictured | Hit::AppSlot(_) | Hit::Todo(TodoHit::Row(..)) | Hit::AiSlot(_) | Hit::AiPages(..) | Hit::Choice(..) | Hit::PcNamed)
     }
 
     /// Whether it is lit as the pointer is over it, in a panel and in a widget alike: all but a list's rows and its bar,
@@ -7922,10 +7926,11 @@ pub const FOOT: f32 = 30.0;
 pub const FOOT_UP: f32 = 4.0;
 const FOOT_PIECE: f32 = 30.0;
 /// A strip's cell naming the PC (see `strip_named`): how far in from the strip's edges it is, how far across round
-/// what it holds, and after it, the line setting it off (how far after it).
+/// what it holds, and after it, the line setting it off (as far after it as it is in: the line as far after the name as
+/// the monitor is from the strip's edge).
 const CELL_INSET: f32 = 4.0;
 const CELL_PAD: f32 = 10.0;
-const CELL_RULE_GAP: f32 = 10.0;
+const CELL_RULE_GAP: f32 = CELL_INSET;
 /// A small mark naming the PC (see `paint_pc_mark`): how large its plate is, and its icon.
 pub const MARK: f32 = 24.0;
 const MARK_ICON: f32 = 15.0;
@@ -7962,21 +7967,21 @@ pub fn named_pc<'s>(scene: &Scene<'s>) -> Option<&'s Pcs> {
 }
 
 /// How a line naming the PC shown is drawn (see `paint_name_line`): where (`at`: its start, or `centred` its middle,
-/// across; its middle down), in how much room for the name itself, with its monitor or not, in what ink, and its plate
-/// where it is not round its line alone (a strip's cell, with its corners' radius).
+/// across; its middle down), in how much room for the name itself, with its monitor or not, in what ink, and where the
+/// pointer is over it where that is not round its line alone (a strip's cell).
 struct NameLine {
     at: (f32, f32),
     centred: bool,
     room: f32,
     icon: bool,
     ink: Color,
-    plate: Option<(Rect, f32)>,
+    plate: Option<Rect>,
 }
 
 /// The PC `pcs` shows named on a line as `line` says: its monitor, its name no wider than the room left (shortened in
 /// its middle: its start and its end kept, its end what tells one PC from another), and where its readings stopped
-/// coming a red dot (`named/lost`) on the monitor's corner, as a mark has it (after the name where there is none). Its plate lit under the pointer; a press on it opens the list of the PCs
-/// (`Hit::PcName`). How wide it is.
+/// coming a red dot (`named/lost`) on the monitor's corner, as a mark has it (after the name where there is none). Said
+/// over (`Hit::PcNamed`), not pressed. How wide it is.
 fn paint_name_line(frame: &dyn Canvas, scene: &Scene, pcs: &Pcs, line: NameLine, hits: &mut Vec<HitBox>) -> f32 {
     let theme = scene.theme;
     let font = theme.small;
@@ -7988,11 +7993,8 @@ fn paint_name_line(frame: &dyn Canvas, scene: &Scene, pcs: &Pcs, line: NameLine,
     let whole = icon + name_w + dot;
     let (x, middle) = line.at;
     let left = if line.centred { x - whole / 2.0 } else { x };
-    let (plate, radius) = line.plate.unwrap_or((Rect { x: left - NAME_PLATE, y: middle - NAME_LINE / 2.0, w: whole + 2.0 * NAME_PLATE, h: NAME_LINE }, theme.control_radius.min(NAME_LINE / 2.0)));
+    let plate = line.plate.unwrap_or(Rect { x: left - NAME_PLATE, y: middle - NAME_LINE / 2.0, w: whole + 2.0 * NAME_PLATE, h: NAME_LINE });
     frame.key("named");
-    if scene.hover == Some(Hit::PcName) {
-        frame.fill_rounded(theme.hover, plate.x, plate.y, plate.w, plate.h, radius);
-    }
     if line.icon {
         frame.icon(Icon::Monitor, Point { x: left + NAME_ICON / 2.0, y: middle }, NAME_ICON, theme.text2);
     }
@@ -8003,7 +8005,7 @@ fn paint_name_line(frame: &dyn Canvas, scene: &Scene, pcs: &Pcs, line: NameLine,
         frame.fill_circle(theme.signal, at, NAME_DOT / 2.0);
     }
     frame.key("");
-    hits.push((plate.x, plate.y, plate.w, plate.h, Hit::PcName));
+    hits.push((plate.x, plate.y, plate.w, plate.h, Hit::PcNamed));
     whole
 }
 
@@ -8015,18 +8017,16 @@ pub fn paint_foot_name(frame: &dyn Canvas, scene: &Scene, centre: (f32, f32), ro
 }
 
 /// The PC a widget's strip shows named in a cell at its start, `height` tall (see `strip_named`): its monitor and name,
-/// the line after it setting it off from the readings. Lit under the pointer, the whole cell, its corners as round as
-/// the strip's less how far in it is.
+/// the line after it setting it off from the readings. Said over the whole cell.
 pub fn paint_strip_name(frame: &dyn Canvas, scene: &Scene, height: f32, hits: &mut Vec<HitBox>) {
     let Some(pcs) = named_pc(scene) else { return };
     let theme = scene.theme;
     let cell_w = theme.named.min(strip_named(PC_NAME_MOST)) - CELL_INSET - CELL_RULE_GAP - 1.0;
     let cell = Rect { x: CELL_INSET, y: CELL_INSET, w: cell_w, h: height - 2.0 * CELL_INSET };
-    let radius = (theme.radius.min(height / 2.0) - CELL_INSET).max(theme.control_radius.min(cell.h / 2.0));
     // (The cell made as wide as its name is written: see `named_width`. Its room the name's own, not taken from the
     // cell's width again, which may round a little under it.)
     let room = frame.measure(pcs.name(), theme.small).min(PC_NAME_MOST);
-    paint_name_line(frame, scene, pcs, NameLine { at: (CELL_INSET + CELL_PAD, height / 2.0), centred: false, room, icon: true, ink: theme.text, plate: Some((cell, radius)) }, hits);
+    paint_name_line(frame, scene, pcs, NameLine { at: (CELL_INSET + CELL_PAD, height / 2.0), centred: false, room, icon: true, ink: theme.text, plate: Some(cell) }, hits);
     frame.key("named/rule");
     frame.fill(theme.rule, cell.x + cell.w + CELL_RULE_GAP, (height - NAME_LINE) / 2.0, 1.0, NAME_LINE);
     frame.key("");
@@ -8041,23 +8041,20 @@ pub fn paint_rail_name(frame: &dyn Canvas, scene: &Scene, centre: (f32, f32), ro
 }
 
 /// The PC a widget too small for its name shows marked by a monitor about `centre` (its name said over it, and in the
-/// pill under it: see `widget::Pill`), a red dot at its corner where its readings stopped coming. Lit under the pointer;
-/// a press on it opens the list of the PCs (`Hit::PcName`).
+/// pill under it: see `widget::Pill`), a red dot at its corner where its readings stopped coming. Said over
+/// (`Hit::PcNamed`), not pressed.
 pub fn paint_pc_mark(frame: &dyn Canvas, scene: &Scene, centre: Point, hits: &mut Vec<HitBox>) {
     let Some(pcs) = named_pc(scene) else { return };
     let theme = scene.theme;
     let plate = Rect { x: centre.x - MARK / 2.0, y: centre.y - MARK / 2.0, w: MARK, h: MARK };
     frame.key("named");
-    if scene.hover == Some(Hit::PcName) {
-        frame.fill_rounded(theme.hover, plate.x, plate.y, plate.w, plate.h, theme.control_radius.min(MARK / 2.0));
-    }
     frame.icon(Icon::Monitor, centre, MARK_ICON, theme.text2);
     if pcs.status == PcStatus::Lost {
         frame.key("named/lost");
         frame.fill_circle(theme.signal, Point { x: centre.x + MARK_ICON / 2.0 - 1.0, y: centre.y - MARK_ICON / 2.0 + 2.0 }, NAME_DOT / 2.0);
     }
     frame.key("");
-    hits.push((plate.x, plate.y, plate.w, plate.h, Hit::PcName));
+    hits.push((plate.x, plate.y, plate.w, plate.h, Hit::PcNamed));
 }
 
 /// A PC's page, in the lane `area`: its mark, what keeps it from showing its readings (or that it is being reached),
@@ -9267,11 +9264,9 @@ otepad.exe", "Notepad"),
                     let mut y = 660.0f32;
                     for (name, lost) in [(Some("WEIYI-270KP"), false), (Some("本机"), false), (Some("WEIYI-270KP"), true), (None, false)] {
                         let pill = crate::ui::pill::Pill::new(current.dots.clone(), 1, lost, name, barred.small, measure);
-                        pill.paint(frame, (x, y), dark, barred.text3.alpha(0.5), barred.signal, None);
-                        let hovered = crate::ui::pill::Pill::new(current.dots.clone(), 1, lost, name, barred.small, measure);
-                        hovered.paint(frame, (x + 200.0, y), dark, barred.text3.alpha(0.5), barred.signal, name.map(|_| crate::ui::pill::Hit::Name));
+                        pill.paint(frame, (x, y), dark, barred.text3.alpha(0.5), barred.signal);
                         for (at, button) in crate::ui::buttons::ALL.iter().enumerate() {
-                            crate::ui::buttons::paint(frame, Point { x: x + 400.0 + at as f32 * 26.0, y: y + 11.0 }, *button, false, false, dark, barred.text3.alpha(0.5), 1.0);
+                            crate::ui::buttons::paint(frame, Point { x: x + 200.0 + at as f32 * 26.0, y: y + 11.0 }, *button, false, false, dark, barred.text3.alpha(0.5), 1.0);
                         }
                         y += 40.0;
                     }
@@ -13817,7 +13812,7 @@ seven".into()));
     /// them (a lane's alone) in a band under them, which its layout leaves room for (the lanes where they were, the room
     /// under them moved down for it); its small forms each at the edge `forms::named_room` gives (a strip in a cell at its start, tiles and a corner
     /// at their foot, a rail under its readings, a micro by a monitor after its rings). Its monitor and name, and where its
-    /// readings stopped coming a red dot after it; a press there opens the list of the PCs (`Hit::PcName`). This PC's
+    /// readings stopped coming a red dot by it; said over (`Hit::PcNamed`), not pressed: such a widget is turned by the wheel. This PC's
     /// widgets, and the panel, name none.
     #[test]
     fn a_widget_showing_another_pc_names_it_in_itself() {
@@ -13875,12 +13870,12 @@ seven".into()));
             // Its lanes: named under them.
             let (words, keys, hits) = drawn(&scene(theme, Some(current)), None, &named);
             assert!(words.contains(&"LAB".to_string()) && keys.contains(&"named".to_string()) && !keys.contains(&"named/lost".to_string()), "{skin:?} {words:?} {keys:?}");
-            let name = hits.iter().find(|hit| hit.4 == Hit::PcName).expect("named");
+            let name = hits.iter().find(|hit| hit.4 == Hit::PcNamed).expect("named");
             assert!(inside(name, named.named().unwrap()), "{skin:?}: {name:?}");
             let (_, keys, _) = drawn(&scene(theme, Some(lost)), None, &named);
             assert!(keys.contains(&"named/lost".to_string()), "{skin:?}");
             let (words, keys, hits) = drawn(&scene(plain, None), None, &bare);
-            assert!(!words.contains(&"LAB".to_string()) && !keys.contains(&"named".to_string()) && !hits.iter().any(|hit| hit.4 == Hit::PcName), "{skin:?}");
+            assert!(!words.contains(&"LAB".to_string()) && !keys.contains(&"named".to_string()) && !hits.iter().any(|hit| hit.4 == Hit::PcNamed), "{skin:?}");
             // Its small forms: each named at its edge, in the room given for that.
             let count = forms::shows(&scene(theme, Some(current))).count();
             for small in [forms::Small::Tiles { across: 2, down: 1 }, forms::Small::Corner, forms::Small::Tall, forms::Small::Strip { rich: false }, forms::Small::Rail, forms::Small::Micro] {
@@ -13893,7 +13888,7 @@ seven".into()));
                 let at = at.expect("room for the name");
                 assert_eq!((area.w, area.h), within, "{skin:?} {small:?}");
                 let (words, keys, hits) = drawn(&scene(theme, Some(current)), Some((small, size)), &named);
-                let name = hits.iter().find(|hit| hit.4 == Hit::PcName).unwrap_or_else(|| panic!("{skin:?} {small:?}: {hits:?}"));
+                let name = hits.iter().find(|hit| hit.4 == Hit::PcNamed).unwrap_or_else(|| panic!("{skin:?} {small:?}: {hits:?}"));
                 assert!(inside(name, at), "{skin:?} {small:?}: {name:?} in {at:?}");
                 // (Written out but on a micro, which marks it by a monitor alone: its name in the pill under it.)
                 assert_eq!(words.contains(&"LAB".to_string()), small != forms::Small::Micro, "{skin:?} {small:?} {words:?}");
@@ -13905,14 +13900,16 @@ seven".into()));
                     for pcs in [current, lost] {
                         let said = Said::default();
                         let hits = forms::paint(&said, &scene(theme, Some(pcs)), small, size);
-                        let cell = *hits.iter().find(|hit| hit.4 == Hit::PcName).unwrap();
+                        let cell = *hits.iter().find(|hit| hit.4 == Hit::PcNamed).unwrap();
                         let x = said.3.borrow().iter().find(|word| word.0 == "LAB").map(|word| word.1).unwrap();
                         let after = cell.0 + cell.2 - (x + Nothing.measure("LAB", theme.small));
                         assert!((after - CELL_PAD).abs() < 0.01 && cell.0 == CELL_INSET, "{skin:?} {:?}: {after} after the name", pcs.status);
+                        // (The line after it as far from the name as the monitor is from the strip's edge.)
+                        assert_eq!(after + CELL_RULE_GAP, cell.0 + CELL_PAD, "{skin:?}");
                     }
                 }
                 let (words, keys, hits) = drawn(&scene(plain, None), Some((small, within)), &bare);
-                assert!(!words.contains(&"LAB".to_string()) && !keys.contains(&"named".to_string()) && !hits.iter().any(|hit| hit.4 == Hit::PcName), "{skin:?} {small:?}");
+                assert!(!words.contains(&"LAB".to_string()) && !keys.contains(&"named".to_string()) && !hits.iter().any(|hit| hit.4 == Hit::PcNamed), "{skin:?} {small:?}");
             }
         }
         // (Not over a PC's page, which names the PC itself: its readings stopped coming, named still.)
@@ -13923,7 +13920,7 @@ seven".into()));
             assert_eq!(named_width(status, 50.0), strip_named(50.0), "{status:?}");
         }
         // (A press on it opens the list of the PCs.)
-        assert!(Hit::PcName.opens_menu());
+        assert!(!Hit::PcNamed.takes_press() && !Hit::PcNamed.opens_menu());
         // (What keeps another PC's readings, said over its name or on its page.)
         assert_eq!(pc_said(PcStatus::Lost, "LAB", Lang::Zh).as_deref(), Some("与 LAB 的连接已断开，正在重试"));
         assert_eq!(pc_said(PcStatus::Refused, "LAB", Lang::Zh).as_deref(), Some("LAB 不允许本机查看"));
