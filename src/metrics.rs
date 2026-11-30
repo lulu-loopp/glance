@@ -29,7 +29,9 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPKEY_Device_PowerData, DEVPROPTYPE};
 use windows::Win32::System::Power::{CM_POWER_DATA, DEVICE_POWER_STATE, PowerDeviceD1, PowerDeviceD2, PowerDeviceD3};
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, LUID, UNICODE_STRING};
+use windows::Win32::Graphics::DXCore::{DXCoreCreateAdapterFactory, IDXCoreAdapter, IDXCoreAdapterFactory, IsIntegrated};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+use crate::system_libraries::Optional;
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetAdaptersAddresses, GetBestInterface, GetBestRoute, GetIfTable2, GAA_FLAG_SKIP_ANYCAST,
     GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IF_TABLE2, MIB_IPFORWARDROW,
@@ -153,8 +155,10 @@ pub struct Sampler {
     engines_read: HashSet<String>,
     /// The adapter each process uses most, from the same reading.
     adapter_by_pid: HashMap<usize, (u32, i32)>,
-    /// Each process's video memory, its dedicated part.
+    /// Each process's video memory, its dedicated part, and the part of the system's (counted for a card built into
+    /// the processor: see `GpuInfo::memory`).
     gpu_process_memory: Option<PDH_HCOUNTER>,
+    gpu_process_shared: Option<PDH_HCOUNTER>,
     /// The game being played: its program, when it was first seen, and when
     /// last.
     playing: Option<(String, Instant, Instant)>,
@@ -245,6 +249,7 @@ impl Sampler {
         let gpu_dedicated = add(w!(r"\GPU Adapter Memory(*)\Dedicated Usage"));
         let gpu_shared = add(w!(r"\GPU Adapter Memory(*)\Shared Usage"));
         let gpu_process_memory = add(w!(r"\GPU Process Memory(*)\Dedicated Usage"));
+        let gpu_process_shared = add(w!(r"\GPU Process Memory(*)\Shared Usage"));
         let disk_read = add(w!(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec"));
         let disk_write = add(w!(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec"));
         let drives_read = add(w!(r"\PhysicalDisk(*)\Disk Read Bytes/sec"));
@@ -357,6 +362,7 @@ impl Sampler {
             engines_read: HashSet::new(),
             adapter_by_pid: HashMap::new(),
             gpu_process_memory,
+            gpu_process_shared,
             playing: None,
             by_hand: None,
             buf: Vec::new(),
@@ -425,11 +431,21 @@ impl Sampler {
         let used = self.adapter_by_pid.get(&pid).and_then(|luid| self.adapters.iter().position(|a| a.luid == *luid));
         let gpu_limit = used.filter(|at| !self.adapters[*at].asleep).and_then(|at| self.from_libraries.get(at).copied().flatten()).and_then(|read| read.limit);
         // Its memory on the card it uses most (or on every card, while it
-        // uses none); unread where an instance of it is.
+        // uses none), as that card's is told (see `GpuInfo::memory`); unread
+        // where an instance of it is.
         let card = self.adapter_by_pid.get(&pid).copied();
+        let cards: Vec<(&Adapter, &GpuInfo)> = self.adapters.iter().zip(&self.info.gpus).filter(|(adapter, _)| card.is_none_or(|card| adapter.luid == card)).collect();
+        let integrated: Vec<(u32, i32)> = cards.iter().filter(|(_, gpu)| gpu.integrated).map(|(adapter, _)| adapter.luid).collect();
         // (No more than the card has, or the cards together: past that, the counter says nothing.)
-        let most = self.adapters.iter().zip(&self.info.gpus).filter(|(adapter, _)| card.is_none_or(|card| adapter.luid == card)).map(|(_, gpu)| gpu.mem_total).sum();
-        let vram = self.gpu_process_memory.filter(|_| collected).and_then(|counter| process_vram(read_array(counter, &mut self.buf)?, pid, card, most));
+        let most = cards.iter().map(|(_, gpu)| gpu.memory()).sum();
+        let vram = self.gpu_process_memory.filter(|_| collected).and_then(|counter| {
+            let own = read_array(counter, &mut self.buf)?;
+            let shared = match self.gpu_process_shared {
+                Some(counter) if !integrated.is_empty() => read_array(counter, &mut self.buf)?,
+                _ => Vec::new(),
+            };
+            process_vram(own, shared, pid, card, &integrated, most)
+        });
         Some(GameSample {
             name: if presenting.title.is_empty() { program.clone() } else { presenting.title.clone() },
             program: program.clone(),
@@ -1605,12 +1621,14 @@ fn parse_luid(instance: &str) -> Option<(u32, i32)> {
     Some((low, high))
 }
 
-/// A process's memory on its card (`card`, or every card while it uses none), from the instances of the counter of
-/// each process's memory on each card: unread where an instance of it is, or where it comes to more than the card
-/// has (`most`; as one laptop's driver counted, a game at 7 TB on an 8 GB card).
-fn process_vram(instances: Vec<(String, Option<f64>)>, pid: usize, card: Option<(u32, i32)>, most: u64) -> Option<u64> {
+/// A process's memory on its card (`card`, or every card while it uses none), from the instances of the counters of
+/// each process's memory on each card, its own (`own`) and the system's it takes (`shared`, counted on the cards built
+/// into the processor, `integrated`: see `GpuInfo::memory`): unread where an instance of it is, or where it comes to
+/// more than the card has (`most`; as one laptop's driver counted, a game at 7 TB on an 8 GB card).
+fn process_vram(own: Vec<(String, Option<f64>)>, shared: Vec<(String, Option<f64>)>, pid: usize, card: Option<(u32, i32)>, integrated: &[(u32, i32)], most: u64) -> Option<u64> {
     let mut total = Some(0u64);
-    for (name, value) in instances {
+    let shared = shared.into_iter().filter(|(name, _)| parse_luid(name).is_some_and(|luid| integrated.contains(&luid)));
+    for (name, value) in own.into_iter().chain(shared) {
         if parse_pid(&name) == Some(pid) && card.is_none_or(|card| parse_luid(&name) == Some(card)) {
             total = total.zip(value).map(|(total, value)| total + value as u64);
         }
@@ -1649,6 +1667,8 @@ fn enumerate_gpus() -> (Vec<Adapter>, Vec<GpuInfo>) {
     let mut infos = Vec::new();
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return (adapters, infos) };
     let devices = adapter_devices();
+    // (What tells which is built into the processor, on a Windows that has it.)
+    let dxcore: Option<IDXCoreAdapterFactory> = Optional::DxCore.present().then(|| unsafe { DXCoreCreateAdapterFactory() }.ok()).flatten();
     let mut index = 0;
     // Each adapter's number, as Glance has counted them since its first
     // version: those the kernel opens, whether or not they render.
@@ -1686,9 +1706,17 @@ fn enumerate_gpus() -> (Vec<Adapter>, Vec<GpuInfo>) {
             name: String::from_utf16_lossy(&desc.Description[..name_len]),
             mem_total: desc.DedicatedVideoMemory as u64,
             shared_total: desc.SharedSystemMemory as u64,
+            integrated: dxcore.as_ref().is_some_and(|factory| integrated(factory, &desc.AdapterLuid)),
         });
     }
     (adapters, infos)
+}
+
+/// Whether the adapter `luid` is built into the processor, as DXCore says (asking it opens nothing on the adapter).
+fn integrated(factory: &IDXCoreAdapterFactory, luid: &LUID) -> bool {
+    let Ok(adapter) = (unsafe { factory.GetAdapterByLuid::<IDXCoreAdapter>(luid) }) else { return false };
+    let mut integrated = 0u8;
+    unsafe { adapter.IsPropertySupported(IsIntegrated) && adapter.GetProperty(IsIntegrated, size_of::<u8>(), &mut integrated as *mut u8 as *mut _).is_ok() && integrated != 0 }
 }
 
 /// What the driver reports to the kernel about the adapter (the same source
@@ -2247,8 +2275,8 @@ mod tests {
         assert!(!sleeps_for_its_library(false, Some(PowerDeviceD3)));
     }
 
-    /// This PC's GPUs, the power state Windows has each one's device in (no driver asked), and its display adapters'
-    /// devices there now, by maker:
+    /// This PC's GPUs (whether each is built into the processor, and its memory), the power state Windows has each one's
+    /// device in (no driver asked), and its display adapters' devices there now, by maker:
     /// `cargo test --lib -- --ignored says_how_this_machines_gpus_are --nocapture`.
     #[test]
     #[ignore = "lists this PC's GPUs"]
@@ -2256,7 +2284,7 @@ mod tests {
         let (adapters, gpus) = enumerate_gpus();
         assert!(!adapters.is_empty());
         for (adapter, gpu) in adapters.iter().zip(&gpus) {
-            println!("{} ({}): device {:?}, {:?}, its maker's all awake: {}", gpu.name, gpu.identity, adapter.device, adapter.device.and_then(power_state), DeviceManager.makers_awake(adapter.vendor));
+            println!("{} ({}): device {:?}, {:?}, its maker's all awake: {}, built in: {}, memory {} MB (its own {} MB)", gpu.name, gpu.identity, adapter.device, adapter.device.and_then(power_state), DeviceManager.makers_awake(adapter.vendor), gpu.integrated, gpu.memory() >> 20, gpu.mem_total >> 20);
             assert!(adapter.device.and_then(power_state).is_some(), "{} has its power state", gpu.name);
         }
         let devices = display_devices();
@@ -2370,8 +2398,13 @@ mod tests {
                 ("pid_7_luid_0x00000000_0x00022222_phys_0".to_string(), Some(b)),
                 ("pid_8_luid_0x00000000_0x00011D2B_phys_0".to_string(), Some(5.0 * gb as f64)),
             ];
-            assert_eq!(process_vram(instances(2.0 * gb as f64, 1.0), 7, card, 8 * gb), Some(2 * gb));
-            assert_eq!(process_vram(instances(7223.0 * gb as f64, 1.0), 7, card, 8 * gb), None);
+            assert_eq!(process_vram(instances(2.0 * gb as f64, 1.0), Vec::new(), 7, card, &[], 8 * gb), Some(2 * gb));
+            assert_eq!(process_vram(instances(7223.0 * gb as f64, 1.0), Vec::new(), 7, card, &[], 8 * gb), None);
+            // (On a card built into the processor, the system's memory it takes too; on another, its own alone.)
+            let shared = vec![("pid_7_luid_0x00000000_0x00011D2B_phys_0".to_string(), Some(3.0 * gb as f64)), ("pid_7_luid_0x00000000_0x00022222_phys_0".to_string(), Some(4.0 * gb as f64))];
+            assert_eq!(process_vram(instances(0.0, 1.0), shared.clone(), 7, card, &[(0x11D2B, 0)], 32 * gb), Some(3 * gb));
+            assert_eq!(process_vram(instances(0.0, 1.0), shared.clone(), 7, card, &[(0x22222, 0)], 32 * gb), Some(0));
+            assert_eq!(process_vram(instances(0.0, 0.0), shared, 7, None, &[(0x11D2B, 0)], 32 * gb), Some(3 * gb));
         }
         assert_eq!(parse_luid(engine), Some((0x11D2B, 0)));
         assert_eq!(parse_engine(engine), Some(3));

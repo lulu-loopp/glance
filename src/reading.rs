@@ -57,6 +57,27 @@ pub struct GpuInfo {
     pub name: String,
     pub mem_total: u64,
     pub shared_total: u64,
+    /// Whether it is built into the processor, the system's memory its own (see `memory`). (Not told by a Glance
+    /// before it: none taken for one.)
+    #[serde(default)]
+    pub integrated: bool,
+}
+
+impl GpuInfo {
+    /// How much memory it has to hold what it works on: its own and, where it is built into the processor, the
+    /// system's it may take besides (its own then no more than the little its firmware set aside, mostly unused).
+    pub fn memory(&self) -> u64 {
+        self.mem_total + if self.integrated { self.shared_total } else { 0 }
+    }
+
+    /// How much of its `memory` it uses, as `read`.
+    pub fn memory_used(&self, read: &GpuSample) -> Option<u64> {
+        if self.integrated {
+            read.mem_used.zip(read.shared_used).map(|(own, shared)| own + shared)
+        } else {
+            read.mem_used
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -460,7 +481,7 @@ mod tests {
 
     #[test]
     fn finds_gpus_by_the_number_they_were_given() {
-        let gpu = |slot| GpuInfo { slot, identity: String::new(), name: format!("GPU {slot}"), mem_total: 0, shared_total: 0 };
+        let gpu = |slot| GpuInfo { slot, identity: String::new(), name: format!("GPU {slot}"), mem_total: 0, shared_total: 0, integrated: false };
         // The second adapter (a virtual display's) left out: the third keeps "gpu:2".
         let info = StaticInfo {
             cpu_name: String::new(),
@@ -485,7 +506,7 @@ mod tests {
     /// readings come from once it has looked at them, and keeps all else.
     #[test]
     fn takes_the_drives_listed_later() {
-        let gpu = GpuInfo { slot: 1, identity: "10DE".into(), name: "GPU".into(), mem_total: 0, shared_total: 0 };
+        let gpu = GpuInfo { slot: 1, identity: "10DE".into(), name: "GPU".into(), mem_total: 0, shared_total: 0, integrated: false };
         let first = StaticInfo {
             cpu_name: "CPU".into(),
             memory_modules: None,

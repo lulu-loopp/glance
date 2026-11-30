@@ -1623,7 +1623,7 @@ mod tests {
     /// counted from Windows' order; one new takes the lowest free.
     #[test]
     fn a_gpu_keeps_its_number_whatever_order_it_comes_in() {
-        let gpu = |identity: &str, slot| crate::reading::GpuInfo { slot, identity: identity.into(), name: String::new(), mem_total: 0, shared_total: 0 };
+        let gpu = |identity: &str, slot| crate::reading::GpuInfo { slot, identity: identity.into(), name: String::new(), mem_total: 0, shared_total: 0, integrated: false };
         let slots = |gpus: &[crate::reading::GpuInfo]| gpus.iter().map(|gpu| (gpu.identity.clone(), gpu.slot)).collect::<Vec<_>>();
         let mut kept = Vec::new();
         let mut gpus = [gpu("discrete", 0), gpu("integrated", 2)];

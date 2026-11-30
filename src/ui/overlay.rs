@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::canvas::{Align, Canvas, Color, Family, Fill, Font, Point};
 use super::prefs::ModuleEntry;
 use super::text::{self, Lang};
-use crate::reading::{GameSample, Sample, StaticInfo};
+use crate::reading::{GameSample, GpuInfo, Sample, StaticInfo};
 
 /// What the overlay can show, group by group (a group is one reading, a
 /// tile on the card), in the order it shows them unless they are moved: a
@@ -404,7 +404,13 @@ pub fn readings(s: &Sample, info: &StaticInfo, game: Option<&GameSample>, playin
         .filter(|&i| i < s.gpus.len())
         .or_else(|| (0..s.gpus.len()).max_by(|&a, &b| s.gpus[a].usage.unwrap_or(0.0).total_cmp(&s.gpus[b].usage.unwrap_or(0.0))));
     let gpu = gpu_at.map(|i| &s.gpus[i]);
-    let vram_total = gpu_at.and_then(|i| info.gpus.get(i)).map_or(0, |gpu| gpu.mem_total);
+    // (Its memory as the panel tells it: see `GpuInfo::memory`.)
+    let gpu_info = gpu_at.and_then(|i| info.gpus.get(i));
+    let vram_total = gpu_info.map_or(0, GpuInfo::memory);
+    let vram_used = gpu.and_then(|g| match gpu_info {
+        Some(card) => card.memory_used(g),
+        None => g.mem_used,
+    });
     let cpu_sensors = s.cpu_sensors.as_ref();
     let rate = |rate: Option<f64>| rate.map(|rate| text::rate(rate, false));
     let chosen = |name: &str, value: Option<String>, form: &'static Form| on(name).then_some(value).flatten().map(|value| part(value, form));
@@ -447,7 +453,7 @@ pub fn readings(s: &Sample, info: &StaticInfo, game: Option<&GameSample>, playin
             "vram" => vec![reading(
                 Kind::Memory,
                 lang.pick("显存", "VRAM"),
-                vec![chosen("vram", gpu.and_then(|g| g.mem_used).map(text::size), &SIZE), chosen("vram_percent", gpu.and_then(|g| g.mem_used).and_then(|used| share(used, vram_total)), &PERCENT)],
+                vec![chosen("vram", vram_used.map(text::size), &SIZE), chosen("vram_percent", vram_used.and_then(|used| share(used, vram_total)), &PERCENT)],
             )],
             // Each drive chosen a reading of its own, numbered as Windows numbers it where there is more than one.
             "drives" => {
@@ -1551,6 +1557,11 @@ mod tests {
         assert_eq!(plain(readings(&s, &info(), None, false, &items(&["memory_percent", "vram_percent"]), Lang::Zh)), [s4("内存", "50", "%", ""), s4("显存", "25", "%", "")]);
         let none = StaticInfo { mem_total: 0, gpus: Vec::new(), ..info() };
         assert!(readings(&s, &none, None, false, &items(&["memory_percent", "vram_percent"]), Lang::En).is_empty());
+        // (Of a GPU built into the processor, the system's memory it takes too, of all it may: see `GpuInfo::memory`.)
+        let mut built_in = info();
+        built_in.gpus[0] = GpuInfo { mem_total: 128 << 20, shared_total: 896 << 20, integrated: true, ..built_in.gpus[0].clone() };
+        s.gpus = vec![crate::reading::GpuSample { mem_used: Some(0), shared_used: Some(256 << 20), ..Default::default() }];
+        assert_eq!(plain(readings(&s, &built_in, None, false, &items(&["vram", "vram_percent"]), Lang::En)), [s4("VRAM", "256", "MB", "25%")]);
     }
 
     /// Each drive chosen that tells its temperature a reading of its own, numbered as Windows numbers its disks where
