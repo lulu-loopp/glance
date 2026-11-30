@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage,
     SetWindowPos, SetWindowTextW, ShowWindow, HICON, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_SHARED, MINMAXINFO,
     SM_CXICON, SM_CXSMICON, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, WM_CAPTURECHANGED, WM_DESTROY,
-    WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_MOUSEWHEEL,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS};
@@ -3072,6 +3072,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         WM_LBUTTONUP => {
             let (x, y) = point(lparam);
             with_ui(|ui| ui.release(x as f32 / ui.scale, y as f32 / ui.scale));
+            LRESULT(0)
+        }
+        // (A right-click is the organizer's alone: a paired PC's file or folder.)
+        WM_RBUTTONUP => {
+            let (x, y) = point(lparam);
+            with_ui(|ui| {
+                let (x, y) = (x as f32 / ui.scale, y as f32 / ui.scale);
+                if let Some(disk) = ui.disk.as_mut().filter(|_| ui.page == Page::Disk && x >= NAV && ui.pairing.is_none()) {
+                    disk.right_clicked(x, y);
+                }
+            });
             LRESULT(0)
         }
         // The pointer taken away mid-drag (Alt+Tab, another program): let go
@@ -11304,7 +11315,7 @@ mod pictures {
             settle();
         };
         let folder = |path: &str| {
-            with_ui(|ui| ui.disk.as_mut().unwrap().turn(&crate::ui::disk::Asked { root: Some("C:\\".into()), folder: Some(path.into()), place: None }));
+            with_ui(|ui| ui.disk.as_mut().unwrap().turn(&crate::ui::disk::Asked { pc: None, root: Some("C:\\".into()), folder: Some(path.into()), place: None }));
             settle();
         };
         // What is under (`x`, `y`) dragged to the foot, as a hand drags it: gathered there.

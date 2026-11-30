@@ -9,6 +9,8 @@
 //! changing meanwhile, and made again as the drive changes (see `search::read_since`).
 
 use std::hash::{BuildHasherDefault, Hasher};
+
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::search::index::{flag, Entry, Index, NONE, ROOT};
@@ -71,7 +73,7 @@ impl Hasher for Quick {
 
 /// What a file is for, as the map colours it: as Explorer's own icons colour videos, pictures, music and documents,
 /// and Fluent's colours archives and disk images, programs and code, and games; the system's, and the rest.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum Kind {
     Video,
     Picture,
@@ -133,7 +135,7 @@ const GAME_LIBRARIES: [&str; 9] = ["steamapps", "steamlibrary", "epic games", "x
 /// What a folder is to the organizer: as any, one not to be removed whole (the drive's root, the system's and the
 /// user's own folders: what is in them may be), the system's (nothing in it removed), the Recycle Bin, or one whose
 /// names this user may not list.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Role {
     Plain,
     Kept,
@@ -212,7 +214,7 @@ impl Places {
 }
 
 /// The path `path` takes from the drive's root `root` ("C:\\"), where it is on that drive.
-fn on_drive<'a>(path: &'a Path, root: &str) -> Option<&'a Path> {
+pub(crate) fn on_drive<'a>(path: &'a Path, root: &str) -> Option<&'a Path> {
     let text = path.to_str()?;
     // (A path on no drive, "\\服务器\…", may hold no character boundary where the root would end.)
     let rest = text.get(root.len()..)?;
@@ -231,7 +233,7 @@ pub fn now() -> i64 {
 }
 
 /// What a folder holds at any depth (on this PC: what is kept in the cloud alone apart).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Held {
     pub bytes: u64,
     pub files: u64,
@@ -270,6 +272,11 @@ impl Held {
                 self.largest_old = self.largest_old.max(stat.size);
             }
         }
+    }
+
+    /// What a paired PC is told of it where it is shut (see `Tree::take`): its size and the kinds it is, nothing more.
+    pub fn told_shut(&self) -> Held {
+        Held { bytes: self.bytes, kinds: self.kinds, ..Held::default() }
     }
 
     /// A file alone (see `add_file`).
@@ -467,8 +474,10 @@ struct OfExtension {
 
 impl Survey {
     /// The drive at `root` whose index is `index` surveyed, the places on this PC told by `places`, as Windows tells
-    /// its size (`total`, `free`), at `now` (a file time).
-    pub fn take(index: &Index, root: &str, places: &Places, (total, free): (u64, u64), now: i64) -> Survey {
+    /// its size (`total`, `free`), at `now` (a file time). What is `shut` (by its place: a folder or a file a paired PC
+    /// is not shown) is counted into each folder above it as its size and kinds alone (see `Held::told_shut`): what
+    /// they hold tells nothing more of it.
+    pub fn take(index: &Index, root: &str, places: &Places, shut: &QuickSet<u32>, (total, free): (u64, u64), now: i64) -> Survey {
         let place_of = |path: &Path| on_drive(path, root).and_then(|rest| if rest.as_os_str().is_empty() { Some(ROOT) } else { index.place_of(rest) });
         let windows = places.windows.as_deref().and_then(place_of);
         let onedrive_roots: QuickSet<u32> = places.onedrive.iter().filter_map(|path| place_of(path)).collect();
@@ -496,6 +505,7 @@ impl Survey {
         // it: where that is among them kept in `above`). (Windows' own folder's files are the system's, and all in it
         // but its Temp; a game library's are a game's.)
         let mut above: Vec<u32> = Vec::new();
+        let mut shut_slots: Vec<bool> = Vec::new();
         let mut stack = vec![(ROOT, Within::Plain, false, 0)];
         while let Some((folder, within, under_onedrive, up)) = stack.pop() {
             let flags = index.entry(folder).flags;
@@ -525,18 +535,27 @@ impl Survey {
                     return;
                 }
                 let stat = index.stat(place);
+                let shut_file = shut.contains(&place);
                 if entry.flags & flag::CLOUD != 0 {
-                    held.cloud += stat.size;
+                    if !shut_file {
+                        held.cloud += stat.size;
+                    }
                     return;
                 }
-                held.add_file(stat, file_is(index.folded_name(place), entry.flags, within), old_before);
+                let is = file_is(index.folded_name(place), entry.flags, within);
+                match shut_file {
+                    true => held.add(&Held::of_file(stat, is, old_before).told_shut(), true),
+                    false => held.add_file(stat, is, old_before),
+                }
             });
             folders.push(Folder { held, role, parent: index.entry(folder).parent, within });
             slots.insert(folder, slot);
             above.push(up);
+            shut_slots.push(shut.contains(&folder));
         }
         for slot in (1..folders.len()).rev() {
             let Folder { held, role, .. } = folders[slot];
+            let held = if shut_slots[slot] { held.told_shut() } else { held };
             // (What is in the Recycle Bin is no file to pick by a filter anywhere above it.)
             folders[above[slot] as usize].held.add(&held, role != Role::Bin);
         }
@@ -583,7 +602,7 @@ impl Survey {
 }
 
 /// What files pass: written over a year ago or not, and of a size at least (none: any).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
 pub struct Filter {
     pub old: bool,
     pub least: u64,
@@ -616,7 +635,8 @@ pub fn age_of(written: i64, now: i64) -> usize {
 pub const AGES: usize = 6;
 
 /// What lights some of the map: a kind (from the legend), an extension or an age (from their lists).
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Light {
     Kind(Kind),
     Extension(String),
@@ -635,7 +655,7 @@ impl Light {
 }
 
 /// What a node of a `Tree` is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum What {
     File { system: bool },
     Folder(Role),
@@ -646,12 +666,14 @@ pub enum What {
 }
 
 /// A file or folder of the folder shown, as far down as it can be drawn: or what was too small to, together.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Node {
     /// Its place in the index (a folder's, for its rest: `NONE` for what is in no file).
     pub place: u32,
     pub name: String,
-    /// Its name folded (a file's: its extension and kind are told from it).
+    /// Its name folded (a file's: its extension and kind are told from it). Not sent to another PC: made again of its
+    /// name there (see `fold`).
+    #[serde(skip)]
     pub folded: String,
     pub what: What,
     pub held: Held,
@@ -748,10 +770,20 @@ pub const OPENED_LEAST: f32 = 25.0;
 
 impl Tree {
     /// `focus` of the drive `survey` surveyed, whose index is `index`, for a map of `area` square DIPs: all it holds,
-    /// or what it holds past `after` in its order (see `Rank`).
-    pub fn take(index: &Index, survey: &Survey, focus: u32, after: Option<Rank>, area: f32) -> Tree {
+    /// or what it holds past `after` in its order (see `Rank`). What is `shut` (by its place: a folder or a file a
+    /// paired PC is not shown) is drawn as one, what is in it never copied, it and the rest it is in told of it its
+    /// size and kinds alone (see `Held::told_shut`).
+    pub fn take(index: &Index, survey: &Survey, focus: u32, after: Option<Rank>, area: f32, shut: &QuickSet<u32>) -> Tree {
         let mut tree = Tree { nodes: Vec::new(), by_place: QuickMap::default(), rests: QuickMap::default(), after, area };
         let Some(top) = survey.folder(focus) else { return tree };
+        let item = |within: Within, place: u32, entry: Entry| {
+            item_of(index, survey, within, place, entry).map(|mut node| {
+                if shut.contains(&place) {
+                    node.held = node.held.told_shut();
+                }
+                node
+            })
+        };
         let shows = |rank: Rank| after.is_none_or(|bound| past(rank, bound));
         let unlisted = if focus == ROOT && shows((survey.other, NONE)) { survey.other } else { 0 };
         // What is shown of it: all it holds, or what it holds past `after` summed.
@@ -760,7 +792,7 @@ impl Tree {
             Some(_) => {
                 let mut held = Held::default();
                 index.each_in(focus, |place, entry| {
-                    if let Some(node) = item_of(index, survey, top.within, place, entry).filter(|node| shows((node.held.bytes, place))) {
+                    if let Some(node) = item(top.within, place, entry).filter(|node| shows((node.held.bytes, place))) {
                         held.add(&node.held, node.what != What::Folder(Role::Bin));
                     }
                 });
@@ -785,7 +817,7 @@ impl Tree {
             let mut children = Vec::new();
             let mut rest = Node::of(folder, What::Rest, Held::default());
             index.each_in(folder, |place, entry| {
-                let Some(node) = item_of(index, survey, within, place, entry) else { return };
+                let Some(node) = item(within, place, entry) else { return };
                 if at == 0 && !shows((node.held.bytes, place)) {
                     return;
                 }
@@ -815,7 +847,7 @@ impl Tree {
                         child.name = index.name(child.place).to_string_lossy().into_owned();
                         child.folded = index.folded_name(child.place).to_string();
                         tree.by_place.insert(child.place, tree.nodes.len());
-                        if child.folder() && child.held.bytes >= opened_least {
+                        if child.folder() && child.held.bytes >= opened_least && !shut.contains(&child.place) {
                             open.push(tree.nodes.len());
                         }
                     }
@@ -852,7 +884,7 @@ impl Tree {
 
 /// What a file of `stat`, told as `is`, holds (see `Held`), surveyed with files written before `old_before` old.
 /// A file as the list of the largest shows it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Row {
     pub place: u32,
     pub name: String,
@@ -864,7 +896,7 @@ pub struct Row {
 
 /// An extension as the list by type shows it: how much its files come to, how many there are, the kind most of them
 /// are.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Extension {
     pub extension: String,
     pub bytes: u64,
@@ -877,7 +909,7 @@ pub struct Extension {
 /// the files that pass, and the folders (by their places) holding a file lit by an extension or an age, and the
 /// folders whose rest holds one. And for each extension listed and each age, the folders drawn on the map that hold a
 /// file of it that passes (and the rests that do): the map lit by a row of those lists while the pointer is on it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Detail {
     pub rows: Vec<Row>,
     pub passing: (u64, u64),
@@ -890,12 +922,14 @@ pub struct Detail {
 }
 
 /// The folders drawn on the map holding a file lit, and the folders whose rest holds one (by their places).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Lit {
     pub folders: QuickSet<u32>,
     pub rests: QuickSet<u32>,
     /// The folder a file was last marked in, and whether its rest was marked then: the files of a folder come
-    /// together, and once one is marked another marks nothing more (unless it marks the rest).
+    /// together, and once one is marked another marks nothing more (unless it marks the rest). (Only while the lists
+    /// are taken.)
+    #[serde(skip)]
     last: Option<(u32, bool)>,
 }
 
@@ -936,8 +970,9 @@ impl Detail {
     /// The lists for `focus` of the drive `survey` surveyed (its index `index`), filtered by `filter` and lit by
     /// `light`, its map drawn from `tree`. (What is in the Recycle Bin only where it is the folder shown, or in it.)
     /// Where a filter is on, or a type or a time lights the map, the folders holding a file that passes and is lit are
-    /// told (and the rests holding one): a kind alone lights the map by what its blocks mostly are.
-    pub fn take(index: &Index, survey: &Survey, focus: u32, filter: Filter, light: Option<&Light>, tree: &Tree) -> Detail {
+    /// told (and the rests holding one): a kind alone lights the map by what its blocks mostly are. What is `shut` (by
+    /// its place: a folder or a file a paired PC is not shown) is in none of them.
+    pub fn take(index: &Index, survey: &Survey, focus: u32, filter: Filter, light: Option<&Light>, tree: &Tree, shut: &QuickSet<u32>) -> Detail {
         let mut detail = Detail::default();
         let in_bin = survey.in_bin(focus);
         let marks = filter.on() || matches!(light, Some(Light::Extension(_) | Light::Age(_)));
@@ -962,6 +997,9 @@ impl Detail {
             // (Of the folder shown, only what the map shows of it: past where it starts in its order.)
             let shows = |rank: Rank| folder != focus || tree.after.is_none_or(|bound| past(rank, bound));
             index.each_in(folder, |place, entry| {
+                if shut.contains(&place) {
+                    return;
+                }
                 if entry.folder() {
                     if entry.flags & flag::LINK == 0 && shows((survey.folder(place).map_or(0, |inner| inner.held.bytes), place)) {
                         let drawn_up = if tree.by_place.contains_key(&place) { place } else { drawn_up };

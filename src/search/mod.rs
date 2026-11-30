@@ -1567,11 +1567,11 @@ mod tests {
         let space = crate::disk::space::read(&root, std::time::Instant::now() + std::time::Duration::from_secs(10)).map_or((0, 0), |space| (space.total, space.free));
         for _ in 0..3 {
             let started = std::time::Instant::now();
-            let survey = crate::disk::Survey::take(&index, &root, &places, space, crate::disk::now());
+            let survey = crate::disk::Survey::take(&index, &root, &places, &Default::default(), space, crate::disk::now());
             let surveyed = started.elapsed();
-            let tree = crate::disk::Tree::take(&index, &survey, index::ROOT, None, 400_000.0);
+            let tree = crate::disk::Tree::take(&index, &survey, index::ROOT, None, 400_000.0, &Default::default());
             let treed = started.elapsed();
-            let _detail = crate::disk::Detail::take(&index, &survey, index::ROOT, crate::disk::Filter::default(), None, &tree);
+            let _detail = crate::disk::Detail::take(&index, &survey, index::ROOT, crate::disk::Filter::default(), None, &tree, &Default::default());
             let all = started.elapsed();
             println!("{} names, {} folders: surveyed {:.1} ms, map {:.1} ms, lists {:.1} ms, {:.1} ms in all", index.names(), survey.folders(), surveyed.as_secs_f64() * 1e3, (treed - surveyed).as_secs_f64() * 1e3, (all - treed).as_secs_f64() * 1e3, all.as_secs_f64() * 1e3);
         }

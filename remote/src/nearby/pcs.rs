@@ -41,6 +41,11 @@ const QUIET: Duration = Duration::from_secs(10);
 /// shows of a file (see `docs/multi-pc.md`, step 2).
 const SEARCH_FOR: Duration = Duration::from_millis(1200);
 const LOOK_FOR: Duration = Duration::from_secs(5);
+/// How long Glance is given to answer a disk ask (a drive surveyed, if it must be).
+const DISK_FOR: Duration = Duration::from_secs(15);
+/// The most ranks a folder may be shown past, and the longest extension that may light the map.
+const MOST_AFTER: usize = 64;
+const MOST_EXTENSION: usize = 16;
 /// The most names a search may ask for, words it may type, kinds of file it may name, and the largest side of a
 /// preview it may ask for.
 const MOST_FOUND: u64 = 60;
@@ -235,6 +240,55 @@ pub fn searched(body: &Value) -> Option<Value> {
     Some(json!({ "typed": typed, "only": only, "kinds": kinds, "order": { "by": by, "reversed": reversed }, "most": most }))
 }
 
+/// A disk ask a paired PC asks for (see `docs/multi-pc.md`, the `/disk` route), as Glance is asked it: none of a
+/// drive (its drives alone), or the folder `focus` (absolute and plain) on the drive at `root`, past at most
+/// `MOST_AFTER` ranks in its order, filtered, lit by a kind, an extension or an age, for a map of `area`, what it showed
+/// last stamped `known`. Else none.
+pub fn disk_asked(body: &Value) -> Option<Value> {
+    let root = match body.get("root") {
+        None | Some(Value::Null) => return Some(json!({ "root": null })),
+        Some(root) => root.as_str()?,
+    };
+    if root.len() != 3 || !root.as_bytes()[0].is_ascii_alphabetic() || &root[1..] != ":\\" {
+        return None;
+    }
+    // (The focus is of the PC that answers: Glance there moves one shut up to the folder above it.)
+    let (_, focus) = fetch::plain_path(body.get("focus")?.as_str()?)?;
+    if !focus.to_string_lossy().get(..3).is_some_and(|start| start.eq_ignore_ascii_case(root)) {
+        return None;
+    }
+    let after = body.get("after")?.as_array()?;
+    if after.len() > MOST_AFTER || !after.iter().all(|rank| rank.as_array().is_some_and(|pair| pair.len() == 2 && pair[0].is_u64() && pair[1].as_u64().is_some_and(|place| place <= u32::MAX as u64))) {
+        return None;
+    }
+    let filter = body.get("filter")?;
+    let (old, least) = (filter.get("old")?.as_bool()?, filter.get("least")?.as_u64()?);
+    let light = match body.get("light") {
+        None | Some(Value::Null) => Value::Null,
+        Some(light) => {
+            let light = light.as_object().filter(|light| light.len() == 1)?;
+            let (how, what) = light.iter().next()?;
+            let sound = match how.as_str() {
+                "kind" => what.as_str().is_some_and(|kind| ["Video", "Picture", "Music", "Document", "Archive", "Program", "Game", "System", "Other"].contains(&kind)),
+                // (None: the files of the extensions not listed.)
+                "extension" => what.as_str().is_some_and(|extension| extension.chars().count() <= MOST_EXTENSION),
+                "age" => what.as_u64().is_some_and(|age| age <= 5),
+                _ => false,
+            };
+            if !sound {
+                return None;
+            }
+            json!(light)
+        }
+    };
+    let area = body.get("area")?.as_f64().filter(|area| area.is_finite())?;
+    let known = match body.get("known") {
+        None | Some(Value::Null) => Value::Null,
+        Some(known) => json!(known.as_str().filter(|known| known.len() == 64 && known.bytes().all(|byte| byte.is_ascii_hexdigit()))?),
+    };
+    Some(json!({ "root": root.to_ascii_uppercase(), "focus": focus, "after": after, "filter": { "old": old, "least": least }, "light": light, "area": area, "known": known }))
+}
+
 /// The paired PCs whose folder to fetch is being listed, each by its fingerprint: one listing at a time for each (a
 /// folder's listing reads the drive, and is not to be asked over and over at once).
 #[derive(Default)]
@@ -374,6 +428,15 @@ impl Receiver {
                 let reply = self.replied(&json!({ "look": { "path": real, "side": side } }), LOOK_FOR, &paired.fingerprint)?;
                 Ok(Some((200, reply.to_string())))
             }
+            ("POST", "/disk") => {
+                if !paired.view_me {
+                    return Err((403, "not allowed"));
+                }
+                let question = json!({ "disk": disk_asked(&json()?).ok_or((400, "not understood"))? });
+                self.viewed_by(paired);
+                let reply = self.replied(&question, DISK_FOR, &paired.fingerprint)?;
+                Ok(Some((200, reply.to_string())))
+            }
             ("POST", "/fetch/list") => {
                 if !paired.view_me {
                     return Err((403, "not allowed"));
@@ -425,6 +488,8 @@ impl Receiver {
         match said(&reply, "refused") {
             "elevated" => Err((403, "elevated")),
             "busy" => Err((503, "late")),
+            "too large" => Err((413, "too large")),
+            "not understood" => Err((400, "not understood")),
             _ => Ok(reply),
         }
     }

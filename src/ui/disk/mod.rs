@@ -3,11 +3,12 @@
 //! beside it the largest files, the files by type and by time; under them a place to gather what is to go, moved to
 //! the Recycle Bin together. The drives are its tabs. Opened from the settings' pages, from a folder found in search,
 //! or by its name in search (a drive's row in the panel opens the drive in Explorer). Everything it shows is read from
-//! the drive's search index (see `worker`): no drive is scanned.
+//! the drive's search index (see `worker`): no drive is scanned. A paired PC's drives are shown too, read-only, as that
+//! PC reads them from its own index (see `pcs::disk`, `docs/multi-pc.md` step 3).
 
 mod input;
 mod paint;
-mod worker;
+pub(crate) mod worker;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,8 +37,10 @@ pub const ACTED: u32 = WM_APP + 53;
 const UNDO_FOR: Duration = Duration::from_secs(5);
 const WENT_FOR: Duration = Duration::from_secs(9);
 const SAID_FOR: Duration = Duration::from_millis(2600);
-/// How often the drives are looked for while none is shown.
+/// How often the drives are looked for while none is shown (and whether the paired PC shown may still be).
 const DRIVES_EVERY: Duration = Duration::from_millis(500);
+/// How long a fetch's end is told in the foot.
+const FETCH_TOLD_FOR: Duration = Duration::from_secs(3);
 /// How long the map takes to move from one layout to the next: going in or out of a folder, the drive changing under
 /// it, another drive.
 const ZOOM: Duration = Duration::from_millis(380);
@@ -213,9 +216,11 @@ static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
 static ACTS: Mutex<Vec<Acted>> = Mutex::new(Vec::new());
 
 /// What the organizer is asked to show: a drive (none: the one shown last, or the system's), a folder on it, and where
-/// it was asked from (physical px: the settings pour out of there, see `genie`).
+/// it was asked from (physical px: the settings pour out of there, see `genie`). The drive is this PC's, or the paired
+/// PC `pc`'s (by its fingerprint). Neither drive nor folder asked: the PC shown as it was left.
 #[derive(Clone, Debug, Default)]
 pub struct Asked {
+    pub pc: Option<String>,
     pub root: Option<String>,
     pub folder: Option<PathBuf>,
     pub place: Option<RECT>,
@@ -223,13 +228,33 @@ pub struct Asked {
 
 /// The organizer opened (or, open, turned) to the folder at `path`, on its drive.
 pub fn open_folder(path: &Path, place: Option<RECT>) {
-    let root = path.to_string_lossy().get(..3).filter(|root| root.ends_with(":\\")).map(|root| root.to_ascii_uppercase());
-    open(Asked { root, folder: Some(path.to_path_buf()), place });
+    open(Asked { pc: None, root: root_of(path), folder: Some(path.to_path_buf()), place });
+}
+
+/// The organizer opened (or, open, turned) to the folder at `path` of the paired PC `pc` (its fingerprint).
+pub fn open_pc_folder(pc: &str, path: &Path, place: Option<RECT>) {
+    open(Asked { pc: Some(pc.to_string()), root: root_of(path), folder: Some(path.to_path_buf()), place });
+}
+
+/// The root of the drive `path` is on, where it is on a drive letter's.
+fn root_of(path: &Path) -> Option<String> {
+    path.to_string_lossy().get(..3).filter(|root| root.ends_with(":\\")).map(|root| root.to_ascii_uppercase())
 }
 
 /// The organizer opened on the drive it showed last, else the system's.
 pub fn open_last(place: Option<RECT>) {
-    open(Asked { root: None, folder: None, place });
+    open(Asked { pc: None, root: None, folder: None, place });
+}
+
+/// The paired PCs the organizer may show (their fingerprints and names, in the order they were paired): each but
+/// those whose last hello reached them and said they do not let this PC view them. (One not reached is offered, as
+/// search's scope offers it: asked, it tells why it is not shown.)
+fn viewable() -> Vec<(String, String)> {
+    crate::pcs::listed()
+        .iter()
+        .filter(|paired| crate::pcs::machine(&paired.fingerprint, |machine| machine.hello.is_none_or(|hello| !hello.reached || hello.view)).unwrap_or(true))
+        .map(|paired| (paired.fingerprint.clone(), paired.alias.clone()))
+        .collect()
 }
 
 /// Whether the drive at `root` is one the organizer can show: one search knows every file of.
@@ -491,6 +516,8 @@ enum PlateOf {
     System { info: Option<Info>, name: String, path: PathBuf, bytes: u64, files: u64 },
     /// Hibernation's turning off, as told of from its file's card.
     Hibernation { bytes: u64 },
+    /// What a paired PC does not show of a folder (or of a file: not fetched), as told of from its card.
+    Shut { name: String, file: bool },
     /// The Recycle Bin to be emptied: asked first.
     Empty,
 }
@@ -508,6 +535,10 @@ struct Plate {
 enum MenuOf {
     /// The sizes the files shown may be filtered by.
     Sizes,
+    /// The PCs whose drives may be shown: this PC (none), the paired PCs that let it view them.
+    Pcs(Vec<Option<String>>),
+    /// What may be done with a file or folder of a paired PC's (see `Item`).
+    Item(ItemMenu),
     /// The steps on the way to what is shown not shown in the path: each's name and where it is (see `Step`), the
     /// nearest first.
     Crumbs(Vec<(String, Step)>),
@@ -515,6 +546,16 @@ enum MenuOf {
     Drives(Vec<usize>),
     /// What is gathered and not shown in the foot.
     Gathered(Vec<usize>),
+}
+
+/// A file or folder of a paired PC's right-clicked: its path, its name, whether it is a file, whether it is shut (not
+/// to be fetched: see `Shown::shut`).
+#[derive(Clone, Debug, PartialEq)]
+struct ItemMenu {
+    path: PathBuf,
+    name: String,
+    file: bool,
+    shut: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -605,6 +646,17 @@ enum Target {
     Over,
     /// The list's scroll thumb.
     Thumb,
+    /// The PC picker, a PC in its menu (none: this PC).
+    Pcs,
+    MenuPc(Option<String>),
+    /// A paired PC's file fetched to the station, a path copied (see `ItemMenu`).
+    MenuFetch,
+    MenuCopyPath,
+    /// The fetch told in the foot stopped.
+    StopFetch,
+    /// A paired PC that did not answer asked again, or this PC shown.
+    Retry,
+    ViewLocal,
 }
 
 /// What a card's buttons and links do.
@@ -726,6 +778,17 @@ pub struct Organizer {
     foot_at: Rect,
     /// This PC's OneDrive folders: what is in them may be left in the cloud alone.
     clouds: Vec<PathBuf>,
+    /// The paired PC whose drives are shown (its fingerprint; none: this PC's), whether it told them yet, which is its
+    /// system's, why it did not answer what was asked last, and the drive shown last of each PC shown since the window
+    /// opened. When it was last looked at whether it may still be shown.
+    pc: Option<String>,
+    pc_told: bool,
+    pc_system: Option<String>,
+    unread: Option<crate::pcs::disk::Unread>,
+    pc_roots: Vec<(String, String)>,
+    pcs_at: Instant,
+    /// The fetch started last from the organizer: its number, its name, and since when its end is told (none: going).
+    fetching: Option<(u64, String, Option<Instant>)>,
 }
 
 impl Drop for Organizer {
@@ -819,6 +882,13 @@ impl Organizer {
             map_at: Rect::default(),
             foot_at: Rect::default(),
             clouds: crate::disk::Places::of_this_pc().onedrive,
+            pc: None,
+            pc_told: false,
+            pc_system: None,
+            unread: None,
+            pc_roots: Vec::new(),
+            pcs_at: Instant::now(),
+            fetching: None,
         }
     }
 
@@ -836,24 +906,38 @@ impl Organizer {
         self.next_frame
     }
 
-    /// Turned to what `asked` says: a drive (its root, a folder on it), as it is now; with nothing asked, to the drive
-    /// shown last (as it was left, if it is shown still).
+    /// Turned to what `asked` says: a PC's drive (its root, a folder on it), as it is now; with nothing asked, to the
+    /// drive shown last of the PC shown (as it was left, if it is shown still).
     pub fn turn(&mut self, asked: &Asked) {
-        // (The drives come from search's: found now, the machine settled or not.)
-        crate::search::asked();
-        self.drives = crate::disk::act::drives();
-        let last = crate::app().settings.lock().unwrap().disk_drive.clone();
-        let system = std::env::var("SystemDrive").map(|drive| format!("{}\\", drive.to_ascii_uppercase())).unwrap_or_else(|_| "C:\\".into());
+        let as_left = asked.root.is_none() && asked.folder.is_none();
+        if !as_left && asked.pc != self.pc {
+            self.to_pc(asked.pc.clone());
+        }
+        let (last, system) = match &self.pc {
+            None => {
+                // (The drives come from search's: found now, the machine settled or not.)
+                crate::search::asked();
+                self.drives = crate::disk::act::drives();
+                let system = std::env::var("SystemDrive").map(|drive| format!("{}\\", drive.to_ascii_uppercase())).unwrap_or_else(|_| "C:\\".into());
+                (crate::app().settings.lock().unwrap().disk_drive.clone(), system)
+            }
+            Some(pc) => (self.pc_roots.iter().find(|(of, _)| of == pc).map(|(_, root)| root.clone()), self.pc_system.clone().unwrap_or_default()),
+        };
+        // (A paired PC's drives not told yet: the drive asked is asked of it as it is, its answer telling them.)
+        let untold = self.pc.is_some() && !self.pc_told;
         let root = asked
             .root
             .clone()
             .or((!self.root.is_empty()).then(|| self.root.clone()))
             .or(last)
-            .filter(|root| self.drives.iter().any(|drive| drive.root.eq_ignore_ascii_case(root)))
+            .filter(|root| untold || self.drives.iter().any(|drive| drive.root.eq_ignore_ascii_case(root)))
             .or_else(|| self.drives.iter().find(|drive| drive.root.eq_ignore_ascii_case(&system)).map(|drive| drive.root.clone()))
             .or_else(|| self.drives.first().map(|drive| drive.root.clone()));
         let Some(root) = root else {
             self.root.clear();
+            if untold {
+                self.ask_drives();
+            }
             self.next_frame = Instant::now();
             return;
         };
@@ -886,7 +970,13 @@ impl Organizer {
         self.scroll = 0.0;
         self.scroll_to = 0.0;
         let root = root.to_string();
-        crate::app().change(|settings| settings.disk_drive = Some(root));
+        match self.pc.clone() {
+            None => crate::app().change(|settings| settings.disk_drive = Some(root)),
+            Some(pc) => {
+                self.pc_roots.retain(|(of, _)| *of != pc);
+                self.pc_roots.push((pc, root));
+            }
+        }
         // Read before as it is asked now: shown from that at once (fading in as the drive before fades out), the
         // reading anew shown as it comes.
         let asking = self.asking(0);
@@ -897,6 +987,71 @@ impl Organizer {
             self.relay(change);
         }
         self.ask();
+    }
+
+    /// The drives of the PC `pc` shown from now (none: this PC's), as they were left of it (else its system's): what
+    /// was gathered goes (what waits to go, now), and nothing of the PC shown before is shown.
+    fn to_pc(&mut self, pc: Option<String>) {
+        self.commit_now();
+        self.gathered.clear();
+        self.went = None;
+        self.pc = pc;
+        self.pc_told = false;
+        self.pc_system = None;
+        self.unread = None;
+        self.drives = if self.pc.is_none() { crate::disk::act::drives() } else { Vec::new() };
+        self.root.clear();
+        self.focus = PathBuf::new();
+        self.after.clear();
+        self.shown = None;
+        self.laid.clear();
+        self.anim = None;
+        self.hover = None;
+        self.read_above.clear();
+        self.chosen = None;
+        self.light = None;
+        self.peek = None;
+        self.plate = None;
+        self.menu = None;
+        self.listing = false;
+        self.change = Some(Change::Fade);
+        // (What was asked of the PC before: not taken as it comes.)
+        self.serial += 1;
+        self.next_frame = Instant::now();
+    }
+
+    /// The PC picked in the picker shown (none: this PC), as it was left.
+    fn pick_pc(&mut self, pc: Option<String>) {
+        if pc == self.pc {
+            return;
+        }
+        self.to_pc(pc);
+        self.turn(&Asked::default());
+    }
+
+    /// The paired PC shown asked for its drives alone (none of them shown yet).
+    fn ask_drives(&mut self) {
+        self.serial += 1;
+        self.worker.ask(Ask { pc: self.pc.clone(), root: String::new(), focus: PathBuf::new(), after: Vec::new(), filter: self.filter, light: None, area: 0.0, serial: self.serial });
+        self.next_frame = Instant::now();
+    }
+
+    /// Whether a paired PC's drives are shown: nothing here changes them.
+    pub(super) fn viewing(&self) -> bool {
+        self.pc.is_some()
+    }
+
+    /// The name of the paired PC shown (its fingerprint where it is no longer paired).
+    pub(super) fn pc_name(&self) -> String {
+        let Some(pc) = &self.pc else { return String::new() };
+        crate::pcs::listed().iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)).map_or_else(|| pc.clone(), |paired| paired.alias.clone())
+    }
+
+    /// The PC's drives as they are now: this PC's looked for again (a paired PC's are told with its answers).
+    fn drives_now(&mut self) {
+        if self.pc.is_none() {
+            self.drives = crate::disk::act::drives();
+        }
     }
 
     /// Shown as if search had found `drives`, the one at `root` turned to (nothing read of it yet), its files being
@@ -924,7 +1079,7 @@ impl Organizer {
     /// `search::read_drive_asked`).
     fn read_drive(&mut self) {
         crate::search::read_drive_asked(&self.root);
-        self.drives = crate::disk::act::drives();
+        self.drives_now();
         self.ask();
     }
 
@@ -953,7 +1108,7 @@ impl Organizer {
         self.peek = None;
         self.plate = None;
         self.menu = None;
-        self.drives = crate::disk::act::drives();
+        self.drives_now();
         self.ask();
     }
 
@@ -1061,12 +1216,12 @@ impl Organizer {
     }
 
     /// What is to be asked now, as `serial`.
-    fn asking(&self, serial: u64) -> Ask {
+    pub(super) fn asking(&self, serial: u64) -> Ask {
         // (As large as the map can be: the tree is copied out as far down as that could draw.)
         let (width, height) = self.client();
         let card = paint::geo(width, height).card;
         let area = ((card.w - 24.0) * (card.h - 60.0)).max(10_000.0);
-        Ask { root: self.root.clone(), focus: self.focus.clone(), after: self.after.clone(), filter: self.filter, light: self.light.clone(), area, serial }
+        Ask { pc: self.pc.clone(), root: self.root.clone(), focus: self.focus.clone(), after: self.after.clone(), filter: self.filter, light: self.light.clone(), area, serial }
     }
 
     /// Its window's size (DIPs).
@@ -1109,9 +1264,32 @@ impl Organizer {
             }
             Told::Nowhere(_) => {
                 self.listing = false;
-                self.drives = crate::disk::act::drives();
+                self.drives_now();
                 if !self.drives.iter().any(|drive| drive.root.eq_ignore_ascii_case(&self.root)) {
                     self.drive_gone();
+                }
+            }
+            // A paired PC's drives, told with its answer: the one shown turned to as they come, or another as it is gone.
+            Told::Drives { serial, pc, drives, system } => {
+                if serial != self.serial || self.pc.as_deref() != Some(pc.as_str()) {
+                    return;
+                }
+                self.unread = None;
+                self.pc_told = true;
+                self.pc_system = system;
+                self.drives = drives;
+                if self.root.is_empty() {
+                    if !self.drives.is_empty() {
+                        self.turn(&Asked::default());
+                    }
+                } else if !self.drives.iter().any(|drive| drive.root.eq_ignore_ascii_case(&self.root)) {
+                    self.drive_gone();
+                }
+            }
+            Told::Unread { serial, pc, why } => {
+                if serial == self.serial && self.pc.as_deref() == Some(pc.as_str()) {
+                    self.unread = Some(why);
+                    self.listing = false;
                 }
             }
             Told::Shown(shown) => {
@@ -1120,6 +1298,7 @@ impl Organizer {
                 if shown.serial != self.serial {
                     return;
                 }
+                self.unread = None;
                 let replaced = self.shown.as_ref().is_some_and(|before| before.replaced != shown.replaced || before.root != shown.root);
                 let change = match self.change.take() {
                     Some(change) => change,
@@ -1149,13 +1328,14 @@ impl Organizer {
                         self.drive_read.push((asked, shown.clone()));
                     }
                 }
-                if self.ahead.is_none() {
+                // (A paired PC's drives are not read ahead: each is asked of it as it is turned to.)
+                if self.ahead.is_none() && self.pc.is_none() {
                     let asking = self.asking(0);
                     let ahead: Vec<Ask> = self
                         .drives
                         .iter()
                         .filter(|drive| !drive.root.eq_ignore_ascii_case(&shown.root) && drive.read != crate::disk::act::Read::Not)
-                        .map(|drive| Ask { root: drive.root.clone(), focus: PathBuf::from(&drive.root), after: Vec::new(), light: None, ..asking.clone() })
+                        .map(|drive| Ask { pc: None, root: drive.root.clone(), focus: PathBuf::from(&drive.root), after: Vec::new(), light: None, ..asking.clone() })
                         .collect();
                     self.worker.read_ahead(ahead.clone());
                     self.ahead = Some(ahead);
@@ -1307,9 +1487,37 @@ impl Organizer {
             self.went = None;
             self.next_frame = now;
         }
+        // The paired PC shown removed, or no longer letting this PC view it: this PC shown.
+        if self.pc.is_some() && now >= self.pcs_at + DRIVES_EVERY {
+            self.pcs_at = now;
+            if !viewable().iter().any(|(pc, _)| Some(pc) == self.pc.as_ref()) {
+                self.pick_pc(None);
+            }
+        }
+        // The fetch told in the foot, as it goes (its end told a while).
+        if let Some((job, _, ended)) = self.fetching.clone() {
+            match crate::pcs::seek::all().into_iter().find(|fetch| fetch.job == job).map(|fetch| fetch.state) {
+                Some(crate::pcs::seek::State::Came { .. } | crate::pcs::seek::State::Failed(_)) | None => match ended {
+                    None => {
+                        if let Some(fetching) = self.fetching.as_mut() {
+                            fetching.2 = Some(now);
+                        }
+                        self.next_frame = now;
+                    }
+                    Some(since) if now >= since + FETCH_TOLD_FOR => {
+                        self.fetching = None;
+                        crate::pcs::seek::forget(job);
+                        self.next_frame = now;
+                    }
+                    Some(since) => self.next_frame = self.next_frame.min(since + FETCH_TOLD_FOR),
+                },
+                // (Going: how far it is, told as it comes.)
+                Some(_) => self.next_frame = self.next_frame.min(now + Duration::from_millis(250)),
+            }
+        }
         // The drive shown being read, or not read: looked at again now and then, how far it is read told as it goes
-        // (asked to be read meanwhile, its reading asked).
-        if !self.root.is_empty() && self.drive_read_as().is_some_and(|read| read != crate::disk::act::Read::Whole) {
+        // (asked to be read meanwhile, its reading asked). (A paired PC's: told with its answers.)
+        if self.pc.is_none() && !self.root.is_empty() && self.drive_read_as().is_some_and(|read| read != crate::disk::act::Read::Whole) {
             if now >= self.drives_at + DRIVES_EVERY {
                 self.drives_at = now;
                 let was = self.drive_read_as();
@@ -1327,8 +1535,8 @@ impl Organizer {
             }
             self.next_frame = self.next_frame.min(self.drives_at + DRIVES_EVERY);
         }
-        // No drive shown: looked for again, and turned to the first come.
-        if self.root.is_empty() && now >= self.drives_at + DRIVES_EVERY {
+        // No drive shown: looked for again, and turned to the first come. (A paired PC's: told with its answers.)
+        if self.pc.is_none() && self.root.is_empty() && now >= self.drives_at + DRIVES_EVERY {
             self.drives_at = now;
             self.drives = crate::disk::act::drives();
             if !self.drives.is_empty() {
@@ -1435,7 +1643,7 @@ impl Organizer {
                 }
             }
         }
-        self.drives = crate::disk::act::drives();
+        self.drives_now();
         self.next_frame = Instant::now();
     }
 
@@ -1446,8 +1654,12 @@ impl Organizer {
         self.last_frame = now;
         let moving = self.paint(frame, now, dt);
         // Moving: the next frame at once (the screen's next); else when a timer is due, or a while.
-        let looking = self.root.is_empty().then(|| self.drives_at + DRIVES_EVERY);
-        let due = [self.pending.as_ref().map(|pending| pending.since + UNDO_FOR), self.said.as_ref().map(|said| said.since + SAID_FOR), self.went.as_ref().map(|went| went.until), looking].into_iter().flatten().min();
+        // (No drive shown: this PC's looked for again. A paired PC's are told with its answers.)
+        let looking = (self.pc.is_none() && self.root.is_empty()).then(|| self.drives_at + DRIVES_EVERY);
+        // (A paired PC shown: whether it may still be looked at now and then. A fetch told: as it goes.)
+        let pcs = self.pc.as_ref().map(|_| self.pcs_at + DRIVES_EVERY);
+        let fetch = self.fetching.as_ref().map(|(_, _, ended)| ended.map_or(now + Duration::from_millis(250), |since| since + FETCH_TOLD_FOR));
+        let due = [self.pending.as_ref().map(|pending| pending.since + UNDO_FOR), self.said.as_ref().map(|said| said.since + SAID_FOR), self.went.as_ref().map(|went| went.until), looking, pcs, fetch].into_iter().flatten().min();
         self.next_frame = if moving || self.pending.is_some() { now + Duration::from_millis(8) } else { due.unwrap_or(now + Duration::from_secs(3600)).max(now + Duration::from_millis(8)) };
         moving
     }
@@ -1643,6 +1855,9 @@ fn date_text(written: i64, lang: Lang) -> String {
         }
     }
 }
+
+#[cfg(test)]
+mod viewing_tests;
 
 #[cfg(test)]
 mod tests {

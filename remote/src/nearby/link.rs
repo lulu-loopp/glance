@@ -66,6 +66,9 @@ pub enum Command {
     /// Fetch the file or folder at `path` of the paired PC `pc` (told as `Event::Listed`, then, once it goes on,
     /// `Fetching`, `Fetched` or `Unfetched`).
     Fetch { job: u64, pc: String, path: String },
+    /// Ask the paired PC `pc` what its disk organizer shows (`ask` as `/disk` takes it), as `job` (told as
+    /// `Event::DiskRead`, `DiskUnread`).
+    Disk { job: u64, pc: String, ask: serde_json::Value },
     /// Fetch `job`, listed, goes on.
     FetchGo { job: u64 },
     /// Fetch `job` stopped: nothing of it kept.

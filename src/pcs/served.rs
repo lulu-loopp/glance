@@ -1,5 +1,5 @@
 //! What this PC's Glance answers for a paired PC searching it (see `docs/multi-pc.md`, step 2): a search of its index,
-//! and what quick look shows of one of its files. The helper asks (a `question` over the nearby pipes), having
+//! and what quick look shows of one of its files (what its disk organizer is shown: see `disk`). The helper asks (a `question` over the nearby pipes), having
 //! checked the PC asking and the path; Glance answers with a `reply`, one search and one look at a time, each on a
 //! thread of its own (what a paired PC asks never holds this PC's own search or looks).
 //!
@@ -21,38 +21,50 @@ const MOST_PICTURE: usize = 2 << 20;
 const MOST_SIDE: u64 = 1600;
 
 /// A question the helper asked (`id`), answered within `until` or not at all (the helper lets go of it then).
-struct Asked {
-    id: u64,
-    question: Value,
-    until: Instant,
+pub(super) struct Asked {
+    pub id: u64,
+    pub question: Value,
+    pub until: Instant,
 }
 
 /// Questions of a kind, one worked on at a time: the newest waiting, an older one waiting replied `busy` as it is
 /// replaced.
-struct Queue {
+pub(super) struct Queue {
     waiting: Mutex<Option<Asked>>,
     came: Condvar,
 }
 
 impl Queue {
-    const fn new() -> Queue {
+    pub const fn new() -> Queue {
         Queue { waiting: Mutex::new(None), came: Condvar::new() }
     }
 
-    fn put(&self, asked: Asked) {
+    pub fn put(&self, asked: Asked) {
         if let Some(older) = self.waiting.lock().unwrap().replace(asked) {
             reply(older.id, &json!({ "refused": "busy" }));
         }
         self.came.notify_one();
     }
 
-    fn take(&self) -> Asked {
+    pub fn take(&self) -> Asked {
         let mut waiting = self.waiting.lock().unwrap();
         loop {
             if let Some(asked) = waiting.take() {
                 return asked;
             }
             waiting = self.came.wait(waiting).unwrap();
+        }
+    }
+
+    /// The question waiting, or the next to come by `until`: none came by then.
+    pub fn take_until(&self, until: Instant) -> Option<Asked> {
+        let mut waiting = self.waiting.lock().unwrap();
+        loop {
+            if let Some(asked) = waiting.take() {
+                return Some(asked);
+            }
+            let left = until.checked_duration_since(Instant::now())?;
+            waiting = self.came.wait_timeout(waiting, left).unwrap().0;
         }
     }
 }
@@ -89,12 +101,14 @@ pub fn asked(id: u64, question: Value, within: Duration) {
         SEARCHES.put(asked);
     } else if asked.question.get("look").is_some() {
         LOOKS.put(asked);
+    } else if asked.question.get("disk").is_some() {
+        super::disk::asked(asked.id, asked.question, within);
     } else {
         reply(id, &json!({ "refused": "not understood" }));
     }
 }
 
-fn reply(id: u64, reply: &Value) {
+pub(super) fn reply(id: u64, reply: &Value) {
     crate::nearby::command(&json!({ "kind": "reply", "id": id, "reply": reply }));
 }
 
@@ -123,7 +137,7 @@ pub fn query_of(search: &Value) -> Query {
 /// out: the Windows folder, ProgramData, the user's AppData (Roaming, Local and LocalLow wherever each is, and the
 /// profile's own AppData folder), each drive's recycle bin and System Volume Information, and the names beginning with
 /// a dot directly in the user's profile folder. (The helper checks each hit again as it answers: see its `fetch`.)
-fn not_served() -> &'static crate::search::query::Leaving {
+pub(super) fn not_served() -> &'static crate::search::query::Leaving {
     static NOT_SERVED: std::sync::OnceLock<crate::search::query::Leaving> = std::sync::OnceLock::new();
     NOT_SERVED.get_or_init(|| {
         use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_LocalAppDataLow, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_RoamingAppData, FOLDERID_Windows};

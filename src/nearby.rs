@@ -245,6 +245,9 @@ enum Told {
     Fetching { job: u64, done: u64, of: u64 },
     Fetched { job: u64 },
     Unfetched { job: u64, why: crate::pcs::seek::Unfetched },
+    /// What a paired PC's disk organizer shows, or why it did not answer (see `pcs::disk::ask`).
+    DiskRead { job: u64, answer: serde_json::Value },
+    DiskUnread { job: u64, why: crate::pcs::disk::Unread },
 }
 
 /// A device's sending the user is asked about.
@@ -768,6 +771,8 @@ fn heard(told: Told) {
         Told::Fetching { job, done, of } => crate::pcs::seek::fetching(job, done, of),
         Told::Fetched { job } => crate::pcs::seek::came(job),
         Told::Unfetched { job, why } => crate::pcs::seek::failed(job, why),
+        Told::DiskRead { job, answer } => crate::pcs::disk::answered(job, Ok(answer)),
+        Told::DiskUnread { job, why } => crate::pcs::disk::answered(job, Err(why)),
     }
 }
 

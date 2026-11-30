@@ -47,7 +47,7 @@ fn at(index: &Index, path: &str) -> u32 {
 const LISTED: u64 = MB + (100 << 10) + 50 * MB + 2 * GB + 300 * MB + 3 * GB / 2 + 5 * MB + 10 * MB + 4 * GB + 5 * GB + 16 * GB;
 
 fn survey(index: &Index) -> Survey {
-    Survey::take(index, "C:\\", &places(), (100 * GB, 100 * GB - LISTED - 3 * GB), NOW)
+    Survey::take(index, "C:\\", &places(), &QuickSet::default(), (100 * GB, 100 * GB - LISTED - 3 * GB), NOW)
 }
 
 #[test]
@@ -134,7 +134,7 @@ fn a_tree_is_drawn_down_as_far_as_its_map_can_draw_it() {
     let index = pc();
     let survey = survey(&index);
     // About 31 MB a square DIP: what is smaller goes into its folder's rest, a folder under 25 times that is drawn as one.
-    let tree = Tree::take(&index, &survey, ROOT, None, 1000.0);
+    let tree = Tree::take(&index, &survey, ROOT, None, 1000.0, &QuickSet::default());
     let root = tree.root().unwrap();
     assert_eq!(root.held.bytes, LISTED + 3 * GB);
     // (What is in no file listed is the system's, in the root's kinds as in its block's.)
@@ -177,9 +177,9 @@ fn a_tree_is_drawn_down_as_far_as_its_map_can_draw_it() {
 fn the_lists_hold_what_passes_and_is_lit_never_the_system_s_nor_the_bin_s() {
     let index = pc();
     let survey = survey(&index);
-    let tree = Tree::take(&index, &survey, ROOT, None, 1000.0);
+    let tree = Tree::take(&index, &survey, ROOT, None, 1000.0, &QuickSet::default());
     let names = |detail: &Detail| detail.rows.iter().map(|row| row.name.clone()).collect::<Vec<_>>();
-    let all = Detail::take(&index, &survey, ROOT, Filter::default(), None, &tree);
+    let all = Detail::take(&index, &survey, ROOT, Filter::default(), None, &tree, &QuickSet::default());
     assert_eq!(names(&all)[..3], ["data.bin", "a.mp4", "old.zip"]);
     assert!(!names(&all).iter().any(|name| name == "pagefile.sys" || name == "$R1.zip" || name == "cloud.docx"));
     assert_eq!(all.rows[0].path, PathBuf::from("C:\\Games\\X\\data.bin"));
@@ -187,17 +187,17 @@ fn the_lists_hold_what_passes_and_is_lit_never_the_system_s_nor_the_bin_s() {
     assert_eq!(all.extensions[0].extension, "sys");
     assert_eq!(all.ages.iter().map(|age| age.0).sum::<u64>(), 10);
 
-    let old_and_large = Detail::take(&index, &survey, ROOT, Filter { old: true, least: GB }, None, &tree);
+    let old_and_large = Detail::take(&index, &survey, ROOT, Filter { old: true, least: GB }, None, &tree, &QuickSet::default());
     assert_eq!(names(&old_and_large), ["a.mp4", "old.zip"]);
     assert_eq!(old_and_large.passing, (2, 2 * GB + 3 * GB / 2));
     assert_eq!(old_and_large.ages.iter().map(|age| age.0).sum::<u64>(), 2);
 
-    let zips = Detail::take(&index, &survey, ROOT, Filter::default(), Some(&Light::Extension("zip".into())), &tree);
+    let zips = Detail::take(&index, &survey, ROOT, Filter::default(), Some(&Light::Extension("zip".into())), &tree, &QuickSet::default());
     assert_eq!(names(&zips), ["old.zip"]);
     let lit: QuickSet<u32> = ["", "Users", "Users\\me"].iter().map(|path| if path.is_empty() { ROOT } else { at(&index, path) }).collect();
     assert!(lit.is_subset(&zips.lit_folders));
     assert!(zips.lit_rests.is_empty());
-    let pdfs = Detail::take(&index, &survey, ROOT, Filter::default(), Some(&Light::Extension("pdf".into())), &tree);
+    let pdfs = Detail::take(&index, &survey, ROOT, Filter::default(), Some(&Light::Extension("pdf".into())), &tree, &QuickSet::default());
     assert_eq!(pdfs.lit_rests, QuickSet::from_iter([at(&index, "Users\\me")]));
     // A row of the lists by type and by time lights the map as being lit by it would, among the folders drawn: read
     // with no light at all.
@@ -206,7 +206,7 @@ fn the_lists_hold_what_passes_and_is_lit_never_the_system_s_nor_the_bin_s() {
     assert_eq!(all.by_extension["zip"].rests, zips.lit_rests);
     assert_eq!(all.by_extension["pdf"].rests, pdfs.lit_rests);
     for age in 0..AGES {
-        let aged = Detail::take(&index, &survey, ROOT, Filter::default(), Some(&Light::Age(age)), &tree);
+        let aged = Detail::take(&index, &survey, ROOT, Filter::default(), Some(&Light::Age(age)), &tree, &QuickSet::default());
         assert_eq!(all.by_age[age].folders, drawn(&aged.lit_folders), "{age}");
         assert_eq!(all.by_age[age].rests, aged.lit_rests, "{age}");
     }
@@ -214,7 +214,7 @@ fn the_lists_hold_what_passes_and_is_lit_never_the_system_s_nor_the_bin_s() {
 
     // Shown in the bin, what is in it is listed.
     let bin = at(&index, "$Recycle.Bin");
-    let in_bin = Detail::take(&index, &survey, bin, Filter::default(), None, &Tree::take(&index, &survey, bin, None, 1000.0));
+    let in_bin = Detail::take(&index, &survey, bin, Filter::default(), None, &Tree::take(&index, &survey, bin, None, 1000.0, &QuickSet::default()), &QuickSet::default());
     assert_eq!(names(&in_bin), ["$R1.zip"]);
 }
 
@@ -225,21 +225,21 @@ fn a_folder_shown_from_past_one_of_what_it_holds_has_only_what_comes_after_it() 
     let rank = |path: &str| (survey.folder(at(&index, path)).unwrap().held.bytes, at(&index, path));
     // Past Games: Users, what is in no file listed, Windows (the page file, the bin and Games none of it).
     let games = rank("Games");
-    let tree = Tree::take(&index, &survey, ROOT, Some(games), 1000.0);
+    let tree = Tree::take(&index, &survey, ROOT, Some(games), 1000.0, &QuickSet::default());
     let root = tree.root().unwrap();
     let held = |path: &str| survey.folder(at(&index, path)).unwrap().held.bytes;
     assert_eq!(root.held.bytes, held("Users") + 3 * GB + held("Windows"));
     let names: Vec<&str> = root.children.iter().map(|&kid| tree.nodes[kid].name.as_str()).collect();
     assert_eq!(names, ["Users", "", "Windows"]);
     assert_eq!(count_past(&index, &survey, ROOT, games), (3, false));
-    let detail = Detail::take(&index, &survey, ROOT, Filter::default(), None, &tree);
+    let detail = Detail::take(&index, &survey, ROOT, Filter::default(), None, &tree, &QuickSet::default());
     assert_eq!(detail.rows.iter().map(|row| row.name.as_str()).take(3).collect::<Vec<_>>(), ["a.mp4", "old.zip", "setup.exe"]);
     // (Of Windows, the files in Temp alone: the system's are none to list.)
     assert_eq!(detail.passing.0, 6);
     assert!(!detail.extensions.iter().any(|extension| extension.extension == "bin" || extension.extension == "sys"));
     // Further past: what is in no file listed, and Windows.
     let users = rank("Users");
-    let tree = Tree::take(&index, &survey, ROOT, Some(users), 1000.0);
+    let tree = Tree::take(&index, &survey, ROOT, Some(users), 1000.0, &QuickSet::default());
     assert_eq!(tree.root().unwrap().children.iter().map(|&kid| tree.nodes[kid].what).collect::<Vec<_>>(), [What::Unlisted, What::Folder(Role::Kept)]);
     assert_eq!(count_past(&index, &survey, ROOT, users), (2, false));
     // Past what is in no file listed, a folder alone; in a folder, files alone.
@@ -305,4 +305,36 @@ fn a_walk_asked_to_stop_stops() {
     // A walk too small to ask on the way is asked as it begins.
     let small = drive(vec![File("one.txt".into(), 1, NOW, FILE)]);
     assert!(walk(&small, "C:\\", &places(), ROOT, false, &mut || false, &mut |_| panic!("nothing met")).is_none());
+}
+
+/// What is shut (a paired PC is not shown it) is drawn as one, nothing in it copied, and is in none of the lists, nor
+/// in their sums: the user's AppData, and a file shut alone.
+#[test]
+fn what_is_shut_is_one_block_and_in_no_list() {
+    let index = pc();
+    let survey = survey(&index);
+    let me = at(&index, "Users\\me");
+    let app_data = at(&index, "Users\\me\\AppData");
+    let downloads = at(&index, "Users\\me\\Downloads");
+    let mut downloads_zip = 0;
+    index.each_in(downloads, |place, _| {
+        if index.name(place) == std::ffi::OsStr::new("old.zip") {
+            downloads_zip = place;
+        }
+    });
+    let shut: QuickSet<u32> = [app_data, downloads_zip].into_iter().collect();
+    // (A map large enough that AppData is drawn opened where it is not shut.)
+    let open = Tree::take(&index, &survey, me, None, 1_000_000.0, &QuickSet::default());
+    assert!(open.nodes[open.by_place[&app_data]].opened);
+    let tree = Tree::take(&index, &survey, me, None, 1_000_000.0, &shut);
+    let block = &tree.nodes[tree.by_place[&app_data]];
+    assert!(!block.opened && block.children.is_empty());
+    assert_eq!(block.held.bytes, 10 * MB, "drawn as large as it is");
+    assert!(!tree.nodes.iter().any(|node| node.name == "Local" || node.name == "t.tmp"));
+    let detail = Detail::take(&index, &survey, me, Filter::default(), None, &tree, &shut);
+    let names: Vec<&str> = detail.rows.iter().map(|row| row.name.as_str()).collect();
+    assert!(!names.contains(&"t.tmp") && !names.contains(&"old.zip"), "{names:?}");
+    assert!(!detail.extensions.iter().any(|listed| listed.extension == "tmp" || listed.extension == "zip"));
+    let all = Detail::take(&index, &survey, me, Filter::default(), None, &tree, &QuickSet::default());
+    assert_eq!(all.ages.iter().map(|age| age.1).sum::<u64>() - detail.ages.iter().map(|age| age.1).sum::<u64>(), 10 * MB + 3 * GB / 2);
 }

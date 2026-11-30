@@ -223,6 +223,11 @@ pub enum Event {
     Fetched { job: u64, session: String },
     /// It did not, nothing of it kept, and why (see `seek::Unfetched`).
     Unfetched { job: u64, why: seek::Unfetched },
+    /// What a paired PC's disk organizer shows for disk ask `job` (`link::Command::Disk`), as it answered.
+    DiskRead { job: u64, pc: String, answer: Value },
+    /// A disk ask that was not answered, and why (`not_reached`, `late`, `refused`, `not_running`, `elevated`,
+    /// `too_large`).
+    DiskUnread { job: u64, pc: String, why: String },
 }
 
 /// How a device asked to be added by its address went (see `run::Running::add`).

@@ -1,6 +1,7 @@
-//! The disk organizer drawn, as a page of the settings window (right of its pages' list): its title with the drive's
-//! use, the drives as its tabs, the map and its legend, the lists beside it, the place what is to go is gathered in
-//! under them, and what is over them (a block's tag, a card, a menu, a word said), as the mockup draws them.
+//! The disk organizer drawn, as a page of the settings window (right of its pages' list): its title with the PC picker
+//! and the drive's use, the drives as its tabs, the map and its legend, the lists beside it, the place what is to go is
+//! gathered in under them (a paired PC's: that it is viewed), and what is over them (a block's tag, a card, a menu, a
+//! word said), as the mockup draws them.
 
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -152,6 +153,8 @@ pub(super) struct About {
     /// A block of several small things: the folder they are in (its path), and whether it is the one shown.
     pub many_in: Option<(PathBuf, bool)>,
     pub why_not: Option<String>,
+    /// Whether it is what a paired PC does not show (see `Shown::shut`).
+    pub shut: bool,
 }
 
 /// What is past where a folder is shown from (see `Ask`), `count` things, `files` where each is a file.
@@ -201,7 +204,8 @@ impl Organizer {
         let onedrive = !many && shown.onedrive[node];
         let many_in = many.then(|| (path.clone(), node == 0 && item.bound().is_none()));
         let why_not = self.why_not(shown, node, many, what, info, &path, held.guarded);
-        About { name, path, bytes: held.bytes, files: held.files, cloud: held.cloud, written: held.written, kind: held.kind(), folder, what, info, onedrive, many_in, why_not }
+        let shut = !many && shown.shut[node];
+        About { name, path, bytes: held.bytes, files: held.files, cloud: held.cloud, written: held.written, kind: held.kind(), folder, what, info, onedrive, many_in, why_not, shut }
     }
 
     fn why_not(&self, shown: &Shown, node: usize, many: bool, what: Option<What>, info: Option<Info>, path: &Path, guarded: bool) -> Option<String> {
@@ -350,7 +354,8 @@ impl Organizer {
         self.reading = if to > self.reading { (self.reading + step).min(to) } else { (self.reading - step).max(to) };
         moving |= self.reading != to;
         if self.root.is_empty() {
-            self.paint_no_drive(frame, &palette, g);
+            self.paint_no_drive(frame, &palette, g, &hot);
+            moving |= self.paint_over(frame, &palette, g, now, &hot);
         } else {
             moving |= self.paint_drives(frame, &palette, g, now, &hot);
             self.paint_tools(frame, &palette, g, &hot);
@@ -364,8 +369,20 @@ impl Organizer {
         moving || self.fading
     }
 
-    fn paint_no_drive(&mut self, frame: &Frame, p: &Palette, g: Geo) {
+    fn paint_no_drive(&mut self, frame: &Frame, p: &Palette, g: Geo, hot: &Option<Target>) {
         let lang = self.lang;
+        // (A paired PC's: that it did not answer, that its drives are asked for, or that it has none to show.)
+        if self.viewing() {
+            let page = Rect { x: PAGE_X, y: TABS_Y, w: g.page_w, h: g.height - TABS_Y - 40.0 };
+            if let Some(why) = self.unread {
+                self.paint_unread(frame, p, page, why, hot);
+                return;
+            }
+            let middle = frame.line_in(body(13.0, 400.0), page.y, page.h);
+            let words = if self.pc_told { lang.pick("没有可以显示的磁盘", "No drives to show") } else { lang.pick("正在查找磁盘…", "Finding drives…") };
+            centred(frame, words, body(13.0, 400.0), p.text2, page.x, middle, page.w);
+            return;
+        }
         let top = g.height / 2.0 - 30.0;
         frame.icon(Icon::Disk, Point { x: PAGE_X + g.page_w / 2.0, y: top }, 28.0, p.text3);
         // (Search's drives not found yet, as Glance has just started: they are looked for, and shown as they come.)
@@ -382,7 +399,23 @@ impl Organizer {
     fn paint_head(&mut self, frame: &Frame, p: &Palette, g: Geo, now: Instant) -> bool {
         let lang = self.lang;
         let title_font = display(28.0, 600.0);
-        frame.text(lang.pick("磁盘整理", "Disk Organizer"), title_font, p.text, PAGE_X, frame.line_in(title_font, TITLE_Y, 44.0), g.page_w - 300.0, Align::Start);
+        let title = lang.pick("磁盘整理", "Disk Organizer");
+        frame.text(title, title_font, p.text, PAGE_X, frame.line_in(title_font, TITLE_Y, 44.0), g.page_w - 300.0, Align::Start);
+        // The PC picker beside it, while a paired PC may be shown: the PC shown, its menu the PCs.
+        if self.viewing() || !viewable().is_empty() {
+            let hot = self.hot();
+            let font = body(14.0, 400.0);
+            let name = if self.viewing() { self.pc_name() } else { lang.pick("本机", "This PC").to_string() };
+            let name_w = frame.measure(&name, font).min(180.0);
+            let r = Rect { x: PAGE_X + frame.measure(title, title_font) + 16.0, y: TITLE_Y + 6.0, w: 12.0 + 16.0 + 8.0 + name_w + 8.0 + 12.0 + 10.0, h: BUTTON_H };
+            let target = Target::Pcs;
+            let lit = self.fade(&target, Look::Hot, hot == Some(target.clone()), 0.12);
+            button(frame, p, r, 6.0, 0.0, 1.08, lit);
+            frame.icon(Icon::Monitor, Point { x: r.x + 12.0 + 8.0, y: r.y + r.h / 2.0 }, 16.0, p.text2);
+            frame.text(&name, font, p.text, r.x + 12.0 + 16.0 + 8.0, frame.line_in(font, r.y, r.h), name_w + 2.0, Align::Start);
+            frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 10.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, p.text2);
+            self.spot(r, target);
+        }
         // (A drive whose size is not read yet: its use is told as it is.)
         let Some(drive) = self.drives.iter().find(|drive| drive.root.eq_ignore_ascii_case(&self.root) && drive.total > 0).cloned() else { return false };
         let used = drive.total.saturating_sub(drive.free);
@@ -652,6 +685,13 @@ impl Organizer {
     fn paint_map_card(&mut self, frame: &Frame, p: &Palette, g: Geo, now: Instant, dt: f32, hot: &Option<Target>) -> bool {
         let lang = self.lang;
         card(frame, p, g.card);
+        // (A paired PC that did not answer: why, in the card.)
+        if let Some(why) = self.unread.filter(|_| self.viewing()) {
+            self.paint_unread(frame, p, g.card, why, hot);
+            self.map_at = Rect::default();
+            self.hover = None;
+            return false;
+        }
         let drive = self.drives.iter().find(|drive| drive.root.eq_ignore_ascii_case(&self.root)).cloned();
         if let Some(drive) = drive.as_ref().filter(|drive| drive.read == crate::disk::act::Read::Not) {
             self.paint_not_read(frame, p, g, drive, hot);
@@ -719,6 +759,33 @@ impl Organizer {
             self.hover = None;
         }
         moving
+    }
+
+    /// Why the paired PC shown did not answer (as a PC's page in the panel tells it), in `area`'s middle: asked again, or
+    /// this PC shown.
+    fn paint_unread(&mut self, frame: &Frame, p: &Palette, area: Rect, why: crate::pcs::disk::Unread, hot: &Option<Target>) {
+        let lang = self.lang;
+        let said = unread_said(why, &self.pc_name(), lang);
+        let title_font = body(15.0, 600.0);
+        let font = body(13.0, 400.0);
+        let tall = 28.0 + 12.0 + 22.0 + 20.0 + BUTTON_H;
+        let mut y = area.y + ((area.h - tall) / 2.0).max(12.0);
+        let middle = area.x + area.w / 2.0;
+        frame.icon(Icon::Monitor, Point { x: middle, y: y + 14.0 }, 28.0, p.text2);
+        y += 28.0 + 12.0;
+        centred(frame, &said, title_font, p.text, area.x, frame.line_in(title_font, y, 22.0), area.w);
+        y += 22.0 + 20.0;
+        let buttons = [(lang.pick("重试", "Retry"), Target::Retry, true), (lang.pick("查看本机", "View this PC"), Target::ViewLocal, false)];
+        let widths: Vec<f32> = buttons.iter().map(|(label, ..)| frame.measure(label, font) + 32.0).collect();
+        let mut x = middle - (widths.iter().sum::<f32>() + 8.0) / 2.0;
+        for ((label, target, primary), w) in buttons.into_iter().zip(widths) {
+            let r = Rect { x, y, w, h: BUTTON_H };
+            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
+            button(frame, p, r, 6.0, if primary { 1.0 } else { 0.0 }, 1.08, lit);
+            centred(frame, label, font, if primary { p.on_accent } else { p.text }, r.x, frame.line_in(font, r.y, r.h), r.w);
+            self.spot(r, target);
+            x += w + 8.0;
+        }
     }
 
     /// The map card of a drive on no disk of this PC's not read (see `act::Read::Not`): what it is, that reading it takes
@@ -1044,6 +1111,10 @@ impl Organizer {
     /// top right (on a ground's name line), the plus (or, a system item, the button telling of it) where the block is
     /// wide enough, freeing it to the cloud beside it where its words fit.
     fn block_tools(&self, frame: &Frame, map: Rect, at: usize) -> Option<BlockTools> {
+        // (A paired PC's blocks: none, nothing of them changes here.)
+        if self.viewing() {
+            return None;
+        }
         let placed = self.laid.get(at)?;
         let about = self.about(&placed.shown, &placed.block.item);
         let b = placed.block.at;
@@ -1242,7 +1313,7 @@ impl Organizer {
         };
         let mut sum_right = side.x + side.w - 16.0;
         let addable = detail.rows.iter().any(|row| !self.gathered_at(&row.path));
-        if self.tab == Tab::Largest && (self.filter.on() || self.light.is_some()) && addable {
+        if self.tab == Tab::Largest && (self.filter.on() || self.light.is_some()) && addable && !self.viewing() {
             // (All that passes, where all of it is listed: else those listed, the largest, as many as they are.)
             let listed = detail.rows.len();
             let label = if detail.passing.0 > listed as u64 {
@@ -1306,7 +1377,7 @@ impl Organizer {
                     let gathered = self.gathered_at(&row.path);
                     let sub = if gathered { lang.pick("已在待清理中", "Already queued").to_string() } else { row.path.parent().map(|parent| parent.to_string_lossy().into_owned()).unwrap_or_default() };
                     let release = self.in_onedrive(&row.path) && row.bytes > 0;
-                    (Target::Row(at), kind_icon(row.kind), p.hue[row.kind.at()], row.name.clone(), sub, row.bytes, self.chosen.as_ref() == Some(&row.path), false, !gathered, release)
+                    (Target::Row(at), kind_icon(row.kind), p.hue[row.kind.at()], row.name.clone(), sub, row.bytes, self.chosen.as_ref() == Some(&row.path), false, !gathered && !self.viewing(), release)
                 }
                 Tab::Types => {
                     let extension = &detail.extensions[at];
@@ -1392,9 +1463,9 @@ impl Organizer {
         moving
     }
 
-    /// Whether `path` is in one of this PC's OneDrive folders.
+    /// Whether `path` is in one of this PC's OneDrive folders (none of a paired PC's).
     pub(super) fn in_onedrive(&self, path: &Path) -> bool {
-        self.clouds.iter().any(|cloud| path.starts_with(cloud))
+        !self.viewing() && self.clouds.iter().any(|cloud| path.starts_with(cloud))
     }
 
     /// Whether (`x`, `y`) is over the foot, where what is dragged may be let go of (as far as 8 DIPs above it).
@@ -1425,6 +1496,10 @@ impl Organizer {
         let foot = g.foot;
         self.foot_at = foot;
         self.spot(foot, Target::Foot);
+        if self.viewing() {
+            self.paint_view_foot(frame, p, foot, hot);
+            return false;
+        }
         let seen = self.foot_sum();
         if seen != self.foot_seen.0 {
             self.foot_seen = (seen, now);
@@ -1524,6 +1599,53 @@ impl Organizer {
         let items = self.gathered.clone();
         self.paint_chips(frame, p, &items, (foot.x + 16.0, total_x - 12.0), top, true, hot);
         moving
+    }
+
+    /// The foot of a paired PC's drives: that they are viewed and are cleaned up on that PC alone, or how the fetch
+    /// started last goes (stopped from there).
+    fn paint_view_foot(&mut self, frame: &Frame, p: &Palette, foot: Rect, hot: &Option<Target>) {
+        use crate::pcs::seek::{State, Unfetched};
+        let lang = self.lang;
+        card(frame, p, foot);
+        let title_font = body(13.0, 400.0);
+        let sub_font = body(12.0, 400.0);
+        let words_x = foot.x + 16.0 + 20.0 + 12.0;
+        frame.icon(Icon::Eye, Point { x: foot.x + 16.0 + 10.0, y: foot.y + foot.h / 2.0 }, 18.0, p.text2);
+        let name = self.pc_name();
+        let title = match lang {
+            Lang::Zh => format!("正在查看 {name} 的磁盘"),
+            Lang::En => format!("Viewing the drives of {name}"),
+        };
+        let hint = lang.pick("清理只能在那台电脑上进行。右键文件可以取回到中转站或复制路径。", "Cleanup can only be done on that PC. Right-click a file to fetch it to Station or copy its path.").to_string();
+        let fetch = self.fetching.as_ref().and_then(|(job, fetched, _)| crate::pcs::seek::all().into_iter().find(|fetch| fetch.job == *job).map(|fetch| (fetch, fetched.clone())));
+        let mut right = foot.x + foot.w - 12.0;
+        let sub = match fetch {
+            Some((fetch, fetched)) => match fetch.state {
+                State::Listing | State::Asking { .. } | State::Coming { .. } | State::Came { item: None, .. } => {
+                    if !matches!(fetch.state, State::Came { .. }) {
+                        let stop = self.foot_button(frame, p, right, foot.y + 12.0, None, lang.pick("停止取回", "Stop fetching"), Target::StopFetch, false, hot);
+                        right = stop.x - 12.0;
+                    }
+                    let done = match fetch.state {
+                        State::Coming { done, of } if of > 0 => format!(" {}%", done.min(of) * 100 / of),
+                        _ => String::new(),
+                    };
+                    match lang {
+                        Lang::Zh => format!("正在取回「{fetched}」{done}"),
+                        Lang::En => format!("Fetching “{fetched}”{done}"),
+                    }
+                }
+                State::Came { skipped, .. } => crate::ui::find::fetched_said(skipped, lang),
+                State::Failed(Unfetched::Stopped) => hint,
+                State::Failed(why) => {
+                    let alias = crate::pcs::listed().iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(&fetch.pc)).map_or_else(|| fetch.pc.clone(), |paired| paired.alias.clone());
+                    crate::ui::find::unfetched_said(why, &alias, lang)
+                }
+            },
+            None => hint,
+        };
+        frame.text(&title, title_font, p.text, words_x, frame.line_in(title_font, foot.y + 11.0, 18.0), right - words_x, Align::Start);
+        frame.text(&sub, sub_font, p.text2, words_x, frame.line_in(sub_font, foot.y + 29.0, 16.0), right - words_x, Align::Start);
     }
 
     /// A button of the foot's (Windows 11's, the accent's where `primary`) ending at `right`: as wide as its words (and
@@ -1708,6 +1830,7 @@ impl Organizer {
     /// The tag of the block at `at` (its place in the layout): what it is, and what can be done with it.
     fn paint_tag(&mut self, frame: &Frame, p: &Palette, g: Geo, at: usize, (x, y): (f32, f32)) {
         let lang = self.lang;
+        let viewing = self.viewing();
         let Some(placed) = self.laid.get(at).cloned() else { return };
         let about = self.about(&placed.shown, &placed.block.item);
         let label_font = body(12.0, 400.0);
@@ -1717,7 +1840,8 @@ impl Organizer {
             lines.push((about.path.to_string_lossy().into_owned(), label_font, p.text3));
         }
         let mut facts: Vec<(String, String)> = vec![(lang.pick("大小", "Size").into(), size_text(about.bytes, lang))];
-        if about.folder || about.many_in.is_some() || matches!(about.what, Some(What::Rest)) {
+        // (What a paired PC does not show: its size alone.)
+        if (about.folder && !about.shut) || about.many_in.is_some() || matches!(about.what, Some(What::Rest)) {
             facts.push((lang.pick("文件数", "Files").into(), count_text(about.files)));
         }
         if !unlisted && about.written > 0 {
@@ -1727,26 +1851,36 @@ impl Organizer {
         if about.many_in.is_some() || matches!(about.what, Some(What::Rest)) {
             notes.push((lang.pick("各项太小，图上画不出，合为一块", "Too small to draw one by one, shown as one block").into(), p.text2));
         }
-        if about.cloud > 0 {
-            notes.push((format!("{}{}{}", lang.pick("云端另有 ", "Another "), size_text(about.cloud, lang), lang.pick("，不占用本机空间", " is cloud-only and uses no space here")), p.text2));
+        if about.shut {
+            let words = if about.folder { lang.pick("其他电脑无法查看此文件夹中的内容", "Other PCs can't view what's in this folder") } else { lang.pick("其他电脑无法取回此文件", "Other PCs can't fetch this file") };
+            notes.push((words.into(), p.text2));
         }
-        let releasable = about.onedrive && about.bytes > 0 && matches!(about.what, Some(What::File { system: false } | What::Folder(Role::Plain)));
+        if about.cloud > 0 {
+            let uses = if viewing { lang.pick("，不占用那台电脑的空间", " is cloud-only and uses no space on that PC") } else { lang.pick("，不占用本机空间", " is cloud-only and uses no space here") };
+            notes.push((format!("{}{}{}", lang.pick("云端另有 ", "Another "), size_text(about.cloud, lang), uses), p.text2));
+        }
+        // (Of a paired PC's, nothing of what may be done here: it is done on that PC.)
+        let releasable = !viewing && about.onedrive && about.bytes > 0 && matches!(about.what, Some(What::File { system: false } | What::Folder(Role::Plain)));
         if releasable {
             notes.push((lang.pick("可以释放空间，文件只保留在 OneDrive 中", "Space can be freed by keeping the files in OneDrive only").into(), p.text2));
         }
         let info_like = about.info.is_some() || matches!(about.what, Some(What::File { system: true }));
-        if let Some(why) = &about.why_not {
+        if let Some(why) = about.why_not.as_ref().filter(|_| !viewing) {
             if !info_like && about.many_in.is_none() {
                 notes.push((why.clone(), p.text3));
             }
         }
-        let hint = if info_like {
+        let hint = if about.shut {
+            ""
+        } else if info_like {
             lang.pick("单击查看说明", "Click for details")
         } else if let Some((_, focus)) = &about.many_in {
             if *focus { lang.pick("可以在右侧列表中逐个选择", "Select them one by one in the list") } else { lang.pick("单击查看其中各项", "Click to see each") }
+        } else if about.folder && viewing {
+            lang.pick("单击进入", "Click to open")
         } else if about.folder {
             lang.pick("单击进入，双击在文件资源管理器中显示", "Click to open, double-click to show in File Explorer")
-        } else if matches!(about.what, Some(What::Rest)) {
+        } else if matches!(about.what, Some(What::Rest)) || viewing {
             ""
         } else {
             lang.pick("双击在文件资源管理器中显示", "Double-click to show in File Explorer")
@@ -1873,7 +2007,16 @@ impl Organizer {
                     vec![(lang.pick("取消", "Cancel").into(), PlateAct::Close, false), (lang.pick("清空", "Empty").into(), PlateAct::Empty, true)],
                 )
             }
+            PlateOf::Shut { name, file } => (
+                name.clone(),
+                if *file { lang.pick("其他电脑无法取回此文件。", "Other PCs can't fetch this file.") } else { lang.pick("其他电脑无法查看此文件夹中的内容。", "Other PCs can't view what's in this folder.") }.into(),
+                None,
+                vec![],
+                vec![],
+            ),
         };
+        // (A paired PC's system item: told of, nothing done of it here.)
+        let (links, buttons) = if self.viewing() { (Vec::new(), Vec::new()) } else { (links, buttons) };
         let words_h = frame.gfx.wrapped_height(&words, body_font, inner);
         let mut tall = 16.0 + 24.0 + 8.0 + words_h;
         if command.is_some() {
@@ -1954,8 +2097,8 @@ impl Organizer {
         let lang = self.lang;
         let none = None;
         let hot = if live { hot } else { &none };
-        let font = body(13.0, 400.0);
-        let items: Vec<(Option<Icon>, String, Option<String>, Target, bool)> = match &menu.of {
+        let font = menu_font();
+        let items: Vec<MenuItem> = match &menu.of {
             MenuOf::Sizes => [0u64, 100 << 20, 1 << 30, 10 << 30]
                 .into_iter()
                 .map(|least| {
@@ -1972,10 +2115,33 @@ impl Organizer {
                 .iter()
                 .filter_map(|&at| self.gathered.get(at).map(|item| (Some(if item.folder { Icon::Folder } else { kind_icon(item.kind) }), item.name.clone(), Some(size_text(item.bytes, lang)), Target::MenuUngather(at), false)))
                 .collect(),
+            MenuOf::Pcs(pcs) => {
+                let named = viewable();
+                pcs.iter()
+                    .map(|pc| {
+                        let name = match pc {
+                            None => lang.pick("本机", "This PC").to_string(),
+                            Some(pc) => named.iter().find(|(of, _)| of == pc).map_or_else(|| pc.clone(), |(_, name)| name.clone()),
+                        };
+                        // (One not reached at its last hello said so, as search's scope says it.)
+                        let reached = pc.as_deref().is_none_or(|pc| crate::pcs::machine(pc, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true));
+                        let detail = (!reached).then(|| lang.pick("未连接", "Not connected").to_string());
+                        (Some(Icon::Monitor), name, detail, Target::MenuPc(pc.clone()), *pc == self.pc)
+                    })
+                    .collect()
+            }
+            MenuOf::Item(item) => {
+                let mut items = Vec::new();
+                if item.file && !item.shut {
+                    items.push((Some(Icon::Download), lang.pick("取回到中转站", "Fetch to Station").to_string(), None, Target::MenuFetch, false));
+                }
+                items.push((Some(Icon::Clipboard), lang.pick("复制路径", "Copy path").to_string(), None, Target::MenuCopyPath, false));
+                items
+            }
         };
         let gathered = matches!(menu.of, MenuOf::Gathered(_));
-        let widest = items.iter().map(|(_, label, size, _, _)| frame.measure(label, font).min(260.0) + size.as_ref().map_or(0.0, |size| frame.measure(size, body(12.0, 400.0)) + 12.0)).fold(0.0, f32::max);
-        let w = (widest + 12.0 + 28.0 + 12.0 + if gathered { 24.0 } else { 0.0 }).max(menu.under.w).max(160.0);
+        let laid = menu_laid(frame, &items, gathered, menu.under.w);
+        let w = laid.w;
         // (No taller than the window, nor than the room on its side of what it opens from, but a few rows: more than
         // that are scrolled to.)
         let all = items.len() as f32 * 32.0;
@@ -1999,7 +2165,7 @@ impl Organizer {
             fill(frame, mix(p.rule, p.text3, 0.5), r.x + r.w - 5.0, y, 2.0, h, 1.0);
         }
         let _clip = frame.clipped(inside.x, inside.y, inside.w, inside.h);
-        for (n, (icon, label, size, target, on)) in items.into_iter().enumerate() {
+        for (n, ((icon, label, size, target, on), (label_x, label_w))) in items.into_iter().zip(laid.labels).enumerate() {
             let ir = Rect { x: r.x + 4.0, y: inside.y + n as f32 * 32.0 - scroll, w: r.w - 8.0, h: 32.0 };
             if ir.y + ir.h <= inside.y || ir.y >= inside.y + inside.h {
                 continue;
@@ -2011,18 +2177,15 @@ impl Organizer {
                 fill(frame, p.accent, ir.x, ir.y + 9.0, 3.0, 14.0, 1.5);
             }
             // (The one chosen marked by the accent's bar alone, as a drop-down list marks it.)
-            let text_x = if icon.is_some() { ir.x + 36.0 } else { ir.x + 12.0 };
             if let Some(icon) = icon {
                 frame.icon(icon, Point { x: ir.x + 18.0, y: ir.y + 16.0 }, 14.0, p.text2);
             }
-            let right = ir.x + ir.w - if gathered { 30.0 } else { 12.0 };
-            let mut label_right = right;
             if let Some(size) = &size {
-                let size_w = frame.measure(size, body(12.0, 400.0)) + 2.0;
-                frame.text(size, body(12.0, 400.0), p.text3, right - size_w, frame.line_in(body(12.0, 400.0), ir.y, ir.h), size_w, Align::End);
-                label_right = right - size_w - 10.0;
+                let size_w = frame.measure(size, menu_size_font()) + 2.0;
+                let right = r.x + r.w - menu_trail(gathered);
+                frame.text(size, menu_size_font(), p.text3, right - size_w, frame.line_in(menu_size_font(), ir.y, ir.h), size_w, Align::End);
             }
-            frame.text(&label, font, p.text, text_x, frame.line_in(font, ir.y, ir.h), label_right - text_x, Align::Start);
+            frame.text(&label, font, p.text, r.x + label_x, frame.line_in(font, ir.y, ir.h), label_w, Align::Start);
             if gathered {
                 frame.icon(Icon::Close, Point { x: ir.x + ir.w - 16.0, y: ir.y + 16.0 }, 12.0, p.text2);
             }
@@ -2033,6 +2196,65 @@ impl Organizer {
                 self.spot(Rect { y: top, h: bottom - top, ..ir }, target);
             }
         }
+    }
+}
+
+/// A menu item's words: its icon (none: none), its label, what it says at the right (a size, a state), what it is, and
+/// whether it is the one chosen.
+type MenuItem = (Option<Icon>, String, Option<String>, Target, bool);
+
+/// A menu's labels' font, and what it says at the right's.
+pub(super) fn menu_font() -> Font {
+    body(13.0, 400.0)
+}
+
+pub(super) fn menu_size_font() -> Font {
+    body(12.0, 400.0)
+}
+
+/// How far in from a menu's left its items' labels start: past the icon where there is one.
+fn menu_lead(icon: bool) -> f32 {
+    4.0 + if icon { 36.0 } else { 12.0 }
+}
+
+/// How far in from a menu's right its items' words end: before the cross that takes a gathered thing back.
+fn menu_trail(gathered: bool) -> f32 {
+    4.0 + if gathered { 30.0 } else { 12.0 }
+}
+
+/// A menu laid: its width, and for each item where its label starts (from the menu's left) and how wide it may be.
+struct MenuLaid {
+    w: f32,
+    labels: Vec<(f32, f32)>,
+}
+
+/// `items` laid in a menu (`gathered`: the gathered things', each with its cross) at least `least` wide: as wide as
+/// the widest item needs (a label at most 260 DIPs, what it says at the right beside it), each label given what is
+/// left of the menu's width.
+fn menu_laid(frame: &Frame, items: &[MenuItem], gathered: bool, least: f32) -> MenuLaid {
+    let font = menu_font();
+    let at_right = |size: &Option<String>| size.as_ref().map_or(0.0, |size| frame.measure(size, menu_size_font()) + 2.0 + 10.0);
+    let widest = items.iter().map(|(icon, label, size, _, _)| menu_lead(icon.is_some()) + (frame.measure(label, font) + 2.0).min(260.0) + at_right(size) + menu_trail(gathered)).fold(0.0, f32::max);
+    let w = widest.max(least).max(160.0);
+    let labels = items.iter().map(|(icon, _, size, _, _)| (menu_lead(icon.is_some()), w - menu_lead(icon.is_some()) - at_right(size) - menu_trail(gathered))).collect();
+    MenuLaid { w, labels }
+}
+
+/// Why the paired PC called `name` did not answer, as a PC's page in the panel says it (and that what it told could
+/// not be read).
+fn unread_said(why: crate::pcs::disk::Unread, name: &str, lang: Lang) -> String {
+    use crate::pcs::disk::Unread;
+    match (why, lang) {
+        (Unread::NotReached | Unread::Late, Lang::Zh) => format!("无法连接 {name}"),
+        (Unread::NotReached | Unread::Late, Lang::En) => format!("Can't reach {name}"),
+        (Unread::Refused, Lang::Zh) => format!("{name} 不允许本机查看"),
+        (Unread::Refused, Lang::En) => format!("{name} doesn't allow this PC to view it"),
+        (Unread::NotRunning, Lang::Zh) => format!("{name} 上的 Glance 未运行"),
+        (Unread::NotRunning, Lang::En) => format!("Glance isn't running on {name}"),
+        (Unread::Elevated, Lang::Zh) => format!("{name} 上的 Glance 以管理员身份运行"),
+        (Unread::Elevated, Lang::En) => format!("Glance is running as administrator on {name}"),
+        (Unread::TooLarge | Unread::Unreadable, Lang::Zh) => format!("无法读取 {name} 的磁盘"),
+        (Unread::TooLarge | Unread::Unreadable, Lang::En) => format!("Can't read the drives of {name}"),
     }
 }
 

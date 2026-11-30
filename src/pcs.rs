@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use crate::panel::History;
 
+pub mod disk;
 pub mod seek;
 pub mod served;
 use crate::reading::{Sample, StaticInfo};
@@ -99,6 +100,10 @@ pub fn paired() -> Vec<Paired> {
 /// The PCs paired, as `paired` reads them, read again only where the helper wrote what it keeps since they were last
 /// read (each panel's bar asks for them as it is drawn).
 pub fn listed() -> Arc<Vec<Paired>> {
+    #[cfg(test)]
+    if let Some(paired) = PRETENDED.lock().unwrap().clone() {
+        return paired;
+    }
     static LISTED: Mutex<Option<(Option<SystemTime>, Arc<Vec<Paired>>)>> = Mutex::new(None);
     let written = crate::phone::phones_written();
     let mut listed = LISTED.lock().unwrap();
@@ -111,6 +116,16 @@ pub fn listed() -> Arc<Vec<Paired>> {
             paired
         }
     }
+}
+
+/// The PCs paired taken to be these (see `pretend_paired`).
+#[cfg(test)]
+static PRETENDED: Mutex<Option<Arc<Vec<Paired>>>> = Mutex::new(None);
+
+/// The PCs paired taken to be `paired` (none: as the helper keeps them again), for a test (under `pretending`).
+#[cfg(test)]
+pub fn pretend_paired(paired: Option<Vec<Paired>>) {
+    *PRETENDED.lock().unwrap() = paired.map(Arc::new);
 }
 
 /// What is known of PCs no longer `paired` let go of (removed here or by them), their histories with it.
@@ -266,10 +281,12 @@ pub fn sampled(sample: &Sample, info: &StaticInfo, interval_ms: u64) {
     }
 }
 
-/// The helper gone: no PC views this one through it, and what it asked of paired PCs' files ends (see `seek::gone`).
+/// The helper gone: no PC views this one through it, and what it asked of paired PCs' files and drives ends (see
+/// `seek::gone`, `disk::gone`).
 pub fn helper_gone() {
     *WATCHED.lock().unwrap() = None;
     seek::gone();
+    disk::gone();
 }
 
 // ---- The PCs this PC views ----

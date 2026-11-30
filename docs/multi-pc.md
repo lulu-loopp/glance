@@ -498,3 +498,141 @@ or a removal while it worked is refused). `viewed` is noted as `panel` notes it.
   folder) and opened only when asked, the asks over 200 MB and 1 GB, a remote row never taken by a local action.
 - Live, 270KP and the VM: search both ways, fetch a file and a folder, fetch and open, quick look a picture and a
   PDF, a PC unplugged (named in the foot), `view_me` off (named, refused), a file in `AppData` not found.
+
+# Step 3: the disk organizer on another PC
+
+Agreed in the same mockup (v3): the disk organizer's title gains a PC picker, and another PC's drives are shown there
+read-only. Its map, its largest files and its lists by type and by time are that PC's, read from that PC's index on
+that PC, a folder at a time as it is opened (never the whole tree at once). Nothing on that PC changes: the place
+things are gathered in to go is a line saying so, and a file may only be fetched into the station or its path copied.
+
+## What it does
+
+### The PC picker
+
+- Beside the title 磁盘整理, a button: the monitor icon, the PC shown (本机, or a paired PC's name), a chevron. It is
+  there only while some paired PC may be viewed. Its menu: 本机, then each paired PC but those whose last hello
+  reached them and said they do not let this PC view them (as search's scope, a PC not reached is offered, marked
+  未连接, and tells why as it is asked), in the order they were paired, the one shown marked. (The mockup showed this PC's own name. 本机 is what search's
+  scope and the glossary call it.)
+- Another PC chosen: its drives are the tabs (those on its disks that its search reads, by their letters), shown at
+  the one last shown of that PC while the settings window is open, else its system drive (else the first). Its use (已用, 共, 可用, 回收站) is told at the right as this PC's is.
+- The settings window opened anew shows this PC (as the panel does). Search's 在磁盘整理中查看 on another PC's
+  folder (added to the menu of a paired PC's folder now) opens the organizer on that PC at that folder.
+- A paired PC removed, or no longer letting this PC view it, while it is shown: the organizer turns back to 本机.
+
+### Read-only
+
+- The foot (where things are gathered to go): the eye icon, 正在查看 X 的磁盘, under it 清理只能在那台电脑上进行。
+  右键文件可以取回到中转站或复制路径。
+- None of what changes a drive is offered: no add or release tools on a block or a row, no dragging, no 全部加入, no
+  emptying the Recycle Bin, no 读取此驱动器. A double-click shows nothing in File Explorer (that PC's files are not
+  this PC's). A system item's card (the page file, hibernation, restore points, the component store, what is not
+  listed, the Recycle Bin) tells what it is, without its buttons (they open this PC's pages, or act on its drive).
+- Right-click a file (a block, or a row of the largest files): 取回到中转站, 复制路径. Right-click a folder: 复制路径.
+  A folder is fetched from search (where its size is asked about first).
+- Fetching a file: as search's 取回到中转站 (a file only kept is never asked about first, see step 2). The foot's
+  second line tells it: 正在取回「name」 with how far it is and 停止取回 at its right, then 已取回到中转站 (3 s), or
+  未能取回：why (as search's foot says it). Several at once: the last started is told.
+- The filters, the legend, the tabs of the lists and lighting by type or by time work as on this PC (each asked of
+  that PC anew, as this PC's are read anew).
+
+### What a paired PC is shown of a drive
+
+What is not served (see "What a paired PC may read": a folder, or a file or folder whose name starts with a dot
+directly in the user's profile folder) is shut: shown as one block, its name, its size and the kinds it holds by
+colour, and nothing more of it (not how many files it holds, nor when they were written, nor how large the largest
+is), nor do the folders above it or the rest it is drawn in tell more of it (they count its size and kinds alone, as
+the drive's survey for paired PCs sums them up, and the Recycle Bin's size is told without its count). Nothing in a
+shut folder is drawn, listed among the largest files, or counted in the lists by type and by time
+(their sums are of what may be read), nor lit. It is not entered: a click tells, in its card,
+其他电脑无法查看此文件夹中的内容 (a shut file: 其他电脑无法取回此文件), and its menu holds 复制路径 alone. A focus
+asked within one is answered as the folder closest above it that may be read, from its start (`after` let go of). The
+drives answered are only those on a disk of that PC's (as fetching's rule is): a network drive of that PC's is not.
+
+Glance elevated answers none (403 `elevated`), as search.
+
+## The channel (step 3)
+
+One route more under `/api/glance/v1`, for a paired PC it lets view it (403 `not paired` or `not allowed`, checked
+again before it answers, `viewed` noted), answered by Glance (asked by the helper over the link as `search` is:
+`{"kind": "question", "id", "question": {"disk": {...}}, "within_ms"}`).
+
+| Route | Answer |
+| --- | --- |
+| `POST /disk` `{"root", "focus", "after", "filter", "light", "area", "known"}` | `{"drives": [{"root", "label", "total", "free", "found", "ready", "system"}], "state", "shown", "stamp"}`: that PC's drives, and what the organizer shows of `focus` on the drive at `root`. `state` is `drives` (`root` none: the drives alone), `shown` (`shown` is the organizer's reading, `stamp` its SHA-256), `same` (`known` is the `stamp` of what it would show now), `listing` (the drive's files are found still) or `nowhere` (no such drive searched). 413 `too large` (see below). 503 `late`: not answered in 15 s. |
+
+- `shown` is the reading as JSON, deflated, in base64: the crumbs, what is shown of the folder (past `after` in its
+  order), the tree as far down as a map of `area` square DIPs could draw (each node's place, name, what it is, what
+  it holds, its children, whether they are drawn), each node's system item and whether it is shut, in OneDrive or in
+  the Recycle Bin, the lists (filtered by `filter`, lit by `light`: the folders and rests lit only of those sent), the
+  survey's time and when files are old, the drive's size, what is free and its Recycle Bin's size, and the reading's
+  generation (`replaced`: the run's own random start and its index's count, so a place told before a restart or an
+  index put anew is never taken for one of now). The nodes' paths are not sent: the PC viewing makes them from the
+  focus and the names. A row of the largest files carries its path (its folders need not be drawn).
+- Measured on the 9950X's C: (540 000 folders, surveyed in 0.6 s), for a map of 438 000 square DIPs: its root 41 000
+  nodes, `Users` 40 000, `Windows` 31 000. `Users` is 6.3 MB as JSON, 1.35 MB deflated (level 6, 140 ms), 1.8 MB in
+  base64. `area` is taken from 10 000 to 1 000 000 square DIPs (a map larger than that is drawn from a tree copied
+  for 1 000 000: what would be one to two square DIPs is drawn with the rest it is in): what is measured above stays
+  well under the link's 8 MB line. The area bounds what is copied only as the drive's files are (a long chain of
+  folders holding one large file is copied whole), so the size is checked as it is made: over 64 MB as JSON, or 8 MB
+  as the line, it is answered 413 `too large` (told as failed).
+- `stamp` is taken of the JSON before it is deflated: `same` costs no deflating.
+- The ask is checked by the helper (`root` a drive letter's root or none, `focus` absolute and plain under `root`,
+  `after` 64 ranks at most, `area` a number, `light` a kind, an extension of 16 characters at most (none: those not
+  listed) or an age 0 to 5,
+  `known` 64 hex digits or none), else 400 `not understood`.
+- Glance answers one disk ask at a time, on a thread of its own (the newest waiting, an older one waiting replied
+  `busy`). It keeps one drive's survey for paired PCs (apart from its own organizer's), let go of a minute after the
+  last ask, or as another drive is asked. A survey is made anew as the drive changed since (as its own organizer's),
+  at most every 5 s: an ask sooner is answered from the survey kept. (A survey costs what the organizer's own does:
+  0.6 s of one core for C: above, its folders' sums in memory.)
+
+### On the PC viewing
+
+- The organizer's reading thread, for another PC, tells the helper `disk { job, pc, ask }` and is told
+  `disk_read { job, pc, answer }` or `disk_unread { job, pc, why }` (`not_reached`, `late`, `refused`,
+  `not_running`, `elevated`, `too_large`). The helper keeps one ask going to a PC at a time: a newer one breaks it
+  off (its answer is not waited for) and goes next, an older one waiting let go of. `focus` is checked as written
+  alone (that PC's drives are not this PC's).
+- What comes is checked on the reading thread before it is laid out (inflated to 64 MB at most): at least one node,
+  the first the folder shown, each node's children after it, in range and belonging to it alone, a file holding
+  nothing, each name as its kind wants (a file's or a folder's one plain name, no `\`, `/`, `:`, and not `.` or
+  `..`, a rest's and what is not listed none), the paths made of them 64 MB at most in all, each node's own lists
+  (shut, OneDrive, Recycle Bin, system item) as long as the nodes, the crumbs leading from the drive's root to the
+  focus under `root`, each row's path under the focus and plain, sums that add up without overflowing. Anything else
+  is taken as no answer (无法读取 X 的磁盘).
+- `same` is taken only where the reading it names is still held, the drives it tells taken even so. Each answer is
+  taken only for the job and the PC asked last.
+- While that PC is shown, its drive is asked again every 10 s with `known` (unchanged, a short line each way). An
+  ask going holds the next: none is asked again while one waits, and a newer ask (the user moved) takes the place
+  of one waiting. A drive changed is moved to as this PC's are. The link gone, what waits is told `not_reached`.
+- Failed: the map's card says why, as the panel does (无法连接 X · X 不允许本机查看 · X 上的 Glance 未运行 ·
+  X 上的 Glance 以管理员身份运行 · 无法读取 X 的磁盘), with 重试 and 查看本机.
+
+## Copy (step 3)
+
+| Where | 中文 | English |
+| --- | --- | --- |
+| PC picker, list | 本机 · X | This PC · X |
+| Foot, read-only | 正在查看 X 的磁盘 · 清理只能在那台电脑上进行。右键文件可以取回到中转站或复制路径。 | Viewing the drives of X · Cleanup can only be done on that PC. Right-click a file to fetch it to Station or copy its path. |
+| Foot, fetching | 正在取回「name」 · 停止取回 | Fetching “name” · Stop fetching |
+| Foot, fetched / failed | as search's foot (step 2) | as search's foot (step 2) |
+| Menu | 取回到中转站 · 复制路径 | Fetch to Station · Copy path |
+| Shut, its card | 其他电脑无法查看此文件夹中的内容 · 其他电脑无法取回此文件 | Other PCs can't view what's in this folder · Other PCs can't fetch this file |
+| Map card, failed | 无法连接 X · X 不允许本机查看 · X 上的 Glance 未运行 · X 上的 Glance 以管理员身份运行 · 无法读取 X 的磁盘 · 重试 · 查看本机 | Can't reach X · X doesn't allow this PC to view it · Glance isn't running on X · Glance is running as administrator on X · Can't read the drives of X · Retry · View this PC |
+| Search menu, a paired PC's folder | 在磁盘整理中查看 | Show in Disk Organizer |
+
+## Tests (step 3)
+
+- Glance answering: a folder not served drawn as one block not opened, its files in no list and in no sum, a focus
+  asked within one answered as the folder above it. `same` for what is unchanged, `shown` once it changed. One ask at
+  a time, the older waiting replied `busy`. The survey let go of after a minute. The answer round-tripped (deflated,
+  inflated, read back as it was).
+- The answer checked: a child before its node, a node in two folders, a name with `\`, `..` or `:`, crumbs not
+  leading to the focus, a focus off `root`, too much inflated, each refused.
+- The helper: the ask's checks, one ask to a PC at a time, the newest waiting, the 15 s.
+- The organizer on another PC: no tool that changes anything drawn or hit, the foot's line, the menus, the fetch
+  told in the foot, the picker's list and turning back to 本机 as a PC is removed.
+- Live, 270KP and the VM: each views the other's drives, enters folders, filters and lights, sees `AppData` as one
+  block, fetches a file, a PC unplugged (told), `view_me` off (told).

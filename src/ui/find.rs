@@ -10,3 +10,4 @@ mod window;
 
 pub use address::quoted;
 pub use window::{in_front, preview, toggle};
+pub(crate) use window::{fetched_said, unfetched_said};

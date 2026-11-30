@@ -863,11 +863,7 @@ impl Finder {
         let lang = self.lang;
         for fetch in seek::all() {
             let said = match fetch.state {
-                seek::State::Came { item: Some(_), skipped, .. } if self.fetches_told.insert(fetch.job) => Some(match (skipped, lang) {
-                    (0, _) => lang.pick("已取回到中转站", "Fetched to Station").to_string(),
-                    (skipped, Lang::Zh) => format!("已取回到中转站，{} 个文件未能读取", count_said(skipped as usize)),
-                    (skipped, Lang::En) => format!("Fetched to Station. {} files couldn't be read", count_said(skipped as usize)),
-                }),
+                seek::State::Came { item: Some(_), skipped, .. } if self.fetches_told.insert(fetch.job) => Some(fetched_said(skipped, lang)),
                 seek::State::Failed(why) => {
                     seek::forget(fetch.job);
                     (why != seek::Unfetched::Stopped).then(|| unfetched_said(why, &self.alias_of(&fetch.pc), lang))
@@ -2087,12 +2083,16 @@ impl Finder {
         let lang = self.lang;
         // (A paired PC's: fetched, looked at, its path copied. Nothing that acts on this PC's files.)
         if let What::Remote { .. } = picked.what {
-            let choices = [
+            let mut choices = vec![
                 (Act::Open, lang.pick("取回并打开", "Fetch and open"), Icon::Maximize),
                 (Act::Look, lang.pick("快速查看", "Quick look"), Icon::Eye),
                 (Act::Fetch, lang.pick("取回到中转站", "Fetch to Station"), Icon::Download),
-                (Act::CopyPath, lang.pick("复制路径", "Copy path"), Icon::Clipboard),
             ];
+            // (A folder: shown in the organizer, as that PC's.)
+            if picked.kind == Kind::Folder {
+                choices.push((Act::Organize, lang.pick("在磁盘整理中查看", "Show in Disk Organizer"), Icon::Disk));
+            }
+            choices.push((Act::CopyPath, lang.pick("复制路径", "Copy path"), Icon::Clipboard));
             let items = choices.iter().map(|(_, label, icon)| Item::new(*label, Some(Mark::Icon(*icon)), false, false)).collect();
             if let Some(menu) = Menu::open_at(items, Look::of(self.skin, self.dark), at, false, false) {
                 self.menu = Some((menu, MenuOf::Row(choices.into_iter().map(|(act, ..)| act).collect(), what)));
@@ -2423,7 +2423,7 @@ impl Finder {
         let Some(row) = self.picked().cloned() else { return };
         let lang = self.lang;
         // (A paired PC's opens nothing at once: it is fetched first, the window left up to show how that goes.)
-        let opens = matches!(act, Act::Open | Act::Admin | Act::Show | Act::Organize) && !matches!(row.what, What::Remote { .. });
+        let opens = (matches!(act, Act::Open | Act::Admin | Act::Show) && !matches!(row.what, What::Remote { .. })) || act == Act::Organize;
         // (What opens it comes to the front, the window gone meanwhile.)
         if opens {
             let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
@@ -2492,6 +2492,13 @@ impl Finder {
                 run::ask(Ask::Copy(*id));
                 self.tell(lang.pick("已复制", "Copied"));
             }
+            (What::Remote { pc, path }, Act::Organize) => {
+                let by = self.sheet_on_screen();
+                let (pc, path) = (pc.clone(), std::path::PathBuf::from(path));
+                self.close(false);
+                crate::ui::disk::open_pc_folder(&pc, &path, Some(by));
+                return;
+            }
             (What::Remote { .. }, Act::Open) => return self.fetch(self.pick, seek::Then::Open, false),
             (What::Remote { .. }, Act::Fetch) => return self.fetch(self.pick, seek::Then::Keep, false),
             (What::Remote { path, .. }, Act::CopyPath) => {
@@ -2542,8 +2549,17 @@ impl Finder {
     }
 }
 
-/// Why a fetch from the paired PC called `alias` did not come, said in the foot.
-fn unfetched_said(why: seek::Unfetched, alias: &str, lang: Lang) -> String {
+/// That a fetch came, `skipped` of its files not read there, said in the foot (the organizer's too).
+pub(crate) fn fetched_said(skipped: u64, lang: Lang) -> String {
+    match (skipped, lang) {
+        (0, _) => lang.pick("已取回到中转站", "Fetched to Station").to_string(),
+        (skipped, Lang::Zh) => format!("已取回到中转站，{} 个文件未能读取", count_said(skipped as usize)),
+        (skipped, Lang::En) => format!("Fetched to Station. {} files couldn't be read", count_said(skipped as usize)),
+    }
+}
+
+/// Why a fetch from the paired PC called `alias` did not come, said in the foot (the organizer's too).
+pub(crate) fn unfetched_said(why: seek::Unfetched, alias: &str, lang: Lang) -> String {
     use seek::Unfetched;
     let reason = match (why, lang) {
         (Unfetched::NotReached, Lang::Zh) => format!("{alias} 未响应"),

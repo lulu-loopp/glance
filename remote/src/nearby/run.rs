@@ -42,6 +42,7 @@ pub struct Running {
     searches: Arc<seek::Searches>,
     looks: seek::Looks,
     fetches: Arc<seek::Fetches>,
+    disks: Arc<seek::Disks>,
 }
 
 /// The nearby transfer this helper runs, once started.
@@ -87,7 +88,7 @@ pub fn start(name: &str) -> std::io::Result<()> {
         let _ = Config::change(|config| change(&mut config.nearby));
     })?);
     let discovery = Discovery::start(receiver.clone())?;
-    let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default(), pairings: Mutex::default(), views: pcs::Views::default(), searches: Arc::default(), looks: seek::Looks::default(), fetches: Arc::default() });
+    let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default(), pairings: Mutex::default(), views: pcs::Views::default(), searches: Arc::default(), looks: seek::Looks::default(), fetches: Arc::default(), disks: Arc::default() });
     let _ = made.set(running.clone());
     let _ = RUNNING.set(running);
     crate::journal::note(format!("nearby: on, as \"{}\" on port {port}, fingerprint {}", receiver.me().alias, receiver.info.fingerprint));
@@ -253,6 +254,10 @@ impl Running {
             },
             Command::Look { job, pc, path, side } => self.looks.look(&self.receiver, job, pc, path, side),
             Command::Fetch { job, pc, path } => self.fetches.fetch(&self.receiver, job, pc, path),
+            Command::Disk { job, pc, ask } => match pcs::disk_asked(&ask) {
+                Some(ask) => self.disks.ask(&self.receiver, job, pc, ask),
+                None => self.told.tell(Event::DiskUnread { job, pc, why: "refused".into() }),
+            },
             Command::FetchGo { job } => self.fetches.decide(job, true),
             Command::StopFetch { job } => self.fetches.decide(job, false),
             Command::Hello => {

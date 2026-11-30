@@ -1,5 +1,6 @@
 //! The disk organizer's pointer: what is under it, a press there (a click on a block or a row, a button's, a drag to
-//! the place things are gathered in), the wheel over the list, and what each spot does.
+//! the place things are gathered in), a right-click (a paired PC's file or folder), the wheel over the list, and what
+//! each spot does.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -53,7 +54,7 @@ impl Organizer {
         self.next_frame = Instant::now();
         let target = self.hot();
         // A press off a menu or a card closes it (and does nothing else).
-        if (self.menu.is_some() || self.plate.is_some()) && !matches!(target, Some(Target::Over | Target::MenuSize(_) | Target::MenuCrumb(_) | Target::MenuDrive(_) | Target::MenuUngather(_) | Target::PlateAct(_))) {
+        if (self.menu.is_some() || self.plate.is_some()) && !matches!(target, Some(Target::Over | Target::MenuSize(_) | Target::MenuCrumb(_) | Target::MenuDrive(_) | Target::MenuUngather(_) | Target::PlateAct(_) | Target::MenuPc(_) | Target::MenuFetch | Target::MenuCopyPath)) {
             self.menu = None;
             self.plate = None;
             return;
@@ -61,9 +62,12 @@ impl Organizer {
         match target {
             Some(Target::Map) => {
                 // (The second press of a double-click shows what the first was on: that one may have opened a folder,
-                // and what is under the pointer now is in it.)
+                // and what is under the pointer now is in it. A paired PC's files are not this PC's: shown nowhere.)
                 if double {
                     self.press = None;
+                    if self.viewing() {
+                        return;
+                    }
                     match self.clicked.take() {
                         Some(path) => crate::disk::act::reveal(&[path]),
                         None => {
@@ -86,7 +90,7 @@ impl Organizer {
             Some(Target::Row(at)) => {
                 if double {
                     self.press = None;
-                    if let Some(row) = self.shown.as_ref().and_then(|shown| shown.detail.rows.get(at)) {
+                    if let Some(row) = self.shown.as_ref().and_then(|shown| shown.detail.rows.get(at)).filter(|_| !self.viewing()) {
                         crate::disk::act::reveal(std::slice::from_ref(&row.path));
                     }
                     return;
@@ -126,6 +130,33 @@ impl Organizer {
         }
     }
 
+    /// A right-click at (`x`, `y`): of a paired PC's file (a block, or a row of the largest files), the menu fetching
+    /// it or copying its path; of its folder, the menu copying its path. (This PC's own have none.)
+    pub fn right_clicked(&mut self, x: f32, y: f32) {
+        self.pointer = Some((x, y));
+        self.next_frame = Instant::now();
+        if !self.viewing() || self.press.is_some() || self.drag.is_some() {
+            return;
+        }
+        self.plate = None;
+        self.menu = None;
+        let about = match self.hot() {
+            Some(Target::Map) => self.block_at(x, y).and_then(|at| self.laid.get(at).cloned()).map(|placed| self.about(&placed.shown, &placed.block.item)),
+            Some(Target::Row(at)) if self.tab == Tab::Largest => self.row_about(at),
+            _ => None,
+        };
+        let Some(about) = about.filter(|about| about.many_in.is_none()) else { return };
+        let file = match about.what {
+            Some(What::File { system }) => !system && about.info.is_none(),
+            Some(What::Folder(_)) => false,
+            _ => return,
+        };
+        self.hover = None;
+        let item = ItemMenu { path: about.path, name: about.name, file, shut: about.shut };
+        self.menu = Some(Menu { of: MenuOf::Item(item), under: Rect { x, y, w: 0.0, h: 0.0 }, above: false });
+        self.menu_scroll = 0.0;
+    }
+
     pub fn wheel(&mut self, delta: i16) {
         let Some((x, y)) = self.pointer else { return };
         let area = self.list_area();
@@ -146,9 +177,9 @@ impl Organizer {
     }
 
     fn start_drag(&mut self, press: &Press, at: (f32, f32)) {
-        // (Nothing is dragged while what was gathered waits to go.)
+        // (Nothing is dragged while what was gathered waits to go, nor of a paired PC's.)
         let about = match press.on {
-            _ if self.pending.is_some() => None,
+            _ if self.pending.is_some() || self.viewing() => None,
             Pressed::Block(block) => self.laid.get(block).map(|placed| self.about(&placed.shown, &placed.block.item)),
             Pressed::Row(row) => self.row_about(row),
             Pressed::Spot(_) | Pressed::Thumb(_) => None,
@@ -177,6 +208,7 @@ impl Organizer {
             onedrive: self.in_onedrive(&row.path),
             many_in: None,
             why_not: None,
+            shut: false,
         };
         let lang = self.lang;
         if self.gathered.iter().any(|gathered| gathered.path == row.path) {
@@ -201,10 +233,15 @@ impl Organizer {
     }
 
     /// A block clicked: a folder opened, a file chosen (and found in the list) or let go of again, a system item told
-    /// of.
+    /// of (and what a paired PC does not show: not entered).
     fn click_block(&mut self, at: usize) {
         let Some(placed) = self.laid.get(at).cloned() else { return };
         let about = self.about(&placed.shown, &placed.block.item);
+        if about.shut {
+            let at = self.pointer.unwrap_or((self.map_at.x + self.map_at.w / 2.0, self.map_at.y + self.map_at.h / 2.0));
+            self.plate = Some(Plate { of: PlateOf::Shut { name: about.name.clone(), file: !about.folder }, at: (at.0 + 8.0, at.1 + 8.0), above: false });
+            return;
+        }
         if about.info.is_some() || matches!(about.what, Some(What::File { system: true })) {
             self.tell_of(&about);
             return;
@@ -431,6 +468,45 @@ impl Organizer {
                 self.plate = Some(Plate { of: PlateOf::Empty, at: (foot.x + foot.w - PLATE_W_OVER, foot.y - 8.0), above: true });
             }
             Target::PlateAct(act) => self.plate_act(act),
+            Target::Pcs => {
+                let mut pcs: Vec<Option<String>> = vec![None];
+                pcs.extend(viewable().into_iter().map(|(pc, _)| Some(pc)));
+                let under = self.target_rect(&Target::Pcs);
+                self.menu = Some(Menu { of: MenuOf::Pcs(pcs), under, above: false });
+                self.menu_scroll = 0.0;
+            }
+            Target::MenuPc(pc) => {
+                self.menu = None;
+                self.pick_pc(pc);
+            }
+            Target::MenuFetch => {
+                let Some(Menu { of: MenuOf::Item(item), .. }) = self.menu.take() else { return };
+                if let Some(pc) = self.pc.clone().filter(|_| item.file && !item.shut) {
+                    let job = crate::pcs::seek::fetch(&pc, &item.path.to_string_lossy(), false, crate::pcs::seek::Then::Keep);
+                    self.fetching = Some((job, item.name, None));
+                }
+            }
+            Target::MenuCopyPath => {
+                let Some(Menu { of: MenuOf::Item(item), .. }) = self.menu.take() else { return };
+                let copied = crate::clipboard::put(self.hwnd, &[(crate::clipboard::TEXT, crate::clipboard::utf16_z(&item.path.to_string_lossy()))]);
+                if copied {
+                    self.say(self.lang.pick("已复制路径", "Path copied").into(), crate::ui::icons::Icon::Copy);
+                }
+            }
+            Target::StopFetch => {
+                if let Some((job, ..)) = self.fetching {
+                    crate::pcs::seek::stop(job);
+                }
+            }
+            Target::Retry => {
+                self.unread = None;
+                if self.root.is_empty() {
+                    self.turn(&Asked::default());
+                } else {
+                    self.ask();
+                }
+            }
+            Target::ViewLocal => self.pick_pc(None),
             Target::Row(_) | Target::Map | Target::Foot | Target::Over | Target::Thumb => {}
         }
     }

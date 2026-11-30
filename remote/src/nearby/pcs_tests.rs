@@ -399,7 +399,7 @@ fn files_are_asked_only_by_a_pc_paired_that_may_view() {
     let folder = served_folder("who");
     std::fs::write(folder.join("a.txt"), b"a").unwrap();
     let path = folder.join("a.txt").to_string_lossy().into_owned();
-    let asks = [("POST", "/search", json!({ "typed": "a", "most": 3 })), ("POST", "/look", json!({ "path": path, "side": 400 })), ("POST", "/fetch/list", json!({ "path": path }))];
+    let asks = [("POST", "/search", json!({ "typed": "a", "most": 3 })), ("POST", "/look", json!({ "path": path, "side": 400 })), ("POST", "/fetch/list", json!({ "path": path })), ("POST", "/disk", json!({ "root": null }))];
     for (method, route, body) in &asks {
         assert_eq!(asked_as(&both, method, route, body.to_string().as_bytes(), true), (403, json!({ "message": "not paired" })), "{route}");
     }
@@ -716,4 +716,85 @@ fn a_look_is_asked_by_where_its_path_really_leads() {
     std::fs::remove_dir(folder.join("link")).unwrap();
     std::fs::remove_dir(folder.join("secret")).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A disk ask is Glance's to answer, asked as it was understood (else 400): its drives alone, or a folder of a drive;
+/// one too large is 413, an elevated Glance refused.
+#[test]
+fn a_disk_ask_is_answered_by_glance_as_it_was_understood() {
+    let both = both("pcs-disk", None, Kept::default());
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    let answer = json!({ "drives": [], "state": "same", "stamp": "a".repeat(64) });
+    *both.heard.reply.lock().unwrap() = Some(Ok(answer.clone()));
+    let asked = json!({ "root": "c:\\", "focus": "C:\\Users", "after": [[100, 7]], "filter": { "old": true, "least": 0 }, "light": { "extension": "zip" }, "area": 400000.0, "known": "b".repeat(64) });
+    let ask = |body: &Value| asked_as(&both, "POST", "/disk", body.to_string().as_bytes(), true);
+    assert_eq!(ask(&asked), (200, answer));
+    let mut understood = asked.clone();
+    understood["root"] = json!("C:\\");
+    assert_eq!(both.heard.questions.lock().unwrap()[0], json!({ "disk": understood }));
+    assert_eq!(ask(&json!({ "root": null })).0, 200);
+    assert_eq!(both.heard.questions.lock().unwrap()[1], json!({ "disk": { "root": null } }));
+    let with = |name: &str, value: Value| {
+        let mut wrong = asked.clone();
+        wrong[name] = value;
+        wrong
+    };
+    // (Its focus is that PC's: where this PC has no such drive, or what it does not serve, it is asked even so.)
+    for right in [with("light", json!({ "extension": "" })), with("focus", json!("C:\\Users\\me\\AppData\\Local")), json!({ "root": "Q:\\", "focus": "Q:\\Data", "after": [], "filter": { "old": false, "least": 0 }, "light": null, "area": 1.0, "known": null })] {
+        assert_eq!(ask(&right).0, 200, "{right}");
+    }
+    for wrong in [
+        with("root", json!("C:")),
+        with("root", json!("\\\\server\\share")),
+        with("focus", json!("D:\\Users")),
+        with("focus", json!("C:\\Users\\..\\Windows")),
+        with("focus", json!("Users")),
+        with("after", json!(vec![[1, 1]; 65])),
+        with("after", json!([[1, 1u64 << 33]])),
+        with("filter", json!({ "old": true })),
+        with("light", json!({ "kind": "Secret" })),
+        with("light", json!({ "extension": "x".repeat(17) })),
+        with("light", json!({ "age": 6 })),
+        with("light", json!({ "age": 1, "kind": "Video" })),
+        with("area", json!("large")),
+        with("known", json!("not a stamp")),
+    ] {
+        assert_eq!(ask(&wrong).0, 400, "{wrong}");
+    }
+    *both.heard.reply.lock().unwrap() = Some(Ok(json!({ "refused": "too large" })));
+    assert_eq!(ask(&asked), (413, json!({ "message": "too large" })));
+    *both.heard.reply.lock().unwrap() = Some(Ok(json!({ "refused": "elevated" })));
+    assert_eq!(ask(&asked), (403, json!({ "message": "elevated" })));
+}
+
+/// A disk ask of a paired PC tells what it answered, or why not. Asks of one PC go one at a time: a newer one breaks
+/// off the one going and goes next (an older one waiting let go of, told nothing).
+#[test]
+fn a_disk_ask_of_a_paired_pc_tells_its_answer_or_why_not() {
+    let (a, b) = paired_pair("seek-disk");
+    let answer = json!({ "drives": [], "state": "drives" });
+    *b.heard.reply.lock().unwrap() = Some(Ok(answer.clone()));
+    let disks = Arc::new(seek::Disks::default());
+    let pc = b.receiver.own.fingerprint.clone();
+    disks.ask(&a.receiver, 1, pc.clone(), json!({ "root": null }));
+    let read = |job: u64| told_that(&a.heard, |event| match event { Event::DiskRead { job: told, answer, .. } if *told == job => Some(answer.clone()), _ => None });
+    assert_eq!(read(1), Some(answer.clone()));
+    let unread = |job: u64| told_that(&a.heard, |event| match event { Event::DiskUnread { job: told, why, .. } if *told == job => Some(why.clone()), _ => None });
+    *b.heard.reply.lock().unwrap() = Some(Ok(json!({ "refused": "too large" })));
+    disks.ask(&a.receiver, 2, pc.clone(), json!({ "root": null }));
+    assert_eq!(unread(2).as_deref(), Some("too_large"));
+    disks.ask(&a.receiver, 3, "EF".repeat(32), json!({ "root": null }));
+    assert_eq!(unread(3).as_deref(), Some("not_reached"));
+    // A newer ask breaks off the one going: asked of that PC at once (not after the older is answered), the older
+    // told nothing.
+    *b.heard.reply.lock().unwrap() = Some(Ok(answer.clone()));
+    *b.heard.replies_in.lock().unwrap() = Duration::from_millis(1500);
+    let before = b.heard.questions.lock().unwrap().len();
+    disks.ask(&a.receiver, 4, pc.clone(), json!({ "root": null }));
+    std::thread::sleep(Duration::from_millis(300));
+    disks.ask(&a.receiver, 5, pc.clone(), json!({ "root": null }));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(b.heard.questions.lock().unwrap().len(), before + 2, "the newer asked while the older waits");
+    assert_eq!(read(5), Some(answer));
+    assert!(!a.heard.events.lock().unwrap().iter().any(|event| matches!(event, Event::DiskRead { job: 4, .. } | Event::DiskUnread { job: 4, .. })));
 }

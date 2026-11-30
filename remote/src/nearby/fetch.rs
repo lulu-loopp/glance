@@ -38,6 +38,14 @@ pub struct Listing {
 /// that lies on a disk (fixed or removable: not a network drive, not a share), named plainly (no `\\?\` or `\\.\`, no
 /// `.` or `..`, no stream), and in none of the places not served.
 pub fn local_path(said: &str) -> Option<PathBuf> {
+    let (letter, path) = plain_path(said)?;
+    (on_a_disk(letter) && served(&path)).then_some(path)
+}
+
+/// The path `said`, as it is written, where it is plainly one of a drive letter's (with that letter): absolute, named
+/// plainly (no `\\?\` or `\\.\`, no `.` or `..`, no stream). Nothing of this PC's is looked at: it may be another
+/// PC's.
+pub fn plain_path(said: &str) -> Option<(char, PathBuf)> {
     let path = Path::new(said);
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else { return None };
@@ -53,7 +61,7 @@ pub fn local_path(said: &str) -> Option<PathBuf> {
     if said.split(['\\', '/']).any(|part| part == "." || part == "..") {
         return None;
     }
-    (on_a_disk(letter as char) && served(path)).then(|| path.to_path_buf())
+    Some((letter as char, path.to_path_buf()))
 }
 
 /// Whether the drive of `letter` lies on a disk of this PC's (fixed or removable).

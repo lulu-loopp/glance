@@ -20,6 +20,10 @@ use super::{http, Came, Event, Fetched, Receipt, Receiver, Sender, Writing};
 /// answer), and a look (its own 5 s, and the way there and back).
 pub const SEARCH_FOR: Duration = Duration::from_millis(1500);
 const LOOK_FOR: Duration = Duration::from_secs(6);
+/// How long a paired PC is given to answer a disk ask (its own 15 s, and the way there and back), and the most the
+/// answer may be (its line to Glance under the 8 MB Glance reads).
+const DISK_FOR: Duration = Duration::from_secs(16);
+const MOST_DISK: usize = (8 << 20) - (2 << 10);
 /// How long a folder's listing is waited for in all (another listing for this PC going there, asked again meanwhile),
 /// and each wait on a file as it comes.
 const LISTED_FOR: Duration = Duration::from_secs(60);
@@ -175,6 +179,77 @@ impl Searches {
                 Asked::Answered(503, _) | Asked::Broken => unsearched("late"),
                 Asked::Answered(..) => unsearched("refused"),
                 Asked::NotReached => unsearched("not_reached"),
+            }
+        }
+    }
+}
+
+// ---- Disk ----
+
+/// The disk asks of paired PCs going: one to each PC at a time (by its fingerprint). A newer ask of it breaks off the
+/// one going (Glance waits for the newest alone) and goes as that ends, an older one waiting let go of.
+#[derive(Default)]
+pub struct Disks(Mutex<HashMap<String, Going>>);
+
+/// A PC's disk asks: the one going, and the newest waiting.
+struct Going {
+    breakable: Arc<Breakable>,
+    waiting: Option<(u64, Value)>,
+}
+
+impl Disks {
+    /// Disk ask `job` (`ask` as `/disk` takes it) of the paired PC `pc`: Glance told what it answered
+    /// (`Event::DiskRead`) or why it did not (`Event::DiskUnread`), unless a newer ask of it came meanwhile.
+    pub fn ask(self: &Arc<Self>, receiver: &Arc<Receiver>, job: u64, pc: String, ask: Value) {
+        let pc = pc.to_uppercase();
+        let mut all = self.0.lock().unwrap();
+        match all.get_mut(&pc) {
+            Some(going) => {
+                going.waiting = Some((job, ask));
+                going.breakable.break_off();
+            }
+            None => {
+                all.insert(pc.clone(), Going { breakable: Arc::new(Breakable::default()), waiting: Some((job, ask)) });
+                let (disks, receiver) = (self.clone(), receiver.clone());
+                std::thread::spawn(move || disks.work(&receiver, &pc));
+            }
+        }
+    }
+
+    /// The asks of `pc`, one after another, till none waits.
+    fn work(&self, receiver: &Receiver, pc: &str) {
+        loop {
+            let (job, body, breakable) = {
+                let mut all = self.0.lock().unwrap();
+                let going = all.get_mut(pc).expect("kept while its asks go");
+                match going.waiting.take() {
+                    Some((job, body)) => {
+                        going.breakable = Arc::new(Breakable::default());
+                        (job, body, going.breakable.clone())
+                    }
+                    None => {
+                        all.remove(pc);
+                        return;
+                    }
+                }
+            };
+            let asked = ask(receiver, pc, "POST", "/disk", &body, MOST_DISK, Instant::now() + DISK_FOR, &breakable);
+            // (Broken off by a newer ask: what it answers is no longer waited for.)
+            if breakable.broken() {
+                continue;
+            }
+            let unread = |why: &str| {
+                crate::journal::note(format!("nearby: {} disk not read ({why})", &pc[..pc.len().min(8)]));
+                receiver.told.tell(Event::DiskUnread { job, pc: pc.to_string(), why: why.to_string() })
+            };
+            match asked {
+                Asked::Answered(200, answer) if answer.is_object() => receiver.told.tell(Event::DiskRead { job, pc: pc.to_string(), answer }),
+                Asked::Answered(403, answer) if message(&answer) == "elevated" => unread("elevated"),
+                Asked::Answered(413, _) => unread("too_large"),
+                Asked::Answered(503, answer) if message(&answer) == "not running" => unread("not_running"),
+                Asked::Answered(503, _) | Asked::Broken => unread("late"),
+                Asked::Answered(..) => unread("refused"),
+                Asked::NotReached => unread("not_reached"),
             }
         }
     }
