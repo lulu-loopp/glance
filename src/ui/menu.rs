@@ -269,6 +269,9 @@ const ICON: f32 = 16.0;
 /// other side. How wide it is at the least, with marks.
 const TEXT_LEFT: f32 = 44.0;
 const TEXT_LEFT_UNMARKED: f32 = 14.0;
+/// On glass, the room at its left a tick takes before each choice's mark and words, where one of its choices is chosen
+/// (see `Sheet::ticks_left`).
+const TICK_ROOM: f32 = 22.0;
 const MIN_WIDTH: f32 = 200.0;
 /// The shadow under the sheet: how blurred (the Gaussian's deviation) and how far down it falls.
 const SHADOW_BLUR: f32 = 12.0;
@@ -805,6 +808,9 @@ pub struct Sheet {
     /// A list to pick one value from under the button that says it (see `Menu::open_picker`): the one picked marked by
     /// the accent's bar before it, as Windows 11's drop-down lists mark it, not ticked as a menu's choice that is on.
     picks: bool,
+    /// What is chosen ticked at its left, before each choice's mark and words, as Apple's menus tick it: on glass (its
+    /// look is Apple's), where one of its choices is chosen. Else a menu of actions alone keeps no room for it.
+    ticks_left: bool,
 }
 
 impl Sheet {
@@ -812,7 +818,8 @@ impl Sheet {
         // As wide as its longest choice (or what is said under one).
         let detail = look.detail_font();
         let widest = items.iter().map(|item| gfx.measure(&item.label, look.font()).max(item.detail.as_deref().map_or(0.0, |words| gfx.measure(words, detail)))).fold(0.0, f32::max);
-        let text_left = if items.iter().any(|item| item.mark.is_some()) { TEXT_LEFT } else { TEXT_LEFT_UNMARKED };
+        let ticks_left = look.skin == Some(super::theme::Skin::Glass) && items.iter().any(|item| item.checked);
+        let text_left = if items.iter().any(|item| item.mark.is_some()) { TEXT_LEFT } else { TEXT_LEFT_UNMARKED } + if ticks_left { TICK_ROOM } else { 0.0 };
         let width = (text_left + widest + 48.0).max(MIN_WIDTH - TEXT_LEFT + text_left);
         let tops: Vec<f32> = items
             .iter()
@@ -825,7 +832,7 @@ impl Sheet {
             .collect();
         let bottoms: Vec<f32> = tops.iter().zip(items).map(|(top, item)| top + item.tall()).collect();
         let height = bottoms.last().copied().unwrap_or(INSET) + INSET;
-        Sheet { width, height, text_left, tops, bottoms, shown: height, scroll: 0.0, picks: false }
+        Sheet { width, height, text_left, tops, bottoms, shown: height, scroll: 0.0, picks: false, ticks_left }
     }
 
     /// No more than `most` of its rows shown at once (as many as there are, where there are no more), the next row's
@@ -834,6 +841,11 @@ impl Sheet {
         if let Some(top) = self.tops.get(most) {
             self.shown = self.shown.min(top + INSET);
         }
+    }
+
+    /// Where each choice's mark stands (its middle): past the room for a tick at its left, where it keeps one.
+    fn mark_x(&self) -> f32 {
+        INSET + 16.0 + if self.ticks_left { TICK_ROOM } else { 0.0 }
     }
 
     /// Where each row starts on what is shown of it, as it is turned.
@@ -904,12 +916,12 @@ impl Sheet {
         frame.unclip();
     }
 
-    /// The skin whose plate marks what is chosen in `look`, in a list to pick one from and in a menu alike: glass's and
-    /// chart paper's, as they mark what is chosen on their lanes (see `view::chosen_plate`). Windows 11's and the
-    /// system's mark it as Windows does, by the accent's bar in a list and a tick in a menu.
+    /// The skin whose plate marks what is chosen in `look`, in a list to pick one from and in a menu alike: chart
+    /// paper's, as it marks what is chosen on its lanes (see `view::chosen_plate`). Glass ticks it at its left, as
+    /// Apple's menus do (see `ticks_left`). Windows 11's and the system's mark it as Windows does, by the accent's bar
+    /// in a list and a tick at its right in a menu.
     fn plates(&self, look: Look) -> Option<super::theme::Theme> {
-        use super::theme::Skin;
-        look.skin.filter(|skin| matches!(skin, Skin::Glass | Skin::Paper)).map(|skin| super::theme::Theme::new(skin, look.dark))
+        look.skin.filter(|skin| *skin == super::theme::Skin::Paper).map(|skin| super::theme::Theme::new(skin, look.dark))
     }
 
     /// What is on its sheet: each choice's mark, words and tick.
@@ -922,8 +934,8 @@ impl Sheet {
             // (Dimmed: shown, not to be chosen.)
             let seen = |color: Color| if item.dimmed { color.alpha(0.45) } else { color };
             match item.mark {
-                Some(Mark::Icon(icon)) => frame.icon(icon, Point { x: INSET + 16.0, y: middle }, ICON, seen(colours.icon)),
-                Some(Mark::Colour(colour)) => frame.fill_circle(seen(colour), Point { x: INSET + 16.0, y: middle }, DOT / 2.0),
+                Some(Mark::Icon(icon)) => frame.icon(icon, Point { x: self.mark_x(), y: middle }, ICON, seen(colours.icon)),
+                Some(Mark::Colour(colour)) => frame.fill_circle(seen(colour), Point { x: self.mark_x(), y: middle }, DOT / 2.0),
                 None => {}
             }
             // (Its words above the middle where more is said under them.)
@@ -935,8 +947,10 @@ impl Sheet {
                 let (ink_top, ink_bottom) = frame.ink(detail, font);
                 frame.text(detail, font, seen(colours.icon), self.text_left, middle + 9.0 - (ink_top + ink_bottom) / 2.0, width - self.text_left - 36.0, Align::Start);
             }
-            // (On glass and chart paper on its plate: see `paint_rows`.)
-            if item.checked && self.plates(look).is_none() {
+            // (On chart paper on its plate: see `paint_rows`.)
+            if item.checked && self.ticks_left {
+                frame.icon(Icon::Check, Point { x: INSET + 4.0 + TICK_ROOM / 2.0, y: middle }, ICON, seen(colours.text));
+            } else if item.checked && self.plates(look).is_none() {
                 if self.picks {
                     frame.fill_rounded(seen(super::theme::accent(look.dark)), INSET, middle - PICKED.1 / 2.0, PICKED.0, PICKED.1, PICKED.0 / 2.0);
                 } else {
@@ -1104,13 +1118,14 @@ mod sized {
         }
     }
 
-    /// What is chosen is marked as its look marks what is chosen. On glass and chart paper, in a list to pick one value
-    /// from (see `Menu::open_picker`) and in a menu alike, by the plate they put under what is chosen (see
-    /// `view::chosen_plate`), neither barred nor ticked. In Windows 11's look (and the system's), as Windows marks
-    /// them: the value picked in a list by the accent's bar at its left, as the disk view's lists and Windows'
-    /// drop-down lists mark it, a menu's choice that is on by a tick at its right. (The settings' lists were ticked:
-    /// unlike the disk view's. The panel's list of PCs on glass was marked by Windows' bar, as nothing else on glass
-    /// is, and the station's menu on glass ticked how it is shown where that list put a plate.)
+    /// What is chosen is marked as its look marks what is chosen, in a list to pick one value from (see
+    /// `Menu::open_picker`) and in a menu alike. On glass as Apple's menus mark it, by a tick at its left before its
+    /// mark and words, on no plate (the owner, 11-30, showing an iPhone's menu: glass is Apple's look). On chart
+    /// paper by the plate it puts under what is chosen (see `view::chosen_plate`). In Windows 11's look (and the
+    /// system's), as Windows marks them: the value picked in a list by the accent's bar at its left, as the disk view's
+    /// lists and Windows' drop-down lists mark it, a menu's choice that is on by a tick at its right. (The settings'
+    /// lists were ticked: unlike the disk view's. The panel's list of PCs on glass was marked by Windows' bar, as
+    /// nothing else on glass is, and the station's menu on glass ticked how it is shown where that list put a plate.)
     #[test]
     fn a_list_marks_the_value_picked_as_its_look_marks_what_is_chosen() {
         use super::super::theme::Skin;
@@ -1136,10 +1151,14 @@ mod sized {
                     let bar = |row: usize| near_accent(INSET as usize + 1, middle(row));
                     // Inked anywhere in the room a tick takes at its right.
                     let ticked = |row: usize| (w - INSET as usize - 26..w - INSET as usize - 10).any(|x| (middle(row) - 6..middle(row) + 6).any(|y| pixels[(y * w + x) * 4 + 3] > 100));
+                    // Inked before its words, past where a bar is.
+                    let ticked_left = |row: usize| (INSET as usize + 3..sheet.text_left as usize - 4).any(|x| (middle(row) - 6..middle(row) + 6).any(|y| pixels[(y * w + x) * 4 + 3] > 100));
                     // A plate under the row, past its words and where no tick is.
                     let plated = |row: usize| rows[(middle(row) * w + w - INSET as usize - 6) * 4 + 3] > 0;
-                    let plates = matches!(skin, Some(Skin::Glass | Skin::Paper));
-                    assert_eq!((bar(0), bar(1), ticked(0), ticked(1)), (picks && !plates, false, !picks && !plates, false), "{skin:?}, dark {dark}, picks {picks}");
+                    let (glass, plates) = (skin == Some(Skin::Glass), skin == Some(Skin::Paper));
+                    let windows = !glass && !plates;
+                    assert_eq!((bar(0), bar(1), ticked(0), ticked(1)), (picks && windows, false, !picks && windows, false), "{skin:?}, dark {dark}, picks {picks}");
+                    assert_eq!((ticked_left(0), ticked_left(1)), (glass, false), "{skin:?}, dark {dark}, picks {picks}");
                     assert_eq!((plated(0), plated(1)), (plates, false), "{skin:?}, dark {dark}, picks {picks}");
                 }
             }
@@ -1170,13 +1189,40 @@ mod sized {
                 (inked(0), inked(1).0, sheet.width)
             };
             let ((left, right), other, width) = ink([None, None]);
+            // (On glass what is chosen is ticked at its left, its words past the room for that tick, one under
+            // another.)
+            let room = if skin == Some(Skin::Glass) { TICK_ROOM } else { 0.0 };
             let ticked = !matches!(skin, Some(Skin::Glass | Skin::Paper));
-            assert!((13..=17).contains(&left) && (!ticked || (13..=17).contains(&right)) && left == other, "{skin:?}: {left} in, its tick {right}");
-            assert_eq!(width, MIN_WIDTH - TEXT_LEFT + TEXT_LEFT_UNMARKED, "{skin:?}");
+            if skin == Some(Skin::Glass) {
+                let words = (TEXT_LEFT_UNMARKED + room) as usize;
+                assert!(left < words - 8 && (words..=words + 3).contains(&other), "{skin:?}: its tick {left} in, its words {other}");
+            } else {
+                assert!((13..=17).contains(&left) && (!ticked || (13..=17).contains(&right)) && left == other, "{skin:?}: {left} in, its tick {right}");
+            }
+            assert_eq!(width, MIN_WIDTH - TEXT_LEFT + TEXT_LEFT_UNMARKED + room, "{skin:?}");
             let (_, other, width) = ink([Some(Mark::Icon(Icon::File)), None]);
-            assert!((44..=47).contains(&other), "{skin:?}: {other} in beside a choice with a mark");
-            assert_eq!(width, MIN_WIDTH, "{skin:?}");
+            assert!(((44.0 + room) as usize..=(47.0 + room) as usize).contains(&other), "{skin:?}: {other} in beside a choice with a mark");
+            assert_eq!(width, MIN_WIDTH + room, "{skin:?}");
         }
+    }
+
+    /// A menu on glass ticks what is chosen at its left, before each choice's mark, and keeps that room only where
+    /// one of its choices is chosen: a menu of actions alone (none chosen) starts its marks and words where it did.
+    #[test]
+    fn a_menu_on_glass_ticks_what_is_chosen_at_its_left() {
+        use super::super::theme::Skin;
+        let _device = gfx::held().unwrap();
+        let gfx = gfx::Gfx::new().expect("graphics");
+        let look = Look::of(Skin::Glass, true);
+        let chosen = [Item::new("列表", Some(Mark::Icon(Icon::File)), true, false), Item::new("图标", Some(Mark::Icon(Icon::File)), false, false)];
+        let actions = [Item::new("选择", Some(Mark::Icon(Icon::File)), false, false), Item::new("扫描", Some(Mark::Icon(Icon::File)), false, false)];
+        assert_eq!(Sheet::new(&gfx, &chosen, look).text_left, TEXT_LEFT + TICK_ROOM);
+        assert_eq!(Sheet::new(&gfx, &actions, look).text_left, TEXT_LEFT);
+        assert_eq!(Sheet::new(&gfx, &chosen, Look::of(Skin::Paper, true)).text_left, TEXT_LEFT);
+        // (Its marks past the tick's room too: each choice's mark one under another.)
+        let sheet = Sheet::new(&gfx, &chosen, look);
+        assert_eq!(sheet.mark_x(), INSET + 16.0 + TICK_ROOM);
+        assert_eq!(Sheet::new(&gfx, &actions, look).mark_x(), INSET + 16.0);
     }
 
     /// A menu opened on a panel or a widget made smaller on its screen is as small as it: its words as large as theirs.
