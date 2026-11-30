@@ -1786,8 +1786,6 @@ enum Target {
     /// again to load it.
     NetEase(NetEaseWork),
     NetEaseRestart,
-    /// Puts Glance in Claude Code's status line (asked first), or takes it out (see `ai::statusline`).
-    ClaudeLimits(bool),
     /// Copies what an AI tool is sent to add Glance's MCP server itself (see `agent::mcp_prompt`).
     AgentConfig,
     /// Writes one of an AI provider's keys (see `Row::AiKey`), or takes the one given away.
@@ -1884,9 +1882,6 @@ enum Row {
     NetEase,
     /// What an AI tool is sent to add Glance's MCP server itself, to be copied (while AI tools may read Glance).
     AgentConfig,
-    /// Claude's limits read through Claude Code's status line: whether they are, and putting Glance there or taking it
-    /// out.
-    ClaudeLimits,
     /// In an AI provider's module's card (module `0`): one of the keys its account is read by (its field `1`), where it
     /// is taken from, and writing it.
     AiKey(String, usize),
@@ -2293,9 +2288,10 @@ struct Ui {
     netease_work: Option<(NetEaseWork, std::thread::JoinHandle<NetEaseDone>)>,
     netease_failed: Option<(NetEaseWork, crate::netease::Failed)>,
     /// How Glance stands in Claude Code's status line (looked at as the window is made, as the AI component's page is
-    /// turned to, and as it is put there or taken out), and whether that last failed.
+    /// turned to, and as the Claude source is switched), and whether that last failed: putting it in (`true`) or
+    /// taking it out.
     claude_limits: crate::ai::statusline::Standing,
-    claude_failed: bool,
+    claude_failed: Option<bool>,
     /// Where each AI provider's key is taken from (see `ai::keys::kept`), by its id: looked at as the window is made,
     /// as the AI component's page is turned to, and as one is given or taken away.
     ai_keys: Vec<(&'static str, crate::ai::keys::Kept)>,
@@ -2655,7 +2651,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             netease_work: None,
             netease_failed: None,
             claude_limits: crate::ai::statusline::standing(),
-            claude_failed: false,
+            claude_failed: None,
             ai_keys: ai_keys_kept(),
             stage_shows: CodeFor::Pairing,
             offer: None,
@@ -3383,10 +3379,6 @@ impl Ui {
                 // (No columns to choose: the component is one lane, see `view::AI_LANE`.)
                 rows.push(Row::Choice(Field::AiForm));
                 rows.push(Row::Choice(Field::AiLeft));
-                // (Only where Claude Code is on this PC.)
-                if self.claude_limits != crate::ai::statusline::Standing::NoClaude {
-                    rows.push(Row::ClaudeLimits);
-                }
                 for entry in &self.prefs.ai {
                     rows.push(Row::Module(entry.id.clone()));
                     if self.opened(&entry.id) > 0.0 {
@@ -4560,17 +4552,6 @@ impl Ui {
                     }
                 };
                 (p("网易云音乐歌词插件", "NetEase Cloud Music lyrics plugin"), detail, buttons)
-            }
-            Row::ClaudeLimits => {
-                let put_in = (p("接入", "Connect"), Target::ClaudeLimits(true), Button::Accent);
-                let take_out = (p("取消接入", "Disconnect"), Target::ClaudeLimits(false), Button::Plain);
-                let (detail, buttons) = match (self.claude_failed, self.claude_limits) {
-                    (true, crate::ai::statusline::Standing::In) => (p("未能写入 Claude Code 的设置文件，接入未取消", "Couldn't write Claude Code's settings. Still connected"), vec![take_out]),
-                    (true, _) => (p("未能写入 Claude Code 的设置文件，接入未完成", "Couldn't write Claude Code's settings. Not connected"), vec![(p("重试", "Retry"), Target::ClaudeLimits(true), Button::Accent)]),
-                    (false, crate::ai::statusline::Standing::In) => (p("已接入 Claude Code 状态栏，额度在 Claude Code 运行时更新", "Connected to Claude Code's status line. Limits update while Claude Code runs"), vec![take_out]),
-                    (false, _) => (p("通过 Claude Code 状态栏读取 5 小时与每周额度，原有的状态栏照常显示", "Reads the 5-hour and weekly limits through Claude Code's status line. Its own status line still shows"), vec![put_in]),
-                };
-                (p("Claude 订阅额度", "Claude plan limits"), detail, buttons)
             }
             Row::Uninstall => (
                 p("卸载 Glance", "Uninstall Glance"),
@@ -5753,45 +5734,30 @@ impl Ui {
         }
     }
 
-    /// Puts Glance in Claude Code's status line (`put_in`, once the user agrees to what it does), or takes it out,
-    /// the status line it took the place of put back.
-    fn claude_asked(&mut self, put_in: bool) {
-        use crate::ai::statusline;
-        let lang = self.lang;
-        if put_in {
-            let (title, intro, yes) = match lang {
-                Lang::Zh => (
-                    "接入 Claude Code 状态栏？",
-                    "Glance 将把自身设为 Claude Code 的状态栏命令（写入其设置文件 settings.json 中的 statusLine 一项），以读取 Claude 订阅的 5 小时与每周额度。这是 Claude Code 文档提供的方式，额度只保存在本机。
-
-原有的状态栏命令会保留：Glance 读取额度后照常运行它，状态栏的显示不变。未设置状态栏时，状态栏不显示内容。设置文件中的其他内容不作改动。
-
-可随时在此处取消接入，原有的状态栏命令将恢复。",
-                    "接入",
-                ),
-                Lang::En => (
-                    "Connect to Claude Code's status line?",
-                    "Glance will set itself as Claude Code's status line command (the statusLine entry in its settings.json) to read your Claude plan's 5-hour and weekly limits. This is the method Claude Code's documentation describes, and the limits stay on this PC.
-
-If a status line command is already set, it is kept: Glance runs it after reading the limits, so the status line looks the same. If none is set, the status line stays empty. Nothing else in the settings changes.
-
-You can disconnect here at any time, and the original status line command will be restored.",
-                    "Connect",
-                ),
-            };
-            let asked = super::ask::Asked { title, intro, own: None, option: None, sent: None, from_end: false, yes, no: pick(lang, "取消", "Cancel"), dark: self.dark };
-            if super::ask::show(self.hwnd, &asked).is_none() {
-                return;
-            }
-        }
-        let done = if put_in { statusline::put_in() } else { statusline::take_out() };
+    /// Claude Code's status line brought to the Claude source's switch, `on` (see `statusline::follow`): what came of
+    /// it said under the source (see `claude_said`).
+    fn claude_follow(&mut self, on: bool) {
+        let done = crate::ai::statusline::follow(on);
         if let Err(error) = &done {
-            crate::journal::note(format!("Claude Code's status line: {} failed ({error})", if put_in { "putting Glance in" } else { "taking Glance out" }));
+            crate::journal::note(format!("Claude Code's status line: {} failed ({error})", if on { "putting Glance in" } else { "taking Glance out" }));
         }
-        self.claude_failed = done.is_err();
-        self.claude_limits = statusline::standing();
-        crate::ai::look_now();
-        self.next_frame = Instant::now();
+        self.claude_failed = done.is_err().then_some(on);
+        self.claude_limits = crate::ai::statusline::standing();
+    }
+
+    /// What the Claude source says under its name: where its tokens come from, and how its limits are read (through
+    /// Claude Code's status line, while it is on: see `ai::statusline`), or what kept them from being.
+    fn claude_said(&self) -> String {
+        use crate::ai::statusline::Standing;
+        let p = |zh, en| pick(self.lang, zh, en).to_string();
+        match (self.claude_failed, self.claude_limits, self.module_on(crate::ai::statusline::SOURCE)) {
+            (Some(true), _, _) => p("未能写入 Claude Code 的设置文件，额度未接入", "Couldn't write Claude Code's settings. Limits not connected"),
+            (Some(false), _, _) => p("未能写入 Claude Code 的设置文件，原有的状态栏未恢复", "Couldn't write Claude Code's settings. Its status line wasn't put back"),
+            (None, Standing::NoClaude, _) => p("来自 Claude Code", "From Claude Code"),
+            (None, Standing::In, _) => p("来自 Claude Code。额度通过其状态栏读取", "From Claude Code. Limits are read through its status line"),
+            (None, Standing::Out, true) => p("来自 Claude Code。额度未接入，可关闭后重新开启", "From Claude Code. Limits not connected. Turn it off and on again"),
+            (None, Standing::Out, false) => p("来自 Claude Code。开启后通过其状态栏读取额度，原有的状态栏照常显示", "From Claude Code. When on, limits are read through its status line, which shows as before"),
+        }
     }
 
     /// Installs NetEase Cloud Music's lyrics plugin, or takes it back (`work`), once the user agrees to what it does,
@@ -5879,7 +5845,7 @@ You can disconnect here at any time, and the original status line command will b
         let p = |zh, en| pick(lang, zh, en).to_string();
         match id {
             "ai:today" => return (p("今日用量", "Today"), Some(p("各来源今日的 Token 用量及其变化", "Today's tokens by source, and how they grew"))),
-            "ai:claude" => return ("Claude".into(), Some(p("来自 Claude Code", "From Claude Code"))),
+            "ai:claude" => return ("Claude".into(), Some(self.claude_said())),
             "ai:codex" => return ("ChatGPT".into(), Some(p("来自 Codex", "From Codex"))),
             "ai:qwen" => return ("Qwen".into(), Some(p("来自 Qwen Code", "From Qwen Code"))),
             "ai:deepseek" => return ("DeepSeek".into(), Some(p("来自 DeepSeek 开放平台", "From the DeepSeek platform"))),
@@ -6552,6 +6518,10 @@ You can disconnect here at any time, and the original status line command will b
                     entry.on ^= true;
                 }
                 self.save();
+                // (Claude's: Claude Code's status line with it, see `claude_follow`.)
+                if id == crate::ai::statusline::SOURCE {
+                    self.claude_follow(self.module_on(&id));
+                }
                 // (A provider's lane on: its account read at once.)
                 if id.starts_with(AI) {
                     crate::ai::look_now();
@@ -6611,7 +6581,6 @@ You can disconnect here at any time, and the original status line command will b
                 }
             }
             Target::NetEase(work) if self.netease_work.is_none() => self.netease_asked(work),
-            Target::ClaudeLimits(put_in) => self.claude_asked(put_in),
             Target::AgentConfig => {
                 if crate::diagnostics::copy(self.hwnd, &crate::agent::mcp_prompt(self.lang == Lang::Zh)) {
                     self.agent_copied_at = Some(Instant::now());
@@ -6888,7 +6857,6 @@ You can disconnect here at any time, and the original status line command will b
                 Row::MyReports => vec![Target::MyReports],
                 Row::Report(id) => vec![Target::Thread(id)],
                 Row::Uninstall => vec![Target::Uninstall],
-                Row::ClaudeLimits => self.button_row(&Row::ClaudeLimits, Instant::now()).map_or(Vec::new(), |(_, _, buttons)| buttons.into_iter().map(|(_, target, _)| target).collect()),
                 Row::NetEase if self.netease_work.is_some() => vec![],
                 Row::NetEase if self.netease_has == crate::netease::Installed::Yes && self.netease_restart && self.netease_failed.is_none() => vec![Target::NetEaseRestart, Target::NetEase(NetEaseWork::Remove)],
                 Row::NetEase => match (self.netease_failed.map(|(work, _)| work), self.netease_has) {
@@ -7102,7 +7070,6 @@ You can disconnect here at any time, and the original status line command will b
             (Row::Shortcut(a), Target::Shortcut(b) | Target::ClearShortcut(b)) => a == b,
             (Row::Manage(_), Target::Manage) => true,
             (Row::NetEase, Target::NetEase(_) | Target::NetEaseRestart) => true,
-            (Row::ClaudeLimits, Target::ClaudeLimits(_)) => true,
             (Row::AiKey(a, i), Target::AiKey(b, j) | Target::AiKeyRemove(b, j)) => a == b && i == j,
             (Row::Unpair(a), Target::Unpair(b)) | (Row::Device(Known::Phone(a)), Target::OpenPhone(b)) | (Row::Device(Known::Trusted(a)), Target::Untrust(b)) | (Row::Device(Known::Added(a)), Target::DropAdded(b)) | (Row::Found(a), Target::TrustFound(b)) => a == b,
             (Row::Addresses, Target::CopyAddress(_)) => true,
@@ -8351,7 +8318,7 @@ You can disconnect here at any time, and the original status line command will b
                     frame.icon(Icon::Megaphone, Point { x: left + ROW_SIDE + 8.0, y: top + 10.0 }, 16.0, palette.selection);
                     field_label(frame, palette, &name, Some(&detail), Font::new(Family::Segoe, 14.0, 600.0), hint, words_left, y + row_height / 2.0, room);
                 }
-                Row::Update | Row::Version | Row::Shortcut(_) | Row::Diagnostics | Row::Guide | Row::AgentConfig | Row::MyReports | Row::Report(_) | Row::Uninstall | Row::Quit | Row::Manage(_) | Row::NetEase | Row::ClaudeLimits | Row::RecentFolder(_) | Row::AddRecentFolder | Row::NearbyFolder => {
+                Row::Update | Row::Version | Row::Shortcut(_) | Row::Diagnostics | Row::Guide | Row::AgentConfig | Row::MyReports | Row::Report(_) | Row::Uninstall | Row::Quit | Row::Manage(_) | Row::NetEase | Row::RecentFolder(_) | Row::AddRecentFolder | Row::NearbyFolder => {
                     let Some((name, detail, buttons)) = self.button_row(&row, now) else { continue };
                     card(frame, palette, left, y, width, row_height, palette.card);
                     let mut right = left + width - ROW_SIDE;
@@ -10345,9 +10312,10 @@ mod pictures {
                     if matches!(page, Page::Nearby | Page::Devices | Page::Phone) {
                         pretend_nearby(ui, true);
                     }
-                    // (As where Claude Code is on the PC: its settings in a test are none.)
+                    // (As where Claude Code is on the PC, Glance its status line as the Claude source is on: its
+                    // settings in a test are none.)
                     if page == Page::Ai {
-                        ui.claude_limits = crate::ai::statusline::Standing::Out;
+                        ui.claude_limits = crate::ai::statusline::Standing::In;
                     }
                     // Two providers' cards opened, their keys as made up: one given, one from a variable, one not set;
                     // scrolled to the foot.

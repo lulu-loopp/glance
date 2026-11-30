@@ -1389,13 +1389,16 @@ pub fn remove_settings() -> bool {
     // and put on it, and what it keeps of that) and what it found of files lately, then its local folder. (The notes
     // are the user's own files, in a folder of theirs: they stay.)
     let lyrics = crate::lyrics::kept::names();
+    // (Claude Code's status line put back as it was before Glance's, where Glance is it: it would run a program gone.)
+    let claude = crate::ai::statusline::take_out().inspect_err(|error| crate::journal::note(format!("Claude Code's status line: not put back ({error})"))).is_ok()
+        && remove_all_kept(&crate::ai::statusline::folder());
     let local = crate::settings::local_dir();
     let station = remove_all_kept(&local.join(crate::station::folder::OWN));
     let fetched = remove_kept(&crate::lyrics::kept::folder(), &lyrics.iter().map(String::as_str).collect::<Vec<_>>())
         && remove_kept(&local, &[crate::library::INDEX_FILE, crate::serif::FILE, crate::station::recent::FILE, crate::remind::KEPT, crate::toast::ICON_FILE]);
     // (Glance named to Windows for its notifications, and those it showed: see `toast`.)
     let named = crate::toast::forget();
-    reports && hangs && own && remotes && station && fetched && named
+    reports && hangs && own && remotes && station && fetched && named && claude
 }
 
 /// Takes all that is in `folder` out of it, the folders in it each so too, then `folder`: as `remove_kept` takes each

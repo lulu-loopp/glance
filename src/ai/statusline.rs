@@ -4,9 +4,9 @@
 //! line it took the place of (another tool's, as claude-hud's), run by the same shell, whose words are shown as they
 //! were; with none, it shows nothing.
 //!
-//! It is put in Claude Code's settings, and taken out, only as the user asks it on the AI component's page: its
-//! `statusLine` alone is written there, the rest of the file as it was, and what was there before is kept to be put
-//! back.
+//! It is put in Claude Code's settings while the AI component's Claude source is switched on, and taken out as it is
+//! switched off (see `follow`): its `statusLine` alone is written there, the rest of the file as it was, and what was
+//! there before is kept to be put back.
 
 use std::io::{Read, Write};
 use std::ops::Range;
@@ -27,6 +27,8 @@ const REPLACED: &str = "replaced.json";
 const KEY: &str = "statusLine";
 /// The id of the limit it tells (of Claude's: see `Limit`).
 pub(super) const ID: &str = "claude";
+/// The AI component's Claude source, whose switch it follows (see `follow`).
+pub const SOURCE: &str = "ai:claude";
 
 /// Glance's folder for what the status line is told.
 pub fn folder() -> PathBuf {
@@ -342,8 +344,20 @@ pub fn standing() -> Standing {
     }
 }
 
+/// Claude Code's settings brought to the Claude source's switch, `on`: Glance its status line while the source is on,
+/// where Claude Code is on this PC; taken out, the one it took the place of put back, while it is off. How it stands
+/// then, or why its settings could not be written.
+pub fn follow(on: bool) -> Result<Standing, String> {
+    match (on, standing()) {
+        (false, _) => take_out()?,
+        (true, Standing::Out) => put_in()?,
+        (true, Standing::In | Standing::NoClaude) => {}
+    }
+    Ok(standing())
+}
+
 /// Puts it in Claude Code's settings as its status line, what was there kept to be passed on and put back.
-pub fn put_in() -> Result<(), String> {
+fn put_in() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let file = settings_file().ok_or("no settings folder")?;
     // (Written where it is, where it is a link.)
@@ -368,7 +382,7 @@ pub fn put_in() -> Result<(), String> {
 }
 
 /// Takes it out of Claude Code's settings, the status line it took the place of put back (where another has not taken
-/// its place since).
+/// its place since), and forgets the limits it was told.
 pub fn take_out() -> Result<(), String> {
     let folder = folder();
     let replaced: Option<Replaced> = std::fs::read(folder.join(REPLACED)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -712,5 +726,35 @@ mod tests {
         let empty = with_member("{}\n", KEY, Some("1")).unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(&empty).unwrap()["statusLine"], 1);
         assert!(members("[1]").is_none() && members("{\"a\" 1}").is_none());
+    }
+
+    /// Claude Code's settings follow the Claude source's switch: turned on, Glance is its status line, the one there
+    /// kept and passed on; on again, nothing changes; turned off, the one there before is put back as it was written.
+    /// Off, a status line another has put there since is left alone. Where Claude Code is not on the PC, nothing is
+    /// written. (The owner, 11-30: switching the source on is asking for its limits, so it connects; no button apart.)
+    #[test]
+    fn claude_codes_status_line_follows_the_claude_switch() {
+        let file = settings_file().unwrap();
+        let dir = file.parent().unwrap().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(follow(true), Ok(Standing::NoClaude));
+        assert!(!dir.exists(), "nothing written where Claude Code is not");
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"bash -c 'hud'\"\n  },\n  \"model\": \"opus\"\n}\n";
+        std::fs::write(&file, text).unwrap();
+        let line = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap()["statusLine"]["command"].as_str().unwrap().to_string();
+        assert_eq!(follow(true), Ok(Standing::In));
+        assert!(line().ends_with(&format!(" {ASKED}")), "{}", line());
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(follow(true), Ok(Standing::In));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), written, "on again, nothing changes");
+        assert_eq!(follow(false), Ok(Standing::Out));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "put back as it was written");
+        // (Another's put there since: left alone as it is turned off.)
+        let others = text.replace("hud", "other");
+        std::fs::write(&file, &others).unwrap();
+        assert_eq!(follow(false), Ok(Standing::Out));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), others);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
