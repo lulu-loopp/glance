@@ -77,7 +77,7 @@ fn hardware_of(info: &StaticInfo) -> Value {
             "speed_mts": info.memory_speed.map(|(speed, _)| speed),
             "rated_mts": info.memory_speed.and_then(|(_, rated)| rated),
         },
-        "gpus": info.gpus.iter().enumerate().map(|(index, gpu)| json!({ "index": index, "name": gpu.name, "memory_bytes": gpu.mem_total, "shared_bytes": gpu.shared_total })).collect::<Vec<_>>(),
+        "gpus": info.gpus.iter().enumerate().map(|(index, gpu)| json!({ "index": index, "name": gpu.name, "memory_bytes": gpu.mem_total, "shared_bytes": gpu.shared_total, "integrated": gpu.integrated })).collect::<Vec<_>>(),
         "drives": info.drive_ids.iter().zip(&info.drives).map(|(id, model)| json!({ "id": id, "model": model })).collect::<Vec<_>>(),
         "network_adapter": info.network_adapter,
     })

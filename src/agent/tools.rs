@@ -97,7 +97,7 @@ pub fn all() -> Vec<Tool> {
         Tool {
             name: "get_hardware",
             title: "Hardware",
-            description: "The hardware as Glance found it: CPU, logical processors, motherboard, memory (total, modules, speed), GPUs (by index, as get_readings and get_history number them), physical drives (by id) and the network adapter.",
+            description: "The hardware as Glance found it: CPU, logical processors, motherboard, memory (total, modules, speed), GPUs (by index, as get_readings and get_history number them. One marked integrated works in shared system memory, and its memory_bytes is only the little its firmware set aside), physical drives (by id) and the network adapter.",
             input: arguments(json!({}), &[]),
             output: answer(json!({
                 "cpu": { "type": "string" }, "threads": { "type": "integer" }, "board": { "type": "string" }, "memory": { "type": "object" },

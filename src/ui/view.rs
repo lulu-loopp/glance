@@ -4019,12 +4019,13 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
                 head("GPU", &gpu.name, aside, temp.is_some_and(|t| t > hot_temp)),
                 readout(usage, std::rc::Rc::new(move |s| s.gpus.get(index)?.usage.map(f64::from))),
             ];
+            // (Of one built into the processor, the system's memory it takes too: see `GpuInfo::memory`.)
             if on("vram") {
-                let used = reading.and_then(|g| g.mem_used);
+                let used = reading.and_then(|g| gpu.memory_used(g));
                 blocks.push(Block::Meter {
                     label: lang.pick("显存", "VRAM").into(),
-                    fraction: used.map_or(0.0, |used| used as f32 / gpu.mem_total.max(1) as f32),
-                    value: shown(used, |used| text::usage(used, gpu.mem_total)),
+                    fraction: used.map_or(0.0, |used| used as f32 / gpu.memory().max(1) as f32),
+                    value: shown(used, |used| text::usage(used, gpu.memory())),
                     hot: false,
                     gap: 8.0,
                     opens: None,
@@ -4062,8 +4063,9 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
                 facts.push((lang.pick("风扇", "Fan").into(), shown(reading.and_then(|g| g.fan_rpm), |rpm| format!("{rpm} RPM")), false));
             }
             // Memory the card borrows from the system's, where it has its own
-            // besides (not where all of it is the system's, as on a Mac).
-            if on("shared") && gpu.shared_total > 0 {
+            // besides (not where all of it is the system's, as on a Mac or of
+            // one built into the processor: told as its memory).
+            if on("shared") && gpu.shared_total > 0 && !gpu.integrated {
                 facts.push((lang.pick("共享显存", "Shared").into(), shown(reading.and_then(|g| g.shared_used), |used| text::usage(used, gpu.shared_total)), false));
             }
             if full {
@@ -11650,7 +11652,7 @@ otepad.exe", "Notepad"),
             board: "Board".into(),
             threads: 4,
             mem_total: 1 << 32,
-            gpus: vec![GpuInfo { slot: 0, identity: String::new(), name: "GPU".into(), mem_total: 1 << 30, shared_total: 0 }],
+            gpus: vec![GpuInfo { slot: 0, identity: String::new(), name: "GPU".into(), mem_total: 1 << 30, shared_total: 0, integrated: false }],
             found: Vec::new(),
         }
     }
@@ -11723,6 +11725,35 @@ otepad.exe", "Notepad"),
         assert!(!facts(&lane(&scene(history), "gpu:0", Detail::Full).unwrap()).iter().any(|(label, _)| label == "Clock"));
         assert!(lane(&scene(history), "battery", Detail::Full).is_none());
         assert!(lane(&scene(history), "board", Detail::Full).is_none());
+    }
+
+    /// A GPU built into the processor tells as its memory what it may take of the system's with the little its firmware
+    /// set aside (not that little alone, as Windows tells its "dedicated" memory: 0 / 128 MB on an Intel one at work),
+    /// and has no row of shared memory apart. A card of its own tells its own, and the system's it borrows apart.
+    #[test]
+    fn a_gpu_built_into_the_processor_tells_the_memory_it_uses() {
+        let (mb, gb) = (1u64 << 20, 1u64 << 30);
+        let (prefs, theme) = (Prefs::default(), Theme::new(Skin::Paper, false));
+        let mut read = sample(None, None, None);
+        read.gpus[0].mem_used = Some(0);
+        read.gpus[0].shared_used = Some(512 * mb);
+        let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(read)]));
+        let told = |integrated: bool, mem_total: u64| {
+            let mut info = info();
+            info.gpus[0] = crate::reading::GpuInfo { mem_total, shared_total: 16 * gb, integrated, ..info.gpus[0].clone() };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let blocks = lane(&scene, "gpu:0", Detail::Full).unwrap();
+            let meter = blocks.iter().find_map(|block| match block {
+                Block::Meter { label, fraction, value, .. } if label == "VRAM" => Some((*fraction, value.clone())),
+                _ => None,
+            });
+            (meter.expect("its memory told"), facts(&blocks).into_iter().any(|(label, _)| label == "Shared"))
+        };
+        let ((fraction, value), shared) = told(true, 128 * mb);
+        assert_eq!((value, shared), (text::usage(512 * mb, 16 * gb + 128 * mb), false));
+        assert!((fraction - 512.0 / (16.0 * 1024.0 + 128.0)).abs() < 1e-6);
+        let ((fraction, value), shared) = told(false, 8 * gb);
+        assert_eq!((value, shared, fraction), (text::usage(0, 8 * gb), true, 0.0));
     }
 
     /// A GPU asleep says so where its temperature goes, not that its temperature is missing. Awake again,
