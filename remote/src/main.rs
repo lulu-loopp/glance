@@ -398,6 +398,15 @@ impl Helper {
         Ok(Admitted { key, secret })
     }
 
+    /// A media key pressed for want of a program taking what was asked (see `media::Asked::Pressed`): a touch of the
+    /// keyboard, at which night would end and the screens wake. It is none of the user's, so night goes on and the
+    /// screens are put out again.
+    fn key_pressed(&self) {
+        if self.state.lock().unwrap().night.is_some() {
+            let _ = self.screens_off();
+        }
+    }
+
     /// The screens out, the way that is chosen (see `display`).
     fn screens_off(&self) -> Result<(), String> {
         match Config::load().way() {
@@ -674,11 +683,7 @@ impl Helper {
                     // A key pressed is a touch of the keyboard, at which night
                     // would end and the screens wake: it is none of the user's,
                     // so night goes on and the screens are put out again.
-                    media::Asked::Pressed => {
-                        if self.state.lock().unwrap().night.is_some() {
-                            let _ = self.screens_off();
-                        }
-                    }
+                    media::Asked::Pressed => self.key_pressed(),
                     media::Asked::Not => return Err((500, "nothing playing took it".into())),
                 }
             }
@@ -1406,6 +1411,9 @@ fn main() -> std::io::Result<()> {
     }
     let state = State { lights: lit_at_start(config.lights_raised, config.lit, lights::lit), ..State::default() };
     let helper = Arc::new(Helper { light: Mutex::new(config.light.clone()), colours: Mutex::new(config.colours.clone()), keys: Mutex::new(config.keys), phones: Mutex::new((None, Vec::new())), config, state: Mutex::new(state), lighting: Mutex::new(()), stale: std::sync::atomic::AtomicBool::new(false), nighting: Mutex::new(()), session, callers: Mutex::default() });
+    // (A media key pressed for a paired PC's control: as for a phone's.)
+    let pressing = helper.clone();
+    let _ = nearby::pcs::KEY_PRESSED.set(Box::new(move || pressing.key_pressed()));
     // Night a helper before this one put on and did not end (it was ended first): ended now, as the monitors it kept
     // dark are put on again (above), the power plan, the sound and the lights as they were before it.
     if let Some(left) = helper.config.night.clone() {

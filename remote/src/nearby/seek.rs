@@ -1,7 +1,7 @@
 //! What this PC asks of its paired PCs' files (see `docs/multi-pc.md`, step 2): their search, a look at one of their
 //! files, and fetching a file or a folder of theirs into the inbox, for Glance to take onto the station.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -44,15 +44,17 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 /// What `ask` asks a paired PC: the answer's status and body; not reached at any address; broken off (by a newer
 /// asking, a stop, or its time over).
-enum Asked {
+pub(super) enum Asked {
     Answered(u16, Value),
     NotReached,
     Broken,
 }
 
 /// Asks the paired PC `pc` `method` `path` (under the API) with `body`, at each address it is reached at in turn, all
-/// of it by `until` (its time over, it is broken off) and broken off as `breakable` is.
-fn ask(receiver: &Receiver, pc: &str, method: &str, path: &str, body: &Value, most: usize, until: Instant, breakable: &Breakable) -> Asked {
+/// of it by `until` (its time over, it is broken off) and broken off as `breakable` is. What is asked only `once` (it
+/// does something) is asked at another address only where it could not be at one: once it may have been heard, it
+/// is not asked again (a song skipped twice).
+pub(super) fn ask(receiver: &Receiver, pc: &str, method: &str, path: &str, body: &Value, most: usize, until: Instant, breakable: &Breakable, once: bool) -> Asked {
     let body = body.to_string();
     let (done, waiting) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
@@ -68,15 +70,19 @@ fn ask(receiver: &Receiver, pc: &str, method: &str, path: &str, body: &Value, mo
         let mut asked = Asked::NotReached;
         for at in receiver.reached_at(pc) {
             match send::ask_until(&receiver.own, at, pc, method, &format!("{API}{path}"), body.as_bytes(), most, until, breakable) {
-                Ok((status, answer)) => {
+                Ok(Ok((status, answer))) => {
                     asked = Asked::Answered(status, serde_json::from_slice(&answer).unwrap_or_default());
                     break;
                 }
-                Err(_) if breakable.broken() => {
+                Ok(Err(_)) | Err(_) if breakable.broken() => {
                     asked = Asked::Broken;
                     break;
                 }
-                Err(error) => crate::journal::note(format!("nearby: {at}: {error}")),
+                Ok(Err(error)) if once => {
+                    crate::journal::note(format!("nearby: {at}: {error} (not asked again)"));
+                    break;
+                }
+                Ok(Err(error)) | Err(error) => crate::journal::note(format!("nearby: {at}: {error}")),
             }
         }
         drop(done);
@@ -157,7 +163,7 @@ impl Searches {
                     }
                 }
             };
-            let asked = ask(receiver, pc, "POST", "/search", &wanted.body, MOST_FOUND, wanted.until, &breakable);
+            let asked = ask(receiver, pc, "POST", "/search", &wanted.body, MOST_FOUND, wanted.until, &breakable, false);
             if self.newest.load(Ordering::SeqCst) != wanted.job {
                 continue;
             }
@@ -233,7 +239,7 @@ impl Disks {
                     }
                 }
             };
-            let asked = ask(receiver, pc, "POST", "/disk", &body, MOST_DISK, Instant::now() + DISK_FOR, &breakable);
+            let asked = ask(receiver, pc, "POST", "/disk", &body, MOST_DISK, Instant::now() + DISK_FOR, &breakable, false);
             // (Broken off by a newer ask: what it answers is no longer waited for.)
             if breakable.broken() {
                 continue;
@@ -255,6 +261,87 @@ impl Disks {
     }
 }
 
+// ---- Control ----
+
+/// How long a control of a paired PC is given (reached, done, and what plays read again there).
+const CONTROL_FOR: Duration = Duration::from_secs(3);
+/// The most a control's answer may be, and the most controls of a PC that may wait.
+const MOST_CONTROL: usize = 64 << 10;
+const MOST_CONTROLS_WAITING: usize = 8;
+
+/// The controls of paired PCs going: one to each PC at a time (by its fingerprint), the rest waiting in turn. The last
+/// waiting replaced by a newer of the same kind where that is a place to be (the volume, the track: a slider dragged),
+/// so that nothing is done in another order than it was asked.
+#[derive(Default)]
+pub struct Controls(Mutex<HashMap<String, VecDeque<(u64, Value)>>>);
+
+/// The kind of control `act` is, where a newer replaces it (its one name: `volume`, `seek`).
+fn replaced_by_newer(act: &Value) -> Option<&str> {
+    act.as_object().and_then(|act| act.keys().next()).map(String::as_str).filter(|name| matches!(*name, "volume" | "seek"))
+}
+
+impl Controls {
+    /// Control `job` (`act` as `/control` takes it) of the paired PC `pc`: Glance told how it went (`Event::Controlled`),
+    /// and told so at once for one replaced or turned away.
+    pub fn control(self: &Arc<Self>, receiver: &Arc<Receiver>, job: u64, pc: String, act: Value) {
+        let pc = pc.to_uppercase();
+        let not_done = |job: u64| receiver.told.tell(Event::Controlled { job, pc: pc.clone(), playing: None, taken: false });
+        let mut all = self.0.lock().unwrap();
+        let start = !all.contains_key(&pc);
+        let waiting = all.entry(pc.clone()).or_default();
+        if let Some(last) = waiting.back_mut().filter(|(_, last)| replaced_by_newer(last).is_some() && replaced_by_newer(last) == replaced_by_newer(&act)) {
+            let (older, _) = std::mem::replace(last, (job, act));
+            not_done(older);
+            return;
+        }
+        if waiting.len() >= MOST_CONTROLS_WAITING {
+            not_done(job);
+            return;
+        }
+        waiting.push_back((job, act));
+        if start {
+            let (controls, receiver) = (self.clone(), receiver.clone());
+            std::thread::spawn(move || controls.work(&receiver, &pc));
+        }
+    }
+
+    /// None of the controls waiting done (Glance gone: it no longer waits for them), each told so.
+    pub fn drop_waiting(&self, told: &dyn super::Told) {
+        for (pc, waiting) in self.0.lock().unwrap().iter_mut() {
+            for (job, _) in waiting.drain(..) {
+                told.tell(Event::Controlled { job, pc: pc.clone(), playing: None, taken: false });
+            }
+        }
+    }
+
+    /// The controls of `pc`, one after another, till none waits.
+    fn work(&self, receiver: &Receiver, pc: &str) {
+        loop {
+            let (job, act) = {
+                let mut all = self.0.lock().unwrap();
+                let waiting = all.get_mut(pc).expect("kept while its controls go");
+                match waiting.pop_front() {
+                    Some(next) => next,
+                    None => {
+                        all.remove(pc);
+                        return;
+                    }
+                }
+            };
+            let asked = ask(receiver, pc, "POST", "/control", &act, MOST_CONTROL, Instant::now() + CONTROL_FOR, &Breakable::default(), true);
+            let came = super::pcs::now_ms();
+            let (playing, taken) = match asked {
+                Asked::Answered(200, answer) => (answer.get("playing").and_then(|playing| super::pcs::checked_playing(playing, came)), answer.get("taken").and_then(Value::as_bool).unwrap_or(false)),
+                _ => (None, false),
+            };
+            if playing.is_none() {
+                crate::journal::note(format!("nearby: {} not controlled", &pc[..pc.len().min(8)]));
+            }
+            receiver.told.tell(Event::Controlled { job, pc: pc.to_string(), playing, taken });
+        }
+    }
+}
+
 // ---- Look ----
 
 /// The look asked last: a newer one breaks it off.
@@ -272,7 +359,7 @@ impl Looks {
         }
         let receiver = receiver.clone();
         std::thread::spawn(move || {
-            let asked = ask(&receiver, &pc, "POST", "/look", &json!({ "path": path, "side": side }), MOST_LOOK, Instant::now() + LOOK_FOR, &breakable);
+            let asked = ask(&receiver, &pc, "POST", "/look", &json!({ "path": path, "side": side }), MOST_LOOK, Instant::now() + LOOK_FOR, &breakable, false);
             if breakable.broken() {
                 return;
             }
@@ -441,7 +528,7 @@ fn fetched(receiver: &Receiver, fetch: &Fetch, job: u64, pc: &str, path: &Path) 
     // The listing (another listing of this PC's going there: asked again a moment after, as long as it is waited for).
     let until = Instant::now() + LISTED_FOR;
     let listing = loop {
-        match ask(receiver, pc, "POST", "/fetch/list", &json!({ "path": path }), MOST_LISTING, until, &fetch.breakable) {
+        match ask(receiver, pc, "POST", "/fetch/list", &json!({ "path": path }), MOST_LISTING, until, &fetch.breakable, false) {
             Asked::Answered(200, listing) => break listing,
             Asked::Answered(409, _) if Instant::now() + Duration::from_millis(500) < until => std::thread::sleep(Duration::from_millis(500)),
             Asked::Answered(status, answer) => return Err(refused_for(status, &answer)),

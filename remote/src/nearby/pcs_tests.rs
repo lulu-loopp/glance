@@ -798,3 +798,251 @@ fn a_disk_ask_of_a_paired_pc_tells_its_answer_or_why_not() {
     assert_eq!(read(5), Some(answer));
     assert!(!a.heard.events.lock().unwrap().iter().any(|event| matches!(event, Event::DiskRead { job: 4, .. } | Event::DiskUnread { job: 4, .. })));
 }
+
+/// What plays, as a test has it: how it is, the controls done (each taking `takes`, and showing only `shows` after it
+/// is done, as a program says it paused a little after it was asked).
+struct Stub {
+    heard: Mutex<pcs::Heard>,
+    done: Mutex<Vec<pcs::Control>>,
+    takes: Duration,
+    shows: Duration,
+    due: Mutex<Option<(Instant, pcs::Heard)>>,
+}
+
+impl Stub {
+    fn new(takes: Duration, shows: Duration) -> Arc<Stub> {
+        let heard = pcs::Heard { title: "Song".into(), artist: "Singer".into(), app: "Player".into(), playing: true, timeline: Some((30.0, 200.0)), seekable: true, players: 1, volume: Some(50), output: Some("Speakers".into()), ..pcs::Heard::default() };
+        Arc::new(Stub { heard: Mutex::new(heard), done: Mutex::default(), takes, shows, due: Mutex::default() })
+    }
+}
+
+impl pcs::Playback for Stub {
+    fn heard(&self) -> pcs::Heard {
+        let mut due = self.due.lock().unwrap();
+        if due.as_ref().is_some_and(|(at, _)| Instant::now() >= *at) {
+            *self.heard.lock().unwrap() = due.take().unwrap().1;
+        }
+        self.heard.lock().unwrap().clone()
+    }
+
+    fn act(&self, control: pcs::Control) -> bool {
+        std::thread::sleep(self.takes);
+        self.done.lock().unwrap().push(control);
+        let mut after = self.heard();
+        match control {
+            pcs::Control::Key(turned @ ("play" | "pause")) => after.playing = turned == "play",
+            pcs::Control::Key(_) => after.title = format!("{} after", after.title),
+            pcs::Control::Volume(level) => after.volume = Some(level),
+            pcs::Control::Muted(muted) => after.muted = muted,
+            pcs::Control::Seek(at) => after.timeline = after.timeline.map(|(_, length)| (at, length)),
+        }
+        *self.due.lock().unwrap() = Some((Instant::now() + self.shows, after));
+        true
+    }
+}
+
+/// Only a PC paired that may view this one and control it controls what plays here: each control as `/control`
+/// takes it, answered once what plays shows it (a pause shown a while after it was asked), with what plays then.
+#[test]
+fn what_plays_is_controlled_only_by_a_pc_that_may_view_and_control_it() {
+    let both = both("pcs-control", None, Kept::default());
+    let stub = Stub::new(Duration::ZERO, Duration::from_millis(300));
+    both.receiver.player.pretend(stub.clone());
+    let control = |body: &str| asked_as(&both, "POST", "/control", body.as_bytes(), true);
+    assert_eq!(control(r#"{"do":"pause"}"#), (403, json!({ "message": "not paired" })));
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    for (view, controls) in [(false, true), (true, false), (false, false)] {
+        {
+            let mut kept = both.kept.lock().unwrap();
+            kept.paired[0].view_me = view;
+            kept.paired[0].control_me = controls;
+        }
+        assert_eq!(control(r#"{"do":"pause"}"#), (403, json!({ "message": "not allowed" })), "{view} {controls}");
+    }
+    assert!(stub.done.lock().unwrap().is_empty());
+    {
+        let mut kept = both.kept.lock().unwrap();
+        kept.paired[0].view_me = true;
+        kept.paired[0].control_me = true;
+    }
+    for wrong in [r#"{"do":"stop"}"#, r#"{"do":"toggle"}"#, r#"{"volume":101}"#, r#"{"volume":-1}"#, r#"{"volume":40,"muted":true}"#, r#"{"seek":-1}"#, r#"{"seek":"10"}"#, r#"{}"#, r#"[]"#] {
+        assert_eq!(control(wrong).0, 400, "{wrong}");
+    }
+    // Paused: answered once it shows (not as it was asked).
+    let began = Instant::now();
+    let (status, answer) = control(r#"{"do":"pause"}"#);
+    assert_eq!((status, answer["taken"].as_bool(), answer["playing"]["playing"].as_bool(), answer["playing"]["control"].as_bool()), (200, Some(true), Some(false), Some(true)));
+    assert!(began.elapsed() >= Duration::from_millis(300), "{:?}", began.elapsed());
+    for (body, field, value) in [(r#"{"volume":40}"#, "volume", json!(40)), (r#"{"muted":true}"#, "muted", json!(true)), (r#"{"do":"next"}"#, "title", json!("Song after"))] {
+        let (status, answer) = control(body);
+        assert_eq!((status, &answer["playing"][field]), (200, &value), "{body}");
+    }
+    let (_, answer) = control(r#"{"seek":120.5}"#);
+    assert_eq!(answer["playing"]["timeline"], json!({ "at": 120.5, "length": 200.0, "rate": 1.0, "seekable": true }));
+    assert_eq!(*stub.done.lock().unwrap(), [pcs::Control::Key("pause"), pcs::Control::Volume(40), pcs::Control::Muted(true), pcs::Control::Key("next"), pcs::Control::Seek(120.5)]);
+}
+
+/// What plays told a PC viewing this one: texts cut, the switches as they are, the time it was read. The PC viewing
+/// takes only what it knows of it, each as it should be.
+#[test]
+fn what_plays_is_told_cut_and_checked_by_the_pc_viewing() {
+    let long = "長".repeat(300);
+    let heard = pcs::Heard { title: long.clone(), timeline: Some((10.0, 100.0)), volume: Some(30), ..pcs::Heard::default() };
+    let told = pcs::played(&heard, false);
+    assert_eq!((told["title"].as_str().map(|title| title.chars().count()), told["control"].as_bool(), told["volume"].as_u64()), (Some(pcs::MOST_PLAYING_TEXT), Some(false), Some(30)));
+    // Read 500 ms before it was told: here, 500 ms before it came, its own time kept as it was.
+    let mut odd = told.clone();
+    (odd["t"], odd["age_ms"]) = (json!(10_000), json!(500));
+    odd["extra"] = json!("x");
+    odd["title"] = json!(long);
+    let checked = pcs::checked_playing(&odd, 20_000).unwrap();
+    assert_eq!((checked["read"].as_u64(), checked["t"].as_u64(), checked.get("extra"), checked["title"].as_str().map(|title| title.chars().count())), (Some(10_000), Some(19_500), None, Some(pcs::MOST_PLAYING_TEXT)));
+    assert_eq!(checked["timeline"]["rate"].as_f64(), Some(1.0));
+    // A track not told as one should be: none, what plays kept. A position past the end: at its end. A volume past
+    // 100: none.
+    odd["timeline"] = json!({ "at": 5.0, "length": -1.0 });
+    odd["volume"] = json!(140);
+    let checked = pcs::checked_playing(&odd, 0).unwrap();
+    assert_eq!((&checked["timeline"], &checked["volume"]), (&Value::Null, &Value::Null));
+    odd["timeline"] = json!({ "at": 500.0, "length": 100.0 });
+    assert_eq!(pcs::checked_playing(&odd, 0).unwrap()["timeline"]["at"].as_f64(), Some(100.0));
+    odd["timeline"] = json!({ "at": 5.0, "length": 100.0, "rate": 2.0 });
+    assert_eq!(pcs::checked_playing(&odd, 0).unwrap()["timeline"]["rate"].as_f64(), Some(2.0));
+    // A zone past any there is: UTC. A time past what a clock shows: none.
+    odd["offset_min"] = json!(i64::MIN);
+    assert_eq!(pcs::checked_playing(&odd, 0).unwrap()["offset_min"].as_i64(), Some(0));
+    odd["t"] = json!(u64::MAX);
+    assert!(pcs::checked_playing(&odd, 0).is_none());
+    odd["t"] = json!("soon");
+    assert!(pcs::checked_playing(&odd, 0).is_none());
+}
+
+/// A PC viewing another is told what plays there with each of its answers.
+#[test]
+fn a_pc_viewing_another_is_told_what_plays_there() {
+    let (a, b) = paired_pair("view-playing");
+    let stub = Stub::new(Duration::ZERO, Duration::ZERO);
+    b.receiver.player.pretend(stub.clone());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let glance = glance_answering(&b, stop.clone());
+    let views = pcs::Views::default();
+    let pc = b.receiver.own.fingerprint.clone();
+    views.view(&a.receiver, std::slice::from_ref(&pc));
+    let first = told_that(&a.heard, |event| match event { Event::Playing { pc: of, playing } if *of == pc => Some(playing.clone()), _ => None }).expect("told what plays");
+    assert_eq!((first["title"].as_str(), first["control"].as_bool(), first["volume"].as_u64(), first["output"].as_str()), (Some("Song"), Some(true), Some(50), Some("Speakers")));
+    // Told as it changes, and again while it does not.
+    stub.heard.lock().unwrap().playing = false;
+    assert!(told_that(&a.heard, |event| matches!(event, Event::Playing { playing, .. } if playing["playing"] == false).then_some(())).is_some());
+    std::thread::sleep(Duration::from_millis(800));
+    let paused = a.heard.events.lock().unwrap().iter().filter(|event| matches!(event, Event::Playing { playing, .. } if playing["playing"] == false)).count();
+    assert!(paused >= 2, "{paused}");
+    // Its switch turned off: told it may not control it.
+    b.kept.lock().unwrap().paired[0].control_me = false;
+    assert!(told_that(&a.heard, |event| matches!(event, Event::Playing { playing, .. } if playing["control"] == false).then_some(())).is_some());
+    views.view(&a.receiver, &[]);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    glance.join().unwrap();
+}
+
+/// The controls of a paired PC go one at a time, in order: one waiting is replaced by a newer of its kind (the volume),
+/// told at once it was not done, a key never replaced. Each tells what plays after it.
+#[test]
+fn controls_of_a_paired_pc_go_one_at_a_time_a_newer_volume_replacing_one_waiting() {
+    let (a, b) = paired_pair("seek-control");
+    let stub = Stub::new(Duration::from_millis(300), Duration::ZERO);
+    b.receiver.player.pretend(stub.clone());
+    let controls = Arc::new(seek::Controls::default());
+    let pc = b.receiver.own.fingerprint.clone();
+    for (job, act) in [(1, json!({ "do": "pause" })), (2, json!({ "volume": 10 })), (3, json!({ "volume": 20 })), (4, json!({ "do": "next" })), (5, json!({ "seek": 100 })), (6, json!({ "do": "previous" })), (7, json!({ "seek": 10 }))] {
+        controls.control(&a.receiver, job, pc.clone(), act);
+    }
+    let controlled = |job: u64| told_that(&a.heard, |event| match event { Event::Controlled { job: told, playing, taken, .. } if *told == job => Some((playing.clone(), *taken)), _ => None });
+    assert_eq!(controlled(2), Some((None, false)), "replaced by the newer volume");
+    assert!(!a.heard.events.lock().unwrap().iter().any(|event| matches!(event, Event::Controlled { job: 5, playing: None, .. })), "kept: a key came between");
+    for job in [1, 3, 4, 5, 6, 7] {
+        let (playing, taken) = controlled(job).expect("answered");
+        assert!(taken && playing.is_some_and(|playing| playing["t"].as_u64().is_some()), "{job}");
+    }
+    // (A place in the track asked after another key is not moved before it.)
+    assert_eq!(*stub.done.lock().unwrap(), [pcs::Control::Key("pause"), pcs::Control::Volume(20), pcs::Control::Key("next"), pcs::Control::Seek(100.0), pcs::Control::Key("previous"), pcs::Control::Seek(10.0)]);
+    // One not reached: told it was not done.
+    controls.control(&a.receiver, 8, "EF".repeat(32), json!({ "do": "pause" }));
+    assert_eq!(controlled(8), Some((None, false)));
+}
+
+/// A control waits its turn for the one going before it, and is done only where its PC may still control this one as
+/// its turn comes. One that would wait too long is not done (busy).
+#[test]
+fn a_control_waiting_its_turn_is_not_done_once_its_pc_may_not_control() {
+    let both = both("pcs-control-turn", None, Kept::default());
+    let stub = Stub::new(Duration::from_millis(600), Duration::ZERO);
+    both.receiver.player.pretend(stub.clone());
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    let both = Arc::new(both);
+    let first = {
+        let both = both.clone();
+        std::thread::spawn(move || asked_as(&both, "POST", "/control", br#"{"do":"next"}"#, true).0)
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    let second = {
+        let both = both.clone();
+        std::thread::spawn(move || asked_as(&both, "POST", "/control", br#"{"do":"previous"}"#, true))
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    both.kept.lock().unwrap().paired[0].control_me = false;
+    assert_eq!(first.join().unwrap(), 200);
+    assert_eq!(second.join().unwrap(), (403, json!({ "message": "not allowed" })));
+    assert_eq!(*stub.done.lock().unwrap(), [pcs::Control::Key("next")]);
+    // One going for longer than a control waits: the next is busy.
+    both.kept.lock().unwrap().paired[0].control_me = true;
+    let slow = Stub::new(Duration::from_millis(2600), Duration::ZERO);
+    both.receiver.player.pretend(slow.clone());
+    let first = {
+        let both = both.clone();
+        std::thread::spawn(move || asked_as(&both, "POST", "/control", br#"{"do":"next"}"#, true).0)
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(asked_as(&both, "POST", "/control", br#"{"volume":5}"#, true), (503, json!({ "message": "busy" })));
+    assert_eq!(first.join().unwrap(), 200);
+    assert_eq!(*slow.done.lock().unwrap(), [pcs::Control::Key("next")]);
+}
+
+/// A place that passes on all that comes to it to `to`, and back: another address of the same PC.
+fn relaying(to: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let at = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for came in listener.incoming().flatten() {
+            let Ok(there) = TcpStream::connect(to) else { continue };
+            let (mut came_back, mut there_back) = (came.try_clone().unwrap(), there.try_clone().unwrap());
+            let (mut came, mut there) = (came, there);
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut came, &mut there);
+                let _ = there.shutdown(std::net::Shutdown::Write);
+            });
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut there_back, &mut came_back);
+                let _ = came_back.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    at
+}
+
+/// A control heard by a PC at one of its addresses, its answer lost, is not asked again at another (one press, one
+/// song skipped). What only reads is.
+#[test]
+fn a_control_heard_is_not_asked_again_at_another_address() {
+    let (a, b) = paired_pair("seek-once");
+    let stub = Stub::new(Duration::ZERO, Duration::ZERO);
+    b.receiver.player.pretend(stub.clone());
+    let b_at = SocketAddr::new(b.device.address, b.device.port);
+    a.kept.lock().unwrap().paired[0].addresses = vec![relaying(b_at), b_at];
+    let pc = b.receiver.own.fingerprint.clone();
+    // (Its answer longer than is taken: lost, once it was heard.)
+    let asked = |once: bool| seek::ask(&a.receiver, &pc, "POST", "/control", &json!({ "do": "next" }), 16, Instant::now() + Duration::from_secs(3), &send::Breakable::default(), once);
+    asked(true);
+    assert_eq!(stub.done.lock().unwrap().len(), 1);
+    asked(false);
+    assert_eq!(stub.done.lock().unwrap().len(), 3);
+}

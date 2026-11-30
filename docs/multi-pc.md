@@ -71,7 +71,7 @@ With no PC paired the bar is as it is now. With one or more:
 - A click on the name opens a list: each PC with its CPU and GPU load (from `hello`), a mark on the one shown, then
   管理设备 / Manage devices (the devices page).
 - While another PC is shown, the game mode and overlay buttons are hidden, and nothing in the panel acts on either PC
-  (see *Read-only while remote*).
+  (see *Read-only while remote*), but its media and volume controls (see *Step 4*).
 - The panel always opens on this PC. Each panel (one to an edge or a screen) shows a PC of its own.
 
 Only the monitor part switches. The workbench, music, AI and the other parts stay this PC's.
@@ -223,10 +223,11 @@ A sample is `Sample` as Glance serializes it (serde), not the agent interface's 
 While another PC is shown, the panel draws that PC's readings and does nothing on either PC:
 
 - The game mode and overlay buttons are hidden.
-- What a lane does when pressed (ending a program, the media and volume controls, the microphone's mute, a drive
-  opened in File Explorer, the devices' and WSL's and Docker's actions) does nothing, and is drawn without its
-  hover. What only this PC can say (what plays, the volume, the AI tools, the station) is not drawn in the remote
-  page: those lanes are left out.
+- What a lane does when pressed (ending a program, the microphone's mute, a drive opened in File Explorer, the
+  devices' and WSL's and Docker's actions) does nothing, and is drawn without its hover. What only this PC can say
+  (the AI tools, the station) is not drawn in the remote page: those lanes are left out.
+- Since step 4, the time module is drawn of the PC shown, and its media and volume controls act on that PC where it
+  lets this one control them (see *Step 4*).
 
 ## Copy
 
@@ -636,3 +637,89 @@ again before it answers, `viewed` noted), answered by Glance (asked by the helpe
   told in the foot, the picker's list and turning back to 本机 as a PC is removed.
 - Live, 270KP and the VM: each views the other's drives, enters folders, filters and lights, sees `AppData` as one
   block, fetches a file, a PC unplugged (told), `view_me` off (told).
+
+# Step 4: another PC's time module, its playing and sound controlled
+
+Asked by the owner on 2026-11-30: a PC's panel shows another PC's 时间 module too, and its play, pause, previous,
+next, the track's position, the volume and mute act on that PC ("my other PC plays music: I want to skip a song or
+turn it down from here"). The panel is no longer read-only: these alone act on the PC shown, as that PC lets this one.
+
+## What it does
+
+- The remote page shows the 时间 module where this PC's choices show it (its items as this PC's switches say),
+  drawn from the PC shown: its clock (in its own time zone), what plays there and how far in, its volume and its
+  output's name. Its lyrics are not shown (they are this PC's to look up), nor anything else that is this PC's own
+  (the AI tools, the station, the workbench).
+- Previous, play/pause, next, the next player (where several play), the volume's slider and wheel, mute, and the
+  track's slider act on the PC shown, as they do here: what is pressed shows at once, and what that PC then says
+  stands. The output's name opens nothing (this PC's sound page is this PC's).
+- A PC that does not let this one control it: its time module is shown, and its controls take no press and draw no
+  hover (as the rest of a remote page).
+- The devices page: a PC paired gets a third switch, 可以控制播放和音量 / Can control playback and volume, under
+  可以查看本机, on by default (pairing already compares digits on both PCs). It acts only while viewing is on, and
+  is drawn dimmed and does nothing while viewing is off. The row's summary adds 可控制播放 where it is on and viewing
+  is on.
+
+## The channel (step 4)
+
+The helper of the PC shown reads what plays and its sound itself (as it does for a phone), and does what is asked
+of them itself: Glance on that PC is not asked (it may run elevated, or be busy, or not run).
+
+- `Paired` gets `control_me` (default true), set by `paired <fingerprint> control on|off` as `view` is. (Multi-PC
+  ships first in 0.5: no pairing made under the read-only contract exists outside tests, so none is given control
+  it was not given at pairing.)
+- `GET /panel` and `GET /panel/next` answers carry `"playing"`: `{ "t", "age_ms", "title", "artist", "album",
+  "app", "playing", "timeline": { "at", "length", "rate", "seekable" } | null, "players", "volume" | null, "muted",
+  "output" | null, "offset_min", "control" }`, read as the helper answers (after `next`'s wait: a reading serves
+  the answers asked within 300 ms): `t` when it read them, its own clock (ms since 1970), `age_ms` how long before
+  the answer that was, `rate` how fast the track plays, `players` how many programs tell Windows what they play,
+  `output` the default output's name, `offset_min` its time zone's offset from UTC now (minutes), `control`
+  whether it lets the asker control it (`view_me && control_me`). Texts at most 256 characters (cut).
+- `POST /control` `{ "do": "play" | "pause" | "previous" | "next" | "player" }` | `{ "volume": 0..=100 }` |
+  `{ "muted": bool }` | `{ "seek": seconds }` (0 to a day), exactly one: for a PC paired with `view_me` and
+  `control_me` (else 403 `not allowed`), anything else 400. One control at a time on that PC: one waits its turn
+  2 s at most (then 503 `busy`: its asker no longer waits by then), and its switches are looked at again as its
+  turn comes (turned off meanwhile, 403: nothing is done). Done as a phone's asks are (`media::ask`, `set_volume`,
+  `media::seek`, `follow_next`, and a media key pressed in night mode puts the screens out again, as for a phone).
+  `play` and `pause` turn what plays where it is not already so (two PCs pausing it at once leave it paused). Then
+  what plays is read again till it shows what was asked (played or paused as asked, another track or player or
+  back to the start, the volume or mute as asked, the track near where it was moved), up to 1 s, and answered
+  `{ "taken", "playing": … }` (`taken` false: nothing playing took it).
+- The PC viewing: Glance tells its helper `control { job, pc, act }` (the act as the body above). The helper keeps
+  one control going to each PC at a time, 3 s at most. The last one waiting is replaced by a newer of the same kind
+  (the volume, the position: a slider dragged): nothing is done in another order than asked (a position asked
+  after a key waits after it). At most 8 wait (more refused). Each is answered to Glance `controlled { job, pc,
+  playing | null, taken }` (null: failed, replaced or refused). Glance gone, the controls waiting are dropped, each
+  answered null.
+- What plays is told to Glance as `playing { pc, playing }` where it changed (but for when it was read), checked
+  (each field as it should be, texts cut), with `read` (that PC's clock, as told) and `t` (this PC's clock: when the
+  answer came, less `age_ms`).
+- Glance keeps each machine's `playing` as told (the newest by `read`: that PC's own clock orders what it read, so
+  an answer that crossed a control on the way, read before it, does not undo the control's; a viewing begun anew
+  takes what comes first whatever its time), and the controls it asked that are not answered, each given 8 s. While
+  any goes, what was pressed shows (the volume, played or paused where it was then, muted, the position), over what
+  is told meanwhile, and once none goes, what was told last stands, whichever told it.
+- How far in it is: from `timeline.at`, moved on by the time since `t` at its rate while it plays, at most its
+  length. The clock: `read` moved on by the time since `t`, shown in `offset_min`'s zone.
+- Its controls act only while its readings are current (not on what was last heard of it, dimmed).
+
+## Copy (step 4)
+
+| Where | 中文 | English |
+| --- | --- | --- |
+| PC row switch | 可以控制播放和音量 | Can control playback and volume |
+| PC row switch hint | 关闭后，它只能查看本机的播放和音量 | When off, it can only see what's playing on this PC and its volume |
+| View switch hint (amended) | 它可以查看本机的监控读数、搜索和取回文件、查看磁盘 | It can view this PC's readings, search and fetch its files and look at its drives |
+| PC row summary | 可控制播放 | Can control playback |
+
+## Tests (step 4)
+
+- The helper: `/control`'s checks (each act, out of range, not allowed with either switch off, not paired), a
+  control answered once what plays shows it, one waiting its turn not done once its switch is turned off, busy
+  past its wait, the answers' `playing` (`control` as the switches say, texts cut), the viewing's `playing` told
+  where it changed, the controls' queue (one at a time, the last waiting volume replaced by a newer, a position
+  after a key kept after it, each answered).
+- Glance: the remote time lane drawn from the machine's `playing` (its clock in its zone, what plays, the output,
+  no lines, none till it is known), the presses on a remote page kept where it lets this one control it and not
+  where it does not (never the outputs), what is pressed shown at once and not undone by an older telling or an
+  older control's answer, the position moved on at its rate while it plays.

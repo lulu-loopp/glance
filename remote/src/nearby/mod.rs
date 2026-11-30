@@ -228,6 +228,13 @@ pub enum Event {
     /// A disk ask that was not answered, and why (`not_reached`, `late`, `refused`, `not_running`, `elevated`,
     /// `too_large`).
     DiskUnread { job: u64, pc: String, why: String },
+    /// What plays on a PC viewed and how loud (see `pcs::played`), as each answer of its viewing says (see
+    /// `pcs::checked_playing`).
+    Playing { pc: String, playing: Value },
+    /// Control `job` of a PC viewed (`link::Command::Control`) answered: what plays there after it (its time as this
+    /// PC's clock has it), and whether it took it; none, where it was not answered (not reached, refused, replaced by
+    /// a newer of its kind, or too many waiting).
+    Controlled { job: u64, pc: String, playing: Option<Value>, taken: bool },
 }
 
 /// How a device asked to be added by its address went (see `run::Running::add`).
@@ -307,15 +314,17 @@ pub struct Unpaired {
 }
 
 /// A Glance PC paired with this one, both confirming the same digits (see `pair`): known by the certificate it
-/// presented as it paired, called as it last said, whether it may view this PC (`view_me`) and whether what it sends is
-/// taken without asking (`files`, while receiving is on), since when it is paired and when it last viewed this PC
-/// (seconds since 1970, none: 0), and where it was last reached, the address that last answered first.
+/// presented as it paired, called as it last said, whether it may view this PC (`view_me`), whether it may control
+/// what plays here and the volume while it may view it (`control_me`), and whether what it sends is taken without
+/// asking (`files`, while receiving is on), since when it is paired and when it last viewed this PC (seconds since
+/// 1970, none: 0), and where it was last reached, the address that last answered first.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Paired {
     pub fingerprint: String,
     pub alias: String,
     pub view_me: bool,
+    pub control_me: bool,
     pub files: bool,
     pub since: u64,
     pub viewed: u64,
@@ -324,7 +333,14 @@ pub struct Paired {
 
 impl Default for Paired {
     fn default() -> Self {
-        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new() }
+        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, control_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new() }
+    }
+}
+
+impl Paired {
+    /// Whether it may control what plays here and the volume: it may view this PC, and control it.
+    pub fn controls_me(&self) -> bool {
+        self.view_me && self.control_me
     }
 }
 
@@ -595,6 +611,8 @@ pub struct Receiver {
     pub pairings: pair::Pairings,
     /// This PC's readings while a paired PC views it (see `pcs`).
     pub mirror: pcs::Mirror,
+    /// What plays on this PC and how loud, read and controlled for a paired PC viewing it (see `pcs`).
+    pub player: pcs::Player,
     /// The paired PCs whose folder to fetch is being listed (one at a time for each).
     pub listings: pcs::Listings,
     /// The room the receiving and the fetches going take on the inbox's drive.
@@ -691,7 +709,7 @@ impl Receiver {
                 }
             }
         }
-        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), listings: pcs::Listings::default(), room: Room::default() })
+        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), player: pcs::Player::default(), listings: pcs::Listings::default(), room: Room::default() })
     }
 
     /// Serves what comes to `listener`, a thread to each, for as long as it listens.

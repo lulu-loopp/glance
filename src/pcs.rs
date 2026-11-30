@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::panel::History;
 
 pub mod disk;
+pub mod playback;
 pub mod seek;
 pub mod served;
 use crate::reading::{Sample, StaticInfo};
@@ -70,14 +71,16 @@ impl Pairing {
 }
 
 /// A Glance PC paired with this one, as the helper keeps it: its certificate's fingerprint, what it calls itself,
-/// whether it may view this PC and whether its files are taken without asking, since when it is paired and when it
-/// last viewed this PC (seconds since 1970, none: 0), where it was last reached (the address that last answered first).
+/// whether it may view this PC, whether it may control what plays here and the volume (while it may view it), and
+/// whether its files are taken without asking, since when it is paired and when it last viewed this PC (seconds since
+/// 1970, none: 0), where it was last reached (the address that last answered first).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Paired {
     pub fingerprint: String,
     pub alias: String,
     pub view_me: bool,
+    pub control_me: bool,
     pub files: bool,
     pub since: u64,
     pub viewed: u64,
@@ -86,7 +89,7 @@ pub struct Paired {
 
 impl Default for Paired {
     fn default() -> Self {
-        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new() }
+        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, control_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new() }
     }
 }
 
@@ -321,8 +324,8 @@ pub struct Hello {
 }
 
 /// A paired PC as this PC knows it: its hardware and interval (once it told them), its samples of the longest chart
-/// span (this PC's clock), what they have shown, how viewing it goes and when its last sample came, and how it last
-/// answered its hello.
+/// span (this PC's clock), what they have shown, how viewing it goes and when its last sample came, how it last
+/// answered its hello, and what plays there (see `playback`).
 #[derive(Default)]
 pub struct Machine {
     pub info: Option<Arc<StaticInfo>>,
@@ -332,6 +335,7 @@ pub struct Machine {
     pub viewing: Viewing,
     pub came: Option<Instant>,
     pub hello: Option<Hello>,
+    pub playback: playback::Playback,
 }
 
 impl Machine {
@@ -485,7 +489,10 @@ pub fn show(panel: usize, pc: Option<&str>) {
     // (Viewed anew: reached afresh, its samples kept. One another panel views already goes on as it is: the helper
     // views it already, and says nothing anew of it.)
     if let Some(pc) = pc.filter(|_| !viewed_already) {
-        changing(pc, |machine| machine.viewing = Viewing::Reaching);
+        changing(pc, |machine| {
+            machine.viewing = Viewing::Reaching;
+            machine.playback.viewed_anew();
+        });
     }
     tell_viewed();
 }

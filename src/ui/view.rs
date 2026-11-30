@@ -1066,13 +1066,37 @@ pub struct Pcs {
     /// How lit another PC's readings are drawn: 1 current, `render::DIMMED` not (see `PcStatus::dim`), between as
     /// they fade from one to the other.
     pub lit: f32,
+    /// What plays on another PC shown, as its time's lane shows it, once it is known (see `pcs::playback`).
+    pub playing: Option<PlayedThere>,
 }
 
 // (How lit its readings are is not drawn in them: they are drawn as they are, and shown through a layer as lit.)
 impl std::hash::Hash for Pcs {
     fn hash<H: std::hash::Hasher>(&self, key: &mut H) {
-        let Pcs { dots, shown, status, tall, lit: _ } = self;
-        (dots, shown, status, tall).hash(key);
+        let Pcs { dots, shown, status, tall, lit: _, playing } = self;
+        (dots, shown, status, tall, playing).hash(key);
+    }
+}
+
+/// What plays on another PC as its time's lane shows it at a moment: as this PC's is (`now`: its track at whole
+/// seconds, no lines), the time on its clock (ms since 1970, to the minute) and its time zone (minutes from UTC), the
+/// output's name, and whether its controls act on it (it lets this PC control it, and its readings are current).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayedThere {
+    pub now: crate::playing::Now,
+    pub clock: u64,
+    pub offset_min: i32,
+    pub output: Option<String>,
+    pub control: bool,
+}
+
+impl std::hash::Hash for PlayedThere {
+    fn hash<H: std::hash::Hasher>(&self, key: &mut H) {
+        let PlayedThere { now, clock, offset_min, output, control } = self;
+        let crate::playing::Now { title, artist, album, app, playing, volume, muted, timeline, players, sung: _ } = now;
+        let timeline = timeline.map(|timeline| (timeline.at as u32, timeline.length as u32, timeline.seekable));
+        (title, artist, album, app, playing, volume, muted, timeline, players).hash(key);
+        (clock, offset_min, output, control).hash(key);
     }
 }
 
@@ -1137,9 +1161,10 @@ impl Pcs {
     }
 }
 
-/// The lanes a panel showing another PC shows of it, of those its choices show: its readings alone. (What plays, the
-/// time, the AI tools, the workbench's, the game's (its mode is this PC's) are this PC's own: not shown of another.)
-pub const REMOTE_LANES: [&str; 12] = ["cpu", "memory", "network", "disk", "processes", "storage", "board", "battery", "docker", "devices", "wsl", "system"];
+/// The lanes a panel showing another PC shows of it, of those its choices show: its readings, and its time with what
+/// plays there once that is known (see `Pcs::playing`). (Music's own lane, the AI tools, the workbench's, the game's
+/// (its mode is this PC's) are this PC's own: not shown of another.)
+pub const REMOTE_LANES: [&str; 13] = ["cpu", "memory", "network", "disk", "processes", "storage", "board", "battery", "docker", "devices", "wsl", "system", "time"];
 
 /// The lane of a PC's page (see `PcStatus::page`).
 pub const PC_LANE: &str = "pc";
@@ -1149,7 +1174,7 @@ pub const PC_LANE: &str = "pc";
 pub fn shown_ids(scene: &Scene) -> Vec<String> {
     match scene.pcs.filter(|pcs| pcs.remote()) {
         Some(pcs) if pcs.status.page() => vec![PC_LANE.to_string()],
-        Some(_) => lane_ids(scene.prefs).into_iter().filter(|id| REMOTE_LANES.contains(&id.as_str()) || id.starts_with("gpu:")).collect(),
+        Some(pcs) => lane_ids(scene.prefs).into_iter().filter(|id| (REMOTE_LANES.contains(&id.as_str()) && (id != "time" || pcs.playing.is_some())) || id.starts_with("gpu:")).collect(),
         None => lane_ids(scene.prefs),
     }
 }
@@ -4701,19 +4726,27 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
         // With it, what else is the PC's own to set at a glance: how loud the sound is, and what plays (as last
         // looked at: see `playing`).
         "time" => {
-            let now = text::Local::at(s.t);
+            // (Another PC's: its own clock where it is, what plays there; see `Pcs::playing`.)
+            let there = scene.pcs.filter(|pcs| pcs.remote()).and_then(|pcs| pcs.playing.as_ref());
+            let now = there.map_or_else(|| text::Local::at(s.t), |there| text::Local::at_offset(there.clock, there.offset_min));
             let (figure, unit) = now.time(text::twelve_hours(), lang);
             let mut blocks = vec![Block::Dated { title: lang.pick("时间", "Time").into(), dates: now.dates(lang, super::prefs::lunar(&scene.prefs.modules, lang)) }, Block::Readout { figure, unit, hot: false, plot: None }];
             // Each of what plays as the panel was laid out for it (see `Seen::note_playing`): not there yet, nothing
             // (drawn as it came, it was drawn over the lane under, the panel laid out before it was known); there and
             // gone a while, its room kept, as a reading's is.
             let seen = scene.seen;
-            let heard = crate::playing::now();
+            let heard = match there {
+                Some(there) => Some(there.now.clone()),
+                None => crate::playing::now(),
+            };
             if on("sound") && seen.sound {
                 #[cfg(windows)]
-                let (output, open) = (crate::audio::output().map(|output| output.name), scene.sound_open);
+                let (output, open) = match there {
+                    Some(there) => (there.output.clone(), false),
+                    None => (crate::audio::output().map(|output| output.name), scene.sound_open),
+                };
                 #[cfg(not(windows))]
-                let (output, open) = (None, false);
+                let (output, open) = (there.and_then(|there| there.output.clone()), false);
                 blocks.push(match heard.as_ref().and_then(|heard| heard.volume.map(|level| (level, heard.muted))) {
                     Some((level, muted)) => Block::Sound { level, muted, output, open },
                     None => Block::Room(Block::Sound { level: 0, muted: false, output: None, open: false }.height()),
@@ -4734,7 +4767,8 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
                 }
             }
             // The music's line, while what plays is it (a video playing meanwhile has none); none where none were found.
-            if on("lyrics") && seen.lyric {
+            // (Another PC's lines are not shown: its music is not followed here.)
+            if on("lyrics") && seen.lyric && there.is_none() {
                 let heard = playing_music();
                 blocks.push(match sung_now(heard.as_ref(), lang, prefs.shows("lyrics", "translation")).filter(|_| heard.is_some()) {
                     Some((line, under, said)) => Block::Lyric { line, under, said, glide: glide_of(heard.as_ref()) },
@@ -13362,6 +13396,38 @@ seven".into()));
         }
     }
 
+    /// Another PC's time, once what plays there is known: its clock where it is (its own time zone), what plays there
+    /// and how loud, on its output, its controls pressed where it lets this PC control them. No lines of its music.
+    #[test]
+    fn another_pcs_time_shows_its_clock_and_what_plays_there() {
+        let _pretending = crate::pretending();
+        let theme = Theme::new(Skin::Fluent, false);
+        let ids = ["cpu", "time", "system"].map(String::from);
+        let (info, mut prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &ids));
+        prefs.modules.iter_mut().for_each(|entry| entry.on = true);
+        let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
+        let mut seen = Seen::of(history);
+        seen.note_playing((true, true, true, false));
+        let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
+        // (03:04 UTC on 2026-11-30: 12:04 where it is, nine hours east.)
+        let now = crate::playing::Now { title: "Song".into(), artist: "Singer".into(), app: "Player".into(), playing: true, volume: Some(30), timeline: Some(crate::playing::Timeline { at: 61.0, length: 200.0, seekable: true }), players: 2, ..Default::default() };
+        let there = |control| PlayedThere { now: now.clone(), clock: 1_796_007_840_000, offset_min: 540, output: Some("Headphones".into()), control };
+        let pcs = |playing| Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, lit: 1.0, playing };
+        let shown = |pcs: &Pcs| {
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(pcs) };
+            (shown_ids(&scene), lane(&scene, "time", Detail::Full).unwrap_or_default())
+        };
+        // (Not known yet: no time lane.)
+        assert_eq!(shown(&pcs(None)).0, ["cpu", "system"]);
+        let (ids, blocks) = shown(&pcs(Some(there(true))));
+        assert_eq!(ids, ["cpu", "time", "system"]);
+        assert!(blocks.iter().any(|block| matches!(block, Block::Readout { figure, .. } if figure == "12:04")));
+        assert!(blocks.iter().any(|block| matches!(block, Block::Sound { level: 30, output: Some(output), .. } if output == "Headphones")));
+        assert!(blocks.iter().any(|block| matches!(block, Block::Playing { title, players: 2, .. } if title == "Song")));
+        assert!(blocks.iter().any(|block| matches!(block, Block::Progress { at: 61, length: 200, seekable: true })));
+        assert!(!blocks.iter().any(|block| matches!(block, Block::Lyric { .. })));
+    }
+
     /// The station's head's menu button, on each page, found first by a press on it (a menu opens), in every skin.
     #[test]
     fn the_station_s_menu_button_is_found_first() {
@@ -13398,7 +13464,7 @@ seven".into()));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
         let dot = |name: &str, reached| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached };
-        let pcs = |shown, status| Pcs { dots: vec![dot("HERE", true), dot("LAB", false), dot("STUDY", true)], shown, status, tall: 240, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 } };
+        let pcs = |shown, status| Pcs { dots: vec![dot("HERE", true), dot("LAB", false), dot("STUDY", true)], shown, status, tall: 240, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None };
         let (here, there, page) = (pcs(0, PcStatus::Here), pcs(2, PcStatus::Current), pcs(1, PcStatus::Unreached));
         let scene = |pcs: Option<&Pcs>| -> Vec<(Vec<String>, Vec<Hit>)> {
             let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs };

@@ -222,6 +222,28 @@ impl Local {
         Local { year: local.tm_year + 1900, hour: local.tm_hour as u32, minute: local.tm_min as u32, month: local.tm_mon as u32 + 1, day: local.tm_mday as u32, weekday: local.tm_wday as u32 }
     }
 
+    /// The moment `t` (milliseconds since the Unix epoch) where the time is `offset_min` minutes from UTC (east
+    /// positive): another PC's, as it says its time zone is now.
+    #[cfg(windows)]
+    pub fn at_offset(t: u64, offset_min: i32) -> Local {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::System::Time::FileTimeToSystemTime;
+        let there = t.saturating_add_signed(i64::from(offset_min) * 60_000);
+        let ticks = (there + 11_644_473_600_000) * 10_000;
+        let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let mut time = SYSTEMTIME::default();
+        let _ = unsafe { FileTimeToSystemTime(&file, &mut time) };
+        Local { year: i32::from(time.wYear), hour: time.wHour as u32, minute: time.wMinute as u32, month: time.wMonth as u32, day: time.wDay as u32, weekday: time.wDayOfWeek as u32 }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn at_offset(t: u64, offset_min: i32) -> Local {
+        let seconds = (t.saturating_add_signed(i64::from(offset_min) * 60_000) / 1000) as libc::time_t;
+        let mut time: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::gmtime_r(&seconds, &mut time) };
+        Local { year: time.tm_year + 1900, hour: time.tm_hour as u32, minute: time.tm_min as u32, month: time.tm_mon as u32 + 1, day: time.tm_mday as u32, weekday: time.tm_wday as u32 }
+    }
+
     /// Hours and minutes: of a 24-hour clock ("15:05"), or of one of
     /// `twelve`, with which half of the day after them ("3:05", "PM").
     pub fn time(self, twelve: bool, lang: Lang) -> (String, &'static str) {

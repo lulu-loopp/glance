@@ -1529,10 +1529,12 @@ enum Known {
     Pc(String),
 }
 
-/// What a paired PC's switch turns: whether it may view this PC, and whether its files are taken without asking.
+/// What a paired PC's switch turns: whether it may view this PC, whether it may control what plays here and the volume
+/// (while it may view it), and whether its files are taken without asking.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum PcMay {
     View,
+    Control,
     Files,
 }
 
@@ -3636,6 +3638,7 @@ impl Ui {
             rows.push(Row::Device(Known::Pc(pc.fingerprint.clone())));
             if self.opened(&pc_card(&pc.fingerprint)) > 0.0 {
                 rows.push(Row::PcMay(pc.fingerprint.clone(), PcMay::View));
+                rows.push(Row::PcMay(pc.fingerprint.clone(), PcMay::Control));
                 rows.push(Row::PcMay(pc.fingerprint.clone(), PcMay::Files));
                 rows.push(Row::PcRemove(pc.fingerprint.clone()));
             }
@@ -3687,8 +3690,9 @@ impl Ui {
         match may {
             PcMay::View => (
                 pick(lang, "可以查看本机", "Can view this PC"),
-                pick(lang, "它可以查看本机的监控读数、搜索和取回文件、查看磁盘，不能更改", "It can view this PC's readings, search and fetch its files and look at its drives, but can't change anything"),
+                pick(lang, "它可以查看本机的监控读数、搜索和取回文件、查看磁盘", "It can view this PC's readings, search and fetch its files and look at its drives"),
             ),
+            PcMay::Control => (pick(lang, "可以控制播放和音量", "Can control playback and volume"), pick(lang, "关闭后，它只能查看本机的播放和音量", "When off, it can only see what's playing on this PC and its volume")),
             PcMay::Files => (pick(lang, "直接接收文件", "Accept files automatically"), pick(lang, "关闭后，这台电脑发来的文件每次询问", "When off, you are asked each time this PC sends files")),
         }
     }
@@ -4583,6 +4587,9 @@ impl Ui {
                 let mut said = vec![pick(lang, "Glance 电脑", "Glance PC")];
                 if pc.view_me {
                     said.push(pick(lang, "可查看本机", "Can view this PC"));
+                }
+                if pc.view_me && pc.control_me {
+                    said.push(pick(lang, "可控制播放", "Can control playback"));
                 }
                 if pc.files {
                     said.push(pick(lang, "直接接收文件", "Accepts files automatically"));
@@ -6649,6 +6656,12 @@ You can disconnect here at any time, and the original status line command will b
                         pc.view_me ^= true;
                         ("view", pc.view_me)
                     }
+                    // (Not while it may not view this PC: dimmed then, see `paint`.)
+                    PcMay::Control if !pc.view_me => return,
+                    PcMay::Control => {
+                        pc.control_me ^= true;
+                        ("control", pc.control_me)
+                    }
                     PcMay::Files => {
                         pc.files ^= true;
                         ("files", pc.files)
@@ -8058,15 +8071,19 @@ You can disconnect here at any time, and the original status line command will b
                     let (name, word) = self.pc_may_words(may);
                     let on = self.paired_pc(&fingerprint).is_some_and(|pc| match may {
                         PcMay::View => pc.view_me,
+                        PcMay::Control => pc.control_me,
                         PcMay::Files => pc.files,
                     });
+                    // (Control dimmed and still while it may not view this PC: it controls nothing then.)
+                    let enabled = may != PcMay::Control || self.paired_pc(&fingerprint).is_some_and(|pc| pc.view_me);
                     let switch_left = left + width - ROW_SIDE - 40.0;
                     let cy = y + row_height / 2.0;
-                    field_label(frame, palette, name, Some(word), label, hint, left + ITEM_INSET, cy, switch_left - 16.0 - left - ITEM_INSET);
+                    let colors = if enabled { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
+                    field_label_in(frame, colors, name, Some(word), label, hint, left + ITEM_INSET, cy, switch_left - 16.0 - left - ITEM_INSET);
                     let target = Target::PcMay(fingerprint.clone(), may);
                     let pressed = self.pressed == Some(target.clone());
-                    self.toggle(frame, palette, format!("pc:{fingerprint}:{may:?}"), on, true, switch_left, cy, now, pressed);
-                    if usable {
+                    self.toggle(frame, palette, format!("pc:{fingerprint}:{may:?}"), on, enabled, switch_left, cy, now, pressed);
+                    if usable && enabled {
                         self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                     }
                 }

@@ -53,7 +53,7 @@ const MOST_TYPED: usize = 1000;
 const MOST_KINDS: usize = 64;
 const MOST_SIDE: u64 = 1600;
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
@@ -150,18 +150,18 @@ impl Mirror {
     }
 
     /// The first answer (see `panel`): the generation's, as it is now.
-    fn panel(&self, generation: u64) -> Option<String> {
+    fn panel(&self, generation: u64) -> Option<Value> {
         let kept = self.kept.lock().unwrap();
         if !kept.watched || kept.generation != generation {
             return None;
         }
         let samples: Vec<&Value> = kept.samples.iter().map(|(_, _, sample)| sample).collect();
-        Some(json!({ "generation": generation, "revision": kept.revision, "next": kept.next, "now": now_ms(), "info": kept.info, "interval_ms": kept.interval_ms, "samples": samples }).to_string())
+        Some(json!({ "generation": generation, "revision": kept.revision, "next": kept.next, "now": now_ms(), "info": kept.info, "interval_ms": kept.interval_ms, "samples": samples }))
     }
 
     /// The samples of `generation` from cursor `from` on, waited for up to `NEXT_WAITS` (none came: none): none at all
     /// where the generation is over (another, or none, now).
-    fn next(&self, generation: u64, from: u64) -> Option<String> {
+    fn next(&self, generation: u64, from: u64) -> Option<Value> {
         let mut kept = self.kept.lock().unwrap();
         kept.asked = Some(Instant::now());
         let (kept, _) = self.came.wait_timeout_while(kept, NEXT_WAITS, |kept| kept.watched && kept.generation == generation && kept.next <= from).unwrap();
@@ -169,7 +169,7 @@ impl Mirror {
             return None;
         }
         let samples: Vec<&Value> = kept.samples.iter().filter(|(cursor, _, _)| *cursor >= from).map(|(_, _, sample)| sample).collect();
-        Some(json!({ "revision": kept.revision, "next": kept.next, "now": now_ms(), "samples": samples }).to_string())
+        Some(json!({ "revision": kept.revision, "next": kept.next, "now": now_ms(), "samples": samples }))
     }
 
     /// No request for `UNWATCHED_AFTER`: let go of, Glance told (looked at now and then).
@@ -207,6 +207,254 @@ impl Mirror {
         let kept = self.kept.lock().unwrap();
         (kept.samples.front().map_or(0, |(_, t, _)| *t), kept.last_time().unwrap_or_default(), kept.next)
     }
+}
+
+// ---- The PC viewed: what plays, read and controlled ----
+
+/// How long what plays, as read, serves the answers asked meanwhile (several PCs viewing, each asking every interval).
+const HEARD_SERVES: Duration = Duration::from_millis(300);
+/// How long a control waits for its turn (one going before it), at most: then it is not done (its PC no longer waits
+/// for it by the time it would be).
+const CONTROL_WAITS: Duration = Duration::from_secs(2);
+/// How long a control's effect is waited for, and how often what plays is read meanwhile.
+const CONTROL_SETTLES: Duration = Duration::from_secs(1);
+const CONTROL_LOOKS: Duration = Duration::from_millis(50);
+/// The most characters a text of what plays is told with.
+pub const MOST_PLAYING_TEXT: usize = 256;
+/// The latest time what plays may be told read at (ms since 1970: the last of the year 9999, as far as Windows' dates
+/// go).
+const MOST_TIME: u64 = 253_402_300_799_999;
+/// The farthest into a track a control may move it (seconds: a day).
+const MOST_SEEK: f64 = 86_400.0;
+
+/// What plays on this PC and how loud, as the helper reads it: its title, artist, album and program (each empty where
+/// it is not said; all, with nothing playing), whether it plays, how far into its track it is and how long that is
+/// (seconds) and how fast it plays (1: as recorded), whether its program lets it be moved along it, how many programs
+/// tell Windows what they play, how loud the sound is (0 to 100, where it could be read) and whether it is muted, the
+/// output's name, and when it was read (ms since 1970, this PC's clock).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heard {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub app: String,
+    pub playing: bool,
+    pub timeline: Option<(f64, f64)>,
+    pub rate: f64,
+    pub seekable: bool,
+    pub players: u64,
+    pub volume: Option<u8>,
+    pub muted: bool,
+    pub output: Option<String>,
+    pub read: u64,
+}
+
+impl Default for Heard {
+    fn default() -> Heard {
+        Heard { title: String::new(), artist: String::new(), album: String::new(), app: String::new(), playing: false, timeline: None, rate: 1.0, seekable: false, players: 0, volume: None, muted: false, output: None, read: now_ms() }
+    }
+}
+
+/// A control asked of this PC (see `control_asked`): a key (`play`, `pause`: what plays turned so, where it is not
+/// already, `previous`, `next`, `player`: the next of the programs that tell Windows what they play), the volume,
+/// mute, or a place in the track (seconds). Each done to what plays as it is done.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Control {
+    Key(&'static str),
+    Volume(u8),
+    Muted(bool),
+    Seek(f64),
+}
+
+/// What plays read, and a control done (whether it was taken).
+pub trait Playback: Send + Sync {
+    fn heard(&self) -> Heard;
+    fn act(&self, control: Control) -> bool;
+}
+
+/// This PC's own: what Windows says plays and how loud, and its controls, as a phone's are done.
+struct Windows;
+
+impl Playback for Windows {
+    fn heard(&self) -> Heard {
+        let playing = crate::media::playing();
+        let (volume, muted) = crate::actions::volume().map_or((None, false), |(level, muted)| (Some(level), muted));
+        let output = crate::actions::output_name();
+        let players = crate::media::players().len() as u64;
+        match playing {
+            Some(playing) => Heard { title: playing.title, artist: playing.artist, album: playing.album, app: playing.app, playing: playing.playing, timeline: playing.timeline, rate: playing.rate, seekable: playing.seekable, players, volume, muted, output, read: now_ms() },
+            None => Heard { players, volume, muted, output, ..Heard::default() },
+        }
+    }
+
+    fn act(&self, control: Control) -> bool {
+        // (A key pressed for want of a program taking it, see `media::Asked::Pressed`: as a phone's, night kept.)
+        let asked = |key: &str| match crate::media::ask(key) {
+            crate::media::Asked::Taken => true,
+            crate::media::Asked::Pressed => {
+                if let Some(pressed) = KEY_PRESSED.get() {
+                    pressed();
+                }
+                true
+            }
+            crate::media::Asked::Not => false,
+        };
+        match control {
+            Control::Key("player") => crate::media::follow_next(),
+            Control::Key(turned @ ("play" | "pause")) => crate::media::playing().is_some_and(|playing| playing.playing == (turned == "play")) || asked("toggle"),
+            Control::Key(key) => asked(key),
+            Control::Volume(level) => crate::actions::set_volume(Some(level), None).is_ok(),
+            Control::Muted(muted) => crate::actions::set_volume(None, Some(muted)).is_ok(),
+            Control::Seek(at) => crate::media::seek(at),
+        }
+    }
+}
+
+/// What is done after a media key was pressed in a paired PC's control (main's: night kept on, the screens it woke put
+/// out again).
+pub static KEY_PRESSED: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// What plays on this PC, read and controlled for the PCs viewing it: what was read last (serving the answers for
+/// `HEARD_SERVES`), one control done at a time.
+#[derive(Default)]
+pub struct Player {
+    last: Mutex<Option<(Instant, Heard)>>,
+    one: Mutex<()>,
+    #[cfg(test)]
+    pretended: Mutex<Option<Arc<dyn Playback>>>,
+}
+
+impl Player {
+    fn playback(&self) -> Arc<dyn Playback> {
+        #[cfg(test)]
+        if let Some(pretended) = self.pretended.lock().unwrap().clone() {
+            return pretended;
+        }
+        Arc::new(Windows)
+    }
+
+    /// What plays now (as read within `HEARD_SERVES`).
+    pub fn heard(&self) -> Heard {
+        let mut last = self.last.lock().unwrap();
+        if let Some((at, heard)) = last.as_ref().filter(|(at, _)| at.elapsed() < HEARD_SERVES) {
+            let _ = at;
+            return heard.clone();
+        }
+        let heard = self.playback().heard();
+        *last = Some((Instant::now(), heard.clone()));
+        heard
+    }
+
+    /// `control` done (one at a time, waiting `CONTROL_WAITS` at most for its turn, and only where it is still
+    /// `allowed` then), and what plays read again till it shows it (see `settled`), `CONTROL_SETTLES` at most: whether
+    /// it was taken, and what plays then.
+    pub fn control(&self, control: &Control, allowed: &dyn Fn() -> bool) -> Result<(bool, Heard), Refused> {
+        let began = Instant::now();
+        let _one = loop {
+            match self.one.try_lock() {
+                Ok(one) => break one,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) if began.elapsed() < CONTROL_WAITS => std::thread::sleep(CONTROL_LOOKS),
+                Err(std::sync::TryLockError::WouldBlock) => return Err((503, "busy")),
+            }
+        };
+        if !allowed() {
+            return Err((403, "not allowed"));
+        }
+        let playback = self.playback();
+        let before = playback.heard();
+        // (Again as it is done: what plays may have taken long to read, a switch turned off meanwhile.)
+        if !allowed() {
+            return Err((403, "not allowed"));
+        }
+        let taken = playback.act(*control);
+        let began = Instant::now();
+        let mut now = playback.heard();
+        while taken && !settled(control, &before, &now) && began.elapsed() < CONTROL_SETTLES {
+            std::thread::sleep(CONTROL_LOOKS);
+            now = playback.heard();
+        }
+        *self.last.lock().unwrap() = Some((Instant::now(), now.clone()));
+        Ok((taken, now))
+    }
+}
+
+#[cfg(test)]
+impl Player {
+    pub fn pretend(&self, playback: Arc<dyn Playback>) {
+        *self.pretended.lock().unwrap() = Some(playback);
+        *self.last.lock().unwrap() = None;
+    }
+}
+
+/// Whether what plays (`now`) shows `control` done, from how it was (`before`): played or paused the other way, another
+/// track or program (or back to the start of this one), the volume or mute as asked, the track where it was moved.
+fn settled(control: &Control, before: &Heard, now: &Heard) -> bool {
+    match *control {
+        Control::Key("play") => now.playing,
+        Control::Key("pause") => !now.playing,
+        Control::Key(_) => (&now.title, &now.app) != (&before.title, &before.app) || now.timeline.zip(before.timeline).is_some_and(|((at, _), (was, _))| at + 1.0 < was),
+        Control::Volume(level) => now.volume == Some(level),
+        Control::Muted(muted) => now.muted == muted,
+        Control::Seek(to) => now.timeline.is_some_and(|(at, _)| (at - to).abs() < 2.0),
+    }
+}
+
+/// The control a body asks for (as `/control` takes it): exactly one of `do` (`play`, `pause`, `previous`, `next`, `player`),
+/// `volume` (0 to 100), `muted`, `seek` (seconds, from 0 to a day). Else none.
+pub fn control_asked(body: &Value) -> Option<Control> {
+    let asked = body.as_object().filter(|asked| asked.len() == 1)?;
+    let (name, value) = asked.iter().next()?;
+    match name.as_str() {
+        "do" => ["play", "pause", "previous", "next", "player"].into_iter().find(|key| value.as_str() == Some(key)).map(Control::Key),
+        "volume" => value.as_u64().filter(|level| *level <= 100).map(|level| Control::Volume(level as u8)),
+        "muted" => value.as_bool().map(Control::Muted),
+        "seek" => value.as_f64().filter(|at| at.is_finite() && (0.0..=MOST_SEEK).contains(at)).map(Control::Seek),
+        _ => None,
+    }
+}
+
+/// What plays as a PC viewing this one is told it (see `docs/multi-pc.md`, step 4): when it was read (`t`, this PC's
+/// clock) and how long before it is told that was (`age_ms`), texts cut to `MOST_PLAYING_TEXT`, this PC's time zone's
+/// offset from UTC, and whether that PC may control it.
+pub fn played(heard: &Heard, control: bool) -> Value {
+    let cut = |text: &str| text.chars().take(MOST_PLAYING_TEXT).collect::<String>();
+    json!({
+        "t": heard.read,
+        "age_ms": now_ms().saturating_sub(heard.read),
+        "title": cut(&heard.title),
+        "artist": cut(&heard.artist),
+        "album": cut(&heard.album),
+        "app": cut(&heard.app),
+        "playing": heard.playing,
+        "timeline": heard.timeline.map(|(at, length)| json!({ "at": at, "length": length, "rate": heard.rate, "seekable": heard.seekable })),
+        "players": heard.players,
+        "volume": heard.volume,
+        "muted": heard.muted,
+        "output": heard.output.as_deref().map(cut),
+        "offset_min": offset_min(),
+        "control": control,
+    })
+}
+
+/// How far this PC's time zone is from UTC now (minutes, east positive).
+fn offset_min() -> i32 {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = |time: &SYSTEMTIME| {
+        let mut file = FILETIME::default();
+        let _ = unsafe { SystemTimeToFileTime(time, &mut file) };
+        (u64::from(file.dwHighDateTime) << 32 | u64::from(file.dwLowDateTime)) as i64
+    };
+    let now = (now_ms() + 11_644_473_600_000) * 10_000;
+    let file = FILETIME { dwLowDateTime: now as u32, dwHighDateTime: (now >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        let _ = FileTimeToSystemTime(&file, &mut utc);
+        let _ = SystemTimeToTzSpecificLocalTime(None, &utc, &mut local);
+    }
+    // (Hundreds of nanoseconds between them, as whole minutes.)
+    ((ticks(&local) - ticks(&utc)) as f64 / 600_000_000.0).round() as i32
 }
 
 // ---- The routes ----
@@ -379,12 +627,13 @@ impl Receiver {
                 }
                 self.viewed_by(paired);
                 let generation = self.mirror.wanted(&*self.told).ok_or((503, "not running"))?;
-                let answer = self.mirror.panel(generation).ok_or((503, "not running"))?;
-                // (A switch turned off while it waited: not answered.)
+                let mut answer = self.mirror.panel(generation).ok_or((503, "not running"))?;
+                answer["playing"] = self.playing_for(&paired.fingerprint);
+                // (A switch turned off while it waited, or what plays was read: not answered.)
                 if !viewing(&paired.fingerprint) {
                     return Err((403, "not allowed"));
                 }
-                Ok(Some((200, answer)))
+                Ok(Some((200, answer.to_string())))
             }
             ("GET", "/panel/next") => {
                 if !paired.view_me {
@@ -392,12 +641,23 @@ impl Receiver {
                 }
                 let number = |name: &str| head.query(name).and_then(|value| value.parse::<u64>().ok());
                 let (Some(generation), Some(from)) = (number("generation"), number("from")) else { return Err((400, "no cursor")) };
-                let answer = self.mirror.next(generation, from).ok_or((409, "start again"))?;
+                let mut answer = self.mirror.next(generation, from).ok_or((409, "start again"))?;
+                answer["playing"] = self.playing_for(&paired.fingerprint);
                 if !viewing(&paired.fingerprint) {
                     return Err((403, "not allowed"));
                 }
                 self.viewed_by(paired);
-                Ok(Some((200, answer)))
+                Ok(Some((200, answer.to_string())))
+            }
+            ("POST", "/control") => {
+                if !paired.controls_me() {
+                    return Err((403, "not allowed"));
+                }
+                let control = control_asked(&json()?).ok_or((400, "not understood"))?;
+                // (Its switches looked at again as its turn comes: one turned off meanwhile, it is not done.)
+                let allowed = || (self.kept)().paired_with(&paired.fingerprint).is_some_and(super::Paired::controls_me);
+                let (taken, heard) = self.player.control(&control, &allowed)?;
+                Ok(Some((200, json!({ "taken": taken, "playing": played(&heard, allowed()) }).to_string())))
             }
             ("POST", "/search") => {
                 if !paired.view_me {
@@ -468,6 +728,12 @@ impl Receiver {
         self.viewed_by(&paired);
         let (file, length, written) = fetch::opened(&path)?;
         Ok((file, length, written, paired.fingerprint))
+    }
+
+    /// What plays here and how loud, for the paired PC of `fingerprint` (see `played`), as its switches are now.
+    fn playing_for(&self, fingerprint: &str) -> Value {
+        let controls = (self.kept)().paired_with(fingerprint).is_some_and(super::Paired::controls_me);
+        played(&self.player.heard(), controls)
     }
 
     /// Whether the PC of `fingerprint` is still paired and let view this one (what it fetches goes on while it is).
@@ -713,6 +979,41 @@ fn tell_samples(told: &dyn Told, pc: &str, samples: Vec<Value>, offset: i64) {
     }
 }
 
+/// What plays on a PC viewed, as it told it (see `played`), checked: only what is known of it kept, each as it should
+/// be (texts cut to `MOST_PLAYING_TEXT`, numbers whole and in range, a track's position within its length). When it
+/// was read is kept as that PC's clock has it (`read`: what was read later is newer, and that PC's clock is shown) and
+/// as this PC's (`t`: its answer `came`, ms since 1970, less how old the reading was then: from it the track moves on).
+/// None where it is no such thing.
+pub fn checked_playing(told: &Value, came: u64) -> Option<Value> {
+    let text = |name: &str| told.get(name).and_then(Value::as_str).map(|text| text.chars().take(MOST_PLAYING_TEXT).collect::<String>());
+    let read = told.get("t")?.as_u64().filter(|read| *read <= MOST_TIME)?;
+    let t = came.saturating_sub(told.get("age_ms").and_then(Value::as_u64).unwrap_or(0).min(60_000));
+    // (A track not told as one should be: none told.)
+    let timeline = told.get("timeline").and_then(|timeline| {
+        let length = timeline.get("length")?.as_f64().filter(|length| length.is_finite() && *length > 0.0 && *length <= MOST_SEEK)?;
+        let at = timeline.get("at")?.as_f64().filter(|at| at.is_finite())?.clamp(0.0, length);
+        let rate = timeline.get("rate").and_then(Value::as_f64).filter(|rate| rate.is_finite() && *rate > 0.0 && *rate <= 16.0).unwrap_or(1.0);
+        Some(json!({ "at": at, "length": length, "rate": rate, "seekable": timeline.get("seekable").and_then(Value::as_bool).unwrap_or(false) }))
+    });
+    let offset_min = told.get("offset_min").and_then(Value::as_i64).filter(|offset| (-14 * 60..=14 * 60).contains(offset)).unwrap_or(0);
+    Some(json!({
+        "read": read,
+        "t": t,
+        "title": text("title").unwrap_or_default(),
+        "artist": text("artist").unwrap_or_default(),
+        "album": text("album").unwrap_or_default(),
+        "app": text("app").unwrap_or_default(),
+        "playing": told.get("playing").and_then(Value::as_bool).unwrap_or(false),
+        "timeline": timeline,
+        "players": told.get("players").and_then(Value::as_u64).unwrap_or(0).min(255),
+        "volume": told.get("volume").and_then(Value::as_u64).filter(|level| *level <= 100),
+        "muted": told.get("muted").and_then(Value::as_bool).unwrap_or(false),
+        "output": text("output"),
+        "offset_min": offset_min,
+        "control": told.get("control").and_then(Value::as_bool).unwrap_or(false),
+    }))
+}
+
 /// What a PC viewed answered, read.
 enum Answered {
     Read(Value),
@@ -794,10 +1095,18 @@ fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
         let (generation, revision) = (number(&panel, "generation"), number(&panel, "revision"));
         let mut next = number(&panel, "next");
         let samples = panel.get("samples").and_then(Value::as_array).cloned().unwrap_or_default();
+        // (What plays there, told with each answer: Glance keeps the newest of it and of its controls' answers, so that
+        // a control answered between two answers alike does not hide the second.)
+        let tell_playing = |answer: &Value, came: u64| {
+            if let Some(playing) = answer.get("playing").and_then(|playing| checked_playing(playing, came)) {
+                stop.unless_stopped(|| told.tell(Event::Playing { pc: pc.to_string(), playing }));
+            }
+        };
         stop.unless_stopped(|| {
             told.tell(machine);
             tell_samples(told, pc, samples, skew);
         });
+        tell_playing(&panel, came);
         state(Viewing::Reached);
         // Then what comes after, till it is begun again (its generation over, its hardware told again) or fails.
         while !stop.stopped() {
@@ -813,6 +1122,7 @@ fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
                     if !samples.is_empty() {
                         stop.unless_stopped(|| tell_samples(told, pc, samples, skew));
                     }
+                    tell_playing(&more, came);
                 }
                 Answered::Read(_) | Answered::Again => break,
                 Answered::Refused(why) => {

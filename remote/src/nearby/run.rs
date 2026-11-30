@@ -43,6 +43,7 @@ pub struct Running {
     looks: seek::Looks,
     fetches: Arc<seek::Fetches>,
     disks: Arc<seek::Disks>,
+    controls: Arc<seek::Controls>,
 }
 
 /// The nearby transfer this helper runs, once started.
@@ -80,6 +81,7 @@ pub fn start(name: &str) -> std::io::Result<()> {
                 running.receiver.mirror.gone();
                 running.views.view(&running.receiver, &[]);
                 running.fetches.stop_all();
+                running.controls.drop_waiting(&*running.told);
             }
         },
     );
@@ -88,7 +90,7 @@ pub fn start(name: &str) -> std::io::Result<()> {
         let _ = Config::change(|config| change(&mut config.nearby));
     })?);
     let discovery = Discovery::start(receiver.clone())?;
-    let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default(), pairings: Mutex::default(), views: pcs::Views::default(), searches: Arc::default(), looks: seek::Looks::default(), fetches: Arc::default(), disks: Arc::default() });
+    let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default(), pairings: Mutex::default(), views: pcs::Views::default(), searches: Arc::default(), looks: seek::Looks::default(), fetches: Arc::default(), disks: Arc::default(), controls: Arc::default() });
     let _ = made.set(running.clone());
     let _ = RUNNING.set(running);
     crate::journal::note(format!("nearby: on, as \"{}\" on port {port}, fingerprint {}", receiver.me().alias, receiver.info.fingerprint));
@@ -257,6 +259,10 @@ impl Running {
             Command::Disk { job, pc, ask } => match pcs::disk_asked(&ask) {
                 Some(ask) => self.disks.ask(&self.receiver, job, pc, ask),
                 None => self.told.tell(Event::DiskUnread { job, pc, why: "refused".into() }),
+            },
+            Command::Control { job, pc, act } => match pcs::control_asked(&act) {
+                Some(_) => self.controls.control(&self.receiver, job, pc, act),
+                None => self.told.tell(Event::Controlled { job, pc, playing: None, taken: false }),
             },
             Command::FetchGo { job } => self.fetches.decide(job, true),
             Command::StopFetch { job } => self.fetches.decide(job, false),
@@ -545,7 +551,7 @@ pub fn asked(words: &[String]) -> std::io::Result<serde_json::Value> {
         }
         (Some("forget"), Some(fingerprint)) => change(&|kept| kept.trusted.retain(|trusted| !trusted.fingerprint.eq_ignore_ascii_case(fingerprint)))?,
         (Some("drop"), Some(fingerprint)) => change(&|kept| kept.added.retain(|added| !added.fingerprint.eq_ignore_ascii_case(fingerprint)))?,
-        // (A paired PC's switches: `paired FINGERPRINT view|files on|off`.)
+        // (A paired PC's switches: `paired FINGERPRINT view|control|files on|off`.)
         (Some("paired"), Some(fingerprint)) => {
             let on = word(3) == Some("on");
             let which = word(2).unwrap_or_default().to_string();
@@ -553,6 +559,7 @@ pub fn asked(words: &[String]) -> std::io::Result<serde_json::Value> {
                 if let Some(paired) = kept.paired.iter_mut().find(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint)) {
                     match which.as_str() {
                         "view" => paired.view_me = on,
+                        "control" => paired.control_me = on,
                         "files" => paired.files = on,
                         _ => {}
                     }

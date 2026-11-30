@@ -317,8 +317,10 @@ fn connected_until<'a>(own: &tls::Own, at: SocketAddr, fingerprint: &str, until:
 
 /// Asks the PC of `fingerprint` at `at` `method` `path` (whole, with its query) with `body` (JSON), all of it by
 /// `until` and broken off as `breakable` is: the answer's status and body, `most` bytes of it at most.
-pub fn ask_until(own: &tls::Own, at: SocketAddr, fingerprint: &str, method: &str, path: &str, body: &[u8], most: usize, until: Instant, breakable: &Breakable) -> std::io::Result<(u16, Vec<u8>)> {
-    connected_until(own, at, fingerprint, until, breakable).and_then(|stream| asked_whole(stream, method, path, &http::host_of(at.ip()), body, most))
+/// (Not connected: the outer error, nothing was asked. Connected: the answer, or how asking failed after it may have
+/// been heard.)
+pub fn ask_until(own: &tls::Own, at: SocketAddr, fingerprint: &str, method: &str, path: &str, body: &[u8], most: usize, until: Instant, breakable: &Breakable) -> std::io::Result<std::io::Result<(u16, Vec<u8>)>> {
+    connected_until(own, at, fingerprint, until, breakable).map(|stream| asked_whole(stream, method, path, &http::host_of(at.ip()), body, most))
 }
 
 /// What a file fetched said of itself in its answer's head: how long it is and when it was written (ms since 1970).

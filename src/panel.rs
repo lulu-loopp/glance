@@ -4238,7 +4238,10 @@ impl<'a> Panel<'a> {
         let (hx, hy, w, h, hit) = *self.hits.iter().find(|hit| hit.4.slider() == Some(slider))?;
         // (A track standing up, along from its bottom.)
         let fraction = if hit.upright() { (hy + h - y) / h } else { (x - hx) / w };
-        crate::playing::slide_along(slider, fraction);
+        match &self.pc {
+            Some(pc) => crate::pcs::playback::slide_along(pc, slider, fraction),
+            None => crate::playing::slide_along(slider, fraction),
+        }
         self.next_frame = Instant::now();
         Some(())
     }
@@ -4251,7 +4254,10 @@ impl<'a> Panel<'a> {
             let _ = KillTimer(Some(self.window.hwnd), crate::overlay::FOLLOW_TIMER);
         }
         crate::ui::window::let_go_of_capture(self.window.hwnd);
-        crate::playing::slid(slider, taken);
+        match &self.pc {
+            Some(pc) => crate::pcs::playback::slid(pc, slider, taken),
+            None => crate::playing::slid(slider, taken),
+        }
     }
 
     /// Follows the pointer while it is dragged: the panel moves with it,
@@ -5073,9 +5079,11 @@ impl<'a> Panel<'a> {
         if let Some(hits) = hits {
             // (Its buttons over what is under them.)
             self.hits = rack_hits.into_iter().chain(hits).collect();
-            // Another PC shown: nothing in it acts on either PC, nor is lit as though it would (see `remote_takes`).
+            // Another PC shown: nothing in it acts on either PC, nor is lit as though it would (see `remote_takes`), but
+            // what plays there where it lets this PC control it.
             if remote {
-                self.hits.retain(|hit| remote_takes(hit.4));
+                let controls = self.pcs_shown.as_ref().and_then(|pcs| pcs.playing.as_ref()).is_some_and(|there| there.control);
+                self.hits.retain(|hit| remote_takes(hit.4, controls));
             }
             self.faces = faces;
             choices_moving = view::show_choice(&mut self.scrolls, &mut self.choice_shown, &self.hits, self.tab.there(&crate::station::run::shown()));
@@ -5581,7 +5589,10 @@ impl<'a> Panel<'a> {
                 // As it is on screen now: shown, it closes; not, it opens.
                 self.controller.set_overlay(!self.controller.overlay_wanted());
             }
-            Some(Hit::Media(key, follow)) => crate::playing::act_on(follow, crate::playing::Act::Key(key)),
+            Some(Hit::Media(key, follow)) => match &self.pc {
+                Some(pc) => crate::pcs::playback::act(pc, crate::playing::Act::Key(key)),
+                None => crate::playing::act_on(follow, crate::playing::Act::Key(key)),
+            },
             Some(Hit::Line(index)) => {
                 crate::ui::music::play_line(index);
                 self.music.back_to_now();
@@ -5644,6 +5655,11 @@ impl<'a> Panel<'a> {
             return;
         }
         let under: Vec<Hit> = self.hits_at(client).collect();
+        // (Over another PC's sound: its own turned.)
+        if let Some(pc) = self.pc.as_ref().filter(|_| !across && under.first().is_some_and(|hit| hit.of_sound())) {
+            crate::pcs::playback::wheel(pc, &mut self.scrolls.sound_wheeled, delta);
+            return;
+        }
         if view::wheel(&mut self.scrolls, &under, delta, across) {
             self.next_frame = Instant::now();
         } else if across && self.pcs_shown.is_some() {
@@ -5700,6 +5716,8 @@ impl<'a> Panel<'a> {
         if same(&self.pc, &pc) {
             return;
         }
+        // (A slider in hand is given up: it was the PC's turned from, not the one turned to.)
+        self.slid(false);
         let now = Instant::now();
         let was = self.opening.as_ref().map(|opening| (opening.layout.clone(), opening.seen.clone()));
         if let Some((layout, seen)) = was {
@@ -5769,14 +5787,16 @@ impl<'a> Panel<'a> {
         let mut dots = vec![view::PcDot { pc: None, name: crate::pcs::own_name(), reached: true }];
         dots.extend(paired.iter().map(|paired| view::PcDot { pc: Some(paired.fingerprint.clone()), name: paired.alias.clone(), reached: crate::pcs::machine(&paired.fingerprint, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true) }));
         let shown = self.pc.as_ref().and_then(|pc| paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
-        let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0, lit: 1.0 })) };
+        let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0, lit: 1.0, playing: None })) };
         let since = self.pc_since;
-        let known = crate::pcs::machine(pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms));
+        let known = crate::pcs::machine(pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown()));
         let status = known.as_ref().map_or_else(|| crate::pcs::status(None, since, now), |known| known.0);
         let lit = self.pc_lit.as_ref().map_or(if status.dim() { render::DIMMED } else { 1.0 }, |fade| fade.at(now));
-        let pcs = view::Pcs { dots, shown: at + 1, status, tall: self.pc_tall, lit };
+        // (Its controls act on it only while its readings are current: not on what was last heard of it.)
+        let playing = known.as_ref().and_then(|known| known.5.as_ref()).map(|played| crate::pcs::playback::there(played, crate::pcs::playback::now_ms(), status == view::PcStatus::Current));
+        let pcs = view::Pcs { dots, shown: at + 1, status, tall: self.pc_tall, lit, playing };
         match known {
-            Some((status, Some(info), samples, seen, interval_ms)) if !status.page() && !samples.is_empty() => {
+            Some((status, Some(info), samples, seen, interval_ms, _)) if !status.page() && !samples.is_empty() => {
                 // (At the edge it is laid out for now, as `arrange_lanes` has this PC's.)
                 let mut prefs = remote_prefs(&self.drawn, &info);
                 prefs.across = self.lays_across();
@@ -5792,6 +5812,8 @@ impl<'a> Panel<'a> {
         let pcs = self.pcs_shown.as_ref()?;
         match hit {
             Hit::Pc(at) => pcs.dots.get(at as usize).map(|dot| dot.name.clone()),
+            // (Another PC's players, there.)
+            Hit::Media(crate::playing::Key::Player, _) => pcs.playing.as_ref().map(|there| next_player_says(there.now.players, self.lang)),
             Hit::PcName if pcs.status == view::PcStatus::Lost => Some(match self.lang {
                 Lang::Zh => format!("与 {} 的连接已断开，正在重试", pcs.name()),
                 Lang::En => format!("Lost connection to {}. Retrying.", pcs.name()),
@@ -6014,8 +6036,10 @@ fn remote_prefs(prefs: &Prefs, info: &StaticInfo) -> Prefs {
 /// Whether what `hit` is takes a press, or is lit, while another PC is shown: the pin, the settings, the PCs on the
 /// bar and a PC's page; the lists' scrolling, the processes' order and what tells a name whole. (All else acts on this
 /// PC, or on the other: nothing does.)
-fn remote_takes(hit: Hit) -> bool {
+fn remote_takes(hit: Hit, controls: bool) -> bool {
     matches!(hit, Hit::Pin | Hit::Settings | Hit::Pc(_) | Hit::PcName | Hit::PcRetry | Hit::PcHome | Hit::List(..) | Hit::Bar(..) | Hit::Pages(..) | Hit::NextPage(..) | Hit::Thread(_) | Hit::Shortened | Hit::Sort(_))
+        // (What plays there and how loud, where it lets this PC control them: its outputs are its own to choose.)
+        || (controls && matches!(hit, Hit::Media(..) | Hit::Volume | Hit::VolumeUp | Hit::Seek(_)))
 }
 
 /// What a desktop widget's readings are drawn with at this moment, of the machine `info` says (`Controller::info`).
@@ -6331,6 +6355,14 @@ pub(crate) fn looks_in(on_screen: &[(RECT, Hit)]) -> Vec<(Hit, RECT)> {
 
 /// What is said under `hit` as the pointer comes over it (`hits` as last drawn): what a press on it does, for what
 /// says so (a drive's row; the line that switches players); a thing's whole name, where it shows shortened.
+/// What the key to the next player says, of `players`.
+fn next_player_says(players: u8, lang: Lang) -> String {
+    match lang {
+        Lang::Zh => format!("切换到下一个播放器（共 {players} 个）"),
+        Lang::En => format!("Switch to the next player ({players} in total)"),
+    }
+}
+
 pub(crate) fn says(hit: Hit, lang: Lang, hits: &[crate::ui::view::HitBox]) -> Option<String> {
     if let Some(name) = crate::ui::view::named(hits, hit, lang) {
         return Some(name);
@@ -6346,13 +6378,7 @@ pub(crate) fn says(hit: Hit, lang: Lang, hits: &[crate::ui::view::HitBox]) -> Op
                 Lang::En => format!("Click to copy {value}"),
             })
         }
-        Hit::Media(crate::playing::Key::Player, _) => {
-            let players = crate::playing::now().map_or(0, |now| now.players);
-            Some(match lang {
-                Lang::Zh => format!("切换到下一个播放器（共 {players} 个）"),
-                Lang::En => format!("Switch to the next player ({players} in total)"),
-            })
-        }
+        Hit::Media(crate::playing::Key::Player, _) => Some(next_player_says(crate::playing::now().map_or(0, |now| now.players), lang)),
         Hit::PinThing(thing) => Some(if crate::station::marks(&[thing]).0 { lang.pick("取消固定", "Unpin") } else { lang.pick("固定", "Pin") }.into()),
         Hit::TagThing(_) => Some(lang.pick("标签", "Tags").into()),
         Hit::TagMore(_) => Some(lang.pick("标签选项", "Tag options").into()),
@@ -6598,7 +6624,7 @@ mod tests {
                     let layout = Layout::with_columns(lanes.iter().map(|lane| lane.height(&theme)).collect(), 1, &theme);
                     (lanes, layout)
                 };
-                let here = Pcs { dots: dots.clone(), shown: 0, status: PcStatus::Here, tall: 0, lit: 1.0 };
+                let here = Pcs { dots: dots.clone(), shown: 0, status: PcStatus::Here, tall: 0, lit: 1.0, playing: None };
                 let (here_lanes, here_layout) = laid(&scene_of!(&here, Lang::Zh));
                 let tall = (here_layout.lanes().iter().map(|lane| lane.y + lane.h).fold(0.0, f32::max) - here_layout.lanes()[0].y - theme.pad_top - theme.pad_bottom).round() as u32;
                 for (name, lang, shown, status, sliding) in [
@@ -6612,7 +6638,7 @@ mod tests {
                     ("not-running", Lang::Zh, 2, PcStatus::NotRunning, false),
                     ("sliding", Lang::Zh, 1, PcStatus::Current, true),
                 ] {
-                    let pcs = Pcs { dots: dots.clone(), shown, status, tall, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 } };
+                    let pcs = Pcs { dots: dots.clone(), shown, status, tall, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None };
                     let scene = scene_of!(&pcs, lang);
                     let (lanes, layout) = laid(&scene);
                     let (width, height) = (layout.width().max(here_layout.width()), layout.height().max(here_layout.height()));
@@ -6668,11 +6694,16 @@ mod tests {
     #[test]
     fn nothing_acts_while_another_pc_is_shown() {
         for hit in [Hit::Pin, Hit::Settings, Hit::Pc(1), Hit::PcName, Hit::PcRetry, Hit::PcHome, Hit::Sort(crate::ui::prefs::ProcessSort::Cpu), Hit::Shortened] {
-            assert!(remote_takes(hit), "{hit:?}");
+            assert!(remote_takes(hit, false), "{hit:?}");
         }
         for hit in [Hit::Game, Hit::Overlay, Hit::Drive('C'), Hit::Folder(1), Hit::Volume, Hit::Outputs, Hit::Search, Hit::NewNote, Hit::Full, Hit::AddApp] {
-            assert!(!remote_takes(hit), "{hit:?}");
+            assert!(!remote_takes(hit, false), "{hit:?}");
         }
+        // What plays there and how loud, where it lets this PC control them: not its outputs.
+        for hit in [Hit::Media(crate::playing::Key::Toggle, crate::playing::Follow::Any), Hit::Volume, Hit::VolumeUp, Hit::Seek(crate::playing::Follow::Any)] {
+            assert!(remote_takes(hit, true) && !remote_takes(hit, false), "{hit:?}");
+        }
+        assert!(!remote_takes(Hit::Outputs, true));
     }
 
     /// Another PC's choices: its GPUs' lanes where this PC's were, each as this PC's of its slot is chosen, else as this

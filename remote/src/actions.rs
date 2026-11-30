@@ -118,6 +118,33 @@ pub fn volume() -> Option<(u8, bool)> {
     unsafe { Some(((sound.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as u8, sound.GetMute().ok()?.as_bool())) }
 }
 
+/// The name of the output the sound plays on now, as Glance names it (see its `audio::described`): a Bluetooth or USB
+/// device's own name, else its description (the PC's own outputs: "Speakers", a screen's name). None where it has none.
+pub fn output_name() -> Option<String> {
+    use windows::core::GUID;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::System::Com::{CoTaskMemFree, STGM_READ};
+    const DEVICE_DESCRIPTION: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 2 };
+    const INTERFACE_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x026e516e_b814_414b_83cd_856d6fef4822), pid: 2 };
+    const ENUMERATOR: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 24 };
+    com();
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let store = devices.GetDefaultAudioEndpoint(eRender, eConsole).ok()?.OpenPropertyStore(STGM_READ).ok()?;
+        let text = |key: &PROPERTYKEY| -> Option<String> {
+            let value = store.GetValue(key).ok()?;
+            let text = PropVariantToStringAlloc(&value).ok()?;
+            let said = text.to_string().ok();
+            CoTaskMemFree(Some(text.0 as *const _));
+            said.map(|said| said.trim().to_string()).filter(|said| !said.is_empty())
+        };
+        let on_a_bus = text(&ENUMERATOR).is_some_and(|enumerator| matches!(enumerator.to_ascii_uppercase().as_str(), "BTHENUM" | "BTHHFENUM" | "BTHLEDEVICE" | "BTHLE" | "USB"));
+        let (description, interface) = (text(&DEVICE_DESCRIPTION), text(&INTERFACE_NAME));
+        if on_a_bus { interface.or(description) } else { description.or(interface) }
+    }
+}
+
 pub fn set_volume(level: Option<u8>, muted: Option<bool>) -> Result<()> {
     let sound = sound()?;
     unsafe {
