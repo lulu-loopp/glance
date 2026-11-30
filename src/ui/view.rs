@@ -9784,6 +9784,17 @@ otepad.exe", "Notepad"),
         let [Block::Across(rows)] = blocks.as_slice() else { panic!("not laid out across") };
         let ids: Vec<Vec<&str>> = rows.iter().map(|row| row.iter().map(|part| part.id.as_str()).collect()).collect();
         assert_eq!(ids, [vec!["ai:today", "ai:claude", "ai:codex", "ai:qwen"], vec!["ai:kimi", "ai:glm"]]);
+        // A provider whose key is not set: the line saying so pressed where it is drawn, down a side and across.
+        let usage = ai::tests::lanes::accounts();
+        let keyless = Prefs::resolve(&ai::tests::found(&["ai:today", "ai:minimax"]), &[]).holding(crate::settings::Part::Ai);
+        for prefs in [keyless.clone(), keyless.laid_across(true)] {
+            let lane = Lane { id: AI_LANE.into(), blocks: ai::together(&prefs, Lang::Zh, Some(&usage), now, Detail::Full, |_| false, &theme).unwrap(), ink: theme.ink(AI_LANE) };
+            let edge = if prefs.across { crate::settings::Edge::Top } else { crate::settings::Edge::Right };
+            let (layout, _) = crate::ui::arrange::arrange(&theme, edge, vec![lane.height(&theme)], lane.wide(&theme), (2560.0, 1400.0), None, 1.0, None);
+            let scene = Scene { prefs: &prefs, ..scene };
+            let hits = paint(&Nothing, &scene, &[lane], &layout, Pass::Content);
+            assert!(hits.iter().any(|hit| hit.4 == Hit::AiKey(ai::Source::MiniMax)), "across: {}", prefs.across);
+        }
     }
 
     /// The AI component's widget too small for all of it: the dock's strip across or down where the dock fits it, else
