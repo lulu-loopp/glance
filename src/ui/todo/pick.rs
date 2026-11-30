@@ -186,9 +186,7 @@ impl Picker {
         let gfx = gfx::for_area(contact.monitor).ok()?;
         let showing = crate::ui::life::Showing::of(&gfx);
         let window = Window::activating().ok()?;
-        // (As frosted as glass is at its most, whatever the glass it is opened from is drawn as: it lies over that
-        // glass's own words, the lane it sets the time of, not over the desktop that glass is frosted for.)
-        let look = Look { frost: 1.0, ..look };
+        let look = look.over_what_opened_it();
         let surface = match menu::Drawn::new(&gfx, window.hwnd, look) {
             Ok(surface) => surface,
             Err(error) => {

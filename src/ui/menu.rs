@@ -52,6 +52,14 @@ impl Look {
         Look { frost: if behind { frost.clamp(0.0, 1.0) } else { 1.0 }, ..self }
     }
 
+    /// The same, for a sheet laid over what it is opened from (a menu, the choices one of its own opens, the box a name
+    /// is written in, the to-do's time picker): on glass as frosted as glass is at its most, whatever that glass is
+    /// drawn as, since it lies over that glass's own words and lanes, not over the desktop that glass is frosted for.
+    /// (Frosted as that glass was, a menu over a calm desktop was nearly clear, the lanes' words read through it.)
+    pub fn over_what_opened_it(self) -> Look {
+        Look { frost: 1.0, ..self }
+    }
+
     /// The same, opened on what is drawn `zoom` times as large as its screen's scale has it.
     pub fn zoomed(self, zoom: f32) -> Look {
         Look { zoom, ..self }
@@ -409,6 +417,7 @@ impl Menu {
         let gfx = gfx::for_area(contact.monitor).ok()?;
         let showing = super::life::Showing::of(&gfx);
         let window = window.ok()?;
+        let look = look.over_what_opened_it();
         let surface = match Drawn::new(&gfx, window.hwnd, look) {
             Ok(surface) => surface,
             Err(error) => {
@@ -895,12 +904,12 @@ impl Sheet {
         frame.unclip();
     }
 
-    /// The skin whose plate marks the value picked, in a list to pick one from in `look`: glass's and chart paper's, as
-    /// they mark what is chosen on their lanes (see `view::chosen_plate`). Windows 11's and the system's mark it by the
-    /// accent's bar, as Windows' drop-down lists do.
+    /// The skin whose plate marks what is chosen in `look`, in a list to pick one from and in a menu alike: glass's and
+    /// chart paper's, as they mark what is chosen on their lanes (see `view::chosen_plate`). Windows 11's and the
+    /// system's mark it as Windows does, by the accent's bar in a list and a tick in a menu.
     fn plates(&self, look: Look) -> Option<super::theme::Theme> {
         use super::theme::Skin;
-        look.skin.filter(|skin| self.picks && matches!(skin, Skin::Glass | Skin::Paper)).map(|skin| super::theme::Theme::new(skin, look.dark))
+        look.skin.filter(|skin| matches!(skin, Skin::Glass | Skin::Paper)).map(|skin| super::theme::Theme::new(skin, look.dark))
     }
 
     /// What is on its sheet: each choice's mark, words and tick.
@@ -926,12 +935,13 @@ impl Sheet {
                 let (ink_top, ink_bottom) = frame.ink(detail, font);
                 frame.text(detail, font, seen(colours.icon), self.text_left, middle + 9.0 - (ink_top + ink_bottom) / 2.0, width - self.text_left - 36.0, Align::Start);
             }
-            if item.checked && self.picks {
-                if self.plates(look).is_none() {
+            // (On glass and chart paper on its plate: see `paint_rows`.)
+            if item.checked && self.plates(look).is_none() {
+                if self.picks {
                     frame.fill_rounded(seen(super::theme::accent(look.dark)), INSET, middle - PICKED.1 / 2.0, PICKED.0, PICKED.1, PICKED.0 / 2.0);
+                } else {
+                    frame.icon(Icon::Check, Point { x: width - INSET - 18.0, y: middle }, ICON, seen(colours.text));
                 }
-            } else if item.checked {
-                frame.icon(Icon::Check, Point { x: width - INSET - 18.0, y: middle }, ICON, seen(colours.text));
             }
             if !item.more.is_empty() {
                 frame.icon(Icon::ChevronRight, Point { x: width - INSET - 18.0, y: middle }, ICON, seen(colours.icon));
@@ -1094,12 +1104,13 @@ mod sized {
         }
     }
 
-    /// In a list to pick one value from (see `Menu::open_picker`) the value picked is marked as its look marks what is
-    /// chosen: Windows 11's (and the system's) by the accent's bar at its left, as the disk view's lists and Windows'
-    /// drop-down lists mark it, glass and chart paper by the plate they put under what is chosen (see
-    /// `view::chosen_plate`), no bar; it is ticked at its right no more. A menu's choice that is on is still ticked.
-    /// (The settings' lists were ticked: unlike the disk view's. The panel's list of PCs on glass was marked by
-    /// Windows' bar, as nothing else on glass is.)
+    /// What is chosen is marked as its look marks what is chosen. On glass and chart paper, in a list to pick one value
+    /// from (see `Menu::open_picker`) and in a menu alike, by the plate they put under what is chosen (see
+    /// `view::chosen_plate`), neither barred nor ticked. In Windows 11's look (and the system's), as Windows marks
+    /// them: the value picked in a list by the accent's bar at its left, as the disk view's lists and Windows'
+    /// drop-down lists mark it, a menu's choice that is on by a tick at its right. (The settings' lists were ticked:
+    /// unlike the disk view's. The panel's list of PCs on glass was marked by Windows' bar, as nothing else on glass
+    /// is, and the station's menu on glass ticked how it is shown where that list put a plate.)
     #[test]
     fn a_list_marks_the_value_picked_as_its_look_marks_what_is_chosen() {
         use super::super::theme::Skin;
@@ -1128,15 +1139,15 @@ mod sized {
                     // A plate under the row, past its words and where no tick is.
                     let plated = |row: usize| rows[(middle(row) * w + w - INSET as usize - 6) * 4 + 3] > 0;
                     let plates = matches!(skin, Some(Skin::Glass | Skin::Paper));
-                    assert_eq!((bar(0), bar(1), ticked(0), ticked(1)), (picks && !plates, false, !picks, false), "{skin:?}, dark {dark}, picks {picks}");
-                    assert_eq!((plated(0), plated(1)), (picks && plates, false), "{skin:?}, dark {dark}, picks {picks}");
+                    assert_eq!((bar(0), bar(1), ticked(0), ticked(1)), (picks && !plates, false, !picks && !plates, false), "{skin:?}, dark {dark}, picks {picks}");
+                    assert_eq!((plated(0), plated(1)), (plates, false), "{skin:?}, dark {dark}, picks {picks}");
                 }
             }
         }
     }
 
     /// A menu none of whose choices has a mark keeps no room for one: its words start as far in as its ticks end from its
-    /// other side, and it is as much narrower. (The hours of the to-dos' list, and the orders of the search, were
+    /// other side (where a choice on is ticked: on glass and chart paper it lies on a plate), and it is as much narrower. (The hours of the to-dos' list, and the orders of the search, were
     /// written 44 in, nothing before them.) One choice with a mark, and all are written past it, one under another.
     #[test]
     fn a_menu_with_no_marks_keeps_no_room_for_them() {
@@ -1159,7 +1170,8 @@ mod sized {
                 (inked(0), inked(1).0, sheet.width)
             };
             let ((left, right), other, width) = ink([None, None]);
-            assert!((13..=17).contains(&left) && (13..=17).contains(&right) && left == other, "{skin:?}: {left} in, its tick {right}");
+            let ticked = !matches!(skin, Some(Skin::Glass | Skin::Paper));
+            assert!((13..=17).contains(&left) && (!ticked || (13..=17).contains(&right)) && left == other, "{skin:?}: {left} in, its tick {right}");
             assert_eq!(width, MIN_WIDTH - TEXT_LEFT + TEXT_LEFT_UNMARKED, "{skin:?}");
             let (_, other, width) = ink([Some(Mark::Icon(Icon::File)), None]);
             assert!((44..=47).contains(&other), "{skin:?}: {other} in beside a choice with a mark");
@@ -1331,6 +1343,21 @@ mod tests {
                 assert_eq!(Colours::new(look, true).sheet, super::super::skins::glass_tint(&theme, frost, true), "dark {dark}, frost {frost}");
             }
             assert_eq!(Look::of(Skin::Glass, dark).frosted(0.2, false).frost, 1.0);
+        }
+    }
+
+    /// A menu, and what else lies over what it is opened from, is on glass as frosted as glass is at its most and
+    /// tinted so, however clear the glass it is opened on is drawn over a calm desktop: it lies over that glass's
+    /// words. (It was as clear as that glass, the lanes' words read through it.)
+    #[test]
+    fn a_menu_on_glass_is_as_frosted_as_glass_is_at_its_most() {
+        use super::super::theme::{Skin, Theme};
+        for dark in [false, true] {
+            for frost in [0.0, 0.35, 1.0] {
+                let look = Look::of(Skin::Glass, dark).frosted(frost, true).zoomed(1.25).over_what_opened_it();
+                assert_eq!((look.frost, look.zoom), (1.0, 1.25), "dark {dark}, frost {frost}");
+                assert_eq!(Colours::new(look, true).sheet, super::super::skins::glass_tint(&Theme::new(Skin::Glass, dark), 1.0, true));
+            }
         }
     }
 

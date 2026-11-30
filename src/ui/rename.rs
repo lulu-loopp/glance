@@ -242,8 +242,7 @@ impl Renaming {
         let gfx = gfx::for_area(contact.monitor).ok()?;
         let showing = crate::ui::life::Showing::of(&gfx);
         let window = Window::activating().ok()?;
-        // (As frosted as glass is at its most: it lies over the glass its menu was opened from, not the desktop.)
-        let look = Look { frost: 1.0, ..look };
+        let look = look.over_what_opened_it();
         let surface = match menu::Drawn::new(&gfx, window.hwnd, look) {
             Ok(surface) => surface,
             Err(error) => {
