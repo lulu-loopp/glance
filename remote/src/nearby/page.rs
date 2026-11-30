@@ -215,6 +215,7 @@ impl Receiver {
             }
         }
         receiving.touched = Instant::now();
+        receiving.came_so_far();
         let whole = receiving.whole();
         if whole || receiving.told.elapsed() >= PROGRESS_EVERY {
             receiving.told = Instant::now();

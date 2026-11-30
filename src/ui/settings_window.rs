@@ -3676,7 +3676,7 @@ impl Ui {
         match may {
             PcMay::View => (
                 pick(lang, "可以查看本机", "Can view this PC"),
-                pick(lang, "它可以查看本机的监控读数、搜索文件和查看磁盘，不能更改", "It can view this PC's readings, search its files and look at its drives, but can't change anything"),
+                pick(lang, "它可以查看本机的监控读数、搜索和取回文件、查看磁盘，不能更改", "It can view this PC's readings, search and fetch its files and look at its drives, but can't change anything"),
             ),
             PcMay::Files => (pick(lang, "直接接收文件", "Accept files automatically"), pick(lang, "关闭后，这台电脑发来的文件每次询问", "When off, you are asked each time this PC sends files")),
         }
@@ -4629,7 +4629,7 @@ impl Ui {
                 // (A Glance PC that can be paired is paired, not trusted.)
                 if device.pairs {
                     let detail = match lang {
-                        Lang::Zh => format!("Glance 电脑 · {what}。配对后，两台电脑可以互相查看读数、搜索文件和查看磁盘，它发来的文件直接接收"),
+                        Lang::Zh => format!("Glance 电脑 · {what}。配对后，两台电脑可以互相查看读数、搜索和取回文件、查看磁盘，它发来的文件直接接收"),
                         Lang::En => format!("Glance PC · {what}. Once paired, the two PCs can view each other's readings, files and drives, and its files are accepted automatically"),
                     };
                     return Some((name, detail, vec![(p("配对", "Pair"), Target::PairWith(fingerprint.clone()), Button::Plain)]));
@@ -10151,7 +10151,7 @@ mod pictures {
         crate::pictured(info, Vec::new());
         let gfx = gfx::held().unwrap();
         let hwnd = make(gfx.clone(), None, None).unwrap();
-        let _gone = Gone(hwnd);
+        let _gone = Made(hwnd);
         let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         let scale = with_ui(|ui| ui.scale).unwrap();
@@ -10223,7 +10223,7 @@ mod pictures {
         {
             use crate::station::shelf::{Item, What};
             let file = |name: &str| std::path::PathBuf::from(format!("{}/{name}", env!("CARGO_MANIFEST_DIR"))).components().collect::<std::path::PathBuf>();
-            let item = |id: u64, what: What, copied: bool| Item { id, what, added_ms: 0, pinned: id == 2, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+            let item = |id: u64, what: What, copied: bool| Item { id, what, added_ms: 0, pinned: id == 2, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
             crate::station::thumbs::start(|| {});
             crate::station::run::pretend(vec![
                 item(1, What::Files { paths: vec![file("icons/128x128@2x.png")], kept: Vec::new() }, false),

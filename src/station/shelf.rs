@@ -53,6 +53,9 @@ pub struct Item {
     /// When it last stopped staying (ms since 1970, 0: it never has): its days counted from then.
     #[serde(default, skip_serializing_if = "never")]
     pub freed_ms: u64,
+    /// Nothing that comes later joins it (what was fetched from a paired PC: see `came`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alone: bool,
 }
 
 /// Whether a time is none (see `Item::used_ms`).
@@ -537,30 +540,31 @@ impl Shelf {
     pub fn put(&mut self, what: What, now_ms: u64, copied: bool, stays_here: bool, own_bytes: u64) -> u64 {
         let id = self.next;
         self.next += 1;
-        self.items.push(Item { id, what, added_ms: now_ms, pinned: false, copied, stays_here, own_bytes, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 });
+        self.items.push(Item { id, what, added_ms: now_ms, pinned: false, copied, stays_here, own_bytes, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false });
         id
     }
 
     /// Files sent from `from`, kept in its own folder (`own_bytes` of them, room made for them first), put on the shelf
-    /// at `now_ms`: with what came from that device last, where that came within `TOGETHER_MS` before and does not
-    /// stay, else on their own. The number of what holds them.
-    pub fn arrived(&mut self, files: Vec<Arrived>, from: Device, now_ms: u64, own_bytes: u64) -> u64 {
-        self.came(What::Came { files }, from, now_ms, own_bytes)
+    /// at `now_ms`: with what came from that device last, where they may join it (`joins`) and that came within
+    /// `TOGETHER_MS` before and does not stay, else on their own. The number of what holds them.
+    pub fn arrived(&mut self, files: Vec<Arrived>, from: Device, now_ms: u64, own_bytes: u64, joins: bool) -> u64 {
+        self.came(What::Came { files }, from, now_ms, own_bytes, joins)
     }
 
     /// Files sent from `from` that went to the folder chosen for them (see `Keep::arrived_into`), put on the shelf at
     /// `now_ms` where they are (each file, and each folder sent: `paths`), none kept of its own: joined as `arrived`
     /// joins them. The number of what holds them.
     pub fn arrived_at(&mut self, paths: Vec<PathBuf>, from: Device, now_ms: u64) -> u64 {
-        self.came(What::Files { paths, kept: Vec::new() }, from, now_ms, 0)
+        self.came(What::Files { paths, kept: Vec::new() }, from, now_ms, 0, true)
     }
 
     /// What came from `from` (`what`: files kept, or files where they went) put on the shelf at `now_ms`: with what came
     /// from that device last as the same, where that came within `TOGETHER_MS` before and does not stay, else on its
-    /// own.
-    fn came(&mut self, what: What, from: Device, now_ms: u64, own_bytes: u64) -> u64 {
+    /// own (always, where it does not join: `joins` not, and then nothing joins it after either).
+    fn came(&mut self, what: What, from: Device, now_ms: u64, own_bytes: u64, joins: bool) -> u64 {
         let last = self.items.iter().rposition(|item| {
-            std::mem::discriminant(&item.what) == std::mem::discriminant(&what) && !item.stays() && item.from.as_ref().is_some_and(|device| device.fingerprint == from.fingerprint) && now_ms.saturating_sub(item.added_ms) <= TOGETHER_MS
+            joins &&
+            !item.alone && std::mem::discriminant(&item.what) == std::mem::discriminant(&what) && !item.stays() && item.from.as_ref().is_some_and(|device| device.fingerprint == from.fingerprint) && now_ms.saturating_sub(item.added_ms) <= TOGETHER_MS
         });
         match last {
             // (Joined, it is as new as what joined it: the newest, last.)
@@ -586,7 +590,9 @@ impl Shelf {
             }
             None => {
                 let id = self.put(what, now_ms, false, false, own_bytes);
-                self.items.last_mut().expect("just put").from = Some(from);
+                let item = self.items.last_mut().expect("just put");
+                item.from = Some(from);
+                item.alone = !joins;
                 id
             }
         }

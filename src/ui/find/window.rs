@@ -19,9 +19,10 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FOR
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetCapture, SetFocus, VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    GetKeyState, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
     VK_LWIN, VK_MENU, VK_RWIN, VK_TAB, VK_UP, VK_V, VK_X,
 };
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCaretBlinkTime, GetCursorPos, GetForegroundWindow, GetMessageW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, PeekMessageW, PostMessageW,
@@ -31,7 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::pages::{Opens, PAGES};
-use super::results::{self, Group, Kind, Line, More, Row, Shown, Sources, View, What};
+use super::results::{self, Group, Kind, Line, More, PcHead, Row, Scope, Shown, Sources, View, What};
+use crate::pcs::seek;
 use crate::search::{Order, Sort};
 use crate::settings::WebSearch;
 use std::collections::HashMap;
@@ -61,6 +63,8 @@ const TOLD: u32 = WM_APP + 6;
 const PREVIEW: u32 = WM_APP + 7;
 /// The screens changed (told by the system: see `procedure`).
 const SCREENS: u32 = WM_APP + 8;
+/// What paired PCs found, or how a fetch from one goes, changed (see `pcs::seek::watch`).
+const PAIRED: u32 = WM_APP + 9;
 
 /// Its timers: the caret's blinking; a look at what may have changed while it shows (the drives' indexing, the
 /// pictures made for its rows); a frame of the mark of the kind chosen sliding to it.
@@ -69,6 +73,9 @@ const WATCH: usize = 2;
 const WATCH_EVERY: u32 = 250;
 const SLIDING: usize = 3;
 const SLIDING_EVERY: u32 = 10;
+/// A frame of a fetch's ring turning (see `Finder::paint_fetch`).
+const TURNING: usize = 4;
+const TURNING_EVERY: u32 = 33;
 
 /// Its measures (DIPs): how wide its sheet is; the field written in, the row of kinds, a heading, a name, the best
 /// name, the line saying how many more there are, the foot; how tall the list grows before it scrolls; the room round
@@ -111,6 +118,16 @@ const SORTS: [Sort; 4] = [Sort::Match, Sort::Written, Sort::Name, Sort::Size];
 /// How far the order's button is from the sheet's right edge, and at the least from the kinds before it (DIPs).
 const SORT_RIGHT: f32 = 14.0;
 const SORT_GAP: f32 = 8.0;
+/// The scope's button (see `Finder::paint_scope`): the room inside it before its icon and after its chevron, its icon
+/// and its chevron, between them and its name; the widest its name is shown (DIPs).
+const SCOPE_PAD: f32 = 8.0;
+const SCOPE_ICON: f32 = 15.0;
+const SCOPE_CHEVRON: f32 = 13.0;
+const SCOPE_SPACE: f32 = 5.0;
+const SCOPE_NAME_MOST: f32 = 110.0;
+/// Room on the right of a paired PC's row for its fetch button, and how wide that is (DIPs).
+const FETCH_ROOM: f32 = 36.0;
+const FETCH: f32 = 30.0;
 
 /// How long a word that something was done (copied) stays in the foot.
 const TOLD_FOR: std::time::Duration = std::time::Duration::from_millis(1600);
@@ -158,6 +175,8 @@ struct Asked {
     lang: Lang,
     web: WebSearch,
     fresh: bool,
+    /// Whether this PC's own are looked for (not where the scope is a paired PC alone).
+    here: bool,
 }
 
 /// What the finding thread found last: for which asking, and whether it was a fresh one.
@@ -226,7 +245,7 @@ fn work(asks: Receiver<Asked>, hwnd: isize, tells: Sender<(u64, Vec<(PathBuf, bo
         let lately = crate::station::recent::shown();
         let files = |query: &crate::search::Query, most: usize| crate::search::find(query, most);
         let sources = Sources { programs: &programs, notes: &notes, held: &held.items, tags: &held.tags, lately: &lately, files: &files, lang: asked.lang, web: asked.web };
-        let shown = results::gather(&asked.typed, asked.view, asked.expanded, asked.order, &sources);
+        let shown = if asked.here { results::gather(&asked.typed, asked.view, asked.expanded, asked.order, &sources) } else { Shown::default() };
         let paths = shown.paths();
         *ANSWER.lock().unwrap() = Some((asked.number, asked.fresh, shown));
         let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), FOUND, WPARAM(0), LPARAM(0)) };
@@ -286,6 +305,10 @@ fn run(made: Sender<Option<isize>>) {
         return;
     }
     FINDER.with(|finder| *finder.borrow_mut() = Some(Finder::new(hwnd, asks)));
+    // (Told as what paired PCs found, or a fetch from one, changes.)
+    seek::watch(move || {
+        let _ = unsafe { PostMessageW(Some(HWND(to as *mut _)), PAIRED, WPARAM(0), LPARAM(0)) };
+    });
     let _ = made.send(Some(hwnd.0 as isize));
     let mut msg = MSG::default();
     unsafe {
@@ -345,6 +368,15 @@ enum Hit {
     /// A name, by its place among the names shown.
     Row(usize),
     ShowAll,
+    /// A paired PC's 显示全部, by its heading's place among theirs.
+    ShowPc(usize),
+    /// The button choosing where it looks.
+    Scope,
+    /// A paired PC's row's fetch button, by the row's place among the names shown.
+    Fetch(usize),
+    /// The foot's answer to a fetch asked about: fetched, or not.
+    Go,
+    Stop,
     Sheet,
 }
 
@@ -358,12 +390,19 @@ enum Act {
     CopyPath,
     /// A folder shown in the disk organizer.
     Organize,
+    /// A paired PC's fetched into the station (`Open`: fetched, then opened from there).
+    Fetch,
+    /// Looked at larger (see `ui::look`).
+    Look,
 }
 
-/// What a menu up is for: a name's (what can be done with it, and its place among those shown), or the order.
+/// What a menu up is for: a name's (what can be done with it, and its place among those shown), the order, or the
+/// scope (each it offers).
 enum MenuOf {
-    Row(Vec<Act>, usize),
+    /// A name's: what each choice does, and the name it is for (by what it opens: rows move as more is found).
+    Row(Vec<Act>, What),
     Sort,
+    Scope(Vec<Scope>),
 }
 
 /// The names moving to their places as the order changed: where each was (sheet DIPs, see `row_places`), kept till what
@@ -433,8 +472,10 @@ struct Finder {
     pressed: Option<(Hit, POINT)>,
     selecting: bool,
     /// Where the pointer was last moved to (screen px): a name comes under a pointer that stays where it is as the
-    /// list scrolls, and is not picked by that.
+    /// list scrolls, and is not picked by that. And whether it is on the window, as Windows told it last (moved
+    /// onto it, or gone off it: nothing of the sheet is under it then).
     pointer: POINT,
+    pointer_on: bool,
     /// The mark of the kind chosen, sliding to it from the one chosen before, as the panel's tabs' do.
     marks: crate::ui::thumb::Dots<View>,
     menu: Option<(Menu, MenuOf)>,
@@ -450,8 +491,31 @@ struct Finder {
     height: f32,
     /// Each name looked at larger may be, by its place among those shown, in the look's order (see `preview`).
     looked: Vec<usize>,
+    /// What each of those is known by to the look (see `relook`).
+    looked_keys: Vec<u64>,
     /// The first name found that may be looked at larger to be, once one is (see `preview_first`).
     preview_owed: bool,
+    /// Where it looks (see `results::Scope`), and the PCs paired as it was shown (each one's fingerprint and name).
+    scope: Scope,
+    paired: Vec<(String, String)>,
+    /// This PC's own found (what `shown` is made of, with what paired PCs found: see `compose`).
+    here: Shown,
+    /// What was last asked of paired PCs (none, where nothing was), its number, and how each answered so far.
+    others_asked: Option<(Vec<String>, serde_json::Value)>,
+    others_job: u64,
+    answers: Vec<(String, seek::Answer)>,
+    /// The paired PCs whose all are shown (their 显示全部 pressed).
+    others_all: Vec<String>,
+    /// The fetches whose end was told in the foot.
+    fetches_told: std::collections::HashSet<u64>,
+    /// The fetch the foot asks about, as it was drawn.
+    asking: Option<u64>,
+    /// A fetch's ring turning as it was drawn (see `paint_fetch`).
+    turning: bool,
+    /// The hover card under the pointer: what it speaks of (a fetch button) and what it says; and the row last clicked
+    /// and when (a paired PC's opens on a double click).
+    tipped: Option<(Hit, String)>,
+    clicked: Option<(What, Instant)>,
 }
 
 impl Finder {
@@ -494,6 +558,7 @@ impl Finder {
             pressed: None,
             selecting: false,
             pointer: POINT::default(),
+            pointer_on: false,
             marks: crate::ui::thumb::Dots::new(),
             menu: None,
             slide: Slide::default(),
@@ -503,7 +568,20 @@ impl Finder {
             told: None,
             height: 0.0,
             looked: Vec::new(),
+            looked_keys: Vec::new(),
             preview_owed: false,
+            scope: Scope::All,
+            paired: Vec::new(),
+            here: Shown::default(),
+            others_asked: None,
+            others_job: 0,
+            answers: Vec::new(),
+            others_all: Vec::new(),
+            fetches_told: std::collections::HashSet::new(),
+            asking: None,
+            turning: false,
+            tipped: None,
+            clicked: None,
         }
     }
 
@@ -565,8 +643,10 @@ impl Finder {
         let mut cursor = POINT::default();
         let _ = unsafe { GetCursorPos(&mut cursor) };
         let Some(contact) = crate::mouse::monitor_at(cursor) else { return };
-        // (A name the sheet comes up under the pointer on is not picked by that: only by the pointer moving.)
+        // (A name the sheet comes up under the pointer on is not picked by that: only by the pointer moving. Nor is it
+        // under the pointer till Windows tells it moved there.)
         self.pointer = cursor;
+        self.pointer_on = false;
         self.scale = contact.scale;
         let scale = self.scale;
         let px = |dips: f32| (dips * scale).round() as i32;
@@ -588,6 +668,10 @@ impl Finder {
         self.typing.follow = true;
         self.expanded = false;
         self.told = None;
+        // (Where it looks back to every PC, as the PCs paired are now; what they find asked afresh.)
+        self.paired = crate::pcs::listed().iter().map(|paired| (paired.fingerprint.clone(), paired.alias.clone())).collect();
+        self.scope = Scope::All;
+        self.others_asked = None;
         self.ask(true);
         self.before = unsafe { GetForegroundWindow() };
         unsafe {
@@ -641,11 +725,19 @@ impl Finder {
         }
         self.look_found = false;
         self.act_found = None;
+        // (A fetch asked about in its foot is not fetched, none answering it now. One to be opened once it came is only
+        // kept: nothing opens long after, the window gone.)
+        seek::stop_asking();
+        seek::keep_only();
+        if self.tipped.take().is_some() {
+            crate::ui::tip::hide();
+        }
         let held = unsafe { GetForegroundWindow() } == self.hwnd;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), CARET);
             let _ = KillTimer(Some(self.hwnd), WATCH);
             let _ = KillTimer(Some(self.hwnd), SLIDING);
+            let _ = KillTimer(Some(self.hwnd), TURNING);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         crate::widget::own_window_changed(self.rect);
@@ -679,7 +771,118 @@ impl Finder {
             self.act_found = None;
         }
         ASKED.store(self.asked, Ordering::Release);
-        let _ = self.asks.send(Asked { number: self.asked, typed: self.typing.string(), view: self.view, expanded: self.expanded, order: self.order, lang: self.lang, web: self.web, fresh });
+        let _ = self.asks.send(Asked { number: self.asked, typed: self.typing.string(), view: self.view, expanded: self.expanded, order: self.order, lang: self.lang, web: self.web, fresh, here: self.scope.here() });
+        self.ask_others();
+    }
+
+    /// What is typed looked for on the paired PCs the scope asks, in the view chosen, where that changed since they
+    /// were last asked (what they found before let go of then).
+    fn ask_others(&mut self) {
+        let fingerprints: Vec<String> = self.paired.iter().map(|(pc, _)| pc.clone()).collect();
+        let pcs = self.scope.asks(&fingerprints);
+        let asked = results::asked_of_others(&self.typing.string(), self.view, self.order, results::others_most(&self.scope)).filter(|_| !pcs.is_empty()).map(|body| (pcs, body));
+        if asked == self.others_asked {
+            return;
+        }
+        self.others_job = match &asked {
+            Some((pcs, body)) => seek::search(pcs, body.clone()),
+            None => seek::search(&[], serde_json::Value::Null),
+        };
+        self.others_asked = asked;
+        self.answers.clear();
+        self.others_all.clear();
+        self.compose();
+    }
+
+    /// What is shown made of this PC's own found and what paired PCs found (see `results::with_others`), the name
+    /// picked kept by what it is.
+    fn compose(&mut self) {
+        let picked = self.picked().map(|row| row.what.clone());
+        let names: HashMap<String, String> = self.paired.iter().map(|(pc, alias)| (pc.to_uppercase(), alias.clone())).collect();
+        self.shown = results::with_others(&self.here, &self.scope, &self.answers, &names, &self.others_all);
+        if let Some(at) = picked.and_then(|what| self.shown.rows().position(|row| row.what == what)) {
+            self.pick = at;
+        }
+        self.relook();
+    }
+
+    /// The names that may be looked at larger, by their places among those shown, and each as the look shows it.
+    fn lookable(&self) -> (Vec<usize>, Vec<look::Item>) {
+        let lang = self.lang;
+        let on_screen = self.rows_on_screen();
+        let mut looked = Vec::new();
+        let mut items = Vec::new();
+        for (at, row) in self.shown.rows().enumerate() {
+            if let Some(mut item) = looked_at(row, lang) {
+                item.from = on_screen.iter().find(|(shown, _)| *shown == at).map(|(_, rect)| *rect);
+                looked.push(at);
+                items.push(item);
+            }
+        }
+        (looked, items)
+    }
+
+    /// Looked at larger as what is shown changed: the look given the names it may go to now (where they changed), the
+    /// one it shows kept; that one no longer shown, the look goes.
+    fn relook(&mut self) {
+        if !self.looking() {
+            return;
+        }
+        let (looked, items) = self.lookable();
+        let keys: Vec<u64> = items.iter().map(|item| item.key).collect();
+        let shown = look::shown_for(self.hwnd);
+        if !shown.is_some_and(|shown| keys.contains(&shown)) {
+            self.looked.clear();
+            self.looked_keys.clear();
+            return look::close();
+        }
+        self.looked = looked;
+        if keys != self.looked_keys {
+            self.looked_keys = keys;
+            look::show_among(items, shown.expect("shown"));
+        }
+    }
+
+    /// What paired PCs found, or a fetch from one, changed: shown so, and a fetch ended told in the foot.
+    fn others_changed(&mut self) {
+        let answers = seek::answers(self.others_job);
+        let changed = answers != self.answers;
+        if changed {
+            self.answers = answers;
+            self.compose();
+        }
+        self.fetches_ended();
+        if changed && self.visible() {
+            return self.owed();
+        }
+        self.draw();
+    }
+
+    /// Each fetch that ended since it was last looked at told in the foot (one that failed then let go of).
+    fn fetches_ended(&mut self) {
+        let lang = self.lang;
+        for fetch in seek::all() {
+            let said = match fetch.state {
+                seek::State::Came { item: Some(_), skipped, .. } if self.fetches_told.insert(fetch.job) => Some(match (skipped, lang) {
+                    (0, _) => lang.pick("已取回到中转站", "Fetched to Station").to_string(),
+                    (skipped, Lang::Zh) => format!("已取回到中转站，{} 个文件未能读取", count_said(skipped as usize)),
+                    (skipped, Lang::En) => format!("Fetched to Station. {} files couldn't be read", count_said(skipped as usize)),
+                }),
+                seek::State::Failed(why) => {
+                    seek::forget(fetch.job);
+                    (why != seek::Unfetched::Stopped).then(|| unfetched_said(why, &self.alias_of(&fetch.pc), lang))
+                }
+                _ => None,
+            };
+            if let Some(said) = said.filter(|_| self.up) {
+                self.told = Some((said, Instant::now()));
+            }
+        }
+    }
+
+    /// What the paired PC `pc` is called.
+    fn alias_of(&self, pc: &str) -> String {
+        self.paired.iter().find(|(paired, _)| paired.eq_ignore_ascii_case(pc)).map(|(_, alias)| alias.clone()).unwrap_or_else(|| pc.chars().take(8).collect())
     }
 
     /// What was found, if it is for what was last asked.
@@ -695,20 +898,23 @@ impl Finder {
             _ => None,
         };
         self.slide.moving = None;
+        // (A name the user picked since it was asked stays picked, where it is still found, and so does its look.)
+        let chosen = self.picked_for == number;
         // (What is looked at larger is of the list as it was: a list found afresh, it goes.)
-        if fresh && self.looking() {
+        if fresh && !chosen && self.looking() {
             look::close();
         }
         // (Found again: its files told of as before, till they are told of again.)
-        let was = std::mem::replace(&mut self.shown, shown);
+        let was = std::mem::replace(&mut self.here, shown);
         self.shown_for = number;
-        self.shown.told_as(&was);
+        self.here.told_as(&was);
         // (Told of before it came: see `told`.)
         self.take_told();
+        self.compose();
         // (Found again as it was, the same name stays picked.)
-        let again = (!fresh).then(|| picked.and_then(|what| self.shown.rows().position(|row| row.what == what))).flatten();
+        let again = (!fresh || chosen).then(|| picked.and_then(|what| self.shown.rows().position(|row| row.what == what))).flatten();
         self.pick = again.unwrap_or(0);
-        if fresh {
+        if fresh && again.is_none() {
             self.scroll = 0.0;
         }
         self.follow = true;
@@ -717,12 +923,20 @@ impl Finder {
             let moved = self.shown.rows().zip(now).map(|(row, (_, at))| from.get(&row.what).map(|was| was - at)).collect();
             self.slide.moving = Some((Instant::now(), moved));
         }
-        // (Asked to be looked at larger before it came: what it found picked is.)
-        if std::mem::take(&mut self.look_found) {
-            self.preview();
-        }
-        if let Some(act) = self.act_found.take() {
-            return self.act(act);
+        self.owed();
+    }
+
+    /// What was asked for before it could be done (a look, a key's act, the first name looked at as the window is
+    /// called up for a look) done, as what it is done with is there (see `settled`); drawn.
+    fn owed(&mut self) {
+        if self.settled() {
+            // (Asked to be looked at larger before it came: what it found picked is.)
+            if std::mem::take(&mut self.look_found) {
+                self.preview();
+            }
+            if let Some(act) = self.act_found.take() {
+                return self.act(act);
+            }
         }
         self.draw();
         if self.preview_owed {
@@ -739,11 +953,29 @@ impl Finder {
 
     /// What is told of the files and folders shown (see `tell`) taken in (see `take_told`).
     fn take_told(&mut self) -> bool {
-        take_told(&mut TOLD_OF.lock().unwrap(), &mut self.shown, self.shown_for, self.asked)
+        let taken = take_told(&mut TOLD_OF.lock().unwrap(), &mut self.here, self.shown_for, self.asked);
+        if taken {
+            self.compose();
+        }
+        taken
     }
 
     fn rows(&self) -> usize {
         self.shown.rows().count()
+    }
+
+    /// The name at `row` picked by the user (a click, a key, the look moved): kept picked as what was last asked is
+    /// found (see `found`), and what a key asks done with it at once (see `act_by_key`).
+    fn pick_by_user(&mut self, row: usize) {
+        self.pick = row;
+        self.picked_for = self.asked;
+    }
+
+    /// Whether what is shown is all there is to pick from for what was last asked: this PC's found, and, where none of
+    /// it is shown, each paired PC asked answered (a PC searched alone: what it found is all there is).
+    fn settled(&self) -> bool {
+        let answered = |pc: &String| self.answers.iter().any(|(answered, _)| answered.eq_ignore_ascii_case(pc));
+        self.shown_for == self.asked && (self.rows() > 0 || self.others_asked.as_ref().is_none_or(|(pcs, _)| pcs.iter().all(answered)))
     }
 
     fn picked(&self) -> Option<&Row> {
@@ -822,8 +1054,68 @@ impl Finder {
         }
     }
 
+    /// The list of where it may look, under its button: every PC, this PC, each PC paired (one not reached at its last
+    /// hello said so, and chosen all the same).
+    fn scope_menu(&mut self) {
+        let Some(r) = self.hits.iter().find(|(_, hit)| *hit == Hit::Scope).map(|(r, _)| *r) else { return };
+        let lang = self.lang;
+        let mut scopes = vec![Scope::All, Scope::Here];
+        scopes.extend(self.paired.iter().map(|(pc, _)| Scope::Pc(pc.clone())));
+        let items = scopes
+            .iter()
+            .map(|scope| {
+                let mut item = Item::new(self.scope_said(scope), Some(Mark::Icon(Icon::Monitor)), *scope == self.scope, false);
+                if let Scope::Pc(pc) = scope {
+                    let reached = crate::pcs::machine(pc, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true);
+                    item.detail = (!reached).then(|| lang.pick("未连接", "Not connected").into());
+                }
+                item
+            })
+            .collect();
+        let (room, scale) = (self.room, self.scale);
+        let px = |dips: f32| (dips * scale).round() as i32;
+        let button = RECT { left: self.rect.left + px(room + r.x), top: self.rect.top + px(room + r.y), right: self.rect.left + px(room + r.x + r.w), bottom: self.rect.top + px(room + r.y + r.h) };
+        if let Some(menu) = Menu::open_picker(items, Look::of(self.skin, self.dark), button, false) {
+            self.menu = Some((menu, MenuOf::Scope(scopes)));
+            self.draw();
+        }
+    }
+
+    /// What a scope is called (its button, its list).
+    fn scope_said(&self, scope: &Scope) -> String {
+        match scope {
+            Scope::All => self.lang.pick("所有电脑", "All PCs").into(),
+            Scope::Here => self.lang.pick("本机", "This PC").into(),
+            Scope::Pc(pc) => self.alias_of(pc),
+        }
+    }
+
+    /// Where it looks chosen, looked for again there. A paired PC alone has none of the apps, settings and Glance's own:
+    /// a view of those goes back to all.
+    fn choose_scope(&mut self, scope: Scope) {
+        if scope == self.scope {
+            return self.draw();
+        }
+        self.scope = scope;
+        if !self.takes(self.view) {
+            self.view = View::All;
+        }
+        self.expanded = false;
+        self.ask(true);
+        self.draw();
+    }
+
+    /// Whether `view` may be chosen where it looks now: all but apps and settings and Glance's own, for a paired PC
+    /// alone.
+    fn takes(&self, view: View) -> bool {
+        !(matches!(self.scope, Scope::Pc(_)) && matches!(view, View::Programs | View::Glance))
+    }
+
     /// The view `view` chosen, looked for again.
     fn choose(&mut self, view: View) {
+        if !self.takes(view) {
+            return;
+        }
         if view != self.view {
             self.view = view;
             self.expanded = false;
@@ -855,15 +1147,42 @@ impl Finder {
             Line::Row(_, true) => BEST,
             Line::Row(_, false) => ROW,
             Line::Others(_) => OTHERS,
+            Line::Pc(_) => HEAD,
         }
+    }
+
+    /// What the list says where it holds no names: nothing found for what is typed; for a paired PC alone, that a name
+    /// is to be typed, that it is still searched, or that it could not be. None: nothing to say (nothing typed).
+    fn empty_said(&self) -> Option<String> {
+        let typed = self.typing.string();
+        let typed = typed.trim();
+        let lang = self.lang;
+        if let Scope::Pc(pc) = &self.scope {
+            let alias = self.alias_of(pc);
+            let answered = self.answers.iter().any(|(answered, _)| answered.eq_ignore_ascii_case(pc));
+            let unsearched = self.answers.iter().any(|(answered, answer)| answered.eq_ignore_ascii_case(pc) && matches!(answer, seek::Answer::Unsearched(_)));
+            return Some(match (typed.is_empty(), answered, unsearched, lang) {
+                (true, .., Lang::Zh) => format!("输入名称以搜索 {alias} 上的文件"),
+                (true, .., Lang::En) => format!("Type a name to search files on {alias}"),
+                (false, false, _, Lang::Zh) => format!("正在搜索 {alias}"),
+                (false, false, _, Lang::En) => format!("Searching {alias}"),
+                (false, true, true, Lang::Zh) => format!("未能搜索 {alias}"),
+                (false, true, true, Lang::En) => format!("Couldn't search {alias}"),
+                (false, true, false, Lang::Zh) => format!("{alias} 上未找到与“{typed}”相符的项目"),
+                (false, true, false, Lang::En) => format!("Nothing found for \u{201C}{typed}\u{201D} on {alias}"),
+            });
+        }
+        (!typed.is_empty()).then(|| match lang {
+            Lang::Zh => format!("未找到与“{typed}”相符的项目"),
+            Lang::En => format!("Nothing found for \u{201C}{typed}\u{201D}"),
+        })
     }
 
     /// How tall all the list's lines are (DIPs), and how tall the list is shown (no taller than `LIST_MOST`: it
     /// scrolls past that). Nothing found for what is typed, a line saying so.
     fn list_height(&self) -> (f32, f32) {
         if self.shown.lines.is_empty() {
-            let typed = !self.typing.string().trim().is_empty();
-            return (0.0, if typed { NONE_FOUND } else { 0.0 });
+            return (0.0, if self.empty_said().is_some() { NONE_FOUND } else { 0.0 });
         }
         let whole = self.shown.lines.iter().map(Finder::line_height).sum::<f32>() + 2.0 * LIST_PAD;
         (whole, whole.min(LIST_MOST))
@@ -937,6 +1256,9 @@ impl Finder {
         // (Where each name shows now, told to the look at one: it goes back into its row where that is.)
         look::tiles(self.hwnd, self.rows_on_screen().into_iter().filter_map(|(at, rect)| Some((key_of(&self.shown.rows().nth(at)?.what), rect))).collect());
         self.appear(held);
+        // (The card under the pointer saying what its button does as it is drawn now: a fetch that came, or stopped.)
+        let hovered = self.hovered();
+        self.tip_for(hovered);
     }
 
     /// How tall the sheet is for what it shows (DIPs).
@@ -988,6 +1310,11 @@ impl Finder {
                 SetTimer(Some(self.hwnd), SLIDING, SLIDING_EVERY, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), SLIDING);
+            }
+            if self.turning {
+                SetTimer(Some(self.hwnd), TURNING, TURNING_EVERY, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TURNING);
             }
         }
     }
@@ -1062,19 +1389,33 @@ impl Finder {
         // they are as it shows, goes and changes): see `kept_for_button`.
         let names: Vec<f32> = View::EVERY.iter().map(|view| frame.gfx.measure(view.name(self.lang), font)).collect();
         let buttons: Vec<SortButton> = SORTS.iter().flat_map(|&by| [false, true].map(|reversed| SortButton::of(frame, self, Order { by, reversed }))).collect();
-        let by = kept_for_button(&names, (pad, gap), &buttons);
+        let scope_font = self.font(12.0, 400.0);
+        // (Room for the scope's name as it is now: it changes only as the user chooses another.)
+        let scope = (!self.paired.is_empty()).then(|| {
+            let name = frame.gfx.measure(&self.scope_said(&self.scope), scope_font).min(SCOPE_NAME_MOST);
+            (scope_bare() + SCOPE_SPACE + name, scope_bare())
+        });
+        let (by, named) = kept_for_button(&names, (pad, gap), &buttons, scope);
         let (pad, gap) = (pad * by, gap * by);
         let button = SortButton::of(frame, self, self.order);
         let (boxes, end) = chip_boxes(&names, (pad, gap));
+        // (The scope's button before the order's: the order's as much of it as leaves the scope's its room.)
+        let mut right = WIDTH - SORT_RIGHT;
         if self.ordering() {
-            let form = button.widest_within(WIDTH - SORT_RIGHT - SORT_GAP - end);
+            let form = button.widest_within(WIDTH - SORT_RIGHT - SORT_GAP - end - scope.map_or(0.0, |(whole, bare)| SORT_GAP + if named { whole } else { bare }));
             let menu_up = matches!(self.menu, Some((_, MenuOf::Sort)));
             let lit = if menu_up { Some(Hit::Sort) } else { hovered.filter(|hit| matches!(hit, Hit::Sort | Hit::Turn)) };
             let (turn, r) = button.paint(frame, ink, &theme, (WIDTH - SORT_RIGHT, y, tall), form, lit);
+            right = turn.map_or(r.x, |turn| turn.x) - SORT_GAP;
             self.hits.push((r, Hit::Sort));
             if let Some(turn) = turn {
                 self.hits.push((turn, Hit::Turn));
             }
+        }
+        if scope.is_some() {
+            let lit = matches!(self.menu, Some((_, MenuOf::Scope(_)))) || hovered == Some(Hit::Scope);
+            let r = self.paint_scope(frame, ink, &theme, (right, y, tall), right - end - SORT_GAP, lit, scope_font);
+            self.hits.push((r, Hit::Scope));
         }
         let chosen = View::EVERY.iter().position(|&view| view == self.view).unwrap_or(0);
         let hovered_at = View::EVERY.iter().position(|&view| hovered == Some(Hit::Chip(view)));
@@ -1090,20 +1431,49 @@ impl Finder {
             crate::ui::view::choice_mark(frame, &theme, &boxes, chosen, slid, under, 14.0, 4.0);
         }
         for (at, (&view, &(x, w))) in View::EVERY.iter().zip(&boxes).enumerate() {
-            let colour = if at == chosen || hovered_at == Some(at) { ink.text } else { ink.text2 };
+            // (One a paired PC alone has none of: dimmed, not to be chosen.)
+            let takes = self.takes(view);
+            let colour = if !takes { ink.text3.alpha(0.55) } else if at == chosen || hovered_at == Some(at) { ink.text } else { ink.text2 };
             frame.text(view.name(self.lang), font, colour, x + pad, y + (tall - ascent - descent) / 2.0, w, Align::Start);
-            self.hits.push((Rect { x, y, w, h: tall }, Hit::Chip(view)));
+            if takes {
+                self.hits.push((Rect { x, y, w, h: tall }, Hit::Chip(view)));
+            }
         }
         sliding
     }
 
+    /// The scope's button, its right edge at `right`, at `y` and `tall`, in `room` at the most (DIPs), lit where it is
+    /// under the pointer or its list is up: a screen, where it looks (as much of its name as fits), a chevron. Where it
+    /// is.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_scope(&self, frame: &Frame, ink: &Inks, theme: &Theme, (right, y, tall): (f32, f32, f32), room: f32, lit: bool, font: Font) -> Rect {
+        let said = self.scope_said(&self.scope);
+        let name_room = (room - scope_bare() - SCOPE_SPACE).min(SCOPE_NAME_MOST);
+        let shown = if name_room >= 24.0 { crate::ui::canvas::fitted(frame, &said, font, name_room).into_owned() } else { String::new() };
+        let wide = if shown.is_empty() { 0.0 } else { SCOPE_SPACE + frame.gfx.measure(&shown, font) };
+        let w = scope_bare() + wide;
+        let r = Rect { x: right - w, y, w, h: tall };
+        if lit {
+            frame.fill_rounded(theme.hover, r.x, r.y, r.w, r.h, theme.control_radius.min(tall / 2.0));
+        }
+        let middle = y + tall / 2.0;
+        let colour = if lit { ink.text } else { ink.text2 };
+        frame.icon(Icon::Monitor, Point { x: r.x + SCOPE_PAD + SCOPE_ICON / 2.0, y: middle }, SCOPE_ICON, colour);
+        let mut x = r.x + SCOPE_PAD + SCOPE_ICON;
+        if !shown.is_empty() {
+            let (ascent, descent) = frame.gfx.baseline(font);
+            frame.text(&shown, font, colour, x + SCOPE_SPACE, middle - (ascent + descent) / 2.0, wide + 1.0, Align::Start);
+            x += wide;
+        }
+        frame.icon(Icon::ChevronDown, Point { x: x + SCOPE_SPACE + SCOPE_CHEVRON / 2.0, y: middle }, SCOPE_CHEVRON, ink.text3);
+        r
+    }
+
     fn paint_list(&mut self, frame: &Frame, ink: &Inks, top: f32, height: f32) {
+        self.waiting = false;
+        self.turning = false;
         if self.shown.lines.is_empty() {
-            let typed = self.typing.string();
-            let said = match self.lang {
-                Lang::Zh => format!("未找到与“{}”相符的项目", typed.trim()),
-                Lang::En => format!("Nothing found for \u{201C}{}\u{201D}", typed.trim()),
-            };
+            let said = self.empty_said().unwrap_or_default();
             let font = self.font(13.0, 400.0);
             let wide = frame.gfx.measure(&said, font).min(WIDTH - 40.0);
             let (ascent, descent) = frame.gfx.baseline(font);
@@ -1136,7 +1506,7 @@ impl Finder {
         let mut y = top + LIST_PAD - self.scroll;
         let mut at = 0;
         let lines = std::mem::take(&mut self.shown.lines);
-        self.waiting = false;
+        let mut pc_heads = 0;
         let sliding = self.sliding();
         for line in &lines {
             let tall = Finder::line_height(line);
@@ -1152,6 +1522,7 @@ impl Finder {
                 let ink = &ink.faded(shown);
                 match line {
                     Line::Head(group, more) => self.paint_head(frame, ink, y, *group, *more),
+                    Line::Pc(head) => self.paint_pc_head(frame, ink, y, head, pc_heads),
                     Line::Row(row, best) => self.paint_row(frame, ink, drawn_y, row, *best, at, Rect { x: 0.0, y: top, w: WIDTH, h: height }, shown),
                     Line::Others(count) => {
                         let said = match self.lang {
@@ -1166,6 +1537,9 @@ impl Finder {
             }
             if let Line::Row(..) = line {
                 at += 1;
+            }
+            if let Line::Pc(_) = line {
+                pc_heads += 1;
             }
             y += tall;
         }
@@ -1210,6 +1584,68 @@ impl Finder {
         }
     }
 
+    /// A paired PC's heading: a screen, its name and how many it found; at its right, how many more, or 显示全部 (the
+    /// `n`th of theirs).
+    fn paint_pc_head(&mut self, frame: &Frame, ink: &Inks, y: f32, head: &PcHead, n: usize) {
+        let font = self.font(11.5, 600.0);
+        let (ascent, descent) = frame.gfx.baseline(font);
+        let middle = y + HEAD / 2.0 + 2.0;
+        frame.icon(Icon::Monitor, Point { x: 18.0 + 7.0, y: middle }, 14.0, ink.text3);
+        let said = match self.lang {
+            Lang::Zh => format!("{} · {} 项", head.alias, count_said(head.total)),
+            Lang::En => format!("{} · {} items", head.alias, count_said(head.total)),
+        };
+        frame.text(&said, font, ink.text3, 18.0 + 14.0 + 6.0, middle - (ascent + descent) / 2.0, WIDTH / 2.0, Align::Start);
+        let font = self.font(11.5, 400.0);
+        match head.more {
+            More::No => {}
+            More::Others(count) => {
+                let said = match self.lang {
+                    Lang::Zh => format!("另有 {} 项", count_said(count)),
+                    Lang::En => format!("{} more", count_said(count)),
+                };
+                frame.text(&said, font, ink.text3, WIDTH - 318.0, middle - (ascent + descent) / 2.0, 300.0, Align::End);
+            }
+            More::ShowAll(_) => {
+                let said = self.lang.pick("显示全部", "Show all");
+                let wide = frame.gfx.measure(said, font);
+                let r = Rect { x: WIDTH - 18.0 - wide - 8.0, y: y + 3.0, w: wide + 16.0, h: HEAD - 4.0 };
+                if self.hovered() == Some(Hit::ShowPc(n)) {
+                    frame.fill_rounded(ink.hover, r.x, r.y, r.w, r.h, 4.0);
+                }
+                frame.text(said, font, ink.link, r.x + 8.0, middle - (ascent + descent) / 2.0, wide + 1.0, Align::Start);
+                self.hits.push((r, Hit::ShowPc(n)));
+            }
+        }
+    }
+
+    /// A paired PC's row's fetch button (`r`), for its row `at`, as its fetch goes (`fetch`): fetched, a check; being
+    /// listed or asked about, a ring turning; coming, a ring of how much has come; else (under the pointer, or picked)
+    /// an arrow into a tray.
+    fn paint_fetch(&mut self, frame: &Frame, ink: &Inks, r: Rect, at: usize, fetch: Option<&seek::Fetch>) {
+        let centre = Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 };
+        if self.hovered() == Some(Hit::Fetch(at)) {
+            frame.fill_rounded(ink.hover, r.x, r.y, r.w, r.h, 7.0);
+        }
+        match fetch.map(|fetch| fetch.state) {
+            Some(seek::State::Came { .. }) => frame.icon(Icon::Check, centre, 16.0, ink.accent),
+            Some(seek::State::Coming { done, of }) => {
+                frame.arc(centre, 7.0, 0.0, std::f32::consts::TAU, ink.text3.alpha(0.35), 2.0);
+                let part = if of == 0 { 1.0 } else { (done as f64 / of as f64).clamp(0.0, 1.0) as f32 };
+                frame.arc(centre, 7.0, 0.0, std::f32::consts::TAU * part.max(0.02), ink.accent, 2.0);
+                self.turning |= of == 0;
+            }
+            Some(seek::State::Listing | seek::State::Asking { .. }) => {
+                let phase = (crate::station::now_ms() % 1000) as f32 / 1000.0;
+                frame.arc(centre, 7.0, 0.0, std::f32::consts::TAU, ink.text3.alpha(0.35), 2.0);
+                frame.arc(centre, 7.0, phase * std::f32::consts::TAU, std::f32::consts::TAU / 4.0, ink.accent, 2.0);
+                self.turning = true;
+            }
+            Some(seek::State::Failed(_)) | None => frame.icon(Icon::Download, centre, 16.0, ink.text2),
+        }
+        self.hits.push((r, Hit::Fetch(at)));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_row(&mut self, frame: &Frame, ink: &Inks, y: f32, row: &Row, best: bool, at: usize, list: Rect, shown: f32) {
         let tall = if best { BEST } else { ROW };
@@ -1232,7 +1668,25 @@ impl Finder {
         let meta = self.meta(row);
         let key_font = self.font(11.5, 400.0);
         let key = (row.kind == Kind::Web).then(|| (WEB_KEY, frame.gfx.measure(WEB_KEY, key_font)));
-        let room = WIDTH - INSET - 12.0 - left - if meta.is_some() { META + 12.0 } else { key.map_or(0.0, |(_, wide)| wide + 12.0) };
+        // (A paired PC's: its fetch button at its right as it is picked, under the pointer, or fetched, what is said on
+        // its right moved over for it.)
+        let fetch_room = match &row.what {
+            What::Remote { pc, path } => {
+                let fetch = seek::of(pc, path);
+                let under = matches!(self.hovered(), Some(Hit::Row(on) | Hit::Fetch(on)) if on == at);
+                if at == self.pick || under || fetch.as_ref().is_some_and(|fetch| !matches!(fetch.state, seek::State::Failed(_))) {
+                    let r = Rect { x: WIDTH - INSET - 4.0 - FETCH, y: y + (tall - FETCH) / 2.0, w: FETCH, h: FETCH };
+                    if r.y >= list.y && r.y + r.h <= list.y + list.h {
+                        self.paint_fetch(frame, ink, r, at, fetch.as_ref());
+                    }
+                    FETCH_ROOM
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+        let room = WIDTH - INSET - 12.0 - left - fetch_room - if meta.is_some() { META + 12.0 } else { key.map_or(0.0, |(_, wide)| wide + 12.0) };
         let name_font = if best { self.font(15.0, 600.0) } else { self.font(13.5, 400.0) };
         let detail_font = self.font(11.5, 400.0);
         let (name_top, detail_top) = if best { (y + 10.0, y + 33.0) } else { (y + 5.0, y + 24.0) };
@@ -1265,7 +1719,7 @@ impl Finder {
         }
         // (What they are put in order by, lit: when it changed, or its size.)
         if let Some((size, when)) = meta {
-            let right = WIDTH - INSET - 12.0 - META;
+            let right = WIDTH - INSET - 12.0 - META - fetch_room;
             let lit = |by: Sort| if self.ordering() && self.order.by == by { ink.text } else { ink.text3 };
             frame.text(&when, detail_font, lit(Sort::Written), right, name_top + 1.0, META, Align::End);
             if let Some(size) = size {
@@ -1296,8 +1750,9 @@ impl Finder {
             frame.picture(&picture, centre.x - side / 2.0, centre.y - side / 2.0, side, side, 0.0, shown);
             return;
         }
-        let drawn = matches!(row.what, What::Program(_) | What::Path(_));
-        self.waiting |= drawn;
+        // (A paired PC's: its kind's, drawn.)
+        let drawn = matches!(row.what, What::Program(_) | What::Path(_) | What::Remote { .. });
+        self.waiting |= matches!(row.what, What::Program(_) | What::Path(_));
         let icon = match row.kind {
             Kind::Program => Icon::AppWindow,
             Kind::Page if matches!(row.what, What::Page(at) if matches!(PAGES[at].opens, Opens::DiskOrganizer)) => Icon::Disk,
@@ -1323,17 +1778,56 @@ impl Finder {
         let (ascent, descent) = frame.gfx.baseline(font);
         let y = top + (FOOT - ascent - descent) / 2.0;
         let lang = self.lang;
+        // A fetch asked about first (the newest): how much it is, and the two answers.
+        self.asking = None;
+        if let Some(fetch) = seek::all().into_iter().rev().find(|fetch| matches!(fetch.state, seek::State::Asking { .. })) {
+            let seek::State::Asking { total } = fetch.state else { unreachable!() };
+            let size = crate::ui::text::bytes(total as f64);
+            let said = match (fetch.then, lang) {
+                (seek::Then::Open, Lang::Zh) => format!("取回 {size} 后打开？"),
+                (seek::Then::Open, Lang::En) => format!("Fetch {size} and open?"),
+                (seek::Then::Keep, Lang::Zh) => format!("取回 {size}？"),
+                (seek::Then::Keep, Lang::En) => format!("Fetch {size}?"),
+            };
+            let wide = frame.gfx.measure(&said, font);
+            frame.text(&said, font, ink.text, 16.0, y, wide + 1.0, Align::Start);
+            let mut x = 16.0 + wide + 12.0;
+            for (hit, label) in [(Hit::Go, lang.pick("取回", "Fetch")), (Hit::Stop, lang.pick("取消", "Cancel"))] {
+                let wide = frame.gfx.measure(label, font);
+                let r = Rect { x, y: top + 3.0, w: wide + 16.0, h: FOOT - 6.0 };
+                if self.hovered() == Some(hit) {
+                    frame.fill_rounded(ink.hover, r.x, r.y, r.w, r.h, 4.0);
+                }
+                frame.text(label, font, if hit == Hit::Go { ink.link } else { ink.text2 }, r.x + 8.0, y, wide + 1.0, Align::Start);
+                self.hits.push((r, hit));
+                x += r.w + 4.0;
+            }
+            self.asking = Some(fetch.job);
+            return;
+        }
+        let unsearched: Vec<String> = self.answers.iter().filter(|(_, answer)| matches!(answer, seek::Answer::Unsearched(_))).map(|(pc, _)| self.alias_of(pc)).collect();
+        let not_searched = |said: String| match (unsearched.is_empty(), lang) {
+            (true, _) => said,
+            (false, Lang::Zh) => format!("{said} · 未能搜索 {}", unsearched.join("、")),
+            (false, Lang::En) => format!("{said} · Couldn't search {}", unsearched.join(", ")),
+        };
         let left = match &self.told {
             Some((said, at)) if at.elapsed() < TOLD_FOR => said.clone(),
             _ if self.typing.string().trim().is_empty() => lang.pick("Enter 打开 · Ctrl+Enter 打开所在位置 · Tab 切换类别", "Enter to open · Ctrl+Enter to open file location · Tab to switch category").into(),
             // (What is shown is what was typed itself: see `results::gather`.)
-            _ if self.shown.total == 0 && !self.shown.lines.is_empty() => lang.pick("本机未找到相符的项目", "No results on this PC").into(),
-            _ => match lang {
+            _ if self.shown.total == 0 && !self.shown.lines.is_empty() => not_searched(lang.pick("本机未找到相符的项目", "No results on this PC").into()),
+            // (A paired PC alone that did not answer says so in the list.)
+            _ if self.shown.lines.is_empty() && matches!(self.scope, Scope::Pc(_)) => String::new(),
+            _ => not_searched(match lang {
                 Lang::Zh => format!("共 {} 项", count_said(self.shown.total)),
                 Lang::En => format!("{} found", count_said(self.shown.total)),
-            },
+            }),
         };
         frame.text(&left, font, ink.text3, 16.0, y, WIDTH / 2.0 - 16.0, Align::Start);
+        // (This PC's index says nothing of a paired PC searched alone.)
+        if matches!(self.scope, Scope::Pc(_)) {
+            return;
+        }
         // How the index stands: being made (a dot breathing before it), or kept current.
         let (said, building) = standing_said(lang);
         let wide = frame.gfx.measure(&said, font).min(WIDTH / 2.0 - 32.0);
@@ -1353,10 +1847,21 @@ impl Finder {
         self.hits.iter().rev().find(|(r, _)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).map(|(_, hit)| *hit)
     }
 
-    /// What the pointer is on.
+    /// What the pointer is on (nothing, off the window).
     fn hovered(&self) -> Option<Hit> {
+        if !self.pointer_on {
+            return None;
+        }
         let (x, y) = self.on_sheet(self.pointer);
         self.hit_at(x, y)
+    }
+
+    /// The pointer gone off the window (onto another, the look over it, or the desktop): nothing is under it, its card
+    /// gone (see `draw`).
+    fn left(&mut self) {
+        self.pointer_on = false;
+        self.tip_for(None);
+        self.draw();
     }
 
     /// A point on the screen (px) on the sheet (DIPs).
@@ -1409,6 +1914,7 @@ impl Finder {
             }
         }
         let hovered = self.hovered();
+        self.tip_for(hovered);
         // (Looked at larger, the name picked is had by the arrows or a click only: the pointer crosses others on its way.)
         if moved && !self.looking() {
             if let Some(Hit::Row(row)) = hovered {
@@ -1422,6 +1928,47 @@ impl Finder {
         if hovered != before {
             self.draw();
         }
+    }
+
+    /// The hover card for what the pointer is on (`hovered`): a fetch button's says what it does as it is now (a
+    /// folder's with its size where it is known), or that it came (its check, which does nothing); anything else has
+    /// none.
+    fn tip_for(&mut self, hovered: Option<Hit>) {
+        let said = match hovered {
+            Some(Hit::Fetch(at)) => self.shown.rows().nth(at).and_then(|row| fetch_tip(row, self.lang)),
+            _ => None,
+        };
+        let (Some(hit), Some(said)) = (hovered, said) else {
+            if self.tipped.take().is_some() {
+                crate::ui::tip::hide();
+            }
+            return;
+        };
+        if self.tipped.as_ref().is_some_and(|(tipped, was)| *tipped == hit && *was == said) {
+            return;
+        }
+        let Some(r) = self.hits.iter().rev().find(|(_, shown)| *shown == hit).map(|(r, _)| *r) else { return };
+        let px = |dips: f32| (dips * self.scale).round() as i32;
+        let (left, top) = (self.rect.left + px(self.room), self.rect.top + px(self.room));
+        let about = RECT { left: left + px(r.x), top: top + px(r.y), right: left + px(r.x + r.w), bottom: top + px(r.y + r.h) };
+        crate::ui::tip::show(self.hwnd, &said, about, self.dark);
+        self.tipped = Some((hit, said));
+    }
+
+    /// The paired PC's row `at` fetched into the station, or (`then` open) fetched and opened from there; its fetch
+    /// stopped where one goes (`toggle`: its button pressed again).
+    fn fetch(&mut self, at: usize, then: seek::Then, toggle: bool) {
+        let Some(row) = self.shown.rows().nth(at).cloned() else { return };
+        let What::Remote { pc, path } = &row.what else { return };
+        match seek::of(pc, path) {
+            Some(fetch) if toggle && matches!(fetch.state, seek::State::Listing | seek::State::Asking { .. } | seek::State::Coming { .. }) => seek::stop(fetch.job),
+            Some(fetch) if matches!(fetch.state, seek::State::Came { .. }) && then == seek::Then::Keep => {}
+            _ => {
+                seek::fetch(pc, path, row.kind == Kind::Folder, then);
+            }
+        }
+        // (Its hover card says what it does now: see `draw`.)
+        self.draw();
     }
 
     fn press(&mut self, at: POINT, shift: bool) {
@@ -1480,8 +2027,44 @@ impl Finder {
                 self.expanded = true;
                 self.ask(false);
             }
+            Hit::ShowPc(n) => {
+                if let Some(head) = self.shown.lines.iter().filter_map(|line| if let Line::Pc(head) = line { Some(head) } else { None }).nth(n) {
+                    self.others_all.push(head.pc.clone());
+                    self.compose();
+                    self.draw();
+                }
+            }
+            Hit::Scope => self.scope_menu(),
+            Hit::Fetch(row) => {
+                self.pick_by_user(row);
+                self.fetch(row, seek::Then::Keep, true);
+            }
+            Hit::Go => {
+                if let Some(job) = self.asking {
+                    seek::go(job);
+                }
+            }
+            Hit::Stop => {
+                if let Some(job) = self.asking {
+                    seek::stop(job);
+                }
+            }
+            // A paired PC's: picked by a click, fetched and opened by a double click (a click fetches nothing unasked).
+            Hit::Row(row) if matches!(self.shown.rows().nth(row).map(|row| &row.what), Some(What::Remote { .. })) => {
+                self.pick_by_user(row);
+                let what = self.shown.rows().nth(row).map(|row| row.what.clone());
+                let twice = match (&self.clicked, &what) {
+                    (Some((was, at)), Some(what)) => was == what && at.elapsed() <= Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64),
+                    _ => false,
+                };
+                self.clicked = if twice { None } else { what.map(|what| (what, Instant::now())) };
+                if twice {
+                    return self.act(Act::Open);
+                }
+                self.draw();
+            }
             Hit::Row(row) => {
-                self.pick = row;
+                self.pick_by_user(row);
                 self.act(if ctrl { Act::Show } else { Act::Open });
             }
             Hit::Field | Hit::Sheet => {}
@@ -1497,10 +2080,25 @@ impl Finder {
     fn context(&mut self, at: POINT) {
         let (x, y) = self.on_sheet(at);
         let Some(Hit::Row(row)) = self.hit_at(x, y) else { return };
-        self.pick = row;
+        self.pick_by_user(row);
         self.draw();
         let Some(picked) = self.picked() else { return };
+        let what = picked.what.clone();
         let lang = self.lang;
+        // (A paired PC's: fetched, looked at, its path copied. Nothing that acts on this PC's files.)
+        if let What::Remote { .. } = picked.what {
+            let choices = [
+                (Act::Open, lang.pick("取回并打开", "Fetch and open"), Icon::Maximize),
+                (Act::Look, lang.pick("快速查看", "Quick look"), Icon::Eye),
+                (Act::Fetch, lang.pick("取回到中转站", "Fetch to Station"), Icon::Download),
+                (Act::CopyPath, lang.pick("复制路径", "Copy path"), Icon::Clipboard),
+            ];
+            let items = choices.iter().map(|(_, label, icon)| Item::new(*label, Some(Mark::Icon(*icon)), false, false)).collect();
+            if let Some(menu) = Menu::open_at(items, Look::of(self.skin, self.dark), at, false, false) {
+                self.menu = Some((menu, MenuOf::Row(choices.into_iter().map(|(act, ..)| act).collect(), what)));
+            }
+            return;
+        }
         let mut choices: Vec<(Act, &'static str, Icon)> = match picked.what {
             What::Answer(_) => vec![(Act::Copy, lang.pick("复制结果", "Copy the result"), Icon::Copy)],
             _ => vec![(Act::Open, lang.pick("打开", "Open"), Icon::Maximize)],
@@ -1525,7 +2123,7 @@ impl Finder {
         }
         let items = choices.iter().map(|(_, label, icon)| Item::new(*label, Some(Mark::Icon(*icon)), false, false)).collect();
         if let Some(menu) = Menu::open_at(items, Look::of(self.skin, self.dark), at, false, false) {
-            self.menu = Some((menu, MenuOf::Row(choices.into_iter().map(|(act, ..)| act).collect(), row)));
+            self.menu = Some((menu, MenuOf::Row(choices.into_iter().map(|(act, ..)| act).collect(), what)));
         }
     }
 
@@ -1556,17 +2154,21 @@ impl Finder {
         let Some((menu, of)) = self.menu.take() else { return };
         menu.close();
         match (choice, of) {
-            (Some(at), MenuOf::Row(acts, row)) => {
-                self.pick = row;
-                self.act(acts[at]);
+            (Some(at), MenuOf::Row(acts, what)) => {
+                let row = self.shown.rows().position(|row| row.what == what);
+                if let Some(row) = row {
+                    self.pick_by_user(row);
+                    self.act(acts[at]);
+                }
             }
             // The order chosen; the one it is in chosen again, the other way (how well they meet goes one way only).
             (Some(at), MenuOf::Sort) => {
                 self.put_in(chosen(self.order, SORTS[at]));
                 self.draw();
             }
+            (Some(at), MenuOf::Scope(mut scopes)) => self.choose_scope(scopes.swap_remove(at)),
             (None, _) if unsafe { GetForegroundWindow() } != self.hwnd => self.close(false),
-            (None, MenuOf::Sort) => self.draw(),
+            (None, MenuOf::Sort | MenuOf::Scope(_)) => self.draw(),
             (None, MenuOf::Row(..)) => {}
         }
     }
@@ -1617,9 +2219,11 @@ impl Finder {
                 self.follow = true;
             }
             VK_TAB => {
-                let at = View::EVERY.iter().position(|view| *view == self.view).unwrap_or(0);
-                let n = View::EVERY.len();
-                return self.choose(View::EVERY[if shift { (at + n - 1) % n } else { (at + 1) % n }]);
+                // (The next that may be chosen where it looks now.)
+                let views: Vec<View> = View::EVERY.into_iter().filter(|view| self.takes(*view)).collect();
+                let at = views.iter().position(|view| *view == self.view).unwrap_or(0);
+                let n = views.len();
+                return self.choose(views[if shift { (at + n - 1) % n } else { (at + 1) % n }]);
             }
             VK_RETURN => {
                 return self.act_by_key(match (ctrl, shift) {
@@ -1730,7 +2334,7 @@ impl Finder {
     /// The name picked looked at larger beside the sheet, the others that may be had by the arrows; looked at, gone back
     /// into its row. (A program, a page of Settings: nothing more to show, nothing done.)
     fn preview(&mut self) {
-        match previewing(self.looking(), self.shown_for == self.asked, self.look_found) {
+        match previewing(self.looking(), self.settled() || self.picked_for == self.asked, self.look_found) {
             Previewing::Close => look::close(),
             Previewing::WhenFound => self.look_found = true,
             Previewing::Not => self.look_found = false,
@@ -1740,25 +2344,16 @@ impl Finder {
 
     /// The name picked looked at larger (see `preview`).
     fn look_at_picked(&mut self) {
-        let lang = self.lang;
-        let on_screen = self.rows_on_screen();
-        let mut looked = Vec::new();
-        let mut items = Vec::new();
-        for (at, row) in self.shown.rows().enumerate() {
-            if let Some(mut item) = looked_at(row, lang) {
-                item.from = on_screen.iter().find(|(shown, _)| *shown == at).map(|(_, rect)| *rect);
-                looked.push(at);
-                items.push(item);
-            }
-        }
+        let (looked, items) = self.lookable();
         let Some(at) = looked.iter().position(|row| *row == self.pick) else { return };
         self.looked = looked;
+        self.looked_keys = items.iter().map(|item| item.key).collect();
         look::open(look::Opening { items, at, owner: self.hwnd.0 as isize, beside: Some(self.sheet_on_screen()), skin: self.skin, dark: self.dark, frost: self.frost, tell: Some(LOOKED) });
     }
 
     /// The name at `row` among those shown picked, and looked at larger where it may be (else the look goes).
     fn look_to(&mut self, row: usize) {
-        self.pick = row;
+        self.pick_by_user(row);
         self.follow = true;
         match self.looked.contains(&row).then(|| self.shown.rows().nth(row)).flatten() {
             Some(picked) => look::show(key_of(&picked.what)),
@@ -1780,7 +2375,7 @@ impl Finder {
     fn looked_told(&mut self, at: usize) {
         if let Some(&row) = self.looked.get(at) {
             if row != self.pick {
-                self.pick = row;
+                self.pick_by_user(row);
                 self.follow = true;
             }
         }
@@ -1806,7 +2401,7 @@ impl Finder {
     /// still shown of what was typed before (a sum's last figure typed and Enter at once copied what it came to without
     /// it); with the one picked of those still shown, where it was picked among them since.
     fn act_by_key(&mut self, act: Act) {
-        if acts_now(self.asked, self.shown_for, self.picked_for) {
+        if acts_now(self.settled(), self.picked_for == self.asked) {
             self.act(act);
         } else {
             self.act_found = Some(act);
@@ -1827,7 +2422,8 @@ impl Finder {
         self.act_found = None;
         let Some(row) = self.picked().cloned() else { return };
         let lang = self.lang;
-        let opens = matches!(act, Act::Open | Act::Admin | Act::Show | Act::Organize);
+        // (A paired PC's opens nothing at once: it is fetched first, the window left up to show how that goes.)
+        let opens = matches!(act, Act::Open | Act::Admin | Act::Show | Act::Organize) && !matches!(row.what, What::Remote { .. });
         // (What opens it comes to the front, the window gone meanwhile.)
         if opens {
             let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
@@ -1896,6 +2492,18 @@ impl Finder {
                 run::ask(Ask::Copy(*id));
                 self.tell(lang.pick("已复制", "Copied"));
             }
+            (What::Remote { .. }, Act::Open) => return self.fetch(self.pick, seek::Then::Open, false),
+            (What::Remote { .. }, Act::Fetch) => return self.fetch(self.pick, seek::Then::Keep, false),
+            (What::Remote { path, .. }, Act::CopyPath) => {
+                run::ask(Ask::CopyText(path.clone(), None));
+                self.tell(lang.pick("已复制路径", "Path copied"));
+            }
+            (_, Act::Look) => {
+                if !self.looking() {
+                    self.preview();
+                }
+                return;
+            }
             _ => return,
         }
         if opens {
@@ -1926,16 +2534,47 @@ impl Finder {
         self.pictures = pictures;
         let building = crate::search::standing().iter().any(|standing| !standing.ready);
         let told = self.told.as_ref().is_some_and(|(_, at)| at.elapsed() >= TOLD_FOR && at.elapsed() < TOLD_FOR + std::time::Duration::from_millis(WATCH_EVERY as u64 * 2));
-        if changed || building || told || !self.visible() {
+        // (A fetch's check goes once it has shown its while.)
+        let fetched = !seek::all().is_empty();
+        if changed || building || told || fetched || !self.visible() {
             self.draw();
         }
     }
 }
 
+/// Why a fetch from the paired PC called `alias` did not come, said in the foot.
+fn unfetched_said(why: seek::Unfetched, alias: &str, lang: Lang) -> String {
+    use seek::Unfetched;
+    let reason = match (why, lang) {
+        (Unfetched::NotReached, Lang::Zh) => format!("{alias} 未响应"),
+        (Unfetched::NotReached, Lang::En) => format!("{alias} isn't responding"),
+        (Unfetched::Refused, Lang::Zh) => format!("{alias} 未允许本机查看"),
+        (Unfetched::Refused, Lang::En) => format!("{alias} doesn't let this PC view it"),
+        (Unfetched::NotThere, _) => lang.pick("文件已不存在", "The file no longer exists").into(),
+        (Unfetched::CannotBeRead, _) => lang.pick("无法读取此文件", "Can't read this file").into(),
+        (Unfetched::InTheCloud, _) => lang.pick("文件仅存储在云端", "The file is only in the cloud").into(),
+        (Unfetched::Changed, _) => lang.pick("文件在取回时发生了更改", "The file changed while it was fetched").into(),
+        (Unfetched::NoRoom, _) => lang.pick("磁盘空间不足", "Not enough disk space").into(),
+        (Unfetched::TooLarge, _) => lang.pick("文件超过中转站的大小上限", "The file is larger than Station takes").into(),
+        (Unfetched::TooMany, _) => lang.pick("文件太多", "Too many files").into(),
+        (Unfetched::Stopped, _) => lang.pick("已停止", "Stopped").into(),
+        (Unfetched::Nothing, _) => lang.pick("文件夹中没有可读取的文件", "The folder has no files that can be read").into(),
+    };
+    match lang {
+        Lang::Zh => format!("未能取回：{reason}"),
+        Lang::En => format!("Couldn't fetch: {reason}"),
+    }
+}
+
+/// How wide the scope's button is with no name in it (DIPs).
+fn scope_bare() -> f32 {
+    SCOPE_PAD + SCOPE_ICON + SCOPE_SPACE + SCOPE_CHEVRON + SCOPE_PAD
+}
+
 /// Whether what a key does is done at once: what shows is found for what was last asked (`asked`, what shows found for
-/// `shown_for`), or a name of it was picked since (`picked_for`).
-fn acts_now(asked: u64, shown_for: u64, picked_for: u64) -> bool {
-    shown_for == asked || picked_for == asked
+/// `settled`), or a name was picked since it was asked (`picked`).
+fn acts_now(settled: bool, picked: bool) -> bool {
+    settled || picked
 }
 
 /// The colours what is on the sheet is drawn in, besides the sheet's own.
@@ -2171,15 +2810,38 @@ fn chip_boxes(names: &[f32], (pad, gap): (f32, f32)) -> (Vec<(f32, f32)>, f32) {
     (boxes, x - gap)
 }
 
+/// What a paired PC's `row`'s fetch button does, as its hover card says it: stops its fetch where one goes; nothing,
+/// where it came (its check shows); else fetches it (a folder with its size where it is known). None for another row.
+fn fetch_tip(row: &Row, lang: Lang) -> Option<String> {
+    let What::Remote { pc, path } = &row.what else { return None };
+    let fetch = seek::of(pc, path).map(|fetch| fetch.state);
+    Some(match (fetch, row.kind == Kind::Folder, row.bytes) {
+        (Some(seek::State::Listing | seek::State::Asking { .. } | seek::State::Coming { .. }), ..) => lang.pick("停止取回", "Stop fetching").to_string(),
+        (Some(seek::State::Came { .. }), ..) => lang.pick("已取回到中转站", "Fetched to Station").to_string(),
+        (_, true, Some(bytes)) => format!("{} · {}", lang.pick("取回到中转站", "Fetch to Station"), crate::ui::text::bytes(bytes as f64)),
+        _ => lang.pick("取回到中转站", "Fetch to Station").to_string(),
+    })
+}
+
 /// How little of the room round the kinds' names (see `chips_spaced`) is kept to give the order's button more room.
 const CHIPS_LEAST: f32 = 0.5;
 
 /// How much of the room round the kinds' names (`pad` round each, `gap` between them) is kept (see `chips_spaced`), for
-/// the order's `buttons` (each order's, each way): room for the most of them that the kinds can give it keeping at
-/// least `CHIPS_LEAST` of theirs (all they say, else what they are in order by, else the arrows), the widest of each.
-fn kept_for_button(names: &[f32], spacing: (f32, f32), buttons: &[SortButton]) -> f32 {
-    let room_for = |form: Form| WIDTH - SORT_RIGHT - SORT_GAP - buttons.iter().map(|button| button.width(form)).fold(0.0, f32::max);
-    [Form::Whole, Form::Named].into_iter().map(|form| chips_spaced(names, spacing, room_for(form))).find(|&by| by >= CHIPS_LEAST).unwrap_or_else(|| chips_spaced(names, spacing, room_for(Form::Bare)))
+/// the order's `buttons` (each order's, each way) and the scope's button where there is one (`scope`: as wide as with
+/// its name, and with none), and whether room is kept for the scope's name: room for the most of them that the kinds
+/// can give it keeping at least `CHIPS_LEAST` of theirs (the order's all it says, else what it is in order by, else
+/// its arrows, each with the scope's name, which says where it looks; then the order's by name and the scope's
+/// without, then neither name), the widest of each.
+fn kept_for_button(names: &[f32], spacing: (f32, f32), buttons: &[SortButton], scope: Option<(f32, f32)>) -> (f32, bool) {
+    let room_for = |form: Form, named: bool| {
+        let scope = scope.map_or(0.0, |(whole, bare)| SORT_GAP + if named { whole } else { bare });
+        WIDTH - SORT_RIGHT - SORT_GAP - buttons.iter().map(|button| button.width(form)).fold(0.0, f32::max) - scope
+    };
+    [(Form::Whole, true), (Form::Named, true), (Form::Bare, true), (Form::Named, false)]
+        .into_iter()
+        .map(|(form, named)| (chips_spaced(names, spacing, room_for(form, named)), named))
+        .find(|&(by, _)| by >= CHIPS_LEAST)
+        .unwrap_or_else(|| (chips_spaced(names, spacing, room_for(Form::Bare, false)), false))
 }
 
 /// How much of the room round the kinds' names (`pad` round each, `gap` between them) is kept (0 to 1): all of it where
@@ -2323,6 +2985,24 @@ fn looked_at(row: &Row, lang: Lang) -> Option<look::Item> {
                 given: None,
             })
         }
+        // (A paired PC's: what that PC makes of it, fetched by its buttons.)
+        What::Remote { pc, path } => {
+            let alias = crate::pcs::listed().iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)).map(|paired| paired.alias.clone()).unwrap_or_default();
+            let remote = look::Remote { pc: pc.clone(), alias, path: path.clone(), folder: row.kind == Kind::Folder };
+            let written = row.changed.and_then(|changed| changed.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|since| since.as_millis() as u64);
+            let fetch = |then| Ask::Fetch { pc: pc.clone(), path: path.clone(), folder: row.kind == Kind::Folder, then };
+            Some(look::Item {
+                key,
+                title: row.name.clone(),
+                about: look::remote_about(&remote, row.bytes, written, lang),
+                shows: look::Shows::Remote(remote),
+                from: None,
+                open: Some(fetch(seek::Then::Open)),
+                copy: Some(fetch(seek::Then::Keep)),
+                pastes: false,
+                given: None,
+            })
+        }
         What::Program(_) | What::Page(_) | What::Todo(_) | What::Answer(_) | What::Url(_) => None,
     }
 }
@@ -2357,6 +3037,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         TOLD => {
             with(Finder::told);
+            LRESULT(0)
+        }
+        PAIRED => {
+            with(Finder::others_changed);
             LRESULT(0)
         }
         // (Seen to once the system has told every window: which adapter drives which screen seen again as a device is
@@ -2443,7 +3127,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         WM_MOUSEMOVE => {
             let at = on_screen(lparam);
-            with(|finder| finder.moved(at));
+            with(|finder| {
+                // (Told as it goes off again: see `left`.)
+                if !finder.pointer_on {
+                    let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    let _ = unsafe { TrackMouseEvent(&mut track) };
+                    finder.pointer_on = true;
+                }
+                finder.moved(at)
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with(|finder| finder.left());
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -2480,7 +3176,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     finder.caret_on = !finder.caret_on;
                     finder.draw();
                 }),
-                SLIDING => with(Finder::draw),
+                SLIDING | TURNING => with(Finder::draw),
                 _ => with(Finder::watch),
             };
             LRESULT(0)
@@ -2559,6 +3255,42 @@ mod tests {
 
     /// The order's button shows as much as there is room for: what they are in order by and which way, else what
     /// alone, else its arrows; the kinds before it are drawn together only where its arrows alone do not fit.
+    /// What was under the pointer is not once it went off the window (onto the look, another window, the desktop),
+    /// though Windows told no move off the sheet: its fetch button and card go with it.
+    #[test]
+    fn nothing_is_under_a_pointer_gone_off_the_window() {
+        let (asks, _asked) = std::sync::mpsc::channel();
+        let mut finder = Finder::new(HWND::default(), asks);
+        (finder.scale, finder.room) = (1.0, 20.0);
+        finder.rect = RECT { left: 100, top: 100, right: 100 + (WIDTH + 40.0) as i32, bottom: 800 };
+        finder.hits.push((Rect { x: 0.0, y: 100.0, w: WIDTH, h: 40.0 }, Hit::Row(0)));
+        finder.pointer_on = true;
+        finder.moved(POINT { x: 100 + 20 + 50, y: 100 + 20 + 120 });
+        assert_eq!(finder.hovered(), Some(Hit::Row(0)));
+        finder.left();
+        assert_eq!(finder.hovered(), None);
+        assert!(finder.tipped.is_none());
+    }
+
+    /// A paired PC's fetch button's hover card says what pressing it does as its fetch goes: fetches it (a folder with
+    /// its size), stops it while it comes, nothing once it came (its check shows then); another row has none.
+    #[test]
+    fn a_fetch_button_s_card_follows_its_fetch() {
+        let row = |kind: Kind, path: &str| Row { kind, name: "tip".into(), marks: Vec::new(), detail: String::new(), what: What::Remote { pc: "TIP".into(), path: path.into() }, rank: 0.0, bytes: Some(2048), changed: None };
+        let file = row(Kind::File(FileKind::Other), r"D:\tip.bin");
+        let tip = |row: &Row| fetch_tip(row, Lang::Zh);
+        assert_eq!(tip(&file).as_deref(), Some("取回到中转站"));
+        assert_eq!(tip(&row(Kind::Folder, r"D:\tip")), Some(format!("取回到中转站 · {}", crate::ui::text::bytes(2048.0))));
+        let job = seek::fetch("TIP", r"D:\tip.bin", false, seek::Then::Keep);
+        seek::pretend(job, seek::State::Coming { done: 1, of: 2048 });
+        assert_eq!(tip(&file).as_deref(), Some("停止取回"));
+        seek::pretend(job, seek::State::Came { at: Instant::now(), item: Some(1), skipped: 0 });
+        assert_eq!(tip(&file).as_deref(), Some("已取回到中转站"));
+        seek::forget(job);
+        assert_eq!(tip(&file).as_deref(), Some("取回到中转站"));
+        assert_eq!(tip(&Row { what: What::Path(r"D:\tip.bin".into()), ..file.clone() }), None);
+    }
+
     #[test]
     fn the_order_s_button_shows_as_much_as_there_is_room_for() {
         let font = Font::new(Family::Segoe, 12.0, 400.0);
@@ -2587,9 +3319,9 @@ mod tests {
         let spacing = (12.0, 4.0);
         let whole = |w: f32| WIDTH - SORT_RIGHT - SORT_GAP - way(w).width(Form::Whole);
         let narrow = [way(20.0), way(60.0)];
-        assert_eq!(kept_for_button(&names, spacing, &narrow), chips_spaced(&names, spacing, whole(60.0)));
+        assert_eq!(kept_for_button(&names, spacing, &narrow, None).0, chips_spaced(&names, spacing, whole(60.0)));
         assert!(chips_spaced(&names, spacing, whole(60.0)) < 1.0);
-        assert!(kept_for_button(&names, spacing, &narrow) >= CHIPS_LEAST);
+        assert!(kept_for_button(&names, spacing, &narrow, None).0 >= CHIPS_LEAST);
         // (A way too wide for that: room for the names alone.)
         // (Room kept for the widest exactly: it shows whole there, as the kinds end where they are laid out, a rounding
         // off what was kept for it.)
@@ -2599,7 +3331,7 @@ mod tests {
             let width = |salt: u32| 20.0 + ((n.wrapping_mul(2_654_435_761).wrapping_add(salt.wrapping_mul(40_503)) >> 8) % 6000) as f32 / 100.0;
             let names: Vec<f32> = (0..8).map(width).collect();
             let ways = [way(width(8) - 10.0), way(width(9) - 10.0)];
-            let by = kept_for_button(&names, spacing, &ways);
+            let (by, _) = kept_for_button(&names, spacing, &ways, None);
             let widest = if ways[0].width(Form::Whole) >= ways[1].width(Form::Whole) { &ways[0] } else { &ways[1] };
             if by >= CHIPS_LEAST && chips_spaced(&names, spacing, WIDTH - SORT_RIGHT - SORT_GAP - widest.width(Form::Whole)) == by {
                 let (_, end) = chip_boxes(&names, (spacing.0 * by, spacing.1 * by));
@@ -2611,7 +3343,24 @@ mod tests {
         let names = [100.0, 100.0, 100.0, 100.0];
         let wide = [way(20.0), way(140.0)];
         assert!(chips_spaced(&names, spacing, whole(140.0)) < CHIPS_LEAST);
-        assert_eq!(kept_for_button(&names, spacing, &wide), chips_spaced(&names, spacing, WIDTH - SORT_RIGHT - SORT_GAP - way(140.0).width(Form::Named)).min(1.0));
+        assert_eq!(kept_for_button(&names, spacing, &wide, None).0, chips_spaced(&names, spacing, WIDTH - SORT_RIGHT - SORT_GAP - way(140.0).width(Form::Named)).min(1.0));
+
+        // With the scope's button: its name is kept before the order's (where it looks says more than how the names go),
+        // then the order's by name without it, then neither.
+        let ends = |form: Form, ways: &[SortButton], scope: f32| WIDTH - SORT_RIGHT - SORT_GAP - ways.iter().map(|way| way.width(form)).fold(0.0, f32::max) - SORT_GAP - scope;
+        let (bare, ways) = (30.0, [way(20.0), way(60.0)]);
+        // (The kinds as wide as leave room for the order by name and a short scope, not a long one; the arrows and the
+        // long one fit.)
+        let room = ends(Form::Named, &ways, bare + 70.0);
+        let names = [(room - 26.0 - 0.6 * 92.0) / 4.0; 4];
+        assert!(chips_spaced(&names, spacing, ends(Form::Named, &ways, bare + 70.0)) >= CHIPS_LEAST);
+        assert_eq!(kept_for_button(&names, spacing, &ways, Some((bare + 70.0, bare))), (chips_spaced(&names, spacing, ends(Form::Named, &ways, bare + 70.0)), true));
+        assert!(chips_spaced(&names, spacing, ends(Form::Named, &ways, bare + 110.0)) < CHIPS_LEAST);
+        assert!(chips_spaced(&names, spacing, ends(Form::Bare, &ways, bare + 110.0)) >= CHIPS_LEAST);
+        assert_eq!(kept_for_button(&names, spacing, &ways, Some((bare + 110.0, bare))), (chips_spaced(&names, spacing, ends(Form::Bare, &ways, bare + 110.0)), true));
+        // (A scope's name too long for even the arrows: the order's by name, the scope's bare.)
+        assert!(chips_spaced(&names, spacing, ends(Form::Bare, &ways, bare + 400.0)) < CHIPS_LEAST);
+        assert_eq!(kept_for_button(&names, spacing, &ways, Some((bare + 400.0, bare))), (chips_spaced(&names, spacing, ends(Form::Named, &ways, bare)), false));
     }
 
     use super::*;
@@ -2770,7 +3519,28 @@ mod tests {
         finder.picked_for = finder.asked;
         finder.act_by_key(Act::Copy);
         assert_eq!(finder.act_found, None);
-        assert!(!acts_now(2, 1, 1) && acts_now(2, 2, 1) && acts_now(2, 1, 2));
+        assert!(!acts_now(false, false) && acts_now(true, false) && acts_now(false, true));
+    }
+
+    /// A paired PC searched alone: Enter pressed before it answers is done as it does, with the first it found (this
+    /// PC's own found, nothing, coming first); and as soon, where it did not answer.
+    #[test]
+    fn a_key_waits_for_a_paired_pc_searched_alone() {
+        let (asks, _asked) = std::sync::mpsc::channel();
+        let mut finder = Finder::new(HWND::default(), asks);
+        let pc = "AB".repeat(32);
+        finder.paired = vec![(pc.clone(), "Lab".into())];
+        finder.scope = Scope::Pc(pc.clone());
+        finder.typing.put(&"report".encode_utf16().collect::<Vec<_>>());
+        finder.ask(true);
+        assert!(finder.others_asked.is_some());
+        finder.shown_for = finder.asked;
+        finder.act_by_key(Act::CopyPath);
+        assert!(!finder.settled());
+        assert_eq!(finder.act_found, Some(Act::CopyPath));
+        finder.answers = vec![(pc.clone(), seek::Answer::Unsearched(seek::Unsearched::Late))];
+        finder.compose();
+        assert!(finder.settled());
     }
 
     #[test]
@@ -2871,6 +3641,84 @@ mod tests {
         let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         crate::studio::save_png(&out.join("search.png"), w, h, &pixels).unwrap();
+    }
+
+    /// The sheet searching paired PCs too, in each skin, light and dark: this PC's found, then each PC's under its
+    /// heading, a row of theirs picked with its fetch button, the foot naming one not answered; and a PC searched alone
+    /// (`cargo test --profile fast --features studio --lib -- --ignored search_others_looks` writes
+    /// `target/looks/search-others.png`).
+    #[cfg(feature = "studio")]
+    #[test]
+    #[ignore = "writes a picture to look at"]
+    fn search_others_looks() {
+        let _device = crate::ui::gfx::held().unwrap();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let gfx = gfx::for_main_screen().unwrap();
+        let (asks, _asked) = std::sync::mpsc::channel();
+        let now = SystemTime::now();
+        let written = |ago: u64| Some((now - Duration::from_secs(ago)).duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64);
+        let hit = |path: &str, folder: bool, size: Option<u64>, ago: u64| seek::Hit { path: path.into(), name: path.rsplit('\\').next().unwrap().into(), folder, marks: vec![(0, 2)], rank: 1.0, size, written: written(ago) };
+        let here = Shown {
+            lines: vec![
+                Line::Head(Group::Files, More::No),
+                Line::Row(Row { kind: Kind::File(FileKind::Document), name: "报告 11 月.docx".into(), marks: vec![(0, 2)], detail: r"D:\Documents\Work".into(), what: What::Path(r"D:\Documents\Work\报告 11 月.docx".into()), rank: 1.0, bytes: Some(48_213), changed: Some(now - Duration::from_secs(3_600)) }, false),
+                Line::Row(Row { kind: Kind::Folder, name: "报告".into(), marks: vec![(0, 2)], detail: r"D:\Documents".into(), what: What::Path(r"D:\Documents\报告".into()), rank: 1.0, bytes: None, changed: Some(now - Duration::from_secs(86_400 * 2)) }, false),
+            ],
+            total: 2,
+        };
+        let lab = "AA".repeat(32);
+        let study = "BB".repeat(32);
+        let rog = "CC".repeat(32);
+        let answers = vec![
+            (lab.clone(), seek::Answer::Found { hits: vec![hit(r"E:\Projects\报告 终稿.pdf", false, Some(2_381_004), 600), hit(r"E:\Projects\报告素材", true, Some(1_288_490_188), 86_400), hit(r"E:\Share\报告模板.dotx", false, Some(30_211), 86_400 * 40), hit(r"E:\Share\报告 2025.xlsx", false, Some(91_002), 86_400 * 300)], total: 9, folders: 1 }),
+            (rog.clone(), seek::Answer::Unsearched(seek::Unsearched::NotReached)),
+            (study.clone(), seek::Answer::Found { hits: vec![hit(r"C:\Users\Weiyi\Desktop\报告.txt", false, Some(1_024), 120)], total: 1, folders: 0 }),
+        ];
+        let paired = vec![(lab.clone(), "WEIYI-270KP".to_string()), (study.clone(), "书房电脑".to_string()), (rog.clone(), "Weiyi's Rog".to_string())];
+        let looks = [(Skin::Fluent, false), (Skin::Glass, false), (Skin::Paper, false), (Skin::Fluent, true), (Skin::Glass, true), (Skin::Paper, true)];
+        let room = theme::room(&Theme::new(Skin::Glass, false).shadows).max(SHADOW);
+        let mut finders: Vec<Finder> = looks
+            .iter()
+            .chain(&looks)
+            .enumerate()
+            .map(|(at, &(skin, dark))| {
+                let alone = at >= looks.len();
+                let mut finder = Finder::new(HWND::default(), asks.clone());
+                (finder.skin, finder.dark, finder.lang, finder.room) = (skin, dark, Lang::Zh, room);
+                finder.typing.put(&"报告".encode_utf16().collect::<Vec<_>>());
+                finder.paired = paired.clone();
+                finder.answers = answers.clone();
+                if alone {
+                    finder.scope = Scope::Pc(lab.clone());
+                    finder.view = View::Documents;
+                } else {
+                    finder.here = here.clone();
+                }
+                finder.compose();
+                finder.pick = 2;
+                finder.height = finder.sheet_height();
+                finder
+            })
+            .collect();
+        let tallest = finders.iter().map(|finder| finder.height).fold(0.0, f32::max);
+        let (cell_w, cell_h, px) = (WIDTH + 2.0 * room, tallest + 2.0 * room, 1.5f32);
+        let (w, h) = ((3.0 * cell_w * px) as u32, (4.0 * cell_h * px) as u32);
+        let pixels = gfx
+            .draw_offscreen((w, h), px, |frame| {
+                for band in 0..4 {
+                    frame.fill(Color::hex(if band % 2 == 0 { 0x7C93B4 } else { 0x1B2433 }, 1.0), 0.0, band as f32 * cell_h, 3.0 * cell_w, cell_h);
+                }
+                for (at, finder) in finders.iter_mut().enumerate() {
+                    let frosted = finder.skin != Skin::Paper;
+                    finder.paint(frame, frosted, ((at % 3) as f32 * cell_w + room, (at / 3) as f32 * cell_h + room));
+                }
+            })
+            .expect("drawn");
+        let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        crate::studio::save_png(&out.join("search-others.png"), w, h, &pixels).unwrap();
     }
 
     /// The search's window is as tall as its tallest sheet, above all: it takes the pointer only where its sheet (and

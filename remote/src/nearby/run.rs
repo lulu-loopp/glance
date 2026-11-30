@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::discover::Discovery;
 use super::link::{Command, Link};
-use super::{page, pair, pcs, send, tls, Added, Adding, Event, Info, Kept, Receiver, Told};
+use super::{page, pair, pcs, seek, send, tls, Added, Adding, Event, Info, Kept, Receiver, Told};
 use crate::config::Config;
 
 /// How often a receiving gone quiet is looked for.
@@ -38,6 +38,10 @@ pub struct Running {
     pairings: Mutex<HashMap<u64, Arc<pair::Going>>>,
     /// The paired PCs viewed.
     views: pcs::Views,
+    /// What this PC asks of paired PCs' files: their search, quick look, fetching.
+    searches: Arc<seek::Searches>,
+    looks: seek::Looks,
+    fetches: Arc<seek::Fetches>,
 }
 
 /// The nearby transfer this helper runs, once started.
@@ -74,6 +78,7 @@ pub fn start(name: &str) -> std::io::Result<()> {
             if let Some(running) = linking.get().filter(|_| !there) {
                 running.receiver.mirror.gone();
                 running.views.view(&running.receiver, &[]);
+                running.fetches.stop_all();
             }
         },
     );
@@ -82,7 +87,7 @@ pub fn start(name: &str) -> std::io::Result<()> {
         let _ = Config::change(|config| change(&mut config.nearby));
     })?);
     let discovery = Discovery::start(receiver.clone())?;
-    let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default(), pairings: Mutex::default(), views: pcs::Views::default() });
+    let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default(), pairings: Mutex::default(), views: pcs::Views::default(), searches: Arc::default(), looks: seek::Looks::default(), fetches: Arc::default() });
     let _ = made.set(running.clone());
     let _ = RUNNING.set(running);
     crate::journal::note(format!("nearby: on, as \"{}\" on port {port}, fingerprint {}", receiver.me().alias, receiver.info.fingerprint));
@@ -238,6 +243,18 @@ impl Running {
                 std::thread::spawn(move || running.receiver.unpair(&fingerprint));
             }
             Command::View { pcs } => self.views.view(&self.receiver, &pcs),
+            Command::Search { job, pcs, search } => match pcs::searched(&search) {
+                Some(search) => self.searches.search(&self.receiver, job, &pcs, search),
+                None => {
+                    for pc in pcs {
+                        self.told.tell(Event::Unsearched { job, pc, why: "refused".into() });
+                    }
+                }
+            },
+            Command::Look { job, pc, path, side } => self.looks.look(&self.receiver, job, pc, path, side),
+            Command::Fetch { job, pc, path } => self.fetches.fetch(&self.receiver, job, pc, path),
+            Command::FetchGo { job } => self.fetches.decide(job, true),
+            Command::StopFetch { job } => self.fetches.decide(job, false),
             Command::Hello => {
                 let running = self.clone();
                 std::thread::spawn(move || running.receiver.hello_all());
@@ -260,8 +277,8 @@ impl Running {
                     running.told.tell(Event::Trusted { fingerprint, why_not });
                 });
             }
-            // (Answers are the link's own.)
-            Command::Answer { .. } => {}
+            // (Answers and replies are the link's own.)
+            Command::Answer { .. } | Command::Reply { .. } => {}
         }
     }
 }

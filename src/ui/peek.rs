@@ -1001,7 +1001,7 @@ fn pair_said(asked: &crate::pcs::PairAsked, lang: Lang) -> Option<Says> {
 /// What pairing lets the two PCs do, as the notice of a PC asking says.
 fn pair_told(lang: Lang) -> &'static str {
     lang.pick(
-        "配对后，两台电脑可以互相查看读数、搜索文件和查看磁盘，互相发来的文件直接接收。确认下面的数字与那台电脑上显示的相同。",
+        "配对后，两台电脑可以互相查看读数、搜索和取回文件、查看磁盘，互相发来的文件直接接收。确认下面的数字与那台电脑上显示的相同。",
         "Once paired, the two PCs can view each other's readings, files and drives, and accept each other's files automatically. Make sure that PC shows the same digits.",
     )
 }
@@ -1690,7 +1690,7 @@ mod pictures {
         use crate::station::shelf::{Device, Item, What};
         let photo = std::path::PathBuf::from(r"C:\Windows\Web\Screen\img100.jpg");
         let from = Device { alias: "Galaxy Z Fold6".into(), kind: Some("mobile".into()), fingerprint: "AB".into() };
-        let item = Item { id: 7, what: What::Files { paths: vec![photo], kept: Vec::new() }, added_ms: crate::station::now_ms(), pinned: false, copied: false, stays_here: false, own_bytes: 0, from: Some(from.clone()), used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = Item { id: 7, what: What::Files { paths: vec![photo], kept: Vec::new() }, added_ms: crate::station::now_ms(), pinned: false, copied: false, stays_here: false, own_bytes: 0, from: Some(from.clone()), used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         let link = Item { id: 8, what: What::Link { url: "https://glancepc.com/app".into() }, from: Some(from), ..item.clone() };
         crate::station::run::pretend(vec![item, link], crate::settings::ShelfView::Cards);
         let sender = |verified: bool| crate::nearby::Sender { alias: "Galaxy Z Fold6".into(), model: None, kind: Some("mobile".into()), fingerprint: "AB".into(), verified, address: "10.0.0.5".parse().unwrap() };
@@ -1781,7 +1781,7 @@ mod pictures {
         use crate::station::shelf::{Device, Item, What};
         let photo = std::path::PathBuf::from(r"C:\Windows\Web\Screen\img100.jpg");
         let from = Device { alias: "Galaxy Z Fold6".into(), kind: Some("mobile".into()), fingerprint: "AB".into() };
-        let item = Item { id: 7, what: What::Files { paths: vec![photo], kept: Vec::new() }, added_ms: crate::station::now_ms(), pinned: false, copied: false, stays_here: false, own_bytes: 0, from: Some(from), used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = Item { id: 7, what: What::Files { paths: vec![photo], kept: Vec::new() }, added_ms: crate::station::now_ms(), pinned: false, copied: false, stays_here: false, own_bytes: 0, from: Some(from), used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         crate::station::run::pretend(vec![item], crate::settings::ShelfView::Cards);
         let sender = crate::nearby::Sender { alias: "Galaxy Z Fold6".into(), model: None, kind: Some("mobile".into()), fingerprint: "AB".into(), verified: true, address: "10.0.0.5".parse().unwrap() };
         let photo = Offered { name: "IMG_20261120_193012.jpg".into(), size: 3_500_000, kind: "image/jpeg".into(), words: None };

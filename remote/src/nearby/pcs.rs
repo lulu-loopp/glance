@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::pair::{self, API};
-use super::{http, send, Event, Receiver, Refused, Told};
+use super::{fetch, http, send, Event, Receiver, Refused, Told, Unreplied};
 
 /// How long the readings of the longest chart are (the panel's), kept in the mirror.
 const KEPT_FOR_MS: u64 = 300_000;
@@ -37,6 +37,16 @@ const AGAIN_LOST: Duration = Duration::from_secs(2);
 const AGAIN_REFUSED: Duration = Duration::from_secs(10);
 /// How long a request is given to be reached and answered, and to answer what waits.
 const QUIET: Duration = Duration::from_secs(10);
+/// How long Glance is given to search for a paired PC (what it found by then is answered), and to make what quick look
+/// shows of a file (see `docs/multi-pc.md`, step 2).
+const SEARCH_FOR: Duration = Duration::from_millis(1200);
+const LOOK_FOR: Duration = Duration::from_secs(5);
+/// The most names a search may ask for, words it may type, kinds of file it may name, and the largest side of a
+/// preview it may ask for.
+const MOST_FOUND: u64 = 60;
+const MOST_TYPED: usize = 1000;
+const MOST_KINDS: usize = 64;
+const MOST_SIDE: u64 = 1600;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
@@ -197,6 +207,56 @@ impl Mirror {
 // ---- The routes ----
 
 /// What a body names, as text.
+/// A search a paired PC asks for, as Glance is asked it: what is typed (some, and not too much), only files or only
+/// folders or either, the kinds of file a view allows or any, the order, and how many names at most. Else none.
+pub fn searched(body: &Value) -> Option<Value> {
+    let typed = body.get("typed")?.as_str().filter(|typed| !typed.trim().is_empty() && typed.chars().count() <= MOST_TYPED)?;
+    let only = match body.get("only") {
+        None | Some(Value::Null) => Value::Null,
+        Some(only) => json!(only.as_str().filter(|only| matches!(*only, "files" | "folders"))?),
+    };
+    let kinds = match body.get("kinds") {
+        None | Some(Value::Null) => Value::Null,
+        Some(kinds) => {
+            let kinds: Vec<&str> = kinds.as_array()?.iter().map(Value::as_str).collect::<Option<_>>()?;
+            if kinds.len() > MOST_KINDS || kinds.iter().any(|kind| kind.is_empty() || kind.len() > 16) {
+                return None;
+            }
+            json!(kinds)
+        }
+    };
+    let order = body.get("order").cloned().unwrap_or(Value::Null);
+    let by = order.get("by").and_then(Value::as_str).unwrap_or("match");
+    if !matches!(by, "match" | "written" | "name" | "size") {
+        return None;
+    }
+    let reversed = order.get("reversed").and_then(Value::as_bool).unwrap_or(false);
+    let most = body.get("most")?.as_u64().filter(|most| (1..=MOST_FOUND).contains(most))?;
+    Some(json!({ "typed": typed, "only": only, "kinds": kinds, "order": { "by": by, "reversed": reversed }, "most": most }))
+}
+
+/// The paired PCs whose folder to fetch is being listed, each by its fingerprint: one listing at a time for each (a
+/// folder's listing reads the drive, and is not to be asked over and over at once).
+#[derive(Default)]
+pub struct Listings(Mutex<std::collections::HashSet<String>>);
+
+/// A listing going for a PC: the PC's own, till it is let go of.
+pub struct Listing<'a>(&'a Listings, String);
+
+impl Listings {
+    /// A listing for the PC of `fingerprint`, where none goes for it already.
+    pub fn one_for(&self, fingerprint: &str) -> Option<Listing<'_>> {
+        let fingerprint = fingerprint.to_uppercase();
+        self.0.lock().unwrap().insert(fingerprint.clone()).then(|| Listing(self, fingerprint))
+    }
+}
+
+impl Drop for Listing<'_> {
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap().remove(&self.1);
+    }
+}
+
 fn said<'a>(body: &'a Value, name: &str) -> &'a str {
     body.get(name).and_then(Value::as_str).unwrap_or_default()
 }
@@ -238,14 +298,15 @@ impl Receiver {
                 let fingerprint = verified.ok_or((403, "not paired"))?;
                 let kept = (self.kept)();
                 let paired = kept.paired_with(fingerprint).cloned().ok_or((403, "not paired"))?;
-                self.paired_asked(method, path, head, &paired)
+                self.paired_asked(method, path, head, body, &paired)
             }
         }
     }
 
     /// A request of the paired PC `paired`.
-    fn paired_asked(&self, method: &str, path: &str, head: &http::Head, paired: &super::Paired) -> Result<Option<(u16, String)>, Refused> {
+    fn paired_asked(&self, method: &str, path: &str, head: &http::Head, body: &[u8], paired: &super::Paired) -> Result<Option<(u16, String)>, Refused> {
         let viewing = |paired: &str| (self.kept)().paired_with(paired).is_some_and(|paired| paired.view_me);
+        let json = || serde_json::from_slice::<Value>(body).map_err(|_| (400, "not understood"));
         match (method, path) {
             ("POST", "/pair/forget") => {
                 let fingerprint = paired.fingerprint.clone();
@@ -284,7 +345,87 @@ impl Receiver {
                 self.viewed_by(paired);
                 Ok(Some((200, answer)))
             }
+            ("POST", "/search") => {
+                if !paired.view_me {
+                    return Err((403, "not allowed"));
+                }
+                let question = json!({ "search": searched(&json()?).ok_or((400, "not understood"))? });
+                self.viewed_by(paired);
+                let mut reply = self.replied(&question, SEARCH_FOR, &paired.fingerprint)?;
+                // (Nothing of the places not served, however Glance's index holds them.)
+                if let Some(hits) = reply.get_mut("hits").and_then(Value::as_array_mut) {
+                    hits.retain(|hit| fetch::local_path(said(hit, "path")).is_some());
+                }
+                Ok(Some((200, reply.to_string())))
+            }
+            ("POST", "/look") => {
+                if !paired.view_me {
+                    return Err((403, "not allowed"));
+                }
+                let body = json()?;
+                let path = fetch::local_path(said(&body, "path")).ok_or((400, "not understood"))?;
+                let side = body.get("side").and_then(Value::as_u64).filter(|side| (1..=MOST_SIDE).contains(side)).ok_or((400, "not understood"))?;
+                self.viewed_by(paired);
+                // (Only in the cloud: what is known of it without reading it, Glance not asked.)
+                let real = match fetch::look_at(&path)? {
+                    fetch::Look::InTheCloud(look) => return Ok(Some((200, look.to_string()))),
+                    fetch::Look::At(real) => real,
+                };
+                let reply = self.replied(&json!({ "look": { "path": real, "side": side } }), LOOK_FOR, &paired.fingerprint)?;
+                Ok(Some((200, reply.to_string())))
+            }
+            ("POST", "/fetch/list") => {
+                if !paired.view_me {
+                    return Err((403, "not allowed"));
+                }
+                let path = fetch::local_path(said(&json()?, "path")).ok_or((400, "not understood"))?;
+                self.viewed_by(paired);
+                let _listing = self.listings.one_for(&paired.fingerprint).ok_or((409, "busy"))?;
+                let listing = fetch::listed(&path, fetch::MOST_FILES)?;
+                if !viewing(&paired.fingerprint) {
+                    return Err((403, "not allowed"));
+                }
+                let total: u64 = listing.files.iter().map(|file| file.size).sum();
+                let files: Vec<Value> = listing.files.into_iter().map(|file| json!({ "name": file.name, "size": file.size, "written": file.written })).collect();
+                Ok(Some((200, json!({ "root": listing.root, "files": files, "total": total, "skipped": listing.skipped }).to_string())))
+            }
             _ => Err((404, "no such thing")),
+        }
+    }
+
+    /// The file a paired PC fetches (`GET /fetch/file?path=`, from a PC that presented the certificate of `verified`),
+    /// opened, how long it is and when it was written (as `fetch::opened` reads it, for a PC paired that may view this
+    /// one), and the PC's fingerprint (see `may_view`).
+    pub(super) fn fetched_file(&self, head: &http::Head, verified: Option<&str>) -> Result<(std::fs::File, u64, u64, String), Refused> {
+        let paired = (self.kept)().paired_with(verified.ok_or((403, "not paired"))?).cloned().ok_or((403, "not paired"))?;
+        if !paired.view_me {
+            return Err((403, "not allowed"));
+        }
+        let path = fetch::local_path(head.query("path").unwrap_or_default()).ok_or((400, "not understood"))?;
+        self.viewed_by(&paired);
+        let (file, length, written) = fetch::opened(&path)?;
+        Ok((file, length, written, paired.fingerprint))
+    }
+
+    /// Whether the PC of `fingerprint` is still paired and let view this one (what it fetches goes on while it is).
+    pub(super) fn may_view(&self, fingerprint: &str) -> bool {
+        (self.kept)().paired_with(fingerprint).is_some_and(|paired| paired.view_me)
+    }
+
+    /// Glance's reply to `question` of the paired PC `pc`, waited for `within`: none, it is late, or does not run
+    /// (503); Glance runs elevated, or the PC is no longer let view this one, refused (403).
+    fn replied(&self, question: &Value, within: Duration, pc: &str) -> Result<Value, Refused> {
+        let reply = self.told.question(question, within).map_err(|unreplied| match unreplied {
+            Unreplied::Late => (503, "late"),
+            Unreplied::NoGlance => (503, "not running"),
+        })?;
+        if !self.may_view(pc) {
+            return Err((403, "not allowed"));
+        }
+        match said(&reply, "refused") {
+            "elevated" => Err((403, "elevated")),
+            "busy" => Err((503, "late")),
+            _ => Ok(reply),
         }
     }
 
@@ -650,6 +791,10 @@ mod tests {
 
         fn tell(&self, event: Event) {
             self.0.lock().unwrap().push(event);
+        }
+
+        fn question(&self, _: &Value, _: Duration) -> Result<Value, super::super::Unreplied> {
+            Err(super::super::Unreplied::NoGlance)
         }
     }
 

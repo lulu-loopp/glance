@@ -30,7 +30,8 @@ use windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetCapture, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetAncestor, GetCursorPos, GetMessageW, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetCursor,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint, ASFW_ANY, CS_DBLCLKS, GA_ROOT, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SW_HIDE,
@@ -84,14 +85,28 @@ pub struct Together {
 
 /// What is looked at: words as they are (text on the station, a web address, a note); words kept in a file (text on
 /// the station too long to keep in its list, in a file named by its number, of no kind its name tells); a file (or a
-/// picture the station keeps); files together.
+/// picture the station keeps); files together; a file or folder of a paired PC's.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shows {
     Words(String),
     Kept(PathBuf),
     File(PathBuf),
     Files(Vec<Together>),
+    Remote(Remote),
 }
+
+/// A file or folder of a paired PC's (see `pcs::seek::look`): the PC (its fingerprint, and what it is called), where
+/// it is there, and whether it is a folder. What shows of it is what that PC makes: its picture, or its first words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remote {
+    pub pc: String,
+    pub alias: String,
+    pub path: String,
+    pub folder: bool,
+}
+
+/// How large a side a paired PC's file's picture is asked for (DIPs: made px by the screen's scale, 1600 px at most).
+const REMOTE_SIDE: f32 = 800.0;
 
 /// A look asked for: at `items[at]`, the others had by the arrows, called up from the window `owner` (whose clicks are
 /// its own while it is up: see `watch`), beside `beside` (physical px: what it was called up from, the panel; none, in
@@ -559,6 +574,7 @@ fn kind_shown(shows: &Shows) -> Kind {
         Shows::Words(_) | Shows::Kept(_) => Kind::Words,
         Shows::File(path) => kind_of(path),
         Shows::Files(_) => Kind::Files,
+        Shows::Remote(remote) => kind_of(Path::new(&remote.path)),
     }
 }
 
@@ -634,6 +650,8 @@ struct Read {
 /// the folder `depth` folders into it: see `Looker::within`), in `lang`, its pictures for a screen `scale` px a DIP.
 struct Reading {
     number: u64,
+    /// What it reads is known by (see `Item::key`).
+    key: u64,
     at: usize,
     member: Option<usize>,
     depth: usize,
@@ -692,7 +710,18 @@ fn reading(asks: Receiver<Reading>, hwnd: isize) {
             let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(0), LPARAM(0)) };
         }
         let key = asked.number ^ ((asked.at as u64) << 40) ^ asked.member.map_or(0, |member| (member as u64 + 1) << 20);
-        let read = read(&asked.shows, asked.lang, asked.scale, key);
+        let read = match &asked.shows {
+            // (A paired PC's: waited for while it is the one this look shows, at most as long as it is given. Left
+            // before it came, nothing is told: the look asks for it again as it shows it again, see `read_around`.)
+            Shows::Remote(remote) => {
+                let shown = asked.key;
+                match read_remote(remote, asked.lang, asked.scale, key, || LOOKING.load(Ordering::Acquire) == asked.number && SHOWN.load(Ordering::Acquire) == shown) {
+                    Some(read) => read,
+                    None => continue,
+                }
+            }
+            shows => read(shows, asked.lang, asked.scale, key),
+        };
         let sound = matches!(read.body, Body::Played { sound: true, .. });
         let told = |read: Read| {
             READ.lock().unwrap().push((asked.number, asked.at, asked.member, asked.depth, read));
@@ -760,6 +789,69 @@ fn read(shows: &Shows, lang: Lang, scale: f32, key: u64) -> Read {
             Read { body: Body::Group(members), about: None }
         }
         Shows::File(path) => read_file(path, lang, scale, key),
+        Shows::Remote(remote) => read_remote(remote, lang, scale, key, || true).expect("wanted throughout"),
+    }
+}
+
+/// What a paired PC makes of its file for a look (see `pcs::seek::look`), waited for while it is `wanted`: its
+/// picture, else its first words, else nothing (its kind's icon stays), and what it is (the PC, where it is there,
+/// how large, when it changed).
+fn read_remote(remote: &Remote, lang: Lang, scale: f32, key: u64, wanted: impl Fn() -> bool) -> Option<Read> {
+    let side = ((REMOTE_SIDE * scale).round() as u32).clamp(1, 1600);
+    let looked = crate::pcs::seek::look(&remote.pc, &remote.path, side, &wanted);
+    // (No longer wanted, what came or did not is of no use: none.)
+    if !wanted() {
+        return None;
+    }
+    let about = remote_about(remote, looked.as_ref().and_then(|looked| looked.size), looked.as_ref().and_then(|looked| looked.written), lang);
+    let body = match looked {
+        Some(crate::pcs::seek::Looked { picture: Some(jpeg), .. }) => match decode_jpeg(&jpeg, side, key) {
+            Ok(picture) => Body::Pictured(picture),
+            Err(_) => Body::Other(None),
+        },
+        Some(crate::pcs::seek::Looked { words: Some((text, cut)), .. }) => {
+            let plain = Path::new(&remote.path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("txt") || extension.eq_ignore_ascii_case("md"));
+            Body::Words { text, fixed: !plain, cut }
+        }
+        _ => Body::Other(None),
+    };
+    Some(Read { body, about: Some(about) })
+}
+
+/// What a paired PC's file is, as its look says it: the PC, where it is there, how large (where it is known), when it
+/// changed (ms since 1970, where known).
+pub fn remote_about(remote: &Remote, size: Option<u64>, written: Option<u64>, lang: Lang) -> String {
+    let mut said = vec![remote.alias.clone(), remote.path.clone()];
+    said.extend(size.map(|size| super::text::bytes(size as f64)));
+    said.extend(written.map(|written| super::text::since(written, crate::station::now_ms(), lang)));
+    said.join(" · ")
+}
+
+/// The JPEG `jpeg`, of at most `side` px across and down, as a picture known by `key` (premultiplied BGRA, as pictures
+/// are drawn), as it is. Anything else (another kind of picture, one larger than asked for, as another PC may send)
+/// is refused before its pixels are made.
+fn decode_jpeg(jpeg: &[u8], side: u32, key: u64) -> windows::core::Result<Picture> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(jpeg)).ok_or_else(windows::core::Error::empty)?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        if decoder.GetContainerFormat()? != GUID_ContainerFormatJpeg {
+            return Err(windows::core::Error::empty());
+        }
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h)?;
+        if w == 0 || h == 0 || w > side || h > side {
+            return Err(windows::core::Error::empty());
+        }
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let row = w as usize * 4;
+        let mut pixels = vec![0u8; row * h as usize];
+        converter.CopyPixels(std::ptr::null(), row as u32, &mut pixels)?;
+        Ok(Picture { key, size: (w, h), pixels: std::sync::Arc::new(pixels) })
     }
 }
 
@@ -924,12 +1016,17 @@ fn type_name(path: &Path) -> Option<String> {
 /// they were cut off there): marked as UTF-16 or UTF-8, else UTF-8 as it is, else in the system's own code page (a
 /// Chinese Windows' GBK); none in a file that holds what no words do (a nought among its bytes).
 fn words_of(path: &Path) -> Option<(String, bool)> {
+    words_within(path, WORDS_MOST)
+}
+
+/// The same, `most` bytes of the file read at most.
+pub(crate) fn words_within(path: &Path, most: usize) -> Option<(String, bool)> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
-    file.by_ref().take(WORDS_MOST as u64 + 1).read_to_end(&mut bytes).ok()?;
-    let cut = bytes.len() > WORDS_MOST;
-    bytes.truncate(WORDS_MOST);
+    file.by_ref().take(most as u64 + 1).read_to_end(&mut bytes).ok()?;
+    let cut = bytes.len() > most;
+    bytes.truncate(most);
     let text = words_in(&bytes, cut)?;
     Some((text, cut))
 }
@@ -1226,8 +1323,10 @@ struct Looker {
     /// Words scrolled (DIPs), and how far they may be.
     scroll: f32,
     scroll_most: f32,
-    /// The pointer on the window (DIPs), what a button went down on, and where each thing drawn is (DIPs on the sheet).
+    /// The pointer on the window (DIPs), and whether Windows is to tell as it goes off it (see `left`); what a button
+    /// went down on, and where each thing drawn is (DIPs on the sheet).
     pointer: Option<(f32, f32)>,
+    tracking: bool,
     pressed: Option<Hit>,
     /// A file pressed on (one of those shown together, or the file shown), and where (on the window, px): dragged out
     /// as the pointer goes far enough from there (see `drag_out`).
@@ -1306,6 +1405,7 @@ impl Looker {
             scroll: 0.0,
             scroll_most: 0.0,
             pointer: None,
+            tracking: false,
             pressed: None,
             drag_from: None,
             lifting: None,
@@ -1399,7 +1499,6 @@ impl Looker {
         let from = self.tile_of(at).unwrap_or_else(|| shrunk(self.target(), 0.92));
         self.motion = Motion::Opening { from, start: Instant::now() };
         OWNER.store(self.owner, Ordering::Release);
-        SHOWN.store(self.items[at].key, Ordering::Release);
         self.held = buttons_held();
         let (w, h) = (self.monitor.right - self.monitor.left, self.monitor.bottom - self.monitor.top);
         unsafe {
@@ -1474,6 +1573,8 @@ impl Looker {
         gfx::let_go_of_strays();
         self.motion = Motion::Resting;
         self.pointer = None;
+        // (Hidden, Windows tells it nothing more of the pointer: asked again as it next moves on it.)
+        self.tracking = false;
         self.pressed = None;
         self.told = None;
         READ.lock().unwrap().clear();
@@ -1536,7 +1637,6 @@ impl Looker {
         self.reset_view();
         self.read_around();
         self.motion = Motion::Moving { was, start: now, fade: true };
-        SHOWN.store(self.items[at].key, Ordering::Release);
         self.told_owner(at);
         unsafe {
             let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
@@ -1578,20 +1678,25 @@ impl Looker {
         self.told = None;
     }
 
-    /// The thing shown read, and those beside it (for the arrows); what is read of those further off let go of.
+    /// The thing shown read, and those beside it (for the arrows); what is read of those further off let go of. A paired
+    /// PC's is read only as it is shown (its look waited for then alone, the reading of others not held up by it), and
+    /// one left before it came is asked for again as it is shown again.
     fn read_around(&mut self) {
         let at = self.at;
+        SHOWN.store(self.items[at].key, Ordering::Release);
         for (place, read) in self.read.iter_mut().enumerate() {
-            if place.abs_diff(at) > 2 {
+            let remote = matches!(self.items[place].shows, Shows::Remote(_));
+            if place.abs_diff(at) > 2 || (remote && place != at && read.is_none()) {
                 *read = None;
                 self.asked[place] = false;
             }
         }
         // (The one shown first: asked last, it is read first.)
         for place in [at + 1, at.wrapping_sub(1), at] {
-            if place < self.items.len() && !self.asked[place] {
+            let remote = self.items.get(place).is_some_and(|item| matches!(item.shows, Shows::Remote(_)));
+            if place < self.items.len() && !self.asked[place] && (place == at || !remote) {
                 self.asked[place] = true;
-                let _ = self.reads.send(Reading { number: self.number, at: place, member: None, depth: 0, shows: self.items[place].shows.clone(), lang: self.lang, scale: self.scale });
+                let _ = self.reads.send(Reading { number: self.number, key: self.items[place].key, at: place, member: None, depth: 0, shows: self.items[place].shows.clone(), lang: self.lang, scale: self.scale });
             }
         }
     }
@@ -1623,7 +1728,7 @@ impl Looker {
             if place < paths.len() && !self.member_asked[place] {
                 self.member_asked[place] = true;
                 let shows = Shows::File(paths[place].clone());
-                let _ = self.reads.send(Reading { number: self.number, at: self.at, member: Some(place), depth: self.within.len(), shows, lang: self.lang, scale: self.scale });
+                let _ = self.reads.send(Reading { number: self.number, key: self.items[self.at].key, at: self.at, member: Some(place), depth: self.within.len(), shows, lang: self.lang, scale: self.scale });
             }
         }
     }
@@ -2536,13 +2641,25 @@ impl Looker {
         };
         let on_accent = if luminance(accent) > 0.55 { Color::hex(0x000000, 0.9) } else { Color::hex(0xFFFFFF, 1.0) };
         let mut buttons = Vec::new();
+        // (A paired PC's: fetched into the station and opened from there, or fetched alone.)
+        let remote = deeper.is_none() && matches!(item.shows, Shows::Remote(_));
         if opens {
-            let label = if told == Some(Hit::Open) { if pastes { lang.pick("已粘贴", "Pasted") } else { lang.pick("已打开", "Opened") } } else { open_label };
+            let label = match (told == Some(Hit::Open), remote, pastes) {
+                (_, true, _) => lang.pick("取回并打开", "Fetch and open"),
+                (true, _, true) => lang.pick("已粘贴", "Pasted"),
+                (true, _, false) => lang.pick("已打开", "Opened"),
+                (false, ..) => open_label,
+            };
             buttons.push((Hit::Open, label, if pastes { Icon::ClipboardPaste } else { Icon::ExternalLink }, true));
         }
         if copies {
-            let label = if told == Some(Hit::Copy) { lang.pick("已复制", "Copied") } else { lang.pick("复制", "Copy") };
-            buttons.push((Hit::Copy, label, Icon::Copy, false));
+            let label = match (told == Some(Hit::Copy), remote) {
+                (true, true) => lang.pick("正在取回", "Fetching"),
+                (false, true) => lang.pick("取回", "Fetch"),
+                (true, false) => lang.pick("已复制", "Copied"),
+                (false, false) => lang.pick("复制", "Copy"),
+            };
+            buttons.push((Hit::Copy, label, if remote { Icon::Download } else { Icon::Copy }, false));
         }
         let radius = match self.skin {
             Skin::Glass => BUTTON / 2.0,
@@ -2933,27 +3050,32 @@ impl Looker {
             // (A video that cannot be played and has no picture: nothing of it to show, so as what has no preview.)
             Body::Played { picture: None, sound: false, .. } if self.unplayable => {
                 let said = opens.then(|| self.lang.pick(UNPLAYABLE.0, UNPLAYABLE.1));
-                self.paint_other(frame, theme, body, path.as_deref(), title, read.about.as_deref(), said);
+                self.paint_other(frame, theme, body, path.as_deref(), Icon::File, title, read.about.as_deref(), said);
             }
             Body::Played { picture, sound: false, .. } => self.paint_video(frame, body, picture.as_ref()),
             Body::Played { picture, sound: true, loudness } => self.paint_sound(frame, theme, body, picture.as_ref(), loudness.as_deref()),
+            // (A paired PC's: its kind's icon, nothing said of opening it here.)
+            Body::Other(_) if matches!(&self.items[self.at].shows, Shows::Remote(_)) => {
+                let icon = if matches!(&self.items[self.at].shows, Shows::Remote(remote) if remote.folder) { Icon::Folder } else { Icon::File };
+                self.paint_other(frame, theme, body, None, icon, title, read.about.as_deref(), None);
+            }
             Body::Other(path) => {
                 let said = opens.then(|| self.lang.pick("没有可用的预览，按 Enter 用默认程序打开", "No preview available. Press Enter to open it in its default app"));
-                self.paint_other(frame, theme, body, path.as_deref(), title, read.about.as_deref(), said);
+                self.paint_other(frame, theme, body, path.as_deref(), Icon::File, title, read.about.as_deref(), said);
             }
         }
     }
 
-    /// What has nothing of it to show, in `body`: its icon (the file's at `path`, else a file's), what it is called and
+    /// What has nothing of it to show, in `body`: its icon (the file's at `path`, else `kind`), what it is called and
     /// what it is under it, and what may be done with it (`said`) under those.
     #[allow(clippy::too_many_arguments)]
-    fn paint_other(&self, frame: &Frame, theme: &Theme, body: Rect, path: Option<&Path>, title: &str, about: Option<&str>, said: Option<&str>) {
+    fn paint_other(&self, frame: &Frame, theme: &Theme, body: Rect, path: Option<&Path>, kind: Icon, title: &str, about: Option<&str>, said: Option<&str>) {
         let side = 72.0;
         let mut y = body.y + (body.h - side - 70.0).max(0.0) / 2.0;
         let icon = path.and_then(|path| crate::station::thumbs::icon(path, (side * self.scale).round() as u32));
         match icon {
             Some(icon) => frame.picture(&icon, body.x + (body.w - side) / 2.0, y, side, side, 0.0, 1.0),
-            None => frame.icon(Icon::File, Point { x: body.x + body.w / 2.0, y: y + side / 2.0 }, side * 0.7, theme.text2),
+            None => frame.icon(kind, Point { x: body.x + body.w / 2.0, y: y + side / 2.0 }, side * 0.7, theme.text2),
         }
         y += side + 10.0;
         // (Each line under the middle of its icon; one wider than the body from its left, wrapped.)
@@ -3636,6 +3758,21 @@ impl Looker {
 
     /// The pointer moved to `on` (DIPs on the sheet): over a video, its controls shown; where its track or slider is
     /// held, taken along; over the volume, its slider opened (and shut as it leaves).
+    /// The pointer gone off the window (onto another, or the desktop): nothing on it lit, the volume's slider closed.
+    /// Not while a press holds the pointer (a slider, the picture dragged): it is told where the pointer goes then.
+    fn left(&mut self) {
+        self.tracking = false;
+        if self.holding.is_some() || self.dragging.is_some() {
+            return;
+        }
+        self.pointer = None;
+        if self.player.is_some() {
+            self.slider_follows(Instant::now());
+            self.keep_drawing();
+        }
+        self.draw();
+    }
+
     fn moved_over_player(&mut self, on: (f32, f32)) {
         if self.player.is_none() {
             return;
@@ -3650,11 +3787,17 @@ impl Looker {
             Some(Holding::Volume) => self.volume_to(on.0),
             None => {}
         }
+        self.slider_follows(now);
+        self.keep_drawing();
+    }
+
+    /// The volume's slider open where it is held or the pointer is on the loudness button, else closed: sliding so
+    /// from `now` where that changed.
+    fn slider_follows(&mut self, now: Instant) {
         let open = self.holding == Some(Holding::Volume) || self.loud_at.is_some_and(|loud| self.pointer_on(loud));
         if open != self.slider_open.0 {
             self.slider_open = (open, self.slider_open_now(now), now);
         }
-        self.keep_drawing();
     }
 
     /// What plays taken to where `x` (DIPs on the sheet) is along its track, and held there.
@@ -3974,7 +4117,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             LRESULT(1)
         }
         WM_MOUSEMOVE => {
-            with(|looker| looker.moved(point(lparam)));
+            with(|looker| {
+                // (Told as it goes off again: see `left`.)
+                if !looker.tracking {
+                    let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    looker.tracking = unsafe { TrackMouseEvent(&mut track) }.is_ok();
+                }
+                looker.moved(point(lparam))
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with(|looker| looker.left());
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -4023,6 +4177,60 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A paired PC's file looked at says which PC and where before anything of it comes; nothing coming (no helper
+    /// here), its kind's icon stays. Its picture, a JPEG, is read as it is.
+    #[test]
+    fn a_paired_pc_s_file_shows_where_it_is_and_its_picture_as_it_comes() {
+        let _com = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let remote = Remote { pc: "AB".into(), alias: "Lab".into(), path: r"D:\Trip\a.jpg".into(), folder: false };
+        assert_eq!(remote_about(&remote, Some(2048), None, Lang::Zh), r"Lab · D:\Trip\a.jpg · 2.0 KB");
+        let read = read_remote(&remote, Lang::Zh, 1.0, 1, || true).unwrap();
+        assert!(matches!(read.body, Body::Other(None)));
+        assert_eq!(read.about.as_deref(), Some(r"Lab · D:\Trip\a.jpg"));
+        // (Left before it came: nothing.)
+        assert!(read_remote(&remote, Lang::Zh, 1.0, 1, || false).is_none());
+        let pixels = [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255];
+        let jpeg = crate::ui::picture::jpeg_of_pixels(&pixels, (3, 1)).unwrap();
+        assert_eq!(decode_jpeg(&jpeg, 3, 7).unwrap().size, (3, 1));
+        assert!(decode_jpeg(b"not a picture", 3, 7).is_err());
+    }
+
+    /// A paired PC's picture larger than was asked for is refused before its pixels are made (one saying it is huge
+    /// would take all the memory there is), and so is another kind of picture.
+    #[test]
+    fn a_paired_pc_s_picture_larger_than_asked_is_refused() {
+        let _com = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let pixels = [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255];
+        let jpeg = crate::ui::picture::jpeg_of_pixels(&pixels, (3, 1)).unwrap();
+        assert!(decode_jpeg(&jpeg, 2, 7).is_err());
+        // (A 3 by 1 bitmap: its header, then one row of three blue-green-red pixels, padded to four bytes.)
+        let mut bmp = b"BM".to_vec();
+        for word in [14 + 40 + 12u32, 0, 14 + 40, 40, 3, 1] {
+            bmp.extend(word.to_le_bytes());
+        }
+        bmp.extend([1u8, 0, 24, 0]);
+        bmp.extend([0u8; 24]);
+        bmp.extend([255u8, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
+        assert!(decode_jpeg(&bmp, 3, 7).is_err());
+    }
+
+    /// Nothing on the look is lit once the pointer went off it, though Windows told no move off its buttons; while a
+    /// press holds the pointer (a slider held), it stays where it was told last.
+    #[test]
+    fn nothing_is_lit_once_the_pointer_went_off_the_look() {
+        let (reads, _read) = std::sync::mpsc::channel();
+        let mut looker = Looker::new(HWND::default(), reads);
+        let button = Rect { x: 10.0, y: 10.0, w: 40.0, h: 20.0 };
+        looker.pointer = Some((20.0, 15.0));
+        assert!(looker.pointer_on(button));
+        looker.holding = Some(Holding::Volume);
+        looker.left();
+        assert!(looker.pointer_on(button), "held, it is told where the pointer goes");
+        looker.holding = None;
+        looker.left();
+        assert!(!looker.pointer_on(button));
+    }
 
     /// The look gone holds no device, and its thread lets go of one no screen would be drawn for any longer (a laptop's
     /// discrete card, its screen unplugged): it held the one it last drew with for as long as it was gone, which no
@@ -4225,7 +4433,7 @@ mod tests {
     fn a_page_keeps_a_page_shape() {
         let _device = crate::ui::gfx::held().unwrap();
         let (reads, _read) = std::sync::mpsc::channel();
-        let item = Item { key: 1, title: "a.pdf".into(), about: String::new(), shows: Shows::File(PathBuf::from(r"C:.pdf")), from: None, open: None, copy: None, pastes: false, given: None };
+        let item = Item { key: 1, title: "a.pdf".into(), about: String::new(), shows: Shows::File(PathBuf::from(r"C:\a\a.pdf")), from: None, open: None, copy: None, pastes: false, given: None };
         let mut looker = Looker::new(HWND::default(), reads);
         (looker.items, looker.read, looker.measured) = (vec![item], vec![None], vec![None]);
         let (top, pad) = (looker.body_top(), looker.inset());

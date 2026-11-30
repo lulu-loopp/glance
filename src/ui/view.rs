@@ -10712,7 +10712,7 @@ otepad.exe", "Notepad"),
         let file = |name: &str| std::path::PathBuf::from(format!("{}/{name}", env!("CARGO_MANIFEST_DIR"))).components().collect::<std::path::PathBuf>();
         let file_at = file;
         let now = crate::station::now_ms();
-        let item = |id: u64, what: What, copied: bool, ago_min: u64| Item { id, what, added_ms: now - ago_min * 60_000, pinned: id == 2, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = |id: u64, what: What, copied: bool, ago_min: u64| Item { id, what, added_ms: now - ago_min * 60_000, pinned: id == 2, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         let items = || vec![
             item(10, What::Files { paths: vec![file("README.zh-CN.md")], kept: Vec::new() }, true, 2),
             item(11, What::Link { url: "https://glancepc.com/app".into() }, true, 9),
@@ -10816,7 +10816,7 @@ otepad.exe", "Notepad"),
         }
         let file = |name: &str| std::path::PathBuf::from(format!("{}/{name}", env!("CARGO_MANIFEST_DIR"))).components().collect::<std::path::PathBuf>();
         let now = crate::station::now_ms();
-        let item = |id: u64, what: What, ago_min: u64| Item { id, what, added_ms: now - ago_min * 60_000, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = |id: u64, what: What, ago_min: u64| Item { id, what, added_ms: now - ago_min * 60_000, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         let items = || vec![
             item(1, What::Files { paths: vec![file("icons/128x128@2x.png")], kept: Vec::new() }, 400),
             item(2, What::Text { text: "会议改到周四下午三点\n地点：二楼小会议室".into() }, 180),
@@ -11180,7 +11180,7 @@ otepad.exe", "Notepad"),
         }
         let file = |name: &str| std::path::PathBuf::from(format!("{}/{name}", env!("CARGO_MANIFEST_DIR"))).components().collect::<std::path::PathBuf>();
         let now = crate::station::now_ms();
-        let item = |id: u64, what: What, ago_min: u64, tags: &[u32], pinned: bool| Item { id, what, added_ms: now - ago_min * 60_000, pinned, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: if pinned { now - (ago_min / 2) * 60_000 } else { 0 }, tags: tags.to_vec(), held: false, freed_ms: 0 };
+        let item = |id: u64, what: What, ago_min: u64, tags: &[u32], pinned: bool| Item { id, what, added_ms: now - ago_min * 60_000, pinned, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: if pinned { now - (ago_min / 2) * 60_000 } else { 0 }, tags: tags.to_vec(), held: false, freed_ms: 0, alone: false };
         let put = |id: u64, what: What, ago_min: u64, tags: &[u32], pinned: bool| Item { copied: false, ..item(id, what, ago_min, tags, pinned) };
         let text = |text: &str| What::Text { text: text.into() };
         let items = || vec![
@@ -11344,7 +11344,7 @@ otepad.exe", "Notepad"),
         let (info, prefs, theme, history) = (info(), Prefs::resolve(&serde_json::Value::Null, &[]), Theme::new(Skin::Glass, true), [Arc::new(sample(None, None, None))]);
         let seen = Seen::of(&history);
         let scene = |hover| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
-        let items = |copied: bool| [1, 2, 3].map(|id: u64| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned: id == 1, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 });
+        let items = |copied: bool| [1, 2, 3].map(|id: u64| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned: id == 1, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false });
         let entry = |file: u128| Entry::File(Key { drive: 'C', file });
         let folder = crate::station::folder::Folder::own();
         let ink = theme.ink("station");
@@ -11395,7 +11395,7 @@ otepad.exe", "Notepad"),
         let (info, prefs, theme, history) = (info(), Prefs::resolve(&serde_json::Value::Null, &[]), Theme::new(Skin::Glass, true), [Arc::new(sample(None, None, None))]);
         let seen = Seen::of(&history);
         let scene = |hover: Hit| Scene { music_apart: false, hint: Some((hover, 1.0, "Ctrl+Q")), info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(hover), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
-        let items = |copied: bool| [1, 2, 3].map(|id: u64| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 });
+        let items = |copied: bool| [1, 2, 3].map(|id: u64| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false });
         let entry = |file: u128| Entry::File(Key { drive: 'C', file });
         let folder = crate::station::folder::Folder::own();
         let ink = theme.ink("station");
@@ -11442,7 +11442,7 @@ otepad.exe", "Notepad"),
         use naming::{NameWritten, Named};
         let (info, prefs, theme, history) = (info(), Prefs::resolve(&serde_json::Value::Null, &[]), Theme::new(Skin::Glass, true), [Arc::new(sample(None, None, None))]);
         let seen = Seen::of(&history);
-        let items = |copied: bool| [1, 2, 3].map(|id: u64| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 });
+        let items = |copied: bool| [1, 2, 3].map(|id: u64| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false });
         let entry = |file: u128| Entry::File(Key { drive: 'C', file });
         let folder = crate::station::folder::Folder::own();
         let ink = theme.ink("station");
@@ -11501,7 +11501,7 @@ otepad.exe", "Notepad"),
         use naming::{NameWritten, Named};
         let (info, prefs, theme, history) = (info(), Prefs::resolve(&serde_json::Value::Null, &[]), Theme::new(Skin::Glass, false), [Arc::new(sample(None, None, None))]);
         let seen = Seen::of(&history);
-        let items = vec![Item { id: 1, what: What::Text { text: "a".into() }, added_ms: 1, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: vec![1, 2], held: false, freed_ms: 0 }];
+        let items = vec![Item { id: 1, what: What::Text { text: "a".into() }, added_ms: 1, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: vec![1, 2], held: false, freed_ms: 0, alone: false }];
         let shown = Shown { items, tags: vec![Tag { id: 1, name: "新建标签".into() }, Tag { id: 2, name: "旅行".into() }], ..Default::default() };
         let tab = Tab::Copies(Filter::Tagged(1));
         let page = LanePage::of(tab, Groups::default(), ShelfView::List, &shown, &[], Lang::Zh);
@@ -11572,7 +11572,7 @@ otepad.exe", "Notepad"),
     #[test]
     fn a_page_has_its_own_choices() {
         use crate::station::{recent::{self, Came, Key, Kind, Marks}, run::Shown, shelf::{Filter, Item, Tag, What}};
-        let item = |id: u64, copied: bool, pinned: bool, tags: &[u32]| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: tags.to_vec(), held: false, freed_ms: 0 };
+        let item = |id: u64, copied: bool, pinned: bool, tags: &[u32]| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: tags.to_vec(), held: false, freed_ms: 0, alone: false };
         let came = |pinned: bool, tags: &[u32]| Came::of(Key { drive: 'C', file: 1 }, "C:/a.txt".into(), 1, 1, Kind::Document).marked(Marks { pinned, tags: tags.to_vec(), freed_ms: 0 });
         let tags = |ids: &[u32]| ids.iter().map(|id| Tag { id: *id, name: format!("标签{id}") }).collect::<Vec<_>>();
         let names = |tab: Tab, shown: &Shown, files: &[Came]| Choice::of(tab, shown, files, Lang::Zh).into_iter().map(|choice| choice.name).collect::<Vec<_>>();
@@ -11608,7 +11608,7 @@ otepad.exe", "Notepad"),
             let mut scrolls = Scrolls::default();
             scrolls.set(List::Choices, across);
             let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::Copies(filter), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
-            let items = vec![Item { id: 1, what: What::Text { text: "a".into() }, added_ms: 1, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: (1..=tags).collect(), held: false, freed_ms: 0 }];
+            let items = vec![Item { id: 1, what: What::Text { text: "a".into() }, added_ms: 1, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: (1..=tags).collect(), held: false, freed_ms: 0, alone: false }];
             let shown = Shown { items, tags: (1..=tags).map(|id| Tag { id, name: format!("标签名称{id}") }).collect(), ..Default::default() };
             let page = LanePage::of(Tab::Copies(filter), Groups::default(), ShelfView::List, &shown, &[], Lang::Zh);
             let (recorder, mut hits) = (Recorder::new(&Nothing, 1.0, (0.0, 0.0)), Vec::new());
@@ -11725,7 +11725,7 @@ otepad.exe", "Notepad"),
         }
         let file = |name: &str| std::path::PathBuf::from(format!("{}/{name}", env!("CARGO_MANIFEST_DIR"))).components().collect::<std::path::PathBuf>();
         let now = crate::station::now_ms();
-        let item = |id: u64, what: What, copied: bool, ago_min: u64| Item { id, what, added_ms: now - ago_min * 60_000, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = |id: u64, what: What, copied: bool, ago_min: u64| Item { id, what, added_ms: now - ago_min * 60_000, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         let items = || vec![
             item(10, What::Files { paths: vec![file("README.zh-CN.md")], kept: Vec::new() }, true, 2),
             item(11, What::Link { url: "https://glancepc.com/app".into() }, true, 9),
@@ -12129,7 +12129,7 @@ otepad.exe", "Notepad"),
         use crate::station::shelf::{Item, What};
         let folder = crate::station::folder::Folder::at(std::path::PathBuf::from("C:/station"));
         let now = 1_760_800_000_000;
-        let item = |what: What| Item { id: 1, what, added_ms: now - 5 * 60_000, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = |what: What| Item { id: 1, what, added_ms: now - 5 * 60_000, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         let link = Tile::of(&item(What::Link { url: "https://example.com/a/b?c".into() }), &[], &folder, Lang::En, now);
         assert_eq!((link.label.as_str(), &link.face, link.about.as_str()), ("example.com/a/b?c", &Face::Link, "Link · 5 min ago"));
         let files = Tile::of(&item(What::Files { paths: vec!["D:/x/report.pdf".into(), "D:/x/b.txt".into()], kept: Vec::new() }), &[], &folder, Lang::Zh, now);
@@ -12228,7 +12228,7 @@ seven".into()));
         let (info, prefs, theme, history) = (info(), Prefs::resolve(&serde_json::Value::Null, &[]), Theme::new(Skin::Glass, true), [Arc::new(sample(None, None, None))]);
         let seen = Seen::of(&history);
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
-        let items = |pinned: bool| (1..=4u64).map(|id| Item { id, what: What::Text { text: format!("text {id}") }, added_ms: id, pinned: id == 2 && pinned, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 }).collect::<Vec<_>>();
+        let items = |pinned: bool| (1..=4u64).map(|id| Item { id, what: What::Text { text: format!("text {id}") }, added_ms: id, pinned: id == 2 && pinned, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false }).collect::<Vec<_>>();
         let drawn = |pinned: bool| {
             crate::station::run::pretend(items(pinned), ShelfView::Cards);
             let lanes: Vec<Lane> = crate::ui::prefs::WORKBENCH.iter().filter_map(|id| Some(Lane { blocks: lane(&scene, id, Detail::Full)?, ink: theme.ink(id), id: id.to_string() })).collect();
@@ -12762,6 +12762,7 @@ seven".into()));
             tags: Vec::new(),
             held: false,
             freed_ms: 0,
+            alone: false,
         };
         let held = vec![saved(1, long), saved(2, "a.md")];
         crate::station::run::pretend(held.clone(), ShelfView::Cards);
@@ -12788,7 +12789,7 @@ seven".into()));
     #[test]
     fn a_pages_things_are_in_its_order() {
         use crate::station::shelf::{Filter, Item, What};
-        let item = |id: u64, what: What, copied: bool| Item { id, what, added_ms: id, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = |id: u64, what: What, copied: bool| Item { id, what, added_ms: id, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         let words = |text: &str| What::Text { text: text.into() };
         let items = vec![
             item(1, words("a"), false),
@@ -12861,7 +12862,7 @@ seven".into()));
         for path in &paths {
             std::fs::write(path, b"x").unwrap();
         }
-        let item = |id: u64, what: What| Item { id, what, added_ms: 0, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = |id: u64, what: What| Item { id, what, added_ms: 0, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         // (Listed the newest first: the last put on it.)
         crate::station::run::pretend(vec![item(2, What::Text { text: "words".into() }), item(1, What::Files { paths: paths.clone(), kept: Vec::new() })], ShelfView::List);
         let tab = Tab::Shelf(Filter::All);
@@ -13508,7 +13509,7 @@ seven".into()));
         let (info, prefs, history) = (info(), Prefs::resolve(&serde_json::Value::Null, &[]), [Arc::new(sample(None, None, None))]);
         let seen = Seen::of(&history);
         let folder = crate::station::folder::Folder::own();
-        let items: Vec<Item> = (1..=3).map(|id: u64| Item { id, what: What::Text { text: format!("文字{id}") }, added_ms: id, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 }).collect();
+        let items: Vec<Item> = (1..=3).map(|id: u64| Item { id, what: What::Text { text: format!("文字{id}") }, added_ms: id, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false }).collect();
         let tiles: Vec<(Tile, Hit)> = items.iter().map(|item| (Tile::of(item, &[], &folder, Lang::Zh, 0), Hit::Shelf(item.id))).collect();
         let written = NameWritten { of: Named::Item(1), text: "新名字".encode_utf16().collect(), caret: 3, anchor: 0, caret_on: true, said: None };
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(Hit::Shelf(3)), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: Some(&written), pcs: None };
@@ -13936,6 +13937,7 @@ seven".into()));
             tags: Vec::new(),
             held: false,
             freed_ms: 0,
+            alone: false,
         };
         let shown = crate::station::run::Shown { items: vec![item.clone()], receiving: Some(receiving.clone()), ..Default::default() };
         let blocks = crate::station::run::as_was(Arc::new(shown), || station_lane(true, Tab::default(), Lang::Zh));
@@ -14258,7 +14260,7 @@ seven".into()));
         crate::station::thumbs::start(|| {});
         let here = std::env::current_exe().unwrap();
         let gone = std::env::temp_dir().join("glance-no-such-file.png");
-        let item = |paths: Vec<std::path::PathBuf>, kept: Vec<String>| Item { id: 1, what: What::Files { paths, kept }, added_ms: 0, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = |paths: Vec<std::path::PathBuf>, kept: Vec<String>| Item { id: 1, what: What::Files { paths, kept }, added_ms: 0, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         let folder = crate::station::folder::Folder::own();
         let about = |item: &Item| {
             // (Looked at on a thread of its own: asked till it answers.)
@@ -14283,7 +14285,7 @@ seven".into()));
     #[test]
     fn recently_copied_shows_what_its_filter_takes() {
         use crate::station::shelf::{Filter, Item, What};
-        let item = |id: u64, what: What, copied: bool| Item { id, what, added_ms: id, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = |id: u64, what: What, copied: bool| Item { id, what, added_ms: id, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         let items = vec![
             item(1, What::Text { text: "a".into() }, true),
             item(2, What::Picture { file: "2.png".into(), name: String::new() }, true),

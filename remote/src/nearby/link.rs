@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Answer, Asked, Event, Told, ASKED_FOR};
+use super::{Answer, Asked, Event, Told, Unreplied, ASKED_FOR};
 
 /// How often Glance's pipes are looked for while it is not there.
 const LOOKED_FOR_EVERY: Duration = Duration::from_secs(2);
@@ -26,6 +26,8 @@ const BUSY_FOR: u32 = 2000;
 pub enum Command {
     /// The user's answer to `ask` number `id`.
     Answer { id: u64, take: bool, #[serde(default)] trust: bool },
+    /// Glance's reply to `question` number `id`.
+    Reply { id: u64, reply: serde_json::Value },
     /// Send `files` to the device `to` (its fingerprint), as sending `job`.
     Send { job: u64, to: String, files: Vec<Outgoing> },
     Cancel { job: u64 },
@@ -56,6 +58,18 @@ pub enum Command {
     Machine { info: serde_json::Value, interval_ms: u64 },
     Samples { samples: Vec<serde_json::Value> },
     HistoryDone,
+    /// Search the paired PCs `pcs` (their fingerprints) for `search` (as `/search` takes it), as search `job`: every
+    /// older search given up (told as `Event::Found`, `Unsearched`).
+    Search { job: u64, pcs: Vec<String>, search: serde_json::Value },
+    /// Quick look at the file at `path` of the paired PC `pc`, its picture `side` at most (told as `Event::Looked`).
+    Look { job: u64, pc: String, path: String, side: u64 },
+    /// Fetch the file or folder at `path` of the paired PC `pc` (told as `Event::Listed`, then, once it goes on,
+    /// `Fetching`, `Fetched` or `Unfetched`).
+    Fetch { job: u64, pc: String, path: String },
+    /// Fetch `job`, listed, goes on.
+    FetchGo { job: u64 },
+    /// Fetch `job` stopped: nothing of it kept.
+    StopFetch { job: u64 },
 }
 
 /// Something to be sent, and the name the device is told: a file where it is (a folder's files named by their places
@@ -71,8 +85,9 @@ pub enum Outgoing {
 pub struct Link {
     /// Where what Glance is told is written, while it is there.
     up: Mutex<Option<std::fs::File>>,
-    /// The asks not answered yet.
+    /// The asks not answered yet, and the questions not replied to.
     pending: Mutex<HashMap<u64, mpsc::Sender<Answer>>>,
+    questions: Mutex<HashMap<u64, mpsc::Sender<serde_json::Value>>>,
     next: AtomicU64,
 }
 
@@ -167,7 +182,7 @@ impl Link {
     /// Looks for Glance's pipes (a thread), keeps to them while they are there, and hands what Glance asks to `asked`,
     /// `linked` told as Glance comes (true) and goes (false).
     pub fn start(asked: impl Fn(Command) + Send + Sync + 'static, linked: impl Fn(bool) + Send + Sync + 'static) -> Arc<Link> {
-        let link = Arc::new(Link { up: Mutex::new(None), pending: Mutex::default(), next: AtomicU64::new(1) });
+        let link = Arc::new(Link { up: Mutex::new(None), pending: Mutex::default(), questions: Mutex::default(), next: AtomicU64::new(1) });
         let keeping = link.clone();
         // (Why the pipes were last not kept to: noted once, not each time they are looked for.)
         let mut noted = None;
@@ -196,6 +211,11 @@ impl Link {
                             let _ = waiting.send(Answer { take, trust });
                         }
                     }
+                    Ok(Command::Reply { id, reply }) => {
+                        if let Some(waiting) = keeping.questions.lock().unwrap().remove(&id) {
+                            let _ = waiting.send(reply);
+                        }
+                    }
                     Ok(command) => asked(command),
                     Err(error) => crate::journal::note(format!("nearby: Glance said what is not understood ({error})")),
                 }
@@ -203,6 +223,7 @@ impl Link {
             // Gone: nothing is told till it is there again, and what was being asked has no answer.
             *keeping.up.lock().unwrap() = None;
             keeping.pending.lock().unwrap().clear();
+            keeping.questions.lock().unwrap().clear();
             linked(false);
             crate::journal::note("nearby: Glance is gone");
             std::thread::sleep(LOOKED_FOR_EVERY);
@@ -250,6 +271,24 @@ impl Told for Link {
 
     fn tell(&self, event: Event) {
         self.write(&serde_json::to_value(event).expect("an event is written"));
+    }
+
+    fn question(&self, question: &serde_json::Value, within: Duration) -> Result<serde_json::Value, Unreplied> {
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let (replied, reply) = mpsc::channel();
+        self.questions.lock().unwrap().insert(id, replied);
+        // (Glance lets go of what it found after the time it is told.)
+        if !self.write(&json!({ "kind": "question", "id": id, "question": question, "within_ms": within.as_millis() as u64 })) {
+            self.questions.lock().unwrap().remove(&id);
+            return Err(Unreplied::NoGlance);
+        }
+        let reply = reply.recv_timeout(within).map_err(|error| match error {
+            // (The link gone meanwhile: what it waited for went with it.)
+            mpsc::RecvTimeoutError::Disconnected => Unreplied::NoGlance,
+            mpsc::RecvTimeoutError::Timeout => Unreplied::Late,
+        });
+        self.questions.lock().unwrap().remove(&id);
+        reply
     }
 }
 

@@ -121,6 +121,34 @@ pub enum What {
     Answer(String),
     /// A web address, opened in the browser.
     Url(String),
+    /// A file or folder of a paired PC's (see `pcs::seek`): the PC, by its fingerprint, and where it is there. Never a
+    /// path of this PC's: nothing that acts on this PC's files takes one.
+    Remote { pc: String, path: String },
+}
+
+/// Where a search looks: this PC and every PC paired, this PC alone, or a paired PC alone (by its fingerprint).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum Scope {
+    #[default]
+    All,
+    Here,
+    Pc(String),
+}
+
+impl Scope {
+    /// The paired PCs it asks (of those `paired`, by fingerprint): none where it is this PC alone.
+    pub fn asks(&self, paired: &[String]) -> Vec<String> {
+        match self {
+            Scope::All => paired.to_vec(),
+            Scope::Here => Vec::new(),
+            Scope::Pc(pc) => vec![pc.clone()],
+        }
+    }
+
+    /// Whether it looks at this PC's own.
+    pub fn here(&self) -> bool {
+        !matches!(self, Scope::Pc(_))
+    }
 }
 
 /// A name found: what it is, its name and where its words met it (characters of the name), what is said under it
@@ -178,12 +206,23 @@ pub enum More {
 }
 
 /// A line of what is shown: a heading, a name (the best of all, shown larger, or another), or, ending a view showing
-/// fewer than it found, how many more there are.
+/// fewer than it found, how many more there are; a paired PC's heading over what it found.
 #[derive(Clone, Debug)]
 pub enum Line {
     Head(Group, More),
     Row(Row, bool),
     Others(usize),
+    Pc(PcHead),
+}
+
+/// A paired PC's heading: the PC (its fingerprint), what it is called, how many it found, and whether all it told
+/// may be shown (`More::ShowAll`) or are.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PcHead {
+    pub pc: String,
+    pub alias: String,
+    pub total: usize,
+    pub more: More,
 }
 
 /// What is shown, and how many names were found in all (a to-do to add counted; a sum, an address and a web search
@@ -243,7 +282,9 @@ pub struct Sources<'a> {
 }
 
 /// How many of each kind the view of all shows under its heading; how many files once all are asked for; how many a
-/// view of one kind shows; how many files that came lately the view of all shows.
+/// view of one kind shows; how many files that came lately the view of all shows; how many of a paired PC's the view of
+/// every PC shows under its heading.
+const PC_FOUND: usize = 3;
 const PROGRAMS: usize = 3;
 const PAGES_SHOWN: usize = 2;
 const FOLDERS: usize = 3;
@@ -606,6 +647,90 @@ fn held_shown(item: &Item, tags: &[Tag], rank: f32, marks: Vec<(usize, usize)>, 
     Row { kind, name: held_name(&item.what, lang), marks, detail, what: What::Item(item.id), rank, bytes: None, changed: None }
 }
 
+/// What is asked of paired PCs for `typed` in `view`, their files and folders in `order`, `most` of them (as a paired
+/// PC's `/search` takes it): none where nothing is typed, or the view shows none of theirs (apps and settings, Glance's
+/// own).
+pub fn asked_of_others(typed: &str, view: View, order: Order, most: usize) -> Option<serde_json::Value> {
+    if Query::read(typed).is_empty() {
+        return None;
+    }
+    let media: Vec<&str> = recent::AUDIO.iter().chain(recent::VIDEOS).copied().collect();
+    let (only, kinds): (Option<&str>, Option<&[&str]>) = match view {
+        View::All => (None, None),
+        View::Folders => (Some("folders"), None),
+        View::Files => (Some("files"), None),
+        View::Pictures => (None, Some(recent::PICTURES)),
+        View::Documents => (None, Some(recent::DOCUMENTS)),
+        View::Media => (None, Some(&media)),
+        View::Programs | View::Glance => return None,
+    };
+    Some(serde_json::json!({ "typed": typed.trim(), "only": only, "kinds": kinds, "order": order, "most": most }))
+}
+
+/// How many of their names paired PCs are asked for: in the view of every PC, as many as showing all of one shows; a
+/// PC alone, as many as a view of one kind lists.
+pub fn others_most(scope: &Scope) -> usize {
+    match scope {
+        Scope::Pc(_) => LISTED,
+        _ => FILES_ALL,
+    }
+}
+
+/// What paired PCs found (`answers`, each by its fingerprint, in the order they answered; what each is called by
+/// `names`) put with what this PC found (`here`). In the view of every PC, after this PC's (and before a web search
+/// of what was typed), each PC that found anything under a heading of its name and how many it found: its best
+/// three, or (`expanded` among them) all it told. A PC alone: what it found alone, as a view of one kind lists them,
+/// how many more there are at the end. The count in all is this PC's and theirs.
+pub fn with_others(here: &Shown, scope: &Scope, answers: &[(String, crate::pcs::seek::Answer)], names: &std::collections::HashMap<String, String>, expanded: &[String]) -> Shown {
+    use crate::pcs::seek::Answer;
+    let found = answers.iter().filter_map(|(pc, answer)| match answer {
+        Answer::Found { hits, total, .. } if !hits.is_empty() => Some((pc, hits, *total as usize)),
+        _ => None,
+    });
+    let alias = |pc: &str| names.get(&pc.to_uppercase()).cloned().unwrap_or_else(|| pc.chars().take(8).collect());
+    let mut shown = here.clone();
+    if let Scope::Pc(alone) = scope {
+        let Some((pc, hits, total)) = found.into_iter().find(|(pc, ..)| pc.eq_ignore_ascii_case(alone)) else { return shown };
+        let rows: Vec<Row> = hits.iter().take(LISTED).map(|hit| remote_row(pc, hit)).collect();
+        let others = total.saturating_sub(rows.len());
+        shown.lines.extend(rows.into_iter().map(|row| Line::Row(row, false)));
+        if others > 0 {
+            shown.lines.push(Line::Others(others));
+        }
+        shown.total += total;
+        return shown;
+    }
+    let mut lines = Vec::new();
+    for (pc, hits, total) in found {
+        let all = expanded.iter().any(|shown| shown.eq_ignore_ascii_case(pc));
+        let rows: Vec<Row> = hits.iter().take(if all { FILES_ALL } else { PC_FOUND }).map(|hit| remote_row(pc, hit)).collect();
+        let more = match total.saturating_sub(rows.len()) {
+            0 => More::No,
+            _ if !all && hits.len() > rows.len() => More::ShowAll(total),
+            more => More::Others(more),
+        };
+        lines.push(Line::Pc(PcHead { pc: pc.clone(), alias: alias(pc), total, more }));
+        lines.extend(rows.into_iter().map(|row| Line::Row(row, false)));
+        shown.total += total;
+    }
+    let at = shown.lines.iter().position(|line| matches!(line, Line::Head(Group::Web, _))).unwrap_or(shown.lines.len());
+    shown.lines.splice(at..at, lines);
+    shown
+}
+
+/// A paired PC's name found, as it told it: by its name, said to be in the folder it is in there, with its size (a
+/// folder's where it was summed in time) and when it changed, as that PC's index has them.
+fn remote_row(pc: &str, hit: &crate::pcs::seek::Hit) -> Row {
+    let path = Path::new(&hit.path);
+    let detail = path.parent().map(|parent| parent.display().to_string()).unwrap_or_default();
+    let kind = if hit.folder {
+        Kind::Folder
+    } else {
+        Kind::File(recent::kind_of_extension(&path.extension().map(|extension| extension.to_string_lossy().to_lowercase()).unwrap_or_default()))
+    };
+    Row { kind, name: hit.name.clone(), marks: hit.marks.clone(), detail, what: What::Remote { pc: pc.to_string(), path: hit.path.clone() }, rank: hit.rank, bytes: hit.size, changed: hit.changed() }
+}
+
 fn file_row(hit: crate::search::Hit) -> Row {
     let mut row = path_shown(hit.path, hit.folder, hit.rank, hit.marks);
     row.name = hit.name;
@@ -722,18 +847,68 @@ mod tests {
             crate::search::Found { total, folders, hits }
         };
         let sources = Sources { programs: &programs, notes, held, tags: &[], lately, files: &files, lang: Lang::Zh, web };
-        gather(typed, view, expanded, order, &sources)
-            .lines
+        said(&gather(typed, view, expanded, order, &sources).lines)
+    }
+
+    /// Lines as they read: a heading `# 文件 +3`, the best `* name`, a name, how many more `+3`, a paired PC's heading
+    /// `@ Lab 9 all`.
+    fn said(lines: &[Line]) -> Vec<String> {
+        let more = |more: &More| match more {
+            More::No => String::new(),
+            More::Others(n) => format!(" +{n}"),
+            More::ShowAll(n) => format!(" all {n}"),
+        };
+        lines
             .iter()
             .map(|line| match line {
-                Line::Head(group, More::No) => format!("# {}", group.name(Lang::Zh)),
-                Line::Head(group, More::Others(n)) => format!("# {} +{n}", group.name(Lang::Zh)),
-                Line::Head(group, More::ShowAll(n)) => format!("# {} all {n}", group.name(Lang::Zh)),
+                Line::Head(group, shown) => format!("# {}{}", group.name(Lang::Zh), more(shown)),
                 Line::Row(row, true) => format!("* {}", row.name),
                 Line::Row(row, false) => row.name.clone(),
                 Line::Others(n) => format!("+{n}"),
+                Line::Pc(head) => format!("@ {} {}{}", head.alias, head.total, more(&head.more)),
             })
             .collect()
+    }
+
+    /// What paired PCs are asked for a view is read there as that view reads it here (the kinds it allows, files or
+    /// folders alone, the order); nothing is asked of them for a view of none of theirs, nor for nothing typed.
+    #[test]
+    fn paired_pcs_are_asked_what_the_view_asks_here() {
+        let order = Order { by: crate::search::Sort::Written, reversed: true };
+        for view in View::EVERY {
+            let asked = asked_of_others(" report ", view, order, 3);
+            match view.files(Query::read("report").ordered(order)) {
+                Some(query) => assert_eq!(crate::pcs::served::query_of(&asked.expect("asked")), query, "{view:?}"),
+                None => assert!(asked.is_none(), "{view:?}"),
+            }
+        }
+        assert!(asked_of_others("  ", View::All, order, 3).is_none());
+    }
+
+    /// What paired PCs found comes after this PC's (before a web search of what was typed), each PC that found anything
+    /// under its own heading in the order they answered, its best three, all it told once shown all; a PC alone, its
+    /// alone and with no heading. The count in all is this PC's and theirs; a row of theirs is theirs, never a path.
+    #[test]
+    fn what_paired_pcs_found_comes_after_this_pc_s_in_groups_of_their_own() {
+        use crate::pcs::seek::{Answer, Hit, Unsearched};
+        let hit = |name: &str| Hit { path: format!(r"D:\Work\{name}"), name: name.into(), folder: false, marks: vec![(0, 1)], rank: 1.0, size: Some(7), written: Some(5) };
+        let found = |names: &[&str], total| Answer::Found { hits: names.iter().map(|name| hit(name)).collect(), total, folders: 0 };
+        let web = own_row(Kind::Web, "web".into(), String::new(), What::Url("https://example.com".into()));
+        let here = Shown { lines: vec![Line::Head(Group::Files, More::No), Line::Row(path_shown(r"C:\a.txt".into(), false, 1.0, Vec::new()), false), Line::Head(Group::Web, More::No), Line::Row(web, false)], total: 1 };
+        let answers = [("BB".to_string(), found(&["b1", "b2", "b3", "b4"], 9)), ("CC".to_string(), Answer::Unsearched(Unsearched::Late)), ("aa".to_string(), found(&["a1"], 1)), ("DD".to_string(), found(&[], 0))];
+        let names: std::collections::HashMap<String, String> = [("AA".to_string(), "Lab".to_string()), ("BB".to_string(), "Study".to_string())].into_iter().collect();
+        let all = with_others(&here, &Scope::All, &answers, &names, &[]);
+        assert_eq!(said(&all.lines), ["# 文件", "a.txt", "@ Study 9 all 9", "b1", "b2", "b3", "@ Lab 1", "a1", "# 网页", "web"]);
+        assert_eq!(all.total, 11);
+        let row = all.rows().nth(1).unwrap();
+        assert_eq!((&row.what, row.detail.as_str(), row.bytes, row.marks.as_slice()), (&What::Remote { pc: "BB".into(), path: r"D:\Work\b1".into() }, r"D:\Work", Some(7), &[(0, 1)][..]));
+        assert_eq!(row.changed, Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(5)));
+        let expanded = with_others(&here, &Scope::All, &answers, &names, &["bb".to_string()]);
+        assert_eq!(said(&expanded.lines)[2..8], ["@ Study 9 +5", "b1", "b2", "b3", "b4", "@ Lab 1"]);
+        let alone = with_others(&Shown::default(), &Scope::Pc("bb".into()), &answers, &names, &[]);
+        assert_eq!((said(&alone.lines), alone.total), (vec!["b1".to_string(), "b2".into(), "b3".into(), "b4".into(), "+5".into()], 9));
+        assert!(with_others(&Shown::default(), &Scope::Pc("CC".into()), &answers, &names, &[]).lines.is_empty());
+        assert_eq!(said(&with_others(&here, &Scope::Here, &[], &names, &[]).lines), said(&here.lines));
     }
 
     fn found(typed: &str, view: View) -> Vec<String> {
@@ -791,8 +966,8 @@ mod tests {
     fn glance_s_own_are_found_by_name_and_by_what_they_say() {
         let notes = [Note { name: "a.md".into(), text: "下周要做的事\n回复 Steam 的邮件".into(), colour: Default::default(), stamp: Default::default() }];
         let held = [
-            Item { id: 7, what: Held::Text { text: "https://store.steampowered.com".into() }, added_ms: 1, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 },
-            Item { id: 8, what: Held::Files { paths: vec!["D:\\a\\季度计划.docx".into(), "D:\\a\\b.txt".into()], kept: Vec::new() }, added_ms: 2, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 },
+            Item { id: 7, what: Held::Text { text: "https://store.steampowered.com".into() }, added_ms: 1, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false },
+            Item { id: 8, what: Held::Files { paths: vec!["D:\\a\\季度计划.docx".into(), "D:\\a\\b.txt".into()], kept: Vec::new() }, added_ms: 2, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false },
         ];
         assert_eq!(shown("steam", View::Glance, false, &notes, &held, &[]), ["https://store.steampowered.com", "下周要做的事"]);
         assert_eq!(shown("xiazhou", View::Glance, false, &notes, &held, &[]), ["下周要做的事"]);
@@ -816,7 +991,7 @@ mod tests {
     #[test]
     fn what_is_on_the_station_s_pages_is_found_by_its_tag() {
         let tags = [Tag { id: 3, name: "常用回复".into() }, Tag { id: 4, name: "命令".into() }];
-        let item = |id: u64, copied: bool, tag: u32| Item { id, what: Held::Text { text: "您好".into() }, added_ms: 1, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: vec![tag], held: false, freed_ms: 0 };
+        let item = |id: u64, copied: bool, tag: u32| Item { id, what: Held::Text { text: "您好".into() }, added_ms: 1, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: vec![tag], held: false, freed_ms: 0, alone: false };
         let row = held_row(&item(7, true, 4), &tags, &Query::read("命令"), Lang::Zh).unwrap();
         assert_eq!((row.name.as_str(), row.detail.as_str(), row.marks), ("您好", "最近复制 · 命令", Vec::new()));
         assert_eq!(held_row(&item(7, false, 4), &tags, &Query::read("命令"), Lang::Zh).unwrap().detail, "中转站 · 命令");
@@ -874,7 +1049,7 @@ mod tests {
         let by_size = Order { by: crate::search::Sort::Size, reversed: false };
         assert_eq!(shown_with("main.rs", View::All, false, by_size, &[], &[], &[], WebSearch::Off).last().map(String::as_str), Some("打开 main.rs"));
         // What is copied already of it does not hold it back.
-        let held = [Item { id: 7, what: Held::Link { url: "https://github.com".into() }, added_ms: 1, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 }];
+        let held = [Item { id: 7, what: Held::Link { url: "https://github.com".into() }, added_ms: 1, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false }];
         assert_eq!(shown_with("github.com", View::All, false, Order::default(), &[], &held, &[], WebSearch::Off), ["* 打开 github.com", "# Glance", "https://github.com"]);
     }
 

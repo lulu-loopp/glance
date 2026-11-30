@@ -156,8 +156,10 @@ impl Keep {
     /// moved into its own folder and put on the shelf at `now_ms` (see `Shelf::arrived`), room made for them first:
     /// those taken in (each with how large it is). One moved already (taken in before,
     /// and the shelf not kept then) is taken as it is. One that is not a plain file where it was said to be is left
-    /// out (see `Folder::adopt`). One that cannot be moved now leaves the rest as they are, to be taken again.
-    pub fn arrived(&mut self, session: &str, files: &[(PathBuf, String, u64)], from: super::shelf::Device, now_ms: u64) -> Result<Vec<(super::shelf::Arrived, u64)>, Refused> {
+    /// out (see `Folder::adopt`). One that cannot be moved now leaves the rest as they are, to be taken again. Joined
+    /// with what came from that device last where it may be (`joins`), else on their own (what was fetched from a
+    /// paired PC: see `pcs::seek`).
+    pub fn arrived(&mut self, session: &str, files: &[(PathBuf, String, u64)], from: super::shelf::Device, now_ms: u64, joins: bool) -> Result<Vec<(super::shelf::Arrived, u64)>, Refused> {
         let made = (|| {
             self.room_for(files.iter().map(|(_, _, size)| size).sum())?;
             let mut arrived = Vec::new();
@@ -191,7 +193,7 @@ impl Keep {
         };
         self.refused = None;
         if !arrived.is_empty() {
-            let id = self.shelf.arrived(arrived.iter().map(|(arrived, _)| arrived.clone()).collect(), from, now_ms, own_bytes);
+            let id = self.shelf.arrived(arrived.iter().map(|(arrived, _)| arrived.clone()).collect(), from, now_ms, own_bytes, joins);
             self.save();
             // (The folders sent made as they are given out now: their tile shows them as folders.)
             if let Some(What::Came { files }) = self.shelf.get(id).map(|item| &item.what) {
@@ -552,7 +554,7 @@ mod tests {
             })
             .collect();
         let device = super::super::shelf::Device { alias: "Fold".into(), fingerprint: "f".into(), kind: None };
-        keep.arrived("s", &made, device, 10).unwrap();
+        keep.arrived("s", &made, device, 10, true).unwrap();
         let id = keep.shelf.items[0].id;
         assert_eq!(keep.shelf.items[0].own_bytes, 10);
         keep.remove_part(id, 3);
@@ -582,7 +584,7 @@ mod tests {
             })
             .collect();
         let device = super::super::shelf::Device { alias: "Fold".into(), fingerprint: "f".into(), kind: None };
-        keep.arrived("s", &made, device, 10).unwrap();
+        keep.arrived("s", &made, device, 10, true).unwrap();
         let id = keep.shelf.items[0].id;
         keep.pin(id, true, 20);
         let taken = keep.take_parts(vec![(id, 1), (id, 3), (id, 1)]);
@@ -622,7 +624,7 @@ mod tests {
             })
             .collect();
         let device = super::super::shelf::Device { alias: "Fold".into(), fingerprint: "f".into(), kind: None };
-        keep.arrived("s", &made, device, 10).unwrap();
+        keep.arrived("s", &made, device, 10, true).unwrap();
         let item = keep.shelf.items[0].clone();
         let What::Came { files } = &item.what else { unreachable!() };
         // (The second gone, its copy and the name it was given out by.)
@@ -848,10 +850,10 @@ mod tests {
         std::fs::write(inbox.join("a1.jpg"), b"one").unwrap();
         std::fs::write(inbox.join("b2.png"), b"two!").unwrap();
         let mut keep = keep("arrived", Rules::default());
-        let taken = keep.arrived("s1", &[(inbox.join("a1.jpg"), "照片.jpg".into(), 3)], device("AB"), 1_000).unwrap();
+        let taken = keep.arrived("s1", &[(inbox.join("a1.jpg"), "照片.jpg".into(), 3)], device("AB"), 1_000, true).unwrap();
         assert_eq!(taken.len(), 1);
         assert!(!inbox.join("a1.jpg").exists(), "moved, not copied");
-        keep.arrived("s2", &[(inbox.join("b2.png"), "截图.png".into(), 4)], device("AB"), 30_000).unwrap();
+        keep.arrived("s2", &[(inbox.join("b2.png"), "截图.png".into(), 4)], device("AB"), 30_000, true).unwrap();
         assert_eq!(keep.shelf.items.len(), 1);
         let item = keep.shelf.items[0].clone();
         assert_eq!((item.own_bytes, item.added_ms, item.from.as_ref().map(|from| from.alias.as_str())), (7, 30_000, Some("Z Fold")));
@@ -860,10 +862,19 @@ mod tests {
         assert_eq!(std::fs::read(&given[1]).unwrap(), b"two!");
         // Later, or from another device: on its own.
         std::fs::write(inbox.join("c3.jpg"), b"3").unwrap();
-        keep.arrived("s3", &[(inbox.join("c3.jpg"), "c.jpg".into(), 1)], device("AB"), 30_000 + super::super::shelf::TOGETHER_MS + 1).unwrap();
+        keep.arrived("s3", &[(inbox.join("c3.jpg"), "c.jpg".into(), 1)], device("AB"), 30_000 + super::super::shelf::TOGETHER_MS + 1, true).unwrap();
         std::fs::write(inbox.join("d4.jpg"), b"4").unwrap();
-        keep.arrived("s4", &[(inbox.join("d4.jpg"), "d.jpg".into(), 1)], device("CD"), 30_000 + super::super::shelf::TOGETHER_MS + 2).unwrap();
+        keep.arrived("s4", &[(inbox.join("d4.jpg"), "d.jpg".into(), 1)], device("CD"), 30_000 + super::super::shelf::TOGETHER_MS + 2, true).unwrap();
         assert_eq!(keep.shelf.items.len(), 3);
+        // Fetched from a paired PC: on its own, however soon after what that PC sent.
+        std::fs::write(inbox.join("e5.jpg"), b"5").unwrap();
+        keep.arrived("s5", &[(inbox.join("e5.jpg"), "e.jpg".into(), 1)], device("CD"), 30_000 + super::super::shelf::TOGETHER_MS + 3, false).unwrap();
+        assert_eq!(keep.shelf.items.len(), 4);
+        let fetched = keep.shelf.items.last().unwrap().id;
+        // And what that PC sends just after does not join it (opened as it is taken in, it would open that too).
+        std::fs::write(inbox.join("f6.jpg"), b"6").unwrap();
+        keep.arrived("s6", &[(inbox.join("f6.jpg"), "f.jpg".into(), 1)], device("CD"), 30_000 + super::super::shelf::TOGETHER_MS + 4, true).unwrap();
+        assert!(matches!(&keep.shelf.get(fetched).unwrap().what, super::super::shelf::What::Came { files } if files.len() == 1));
         // Taken off: its files go.
         keep.remove(item.id);
         assert!(!given[1].exists());
@@ -884,7 +895,7 @@ mod tests {
             (inbox.join("d.txt"), "说明.txt".to_string(), 5),
             (inbox.join("c.dwg"), "报价资料/图纸/外壳侧视图.dwg".to_string(), 4),
         ];
-        keep.arrived("s1", &sent, device("AB"), 1_000).unwrap();
+        keep.arrived("s1", &sent, device("AB"), 1_000, true).unwrap();
         let item = keep.shelf.items[0].clone();
         let What::Came { files } = &item.what else { panic!("came") };
         assert_eq!(super::super::shelf::entries(files).len(), 2, "the folder, and the file by itself");
@@ -915,7 +926,7 @@ mod tests {
         let name = Folder::arrived_name("s1", 0, "jpg");
         keep.folder.adopt(&inbox.join("a1.jpg"), &name).unwrap();
         let files = [(inbox.join("a1.jpg"), "a.jpg".to_string(), 3), (inbox.join("gone.jpg"), "gone.jpg".to_string(), 9)];
-        let taken = keep.arrived("s1", &files, device("AB"), 0).unwrap();
+        let taken = keep.arrived("s1", &files, device("AB"), 0, true).unwrap();
         assert_eq!(taken.iter().map(|(arrived, size)| (arrived.file.as_str(), *size)).collect::<Vec<_>>(), [(name.as_str(), 3)]);
         assert_eq!(keep.shelf.own_bytes(), 3);
     }

@@ -232,6 +232,19 @@ enum Told {
         #[serde(default)]
         loads: Option<crate::pcs::Loads>,
     },
+    /// A paired PC asks this one's search or quick look (see `pcs::served`): answered with a `reply` within
+    /// `within_ms`.
+    Question { id: u64, question: serde_json::Value, within_ms: u64 },
+    /// What a paired PC found for search `job` (see `pcs::seek::search`), or why it did not answer.
+    Found { job: u64, pc: String, hits: Vec<crate::pcs::seek::Hit>, total: u64, folders: u64 },
+    Unsearched { job: u64, pc: String, why: crate::pcs::seek::Unsearched },
+    /// What a look at a paired PC's file came to (see `pcs::seek::look`).
+    Looked { job: u64, look: Option<serde_json::Value> },
+    /// How fetch `job` goes (see `pcs::seek::fetch`).
+    Listed { job: u64, total: u64, skipped: u64 },
+    Fetching { job: u64, done: u64, of: u64 },
+    Fetched { job: u64 },
+    Unfetched { job: u64, why: crate::pcs::seek::Unfetched },
 }
 
 /// A device's sending the user is asked about.
@@ -652,6 +665,23 @@ pub fn announce() -> bool {
     command(&json!({ "kind": "announce" }))
 }
 
+/// The helper as if it were there, for a test: what is told it written to nothing, till what this gives is dropped.
+#[cfg(test)]
+pub(crate) fn pretend_down() -> PretendedDown {
+    *DOWN.lock().unwrap() = Some(std::fs::OpenOptions::new().write(true).open("NUL").expect("NUL"));
+    PretendedDown
+}
+
+#[cfg(test)]
+pub(crate) struct PretendedDown;
+
+#[cfg(test)]
+impl Drop for PretendedDown {
+    fn drop(&mut self) {
+        *DOWN.lock().unwrap() = None;
+    }
+}
+
 /// Writes `line` to the helper, if it is there.
 pub(crate) fn command(line: &serde_json::Value) -> bool {
     let mut down = DOWN.lock().unwrap();
@@ -730,6 +760,14 @@ fn heard(told: Told) {
         Told::Samples { pc, samples } => crate::pcs::samples_told(&pc, samples),
         Told::Viewing { pc, state } => crate::pcs::viewing_told(&pc, state),
         Told::Hello { pc, reached, view, loads } => crate::pcs::hello_told(&pc, crate::pcs::Hello { reached, view, loads }),
+        Told::Question { id, question, within_ms } => crate::pcs::served::asked(id, question, std::time::Duration::from_millis(within_ms)),
+        Told::Found { job, pc, hits, total, folders } => crate::pcs::seek::answered(job, &pc, crate::pcs::seek::Answer::Found { hits, total, folders }),
+        Told::Unsearched { job, pc, why } => crate::pcs::seek::answered(job, &pc, crate::pcs::seek::Answer::Unsearched(why)),
+        Told::Looked { job, look } => crate::pcs::seek::looked(job, look),
+        Told::Listed { job, total, skipped } => crate::pcs::seek::listed(job, total, skipped),
+        Told::Fetching { job, done, of } => crate::pcs::seek::fetching(job, done, of),
+        Told::Fetched { job } => crate::pcs::seek::came(job),
+        Told::Unfetched { job, why } => crate::pcs::seek::failed(job, why),
     }
 }
 
@@ -934,6 +972,16 @@ pub struct Receipt {
     #[serde(default)]
     pub words: Vec<String>,
     pub at: u64,
+    /// What came was fetched from a paired PC, not sent (see `pcs::seek::fetch`): which fetch.
+    #[serde(default)]
+    pub fetched: Option<Fetched>,
+}
+
+/// The fetch a receipt holds what came of: its number, and the PC it came from.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Fetched {
+    pub job: u64,
+    pub pc: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -1114,6 +1162,7 @@ mod tests {
             files: files.iter().map(|file| CameFile { file: (*file).into(), name: "照片.jpg".into(), size: 3 }).collect(),
             words: Vec::new(),
             at: 1,
+            fetched: None,
         }
     }
 

@@ -14,6 +14,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::panel::History;
+
+pub mod seek;
+pub mod served;
 use crate::reading::{Sample, StaticInfo};
 use crate::ui::seen::Seen;
 
@@ -263,9 +266,10 @@ pub fn sampled(sample: &Sample, info: &StaticInfo, interval_ms: u64) {
     }
 }
 
-/// The helper gone: no PC views this one through it.
+/// The helper gone: no PC views this one through it, and what it asked of paired PCs' files ends (see `seek::gone`).
 pub fn helper_gone() {
     *WATCHED.lock().unwrap() = None;
+    seek::gone();
 }
 
 // ---- The PCs this PC views ----

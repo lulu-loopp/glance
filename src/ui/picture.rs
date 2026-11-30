@@ -62,6 +62,24 @@ pub fn shrunk(jpeg: &[u8], side: u32) -> Option<Vec<u8>> {
     }
 }
 
+/// Pixels (32 bits, BGRA, premultiplied: as the station's pictures are), `size` across and down, laid on white, as a
+/// JPEG.
+pub fn jpeg_of_pixels(pixels: &[u8], size: (u32, u32)) -> Option<Vec<u8>> {
+    let mut on_white = pixels.to_vec();
+    for pixel in on_white.chunks_exact_mut(4) {
+        let clear = 255 - pixel[3];
+        for colour in &mut pixel[..3] {
+            *colour = colour.saturating_add(clear);
+        }
+        pixel[3] = 255;
+    }
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let bitmap = factory.CreateBitmapFromMemory(size.0, size.1, &GUID_WICPixelFormat32bppBGRA, size.0 * 4, &on_white).ok()?;
+        jpeg(&factory, &bitmap.cast().ok()?).ok()
+    }
+}
+
 /// The picture in `bytes` (any kind Windows reads), with the factory it was read with.
 unsafe fn decoded(bytes: &[u8]) -> Option<(IWICImagingFactory, IWICBitmapSource)> {
     unsafe {

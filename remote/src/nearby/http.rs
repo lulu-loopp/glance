@@ -243,6 +243,7 @@ pub fn answer(stream: &mut impl Write, status: u16, json: Option<&str>) -> io::R
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        413 => "Content Too Large",
         422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         503 => "Service Unavailable",
@@ -251,6 +252,28 @@ pub fn answer(stream: &mut impl Write, status: u16, json: Option<&str>) -> io::R
     let body = json.unwrap_or_default();
     let kind = if json.is_some() { "Content-Type: application/json\r\n" } else { "" };
     write!(stream, "HTTP/1.1 {status} {reason}\r\n{kind}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+    stream.flush()
+}
+
+/// How much of a file is sent between one look at whether it may still be and the next.
+const SENT_BETWEEN: u64 = 4 << 20;
+
+/// An answer whose body is `file`'s bytes, `length` of them, when it was last `written` (ms since 1970) said in its
+/// head as `Glance-Written`; sent while `may` says it may be (asked again every `SENT_BETWEEN`). Stopped, or the file
+/// found shorter as it is read, the answer ends short of what it said, and is taken as failed.
+pub fn answer_file(stream: &mut impl Write, mut file: impl Read, length: u64, written: u64, may: impl Fn() -> bool) -> io::Result<()> {
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\nGlance-Written: {written}\r\nConnection: close\r\n\r\n")?;
+    let mut sent = 0;
+    while sent < length {
+        if !may() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "no longer allowed"));
+        }
+        let copied = io::copy(&mut (&mut file).take(SENT_BETWEEN.min(length - sent)), stream)?;
+        if copied == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file is shorter than it was"));
+        }
+        sent += copied;
+    }
     stream.flush()
 }
 

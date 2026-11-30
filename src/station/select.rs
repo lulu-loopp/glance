@@ -575,7 +575,7 @@ mod tests {
     #[test]
     fn what_was_chosen_under_a_tag_gone_is_left() {
         use crate::station::shelf::{Filter, Item, Tag, What};
-        let item = |id: u64, tags: &[u32]| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: tags.to_vec(), held: false, freed_ms: 0 };
+        let item = |id: u64, tags: &[u32]| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: tags.to_vec(), held: false, freed_ms: 0, alone: false };
         let from = windows::Win32::Foundation::POINT { x: 0, y: 0 };
         let tagged = Tab::Shelf(Filter::Tagged(7));
         super::super::run::pretend(vec![item(1, &[7]), item(2, &[]), item(3, &[7]), item(4, &[])], crate::settings::ShelfView::Cards);

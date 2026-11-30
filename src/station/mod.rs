@@ -1066,7 +1066,7 @@ mod tests {
     /// kind's ending lost.
     #[test]
     fn a_name_written_holds_what_it_is_given_out_by() {
-        let item = |id: u64, what: shelf::What| shelf::Item { id, what, added_ms: id, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = |id: u64, what: shelf::What| shelf::Item { id, what, added_ms: id, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         let arrived = |name: &str| shelf::Arrived { file: format!("n1-{name}"), name: name.into() };
         run::pretend(
             vec![
@@ -1097,7 +1097,7 @@ mod tests {
     #[test]
     fn the_menu_of_things_chosen_together_offers_what_all_may_do() {
         use shelf::{Item, What};
-        let item = |id: u64, what: What, pinned: bool| Item { id, what, added_ms: id, pinned, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = |id: u64, what: What, pinned: bool| Item { id, what, added_ms: id, pinned, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         let items = vec![
             item(1, What::Text { text: "a".into() }, true),
             item(2, What::Link { url: "https://a.b".into() }, false),
@@ -1121,7 +1121,7 @@ mod tests {
     #[test]
     fn things_are_marked_as_all_of_them_are() {
         use shelf::{Item, What};
-        let item = |id: u64, pinned: bool, tags: &[u32]| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: tags.to_vec(), held: false, freed_ms: 0 };
+        let item = |id: u64, pinned: bool, tags: &[u32]| Item { id, what: What::Text { text: "a".into() }, added_ms: id, pinned, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: tags.to_vec(), held: false, freed_ms: 0, alone: false };
         let items = [item(1, true, &[1, 2]), item(2, true, &[2, 3]), item(3, false, &[2])];
         let mut files: Vec<recent::Came> = (1..=5).rev().map(|file| recent::Came::of(recent::Key { drive: 'D', file }, format!(r"D:\Phone\{file}.jpg").into(), file as u64, 1, recent::Kind::Picture)).collect();
         files.iter_mut().for_each(|came| came.marks = recent::Marks { pinned: true, tags: vec![2], freed_ms: 0 });
@@ -1141,7 +1141,7 @@ mod tests {
         let tags: Vec<shelf::Tag> = (1..=4).map(|id| shelf::Tag { id, name: id.to_string() }).collect();
         let mut file = recent::Came::of(recent::Key { drive: 'D', file: 1 }, r"D:\a.pdf".into(), 1, 1, recent::Kind::Document);
         file.marks.tags = vec![2];
-        let item = shelf::Item { id: 1, what: shelf::What::Text { text: "a".into() }, added_ms: 1, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: vec![1, 4], held: false, freed_ms: 0 };
+        let item = shelf::Item { id: 1, what: shelf::What::Text { text: "a".into() }, added_ms: 1, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: vec![1, 4], held: false, freed_ms: 0, alone: false };
         let shown = |here: &[u32], lit: Option<u32>| tags_of(&tags, |tag| here.contains(&tag), lit, &[item.clone()], &[file.clone()]).iter().map(|tag| tag.id).collect::<Vec<_>>();
         assert_eq!(shown(&[1, 4], None), [1, 3, 4]);
         assert_eq!(shown(&[2], None), [2, 3]);

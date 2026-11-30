@@ -366,3 +366,354 @@ fn a_pairing_kept_on_one_side_alone_goes() {
     a.receiver.hello_all();
     assert!(a.kept.lock().unwrap().paired.is_empty());
 }
+
+// ---- Step 2: what a paired PC may read of this one's files ----
+
+/// A folder of its own for a test, outside AppData (where the temporary folder is, which is not served).
+fn served_folder(name: &str) -> PathBuf {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("pcs-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+/// A request of `both`'s receiver for a file fetched (`GET /fetch/file`), presenting the sender's certificate: the
+/// stream its answer comes by, after its head (read), and the head.
+fn fetching(both: &Both, path: &Path) -> (rustls::StreamOwned<rustls::ClientConnection, TcpStream>, http::Head) {
+    let config = both.sender.client(&both.receiver.own.fingerprint).unwrap();
+    let socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, both.device.port)).unwrap();
+    let tls = rustls::ClientConnection::new(config, rustls::pki_types::ServerName::IpAddress(both.device.address.into())).unwrap();
+    let mut stream = rustls::StreamOwned::new(tls, socket);
+    let asked = format!("{}/fetch/file?path={}", pair::API, http::escaped(&path.to_string_lossy()));
+    http::ask(&mut stream, "GET", &asked, "127.0.0.1", 0, true).unwrap();
+    stream.flush().unwrap();
+    let head = http::head(&mut stream, true).unwrap().unwrap();
+    (stream, head)
+}
+
+/// What a paired PC reads of files is for paired PCs that may view this one alone: a certificate not paired is told
+/// so, one paired that may not view is not allowed, whatever it asks.
+#[test]
+fn files_are_asked_only_by_a_pc_paired_that_may_view() {
+    let both = both("pcs-files-who", None, Kept::default());
+    let folder = served_folder("who");
+    std::fs::write(folder.join("a.txt"), b"a").unwrap();
+    let path = folder.join("a.txt").to_string_lossy().into_owned();
+    let asks = [("POST", "/search", json!({ "typed": "a", "most": 3 })), ("POST", "/look", json!({ "path": path, "side": 400 })), ("POST", "/fetch/list", json!({ "path": path }))];
+    for (method, route, body) in &asks {
+        assert_eq!(asked_as(&both, method, route, body.to_string().as_bytes(), true), (403, json!({ "message": "not paired" })), "{route}");
+    }
+    assert_eq!(fetching(&both, &folder.join("a.txt")).1.status, 403);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().paired[0].view_me = false;
+    for (method, route, body) in &asks {
+        assert_eq!(asked_as(&both, method, route, body.to_string().as_bytes(), true), (403, json!({ "message": "not allowed" })), "{route}");
+    }
+    assert_eq!(fetching(&both, &folder.join("a.txt")).1.status, 403);
+    assert!(both.heard.questions.lock().unwrap().is_empty(), "Glance is asked nothing for them");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A search is Glance's to answer, asked as it was understood (else 400), its hits in the places not served left out;
+/// no reply in time is late, no Glance not running, an elevated Glance refused.
+#[test]
+fn a_search_is_answered_by_glance_without_what_is_not_served() {
+    let both = both("pcs-search", None, Kept::default());
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    let folder = served_folder("search");
+    let shown = folder.join("report.docx").to_string_lossy().into_owned();
+    let hidden = format!(r"{}\dev.weiyi.glance.remote\config.json", std::env::var("APPDATA").unwrap());
+    let hit = |path: &str| json!({ "path": path, "name": "x", "folder": false, "marks": [], "rank": 1.0, "size": 1, "written": 0 });
+    *both.heard.reply.lock().unwrap() = Some(Ok(json!({ "hits": [hit(&hidden), hit(&shown)], "total": 2, "folders": 0 })));
+    let asked = json!({ "typed": "report", "only": "files", "kinds": ["docx"], "order": { "by": "written", "reversed": true }, "most": 3 });
+    let (status, answer) = asked_as(&both, "POST", "/search", asked.to_string().as_bytes(), true);
+    assert_eq!((status, answer["hits"].as_array().unwrap().len(), answer["hits"][0]["path"].as_str()), (200, 1, Some(shown.as_str())));
+    assert_eq!(both.heard.questions.lock().unwrap()[0], json!({ "search": asked }));
+    for wrong in [
+        json!({ "typed": " ", "most": 3 }),
+        json!({ "typed": "a", "most": 0 }),
+        json!({ "typed": "a", "most": 61 }),
+        json!({ "typed": "a", "only": "drives", "most": 3 }),
+        json!({ "typed": "a", "order": { "by": "colour" }, "most": 3 }),
+        json!({ "typed": "a".repeat(1001), "most": 3 }),
+    ] {
+        assert_eq!(asked_as(&both, "POST", "/search", wrong.to_string().as_bytes(), true).0, 400, "{wrong}");
+    }
+    let ask = || asked_as(&both, "POST", "/search", asked.to_string().as_bytes(), true);
+    *both.heard.reply.lock().unwrap() = Some(Err(Unreplied::Late));
+    assert_eq!(ask(), (503, json!({ "message": "late" })));
+    *both.heard.reply.lock().unwrap() = None;
+    assert_eq!(ask(), (503, json!({ "message": "not running" })));
+    *both.heard.reply.lock().unwrap() = Some(Ok(json!({ "refused": "elevated" })));
+    assert_eq!(ask(), (403, json!({ "message": "elevated" })));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A folder is fetched by its listing (its own name first, the files' sizes and times, what was skipped), then each of
+/// its files by its path, its bytes with their length and time; a path not served is refused before Glance is asked.
+#[test]
+fn a_folder_is_fetched_by_its_listing_then_its_files() {
+    let both = both("pcs-fetch", None, Kept::default());
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    let folder = served_folder("fetch");
+    let trip = folder.join("trip");
+    std::fs::create_dir_all(trip.join("day 2")).unwrap();
+    std::fs::write(trip.join("a.jpg"), b"aaaa").unwrap();
+    std::fs::write(trip.join("day 2").join("b.jpg"), b"bb").unwrap();
+    let (status, listing) = asked_as(&both, "POST", "/fetch/list", json!({ "path": trip }).to_string().as_bytes(), true);
+    assert_eq!((status, listing["root"].as_str(), listing["total"].as_u64(), listing["skipped"].as_u64()), (200, Some("trip"), Some(6), Some(0)));
+    let names: Vec<&str> = listing["files"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["trip/a.jpg", "trip/day 2/b.jpg"]);
+
+    let (mut stream, mut head) = fetching(&both, &trip.join("day 2").join("b.jpg"));
+    assert_eq!((head.status, head.header("glance-written").and_then(|written| written.parse::<u64>().ok())), (200, listing["files"][1]["written"].as_u64()));
+    assert_eq!(http::Body::of(&mut head, &mut stream, true).unwrap().whole(1 << 20).unwrap(), b"bb");
+    assert_eq!(fetching(&both, &trip.join("gone.jpg")).1.status, 404);
+    assert_eq!(fetching(&both, &trip).1.status, 403);
+
+    let key = PathBuf::from(std::env::var("APPDATA").unwrap()).join("dev.weiyi.glance.remote").join("nearby-key.der");
+    assert_eq!(fetching(&both, &key).1.status, 400);
+    assert_eq!(asked_as(&both, "POST", "/look", json!({ "path": key, "side": 400 }).to_string().as_bytes(), true).0, 400);
+    assert_eq!(asked_as(&both, "POST", "/look", json!({ "path": trip.join("a.jpg"), "side": 0 }).to_string().as_bytes(), true).0, 400);
+    assert!(both.heard.questions.lock().unwrap().is_empty());
+    *both.heard.reply.lock().unwrap() = Some(Ok(json!({ "name": "a.jpg", "size": 4, "picture": null })));
+    assert_eq!(asked_as(&both, "POST", "/look", json!({ "path": trip.join("a.jpg"), "side": 400 }).to_string().as_bytes(), true).0, 200);
+    assert_eq!(both.heard.questions.lock().unwrap()[0], json!({ "look": { "path": trip.join("a.jpg"), "side": 400 } }));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A file being fetched stops coming once the PC fetching it may no longer view this one: its answer ends short.
+#[test]
+fn a_file_stops_coming_once_its_pc_may_not_view() {
+    let both = both("pcs-revoked", None, Kept::default());
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    let folder = served_folder("revoked");
+    let large = folder.join("large.bin");
+    std::fs::write(&large, vec![7u8; 24 << 20]).unwrap();
+    let (mut stream, mut head) = fetching(&both, &large);
+    assert_eq!(head.status, 200);
+    let mut body = http::Body::of(&mut head, &mut stream, true).unwrap();
+    let mut first = [0u8; 1];
+    body.read_exact(&mut first).unwrap();
+    both.kept.lock().unwrap().paired[0].view_me = false;
+    let mut came = 1u64;
+    let mut chunk = vec![0u8; 1 << 16];
+    while let Ok(read) = body.read(&mut chunk) {
+        if read == 0 {
+            break;
+        }
+        came += read as u64;
+    }
+    assert!(came < 24 << 20, "{came} bytes came");
+    drop(body);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+// ---- Step 2: this PC asking a paired PC's files ----
+
+/// A and B, each paired with the other.
+fn paired_pair(name: &str) -> (Both, Both) {
+    let (a, b) = (both(&format!("{name}-a"), None, Kept::default()), both(&format!("{name}-b"), None, Kept::default()));
+    let b_at = SocketAddr::new(b.device.address, b.device.port);
+    let a_at = SocketAddr::new(a.device.address, a.device.port);
+    a.kept.lock().unwrap().pair(&b.receiver.own.fingerprint, "Lab", &[b_at]);
+    b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", &[a_at]);
+    (a, b)
+}
+
+/// The files in `inbox` (none of them being written).
+fn inbox_files(inbox: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(inbox).into_iter().flatten().flatten().filter(|entry| entry.path().is_file()).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// A search asked of paired PCs tells what each found, and why one did not answer: one not reached at all, one whose
+/// Glance is not running.
+#[test]
+fn a_search_of_paired_pcs_tells_what_each_found_or_why_not() {
+    let (a, b) = paired_pair("seek-found");
+    let hit = json!({ "path": r"D:\Work\report.docx", "name": "report.docx", "folder": false, "marks": [], "rank": 1.0, "size": 10, "written": 5 });
+    *b.heard.reply.lock().unwrap() = Some(Ok(json!({ "hits": [hit], "total": 1, "folders": 0 })));
+    let searches = Arc::new(seek::Searches::default());
+    let (pc, nowhere) = (b.receiver.own.fingerprint.clone(), "AB".repeat(32));
+    let search = json!({ "typed": "report", "most": 3 });
+    searches.search(&a.receiver, 1, &[pc.clone(), nowhere.clone()], search.clone());
+    let found = told_that(&a.heard, |event| match event { Event::Found { job: 1, pc: of, hits, total, .. } if *of == pc => Some((hits.clone(), *total)), _ => None });
+    assert_eq!(found, Some((vec![hit], 1)));
+    assert_eq!(b.heard.questions.lock().unwrap()[0], json!({ "search": { "typed": "report", "only": null, "kinds": null, "order": { "by": "match", "reversed": false }, "most": 3 } }));
+    let why = |heard: &Heard, job: u64, of: &str| told_that(heard, |event| match event { Event::Unsearched { job: told, pc, why } if *told == job && pc == of => Some(why.clone()), _ => None });
+    assert_eq!(why(&a.heard, 1, &nowhere).as_deref(), Some("not_reached"));
+    *b.heard.reply.lock().unwrap() = None;
+    searches.search(&a.receiver, 2, std::slice::from_ref(&pc), search);
+    assert_eq!(why(&a.heard, 2, &pc).as_deref(), Some("not_running"));
+}
+
+/// A PC that takes the connection and never answers is given up 1.5 s after it was asked, everything included; a
+/// newer search breaks off the older one at once, which is told nothing after.
+#[test]
+fn a_search_is_given_up_in_time_and_a_newer_one_replaces_it() {
+    let (a, _) = paired_pair("seek-late");
+    let silent = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let silent_at = silent.local_addr().unwrap();
+    let pc = "CD".repeat(32);
+    a.kept.lock().unwrap().pair(&pc, "Silent", &[silent_at]);
+    let searches = Arc::new(seek::Searches::default());
+    let search = json!({ "typed": "a", "most": 3 });
+    searches.search(&a.receiver, 1, std::slice::from_ref(&pc), search.clone());
+    std::thread::sleep(Duration::from_millis(300));
+    let asked = Instant::now();
+    searches.search(&a.receiver, 2, std::slice::from_ref(&pc), search);
+    let late = told_that(&a.heard, |event| match event { Event::Unsearched { job: 2, why, .. } => Some(why.clone()), _ => None });
+    let took = asked.elapsed();
+    assert_eq!(late.as_deref(), Some("late"));
+    assert!(took >= Duration::from_millis(1400) && took < Duration::from_millis(2500), "{took:?}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!a.heard.events.lock().unwrap().iter().any(|event| matches!(event, Event::Unsearched { job: 1, .. } | Event::Found { job: 1, .. })));
+    drop(silent);
+}
+
+/// A search broken off while its answer is waited for (a newer one asked as the PC's Glance still looks) ends at once:
+/// the newer one goes to that PC and is answered.
+#[test]
+fn a_search_broken_off_while_its_answer_is_awaited_lets_the_newer_go() {
+    let (a, b) = paired_pair("seek-awaited");
+    *b.heard.reply.lock().unwrap() = Some(Ok(json!({ "hits": [], "total": 0, "folders": 0 })));
+    *b.heard.replies_in.lock().unwrap() = Duration::from_millis(700);
+    let searches = Arc::new(seek::Searches::default());
+    let pc = b.receiver.own.fingerprint.clone();
+    let search = json!({ "typed": "a", "most": 3 });
+    searches.search(&a.receiver, 1, std::slice::from_ref(&pc), search.clone());
+    // (Its answer awaited by then: the connection made, the question with b's Glance.)
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(b.heard.questions.lock().unwrap().len(), 1);
+    searches.search(&a.receiver, 2, std::slice::from_ref(&pc), search);
+    let found = told_that(&a.heard, |event| matches!(event, Event::Found { job: 2, .. }).then_some(()));
+    assert!(found.is_some(), "the newer search was answered: {:?}", a.heard.events.lock().unwrap().len());
+    assert_eq!(b.heard.questions.lock().unwrap().len(), 2);
+}
+
+/// A folder fetched is listed, then, once Glance says it goes, written whole into the inbox with a receipt that says
+/// which fetch it was and names each file by its place in the folder; the room it took is let go of.
+#[test]
+fn a_folder_is_fetched_whole_into_the_inbox_with_its_receipt() {
+    let (a, b) = paired_pair("seek-fetch");
+    let folder = served_folder("seek-fetch");
+    let trip = folder.join("trip");
+    std::fs::create_dir_all(trip.join("day 2")).unwrap();
+    std::fs::write(trip.join("a.jpg"), b"aaaa").unwrap();
+    std::fs::write(trip.join("day 2").join("b.jpg"), b"bb").unwrap();
+    let fetches = Arc::new(seek::Fetches::default());
+    let pc = b.receiver.own.fingerprint.clone();
+    fetches.fetch(&a.receiver, 7, pc.clone(), trip.to_string_lossy().into_owned());
+    let listed = told_that(&a.heard, |event| match event { Event::Listed { job: 7, total, files, skipped } => Some((*total, *files, *skipped)), _ => None });
+    assert_eq!(listed, Some((6, 2, 0)));
+    assert!(inbox_files(&a.receiver.inbox).is_empty(), "nothing is fetched before it goes");
+    fetches.decide(7, true);
+    let session = told_that(&a.heard, |event| match event { Event::Fetched { job: 7, session } => Some(session.clone()), _ => None }).expect("fetched");
+    let receipt: Receipt = serde_json::from_slice(&std::fs::read(a.receiver.receipts.join(format!("{session}.json"))).unwrap()).unwrap();
+    assert_eq!(receipt.fetched, Some(Fetched { job: 7, pc: pc.clone() }));
+    assert_eq!((receipt.from.alias.as_str(), receipt.from.fingerprint.as_str()), ("Lab", pc.as_str()));
+    let mut came: Vec<(String, Vec<u8>)> = receipt.files.iter().map(|file| (file.name.clone(), std::fs::read(a.receiver.inbox.join(&file.file)).unwrap())).collect();
+    came.sort();
+    assert_eq!(came, [("trip/a.jpg".to_string(), b"aaaa".to_vec()), ("trip/day 2/b.jpg".to_string(), b"bb".to_vec())]);
+    assert_eq!(a.receiver.room.taken(), 0);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A fetch keeps nothing where it does not come whole: stopped once listed, a file changed since it was listed, a
+/// file not there, a place not served.
+#[test]
+fn a_fetch_not_come_whole_keeps_nothing() {
+    let (a, b) = paired_pair("seek-short");
+    let folder = served_folder("seek-short");
+    std::fs::write(folder.join("a.bin"), b"aaaa").unwrap();
+    std::fs::write(folder.join("b.bin"), b"bb").unwrap();
+    let fetches = Arc::new(seek::Fetches::default());
+    let pc = b.receiver.own.fingerprint.clone();
+    let unfetched = |job: u64| told_that(&a.heard, |event| match event { Event::Unfetched { job: told, why } if *told == job => Some(*why), _ => None });
+    let listed = |job: u64| told_that(&a.heard, |event| matches!(event, Event::Listed { job: told, .. } if *told == job).then_some(()));
+    // Stopped once listed.
+    fetches.fetch(&a.receiver, 1, pc.clone(), folder.to_string_lossy().into_owned());
+    assert!(listed(1).is_some());
+    fetches.decide(1, false);
+    assert_eq!(unfetched(1), Some(seek::Unfetched::Stopped));
+    // A file changed since it was listed: the one fetched before it gone too.
+    fetches.fetch(&a.receiver, 2, pc.clone(), folder.to_string_lossy().into_owned());
+    assert!(listed(2).is_some());
+    std::fs::write(folder.join("b.bin"), b"bbb").unwrap();
+    fetches.decide(2, true);
+    assert_eq!(unfetched(2), Some(seek::Unfetched::Changed));
+    // Not there, not served.
+    fetches.fetch(&a.receiver, 3, pc.clone(), folder.join("gone.bin").to_string_lossy().into_owned());
+    assert_eq!(unfetched(3), Some(seek::Unfetched::NotThere));
+    let key = PathBuf::from(std::env::var("APPDATA").unwrap()).join("dev.weiyi.glance.remote").join("nearby-key.der");
+    fetches.fetch(&a.receiver, 4, pc, key.to_string_lossy().into_owned());
+    assert_eq!(unfetched(4), Some(seek::Unfetched::CannotBeRead));
+    assert!(inbox_files(&a.receiver.inbox).is_empty(), "{:?}", inbox_files(&a.receiver.inbox));
+    assert!(inbox_files(&a.receiver.receipts).is_empty());
+    assert_eq!(a.receiver.room.taken(), 0);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// What a helper wrote into the inbox that no receipt names (a receiving or a fetch cut off) is gone as one starts
+/// again; what a receipt names stays.
+#[test]
+fn what_no_receipt_names_is_gone_at_start() {
+    let both = both("seek-orphans", None, Kept::default());
+    let inbox = both.receiver.inbox.clone();
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("kept.jpg"), b"k").unwrap();
+    std::fs::write(inbox.join("orphan.jpg"), b"o").unwrap();
+    std::fs::write(inbox.join("half.part"), b"h").unwrap();
+    let from = Sender { alias: "Lab".into(), model: None, kind: None, fingerprint: "EF".repeat(32), verified: true, address: IpAddr::from([127, 0, 0, 1]), glance: true };
+    let came = Came { file: "kept.jpg".into(), name: "kept.jpg".into(), size: 1, kind: "image/jpeg".into() };
+    Receipt { session: "s1".into(), from, files: vec![came], words: Vec::new(), at: 0, fetched: None }.write(&both.receiver.receipts).unwrap();
+    let info = Info { alias: "Glance PC".into(), ..Info::default() };
+    let told: Arc<dyn Told> = both.heard.clone();
+    let _again = Receiver::new(tls::Own::in_folder(&both.sender_folder).unwrap(), info, inbox.clone(), told, Kept::default, |_| {}).unwrap();
+    assert_eq!(inbox_files(&inbox), ["kept.jpg"]);
+}
+
+/// Room taken is let go of as what it was taken for is written, and whole as it ends.
+#[test]
+fn room_taken_is_let_go_of_as_it_is_written() {
+    let both = both("seek-room", None, Kept::default());
+    let room = Room::default();
+    let mut taken = room.take(&both.receiver.inbox, 10).unwrap();
+    let other = room.take(&both.receiver.inbox, 5).unwrap();
+    assert_eq!(room.taken(), 15);
+    taken.left(4);
+    assert_eq!(room.taken(), 9);
+    drop(taken);
+    assert_eq!(room.taken(), 5);
+    drop(other);
+    assert_eq!(room.taken(), 0);
+    assert!(room.take(&both.receiver.inbox, u64::MAX / 2).is_none(), "beyond the drive");
+}
+
+/// A look is asked of Glance by where its path really leads, never by a link on the way: one leading into a place not
+/// served is refused before Glance is asked.
+#[test]
+fn a_look_is_asked_by_where_its_path_really_leads() {
+    let both = both("pcs-look-real", None, Kept::default());
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    let folder = served_folder("look-real");
+    std::fs::create_dir_all(folder.join("real")).unwrap();
+    std::fs::write(folder.join("real").join("a.txt"), b"a").unwrap();
+    let junction = |link: &Path, to: &Path| assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(to).output().unwrap().status.success());
+    junction(&folder.join("link"), &folder.join("real"));
+    let app_data = PathBuf::from(std::env::var("APPDATA").unwrap());
+    junction(&folder.join("secret"), &app_data);
+    *both.heard.reply.lock().unwrap() = Some(Ok(json!({ "name": "a.txt", "size": 1, "picture": null })));
+    let look = |path: PathBuf| asked_as(&both, "POST", "/look", json!({ "path": path, "side": 400 }).to_string().as_bytes(), true);
+    assert_eq!(look(folder.join("link").join("a.txt")).0, 200);
+    assert_eq!(both.heard.questions.lock().unwrap()[0]["look"]["path"].as_str().map(str::to_lowercase), Some(folder.join("real").join("a.txt").to_string_lossy().to_lowercase()));
+    let inside = std::fs::read_dir(&app_data).unwrap().flatten().next().unwrap().file_name();
+    assert_eq!(look(folder.join("secret").join(&inside)), (403, json!({ "message": "cannot be read" })));
+    assert_eq!(look(folder.join("secret")), (403, json!({ "message": "cannot be read" })));
+    assert_eq!(both.heard.questions.lock().unwrap().len(), 1);
+    std::fs::remove_dir(folder.join("link")).unwrap();
+    std::fs::remove_dir(folder.join("secret")).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}

@@ -18,6 +18,11 @@ struct Heard {
     answer: Option<Answer>,
     thinks: Duration,
     withdrawn: (Mutex<bool>, Condvar),
+    /// The questions asked, and the reply each is given (none: as with no Glance).
+    questions: Mutex<Vec<Value>>,
+    reply: Mutex<Option<Result<Value, Unreplied>>>,
+    /// How long Glance takes to reply to a question.
+    replies_in: Mutex<Duration>,
 }
 
 impl Told for Heard {
@@ -35,6 +40,12 @@ impl Told for Heard {
 
     fn tell(&self, event: Event) {
         self.events.lock().unwrap().push(event);
+    }
+
+    fn question(&self, question: &Value, _: Duration) -> Result<Value, Unreplied> {
+        self.questions.lock().unwrap().push(question.clone());
+        std::thread::sleep(*self.replies_in.lock().unwrap());
+        self.reply.lock().unwrap().clone().unwrap_or(Err(Unreplied::NoGlance))
     }
 }
 
@@ -470,6 +481,10 @@ impl Told for Giving {
         None
     }
 
+    fn question(&self, _: &Value, _: Duration) -> Result<Value, Unreplied> {
+        Err(Unreplied::NoGlance)
+    }
+
     fn withdraw(&self) {}
 
     fn tell(&self, event: Event) {
@@ -770,4 +785,19 @@ fn a_proven_sending_is_cancelled_by_its_own_device_alone() {
     assert_eq!(posted(&both, &format!("/cancel?sessionId={session}"), b"", true).0, 200);
     let (_, files, short) = came(&both.heard).expect("cancelled");
     assert!(files.is_empty() && short.as_deref() == Some("cancelled by the sender"));
+}
+
+/// What the receipts name is known only where each could be read: one that could not (here a folder by a receipt's
+/// name) leaves what is in the inbox as it is; one written wrong names nothing; none there, nothing named.
+#[test]
+fn the_inbox_is_cleared_only_by_receipts_all_read() {
+    let receipts = std::env::temp_dir().join(format!("glance-receipts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&receipts);
+    assert_eq!(named_by_receipts(&receipts), Some(Default::default()));
+    std::fs::create_dir_all(&receipts).unwrap();
+    std::fs::write(receipts.join("wrong.json"), b"{").unwrap();
+    assert_eq!(named_by_receipts(&receipts), Some(Default::default()));
+    std::fs::create_dir_all(receipts.join("held.json")).unwrap();
+    assert_eq!(named_by_receipts(&receipts), None);
+    std::fs::remove_dir_all(&receipts).unwrap();
 }

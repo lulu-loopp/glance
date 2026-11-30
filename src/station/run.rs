@@ -80,6 +80,9 @@ pub enum Ask {
     Launch(String),
     /// What came from devices nearby taken in (see `nearby`), and (`Some`) the sending that ended, no longer coming.
     Arrivals(Option<String>),
+    /// The file or folder (`folder`) at a path of a paired PC's (its fingerprint) fetched into the station, then kept
+    /// or opened (see `pcs::seek::fetch`).
+    Fetch { pc: String, path: String, folder: bool, then: crate::pcs::seek::Then },
     /// What a device nearby is sending, as it comes (none: nothing, or the helper gone).
     Receiving(Option<crate::nearby::Receiving>),
     /// What came from a device nearby (these things on it) drawn as coming in from `at` on: carried onto the station,
@@ -925,6 +928,9 @@ impl Station {
                     }
                 }
                 Ask::Receiving(receiving) => self.receiving = receiving,
+                Ask::Fetch { pc, path, folder, then } => {
+                    crate::pcs::seek::fetch(&pc, &path, folder, then);
+                }
                 Ask::Landing(ids, at) => self.arrived = Some((ids, at)),
                 Ask::Sent(job) => {
                     for name in self.sending.remove(&job).into_iter().flatten() {
@@ -1013,8 +1019,9 @@ impl Station {
                     }
                 }
             }
-            // (To the folder the user chose for them: where they went, the station keeping none.)
-            if let Some(dir) = self.keep.nearby_folder.clone() {
+            // (To the folder the user chose for them: where they went, the station keeping none. What was fetched from
+            // a paired PC is fetched into the station, whatever folder nearby files go to.)
+            if let Some(dir) = self.keep.nearby_folder.clone().filter(|_| receipt.fetched.is_none()) {
                 match self.keep.arrived_into(&dir, &receipt.files_in(&inbox), from, super::now_ms()) {
                     Ok(taken) => {
                         super::recent::arrived(&taken, &alias);
@@ -1030,7 +1037,8 @@ impl Station {
                     }
                 }
             }
-            match self.keep.arrived(&receipt.session, &receipt.files_in(&inbox), from, super::now_ms()) {
+            // (What was fetched: a thing of its own, never joined with what that PC sent before.)
+            match self.keep.arrived(&receipt.session, &receipt.files_in(&inbox), from, super::now_ms(), receipt.fetched.is_none()) {
                 Ok(taken) => {
                     // (Each where it is given out: a file of a folder sent, in that folder.)
                     let holder = match self.keep.shelf.items.last().map(|item| &item.what) {
@@ -1044,9 +1052,11 @@ impl Station {
                         .collect();
                     super::recent::arrived(&listed, &alias);
                     let _ = std::fs::remove_file(&path);
-                    // (What holds them: the newest, last.)
-                    if !taken.is_empty() {
-                        came.extend(self.keep.shelf.items.last().map(|item| item.id));
+                    // (What holds them: the newest, last. A fetch of which nothing could be kept is over all the same.)
+                    let id = (!taken.is_empty()).then(|| self.keep.shelf.items.last().map(|item| item.id)).flatten();
+                    came.extend(id);
+                    if let Some(fetched) = &receipt.fetched {
+                        crate::pcs::seek::taken_in(fetched.job, &fetched.pc, id);
                     }
                 }
                 Err(refused) => {
@@ -1291,7 +1301,7 @@ mod tests {
     fn the_station_turns_as_what_it_keeps_moves() {
         use super::Shown;
         use crate::station::shelf::{Item, What};
-        let item = |id: u64, copied: bool| Item { id, what: What::Text { text: id.to_string() }, added_ms: 0, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0 };
+        let item = |id: u64, copied: bool| Item { id, what: What::Text { text: id.to_string() }, added_ms: 0, pinned: false, copied, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         let sender = crate::nearby::Sender { alias: "Z Fold".into(), model: None, kind: Some("mobile".into()), fingerprint: "AB".into(), verified: true, address: "10.0.0.5".parse().unwrap() };
         let receiving = |session: &str, done: u64| crate::nearby::Receiving { session: session.into(), from: sender.clone(), files: Vec::new(), done, of: 100 };
         let shown = |items: Vec<Item>, coming: Option<crate::nearby::Receiving>| Shown { items, receiving: coming, ..Default::default() };

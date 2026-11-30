@@ -8,12 +8,14 @@
 //! trusted is turned away and a trusted one's files are taken, and left for Glance to take in when it runs.
 
 pub mod discover;
+pub mod fetch;
 pub mod http;
 pub mod link;
 pub mod page;
 pub mod pair;
 pub mod pcs;
 pub mod run;
+pub mod seek;
 pub mod send;
 pub mod tls;
 
@@ -206,6 +208,21 @@ pub enum Event {
     Viewing { pc: String, state: pcs::Viewing },
     /// How a paired PC answered its hello: reached or not, whether it lets this PC view it, its loads where it does.
     Hello { pc: String, reached: bool, view: bool, loads: Option<Value> },
+    /// What a paired PC found for search `job` (`link::Command::Search`), as it answered.
+    Found { job: u64, pc: String, hits: Vec<Value>, total: u64, folders: u64 },
+    /// A paired PC searched for `job` that did not answer, and why (`not_reached`, `late`, `refused`, `not_running`,
+    /// `elevated`).
+    Unsearched { job: u64, pc: String, why: String },
+    /// What quick look shows of a file of a paired PC's (`link::Command::Look`), none where it could not be had.
+    Looked { job: u64, pc: String, look: Option<Value> },
+    /// What fetching `job` takes (`link::Command::Fetch`): how much in all, how many files, how many were not read.
+    Listed { job: u64, total: u64, files: u64, skipped: u64 },
+    /// How much of it has come.
+    Fetching { job: u64, done: u64, of: u64 },
+    /// It came whole, and is in the receipt of `session` (`Receipt::fetched` says it is this fetch).
+    Fetched { job: u64, session: String },
+    /// It did not, nothing of it kept, and why (see `seek::Unfetched`).
+    Unfetched { job: u64, why: seek::Unfetched },
 }
 
 /// How a device asked to be added by its address went (see `run::Running::add`).
@@ -231,6 +248,15 @@ pub trait Told: Send + Sync {
     /// The asking going on given up (its device cancelled it): answered as not taken, and taken back from the user.
     fn withdraw(&self);
     fn tell(&self, event: Event);
+    /// Asks Glance `question` (what a paired PC asks of its files: see `pcs`), its reply waited for `within` at most.
+    fn question(&self, question: &Value, within: Duration) -> Result<Value, Unreplied>;
+}
+
+/// Why a question to Glance has no reply: no Glance to ask, or none in the time it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unreplied {
+    NoGlance,
+    Late,
 }
 
 /// What this PC keeps for nearby transfer (see `Config::nearby`): what it is called, the devices whose files are
@@ -510,11 +536,19 @@ struct Session {
     files: HashMap<String, Incoming>,
     touched: Instant,
     told: Instant,
+    /// The room it takes for what is still to come (let go of as it ends).
+    room: Taken,
 }
 
 impl Session {
     fn total(&self) -> u64 {
         self.files.values().map(|file| file.offered.size).sum()
+    }
+
+    /// What has come let go of from the room it took.
+    fn came_so_far(&mut self) {
+        let left = self.total().saturating_sub(self.done());
+        self.room.left(left);
     }
 
     fn done(&self) -> u64 {
@@ -556,10 +590,80 @@ pub struct Receiver {
     pub pairings: pair::Pairings,
     /// This PC's readings while a paired PC views it (see `pcs`).
     pub mirror: pcs::Mirror,
+    /// The paired PCs whose folder to fetch is being listed (one at a time for each).
+    pub listings: pcs::Listings,
+    /// The room the receiving and the fetches going take on the inbox's drive.
+    pub room: Room,
 }
 
 /// What goes wrong with a request: its status, and what is said of it.
 type Refused = (u16, &'static str);
+
+/// The room on the inbox's drive that the receiving and the fetches going take for what they still write: each takes
+/// what it will write before it begins (see `Room::take`), and lets it go as it writes it, and as it ends.
+#[derive(Clone, Default)]
+pub struct Room(Arc<Mutex<u64>>);
+
+/// Room taken: `bytes` still to be written into it.
+pub struct Taken {
+    room: Room,
+    bytes: u64,
+}
+
+impl Room {
+    /// `bytes` taken, where the drive of `inbox` has them free beyond `ROOM_LEFT` and what is taken already (a drive
+    /// whose room cannot be told, as `limits` takes it, has room).
+    pub fn take(&self, inbox: &Path, bytes: u64) -> Option<Taken> {
+        let mut taken = self.0.lock().unwrap();
+        if free_space(inbox).is_some_and(|free| free.saturating_sub(ROOM_LEFT).saturating_sub(*taken) < bytes) {
+            return None;
+        }
+        *taken += bytes;
+        Some(Taken { room: self.clone(), bytes })
+    }
+
+    /// What is taken now.
+    pub fn taken(&self) -> u64 {
+        *self.0.lock().unwrap()
+    }
+}
+
+impl Taken {
+    /// `bytes` still to be written: what was written meanwhile let go of (the drive's free room counts it now).
+    pub fn left(&mut self, bytes: u64) {
+        let mut taken = self.room.0.lock().unwrap();
+        *taken = taken.saturating_sub(self.bytes) + bytes;
+        self.bytes = bytes;
+    }
+}
+
+/// The inbox's files (their names, folded) that the receipts in `receipts` name: none where any receipt could not be
+/// read, or the folder listed (a receipt that is not one, written wrong, names none).
+fn named_by_receipts(receipts: &Path) -> Option<std::collections::HashSet<String>> {
+    let mut named = std::collections::HashSet::new();
+    let entries = match std::fs::read_dir(receipts) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(named),
+        Err(_) => return None,
+    };
+    for entry in entries {
+        let path = entry.ok()?.path();
+        if !path.extension().is_some_and(|extension| extension == "json") {
+            continue;
+        }
+        if let Ok(receipt) = serde_json::from_slice::<Receipt>(&std::fs::read(&path).ok()?) {
+            named.extend(receipt.files.into_iter().map(|came| came.file.to_lowercase()));
+        }
+    }
+    Some(named)
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let mut taken = self.room.0.lock().unwrap();
+        *taken = taken.saturating_sub(self.bytes);
+    }
+}
 
 impl Receiver {
     /// A receiver as `own` (its certificate) and `info` (what it says of itself), writing into `inbox`, telling
@@ -568,16 +672,21 @@ impl Receiver {
         let tls = own.server().map_err(std::io::Error::other)?;
         info.fingerprint = own.fingerprint.clone();
         info.version = VERSION.into();
-        // What a helper that ended was writing will not come whole: gone.
-        if let Ok(entries) = std::fs::read_dir(&inbox) {
-            for entry in entries.flatten() {
-                if entry.path().extension().is_some_and(|extension| extension == "part") {
-                    let _ = std::fs::remove_file(entry.path());
+        let receipts = Receipt::folder(&inbox);
+        // What a helper that ended was writing will not come whole, and what it wrote with no receipt written for it
+        // (a receiving or a fetch cut off before it was) is no one's: gone. Only where every receipt could be read:
+        // one that could not (held open meanwhile) may name what would be taken for no one's.
+        if let Some(named) = named_by_receipts(&receipts) {
+            if let Ok(entries) = std::fs::read_dir(&inbox) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_lowercase();
+                    if entry.path().is_file() && !named.contains(&name) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
                 }
             }
         }
-        let receipts = Receipt::folder(&inbox);
-        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default() })
+        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), listings: pcs::Listings::default(), room: Room::default() })
     }
 
     /// Serves what comes to `listener`, a thread to each, for as long as it listens.
@@ -597,7 +706,8 @@ impl Receiver {
             let receiver = self.clone();
             std::thread::spawn(move || {
                 if let Err(error) = receiver.connection(stream, from) {
-                    if error.kind() != std::io::ErrorKind::UnexpectedEof && error.kind() != std::io::ErrorKind::ConnectionReset {
+                    // (Not what the other end ended itself, as a newer search does the older one's.)
+                    if !matches!(error.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) {
                         crate::journal::note(format!("nearby: {from}: {error}"));
                     }
                 }
@@ -651,6 +761,13 @@ impl Receiver {
         // (What Glance PCs paired ask each other: see `pcs`.)
         if let Some(path) = head.path.strip_prefix(pair::API).map(str::to_string) {
             let body = http::Body::of(&mut head, stream, false)?.whole(MOST_JSON)?;
+            // (A file fetched goes as it is read, not whole into memory first.)
+            if method == "GET" && path == "/fetch/file" {
+                return match self.fetched_file(&head, verified.as_deref()) {
+                    Ok((file, length, written, pc)) => http::answer_file(stream, file, length, written, || self.may_view(&pc)),
+                    Err((status, said)) => http::answer(stream, status, Some(&json!({ "message": said }).to_string())),
+                };
+            }
             return match self.pcs_asked(&method, &path, &head, &body, from, verified.as_deref()) {
                 Ok(Some((status, json))) => http::answer(stream, status, Some(&json)),
                 Ok(None) => http::answer(stream, 200, None),
@@ -684,7 +801,7 @@ impl Receiver {
     pub fn limits(&self) -> (u64, Option<u64>) {
         let kept = (self.kept)();
         let file = kept.most_file.map_or(MOST_FILE, |most| most.min(MOST_FILE));
-        let drive = free_space(&self.inbox).map(|free| free.saturating_sub(ROOM_LEFT));
+        let drive = free_space(&self.inbox).map(|free| free.saturating_sub(ROOM_LEFT).saturating_sub(self.room.taken()));
         let sending = match (kept.most_sending, drive) {
             (Some(kept), Some(drive)) => Some(kept.min(drive)),
             (kept, drive) => kept.or(drive),
@@ -988,7 +1105,9 @@ impl Receiver {
             tokens.insert(offered.id.clone(), Value::String(token.clone()));
             incoming.insert(offered.id.clone(), Incoming { offered, sha256, token, done: 0, came: None, writing: false, pieces: None });
         }
-        let session = Session { id: id.clone(), from: sender.clone(), files: incoming, touched: Instant::now(), told: Instant::now() };
+        let total = incoming.values().map(|file: &Incoming| file.offered.size).sum();
+        let room = self.room.take(&self.inbox, total).ok_or((403, "no room for them"))?;
+        let session = Session { id: id.clone(), from: sender.clone(), files: incoming, touched: Instant::now(), told: Instant::now(), room };
         let offered: Vec<Offered> = session.files.values().map(|file| file.offered.clone()).collect();
         {
             let mut going = self.session.lock().unwrap();
@@ -1034,6 +1153,7 @@ impl Receiver {
             Ok(name) => {
                 file.came = Some(name);
                 going.touched = Instant::now();
+                going.came_so_far();
                 if going.whole() {
                     let ended = session.take().unwrap();
                     drop(session);
@@ -1053,11 +1173,16 @@ impl Receiver {
     fn written(&self, body: &mut impl Read, size: u64, sha256: Option<&str>, extension: &str, session: &str, file_id: &str) -> Result<String, Refused> {
         let mut writing = Writing::begin(&self.inbox)?;
         let mut chunk = vec![0u8; 256 << 10];
+        // (What it wrote let go of, its room taken again first: none of it is free twice.)
+        let gone = |writing: Writing| {
+            self.progressed(session, file_id, 0);
+            writing.gone();
+        };
         loop {
             let read = match body.read(&mut chunk) {
                 Ok(read) => read,
                 Err(_) => {
-                    writing.gone();
+                    gone(writing);
                     return Err((400, "the file did not come whole"));
                 }
             };
@@ -1065,11 +1190,13 @@ impl Receiver {
                 break;
             }
             if let Err(refused) = writing.add(&chunk[..read], size) {
-                writing.gone();
+                gone(writing);
                 return Err(refused);
             }
             self.progressed(session, file_id, writing.done);
         }
+        // (Named, or gone where it is not as it was said to be: its room taken again first, let go of as it came.)
+        self.progressed(session, file_id, 0);
         writing.whole(size, sha256, extension, &self.inbox)
     }
 
@@ -1080,6 +1207,7 @@ impl Receiver {
         if let Some(file) = going.files.get_mut(file_id) {
             file.done = done;
         }
+        going.came_so_far();
         going.touched = Instant::now();
         if going.told.elapsed() >= PROGRESS_EVERY {
             going.told = Instant::now();
@@ -1104,7 +1232,7 @@ impl Receiver {
         // Written down before Glance is told: what came is Glance's to take in, told or not (it may not be there, or
         // go before it has kept it).
         if !came.is_empty() {
-            let receipt = Receipt { session: session.id.clone(), from: session.from.clone(), files: came.clone(), words: Vec::new(), at: seconds() };
+            let receipt = Receipt { session: session.id.clone(), from: session.from.clone(), files: came.clone(), words: Vec::new(), at: seconds(), fetched: None };
             if let Err(error) = receipt.write(&self.receipts) {
                 crate::journal::note(format!("nearby: the receipt of {} cannot be written ({error})", session.id));
             }
@@ -1117,7 +1245,7 @@ impl Receiver {
     fn message(&self, from: Sender, words: String) {
         let id = random(16);
         crate::journal::note(format!("nearby: from {} ({}): words came", from.alias, from.address));
-        let receipt = Receipt { session: id.clone(), from: from.clone(), files: Vec::new(), words: vec![words], at: seconds() };
+        let receipt = Receipt { session: id.clone(), from: from.clone(), files: Vec::new(), words: vec![words], at: seconds(), fetched: None };
         if let Err(error) = receipt.write(&self.receipts) {
             crate::journal::note(format!("nearby: the receipt of {id} cannot be written ({error})"));
         }
@@ -1223,11 +1351,21 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<String>,
     pub at: u64,
+    /// What came was fetched from a paired PC (see `seek`), not sent: which fetch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched: Option<Fetched>,
+}
+
+/// A fetch a receipt holds what came of: its job (Glance's number for it) and the PC it came from (its fingerprint).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fetched {
+    pub job: u64,
+    pub pc: String,
 }
 
 impl Receipt {
     /// Written whole into `folder` (as `<session>.json`), or not at all.
-    fn write(&self, folder: &Path) -> std::io::Result<()> {
+    pub fn write(&self, folder: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(folder)?;
         let part = folder.join(format!("{}.json.part", self.session));
         std::fs::write(&part, serde_json::to_vec(self).expect("a receipt is written"))?;

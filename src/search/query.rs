@@ -8,8 +8,8 @@ use super::index::{flag, Index, Stat, ROOT};
 use super::readings;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 /// A word typed.
 #[derive(Debug, PartialEq)]
@@ -37,6 +37,55 @@ pub struct Query {
     /// The folder the names must be in (at any depth), where only those of one are found: its drive's root ("C:\\")
     /// and its path from there.
     under: Option<(String, std::path::PathBuf)>,
+    /// The places whose names are not found, nor counted (see `Leaving`).
+    leaving: Leaving,
+}
+
+/// Places whose names a search leaves out, with all in them: as a paired PC searching this one may not see them (see
+/// `pcs::served`), left out before what is found is counted and the best of it taken.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Leaving {
+    /// Folders (absolute paths).
+    pub folders: Vec<PathBuf>,
+    /// Names at each drive's root (folded).
+    pub at_roots: Vec<String>,
+    /// A folder each of whose names directly in it beginning with a dot is left out.
+    pub dotted_in: Option<PathBuf>,
+}
+
+impl Leaving {
+    /// What it leaves out of `index` (of the drive whose root is `root`): the places of the folders and names it
+    /// leaves out there, with all in them.
+    fn places(&self, index: &Index, root: &str) -> HashSet<u32> {
+        let on_this_drive = |path: &Path| -> Option<PathBuf> {
+            let said = path.to_string_lossy();
+            said.get(..root.len()).filter(|start| start.eq_ignore_ascii_case(root)).map(|_| PathBuf::from(&said[root.len()..]))
+        };
+        let mut places: HashSet<u32> = self.folders.iter().filter_map(|folder| index.place_of(&on_this_drive(folder)?)).collect();
+        places.extend(self.at_roots.iter().filter_map(|name| index.place_of(Path::new(name))));
+        if let Some(folder) = self.dotted_in.as_deref().and_then(on_this_drive).and_then(|rest| index.place_of(&rest)) {
+            index.each_in(folder, |place, _| {
+                if index.name(place).to_string_lossy().starts_with('.') {
+                    places.insert(place);
+                }
+            });
+        }
+        places
+    }
+}
+
+/// Whether `place` of `index` is one of `places`, or in one of them at any depth.
+fn left_out(index: &Index, place: u32, places: &HashSet<u32>) -> bool {
+    let mut at = place;
+    loop {
+        if places.contains(&at) {
+            return true;
+        }
+        if at == ROOT || at >= index.len() {
+            return false;
+        }
+        at = index.entry(at).parent;
+    }
 }
 
 /// What the names found are put in order by: how well they meet what was typed (the best first), when they were last
@@ -212,6 +261,11 @@ impl Query {
         Query { under: Some((root.to_string(), rest.to_path_buf())), ..self }
     }
 
+    /// The same, the names in the places `leaving` names not found (see `Leaving`).
+    pub fn leaving(self, leaving: Leaving) -> Query {
+        Query { leaving, ..self }
+    }
+
     /// The names in `index` (of the drive whose root is `root`) meeting it: how many there are, how many of them are
     /// folders', and the best `most` folders and the best `most` files, best first; in another order (see `Order`),
     /// the first `most` of all of them in it, folders and files together.
@@ -224,11 +278,17 @@ impl Query {
                 None => return (0, 0, Vec::new()),
             },
         };
+        let left = self.leaving.places(index, root);
         let threads = (index.len() as usize).div_ceil(1 << 20).clamp(1, 4);
         let candidates = self.candidates(index, threads);
-        // (Many, they are met on several threads at once.)
+        // (Many, they are met on several threads at once. Where it is left out is asked of those that meet it alone.)
         let meet = |places: &[u32]| {
-            places.iter().filter(|&&place| under.is_none_or(|folder| index.lies_in(place, folder))).filter_map(|&place| self.meets(index, place).map(|score| (score, place))).collect::<Vec<_>>()
+            places
+                .iter()
+                .filter(|&&place| under.is_none_or(|folder| index.lies_in(place, folder)))
+                .filter_map(|&place| self.meets(index, place).map(|score| (score, place)))
+                .filter(|&(_, place)| left.is_empty() || !left_out(index, place, &left))
+                .collect::<Vec<_>>()
         };
         let met: Vec<(f32, u32)> = if candidates.len() < 1 << 16 {
             meet(&candidates)
@@ -626,6 +686,29 @@ mod tests {
     fn found_as(query: Query) -> (usize, Vec<Shown>) {
         let (total, _, hits) = query.find(&drive(), "C:\\", 10);
         (total, hits.into_iter().map(|hit| (hit.path.display().to_string(), hit.marks)).collect())
+    }
+
+    /// The places left out are found nowhere, and counted nowhere: a folder (with all in it, on its drive alone), a name
+    /// at the drive's root, and the names beginning with a dot directly in a folder.
+    #[test]
+    fn names_in_places_left_out_are_neither_found_nor_counted() {
+        use super::super::index::{Changes, Item};
+        let paths = |found: (usize, Vec<Shown>)| (found.0, found.1.into_iter().map(|(path, _)| path).collect::<Vec<_>>());
+        let leaving = |folders: &[&str], at_roots: &[&str]| Leaving { folders: folders.iter().map(PathBuf::from).collect(), at_roots: at_roots.iter().map(|name| name.to_string()).collect(), dotted_in: None };
+        assert_eq!(paths(found_as(Query::read("readme").leaving(leaving(&[r"C:\Windows"], &["readme"])))), (2, vec![r"C:\Docs\Readme.md".to_string(), r"C:\Docs\my readme.txt".to_string()]));
+        assert_eq!(paths(found_as(Query::read("readme").leaving(leaving(&[r"D:\Windows", r"C:\Music"], &[])))).0, 4);
+        // (C:\Docs\readme.txt, C:\.ssh\readme, C:\.readme.)
+        let item = |name: &str, id: u64, folder: bool| Item { name: name.encode_utf16().collect(), id, attributes: if folder { 0x10 } else { 0x20 }, tag: 0, stat: Default::default() };
+        let mut index = Index::new(5, true);
+        let mut changes = Changes::default();
+        index.list(ROOT, &[item("Docs", 10, true), item(".ssh", 11, true), item(".readme", 12, false)], &[], &mut changes);
+        index.list(1, &[item("readme.txt", 20, false)], &[], &mut changes);
+        index.list(2, &[item("readme", 30, false)], &[], &mut changes);
+        index.finish(changes);
+        let dotted = Query::read("readme").leaving(Leaving { dotted_in: Some(PathBuf::from("C:\\")), ..Leaving::default() });
+        let (total, _, hits) = dotted.find(&index, "C:\\", 10);
+        assert_eq!((total, hits.iter().map(|hit| hit.path.display().to_string()).collect::<Vec<_>>()), (1, vec![r"C:\Docs\readme.txt".to_string()]));
+        assert_eq!(Query::read("readme").find(&index, "C:\\", 10).0, 3);
     }
 
     /// Asked for only what is in one folder: names in it at any depth are found, and counted, those elsewhere not (the

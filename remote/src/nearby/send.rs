@@ -197,6 +197,162 @@ pub fn ask_pinned(own: &tls::Own, at: SocketAddr, fingerprint: &str, method: &st
     asked_whole(stream, method, path, &http::host_of(at.ip()), body, most)
 }
 
+/// A request of a paired PC's that another thread may break off (a newer search to that PC, a fetch stopped, the time
+/// it was given over): what it waits on is given up at once, and it fails.
+#[derive(Default)]
+pub struct Breakable {
+    socket: Mutex<Option<RawSocket>>,
+    broken: AtomicBool,
+}
+
+impl Breakable {
+    /// Broken off: what it waits on now given up, and anything it would wait on after.
+    pub fn break_off(&self) {
+        let socket = self.socket.lock().unwrap();
+        self.broken.store(true, Ordering::SeqCst);
+        if let Some(socket) = *socket {
+            // (Shutting a socket down wakes no wait on Windows: what waits on it is cancelled.)
+            unsafe {
+                let _ = windows::Win32::System::IO::CancelIoEx(windows::Win32::Foundation::HANDLE(socket as *mut std::ffi::c_void), None);
+            }
+        }
+    }
+
+    pub fn broken(&self) -> bool {
+        self.broken.load(Ordering::SeqCst)
+    }
+
+    /// The connection `socket` now waited on, unless it is broken off already: known to it till what this gives is
+    /// let go of.
+    fn waits_on(&self, socket: &TcpStream) -> std::io::Result<Waiting<'_>> {
+        use std::os::windows::io::AsRawSocket;
+        let mut held = self.socket.lock().unwrap();
+        if self.broken() {
+            return Err(broken_off());
+        }
+        *held = Some(socket.as_raw_socket());
+        Ok(Waiting(self))
+    }
+
+    /// Fails where it is broken off (what a request would read or write next is not).
+    fn unbroken(&self) -> std::io::Result<()> {
+        match self.broken() {
+            true => Err(broken_off()),
+            false => Ok(()),
+        }
+    }
+}
+
+/// (Not `Interrupted`: what reads or writes whole, as `read_exact` and `write_all` do, tries that again, forever here.)
+fn broken_off() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "broken off")
+}
+
+/// A connection known to a `Breakable` as the one it waits on: no longer as this is let go of, which is before the
+/// connection closes (a socket's handle, closed, may be given to another connection, whose waits a break would then
+/// cancel).
+struct Waiting<'a>(&'a Breakable);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        *self.0.socket.lock().unwrap() = None;
+    }
+}
+
+/// A connection to a paired PC that its request's `Breakable` breaks off: what waits on it then is cancelled, and each
+/// read and write after it fails (a break between two of them, which cancels nothing, ends it all the same). Let go
+/// of, it is no longer known to the `Breakable` before it closes (its fields go in their order).
+struct Watched<'a> {
+    waiting: Waiting<'a>,
+    stream: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+}
+
+impl Read for Watched<'_> {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        self.waiting.0.unbroken()?;
+        self.stream.read(into)
+    }
+}
+
+impl Write for Watched<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.waiting.0.unbroken()?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// The time left till `until`, none where it is over.
+fn left(until: Instant) -> std::io::Result<Duration> {
+    until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "the time is over"))
+}
+
+/// A connection to the PC of `fingerprint` at `at` (over TLS pinned to it, this PC's certificate presented), all of
+/// it made by `until`, each wait on it no longer than what is left then, given up as `breakable` is broken off.
+fn connected_until<'a>(own: &tls::Own, at: SocketAddr, fingerprint: &str, until: Instant, breakable: &'a Breakable) -> std::io::Result<Watched<'a>> {
+    breakable.unbroken()?;
+    let socket = TcpStream::connect_timeout(&at, left(until)?.min(REACH))?;
+    // (Declared after the socket: on the way out before it is watched, let go of before the socket closes.)
+    let waiting = breakable.waits_on(&socket)?;
+    let waits = |socket: &TcpStream| -> std::io::Result<()> {
+        let most = left(until)?;
+        socket.set_read_timeout(Some(most))?;
+        socket.set_write_timeout(Some(most))
+    };
+    waits(&socket)?;
+    let config = own.client(fingerprint).map_err(std::io::Error::other)?;
+    let tls = rustls::ClientConnection::new(config, rustls::pki_types::ServerName::IpAddress(at.ip().into())).map_err(std::io::Error::other)?;
+    let mut watched = Watched { waiting, stream: rustls::StreamOwned::new(tls, socket) };
+    while watched.stream.conn.is_handshaking() {
+        breakable.unbroken()?;
+        let stream = &mut watched.stream;
+        stream.conn.complete_io(&mut stream.sock)?;
+    }
+    waits(&watched.stream.sock)?;
+    Ok(watched)
+}
+
+/// Asks the PC of `fingerprint` at `at` `method` `path` (whole, with its query) with `body` (JSON), all of it by
+/// `until` and broken off as `breakable` is: the answer's status and body, `most` bytes of it at most.
+pub fn ask_until(own: &tls::Own, at: SocketAddr, fingerprint: &str, method: &str, path: &str, body: &[u8], most: usize, until: Instant, breakable: &Breakable) -> std::io::Result<(u16, Vec<u8>)> {
+    connected_until(own, at, fingerprint, until, breakable).and_then(|stream| asked_whole(stream, method, path, &http::host_of(at.ip()), body, most))
+}
+
+/// What a file fetched said of itself in its answer's head: how long it is and when it was written (ms since 1970).
+pub struct Coming {
+    pub length: u64,
+    pub written: Option<u64>,
+}
+
+/// Fetches `path` (whole, with its query) of the PC of `fingerprint` at `at`, each wait on it `quiet` at most and
+/// broken off as `breakable` is: refused, its status and what it said (`MOST_REFUSAL` at most); else what its head
+/// says of the file, and its bytes given to `take` as they come (what `take` refuses ends it).
+pub fn fetch_pinned<E: From<std::io::Error>>(own: &tls::Own, at: SocketAddr, fingerprint: &str, path: &str, quiet: Duration, breakable: &Breakable, take: impl FnOnce(&Coming, &mut dyn Read) -> Result<(), E>) -> Result<Result<(), (u16, Value)>, E> {
+    const MOST_REFUSAL: usize = 1 << 16;
+    let fetched = (|| -> Result<Result<(), (u16, Value)>, E> {
+        let mut stream = connected_until(own, at, fingerprint, Instant::now() + quiet, breakable)?;
+        // (Each wait as long as `quiet` from here on, the file being as long as it is.)
+        stream.stream.sock.set_read_timeout(Some(quiet)).map_err(E::from)?;
+        stream.stream.sock.set_write_timeout(Some(quiet)).map_err(E::from)?;
+        http::ask(&mut stream, "GET", path, &http::host_of(at.ip()), 0, true)?;
+        stream.flush()?;
+        let mut head = http::head(&mut stream, true)?.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no answer"))?;
+        if head.status != 200 {
+            let said = http::Body::of(&mut head, &mut stream, true)?.whole(MOST_REFUSAL)?;
+            return Ok(Err((head.status, serde_json::from_slice(&said).unwrap_or_default())));
+        }
+        let length = head.header("content-length").and_then(|length| length.trim().parse().ok()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no length"))?;
+        let coming = Coming { length, written: head.header("glance-written").and_then(|written| written.trim().parse().ok()) };
+        let mut body = http::Body::of(&mut head, &mut stream, true)?;
+        take(&coming, &mut body)?;
+        Ok(Ok(()))
+    })();
+    fetched
+}
+
 /// This PC as it tells of itself to another (with its port and protocol, which an answer leaves out), as it registers,
 /// offers files, and announces itself (see `discover::announcement`).
 pub(super) fn mine(me: &Info) -> Value {
@@ -441,4 +597,39 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
         }
     }
     Ok(Some(State::Sent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A connection broken off between two writes or reads fails the next of them for good: `write_all` and
+    /// `read_exact` (which try again what was only interrupted) end with it rather than trying it forever.
+    #[test]
+    fn a_connection_broken_off_between_calls_fails_them_for_good() {
+        let dir = std::env::temp_dir().join(format!("glance-watched-{}", std::process::id()));
+        let own = tls::Own::in_folder(&dir).unwrap();
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let at = listener.local_addr().unwrap();
+        let (ended, end) = std::sync::mpsc::channel();
+        for writes in [true, false] {
+            let socket = TcpStream::connect(at).unwrap();
+            let _held = listener.accept().unwrap();
+            let config = own.client(&own.fingerprint).unwrap();
+            let tls = rustls::ClientConnection::new(config, rustls::pki_types::ServerName::IpAddress(at.ip().into())).unwrap();
+            let ended = ended.clone();
+            std::thread::spawn(move || {
+                let breakable = Breakable::default();
+                let mut watched = Watched { waiting: breakable.waits_on(&socket).unwrap(), stream: rustls::StreamOwned::new(tls, socket) };
+                breakable.break_off();
+                let failed = match writes {
+                    true => watched.write_all(b"asked").is_err(),
+                    false => watched.read_exact(&mut [0; 4]).is_err(),
+                };
+                let _ = ended.send((writes, failed));
+            });
+            assert_eq!(end.recv_timeout(Duration::from_secs(2)), Ok((writes, true)));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -275,3 +275,226 @@ Chinese written directly (see the glance-writer skill), English as Windows' sett
   wheel order skip PCs not reached, a page drawn remote hides the game and overlay buttons and the local-only lanes,
   and no press acts while remote.
 - Live, on this PC and the 270K Plus: pair both ways, view each other, unplug the network, remove on one side.
+
+# Step 2: search across PCs
+
+Agreed in the same mockup (v3): search covers every paired PC by default, this PC's results first and as they are
+now, each other PC's in a group of its own after them. A file of another PC is fetched into the station (a copy) and
+opened there. Nothing on the PC searched changes. Reviewed by Codex on 2026-11-29 before it was built (its fourteen
+points are taken in below).
+
+## What it does
+
+### The scope
+
+- The chips' row ends, at its right, in a scope button: 所有电脑 (the default), 本机, then each paired PC in the
+  order they were paired. A PC not reached at its last hello is dimmed in the list, and can still be chosen (it is
+  asked, and said not answered if it does not). The button is there only while a PC is paired.
+- The scope goes back to 所有电脑 each time the window is shown, as the chips go back to 全部.
+- 所有电脑: this PC's results are found and drawn as now, first. Each other PC that answers adds a group after them
+  (and after one another, in the order they answer): a heading with the PC's name and how many it found, its best
+  three, and 显示全部 where it found more, which shows up to 40 of that PC (as 显示全部 shows this PC's files).
+- One PC (本机 or another): only its results, as a view of one kind lists them now (up to 60, best first, how many
+  more at the end), with no heading. 本机 is today's search exactly.
+- Another PC's results are only files and folders: the views 应用和设置 and Glance find nothing there. With another
+  PC chosen alone, those two chips are dimmed and cannot be chosen (one chosen before switches to 全部). Nothing
+  typed, another PC chosen alone shows one line, 输入名称以搜索 X 上的文件.
+- Each PC searched is waited for 1.5 s at most. One that answers late is not added any more (what is shown does not
+  move under the user). One not reached, not answering in time, refusing, or without Glance running is named in the
+  foot: 未能搜索 X、Y. A PC asked alone and not answering shows that line in place of results.
+- What comes later never moves what the user is on: the row picked, the row a quick look shows, and an action asked
+  before what was typed was found (Enter pressed early) are all kept by what the row is (its PC and path), never by
+  its place among the rows. So is the row a menu was opened on: chosen once rows moved, the menu acts on that row, or
+  on none where it is gone. A row the user picked (a click, a key, the look moved) stays picked as this PC's own found
+  comes, and its look stays. The look's arrows go through the rows as they are now. Enter pressed before there is a
+  row to act on (a PC searched alone that has not answered) is done once it answers, or once it is said not to.
+
+### Another PC's rows
+
+- A row of another PC's is its own kind of row (`What::Remote { pc, path }`), never a path of this PC's: nothing that
+  acts on this PC's files (open, show in File Explorer, run as administrator, drag out, the local size and time
+  read after) ever takes one.
+- Drawn as this PC's are (the icon of its kind, the name with what matched marked, its folder under it), with the
+  size and the time it changed as that PC's index has them. A folder's size is all it holds, where that PC could sum
+  it in time (else none is shown).
+- Picked or under the pointer, the row shows a fetch button at its right (Lucide `download`). Its hover card: 取回到中转站,
+  for a folder with its size where it is known (取回到中转站 · 1.2 GB). Pressed, a file is fetched into the station, not
+  asked (the user pressed it). A folder is listed first, and over 1 GB in all asks in the foot (取回 1.2 GB？ with 取回 and
+  取消). While it comes the button is a ring of how much has come (pressed again: the fetch stopped, nothing of it
+  kept, hover card 停止取回), then a check for 3 s (Lucide `check`, hover card 已取回到中转站: pressed then, nothing
+  is done) and the foot says 已取回到中转站. The card under the pointer changes with it.
+- Enter or a double click: fetched, then opened from the station. Over 200 MB (a file), or 1 GB (a folder), as its
+  listing says, it asks first in the foot: 取回 1.2 GB 后打开？ with 取回 and 取消. A folder is opened as the station
+  opens a group. It is opened only once the station holds all of it.
+- Its menu: 取回并打开, 快速查看, 取回到中转站, 复制路径. No 在文件资源管理器中显示, no 以管理员身份运行, no 在磁盘整理中
+  查看 (step 3 adds that one for folders).
+- Ctrl+Q (quick look) shows at once its name, size, PC and path, then the preview that PC makes (a picture, a page's
+  first page, a video's frame, a text file's first words) as it comes. The look's buttons are 取回 and 取回并打开.
+  No preview comes (none made, not in 5 s, or the file is only in the cloud there): the kind's icon stays.
+- A fetch that fails keeps nothing of it, and says why in the foot: 未能取回：X 未响应, 文件已不存在, 无法读取此文件,
+  文件仅存储在云端, 文件在取回时发生了更改, 磁盘空间不足, 文件太多 (a folder with no file in it that could be read:
+  文件夹中没有可读取的文件). A folder fetched with some of its files not read (not to be read by that user, or only in
+  the cloud) says so: 已取回到中转站，3 个文件未能读取.
+
+### The devices page
+
+- A PC's switch 可以查看本机 now also lets it fetch this PC's files: its line says 它可以查看本机的监控读数、搜索和取回
+  文件、查看磁盘，不能更改.
+
+## What a paired PC may read
+
+A paired PC let view this one reads what this PC's signed-in user may read, less the places where Windows and
+programs keep their own (secrets among them: this helper's own key, the phones' pairing keys, browsers' sign-ins,
+SSH keys). Not served, nor found by search:
+
+- the Windows folder (`%SystemRoot%`), `%ProgramData%`, each drive's `$Recycle.Bin` and `System Volume Information`;
+- the user's `AppData` (Roaming, Local and LocalLow each where it is, one moved elsewhere too, and the profile's own
+  `AppData` folder, where Glance's own state is too), and each folder or file whose
+  name starts with a dot directly in the user's profile folder (`.ssh`, `.aws`, `.config`, `.gnupg` and their kind).
+
+These are checked against where a path really leads (`GetFinalPathNameByHandleW` of the file or folder opened), not
+only as it is written. A cloud file (OneDrive's and its kind's) is a file as any other: its reparse point
+(`IO_REPARSE_TAG_CLOUD` and its kinds) is not taken for a link, as a junction's or a symbolic link's is. A file only
+in the cloud (recalled as it is read, or offline) is not read for another PC: it
+would be downloaded onto this PC, which changes it.
+
+Glance elevated (run as administrator) answers no other PC's search or look: its index and its previews may hold what
+the user may not read. Its helper answers those 403 `elevated`. Fetching is the helper's own and goes on (it reads as
+the signed-in user, unelevated: see below).
+
+## The channel (step 2)
+
+Four routes more under `/api/glance/v1`, each for a paired PC it lets view it (403 `not paired` or `not allowed` as
+the others are). Each checks again, before it answers, that the PC is still paired and let view (a switch turned off
+or a removal while it worked is refused). `viewed` is noted as `panel` notes it.
+
+| Route | Answer |
+| --- | --- |
+| `POST /search` `{"typed", "only", "kinds", "order", "most"}` | `{"hits": [{"path", "name", "folder", "marks", "rank", "size", "written"}], "total", "folders"}`: what this PC's search finds for it (`typed` some and at most 1000 characters, `only`: `files`, `folders` or none, `kinds` the extensions a view allows (64 at most) or none, `order` as `search::Order`, `most` 1 to 60 hits in all). `size` of a folder is what it holds where it was summed in time, else none, and `written` is ms since 1970. Hits in the places not served are left out before they are counted and the best taken (Glance's search leaves those places out, and the helper checks each hit again). 503 `late`: not found in 1.2 s. 503 `not running`: no Glance. |
+| `POST /look` `{"path", "side"}` | `{"name", "size", "written", "folder", "picture", "words", "cut"}`: what quick look shows of it, made here. `picture` a JPEG (base64) of at most `side` (1 to 1600) px a side and 2 MB (made smaller till it fits): a picture's, a page's first page, a video's frame (the thumbnail Windows makes, as the station's), else none. `words` the first 64 KB of a text file (as quick look reads one), `cut` whether there was more. A file only in the cloud: its name, size and time alone (the helper answers it, Glance is not asked). 503 `late` after 5 s. |
+| `POST /fetch/list` `{"path"}` | `{"root", "files": [{"name", "size", "written"}], "total", "skipped"}`: what fetching it takes. `root` is the name of what is fetched. A file: itself (its name). A folder: every file in it at any depth this user can open to read, by its place from the folder's own name (`trip/day 2/a.jpg`, as nearby transfer names them), no link or junction followed, none of the places not served, none only in the cloud (those counted in `skipped`, as the files that could not be opened are), each file's `written` said, 10 000 files at most (more: 413 `too many files`). Empty folders are not listed. A drive's root is not fetched (400). |
+| `GET /fetch/file?path=P` | The file's bytes, `Content-Length` and `Glance-Written` (ms since 1970) said in the head. 404 `not there`, 403 `cannot be read`, 403 `in the cloud`. The pairing and the switch are checked again every 4 MB sent: turned off, the answer stops short. |
+
+- A path asked of `look` or `fetch` must be absolute and plain (a drive letter, then names: no `\\?\` or `\\.\`, no
+  share, no `.` or `..`, no stream), on a drive of this PC's that lies on a disk (fixed or removable), else 400 `not
+  understood`. Then the file or folder is opened, and where it really is (the opened handle's final path) is checked
+  the same way and against the places not served (else 403 `cannot be read`). A file is read from that same handle
+  (no second open by name), and must be a file on a disk (`FILE_TYPE_DISK`, no device).
+- `search` and `look` are answered by Glance (the index and the thumbnails are its), asked by the helper over the
+  link: `{"kind": "question", "id", "question": {"search": {...}}, "within_ms"}` (or `look`), answered by a
+  `reply { id, reply }` command. The helper waits `within_ms` (1.2 s, 5 s) and answers 503 `late` with no reply, 503
+  `not running` with no Glance linked. The helper filters a search's hits through the places not served before it
+  answers.
+- `fetch/list` and `fetch/file` are the helper's own: it runs as the signed-in user, unelevated, so it reads what that
+  user may read and nothing more. Glance is not asked.
+
+### Bounded work on the PC searched
+
+- Glance answers one search at a time, on a thread of its own: a search asked while one is worked on waits, and one
+  asked while another waits replaces it (the one replaced is replied `busy`, 503 `late`). A search is not stopped
+  midway (search finds by drive, and a drive's finding is not cut short): one found after its 1.2 s is let go of.
+- Looks are made one at a time on a thread of their own, the latest asked waiting (an older one waiting is replied
+  none). A thumbnail Windows takes long to make holds the looks only, nothing else.
+- The helper serves at most 16 connections of one address at once (as now), and lists at most one folder for each
+  paired PC at once (another asked meanwhile: 409 `busy`).
+
+### On the PC searching
+
+- Glance tells its helper `search { job, pcs, search: { typed, only, kinds, order, most } }` as what is typed, the
+  view, the order or the scope change (`pcs` the PCs the scope asks: none where it is this PC alone; `search` as
+  `/search` takes it, the view's kinds as this PC's view reads them). `most` is 40 for all PCs (three shown, all 40
+  at 显示全部 with nothing asked again) and 60 for one PC alone. A newer `search` replaces the older: what is found
+  for an older job is not told. 显示全部 of this PC's asks nothing of the others.
+- The helper keeps one search going to each PC at a time: one asked while another is on its way waits, the newest
+  only, and goes when that one ends. Each has 1.5 s from when Glance asked it, for everything it takes (each address
+  tried, the connection, TLS, the answer read): each socket's timeout is the time left. It tells
+  `found { job, pc, hits, total, folders }` as each answers, or `unsearched { job, pc, why }` (`not_reached`, `late`,
+  `refused`, `not_running`, `elevated`).
+- `look { job, pc, path, side }` is told back as `looked { job, pc, look }` (`look` none where it could not be had),
+  the picture checked to begin as a JPEG does and to be 2 MB at most, the line under the link's 8 MB (a look that is
+  no JSON object is none). The PC looked at makes the look of where the path really leads (the helper's opened
+  handle), never of the path as written. Glance takes the picture only where it begins as a JPEG does, and decodes it
+  only where it is one of at most the side asked (read from its head before any pixel is made). Quick look waits for
+  it only while it still shows that file (6.5 s at most), and asks for a paired PC's file only as it shows it (none
+  read ahead beside it): one left before its look came is asked for again as it is shown again.
+- `fetch { job, pc, path }`: the helper asks `fetch/list` and tells `listed { job, total, skipped, files }`. Glance
+  tells `fetch_go { job }` (at once, or after the user agreed in the foot) or `stop_fetch { job }`. Then each file is
+  asked by `fetch/file` at the path made of the fetched path's folder and its listed name (`/` taken as `\`, each name
+  checked to begin with the root's name, the root one plain name, and to hold no empty part, `.`, `..` or `:`), and
+  written into the inbox as a receiving's files are (`.part`, the head's length and written time checked against the
+  listing, a head without its time as one not as old: else `changed`).
+  It tells `fetching { job, done, of }` at most every 100 ms.
+- A fetch is all or nothing. Whole, its files are named and its receipt written (the commit: a receipt not written
+  fails it), and it tells `fetched { job, session }`. The commit is decided under the lock a stop takes: a stop
+  before it keeps nothing, one after it finds the fetch kept. Failed or stopped before that, every file of it is
+  removed and
+  it tells `unfetched { job, why }` (`not_reached`, `not_there`, `cannot_be_read`, `in_the_cloud`, `changed`,
+  `no_room`, `too_many`, `refused`, `stopped`). Several fetches may go at once (each its own job), and while a
+  receiving goes.
+- Room: before its files are asked, a fetch reserves its listed total. Fetches and receivings share one reservation
+  on the inbox's drive: what all of them reserved, plus 1 GB, must stay free (else `no_room`). A file is 4 GB at
+  most, and the station's limits (`most_file`, `most_sending`) apply as to a sending. A fetch's reservation is let go
+  of as it ends, however it ends. A file that fails on its way (to be asked again at the next address, or sent
+  again) takes its room again before what came of it is removed, so no other reservation finds that room free twice
+  (a receiving's files alike).
+- The helper started again removes from the inbox every `.part` and every file no receipt names (a fetch or a
+  receiving cut off before its receipt was written: this closes the same gap receiving had), only where every
+  receipt could be read (one held open meanwhile may name what would be taken for no one's: nothing is removed then).
+- A fetch's receipt says it is one (`fetched: { job, pc }`). Glance takes it into the station whatever folder nearby
+  files go to (the user asked for it here), as an item of its own (not joined with what came from that PC before),
+  and tells the search window which item that is (`job` → item). The window opens it (Enter) only then. A receipt
+  taken while the window is not there, or for a job it no longer knows (Glance restarted), is only kept, never opened,
+  and so is one of a fetch stopped meanwhile, or of a PC other than the one asked. Jobs are numbered as nearby's
+  sendings are (from a random start each run), so a receipt a run before left is never taken for a fetch of this one.
+  Nothing taken in (every file of a folder skipped there) fails the fetch so. An item fetched stays alone: nothing
+  that comes later from that PC joins it.
+- The link gone (the helper or Glance ended) while searching, looking or fetching: every PC still searched is said
+  not answered, the look shows the kind's icon, and each fetch going is shown failed (its files removed by the helper
+  when it starts again).
+
+## Copy (step 2)
+
+| Where | 中文 | English |
+| --- | --- | --- |
+| Scope button, list | 所有电脑 · 本机 · X | All PCs · This PC · X |
+| A PC's heading | X · 12 项 | X · 12 items |
+| Nothing typed, one other PC | 输入名称以搜索 X 上的文件 | Type a name to search files on X |
+| Foot, not answered | 未能搜索 X、Y | Couldn't search X, Y |
+| Fetch button card | 取回到中转站 | Fetch to Station |
+| Fetch button card, folder | 取回到中转站 · 1.2 GB | Fetch to Station · 1.2 GB |
+| Fetch button card, coming | 停止取回 | Stop fetching |
+| Foot, fetched (and the check's hover card) | 已取回到中转站 | Fetched to Station |
+| Foot, fetched with some not read | 已取回到中转站，3 个文件未能读取 | Fetched to Station. 3 files couldn't be read |
+| Foot, ask before a folder | 取回 1.2 GB？ · 取回 · 取消 | Fetch 1.2 GB? · Fetch · Cancel |
+| Foot, ask before opening | 取回 1.2 GB 后打开？ · 取回 · 取消 | Fetch 1.2 GB and open? · Fetch · Cancel |
+| Menu | 取回并打开 · 快速查看 · 取回到中转站 · 复制路径 | Fetch and open · Quick look · Fetch to Station · Copy path |
+| Look buttons | 取回 · 取回并打开 | Fetch · Fetch and open |
+| Foot, failed | 未能取回：X 未响应 / X 未允许本机查看 / 文件已不存在 / 无法读取此文件 / 文件仅存储在云端 / 文件在取回时发生了更改 / 磁盘空间不足 / 文件超过中转站的大小上限 / 文件太多 / 文件夹中没有可读取的文件 | Couldn't fetch: X isn't responding / X doesn't let this PC view it / The file no longer exists / Can't read this file / The file is only in the cloud / The file changed while it was fetched / Not enough disk space / The file is larger than Station takes / Too many files / The folder has no files that can be read |
+| List, one PC alone | 正在搜索 X · 未能搜索 X · X 上未找到与“…”相符的项目 | Searching X · Couldn't search X · Nothing found for “…” on X |
+| PC row switch line | 它可以查看本机的监控读数、搜索和取回文件、查看磁盘，不能更改 | It can view this PC's readings, search and fetch its files and look at its drives, but can't change anything |
+
+## Tests (step 2)
+
+- The paths: a relative path, a share, `\\?\`, `\\.\`, `.`, `..`, a stream, a network drive refused. A junction or
+  a link asked of, or on the way to a place not served or a share, refused by where it really leads. The places not
+  served refused and left out of search hits and folder listings.
+- The routes: each refuses a PC not paired or not let view, and one turned off while it worked. `fetch/list` names
+  a folder's files by their places, follows no junction, counts what it skipped, answers 413 past its most and 400
+  for a drive's root. `fetch/file` answers the bytes with their length and time, 404 for a file gone, stops short
+  when the switch is turned off midway. A file only in the cloud is refused, and skipped in a listing.
+- The link question: answered by `reply`, none in its time `late`, no Glance `not running`, an elevated Glance
+  `elevated`.
+- Glance answering: one search at a time, the one waiting replaced, the replaced replied `busy`. A preview over 2 MB
+  made smaller.
+- The helper searching: a newer `search` ends the older's telling, one search at a time to a PC, the newest waiting,
+  the 1.5 s for everything (an address that does not answer uses up the time, not more), `refused` and `late`.
+- The fetch: files written whole into the inbox and a receipt that says it is a fetch, a file not as long or as old
+  as listed fails it (`changed`) with nothing kept, `stop_fetch` leaves no file and no receipt, two fetches at once
+  both whole, the room reserved across fetches and a receiving, a name with `..` from a listing refused, the helper
+  started again removing files no receipt names.
+- Glance: `gather` with other PCs' answers (groups after this PC's in their order, three each, 显示全部 to 40, one PC
+  alone ungrouped), the pick and the look kept by what they are as a group comes, the foot naming PCs not answered,
+  the scope back to 所有电脑 at show, a fetch's receipt into the station on its own (not joined, not to the nearby
+  folder) and opened only when asked, the asks over 200 MB and 1 GB, a remote row never taken by a local action.
+- Live, 270KP and the VM: search both ways, fetch a file and a folder, fetch and open, quick look a picture and a
+  PDF, a PC unplugged (named in the foot), `view_me` off (named, refused), a file in `AppData` not found.
