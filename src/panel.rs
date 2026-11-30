@@ -2299,11 +2299,11 @@ impl Controller {
                     self.overlay_chosen(overlay.chose(row), place, panels);
                 }
             }
-            MenuFor::WidgetPcs(hwnd, shows) => {
-                if let Some(pc) = choice.and_then(|row| shows.get(row)) {
-                    widgets.show_pc_of(hwnd, pc.clone());
-                }
-            }
+            MenuFor::WidgetPcs(hwnd, shows) => match choice {
+                Some(row) if row < shows.len() => widgets.show_pc_of(hwnd, shows[row].clone()),
+                Some(_) => crate::show_devices(place),
+                None => {}
+            },
             MenuFor::Pcs(shows) => match choice {
                 Some(row) if row < shows.len() => {
                     if let Some(panel) = menu_panel.and_then(|at| panels.get_mut(at)) {
@@ -5827,22 +5827,44 @@ impl<'a> Panel<'a> {
     /// told; this PC's as it reads), not reached said so, the one shown marked (a list to pick from, see
     /// `Menu::open_picker`); then the devices' page.
     fn pcs_menu(&self) -> Option<(crate::ui::menu::Menu, MenuFor)> {
-        use crate::ui::icons::Icon;
-        use crate::ui::menu::{Item, Mark};
         let pcs = self.pcs_shown.as_ref()?;
-        let lang = self.lang;
-        let own = self.controller.history.latest().and_then(|latest| loads_said(latest.cpu, latest.gpus.iter().filter_map(|gpu| gpu.usage).reduce(f32::max)));
-        let mut items = vec![Item { detail: own.map(Into::into), ..Item::new(pcs.dots[0].name.clone(), Some(Mark::Icon(Icon::Monitor)), pcs.shown == 0, false) }];
-        let mut choices = vec![None];
-        for (at, paired) in crate::pcs::listed().iter().enumerate() {
-            let detail = paired_said(&paired.fingerprint, lang).map(|(said, _)| said);
-            items.push(Item { detail: detail.map(Into::into), ..Item::new(paired.alias.clone(), Some(Mark::Icon(Icon::Monitor)), pcs.shown == at + 1, false) });
-            choices.push(Some(paired.fingerprint.clone()));
-        }
-        items.push(Item::new(lang.pick("管理设备", "Manage devices"), Some(Mark::Icon(Icon::Settings)), false, true));
+        let (mut items, choices) = pc_list(self.lang, own_loads(&self.controller), pcs.dots[pcs.shown].pc.as_deref(), &crate::pcs::listed());
+        items.push(manage_devices(self.lang));
         let open = crate::ui::menu::Menu::open_picker(items, self.menu_look(), self.on_screen(Hit::PcName)?, None, true)?;
         Some((open, MenuFor::Pcs(choices)))
     }
+}
+
+/// The rows of a list of the PCs to show (the panel's, a widget's), and the PC each shows (none: this PC): this PC by
+/// its name, how busy it is as it reads (`own`), then those `paired`, each with how busy it is as its hello told (not
+/// reached said so, dimmed unless it is the one shown); the one shown (`shown`, none: this PC) marked.
+pub(crate) fn pc_list(lang: Lang, own: Option<String>, shown: Option<&str>, paired: &[crate::pcs::Paired]) -> (Vec<crate::ui::menu::Item<'static>>, Vec<Option<String>>) {
+    use crate::ui::icons::Icon;
+    use crate::ui::menu::{Item, Mark};
+    let mut items = vec![Item { detail: own.map(Into::into), ..Item::new(crate::pcs::own_name(), Some(Mark::Icon(Icon::Monitor)), shown.is_none(), false) }];
+    let mut choices = vec![None];
+    for paired in paired {
+        let chosen = shown.is_some_and(|pc| pc.eq_ignore_ascii_case(&paired.fingerprint));
+        let said = paired_said(&paired.fingerprint, lang);
+        let mut item = Item::new(paired.alias.clone(), Some(Mark::Icon(Icon::Monitor)), chosen, false);
+        item.dimmed = !chosen && said.as_ref().is_some_and(|(_, reached)| !reached);
+        item.detail = said.map(|(said, _)| said.into());
+        items.push(item);
+        choices.push(Some(paired.fingerprint.clone()));
+    }
+    (items, choices)
+}
+
+/// The last row of a list of the PCs opened from where the one shown is named: the devices' page.
+pub(crate) fn manage_devices(lang: Lang) -> crate::ui::menu::Item<'static> {
+    use crate::ui::icons::Icon;
+    use crate::ui::menu::{Item, Mark};
+    Item::new(lang.pick("管理设备", "Manage devices"), Some(Mark::Icon(Icon::Settings)), false, true)
+}
+
+/// How busy this PC is as `controller` last read it, as a list of the PCs says it (see `loads_said`).
+pub(crate) fn own_loads(controller: &Controller) -> Option<String> {
+    controller.history.latest().and_then(|latest| loads_said(latest.cpu, latest.gpus.iter().filter_map(|gpu| gpu.usage).reduce(f32::max)))
 }
 
 /// How busy a PC is, as a list of its PCs says under its name: its CPU and its busiest GPU, those it has read.

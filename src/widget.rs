@@ -930,6 +930,9 @@ struct Widget {
     pill: Option<Pill>,
     pill_seen: Option<crate::panel::LitFade>,
     pill_hover: Option<pill::Hit>,
+    /// Whether its pill shows beside it: not where its bar names the PCs, as the panel's does (see
+    /// `Content::bar_names_pcs`), its dots still turned by the wheel or a swipe.
+    pill_apart: bool,
     /// When it last turned to another PC by the wheel, a swipe, its pill or its list of them (its pill stays a while
     /// after: see `PILL_STAYS`), and since when its readings come in from the side of the one turned to (ahead: from
     /// the right), and whether that is.
@@ -1009,22 +1012,9 @@ fn room_of(shown: &Shown, theme: &Theme) -> (u32, u32) {
 }
 
 /// The rows of a widget's list of the PCs it may show (see `WidgetChoice::Pcs`), with the PC each shows (none: this
-/// PC): this PC, then those `paired` in their order, each with how busy it is (see `panel::paired_said`); the one it
-/// shows (`shown`) chosen; one not reached said so, and not to be chosen.
+/// PC): as the panel's list has them (see `panel::pc_list`), this PC by its name and how busy it is too.
 pub(crate) fn pc_rows(lang: Lang, shown: Option<&str>, paired: &[crate::pcs::Paired]) -> (Vec<crate::ui::menu::Item<'static>>, Vec<Option<String>>) {
-    use crate::ui::menu::{Item, Mark};
-    let mut rows = vec![Item::new(lang.pick("本机", "This PC"), Some(Mark::Icon(Icon::Monitor)), shown.is_none(), false)];
-    let mut choices = vec![None];
-    for paired in paired {
-        let chosen = shown.is_some_and(|pc| pc.eq_ignore_ascii_case(&paired.fingerprint));
-        let said = crate::panel::paired_said(&paired.fingerprint, lang);
-        let mut row = Item::new(paired.alias.clone(), Some(Mark::Icon(Icon::Monitor)), chosen, false);
-        row.dimmed = !chosen && said.as_ref().is_some_and(|(_, reached)| !reached);
-        row.detail = said.map(|(said, _)| said.into());
-        rows.push(row);
-        choices.push(Some(paired.fingerprint.clone()));
-    }
-    (rows, choices)
+    crate::panel::pc_list(lang, crate::panel::own_loads(&crate::app().controller), shown, paired)
 }
 
 /// Gone with its widget (put away, merged, closed) or as it shows another PC: that PC viewed no longer for it (see
@@ -1874,6 +1864,13 @@ impl Content {
         matches!(self, Content::Readings(readings) if readings.lanes == crate::settings::Part::Monitor && readings.only.as_deref().is_none_or(|only| view::REMOTE_LANES.contains(&only) || only.starts_with("gpu:")))
     }
 
+    /// Whether its bar names the PCs it may show, as the panel's does (see `view::paint_bar`): readings that may show
+    /// another PC (see `shows_pcs`), in `theme` (as it dresses it) with a bar under them, laid out in lanes (not a small
+    /// form: see `forms`).
+    fn bar_names_pcs(&self, theme: &Theme) -> bool {
+        self.shows_pcs() && theme.bar_height > 0.0 && matches!(self, Content::Readings(readings) if readings.last.as_ref().is_some_and(|last| last.small.is_none()))
+    }
+
     /// Whether it is a note stuck on the desktop alone: its card the whole of it (see `dressed`).
     fn bare(&self) -> bool {
         self.stuck_note().is_some()
@@ -2472,7 +2469,7 @@ impl Widgets {
             // What a press does, said under what says so (a drive's row, the line that switches players, its buttons'
             // own said over it). Nothing while a thing is dragged off a station's lane: the pointer is the drag's, and
             // nothing here would hear it go to take it away.
-            match hit.and_then(|hit| Some((hit, widget.there_says(hit, lang).or_else(|| crate::panel::says(hit, lang, &widget.hits))?))) {
+            match hit.and_then(|hit| Some((hit, widget.there_says(hit, lang).or_else(|| widget.bar_says(hit, lang)).or_else(|| crate::panel::says(hit, lang, &widget.hits))?))) {
                 Some((hit, said)) if over.is_none() && !crate::station::drag::under_way() => {
                     if let Some((hx, hy, hw, hh)) = widget.hits.iter().find(|one| one.4 == hit).map(|one| (one.0, one.1, one.2, one.3)) {
                         let on_screen = |dx: f32, dy: f32| {
@@ -2482,8 +2479,8 @@ impl Widgets {
                         let ((left, top), (right, bottom)) = (on_screen(hx, hy), on_screen(hx + hw, hy + hh));
                         // (Clear of its pill under it, where that shows.)
                         let pill = widget.pill.as_ref().filter(|_| widget.pill_wanted(Instant::now())).map(|pill| {
-                            let (x, y) = widget.pill_corner(pill);
-                            widget.dips_on_screen((x, y, pill.size.0, pill.size.1))
+                            let view::Rect { x, y, w, h } = widget.pill_box(pill);
+                            widget.dips_on_screen((x, y, w, h))
                         });
                         crate::ui::tip::show_clear(widget.window.hwnd, &said, RECT { left, top, right, bottom }, pill, crate::os::apps_dark());
                         widget.saying = true;
@@ -2727,7 +2724,8 @@ impl Widgets {
     pub fn take_pcs_menu(&mut self, lang: Lang, over_the_panel: bool) -> Option<(crate::ui::menu::Menu, HWND, Vec<Option<String>>)> {
         let (hwnd, under) = self.pcs_asked.take()?;
         let widget = self.list.iter().find(|w| w.window.hwnd == hwnd)?;
-        let (rows, choices) = pc_rows(lang, widget.there.as_ref().map(|there| there.pc.as_str()), &crate::pcs::listed());
+        let (mut rows, choices) = pc_rows(lang, widget.there.as_ref().map(|there| there.pc.as_str()), &crate::pcs::listed());
+        rows.push(crate::panel::manage_devices(lang));
         let open = crate::ui::menu::Menu::open_picker(rows, widget.menu_look(), under, None, over_the_panel)?;
         Some((open, hwnd, choices))
     }
@@ -3425,7 +3423,7 @@ pub enum WidgetChoice {
 }
 
 /// Where a widget's buttons are (see `Widget::rack`).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Rack {
     Above,
     Under,
@@ -3934,6 +3932,7 @@ impl Widget {
             pill: None,
             pill_seen: None,
             pill_hover: None,
+            pill_apart: true,
             switched: None,
             coming: None,
             swipe: crate::panel::Swipe::default(),
@@ -4312,7 +4311,7 @@ impl Widget {
     /// a row above its right end, close last.
     /// Whether its buttons are under it: where its screen has no room for them above it.
     fn buttons_under(&self) -> bool {
-        let reach = ((BUTTON + 2.0 * BUTTON_INSET) * self.contact.scale * self.zoom) as i32;
+        let reach = ((BUTTON + 2.0 * BUTTON_INSET) * self.contact.scale) as i32;
         self.at.y - reach < self.contact.work.top
     }
 
@@ -4320,17 +4319,18 @@ impl Widget {
     /// ending at its right edge.
     fn buttons(&self) -> Vec<(Point, Button)> {
         let (w, h) = self.surface_size;
-        let r = BUTTON / 2.0;
+        let k = self.chrome();
+        let (r, inset) = (BUTTON / 2.0 * k, BUTTON_INSET * k);
         let row = self.row();
         let count = row.len();
-        let step = BUTTON + buttons::GAP;
+        let step = (BUTTON + buttons::GAP) * k;
         match self.rack() {
             Rack::Above | Rack::Under => {
-                let y = if self.rack() == Rack::Under { h + BUTTON_INSET + r } else { -BUTTON_INSET - r };
+                let y = if self.rack() == Rack::Under { h + inset + r } else { -inset - r };
                 row.iter().enumerate().map(|(place, button)| (Point { x: w - r - (count - 1 - place) as f32 * step, y }, *button)).collect()
             }
             Rack::Right | Rack::Left => {
-                let x = if self.rack() == Rack::Right { w + BUTTON_INSET + r } else { -BUTTON_INSET - r };
+                let x = if self.rack() == Rack::Right { w + inset + r } else { -inset - r };
                 row.iter().enumerate().map(|(place, button)| (Point { x, y: r + place as f32 * step }, *button)).collect()
             }
         }
@@ -4341,12 +4341,12 @@ impl Widget {
     /// room on the right).
     fn rack(&self) -> Rack {
         let count = self.row().len() as f32;
-        let row = count * BUTTON + (count - 1.0) * buttons::GAP;
+        let row = (count * BUTTON + (count - 1.0) * buttons::GAP) * self.chrome();
         let (w, h) = self.surface_size;
         if w >= row || h < row {
             return if self.buttons_under() { Rack::Under } else { Rack::Above };
         }
-        let reach = ((BUTTON + 2.0 * BUTTON_INSET) * self.contact.scale * self.zoom) as i32;
+        let reach = ((BUTTON + 2.0 * BUTTON_INSET) * self.contact.scale) as i32;
         if self.rect().right + reach <= self.contact.work.right { Rack::Right } else { Rack::Left }
     }
 
@@ -4372,7 +4372,7 @@ impl Widget {
     fn button_rect(&self, button: Button) -> Option<RECT> {
         let px = self.contact.scale * self.zoom;
         let (middle, _) = self.buttons().into_iter().find(|(_, one)| *one == button)?;
-        let (x, y, half) = (self.at.x as f32 + middle.x * px, self.at.y as f32 + middle.y * px, BUTTON / 2.0 * px);
+        let (x, y, half) = (self.at.x as f32 + middle.x * px, self.at.y as f32 + middle.y * px, BUTTON / 2.0 * self.contact.scale);
         Some(RECT { left: (x - half).round() as i32, top: (y - half).round() as i32, right: (x + half).round() as i32, bottom: (y + half).round() as i32 })
     }
 
@@ -4408,7 +4408,7 @@ impl Widget {
     }
 
     fn button_at(&self, x: f32, y: f32) -> Option<Button> {
-        self.offered().into_iter().find(|(c, _)| (c.x - x).hypot(c.y - y) <= BUTTON / 2.0 + 2.0).map(|(_, b)| b)
+        self.offered().into_iter().find(|(c, _)| (c.x - x).hypot(c.y - y) <= (BUTTON / 2.0 + 2.0) * self.chrome()).map(|(_, b)| b)
     }
 
     /// What a press at (`x`, `y`) (DIPs from its surface's corner) takes (see `Takes`), as `press` acts on it and the
@@ -4928,6 +4928,8 @@ impl Widget {
                                 }
                                 // The name of the PC it shows, or its mark: the list of the PCs it may show.
                                 Some(view::Hit::PcName) => return self.box_on_screen(view::Hit::PcName).map_or(Released::Nothing, Released::Pcs),
+                                // A PC's dot on its bar: that PC shown, as its pill's dot does.
+                                Some(view::Hit::Pc(at)) => return self.pill_pressed(pill::Hit::Dot(at as usize)),
                                 Some(hit) if hit.opens_menu() => return Released::Menu(hit),
                                 // A note stuck on the desktop, its card clicked (its head, its foot): written in where
                                 // it is, the caret at its end.
@@ -5117,7 +5119,7 @@ impl Widget {
     /// on the side they are at, and there only while they show (the pointer over it).
     fn reach(&self) -> (i32, i32, i32, i32) {
         // (Its buttons' room taken where they show: the pointer over it, or its settings' button lit.)
-        let reach = if self.hover || self.settings_lit().is_some() { ((BUTTON + 2.0 * BUTTON_INSET) * self.contact.scale * self.zoom) as i32 } else { 0 };
+        let reach = if self.hover || self.settings_lit().is_some() { ((BUTTON + 2.0 * BUTTON_INSET) * self.contact.scale) as i32 } else { 0 };
         let (mut above, mut under, mut left, mut right) = match self.rack() {
             Rack::Above => (reach, 0, 0, 0),
             Rack::Under => (0, reach, 0, 0),
@@ -5127,7 +5129,7 @@ impl Widget {
         // (And its pill's, while it shows: the room between it and the pill with it, the pointer on its way there.)
         if let Some(pill) = self.pill.as_ref().filter(|_| self.pill_shows() > 0.0) {
             let k = self.contact.scale * self.zoom;
-            let ((x, y), (w, h), (sw, sh)) = (self.pill_corner(pill), pill.size, self.surface_size);
+            let (view::Rect { x, y, w, h }, (sw, sh)) = (self.pill_box(pill), self.surface_size);
             above = above.max((-y * k).ceil() as i32);
             under = under.max(((y + h - sh) * k).ceil() as i32);
             left = left.max((-x * k).ceil() as i32);
@@ -5344,7 +5346,17 @@ impl Widget {
         let scrolls = self.content.scrolls();
         let tab = self.content.tab();
         let music_apart = self.content.music_apart();
-        let pcs = there.as_ref().map(|there| &there.pcs);
+        // (Showing this PC, where it may show another and one is paired: the PCs for its bar to name, as the panel's.)
+        let here = (there.is_none() && self.content.shows_pcs()).then(crate::pcs::listed).filter(|paired| !paired.is_empty()).map(|paired| view::Pcs {
+            dots: crate::panel::pc_dots(&paired),
+            shown: 0,
+            status: view::PcStatus::Here,
+            tall: 0,
+            wide: 0,
+            lit: 1.0,
+            playing: None,
+        });
+        let pcs = there.as_ref().map(|there| &there.pcs).or(here.as_ref());
         let (info, history, seen, prefs, interval) = match there.as_ref().and_then(|there| there.readings.as_ref()) {
             Some(readings) => (readings.info.clone(), &readings.samples[..], &readings.seen, &readings.prefs, Some(readings.interval)),
             None => (controller.info(), history, seen, prefs, None),
@@ -5463,9 +5475,13 @@ impl Widget {
         // Its pill naming the PCs it may show (see `ui::pill`), laid out for what it shows now, and the room round it for
         // that; shown while the pointer is over it, and a while after it turned to another PC, faded in and out. Its
         // readings coming in from the side of the PC it turned to, till they have come.
+        // (Its buttons and its pill as large on the screen however it is zoomed: the room for them as it is zoomed now.)
+        self.margin = shadow.max((BUTTON + 2.0 * BUTTON_INSET) * self.chrome());
         self.pill = self.lay_pill(&theme, look.lang);
-        if let Some(pill) = &self.pill {
-            self.margin = self.margin.max(pill::room(self.shown.0, pill.size).ceil());
+        self.pill_apart = !self.content.bar_names_pcs(&theme);
+        if let Some(pill) = self.pill.as_ref().filter(|_| self.pill_apart) {
+            let k = self.chrome();
+            self.margin = self.margin.max((k * pill::room(self.shown.0 / k, pill.size, self.pill_past(pill).1)).ceil());
         }
         let wanted = if self.pill_wanted(now) { 1.0 } else { 0.0 };
         crate::panel::LitFade::toward(&mut self.pill_seen, wanted, now, !crate::panel::reduced_motion());
@@ -5862,7 +5878,8 @@ impl Widget {
         });
         let settings_lit = self.settings_lit();
         // Its pill, as far as it shows (see `ui::pill`); its readings coming in from the side of the PC it turned to.
-        let pill = self.pill.as_ref().filter(|_| !carrying).map(|pill| (pill.clone(), self.pill_corner(pill)));
+        let pill = self.pill.as_ref().filter(|_| !carrying).map(|pill| (pill.clone(), self.pill_box(pill)));
+        let chrome = self.chrome();
         let (pill_seen, pill_hover) = (self.pill_shows(), self.pill_hover.filter(|_| self.hover));
         let coming = self.coming.map(|(since, ahead)| {
             let t = morph::ease((now.saturating_duration_since(since).as_secs_f32() / MORPH.as_secs_f32()).min(1.0));
@@ -6038,15 +6055,20 @@ impl Widget {
                 // (Its settings' button, while the settings asked from it are open.)
                 let lit = (button == Button::Pin && pinned) || (button == Button::Through && through) || (button == Button::Game && front_is_game) || (button == Button::Settings && settings_lit.is_some());
                 let grown = if button == Button::Settings { settings_lit.unwrap_or(1.0) } else { 1.0 };
+                // (As large on the screen however it is zoomed: see `chrome`.)
+                frame.place(Matrix3x2::translation(-centre.x, -centre.y) * Matrix3x2::scale(chrome, chrome) * Matrix3x2::translation(margin + centre.x, margin + centre.y));
                 match button_ground {
                     Some(ground) => buttons::paint_on(frame, centre, button, lit, false, ground, grown),
                     None => buttons::paint(frame, centre, button, lit, false, theme.dark, theme.text3.alpha(0.5), grown),
                 }
             }
-            // Its pill, coming out from it as it shows.
-            if let Some((pill, (x, y))) = pill.as_ref().filter(|_| pill_seen > 0.0) {
-                let toward = if *y > 0.0 { -PILL_RISE } else { PILL_RISE } * (1.0 - pill_seen);
-                faded(frame, pill_seen, || pill.paint(frame, (*x, *y + toward), theme.dark, theme.text3.alpha(0.5), theme.signal, pill_hover));
+            frame.place(Matrix3x2::translation(margin, margin));
+            // Its pill, coming out from it as it shows (as large on the screen however it is zoomed).
+            if let Some((pill, at)) = pill.as_ref().filter(|_| pill_seen > 0.0) {
+                let toward = if at.y > 0.0 { -PILL_RISE } else { PILL_RISE } * (1.0 - pill_seen);
+                frame.place(Matrix3x2::scale(chrome, chrome) * Matrix3x2::translation(margin + at.x, margin + at.y));
+                faded(frame, pill_seen, || pill.paint(frame, (0.0, toward), theme.dark, theme.text3.alpha(0.5), theme.signal, pill_hover));
+                frame.place(Matrix3x2::translation(margin, margin));
             }
             frame.origin(0.0, 0.0);
         });
@@ -6221,7 +6243,7 @@ impl Widget {
     /// Whether its pill is to show at `now`: the pointer over it (not letting clicks through), or a while after it turned
     /// to another PC.
     fn pill_wanted(&self, now: Instant) -> bool {
-        self.pill.is_some() && ((self.hover && !self.click_through) || self.switched.is_some_and(|at| now.saturating_duration_since(at) < PILL_STAYS))
+        self.pill.is_some() && self.pill_apart && ((self.hover && !self.click_through) || self.switched.is_some_and(|at| now.saturating_duration_since(at) < PILL_STAYS))
     }
 
     /// How far its pill shows now (0 to 1: see `pill_wanted`).
@@ -6229,33 +6251,53 @@ impl Widget {
         self.pill_seen.as_ref().map_or(0.0, |fade| fade.at(Instant::now()))
     }
 
-    /// Where its pill `pill` is (DIPs from its surface's corner: see `pill::place`): on the side away from its buttons,
-    /// under it where its screen has room under it (its buttons under it only where there is none over it: under it
-    /// then too).
-    fn pill_corner(&self, pill: &Pill) -> (f32, f32) {
-        let px = self.contact.scale * self.zoom;
-        let reach = ((pill::GAP + pill.size.1) * px).ceil() as i32;
+    /// How large its buttons and its pill are drawn in its own DIPs (see `zoom`): as large on the screen however it is
+    /// zoomed. (Zoomed with it, they shrank as it was made smaller by hand and grew back as another form showed at its
+    /// own zoom.)
+    fn chrome(&self) -> f32 {
+        1.0 / self.zoom
+    }
+
+    /// Which side of it its pill `pill` goes (under it or not: see `pill_box`), and how far past it its buttons reach on
+    /// that side (DIPs as its pill is drawn, unzoomed: none where they are not there).
+    fn pill_past(&self, pill: &Pill) -> (bool, f32) {
+        let rack = self.rack();
+        let buttons = BUTTON + BUTTON_INSET;
+        let past = |side: Rack| if rack == side { buttons } else { 0.0 };
+        let reach = |past: f32| ((past + pill::GAP + pill.size.1) * self.contact.scale).ceil() as i32;
         let r = self.rect();
-        let (room_under, room_over) = (r.bottom + reach <= self.contact.work.bottom, r.top - reach >= self.contact.work.top);
-        let under = match self.rack() {
+        let (room_under, room_over) = (r.bottom + reach(past(Rack::Under)) <= self.contact.work.bottom, r.top - reach(past(Rack::Above)) >= self.contact.work.top);
+        let under = match rack {
             Rack::Under => !room_over,
             _ => room_under || !room_over,
         };
-        pill::place(self.surface_size, pill.size, under, self.margin)
+        (under, past(if under { Rack::Under } else { Rack::Above }))
+    }
+
+    /// Where its pill `pill` is and how large (DIPs from its surface's corner: see `pill::place`): on the side away from
+    /// its buttons, under it where its screen has room under it (its buttons under it only where there is none over it:
+    /// under it then too, past them, as over it past them where there is no room under it); as large on the screen
+    /// however it is zoomed (see `chrome`).
+    fn pill_box(&self, pill: &Pill) -> view::Rect {
+        let k = self.chrome();
+        let (under, past) = self.pill_past(pill);
+        let (w, h) = self.surface_size;
+        let (x, y) = pill::place((w / k, h / k), pill.size, under, past, self.margin / k);
+        view::Rect { x: x * k, y: y * k, w: pill.size.0 * k, h: pill.size.1 * k }
     }
 
     /// What of its pill a press at (`x`, `y`) (DIPs from its surface's corner) is on, while it shows.
     fn pill_at(&self, x: f32, y: f32) -> Option<pill::Hit> {
         let pill = self.pill.as_ref().filter(|_| self.pill_shows() > 0.5)?;
-        let (px, py) = self.pill_corner(pill);
-        pill.hit((x - px, y - py))
+        let (at, k) = (self.pill_box(pill), self.chrome());
+        pill.hit(((x - at.x) / k, (y - at.y) / k))
     }
 
     /// Where `hit` of its pill is on the screen (physical px).
     fn pill_on_screen(&self, hit: pill::Hit) -> Option<RECT> {
         let pill = self.pill.as_ref()?;
-        let ((cx, cy), on) = (self.pill_corner(pill), pill.box_of(hit)?);
-        Some(self.dips_on_screen((cx + on.x, cy + on.y, on.w, on.h)))
+        let (at, on, k) = (self.pill_box(pill), pill.box_of(hit)?, self.chrome());
+        Some(self.dips_on_screen((at.x + on.x * k, at.y + on.y * k, on.w * k, on.h * k)))
     }
 
     /// Where `hit`, of what it shows, is on the screen (physical px), as it was last drawn.
@@ -6283,6 +6325,14 @@ impl Widget {
                 Released::Changed
             }
             pill::Hit::Name => self.pill_on_screen(hit).map_or(Released::Nothing, Released::Pcs),
+        }
+    }
+
+    /// What is said over a PC's dot on its bar (see `Content::bar_names_pcs`): as over its pill's.
+    fn bar_says(&self, hit: view::Hit, lang: Lang) -> Option<String> {
+        match hit {
+            view::Hit::Pc(at) => self.pill_says(pill::Hit::Dot(at as usize), lang),
+            _ => None,
         }
     }
 
@@ -6360,12 +6410,22 @@ impl Widget {
         let lit_to = if shown.dim() { render::DIMMED } else { 1.0 };
         crate::panel::LitFade::toward(&mut there.lit, lit_to, now, !crate::panel::reduced_motion());
         let lit = there.lit.as_ref().map_or(lit_to, |fade| fade.at(now));
-        let name = crate::pcs::listed().iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(&there.pc)).map_or_else(|| there.pc.clone(), |paired| paired.alias.clone());
+        let paired = crate::pcs::listed();
+        let name = paired.iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(&there.pc)).map_or_else(|| there.pc.clone(), |paired| paired.alias.clone());
         (there.name, there.status, there.shown) = (name.clone(), status, shown);
         there.players = playing.as_ref().map(|there| there.now.players);
         there.controls = playing.as_ref().is_some_and(|there| there.control);
-        let dots = vec![view::PcDot { pc: None, name: crate::pcs::own_name(), reached: true }, view::PcDot { pc: Some(there.pc.clone()), name, reached: true }];
-        let pcs = view::Pcs { dots, shown: 1, status: shown, tall: self.pc_room.0, wide: self.pc_room.1, lit, playing };
+        // (Every PC it may show, as its pill has them and the panel's bar: its bar names them so. One no longer paired,
+        // after them.)
+        let mut dots = crate::panel::pc_dots(&paired);
+        let at = match dots.iter().position(|dot| dot.pc.as_deref().is_some_and(|pc| pc.eq_ignore_ascii_case(&there.pc))) {
+            Some(at) => at,
+            None => {
+                dots.push(view::PcDot { pc: Some(there.pc.clone()), name, reached: true });
+                dots.len() - 1
+            }
+        };
+        let pcs = view::Pcs { dots, shown: at, status: shown, tall: self.pc_room.0, wide: self.pc_room.1, lit, playing };
         Some(ThereNow { readings, pcs, fading: lit != lit_to })
     }
 
@@ -6686,12 +6746,14 @@ mod tests {
         let paired: Vec<crate::pcs::Paired> = serde_json::from_value(serde_json::json!([{ "fingerprint": "widget-lab-pc", "alias": "LAB" }, { "fingerprint": "widget-study-pc", "alias": "STUDY" }])).unwrap();
         crate::pcs::hello_told("widget-study-pc", crate::pcs::Hello { reached: false, ..Default::default() });
         crate::pcs::hello_told("widget-lab-pc", crate::pcs::Hello { reached: true, view: true, loads: Some(serde_json::from_value(serde_json::json!({ "cpu": 8.0, "gpu": 85.0 })).unwrap()) });
-        let (rows, choices) = pc_rows(Lang::Zh, Some("WIDGET-LAB-PC"), &paired);
+        let (rows, choices) = crate::panel::pc_list(Lang::Zh, None, Some("WIDGET-LAB-PC"), &paired);
         let said: Vec<(&str, bool, bool, Option<&str>)> = rows.iter().map(|row| (row.label.as_ref(), row.checked, row.dimmed, row.detail.as_deref())).collect();
-        assert_eq!(said, [("本机", false, false, None), ("LAB", true, false, Some("CPU 8% · GPU 85%")), ("STUDY", false, true, Some("未连接"))]);
+        let own = crate::pcs::own_name();
+        assert_eq!(said[1..], [("LAB", true, false, Some("CPU 8% · GPU 85%")), ("STUDY", false, true, Some("未连接"))]);
+        assert_eq!((said[0].0, said[0].1, said[0].2), (own.as_str(), false, false));
         assert_eq!(choices, [None, Some("widget-lab-pc".to_string()), Some("widget-study-pc".to_string())]);
-        let (rows, _) = pc_rows(Lang::Zh, Some("widget-study-pc"), &paired);
-        assert!(rows[2].checked && !rows[2].dimmed && rows[0].label == "本机" && !rows[0].checked);
+        let (rows, _) = crate::panel::pc_list(Lang::Zh, None, Some("widget-study-pc"), &paired);
+        assert!(rows[2].checked && !rows[2].dimmed && rows[0].label == own && !rows[0].checked);
         let items = menu_items(Lang::Zh, false, false, true, false, Some(rows));
         let at = menu_choices(false, true).iter().position(|choice| *choice == WidgetChoice::Pcs).unwrap();
         assert_eq!((items[at].label.as_ref(), items[at].more.len()), ("显示的电脑", 3));
@@ -6795,6 +6857,58 @@ mod tests {
         assert_ne!(moved_gear, gear);
         assert_eq!(moved, (true, Some(moved_gear), true));
         assert!(!asked_elsewhere && !closed_again);
+    }
+
+    /// Its buttons and its pill are as large on the screen however it is zoomed (made smaller by hand, or another form
+    /// shown at its own zoom); its pill on the side away from its buttons, and where it must be on theirs (no room on the
+    /// other), past them, not over them.
+    #[test]
+    fn its_buttons_and_pill_keep_their_size_and_stay_apart() {
+        let choice = Choice { form: Form::Lanes { detail: view::Detail::Full, columns: 1 }, scale: 1.0, extra: (0.0, 0.0) };
+        let contact = Contact { monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, work: RECT { left: 0, top: 0, right: 1920, bottom: 1040 }, scale: 1.5 };
+        let mut widget = Widget::new(contact, POINT { x: 400, y: 300 }, Content::Readings(Readings::new(choice))).unwrap();
+        widget.surface_size = (300.0, 200.0);
+        let font = Theme::new(Skin::Fluent, false).small;
+        let dots = vec![view::PcDot { pc: None, name: "HERE".into(), reached: true }, view::PcDot { pc: Some("FP".into()), name: "THERE".into(), reached: true }];
+        widget.pill = Some(Pill::new(dots, 0, false, Some("HERE"), font, |text| text.chars().count() as f32 * 7.0));
+        let width = |rect: RECT| rect.right - rect.left;
+        let on_screen = |widget: &Widget| {
+            let pill = widget.pill.as_ref().unwrap();
+            let at = widget.pill_box(pill);
+            ((at.w * widget.contact.scale * widget.zoom).round(), (at.h * widget.contact.scale * widget.zoom).round())
+        };
+        let mut sizes = Vec::new();
+        for zoom in [1.0, 0.6, 1.4] {
+            widget.zoom = zoom;
+            sizes.push((width(widget.button_rect(Button::Settings).unwrap()), on_screen(&widget)));
+        }
+        // (Where they are, DIPs from its corner: its buttons' row's edge nearest the pill, and the pill's box.)
+        let apart = |widget: &Widget| {
+            let pill = widget.pill_box(widget.pill.as_ref().unwrap());
+            let half = BUTTON / 2.0 * widget.chrome();
+            let (centre, _) = widget.buttons().into_iter().find(|(_, button)| *button == Button::Settings).unwrap();
+            (centre.y, half, pill)
+        };
+        // (At the top of its screen: its buttons under it, its pill under them.)
+        widget.zoom = 0.6;
+        widget.at.y = 4;
+        let (under, under_rack) = (apart(&widget), widget.rack());
+        // (At the foot of its screen: its buttons over it, its pill over them.)
+        widget.at.y = 1040 - (200.0 * 1.5 * 0.6) as i32 - 4;
+        let (over, over_rack) = (apart(&widget), widget.rack());
+        // (Room on both sides: its buttons over it, its pill under it.)
+        widget.at.y = 300;
+        let (free, free_rack) = (apart(&widget), widget.rack());
+        drop(widget);
+        gfx::let_go();
+        assert!(sizes.iter().all(|size| *size == sizes[0]), "{sizes:?}");
+        assert_eq!((under_rack, over_rack, free_rack), (Rack::Under, Rack::Above, Rack::Above));
+        let (y, half, pill) = under;
+        assert!(pill.y >= y + half, "{under:?}");
+        let (y, half, pill) = over;
+        assert!(pill.y + pill.h <= y - half, "{over:?}");
+        let (_, _, pill) = free;
+        assert!(pill.y >= 200.0, "{free:?}");
     }
 
     /// A note pulled off the panel is carried while it is in hand and while it goes back, its room outlined there; gone
