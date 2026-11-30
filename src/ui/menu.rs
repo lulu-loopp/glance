@@ -852,12 +852,20 @@ impl Sheet {
 
     /// Made a list to pick one value from, opened from `button` (physical px), its words `words_at` from its left where
     /// it says its value (see `placed`).
-    /// As wide as its words want (not a menu's least), reaching the button's right edge from where it starts.
+    /// As wide as its words want (not a menu's least), and opened over the button, covering it whole, as Windows' do:
+    /// the one picked lit where the button is (its highlight `INSET` in from the list's edges), its words at least that
+    /// further in than the button's.
     fn to_pick(&mut self, button: &RECT, words_at: Option<i32>, scale: f32) {
         self.picks = true;
-        // (Opened over the button, it starts as far left of it as its words are further in than the button's.)
-        let before = words_at.map_or(0.0, |words_at| self.text_left - words_at as f32 / scale);
-        self.width = (self.text_left + self.widest + PICK_RIGHT).max((button.right - button.left) as f32 / scale + before);
+        let (before, after) = match words_at {
+            Some(words_at) => {
+                self.text_left = self.text_left.max(words_at as f32 / scale + INSET);
+                // (It starts as far left of the button as its words are further in than the button's.)
+                (self.text_left - words_at as f32 / scale, INSET)
+            }
+            None => (0.0, 0.0),
+        };
+        self.width = (self.text_left + self.widest + PICK_RIGHT).max(before + (button.right - button.left) as f32 / scale + after);
     }
 
     /// Where its window's corner goes (physical px, `margin` the room round its sheet), a list to pick from opened from
@@ -1109,10 +1117,11 @@ mod sized {
     use super::*;
 
     /// A list to pick from opened from a button that says its value opens over it, as Windows' drop-down lists (and
-    /// Apple's) open: its words where the button's are, the one picked where the button is. It is as wide as its words
-    /// want and reaches the button's right edge, no wider (it was at least 200 DIPs from the button's left, past the
-    /// button and its card, the owner, 11-30, comparing it with Windows'). One opened from what is not such a button
-    /// opens under it, from its left. In every look.
+    /// Apple's) open: its words where the button's are, the one picked where the button is. It covers the button whole,
+    /// as Windows' do, the one picked lit where the button is (its highlight, `INSET` in from the list's edges, as wide
+    /// as the button at the least): its left edge showed beside the list, the owner, 11-30, comparing it with Windows'.
+    /// No wider than that or than its words want (it was at least 200 DIPs from the button's left, past the button and
+    /// its card). One opened from what is not such a button opens under it, from its left. In every look.
     #[test]
     fn a_list_to_pick_from_opens_over_its_button() {
         use super::super::theme::Skin;
@@ -1132,9 +1141,11 @@ mod sized {
             let picked = top as f32 + margin as f32 + ((sheet.tops[1] + sheet.bottoms[1]) / 2.0 - sheet.scroll) * scale;
             assert!((picked - (button.top + button.bottom) as f32 / 2.0).abs() <= 1.0, "{skin:?}: the one picked at {picked}");
             let right = left + margin + (sheet.width * scale).round() as i32;
-            assert!(right >= button.right - 1, "{skin:?}: its right edge {right}, the button's {}", button.right);
+            let inset = (INSET * scale).round() as i32;
+            assert!(left + margin <= button.left - inset + 1, "{skin:?}: its left edge {}, the button's {}", left + margin, button.left);
+            assert!(right >= button.right + inset - 1, "{skin:?}: its right edge {right}, the button's {}", button.right);
             let wants = sheet.text_left + gfx.measure("Microsoft Edge", look.font()) + PICK_RIGHT;
-            assert!(sheet.width <= wants.max((button.right - left - margin) as f32 / scale) + 0.5, "{skin:?}: {} wide", sheet.width);
+            assert!(sheet.width <= wants.max((button.right + inset - left - margin) as f32 / scale) + 0.5, "{skin:?}: {} wide", sheet.width);
             // (Its words whole: a list to pick from keeps no room for a tick or an arrow at its right. "提前 30 分钟" was
             // cut short.)
             assert!(sheet.words_room() >= sheet.widest, "{skin:?}: {} for words {} wide", sheet.words_room(), sheet.widest);
