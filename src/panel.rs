@@ -765,7 +765,7 @@ impl Controller {
             let layout = arrange::Choice { form: Form::Lanes { detail: Detail::Full, columns: 2 }, scale: 1.0, extra: (0.0, 0.0) }.kept();
             // Its corner, as near as can be told from its middle.
             let corner = (at.screen.0 - 356, at.screen.1 - 270);
-            widgets.adopt(crate::settings::WidgetAt { at: corner, layout, pinned: at.locked, click_through: false, game_only: false, on_desktop: false, stuck: None, corner: None, size: None, parts: None, beside: false, before: None });
+            widgets.adopt(crate::settings::WidgetAt { at: corner, layout, pinned: at.locked, click_through: false, game_only: false, on_desktop: false, stuck: None, corner: None, size: None, parts: None, beside: false, before: None, pc: None });
             std::thread::spawn(|| crate::app().change(|settings| settings.panel_at = None));
         }
         let mut restore = false;
@@ -1505,7 +1505,7 @@ impl Controller {
                 WM_TIMER if owner.is_some_and(|at| panels[at].held()) => {
                     let panel = &mut panels[owner.unwrap()];
                     panel.dragged(now);
-                    if let Some((form, scale, at, grab, size, only)) = panel.tear.take() {
+                    if let Some((form, scale, at, grab, size, only, pc)) = panel.tear.take() {
                         // The widget takes the desktop behind it before the
                         // panel goes: without the panel in it (it is put back
                         // in captures as it goes).
@@ -1518,7 +1518,7 @@ impl Controller {
                         });
                         // The edge it was at, unless it had been moved away.
                         let from = panel.placement.as_ref().filter(|placement| placement.floating.is_none()).map(|_| panel.edge);
-                        if widgets.tear(form, scale, at, grab, size, lent, from, panel.part, only) {
+                        if widgets.tear(form, scale, at, grab, size, lent, from, panel.part, only, pc) {
                             crate::ui::settings_window::guide::saw(crate::ui::settings_window::guide::Saw::Torn);
                         } else {
                             panel.torn = false;
@@ -2940,10 +2940,10 @@ struct Panel<'a> {
     /// The bar, from the panel's corner (DIPs): a pinned panel is dragged by it.
     bar: view::Rect,
     /// Torn off as it was dragged: the widget to make (its form, scale and
-    /// corner on the screen, where the hand holds it from that corner, its size, and the one lane it shows, where it
-    /// was taken by that lane's head).
+    /// corner on the screen, where the hand holds it from that corner, its size, the one lane it shows, where it
+    /// was taken by that lane's head, and the PC it shows, where it showed another).
     #[allow(clippy::type_complexity)]
-    tear: Option<(Form, f32, POINT, POINT, (f32, f32), Option<String>)>,
+    tear: Option<(Form, f32, POINT, POINT, (f32, f32), Option<String>, Option<String>)>,
     /// What plays torn off its lane as it was dragged: the music widget to make (its size, DIPs, its corner on the
     /// screen, and where the hand holds it from that corner). The panel stays.
     tear_music: Option<((f32, f32), POINT, POINT)>,
@@ -4325,7 +4325,7 @@ impl<'a> Panel<'a> {
                 None => (opening.choice.map_or(Form::Lanes { detail: Detail::Full, columns: opening.layout.columns }, |choice| choice.form), POINT { x: placement.panel.left + dx, y: placement.panel.top + dy }, None),
             };
             let size = ((placement.panel.right - placement.panel.left) as f32 / placement.contact.scale, (placement.panel.bottom - placement.panel.top) as f32 / placement.contact.scale);
-            self.tear = Some((form, opening.zoom, at, POINT { x: cursor.x - at.x, y: cursor.y - at.y }, size, only));
+            self.tear = Some((form, opening.zoom, at, POINT { x: cursor.x - at.x, y: cursor.y - at.y }, size, only, self.pc.clone()));
             self.end_drag();
             self.torn = true;
             return;
@@ -5825,10 +5825,7 @@ impl<'a> Panel<'a> {
             Hit::Pc(at) => pcs.dots.get(at as usize).map(|dot| dot.name.clone()),
             // (Another PC's players, there.)
             Hit::Media(crate::playing::Key::Player, _) => pcs.playing.as_ref().map(|there| next_player_says(there.now.players, self.lang)),
-            Hit::PcName if pcs.status == view::PcStatus::Lost => Some(match self.lang {
-                Lang::Zh => format!("与 {} 的连接已断开，正在重试", pcs.name()),
-                Lang::En => format!("Lost connection to {}. Retrying.", pcs.name()),
-            }),
+            Hit::PcName if pcs.status == view::PcStatus::Lost => view::pc_said(pcs.status, pcs.name(), self.lang),
             _ => None,
         }
     }
@@ -5841,25 +5838,34 @@ impl<'a> Panel<'a> {
         use crate::ui::menu::{Item, Mark};
         let pcs = self.pcs_shown.as_ref()?;
         let lang = self.lang;
-        let loads = |cpu: Option<f32>, gpu: Option<f32>| {
-            let said: Vec<String> = [("CPU", cpu), ("GPU", gpu)].into_iter().filter_map(|(what, load)| Some(format!("{what} {:.0}%", load?))).collect();
-            (!said.is_empty()).then(|| said.join(" · "))
-        };
-        let own = self.controller.history.latest().and_then(|latest| loads(latest.cpu, latest.gpus.iter().filter_map(|gpu| gpu.usage).reduce(f32::max)));
+        let own = self.controller.history.latest().and_then(|latest| loads_said(latest.cpu, latest.gpus.iter().filter_map(|gpu| gpu.usage).reduce(f32::max)));
         let mut items = vec![Item { detail: own.map(Into::into), ..Item::new(pcs.dots[0].name.clone(), Some(Mark::Icon(Icon::Monitor)), pcs.shown == 0, false) }];
         let mut choices = vec![None];
         for (at, paired) in crate::pcs::listed().iter().enumerate() {
-            let detail = match crate::pcs::machine(&paired.fingerprint, |machine| machine.hello).flatten() {
-                Some(hello) if !hello.reached => Some(lang.pick("未连接", "Not connected").to_string()),
-                Some(hello) => hello.loads.filter(|_| hello.view).and_then(|told| loads(told.cpu, told.gpu)),
-                None => None,
-            };
+            let detail = paired_said(&paired.fingerprint, lang).map(|(said, _)| said);
             items.push(Item { detail: detail.map(Into::into), ..Item::new(paired.alias.clone(), Some(Mark::Icon(Icon::Monitor)), pcs.shown == at + 1, false) });
             choices.push(Some(paired.fingerprint.clone()));
         }
         items.push(Item::new(lang.pick("管理设备", "Manage devices"), Some(Mark::Icon(Icon::Settings)), false, true));
         let open = crate::ui::menu::Menu::open_picker(items, self.menu_look(), self.on_screen(Hit::PcName)?, None, true)?;
         Some((open, MenuFor::Pcs(choices)))
+    }
+}
+
+/// How busy a PC is, as a list of its PCs says under its name: its CPU and its busiest GPU, those it has read.
+fn loads_said(cpu: Option<f32>, gpu: Option<f32>) -> Option<String> {
+    let said: Vec<String> = [("CPU", cpu), ("GPU", gpu)].into_iter().filter_map(|(what, load)| Some(format!("{what} {:.0}%", load?))).collect();
+    (!said.is_empty()).then(|| said.join(" · "))
+}
+
+/// What a list of PCs says under the name of the paired PC `pc`, as it last answered its hello: that it is not reached,
+/// else how busy it is where it lets this PC view it (see `loads_said`); and whether it is reached. Nothing heard of
+/// it, nothing said, and taken for reached.
+pub(crate) fn paired_said(pc: &str, lang: Lang) -> Option<(String, bool)> {
+    match crate::pcs::machine(pc, |machine| machine.hello).flatten() {
+        Some(hello) if !hello.reached => Some((lang.pick("未连接", "Not connected").to_string(), false)),
+        Some(hello) => hello.loads.filter(|_| hello.view).and_then(|told| loads_said(told.cpu, told.gpu)).map(|said| (said, true)),
+        None => None,
     }
 }
 
@@ -5977,18 +5983,24 @@ const SWIPE_REST: Duration = Duration::from_millis(250);
 fn scene_from<'s>(controller: &'s Controller, readings: &'s Readings, prefs: &'s Prefs, theme: &'s Theme, lang: Lang, scrolls: view::Scrolls, tab: view::Tab, hover: Option<Hit>, pinned: bool, seen: &'s Seen) -> Scene<'s> {
     let mut drawn = scene(controller, &readings.info, readings.prefs.as_ref().unwrap_or(prefs), theme, lang, scrolls, tab, hover, pinned, &readings.samples, seen);
     drawn.pcs = readings.pcs.as_ref();
-    if let Some(interval) = readings.interval {
-        let own = controller.config.lock().unwrap().interval;
-        drawn.pen_ms += own.as_secs_f64() * 1000.0 - interval.as_secs_f64() * 1000.0;
-    }
+    pen_by(controller, &mut drawn, readings.interval);
     drawn
 }
 
+/// `drawn`'s charts drawn by another PC's `interval` (where it is another's): as far behind its last sample as this PC's
+/// are behind theirs (see `PEN_LAG_MS`).
+fn pen_by(controller: &Controller, drawn: &mut Scene, interval: Option<Duration>) {
+    if let Some(interval) = interval {
+        let own = controller.config.lock().unwrap().interval;
+        drawn.pen_ms += own.as_secs_f64() * 1000.0 - interval.as_secs_f64() * 1000.0;
+    }
+}
+
 /// How long another PC's readings take to fade between dimmed and lit (see `Pcs::lit`).
-const LIT_FADE: Duration = Duration::from_millis(250);
+pub(crate) const LIT_FADE: Duration = Duration::from_millis(250);
 
 /// The PC shown's readings fading from as lit as `from` to `to` (see `Pcs::lit`), since `since`.
-struct LitFade {
+pub(crate) struct LitFade {
     from: f32,
     to: f32,
     since: Instant,
@@ -5996,7 +6008,7 @@ struct LitFade {
 
 impl LitFade {
     /// How lit they are at `now`: eased from one to the other over `LIT_FADE`.
-    fn at(&self, now: Instant) -> f32 {
+    pub(crate) fn at(&self, now: Instant) -> f32 {
         let t = (now.saturating_duration_since(self.since).as_secs_f32() / LIT_FADE.as_secs_f32()).min(1.0);
         if t >= 1.0 {
             return self.to;
@@ -6006,7 +6018,7 @@ impl LitFade {
 
     /// `fade` to end at `to` from `now`: faded there from as lit as it is (`motion`; else at once), where it was to end
     /// elsewhere; none yet, there at once.
-    fn toward(fade: &mut Option<Self>, to: f32, now: Instant, motion: bool) {
+    pub(crate) fn toward(fade: &mut Option<Self>, to: f32, now: Instant, motion: bool) {
         match fade {
             Some(fade) if fade.to == to => {}
             Some(fade) => *fade = LitFade { from: if motion { fade.at(now) } else { to }, to, since: now },
@@ -6018,7 +6030,7 @@ impl LitFade {
 /// The choices `prefs` made for another PC's hardware (`info`): its GPUs' lanes in place of this PC's, where this PC's
 /// are among them, each as this PC's of its slot is chosen (else as this PC's first; this PC with none, on); the rest
 /// as they are.
-fn remote_prefs(prefs: &Prefs, info: &StaticInfo) -> Prefs {
+pub(crate) fn remote_prefs(prefs: &Prefs, info: &StaticInfo) -> Prefs {
     use crate::ui::prefs::ModuleEntry;
     let gpu = |entry: &ModuleEntry| entry.id.starts_with("gpu:");
     let mut prefs = prefs.clone();
@@ -6060,15 +6072,19 @@ fn wheel_turned(message: u32, wparam: usize) -> (i16, bool) {
 /// bar and a PC's page; the lists' scrolling, the processes' order and what tells a name whole; its output's name,
 /// which opens its sound's page (set there only where it lets this PC control it: see `outputs`). (All else acts on
 /// this PC, or on the other: nothing does.)
-fn remote_takes(hit: Hit, controls: bool) -> bool {
-    matches!(hit, Hit::Pin | Hit::Settings | Hit::Pc(_) | Hit::PcName | Hit::PcRetry | Hit::PcHome | Hit::List(..) | Hit::Bar(..) | Hit::Pages(..) | Hit::NextPage(..) | Hit::Thread(_) | Hit::Shortened | Hit::Sort(_) | Hit::Outputs)
+pub(crate) fn remote_takes(hit: Hit, controls: bool) -> bool {
+    matches!(hit, Hit::Pin | Hit::Settings | Hit::Pc(_) | Hit::PcName | Hit::PcCaption | Hit::PcRetry | Hit::PcHome | Hit::List(..) | Hit::Bar(..) | Hit::Pages(..) | Hit::NextPage(..) | Hit::Thread(_) | Hit::Shortened | Hit::Sort(_) | Hit::Outputs)
         // (What plays there and how loud, where it lets this PC control them: its outputs are its own to choose.)
         || (controls && matches!(hit, Hit::Media(..) | Hit::Volume | Hit::VolumeUp | Hit::Seek(_)))
 }
 
-/// What a desktop widget's readings are drawn with at this moment, of the machine `info` says (`Controller::info`).
-pub(crate) fn scene_for<'s>(controller: &'s Controller, info: &'s StaticInfo, prefs: &'s Prefs, theme: &'s Theme, lang: Lang, history: &'s [Arc<Sample>], seen: &'s Seen) -> Scene<'s> {
-    Scene { buttons: false, ..scene(controller, info, prefs, theme, lang, view::Scrolls::default(), view::Tab::default(), None, false, history, seen) }
+/// What a desktop widget's readings are drawn with at this moment, of the machine `info` says (`Controller::info`): of
+/// another PC, as `pcs` shows it, its charts by its `interval` (see `pen_by`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scene_for<'s>(controller: &'s Controller, info: &'s StaticInfo, prefs: &'s Prefs, theme: &'s Theme, lang: Lang, history: &'s [Arc<Sample>], seen: &'s Seen, pcs: Option<&'s view::Pcs>, interval: Option<Duration>) -> Scene<'s> {
+    let mut drawn = Scene { buttons: false, pcs, ..scene(controller, info, prefs, theme, lang, view::Scrolls::default(), view::Tab::default(), None, false, history, seen) };
+    pen_by(controller, &mut drawn, interval);
+    drawn
 }
 
 /// The sink's procedure: the input loop takes its messages before they are dispatched.
@@ -6380,7 +6396,7 @@ pub(crate) fn looks_in(on_screen: &[(RECT, Hit)]) -> Vec<(Hit, RECT)> {
 /// What is said under `hit` as the pointer comes over it (`hits` as last drawn): what a press on it does, for what
 /// says so (a drive's row; the line that switches players); a thing's whole name, where it shows shortened.
 /// What the key to the next player says, of `players`.
-fn next_player_says(players: u8, lang: Lang) -> String {
+pub(crate) fn next_player_says(players: u8, lang: Lang) -> String {
     match lang {
         Lang::Zh => format!("切换到下一个播放器（共 {players} 个）"),
         Lang::En => format!("Switch to the next player ({players} in total)"),

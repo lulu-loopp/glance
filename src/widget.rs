@@ -912,6 +912,105 @@ struct Widget {
     last_frame: Instant,
     /// A note stuck on the desktop on it written in where it is (see `InPlace`).
     in_place: Option<InPlace>,
+    /// The PC it shows, where it shows another than this one (see `show_pc`).
+    there: Option<There>,
+    /// How tall and wide its readings were last shown (see `room_of`): another PC's page shows as large in their place.
+    pc_room: (u32, u32),
+    /// The PCs its menu's list of them offers, in its order (none: this PC), while it is up (see `pc_rows`).
+    pc_choices: Option<Vec<Option<String>>>,
+}
+
+/// Another PC a widget shows (see `Widget::show_pc`): which (its fingerprint), viewed for which widget (its window's
+/// number: see `pcs::show`), since when (as `pcs::status` reckons whether it answered in time), and how lit its readings
+/// are fading to (see `Pcs::lit`); as it was last drawn, its name, how it is (`pcs::status`'s and as shown: see
+/// `widget_status`), how many players play there and whether it lets this PC control them.
+struct There {
+    pc: String,
+    key: usize,
+    since: Instant,
+    lit: Option<crate::panel::LitFade>,
+    name: String,
+    status: view::PcStatus,
+    shown: view::PcStatus,
+    players: Option<u8>,
+    controls: bool,
+}
+
+/// What a widget showing another PC draws at a moment (see `Widget::there_now`): that PC's readings where it has them to
+/// show, how it is shown (see `view::Pcs`), and whether its readings are fading between dimmed and lit.
+struct ThereNow {
+    readings: Option<ThereReadings>,
+    pcs: view::Pcs,
+    fading: bool,
+}
+
+/// Another PC's readings as a widget draws them: its hardware, by the choices made for it (see `panel::remote_prefs`),
+/// its samples, what they showed, and its interval.
+struct ThereReadings {
+    info: Arc<crate::reading::StaticInfo>,
+    prefs: Prefs,
+    samples: crate::panel::Samples,
+    seen: Seen,
+    interval: Duration,
+}
+
+/// How a widget shows another PC that is `status` (see `pcs::status`), with `readings` of it there to show: those, dimmed
+/// while they are not coming, and where they stopped (it is lost, does not answer, refuses this PC or does not run
+/// Glance) a red dot by its name (`Lost`: see `view::paint_caption`); with none, its page, saying why or that it is being
+/// reached.
+fn widget_status(status: view::PcStatus, readings: bool) -> view::PcStatus {
+    use view::PcStatus;
+    match (status, readings) {
+        (PcStatus::Here, _) => PcStatus::Here,
+        (PcStatus::Current, true) => PcStatus::Current,
+        (PcStatus::Stale | PcStatus::Connecting, true) => PcStatus::Stale,
+        (PcStatus::Lost | PcStatus::Unreached | PcStatus::Refused | PcStatus::NotRunning, true) => PcStatus::Lost,
+        (PcStatus::Current | PcStatus::Stale | PcStatus::Connecting, false) => PcStatus::Connecting,
+        (PcStatus::Lost | PcStatus::Unreached, false) => PcStatus::Unreached,
+        (PcStatus::Refused | PcStatus::NotRunning, false) => status,
+    }
+}
+
+/// How tall and wide the readings `shown` shows are (DIPs: within its lanes' padding down, its lanes across), for another
+/// PC's page to show as large in their place (see `Pcs::tall`).
+fn room_of(shown: &Shown, theme: &Theme) -> (u32, u32) {
+    let (tall, wide) = match shown.small {
+        Some(_) => (shown.size.1 - view::small_caption(theme) - theme.outer.0 - theme.outer.2, shown.size.0 - 2.0 * theme.outer.1),
+        None => {
+            let lanes = shown.layout.lanes();
+            let (top, bottom) = lanes.iter().fold((f32::MAX, 0.0f32), |(top, bottom), lane| (top.min(lane.y), bottom.max(lane.y + lane.h)));
+            let (left, right) = lanes.iter().fold((f32::MAX, 0.0f32), |(left, right), lane| (left.min(lane.x), right.max(lane.x + lane.w)));
+            (bottom - top, right - left)
+        }
+    };
+    ((tall - theme.pad_top - theme.pad_bottom).max(0.0).round() as u32, wide.max(0.0).round() as u32)
+}
+
+/// The rows of a widget's list of the PCs it may show (see `WidgetChoice::Pcs`), with the PC each shows (none: this
+/// PC): this PC, then those `paired` in their order, each with how busy it is (see `panel::paired_said`); the one it
+/// shows (`shown`) chosen; one not reached said so, and not to be chosen.
+pub(crate) fn pc_rows(lang: Lang, shown: Option<&str>, paired: &[crate::pcs::Paired]) -> (Vec<crate::ui::menu::Item<'static>>, Vec<Option<String>>) {
+    use crate::ui::menu::{Item, Mark};
+    let mut rows = vec![Item::new(lang.pick("本机", "This PC"), Some(Mark::Icon(Icon::Monitor)), shown.is_none(), false)];
+    let mut choices = vec![None];
+    for paired in paired {
+        let chosen = shown.is_some_and(|pc| pc.eq_ignore_ascii_case(&paired.fingerprint));
+        let said = crate::panel::paired_said(&paired.fingerprint, lang);
+        let mut row = Item::new(paired.alias.clone(), Some(Mark::Icon(Icon::Monitor)), chosen, false);
+        row.dimmed = !chosen && said.as_ref().is_some_and(|(_, reached)| !reached);
+        row.detail = said.map(|(said, _)| said.into());
+        rows.push(row);
+        choices.push(Some(paired.fingerprint.clone()));
+    }
+    (rows, choices)
+}
+
+/// Gone with its widget (put away, merged, closed) or as it shows another PC: that PC viewed no longer for it (see
+/// `pcs::show`).
+impl Drop for There {
+    fn drop(&mut self) {
+        crate::pcs::show(self.key, None);
+    }
 }
 
 /// How often a note written in where it is looks at its file for a change made outside.
@@ -1746,6 +1845,13 @@ impl Content {
         theme
     }
 
+    /// Whether it may show another PC than this one (see `Widget::show_pc`): the readings' lanes, all of them or one of
+    /// those another PC is shown with (see `view::REMOTE_LANES`; a GPU's, that PC's GPUs'). Not the workbench's, the AI
+    /// component's nor what plays, which are this PC's own.
+    fn shows_pcs(&self) -> bool {
+        matches!(self, Content::Readings(readings) if readings.lanes == crate::settings::Part::Monitor && readings.only.as_deref().is_none_or(|only| view::REMOTE_LANES.contains(&only) || only.starts_with("gpu:")))
+    }
+
     /// Whether it is a note stuck on the desktop alone: its card the whole of it (see `dressed`).
     fn bare(&self) -> bool {
         self.stuck_note().is_some()
@@ -1915,7 +2021,7 @@ impl Widgets {
     /// was at, if it was at one; `part`: what the panel showed; `only`: the one lane of it it shows (torn off by that
     /// lane's head), if it shows one.
     #[allow(clippy::too_many_arguments)]
-    pub fn tear(&mut self, form: Form, scale: f32, at: POINT, grab: POINT, size: (f32, f32), lent: Option<Lent>, from: Option<Edge>, part: crate::settings::Part, only: Option<String>) -> bool {
+    pub fn tear(&mut self, form: Form, scale: f32, at: POINT, grab: POINT, size: (f32, f32), lent: Option<Lent>, from: Option<Edge>, part: crate::settings::Part, only: Option<String>, pc: Option<String>) -> bool {
         let Some(contact) = monitor_at(at) else { return false };
         // (Its top on the screen, not above it: torn off high, as the hand pulled it, it is held lower.)
         let below = (contact.work.top - at.y).max(0);
@@ -1928,6 +2034,10 @@ impl Widgets {
             crate::settings::Part::Music => Content::Music(MusicShown::new(size)),
         };
         let Some(mut widget) = Widget::new(contact, at, content) else { return false };
+        // (Torn off a panel showing another PC: showing it.)
+        if widget.content.shows_pcs() {
+            widget.show_pc(pc);
+        }
         let made = made.elapsed();
         if made > SLOW_FRAME {
             note(format!("widget: made in {:.1} ms", made.as_secs_f32() * 1000.0));
@@ -2337,7 +2447,7 @@ impl Widgets {
             // What a press does, said under what says so (a drive's row, the line that switches players, its buttons'
             // own said over it). Nothing while a thing is dragged off a station's lane: the pointer is the drag's, and
             // nothing here would hear it go to take it away.
-            match hit.and_then(|hit| Some((hit, crate::panel::says(hit, lang, &widget.hits)?))) {
+            match hit.and_then(|hit| Some((hit, widget.there_says(hit, lang).or_else(|| crate::panel::says(hit, lang, &widget.hits))?))) {
                 Some((hit, said)) if over.is_none() && !crate::station::drag::under_way() => {
                     if let Some((hx, hy, hw, hh)) = widget.hits.iter().find(|one| one.4 == hit).map(|one| (one.0, one.1, one.2, one.3)) {
                         let on_screen = |dx: f32, dy: f32| {
@@ -2401,6 +2511,14 @@ impl Widgets {
             return;
         }
         let on_sound = hit.first().is_some_and(|hit| hit.of_sound());
+        // (Over another PC's sound: its own turned.)
+        if let Some(pc) = widget.there.as_ref().map(|there| there.pc.clone()).filter(|_| on_sound) {
+            if let Some(readings) = widget.content.readings_mut() {
+                crate::pcs::playback::wheel(&pc, &mut readings.scrolls.sound_wheeled, delta);
+            }
+            widget.next_frame = Instant::now();
+            return;
+        }
         if let Content::Music(shown) = &mut widget.content {
             shown.music.wheel(delta, on_sound);
             widget.next_frame = Instant::now();
@@ -2706,7 +2824,7 @@ impl Widgets {
             Choice::Colour(colour) => match index {
                 Some(index) => {
                     let widget = &mut self.list[index];
-                    let theme = widget.content.dressed(Theme::new(widget.drawn_look.0, widget.drawn_look.1));
+                    let theme = widget.dressed(Theme::new(widget.drawn_look.0, widget.drawn_look.1));
                     widget.in_place.as_mut().unwrap().writing.recolour(&theme, colour);
                 }
                 None => {
@@ -2810,15 +2928,22 @@ impl Widgets {
 
     /// The menu of the widget at `hwnd` (a right click on it), up (see `chose`).
     pub fn menu(&mut self, hwnd: HWND, lang: Lang, over_the_panel: bool) -> Option<crate::ui::menu::Menu> {
-        self.list.iter().find(|w| w.window.hwnd == hwnd)?.menu(lang, over_the_panel)
+        self.list.iter_mut().find(|w| w.window.hwnd == hwnd)?.menu(lang, over_the_panel)
     }
 
     /// The choice at `row` of the menu of the widget at `hwnd` made (see `menu`); what to do for the panel's side of
     /// it. (A widget gone meanwhile, nothing.)
     pub fn chose(&mut self, hwnd: HWND, row: usize) -> Option<WidgetChoice> {
         let index = self.list.iter().position(|w| w.window.hwnd == hwnd)?;
-        let choice = *menu_choices(self.list[index].shows_full()).get(row)?;
+        let choices = menu_choices(self.list[index].shows_full(), self.list[index].pc_choices.is_some());
         self.list[index].next_frame = Instant::now();
+        // A PC chosen from the list of them (see `pc_rows`: told after the menu's own rows): shown.
+        let Some(&choice) = choices.get(row) else {
+            let pc = self.list[index].pc_choices.take()?.get(row - choices.len())?.clone();
+            self.list[index].show_pc(pc);
+            self.save();
+            return None;
+        };
         match choice {
             WidgetChoice::Pin => self.list[index].pinned ^= true,
             WidgetChoice::ClickThrough => self.list[index].click_through ^= true,
@@ -2832,6 +2957,8 @@ impl Widgets {
                 self.open_full(contact.monitor, contact.scale);
                 return None;
             }
+            // (Its list opened: nothing chosen yet.)
+            WidgetChoice::Pcs => return None,
             WidgetChoice::Close => self.put_away_at(index),
             WidgetChoice::Settings => return Some(choice),
         }
@@ -2876,6 +3003,14 @@ impl Widgets {
             return None;
         }
         self.music_ground = look.prefs.music.ground;
+        // A PC a widget shows unpaired since (removed here or by it): this PC shown again, as a panel showing it turns
+        // back.
+        let paired = crate::pcs::listed();
+        for widget in &mut self.list {
+            if widget.there.as_ref().is_some_and(|there| !paired.iter().any(|one| one.fingerprint.eq_ignore_ascii_case(&there.pc))) {
+                widget.show_pc(None);
+            }
+        }
         let playing = crate::ui::view::game_shown(history);
         // Each shown (the other programs' windows looked at only while one is: see `WindowWatch`).
         let shown: Vec<&Widget> = self.list.iter().filter(|w| !w.game_only || playing).collect();
@@ -3078,6 +3213,9 @@ impl Widgets {
             let target = self.list.iter().position(|w| {
                 let r = w.rect();
                 w.window.hwnd != self.list[guest].window.hwnd && w.shown_once && (r.left..r.right).contains(&cursor.x) && (r.top..r.bottom).contains(&cursor.y) && w.content.takes(&self.list[guest].content)
+                    // (Neither showing another PC: what it shows is that PC's alone.)
+                    && w.there.is_none()
+                    && self.list[guest].there.is_none()
             })?;
             let (r, beside) = (self.list[target].rect(), match &self.list[target].content {
                 Content::Merged(merged) => merged.beside,
@@ -3185,13 +3323,15 @@ impl Widgets {
 }
 
 /// What a widget's menu was used for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum WidgetChoice {
     Pin,
     ClickThrough,
     AboveOthers,
     /// What plays over the whole screen (offered by a widget that shows it).
     Full,
+    /// The PCs it may show (offered by a widget that may show another: see `Content::shows_pcs`), opening a list of them.
+    Pcs,
     Close,
     Settings,
 }
@@ -3368,7 +3508,7 @@ impl Widget {
             let px = self.contact.scale * self.zoom;
             let Some(card) = card_in(&self.hits, self.hits_from, number, self.margin_px() as f32 / px) else { return false };
             let Some(name) = crate::notes::named(number) else { return false };
-            let theme = self.content.dressed(Theme::new(self.drawn_look.0, self.drawn_look.1));
+            let theme = self.dressed(Theme::new(self.drawn_look.0, self.drawn_look.1));
             let Some(writing) = crate::ui::note::Writing::open(self.window.hwnd, words_rect(card, px), &crate::notes::folder(), Some(name.clone()), &theme, crate::ui::note::WORDS * px) else { return false };
             // (After its last words: not on the empty line the line break ending its file leaves.)
             if at_end {
@@ -3596,7 +3736,7 @@ impl Widget {
         let along = ((self.hits_from.1 + row.1 - crate::ui::outputs::FIRST_LINE) * px).round() as i32;
         let on_screen = |dx: f32, dy: f32| ((self.at.x as f32 + (self.hits_from.0 + dx) * px).round() as i32, (self.at.y as f32 + (self.hits_from.1 + dy) * px).round() as i32);
         let ((left, top), (right, bottom)) = (on_screen(row.0, row.1), on_screen(row.0 + row.2, row.1 + row.3));
-        self.open_beside(crate::ui::beside::Page::Sound { along, about: RECT { left, top, right, bottom }, pc: None });
+        self.open_beside(crate::ui::beside::Page::Sound { along, about: RECT { left, top, right, bottom }, pc: self.there.as_ref().map(|there| there.pc.clone()) });
     }
 
     /// `page` opened beside it, on the side of its screen with more room, drawn as it is.
@@ -3697,6 +3837,9 @@ impl Widget {
             zoom: 1.0,
             last_frame: Instant::now(),
             in_place: None,
+            there: None,
+            pc_room: (0, 0),
+            pc_choices: None,
         })
     }
 
@@ -3730,6 +3873,10 @@ impl Widget {
         widget.window.set_on_desktop(widget.low());
         widget.stuck = kept.stuck.map(Side::from_kept);
         widget.also = kept.stuck.and(kept.corner).map(Side::from_kept);
+        if widget.content.shows_pcs() {
+            widget.show_pc(kept.pc.clone());
+        }
+        widget.unsaved = false;
         Some(widget)
     }
 
@@ -3756,6 +3903,7 @@ impl Widget {
             parts,
             beside,
             before: None,
+            pc: self.there.as_ref().map(|there| there.pc.clone()),
         }
     }
 
@@ -4076,7 +4224,7 @@ impl Widget {
     fn buttons(&self) -> Vec<(Point, Button)> {
         let (w, h) = self.surface_size;
         let r = BUTTON / 2.0;
-        let row = self.content.buttons();
+        let row = self.row();
         let count = row.len();
         let step = BUTTON + buttons::GAP;
         match self.rack() {
@@ -4095,7 +4243,7 @@ impl Widget {
     /// narrower than the row and tall enough, in a column down its right side (its left, where its screen has no
     /// room on the right).
     fn rack(&self) -> Rack {
-        let count = self.content.buttons().len() as f32;
+        let count = self.row().len() as f32;
         let row = count * BUTTON + (count - 1.0) * buttons::GAP;
         let (w, h) = self.surface_size;
         if w >= row || h < row {
@@ -4306,7 +4454,7 @@ impl Widget {
         let side = side_of(hit, by, screen);
         let look = self.menu_look();
         // (Clear of its buttons, wherever they are outside it: the card lay over them.)
-        let clear = self.content.buttons().iter().filter_map(|button| self.button_rect(*button)).reduce(|all, button| RECT {
+        let clear = self.row().into_iter().filter_map(|button| self.button_rect(button)).reduce(|all, button| RECT {
             left: all.left.min(button.left),
             top: all.top.min(button.top),
             right: all.right.max(button.right),
@@ -4362,7 +4510,18 @@ impl Widget {
         let (Some(Drag::Slide { slider, from, wide, upright }), Some(cursor)) = (&self.drag, cursor_position()) else { return };
         let px = self.contact.scale * self.zoom;
         let along = if *upright { from - (cursor.y - self.at.y) as f32 / px } else { (cursor.x - self.at.x) as f32 / px - from };
-        crate::playing::slide_along(*slider, along / wide);
+        match &self.there {
+            Some(there) => crate::pcs::playback::slide_along(&there.pc, *slider, along / wide),
+            None => crate::playing::slide_along(*slider, along / wide),
+        }
+    }
+
+    /// The slider in hand let go: where it is taken (`taken`), or given up; another PC's, there.
+    fn let_go_of_slider(&self, slider: crate::playing::Slider, taken: bool) {
+        match &self.there {
+            Some(there) => crate::pcs::playback::slid(&there.pc, slider, taken),
+            None => crate::playing::slid(slider, taken),
+        }
     }
 
     /// The list whose bar's thumb is in hand scrolled as far as the thumb goes with the hand where the pointer is.
@@ -4501,7 +4660,7 @@ impl Widget {
         match drag {
             // The track let go: as it was left (cancelled, as it was), and looked at again.
             Drag::Slide { slider, .. } => {
-                crate::playing::slid(slider, !cancelled);
+                self.let_go_of_slider(slider, !cancelled);
                 Released::Nothing
             }
             // A list's bar let go: the list left where the thumb took it.
@@ -4624,7 +4783,13 @@ impl Widget {
                                     }
                                 }
                                 Some(view::Hit::Ai(source)) => view::ai::toggle(source),
-                                Some(view::Hit::Media(key, follow)) => crate::playing::act_on(follow, crate::playing::Act::Key(key)),
+                                Some(view::Hit::Media(key, follow)) => match &self.there {
+                                    Some(there) => crate::pcs::playback::act(&there.pc, crate::playing::Act::Key(key)),
+                                    None => crate::playing::act_on(follow, crate::playing::Act::Key(key)),
+                                },
+                                // Another PC's page: reached again, or this PC shown.
+                                Some(view::Hit::PcRetry) => self.retry_pc(),
+                                Some(view::Hit::PcHome) => self.show_pc(None),
                                 Some(view::Hit::Drive(letter)) => crate::panel::open_drive(letter),
                                 Some(view::Hit::Folder(number)) => crate::panel::open_folder(number),
                                 Some(view::Hit::Address(address)) => {
@@ -5050,7 +5215,7 @@ impl Widget {
         // On what plays' own ground (merged into it), dark, as that ground is.
         let on_music = self.on_music(look.prefs.music.ground);
         let dark = on_music || theme::is_dark(look.prefs.theme, self.behind.as_ref().map(|b| b.tone.0).filter(|_| look.skin.sees_backdrop()));
-        let theme = self.content.dressed(Theme::new(look.skin, dark));
+        let theme = self.dressed(Theme::new(look.skin, dark));
         self.drawn_look = (look.skin, dark);
         // Room round it for its shadow (the skin's; what plays, its own), and above it for its buttons.
         let shadow = if !self.content.skinned(look.prefs.music.ground) { MUSIC_SHADOW } else { theme.margin };
@@ -5061,10 +5226,18 @@ impl Widget {
         // Merged with what plays, the readings without the music lane (what plays shows itself).
         let prefs = self.content.prefs(look.prefs);
         let prefs = prefs.as_ref().unwrap_or(look.prefs);
-        let info = controller.info();
+        // Another PC shown: its readings, by the choices made for its hardware, its charts by its interval; where it has
+        // none to show, its page (see `there_now`).
+        let there = self.there_now(now, prefs);
+        moving |= there.as_ref().is_some_and(|there| there.fading);
+        let pcs = there.as_ref().map(|there| &there.pcs);
+        let (info, history, seen, prefs, interval) = match there.as_ref().and_then(|there| there.readings.as_ref()) {
+            Some(readings) => (readings.info.clone(), &readings.samples[..], &readings.seen, &readings.prefs, Some(readings.interval)),
+            None => (controller.info(), history, seen, prefs, None),
+        };
         // (A name written in where it shows on it, as it is now: see `ui::naming`.)
         let (naming, _) = crate::ui::naming::shown(self.window.hwnd, Instant::now());
-        let scene = view::Scene { hover: self.hover_shown(), hint, thumbs: &thumbs, scrolls, tab, music_apart, sound_open: crate::ui::beside::sound_up_for(self.window.hwnd), naming: naming.as_ref(), ..crate::panel::scene_for(controller, &info, prefs, &theme, look.lang, history, seen) };
+        let scene = view::Scene { hover: self.hover_shown(), hint, thumbs: &thumbs, scrolls, tab, music_apart, sound_open: crate::ui::beside::sound_up_for(self.window.hwnd), naming: naming.as_ref(), ..crate::panel::scene_for(controller, &info, prefs, &theme, look.lang, history, seen, pcs, interval) };
         // Laid out as it is wanted: what fills the room it is dragged to, else
         // what it shows.
         let work = self.contact.work;
@@ -5091,8 +5264,16 @@ impl Widget {
                 // (Moved, drawn as it was laid out: unless what it shows came, went or grew meanwhile, a device joined or
                 // gone, which that layout has no room or no lane for.)
                 let heights = view::heights(&scene);
+                let pc_page = view::shown_ids(&scene) == [view::PC_LANE];
                 let shown = match readings.last.clone().filter(|last| only_moved && last.form == showing && heights == readings.laid) {
                     Some(last) => last,
+                    // Another PC's page in place of its readings: one column, as tall and as wide as they were (see
+                    // `room_of`), its choice kept as it was (its readings come back as they were).
+                    None if pc_page => {
+                        let layout = view::Layout::with_columns(heights.iter().map(|(_, heights)| heights[0]).collect(), 1, &theme).widened(view::wide(&scene));
+                        readings.laid = heights;
+                        Shown { form: readings.choice.form, zoom: readings.choice.scale, size: (layout.width(), layout.height()), layout, small: None, detail: view::Detail::Full }
+                    }
                     // The workbench's lanes, or the AI component's: laid out again for the size it is made (see `laid_out`).
                     None if readings.lanes != crate::settings::Part::Monitor => {
                         let (choice, layout, detail) = laid_out(&scene, &theme, readings.lanes, readings.choice, page, sized_to, (work.0 - 2.0 * margin, work.1 - 2.0 * margin));
@@ -5128,6 +5309,9 @@ impl Widget {
                 };
                 self.zoom = shown.zoom;
                 self.shown = shown.size;
+                if !pc_page {
+                    self.pc_room = room_of(&shown, &theme);
+                }
                 readings.show(shown, sized_to.is_some(), now, &theme);
                 moving |= readings.morph.is_some();
             }
@@ -5424,11 +5608,10 @@ impl Widget {
         // been taken: a first frame drawn before that would show the other.
         let dark = theme::is_dark(look.prefs.theme, self.behind.as_ref().map(|b| b.tone.0).filter(|_| sees));
         let dark = dark || on_music;
-        let theme = if dark == theme.dark { theme } else { self.content.dressed(Theme::new(look.skin, dark)) };
-        let info = controller.info();
+        let theme = if dark == theme.dark { theme } else { self.dressed(Theme::new(look.skin, dark)) };
         // (A name written in where it shows on it, as it is now: see `ui::naming`.)
         let (naming, _) = crate::ui::naming::shown(self.window.hwnd, Instant::now());
-        let scene = view::Scene { hover: self.hover_shown(), hint, thumbs: &thumbs, scrolls, tab, music_apart, sound_open: crate::ui::beside::sound_up_for(self.window.hwnd), naming: naming.as_ref(), ..crate::panel::scene_for(controller, &info, prefs, &theme, look.lang, history, seen) };
+        let scene = view::Scene { hover: self.hover_shown(), hint, thumbs: &thumbs, scrolls, tab, music_apart, sound_open: crate::ui::beside::sound_up_for(self.window.hwnd), naming: naming.as_ref(), ..crate::panel::scene_for(controller, &info, prefs, &theme, look.lang, history, seen, pcs, interval) };
         let taken = started.elapsed();
         self.draw(&theme, &scene, look.prefs.music.ground, now);
         // The choices over its station's page: the one just lit, or just come, brought into sight.
@@ -5724,7 +5907,12 @@ impl Widget {
             self.stop_writing(false);
             self.in_place = None;
         }
-        if let Some((hits, from)) = pressed {
+        if let Some((mut hits, from)) = pressed {
+            // Another PC shown: nothing in it acts on either PC, nor is lit as though it would, but what plays there where
+            // it lets this PC control it (see `panel::remote_takes`).
+            if let Some(there) = &self.there {
+                hits.retain(|hit| crate::panel::remote_takes(hit.4, there.controls));
+            }
             self.hits_moved |= hits != self.hits || from != self.hits_from;
             (self.hits, self.hits_from) = (hits, from);
             self.show_stations();
@@ -5809,8 +5997,109 @@ impl Widget {
     }
 
     /// Its menu, up (see `menu_look`).
-    fn menu(&self, lang: Lang, over_the_panel: bool) -> Option<crate::ui::menu::Menu> {
-        crate::ui::menu::Menu::open(menu_items(lang, self.pinned, self.click_through, !self.on_desktop, self.shows_full()), self.menu_look(), over_the_panel)
+    fn menu(&mut self, lang: Lang, over_the_panel: bool) -> Option<crate::ui::menu::Menu> {
+        // (The PCs it may show, where it may show another and one is paired.)
+        let paired = crate::pcs::listed();
+        let pcs = (self.content.shows_pcs() && !paired.is_empty()).then(|| pc_rows(lang, self.there.as_ref().map(|there| there.pc.as_str()), &paired));
+        let (rows, choices) = pcs.unzip();
+        self.pc_choices = choices;
+        crate::ui::menu::Menu::open(menu_items(lang, self.pinned, self.click_through, !self.on_desktop, self.shows_full(), rows), self.menu_look(), over_the_panel)
+    }
+
+    /// Its theme as `theme` is: as what it shows dresses it (see `Content::dressed`), with a band over its lanes naming
+    /// the PC it shows where that is another (see `Theme::caption`).
+    fn dressed(&self, theme: Theme) -> Theme {
+        let mut theme = self.content.dressed(theme);
+        if self.there.is_some() {
+            theme.caption = view::caption_band(&theme);
+        }
+        theme
+    }
+
+    /// Shows `pc` from now (none: this PC), as a panel shows one: viewed for it (see `pcs::show`), reached afresh where
+    /// nothing else views it; kept so. The sound's page up from it closed, a slider in hand let go: they were the PC's
+    /// it showed.
+    fn show_pc(&mut self, pc: Option<String>) {
+        if self.there.as_ref().map(|there| &there.pc) == pc.as_ref() {
+            return;
+        }
+        if crate::ui::beside::sound_up_for(self.window.hwnd) {
+            crate::ui::beside::close();
+        }
+        if let Some(Drag::Slide { slider, .. }) = self.drag {
+            self.drag = None;
+            self.let_go_of_slider(slider, false);
+        }
+        // (The one it showed let go of first.)
+        self.there = None;
+        let key = self.window.hwnd.0 as usize;
+        if let Some(pc) = &pc {
+            crate::pcs::show(key, Some(pc));
+        }
+        self.there = pc.map(|pc| There { pc, key, since: Instant::now(), lit: None, name: String::new(), status: view::PcStatus::Connecting, shown: view::PcStatus::Connecting, players: None, controls: false });
+        if let Some(readings) = self.content.readings_mut() {
+            readings.scrolls.reset();
+        }
+        self.unsaved = true;
+        self.next_frame = Instant::now();
+    }
+
+    /// The PC it shows reached afresh (its page's Retry): asked for as if it were shown anew.
+    fn retry_pc(&mut self) {
+        let Some(there) = self.there.as_mut() else { return };
+        crate::pcs::show(there.key, None);
+        crate::pcs::show(there.key, Some(&there.pc));
+        there.since = Instant::now();
+        self.next_frame = there.since;
+    }
+
+    /// What it draws at `now` where it shows another PC (see `There`): its readings where they are there to show (by
+    /// `prefs`, the choices made for this PC's hardware, made for its own: see `panel::remote_prefs`), and how it shows
+    /// it (see `widget_status`); kept as it was drawn.
+    fn there_now(&mut self, now: Instant, prefs: &Prefs) -> Option<ThereNow> {
+        use view::PcStatus;
+        let there = self.there.as_mut()?;
+        let since = there.since;
+        let known = crate::pcs::machine(&there.pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown()));
+        let status = known.as_ref().map_or_else(|| crate::pcs::status(None, since, now), |known| known.0);
+        // (Its controls act on it only while its readings are current: not on what was last heard of it.)
+        let playing = known.as_ref().and_then(|known| known.5.as_ref()).map(|played| crate::pcs::playback::there(played, crate::pcs::playback::now_ms(), status == PcStatus::Current));
+        // (Its readings there to show only where it shows some of what they are: its time only once what plays there is
+        // known, its GPUs' only where it has some.)
+        let readings = known.and_then(|(_, info, samples, seen, interval_ms, _)| {
+            let info = info?;
+            let prefs = crate::panel::remote_prefs(prefs, &info);
+            let shows = !samples.is_empty() && !view::remote_ids(&prefs, playing.is_some()).is_empty();
+            shows.then(|| ThereReadings { info, prefs, samples, seen, interval: Duration::from_millis(interval_ms.max(1)) })
+        });
+        let shown = widget_status(status, readings.is_some());
+        let lit_to = if shown.dim() { render::DIMMED } else { 1.0 };
+        crate::panel::LitFade::toward(&mut there.lit, lit_to, now, !crate::panel::reduced_motion());
+        let lit = there.lit.as_ref().map_or(lit_to, |fade| fade.at(now));
+        let name = crate::pcs::listed().iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(&there.pc)).map_or_else(|| there.pc.clone(), |paired| paired.alias.clone());
+        (there.name, there.status, there.shown) = (name.clone(), status, shown);
+        there.players = playing.as_ref().map(|there| there.now.players);
+        there.controls = playing.as_ref().is_some_and(|there| there.control);
+        let dots = vec![view::PcDot { pc: None, name: crate::pcs::own_name(), reached: true }, view::PcDot { pc: Some(there.pc.clone()), name, reached: true }];
+        let pcs = view::Pcs { dots, shown: 1, status: shown, tall: self.pc_room.0, wide: self.pc_room.1, lit, playing };
+        Some(ThereNow { readings, pcs, fading: lit != lit_to })
+    }
+
+    /// What is said over what `hit` is where it shows another PC (see `there_now`): over its name, where its readings
+    /// stopped coming, why; over the button that switches players, there.
+    fn there_says(&self, hit: view::Hit, lang: Lang) -> Option<String> {
+        let there = self.there.as_ref()?;
+        match hit {
+            view::Hit::PcCaption if there.shown == view::PcStatus::Lost => view::pc_said(there.status, &there.name, lang),
+            view::Hit::Media(crate::playing::Key::Player, _) => there.players.map(|players| crate::panel::next_player_says(players, lang)),
+            _ => None,
+        }
+    }
+
+    /// Its buttons, as they stand in their row (see `Content::buttons`): showing another PC, not the game's (its mode is
+    /// this PC's).
+    fn row(&self) -> Vec<Button> {
+        self.content.buttons().iter().copied().filter(|button| self.there.is_none() || *button != Button::Game).collect()
     }
 
     /// How a menu opened on it looks: in its skin, light or dark, as frosted as it was last drawn and as large.
@@ -5886,27 +6175,33 @@ fn turns_into(last: &Shown, shown: &Shown, laid_out: bool, by_hand: bool, theme:
     last.form != shown.form || last.layout.heights.len() != shown.layout.heights.len() || flowed
 }
 
-fn menu_choices(full: bool) -> Vec<WidgetChoice> {
+fn menu_choices(full: bool, pcs: bool) -> Vec<WidgetChoice> {
     let mut choices = vec![WidgetChoice::Pin, WidgetChoice::ClickThrough, WidgetChoice::AboveOthers];
     if full {
         choices.push(WidgetChoice::Full);
+    }
+    if pcs {
+        choices.push(WidgetChoice::Pcs);
     }
     choices.extend([WidgetChoice::Close, WidgetChoice::Settings]);
     choices
 }
 
 /// A widget's menu, as `menu_choices` orders it: pinned or not, letting clicks through or not, above the others or
-/// not; what plays over the whole screen, where it shows that.
-pub(crate) fn menu_items(lang: Lang, pinned: bool, through: bool, above: bool, full: bool) -> Vec<crate::ui::menu::Item<'static>> {
+/// not; what plays over the whole screen, where it shows that; the PCs it may show, opening their `pcs` rows (see
+/// `pc_rows`), where it may show another.
+pub(crate) fn menu_items(lang: Lang, pinned: bool, through: bool, above: bool, full: bool, pcs: Option<Vec<crate::ui::menu::Item<'static>>>) -> Vec<crate::ui::menu::Item<'static>> {
     use crate::ui::menu::Item;
     let item = |zh, en, icon, checked, rule_before| Item::new(lang.pick(zh, en), Some(crate::ui::menu::Mark::Icon(icon)), checked, rule_before);
-    menu_choices(full)
+    let mut rows = pcs;
+    menu_choices(full, rows.is_some())
         .into_iter()
         .map(|choice| match choice {
             WidgetChoice::Pin => item("固定位置和大小", "Pin position and size", Icon::Pin, pinned, false),
             WidgetChoice::ClickThrough => item("鼠标穿透", "Click-through", Icon::Pointer, through, false),
             WidgetChoice::AboveOthers => item("置于其他窗口之上", "Keep above other windows", Icon::Layers, above, false),
             WidgetChoice::Full => item("全屏播放", "Full screen", Icon::Maximize, false, false),
+            WidgetChoice::Pcs => Item { more: rows.take().unwrap_or_default(), ..item("显示的电脑", "PC shown", Icon::Monitor, false, false) },
             WidgetChoice::Close => item("收起", "Hide", Icon::Close, false, false),
             WidgetChoice::Settings => item("设置…", "Settings…", Icon::Settings, false, true),
         })
@@ -6071,6 +6366,51 @@ mod tests {
         assert!((carried_reach(size, (0.0, 0.0), 1.1, 0.0, 0.0) - 20.0).abs() < 1e-3);
         // Turned a quarter about its middle: its long sides stand up, half of its width less half its height past.
         assert!((carried_reach(size, (100.0, 50.0), 1.0, 90.0, 0.0) - 50.0).abs() < 1e-3);
+    }
+
+    /// A widget showing another PC shows its readings while it has them, dimmed while they are not coming, with a red
+    /// dot by its name where they stopped (whatever stopped them); with none, its page, saying why or that it is being
+    /// reached.
+    #[test]
+    fn a_widget_shows_another_pcs_readings_while_it_has_them() {
+        use view::PcStatus::*;
+        for (status, with, without) in [(Current, Current, Connecting), (Stale, Stale, Connecting), (Connecting, Stale, Connecting), (Lost, Lost, Unreached), (Unreached, Lost, Unreached), (Refused, Lost, Refused), (NotRunning, Lost, NotRunning)] {
+            assert_eq!((widget_status(status, true), widget_status(status, false)), (with, without), "{status:?}");
+            assert!(!widget_status(status, true).page() && (widget_status(status, false).page()), "{status:?}");
+        }
+        assert!(widget_status(Lost, true).dim() && widget_status(Stale, true).dim() && !widget_status(Current, true).dim());
+    }
+
+    /// Only a widget of the readings' lanes may show another PC: all of them, or one another PC is shown with (a GPU's
+    /// too). The workbench's, the AI component's, what plays and lanes only this PC has are this PC's own. Its menu then
+    /// offers the PCs, opening a list of this PC and those paired, in their order: the one it shows chosen, one not
+    /// reached said so and not to be chosen (unless it is the one shown), each told as the PC it shows after the menu's
+    /// own rows.
+    #[test]
+    fn a_readings_widget_offers_the_pcs_it_may_show() {
+        let _pretending = crate::pretending();
+        let choice = Choice { form: Form::Lanes { detail: view::Detail::Full, columns: 1 }, scale: 1.0, extra: (0.0, 0.0) };
+        let readings = |lanes, only: Option<&str>| Content::Readings(Readings { lanes, only: only.map(str::to_string), ..Readings::new(choice) });
+        use crate::settings::Part;
+        for (content, shows) in [(readings(Part::Monitor, None), true), (readings(Part::Monitor, Some("cpu")), true), (readings(Part::Monitor, Some("gpu:1")), true), (readings(Part::Monitor, Some("time")), true), (readings(Part::Monitor, Some("game")), false), (readings(Part::Monitor, Some("music")), false), (readings(Part::Workbench, None), false), (readings(Part::Ai, None), false), (Content::Music(MusicShown::new(music::LEAST)), false)] {
+            assert_eq!(content.shows_pcs(), shows);
+        }
+        assert_eq!(menu_choices(false, true), [WidgetChoice::Pin, WidgetChoice::ClickThrough, WidgetChoice::AboveOthers, WidgetChoice::Pcs, WidgetChoice::Close, WidgetChoice::Settings]);
+        assert!(!menu_choices(true, false).contains(&WidgetChoice::Pcs));
+        let paired: Vec<crate::pcs::Paired> = serde_json::from_value(serde_json::json!([{ "fingerprint": "widget-lab-pc", "alias": "LAB" }, { "fingerprint": "widget-study-pc", "alias": "STUDY" }])).unwrap();
+        crate::pcs::hello_told("widget-study-pc", crate::pcs::Hello { reached: false, ..Default::default() });
+        crate::pcs::hello_told("widget-lab-pc", crate::pcs::Hello { reached: true, view: true, loads: Some(serde_json::from_value(serde_json::json!({ "cpu": 8.0, "gpu": 85.0 })).unwrap()) });
+        let (rows, choices) = pc_rows(Lang::Zh, Some("WIDGET-LAB-PC"), &paired);
+        let said: Vec<(&str, bool, bool, Option<&str>)> = rows.iter().map(|row| (row.label.as_ref(), row.checked, row.dimmed, row.detail.as_deref())).collect();
+        assert_eq!(said, [("本机", false, false, None), ("LAB", true, false, Some("CPU 8% · GPU 85%")), ("STUDY", false, true, Some("未连接"))]);
+        assert_eq!(choices, [None, Some("widget-lab-pc".to_string()), Some("widget-study-pc".to_string())]);
+        let (rows, _) = pc_rows(Lang::Zh, Some("widget-study-pc"), &paired);
+        assert!(rows[2].checked && !rows[2].dimmed && rows[0].label == "本机" && !rows[0].checked);
+        let items = menu_items(Lang::Zh, false, false, true, false, Some(rows));
+        let at = menu_choices(false, true).iter().position(|choice| *choice == WidgetChoice::Pcs).unwrap();
+        assert_eq!((items[at].label.as_ref(), items[at].more.len()), ("显示的电脑", 3));
+        assert_eq!(crate::ui::menu::Menu::sub_choice(&items, at, 2), menu_choices(false, true).len() + 2);
+        assert!(menu_items(Lang::Zh, false, false, true, false, None).iter().all(|item| item.more.is_empty()));
     }
 
     /// In a merged widget, what each part shows is drawn as large as that part draws it: a to-do pressed partway along

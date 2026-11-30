@@ -131,10 +131,11 @@ impl PanelLayers {
         let (width, height) = picture.size;
         let (ax, ay) = picture.at;
         let shifted = |r: Rect| Rect { x: r.x + ax, y: r.y + ay, ..r };
-        // A small layout is one piece; lanes, a piece each and the bar.
+        // A small layout is one piece; lanes, a piece each and the bar (and on glass, the band naming the PC a widget
+        // shows: see `Layout::caption_piece`).
         let (boxes, bar) = match picture.small {
             Some(_) => (vec![Rect { x: 0.0, y: 0.0, w: width, h: height }], Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }),
-            None => (picture.layout.lanes().into_iter().map(shifted).collect::<Vec<_>>(), shifted(picture.layout.bar())),
+            None => (picture.layout.lanes().into_iter().chain(picture.layout.caption_piece().filter(|_| theme.skin == Skin::Glass)).map(shifted).collect::<Vec<_>>(), shifted(picture.layout.bar())),
         };
         // (And the parts of what is merged with it, grounded as its lanes are.)
         let boxes: Vec<Rect> = boxes.into_iter().chain(others.iter().copied()).collect();
@@ -179,23 +180,31 @@ impl PanelLayers {
         let halo = (theme.skin == Skin::Glass).then_some(theme.legibility);
         let content = Matrix3x2::translation(ax, ay) * local;
         let drawn = picture.small.map_or((layout.width(), layout.height()), |(_, drawn)| drawn);
-        // Another PC's readings not current (see `PcStatus::dim`): its lanes dimmed, over the bar and above it, the bar
-        // as it is, as lit as they are faded to (see `Pcs::lit`). (The same picture of them drawn twice, kept once.)
+        // Another PC's readings not current (see `PcStatus::dim`): its lanes (or its small layout) dimmed, as lit as they
+        // are faded to (see `Pcs::lit`), between the band naming the PC over them (a widget's: see `Theme::caption`) and
+        // the bar under them, those as they are. (The same picture of them drawn thrice, kept once.)
         let lit = lit_of(scene);
-        let dim = lit < 1.0 && picture.small.is_none();
-        let bar = layout.bar();
+        let dim = lit < 1.0;
+        let caption = match picture.small {
+            Some(_) => (theme.caption > 0.0).then(|| view::small_band(theme, drawn.0)),
+            None => layout.caption(),
+        };
+        let bar = picture.small.is_none().then(|| layout.bar());
+        let paint_content = |frame: &Frame| match picture.small {
+            Some((small, drawn)) => small_named(frame, scene, small, drawn),
+            None => view::paint(frame, scene, picture.lanes, layout, Pass::Content),
+        };
         if dim {
             let _content = frame.moved(content);
-            frame.clip(-drawn.0, -drawn.1, 3.0 * drawn.0, drawn.1 + bar.y);
+            let top = caption.map_or(-drawn.1, |band| band.y + band.h);
+            let foot = bar.map_or(2.0 * drawn.1, |bar| bar.y);
+            frame.clip(-drawn.0, top, 3.0 * drawn.0, foot - top);
             let everything = D2D_RECT_F { left: -f32::MAX, top: -f32::MAX, right: f32::MAX, bottom: f32::MAX };
             let layer = D2D1_LAYER_PARAMETERS1 { contentBounds: everything, opacity: lit, ..Default::default() };
             unsafe { frame.dc.PushLayer(&layer, None) };
         }
         self.content.draw(frame, content_key, content, (0.0, 0.0, drawn.0, drawn.1), scale, halo, |frame| {
-            match picture.small {
-                Some((small, drawn)) => hits = Some(forms::paint(frame, scene, small, drawn)),
-                None => hits = Some(view::paint(frame, scene, picture.lanes, layout, Pass::Content)),
-            }
+            hits = Some(paint_content(frame));
             Ok(())
         })?;
         // The lanes' charts, drawn afresh every frame.
@@ -208,14 +217,21 @@ impl PanelLayers {
             {
                 let _content = frame.moved(content);
                 frame.unclip();
-                frame.clip(bar.x, bar.y, bar.w, bar.h);
             }
-            self.content.draw(frame, content_key, content, (0.0, 0.0, drawn.0, drawn.1), scale, halo, |frame| {
-                hits = Some(view::paint(frame, scene, picture.lanes, layout, Pass::Content));
-                Ok(())
-            })?;
-            let _content = frame.moved(content);
-            frame.unclip();
+            // (The band naming the PC with all above it, the bar with all under it.)
+            let lit_bands = [caption.map(|band| Rect { x: -drawn.0, y: -drawn.1, w: 3.0 * drawn.0, h: drawn.1 + band.y + band.h }), bar.map(|bar| Rect { x: -drawn.0, y: bar.y, w: 3.0 * drawn.0, h: drawn.1 + bar.h })];
+            for band in lit_bands.into_iter().flatten() {
+                {
+                    let _content = frame.moved(content);
+                    frame.clip(band.x, band.y, band.w, band.h);
+                }
+                self.content.draw(frame, content_key, content, (0.0, 0.0, drawn.0, drawn.1), scale, halo, |frame| {
+                    hits = Some(paint_content(frame));
+                    Ok(())
+                })?;
+                let _content = frame.moved(content);
+                frame.unclip();
+            }
         }
         Ok(Drawn { hits, grounded })
     }
@@ -323,8 +339,15 @@ impl Slide {
 pub fn record(frame: &dyn Canvas, scene: &Scene, lanes: &[Lane], layout: &Layout, small: Option<(Small, (f32, f32))>, scale: f32, at: (f32, f32)) -> Vec<Part> {
     let recorder = Recorder::new(frame, scale, at);
     match small {
+        // (Under the band naming the PC shown, where it has one: see `small_named`.)
         Some((small, size)) => {
-            forms::paint(&recorder, scene, small, size);
+            let band = view::small_caption(scene.theme);
+            if band > 0.0 {
+                view::paint_caption(&recorder, scene, view::small_band(scene.theme, size.0), &mut Vec::new());
+            }
+            let lower = Recorder::new(frame, scale, (at.0, at.1 + band * scale));
+            forms::paint(&lower, scene, small, (size.0, size.1 - band));
+            return recorder.parts().into_iter().chain(lower.parts()).collect();
         }
         None => {
             view::paint(&recorder, scene, lanes, layout, Pass::Content);
@@ -332,6 +355,21 @@ pub fn record(frame: &dyn Canvas, scene: &Scene, lanes: &[Lane], layout: &Layout
         }
     }
     recorder.parts()
+}
+
+/// `small` drawn filling `size` (DIPs) on `frame`, as `forms::paint` draws it: under the band naming the PC shown, where
+/// it has one (a widget showing another PC: see `Theme::caption`), that band at its top. Where a press does something
+/// in it.
+fn small_named(frame: &Frame, scene: &Scene, small: Small, size: (f32, f32)) -> Vec<HitBox> {
+    let band = view::small_caption(scene.theme);
+    if band <= 0.0 {
+        return forms::paint(frame, scene, small, size);
+    }
+    let mut hits = Vec::new();
+    view::paint_caption(frame, scene, view::small_band(scene.theme, size.0), &mut hits);
+    let _lower = frame.moved(Matrix3x2::translation(0.0, band));
+    hits.extend(forms::paint(frame, scene, small, (size.0, size.1 - band)).into_iter().map(|(x, y, w, h, hit)| (x, y + band, w, h, hit)));
+    hits
 }
 
 /// What a turn between layouts starts from: a layout drawn (at its zoom), or what a turn under way drew last.

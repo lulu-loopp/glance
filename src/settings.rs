@@ -512,6 +512,9 @@ pub struct WidgetAt {
     /// stuck now, one shows what it showed): read, to show that again (see `Settings::carry_over`), never written.
     #[serde(default, skip_serializing)]
     pub before: Option<PanelLayout>,
+    /// The paired PC it shows (its fingerprint), where it shows another than this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1987,6 +1990,19 @@ mod tests {
         assert!(!read.shows_ai());
         let read: WidgetAt = serde_json::from_str(r#"{"at":[10,20],"layout":{"form":"music","scale":1.0,"extra":[0.0,0.0]},"parts":[{"form":"music","scale":1.0,"extra":[0.0,0.0]},{"form":"full-1","scale":1.0,"extra":[0.0,0.0],"ai":true}]}"#).unwrap();
         assert!(read.shows_ai());
+    }
+
+    /// A widget showing another PC keeps which (its fingerprint); one showing this PC writes none, and one kept before
+    /// there was any reads as showing this PC.
+    #[test]
+    fn a_widget_keeps_the_pc_it_shows() {
+        let read: WidgetAt = serde_json::from_str(r#"{"at":[10,20],"layout":{"form":"full-2","scale":1.0,"extra":[0.0,0.0]}}"#).unwrap();
+        assert_eq!(read.pc, None);
+        assert!(serde_json::to_value(&read).unwrap().get("pc").is_none());
+        let there = WidgetAt { pc: Some("ab12".into()), ..read };
+        let kept = serde_json::to_value(&there).unwrap();
+        assert_eq!(kept["pc"], "ab12");
+        assert_eq!(serde_json::from_value::<WidgetAt>(kept).unwrap(), there);
     }
 
     #[test]

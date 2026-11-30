@@ -95,6 +95,9 @@ pub struct Theme {
     pub pad_bottom: f32,
     /// Around the lanes as a whole: top, sides, bottom.
     pub outer: (f32, f32, f32),
+    /// Over the lanes, under `outer`'s top: the band naming the PC a widget shows where that is another (see
+    /// `view::paint_caption`). None elsewhere.
+    pub caption: f32,
     pub lane_gap: f32,
     pub column_gap: f32,
     /// Between the lanes and the bar.
@@ -225,6 +228,7 @@ fn paper(dark: bool) -> Theme {
         pad_top: 12.0,
         pad_bottom: 12.0,
         outer: (0.0, 0.0, 0.0),
+        caption: 0.0,
         lane_gap: 0.0,
         column_gap: 0.0,
         bar_gap: 0.0,
@@ -296,6 +300,7 @@ fn fluent(dark: bool) -> Theme {
         pad_top: 10.0,
         pad_bottom: 12.0,
         outer: (10.0, 6.0, 6.0),
+        caption: 0.0,
         lane_gap: 0.0,
         column_gap: 0.0,
         bar_gap: 0.0,
@@ -384,6 +389,7 @@ fn glass(dark: bool) -> Theme {
         pad_top: 14.0,
         pad_bottom: 14.0,
         outer: (0.0, 0.0, 0.0),
+        caption: 0.0,
         lane_gap: 8.0,
         column_gap: 8.0,
         bar_gap: 8.0,
