@@ -1813,12 +1813,15 @@ impl Controller {
                     let notches = (msg.wParam.0 >> 16) as u16 as i16 as f32 / 120.0;
                     std::thread::spawn(move || crate::app().clear_overlay(notches * 0.05));
                 }
-                WM_MOUSEWHEEL if widgets.owns(msg.hwnd) => widgets.wheel(msg.hwnd, lparam_point(msg.lParam), (msg.wParam.0 >> 16) as u16 as i16, false),
-                WM_MOUSEHWHEEL if widgets.owns(msg.hwnd) => widgets.wheel(msg.hwnd, lparam_point(msg.lParam), (msg.wParam.0 >> 16) as u16 as i16, true),
-                // The wheel, or the wheel turned across (a touchpad's, a tilted wheel's): as a widget has it.
+                // The wheel, or the wheel turned across (a touchpad's, a tilted wheel's, the wheel with Shift held: see
+                // `wheel_turned`).
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL if widgets.owns(msg.hwnd) => {
+                    let (delta, across) = wheel_turned(msg.message, msg.wParam.0);
+                    widgets.wheel(msg.hwnd, lparam_point(msg.lParam), delta, across);
+                }
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL if owner.is_some() => {
-                    let delta = (msg.wParam.0 >> 16) as u16 as i16;
-                    panels[owner.unwrap()].wheel(lparam_point(msg.lParam), delta, msg.message == WM_MOUSEHWHEEL);
+                    let (delta, across) = wheel_turned(msg.message, msg.wParam.0);
+                    panels[owner.unwrap()].wheel(lparam_point(msg.lParam), delta, across);
                 }
                 // A push the sensors' process saw (it watches the edges while
                 // there is one).
@@ -6037,6 +6040,18 @@ fn remote_prefs(prefs: &Prefs, info: &StaticInfo) -> Prefs {
     prefs
 }
 
+/// How a wheel's `message` (with its `wparam`) turns: by how much, and whether across. The wheel turned with Shift held
+/// turns across, as it scrolls across in Windows' own programs: down to the right (so that over the panel it turns to
+/// the next PC wherever the pointer is on it, as a swipe across does, without a wheel that tilts).
+fn wheel_turned(message: u32, wparam: usize) -> (i16, bool) {
+    let delta = (wparam >> 16) as u16 as i16;
+    match message {
+        WM_MOUSEHWHEEL => (delta, true),
+        _ if wparam & windows::Win32::System::SystemServices::MK_SHIFT.0 as usize != 0 => (delta.saturating_neg(), true),
+        _ => (delta, false),
+    }
+}
+
 /// Whether what `hit` is takes a press, or is lit, while another PC is shown: the pin, the settings, the PCs on the
 /// bar and a PC's page; the lists' scrolling, the processes' order and what tells a name whole. (All else acts on this
 /// PC, or on the other: nothing does.)
@@ -6694,6 +6709,18 @@ mod tests {
         // (With motion reduced, at once.)
         LitFade::toward(&mut fade, 1.0, came + LIT_FADE, false);
         assert_eq!(fade.as_ref().unwrap().at(came + LIT_FADE), 1.0);
+    }
+
+    /// The wheel turns across with Shift held, down to the right as a tilted wheel's right is (a positive turn across),
+    /// as it does in Windows' own programs; without it, as it is turned; a tilted wheel across, as it is turned.
+    #[test]
+    fn the_wheel_with_shift_held_turns_across() {
+        let wheel = |delta: i16, keys: usize| ((delta as u16 as usize) << 16) | keys;
+        assert_eq!(wheel_turned(WM_MOUSEWHEEL, wheel(-120, 0)), (-120, false));
+        assert_eq!(wheel_turned(WM_MOUSEWHEEL, wheel(-120, windows::Win32::System::SystemServices::MK_SHIFT.0 as usize)), (120, true));
+        assert_eq!(wheel_turned(WM_MOUSEWHEEL, wheel(120, windows::Win32::System::SystemServices::MK_SHIFT.0 as usize)), (-120, true));
+        assert_eq!(wheel_turned(WM_MOUSEWHEEL, wheel(i16::MIN, windows::Win32::System::SystemServices::MK_SHIFT.0 as usize)), (i16::MAX, true));
+        assert_eq!(wheel_turned(WM_MOUSEHWHEEL, wheel(120, 0)), (120, true));
     }
 
     #[test]
