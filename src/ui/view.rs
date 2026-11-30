@@ -12228,7 +12228,7 @@ otepad.exe", "Notepad"),
         let told = |integrated: bool, mem_total: u64| {
             let mut info = info();
             info.gpus[0] = crate::reading::GpuInfo { mem_total, shared_total: 16 * gb, integrated, ..info.gpus[0].clone() };
-            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let blocks = lane(&scene, "gpu:0", Detail::Full).unwrap();
             let meter = blocks.iter().find_map(|block| match block {
                 Block::Meter { label, fraction, value, .. } if label == "VRAM" => Some((*fraction, value.clone())),
