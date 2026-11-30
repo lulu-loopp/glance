@@ -384,8 +384,11 @@ pub const WORKBENCH: [&str; 6] = ["search", "time", "station", "notes", "todo", 
 /// The AI component's modules, in default order: what all its sources spent today, then each source's lane (Claude
 /// Code's, Codex's: ChatGPT's, Qwen Code's), then each provider's whose account is read by the user's key.
 pub const AI: [&str; 11] = ["ai:today", "ai:claude", "ai:codex", "ai:qwen", "ai:deepseek", "ai:kimi", "ai:moonshot", "ai:glm", "ai:minimax", "ai:volcengine", "ai:openrouter"];
-/// Those of them on until chosen otherwise (a provider's lane is turned on as its key is given).
-pub const AI_ON: [&str; 3] = ["ai:today", "ai:claude", "ai:codex"];
+/// Those of them that were on until chosen otherwise before each was turned on only as it is found here (see
+/// `App::follow_ai_found`): kept on in preferences from then (see `ai_as_before`).
+const AI_ON_BEFORE: [&str; 3] = ["ai:today", "ai:claude", "ai:codex"];
+/// The sum of what the AI sources spent today: shown with the first of them found.
+pub const AI_TODAY: &str = "ai:today";
 /// The sources whose own records on this PC tell what they spent, by model and by session.
 const AI_RECORDED: [&str; 6] = ["ai:claude", "ai:codex", "ai:qwen", "ai:kimi", "ai:glm", "ai:minimax"];
 
@@ -472,8 +475,30 @@ pub fn module_on_in(stored: &serde_json::Value, list: &str, id: &str) -> bool {
     let entry = stored[list].as_array().and_then(|modules| modules.iter().find(|entry| entry["id"] == id));
     match entry {
         Some(entry) => entry["on"] == true,
-        None => (list == "workbench" && WORKBENCH.contains(&id)) || (list == "ai" && AI_ON.contains(&id)),
+        None => list == "workbench" && WORKBENCH.contains(&id),
     }
+}
+
+/// The stored preferences `stored` as they were read before the AI sources were each turned on only as they are found
+/// here: where they say nothing of the AI component's lanes, those that were on then said on (see `AI_ON_BEFORE`), that
+/// they stay as they showed.
+pub fn ai_as_before(stored: &serde_json::Value) -> serde_json::Value {
+    if stored["ai"].is_array() {
+        return stored.clone();
+    }
+    let mut kept = if stored.is_object() { stored.clone() } else { serde_json::json!({}) };
+    kept["ai"] = AI.iter().map(|id| serde_json::json!({"id": id, "on": AI_ON_BEFORE.contains(id)})).collect();
+    kept
+}
+
+/// The AI component's lanes found here, of `found` (the sources' lanes whose records or keys are here): those, the sum
+/// of what they spent today with them where there is one.
+pub fn ai_found<'a>(found: &[&'a str]) -> Vec<&'a str> {
+    let mut lanes: Vec<&str> = found.iter().copied().filter(|lane| *lane != AI_TODAY).collect();
+    if !lanes.is_empty() {
+        lanes.insert(0, AI_TODAY);
+    }
+    lanes
 }
 
 /// Whether module `id` shows item `name` in the stored preferences `stored`: as switched there, else as it is
@@ -529,7 +554,7 @@ impl Prefs {
         prefs.music.ground = music_ground(stored);
         fit(&mut prefs.modules, known, |id| !DEFAULT_OFF.contains(&id));
         fit(&mut prefs.workbench, &WORKBENCH.map(String::from), |_| true);
-        fit(&mut prefs.ai, &AI.map(String::from), |id| AI_ON.contains(&id));
+        fit(&mut prefs.ai, &AI.map(String::from), |_| false);
         prefs.carry_over();
         prefs
     }
@@ -701,6 +726,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// Where Glance begins, no AI source is on: each is turned on as it is found here (its records, or its key: see
+    /// `App::follow_ai_found`), the sum of what they spent today with the first of them.
+    #[test]
+    fn no_ai_source_is_on_till_it_is_found() {
+        let begun = Prefs::resolve(&serde_json::Value::Null, &known());
+        assert!(begun.ai.iter().all(|lane| !lane.on), "{:?}", begun.ai);
+        assert!(AI.iter().all(|lane| !module_on_in(&serde_json::Value::Null, "ai", lane)));
+        // (Found: those found, and the sum with them; none found, none.)
+        assert_eq!(ai_found(&["ai:codex", "ai:glm"]), vec![AI_TODAY, "ai:codex", "ai:glm"]);
+        assert!(ai_found(&[]).is_empty());
+        // (Preferences kept before: what showed then shows still, where they did not say; what they said, as said.)
+        for before in [serde_json::Value::Null, serde_json::json!({"modules": [{"id": "cpu", "on": true}]})] {
+            let kept = ai_as_before(&before);
+            assert_eq!(kept["modules"], before["modules"]);
+            let lanes = Prefs::resolve(&kept, &known()).ai;
+            assert_eq!(lanes.iter().filter(|lane| lane.on).map(|lane| lane.id.as_str()).collect::<Vec<_>>(), vec!["ai:today", "ai:claude", "ai:codex"]);
+        }
+        let said = serde_json::json!({"ai": [{"id": "ai:claude", "on": false}]});
+        assert_eq!(ai_as_before(&said), said);
+    }
 
     fn known() -> Vec<String> {
         ["cpu", "gpu:0", "gpu:1", "memory", "network", "disk", "processes"].map(String::from).to_vec()

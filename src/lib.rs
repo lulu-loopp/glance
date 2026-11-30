@@ -291,19 +291,23 @@ impl App {
         });
     }
 
-    /// The lanes of the AI providers whose keys are found now (given in Glance, or in a variable: read as Glance
-    /// starts) for the first time, turned on: once each (see `settings::keys_first_found`). Whether the settings
-    /// changed.
-    pub fn follow_ai_keys(&self) -> bool {
-        let found: Vec<&str> = ui::prefs::AI.iter().copied().filter(|lane| ui::view::ai::provider_of(lane).is_some_and(|provider| provider.fields.iter().all(|field| ai::keys::kept(field.id, field.env) != ai::keys::Kept::None))).collect();
-        let mut kept = self.settings.lock().unwrap().ai_keys_found.clone();
-        let first = settings::keys_first_found(&found, &mut kept);
-        if kept == self.settings.lock().unwrap().ai_keys_found {
+    /// The lanes of the AI sources found here now for the first time, turned on: once each (see
+    /// `settings::first_found`), the sum of what they spent today with the first of them (see `prefs::ai_found`). A
+    /// source is found by its records on this PC (see `ai::recorded_here`), a provider by its key too (given in Glance,
+    /// or in a variable: read as Glance starts). Whether the settings changed.
+    pub fn follow_ai_found(&self) -> bool {
+        let recorded = ai::recorded_here();
+        let keyed = |lane: &str| ui::view::ai::provider_of(lane).is_some_and(|provider| provider.fields.iter().all(|field| ai::keys::kept(field.id, field.env) != ai::keys::Kept::None));
+        let found: Vec<&str> = ui::prefs::AI.iter().copied().filter(|lane| keyed(lane) || recorded.iter().any(|tool| ui::view::ai::module_of(*tool) == Some(*lane))).collect();
+        let found = ui::prefs::ai_found(&found);
+        let mut kept = self.settings.lock().unwrap().ai_found.clone();
+        let first = settings::first_found(&found, &mut kept);
+        if kept == self.settings.lock().unwrap().ai_found {
             return false;
         }
         let known = self.controller.known_modules();
         self.change(|settings| {
-            settings.ai_keys_found = kept;
+            settings.ai_found = kept;
             if !first.is_empty() {
                 let mut prefs = ui::prefs::Prefs::resolve(&settings.view, &known);
                 for entry in prefs.ai.iter_mut().filter(|entry| first.contains(&entry.id)) {
@@ -651,8 +655,8 @@ pub fn run() {
     if new_gpus {
         app().change(|settings| settings.gpu_slots = gpu_slots);
     }
-    // The lanes of AI providers whose keys are found here first, turned on.
-    let _ = app().follow_ai_keys();
+    // The lanes of AI sources found here first, turned on.
+    let _ = app().follow_ai_found();
 
     thread::Builder::new().name("glance: panel".into()).spawn({
         let controller = controller.clone();

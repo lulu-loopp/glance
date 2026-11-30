@@ -340,6 +340,17 @@ pub fn quarter(ms: u64) -> u32 {
     (ms / QUARTER_MS) as u32
 }
 
+/// The tools whose records are on this PC (see `roots`): where any of the places one keeps them is there.
+pub fn recorded_here() -> Vec<Tool> {
+    let mut tools: Vec<Tool> = Vec::new();
+    for (tool, root) in roots() {
+        if !tools.contains(&tool) && root.exists() {
+            tools.push(tool);
+        }
+    }
+    tools
+}
+
 /// Where each tool keeps its records on this PC: Claude Code's transcripts (in each of `CLAUDE_CONFIG_DIR`'s folders
 /// where it is set, else in `.claude` and `.config\claude` in the user's folder), and Codex's sessions (in
 /// `CODEX_HOME`, else `.codex`), its archived ones too, and the index of their names beside them, and those of Kimi

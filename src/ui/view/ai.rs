@@ -2616,6 +2616,17 @@ fn shares(frame: &dyn Canvas, theme: &Theme, (x, y, width): (f32, f32, f32), par
 pub(super) mod tests {
     use super::*;
 
+    /// Preferences with the AI component's lanes `on` on (as where they were found: see `App::follow_ai_found`), the
+    /// rest off.
+    pub(crate) fn found(on: &[&str]) -> serde_json::Value {
+        serde_json::json!({ "ai": on.iter().map(|id| serde_json::json!({ "id": id, "on": true })).collect::<Vec<_>>() })
+    }
+
+    /// Where Claude Code and Codex were found.
+    pub(crate) fn found_here() -> serde_json::Value {
+        found(&["ai:today", "ai:claude", "ai:codex"])
+    }
+
     #[test]
     fn every_source_opens_but_those_folded_by_hand() {
         follow(&[]);
@@ -2894,7 +2905,7 @@ pub(super) mod tests {
         #[test]
         fn the_sessions_card_tells_every_sources_sessions_at_work_first() {
             let mut usage = day();
-            let prefs = Prefs::resolve(&serde_json::Value::Null, &[]).holding(crate::settings::Part::Ai);
+            let prefs = Prefs::resolve(&super::found_here(), &[]).holding(crate::settings::Part::Ai);
             let told = |usage: &crate::ai::Usage| {
                 let blocks = sessions_card(&prefs, Lang::Zh, Some(usage), NOON);
                 let Block::Head { aside, .. } = &blocks[0] else { panic!() };
@@ -2985,7 +2996,7 @@ pub(super) mod tests {
         #[test]
         fn the_dock_shows_each_source_by_its_tightest_window() {
             let usage = day();
-            let dock = dock_of(&Prefs::resolve(&serde_json::Value::Null, &[]).holding(crate::settings::Part::Ai), Lang::Zh, Some(&usage), NOON);
+            let dock = dock_of(&Prefs::resolve(&super::found_here(), &[]).holding(crate::settings::Part::Ai), Lang::Zh, Some(&usage), NOON);
             assert_eq!(dock.today.as_deref(), Some("20 万"));
             let slots: Vec<(Source, Option<f32>, &str, &str)> = dock.slots.iter().map(|slot| (slot.source, slot.used, slot.figure.as_str(), slot.label.as_str())).collect();
             assert_eq!(slots, [(Source::Claude, None, "10 万", "今日"), (Source::Codex, Some(0.95), "95%", "每周")]);
@@ -2995,10 +3006,10 @@ pub(super) mod tests {
             let mut second = usage.sessions.iter().find(|session| NOON.saturating_sub(session.last) < AT_WORK_MS).unwrap().clone();
             second.id = "second".into();
             usage.sessions.push(second);
-            let dock = dock_of(&Prefs::resolve(&serde_json::Value::Null, &[]).holding(crate::settings::Part::Ai), Lang::Zh, Some(&usage), NOON);
+            let dock = dock_of(&Prefs::resolve(&super::found_here(), &[]).holding(crate::settings::Part::Ai), Lang::Zh, Some(&usage), NOON);
             assert_eq!((dock.at_work.as_slice(), dock.working), ([Source::Codex].as_slice(), 2));
             // (Not read yet: each source says so.)
-            let dock = dock_of(&Prefs::resolve(&serde_json::Value::Null, &[]).holding(crate::settings::Part::Ai), Lang::Zh, None, NOON);
+            let dock = dock_of(&Prefs::resolve(&super::found_here(), &[]).holding(crate::settings::Part::Ai), Lang::Zh, None, NOON);
             assert!(dock.slots.len() == 2 && dock.slots.iter().all(|slot| slot.used.is_none() && slot.label == "正在读取"));
         }
 
@@ -3038,7 +3049,7 @@ pub(super) mod tests {
         #[test]
         fn a_source_out_of_date_or_failing_is_marked() {
             use crate::ai::{Failed, Tool};
-            let prefs = Prefs::resolve(&serde_json::Value::Null, &[]).holding(crate::settings::Part::Ai);
+            let prefs = Prefs::resolve(&super::found_here(), &[]).holding(crate::settings::Part::Ai);
             let codex = |usage: &crate::ai::Usage| dock_of(&prefs, Lang::Zh, Some(usage), NOON).slots.into_iter().find(|slot| slot.source == Source::Codex).unwrap();
             let head_flag = |blocks: &[Block]| match &blocks[0] {
                 Block::Ai(AiBlock::Head { flag, .. }) => *flag,
@@ -3141,8 +3152,7 @@ pub(super) mod tests {
         #[test]
         fn the_dock_shows_a_provider_by_its_window_or_balance() {
             let usage = accounts();
-            let on = ["ai:today", "ai:deepseek", "ai:glm", "ai:kimi", "ai:minimax"].map(|id| serde_json::json!({ "id": id, "on": true }));
-            let stored = serde_json::json!({ "ai": on });
+            let stored = super::found(&["ai:today", "ai:claude", "ai:codex", "ai:deepseek", "ai:glm", "ai:kimi", "ai:minimax"]);
             let prefs = Prefs::resolve(&stored, &[]).holding(crate::settings::Part::Ai);
             let dock = dock_of(&prefs, Lang::Zh, Some(&usage), NOON);
             let slots: Vec<(Source, Option<f32>, &str, &str)> = dock.slots.iter().map(|slot| (slot.source, slot.used, slot.figure.as_str(), slot.label.as_str())).collect();
@@ -3193,15 +3203,16 @@ pub(super) mod tests {
         assert_eq!(window_name(0, Lang::En), "Limit");
     }
 
-    /// A provider's lane is off till it is turned on (as its key is given); Claude's and ChatGPT's are on.
+    /// Every source's lane is off till it is turned on (as it is found here, or by hand: see `App::follow_ai_found`).
     #[test]
-    fn a_providers_lane_is_off_till_turned_on() {
+    fn a_sources_lane_is_off_till_turned_on() {
         let prefs = Prefs::resolve(&serde_json::Value::Null, &[]);
-        let on: Vec<&str> = prefs.ai.iter().filter(|entry| entry.on).map(|entry| entry.id.as_str()).collect();
-        assert_eq!(on, ["ai:today", "ai:claude", "ai:codex"]);
+        assert!(prefs.ai.iter().all(|entry| !entry.on));
         assert_eq!(prefs.ai.len(), crate::ui::prefs::AI.len());
         assert!(!crate::ui::prefs::module_on_in(&serde_json::Value::Null, "ai", "ai:deepseek"));
-        assert!(crate::ui::prefs::module_on_in(&serde_json::Value::Null, "ai", "ai:claude"));
+        assert!(!crate::ui::prefs::module_on_in(&serde_json::Value::Null, "ai", "ai:claude"));
+        let found = Prefs::resolve(&found_here(), &[]);
+        assert_eq!(found.ai.iter().filter(|entry| entry.on).map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["ai:today", "ai:claude", "ai:codex"]);
         // (Each source its own bit, its own id.)
         for (at, source) in SOURCES.iter().enumerate() {
             assert_eq!((source.bit(), Source::of(source.id())), (1 << at, Some(*source)));

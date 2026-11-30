@@ -6139,7 +6139,7 @@ impl Ui {
         self.ai_keys = ai_keys_kept();
         crate::ai::keys_changed();
         // (Found now: kept as found, that its lane, turned off later, is not turned on again.)
-        if crate::app().follow_ai_keys() {
+        if crate::app().follow_ai_found() {
             let now = crate::app().settings.lock().unwrap().clone();
             self.take(now);
         }

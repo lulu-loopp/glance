@@ -9674,7 +9674,7 @@ otepad.exe", "Notepad"),
         let seen = Seen::of(history);
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let (usage, now) = (ai::tests::lanes::accounts(), ai::tests::lanes::NOON);
-        let held = Prefs::resolve(&serde_json::Value::Null, &[]).holding(crate::settings::Part::Ai);
+        let held = Prefs::resolve(&ai::tests::found_here(), &[]).holding(crate::settings::Part::Ai);
         let mut blocks: Vec<Block> = ["ai:today", "ai:claude", "ai:codex", "ai:qwen", "ai:deepseek", "ai:glm", "ai:kimi", "ai:minimax"]
             .into_iter()
             .flat_map(|id| [false, true].map(|open| ai::lane_of(id, &prefs, Lang::Zh, Some(&usage), now, Some(open)).unwrap()))
