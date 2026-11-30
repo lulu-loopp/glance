@@ -337,6 +337,8 @@ const TO_UPDATES: u32 = WM_APP + 48;
 const TO_DISK: u32 = WM_APP + 54;
 /// Asked to turn to the devices' page: from the panel's list of the PCs paired.
 const TO_DEVICES: u32 = WM_APP + 55;
+/// Asked to turn to an AI provider's key (which, kept in `AI_KEY_ASKED`): from its lane's line saying it is not set.
+const TO_AI_KEY: u32 = WM_APP + 56;
 const GUIDE_TOLD: u32 = WM_APP + 47;
 /// What the window of a report's thread tells it (see `ask::thread::open`): the user sent what they wrote there,
 /// closed the report or opened it again, or closed the window. Kept as told (`THREAD_SEND`, `THREAD_TURN`,
@@ -430,6 +432,16 @@ pub fn open_at_devices(place: Option<RECT>) {
     open_at(Asked { to: Some(To::Devices), place });
 }
 
+/// The AI provider whose key was asked for (by its lane's id), till the window takes it (see `To::AiKey`).
+static AI_KEY_ASKED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Opens the window (as `open`) at the key of the AI provider whose lane is module `id`, its card opened and its first
+/// key not set being written: from the line of its lane in the panel saying it is not set.
+pub fn open_at_ai_key(id: &str, place: Option<RECT>) {
+    *AI_KEY_ASKED.lock().unwrap() = Some(id.to_string());
+    open_at(Asked { to: Some(To::AiKey), place });
+}
+
 /// What was given to send to devices nearby (from Explorer's Send to), till the window takes it (see `To::Send`).
 static TO_SEND: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
@@ -460,6 +472,8 @@ enum To {
     Disk,
     /// The devices' page (see `open_at_devices`).
     Devices,
+    /// An AI provider's key (see `open_at_ai_key`).
+    AiKey,
 }
 
 impl Asked {
@@ -482,6 +496,7 @@ impl To {
             Some(To::Send) => 6,
             Some(To::Disk) => 7,
             Some(To::Devices) => 8,
+            Some(To::AiKey) => 9,
         }
     }
 
@@ -495,6 +510,7 @@ impl To {
             6 => Some(To::Send),
             7 => Some(To::Disk),
             8 => Some(To::Devices),
+            9 => Some(To::AiKey),
             _ => None,
         }
     }
@@ -513,6 +529,7 @@ fn open_at(asked: Asked) {
             Some(To::Send) => Some(send::TO_SEND_PAGE),
             Some(To::Disk) => Some(TO_DISK),
             Some(To::Devices) => Some(TO_DEVICES),
+            Some(To::AiKey) => Some(TO_AI_KEY),
             None => None,
         };
         if let Some(message) = message {
@@ -1617,6 +1634,10 @@ const KEY_MOST: usize = 512;
 const KEY_FIELD: f32 = 170.0;
 const KEY_TOP: f32 = 16.0;
 const KEY_TALLER: f32 = 24.0;
+/// How much lower a key's words are where the page its keys are made at is offered beside them (see
+/// `offers_key_page`), its button clear of the key's box; and as much more room under them, the button clear of the
+/// row's foot.
+const KEY_PAGE_GAP: f32 = 8.0;
 
 impl Renaming {
     /// Whether what is written is not shown: a key's.
@@ -1791,6 +1812,8 @@ enum Target {
     /// Writes one of an AI provider's keys (see `Row::AiKey`), or takes the one given away.
     AiKey(String, usize),
     AiKeyRemove(String, usize),
+    /// Opens the page of the provider's site (whose lane is module `id`) its keys are made at.
+    AiKeyPage(String),
 }
 
 /// Where each AI provider's key is taken from, by its id (see `ai::keys::kept`).
@@ -2917,6 +2940,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             with_ui(|ui| ui.turn_as_asked(To::Devices));
             LRESULT(0)
         }
+        TO_AI_KEY => {
+            with_ui(|ui| ui.turn_as_asked(To::AiKey));
+            LRESULT(0)
+        }
         // What the disk organizer's threads read and did.
         crate::ui::disk::SHOWN => {
             with_ui(|ui| ui.disk.as_mut().map(crate::ui::disk::Organizer::take_shown));
@@ -3767,6 +3794,22 @@ impl Ui {
             }
             To::Disk => self.turn_to(Page::Disk),
             To::Devices => self.turn_to(Page::Devices),
+            // The provider's card opened, its first key not set (else its first) being written and marked a moment.
+            To::AiKey => {
+                let Some(id) = AI_KEY_ASKED.lock().unwrap().take() else { return };
+                self.turn_to(Page::Ai);
+                // (Where they are now: one may have been given since the page was turned to.)
+                self.ai_keys = ai_keys_kept();
+                self.set_open(&id, true, true);
+                let fields = super::view::ai::provider_of(&id).map_or(0, |provider| provider.fields.len());
+                let field = (0..fields).find(|field| self.ai_key(&id, *field).is_some_and(|(_, kept)| kept == crate::ai::keys::Kept::None)).unwrap_or(0);
+                self.focus = Some(Target::AiKey(id.clone(), field));
+                self.reveal_focus();
+                let mut flash = Transition::settled(1.0);
+                flash.retarget(0.0, FLASH.0, FLASH.1, Instant::now());
+                self.motion.insert(format!("flash:key:{id}"), flash);
+                self.begin_key(id, field);
+            }
         }
     }
 
@@ -3853,7 +3896,7 @@ impl Ui {
                 }
                 // (In its module's card, as its items are.)
                 // (Its box on its name's line, its words across the row under them: see `paint_list`.)
-                Row::AiKey(..) => (0.0, self.words_height(&row) + KEY_TALLER),
+                Row::AiKey(id, field) => (0.0, self.words_height(&row) + KEY_TALLER + if self.offers_key_page(id, *field) { 2.0 * KEY_PAGE_GAP } else { 0.0 }),
                 // Its choices under its name where they do not fit beside it, and under its word where it has one.
                 Row::ModuleChoice(_, field) if Self::in_menu(*field) => (0.0, self.words_height(&row).max(ITEM_ROW)),
                 Row::ModuleChoice(_, field) if self.choice_hint(*field).is_some() => {
@@ -4297,7 +4340,8 @@ impl Ui {
             Row::Addresses => (Cow::Borrowed(addresses_words(self.lang)), width - 2.0 * ROW_SIDE),
             // (Across the row under its name and its box: see `paint_list`.)
             Row::AiKey(id, field) => match self.ai_key_words(id, *field) {
-                Some((_, words)) => (Cow::Owned(words), width - ROW_SIDE - CHEVRON_ROOM - ITEM_INSET),
+                // (Short of the button that offers the page its keys are made at, where it is: see `paint_list`.)
+                Some((_, words)) => (Cow::Owned(words), width - ROW_SIDE - CHEVRON_ROOM - ITEM_INSET - if self.offers_key_page(id, *field) { self.key_page_width() + 12.0 } else { 0.0 }),
                 None => return 0.0,
             },
             // (Its words where a module's item's are, left of its switch: see `paint_list`.)
@@ -6113,6 +6157,18 @@ impl Ui {
         Some((name, words))
     }
 
+    /// Whether the page of the provider's site its keys are made at is offered beside its key `field` (the provider's
+    /// lane module `id`): where that key is not set, and none before it is not (it is offered once).
+    fn offers_key_page(&self, id: &str, field: usize) -> bool {
+        let unset = |field: usize| self.ai_key(id, field).is_some_and(|(_, kept)| kept == crate::ai::keys::Kept::None);
+        unset(field) && !(0..field).any(unset)
+    }
+
+    /// How wide the button offering it is (see `button`).
+    fn key_page_width(&self) -> f32 {
+        self.gfx.measure(pick(self.lang, "获取密钥", "Get a key"), Font::new(Family::Segoe, 14.0, 400.0)) + 2.0 * BUTTON_PAD
+    }
+
     /// One of a provider's keys written in its row (see `Named::Key`): begun empty, the one given never shown.
     fn begin_key(&mut self, id: String, field: usize) {
         self.end_rename(true);
@@ -6589,6 +6645,12 @@ impl Ui {
             }
             Target::AiKey(id, field) => self.begin_key(id, field),
             Target::AiKeyRemove(id, field) => self.keep_key(&id, field, None),
+            Target::AiKeyPage(id) => {
+                if let Some(provider) = super::view::ai::provider_of(&id) {
+                    let page = HSTRING::from(crate::ai::providers::key_page(provider.tool, self.lang == Lang::Zh));
+                    unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), &page, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+                }
+            }
             Target::NetEase(_) => {}
             Target::NetEaseRestart => {
                 if let Some(netease) = self.netease.clone() {
@@ -6841,6 +6903,7 @@ impl Ui {
                 Row::Item(..) | Row::ModuleChoice(..) => vec![],
                 Row::AiKey(id, field) if self.expanded.contains(&id) => match self.ai_key(&id, field).map(|(_, kept)| kept) {
                     Some(crate::ai::keys::Kept::Given) => vec![Target::AiKeyRemove(id.clone(), field), Target::AiKey(id, field)],
+                    Some(crate::ai::keys::Kept::None) if self.offers_key_page(&id, field) => vec![Target::AiKeyPage(id.clone()), Target::AiKey(id, field)],
                     Some(crate::ai::keys::Kept::None | crate::ai::keys::Kept::Env(_)) => vec![Target::AiKey(id, field)],
                     None => vec![],
                 },
@@ -7072,6 +7135,7 @@ impl Ui {
             (Row::Manage(_), Target::Manage) => true,
             (Row::NetEase, Target::NetEase(_) | Target::NetEaseRestart) => true,
             (Row::AiKey(a, i), Target::AiKey(b, j) | Target::AiKeyRemove(b, j)) => a == b && i == j,
+            (Row::AiKey(a, i), Target::AiKeyPage(b)) => a == b && self.offers_key_page(a, *i),
             (Row::Unpair(a), Target::Unpair(b)) | (Row::Device(Known::Phone(a)), Target::OpenPhone(b)) | (Row::Device(Known::Trusted(a)), Target::Untrust(b)) | (Row::Device(Known::Added(a)), Target::DropAdded(b)) | (Row::Found(a), Target::TrustFound(b)) => a == b,
             (Row::Addresses, Target::CopyAddress(_)) => true,
             (Row::PhoneMay(a, s), Target::PhoneMay(b, t)) => a == b && s == t,
@@ -8241,13 +8305,26 @@ impl Ui {
                     let cy = y + KEY_TOP + 14.0;
                     let boxed = Rect { x: left + width - ROW_SIDE - CHEVRON_ROOM - KEY_FIELD, y: cy - 14.0, w: KEY_FIELD, h: 28.0 };
                     let writing = self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Key(id.clone(), field));
+                    // Tinted in the accent a moment, opened at from its lane's line saying it is not set.
+                    let flash = self.motion.get(&format!("flash:key:{id}")).map_or(0.0, |flash| flash.value(now));
+                    if flash > 0.0 {
+                        fill(frame, palette.selection.alpha(0.14 * flash), left + 1.0, y + 1.0, width - 2.0, row_height - 2.0, 6.0);
+                    }
                     let mut name_right = boxed.x - 12.0;
                     if kept == crate::ai::keys::Kept::Given && !writing {
                         name_right = self.button(frame, palette, pick(lang, "移除", "Remove"), boxed.x - 8.0, cy, Target::AiKeyRemove(id.clone(), field), Button::Plain, &hovered) - 12.0;
                     }
                     let words_left = left + ITEM_INSET;
                     text_centred(frame, name, label, palette.text, words_left, cy, name_right - words_left, Align::Start);
-                    frame.text_wrapped(&words, hint, palette.text2, words_left, boxed.y + boxed.h + 6.0, boxed.x + boxed.w - words_left);
+                    // The page its keys are made at offered at the end of its words' line, under its box (offered while
+                    // it is written too: it is where one is to be had), its words short of it.
+                    let mut words_top = boxed.y + boxed.h + 6.0;
+                    let mut words_right = boxed.x + boxed.w;
+                    if self.offers_key_page(&id, field) {
+                        words_top += KEY_PAGE_GAP;
+                        words_right = self.button(frame, palette, pick(lang, "获取密钥", "Get a key"), boxed.x + boxed.w, words_top + 10.0, Target::AiKeyPage(id.clone()), Button::Plain, &hovered) - 12.0;
+                    }
+                    frame.text_wrapped(&words, hint, palette.text2, words_left, words_top, words_right - words_left);
                     if writing {
                         self.paint_rename(frame, palette, label, boxed.x + 8.0, cy, boxed.w - 8.0, now);
                     } else {
@@ -10318,19 +10395,6 @@ mod pictures {
                     if page == Page::Ai {
                         ui.claude_limits = crate::ai::statusline::Standing::In;
                     }
-                    // Two providers' cards opened, their keys as made up: one given, one from a variable, one not set;
-                    // scrolled to the foot.
-                    if name == "ai-keys" {
-                        use crate::ai::keys::Kept;
-                        ui.ai_keys = vec![("deepseek", Kept::Given), ("volcengine-access", Kept::Env("VOLCENGINE_ACCESS_KEY_ID")), ("volcengine-secret", Kept::None)];
-                        for id in ["ai:deepseek", "ai:volcengine"] {
-                            ui.set_open(id, true, true);
-                            if let Some(entry) = ui.prefs.ai.iter_mut().find(|entry| entry.id == id) {
-                                entry.on = true;
-                            }
-                        }
-                        ui.scroll_by(100_000.0);
-                    }
                     // Cards opened whose choices are in lists under buttons (see `in_menu`): the network's ping target,
                     // the web search's engine, the to-do's reminders. (The others folded, as they open at first.)
                     let opened: &[&str] = match name {
@@ -10346,6 +10410,19 @@ mod pictures {
                         if let Some(entry) = ui.prefs.workbench.iter_mut().find(|entry| format!("{WORKBENCH}{}", entry.id) == *id) {
                             entry.on = true;
                         }
+                    }
+                    // Two providers' cards opened, their keys as made up: one given, one from a variable, one not set;
+                    // scrolled to the foot (opened after the others are folded).
+                    if name == "ai-keys" {
+                        use crate::ai::keys::Kept;
+                        ui.ai_keys = vec![("deepseek", Kept::Given), ("volcengine-access", Kept::Env("VOLCENGINE_ACCESS_KEY_ID")), ("volcengine-secret", Kept::None)];
+                        for id in ["ai:deepseek", "ai:volcengine"] {
+                            ui.set_open(id, true, true);
+                            if let Some(entry) = ui.prefs.ai.iter_mut().find(|entry| entry.id == id) {
+                                entry.on = true;
+                            }
+                        }
+                        ui.scroll_by(100_000.0);
                     }
                     if name == "monitor-network" {
                         if let Some((_, y, _)) = ui.layout().into_iter().find(|(row, ..)| matches!(row, Row::Module(id) if id == "network")) {
@@ -10742,6 +10819,50 @@ mod pictures {
         if let Err(failed) = outcome {
             std::panic::resume_unwind(failed);
         }
+    }
+
+    /// Asked for at an AI provider's key (from the line of its lane saying it is not set), the window is at the AI page,
+    /// the provider's card opened, its first key not set being written, marked a moment. A key not set has the page of
+    /// the provider's site its keys are made at offered beside it (beside its first such key alone); one given, taking it
+    /// away. Each provider has that page, in China and abroad.
+    #[test]
+    fn a_providers_key_is_asked_for_where_it_is_set() {
+        use crate::ai::keys::Kept;
+        let _gfx = pretended();
+        let id = "ai:volcengine";
+        with_ui(|ui| {
+            for open in ui.expanded.clone() {
+                ui.set_open(&open, false, true);
+            }
+            ui.turn_to(Page::Look);
+            *AI_KEY_ASKED.lock().unwrap() = Some(id.into());
+            ui.turn_as_asked(To::AiKey);
+            assert_eq!(ui.page, Page::Ai);
+            assert!(ui.expanded.contains(id));
+            let field = (0..2).find(|field| ui.ai_key(id, *field).is_some_and(|(_, kept)| kept == Kept::None)).unwrap_or(0);
+            assert!(ui.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Key(id.into(), field)));
+            assert!(ui.motion.get(&format!("flash:key:{id}")).is_some_and(|flash| flash.value(Instant::now()) > 0.5));
+            ui.end_rename(false);
+            let page = Target::AiKeyPage(id.into());
+            let before = |ui: &Ui, field: usize| {
+                let stops = ui.stops();
+                let at = stops.iter().position(|stop| *stop == Target::AiKey(id.into(), field)).unwrap();
+                (stops[at - 1] == page, stops.iter().filter(|stop| **stop == page).count())
+            };
+            ui.ai_keys = vec![("volcengine-access", Kept::Given), ("volcengine-secret", Kept::None)];
+            assert_eq!(before(ui, 1), (true, 1));
+            ui.ai_keys = vec![("volcengine-access", Kept::None), ("volcengine-secret", Kept::None)];
+            assert_eq!(before(ui, 0), (true, 1));
+            ui.ai_keys = vec![("volcengine-access", Kept::Env("VOLCENGINE_ACCESS_KEY_ID")), ("volcengine-secret", Kept::Given)];
+            assert_eq!(before(ui, 0).1, 0);
+        })
+        .unwrap();
+        for provider in &crate::ai::providers::ALL {
+            for zh in [true, false] {
+                assert!(crate::ai::providers::key_page(provider.tool, zh).starts_with("https://"), "{:?}", provider.tool);
+            }
+        }
+        assert_eq!(crate::ai::providers::key_page(crate::ai::Tool::Kimi, true), "https://www.kimi.com/code/console");
     }
 
     /// What search looks for on the web with is chosen in search's card on the workbench's page, with search on the

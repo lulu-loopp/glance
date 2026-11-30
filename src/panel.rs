@@ -5622,6 +5622,7 @@ impl<'a> Panel<'a> {
                 copy_address(address, self.window.hwnd);
                 self.next_frame = Instant::now();
             }
+            Some(Hit::AiKey(source)) => crate::show_ai_key(source.id(), self.on_screen(Hit::AiKey(source))),
             Some(hit) if crate::station::pressed(hit) => {}
             Some(Hit::Tab(tab)) => {
                 self.tab = tab;

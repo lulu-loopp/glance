@@ -4897,6 +4897,7 @@ impl Widget {
                                     crate::panel::copy_address(address, self.window.hwnd);
                                     self.next_frame = Instant::now();
                                 }
+                                Some(view::Hit::AiKey(source)) => crate::show_ai_key(source.id(), self.box_on_screen(view::Hit::AiKey(source))),
                                 // Its process list sorted by the header clicked, as a panel's is (the sort is one for
                                 // all: kept, every one shows it as it restyles).
                                 Some(view::Hit::Sort(sort)) => {

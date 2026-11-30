@@ -427,6 +427,14 @@ pub(crate) fn show_devices(place: Option<windows::Win32::Foundation::RECT>) {
     ui::settings_window::open_at_devices(place);
 }
 
+/// The settings shown at the key of the AI provider whose lane is module `id`, poured out of `place`: from the line of
+/// its lane saying its key is not set.
+#[cfg(windows)]
+pub(crate) fn show_ai_key(id: &str, place: Option<windows::Win32::Foundation::RECT>) {
+    app().controller.dismiss();
+    ui::settings_window::open_at_ai_key(id, place);
+}
+
 /// The settings shown at the workbench's page (the station's choices are there), poured out of `place`.
 pub(crate) fn show_workbench_settings(place: Option<windows::Win32::Foundation::RECT>) {
     app().controller.dismiss();

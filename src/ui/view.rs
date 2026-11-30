@@ -278,6 +278,10 @@ pub enum Hit {
     PcHome,
     /// One of the network's addresses, a press copying it (see `Address`).
     Address(Address),
+    /// The line of an AI provider's lane saying its key is not set: a press opens the settings where it is set (see
+    /// `settings_window::open_at_ai_key`).
+    #[cfg(windows)]
+    AiKey(ai::Source),
     Pin,
     /// The music shown over the whole of its screen.
     Full,
@@ -5745,8 +5749,9 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 for (i, (label, value, hot)) in rows.iter().enumerate() {
                     let row_y = y + gap + i as f32 * (LINE + FACT_GAP);
                     part(&i.to_string());
-                    // A row a press on does something (copies its value): its hit across it, and under the pointer its
-                    // label in full ink, marked as its skin marks what is pressed, with what a press does after it.
+                    // A row a press on does something (copies its value, or goes where it says, as an AI provider's key
+                    // not set does): its hit across it, and under the pointer its label in full ink, marked as its skin
+                    // marks what is pressed, with what a press does after it.
                     let pressed = presses.iter().find(|(row, ..)| *row == i).map(|(_, hit, _)| *hit);
                     let said = presses.iter().find(|(row, ..)| *row == i).map_or(0.0, |(.., said)| *said as f32 / 255.0);
                     if let Some(hit) = pressed {
@@ -5755,8 +5760,8 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                     let hovered = pressed.is_some_and(|hit| scene.hover == Some(hit));
                     let words = if hovered { theme.text } else { theme.text2 };
                     let name = if hovered && theme.skin == Skin::Fluent { super::theme::accent(theme.dark) } else { words };
-                    if hovered {
-                        pressed_marked(frame, theme, label, left, row_y, Icon::Copy);
+                    if let Some(hit) = pressed.filter(|_| hovered) {
+                        pressed_marked(frame, theme, label, left, row_y, if matches!(hit, Hit::Address(_)) { Icon::Copy } else { Icon::ChevronRight });
                     }
                     // (Copied: its name rises and fades over the first half, the word saying so rises into its place
                     // over the second, each eased in and out, neither over the other; back the same way as it goes.)

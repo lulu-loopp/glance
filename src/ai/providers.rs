@@ -55,6 +55,24 @@ pub const ALL: [Provider; 7] = [
     Provider { tool: Tool::OpenRouter, fields: &[Field { id: "openrouter", env: &["OPENROUTER_API_KEY"] }], read: openrouter },
 ];
 
+/// The page of provider `tool`'s site its keys are made at, as Glance is read in Chinese (`zh`: its site in China)
+/// or not (its site abroad, where it has one).
+pub fn key_page(tool: Tool, zh: bool) -> &'static str {
+    match (tool, zh) {
+        (Tool::DeepSeek, _) => "https://platform.deepseek.com/api_keys",
+        (Tool::Kimi, _) => "https://www.kimi.com/code/console",
+        (Tool::Moonshot, true) => "https://platform.kimi.com/console/api-keys",
+        (Tool::Moonshot, false) => "https://platform.kimi.ai/console/api-keys",
+        (Tool::Glm, true) => "https://bigmodel.cn/apikey/coding-plan-per",
+        (Tool::Glm, false) => "https://z.ai/manage-apikey/apikey-list",
+        (Tool::MiniMax, true) => "https://platform.minimaxi.com/console/plan",
+        (Tool::MiniMax, false) => "https://platform.minimax.io/console/plan",
+        (Tool::Volcengine, _) => "https://console.volcengine.com/iam/keymanage",
+        (Tool::OpenRouter, _) => "https://openrouter.ai/settings/keys",
+        _ => "",
+    }
+}
+
 /// The provider `tool` is, where it is one.
 pub fn of(tool: Tool) -> Option<&'static Provider> {
     ALL.iter().find(|provider| provider.tool == tool)

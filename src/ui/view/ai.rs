@@ -118,6 +118,11 @@ impl Source {
         matches!(self, Source::Glm | Source::Volcengine | Source::Kimi)
     }
 
+    /// Whether its account tells a balance alone, no plan's limits (see `providers`).
+    fn of_a_balance(self) -> bool {
+        matches!(self, Source::DeepSeek | Source::Moonshot)
+    }
+
     /// Whether it is a provider whose account is read by the user's key.
     pub fn keyed(self) -> bool {
         !matches!(self, Source::Claude | Source::Codex | Source::Qwen)
@@ -613,20 +618,24 @@ fn failed_words(failed: crate::ai::Failed, keyed: bool, lang: Lang) -> &'static 
     }
 }
 
-/// Why provider `tool`'s account (its last reading `limit`) is not shown as it stands: its key not set (said only
-/// where its records on this PC tell nothing it spent today: `spent`), refused, the provider not reached, or not read
-/// yet; or, read for a plan (`of_a_plan`), that it holds none (it told no plan's windows).
+/// Why provider `source`'s account (its last reading `limit`) is not shown as it stands: its key not set (what is
+/// shown once it is said, a press there going to where it is set, whatever its records on this PC tell it spent),
+/// refused, the provider not reached, or not read yet; or, read for a plan, that it holds none (it told no plan's
+/// windows).
 #[cfg(windows)]
-fn account_state(tool: crate::ai::Tool, of_a_plan: bool, usage: &crate::ai::Usage, limit: Option<&crate::ai::Limit>, spent: bool, lang: Lang) -> Option<Block> {
+fn account_state(source: Source, usage: &crate::ai::Usage, limit: Option<&crate::ai::Limit>, lang: Lang) -> Option<Block> {
+    let tool = tool_of(source);
     let fact = |what: &str, value: &str, hot: bool| Block::Facts { rows: vec![(what.into(), value.into(), hot)], gap: GAP, presses: Vec::new() };
     if usage.unkeyed.contains(&tool) {
-        return (!spent).then(|| fact(lang.pick("API 密钥", "API key"), lang.pick("未设置", "Not set"), false));
+        let shown = if source.of_a_balance() { lang.pick("填写后显示余额", "Add one to see the balance") } else { lang.pick("填写后显示额度", "Add one to see the limits") };
+        let row = (lang.pick("API 密钥", "API key").into(), shown.into(), false);
+        return Some(Block::Facts { rows: vec![row], gap: GAP, presses: vec![(0, Hit::AiKey(source), 0)] });
     }
     match usage.failed.iter().find(|(of, _)| *of == tool) {
         Some((_, failed)) => Some(fact(lang.pick("状态", "State"), failed_words(*failed, true, lang), true)),
         None => match limit {
             None => Some(fact(lang.pick("状态", "State"), lang.pick("正在读取", "Reading"), false)),
-            Some(limit) if of_a_plan && limit.plan.is_none() && limit.windows.is_empty() => Some(fact(lang.pick("状态", "State"), lang.pick("未订阅", "Not subscribed"), false)),
+            Some(limit) if source.of_a_plan() && limit.plan.is_none() && limit.windows.is_empty() => Some(fact(lang.pick("状态", "State"), lang.pick("未订阅", "Not subscribed"), false)),
             Some(_) => None,
         },
     }
@@ -1032,7 +1041,7 @@ pub(super) fn lane_of(id: &str, prefs: &Prefs, lang: Lang, usage: Option<&crate:
     // A provider's account: why it is not shown as it stands, where it is not. Codex's account, where asking it
     // failed: why, its limits as its logs here last told them.
     if source.keyed() {
-        blocks.extend(account_state(tool, source.of_a_plan(), usage, limit, total.total() > 0, lang));
+        blocks.extend(account_state(source, usage, limit, lang));
     } else if let Some((_, failed)) = usage.failed.iter().find(|(of, _)| *of == tool) {
         let said = match lang {
             Lang::Zh => format!("{}，额度来自本机记录", failed_words(*failed, false, lang)),
@@ -2285,11 +2294,9 @@ pub(super) fn dock_of(prefs: &Prefs, lang: Lang, usage: Option<&crate::ai::Usage
             let failed = usage.failed.iter().find(|(of, _)| *of == tool).map(|(_, failed)| *failed);
             let balance = limit.and_then(|limit| limit.balance.as_ref()).and_then(|balance| Some((balance.amount?, balance.currency.as_str())));
             let none = |label: &str| Slot { flag, faint: false, left: false, source, used: None, figure: "—".into(), label: label.into(), resets: String::new(), windows: Vec::new() };
+            // (A provider whose key is not set shows what its records on this PC tell it spent today: what to do is
+            // said in its card.)
             let spent = spent_by(usage, tool).1.total();
-            // (A provider whose records on this PC tell it spent today shows that where its key is not set.)
-            if source.keyed() && usage.unkeyed.contains(&tool) && spent == 0 {
-                return none(lang.pick("未设置密钥", "No key"));
-            }
             // (What was read before is not shown as it stands now: why, its card says, its red dot here.)
             if failed.is_some() && source.keyed() {
                 return none("");
@@ -3125,29 +3132,35 @@ pub(super) mod tests {
             // (Refused: said so, what was read before under it.)
             let blocks = lane("ai:kimi", Some(&usage));
             assert!(matches!(&blocks[1], Block::Facts { rows, .. } if rows[0] == ("状态".into(), "密钥无效".into(), true)));
+            // (Its key not set: what to do said, a press there going to where it is set.)
             let blocks = lane("ai:minimax", Some(&usage));
-            assert!(matches!(blocks.as_slice(), [_, Block::Facts { rows, .. }] if rows[0].1 == "未设置"));
+            assert!(matches!(blocks.as_slice(), [_, Block::Facts { rows, presses, .. }] if rows[0] == ("API 密钥".into(), "填写后显示额度".into(), false) && presses == &vec![(0, Hit::AiKey(Source::MiniMax), 0)]));
+            let mut balance = accounts();
+            balance.limits.retain(|limit| limit.tool != crate::ai::Tool::DeepSeek);
+            balance.unkeyed.push(crate::ai::Tool::DeepSeek);
+            let blocks = lane("ai:deepseek", Some(&balance));
+            assert!(matches!(blocks.as_slice(), [_, Block::Facts { rows, presses, .. }] if rows[0].1 == "填写后显示余额" && presses == &vec![(0, Hit::AiKey(Source::DeepSeek), 0)]));
             // (Not read yet.)
             let blocks = lane("ai:openrouter", Some(&usage));
             assert!(matches!(blocks.as_slice(), [Block::Ai(AiBlock::Head { device, .. }), Block::Facts { rows, .. }] if device == "API" && rows[0].1 == "正在读取"));
             assert_eq!(money(12.0, "USD"), "$12.00");
             assert_eq!(money_short(1_234.5, "CNY"), "¥1,235");
-            // Kimi Code spent today on this PC, its key not set: what it spent, opening as a recorded source's does, its
-            // key not asked for, and so in the dock.
+            // Kimi Code spent today on this PC, its key not set: what it spent, opening as a recorded source's does, and
+            // its key asked for all the same (its limits are read by it alone); in the dock, what it spent.
             let mut usage = accounts();
             usage.limits.retain(|limit| limit.tool != crate::ai::Tool::Kimi);
             usage.failed.clear();
             usage.unkeyed.push(crate::ai::Tool::Kimi);
             usage.spent_today.push((crate::ai::Tool::Kimi, "kimi-for-coding".into(), spent(1_000, 200, 30_000, 0, 0)));
             let blocks = lane("ai:kimi", Some(&usage));
-            assert!(matches!(blocks.as_slice(), [Block::Ai(AiBlock::Head { opened: Some(false), device, aside, .. })] if device == "Kimi Code" && aside == "3.1 万"));
+            assert!(matches!(blocks.as_slice(), [Block::Ai(AiBlock::Head { opened: Some(false), device, aside, .. }), Block::Facts { rows, presses, .. }] if device == "Kimi Code" && aside == "3.1 万" && rows[0].1 == "填写后显示额度" && presses == &vec![(0, Hit::AiKey(Source::Kimi), 0)]));
             let stored = serde_json::json!({ "ai": [{ "id": "ai:kimi", "on": true }] });
             let dock = dock_of(&Prefs::resolve(&stored, &[]).holding(crate::settings::Part::Ai), Lang::Zh, Some(&usage), NOON);
             assert!(dock.slots.iter().any(|slot| slot.source == Source::Kimi && slot.figure == "3.1 万" && slot.label == "今日"));
         }
 
-        /// The dock: a provider by its tightest window, else by its balance; one whose key is not set, by that; one whose
-        /// key was refused, by "—" and its red dot (why said in its card: see `a_source_out_of_date_or_failing_is_marked`),
+        /// The dock: a provider by its tightest window, else by its balance; one whose key is not set, by what it spent
+        /// today, as a source read only from its records is (what to do said in its card alone); one whose key was refused, by "—" and its red dot (why said in its card: see `a_source_out_of_date_or_failing_is_marked`),
         /// nothing read before shown as it stands now.
         #[test]
         fn the_dock_shows_a_provider_by_its_window_or_balance() {
@@ -3164,7 +3177,7 @@ pub(super) mod tests {
                     (Source::DeepSeek, None, "¥1,235", "余额"),
                     (Source::Glm, Some(0.91), "91%", "每月"),
                     (Source::Kimi, None, "—", ""),
-                    (Source::MiniMax, None, "—", "未设置密钥"),
+                    (Source::MiniMax, None, "0", "今日"),
                 ]
             );
         }
