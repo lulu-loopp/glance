@@ -4,8 +4,8 @@
 //! line it took the place of (another tool's, as claude-hud's), run by the same shell, whose words are shown as they
 //! were; with none, it shows nothing.
 //!
-//! It is put in Claude Code's settings while the AI component's Claude source is switched on, and taken out as it is
-//! switched off (see `follow`): its `statusLine` alone is written there, the rest of the file as it was, and what was
+//! It is put in Claude Code's settings as the user switches the AI component's Claude source on, and taken out as it
+//! is switched off, then only (see `follow`; on by default, the source puts nothing there till it is switched): its `statusLine` alone is written there, the rest of the file as it was, and what was
 //! there before is kept to be put back.
 
 use std::io::{Read, Write};
@@ -344,9 +344,9 @@ pub fn standing() -> Standing {
     }
 }
 
-/// Claude Code's settings brought to the Claude source's switch, `on`: Glance its status line while the source is on,
-/// where Claude Code is on this PC; taken out, the one it took the place of put back, while it is off. How it stands
-/// then, or why its settings could not be written.
+/// Claude Code's settings brought to the Claude source's switch, `on`, as the user switches it: Glance its status
+/// line, where Claude Code is on this PC, switched on; taken out, the one it took the place of put back, switched off.
+/// How it stands then, or why its settings could not be written.
 pub fn follow(on: bool) -> Result<Standing, String> {
     match (on, standing()) {
         (false, _) => take_out()?,

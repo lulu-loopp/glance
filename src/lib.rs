@@ -653,12 +653,6 @@ pub fn run() {
     }
     // The lanes of AI providers whose keys are found here first, turned on.
     let _ = app().follow_ai_keys();
-    // Claude Code's status line as the Claude source is switched (see `ai::statusline::follow`): Claude Code put on
-    // the PC since, or its settings changed.
-    let claude_on = ui::prefs::module_on_in(&app().settings.lock().unwrap().view, "ai", ai::statusline::SOURCE);
-    if let Err(error) = ai::statusline::follow(claude_on) {
-        journal::note(format!("Claude Code's status line: not brought to the Claude source's switch ({error})"));
-    }
 
     thread::Builder::new().name("glance: panel".into()).spawn({
         let controller = controller.clone();
