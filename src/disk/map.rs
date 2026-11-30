@@ -16,6 +16,8 @@ pub const LABEL: f32 = 26.0;
 pub const INSET: f32 = 4.0;
 /// The least a block on the page is either way: about what a pointer hits surely.
 pub const SIDE_LEAST: f32 = 12.0;
+/// The least what goes together is either way to be drawn: less is not seen.
+pub const SEEN_LEAST: f32 = 1.0;
 /// The least a folder's piece is either way to be split into what it holds, and how deep pieces go at most.
 pub const PIECE_LEAST: f32 = 5.0;
 pub const PIECES_DEEPEST: usize = 8;
@@ -181,11 +183,12 @@ pub fn squarify(weights: &[f64], rect: Rect, total: f64) -> Vec<Rect> {
     out
 }
 
-/// What `folder` (a node) holds as it is laid out in `area`: each landing too narrow to draw (less than `side` either
-/// way once `gap` is taken out) goes together with all smaller than it into one item, sorted in by its size, and the
-/// rest is laid out again. Where that one is itself too narrow it is left out, its little area going to the rest: so
-/// none is skipped, leaving a hole beside its neighbours. (What the tree already holds together as too small to draw,
-/// its rest, is in that one from the start.)
+/// What `folder` (a node) holds as it is laid out in `area`: each landing too narrow to draw on its own (less than
+/// `side` either way once `gap` is taken out) goes together with all smaller than it into one item, sorted in by its
+/// size, and the rest is laid out again. That one is drawn however narrow it lands, as a folder's pieces are (what is
+/// seen of a folder from outside is there inside it), and left out only where it would not be seen (less than a DIP
+/// either way), its little area going to the rest: so none is skipped, leaving a hole beside its neighbours. (What the
+/// tree already holds together as too small to draw, its rest, is in that one from the start.)
 pub fn gather(tree: &Tree, folder: usize, area: Rect, gap: f32, side: f32) -> Vec<Item> {
     gather_of(tree, folder, &tree.nodes[folder].children, None, area, gap, side)
 }
@@ -212,8 +215,8 @@ fn gather_of(tree: &Tree, folder: usize, children: &[usize], before: Option<Rank
         }
         let placed = squarify(&weights, area, total);
         // The first of those kept that lands too narrow (where it is among them: they are in the list in their order),
-        // and whether the one together does.
-        let (mut first_narrow, mut many_narrow, mut nodes) = (None, false, 0);
+        // and whether the one together lands too narrow to be seen.
+        let (mut first_narrow, mut many_unseen, mut nodes) = (None, false, 0);
         for (at, item) in placed.iter().zip(&list) {
             let narrow = at.w - gap < side || at.h - gap < side;
             match item {
@@ -223,10 +226,10 @@ fn gather_of(tree: &Tree, folder: usize, children: &[usize], before: Option<Rank
                     }
                     nodes += 1;
                 }
-                Item::Many { .. } => many_narrow |= narrow,
+                Item::Many { .. } => many_unseen |= at.w - gap < SEEN_LEAST || at.h - gap < SEEN_LEAST,
             }
         }
-        if first_narrow.is_none() && !many_narrow {
+        if first_narrow.is_none() && !many_unseen {
             return list;
         }
         match first_narrow {
@@ -435,6 +438,27 @@ mod tests {
         let blocks = lay_out(&tree, 300.0, 200.0);
         let covered: f64 = blocks.iter().map(|block| (block.at.w + GAP_FIRST) as f64 * (block.at.h + GAP_FIRST) as f64).sum();
         assert!((covered - 306.0 * 206.0).abs() < 2.0, "{covered}");
+    }
+
+    /// What goes together lands narrower than a block drawn on its own may (a folder of 0.8 GB beside one of 44 GB):
+    /// it is drawn all the same, as it is seen from outside the folder, not left out.
+    #[test]
+    fn what_goes_together_is_drawn_however_narrow_it_lands() {
+        let tree = tree(&[(44_200, &[]), (800, &[]), (12, &[]), (1, &[])], 0);
+        let (w, h) = (700.0, 330.0);
+        let blocks = lay_out(&tree, w, h);
+        let many = blocks.iter().find(|block| matches!(block.item, Item::Many { .. })).expect("the small ones drawn");
+        let Item::Many { members, .. } = &many.item else { unreachable!() };
+        assert_eq!(members, &[2, 3, 4]);
+        assert!(many.at.w < SIDE_LEAST && many.at.w > 5.0, "{:?}", many.at);
+        // (The large one beside them, not over where they are.)
+        let large = blocks.iter().find(|block| block.item == Item::Node(1)).unwrap();
+        assert!(large.at.x + large.at.w <= many.at.x, "{:?} {:?}", large.at, many.at);
+        // Too narrow to be seen, they are left out, their little area the large one's.
+        let tree = self::tree(&[(1_000_000, &[]), (500, &[]), (1, &[])], 0);
+        let blocks = lay_out(&tree, w, h);
+        assert_eq!(blocks.len(), 1);
+        assert!((blocks[0].at.w - w).abs() < 1e-3, "{:?}", blocks[0].at);
     }
 
     #[test]
