@@ -145,6 +145,15 @@ pub fn addresses() -> Vec<Address> {
     found
 }
 
+/// This PC, as `me` says of it, announced (`announce`: an announcement, which is answered; else an answer): what it
+/// tells of itself over HTTPS too (see `send::mine`), that it can be paired and where else it is reached among it.
+fn announcement(me: &Info, announce: bool) -> Vec<u8> {
+    let mut said = send::mine(me);
+    said["announce"] = json!(announce);
+    said["announcement"] = json!(announce);
+    said.to_string().into_bytes()
+}
+
 impl Discovery {
     /// Joins the group on every network, hears it (a thread), and announces this PC. Where the group's port cannot be
     /// listened on (another program holds it alone), this PC is found only by those it announces itself to.
@@ -201,8 +210,7 @@ impl Discovery {
 
     /// This PC as it announces itself (`announce`: an announcement, which is answered; else an answer).
     fn told(&self, announce: bool) -> Vec<u8> {
-        let me = &self.receiver.me();
-        json!({ "alias": me.alias, "version": super::VERSION, "deviceModel": me.device_model, "deviceType": me.device_type, "fingerprint": me.fingerprint, "port": me.port, "protocol": "https", "download": false, "announce": announce, "announcement": announce, "glance": true }).to_string().into_bytes()
+        announcement(&self.receiver.me(), announce)
     }
 
     /// Sends `what` to the group on every network.
@@ -281,6 +289,17 @@ impl Discovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This PC announces itself as it tells of itself over HTTPS: a Glance PC that can pair, where else it is reached,
+    /// on which port and how (else a PC heard only by its announcement is taken for one that cannot be paired).
+    #[test]
+    fn the_announcement_says_what_this_pc_says_of_itself() {
+        let me = Info { alias: "Study".into(), fingerprint: "AB".into(), port: Some(53320), addresses: vec!["10.0.0.7:53320".parse().unwrap()], ..Info::default() };
+        let heard: Info = serde_json::from_slice(&announcement(&me, true)).unwrap();
+        assert_eq!((heard.pair, heard.glance, heard.port, heard.protocol.as_deref(), heard.addresses.as_slice(), heard.announce), (Some(super::super::pair::VERSION), true, Some(53320), Some("https"), me.addresses.as_slice(), Some(true)));
+        let answer: Info = serde_json::from_slice(&announcement(&me, false)).unwrap();
+        assert_eq!(answer.announce, Some(false));
+    }
 
     /// A network's IPv6 address told to other devices is one of the Internet's (never one of the link alone, nor a
     /// local one), the one meant to last: given by hand or by DHCP, then one made of the card's own address, then the

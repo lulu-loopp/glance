@@ -198,6 +198,13 @@ pub fn run() {
                             });
                         }
                         Asked::Edges(edges) => *WATCHED.lock().unwrap() = edges.checked(),
+                        // (The helper let go of, where it ran for nothing: the switches that run it told as they are.)
+                        Asked::Settle => {
+                            crate::phone::settle();
+                            let _ = tell(&Told::Switched { switch: Switch::Remote, on: crate::phone::on() })
+                                && tell(&Told::Switched { switch: Switch::Nearby, on: crate::phone::nearby_on() })
+                                && tell(&Told::Switched { switch: Switch::NearbySend, on: crate::phone::sending_on() });
+                        }
                         Asked::Activity(on) => HEARING_ACTIVITY.store(on, std::sync::atomic::Ordering::Relaxed),
                     }
                 }

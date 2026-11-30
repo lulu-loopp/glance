@@ -2038,7 +2038,7 @@ static KEPT: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync::
 fn end_pick(asked: bool, panels: &mut [Panel], widgets: &mut crate::widget::Widgets) {
     crate::ui::todo::pick::close(asked);
     for panel in panels.iter_mut() {
-        panel.menu_closed();
+        panel.not_yet_on();
         if panel.is_shown() {
             panel.next_frame = Instant::now();
         }
@@ -2050,7 +2050,7 @@ fn end_pick(asked: bool, panels: &mut [Panel], widgets: &mut crate::widget::Widg
 /// again, the pointer not yet come onto a panel (as a menu's going leaves it).
 fn rename_closed(panels: &mut [Panel], widgets: &mut crate::widget::Widgets) {
     for panel in panels.iter_mut() {
-        panel.menu_closed();
+        panel.not_yet_on();
         if panel.is_shown() {
             panel.next_frame = Instant::now();
         }
@@ -2250,7 +2250,7 @@ impl Controller {
         // have not yet come onto the panel: it stays till the pointer comes and goes again, or a press elsewhere, as
         // opened by its shortcut. (Else gone from under it a moment after its choice, before what was chosen showed.)
         for panel in panels.iter_mut() {
-            panel.menu_closed();
+            panel.not_yet_on();
         }
         // A name written in where it shows, as what was chosen asks (see `ui::naming`): on the window the menu was
         // opened on; where that draws what it names by its picture alone, in a box beside its picture (see
@@ -3592,8 +3592,9 @@ impl<'a> Panel<'a> {
         (new > 0, elsewhere)
     }
 
-    /// Its menu closed (see `Controller::end_menu`): the pointer not yet come onto it.
-    fn menu_closed(&mut self) {
+    /// Its menu closed (see `Controller::end_menu`), or it went from under the pointer (see `place_for`): the pointer
+    /// not yet come onto it.
+    fn not_yet_on(&mut self) {
         if let Phase::Open { entered, outside_since, .. } = &mut self.phase {
             *entered = false;
             *outside_since = None;
@@ -4633,10 +4634,22 @@ impl<'a> Panel<'a> {
         let size = if self.sized_room.is_some() { room } else { crate::ui::music::rests_at(room, &shows) };
         // As a strip, its buttons in a row outside it, as a widget's are (in its corner they lay over its keys).
         let rack = (self.music.layout_at(size, &shows) == crate::ui::music::Layout::Strip).then_some(RACK);
-        let placement = self.placement.as_mut().unwrap();
-        place(placement, self.edge, &self.theme, size, 1.0, rack);
-        self.follow_beside();
+        self.place_for(size, 1.0, rack);
         size
+    }
+
+    /// Placed for a layout `size` DIPs large at `zoom` (see `place`), the page beside it following. Grown smaller or
+    /// moved away from the pointer that was within its reach (another PC's page shown in fewer columns, a lane gone),
+    /// it went from under the pointer, which did not leave it: the pointer is taken as not yet come onto it, as after
+    /// its menu closed (it closes on a press elsewhere, or once the pointer has come onto it and left it).
+    fn place_for(&mut self, size: (f32, f32), zoom: f32, rack: Option<(f32, f32)>) {
+        let placement = self.placement.as_mut().unwrap();
+        let was = placement.reach;
+        place(placement, self.edge, &self.theme, size, zoom, rack);
+        if cursor_position().is_some_and(|cursor| went_from_under(&was, &placement.reach, cursor)) {
+            self.not_yet_on();
+        }
+        self.follow_beside();
     }
 
     /// The page beside it, where one is up from it, kept beside it as it is now: where it is (larger in another skin,
@@ -4747,9 +4760,7 @@ impl<'a> Panel<'a> {
         // The AI component's dock has no bar: its pin and its settings in a row outside it, as the strip of what plays
         // has them (see `DOCK_RACK`).
         let rack = matches!(opening.small(), Some(crate::ui::forms::Small::Dock { .. })).then_some(DOCK_RACK);
-        let placement = self.placement.as_mut().unwrap();
-        place(placement, self.edge, &self.theme, size, zoom, rack);
-        self.follow_beside();
+        self.place_for(size, zoom, rack);
         (lanes, layout)
     }
 
@@ -6000,6 +6011,12 @@ fn union(a: RECT, b: RECT) -> RECT {
 /// readings' panel has).
 const DOCK_RACK: (f32, f32) = (2.0 * crate::ui::buttons::SIZE + crate::ui::buttons::GAP, crate::ui::buttons::SIZE + 2.0 * RACK_INSET);
 
+/// Whether the panel, its reach `was` before and `now` after it was placed anew, went from under the pointer at `cursor`:
+/// within its reach before, outside it now.
+fn went_from_under(was: &RECT, now: &RECT, cursor: POINT) -> bool {
+    contains(was, cursor) && !contains(now, cursor)
+}
+
 /// Positions the panel for a layout `size` DIPs large, in its window (see `Placement::window`); with a row of buttons
 /// `rack` large outside it at its right end (above it, or under it where its screen has no room above), where it has
 /// one.
@@ -6447,6 +6464,19 @@ fn let_go(message: &MSG) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A panel at the right edge grown narrower under the pointer (two columns to one, as another PC's page shows) went
+    /// from under it where the pointer is on the part gone, not where it is still on the panel, nor where it was
+    /// already away (leaving, it closes as it did).
+    #[test]
+    fn a_panel_grown_narrower_went_from_under_the_pointer_on_the_part_gone() {
+        use super::{went_from_under, POINT, RECT};
+        let two = RECT { left: 2300, top: 80, right: 3420, bottom: 1280 };
+        let one = RECT { left: 2860, top: 80, right: 3420, bottom: 1280 };
+        assert!(went_from_under(&two, &one, POINT { x: 2800, y: 1200 }));
+        assert!(!went_from_under(&two, &one, POINT { x: 3000, y: 1200 }));
+        assert!(!went_from_under(&two, &one, POINT { x: 2000, y: 1200 }));
+    }
+
     /// The AI component's rack: its pin unpinned under the pointer (as a press on it leaves it) is drawn tinted, not
     /// lit as pinned (it stayed lit, so that a press seemed not to unpin it), nor as it rests; pinned, lit. The
     /// settings' button alike.

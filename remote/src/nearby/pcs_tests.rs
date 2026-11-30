@@ -37,8 +37,15 @@ fn asked_to_pair(heard: &Heard) -> Option<(String, pair::Asker, String)> {
     })
 }
 
-/// A pairing asked of `both`'s receiver by its sender (as a Glance PC called "Study"), on a thread of its own: how it
-/// goes, state by state, and what it ends with.
+/// Where the sender says it is reached as it pairs (`pairing`): its port, and an address on another network.
+const STUDY_PORT: u16 = 47000;
+
+fn study_elsewhere() -> SocketAddr {
+    SocketAddr::from(([10, 9, 8, 7], STUDY_PORT))
+}
+
+/// A pairing asked of `both`'s receiver by its sender (as a Glance PC called "Study", reached at `STUDY_PORT` and
+/// `study_elsewhere`), on a thread of its own: how it goes, state by state, and what it ends with.
 fn pairing(both: &Both, going: Arc<pair::Going>) -> (mpsc::Receiver<pair::State>, std::thread::JoinHandle<Option<pair::Reached>>) {
     let (said, states) = mpsc::channel();
     // (The sender's own certificate, read again where `both` made it.)
@@ -48,7 +55,8 @@ fn pairing(both: &Both, going: Arc<pair::Going>) -> (mpsc::Receiver<pair::State>
         let tell = |state: pair::State| {
             let _ = said.send(state);
         };
-        pair::pair(&own, "Study", &fingerprint, &[at], &going, &tell)
+        let me = Info { alias: "Study".into(), fingerprint: own.fingerprint.clone(), port: Some(STUDY_PORT), addresses: vec![study_elsewhere()], ..Info::default() };
+        pair::pair(&own, &me, &fingerprint, &[at], &going, &tell)
     });
     (states, pairing)
 }
@@ -64,8 +72,9 @@ fn next_state(states: &mpsc::Receiver<pair::State>) -> pair::State {
 }
 
 /// Paired with both confirming, in either order: the same digits on both sides, each keeping the other (the PC asked
-/// keeps the asker by the certificate it presented, as it calls itself, trusted no longer as a device), and the PC
-/// asked's notice not taken back (it was answered).
+/// keeps the asker by the certificate it presented, as it calls itself, trusted no longer as a device, reached where
+/// it asked from at the port it told, then where else it told, though it never found it nearby), and the PC asked's
+/// notice not taken back (it was answered).
 #[test]
 fn a_pc_is_paired_once_both_confirm_the_same_digits() {
     for allowed_first in [true, false] {
@@ -90,6 +99,7 @@ fn a_pc_is_paired_once_both_confirm_the_same_digits() {
         assert_eq!((at.port(), alias.as_str()), (both.device.port, "Glance PC"));
         let kept = both.kept.lock().unwrap().clone();
         assert_eq!(kept.paired.iter().map(|paired| (paired.fingerprint.clone(), paired.alias.clone(), paired.view_me, paired.files)).collect::<Vec<_>>(), [(both.sender.fingerprint.clone(), "Study".to_string(), true, true)]);
+        assert_eq!(kept.paired[0].addresses, [SocketAddr::from(([127, 0, 0, 1], STUDY_PORT)), study_elsewhere()]);
         assert!(kept.trusted.is_empty());
         assert!(!both.heard.events.lock().unwrap().iter().any(|event| matches!(event, Event::PairUnasked { .. })));
     }
@@ -132,27 +142,30 @@ fn a_pairing_declined_or_cancelled_keeps_nothing() {
     }
 }
 
-/// One pairing at a time is asked of a PC (another meanwhile is busy), none without a certificate presented, and a
-/// step out of its place (confirming before the digits showed, or from another certificate) gives the pairing up.
+/// One pairing at a time is asked of a PC (another meanwhile is busy), none without a certificate presented or without
+/// the port the asker is reached at, and a step out of its place (confirming before the digits showed, or from another
+/// certificate) gives the pairing up.
 #[test]
 fn a_pairing_is_one_at_a_time_and_in_order() {
     let both = both("pair-order", None, Kept::default());
-    assert_eq!(asked_as(&both, "POST", "/pair/begin", br#"{"alias":"x"}"#, false).0, 403);
-    let (status, begun) = asked_as(&both, "POST", "/pair/begin", br#"{"alias":"x"}"#, true);
+    assert_eq!(asked_as(&both, "POST", "/pair/begin", br#"{"alias":"x","port":47000}"#, false).0, 403);
+    // (Not saying where it is reached: not understood.)
+    assert_eq!(asked_as(&both, "POST", "/pair/begin", br#"{"alias":"x"}"#, true).0, 400);
+    let (status, begun) = asked_as(&both, "POST", "/pair/begin", br#"{"alias":"x","port":47000}"#, true);
     assert_eq!(status, 200);
-    assert_eq!(asked_as(&both, "POST", "/pair/begin", br#"{"alias":"y"}"#, true), (409, json!({ "message": "busy" })));
+    assert_eq!(asked_as(&both, "POST", "/pair/begin", br#"{"alias":"y","port":47000}"#, true), (409, json!({ "message": "busy" })));
     let id = begun["id"].as_str().unwrap().to_string();
     // Confirmed before it was revealed: given up, and so not revealed after.
     assert_eq!(asked_as(&both, "POST", "/pair/confirm", json!({ "id": id }).to_string().as_bytes(), true).0, 403);
     assert_eq!(asked_as(&both, "POST", "/pair/reveal", json!({ "id": id, "nonce": "00".repeat(32) }).to_string().as_bytes(), true).0, 403);
     // (Given up, another may begin.)
-    let (status, begun) = asked_as(&both, "POST", "/pair/begin", br#"{"alias":"x"}"#, true);
+    let (status, begun) = asked_as(&both, "POST", "/pair/begin", br#"{"alias":"x","port":47000}"#, true);
     assert_eq!(status, 200);
     let id = begun["id"].as_str().unwrap().to_string();
     // Revealed without the certificate it began with: given up.
     assert_eq!(asked_as(&both, "POST", "/pair/reveal", json!({ "id": id, "nonce": "00".repeat(32) }).to_string().as_bytes(), false).0, 403);
     assert!(asked_to_pair(&both.heard).is_none());
-    assert_eq!(asked_as(&both, "POST", "/pair/begin", br#"{"alias":"x"}"#, true).0, 200);
+    assert_eq!(asked_as(&both, "POST", "/pair/begin", br#"{"alias":"x","port":47000}"#, true).0, 200);
 }
 
 /// The readings are for paired PCs alone: a certificate not paired is told so, one paired that may not view this PC
@@ -162,7 +175,7 @@ fn readings_are_asked_only_by_a_pc_paired_that_may_view() {
     let both = both("pcs-who", None, Kept::default());
     assert_eq!(asked_as(&both, "GET", "/hello", b"", true), (403, json!({ "message": "not paired" })));
     assert_eq!(asked_as(&both, "GET", "/panel", b"", false), (403, json!({ "message": "not paired" })));
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", None);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
     both.kept.lock().unwrap().paired[0].view_me = false;
     let (status, hello) = asked_as(&both, "GET", "/hello", b"", true);
     assert_eq!((status, hello["view"].as_bool(), hello["loads"].is_null(), hello["pair"].as_u64()), (200, Some(false), true, Some(1)));
@@ -185,7 +198,7 @@ fn sample(t: u64) -> Value {
 #[test]
 fn a_pc_viewed_answers_from_what_its_glance_tells() {
     let both = both("pcs-mirror", None, Kept::default());
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", None);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
     // (No Glance to tell its history: not running.)
     assert_eq!(asked_as(&both, "GET", "/panel", b"", true), (503, json!({ "message": "not running" })));
     // Glance, told it is watched, tells its hardware and history.
@@ -272,8 +285,8 @@ fn a_pc_views_another_and_a_removal_reaches_both() {
     let (a, b) = (both("view-a", None, Kept::default()), both("view-b", None, Kept::default()));
     let b_at = SocketAddr::new(b.device.address, b.device.port);
     let a_at = SocketAddr::new(a.device.address, a.device.port);
-    a.kept.lock().unwrap().pair(&b.receiver.own.fingerprint, "Lab", Some(b_at));
-    b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", Some(a_at));
+    a.kept.lock().unwrap().pair(&b.receiver.own.fingerprint, "Lab", &[b_at]);
+    b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", &[a_at]);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let glance = glance_answering(&b, stop.clone());
     let views = pcs::Views::default();
@@ -293,10 +306,15 @@ fn a_pc_views_another_and_a_removal_reaches_both() {
     // Said hello: reached, and may view.
     a.receiver.hello_all();
     assert_eq!(told_that(&a.heard, |event| match event { Event::Hello { pc: of, reached, view, .. } if *of == pc => Some((*reached, *view)), _ => None }), Some((true, true)));
-    // Removed on A: B told, and no longer has A; A keeps nothing to tell.
+    // Removed on A: B told, and no longer has A; A keeps nothing to tell, and its Glance is told its devices as it
+    // removes the PC and again once the removal is told (whether the helper still runs for a PC changed with each:
+    // Glance settles it, see `phone::follow_pcs`).
+    let devices_told = |heard: &Heard| heard.events.lock().unwrap().iter().filter(|event| matches!(event, Event::Devices { .. })).count();
+    let before = devices_told(&a.heard);
     a.receiver.unpair(&pc);
     assert!(a.kept.lock().unwrap().paired.is_empty() && a.kept.lock().unwrap().unpaired.is_empty());
     assert!(b.kept.lock().unwrap().paired.is_empty());
+    assert_eq!(devices_told(&a.heard) - before, 2);
 }
 
 /// A pairing kept on one side alone (the other removed it while it was away, and it was never told) goes once the
@@ -308,7 +326,7 @@ fn a_viewing_stopped_while_asking_tells_nothing_after() {
     let a = both("stopped-a", None, Kept::default());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let pc = "0011223344556677";
-    a.kept.lock().unwrap().pair(pc, "Gone", Some(listener.local_addr().unwrap()));
+    a.kept.lock().unwrap().pair(pc, "Gone", &[listener.local_addr().unwrap()]);
     let views = pcs::Views::default();
     views.view(&a.receiver, &[pc.to_string()]);
     let (held, _) = listener.accept().unwrap();
@@ -330,8 +348,8 @@ fn a_removal_not_yet_told_leaves_a_pairing_made_since() {
     let a_at = SocketAddr::new(a.device.address, a.device.port);
     let pc = b.receiver.own.fingerprint.clone();
     a.kept.lock().unwrap().unpaired.push(Unpaired { fingerprint: pc.clone(), addresses: vec![b_at], at: seconds() });
-    a.kept.lock().unwrap().pair(&pc, "Lab", Some(b_at));
-    b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", Some(a_at));
+    a.kept.lock().unwrap().pair(&pc, "Lab", &[b_at]);
+    b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", &[a_at]);
     a.receiver.hello_all();
     assert!(a.kept.lock().unwrap().unpaired.is_empty());
     assert_eq!((a.kept.lock().unwrap().paired.len(), b.kept.lock().unwrap().paired.len()), (1, 1));
@@ -341,7 +359,7 @@ fn a_removal_not_yet_told_leaves_a_pairing_made_since() {
 fn a_pairing_kept_on_one_side_alone_goes() {
     let (a, b) = (both("alone-a", None, Kept::default()), both("alone-b", None, Kept::default()));
     let b_at = SocketAddr::new(b.device.address, b.device.port);
-    a.kept.lock().unwrap().pair(&b.receiver.own.fingerprint, "Lab", Some(b_at));
+    a.kept.lock().unwrap().pair(&b.receiver.own.fingerprint, "Lab", &[b_at]);
     a.receiver.hello_all();
     assert_eq!(a.kept.lock().unwrap().paired.len(), 1, "paired just now: kept");
     a.kept.lock().unwrap().paired[0].since -= 120;

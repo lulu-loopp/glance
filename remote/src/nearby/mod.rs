@@ -378,9 +378,10 @@ impl Kept {
         self.paired.iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint))
     }
 
-    /// The PC of `fingerprint`, called `alias`, reached at `at` (where it was), paired from now on: trusted no longer
+    /// The PC of `fingerprint`, called `alias`, reached at `at` (the first where it answered, the others where it is
+    /// told to be), paired from now on: trusted no longer
     /// (being paired holds that), paired before, its switches and when it last viewed this PC kept.
-    pub fn pair(&mut self, fingerprint: &str, alias: &str, at: Option<SocketAddr>) {
+    pub fn pair(&mut self, fingerprint: &str, alias: &str, at: &[SocketAddr]) {
         self.trusted.retain(|trusted| !trusted.fingerprint.eq_ignore_ascii_case(fingerprint));
         // (Removed before and not yet told so: told now, the removal would undo this pairing on the other PC.)
         self.unpaired.retain(|unpaired| !unpaired.fingerprint.eq_ignore_ascii_case(fingerprint));
@@ -391,8 +392,8 @@ impl Kept {
         if let Some(added) = added.filter(|added| !added.addresses.is_empty()) {
             paired.reached_at(added.addresses[0], &added.addresses[1..]);
         }
-        if let Some(at) = at {
-            paired.reached_at(at, &[]);
+        if let Some((first, others)) = at.split_first() {
+            paired.reached_at(*first, others);
         }
         self.paired.push(paired);
     }
@@ -821,7 +822,9 @@ impl Receiver {
                 }
                 device.proven = there;
             }
-            let changed = was.is_none_or(|was| was.alias != device.alias || was.address != device.address || was.port != device.port);
+            // (Anything Glance is told of it: what it is called and is, where, whether it can be paired.)
+            let told_of = |device: &Device| serde_json::to_value(device).unwrap_or_default();
+            let changed = was.is_none_or(|was| told_of(was) != told_of(&device));
             devices.insert(fingerprint.clone(), device);
             changed
         };

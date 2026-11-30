@@ -119,6 +119,16 @@ pub fn switch(switch: Switch, on: bool) -> bool {
     SWITCHES.lock().unwrap()[slot(switch)].0.unwrap_or(false)
 }
 
+/// The helper settled as what it runs for is kept now (see `phone::settle`): by the sensors' process, which has the
+/// rights its task and the firewall want, or here. The switches it may have turned off told again.
+pub fn settle() {
+    if !linked() {
+        crate::phone::settle();
+        return;
+    }
+    ask(&Asked::Settle);
+}
+
 /// Asks the sensors' process to download and run the release found newer.
 pub fn install(release: crate::link::ReleaseSent) {
     ask(&Asked::Install(release));

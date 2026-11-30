@@ -66,12 +66,15 @@ fn hashed(bytes: &[u8]) -> Vec<u8> {
 // ---- This PC asked ----
 
 /// The PC asking to pair with this one: the certificate it presented (its fingerprint), what it calls itself, where
-/// it asked from.
+/// it asked from, where it is reached (where it asked from at the port it told, then the addresses it told: kept as
+/// it is paired, for one never found nearby).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Asker {
     pub fingerprint: String,
     pub alias: String,
     pub address: IpAddr,
+    #[serde(skip)]
+    pub at: Vec<SocketAddr>,
 }
 
 /// A pairing asked of this PC, as it goes: its number, who asks, this PC's nonce, when it began, when its digits
@@ -130,9 +133,9 @@ impl Pairings {
     }
 
     /// `begin`, from the PC that presented the certificate of `fingerprint` (none presented: refused), called `alias`,
-    /// at `address`: held (one at a time, one over given up first), its number and the commitment to this PC's nonce
+    /// reached at `at`, asking from `address`: held (one at a time, one over given up first), its number and the commitment to this PC's nonce
     /// answered, with this PC's name (`me`).
-    pub fn begin(&self, fingerprint: Option<&str>, alias: &str, address: IpAddr, me: &str, told: &dyn Told) -> Result<Value, Refused> {
+    pub fn begin(&self, fingerprint: Option<&str>, alias: &str, at: Vec<SocketAddr>, address: IpAddr, me: &str, told: &dyn Told) -> Result<Value, Refused> {
         let fingerprint = fingerprint.ok_or((403, "no certificate presented"))?;
         let mut asked = self.asked.lock().unwrap();
         if asked.as_ref().is_some_and(Asked::over) {
@@ -141,7 +144,7 @@ impl Pairings {
         if asked.is_some() {
             return Err((409, "busy"));
         }
-        let going = Asked { id: super::random(16), from: Asker { fingerprint: fingerprint.to_ascii_uppercase(), alias: super::shown_name(alias), address }, nonce: nonce(), began: Instant::now(), shown: None, allowed: None, confirmed: false };
+        let going = Asked { id: super::random(16), from: Asker { fingerprint: fingerprint.to_ascii_uppercase(), alias: super::shown_name(alias), address, at }, nonce: nonce(), began: Instant::now(), shown: None, allowed: None, confirmed: false };
         let answer = json!({ "id": going.id, "commit": hex(&hashed(&going.nonce)), "alias": me });
         crate::journal::note(format!("nearby: {} ({address}) asks to pair", going.from.alias));
         *asked = Some(going);
@@ -276,10 +279,11 @@ impl Going {
 /// The PC paired: where it was reached, and what it calls itself.
 pub type Reached = (SocketAddr, String);
 
-/// Pairs with the PC of `fingerprint` as this PC (`own`, called `alias`), reached at the first of `at` that answers:
+/// Pairs with the PC of `fingerprint` as this PC (`own`, as `me` tells of itself: its name, its port and addresses),
+/// reached at the first of `at` that answers:
 /// how it goes told by `tell` (the digits for the user to confirm, see `Going`). Paired, where it was reached and
 /// what it calls itself (to be kept as paired: told `Paired` once it is, by the caller).
-pub fn pair(own: &tls::Own, alias: &str, fingerprint: &str, at: &[SocketAddr], going: &Going, tell: &dyn Fn(State)) -> Option<Reached> {
+pub fn pair(own: &tls::Own, me: &super::Info, fingerprint: &str, at: &[SocketAddr], going: &Going, tell: &dyn Fn(State)) -> Option<Reached> {
     tell(State::Reaching);
     let ask = |there: SocketAddr, path: &str, body: Value, quiet: Duration| send::ask_pinned(own, there, fingerprint, "POST", &format!("{API}/pair/{path}"), body.to_string().as_bytes(), quiet, 1 << 16);
     let read = |answer: &[u8]| serde_json::from_slice::<Value>(answer).ok();
@@ -288,7 +292,7 @@ pub fn pair(own: &tls::Own, alias: &str, fingerprint: &str, at: &[SocketAddr], g
         None
     };
     // Begun at the first address that answers.
-    let Some((there, (status, answer))) = at.iter().find_map(|there| ask(*there, "begin", json!({ "alias": alias }), STEP).ok().map(|answer| (*there, answer))) else { return failed("not reached") };
+    let Some((there, (status, answer))) = at.iter().find_map(|there| ask(*there, "begin", json!({ "alias": me.alias, "port": me.port, "addresses": me.addresses }), STEP).ok().map(|answer| (*there, answer))) else { return failed("not reached") };
     match status {
         200 => {}
         409 => {

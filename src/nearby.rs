@@ -693,7 +693,10 @@ fn heard(told: Told) {
             });
             crate::station::run::ask(crate::station::run::Ask::Arrivals(Some(session)));
         }
-        Told::Devices { devices, added } => change(|shown| (shown.devices, shown.added) = (devices, added)),
+        Told::Devices { devices, added } => {
+            change(|shown| (shown.devices, shown.added) = (devices, added));
+            crate::phone::follow_pcs();
+        }
         Told::Me { port, addresses } => change(|shown| shown.me = Some(Me { port, addresses })),
         Told::Added { job, outcome } => change(|shown| {
             // (Given up meanwhile: not shown.)

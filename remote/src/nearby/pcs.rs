@@ -208,7 +208,14 @@ impl Receiver {
         let told = &*self.told;
         let json = || serde_json::from_slice::<Value>(body).map_err(|_| (400, "not understood"));
         match (method, path) {
-            ("POST", "/pair/begin") => self.pairings.begin(verified, said(&json()?, "alias"), from, &self.me().alias, told).map(|answer| Some((200, answer.to_string()))),
+            ("POST", "/pair/begin") => {
+                let body = json()?;
+                // (Where the asker is reached: where it asks from, at the port it tells, then where else it tells.)
+                let port = body.get("port").and_then(Value::as_u64).and_then(|port| u16::try_from(port).ok()).filter(|port| *port != 0).ok_or((400, "not understood"))?;
+                let elsewhere: Vec<SocketAddr> = body.get("addresses").and_then(|addresses| serde_json::from_value(addresses.clone()).ok()).unwrap_or_default();
+                let at = std::iter::once(SocketAddr::new(from, port)).chain(elsewhere).collect();
+                self.pairings.begin(verified, said(&body, "alias"), at, from, &self.me().alias, told).map(|answer| Some((200, answer.to_string())))
+            }
             ("POST", "/pair/reveal") => {
                 let body = json()?;
                 self.pairings.reveal(verified, said(&body, "id"), said(&body, "nonce"), &self.own.fingerprint, told).map(|answer| Some((200, answer.to_string())))
@@ -216,9 +223,11 @@ impl Receiver {
             ("POST", "/pair/confirm") => {
                 let allowed = self.pairings.confirm(verified, said(&json()?, "id"), told)?;
                 if let Some(asker) = &allowed {
-                    // (Where it is reached: as it is found nearby, its port its own; its addresses come with its hellos.)
-                    let at = self.devices_now().into_iter().find(|device| device.fingerprint.eq_ignore_ascii_case(&asker.fingerprint)).map(|device| SocketAddr::new(device.address, device.port));
-                    (self.keep)(&|kept| kept.pair(&asker.fingerprint, &asker.alias, at));
+                    // (Where it is reached: where it is found nearby, then where it asked from and told it is. Its hellos
+                    // tell where it is since.)
+                    let found = self.devices_now().into_iter().find(|device| device.fingerprint.eq_ignore_ascii_case(&asker.fingerprint)).map(|device| SocketAddr::new(device.address, device.port));
+                    let at: Vec<SocketAddr> = found.into_iter().chain(asker.at.iter().copied()).collect();
+                    (self.keep)(&|kept| kept.pair(&asker.fingerprint, &asker.alias, &at));
                     crate::journal::note(format!("nearby: paired with {} ({})", asker.alias, asker.address));
                     self.tell_devices();
                 }
@@ -357,13 +366,18 @@ impl Receiver {
     }
 
     /// The PCs removed here told so, each at the first of its addresses that answers: let go of once it is (answered
-    /// at all), or once it was removed `TOLD_FOR` ago.
+    /// at all), or once it was removed `TOLD_FOR` ago, Glance told (what the helper runs for changed: see `pcs::kept_in`).
     fn tell_unpaired(&self) {
+        let mut let_go = false;
         for gone in (self.kept)().unpaired {
             let told = super::seconds().saturating_sub(gone.at) > TOLD_FOR || gone.addresses.iter().any(|at| send::ask_pinned(&self.own, *at, &gone.fingerprint, "POST", &format!("{API}/pair/forget"), b"{}", QUIET, 1 << 16).is_ok());
             if told {
                 (self.keep)(&|kept| kept.unpaired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(&gone.fingerprint)));
+                let_go = true;
             }
+        }
+        if let_go {
+            self.tell_devices();
         }
     }
 

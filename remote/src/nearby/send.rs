@@ -197,8 +197,9 @@ pub fn ask_pinned(own: &tls::Own, at: SocketAddr, fingerprint: &str, method: &st
     asked_whole(stream, method, path, &http::host_of(at.ip()), body, most)
 }
 
-/// This PC as it tells of itself to another (with its port and protocol, which an answer leaves out).
-fn mine(me: &Info) -> Value {
+/// This PC as it tells of itself to another (with its port and protocol, which an answer leaves out), as it registers,
+/// offers files, and announces itself (see `discover::announcement`).
+pub(super) fn mine(me: &Info) -> Value {
     json!({ "alias": me.alias, "version": super::VERSION, "deviceModel": me.device_model, "deviceType": me.device_type, "fingerprint": me.fingerprint, "port": me.port, "protocol": "https", "download": false, "glance": true, "addresses": me.addresses, "pair": super::pair::VERSION })
 }
 

@@ -499,10 +499,43 @@ fn pcs_kept() -> bool {
     crate::pcs::kept_in(config.as_ref())
 }
 
-/// The helper run, and the firewall opened, as what it runs for is kept now (after a PC was paired or removed, say):
-/// nothing it runs for changed by it.
+/// The helper settled as what it runs for is kept now (a PC paired, removed here or by it, or its removal told it): the
+/// firewall opened for it as that needs (see `opened`), and the helper let go of where it runs for nothing. It is not
+/// started anew (it takes nothing new: its PCs are its own to keep), nor started where it does not run (a PC is paired
+/// while it runs). Needs the rights the helper's task and the firewall want: see `source::settle`.
 pub fn settle() {
-    set(None, None, None);
+    let Some(helper) = helper() else { return };
+    if !elevation::remote_enabled(&helper) {
+        return;
+    }
+    let (remote, nearby, send) = kept_flags();
+    let pcs = pcs_kept();
+    let (phones, devices) = opened(remote, nearby, send, pcs);
+    open_firewall(&helper, phones, devices);
+    if !(remote || nearby || send || pcs) {
+        elevation::set_remote(&helper, false);
+        // (Ended while it kept the screens dark its own way, it has not put them back: it is asked to now.)
+        let _ = asked(&helper, &["restore"]);
+    }
+}
+
+/// Whether the helper ran for PCs (see `pcs_kept`) when the helper last told its devices: none, not told yet.
+static PCS_SEEN: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// The helper told its devices (as it pairs a PC, removes one, is told one removed it, or tells one its removal): where
+/// whether it runs for PCs is not as last seen (first seen, or changed), it is settled (see `settle`), by the sensors'
+/// rights.
+pub fn follow_pcs() {
+    let now = pcs_kept();
+    let was = PCS_SEEN.lock().unwrap().replace(now);
+    if settles(was, now) {
+        std::thread::spawn(crate::source::settle);
+    }
+}
+
+/// Whether the helper is settled, it having run for PCs as `was` (none: not seen yet) and running for them as `now`.
+fn settles(was: Option<bool>, now: bool) -> bool {
+    was != Some(now)
 }
 
 /// Turns the remote on or off (see `set`): whether it is on then.
@@ -747,6 +780,16 @@ mod tests {
     fn a_pc_paired_alone_keeps_the_nearby_ports_open() {
         assert_eq!(opened(false, false, false, true), (false, true));
         assert_eq!(opened(true, false, false, true), (true, true));
+    }
+
+    /// The helper is settled as Glance first hears its devices (what it runs for may have changed while Glance was
+    /// away), and after as whether it runs for PCs changes (the last PC removed, its removal told, a first PC paired),
+    /// not as it tells its devices otherwise.
+    #[test]
+    fn the_helper_is_settled_as_what_it_runs_for_pcs_changes() {
+        assert!(settles(None, false) && settles(None, true));
+        assert!(settles(Some(true), false) && settles(Some(false), true));
+        assert!(!settles(Some(true), true) && !settles(Some(false), false));
     }
 
     #[test]

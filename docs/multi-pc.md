@@ -78,8 +78,9 @@ Only the monitor part switches. The workbench, music, AI and the other parts sta
 
 ## Pairing protocol
 
-Both PCs run the helper's nearby transfer (it runs while receiving or sending is on, or while any PC is paired or
-still to be told it was removed). B is known to A as a device found nearby or added by its address, with B's
+Both PCs run the helper's nearby transfer (it runs while receiving or sending is on, while any PC is paired or
+still to be told it was removed, and while the devices page shows, as it does while the nearby page shows: so two PCs
+with nothing else on pair with the devices page open on both). B is known to A as a device found nearby or added by its address, with B's
 certificate fingerprint as B announced it (over HTTPS, every connection to B is pinned to it).
 
 Each helper says it can pair in what it says of itself (`Info.pair: 1`, the protocol's version, beside `glance`).
@@ -88,8 +89,10 @@ Older Glance PCs say nothing and are trusted, not paired.
 The order is Bluetooth's numeric comparison: the PC asked commits to its nonce first.
 
 1. **begin.** A, presenting its own certificate, asks B `POST /api/glance/v1/pair/begin` with `{"alias": A's
-   name}`. B requires a certificate presented, and knows A by it from then on (A's fingerprint is the one it
-   presented, never one it says). B holds one pairing at a time (another is answered 409 `busy`) and gives it up
+   name, "port": A's nearby port, "addresses": [where else A is reached]}`. B requires a certificate presented and
+   the port (else 400), and knows A by the certificate from then on (A's fingerprint is the one it presented, never
+   one it says). Allowed, B keeps A reached where it found A nearby, then where A asked from at that port, then the
+   addresses A told: B need never have found A nearby (no multicast across a NAT or between networks). B holds one pairing at a time (another is answered 409 `busy`) and gives it up
    90 s after begin. B draws nB, 32 random bytes, and answers `{"id": random, "commit": hex(SHA-256(nB)), "alias":
    B's name}`.
 2. **reveal.** A draws nA, 32 random bytes, and asks `POST /pair/reveal` with `{"id", "nonce": hex(nA)}`. B answers

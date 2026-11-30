@@ -2787,6 +2787,17 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
 
 /// Runs `act` on the window's state, unless it is already in use further up
 /// this thread's stack (a message sent while handling another).
+/// How many devices send files that are taken without asking: the phones and PCs paired whose files are, and the
+/// devices trusted that are no paired phone's nor PC's.
+fn trusted_count(phones: &[crate::phone::Phone], nearby: Option<&crate::phone::Nearby>) -> usize {
+    let phones = phones.iter().filter(|phone| phone.files).count();
+    let Some(nearby) = nearby else { return phones };
+    let pcs = nearby.paired.iter().filter(|pc| pc.files).count();
+    let paired = |fingerprint: &str| nearby.paired.iter().any(|pc| pc.fingerprint.eq_ignore_ascii_case(fingerprint));
+    let others = nearby.trusted.iter().filter(|trusted| trusted.phone.is_none() && !paired(&trusted.fingerprint)).count();
+    phones + pcs + others
+}
+
 fn with_ui<R>(act: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     UI.with(|cell| cell.try_borrow_mut().ok().and_then(|mut ui| ui.as_mut().map(act)))
 }
@@ -4531,8 +4542,8 @@ impl Ui {
                 let (count, title, detail) = match managed {
                     Managed::Phones => (self.phones.len(), (("已配对 ", " 部手机"), ("", " paired phones")), String::new()),
                     Managed::Trusted => {
-                        let count = self.phones.iter().filter(|phone| phone.files).count() + self.known().iter().filter(|known| matches!(known, Known::Trusted(_))).count();
-                        (count, (("已信任 ", " 台设备"), ("", " trusted devices")), p("已配对的手机自动信任", "Paired phones are trusted"))
+                        let count = trusted_count(&self.phones, self.nearby.as_ref());
+                        (count, (("已信任 ", " 台设备"), ("", " trusted devices")), p("已配对的手机和电脑自动信任", "Paired phones and PCs are trusted"))
                     }
                 };
                 let ((zh_before, zh_after), (en_before, en_after)) = title;
@@ -4618,8 +4629,8 @@ impl Ui {
                 // (A Glance PC that can be paired is paired, not trusted.)
                 if device.pairs {
                     let detail = match lang {
-                        Lang::Zh => format!("Glance 电脑 · {what}。配对后，两台电脑可以互相查看读数和文件，它发来的文件直接接收"),
-                        Lang::En => format!("Glance PC · {what}. Once paired, the two PCs can view each other's readings and files, and its files are accepted automatically"),
+                        Lang::Zh => format!("Glance 电脑 · {what}。配对后，两台电脑可以互相查看读数、搜索文件和查看磁盘，它发来的文件直接接收"),
+                        Lang::En => format!("Glance PC · {what}. Once paired, the two PCs can view each other's readings, files and drives, and its files are accepted automatically"),
                     };
                     return Some((name, detail, vec![(p("配对", "Pair"), Target::PairWith(fingerprint.clone()), Button::Plain)]));
                 }
@@ -6663,10 +6674,8 @@ You can disconnect here at any time, and the original status line command will b
                     if let Some(nearby) = self.nearby.as_mut() {
                         nearby.paired.retain(|pc| pc.fingerprint != fingerprint);
                     }
-                    std::thread::spawn(move || {
-                        crate::pcs::unpair(&fingerprint);
-                        crate::phone::settle();
-                    });
+                    // (The helper, telling its devices as it removes it, has it settled: see `phone::follow_pcs`.)
+                    std::thread::spawn(move || crate::pcs::unpair(&fingerprint));
                 }
             }
             Target::PairWith(fingerprint) => self.begin_pairing(fingerprint),
@@ -7580,6 +7589,9 @@ You can disconnect here at any time, and the original status line command will b
                 crate::nearby::announce();
                 self.announced_at = Some(now);
             }
+            // (The helper run to find them, and to be found, while the page shows, where it runs for nothing that does
+            // (no receiving, no PC paired): a PC is paired from here, both PCs running it, see `nearby::want_to_send`.)
+            crate::nearby::want_to_send();
             self.next_frame = self.next_frame.min(now + Duration::from_millis(500));
         } else {
             self.announced_at = None;
@@ -11430,6 +11442,18 @@ mod tests {
     }
 
     use super::*;
+
+    /// The devices counted trusted are those whose files are taken without asking: phones and PCs paired (each
+    /// while its switch is on) as well as the devices trusted, a paired one counted once.
+    #[test]
+    fn the_devices_trusted_count_paired_pcs_as_phones() {
+        let phone = |files| crate::phone::Phone { id: "p".into(), name: "Pixel".into(), control: true, files, web: false };
+        let pc = |fingerprint: &str, files| crate::pcs::Paired { fingerprint: fingerprint.into(), files, ..Default::default() };
+        let trusted = |fingerprint: &str, phone: Option<&str>| crate::phone::Trusted { fingerprint: fingerprint.into(), alias: String::new(), kind: None, since: 0, phone: phone.map(Into::into), glance: false };
+        let nearby = crate::phone::Nearby { paired: vec![pc("AA", true), pc("BB", false)], trusted: vec![trusted("aa", None), trusted("CC", None), trusted("DD", Some("p"))], ..Default::default() };
+        assert_eq!(trusted_count(&[phone(true), phone(false)], Some(&nearby)), 3);
+        assert_eq!(trusted_count(&[phone(true)], None), 1);
+    }
 
     /// The board's sensors not read, it is said why: on a laptop, that its maker's controller keeps them (as most
     /// do), not that they failed to be read. Read, or on a desktop, as before.

@@ -112,6 +112,8 @@ pub enum Asked {
     Report,
     /// A switch turned on or off.
     Switch { switch: Switch, on: bool },
+    /// The helper settled as what it runs for is kept now (see `phone::settle`).
+    Settle,
     /// The release found newer, downloaded and installed.
     Install(ReleaseSent),
     /// Which edges open the panel to a push, and how hard (as the settings have them; told again as they change).

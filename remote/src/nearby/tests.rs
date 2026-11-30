@@ -628,6 +628,19 @@ fn a_device_added_is_reached_at_another_address_once_one_no_longer_answers() {
     assert!(this.receiver.devices_now().iter().any(|device| device.fingerprint == fingerprint));
 }
 
+/// What Glance shows of a device found changes as anything it is told of it does (here, a Glance PC heard first as
+/// one that cannot pair, then as one that can: 配对 in place of 信任), not as it is only heard again.
+#[test]
+fn a_device_found_is_told_again_as_what_it_says_changes() {
+    let this = both("told-again", None, Kept { on: true, ..Kept::default() });
+    let devices_told = || this.heard.events.lock().unwrap().iter().filter_map(|event| match event { Event::Devices { devices, .. } => devices.iter().find(|device| device.fingerprint == "AB").map(|device| device.pairs), _ => None }).collect::<Vec<_>>();
+    let said = Info { alias: "Study".into(), fingerprint: "AB".into(), port: Some(53320), protocol: Some("https".into()), glance: true, ..Info::default() };
+    this.receiver.heard(&said, IpAddr::from([10, 0, 0, 7]), None);
+    this.receiver.heard(&said, IpAddr::from([10, 0, 0, 7]), None);
+    this.receiver.heard(&Info { pair: Some(pair::VERSION), ..said }, IpAddr::from([10, 0, 0, 7]), Some("AB"));
+    assert_eq!(devices_told(), [false, true]);
+}
+
 /// A device that only says it is one added (no certificate presented, as an older LocalSend registers) changes
 /// nothing kept of it: anyone on the network could say so.
 #[test]
