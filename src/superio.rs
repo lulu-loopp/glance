@@ -71,9 +71,10 @@ const EC_FANS: u16 = 16;
 /// Bit 7: monitoring running.
 const EC_CONFIG: u16 = 0x180;
 const EC_CUSTOMER: u16 = 0x602;
-/// The boards' makers whose firmware Linux trusts this way of reading
-/// with: Intel, MiTAC, MSI's four, AMD, ASRock's seven.
-const EC_CUSTOMERS: [u16; 14] = [0x805, 0xA0E, 0x201, 0x200, 0x207, 0x20D, 0x162B, 0xE2C, 0xE1B, 0x1631, 0x163E, 0x1621, 0x1633, 0x163D];
+/// The boards' makers whose firmware reads this way: those Linux trusts
+/// (Intel, MiTAC, MSI's four, AMD, ASRock's seven), and MSI's 0x209 (its
+/// Z890 boards, an MPG Z890I EDGE TI WIFI read here as the others are).
+const EC_CUSTOMERS: [u16; 15] = [0x805, 0xA0E, 0x201, 0x200, 0x207, 0x209, 0x20D, 0x162B, 0xE2C, 0xE1B, 0x1631, 0x163E, 0x1621, 0x1633, 0x163D];
 
 /// What a monitoring channel's source is, as Glance names inputs: the CPU
 /// as the board sees it (AMD's TSI, Intel's PECI, the PCH's view of it),
@@ -869,6 +870,14 @@ mod tests {
         // The NCT6687D is read through its embedded controller instead.
         assert!(super::NUVOTON_EC_IDS.contains(&(0xD592 & 0xFFF0)));
         assert_eq!(super::nuvoton_layout(0xD592), None);
+    }
+
+    /// MSI's firmware on its Z890 boards (0x209, an MPG Z890I EDGE TI WIFI's) is read as its others are.
+    #[test]
+    fn reads_msis_z890_firmware() {
+        for customer in [0x200, 0x201, 0x207, 0x209, 0x20D] {
+            assert!(super::EC_CUSTOMERS.contains(&customer), "{customer:#X}");
+        }
     }
 
     #[test]
