@@ -1044,7 +1044,7 @@ impl Finder {
         let (room, scale) = (self.room, self.scale);
         let px = |dips: f32| (dips * scale).round() as i32;
         let button = RECT { left: self.rect.left + px(room + r.x), top: self.rect.top + px(room + r.y), right: self.rect.left + px(room + r.x + r.w), bottom: self.rect.top + px(room + r.y + r.h) };
-        if let Some(menu) = Menu::open_picker(items, Look::of(self.skin, self.dark), button, false) {
+        if let Some(menu) = Menu::open_picker(items, Look::of(self.skin, self.dark), button, None, false) {
             self.menu = Some((menu, MenuOf::Sort));
             self.draw();
         }
@@ -1071,7 +1071,7 @@ impl Finder {
         let (room, scale) = (self.room, self.scale);
         let px = |dips: f32| (dips * scale).round() as i32;
         let button = RECT { left: self.rect.left + px(room + r.x), top: self.rect.top + px(room + r.y), right: self.rect.left + px(room + r.x + r.w), bottom: self.rect.top + px(room + r.y + r.h) };
-        if let Some(menu) = Menu::open_picker(items, Look::of(self.skin, self.dark), button, false) {
+        if let Some(menu) = Menu::open_picker(items, Look::of(self.skin, self.dark), button, None, false) {
             self.menu = Some((menu, MenuOf::Scope(scopes)));
             self.draw();
         }

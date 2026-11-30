@@ -273,6 +273,8 @@ const TEXT_LEFT_UNMARKED: f32 = 14.0;
 /// (see `Sheet::ticks_left`).
 const TICK_ROOM: f32 = 22.0;
 const MIN_WIDTH: f32 = 200.0;
+/// A list to pick from's room after its widest words (see `Sheet::to_pick`).
+const PICK_RIGHT: f32 = 24.0;
 /// The shadow under the sheet: how blurred (the Gaussian's deviation) and how far down it falls.
 const SHADOW_BLUR: f32 = 12.0;
 const SHADOW_DROP: f32 = 6.0;
@@ -366,12 +368,13 @@ impl Menu {
     /// (`LIST_ROWS` for a long one: the hour all-day to-dos are told at), the rest turned through, the one picked in
     /// the middle. (Ticked at the right of a menu as wide as its words, a list looked unlike the disk view's and
     /// Windows'. Shown all, as tall as its screen, a long one reached far past its button.)
-    pub fn open_picker(items: Vec<Item<'static>>, look: Look, button: RECT, with_the_panel: bool) -> Option<Menu> {
+    pub fn open_picker(items: Vec<Item<'static>>, look: Look, button: RECT, words_at: Option<i32>, with_the_panel: bool) -> Option<Menu> {
         let most = (items.len() > LIST_ROWS).then_some(LIST_ROWS);
-        let menu = Menu::made(items, look, POINT { x: button.left, y: button.bottom }, Window::activating(), with_the_panel, most, Some(button.right - button.left), |(_, h), margin, scale, work| {
+        let menu = Menu::made(items, look, POINT { x: button.left, y: button.bottom }, Window::activating(), with_the_panel, most, Some((button, words_at)), |sheet, (_, h), margin, scale, work| {
             let gap = (PICKER_GAP * scale).round() as i32;
-            let left = button.left - margin;
-            let top = if button.bottom + gap + h - 2 * margin > work.bottom { button.top - gap - h + margin } else { button.bottom + gap - margin };
+            let (left, top) = sheet.placed(&button, words_at, margin, scale, gap);
+            // (Under it, turned above it where it would leave its screen.)
+            let top = if words_at.is_none() && top + h - 2 * margin > work.bottom { button.top - gap - h + margin } else { top };
             (left, top)
         })?;
         Menu::brought_forward(menu)
@@ -380,7 +383,7 @@ impl Menu {
     /// As `open_at`, no more than `most` of its choices shown at once, where it is given.
     fn open_showing(items: Vec<Item<'static>>, look: Look, at: POINT, above: bool, with_the_panel: bool, most: Option<usize>) -> Option<Menu> {
         // At the pointer, turned back where it would leave its screen.
-        let menu = Menu::made(items, look, at, Window::activating(), with_the_panel, most, None, |(w, h), margin, _, work| {
+        let menu = Menu::made(items, look, at, Window::activating(), with_the_panel, most, None, |_, (w, h), margin, _, work| {
             let mut left = at.x - margin;
             if left + w - margin > work.right {
                 left = at.x - w + margin;
@@ -414,7 +417,7 @@ impl Menu {
     /// room round its sheet for its shadow (physical px), the scale it is drawn at and the work area of the screen
     /// `at` is on (its top left corner, kept on that screen), and shown, not yet in front. None where it could not be.
     #[allow(clippy::too_many_arguments)]
-    fn made(items: Vec<Item<'static>>, look: Look, at: POINT, window: windows::core::Result<Window>, with_the_panel: bool, most: Option<usize>, picker: Option<i32>, place: impl FnOnce((i32, i32), i32, f32, RECT) -> (i32, i32)) -> Option<Menu> {
+    fn made(items: Vec<Item<'static>>, look: Look, at: POINT, window: windows::core::Result<Window>, with_the_panel: bool, most: Option<usize>, picker: Option<(RECT, Option<i32>)>, place: impl FnOnce(&Sheet, (i32, i32), i32, f32, RECT) -> (i32, i32)) -> Option<Menu> {
         let contact = crate::mouse::monitor_at(at)?;
         // (On the device for its screen: see `gfx::on_screen`.)
         let gfx = gfx::for_area(contact.monitor).ok()?;
@@ -431,10 +434,9 @@ impl Menu {
         };
         let scale = look.px(contact.scale);
         let mut sheet = Sheet::new(&gfx, &items, look);
-        // (A list to pick from: at least as wide as the button it opens from, `picker` physical px.)
-        if let Some(button) = picker {
-            sheet.picks = true;
-            sheet.width = sheet.width.max(button as f32 / scale);
+        // (A list to pick from, from its button: see `Sheet::to_pick`.)
+        if let Some((button, words_at)) = picker {
+            sheet.to_pick(&button, words_at, scale);
         }
         let room = surface.room(look);
         let work = contact.work;
@@ -448,7 +450,7 @@ impl Menu {
         }
         let (w, h) = (((sheet.width + 2.0 * room) * scale) as i32, ((sheet.shown + 2.0 * room) * scale) as i32);
         let margin = (room * scale) as i32;
-        let (left, top) = place((w, h), margin, scale, work);
+        let (left, top) = place(&sheet, (w, h), margin, scale, work);
         let left = left.clamp(work.left - margin, (work.right - w + margin).max(work.left - margin));
         let top = top.clamp(work.top - margin, (work.bottom - h + margin).max(work.top - margin));
         let rect = RECT { left, top, right: left + w, bottom: top + h };
@@ -642,7 +644,7 @@ impl Menu {
         let Some(row) = row.filter(|row| !self.items[*row].more.is_empty() && self.items[*row].open()) else { return };
         let Some(beside) = self.row_on_screen(row) else { return };
         let (inset, over) = ((INSET * self.scale).round() as i32, (SUB_OVER * self.scale).round() as i32);
-        let sub = Menu::made(self.items[row].more.clone(), self.look, POINT { x: beside.right, y: beside.top }, Window::new(), self.with_the_panel, None, None, |(w, _), margin, _, work| {
+        let sub = Menu::made(self.items[row].more.clone(), self.look, POINT { x: beside.right, y: beside.top }, Window::new(), self.with_the_panel, None, None, |_, (w, _), margin, _, work| {
             // Beside the menu's sheet, its first choice level with the one it is opened from: on its right, or its
             // left where the right would leave the screen.
             let right = beside.right - over - margin;
@@ -811,6 +813,10 @@ pub struct Sheet {
     /// What is chosen ticked at its left, before each choice's mark and words, as Apple's menus tick it: on glass (its
     /// look is Apple's), where one of its choices is chosen. Else a menu of actions alone keeps no room for it.
     ticks_left: bool,
+    /// How wide its widest words are (a choice's, or what is said under one).
+    widest: f32,
+    /// Which of its rows are chosen.
+    picked: Vec<bool>,
 }
 
 impl Sheet {
@@ -832,7 +838,8 @@ impl Sheet {
             .collect();
         let bottoms: Vec<f32> = tops.iter().zip(items).map(|(top, item)| top + item.tall()).collect();
         let height = bottoms.last().copied().unwrap_or(INSET) + INSET;
-        Sheet { width, height, text_left, tops, bottoms, shown: height, scroll: 0.0, picks: false, ticks_left }
+        let picked = items.iter().map(|item| item.checked).collect();
+        Sheet { width, height, text_left, tops, bottoms, shown: height, scroll: 0.0, picks: false, ticks_left, widest, picked }
     }
 
     /// No more than `most` of its rows shown at once (as many as there are, where there are no more), the next row's
@@ -841,6 +848,38 @@ impl Sheet {
         if let Some(top) = self.tops.get(most) {
             self.shown = self.shown.min(top + INSET);
         }
+    }
+
+    /// Made a list to pick one value from, opened from `button` (physical px), its words `words_at` from its left where
+    /// it says its value (see `placed`).
+    /// As wide as its words want (not a menu's least), reaching the button's right edge from where it starts.
+    fn to_pick(&mut self, button: &RECT, words_at: Option<i32>, scale: f32) {
+        self.picks = true;
+        // (Opened over the button, it starts as far left of it as its words are further in than the button's.)
+        let before = words_at.map_or(0.0, |words_at| self.text_left - words_at as f32 / scale);
+        self.width = (self.text_left + self.widest + PICK_RIGHT).max((button.right - button.left) as f32 / scale + before);
+    }
+
+    /// Where its window's corner goes (physical px, `margin` the room round its sheet), a list to pick from opened from
+    /// `button`: over a button saying its value, its words `words_at` from the button's left, as Windows' drop-down
+    /// lists open (and Apple's): its words where the button's are, the one picked (as it is turned) where the button
+    /// is, from where its screen moves it. Else, and where none is picked, under it, `gap` below it, from its left.
+    fn placed(&self, button: &RECT, words_at: Option<i32>, margin: i32, scale: f32, gap: i32) -> (i32, i32) {
+        let px = |dips: f32| (dips * scale).round() as i32;
+        let Some(words_at) = words_at else { return (button.left - margin, button.bottom + gap - margin) };
+        let left = button.left + words_at - margin - px(self.text_left);
+        let picked = (0..self.tops.len()).find(|&row| self.picked.get(row).copied().unwrap_or(false));
+        let top = match picked {
+            Some(row) => (button.top + button.bottom) / 2 - margin - px((self.tops[row] + self.bottoms[row]) / 2.0 - self.scroll),
+            None => button.bottom + gap - margin,
+        };
+        (left, top)
+    }
+
+    /// How wide each choice's words may be: in a menu short of the room for a tick or an arrow at its right, in a list
+    /// to pick from (none there) up to half its room after its widest words.
+    fn words_room(&self) -> f32 {
+        self.width - self.text_left - if self.picks { PICK_RIGHT / 2.0 } else { 36.0 }
     }
 
     /// Where each choice's mark stands (its middle): past the room for a tick at its left, where it keeps one.
@@ -941,11 +980,11 @@ impl Sheet {
             // (Its words above the middle where more is said under them.)
             let words = if item.detail.is_some() { middle - 8.0 } else { middle };
             let (ink_top, ink_bottom) = frame.ink(&item.label, look.font());
-            frame.text(&item.label, look.font(), seen(colours.text), self.text_left, words - (ink_top + ink_bottom) / 2.0, width - self.text_left - 36.0, Align::Start);
+            frame.text(&item.label, look.font(), seen(colours.text), self.text_left, words - (ink_top + ink_bottom) / 2.0, self.words_room(), Align::Start);
             if let Some(detail) = item.detail.as_deref() {
                 let font = look.detail_font();
                 let (ink_top, ink_bottom) = frame.ink(detail, font);
-                frame.text(detail, font, seen(colours.icon), self.text_left, middle + 9.0 - (ink_top + ink_bottom) / 2.0, width - self.text_left - 36.0, Align::Start);
+                frame.text(detail, font, seen(colours.icon), self.text_left, middle + 9.0 - (ink_top + ink_bottom) / 2.0, self.words_room(), Align::Start);
             }
             // (On chart paper on its plate: see `paint_rows`.)
             if item.checked && self.ticks_left {
@@ -1068,6 +1107,44 @@ impl Colours {
 #[cfg(test)]
 mod sized {
     use super::*;
+
+    /// A list to pick from opened from a button that says its value opens over it, as Windows' drop-down lists (and
+    /// Apple's) open: its words where the button's are, the one picked where the button is. It is as wide as its words
+    /// want and reaches the button's right edge, no wider (it was at least 200 DIPs from the button's left, past the
+    /// button and its card, the owner, 11-30, comparing it with Windows'). One opened from what is not such a button
+    /// opens under it, from its left. In every look.
+    #[test]
+    fn a_list_to_pick_from_opens_over_its_button() {
+        use super::super::theme::Skin;
+        let _device = gfx::held().unwrap();
+        let gfx = gfx::Gfx::new().expect("graphics");
+        let (scale, margin) = (1.5_f32, 30);
+        let button = RECT { left: 1000, top: 500, right: 1000 + (70.0 * scale) as i32, bottom: 548 };
+        let words_at = (16.0 * scale) as i32;
+        for skin in [Some(Skin::Glass), Some(Skin::Fluent), Some(Skin::Paper), None] {
+            let look = Look { skin, dark: false, frost: 1.0, zoom: 1.0 };
+            let items = [Item::new("自动", None, false, false), Item::new("网易云音乐", None, true, false), Item::new("Microsoft Edge", None, false, false)];
+            let mut sheet = Sheet::new(&gfx, &items, look);
+            sheet.to_pick(&button, Some(words_at), scale);
+            let (left, top) = sheet.placed(&button, Some(words_at), margin, scale, 4);
+            let words = left + margin + (sheet.text_left * scale).round() as i32;
+            assert!((words - (button.left + words_at)).abs() <= 1, "{skin:?}: its words at {words}, the button's at {}", button.left + words_at);
+            let picked = top as f32 + margin as f32 + ((sheet.tops[1] + sheet.bottoms[1]) / 2.0 - sheet.scroll) * scale;
+            assert!((picked - (button.top + button.bottom) as f32 / 2.0).abs() <= 1.0, "{skin:?}: the one picked at {picked}");
+            let right = left + margin + (sheet.width * scale).round() as i32;
+            assert!(right >= button.right - 1, "{skin:?}: its right edge {right}, the button's {}", button.right);
+            let wants = sheet.text_left + gfx.measure("Microsoft Edge", look.font()) + PICK_RIGHT;
+            assert!(sheet.width <= wants.max((button.right - left - margin) as f32 / scale) + 0.5, "{skin:?}: {} wide", sheet.width);
+            // (Its words whole: a list to pick from keeps no room for a tick or an arrow at its right. "提前 30 分钟" was
+            // cut short.)
+            assert!(sheet.words_room() >= sheet.widest, "{skin:?}: {} for words {} wide", sheet.words_room(), sheet.widest);
+            // (From what is not such a button: under it, from its left.)
+            let mut sheet = Sheet::new(&gfx, &items, look);
+            sheet.to_pick(&button, None, scale);
+            assert_eq!(sheet.placed(&button, None, margin, scale, 4), (button.left - margin, button.bottom + 4 - margin), "{skin:?}");
+            assert!(sheet.width * scale >= (button.right - button.left) as f32 - 0.5, "{skin:?}");
+        }
+    }
 
     /// What is on a sheet drawn alone (chart paper's) is placed from the sheet's corner, not from its window's: an AI
     /// card's words came out as far up and left of their sheet as the room round it for its shadow is wide.

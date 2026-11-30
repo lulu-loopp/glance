@@ -5858,7 +5858,7 @@ impl<'a> Panel<'a> {
             choices.push(Some(paired.fingerprint.clone()));
         }
         items.push(Item::new(lang.pick("管理设备", "Manage devices"), Some(Mark::Icon(Icon::Settings)), false, true));
-        let open = crate::ui::menu::Menu::open_picker(items, self.menu_look(), self.on_screen(Hit::PcName)?, true)?;
+        let open = crate::ui::menu::Menu::open_picker(items, self.menu_look(), self.on_screen(Hit::PcName)?, None, true)?;
         Some((open, MenuFor::Pcs(choices)))
     }
 }

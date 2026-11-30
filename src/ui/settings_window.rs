@@ -1348,6 +1348,8 @@ impl Button {
 
 /// How much wider a button that opens a menu is than its words make it: its chevron and the room before it (DIPs).
 const MENU_CHEVRON: f32 = 22.0;
+/// A button's room before and after its words (see `Ui::button`).
+const BUTTON_PAD: f32 = 16.0;
 
 /// Nearby transfer's helper asked on a thread of its own: what to tell it, in turn, and what it says to each.
 type NearbyLink = (std::sync::mpsc::Sender<Vec<String>>, std::sync::mpsc::Receiver<Option<crate::phone::Nearby>>);
@@ -3982,7 +3984,7 @@ impl Ui {
             super::menu::Item::new(pick(lang, "选择文件夹…", "Choose a folder…"), Some(super::menu::Mark::Icon(Icon::Folder)), folder, false),
         ];
         let look = super::menu::Look { skin: None, dark: self.dark, frost: 1.0, zoom: 1.0 };
-        self.menu = super::menu::Menu::open_picker(items, look, self.on_screen(rect), false);
+        self.menu = super::menu::Menu::open_picker(items, look, self.on_screen(rect), Some(self.button_words_at()), false);
         self.menu_of = MenuOf::KeptIn;
     }
 
@@ -4007,8 +4009,13 @@ impl Ui {
         }
         let Some(rect) = self.targets.iter().find(|(_, target)| *target == Target::ChoiceMenu(field)).map(|(rect, _)| *rect) else { return };
         let look = super::menu::Look { skin: None, dark: self.dark, frost: 1.0, zoom: 1.0 };
-        self.menu = super::menu::Menu::open_picker(self.choice_menu(field), look, self.on_screen(rect), false);
+        self.menu = super::menu::Menu::open_picker(self.choice_menu(field), look, self.on_screen(rect), Some(self.button_words_at()), false);
         self.menu_of = MenuOf::Choice(field);
+    }
+
+    /// Where a button's words begin from its left (physical px): its list opens with its own there (see `button`).
+    fn button_words_at(&self) -> i32 {
+        (BUTTON_PAD * self.scale).round() as i32
     }
 
     /// Where `rect` (the window's DIPs) is on the screen (physical px).
@@ -8475,7 +8482,7 @@ You can disconnect here at any time, and the original status line command will b
     fn button(&mut self, frame: &Frame, palette: &Palette, text: &str, right: f32, cy: f32, target: Target, kind: Button, hovered: &Option<Target>) -> f32 {
         let font = Font::new(Family::Segoe, 14.0, 400.0);
         let chevron = if kind.menu() { MENU_CHEVRON } else { 0.0 };
-        let w = frame.gfx.measure(text, font) + 32.0 + chevron;
+        let w = frame.gfx.measure(text, font) + 2.0 * BUTTON_PAD + chevron;
         let rect = Rect { x: right - w, y: cy - 16.0, w, h: 32.0 };
         let hover = !kind.quiet() && hovered.as_ref() == Some(&target);
         let ink = match kind {
@@ -8491,7 +8498,7 @@ You can disconnect here at any time, and the original status line command will b
                 if kind.quiet() { palette.text2 } else { palette.text }
             }
         };
-        text_centred(frame, text, font, ink, rect.x + 16.0, cy, w - 32.0 - chevron + 1.0, Align::Start);
+        text_centred(frame, text, font, ink, rect.x + BUTTON_PAD, cy, w - 2.0 * BUTTON_PAD - chevron + 1.0, Align::Start);
         if kind.menu() {
             frame.icon(Icon::ChevronDown, Point { x: rect.x + rect.w - 16.0 - 6.0, y: cy }, 14.0, if kind.quiet() { palette.text2.alpha(0.5) } else { palette.text2 });
         }
