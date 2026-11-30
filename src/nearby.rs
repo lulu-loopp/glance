@@ -251,6 +251,9 @@ enum Told {
     /// What plays on a PC viewed and how loud, where it changed, and a control of it answered (see `pcs::playback`).
     Playing { pc: String, playing: serde_json::Value },
     Controlled { job: u64, pc: String, playing: Option<serde_json::Value> },
+    /// A paired PC's sound as a sound ask or set answered, or why it did not (see `pcs::sound`).
+    SoundRead { job: u64, pc: String, answer: serde_json::Value },
+    SoundUnread { job: u64, pc: String, why: crate::pcs::disk::Unread },
 }
 
 /// A device's sending the user is asked about.
@@ -778,6 +781,8 @@ fn heard(told: Told) {
         Told::DiskUnread { job, why } => crate::pcs::disk::answered(job, Err(why)),
         Told::Playing { pc, playing } => crate::pcs::playback::told(&pc, playing),
         Told::Controlled { job, pc, playing } => crate::pcs::playback::controlled(job, &pc, playing),
+        Told::SoundRead { job, pc, answer } => crate::pcs::sound::answered(job, &pc, Ok(answer)),
+        Told::SoundUnread { job, pc, why } => crate::pcs::sound::answered(job, &pc, Err(why)),
     }
 }
 

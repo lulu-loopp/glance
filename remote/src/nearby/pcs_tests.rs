@@ -774,25 +774,25 @@ fn a_disk_ask_of_a_paired_pc_tells_its_answer_or_why_not() {
     let (a, b) = paired_pair("seek-disk");
     let answer = json!({ "drives": [], "state": "drives" });
     *b.heard.reply.lock().unwrap() = Some(Ok(answer.clone()));
-    let disks = Arc::new(seek::Disks::default());
+    let disks = Arc::new(seek::Asks::default());
     let pc = b.receiver.own.fingerprint.clone();
-    disks.ask(&a.receiver, 1, pc.clone(), json!({ "root": null }));
+    disks.ask(&a.receiver, seek::Newest::Disk, 1, pc.clone(), json!({ "root": null }));
     let read = |job: u64| told_that(&a.heard, |event| match event { Event::DiskRead { job: told, answer, .. } if *told == job => Some(answer.clone()), _ => None });
     assert_eq!(read(1), Some(answer.clone()));
     let unread = |job: u64| told_that(&a.heard, |event| match event { Event::DiskUnread { job: told, why, .. } if *told == job => Some(why.clone()), _ => None });
     *b.heard.reply.lock().unwrap() = Some(Ok(json!({ "refused": "too large" })));
-    disks.ask(&a.receiver, 2, pc.clone(), json!({ "root": null }));
+    disks.ask(&a.receiver, seek::Newest::Disk, 2, pc.clone(), json!({ "root": null }));
     assert_eq!(unread(2).as_deref(), Some("too_large"));
-    disks.ask(&a.receiver, 3, "EF".repeat(32), json!({ "root": null }));
+    disks.ask(&a.receiver, seek::Newest::Disk, 3, "EF".repeat(32), json!({ "root": null }));
     assert_eq!(unread(3).as_deref(), Some("not_reached"));
     // A newer ask breaks off the one going: asked of that PC at once (not after the older is answered), the older
     // told nothing.
     *b.heard.reply.lock().unwrap() = Some(Ok(answer.clone()));
     *b.heard.replies_in.lock().unwrap() = Duration::from_millis(1500);
     let before = b.heard.questions.lock().unwrap().len();
-    disks.ask(&a.receiver, 4, pc.clone(), json!({ "root": null }));
+    disks.ask(&a.receiver, seek::Newest::Disk, 4, pc.clone(), json!({ "root": null }));
     std::thread::sleep(Duration::from_millis(300));
-    disks.ask(&a.receiver, 5, pc.clone(), json!({ "root": null }));
+    disks.ask(&a.receiver, seek::Newest::Disk, 5, pc.clone(), json!({ "root": null }));
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(b.heard.questions.lock().unwrap().len(), before + 2, "the newer asked while the older waits");
     assert_eq!(read(5), Some(answer));
@@ -1045,4 +1045,107 @@ fn a_control_heard_is_not_asked_again_at_another_address() {
     assert_eq!(stub.done.lock().unwrap().len(), 1);
     asked(false);
     assert_eq!(stub.done.lock().unwrap().len(), 3);
+}
+
+/// A paired PC's sound ask is Glance's to answer, asked as it was understood (the pictures the PC asking has, else
+/// 400), and says whether that PC may set it. A PC not let view this one is refused, Glance not asked.
+#[test]
+fn a_sound_ask_is_answered_by_glance_and_says_whether_it_may_be_set() {
+    let both = both("pcs-sound", None, Kept::default());
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    let answer = json!({ "outputs": [], "current": null, "apps": [], "read": true, "peaks": {}, "pictures": {} });
+    *both.heard.reply.lock().unwrap() = Some(Ok(answer.clone()));
+    let ask = |body: &Value| asked_as(&both, "POST", "/sound", body.to_string().as_bytes(), true);
+    let mut told = answer.clone();
+    told["control"] = json!(true);
+    assert_eq!(ask(&json!({ "pictured": ["chrome.exe", "system"] })), (200, told.clone()));
+    assert_eq!(both.heard.questions.lock().unwrap()[0], json!({ "sound": { "pictured": ["chrome.exe", "system"] } }));
+    for wrong in [json!({}), json!({ "pictured": "a" }), json!({ "pictured": [1] }), json!({ "pictured": vec!["a"; 257] }), json!({ "pictured": ["x".repeat(1025)] }), json!({ "pictured": [], "more": 1 })] {
+        assert_eq!(ask(&wrong).0, 400, "{wrong}");
+    }
+    assert_eq!(ask(&json!({ "pictured": vec!["a"; 256] })).0, 200);
+    both.kept.lock().unwrap().paired[0].control_me = false;
+    told["control"] = json!(false);
+    assert_eq!(ask(&json!({ "pictured": [] })), (200, told));
+    both.kept.lock().unwrap().paired[0].view_me = false;
+    let asked = both.heard.questions.lock().unwrap().len();
+    assert_eq!(ask(&json!({ "pictured": [] })), (403, json!({ "message": "not allowed" })));
+    assert_eq!(both.heard.questions.lock().unwrap().len(), asked);
+}
+
+/// A paired PC's sound set is Glance's to do, as it was understood (the output to play on, or one program's level or
+/// mute, else 400), and only where that PC may control this one: else refused, Glance not asked.
+#[test]
+fn a_sound_set_is_done_only_where_this_pc_may_control_it() {
+    let both = both("pcs-sound-set", None, Kept::default());
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    *both.heard.reply.lock().unwrap() = Some(Ok(json!({ "outputs": [], "apps": [], "read": true })));
+    let set = |body: &Value| asked_as(&both, "POST", "/sound/set", body.to_string().as_bytes(), true);
+    for (right, question) in [
+        (json!({ "app": "chrome.exe", "level": 30 }), json!({ "app": "chrome.exe", "level": 30 })),
+        (json!({ "app": "system", "muted": true }), json!({ "app": "system", "muted": true })),
+        (json!({ "output": "{0.0.0.00000000}.{abc}" }), json!({ "output": "{0.0.0.00000000}.{abc}" })),
+    ] {
+        let (status, answer) = set(&right);
+        assert_eq!((status, answer["control"].clone()), (200, json!(true)), "{right}");
+        assert_eq!(both.heard.questions.lock().unwrap().last().unwrap(), &json!({ "sound_set": question }));
+    }
+    for wrong in [
+        json!({ "app": "chrome.exe" }),
+        json!({ "app": "chrome.exe", "level": 101 }),
+        json!({ "app": "chrome.exe", "level": -1 }),
+        json!({ "app": "chrome.exe", "level": 1, "muted": true }),
+        json!({ "app": "", "muted": true }),
+        json!({ "app": "x".repeat(1025), "muted": true }),
+        json!({ "output": 1 }),
+        json!({ "output": "a", "app": "b" }),
+        json!({ "volume": 3 }),
+    ] {
+        assert_eq!(set(&wrong).0, 400, "{wrong}");
+    }
+    let asked = both.heard.questions.lock().unwrap().len();
+    both.kept.lock().unwrap().paired[0].control_me = false;
+    assert_eq!(set(&json!({ "app": "chrome.exe", "level": 30 })), (403, json!({ "message": "not allowed" })));
+    assert_eq!(both.heard.questions.lock().unwrap().len(), asked);
+}
+
+/// Sound asks of a paired PC tell its answer or why not, as disk asks do. Its sound sets go one at a time in turn: one
+/// waiting replaced by a newer of the same program's level (told at once it was not done), a mute never replaced;
+/// each told the sound after it.
+#[test]
+fn sound_sets_of_a_paired_pc_go_in_turn_a_newer_level_replacing_one_waiting() {
+    let (a, b) = paired_pair("seek-sound");
+    let answer = json!({ "outputs": [], "apps": [], "read": true });
+    *b.heard.reply.lock().unwrap() = Some(Ok(answer.clone()));
+    let pc = b.receiver.own.fingerprint.clone();
+    let asks = Arc::new(seek::Asks::default());
+    asks.ask(&a.receiver, seek::Newest::Sound, 1, pc.clone(), json!({ "pictured": [] }));
+    let read = |job: u64| told_that(&a.heard, |event| match event { Event::SoundRead { job: told, answer, .. } if *told == job => Some(answer.clone()), _ => None });
+    let unread = |job: u64| told_that(&a.heard, |event| match event { Event::SoundUnread { job: told, why, .. } if *told == job => Some(why.clone()), _ => None });
+    assert_eq!(read(1).map(|answer| answer["control"].clone()), Some(json!(true)));
+    asks.ask(&a.receiver, seek::Newest::Sound, 2, "EF".repeat(32), json!({ "pictured": [] }));
+    assert_eq!(unread(2).as_deref(), Some("not_reached"));
+    *b.heard.replies_in.lock().unwrap() = Duration::from_millis(300);
+    let before = b.heard.questions.lock().unwrap().len();
+    let controls = Arc::new(seek::Controls::default());
+    // (A mute first, never replaced: the levels wait behind it whether it is going yet or not. The last level of a
+    // waits behind b's, not replacing a's before it.)
+    let sets = [
+        (10, json!({ "app": "a", "muted": true })),
+        (11, json!({ "app": "a", "level": 10 })),
+        (12, json!({ "app": "a", "level": 20 })),
+        (13, json!({ "app": "b", "level": 5 })),
+        (14, json!({ "app": "a", "level": 30 })),
+        (15, json!({ "app": "a", "muted": false })),
+    ];
+    for (job, set) in sets.iter().cloned() {
+        controls.set_sound(&a.receiver, job, pc.clone(), set);
+    }
+    assert_eq!(unread(11).as_deref(), Some("refused"), "replaced by the newer level of a");
+    for job in [10, 12, 13, 14, 15] {
+        assert!(read(job).is_some(), "{job}: {:?}", unread(job));
+    }
+    let done: Vec<Value> = b.heard.questions.lock().unwrap()[before..].to_vec();
+    let asked: Vec<Value> = [0, 2, 3, 4, 5].iter().map(|at| json!({ "sound_set": sets[*at].1 })).collect();
+    assert_eq!(done, asked);
 }

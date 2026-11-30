@@ -3,7 +3,8 @@
 //! checked the PC asking and the path; Glance answers with a `reply`, one search and one look at a time, each on a
 //! thread of its own (what a paired PC asks never holds this PC's own search or looks).
 //!
-//! Glance elevated answers nothing: its index and its pictures may hold what this PC's user may not read.
+//! Glance elevated answers none of that: its index and its pictures may hold what this PC's user may not read. Its
+//! sound it answers (see `sound`) as it runs: it holds nothing of the user's files.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
@@ -77,6 +78,13 @@ static STARTED: std::sync::Once = std::sync::Once::new();
 
 /// The helper's question `id` (`question`, `within` it lets go of it): answered.
 pub fn asked(id: u64, question: Value, within: Duration) {
+    // (Its sound read or set at once: what is read is kept, and setting it is a call that does not wait.)
+    if let Some(asked) = question.get("sound") {
+        return reply(id, &super::sound::served(asked));
+    }
+    if let Some(set) = question.get("sound_set") {
+        return reply(id, &super::sound::set_here(set));
+    }
     if crate::elevation::is_elevated() {
         return reply(id, &json!({ "refused": "elevated" }));
     }

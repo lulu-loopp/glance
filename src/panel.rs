@@ -3921,7 +3921,7 @@ impl<'a> Panel<'a> {
             Edge::Top => row.left - placement.panel.left - (crate::ui::outputs::FIRST_COLUMN * placement.px).round() as i32,
             Edge::Left | Edge::Right => row.top - placement.panel.top - (crate::ui::outputs::FIRST_LINE * placement.px).round() as i32,
         };
-        self.open_beside(crate::ui::beside::Page::Sound { along, about: row });
+        self.open_beside(crate::ui::beside::Page::Sound { along, about: row, pc: self.pc.clone() });
     }
 
     /// The pointer at `cursor` (on the screen; at `client` in its window, `on_panel` or not) as it rests on the output's
@@ -5721,8 +5721,12 @@ impl<'a> Panel<'a> {
         if same(&self.pc, &pc) {
             return;
         }
-        // (A slider in hand is given up: it was the PC's turned from, not the one turned to.)
+        // (A slider in hand is given up, and the sound's page closed: they were the PC's turned from, not the one
+        // turned to.)
         self.slid(false);
+        if crate::ui::beside::sound_up_for(self.window.hwnd) {
+            crate::ui::beside::close();
+        }
         let now = Instant::now();
         let was = self.opening.as_ref().map(|opening| (opening.layout.clone(), opening.seen.clone()));
         if let Some((layout, seen)) = was {
@@ -6053,10 +6057,11 @@ fn wheel_turned(message: u32, wparam: usize) -> (i16, bool) {
 }
 
 /// Whether what `hit` is takes a press, or is lit, while another PC is shown: the pin, the settings, the PCs on the
-/// bar and a PC's page; the lists' scrolling, the processes' order and what tells a name whole. (All else acts on this
-/// PC, or on the other: nothing does.)
+/// bar and a PC's page; the lists' scrolling, the processes' order and what tells a name whole; its output's name,
+/// which opens its sound's page (set there only where it lets this PC control it: see `outputs`). (All else acts on
+/// this PC, or on the other: nothing does.)
 fn remote_takes(hit: Hit, controls: bool) -> bool {
-    matches!(hit, Hit::Pin | Hit::Settings | Hit::Pc(_) | Hit::PcName | Hit::PcRetry | Hit::PcHome | Hit::List(..) | Hit::Bar(..) | Hit::Pages(..) | Hit::NextPage(..) | Hit::Thread(_) | Hit::Shortened | Hit::Sort(_))
+    matches!(hit, Hit::Pin | Hit::Settings | Hit::Pc(_) | Hit::PcName | Hit::PcRetry | Hit::PcHome | Hit::List(..) | Hit::Bar(..) | Hit::Pages(..) | Hit::NextPage(..) | Hit::Thread(_) | Hit::Shortened | Hit::Sort(_) | Hit::Outputs)
         // (What plays there and how loud, where it lets this PC control them: its outputs are its own to choose.)
         || (controls && matches!(hit, Hit::Media(..) | Hit::Volume | Hit::VolumeUp | Hit::Seek(_)))
 }
@@ -6728,14 +6733,15 @@ mod tests {
         for hit in [Hit::Pin, Hit::Settings, Hit::Pc(1), Hit::PcName, Hit::PcRetry, Hit::PcHome, Hit::Sort(crate::ui::prefs::ProcessSort::Cpu), Hit::Shortened] {
             assert!(remote_takes(hit, false), "{hit:?}");
         }
-        for hit in [Hit::Game, Hit::Overlay, Hit::Drive('C'), Hit::Folder(1), Hit::Volume, Hit::Outputs, Hit::Search, Hit::NewNote, Hit::Full, Hit::AddApp] {
+        for hit in [Hit::Game, Hit::Overlay, Hit::Drive('C'), Hit::Folder(1), Hit::Volume, Hit::Search, Hit::NewNote, Hit::Full, Hit::AddApp] {
             assert!(!remote_takes(hit, false), "{hit:?}");
         }
-        // What plays there and how loud, where it lets this PC control them: not its outputs.
+        // What plays there and how loud, where it lets this PC control them. Its output's name opens its sound's page
+        // either way (set there only where it may be).
         for hit in [Hit::Media(crate::playing::Key::Toggle, crate::playing::Follow::Any), Hit::Volume, Hit::VolumeUp, Hit::Seek(crate::playing::Follow::Any)] {
             assert!(remote_takes(hit, true) && !remote_takes(hit, false), "{hit:?}");
         }
-        assert!(!remote_takes(Hit::Outputs, true));
+        assert!(remote_takes(Hit::Outputs, true) && remote_takes(Hit::Outputs, false));
     }
 
     /// Another PC's choices: its GPUs' lanes where this PC's were, each as this PC's of its slot is chosen, else as this

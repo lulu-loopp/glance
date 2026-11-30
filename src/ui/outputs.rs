@@ -6,6 +6,9 @@
 //!
 //! The programs stay in the order they were first listed in while it is up (one that starts or stops sounding is not
 //! moved from under the pointer); one come since goes after them, before Windows' own sounds.
+//!
+//! It shows this PC's sound, or a paired PC's as the panel shows that PC (see `pcs::sound`): read from there, and set
+//! there only where that PC lets this one control what plays and how loud (else shown alone, nothing on it pressed).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -46,10 +49,12 @@ pub enum Hit {
     Mute(u16),
 }
 
-/// What is kept of it while it is up: the programs' order (see the top) and the output it is of, a program's track
-/// held (by its key), and its tracks' knobs as they ease (see `thumb::Dots`).
+/// What is kept of it while it is up: whose sound it shows (this PC's, or the paired PC `of`, by its fingerprint), the
+/// programs' order (see the top) and the output it is of, a program's track held (by its key), and its tracks' knobs
+/// as they ease (see `thumb::Dots`).
 #[derive(Default)]
 pub struct Sound {
+    of: Option<String>,
     order: Vec<String>,
     order_of: Option<String>,
     /// What each row stands for as last drawn, by its place: the programs' keys and the outputs' ids. A press is
@@ -72,6 +77,14 @@ pub fn height(outputs: usize, apps: usize) -> f32 {
 /// How tall it is for `mixer` (see `height`).
 pub fn height_of(mixer: &Mixer) -> f32 {
     height(mixer.outputs.len(), mixer.apps.len())
+}
+
+/// The sound of this PC (`of` none) or of the paired PC `of`, as its page shows it now (see `pcs::sound::heard`).
+pub fn heard(of: Option<&str>) -> crate::pcs::sound::Heard {
+    match of {
+        None => crate::pcs::sound::Heard { mixer: crate::audio::mixer(), peaks: crate::audio::peaks(), devices: crate::devices::latest(), control: true, unread: false },
+        Some(pc) => crate::pcs::sound::heard(pc),
+    }
 }
 
 /// The output's name rested on and left (see `Rest`): how long the pointer rests on it before the page opens (as a
@@ -182,21 +195,54 @@ impl Sound {
     pub fn changed(&mut self, now: Instant, over: Option<Hit>) -> bool {
         let held = self.held.as_ref().and_then(|key| self.shown.iter().position(|of| of == key)).map(|at| Hit::Level(at as u16));
         let easing = self.dots.step(now, over.filter(|hit| matches!(hit, Hit::Level(_))), held);
-        let now = (crate::audio::mixer(), sounded(&crate::audio::peaks()), crate::devices::latest());
+        let heard = self.heard();
+        let now = (heard.mixer, sounded(&heard.peaks), heard.devices, heard.control, heard.unread);
         let changed = self.drawn.as_ref() != Some(&now);
         easing || changed
+    }
+
+    /// The page of the sound of this PC (`of` none), or of the paired PC `of`.
+    pub fn of(of: Option<String>) -> Sound {
+        Sound { of, ..Sound::default() }
+    }
+
+    /// The sound it shows, as now read (see `heard`).
+    pub fn heard(&self) -> crate::pcs::sound::Heard {
+        heard(self.of.as_deref())
+    }
+
+    /// The program `key` made as loud as `level` and muted or not as `muted` (each where it is said): on this PC, or
+    /// on the PC it shows.
+    fn set_app(&self, key: &str, level: Option<u8>, muted: Option<bool>) {
+        match &self.of {
+            None => crate::audio::set_app(key, level, muted),
+            Some(pc) => crate::pcs::sound::set_app(pc, key, level, muted),
+        }
+    }
+
+    /// The picture of `app` (of the PC it shows), where it is made or came.
+    fn picture(&self, app: &crate::audio::App) -> Option<super::canvas::Picture> {
+        match &self.of {
+            None => crate::station::thumbs::icon(app.file.as_ref()?, super::view::APP_PIXELS),
+            Some(pc) => crate::pcs::sound::picture(pc, &app.key),
+        }
     }
 
     /// Drawn in `frame`, `width` wide, in `theme` and `lang`, the pointer at `pointer` (DIPs on it): what it shows, as
     /// now read; where each part is pressed. Whether a program's picture is not ready yet (drawn again soon).
     #[allow(clippy::too_many_arguments)]
     pub fn paint(&mut self, frame: &dyn Canvas, theme: &Theme, lang: Lang, width: f32, pointer: Option<(f32, f32)>, accent: super::canvas::Color, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) -> bool {
-        let mixer = crate::audio::mixer();
-        let peaks = crate::audio::peaks();
         // (A wireless output's charge, where its device's is read: see `devices`.)
-        let devices = crate::devices::latest();
+        let crate::pcs::sound::Heard { mixer, peaks, devices, control, unread } = self.heard();
         let inner = width - 2.0 * SIDE;
+        // (Where it may not be set, nothing on it is lit or pressed.)
+        let pointer = pointer.filter(|_| control);
         let over = |(x, y, w, h): (f32, f32, f32, f32)| pointer.is_some_and(|(px, py)| px >= x && px < x + w && py >= y && py < y + h);
+        let mut pressed = |hit: (f32, f32, f32, f32, Hit)| {
+            if control {
+                hits.push(hit);
+            }
+        };
         // (Its plates as the page beside draws its own: round-ended in glass.)
         let round = |tall: f32| if theme.skin == Skin::Glass { tall / 2.0 } else { theme.control_radius.max(4.0).min(tall / 2.0) };
         let mut y = TOP;
@@ -238,7 +284,7 @@ impl Sound {
             if current {
                 frame.icon(Icon::Check, Point { x: SIDE + inner - tick / 2.0, y: centre.y }, tick, accent);
             }
-            hits.push((place.0, place.1, place.2, place.3, Hit::Output(at as u16)));
+            pressed((place.0, place.1, place.2, place.3, Hit::Output(at as u16)));
             y += OUTPUT_ROW;
         }
 
@@ -248,7 +294,11 @@ impl Sound {
         y += HEADING;
         let apps = self.ordered(&mixer);
         if apps.is_empty() {
-            let said = if mixer.read { lang.pick("暂无应用播放声音", "No apps are playing sound") } else { lang.pick("正在读取", "Reading") };
+            let said = match (mixer.read, unread) {
+                (true, _) => lang.pick("暂无应用播放声音", "No apps are playing sound"),
+                (false, false) => lang.pick("正在读取", "Reading"),
+                (false, true) => lang.pick("无法读取", "Cannot be read"),
+            };
             frame.text(said, theme.small, theme.text3, SIDE, frame.line_top(theme.small, y + MEDIA_GAP + MEDIA_ROW / 2.0), inner, Align::Start);
         }
         let ink = theme.ink("time").trace;
@@ -264,7 +314,7 @@ impl Sound {
             let face = (SIDE, middle - FACE / 2.0);
             let faded = if quiet { 0.6 } else { 1.0 };
             match app.file.as_ref().filter(|_| !app.system) {
-                Some(file) => match crate::station::thumbs::icon(file, super::view::APP_PIXELS) {
+                Some(_) => match self.picture(app) {
                     Some(picture) => frame.picture(&picture, face.0, face.1, FACE, FACE, 4.0, faded),
                     None => {
                         waiting = true;
@@ -285,7 +335,7 @@ impl Sound {
                 let under = middle + theme.meter_height / 2.0 + 3.0;
                 frame.fill_rounded(colour.alpha(0.5), plot_left, under, track * peak.clamp(0.0, 1.0), 2.0, 1.0);
             }
-            hits.push((plot_left, row, track, MEDIA_ROW, level_hit));
+            pressed((plot_left, row, track, MEDIA_ROW, level_hit));
             let said = format!("{}%", app.level);
             frame.text(&said, theme.small, if app.muted { theme.text3 } else { theme.text2 }, mute_x - 6.0 - said_width, frame.line_top(theme.small, middle), said_width, Align::End);
             // Its mute, as the panel's: on a plate under the pointer, or while it is muted.
@@ -295,10 +345,10 @@ impl Sound {
                 frame.fill_rounded(theme.hover, mute.0, mute.1, mute.2, mute.3, round(MEDIA_ROW));
             }
             frame.icon(if app.muted { Icon::Muted } else { Icon::Volume }, Point { x: mute_x + MEDIA_ROW / 2.0, y: middle }, 15.0, if lit { theme.text } else { theme.text2 });
-            hits.push((mute.0, mute.1, mute.2, mute.3, Hit::Mute(at as u16)));
+            pressed((mute.0, mute.1, mute.2, mute.3, Hit::Mute(at as u16)));
             y += APP_ROW;
         }
-        self.drawn = Some((mixer, sounded(&peaks), devices));
+        self.drawn = Some((mixer, sounded(&peaks), devices, control, unread));
         waiting
     }
 
@@ -316,7 +366,7 @@ impl Sound {
         let Some(at) = self.order.iter().position(|of| *of == key) else { return };
         let Some((from, _, track, _, _)) = hits.iter().find(|hit| hit.4 == Hit::Level(at as u16)) else { return };
         let level = if *track > 0.0 { ((x - from) / track).clamp(0.0, 1.0) * 100.0 } else { 0.0 };
-        crate::audio::set_app(&key, Some(level.round() as u8), None);
+        self.set_app(&key, Some(level.round() as u8), None);
     }
 
     /// Whether a track is held.
@@ -334,13 +384,16 @@ impl Sound {
         match hit {
             Hit::Output(at) => {
                 if let Some(id) = self.outputs_shown.get(at as usize) {
-                    crate::audio::choose(id);
+                    match &self.of {
+                        None => crate::audio::choose(id),
+                        Some(pc) => crate::pcs::sound::choose(pc, id),
+                    }
                 }
             }
             Hit::Mute(at) => {
                 if let Some(key) = self.order_key(at) {
-                    let muted = crate::audio::mixer().apps.iter().find(|app| app.key == key).is_some_and(|app| app.muted);
-                    crate::audio::set_app(&key, None, Some(!muted));
+                    let muted = self.heard().mixer.apps.iter().find(|app| app.key == key).is_some_and(|app| app.muted);
+                    self.set_app(&key, None, Some(!muted));
                 }
             }
             Hit::Level(_) => {}
@@ -351,9 +404,9 @@ impl Sound {
     pub fn wheel(&mut self, hit: Hit, turns: f32) {
         let Hit::Level(at) = hit else { return };
         let Some(key) = self.order_key(at) else { return };
-        let Some(level) = crate::audio::mixer().apps.iter().find(|app| app.key == key).map(|app| app.level) else { return };
+        let Some(level) = self.heard().mixer.apps.iter().find(|app| app.key == key).map(|app| app.level) else { return };
         let level = (level as f32 + turns * WHEEL_STEP).round().clamp(0.0, 100.0) as u8;
-        crate::audio::set_app(&key, Some(level), None);
+        self.set_app(&key, Some(level), None);
     }
 
     /// The program shown at `at`, by its key.
@@ -369,8 +422,9 @@ fn sounded(peaks: &HashMap<String, f32>) -> Vec<(String, u8)> {
     sounded
 }
 
-/// What the plate was last drawn from: what is read, how loud each program sounded, the wireless devices' charges.
-type Drawn = (Mixer, Vec<(String, u8)>, Vec<crate::reading::DeviceSample>);
+/// What the plate was last drawn from: what is read, how loud each program sounded, the wireless devices' charges,
+/// whether it may be set, whether it could not be read.
+type Drawn = (Mixer, Vec<(String, u8)>, Vec<crate::reading::DeviceSample>, bool, bool);
 
 /// What an output is drawn as.
 pub fn icon_of(form: Form) -> Icon {
@@ -455,6 +509,31 @@ mod tests {
         sound.ordered(&mixer);
         mixer.outputs.remove(0);
         assert_eq!(sound.outputs_shown.get(1).map(String::as_str), Some("B"));
+    }
+
+    /// Another PC's page shows its outputs and programs, and offers them to be pressed (an output, a program's track,
+    /// its mute) only where that PC lets this one control it: else nothing on it is pressed.
+    #[test]
+    fn another_pc_s_page_is_pressed_only_where_it_may_be_set() {
+        let _device = super::super::gfx::held().unwrap();
+        let gfx = super::super::gfx::Gfx::new().expect("graphics");
+        let output = |id: &str| crate::audio::Output { id: id.into(), name: id.into(), via: crate::audio::Via::Usb, form: crate::audio::Form::Speakers, container: None };
+        let mixer = Mixer { outputs: vec![output("A"), output("B")], current: Some("A".into()), apps: vec![app("a", true, false), app(crate::audio::SYSTEM, false, true)], read: true };
+        let theme = Theme::new(Skin::Glass, false);
+        for control in [true, false] {
+            let pc = format!("{:064X}", control as u8 + 0x5D);
+            crate::pcs::sound::pretend(&pc, crate::pcs::sound::Heard { mixer: mixer.clone(), control, ..Default::default() });
+            let mut sound = Sound::of(Some(pc));
+            let mut hits = Vec::new();
+            gfx.draw_offscreen((WIDTH as u32, height_of(&mixer) as u32), 1.0, |frame| {
+                sound.paint(frame, &theme, Lang::Zh, WIDTH, Some((40.0, 40.0)), theme.text, &mut hits);
+            })
+            .unwrap();
+            let pressed: Vec<Hit> = hits.iter().map(|hit| hit.4).collect();
+            let all = [Hit::Output(0), Hit::Output(1), Hit::Level(0), Hit::Mute(0), Hit::Level(1), Hit::Mute(1)];
+            assert_eq!(pressed, if control { all.to_vec() } else { Vec::new() }, "control {control}");
+            assert_eq!(sound.heard().mixer, mixer);
+        }
     }
 
     #[test]

@@ -228,6 +228,11 @@ pub enum Event {
     /// A disk ask that was not answered, and why (`not_reached`, `late`, `refused`, `not_running`, `elevated`,
     /// `too_large`).
     DiskUnread { job: u64, pc: String, why: String },
+    /// A paired PC's sound, its outputs and programs (see `pcs::sound_asked`), as it answered sound ask or set `job`
+    /// (`link::Command::Sound`, `SoundSet`), whether this PC may set it among it (`control`).
+    SoundRead { job: u64, pc: String, answer: Value },
+    /// A sound ask or set that was not answered or not done, and why (as `DiskUnread` says, or `refused`).
+    SoundUnread { job: u64, pc: String, why: String },
     /// What plays on a PC viewed and how loud (see `pcs::played`), as each answer of its viewing says (see
     /// `pcs::checked_playing`).
     Playing { pc: String, playing: Value },

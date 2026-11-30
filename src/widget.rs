@@ -3596,7 +3596,7 @@ impl Widget {
         let along = ((self.hits_from.1 + row.1 - crate::ui::outputs::FIRST_LINE) * px).round() as i32;
         let on_screen = |dx: f32, dy: f32| ((self.at.x as f32 + (self.hits_from.0 + dx) * px).round() as i32, (self.at.y as f32 + (self.hits_from.1 + dy) * px).round() as i32);
         let ((left, top), (right, bottom)) = (on_screen(row.0, row.1), on_screen(row.0 + row.2, row.1 + row.3));
-        self.open_beside(crate::ui::beside::Page::Sound { along, about: RECT { left, top, right, bottom } });
+        self.open_beside(crate::ui::beside::Page::Sound { along, about: RECT { left, top, right, bottom }, pc: None });
     }
 
     /// `page` opened beside it, on the side of its screen with more room, drawn as it is.

@@ -652,7 +652,12 @@ turn it down from here"). The panel is no longer read-only: these alone act on t
   (the AI tools, the station, the workbench).
 - Previous, play/pause, next, the next player (where several play), the volume's slider and wheel, mute, and the
   track's slider act on the PC shown, as they do here: what is pressed shows at once, and what that PC then says
-  stands. The output's name opens nothing (this PC's sound page is this PC's).
+  stands.
+- The output's name opens that PC's sound page, as this PC's does here (asked by the owner on 2026-11-30: the
+  arrow was drawn, and opened nothing): its outputs, the one played on, its programs on it, how loud each is and
+  sounds now, their pictures. Where that PC lets this one control it, an output pressed plays there, a program's
+  track and mute set it there (shown at once, then as that PC says). Where it does not, the page shows them alone,
+  nothing on it lit or pressed. Turning to another PC closes it.
 - A PC that does not let this one control it: its time module is shown, and its controls take no press and draw no
   hover (as the rest of a remote page).
 - The devices page: a PC paired gets a third switch, 可以控制播放和音量 / Can control playback and volume, under
@@ -703,6 +708,26 @@ of them itself: Glance on that PC is not asked (it may run elevated, or be busy,
   length. The clock: `read` moved on by the time since `t`, shown in `offset_min`'s zone.
 - Its controls act only while its readings are current (not on what was last heard of it, dimmed).
 
+### Another PC's sound page
+
+- `POST /sound` `{ "pictured": [key…] }` (at most 256 keys of 1024 bytes, nothing else: else 400), for a PC paired
+  with `view_me` (else 403): Glance there answers (as it runs, elevated too: its sound holds nothing of the user's
+  files) `{ "outputs": [{ "id", "name", "via": "bluetooth" | "usb" | { "card" }, "form", "charge": device | null }],
+  "current", "apps": [{ "key", "name", "file", "level", "muted", "sounding", "system" }], "read", "peaks":
+  { key: 0..=1 }, "pictures": { key: { "w", "h", "pixels" } } }`, the pictures (48 px BGRA, base64) only of the
+  programs not among `pictured` and made by then, 24 at most. The helper adds `"control"` (`view_me && control_me`).
+- `POST /sound/set` `{ "output": id }` | `{ "app": key, "level": 0..=100 }` | `{ "app": key, "muted": bool }`,
+  exactly so (else 400), for a PC paired with `view_me` and `control_me` (else 403, Glance not asked): Glance does it
+  (an output only among its own) and answers as `/sound` does, with no pictures.
+- The PC viewing: Glance tells its helper `sound { job, pc, ask }` while the page is up, one at a time, again 250 ms
+  after each answer (a reading of its levels moving as they sound), and `sound_set { job, pc, set }` as something
+  is pressed. The helper keeps one sound ask of each PC going (a newer one breaks it off, as disk asks), and puts
+  the sets in turn with that PC's controls (one at a time, a newer level of the same program or a newer output
+  replacing one waiting). Each is answered `sound_read { job, pc, answer }` or `sound_unread { job, pc, why }`.
+- Glance checks what came (each field as it should be, at most 64 outputs and programs, texts at most 512 bytes,
+  pictures whole), keeps the pictures by key, and shows what was set over what is read till its own answer comes
+  (4 s at most). Nothing read and the ask not answered: 无法读取 / Cannot be read.
+
 ## Copy (step 4)
 
 | Where | 中文 | English |
@@ -711,6 +736,7 @@ of them itself: Glance on that PC is not asked (it may run elevated, or be busy,
 | PC row switch hint | 关闭后，它只能查看本机的播放和音量 | When off, it can only see what's playing on this PC and its volume |
 | View switch hint (amended) | 它可以查看本机的监控读数、搜索和取回文件、查看磁盘 | It can view this PC's readings, search and fetch its files and look at its drives |
 | PC row summary | 可控制播放 | Can control playback |
+| Another PC's sound page, not read | 无法读取 | Cannot be read |
 
 ## Tests (step 4)
 
@@ -721,5 +747,9 @@ of them itself: Glance on that PC is not asked (it may run elevated, or be busy,
   after a key kept after it, each answered).
 - Glance: the remote time lane drawn from the machine's `playing` (its clock in its zone, what plays, the output,
   no lines, none till it is known), the presses on a remote page kept where it lets this one control it and not
-  where it does not (never the outputs), what is pressed shown at once and not undone by an older telling or an
+  where it does not (the output's name either way), what is pressed shown at once and not undone by an older telling or an
   older control's answer, the position moved on at its rate while it plays.
+- Another PC's sound page: `/sound`'s and `/sound/set`'s checks (each set, out of range, not allowed, Glance not
+  asked then), `control` as the switches say, the sets in turn (a newer level of one program replacing one waiting,
+  a mute never), the answer read as told and nothing of one not as told, what is set shown over what is read, and
+  its page pressed only where that PC may be controlled.

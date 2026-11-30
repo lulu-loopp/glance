@@ -45,8 +45,8 @@ pub enum Page {
     /// The sound's outputs and its programs' (see `outputs`), as tall as what it lists, its first line `along` physical
     /// px along what it opens from (down it, or across it for the top edge's panel): level with the row it opened from,
     /// the output's name `about` on the screen (the pointer there, on the page or on its way between, keeps it: see
-    /// `sound_holds`).
-    Sound { along: i32, about: RECT },
+    /// `sound_holds`). This PC's sound, or (`pc`) a paired PC's the panel shows (see `outputs`).
+    Sound { along: i32, about: RECT, pc: Option<String> },
 }
 
 /// Where the page goes: beside `by` (screen px: the panel or the widget it opens from), on the side `side` (away from
@@ -633,8 +633,8 @@ fn listed_past(listed: f32, height: f32, scale: f32) -> f32 {
 fn placed_in(opening: &Opening, room: RECT, scale: f32) -> RECT {
     // (The sound's page as wide as a column of the panel, as tall as what it lists, along what it opens from where its
     // row is: see `Page::Sound`.)
-    let (wide, sound) = match opening.page {
-        Page::Sound { along, .. } => (super::outputs::WIDTH, Some((along, sound_tall(super::outputs::height_of(&crate::audio::mixer()), scale)))),
+    let (wide, sound) = match &opening.page {
+        Page::Sound { along, pc, .. } => (super::outputs::WIDTH, Some((*along, sound_tall(super::outputs::height_of(&super::outputs::heard(pc.as_deref()).mixer), scale)))),
         _ => (WIDTH, None),
     };
     let (wide, gap) = ((wide * scale).round() as i32, (GAP * scale).round() as i32);
@@ -727,7 +727,7 @@ fn show(opening: Opening) {
             came: None,
             going: None,
             marks: super::thumb::Dots::new(),
-            sound: super::outputs::Sound::default(),
+            sound: super::outputs::Sound::of(if let Page::Sound { pc, .. } = &opening.page { pc.clone() } else { None }),
         };
         let page = beside.page.clone();
         let theme = beside.theme.clone();
@@ -1214,7 +1214,7 @@ impl Beside {
     /// Whether it is drawn whole: the desktop behind it taken, where its skin shows it (chart paper's does not).
     fn ready(&self) -> bool {
         // (The sound's page once what it lists is read: else it came up empty, and grew a moment after.)
-        let read = !matches!(self.page, Page::Sound { .. }) || crate::audio::mixer().read;
+        let read = !matches!(self.page, Page::Sound { .. }) || self.sound.heard().mixer.read;
         read && (self.theme.skin == Skin::Paper || BEHIND.with(|held| held.borrow().1.is_some()))
     }
 
@@ -1861,7 +1861,7 @@ impl Beside {
         let accent = self.accent();
         // What it lists past its height (on a screen too short for all of it: see `placed_in`) scrolled to by the
         // wheel (see `WM_MOUSEWHEEL`), a thin thumb where the view is, as the list's; what is pressed where it is drawn.
-        self.scroll_most = listed_past(super::outputs::height_of(&crate::audio::mixer()), height, self.scale);
+        self.scroll_most = listed_past(super::outputs::height_of(&self.sound.heard().mixer), height, self.scale);
         self.scroll = self.scroll.clamp(0.0, self.scroll_most);
         let scroll = self.scroll;
         let pointer = self.pointer.map(|(x, y)| (x, y + scroll));
@@ -2431,7 +2431,7 @@ otepad.exe"),
                             scale: 1.5,
                             theme: Rc::new(Theme::new(skin, dark)),
                             lang: super::super::text::Lang::Zh,
-                            page: Page::Sound { along: 0, about: RECT::default() },
+                            page: Page::Sound { along: 0, about: RECT::default(), pc: None },
                             inset: 0.0,
                             frost: 0.0,
                             pressed: None,

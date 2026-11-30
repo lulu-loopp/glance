@@ -19,6 +19,7 @@ pub mod disk;
 pub mod playback;
 pub mod seek;
 pub mod served;
+pub mod sound;
 use crate::reading::{Sample, StaticInfo};
 use crate::ui::seen::Seen;
 

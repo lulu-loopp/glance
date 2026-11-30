@@ -42,7 +42,7 @@ pub struct Running {
     searches: Arc<seek::Searches>,
     looks: seek::Looks,
     fetches: Arc<seek::Fetches>,
-    disks: Arc<seek::Disks>,
+    asks: Arc<seek::Asks>,
     controls: Arc<seek::Controls>,
 }
 
@@ -90,7 +90,7 @@ pub fn start(name: &str) -> std::io::Result<()> {
         let _ = Config::change(|config| change(&mut config.nearby));
     })?);
     let discovery = Discovery::start(receiver.clone())?;
-    let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default(), pairings: Mutex::default(), views: pcs::Views::default(), searches: Arc::default(), looks: seek::Looks::default(), fetches: Arc::default(), disks: Arc::default(), controls: Arc::default() });
+    let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default(), pairings: Mutex::default(), views: pcs::Views::default(), searches: Arc::default(), looks: seek::Looks::default(), fetches: Arc::default(), asks: Arc::default(), controls: Arc::default() });
     let _ = made.set(running.clone());
     let _ = RUNNING.set(running);
     crate::journal::note(format!("nearby: on, as \"{}\" on port {port}, fingerprint {}", receiver.me().alias, receiver.info.fingerprint));
@@ -257,8 +257,16 @@ impl Running {
             Command::Look { job, pc, path, side } => self.looks.look(&self.receiver, job, pc, path, side),
             Command::Fetch { job, pc, path } => self.fetches.fetch(&self.receiver, job, pc, path),
             Command::Disk { job, pc, ask } => match pcs::disk_asked(&ask) {
-                Some(ask) => self.disks.ask(&self.receiver, job, pc, ask),
+                Some(ask) => self.asks.ask(&self.receiver, seek::Newest::Disk, job, pc, ask),
                 None => self.told.tell(Event::DiskUnread { job, pc, why: "refused".into() }),
+            },
+            Command::Sound { job, pc, ask } => match pcs::sound_asked(&ask) {
+                Some(ask) => self.asks.ask(&self.receiver, seek::Newest::Sound, job, pc, ask),
+                None => self.told.tell(Event::SoundUnread { job, pc, why: "refused".into() }),
+            },
+            Command::SoundSet { job, pc, set } => match pcs::sound_set_asked(&set) {
+                Some(set) => self.controls.set_sound(&self.receiver, job, pc, set),
+                None => self.told.tell(Event::SoundUnread { job, pc, why: "refused".into() }),
             },
             Command::Control { job, pc, act } => match pcs::control_asked(&act) {
                 Some(_) => self.controls.control(&self.receiver, job, pc, act),

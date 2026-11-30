@@ -76,6 +76,12 @@ pub enum Command {
     /// Control what plays on the paired PC `pc` or its volume (`act` as `/control` takes it), as `job` (told as
     /// `Event::Controlled`).
     Control { job: u64, pc: String, act: serde_json::Value },
+    /// Ask the paired PC `pc` its sound's outputs and programs (`ask` as `/sound` takes it), as `job` (told as
+    /// `Event::SoundRead`, `SoundUnread`).
+    Sound { job: u64, pc: String, ask: serde_json::Value },
+    /// Set the paired PC's output played on or a program's level or mute (`set` as `/sound/set` takes it), as `job`,
+    /// in turn with its controls (told as `Event::SoundRead`, `SoundUnread`).
+    SoundSet { job: u64, pc: String, set: serde_json::Value },
 }
 
 /// Something to be sent, and the name the device is told: a file where it is (a folder's files named by their places

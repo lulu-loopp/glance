@@ -43,6 +43,11 @@ const SEARCH_FOR: Duration = Duration::from_millis(1200);
 const LOOK_FOR: Duration = Duration::from_secs(5);
 /// How long Glance is given to answer a disk ask (a drive surveyed, if it must be).
 const DISK_FOR: Duration = Duration::from_secs(15);
+/// How long a sound ask or set waits for Glance (the outputs and programs read, or one set and read again).
+const SOUND_FOR: Duration = Duration::from_secs(3);
+/// The most programs a sound ask may say it has the pictures of, and the longest program key or output id taken.
+const MOST_PICTURED: usize = 256;
+const MOST_SOUND_KEY: usize = 1024;
 /// The most ranks a folder may be shown past, and the longest extension that may light the map.
 const MOST_AFTER: usize = 64;
 const MOST_EXTENSION: usize = 16;
@@ -400,6 +405,33 @@ fn settled(control: &Control, before: &Heard, now: &Heard) -> bool {
     }
 }
 
+/// What a sound ask says (as `/sound` takes it, and nothing else): the programs whose pictures the PC asking has
+/// already (`pictured`, by their keys), not sent it again. Else none.
+pub fn sound_asked(body: &Value) -> Option<Value> {
+    let pictured = body.as_object().filter(|asked| asked.len() == 1)?.get("pictured")?.as_array()?;
+    let keys = pictured.len() <= MOST_PICTURED && pictured.iter().all(|key| key.as_str().is_some_and(|key| key.len() <= MOST_SOUND_KEY));
+    keys.then(|| json!({ "pictured": pictured }))
+}
+
+/// What a sound set says (as `/sound/set` takes it, and nothing else): the output to play on (`output`, its id), or a
+/// program (`app`, its key) and how loud it is to be (`level`, 0 to 100) or whether it is muted (`muted`). Else none.
+pub fn sound_set_asked(body: &Value) -> Option<Value> {
+    let asked = body.as_object()?;
+    let said = |name: &str| asked.get(name).and_then(Value::as_str).filter(|said| !said.is_empty() && said.len() <= MOST_SOUND_KEY);
+    match asked.len() {
+        1 => said("output").map(|output| json!({ "output": output })),
+        2 => {
+            let app = said("app")?;
+            match (asked.get("level"), asked.get("muted")) {
+                (Some(level), None) => level.as_u64().filter(|level| *level <= 100).map(|level| json!({ "app": app, "level": level })),
+                (None, Some(muted)) => muted.as_bool().map(|muted| json!({ "app": app, "muted": muted })),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The control a body asks for (as `/control` takes it): exactly one of `do` (`play`, `pause`, `previous`, `next`, `player`),
 /// `volume` (0 to 100), `muted`, `seek` (seconds, from 0 to a day). Else none.
 pub fn control_asked(body: &Value) -> Option<Control> {
@@ -695,6 +727,26 @@ impl Receiver {
                 let question = json!({ "disk": disk_asked(&json()?).ok_or((400, "not understood"))? });
                 self.viewed_by(paired);
                 let reply = self.replied(&question, DISK_FOR, &paired.fingerprint)?;
+                Ok(Some((200, reply.to_string())))
+            }
+            ("POST", "/sound") => {
+                if !paired.view_me {
+                    return Err((403, "not allowed"));
+                }
+                let question = json!({ "sound": sound_asked(&json()?).ok_or((400, "not understood"))? });
+                self.viewed_by(paired);
+                let mut reply = self.replied(&question, SOUND_FOR, &paired.fingerprint)?;
+                reply["control"] = json!((self.kept)().paired_with(&paired.fingerprint).is_some_and(super::Paired::controls_me));
+                Ok(Some((200, reply.to_string())))
+            }
+            ("POST", "/sound/set") => {
+                let allowed = || (self.kept)().paired_with(&paired.fingerprint).is_some_and(super::Paired::controls_me);
+                if !allowed() {
+                    return Err((403, "not allowed"));
+                }
+                let set = sound_set_asked(&json()?).ok_or((400, "not understood"))?;
+                let mut reply = self.replied(&json!({ "sound_set": set }), SOUND_FOR, &paired.fingerprint)?;
+                reply["control"] = json!(allowed());
                 Ok(Some((200, reply.to_string())))
             }
             ("POST", "/fetch/list") => {

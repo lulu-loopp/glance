@@ -1,5 +1,6 @@
-//! What this PC asks of its paired PCs' files (see `docs/multi-pc.md`, step 2): their search, a look at one of their
-//! files, and fetching a file or a folder of theirs into the inbox, for Glance to take onto the station.
+//! What this PC asks of its paired PCs (see `docs/multi-pc.md`): their search, a look at one of their files, and
+//! fetching a file or a folder of theirs into the inbox, for Glance to take onto the station (step 2); what their disk
+//! organizer shows (step 3); what plays there and their sound, controlled (step 4).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
@@ -190,66 +191,108 @@ impl Searches {
     }
 }
 
-// ---- Disk ----
+// ---- Disk and sound ----
 
-/// The disk asks of paired PCs going: one to each PC at a time (by its fingerprint). A newer ask of it breaks off the
-/// one going (Glance waits for the newest alone) and goes as that ends, an older one waiting let go of.
+/// How long a paired PC is given to answer a sound ask or set (its own 3 s, and the way there and back), and the most
+/// the answer may be (its programs' pictures in base64 among it).
+const SOUND_FOR: Duration = Duration::from_secs(4);
+const MOST_SOUND: usize = 2 << 20;
+
+/// What is asked of a paired PC where only the newest ask is waited for: what its disk organizer shows (`/disk`, told
+/// as `Event::DiskRead`, `DiskUnread`), its sound's outputs and programs (`/sound`, told as `Event::SoundRead`,
+/// `SoundUnread`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Newest {
+    Disk,
+    Sound,
+}
+
+impl Newest {
+    /// Where it is asked, the most its answer may be, how long it is given.
+    fn asked(self) -> (&'static str, usize, Duration) {
+        match self {
+            Newest::Disk => ("/disk", MOST_DISK, DISK_FOR),
+            Newest::Sound => ("/sound", MOST_SOUND, SOUND_FOR),
+        }
+    }
+
+    /// Glance told `job` of `pc` answered so.
+    fn read(self, job: u64, pc: String, answer: Value) -> Event {
+        match self {
+            Newest::Disk => Event::DiskRead { job, pc, answer },
+            Newest::Sound => Event::SoundRead { job, pc, answer },
+        }
+    }
+
+    /// Glance told `job` of `pc` not answered, and why.
+    fn unread(self, job: u64, pc: String, why: String) -> Event {
+        match self {
+            Newest::Disk => Event::DiskUnread { job, pc, why },
+            Newest::Sound => Event::SoundUnread { job, pc, why },
+        }
+    }
+}
+
+/// The asks of paired PCs going where only the newest is waited for (see `Newest`): one of each kind to each PC at a
+/// time (by its fingerprint). A newer ask of it breaks off the one going (Glance waits for the newest alone) and goes
+/// as that ends, an older one waiting let go of.
 #[derive(Default)]
-pub struct Disks(Mutex<HashMap<String, Going>>);
+pub struct Asks(Mutex<HashMap<(String, Newest), Going>>);
 
-/// A PC's disk asks: the one going, and the newest waiting.
+/// A PC's asks of a kind: the one going, and the newest waiting.
 struct Going {
     breakable: Arc<Breakable>,
     waiting: Option<(u64, Value)>,
 }
 
-impl Disks {
-    /// Disk ask `job` (`ask` as `/disk` takes it) of the paired PC `pc`: Glance told what it answered
-    /// (`Event::DiskRead`) or why it did not (`Event::DiskUnread`), unless a newer ask of it came meanwhile.
-    pub fn ask(self: &Arc<Self>, receiver: &Arc<Receiver>, job: u64, pc: String, ask: Value) {
+impl Asks {
+    /// Ask `job` of `kind` (`ask` as its path takes it) of the paired PC `pc`: Glance told what it answered or why it
+    /// did not (see `Newest`), unless a newer ask of it came meanwhile.
+    pub fn ask(self: &Arc<Self>, receiver: &Arc<Receiver>, kind: Newest, job: u64, pc: String, ask: Value) {
         let pc = pc.to_uppercase();
         let mut all = self.0.lock().unwrap();
-        match all.get_mut(&pc) {
+        match all.get_mut(&(pc.clone(), kind)) {
             Some(going) => {
                 going.waiting = Some((job, ask));
                 going.breakable.break_off();
             }
             None => {
-                all.insert(pc.clone(), Going { breakable: Arc::new(Breakable::default()), waiting: Some((job, ask)) });
-                let (disks, receiver) = (self.clone(), receiver.clone());
-                std::thread::spawn(move || disks.work(&receiver, &pc));
+                all.insert((pc.clone(), kind), Going { breakable: Arc::new(Breakable::default()), waiting: Some((job, ask)) });
+                let (asks, receiver) = (self.clone(), receiver.clone());
+                std::thread::spawn(move || asks.work(&receiver, kind, &pc));
             }
         }
     }
 
-    /// The asks of `pc`, one after another, till none waits.
-    fn work(&self, receiver: &Receiver, pc: &str) {
+    /// The asks of `kind` of `pc`, one after another, till none waits.
+    fn work(&self, receiver: &Receiver, kind: Newest, pc: &str) {
+        let (path, most, within) = kind.asked();
         loop {
             let (job, body, breakable) = {
                 let mut all = self.0.lock().unwrap();
-                let going = all.get_mut(pc).expect("kept while its asks go");
+                let going = all.get_mut(&(pc.to_string(), kind)).expect("kept while its asks go");
                 match going.waiting.take() {
                     Some((job, body)) => {
                         going.breakable = Arc::new(Breakable::default());
                         (job, body, going.breakable.clone())
                     }
                     None => {
-                        all.remove(pc);
+                        all.remove(&(pc.to_string(), kind));
                         return;
                     }
                 }
             };
-            let asked = ask(receiver, pc, "POST", "/disk", &body, MOST_DISK, Instant::now() + DISK_FOR, &breakable, false);
+            let asked = ask(receiver, pc, "POST", path, &body, most, Instant::now() + within, &breakable, false);
             // (Broken off by a newer ask: what it answers is no longer waited for.)
             if breakable.broken() {
                 continue;
             }
             let unread = |why: &str| {
-                crate::journal::note(format!("nearby: {} disk not read ({why})", &pc[..pc.len().min(8)]));
-                receiver.told.tell(Event::DiskUnread { job, pc: pc.to_string(), why: why.to_string() })
+                crate::journal::note(format!("nearby: {} {path} not read ({why})", &pc[..pc.len().min(8)]));
+                receiver.told.tell(kind.unread(job, pc.to_string(), why.to_string()))
             };
             match asked {
-                Asked::Answered(200, answer) if answer.is_object() => receiver.told.tell(Event::DiskRead { job, pc: pc.to_string(), answer }),
+                Asked::Answered(200, answer) if answer.is_object() => receiver.told.tell(kind.read(job, pc.to_string(), answer)),
                 Asked::Answered(403, answer) if message(&answer) == "elevated" => unread("elevated"),
                 Asked::Answered(413, _) => unread("too_large"),
                 Asked::Answered(503, answer) if message(&answer) == "not running" => unread("not_running"),
@@ -269,36 +312,72 @@ const CONTROL_FOR: Duration = Duration::from_secs(3);
 const MOST_CONTROL: usize = 64 << 10;
 const MOST_CONTROLS_WAITING: usize = 8;
 
-/// The controls of paired PCs going: one to each PC at a time (by its fingerprint), the rest waiting in turn. The last
-/// waiting replaced by a newer of the same kind where that is a place to be (the volume, the track: a slider dragged),
-/// so that nothing is done in another order than it was asked.
-#[derive(Default)]
-pub struct Controls(Mutex<HashMap<String, VecDeque<(u64, Value)>>>);
+/// What a control of a paired PC does: what plays there and its volume (`/control`, told as `Event::Controlled`), or
+/// its sound's output and programs (`/sound/set`, told as `Event::SoundRead`, `SoundUnread`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Acting {
+    Play,
+    Sound,
+}
 
-/// The kind of control `act` is, where a newer replaces it (its one name: `volume`, `seek`).
-fn replaced_by_newer(act: &Value) -> Option<&str> {
-    act.as_object().and_then(|act| act.keys().next()).map(String::as_str).filter(|name| matches!(*name, "volume" | "seek"))
+impl Acting {
+    /// Glance told `job` of `pc` not done.
+    fn not_done(self, job: u64, pc: String) -> Event {
+        match self {
+            Acting::Play => Event::Controlled { job, pc, playing: None, taken: false },
+            Acting::Sound => Event::SoundUnread { job, pc, why: "refused".into() },
+        }
+    }
+}
+
+/// The controls of paired PCs going: one to each PC at a time (by its fingerprint), the rest waiting in turn. The last
+/// waiting replaced by a newer of the same kind where that is a place to be (the volume, the track, a program's level:
+/// a slider dragged; the output played on), so that nothing is done in another order than it was asked.
+#[derive(Default)]
+pub struct Controls(Mutex<HashMap<String, VecDeque<(u64, Acting, Value)>>>);
+
+/// The kind of control `act` is, where a newer replaces it: `volume`, `seek`; a program's level (by its key), the
+/// output.
+fn replaced_by_newer(acting: Acting, act: &Value) -> Option<String> {
+    let name = act.as_object().and_then(|act| act.keys().next()).map(String::as_str)?;
+    match acting {
+        Acting::Play => matches!(name, "volume" | "seek").then(|| name.to_string()),
+        Acting::Sound if act.get("level").is_some() => act.get("app").and_then(Value::as_str).map(|app| format!("level {app}")),
+        Acting::Sound => act.get("output").is_some().then(|| "output".to_string()),
+    }
 }
 
 impl Controls {
     /// Control `job` (`act` as `/control` takes it) of the paired PC `pc`: Glance told how it went (`Event::Controlled`),
     /// and told so at once for one replaced or turned away.
     pub fn control(self: &Arc<Self>, receiver: &Arc<Receiver>, job: u64, pc: String, act: Value) {
+        self.queued(receiver, Acting::Play, job, pc, act);
+    }
+
+    /// Sound set `job` (`set` as `/sound/set` takes it) of the paired PC `pc`, in turn with its controls: Glance told
+    /// how its sound is after it (`Event::SoundRead`), or that it was not done (`SoundUnread`), at once for one
+    /// replaced or turned away.
+    pub fn set_sound(self: &Arc<Self>, receiver: &Arc<Receiver>, job: u64, pc: String, set: Value) {
+        self.queued(receiver, Acting::Sound, job, pc, set);
+    }
+
+    fn queued(self: &Arc<Self>, receiver: &Arc<Receiver>, acting: Acting, job: u64, pc: String, act: Value) {
         let pc = pc.to_uppercase();
-        let not_done = |job: u64| receiver.told.tell(Event::Controlled { job, pc: pc.clone(), playing: None, taken: false });
+        let not_done = |acting: Acting, job: u64| receiver.told.tell(acting.not_done(job, pc.clone()));
         let mut all = self.0.lock().unwrap();
         let start = !all.contains_key(&pc);
         let waiting = all.entry(pc.clone()).or_default();
-        if let Some(last) = waiting.back_mut().filter(|(_, last)| replaced_by_newer(last).is_some() && replaced_by_newer(last) == replaced_by_newer(&act)) {
-            let (older, _) = std::mem::replace(last, (job, act));
-            not_done(older);
+        let kind = replaced_by_newer(acting, &act);
+        if let Some(last) = waiting.back_mut().filter(|(_, last_acting, last)| kind.is_some() && *last_acting == acting && replaced_by_newer(*last_acting, last) == kind) {
+            let (older, _, _) = std::mem::replace(last, (job, acting, act));
+            not_done(acting, older);
             return;
         }
         if waiting.len() >= MOST_CONTROLS_WAITING {
-            not_done(job);
+            not_done(acting, job);
             return;
         }
-        waiting.push_back((job, act));
+        waiting.push_back((job, acting, act));
         if start {
             let (controls, receiver) = (self.clone(), receiver.clone());
             std::thread::spawn(move || controls.work(&receiver, &pc));
@@ -308,8 +387,8 @@ impl Controls {
     /// None of the controls waiting done (Glance gone: it no longer waits for them), each told so.
     pub fn drop_waiting(&self, told: &dyn super::Told) {
         for (pc, waiting) in self.0.lock().unwrap().iter_mut() {
-            for (job, _) in waiting.drain(..) {
-                told.tell(Event::Controlled { job, pc: pc.clone(), playing: None, taken: false });
+            for (job, acting, _) in waiting.drain(..) {
+                told.tell(acting.not_done(job, pc.clone()));
             }
         }
     }
@@ -317,7 +396,7 @@ impl Controls {
     /// The controls of `pc`, one after another, till none waits.
     fn work(&self, receiver: &Receiver, pc: &str) {
         loop {
-            let (job, act) = {
+            let (job, acting, act) = {
                 let mut all = self.0.lock().unwrap();
                 let waiting = all.get_mut(pc).expect("kept while its controls go");
                 match waiting.pop_front() {
@@ -328,6 +407,17 @@ impl Controls {
                     }
                 }
             };
+            if acting == Acting::Sound {
+                let asked = ask(receiver, pc, "POST", "/sound/set", &act, MOST_SOUND, Instant::now() + SOUND_FOR, &Breakable::default(), true);
+                receiver.told.tell(match asked {
+                    Asked::Answered(200, answer) if answer.is_object() => Event::SoundRead { job, pc: pc.to_string(), answer },
+                    _ => {
+                        crate::journal::note(format!("nearby: {} sound not set", &pc[..pc.len().min(8)]));
+                        acting.not_done(job, pc.to_string())
+                    }
+                });
+                continue;
+            }
             let asked = ask(receiver, pc, "POST", "/control", &act, MOST_CONTROL, Instant::now() + CONTROL_FOR, &Breakable::default(), true);
             let came = super::pcs::now_ms();
             let (playing, taken) = match asked {
