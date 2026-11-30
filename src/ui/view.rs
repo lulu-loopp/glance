@@ -1055,7 +1055,7 @@ impl Scene<'_> {
 
 /// The PCs a panel's bar shows where others are paired with this one (see `pcs`): each, this one first and the others
 /// in the order they were paired; which of them the panel shows; and how that one is.
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Pcs {
     pub dots: Vec<PcDot>,
     pub shown: usize,
@@ -1063,6 +1063,17 @@ pub struct Pcs {
     /// How tall its page is (DIPs, whole), where it shows one in place of the readings (see `PcStatus::page`): as tall
     /// as the readings were as it came.
     pub tall: u32,
+    /// How lit another PC's readings are drawn: 1 current, `render::DIMMED` not (see `PcStatus::dim`), between as
+    /// they fade from one to the other.
+    pub lit: f32,
+}
+
+// (How lit its readings are is not drawn in them: they are drawn as they are, and shown through a layer as lit.)
+impl std::hash::Hash for Pcs {
+    fn hash<H: std::hash::Hasher>(&self, key: &mut H) {
+        let Pcs { dots, shown, status, tall, lit: _ } = self;
+        (dots, shown, status, tall).hash(key);
+    }
 }
 
 /// A PC on the bar: which (its fingerprint; none, this PC), what it is called, and whether it was reached (its dot full;
@@ -1101,7 +1112,7 @@ impl PcStatus {
         matches!(self, PcStatus::Connecting | PcStatus::Unreached | PcStatus::Refused | PcStatus::NotRunning)
     }
 
-    /// Whether its readings are dimmed: not current.
+    /// Whether its readings are dimmed: not current (see `Pcs::lit`).
     pub fn dim(self) -> bool {
         matches!(self, PcStatus::Stale | PcStatus::Lost)
     }
@@ -13387,7 +13398,7 @@ seven".into()));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
         let dot = |name: &str, reached| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached };
-        let pcs = |shown, status| Pcs { dots: vec![dot("HERE", true), dot("LAB", false), dot("STUDY", true)], shown, status, tall: 240 };
+        let pcs = |shown, status| Pcs { dots: vec![dot("HERE", true), dot("LAB", false), dot("STUDY", true)], shown, status, tall: 240, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 } };
         let (here, there, page) = (pcs(0, PcStatus::Here), pcs(2, PcStatus::Current), pcs(1, PcStatus::Unreached));
         let scene = |pcs: Option<&Pcs>| -> Vec<(Vec<String>, Vec<Hit>)> {
             let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs };

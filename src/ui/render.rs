@@ -180,14 +180,15 @@ impl PanelLayers {
         let content = Matrix3x2::translation(ax, ay) * local;
         let drawn = picture.small.map_or((layout.width(), layout.height()), |(_, drawn)| drawn);
         // Another PC's readings not current (see `PcStatus::dim`): its lanes dimmed, over the bar and above it, the bar
-        // as it is. (The same picture of them drawn twice, kept once.)
-        let dim = scene.pcs.is_some_and(|pcs| pcs.remote() && pcs.status.dim()) && picture.small.is_none();
+        // as it is, as lit as they are faded to (see `Pcs::lit`). (The same picture of them drawn twice, kept once.)
+        let lit = lit_of(scene);
+        let dim = lit < 1.0 && picture.small.is_none();
         let bar = layout.bar();
         if dim {
             let _content = frame.moved(content);
             frame.clip(-drawn.0, -drawn.1, 3.0 * drawn.0, drawn.1 + bar.y);
             let everything = D2D_RECT_F { left: -f32::MAX, top: -f32::MAX, right: f32::MAX, bottom: f32::MAX };
-            let layer = D2D1_LAYER_PARAMETERS1 { contentBounds: everything, opacity: DIMMED, ..Default::default() };
+            let layer = D2D1_LAYER_PARAMETERS1 { contentBounds: everything, opacity: lit, ..Default::default() };
             unsafe { frame.dc.PushLayer(&layer, None) };
         }
         self.content.draw(frame, content_key, content, (0.0, 0.0, drawn.0, drawn.1), scale, halo, |frame| {
@@ -256,6 +257,11 @@ fn content_key(picture: &Picture, scale: f32) -> u64 {
 /// How strongly another PC's readings show while they are not current (see `view::PcStatus::dim`).
 pub const DIMMED: f32 = 0.45;
 
+/// How lit `scene`'s readings are drawn: another PC's as lit as they are (see `Pcs::lit`), this PC's whole.
+pub fn lit_of(scene: &Scene) -> f32 {
+    scene.pcs.filter(|pcs| pcs.remote()).map_or(1.0, |pcs| pcs.lit)
+}
+
 /// A panel turned to another PC: what it showed sliding out to one side as what it shows now comes in from the other,
 /// over `widget::MORPH`; the bar, which stays, turning from how it was into how it is (its long dot moving to the PC
 /// shown). Readings not current are drawn as dimmed as they are at rest. (Nothing to press mid-slide.)
@@ -285,8 +291,8 @@ impl Slide {
     pub fn draw(&mut self, frame: &Frame, picture: &Picture, layers: &mut PanelLayers, local: Matrix3x2, scale: f32, t: f32) -> Result<Drawn> {
         let grounded = layers.draw_ground(frame, picture, local, scale)?;
         let now_drawn = record(frame, picture.scene, picture.lanes, picture.layout, None, 1.0, (0.0, 0.0));
-        let dimmed = |parts: Vec<Part>, dim: bool| if dim { parts.iter().map(|part| part.faded(DIMMED)).collect() } else { parts };
-        let now_dim = picture.scene.pcs.is_some_and(|pcs| pcs.remote() && pcs.status.dim());
+        let lit = |parts: Vec<Part>, lit: f32| if lit < 1.0 { parts.iter().map(|part| part.faded(lit)).collect() } else { parts };
+        let now_lit = lit_of(picture.scene);
         let (bar_from, from): (Vec<Part>, Vec<Part>) = self.from.iter().cloned().partition(Part::of_bar);
         let (bar_to, to): (Vec<Part>, Vec<Part>) = now_drawn.into_iter().partition(Part::of_bar);
         let width = picture.layout.width();
@@ -300,7 +306,7 @@ impl Slide {
         parts.extend(name_from.iter().map(|part| part.faded((1.0 - 2.0 * t).max(0.0))));
         parts.extend(name_to.iter().map(|part| part.faded((2.0 * t - 1.0).max(0.0))));
         parts.extend(from.iter().map(|part| part.moved((away * t, 0.0))));
-        parts.extend(dimmed(to, now_dim).iter().map(|part| part.moved((-away * (1.0 - t), 0.0))));
+        parts.extend(lit(to, now_lit).iter().map(|part| part.moved((-away * (1.0 - t), 0.0))));
         let halo = (picture.scene.theme.skin == Skin::Glass).then_some(picture.scene.theme.legibility);
         let content = Matrix3x2::translation(picture.at.0, picture.at.1) * local;
         self.layer.draw(frame, t.to_bits() as u64 + 1, content, (0.0, 0.0, width, picture.layout.height()), scale, halo, |frame| {

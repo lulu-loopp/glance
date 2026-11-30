@@ -2916,6 +2916,8 @@ struct Panel<'a> {
     pc: Option<String>,
     pc_since: Instant,
     pc_tall: u32,
+    /// How lit the PC shown's readings are drawn, as they fade (none: as they are, the PC just turned to).
+    pc_lit: Option<LitFade>,
     /// The PCs its bar showed as it was last drawn (none paired: none).
     pcs_shown: Option<view::Pcs>,
     /// What it showed as it was turned to another PC, to slide from as it is next drawn; and the slide under way.
@@ -3086,6 +3088,7 @@ impl<'a> Panel<'a> {
             pc: None,
             pc_since: Instant::now(),
             pc_tall: 0,
+            pc_lit: None,
             pcs_shown: None,
             slide_from: None,
             slide: None,
@@ -4840,6 +4843,7 @@ impl<'a> Panel<'a> {
         }
         self.step_restore(now, false);
         self.follow_pcs();
+        self.follow_lit(now);
         let readings = self.readings(now);
         // (A PC's page due to say it does not answer; readings from before, to be taken for not coming.)
         let pc_due = readings.pcs.as_ref().filter(|pcs| matches!(pcs.status, view::PcStatus::Connecting | view::PcStatus::Stale)).map(|_| self.pc_since + crate::pcs::ANSWER_WITHIN);
@@ -4989,8 +4993,8 @@ impl<'a> Panel<'a> {
             if let (Some(from), Some((old_scene, old_lanes))) = (&slide_from, &old) {
                 let (old_w, old_h) = (from.layout.width(), from.layout.height());
                 let at = (if keeps_right { width - old_w } else if centred { (width - old_w) / 2.0 } else { 0.0 }, if keeps_bottom { height - old_h } else { 0.0 });
-                let dim = old_scene.pcs.is_some_and(|pcs| pcs.remote() && pcs.status.dim());
-                let parts = render::record(frame, old_scene, old_lanes, &from.layout, None, 1.0, at).into_iter().map(|part| if dim && !part.of_bar() { part.faded(render::DIMMED) } else { part }).collect();
+                let lit = render::lit_of(old_scene);
+                let parts = render::record(frame, old_scene, old_lanes, &from.layout, None, 1.0, at).into_iter().map(|part| if lit < 1.0 && !part.of_bar() { part.faded(lit) } else { part }).collect();
                 *slide = Some(render::Slide::new(now, from.ahead, parts));
             }
             let sliding = slide.as_ref().and_then(|slide| slide.at(now));
@@ -5089,7 +5093,7 @@ impl<'a> Panel<'a> {
         if !sliding {
             self.slide = None;
         }
-        let moving = thumbs_moving || settings_window::bounce(self.settings_from).is_some() || !self.shift.done(now) || !self.opacity.done(now) || lists_moving || choices_moving || crate::ui::view::gliding_drawn() || self.turn.turning(now) || self.restoring.is_some() || sliding;
+        let moving = thumbs_moving || settings_window::bounce(self.settings_from).is_some() || !self.shift.done(now) || !self.opacity.done(now) || lists_moving || choices_moving || crate::ui::view::gliding_drawn() || self.turn.turning(now) || self.restoring.is_some() || sliding || self.pc_lit.as_ref().is_some_and(|fade| fade.at(now) != fade.to);
         self.next_frame = if moving {
             now
         } else {
@@ -5709,6 +5713,8 @@ impl<'a> Panel<'a> {
         crate::pcs::show(self.window.hwnd.0 as usize, pc.as_deref());
         self.pc = pc;
         self.pc_since = now;
+        // (The PC turned to shown as lit as it is at once: the slide dims what is dimmed.)
+        self.pc_lit = None;
         // (What the PC shown before drew took presses there: none is taken till the one shown now is drawn, the slide
         // drawing none.)
         self.hits.clear();
@@ -5717,6 +5723,16 @@ impl<'a> Panel<'a> {
         self.unsay();
         self.turn.release();
         self.next_frame = now;
+    }
+
+    /// The PC shown's readings to be lit as they are now (dimmed where they are not current, see `PcStatus::dim`):
+    /// faded there from as lit as they were, where that changed.
+    fn follow_lit(&mut self, now: Instant) {
+        let status = match &self.pc {
+            Some(pc) => crate::pcs::machine(pc, |machine| crate::pcs::status(Some(machine), self.pc_since, now)).unwrap_or_else(|| crate::pcs::status(None, self.pc_since, now)),
+            None => view::PcStatus::Here,
+        };
+        LitFade::toward(&mut self.pc_lit, if status.dim() { render::DIMMED } else { 1.0 }, now, !reduced_motion());
     }
 
     /// The PC shown reached afresh (its page's Retry): asked for as if it were shown anew.
@@ -5753,11 +5769,12 @@ impl<'a> Panel<'a> {
         let mut dots = vec![view::PcDot { pc: None, name: crate::pcs::own_name(), reached: true }];
         dots.extend(paired.iter().map(|paired| view::PcDot { pc: Some(paired.fingerprint.clone()), name: paired.alias.clone(), reached: crate::pcs::machine(&paired.fingerprint, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true) }));
         let shown = self.pc.as_ref().and_then(|pc| paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
-        let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0 })) };
+        let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0, lit: 1.0 })) };
         let since = self.pc_since;
         let known = crate::pcs::machine(pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms));
         let status = known.as_ref().map_or_else(|| crate::pcs::status(None, since, now), |known| known.0);
-        let pcs = view::Pcs { dots, shown: at + 1, status, tall: self.pc_tall };
+        let lit = self.pc_lit.as_ref().map_or(if status.dim() { render::DIMMED } else { 1.0 }, |fade| fade.at(now));
+        let pcs = view::Pcs { dots, shown: at + 1, status, tall: self.pc_tall, lit };
         match known {
             Some((status, Some(info), samples, seen, interval_ms)) if !status.page() && !samples.is_empty() => {
                 // (At the edge it is laid out for now, as `arrange_lanes` has this PC's.)
@@ -5932,6 +5949,37 @@ fn scene_from<'s>(controller: &'s Controller, readings: &'s Readings, prefs: &'s
         drawn.pen_ms += own.as_secs_f64() * 1000.0 - interval.as_secs_f64() * 1000.0;
     }
     drawn
+}
+
+/// How long another PC's readings take to fade between dimmed and lit (see `Pcs::lit`).
+const LIT_FADE: Duration = Duration::from_millis(250);
+
+/// The PC shown's readings fading from as lit as `from` to `to` (see `Pcs::lit`), since `since`.
+struct LitFade {
+    from: f32,
+    to: f32,
+    since: Instant,
+}
+
+impl LitFade {
+    /// How lit they are at `now`: eased from one to the other over `LIT_FADE`.
+    fn at(&self, now: Instant) -> f32 {
+        let t = (now.saturating_duration_since(self.since).as_secs_f32() / LIT_FADE.as_secs_f32()).min(1.0);
+        if t >= 1.0 {
+            return self.to;
+        }
+        self.from + (self.to - self.from) * crate::ui::morph::ease(t)
+    }
+
+    /// `fade` to end at `to` from `now`: faded there from as lit as it is (`motion`; else at once), where it was to end
+    /// elsewhere; none yet, there at once.
+    fn toward(fade: &mut Option<Self>, to: f32, now: Instant, motion: bool) {
+        match fade {
+            Some(fade) if fade.to == to => {}
+            Some(fade) => *fade = LitFade { from: if motion { fade.at(now) } else { to }, to, since: now },
+            None => *fade = Some(LitFade { from: to, to, since: now }),
+        }
+    }
 }
 
 /// The choices `prefs` made for another PC's hardware (`info`): its GPUs' lanes in place of this PC's, where this PC's
@@ -6550,7 +6598,7 @@ mod tests {
                     let layout = Layout::with_columns(lanes.iter().map(|lane| lane.height(&theme)).collect(), 1, &theme);
                     (lanes, layout)
                 };
-                let here = Pcs { dots: dots.clone(), shown: 0, status: PcStatus::Here, tall: 0 };
+                let here = Pcs { dots: dots.clone(), shown: 0, status: PcStatus::Here, tall: 0, lit: 1.0 };
                 let (here_lanes, here_layout) = laid(&scene_of!(&here, Lang::Zh));
                 let tall = (here_layout.lanes().iter().map(|lane| lane.y + lane.h).fold(0.0, f32::max) - here_layout.lanes()[0].y - theme.pad_top - theme.pad_bottom).round() as u32;
                 for (name, lang, shown, status, sliding) in [
@@ -6564,7 +6612,7 @@ mod tests {
                     ("not-running", Lang::Zh, 2, PcStatus::NotRunning, false),
                     ("sliding", Lang::Zh, 1, PcStatus::Current, true),
                 ] {
-                    let pcs = Pcs { dots: dots.clone(), shown, status, tall };
+                    let pcs = Pcs { dots: dots.clone(), shown, status, tall, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 } };
                     let scene = scene_of!(&pcs, lang);
                     let (lanes, layout) = laid(&scene);
                     let (width, height) = (layout.width().max(here_layout.width()), layout.height().max(here_layout.height()));
@@ -6591,6 +6639,32 @@ mod tests {
 
     /// Another PC shown, only its bar's and page's buttons, the pin and the settings, and what scrolls or orders a list
     /// take a press: nothing acts on either PC.
+    #[test]
+    fn another_pcs_readings_fade_between_dimmed_and_lit() {
+        let start = Instant::now();
+        let mut fade = None;
+        LitFade::toward(&mut fade, render::DIMMED, start, true);
+        assert_eq!(fade.as_ref().unwrap().at(start), render::DIMMED, "the PC turned to: as it is at once");
+        // (New readings come: they light up over LIT_FADE, from as dimmed as they were.)
+        let came = start + Duration::from_secs(2);
+        LitFade::toward(&mut fade, 1.0, came, true);
+        let lit = |after: Duration| fade.as_ref().unwrap().at(came + after);
+        assert_eq!(lit(Duration::ZERO), render::DIMMED);
+        let halfway = lit(LIT_FADE / 2);
+        assert!(render::DIMMED < halfway && halfway < 1.0, "{halfway}");
+        assert!(lit(LIT_FADE / 4) < halfway);
+        assert_eq!(lit(LIT_FADE), 1.0);
+        // (Told the same again, it goes on as it went.)
+        LitFade::toward(&mut fade, 1.0, came + LIT_FADE / 2, true);
+        assert_eq!(fade.as_ref().unwrap().at(came + LIT_FADE / 2), halfway);
+        // (Dimmed again halfway: from where it is, not from lit.)
+        LitFade::toward(&mut fade, render::DIMMED, came + LIT_FADE / 2, true);
+        assert_eq!(fade.as_ref().unwrap().at(came + LIT_FADE / 2), halfway);
+        // (With motion reduced, at once.)
+        LitFade::toward(&mut fade, 1.0, came + LIT_FADE, false);
+        assert_eq!(fade.as_ref().unwrap().at(came + LIT_FADE), 1.0);
+    }
+
     #[test]
     fn nothing_acts_while_another_pc_is_shown() {
         for hit in [Hit::Pin, Hit::Settings, Hit::Pc(1), Hit::PcName, Hit::PcRetry, Hit::PcHome, Hit::Sort(crate::ui::prefs::ProcessSort::Cpu), Hit::Shortened] {
