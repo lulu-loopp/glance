@@ -3843,6 +3843,8 @@ impl Ui {
                 Row::Library => (if after_heading { 8.0 } else { ROW_GAP }, self.library_height()),
                 // A choice with a word on it: the word above, the choices on
                 // a line of their own.
+                // (In a list: its word beside its button.)
+                Row::Choice(field) if Self::in_menu(*field) => (if after_heading { 8.0 } else { ROW_GAP }, self.words_height(&row).max(ROW)),
                 Row::Choice(field) if self.choice_hint(*field).is_some() => {
                     let options = self.choices(*field).1;
                     let words = self.words_height(&row).max(ROW);
@@ -3859,6 +3861,7 @@ impl Ui {
                 // (Its box on its name's line, its words across the row under them: see `paint_list`.)
                 Row::AiKey(..) => (0.0, self.words_height(&row) + KEY_TALLER),
                 // Its choices under its name where they do not fit beside it, and under its word where it has one.
+                Row::ModuleChoice(_, field) if Self::in_menu(*field) => (0.0, self.words_height(&row).max(ITEM_ROW)),
                 Row::ModuleChoice(_, field) if self.choice_hint(*field).is_some() => {
                     let lines = self.choice_lines(&self.choices(*field).1, self.module_choices_room()).len() as f32;
                     (0.0, self.words_height(&row).max(ROW) + CHOICE_LINE * lines)
@@ -3866,7 +3869,7 @@ impl Ui {
                 Row::ModuleChoice(_, field) => {
                     let (name, options, _) = self.choices(*field);
                     let room = self.module_choices_room();
-                    let under = if Self::in_menu(*field) || self.beside_name(name, &options, room) { 0.0 } else { CHOICE_LINE * self.choice_lines(&options, room).len() as f32 };
+                    let under = if self.beside_name(name, &options, room) { 0.0 } else { CHOICE_LINE * self.choice_lines(&options, room).len() as f32 };
                     (0.0, ITEM_ROW + under)
                 }
                 Row::Choice(field) if self.choice_hint(*field).is_none() && !self.beside_name(self.choices(*field).0, &self.choices(*field).1, self.choices_room()) => {
@@ -3983,10 +3986,17 @@ impl Ui {
         self.menu_of = MenuOf::KeptIn;
     }
 
-    /// Whether a module's `field` offers its choices in a menu under a button saying the one chosen, not side by side:
-    /// too many for a row (the hour all-day to-dos are told at).
+    /// Whether `field` offers its choices in a menu under a button saying the one chosen, not side by side: too many or
+    /// too long for a row (the hour all-day to-dos are told at, the music's sources, the web search's engines, the
+    /// ping's targets, how long before a to-do with a time).
     fn in_menu(field: Field) -> bool {
-        matches!(field, Field::TodoDayAt)
+        matches!(field, Field::TodoDayAt | Field::TodoLead | Field::MusicSource | Field::WebSearch | Field::PingTarget)
+    }
+
+    /// How wide `field`'s button is at the widest (saying the longest of `options`): the room its row keeps for it.
+    fn menu_button_width(&self, options: &[String]) -> f32 {
+        let font = Font::new(Family::Segoe, 14.0, 400.0);
+        options.iter().map(|option| self.gfx.measure(option, font)).fold(0.0, f32::max) + 32.0 + MENU_CHEVRON
     }
 
     /// The list of `field`'s choices (see `in_menu`) under its button, the one chosen marked. (One at a time, as the
@@ -4253,10 +4263,17 @@ impl Ui {
             Row::Choice(field) => {
                 let Some(word) = self.choice_hint(*field) else { return 0.0 };
                 let options = self.choices(*field).1;
-                let room = if self.stacked(&options) { width - 2.0 * ROW_SIDE } else { width - 2.0 * ROW_SIDE - self.segmented_width(&options) - 16.0 };
+                let room = if Self::in_menu(*field) {
+                    width - 2.0 * ROW_SIDE - self.menu_button_width(&options) - 16.0
+                } else if self.stacked(&options) {
+                    width - 2.0 * ROW_SIDE
+                } else {
+                    width - 2.0 * ROW_SIDE - self.segmented_width(&options) - 16.0
+                };
                 (Cow::Borrowed(word), room)
             }
             Row::ModuleChoice(_, field) => match self.choice_hint(*field) {
+                Some(word) if Self::in_menu(*field) => (Cow::Borrowed(word), self.module_choices_room() - self.menu_button_width(&self.choices(*field).1) - 16.0),
                 Some(word) => (Cow::Borrowed(word), self.module_choices_room()),
                 None => return 0.0,
             },
@@ -4867,8 +4884,15 @@ impl Ui {
             Field::StationCopy => (pick(lang, "拖入的文件", "Dropped files"), vec![s("仅记位置", "Link only"), s("保留副本", "Keep a copy")], Some(usize::from(settings.station.always_copy))),
             Field::StationAfterDrag => (pick(lang, "拖出以后", "After dragging out"), vec![s("保留", "Kept"), s("移除", "Removed")], Some(usize::from(settings.station.remove_after_drag))),
             Field::TodoLead => (
-                pick(lang, "有时间的待办提前（分钟）", "Remind before timed to-dos (minutes)"),
-                crate::settings::TODO_LEADS.iter().map(|&lead| if lead == 0 { s("准时", "On time") } else { lead.to_string() }).collect(),
+                pick(lang, "有时间的待办提醒", "Reminder for timed to-dos"),
+                crate::settings::TODO_LEADS
+                    .iter()
+                    .map(|&lead| match lead {
+                        0 => s("准时", "On time"),
+                        lead if lang == Lang::Zh => format!("提前 {lead} 分钟"),
+                        lead => format!("{lead} min before"),
+                    })
+                    .collect(),
                 at(&crate::settings::TODO_LEADS.map(u64::from), u64::from(settings.todo_lead)),
             ),
             Field::TodoDayAt => {
@@ -6820,6 +6844,7 @@ You can disconnect here at any time, and the original status line command will b
                 // it, then where it passes on.
                 Row::Library => vec![],
                 ref row if self.dimmed(row) => vec![],
+                Row::Choice(field) if Self::in_menu(field) => vec![Target::ChoiceMenu(field)],
                 Row::Choice(field) => vec![Target::Choice(field, self.choices(field).2.unwrap_or(0))],
                 // A switch's own button comes first.
                 Row::Shortcut(which) if self.shortcut(which).is_some() => vec![Target::Shortcut(which), Target::ClearShortcut(which)],
@@ -7084,7 +7109,7 @@ You can disconnect here at any time, and the original status line command will b
             (Row::RecentFolder(a), Target::RecentFolder(b)) => a == b,
             (Row::AddRecentFolder, Target::AddRecentFolder) | (Row::AddFolder, Target::AddFolder) => true,
             (Row::Folder(a), Target::RaiseFolder(b) | Target::DropFolder(b)) => a == b,
-            (Row::Choice(f), Target::Choice(g, _)) => f == g,
+            (Row::Choice(f), Target::Choice(g, _) | Target::ChoiceMenu(g)) => f == g,
             (Row::Switch(s), Target::Switch(t)) => s == t,
             (Row::Element(a), Target::Element(b)) => a == b,
             (Row::Tabs, Target::Tab(_)) => true,
@@ -7916,6 +7941,16 @@ You can disconnect here at any time, and the original status line command will b
                     let (name, options, chosen) = self.choices(field);
                     let right = left + width - ROW_SIDE;
                     match self.choice_hint(field) {
+                        // (In a list under its button, its word beside it.)
+                        hint_word if Self::in_menu(field) => {
+                            let enabled = !self.dimmed(&row);
+                            let room = width - 2.0 * ROW_SIDE - self.menu_button_width(&options) - 16.0;
+                            let colors = if enabled { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
+                            field_label_in(frame, colors, name, hint_word, label, hint, left + ROW_SIDE, y + row_height / 2.0, room);
+                            let shown = self.choice_shown(field);
+                            let kind = if enabled { Button::Menu } else { Button::QuietMenu };
+                            self.button(frame, palette, &shown, right, y + row_height / 2.0, Target::ChoiceMenu(field), kind, &hovered);
+                        }
                         Some(word) if self.stacked(&options) => {
                             let lines = self.choice_lines(&options, self.choices_room()).len() as f32;
                             let words = row_height - CHOICE_LINE * lines;
@@ -8266,15 +8301,17 @@ You can disconnect here at any time, and the original status line command will b
                     let right = left + width - ROW_SIDE - CHEVRON_ROOM;
                     let targets = self.targets.len();
                     let room = self.module_choices_room();
-                    if let Some(word) = self.choice_hint(field) {
-                        let words = row_height - CHOICE_LINE * self.choice_lines(&options, room).len() as f32;
-                        field_label_in(frame, (color, if active { palette.text2 } else { palette.text3 }), name, Some(word), label, hint, left + ITEM_INSET, y + words / 2.0, room);
-                        self.segmented(frame, palette, field, &options, chosen, active, right, y + words + CHOICE_LINE / 2.0 - 8.0, room, now, &hovered);
-                    } else if Self::in_menu(field) {
-                        text_centred(frame, name, label, color, left + ITEM_INSET, y + row_height / 2.0, width / 2.0 - ITEM_INSET, Align::Start);
+                    if Self::in_menu(field) {
+                        // (Its word beside its button: see `words_height`.)
+                        let words_room = room - self.menu_button_width(&options) - 16.0;
+                        field_label_in(frame, (color, if active { palette.text2 } else { palette.text3 }), name, self.choice_hint(field), label, hint, left + ITEM_INSET, y + row_height / 2.0, words_room);
                         let shown = self.choice_shown(field);
                         let kind = if active { Button::Menu } else { Button::QuietMenu };
                         self.button(frame, palette, &shown, right, y + row_height / 2.0, Target::ChoiceMenu(field), kind, &hovered);
+                    } else if let Some(word) = self.choice_hint(field) {
+                        let words = row_height - CHOICE_LINE * self.choice_lines(&options, room).len() as f32;
+                        field_label_in(frame, (color, if active { palette.text2 } else { palette.text3 }), name, Some(word), label, hint, left + ITEM_INSET, y + words / 2.0, room);
+                        self.segmented(frame, palette, field, &options, chosen, active, right, y + words + CHOICE_LINE / 2.0 - 8.0, room, now, &hovered);
                     } else if self.beside_name(name, &options, room) {
                         text_centred(frame, name, label, color, left + ITEM_INSET, y + row_height / 2.0, width / 2.0 - ITEM_INSET, Align::Start);
                         self.segmented(frame, palette, field, &options, chosen, active, right, y + row_height / 2.0, f32::INFINITY, now, &hovered);
@@ -10278,7 +10315,9 @@ mod pictures {
             (Page::Monitor, Tab::Shown, "monitor-shown"),
             (Page::Monitor, Tab::Data, "monitor-data"),
             (Page::Monitor, Tab::Overlay, "monitor-overlay"),
+            (Page::Monitor, Tab::Shown, "monitor-network"),
             (Page::Workbench, Tab::Shown, "workbench"),
+            (Page::Workbench, Tab::Shown, "workbench-cards"),
             (Page::Music, Tab::Shown, "music"),
             (Page::Devices, Tab::Shown, "devices"),
             (Page::Phone, Tab::Shown, "phone"),
@@ -10315,6 +10354,27 @@ mod pictures {
                             }
                         }
                         ui.scroll_by(100_000.0);
+                    }
+                    // Cards opened whose choices are in lists under buttons (see `in_menu`): the network's ping target,
+                    // the web search's engine, the to-do's reminders. (The others folded, as they open at first.)
+                    let opened: &[&str] = match name {
+                        "monitor-network" => &["network"],
+                        "workbench-cards" => &["workbench:search", "workbench:todo"],
+                        _ => &[],
+                    };
+                    for id in ui.expanded.clone() {
+                        ui.set_open(&id, false, true);
+                    }
+                    for id in opened {
+                        ui.set_open(id, true, true);
+                        if let Some(entry) = ui.prefs.workbench.iter_mut().find(|entry| format!("{WORKBENCH}{}", entry.id) == *id) {
+                            entry.on = true;
+                        }
+                    }
+                    if name == "monitor-network" {
+                        if let Some((_, y, _)) = ui.layout().into_iter().find(|(row, ..)| matches!(row, Row::Module(id) if id == "network")) {
+                            ui.scroll_by(y - 120.0 - ui.scroll_target);
+                        }
                     }
                 });
                 // Drawn a while (the desktops read meanwhile, what moves come to rest), then pictured.
@@ -10735,19 +10795,20 @@ mod pictures {
                 };
                 paint();
                 with_ui(|ui| {
-                    ui.focus = Some(Target::Choice(Field::WebSearch, 0));
+                    ui.focus = Some(Target::ChoiceMenu(Field::WebSearch));
                     ui.reveal_focus();
                     ui.scroll = ui.scroll_target;
                 });
                 paint();
                 with_ui(|ui| {
-                    assert!(ui.stops().contains(&Target::Choice(Field::WebSearch, 0)), "on: {on}");
-                    for at in 0..WebSearch::ALL.len() {
-                        assert!(ui.targets.iter().any(|(_, target)| *target == Target::Choice(Field::WebSearch, at)), "on: {on}, {at} drawn");
-                    }
-                    // (Its word over its choices, none of them over another row.)
+                    // (Its engines in a list under a button saying the one chosen: see `in_menu`.)
+                    assert!(ui.stops().contains(&Target::ChoiceMenu(Field::WebSearch)), "on: {on}");
+                    assert!(ui.targets.iter().any(|(_, target)| *target == Target::ChoiceMenu(Field::WebSearch)), "on: {on}, its button drawn");
+                    assert!(!ui.targets.iter().any(|(_, target)| matches!(target, Target::Choice(Field::WebSearch, _))), "on: {on}");
+                    assert_eq!(ui.choice_shown(Field::WebSearch), WebSearch::Bing.name(ui.lang));
+                    // (Its word beside the button, as tall as the row it is in.)
                     let row = ui.layout().into_iter().find(|(row, ..)| matches!(row, Row::ModuleChoice(_, Field::WebSearch))).unwrap();
-                    assert!(row.2 >= ui.words_height(&row.0) + CHOICE_LINE);
+                    assert!(row.2 >= ui.words_height(&row.0));
                     for page in [Page::Layout, Page::General] {
                         ui.turn_to(page);
                         assert!(!ui.rows().iter().any(|row| matches!(row, Row::Choice(Field::WebSearch))));
@@ -10805,6 +10866,72 @@ mod pictures {
         assert_eq!(ends(), offered, "with the code at IPv6");
     }
 
+    /// Choices too many or too long to sit side by side are offered in a list under a button saying the one chosen
+    /// (asked by the owner, 11-30): the music's source, the web search's engine, the ping's target, how long before a
+    /// to-do with a time it is told of, the hour all-day to-dos are told at. Short ones stay side by side. How long
+    /// before a to-do is said in its choices ("提前 5 分钟"), not in its name in brackets.
+    #[test]
+    fn long_or_many_choices_are_offered_in_a_list() {
+        for field in [Field::MusicSource, Field::WebSearch, Field::PingTarget, Field::TodoLead, Field::TodoDayAt] {
+            assert!(Ui::in_menu(field), "{field:?}");
+        }
+        for field in [Field::Theme, Field::Push, Field::Interval, Field::RateUnit, Field::StationKeep] {
+            assert!(!Ui::in_menu(field), "{field:?}");
+        }
+        let _gfx = pretended();
+        with_ui(|ui| {
+            let lang = ui.lang;
+            let (name, options, _) = ui.choices(Field::TodoLead);
+            assert!(!name.contains('（') && !name.contains('('), "{name}");
+            let said: Vec<String> = crate::settings::TODO_LEADS
+                .iter()
+                .map(|&lead| match (lead, lang) {
+                    (0, Lang::Zh) => "准时".to_string(),
+                    (0, _) => "On time".to_string(),
+                    (lead, Lang::Zh) => format!("提前 {lead} 分钟"),
+                    (lead, _) => format!("{lead} min before"),
+                })
+                .collect();
+            assert_eq!(options, said);
+        })
+        .unwrap();
+    }
+
+    /// The music's source is chosen in a list under a button on the music's page, its word beside it: drawn as a
+    /// button (no choices side by side), turned to by the keys, the row as tall as its word.
+    #[test]
+    fn the_music_source_is_chosen_from_a_list() {
+        let gfx = pretended();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
+            with_ui(|ui| {
+                ui.turn_to(Page::Music);
+                ui.sources = vec![("MSEdge".into(), "Microsoft Edge".into()), ("cloudmusic.exe".into(), "网易云音乐".into())];
+                ui.settings.music_source = None;
+            });
+            gfx.draw_offscreen((cw.ceil() as u32, ch.ceil() as u32), 1.0, |frame| {
+                with_ui(|ui| ui.paint(frame, Instant::now()));
+            })
+            .unwrap();
+            with_ui(|ui| {
+                assert!(ui.stops().contains(&Target::ChoiceMenu(Field::MusicSource)));
+                assert!(ui.targets.iter().any(|(_, target)| *target == Target::ChoiceMenu(Field::MusicSource)), "its button drawn");
+                assert!(!ui.targets.iter().any(|(_, target)| matches!(target, Target::Choice(Field::MusicSource, _))));
+                let row = ui.layout().into_iter().find(|(row, ..)| matches!(row, Row::Choice(Field::MusicSource))).unwrap();
+                assert!(row.2 >= ui.words_height(&row.0), "{} under its word's {}", row.2, ui.words_height(&row.0));
+                let labels: Vec<String> = ui.choice_menu(Field::MusicSource).iter().map(|item| item.label.to_string()).collect();
+                assert_eq!(labels[1..], ["Microsoft Edge", "网易云音乐"]);
+                ui.menu_chosen(MenuOf::Choice(Field::MusicSource), Some(2));
+                assert_eq!(ui.settings.music_source.as_ref().map(|source| source.id.as_str()), Some("cloudmusic.exe"));
+                ui.settings.music_source = None;
+            })
+            .unwrap();
+        }));
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed);
+        }
+    }
+
     /// The hour all-day to-dos are told at is chosen in a menu under a button saying it, in the to-do's card: each hour
     /// of the day, from 00:00 to 23:00 (it was 06:00 to 22:00), the one chosen marked, not six hours side by side. Chosen there, it is kept; one written by
     /// hand that is none of them is said on the button, none marked.
@@ -10840,8 +10967,9 @@ mod pictures {
                 let stops = ui.stops();
                 assert!(stops.contains(&Target::ChoiceMenu(Field::TodoDayAt)), "{stops:?}");
                 assert!(!stops.iter().any(|stop| matches!(stop, Target::Choice(Field::TodoDayAt, _))));
-                // (The lead before a to-do with a time stays a row of choices: five, short.)
-                assert!(stops.iter().any(|stop| matches!(stop, Target::Choice(Field::TodoLead, _))));
+                // (The lead before a to-do with a time in a list too: its choices say how long before.)
+                assert!(stops.contains(&Target::ChoiceMenu(Field::TodoLead)), "{stops:?}");
+                assert!(!stops.iter().any(|stop| matches!(stop, Target::Choice(Field::TodoLead, _))));
                 assert!(ui.targets.iter().any(|(_, target)| *target == Target::ChoiceMenu(Field::TodoDayAt)), "its button drawn");
                 let items = ui.choice_menu(Field::TodoDayAt);
                 let labels: Vec<&str> = items.iter().map(|item| item.label.as_ref()).collect();

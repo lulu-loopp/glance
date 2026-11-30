@@ -182,20 +182,30 @@ pub fn choose_music(id: Option<String>) {
 }
 
 /// The programs music can be followed from now: those telling Windows what they play (music or not: a browser playing
-/// music is chosen by hand), each as Windows identifies it and by the name it is shown by, the music players first.
+/// music is chosen by hand), each once, as Windows identifies it and by the name it is shown by, the music players
+/// first.
 pub fn music_players() -> Vec<(String, String)> {
     let Ok(sessions) = manager().and_then(|manager| manager.GetSessions()) else { return Vec::new() };
     let mut sessions: Vec<Session> = sessions.into_iter().collect();
     sessions.sort_by_key(|session| !is_music(session));
-    sessions
-        .into_iter()
-        .filter_map(|session| session.SourceAppUserModelId().ok().map(|id| id.to_string()))
-        .filter(|id| !id.is_empty())
-        .map(|id| {
-            let name = shown(&id).unwrap_or_else(|| id.trim_end_matches(".exe").to_string());
-            (id, name)
-        })
-        .collect()
+    once_each(
+        sessions
+            .into_iter()
+            .filter_map(|session| session.SourceAppUserModelId().ok().map(|id| id.to_string()))
+            .filter(|id| !id.is_empty())
+            .map(|id| {
+                let name = shown(&id).unwrap_or_else(|| id.trim_end_matches(".exe").to_string());
+                (id, name)
+            })
+            .collect(),
+    )
+}
+
+/// `sources` with each program once, where it first is (a browser tells Windows of each tab playing, by the same
+/// program).
+fn once_each(sources: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut seen = std::collections::HashSet::new();
+    sources.into_iter().filter(|(id, _)| seen.insert(id.clone())).collect()
 }
 
 /// The programs that tell Windows what they play, as Windows identifies each, in its order.
@@ -771,6 +781,14 @@ mod tests {
         assert_eq!(super::on_drives(r"\Device\NoSuchVolume\App\x.exe"), None);
         // (A volume's name with another's in front of it, "...Volume3" and "...Volume31", is not taken for it.)
         assert_eq!(super::on_drives(&format!(r"{device}1\x.exe")), None);
+    }
+
+    /// A program telling Windows what it plays in several sessions (a browser, one for each tab playing) is listed as
+    /// a source once, where it is first: a source is chosen by the program. (Microsoft Edge was listed twice.)
+    #[test]
+    fn a_program_is_a_source_once() {
+        let listed = super::once_each(vec![("MSEdge".into(), "Microsoft Edge".into()), ("cloudmusic.exe".into(), "网易云音乐".into()), ("MSEdge".into(), "Microsoft Edge".into())]);
+        assert_eq!(listed, [("MSEdge".to_string(), "Microsoft Edge".to_string()), ("cloudmusic.exe".to_string(), "网易云音乐".to_string())]);
     }
 
     /// A packaged app's program is known by the app its package's manifest lists it as (the nearest manifest above
