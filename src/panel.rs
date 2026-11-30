@@ -2916,6 +2916,7 @@ struct Panel<'a> {
     pc: Option<String>,
     pc_since: Instant,
     pc_tall: u32,
+    pc_wide: u32,
     /// How lit the PC shown's readings are drawn, as they fade (none: as they are, the PC just turned to).
     pc_lit: Option<LitFade>,
     /// The PCs its bar showed as it was last drawn (none paired: none).
@@ -3088,6 +3089,7 @@ impl<'a> Panel<'a> {
             pc: None,
             pc_since: Instant::now(),
             pc_tall: 0,
+            pc_wide: 0,
             pc_lit: None,
             pcs_shown: None,
             slide_from: None,
@@ -5722,7 +5724,9 @@ impl<'a> Panel<'a> {
         let was = self.opening.as_ref().map(|opening| (opening.layout.clone(), opening.seen.clone()));
         if let Some((layout, seen)) = was {
             let (top, bottom) = layout.lanes().iter().fold((f32::MAX, 0.0f32), |(top, bottom), lane| (top.min(lane.y), bottom.max(lane.y + lane.h)));
+            let (left, right) = layout.lanes().iter().fold((f32::MAX, 0.0f32), |(left, right), lane| (left.min(lane.x), right.max(lane.x + lane.w)));
             self.pc_tall = (bottom - top - self.theme.pad_top - self.theme.pad_bottom).max(0.0).round() as u32;
+            self.pc_wide = (right - left).max(0.0).round() as u32;
             if !reduced_motion() && self.is_open() {
                 let readings = self.readings(now);
                 self.slide_from = Some(SlideFrom { readings, layout, seen, ahead });
@@ -5787,14 +5791,14 @@ impl<'a> Panel<'a> {
         let mut dots = vec![view::PcDot { pc: None, name: crate::pcs::own_name(), reached: true }];
         dots.extend(paired.iter().map(|paired| view::PcDot { pc: Some(paired.fingerprint.clone()), name: paired.alias.clone(), reached: crate::pcs::machine(&paired.fingerprint, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true) }));
         let shown = self.pc.as_ref().and_then(|pc| paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
-        let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0, lit: 1.0, playing: None })) };
+        let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0, wide: 0, lit: 1.0, playing: None })) };
         let since = self.pc_since;
         let known = crate::pcs::machine(pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown()));
         let status = known.as_ref().map_or_else(|| crate::pcs::status(None, since, now), |known| known.0);
         let lit = self.pc_lit.as_ref().map_or(if status.dim() { render::DIMMED } else { 1.0 }, |fade| fade.at(now));
         // (Its controls act on it only while its readings are current: not on what was last heard of it.)
         let playing = known.as_ref().and_then(|known| known.5.as_ref()).map(|played| crate::pcs::playback::there(played, crate::pcs::playback::now_ms(), status == view::PcStatus::Current));
-        let pcs = view::Pcs { dots, shown: at + 1, status, tall: self.pc_tall, lit, playing };
+        let pcs = view::Pcs { dots, shown: at + 1, status, tall: self.pc_tall, wide: self.pc_wide, lit, playing };
         match known {
             Some((status, Some(info), samples, seen, interval_ms, _)) if !status.page() && !samples.is_empty() => {
                 // (At the edge it is laid out for now, as `arrange_lanes` has this PC's.)
@@ -6624,9 +6628,10 @@ mod tests {
                     let layout = Layout::with_columns(lanes.iter().map(|lane| lane.height(&theme)).collect(), 1, &theme);
                     (lanes, layout)
                 };
-                let here = Pcs { dots: dots.clone(), shown: 0, status: PcStatus::Here, tall: 0, lit: 1.0, playing: None };
+                let here = Pcs { dots: dots.clone(), shown: 0, status: PcStatus::Here, tall: 0, wide: 0, lit: 1.0, playing: None };
                 let (here_lanes, here_layout) = laid(&scene_of!(&here, Lang::Zh));
                 let tall = (here_layout.lanes().iter().map(|lane| lane.y + lane.h).fold(0.0, f32::max) - here_layout.lanes()[0].y - theme.pad_top - theme.pad_bottom).round() as u32;
+                let wide = here_layout.lanes()[0].w.round() as u32;
                 for (name, lang, shown, status, sliding) in [
                     ("here", Lang::Zh, 0, PcStatus::Here, false),
                     ("there", Lang::Zh, 1, PcStatus::Current, false),
@@ -6638,7 +6643,7 @@ mod tests {
                     ("not-running", Lang::Zh, 2, PcStatus::NotRunning, false),
                     ("sliding", Lang::Zh, 1, PcStatus::Current, true),
                 ] {
-                    let pcs = Pcs { dots: dots.clone(), shown, status, tall, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None };
+                    let pcs = Pcs { dots: dots.clone(), shown, status, tall, wide, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None };
                     let scene = scene_of!(&pcs, lang);
                     let (lanes, layout) = laid(&scene);
                     let (width, height) = (layout.width().max(here_layout.width()), layout.height().max(here_layout.height()));

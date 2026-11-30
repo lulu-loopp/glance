@@ -1060,9 +1060,11 @@ pub struct Pcs {
     pub dots: Vec<PcDot>,
     pub shown: usize,
     pub status: PcStatus,
-    /// How tall its page is (DIPs, whole), where it shows one in place of the readings (see `PcStatus::page`): as tall
-    /// as the readings were as it came.
+    /// How tall and how wide its page is (DIPs, whole, its lane's), where it shows one in place of the readings (see
+    /// `PcStatus::page`): as the readings were as it came, so that the panel keeps its size (one column wide, it was a
+    /// narrow strip where the readings had spread over three).
     pub tall: u32,
+    pub wide: u32,
     /// How lit another PC's readings are drawn: 1 current, `render::DIMMED` not (see `PcStatus::dim`), between as
     /// they fade from one to the other.
     pub lit: f32,
@@ -1073,8 +1075,8 @@ pub struct Pcs {
 // (How lit its readings are is not drawn in them: they are drawn as they are, and shown through a layer as lit.)
 impl std::hash::Hash for Pcs {
     fn hash<H: std::hash::Hasher>(&self, key: &mut H) {
-        let Pcs { dots, shown, status, tall, lit: _, playing } = self;
-        (dots, shown, status, tall, playing).hash(key);
+        let Pcs { dots, shown, status, tall, wide, lit: _, playing } = self;
+        (dots, shown, status, tall, wide, playing).hash(key);
     }
 }
 
@@ -1328,7 +1330,7 @@ enum Block {
     /// The search box, and the keys that open search from anywhere (none where none are set).
     Search { keys: String },
     /// A PC's page in place of its readings (see `PcStatus::page`): what it is called, how it is, how tall the page is.
-    PcPage { name: String, status: PcStatus, tall: f32 },
+    PcPage { name: String, status: PcStatus, tall: f32, wide: f32 },
     /// The to-dos (see `todo`), their list in room `tall` high.
     Todo { lane: todo::TodoLane, tall: f32 },
     /// What the AI component shows (see `ai`).
@@ -3467,7 +3469,7 @@ impl Hash for Block {
             Block::Tabs { tab, count, copies, recent, view } => (tab, count, copies, recent, view).hash(state),
             Block::Bench(what) => what.hash(state),
             Block::Search { keys } => keys.hash(state),
-            Block::PcPage { name, status, tall } => (name, status, tall.to_bits()).hash(state),
+            Block::PcPage { name, status, tall, wide } => (name, status, tall.to_bits(), wide.to_bits()).hash(state),
             Block::Notes { notes, view, tall } => (notes, view, tall.to_bits()).hash(state),
             Block::Todo { lane, tall } => (lane, tall.to_bits()).hash(state),
             Block::Ai(block) => block.hash(state),
@@ -3583,6 +3585,7 @@ impl Lane {
                 let most = rows.iter().map(Vec::len).max().unwrap_or(0) as f32;
                 2.0 * theme.pad_x + most * ACROSS_COLUMN + (most - 1.0).max(0.0) * ACROSS_GAP
             }
+            [Block::PcPage { wide, .. }] => *wide,
             _ => 0.0,
         }
     }
@@ -4054,7 +4057,7 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
     // (A PC's page has no readings of it to draw from.)
     if id == PC_LANE {
         let pcs = scene.pcs.filter(|pcs| pcs.remote() && pcs.status.page())?;
-        return Some(vec![Block::PcPage { name: pcs.name().to_string(), status: pcs.status, tall: (pcs.tall as f32).max(PC_PAGE_LEAST) }]);
+        return Some(vec![Block::PcPage { name: pcs.name().to_string(), status: pcs.status, tall: (pcs.tall as f32).max(PC_PAGE_LEAST), wide: pcs.wide as f32 }]);
     }
     let (s, prefs, lang, info) = (scene.latest(), scene.prefs, scene.lang, scene.info);
     let hot_load = super::prefs::HOT_LOAD;
@@ -6228,7 +6231,7 @@ pub(crate) fn choice_mark(frame: &dyn Canvas, theme: &Theme, boxes: &[(f32, f32)
 /// under the pointer takes, rounded by `radius`, `lit` as the pointer is over it: on glass its blue washed in under a
 /// hairline of it, as what was copied is marked, on chart paper its ink washed in faintly, ruled round in its pencil line (in
 /// ink under the pointer), on Windows 11 its accent washed in under a hairline of it, as Explorer marks what is chosen.
-fn chosen_plate(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: bool) {
+pub(crate) fn chosen_plate(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: bool) {
     match theme.skin {
         // (Glass's blue, as what was copied is marked, washed in and edged: glass's own white, as its pages' chosen
         // tab is drawn, was white on white as the plate under the pointer is, and what was chosen looked pointed at.)
@@ -13412,7 +13415,7 @@ seven".into()));
         // (03:04 UTC on 2026-11-30: 12:04 where it is, nine hours east.)
         let now = crate::playing::Now { title: "Song".into(), artist: "Singer".into(), app: "Player".into(), playing: true, volume: Some(30), timeline: Some(crate::playing::Timeline { at: 61.0, length: 200.0, seekable: true }), players: 2, ..Default::default() };
         let there = |control| PlayedThere { now: now.clone(), clock: 1_796_007_840_000, offset_min: 540, output: Some("Headphones".into()), control };
-        let pcs = |playing| Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, lit: 1.0, playing };
+        let pcs = |playing| Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing };
         let shown = |pcs: &Pcs| {
             let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(pcs) };
             (shown_ids(&scene), lane(&scene, "time", Detail::Full).unwrap_or_default())
@@ -13451,7 +13454,7 @@ seven".into()));
     }
 
     /// Another PC shown: its readings' lanes alone (its GPUs' with them), none of what only this PC can say; a PC's
-    /// page alone in their place, as tall as it was given, Retry and View this PC on it. The bar shows the PCs' dots
+    /// page alone in their place, as tall and as wide as it was given, Retry and View this PC on it. The bar shows the PCs' dots
     /// and the name of the one shown; showing another, without the game's and the overlay's buttons. The wheel turns
     /// past PCs not reached, round past the last.
     #[test]
@@ -13464,7 +13467,7 @@ seven".into()));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
         let dot = |name: &str, reached| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached };
-        let pcs = |shown, status| Pcs { dots: vec![dot("HERE", true), dot("LAB", false), dot("STUDY", true)], shown, status, tall: 240, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None };
+        let pcs = |shown, status| Pcs { dots: vec![dot("HERE", true), dot("LAB", false), dot("STUDY", true)], shown, status, tall: 240, wide: 700, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None };
         let (here, there, page) = (pcs(0, PcStatus::Here), pcs(2, PcStatus::Current), pcs(1, PcStatus::Unreached));
         let scene = |pcs: Option<&Pcs>| -> Vec<(Vec<String>, Vec<Hit>)> {
             let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs };
@@ -13489,6 +13492,9 @@ seven".into()));
         // (The page as tall as it was given.)
         let page_scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(&page) };
         assert_eq!(heights(&page_scene), [(PC_LANE.to_string(), [240.0 + theme.pad_top + theme.pad_bottom; 3])]);
+        // (As wide: its one column as wide as the readings' lanes spread, not a strip one column wide.)
+        let page_layout = Layout::with_columns(vec![240.0], 1, &theme).widened(wide(&page_scene));
+        assert_eq!(page_layout.lanes()[0].w, 700.0);
         // (LAB not reached: passed by, round the end; none other reached, none.)
         assert_eq!((here.turned(true), here.turned(false), there.turned(true), there.turned(false)), (Some(2), Some(2), Some(0), Some(0)));
         let alone = Pcs { dots: vec![dot("HERE", true), dot("LAB", false)], ..here.clone() };
