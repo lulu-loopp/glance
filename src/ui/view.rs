@@ -270,10 +270,9 @@ pub enum Hit {
     Settings,
     /// A PC's dot on the bar (see `Pcs`), by its place there: a press shows it.
     Pc(u8),
-    /// The name of the PC shown on the bar: a press opens the list of them.
+    /// The name of the PC shown on the bar, or named in a widget showing another PC (see `paint_name_line`): a press
+    /// opens the list of them.
     PcName,
-    /// The name of the PC a widget shows over its lanes (see `paint_caption`): what keeps its readings told over it.
-    PcCaption,
     /// On a PC's page (see `PcStatus::page`): reaching it again, and turning back to this PC.
     PcRetry,
     PcHome,
@@ -401,7 +400,7 @@ impl Hit {
     /// Whether a press on it does something of its own (and so moves nothing): the process list and the threads'
     /// cells only scroll and show, under the wheel and the pointer.
     pub fn takes_press(self) -> bool {
-        !matches!(self, Hit::PcCaption | Hit::List(..) | Hit::Thread(_) | Hit::Station | Hit::AppsArea | Hit::FoldersArea | Hit::Shortened | Hit::Pictured | Hit::AppSlot(_) | Hit::Todo(TodoHit::Row(..)) | Hit::AiSlot(_) | Hit::AiPages(..) | Hit::Choice(..))
+        !matches!(self, Hit::List(..) | Hit::Thread(_) | Hit::Station | Hit::AppsArea | Hit::FoldersArea | Hit::Shortened | Hit::Pictured | Hit::AppSlot(_) | Hit::Todo(TodoHit::Row(..)) | Hit::AiSlot(_) | Hit::AiPages(..) | Hit::Choice(..))
     }
 
     /// Whether it is lit as the pointer is over it, in a panel and in a widget alike: all but a list's rows and its bar,
@@ -1160,9 +1159,15 @@ impl Pcs {
     /// The PC the wheel or a swipe turns to from the one shown, `ahead` (to the next) or back: the nearest that way that
     /// was reached, round past the last to the first; none where none other was.
     pub fn turned(&self, ahead: bool) -> Option<usize> {
-        let count = self.dots.len();
-        (1..count).map(|step| if ahead { (self.shown + step) % count } else { (self.shown + count - step) % count }).find(|&at| self.dots[at].reached)
+        turned_from(&self.dots, self.shown, ahead)
     }
+}
+
+/// The PC of `dots` the wheel or a swipe turns to from the one `shown`, `ahead` (to the next) or back: the nearest that
+/// way that was reached, round past the last to the first; none where none other was (see `Pcs::turned`).
+pub fn turned_from(dots: &[PcDot], shown: usize, ahead: bool) -> Option<usize> {
+    let count = dots.len();
+    (1..count).map(|step| if ahead { (shown + step) % count } else { (shown + count - step) % count }).find(|&at| dots[at].reached)
 }
 
 /// The lanes a panel showing another PC shows of it, of those its choices show: its readings, and its time with what
@@ -4958,8 +4963,8 @@ pub struct Layout {
     tells: Vec<f32>,
     gives: Vec<f32>,
     outer: (f32, f32, f32),
-    /// The band naming the PC a widget shows, under `outer`'s top (see `Theme::caption`).
-    caption: f32,
+    /// The band naming the PC a widget shows, under its lanes (see `named_band`): none where it names none.
+    named: f32,
     lane_gap: f32,
     column_gap: f32,
     bar_gap: f32,
@@ -4982,7 +4987,7 @@ impl Layout {
     /// DIPs (bar included); failing that, the most.
     pub fn new(heights: Vec<f32>, room: f32, max_columns: usize, theme: &Theme) -> Self {
         let most = max_columns.min(heights.len()).max(1);
-        let chrome = theme.outer.0 + theme.caption + theme.outer.2 + theme.bar_gap + theme.bar_height;
+        let chrome = theme.outer.0 + named_band(theme) + theme.outer.2 + theme.bar_gap + theme.bar_height;
         let mut chosen = (1, split(&heights, 1, theme.lane_gap));
         for columns in 1..=most {
             chosen = (columns, split(&heights, columns, theme.lane_gap));
@@ -5011,7 +5016,7 @@ impl Layout {
             tells: Vec::new(),
             gives: Vec::new(),
             outer: theme.outer,
-            caption: theme.caption,
+            named: named_band(theme),
             lane_gap: theme.lane_gap,
             column_gap: theme.column_gap,
             bar_gap: theme.bar_gap,
@@ -5112,7 +5117,7 @@ impl Layout {
     /// tall (shorter, its lanes' lists given way: see `paint_lane`). A workbench widget's, laid out again for its size,
     /// not scaled to it.
     pub fn fitted(mut self, size: (f32, f32)) -> Self {
-        let chrome = self.top() + self.outer.2 + self.rail_down() + self.bar_gap + self.bar_height;
+        let chrome = self.outer.0 + self.outer.2 + self.rail_down() + self.named + self.bar_gap + self.bar_height;
         self.column_width = (size.0 - self.rail_across() - (self.columns - 1) as f32 * self.column_gap) / self.columns as f32;
         self.lanes_height = size.1 - chrome;
         self.grow = 0.0;
@@ -5174,23 +5179,18 @@ impl Layout {
     }
 
     pub fn height(&self) -> f32 {
-        self.top() + self.lanes_height + self.rail_down() + self.outer.2 + self.bar_gap + self.bar_height
+        self.outer.0 + self.lanes_height + self.rail_down() + self.named + self.outer.2 + self.bar_gap + self.bar_height
     }
 
-    /// Where its lanes begin: under the room round them, and the band naming the PC shown where it has one.
-    fn top(&self) -> f32 {
-        self.outer.0 + self.caption
+    /// The band under its lanes naming the PC a widget shows, where it has one (see `named_band`).
+    pub fn named(&self) -> Option<Rect> {
+        (self.named > 0.0).then(|| Rect { x: 0.0, y: self.outer.0 + self.lanes_height + self.rail_down(), w: self.width(), h: self.named })
     }
 
-    /// The band naming the PC a widget shows over its lanes, where it has one (see `Theme::caption`).
-    pub fn caption(&self) -> Option<Rect> {
-        (self.caption > 0.0).then(|| Rect { x: 0.0, y: self.outer.0, w: self.width(), h: self.caption })
-    }
-
-    /// On glass, the piece of glass the band naming the PC is (see `caption_band`): as wide as the lanes, as far over
-    /// them as they are from each other.
-    pub fn caption_piece(&self) -> Option<Rect> {
-        self.caption().map(|band| Rect { x: self.outer.1, y: band.y, w: band.w - 2.0 * self.outer.1, h: band.h - self.lane_gap })
+    /// On glass, the piece of glass under the lanes the PC is named on (see `named_band`): as wide as they are, as far
+    /// under them as they are from each other.
+    pub fn named_piece(&self) -> Option<Rect> {
+        self.named().map(|band| Rect { x: self.outer.1, y: band.y + self.lane_gap, w: band.w - 2.0 * self.outer.1, h: band.h - self.lane_gap })
     }
 
     /// Where a column starts across.
@@ -5205,7 +5205,7 @@ impl Layout {
     /// left over, so every column ends at the same line.
     /// (The rail's lane, where there is one, is its rail's box, in its place among them.)
     pub fn lanes(&self) -> Vec<Rect> {
-        let ((_, side, _), top) = (self.outer, self.top());
+        let (top, side, _) = self.outer;
         let column_width = (self.width() - self.rail_across() - 2.0 * side - (self.columns - 1) as f32 * self.column_gap) / self.columns as f32;
         let mut boxes = Vec::with_capacity(self.heights.len() + 1);
         let mut y = top;
@@ -5230,7 +5230,7 @@ impl Layout {
     }
 
     pub fn bar(&self) -> Rect {
-        let y = self.top() + self.lanes_height + self.rail_down() + self.outer.2 + self.bar_gap;
+        let y = self.outer.0 + self.lanes_height + self.rail_down() + self.named + self.outer.2 + self.bar_gap;
         Rect { x: 0.0, y, w: self.width(), h: self.bar_height }
     }
 
@@ -5284,16 +5284,20 @@ pub fn paint(frame: &dyn Canvas, scene: &Scene, lanes: &[Lane], layout: &Layout,
     if pass == Pass::Content {
         if theme.ruled {
             frame.scope("columns");
-            // (Under the band naming the PC shown, where there is one.)
-            let from = layout.caption().map_or(0.0, |band| band.y + band.h);
             for column in 1..layout.columns {
                 let x = layout.column_x(column);
-                frame.fill(theme.rule, x, from, 1.0, layout.lanes_height);
+                frame.fill(theme.rule, x, 0.0, 1.0, layout.lanes_height);
             }
             frame.unscope();
         }
-        if let Some(band) = layout.caption() {
-            paint_caption(frame, scene, band, &mut hits);
+        // (A widget showing another PC: named under its lanes, in the middle, its line the band's top (a lane's own room
+        // under it is over it, and on paper the rule after it); on glass, on a piece of its own.)
+        if let Some(band) = layout.named() {
+            let middle = match layout.named_piece().filter(|_| theme.skin == Skin::Glass) {
+                Some(piece) => piece.y + piece.h / 2.0,
+                None => band.y + NAME_LINE / 2.0,
+            };
+            paint_foot_name(frame, scene, (band.w / 2.0, middle), band.w - 2.0 * (theme.outer.1 + theme.pad_x), &mut hits);
         }
         // (None where it has no room: a widget of the workbench's lanes.)
         if rail.is_none() && layout.bar().h > 0.0 {
@@ -7470,7 +7474,7 @@ fn centred(frame: &dyn Canvas, text: &str, font: Font, color: Color, x: f32, y: 
     frame.text(text, font, color, x + (width - wide).max(0.0) / 2.0, y, width, Align::Start);
 }
 
-pub(crate) use super::canvas::fitted;
+pub(crate) use super::canvas::{fitted, fitted_middle};
 
 /// What was copied lately (see `Block::Copies`) from (`left`, `top`), `width` across, in room `tall` high: its choices in
 /// a row, and under them those of it chosen (what each is, its first words, and what and when under them), pressed to be
@@ -7892,66 +7896,151 @@ pub fn pc_said(status: PcStatus, name: &str, lang: Lang) -> Option<String> {
     })
 }
 
-/// How tall the band naming the PC a widget shows is (see `Theme::caption`): its line, and the room under it. On glass,
-/// whose lanes are each a piece of glass, a piece of its own over them (see `Layout::caption_piece`), this tall.
-pub const CAPTION: f32 = 24.0;
-const CAPTION_PIECE: f32 = 28.0;
-/// How far under a small layout's top edge the band naming the PC begins (see `small_caption`).
-const CAPTION_INSET: f32 = 8.0;
-const CAPTION_LINE: f32 = 18.0;
-const CAPTION_ICON: f32 = 14.0;
-const CAPTION_GAP: f32 = 6.0;
-/// The dot after the name of a PC whose readings stopped coming (DIPs across).
-const CAPTION_DOT: f32 = 7.0;
+/// How a widget showing another PC names it in what it shows (see `Theme::named`), DIPs: its name's line (lit under
+/// the pointer, its plate), the monitor before the name, the room between them, the red dot after it where its readings
+/// stopped coming, and the plate's reach past them across.
+const NAME_LINE: f32 = 22.0;
+const NAME_ICON: f32 = 14.0;
+const NAME_GAP: f32 = 6.0;
+const NAME_DOT: f32 = 7.0;
+const NAME_PLATE: f32 = 6.0;
+/// Under a widget's lanes or tiles, the band naming the PC (see `named_band`, `forms::named_room`): how tall, and, under
+/// a small form's tiles (which have no room of their own under them), how far its line reaches up into it. On glass,
+/// under the lanes, a piece of its own this tall.
+pub const FOOT: f32 = 30.0;
+pub const FOOT_UP: f32 = 4.0;
+const FOOT_PIECE: f32 = 30.0;
+/// A strip's cell naming the PC (see `strip_named`): how far in from the strip's edges it is, how far across round
+/// what it holds, and after it, the line setting it off (how far after it).
+const CELL_INSET: f32 = 4.0;
+const CELL_PAD: f32 = 10.0;
+const CELL_RULE_GAP: f32 = 10.0;
+/// A small mark naming the PC (see `paint_pc_mark`): how large its plate is, and its icon.
+pub const MARK: f32 = 24.0;
+const MARK_ICON: f32 = 15.0;
 
-/// How tall the band naming the PC a widget shows is in `theme` (see `Theme::caption`): on glass, its piece of glass and
-/// the room between the lanes under it; else its line and the room under it.
-pub fn caption_band(theme: &Theme) -> f32 {
+/// How tall the band under a widget's lanes naming the PC it shows is (see `Layout::named`), where it names one (see
+/// `Theme::named`): on glass, the room between the lanes over it and a piece of its own; else its line and the room
+/// under it.
+pub fn named_band(theme: &Theme) -> f32 {
     match theme.skin {
-        Skin::Glass => CAPTION_PIECE + theme.lane_gap,
-        Skin::Fluent | Skin::Paper => CAPTION,
+        _ if theme.named <= 0.0 => 0.0,
+        Skin::Glass => theme.lane_gap + FOOT_PIECE,
+        Skin::Fluent | Skin::Paper => FOOT,
     }
 }
 
-/// How far down a small layout drawn in `theme` is moved for the band naming the PC shown over it (see `caption_band`),
-/// where it has one: that band, a little under its top edge (see `small_band`).
-pub fn small_caption(theme: &Theme) -> f32 {
-    if theme.caption > 0.0 {
-        CAPTION_INSET + theme.caption
-    } else {
-        0.0
-    }
+/// How wide the cell at a strip's start naming a PC is (see `paint_strip_name`), with the line after it, its name
+/// `name_w` wide as it is written (no wider than `PC_NAME_MOST`): room for the red dot after it whether it shows or not,
+/// so that the strip keeps its size as the PC's readings stop and come.
+pub fn strip_named(name_w: f32) -> f32 {
+    CELL_INSET + CELL_PAD + NAME_ICON + NAME_GAP + name_w.min(PC_NAME_MOST) + NAME_GAP + NAME_DOT + CELL_PAD + CELL_RULE_GAP + 1.0
 }
 
-/// The band naming the PC shown over a small layout `width` wide drawn in `theme` (see `small_caption`).
-pub fn small_band(theme: &Theme, width: f32) -> Rect {
-    Rect { x: 0.0, y: CAPTION_INSET, w: width, h: theme.caption }
+/// How wide a widget showing another PC whose state is `status` names it (see `Theme::named`), its name `name_w` wide as
+/// it is written: as `strip_named` says; not where its page shows in place of its readings (see `PcStatus::page`), which
+/// names it itself.
+pub fn named_width(status: PcStatus, name_w: f32) -> f32 {
+    if status.page() { 0.0 } else { strip_named(name_w) }
 }
 
-/// The band `band` over a widget's lanes naming the PC it shows where that is another (see `Theme::caption`): a monitor,
-/// the PC's name and, where its readings stopped coming, a red dot after it (what keeps them told over the name: see
-/// `Hit::PcCaption`). Begun where its lanes' words begin, in the middle of the band but the room under it.
-pub fn paint_caption(frame: &dyn Canvas, scene: &Scene, band: Rect, hits: &mut Vec<HitBox>) {
-    let Some(pcs) = scene.pcs.filter(|pcs| pcs.remote()) else { return };
+/// The PCs `scene` shows where it names the one it shows: a widget showing another PC (see `Theme::named`).
+pub fn named_pc<'s>(scene: &Scene<'s>) -> Option<&'s Pcs> {
+    scene.pcs.filter(|pcs| pcs.remote() && scene.theme.named > 0.0)
+}
+
+/// How a line naming the PC shown is drawn (see `paint_name_line`): where (`at`: its start, or `centred` its middle,
+/// across; its middle down), in how much room, with its monitor or not, in what ink, and its plate where it is not
+/// round its line alone (a strip's cell, with its corners' radius).
+struct NameLine {
+    at: (f32, f32),
+    centred: bool,
+    room: f32,
+    icon: bool,
+    ink: Color,
+    plate: Option<(Rect, f32)>,
+}
+
+/// The PC `pcs` shows named on a line as `line` says: its monitor, its name no wider than the room left (shortened in
+/// its middle: its start and its end kept, its end what tells one PC from another), and where its readings stopped
+/// coming a red dot after it (`named/lost`). Its plate lit under the pointer; a press on it opens the list of the PCs
+/// (`Hit::PcName`). How wide it is.
+fn paint_name_line(frame: &dyn Canvas, scene: &Scene, pcs: &Pcs, line: NameLine, hits: &mut Vec<HitBox>) -> f32 {
     let theme = scene.theme;
     let font = theme.small;
-    let under = if theme.skin == Skin::Glass { theme.lane_gap } else { CAPTION_GAP };
-    let middle = band.y + (band.h - under) / 2.0;
-    let left = band.x + theme.outer.1 + theme.pad_x;
-    let dot = if pcs.status == PcStatus::Lost { CAPTION_GAP + CAPTION_DOT } else { 0.0 };
-    let room = (band.w - left - theme.outer.1 - theme.pad_x - CAPTION_ICON - CAPTION_GAP - dot).max(0.0);
-    let name = fitted(frame, pcs.name(), font, room);
+    let icon = if line.icon { NAME_ICON + NAME_GAP } else { 0.0 };
+    let dot = if pcs.status == PcStatus::Lost { NAME_GAP + NAME_DOT } else { 0.0 };
+    let name = fitted_middle(frame, pcs.name(), font, (line.room - icon - dot).max(0.0));
     let name_w = frame.measure(&name, font);
-    frame.key("caption");
-    frame.icon(Icon::Monitor, Point { x: left + CAPTION_ICON / 2.0, y: middle }, CAPTION_ICON, theme.text2);
-    let name_x = left + CAPTION_ICON + CAPTION_GAP;
-    frame.text(&name, font, theme.text2, name_x, frame.line_in(font, middle - CAPTION_LINE / 2.0, CAPTION_LINE), name_w + 1.0, Align::Start);
+    let whole = icon + name_w + dot;
+    let (x, middle) = line.at;
+    let left = if line.centred { x - whole / 2.0 } else { x };
+    let (plate, radius) = line.plate.unwrap_or((Rect { x: left - NAME_PLATE, y: middle - NAME_LINE / 2.0, w: whole + 2.0 * NAME_PLATE, h: NAME_LINE }, theme.control_radius.min(NAME_LINE / 2.0)));
+    frame.key("named");
+    if scene.hover == Some(Hit::PcName) {
+        frame.fill_rounded(theme.hover, plate.x, plate.y, plate.w, plate.h, radius);
+    }
+    if line.icon {
+        frame.icon(Icon::Monitor, Point { x: left + NAME_ICON / 2.0, y: middle }, NAME_ICON, theme.text2);
+    }
+    frame.text(&name, font, line.ink, left + icon, frame.line_in(font, middle - NAME_LINE / 2.0, NAME_LINE), name_w + 1.0, Align::Start);
     if dot > 0.0 {
-        frame.key("caption/lost");
-        frame.fill_circle(theme.signal, Point { x: name_x + name_w + CAPTION_GAP + CAPTION_DOT / 2.0, y: middle }, CAPTION_DOT / 2.0);
+        frame.key("named/lost");
+        frame.fill_circle(theme.signal, Point { x: left + icon + name_w + NAME_GAP + NAME_DOT / 2.0, y: middle }, NAME_DOT / 2.0);
     }
     frame.key("");
-    hits.push((left, middle - CAPTION_LINE / 2.0, CAPTION_ICON + CAPTION_GAP + name_w + dot, CAPTION_LINE, Hit::PcCaption));
+    hits.push((plate.x, plate.y, plate.w, plate.h, Hit::PcName));
+    whole
+}
+
+/// The PC a widget shows named under its lanes or tiles (see `named_band`, `forms::named_room`): its monitor and name,
+/// in the middle of its line (`centre`), within `room` across.
+pub fn paint_foot_name(frame: &dyn Canvas, scene: &Scene, centre: (f32, f32), room: f32, hits: &mut Vec<HitBox>) {
+    let Some(pcs) = named_pc(scene) else { return };
+    paint_name_line(frame, scene, pcs, NameLine { at: centre, centred: true, room, icon: true, ink: scene.theme.text2, plate: None }, hits);
+}
+
+/// The PC a widget's strip shows named in a cell at its start, `height` tall (see `strip_named`): its monitor and name,
+/// the line after it setting it off from the readings. Lit under the pointer, the whole cell, its corners as round as
+/// the strip's less how far in it is.
+pub fn paint_strip_name(frame: &dyn Canvas, scene: &Scene, height: f32, hits: &mut Vec<HitBox>) {
+    let Some(pcs) = named_pc(scene) else { return };
+    let theme = scene.theme;
+    let cell_w = theme.named.min(strip_named(PC_NAME_MOST)) - CELL_INSET - CELL_RULE_GAP - 1.0;
+    let cell = Rect { x: CELL_INSET, y: CELL_INSET, w: cell_w, h: height - 2.0 * CELL_INSET };
+    let radius = (theme.radius.min(height / 2.0) - CELL_INSET).max(theme.control_radius.min(cell.h / 2.0));
+    let room = cell_w - 2.0 * CELL_PAD;
+    paint_name_line(frame, scene, pcs, NameLine { at: (CELL_INSET + CELL_PAD, height / 2.0), centred: false, room, icon: true, ink: theme.text, plate: Some((cell, radius)) }, hits);
+    frame.key("named/rule");
+    frame.fill(theme.rule, cell.x + cell.w + CELL_RULE_GAP, (height - NAME_LINE) / 2.0, 1.0, NAME_LINE);
+    frame.key("");
+}
+
+/// The PC a widget's rail shows named under its readings, its line about `centre`, within `room` across: its name alone,
+/// shortened in its middle as it must be.
+pub fn paint_rail_name(frame: &dyn Canvas, scene: &Scene, centre: (f32, f32), room: f32, hits: &mut Vec<HitBox>) {
+    let Some(pcs) = named_pc(scene) else { return };
+    paint_name_line(frame, scene, pcs, NameLine { at: centre, centred: true, room, icon: false, ink: scene.theme.text2, plate: None }, hits);
+}
+
+/// The PC a widget too small for its name shows marked by a monitor about `centre` (its name said over it, and in the
+/// pill under it: see `widget::Pill`), a red dot at its corner where its readings stopped coming. Lit under the pointer;
+/// a press on it opens the list of the PCs (`Hit::PcName`).
+pub fn paint_pc_mark(frame: &dyn Canvas, scene: &Scene, centre: Point, hits: &mut Vec<HitBox>) {
+    let Some(pcs) = named_pc(scene) else { return };
+    let theme = scene.theme;
+    let plate = Rect { x: centre.x - MARK / 2.0, y: centre.y - MARK / 2.0, w: MARK, h: MARK };
+    frame.key("named");
+    if scene.hover == Some(Hit::PcName) {
+        frame.fill_rounded(theme.hover, plate.x, plate.y, plate.w, plate.h, theme.control_radius.min(MARK / 2.0));
+    }
+    frame.icon(Icon::Monitor, centre, MARK_ICON, theme.text2);
+    if pcs.status == PcStatus::Lost {
+        frame.key("named/lost");
+        frame.fill_circle(theme.signal, Point { x: centre.x + MARK_ICON / 2.0 - 1.0, y: centre.y - MARK_ICON / 2.0 + 2.0 }, NAME_DOT / 2.0);
+    }
+    frame.key("");
+    hits.push((plate.x, plate.y, plate.w, plate.h, Hit::PcName));
 }
 
 /// A PC's page, in the lane `area`: its mark, what keeps it from showing its readings (or that it is being reached),
@@ -9067,7 +9156,8 @@ otepad.exe", "Notepad"),
     }
 
     /// Widgets showing another PC beside one of this PC, on a wallpaper: its readings laid out in a column, and as tiles,
-    /// each with its readings coming and with them stopped (dimmed, a red dot by its name), in each skin, light and dark
+    /// a strip, a rail and a micro, each with its readings coming and with them stopped (dimmed, a red dot by its name),
+    /// in each skin, light and dark
     /// (`cargo test --features studio --lib -- --ignored remote_widget_looks` writes
     /// `target/looks/remote-<skin>-<light|dark>.png`).
     #[test]
@@ -9080,7 +9170,7 @@ otepad.exe", "Notepad"),
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
-        let (width, height, px) = (1240u32, 560u32, 1.5f32);
+        let (width, height, px) = (1700u32, 640u32, 1.5f32);
         let desktop = crate::ui::wallpaper::picture(r"C:\Windows\Web\Wallpaper\Windows\img19.jpg", (width as f32 * px) as u32, (height as f32 * px) as u32).expect("wallpaper");
         let gfx = crate::ui::gfx::Gfx::new().expect("graphics");
         let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
@@ -9094,7 +9184,7 @@ otepad.exe", "Notepad"),
                 let (mut plain, mut named) = (Theme::new(skin, dark), Theme::new(skin, dark));
                 (plain.bar_gap, plain.bar_height) = (0.0, 0.0);
                 (named.bar_gap, named.bar_height) = (0.0, 0.0);
-                named.caption = caption_band(&named);
+                named.named = strip_named(gfx.measure("WEIYI-270KP", named.small));
                 let (info, mut prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["cpu".to_string(), "memory".to_string()]));
                 prefs.modules.iter_mut().for_each(|entry| entry.on = true);
                 let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(Some(4200.0), None, None))]));
@@ -9113,16 +9203,27 @@ otepad.exe", "Notepad"),
                         let lanes = lanes(scene);
                         let layout = Layout::with_columns(lanes.iter().map(|lane| lane.height(scene.theme)).collect(), 1, scene.theme);
                         let count = crate::ui::forms::shows(scene).count();
-                        let tiles = crate::ui::forms::Small::Tiles { across: 2, down: 1 };
-                        let (w, h) = tiles.size_within(count, scene.theme.radius);
-                        let small = (tiles, (w, h + small_caption(scene.theme)));
-                        for (small, size, at) in [(None, (layout.width(), layout.height()), (x, 30.0f32)), (Some(small), small.1, (x, 60.0 + layout.height()))] {
+                        let sized = |small: crate::ui::forms::Small| {
+                            let ((w, h), (across, down)) = (small.size_within(count, scene.theme.radius), small.named_room(scene.theme.named));
+                            (small, (w + across, h + down))
+                        };
+                        use crate::ui::forms::Small;
+                        let (tiles, strip, rail, micro) = (sized(Small::Tiles { across: 2, down: 1 }), sized(Small::Strip { rich: false }), sized(Small::Rail), sized(Small::Micro));
+                        let mut y = 30.0f32;
+                        let mut put = vec![(None, (layout.width(), layout.height()), (x, y))];
+                        y += layout.height() + 30.0;
+                        for small in [tiles, strip, micro] {
+                            put.push((Some(small), small.1, (x, y)));
+                            y += small.1 .1 + 30.0;
+                        }
+                        put.push((Some(rail), rail.1, (x + layout.width().max(tiles.1 .0).max(strip.1 .0) + 16.0, 30.0)));
+                        for (small, size, at) in put {
                             let backdrop = behind.as_ref().map(|bitmap| (bitmap, windows_numerics::Vector2 { X: at.0, Y: at.1 }, desktop.digest, px));
                             let picture = crate::ui::render::Picture { scene, lanes: &lanes, layout: &layout, small, size, at: (0.0, 0.0), edge: None, backdrop, frost: 0.4, rough: false };
                             let mut layers = crate::ui::render::PanelLayers::default();
                             let _ = layers.draw(frame, &picture, windows_numerics::Matrix3x2::translation(at.0, at.1), px);
                         }
-                        x += layout.width().max(w) + 40.0;
+                        x += layout.width().max(tiles.1 .0).max(strip.1 .0) + 16.0 + rail.1 .0 + 40.0;
                     }
                 }).expect("drawn");
                 let name = format!("remote-{}-{}.png", match skin { Skin::Glass => "glass", Skin::Fluent => "fluent", Skin::Paper => "paper" }, if dark { "dark" } else { "light" });
@@ -13651,11 +13752,15 @@ seven".into()));
         }
     }
 
-    /// A widget showing another PC names it in a band over its lanes, which its layout leaves room for, under the room
-    /// round its lanes and over them: a monitor, the PC's name and, where its readings stopped coming, a red dot after it,
-    /// over which what keeps them is told (see `Hit::PcCaption`). This PC's widgets, and the panel, have none.
+    /// A widget showing another PC names it in itself (as the mockup approved on 2026-11-30): its lanes in a band under
+    /// them, which its layout leaves room for (the lanes where they were, the room under them and the bar moved down for
+    /// it); its small forms each at the edge `forms::named_room` gives (a strip in a cell at its start, tiles and a corner
+    /// at their foot, a rail under its readings, a micro by a monitor after its rings). Its monitor and name, and where its
+    /// readings stopped coming a red dot after it; a press there opens the list of the PCs (`Hit::PcName`). This PC's
+    /// widgets, and the panel, name none.
     #[test]
-    fn a_widget_showing_another_pc_names_it_over_its_lanes() {
+    fn a_widget_showing_another_pc_names_it_in_itself() {
+        use crate::ui::forms;
         let _pretending = crate::pretending();
         let (info, mut prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["cpu".to_string(), "memory".to_string()]));
         prefs.modules.iter_mut().for_each(|entry| entry.on = true);
@@ -13663,42 +13768,83 @@ seven".into()));
         let seen = Seen::of(history);
         let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
         let pcs = |status| Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status, tall: 0, wide: 0, lit: 1.0, playing: None };
+        let (current, lost) = (pcs(PcStatus::Current), pcs(PcStatus::Lost));
+        let inside = |hit: &HitBox, band: Rect| {
+            let (x, y) = (hit.0 + hit.2 / 2.0, hit.1 + hit.3 / 2.0);
+            x >= band.x && x <= band.x + band.w && y >= band.y && y <= band.y + band.h
+        };
         for skin in [Skin::Fluent, Skin::Paper, Skin::Glass] {
             let plain = Theme::new(skin, false);
             let mut theme = Theme::new(skin, false);
-            theme.caption = caption_band(&theme);
-            let band = theme.caption;
+            theme.named = strip_named(Nothing.measure("LAB", theme.small));
+            let band = named_band(&theme);
+            assert!(band > 0.0 && named_band(&plain) == 0.0, "{skin:?}");
             let (bare, named) = (Layout::with_columns(vec![100.0, 80.0], 1, &plain), Layout::with_columns(vec![100.0, 80.0], 1, &theme));
             assert_eq!((named.height(), named.bar().y), (bare.height() + band, bare.bar().y + band), "{skin:?}");
-            assert!(named.lanes().iter().zip(bare.lanes()).all(|(named, bare)| named.y == bare.y + band && named.h == bare.h), "{skin:?}");
-            assert_eq!((named.caption(), bare.caption()), (Some(Rect { x: 0.0, y: plain.outer.0, w: named.width(), h: band }), None), "{skin:?}");
-            // (On glass, a piece of its own over the lanes, as far from them as they are from each other.)
-            let piece = named.caption_piece().unwrap();
-            assert_eq!((piece.y + piece.h + theme.lane_gap, piece.w), (named.lanes()[0].y, named.lanes()[0].w), "{skin:?}");
-            // (A small layout moved down for it, a little under its top edge.)
-            assert!(small_caption(&theme) > band && small_caption(&plain) == 0.0, "{skin:?}");
+            assert_eq!(named.lanes(), bare.lanes(), "{skin:?}");
+            let last = *named.lanes().last().unwrap();
+            assert_eq!((named.named(), bare.named()), (Some(Rect { x: 0.0, y: last.y + last.h, w: named.width(), h: band }), None), "{skin:?}");
+            // (On glass, a piece of its own under the lanes, as wide as they are, as far from them as they are from each
+            // other.)
+            if skin == Skin::Glass {
+                let piece = named.named_piece().unwrap();
+                assert_eq!((piece.y, piece.x, piece.w), (last.y + last.h + theme.lane_gap, last.x, last.w), "{skin:?}");
+            }
             // (Laid out for the room it is given too: the band out of it.)
             assert_eq!(named.clone().fitted((300.0, 400.0)).height(), 400.0, "{skin:?}");
-            let drawn = |theme: &Theme, layout: &Layout, pcs: Option<&Pcs>| {
-                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: false, newer: false, settings_lit: None, sound_open: false, naming: None, pcs };
-                let lanes = lanes(&scene);
+            let scene = |theme: &'static Theme, pcs: Option<&'static Pcs>| Scene { music_apart: false, hint: None, info: Box::leak(Box::new(info.clone())), prefs: Box::leak(Box::new(prefs.clone())), theme, lang: Lang::En, history, seen: Box::leak(Box::new(seen.clone())), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: false, newer: false, settings_lit: None, sound_open: false, naming: None, pcs };
+            let (theme, plain): (&'static Theme, &'static Theme) = (Box::leak(Box::new(theme)), Box::leak(Box::new(plain)));
+            let (current, lost): (&'static Pcs, &'static Pcs) = (Box::leak(Box::new(current.clone())), Box::leak(Box::new(lost.clone())));
+            let drawn = |scene: &Scene, small: Option<(forms::Small, (f32, f32))>, layout: &Layout| {
                 let said = Said::default();
-                let hits = paint(&said, &scene, &lanes, layout, Pass::Content);
+                let hits = match small {
+                    Some((small, size)) => forms::paint(&said, scene, small, size),
+                    None => paint(&said, scene, &lanes(scene), layout, Pass::Content),
+                };
                 let (words, keys) = (said.0.borrow().clone(), said.1.borrow().clone());
                 (words, keys, hits)
             };
-            let (current, lost) = (pcs(PcStatus::Current), pcs(PcStatus::Lost));
-            let (words, keys, hits) = drawn(&theme, &named, Some(&current));
-            assert!(words.contains(&"LAB".to_string()) && keys.contains(&"caption".to_string()) && !keys.contains(&"caption/lost".to_string()), "{skin:?} {words:?} {keys:?}");
-            let caption = hits.iter().find(|hit| hit.4 == Hit::PcCaption).expect("named");
-            assert!(caption.1 >= plain.outer.0 && caption.1 + caption.3 <= named.lanes()[0].y, "{skin:?}: {caption:?}");
-            let (_, keys, _) = drawn(&theme, &named, Some(&lost));
-            assert!(keys.contains(&"caption/lost".to_string()), "{skin:?}");
-            // (This PC's: no band, nothing named.)
-            let (words, keys, hits) = drawn(&plain, &bare, None);
-            assert!(!words.contains(&"LAB".to_string()) && !keys.contains(&"caption".to_string()) && !hits.iter().any(|hit| hit.4 == Hit::PcCaption), "{skin:?}");
+            // Its lanes: named under them.
+            let (words, keys, hits) = drawn(&scene(theme, Some(current)), None, &named);
+            assert!(words.contains(&"LAB".to_string()) && keys.contains(&"named".to_string()) && !keys.contains(&"named/lost".to_string()), "{skin:?} {words:?} {keys:?}");
+            let name = hits.iter().find(|hit| hit.4 == Hit::PcName).expect("named");
+            assert!(inside(name, named.named().unwrap()), "{skin:?}: {name:?}");
+            let (_, keys, _) = drawn(&scene(theme, Some(lost)), None, &named);
+            assert!(keys.contains(&"named/lost".to_string()), "{skin:?}");
+            let (words, keys, hits) = drawn(&scene(plain, None), None, &bare);
+            assert!(!words.contains(&"LAB".to_string()) && !keys.contains(&"named".to_string()) && !hits.iter().any(|hit| hit.4 == Hit::PcName), "{skin:?}");
+            // Its small forms: each named at its edge, in the room given for that.
+            let count = forms::shows(&scene(theme, Some(current))).count();
+            for small in [forms::Small::Tiles { across: 2, down: 1 }, forms::Small::Corner, forms::Small::Tall, forms::Small::Strip { rich: false }, forms::Small::Rail, forms::Small::Micro] {
+                let within = small.size_within(count, theme.radius);
+                let (across, down) = small.named_room(theme.named);
+                assert!(across > 0.0 || down > 0.0, "{skin:?} {small:?}");
+                assert_eq!(small.named_room(plain.named), (0.0, 0.0), "{skin:?} {small:?}");
+                let size = (within.0 + across, within.1 + down);
+                let (area, at) = small.named_apart(size, theme.named);
+                let at = at.expect("room for the name");
+                assert_eq!((area.w, area.h), within, "{skin:?} {small:?}");
+                let (words, keys, hits) = drawn(&scene(theme, Some(current)), Some((small, size)), &named);
+                let name = hits.iter().find(|hit| hit.4 == Hit::PcName).unwrap_or_else(|| panic!("{skin:?} {small:?}: {hits:?}"));
+                assert!(inside(name, at), "{skin:?} {small:?}: {name:?} in {at:?}");
+                // (Written out but on a micro, which marks it by a monitor alone: its name in the pill under it.)
+                assert_eq!(words.contains(&"LAB".to_string()), small != forms::Small::Micro, "{skin:?} {small:?} {words:?}");
+                assert!(keys.contains(&"named".to_string()) && !keys.contains(&"named/lost".to_string()), "{skin:?} {small:?}");
+                let (_, keys, _) = drawn(&scene(theme, Some(lost)), Some((small, size)), &named);
+                assert!(keys.contains(&"named/lost".to_string()), "{skin:?} {small:?}");
+                let (words, keys, hits) = drawn(&scene(plain, None), Some((small, within)), &bare);
+                assert!(!words.contains(&"LAB".to_string()) && !keys.contains(&"named".to_string()) && !hits.iter().any(|hit| hit.4 == Hit::PcName), "{skin:?} {small:?}");
+            }
         }
-        assert!(!Hit::PcCaption.takes_press());
+        // (Not over a PC's page, which names the PC itself: its readings stopped coming, named still.)
+        for status in [PcStatus::Connecting, PcStatus::Unreached, PcStatus::Refused, PcStatus::NotRunning] {
+            assert_eq!(named_width(status, 50.0), 0.0, "{status:?}");
+        }
+        for status in [PcStatus::Current, PcStatus::Stale, PcStatus::Lost] {
+            assert_eq!(named_width(status, 50.0), strip_named(50.0), "{status:?}");
+        }
+        // (A press on it opens the list of the PCs.)
+        assert!(Hit::PcName.opens_menu());
         // (What keeps another PC's readings, said over its name or on its page.)
         assert_eq!(pc_said(PcStatus::Lost, "LAB", Lang::Zh).as_deref(), Some("与 LAB 的连接已断开，正在重试"));
         assert_eq!(pc_said(PcStatus::Refused, "LAB", Lang::Zh).as_deref(), Some("LAB 不允许本机查看"));

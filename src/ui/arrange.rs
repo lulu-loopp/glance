@@ -81,7 +81,7 @@ fn arrange_designed(theme: &Theme, edge: Edge, heights: Vec<f32>, wide: f32, wor
     let (room_width, room) = room(theme, edge, work, gap);
     // A rail down a side as long as all quick launch holds takes, as far as the screen allows (scrolled along past
     // that): with few lanes beside it, or none, a thing or two showed and the rest were out of sight.
-    let rail_long = rail_length(crate::station::apps::shown().len(), crate::station::apps::always_named()).min(room - theme.outer.0 - theme.caption - theme.outer.2);
+    let rail_long = rail_length(crate::station::apps::shown().len(), crate::station::apps::always_named()).min(room - theme.outer.0 - theme.outer.2);
     // The rail's lane out of the columns, the room it takes out of theirs.
     let side = match edge {
         Edge::Left => RailSide::Start,
@@ -275,9 +275,9 @@ impl Ladder {
         // offered. Sized down, such a widget went to one, and showed nothing.)
         // (The AI component's sources, as its dock.)
         for small in Small::ladder(shows) {
-            // (The band naming the PC shown over it, where it has one: see `render::small_named`.)
-            let (w, h) = small.size_within(shows.count(), theme.radius);
-            rungs.push(Rung { form: Form::Small(small), size: (w, h + super::view::small_caption(theme)), stretch: small.stretch(), floor: small.floor() });
+            // (With room for the PC a widget shows named in it, where it names one: see `Small::named_room`.)
+            let ((w, h), (across, down)) = (small.size_within(shows.count(), theme.radius), small.named_room(theme.named));
+            rungs.push(Rung { form: Form::Small(small), size: (w + across, h + down), stretch: small.stretch(), floor: small.floor() });
         }
         Ladder { rungs }
     }

@@ -1595,6 +1595,13 @@ impl Controller {
                         menu_of = Some(MenuOn::Widget(msg.hwnd));
                         keep_menu_above(&menu, &mut overlay);
                     }
+                    // The name of the PC it shows, or its pill's: the list of the PCs it may show.
+                    if let Some((open, hwnd, choices)) = widgets.take_pcs_menu(panels[0].lang, panels.iter().any(Panel::is_shown)) {
+                        self.end_menu(&mut menu, None, &mut panels, &mut menu_of, &mut widgets, &mut overlay);
+                        menu = Some((open, MenuFor::WidgetPcs(hwnd, choices)));
+                        menu_of = Some(MenuOn::Widget(hwnd));
+                        keep_menu_above(&menu, &mut overlay);
+                    }
                 }
                 // Its capture taken (a UAC prompt, the lock screen, another program): no press completed, nothing
                 // pressed is done.
@@ -2107,6 +2114,8 @@ enum MenuFor {
     /// The PCs a panel's bar shows (see `Panel::pcs_menu`): the one each row shows (none: this PC), the devices' page
     /// after them.
     Pcs(Vec<Option<String>>),
+    /// The PCs a widget may show (see `Widgets::take_pcs_menu`), and the one each row shows (none: this PC).
+    WidgetPcs(HWND, Vec<Option<String>>),
 }
 
 /// The menu a button of the station's lane opens where the pointer is (`hit`, the page `tab` shown, see
@@ -2288,6 +2297,11 @@ impl Controller {
             MenuFor::Overlay => {
                 if let (Some(row), Some(overlay)) = (choice, overlay.as_ref()) {
                     self.overlay_chosen(overlay.chose(row), place, panels);
+                }
+            }
+            MenuFor::WidgetPcs(hwnd, shows) => {
+                if let Some(pc) = choice.and_then(|row| shows.get(row)) {
+                    widgets.show_pc_of(hwnd, pc.clone());
                 }
             }
             MenuFor::Pcs(shows) => match choice {
@@ -5672,31 +5686,10 @@ impl<'a> Panel<'a> {
         }
     }
 
-    /// The wheel turned by `delta` over the bar, or (`across`) a swipe across the panel: the next PC reached shown (the
-    /// wheel down, a swipe to the right), or the one before. A wheel's notch turns one PC; a touchpad, which turns in
-    /// small steps, turns one as they add up to a notch, and no more till it rests (`SWIPE_REST`): a fling turns one.
+    /// The wheel turned by `delta` over the bar, or (`across`) a swipe across the panel: the next PC reached shown, or
+    /// the one before, as `Swipe::turns` says.
     fn wheel_pcs(&mut self, delta: i16, across: bool) {
-        let now = Instant::now();
-        let forward = if across { delta as i32 } else { -(delta as i32) };
-        if self.swipe.at.is_none_or(|at| now.saturating_duration_since(at) >= SWIPE_REST) {
-            self.swipe = Swipe::default();
-        }
-        self.swipe.at = Some(now);
-        // (A wheel's notch turns one PC at once, each notch; across, a swipe turns one however its deltas come, once
-        // till it rests.)
-        let ahead = if !across && forward.abs() >= NOTCH {
-            forward > 0
-        } else {
-            if self.swipe.turned {
-                return;
-            }
-            self.swipe.sum += forward;
-            if self.swipe.sum.abs() < NOTCH {
-                return;
-            }
-            self.swipe.turned = true;
-            self.swipe.sum > 0
-        };
+        let Some(ahead) = self.swipe.turns(delta, across, Instant::now()) else { return };
         if let Some(to) = self.pcs_shown.as_ref().and_then(|pcs| pcs.turned(ahead)) {
             self.show_dot(to, ahead);
         }
@@ -5795,8 +5788,7 @@ impl<'a> Panel<'a> {
         if paired.is_empty() {
             return own(None);
         }
-        let mut dots = vec![view::PcDot { pc: None, name: crate::pcs::own_name(), reached: true }];
-        dots.extend(paired.iter().map(|paired| view::PcDot { pc: Some(paired.fingerprint.clone()), name: paired.alias.clone(), reached: crate::pcs::machine(&paired.fingerprint, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true) }));
+        let dots = pc_dots(&paired);
         let shown = self.pc.as_ref().and_then(|pc| paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
         let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0, wide: 0, lit: 1.0, playing: None })) };
         let since = self.pc_since;
@@ -5964,13 +5956,47 @@ struct SlideFrom {
     ahead: bool,
 }
 
-/// A touchpad's swipe across a panel, turning it to another PC (see `Panel::wheel_pcs`): how far it has turned since it
-/// began, when it last turned, and whether it turned the panel already.
+/// A touchpad's swipe across a panel or a widget, turning it to another PC (see `Panel::wheel_pcs`, `turns`): how far it
+/// has turned since it began, when it last turned, and whether it turned the panel already.
 #[derive(Clone, Copy, Default)]
-struct Swipe {
+pub(crate) struct Swipe {
     sum: i32,
     at: Option<Instant>,
     turned: bool,
+}
+
+impl Swipe {
+    /// The wheel turned by `delta`, or (`across`) a touchpad swiped across, at `now`: whether that turns to the next PC
+    /// (the wheel down, a swipe to the right) or the one before, or to none yet. A wheel's notch turns one PC, each
+    /// notch at once; a touchpad, which turns in small steps, turns one as they add up to a notch, and no more till it
+    /// rests (`SWIPE_REST`): a fling turns one.
+    pub(crate) fn turns(&mut self, delta: i16, across: bool, now: Instant) -> Option<bool> {
+        let forward = if across { delta as i32 } else { -(delta as i32) };
+        if self.at.is_none_or(|at| now.saturating_duration_since(at) >= SWIPE_REST) {
+            *self = Swipe::default();
+        }
+        self.at = Some(now);
+        if !across && forward.abs() >= NOTCH {
+            return Some(forward > 0);
+        }
+        if self.turned {
+            return None;
+        }
+        self.sum += forward;
+        if self.sum.abs() < NOTCH {
+            return None;
+        }
+        self.turned = true;
+        Some(self.sum > 0)
+    }
+}
+
+/// The PCs a panel's bar shows, or a widget's pill (see `widget::Pill`): this PC first, then those `paired` in their
+/// order, each with whether it was reached (nothing heard of it yet, taken for reached).
+pub(crate) fn pc_dots(paired: &[crate::pcs::Paired]) -> Vec<view::PcDot> {
+    let mut dots = vec![view::PcDot { pc: None, name: crate::pcs::own_name(), reached: true }];
+    dots.extend(paired.iter().map(|paired| view::PcDot { pc: Some(paired.fingerprint.clone()), name: paired.alias.clone(), reached: crate::pcs::machine(&paired.fingerprint, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true) }));
+    dots
 }
 
 /// A wheel's notch, and how long a touchpad rests between two swipes.
@@ -6073,7 +6099,7 @@ fn wheel_turned(message: u32, wparam: usize) -> (i16, bool) {
 /// which opens its sound's page (set there only where it lets this PC control it: see `outputs`). (All else acts on
 /// this PC, or on the other: nothing does.)
 pub(crate) fn remote_takes(hit: Hit, controls: bool) -> bool {
-    matches!(hit, Hit::Pin | Hit::Settings | Hit::Pc(_) | Hit::PcName | Hit::PcCaption | Hit::PcRetry | Hit::PcHome | Hit::List(..) | Hit::Bar(..) | Hit::Pages(..) | Hit::NextPage(..) | Hit::Thread(_) | Hit::Shortened | Hit::Sort(_) | Hit::Outputs)
+    matches!(hit, Hit::Pin | Hit::Settings | Hit::Pc(_) | Hit::PcName | Hit::PcRetry | Hit::PcHome | Hit::List(..) | Hit::Bar(..) | Hit::Pages(..) | Hit::NextPage(..) | Hit::Thread(_) | Hit::Shortened | Hit::Sort(_) | Hit::Outputs)
         // (What plays there and how loud, where it lets this PC control them: its outputs are its own to choose.)
         || (controls && matches!(hit, Hit::Media(..) | Hit::Volume | Hit::VolumeUp | Hit::Seek(_)))
 }
@@ -6578,6 +6604,29 @@ fn let_go(message: &MSG) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The wheel and a touchpad turning a panel or a widget to another PC (see `Swipe::turns`): a wheel's notch one PC
+    /// each, down to the next; a touchpad's small steps one as they add up to a notch, across to the right the next, and
+    /// no more till it rests however far it goes on; after a rest, one again.
+    #[test]
+    fn the_wheel_and_a_swipe_turn_one_pc_at_a_time() {
+        use super::{Swipe, NOTCH, SWIPE_REST};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut swipe = Swipe::default();
+        assert_eq!((swipe.turns(-(NOTCH as i16), false, now), swipe.turns(-(NOTCH as i16), false, now), swipe.turns(NOTCH as i16, false, now)), (Some(true), Some(true), Some(false)));
+        let mut swipe = Swipe::default();
+        let step = Duration::from_millis(10);
+        assert_eq!(swipe.turns(40, true, now), None);
+        assert_eq!(swipe.turns(40, true, now + step), None);
+        assert_eq!(swipe.turns(40, true, now + 2 * step), Some(true));
+        assert_eq!(swipe.turns(400, true, now + 3 * step), None);
+        let later = now + 3 * step + SWIPE_REST;
+        assert_eq!(swipe.turns(-200, true, later), Some(false));
+        // (A touchpad's small steps up and down add up the same: down is ahead.)
+        let mut swipe = Swipe::default();
+        assert_eq!((swipe.turns(-60, false, now), swipe.turns(-60, false, now + step)), (None, Some(true)));
+    }
+
     /// A panel at the right edge grown narrower under the pointer (two columns to one, as another PC's page shows) went
     /// from under it where the pointer is on the part gone, not where it is still on the panel, nor where it was
     /// already away (leaving, it closes as it did).

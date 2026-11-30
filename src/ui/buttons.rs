@@ -66,9 +66,15 @@ impl Button {
     }
 }
 
+/// A button's plate, and its mark, on a dark ground or a light one: what is drawn beside a widget over whatever is under
+/// it (its buttons, the pill under it: see `pill`).
+pub fn plate(dark: bool) -> (Color, Color) {
+    if dark { (Color::hex(0x1E1E1E, 0.94), Color::hex(0xFFFFFF, 1.0)) } else { (Color::hex(0xFFFFFF, 0.94), Color::hex(0x1A1A1A, 1.0)) }
+}
+
 /// A button's `plate`, `hovered` (the pointer over it), a little toward its `mark`, else as it is: told from it as it
 /// rests, and far from it lit (inverted), as the bar's buttons keep the two apart (see `view::panel_button`).
-fn toward(plate: Color, mark: Color, hovered: bool) -> Color {
+pub fn toward(plate: Color, mark: Color, hovered: bool) -> Color {
     let by = if hovered { 0.14 } else { 0.0 };
     Color { r: plate.r + (mark.r - plate.r) * by, g: plate.g + (mark.g - plate.g) * by, b: plate.b + (mark.b - plate.b) * by, a: plate.a }
 }
@@ -92,8 +98,7 @@ pub fn paint_on(frame: &dyn Canvas, centre: Point, button: Button, lit: bool, ho
 /// `toward`).
 #[allow(clippy::too_many_arguments)]
 pub fn paint(frame: &dyn Canvas, centre: Point, button: Button, lit: bool, hovered: bool, dark: bool, rim: Color, grown: f32) {
-    let (light, deep) = (Color::hex(0xFFFFFF, 0.94), Color::hex(0x1E1E1E, 0.94));
-    let (plate, mark) = if dark { (deep, Color::hex(0xFFFFFF, 1.0)) } else { (light, Color::hex(0x1A1A1A, 1.0)) };
+    let (plate, mark) = plate(dark);
     let (ground, ink) = if lit { (mark, plate) } else { (toward(plate, mark, hovered), mark) };
     let size = SIZE * grown;
     frame.fill_circle(ground, centre, size / 2.0);

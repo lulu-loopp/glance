@@ -38,6 +38,7 @@ pub mod morph;
 pub mod motion;
 pub mod overlay;
 pub mod phone_art;
+pub mod pill;
 pub mod prefs;
 pub mod naming;
 pub mod rename;

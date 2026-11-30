@@ -114,6 +114,12 @@ fn made() -> windows::core::Result<Window> {
 /// `owner` (the window `about` is a part of) is hidden or destroyed: always
 /// as far from it, wherever on it the pointer is.
 pub fn show(owner: HWND, text: &str, about: RECT, dark: bool) {
+    show_clear(owner, text, about, None, dark);
+}
+
+/// As `show`, kept clear of `clear` (what shows beside `about`, a widget's pill under it: see `widget::Widget::pill`):
+/// where it would cover that under `about`, under that instead.
+pub fn show_clear(owner: HWND, text: &str, about: RECT, clear: Option<RECT>, dark: bool) {
     let at = POINT { x: (about.left + about.right) / 2, y: (about.top + about.bottom) / 2 };
     // (On the device for the screen it shows on: see `gfx::on_screen`.)
     let Ok(gfx) = gfx::for_area(about) else { return };
@@ -148,7 +154,10 @@ pub fn show(owner: HWND, text: &str, about: RECT, dark: bool) {
         let (width, height) = ((wide * scale).ceil() as i32, (tall * scale).ceil() as i32);
         // Under it, its middle on its middle; all of it on the screen; over it where there is no room under.
         let left = (at.x - width / 2).min(screen.right - width).max(screen.left);
-        let under = about.bottom + (UNDER * scale) as i32;
+        let mut under = about.bottom + (UNDER * scale) as i32;
+        if let Some(clear) = clear.filter(|clear| left < clear.right && left + width > clear.left && under < clear.bottom && under + height > clear.top) {
+            under = clear.bottom + (UNDER * scale) as i32;
+        }
         let top = if under + height > screen.bottom { about.top - (UNDER * scale) as i32 - height } else { under };
         let rect = RECT { left, top, right: left + width, bottom: top + height };
         if tip.said.0 == said && tip.said.1 == rect {

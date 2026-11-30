@@ -8,7 +8,7 @@ use super::canvas::{Align, Canvas, Color, Fill, Font, Point};
 use super::icons::Icon;
 use super::morph::Recorder;
 use super::text;
-use super::view::Scene;
+use super::view::{self, Rect, Scene};
 use crate::reading::Sample;
 
 /// A small layout.
@@ -66,6 +66,12 @@ const RAIL_ROW: f32 = 36.0;
 /// A rail at least this wide sets what goes with a figure (a chip's
 /// temperature, a pair's second rate) beside it rather than under it.
 const RAIL_WIDE: f32 = 150.0;
+/// Under a rail's readings, the room naming the PC a widget shows (see `view::paint_rail_name`); after a micro's rings,
+/// the room for its mark (see `view::paint_pc_mark`); after a strip's cell naming it, the room before its readings
+/// (DIPs).
+const RAIL_NAME: f32 = 30.0;
+const MICRO_MARK: f32 = view::MARK + 6.0;
+const STRIP_AFTER: f32 = 12.0;
 
 impl Small {
     /// Its size as designed, for `count` readings (DIPs).
@@ -91,6 +97,34 @@ impl Small {
         let Some((pad, taller)) = self.pad() else { return (w, h) };
         let grown = inside(radius, pad) - pad;
         (w + 2.0 * grown, if taller { h + grown } else { h })
+    }
+
+    /// How much wider and taller it is drawn naming the PC a widget shows (`named`, the strip's cell's width: see
+    /// `Theme::named`; none, it names none): a strip, its cell at its start; tiles and a corner, its name at its foot; a
+    /// rail, its name under its readings; a micro, a monitor after its rings. The AI component's dock names none.
+    pub fn named_room(self, named: f32) -> (f32, f32) {
+        if named <= 0.0 {
+            return (0.0, 0.0);
+        }
+        match self {
+            Small::Tiles { .. } | Small::Corner | Small::Tall => (0.0, view::FOOT),
+            Small::Strip { .. } => (named, 0.0),
+            Small::Rail => (0.0, RAIL_NAME),
+            Small::Micro => (MICRO_MARK, 0.0),
+            Small::Dock { .. } => (0.0, 0.0),
+        }
+    }
+
+    /// Drawn `size` (DIPs) naming a PC as `named` says (see `named_room`): where its readings are, and where the PC is
+    /// named, the room for that at the edge it is at (none naming none).
+    pub fn named_apart(self, (w, h): (f32, f32), named: f32) -> (Rect, Option<Rect>) {
+        let (across, down) = self.named_room(named);
+        match self {
+            Small::Strip { .. } if across > 0.0 => (Rect { x: across, y: 0.0, w: w - across, h }, Some(Rect { x: 0.0, y: 0.0, w: across, h })),
+            _ if across > 0.0 => (Rect { x: 0.0, y: 0.0, w: w - across, h }, Some(Rect { x: w - across, y: 0.0, w: across, h })),
+            _ if down > 0.0 => (Rect { x: 0.0, y: 0.0, w, h: h - down }, Some(Rect { x: 0.0, y: h - down, w, h: down })),
+            _ => (Rect { x: 0.0, y: 0.0, w, h }, None),
+        }
     }
 
     /// The least room round what it lays out, where it draws a chart by
@@ -467,17 +501,32 @@ pub fn paint(frame: &dyn Canvas, scene: &Scene, small: Small, size: (f32, f32)) 
     }
     let readings = readings(scene);
     let painter = Painter { frame, scene, readings: &readings };
+    // A widget showing another PC: its readings in the room its name leaves them (see `Small::named_apart`), and the PC
+    // named there.
+    let (area, named) = small.named_apart(size, view::named_pc(scene).map_or(0.0, |_| scene.theme.named));
+    let room = (area.w, area.h);
     match small {
-        Small::Tiles { across, down } => painter.tiles(across, down, size),
-        Small::Corner => painter.corner(size),
-        Small::Tall => painter.tall(size),
-        Small::Strip { rich } => painter.strip(rich, size),
-        Small::Rail => painter.rail(size),
-        Small::Micro => painter.micro(size),
+        Small::Tiles { across, down } => painter.tiles(across, down, room),
+        Small::Corner => painter.corner(room),
+        Small::Tall => painter.tall(room),
+        Small::Strip { rich } => painter.strip(rich, size, area.x),
+        Small::Rail => painter.rail(room),
+        Small::Micro => painter.micro(room),
         Small::Dock { .. } => unreachable!("drawn above"),
     }
     frame.key("");
-    Vec::new()
+    let mut hits = Vec::new();
+    if let Some(band) = named {
+        let theme = scene.theme;
+        match small {
+            Small::Strip { .. } => view::paint_strip_name(frame, scene, size.1, &mut hits),
+            Small::Micro => view::paint_pc_mark(frame, scene, Point { x: band.x + band.w / 2.0 - 4.0, y: band.y + band.h / 2.0 }, &mut hits),
+            // (Under a rail's readings, as far in as they are.)
+            Small::Rail => view::paint_rail_name(frame, scene, (band.w / 2.0, band.y + band.h / 2.0 - 4.0), band.w - 2.0 * inside(theme.radius, 10.0), &mut hits),
+            _ => view::paint_foot_name(frame, scene, (band.w / 2.0, band.y - view::FOOT_UP + 11.0), band.w - 2.0 * inside(theme.radius, 14.0), &mut hits),
+        }
+    }
+    hits
 }
 
 /// What goes on a chart: a reading, and (dashed) its pair's second rate or
@@ -871,7 +920,9 @@ impl Painter<'_> {
         }
     }
 
-    fn strip(&self, rich: bool, (w, h): (f32, f32)) {
+    /// A strip `w` wide, its readings from `from` across (after the cell naming a PC, where it names one: see
+    /// `named_apart`).
+    fn strip(&self, rich: bool, (w, h): (f32, f32), from: f32) {
         let theme = self.theme();
         let middle = h / 2.0;
         let shown: Vec<&Reading> = self.readings.iter().filter(|r| r.kind != Kind::Disk).collect();
@@ -884,17 +935,19 @@ impl Painter<'_> {
         widths.extend(shown.iter().map(|r| self.width_of(|p| p.chip(r, 0.0, middle, 14.0, rich, 8.5))));
         let busiest = rich.then(|| busiest(self.scene)).flatten();
         let busiest_font = theme.body;
-        // Its ends clear of its rounded corners.
+        // Its ends clear of its rounded corners (after a cell naming a PC, as far from its line).
         let pad = self.inside(12.0);
+        let start = if from > 0.0 { from + STRIP_AFTER } else { pad };
+        let room = w - start - pad;
         // The busiest process as it is written, or in what room is left
         // with the parts before it at their closest (its name cut short).
         if let Some((name, share)) = &busiest {
             let whole = self.frame.measure(name, busiest_font) + 8.0 + self.frame.measure(share, busiest_font);
-            let room = w - 2.0 * pad - widths.iter().sum::<f32>() - 6.0 * widths.len() as f32;
-            widths.push(whole.min(room.max(0.0)));
+            let left = room - widths.iter().sum::<f32>() - 6.0 * widths.len() as f32;
+            widths.push(whole.min(left.max(0.0)));
         }
-        let gap = ((w - 2.0 * pad - widths.iter().sum::<f32>()) / (widths.len().max(2) - 1) as f32).max(6.0);
-        let mut x = pad;
+        let gap = ((room - widths.iter().sum::<f32>()) / (widths.len().max(2) - 1) as f32).max(6.0);
+        let mut x = start;
         let mut widths = widths.into_iter();
         if chart {
             let width = widths.next().unwrap();

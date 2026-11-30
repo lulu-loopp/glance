@@ -233,6 +233,33 @@ pub fn fitted<'t>(frame: &(impl Canvas + ?Sized), text: &'t str, font: Font, roo
     cut(fits).into()
 }
 
+/// `text`, or as much of its start and its end as is no wider than `room` with an ellipsis between them (its start the
+/// longer by a character where they cannot be as long): a name whose end tells it from others (`DESKTOP-9950X`,
+/// `LAPTOP-1239S57R`) keeps it, as `fitted`, which keeps its start alone, would not. None of it, the ellipsis alone,
+/// however wide.
+pub fn fitted_middle<'t>(frame: &(impl Canvas + ?Sized), text: &'t str, font: Font, room: f32) -> std::borrow::Cow<'t, str> {
+    fitted_middle_by(text, room, |text| frame.measure(text, font))
+}
+
+/// As `fitted_middle`, `text` measured by `measure` (DIPs across).
+pub fn fitted_middle_by<'t>(text: &'t str, room: f32, measure: impl Fn(&str) -> f32) -> std::borrow::Cow<'t, str> {
+    if measure(text) <= room {
+        return text.into();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    // (So many of its characters kept, its start's half the larger.)
+    let cut = |kept: usize| {
+        let (start, end) = (kept.div_ceil(2), kept / 2);
+        format!("{}…{}", chars[..start].iter().collect::<String>().trim_end(), chars[chars.len() - end..].iter().collect::<String>().trim_start())
+    };
+    let (mut fits, mut over) = (0, chars.len());
+    while over - fits > 1 {
+        let middle = (fits + over) / 2;
+        if measure(&cut(middle)) <= room { fits = middle } else { over = middle }
+    }
+    cut(fits).into()
+}
+
 /// What the panel's readings are painted with: each platform paints these
 /// with its own graphics (Direct2D and DirectWrite on Windows). Coordinates
 /// are in DIPs; text is placed by the top of its line box.
