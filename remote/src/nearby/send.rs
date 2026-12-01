@@ -190,11 +190,38 @@ fn asked_whole(mut stream: impl Read + Write, method: &str, path: &str, host: &s
 }
 
 /// Asks the device of `fingerprint` at `at` (over HTTPS, pinned to it, presenting this PC's certificate) `method`
-/// `path` (whole, with its query) with `body` (JSON), waiting `quiet` at most for each piece of the answer: its status
-/// and body, `most` bytes of it at most.
-pub fn ask_pinned(own: &tls::Own, at: SocketAddr, fingerprint: &str, method: &str, path: &str, body: &[u8], quiet: Duration, most: usize) -> std::io::Result<(u16, Vec<u8>)> {
+/// `path` (whole, with its query) with `body` (JSON), waiting `quiet` at most for each piece of the answer and `whole`
+/// at most for all of it (each piece begun by then): its status and body, `most` bytes of it at most.
+#[allow(clippy::too_many_arguments)]
+pub fn ask_pinned(own: &tls::Own, at: SocketAddr, fingerprint: &str, method: &str, path: &str, body: &[u8], quiet: Duration, whole: Duration, most: usize) -> std::io::Result<(u16, Vec<u8>)> {
+    let until = Instant::now() + whole;
     let stream = connect(own, at.ip(), at.port(), true, fingerprint, quiet)?;
-    asked_whole(stream, method, path, &http::host_of(at.ip()), body, most)
+    asked_whole(Until { stream, until }, method, path, &http::host_of(at.ip()), body, most)
+}
+
+/// A connection each read and write on which begins by `until` (one after it fails): a request on it is over that soon,
+/// however its other side trickles what it says (each wait on it as long as the connection lets it be).
+struct Until<S> {
+    stream: S,
+    until: Instant,
+}
+
+impl<S: Read> Read for Until<S> {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        left(self.until)?;
+        self.stream.read(into)
+    }
+}
+
+impl<S: Write> Write for Until<S> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        left(self.until)?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 /// A request of a paired PC's that another thread may break off (a newer search to that PC, a fetch stopped, the time
@@ -320,7 +347,7 @@ fn connected_until<'a>(own: &tls::Own, at: SocketAddr, fingerprint: &str, until:
 /// (Not connected: the outer error, nothing was asked. Connected: the answer, or how asking failed after it may have
 /// been heard.)
 pub fn ask_until(own: &tls::Own, at: SocketAddr, fingerprint: &str, method: &str, path: &str, body: &[u8], most: usize, until: Instant, breakable: &Breakable) -> std::io::Result<std::io::Result<(u16, Vec<u8>)>> {
-    connected_until(own, at, fingerprint, until, breakable).map(|stream| asked_whole(stream, method, path, &http::host_of(at.ip()), body, most))
+    connected_until(own, at, fingerprint, until, breakable).map(|stream| asked_whole(Until { stream, until }, method, path, &http::host_of(at.ip()), body, most))
 }
 
 /// What a file fetched said of itself in its answer's head: how long it is and when it was written (ms since 1970).
@@ -604,6 +631,25 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read and written by its time and no later, however little comes at a time: what is read after it fails.
+    #[test]
+    fn a_connection_is_read_till_its_time_alone() {
+        struct Trickle;
+        impl Read for Trickle {
+            fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(5));
+                into[0] = b'x';
+                Ok(1)
+            }
+        }
+        let began = Instant::now();
+        let mut until = Until { stream: Trickle, until: began + Duration::from_millis(60) };
+        let read = until.read_to_end(&mut Vec::new());
+        assert_eq!(read.map_err(|error| error.kind()), Err(std::io::ErrorKind::TimedOut));
+        assert!(began.elapsed() < Duration::from_millis(500));
+        assert!(Until { stream: Vec::new(), until: began }.write(b"x").is_err());
+    }
 
     /// A connection broken off between two writes or reads fails the next of them for good: `write_all` and
     /// `read_exact` (which try again what was only interrupted) end with it rather than trying it forever.

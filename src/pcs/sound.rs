@@ -66,8 +66,12 @@ pub fn set_here(set: &Value) -> Value {
     told(None)
 }
 
-/// This PC's sound as it is told, with the pictures of its programs not among `pictured` (none sent for none).
+/// This PC's sound as it is told, with the pictures of its programs not among `pictured` (none sent for none), and where
+/// it comes among the others told (see `Order`).
 fn told(pictured: Option<&HashSet<&str>>) -> Value {
+    static SINCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let order = Order { since: *SINCE.get_or_init(super::served::now_ms), n: TOLD.fetch_add(1, std::sync::atomic::Ordering::SeqCst) };
     let mixer = crate::audio::mixer();
     let peaks = crate::audio::peaks();
     let devices = crate::devices::latest();
@@ -92,7 +96,23 @@ fn told(pictured: Option<&HashSet<&str>>) -> Value {
             }
         }
     }
-    json!({ "outputs": outputs, "current": mixer.current, "apps": apps, "read": mixer.read, "peaks": peaks, "pictures": pictures })
+    json!({ "outputs": outputs, "current": mixer.current, "apps": apps, "read": mixer.read, "peaks": peaks, "pictures": pictures, "since": order.since, "n": order.n })
+}
+
+/// Where a reading of a PC's sound comes among those it told (each read in turn, as its questions come): when its
+/// Glance started (ms since 1970) and how many it told before it since. Its answers may come in another order (a set
+/// and the reading asked before it each over a connection of its own): the later reading is the newer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Order {
+    since: u64,
+    n: u64,
+}
+
+impl Order {
+    /// Whether it is newer than the one `kept` (none kept, or another Glance's there since: it is).
+    fn newer_than(self, kept: Option<Order>) -> bool {
+        kept.is_none_or(|kept| kept.since != self.since || self.n > kept.n)
+    }
 }
 
 fn via_told(via: &Via) -> Value {
@@ -127,8 +147,9 @@ fn text(said: &Value) -> Option<String> {
 }
 
 /// Another PC's sound as it answered (`told`, with `control` added by its helper), read and checked: its outputs,
-/// programs and peaks (none of it where any of it is not as told), and the pictures that came, each `w` × `h` BGRA.
-fn answer_of(answer: &Value) -> Option<(Heard, Vec<(String, (u32, u32), Vec<u8>)>)> {
+/// programs and peaks (none of it where any of it is not as told), the pictures that came, each `w` × `h` BGRA, and
+/// where it comes among its readings.
+fn answer_of(answer: &Value) -> Option<(Heard, Vec<(String, (u32, u32), Vec<u8>)>, Order)> {
     let listed = |name: &str| answer[name].as_array().filter(|listed| listed.len() <= MOST_LISTED);
     let mut devices = Vec::new();
     let outputs = listed("outputs")?
@@ -164,6 +185,7 @@ fn answer_of(answer: &Value) -> Option<(Heard, Vec<(String, (u32, u32), Vec<u8>)
     let peaks = peaks.iter().map(|(key, peak)| Some((key.clone(), peak.as_f64().filter(|peak| (0.0..=1.0).contains(peak))? as f32))).collect::<Option<HashMap<String, f32>>>()?;
     let mixer = Mixer { outputs, current, apps, read: answer["read"].as_bool()? };
     let control = answer["control"].as_bool()?;
+    let order = Order { since: answer["since"].as_u64()?, n: answer["n"].as_u64()? };
     let pictures = answer["pictures"].as_object().into_iter().flatten().take(MOST_PICTURES).filter_map(|(key, picture)| {
         let size = (picture["w"].as_u64()? as u32, picture["h"].as_u64()? as u32);
         let pixels = picture["pixels"].as_str().and_then(crate::lyrics::base64_decoded)?;
@@ -171,7 +193,7 @@ fn answer_of(answer: &Value) -> Option<(Heard, Vec<(String, (u32, u32), Vec<u8>)
         fits.then(|| (key.clone(), size, pixels))
     });
     let pictures = pictures.collect();
-    Some((Heard { mixer, peaks, devices, control, unread: false }, pictures))
+    Some((Heard { mixer, peaks, devices, control, unread: false }, pictures, order))
 }
 
 // ---- Another PC's ----
@@ -214,12 +236,13 @@ impl Set {
     }
 }
 
-/// Another PC's sound kept: as it was read last (`read`), the pictures of its programs, the ask going (its job, and
-/// when it went), when it was last answered or not, what was set and not yet answered (each by its job, and when it
-/// went), whether its page asked for it lately.
+/// Another PC's sound kept: as it was read last (`read`, and where that reading came among its others), the pictures of
+/// its programs, the ask going (its job, and when it went), when it was last answered or not, what was set and not yet
+/// answered (each by its job, and when it went), whether its page asked for it lately.
 #[derive(Default)]
 struct There {
     read: Heard,
+    order: Option<Order>,
     pictures: HashMap<String, Picture>,
     asking: Option<(u64, Instant)>,
     answered: Option<Instant>,
@@ -335,8 +358,12 @@ pub fn answered(job: u64, pc: &str, answer: Result<Value, Unread>) {
             there.answered = Some(Instant::now());
         }
         match read {
-            Some((heard, pictures)) => {
-                there.read = heard;
+            Some((heard, pictures, order)) => {
+                // (A reading made there before the one kept, its answer come after it: older, not shown.)
+                if order.newer_than(there.order) {
+                    there.read = heard;
+                    there.order = Some(order);
+                }
                 for (key, size, pixels) in pictures {
                     let mut kept = std::hash::DefaultHasher::new();
                     std::hash::Hash::hash(&(pc, &key, &pixels), &mut kept);
@@ -378,9 +405,10 @@ mod tests {
         let outputs: Vec<Value> = told.outputs.iter().map(|output| json!({ "id": output.id, "name": output.name, "via": via_told(&output.via), "form": form_told(output.form), "charge": null })).collect();
         let apps: Vec<Value> = told.apps.iter().map(|app| json!({ "key": app.key, "name": app.name, "file": app.file, "level": app.level, "muted": app.muted, "sounding": app.sounding, "system": app.system })).collect();
         let device = DeviceSample { key: "bt".into(), name: "Buds".into(), kind: crate::reading::DeviceKind::Earbuds, via: crate::reading::DeviceVia::Bluetooth, level: Some(60), charging: false, container: Some("{their container}".into()) };
-        let mut answer = json!({ "outputs": outputs, "current": "a", "apps": apps, "read": true, "peaks": { "player.exe": 0.5 }, "control": true, "pictures": { "player.exe": { "w": 2, "h": 1, "pixels": crate::diagnostics::base64(&[1, 2, 3, 4, 5, 6, 7, 8]) }, "torn.exe": { "w": 2, "h": 2, "pixels": crate::diagnostics::base64(&[0; 8]) } } });
+        let mut answer = json!({ "outputs": outputs, "current": "a", "apps": apps, "read": true, "peaks": { "player.exe": 0.5 }, "control": true, "since": 7, "n": 3, "pictures": { "player.exe": { "w": 2, "h": 1, "pixels": crate::diagnostics::base64(&[1, 2, 3, 4, 5, 6, 7, 8]) }, "torn.exe": { "w": 2, "h": 2, "pixels": crate::diagnostics::base64(&[0; 8]) } } });
         answer["outputs"][0]["charge"] = serde_json::to_value(&device).unwrap();
-        let (heard, pictures) = answer_of(&answer).expect("read");
+        let (heard, pictures, order) = answer_of(&answer).expect("read");
+        assert_eq!(order, Order { since: 7, n: 3 });
         let mut expected = told.clone();
         expected.outputs[0].container = Some("a".into());
         assert_eq!(heard.mixer, expected);
@@ -398,8 +426,35 @@ mod tests {
         assert!(wrong("/outputs/1/via", json!({ "card": 1 })));
         assert!(wrong("/peaks/player.exe", json!(1.5)));
         assert!(wrong("/control", json!(null)));
+        assert!(wrong("/n", json!(null)));
         assert!(wrong("/apps", json!(vec![json!({}); MOST_LISTED + 1])));
         assert!(wrong("/apps/0/name", json!("x".repeat(MOST_TEXT + 1))));
+    }
+
+    /// Of another PC's readings, the one it made last is shown, in whatever order their answers come: a reading asked
+    /// before a mute, answered after it, does not show it unmuted. One from its Glance started again is newer.
+    #[test]
+    fn an_older_reading_come_later_is_not_shown() {
+        let pc = "0D".repeat(32);
+        let answer = |since: u64, n: u64, muted: bool| {
+            let apps: Vec<Value> = mixer().apps.iter().map(|app| json!({ "key": app.key, "name": app.name, "file": app.file, "level": app.level, "muted": app.key == "player.exe" && muted, "sounding": app.sounding, "system": app.system })).collect();
+            json!({ "outputs": [], "current": null, "apps": apps, "read": true, "peaks": {}, "control": true, "since": since, "n": n })
+        };
+        let muted = || with(&pc, |there| there.heard().mixer.apps[0].muted);
+        let now = Instant::now();
+        with(&pc, |there| {
+            there.asking = Some((1, now));
+            there.sets.push((2, Set::App { key: "player.exe".into(), level: None, muted: Some(true) }, now));
+        });
+        answered(2, &pc, Ok(answer(7, 5, true)));
+        answered(1, &pc, Ok(answer(7, 4, false)));
+        assert!(muted(), "the older reading, come later, not shown");
+        with(&pc, |there| there.asking = Some((3, now)));
+        answered(3, &pc, Ok(answer(7, 6, false)));
+        assert!(!muted(), "a newer one shown");
+        with(&pc, |there| there.asking = Some((4, now)));
+        answered(4, &pc, Ok(answer(9, 0, true)));
+        assert!(muted(), "one of its Glance started again shown");
     }
 
     /// What is set shows over what was read at once, as it will be, a newer level of a program in place of an older,

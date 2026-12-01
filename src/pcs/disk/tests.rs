@@ -232,6 +232,21 @@ fn the_same_reading_is_told_same() {
     assert_eq!(answer_of(&answer, Some("D:\\"), None).err(), Some(Unread::Unreadable));
 }
 
+/// A drive not among those told (a network drive this PC searches, asked by its letter) is nowhere: not read, though
+/// search has it.
+#[test]
+fn a_drive_not_told_is_not_read() {
+    let _pretending = crate::pretending();
+    crate::search::pretend_drives(Some(vec![("C:\\".into(), "System".into(), pc()), ("Z:\\".into(), "Share".into(), pc())]));
+    let told = || vec![json!({ "root": "C:\\", "label": "System", "total": 100, "free": 40, "found": 0, "ready": true, "system": true })];
+    let asked = |root: &str| json!({ "root": root, "focus": root, "after": [], "filter": serde_json::to_value(Filter::default()).unwrap(), "light": null, "area": 1_000_000.0 });
+    let state = |root: &str| answer_for(told(), &asked(root), &Places::default(), &mut None)["state"].as_str().map(str::to_string);
+    let (c, z) = (state("C:\\"), state("Z:\\"));
+    crate::search::pretend_drives(None);
+    assert_eq!(c.as_deref(), Some("shown"));
+    assert_eq!(z.as_deref(), Some("nowhere"));
+}
+
 /// The drives told are read by their letters, the system's told apart: one not as told refuses them all.
 #[test]
 fn drives_are_read_as_told() {

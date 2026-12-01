@@ -858,14 +858,15 @@ impl Finder {
         self.draw();
     }
 
-    /// Each fetch that ended since it was last looked at told in the foot (one that failed then let go of).
+    /// Each fetch of search's that ended since it was last looked at told in the foot (one that failed then let go of
+    /// by search: one the disk organizer asked for is its own to tell).
     fn fetches_ended(&mut self) {
         let lang = self.lang;
-        for fetch in seek::all() {
+        for fetch in seek::all_of(seek::By::Search) {
             let said = match fetch.state {
                 seek::State::Came { item: Some(_), skipped, .. } if self.fetches_told.insert(fetch.job) => Some(fetched_said(skipped, lang)),
                 seek::State::Failed(why) => {
-                    seek::forget(fetch.job);
+                    seek::forget(fetch.job, seek::By::Search);
                     (why != seek::Unfetched::Stopped).then(|| unfetched_said(why, &self.alias_of(&fetch.pc), lang))
                 }
                 _ => None,
@@ -1776,7 +1777,7 @@ impl Finder {
         let lang = self.lang;
         // A fetch asked about first (the newest): how much it is, and the two answers.
         self.asking = None;
-        if let Some(fetch) = seek::all().into_iter().rev().find(|fetch| matches!(fetch.state, seek::State::Asking { .. })) {
+        if let Some(fetch) = seek::all_of(seek::By::Search).into_iter().rev().find(|fetch| matches!(fetch.state, seek::State::Asking { .. })) {
             let seek::State::Asking { total } = fetch.state else { unreachable!() };
             let size = crate::ui::text::bytes(total as f64);
             let said = match (fetch.then, lang) {
@@ -1960,7 +1961,7 @@ impl Finder {
             Some(fetch) if toggle && matches!(fetch.state, seek::State::Listing | seek::State::Asking { .. } | seek::State::Coming { .. }) => seek::stop(fetch.job),
             Some(fetch) if matches!(fetch.state, seek::State::Came { .. }) && then == seek::Then::Keep => {}
             _ => {
-                seek::fetch(pc, path, row.kind == Kind::Folder, then);
+                seek::fetch(pc, path, row.kind == Kind::Folder, then, seek::By::Search);
             }
         }
         // (Its hover card says what it does now: see `draw`.)
@@ -2542,7 +2543,7 @@ impl Finder {
         let building = crate::search::standing().iter().any(|standing| !standing.ready);
         let told = self.told.as_ref().is_some_and(|(_, at)| at.elapsed() >= TOLD_FOR && at.elapsed() < TOLD_FOR + std::time::Duration::from_millis(WATCH_EVERY as u64 * 2));
         // (A fetch's check goes once it has shown its while.)
-        let fetched = !seek::all().is_empty();
+        let fetched = !seek::all_of(seek::By::Search).is_empty();
         if changed || building || told || fetched || !self.visible() {
             self.draw();
         }
@@ -3297,12 +3298,12 @@ mod tests {
         let tip = |row: &Row| fetch_tip(row, Lang::Zh);
         assert_eq!(tip(&file).as_deref(), Some("取回到中转站"));
         assert_eq!(tip(&row(Kind::Folder, r"D:\tip")), Some(format!("取回到中转站 · {}", crate::ui::text::bytes(2048.0))));
-        let job = seek::fetch("TIP", r"D:\tip.bin", false, seek::Then::Keep);
+        let job = seek::fetch("TIP", r"D:\tip.bin", false, seek::Then::Keep, seek::By::Search);
         seek::pretend(job, seek::State::Coming { done: 1, of: 2048 });
         assert_eq!(tip(&file).as_deref(), Some("停止取回"));
         seek::pretend(job, seek::State::Came { at: Instant::now(), item: Some(1), skipped: 0 });
         assert_eq!(tip(&file).as_deref(), Some("已取回到中转站"));
-        seek::forget(job);
+        seek::forget(job, seek::By::Search);
         assert_eq!(tip(&file).as_deref(), Some("取回到中转站"));
         assert_eq!(tip(&Row { what: What::Path(r"D:\tip.bin".into()), ..file.clone() }), None);
     }

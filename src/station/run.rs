@@ -929,7 +929,7 @@ impl Station {
                 }
                 Ask::Receiving(receiving) => self.receiving = receiving,
                 Ask::Fetch { pc, path, folder, then } => {
-                    crate::pcs::seek::fetch(&pc, &path, folder, then);
+                    crate::pcs::seek::fetch(&pc, &path, folder, then, crate::pcs::seek::By::Search);
                 }
                 Ask::Landing(ids, at) => self.arrived = Some((ids, at)),
                 Ask::Sent(job) => {

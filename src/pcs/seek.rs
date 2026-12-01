@@ -216,7 +216,16 @@ pub enum State {
     Failed(Unfetched),
 }
 
-/// A fetch of the file or folder at `path` of the paired PC `pc`, and what then.
+/// Where a fetch was asked: search (a row's button or menu, through the station), or the disk organizer. Each tells
+/// how its own went, and lets go of it as it told it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Search,
+    DiskOrganizer,
+}
+
+/// A fetch of the file or folder at `path` of the paired PC `pc`, and what then; where it was asked (`by`: each that
+/// asked for it, till it let go of it).
 #[derive(Clone, Debug)]
 pub struct Fetch {
     pub job: u64,
@@ -225,6 +234,7 @@ pub struct Fetch {
     pub folder: bool,
     pub then: Then,
     pub state: State,
+    pub by: Vec<By>,
     skipped: u64,
 }
 
@@ -246,19 +256,22 @@ pub fn asks_first(folder: bool, then: Then, total: u64) -> bool {
     }
 }
 
-/// The file or folder at `path` of the paired PC `pc` fetched into the station, then `then`: its number. One of it
-/// already going is not asked again: that one's `then` is what is asked now.
-pub fn fetch(pc: &str, path: &str, folder: bool, then: Then) -> u64 {
+/// The file or folder at `path` of the paired PC `pc` fetched into the station, then `then`, as asked `by`: its number.
+/// One of it already going is not asked again: that one's `then` is what is asked now, and it is `by`'s too.
+pub fn fetch(pc: &str, path: &str, folder: bool, then: Then, by: By) -> u64 {
     let mut fetches = FETCHES.lock().unwrap();
     if let Some(going) = fetches.iter_mut().find(|fetch| fetch.pc == pc && fetch.path == path && matches!(fetch.state, State::Listing | State::Asking { .. } | State::Coming { .. })) {
         if then == Then::Open {
             going.then = Then::Open;
         }
+        if !going.by.contains(&by) {
+            going.by.push(by);
+        }
         return going.job;
     }
     let job = next();
     fetches.retain(|fetch| !(fetch.pc == pc && fetch.path == path));
-    fetches.push(Fetch { job, pc: pc.to_string(), path: path.to_string(), folder, then, state: State::Listing, skipped: 0 });
+    fetches.push(Fetch { job, pc: pc.to_string(), path: path.to_string(), folder, then, state: State::Listing, by: vec![by], skipped: 0 });
     drop(fetches);
     if !crate::nearby::command(&json!({ "kind": "fetch", "job": job, "pc": pc, "path": path })) {
         failed(job, Unfetched::NotReached);
@@ -315,6 +328,11 @@ pub fn all() -> Vec<Fetch> {
     let mut fetches = FETCHES.lock().unwrap();
     fetches.retain(|fetch| !over(fetch));
     fetches.clone()
+}
+
+/// The fetches (see `all`) asked `by` it.
+pub fn all_of(by: By) -> Vec<Fetch> {
+    all().into_iter().filter(|fetch| fetch.by.contains(&by)).collect()
 }
 
 fn over(fetch: &Fetch) -> bool {
@@ -431,9 +449,14 @@ pub fn pretend(job: u64, state: State) {
     changing(job, |fetch| fetch.state = state);
 }
 
-/// A fetch failed told: let go of once said (see the search window's `fetches_ended`).
-pub fn forget(job: u64) {
-    FETCHES.lock().unwrap().retain(|fetch| fetch.job != job);
+/// Fetch `job` told by `by` as it ended (see the search window's `fetches_ended`): let go of by it, and once all that
+/// asked for it did, gone.
+pub fn forget(job: u64, by: By) {
+    let mut fetches = FETCHES.lock().unwrap();
+    if let Some(fetch) = fetches.iter_mut().find(|fetch| fetch.job == job) {
+        fetch.by.retain(|asked| *asked != by);
+    }
+    fetches.retain(|fetch| fetch.job != job || !fetch.by.is_empty());
 }
 
 #[cfg(test)]
@@ -485,12 +508,12 @@ mod tests {
         let job = search(&["EE".into(), "FF".into()], json!({}));
         let found = Answer::Found { hits: Vec::new(), total: 0, folders: 0 };
         answered(job, "EE", found.clone());
-        let fetching = fetch("EE", r"D:\gone.bin", false, Then::Keep);
+        let fetching = fetch("EE", r"D:\gone.bin", false, Then::Keep, By::Search);
         FETCHES.lock().unwrap().iter_mut().find(|fetch| fetch.job == fetching).unwrap().state = State::Coming { done: 1, of: 2 };
         gone();
         assert_eq!(answers(job), [("EE".to_string(), found), ("FF".to_string(), Answer::Unsearched(Unsearched::NotReached))]);
         assert_eq!(of("EE", r"D:\gone.bin").map(|fetch| fetch.state), Some(State::Failed(Unfetched::NotReached)));
-        forget(fetching);
+        forget(fetching, By::Search);
     }
 
     /// What the station took in is the fetch's only where it is still going, and of the PC it was asked of: one stopped
@@ -499,17 +522,17 @@ mod tests {
     fn what_is_taken_in_is_a_fetch_s_only_while_it_goes() {
         let _turn = turn();
         let _down = crate::nearby::pretend_down();
-        let going = fetch("AA", r"D:\taken.txt", false, Then::Keep);
+        let going = fetch("AA", r"D:\taken.txt", false, Then::Keep, By::Search);
         taken_in(going, "BB", Some(9));
         assert!(matches!(of("AA", r"D:\taken.txt").map(|fetch| fetch.state), Some(State::Listing)));
         taken_in(going, "aa", None);
         assert_eq!(of("AA", r"D:\taken.txt").map(|fetch| fetch.state), Some(State::Failed(Unfetched::Nothing)));
-        forget(going);
-        let stopped = fetch("AA", r"D:\stopped.txt", false, Then::Open);
+        forget(going, By::Search);
+        let stopped = fetch("AA", r"D:\stopped.txt", false, Then::Open, By::Search);
         stop(stopped);
         taken_in(stopped, "AA", Some(9));
         assert_eq!(of("AA", r"D:\stopped.txt").map(|fetch| fetch.state), Some(State::Failed(Unfetched::Stopped)));
-        forget(stopped);
+        forget(stopped, By::Search);
     }
 
     /// A time told that no time can be is none, not a panic.
@@ -543,12 +566,12 @@ mod tests {
     #[test]
     fn a_fetch_goes_as_it_is_told() {
         let _turn = turn();
-        let job = fetch("PC", r"D:\a.mkv", false, Then::Keep);
+        let job = fetch("PC", r"D:\a.mkv", false, Then::Keep, By::Search);
         // (No helper in a test: not reached.)
         assert_eq!(of("PC", r"D:\a.mkv").map(|fetch| fetch.state), Some(State::Failed(Unfetched::NotReached)));
         let _down = crate::nearby::pretend_down();
         FETCHES.lock().unwrap().iter_mut().find(|fetch| fetch.job == job).unwrap().state = State::Listing;
-        assert_eq!(fetch("PC", r"D:\a.mkv", false, Then::Open), job);
+        assert_eq!(fetch("PC", r"D:\a.mkv", false, Then::Open, By::Search), job);
         listed(job, 300 << 20, 0);
         assert_eq!(of("PC", r"D:\a.mkv").map(|fetch| (fetch.state, fetch.then)), Some((State::Asking { total: 300 << 20 }, Then::Open)));
         go(job);
@@ -557,7 +580,28 @@ mod tests {
         failed(job, Unfetched::Changed);
         stop(job);
         assert_eq!(of("PC", r"D:\a.mkv").map(|fetch| fetch.state), Some(State::Failed(Unfetched::Changed)));
-        forget(job);
+        forget(job, By::Search);
         assert!(of("PC", r"D:\a.mkv").is_none());
+    }
+
+    /// A fetch is told by each that asked for it, and only by them (search does not tell, nor let go of, one the disk
+    /// organizer asked for): it goes once all that asked for it let go of it.
+    #[test]
+    fn a_fetch_is_told_by_those_that_asked_for_it() {
+        let _turn = turn();
+        let _down = crate::nearby::pretend_down();
+        let job = fetch("PC", r"D:\b.mkv", false, Then::Keep, By::DiskOrganizer);
+        failed(job, Unfetched::NotReached);
+        let jobs = |by: By| all_of(by).iter().map(|fetch| fetch.job).filter(|asked| *asked == job).count();
+        assert_eq!((jobs(By::Search), jobs(By::DiskOrganizer)), (0, 1));
+        forget(job, By::Search);
+        assert_eq!(jobs(By::DiskOrganizer), 1, "not let go of by search");
+        FETCHES.lock().unwrap().iter_mut().find(|fetch| fetch.job == job).unwrap().state = State::Listing;
+        assert_eq!(fetch("PC", r"D:\b.mkv", false, Then::Keep, By::Search), job);
+        assert_eq!((jobs(By::Search), jobs(By::DiskOrganizer)), (1, 1));
+        forget(job, By::DiskOrganizer);
+        assert_eq!((jobs(By::Search), jobs(By::DiskOrganizer)), (1, 0));
+        forget(job, By::Search);
+        assert!(of("PC", r"D:\b.mkv").is_none());
     }
 }

@@ -83,7 +83,7 @@ pub fn asked(id: u64, question: Value, within: Duration) {
         return reply(id, &super::sound::served(asked));
     }
     if let Some(set) = question.get("sound_set") {
-        return reply(id, &super::sound::set_here(set));
+        return reply(id, &sound_set(set, question["pc"].as_str().unwrap_or_default(), within, &super::listed()));
     }
     if crate::elevation::is_elevated() {
         return reply(id, &json!({ "refused": "elevated" }));
@@ -116,6 +116,24 @@ pub fn asked(id: u64, question: Value, within: Duration) {
     }
 }
 
+/// The sound `set` as the PC of fingerprint `pc` asks, with `within` left of the time the helper waits: done only where
+/// that PC may still control this one, as `paired` says as its turn comes (its switch turned off, or it unpaired, while
+/// the question waited, refused), and while the helper waits for it (after it gave up, nothing is done).
+fn sound_set(set: &Value, pc: &str, within: Duration, paired: &[super::Paired]) -> Value {
+    if within.is_zero() {
+        return json!({ "refused": "late" });
+    }
+    if !paired.iter().any(|paired| paired.fingerprint.eq_ignore_ascii_case(pc) && paired.view_me && paired.control_me) {
+        return json!({ "refused": "not allowed" });
+    }
+    super::sound::set_here(set)
+}
+
+/// Now, as ms since 1970 (as the helper tells when it lets go of a question).
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
 pub(super) fn reply(id: u64, reply: &Value) {
     crate::nearby::command(&json!({ "kind": "reply", "id": id, "reply": reply }));
 }
@@ -144,7 +162,8 @@ pub fn query_of(search: &Value) -> Query {
 /// The places a paired PC is not served (see `docs/multi-pc.md`, "What a paired PC may read"), as a search leaves them
 /// out: the Windows folder, ProgramData, the user's AppData (Roaming, Local and LocalLow wherever each is, and the
 /// profile's own AppData folder), each drive's recycle bin and System Volume Information, and the names beginning with
-/// a dot directly in the user's profile folder. (The helper checks each hit again as it answers: see its `fetch`.)
+/// a dot directly in the user's profile folder, and each drive on no disk of this PC's (a network drive searched as its
+/// user asked). (The helper checks each hit again as it answers: see its `fetch`.)
 pub(super) fn not_served() -> &'static crate::search::query::Leaving {
     static NOT_SERVED: std::sync::OnceLock<crate::search::query::Leaving> = std::sync::OnceLock::new();
     NOT_SERVED.get_or_init(|| {
@@ -152,7 +171,7 @@ pub(super) fn not_served() -> &'static crate::search::query::Leaving {
         let profile = known(&FOLDERID_Profile);
         let mut folders: Vec<PathBuf> = [FOLDERID_Windows, FOLDERID_ProgramData, FOLDERID_RoamingAppData, FOLDERID_LocalAppData, FOLDERID_LocalAppDataLow].iter().filter_map(known).collect();
         folders.extend(profile.as_ref().map(|profile| profile.join("AppData")));
-        crate::search::query::Leaving { folders, at_roots: vec!["$recycle.bin".into(), "system volume information".into()], dotted_in: profile }
+        crate::search::query::Leaving { folders, at_roots: vec!["$recycle.bin".into(), "system volume information".into()], dotted_in: profile, off_disks: true }
     })
 }
 
@@ -244,6 +263,17 @@ mod tests {
     use super::*;
 
     /// A file time is told in ms since 1970, one not known as none.
+    /// A sound set is done only for a PC that may control this one as its turn comes, and only while the helper waits.
+    #[test]
+    fn a_sound_set_is_done_only_while_allowed_and_awaited() {
+        let paired = |view_me, control_me| vec![super::super::Paired { fingerprint: "AB".into(), view_me, control_me, ..Default::default() }];
+        let refused = |pc: &str, within: u64, paired: &[super::super::Paired]| sound_set(&json!({}), pc, Duration::from_millis(within), paired)["refused"].as_str().map(str::to_string);
+        assert_eq!(refused("ab", 1000, &paired(true, false)).as_deref(), Some("not allowed"), "control turned off");
+        assert_eq!(refused("ab", 1000, &paired(false, true)).as_deref(), Some("not allowed"), "view turned off");
+        assert_eq!(refused("CD", 1000, &paired(true, true)).as_deref(), Some("not allowed"), "not paired");
+        assert_eq!(refused("ab", 0, &paired(true, true)).as_deref(), Some("late"));
+    }
+
     #[test]
     fn file_times_are_told_in_ms_since_1970() {
         assert_eq!(ms_of_file_time(133_800_000_000_000_000), Some(1_735_526_400_000));

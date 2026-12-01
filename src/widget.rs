@@ -862,8 +862,10 @@ struct Widget {
     /// The preview's shortcut said on what the pointer rests on (see `view::Hint`).
     preview_hint: view::Hint,
     /// What is under the pointer said under it (see `hover`): taken away as the pointer leaves it, the widget goes, or
-    /// what is under the pointer changes without it (pages turned).
+    /// what is under the pointer changes without it (pages turned); and what was said of it (said again as it says
+    /// otherwise: another PC turned to, its readings stopped or come again, the pointer where it was).
     saying: bool,
+    said: Option<String>,
     /// The card beside it shown, of what the pointer rests on (see `follow_card`), and what that is.
     carding: bool,
     resting: crate::ui::hover_card::Resting,
@@ -1114,6 +1116,12 @@ impl InPlace {
         });
         [turns, self.keep_at, self.taking.then_some(self.read_at)].into_iter().flatten().min()
     }
+}
+
+/// Where its readings drawn at `at` (DIPs from its corner) are seen, so found by a press, the pointer and their hover
+/// cards: moved across as far as they are still `coming` (see `render::PanelLayers::coming`), as they are drawn.
+fn drawn_from(at: (f32, f32), coming: Option<(f32, f32)>) -> (f32, f32) {
+    (at.0 + coming.map_or(0.0, |(across, _)| across), at.1)
 }
 
 /// The card of the note `number` stuck on the desktop among `hits` (as drawn from `from`, its widget's content's corner,
@@ -1894,12 +1902,7 @@ impl Content {
         };
         // One lane alone: that one, on, whatever else the panel shows (taken out of the edge since, or switched off
         // there, it is still what this widget shows).
-        let only = match self {
-            Content::Readings(readings) => readings.only.clone(),
-            Content::Merged(merged) => merged.parts.iter().find_map(|part| if let Content::Readings(readings) = part { readings.only.clone() } else { None }),
-            Content::Music(_) => None,
-        };
-        if let Some(only) = only {
+        if let Some(only) = self.only() {
             prefs.modules.retain(|module| module.id == only);
             match prefs.modules.first_mut() {
                 Some(module) => module.on = true,
@@ -1915,6 +1918,15 @@ impl Content {
             Content::Music(_) => return None,
         }
         Some(prefs)
+    }
+
+    /// The one lane its readings show alone, where they show one alone (its own, or a merged one's readings').
+    fn only(&self) -> Option<String> {
+        match self {
+            Content::Readings(readings) => readings.only.clone(),
+            Content::Merged(merged) => merged.parts.iter().find_map(|part| if let Content::Readings(readings) = part { readings.only.clone() } else { None }),
+            Content::Music(_) => None,
+        }
     }
 
     /// Whether what plays in it is one of its readings' lanes.
@@ -2433,12 +2445,9 @@ impl Widgets {
         let over = widget.button_at(x, y);
         if over != widget.tip {
             widget.tip = over;
-            // (Under the button itself, where that is on the screen: not wherever the pointer came onto it.)
-            let about = over.and_then(|button| widget.buttons().into_iter().find(|(_, one)| *one == button)).map(|(centre, _)| {
-                let on_screen = |dx: f32, dy: f32| ((widget.at.x as f32 + (centre.x + dx) * px).round() as i32, (widget.at.y as f32 + (centre.y + dy) * px).round() as i32);
-                let ((left, top), (right, bottom)) = (on_screen(-BUTTON / 2.0, -BUTTON / 2.0), on_screen(BUTTON / 2.0, BUTTON / 2.0));
-                RECT { left, top, right, bottom }
-            });
+            // (Under the button itself, where that is on the screen, as large as it is there however the widget is zoomed:
+            // not wherever the pointer came onto it.)
+            let about = over.and_then(|button| widget.button_rect(button));
             match (over, about) {
                 (Some(button), Some(at)) => {
                     let lit = match button {
@@ -2465,11 +2474,12 @@ impl Widgets {
             (hit, Some(view::Hit::Outputs)) if hit != Some(view::Hit::Outputs) && !hit.is_some_and(|hit| hit.slider().is_some() || matches!(hit, view::Hit::Media(crate::playing::Key::Mute, _))) && crate::ui::beside::sound_up_for(widget.window.hwnd) && cursor_position().is_some_and(crate::ui::beside::sound_holds) => Some(view::Hit::Outputs),
             (hit, _) => hit,
         };
-        if hit != widget.hit_hover {
+        let said = hit.and_then(|hit| widget.there_says(hit, lang).or_else(|| widget.bar_says(hit, lang)).or_else(|| crate::panel::says(hit, lang, &widget.hits)));
+        if hit != widget.hit_hover || said != widget.said {
             // What a press does, said under what says so (a drive's row, the line that switches players, its buttons'
             // own said over it). Nothing while a thing is dragged off a station's lane: the pointer is the drag's, and
             // nothing here would hear it go to take it away.
-            match hit.and_then(|hit| Some((hit, widget.there_says(hit, lang).or_else(|| widget.bar_says(hit, lang)).or_else(|| crate::panel::says(hit, lang, &widget.hits))?))) {
+            match hit.zip(said.clone()) {
                 Some((hit, said)) if over.is_none() && !crate::station::drag::under_way() => {
                     if let Some((hx, hy, hw, hh)) = widget.hits.iter().find(|one| one.4 == hit).map(|one| (one.0, one.1, one.2, one.3)) {
                         let on_screen = |dx: f32, dy: f32| {
@@ -2493,6 +2503,7 @@ impl Widgets {
                 _ => {}
             }
             widget.hit_hover = hit;
+            widget.said = said;
             widget.next_frame = Instant::now();
         }
         // Its pill: what of it the pointer is over lit, and said under it (a dot's PC, one not reached said so; the name
@@ -3901,6 +3912,7 @@ impl Widget {
             hit_hover: None,
             preview_hint: view::Hint::default(),
             saying: false,
+            said: None,
             carding: false,
             resting: Default::default(),
             sound_rest: Default::default(),
@@ -5971,7 +5983,7 @@ impl Widget {
                         faded(frame, page, || painted = paint_readings(frame, readings, scene, &picture, &placed, local, px, halo, Some(&[]), now));
                         let (hits, drawn_whole) = painted;
                         whole &= drawn_whole;
-                        pressed = hits.map(|hits| (hits, at)).or(pressed.take());
+                        pressed = hits.map(|hits| (hits, drawn_from(at, coming))).or(pressed.take());
                     }
                 }
                 // What plays, drawn anew in its layer (round it, the room for its shadow).
@@ -6392,9 +6404,10 @@ impl Widget {
         let playing = known.as_ref().and_then(|known| known.5.as_ref()).map(|played| crate::pcs::playback::there(played, crate::pcs::playback::now_ms(), status == PcStatus::Current));
         // (Its readings there to show only where it shows some of what they are: its time only once what plays there is
         // known, its GPUs' only where it has some.)
+        let alone = self.content.only().is_some();
         let readings = known.and_then(|(_, info, samples, seen, interval_ms, _)| {
             let info = info?;
-            let prefs = crate::panel::remote_prefs(prefs, &info);
+            let prefs = crate::panel::remote_prefs(prefs, &info, alone);
             let shows = !samples.is_empty() && !view::remote_ids(&prefs, playing.is_some()).is_empty();
             shows.then(|| ThereReadings { info, prefs, samples, seen, interval: Duration::from_millis(interval_ms.max(1)) })
         });
@@ -6404,6 +6417,8 @@ impl Widget {
         let lit = there.lit.as_ref().map_or(lit_to, |fade| fade.at(now));
         let paired = crate::pcs::listed();
         let name = paired.iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(&there.pc)).map_or_else(|| there.pc.clone(), |paired| paired.alias.clone());
+        // (What is said of it changed: what the pointer rests on found again, and said as it is now: see `hover_again`.)
+        let told_otherwise = (there.name.as_str(), there.status, there.shown) != (name.as_str(), status, shown);
         (there.name, there.status, there.shown) = (name.clone(), status, shown);
         there.players = playing.as_ref().map(|there| there.now.players);
         there.controls = playing.as_ref().is_some_and(|there| there.control);
@@ -6417,6 +6432,7 @@ impl Widget {
                 dots.len() - 1
             }
         };
+        self.hits_moved |= told_otherwise;
         let pcs = view::Pcs { dots, shown: at, status: shown, tall: self.pc_room.0, wide: self.pc_room.1, lit, playing };
         Some(ThereNow { readings, pcs, fading: lit != lit_to })
     }
@@ -6849,6 +6865,44 @@ mod tests {
         assert_ne!(moved_gear, gear);
         assert_eq!(moved, (true, Some(moved_gear), true));
         assert!(!asked_elsewhere && !closed_again);
+    }
+
+    /// What is said of the PC it shows changing (renamed, its readings stopped or come again, another turned to), what
+    /// the pointer rests on is found again and said as it is now; nothing changing, it is not.
+    #[test]
+    fn what_is_said_of_its_pc_is_said_again_as_it_changes() {
+        let _pretending = crate::pretending();
+        let paired = |alias: &str| Some(vec![crate::pcs::Paired { fingerprint: "AB".into(), alias: alias.into(), ..Default::default() }]);
+        crate::pcs::pretend_paired(paired("Lab"));
+        let choice = Choice { form: Form::Lanes { detail: view::Detail::Full, columns: 1 }, scale: 1.0, extra: (0.0, 0.0) };
+        let contact = Contact { monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, work: RECT { left: 0, top: 0, right: 1920, bottom: 1040 }, scale: 1.0 };
+        let mut widget = Widget::new(contact, POINT { x: 400, y: 300 }, Content::Readings(Readings::new(choice))).unwrap();
+        widget.there = Some(There { pc: "AB".into(), key: 0, since: Instant::now(), lit: None, name: String::new(), status: view::PcStatus::Connecting, shown: view::PcStatus::Connecting, players: None, controls: false });
+        let prefs = Prefs::default();
+        let found_again = |widget: &mut Widget| {
+            widget.hits_moved = false;
+            let _ = widget.there_now(Instant::now(), &prefs);
+            widget.hits_moved
+        };
+        let first = found_again(&mut widget);
+        let same = found_again(&mut widget);
+        crate::pcs::pretend_paired(paired("Study"));
+        let renamed = found_again(&mut widget);
+        widget.there.as_mut().unwrap().status = view::PcStatus::Current;
+        let come = found_again(&mut widget);
+        crate::pcs::pretend_paired(None);
+        drop(widget);
+        gfx::let_go();
+        assert_eq!((first, same, renamed, come), (true, false, true, true));
+    }
+
+    /// Its readings coming in from the side (turned to another PC) are found where they are seen as they come: a press,
+    /// the pointer and a hover card on what is drawn there, not where it will be.
+    #[test]
+    fn readings_coming_in_are_found_where_they_are_seen() {
+        assert_eq!(drawn_from((3.0, 5.0), None), (3.0, 5.0));
+        assert_eq!(drawn_from((3.0, 5.0), Some((-12.0, 0.6))), (-9.0, 5.0));
+        assert_eq!(drawn_from((3.0, 5.0), Some((0.0, 1.0))), (3.0, 5.0));
     }
 
     /// Its buttons and its pill are as large on the screen however it is zoomed (made smaller by hand, or another form

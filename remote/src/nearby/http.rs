@@ -211,8 +211,18 @@ impl<S: Read> Read for Body<'_, S> {
                     let size = size.split(';').next().unwrap_or_default();
                     self.left = u64::from_str_radix(size, 16).map_err(|_| bad("a chunk's size that is no number"))?;
                     if self.left == 0 {
-                        // The trailer, to its empty line.
-                        while !self.line()?.is_empty() {}
+                        // The trailer, to its empty line (as long as a head may be, at most).
+                        let mut trailer = 0;
+                        loop {
+                            let line = self.line()?;
+                            if line.is_empty() {
+                                break;
+                            }
+                            trailer += line.len() + 2;
+                            if trailer > HEAD {
+                                return Err(bad("a trailer too long"));
+                            }
+                        }
                         self.done = true;
                         return Ok(0);
                     }
@@ -317,6 +327,13 @@ mod tests {
     /// A body in chunks, with extensions and a trailer, read whole; one longer than allowed, refused.
     #[test]
     fn a_body_in_chunks_is_read_whole() {
+        // (A trailer no longer than a head may be: one going on and on, refused.)
+        let mut endless = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n".to_vec();
+        for _ in 0..HEAD / 8 {
+            endless.extend_from_slice(b"X: 1234\r\n");
+        }
+        endless.extend_from_slice(b"\r\n");
+        assert!(body_of(&endless, 100).is_err());
         let (_, body) = body_of(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nTrailer: x\r\n\r\n", 100).unwrap();
         assert_eq!(body, b"hello world");
         assert!(body_of(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", 3).is_err());

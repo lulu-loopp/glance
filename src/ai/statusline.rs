@@ -348,27 +348,74 @@ pub fn standing() -> Standing {
 /// Claude Code's settings brought to the Claude source's switch, `on`, as it is switched (by the user, or on as Claude
 /// Code is first found): Glance its status
 /// line, where Claude Code is on this PC, switched on; taken out, the one it took the place of put back, switched off.
-/// How it stands then, or why its settings could not be written.
+/// How it stands then, or why its settings could not be written. (Changed by another as they were written, done again
+/// from what they are then, a few times.)
 pub fn follow(on: bool) -> Result<Standing, String> {
-    match (on, standing()) {
-        (false, _) => take_out()?,
-        (true, Standing::Out) => put_in()?,
-        (true, Standing::In | Standing::NoClaude) => {}
+    for _ in 0..TRIES {
+        let done = match (on, standing()) {
+            (false, _) => take_out_once(),
+            (true, Standing::Out) => put_in(),
+            (true, Standing::In | Standing::NoClaude) => Ok(()),
+        };
+        match done {
+            Ok(()) => return Ok(standing()),
+            Err(Unwritten::Changed) => continue,
+            Err(Unwritten::Failed(error)) => return Err(error),
+        }
     }
-    Ok(standing())
+    Err(CHANGING.into())
 }
 
-/// Puts it in Claude Code's settings as its status line, what was there kept to be passed on and put back.
-fn put_in() -> Result<(), String> {
+/// How many times Claude Code's settings are written, changed by another each time as they were (see `write_settings`).
+const TRIES: usize = 5;
+const CHANGING: &str = "its settings changed each time they were written";
+
+/// Why Claude Code's settings were not written: changed since they were read (by Claude Code, or its user), or not
+/// to be written (why).
+#[derive(Debug, PartialEq)]
+enum Unwritten {
+    Changed,
+    Failed(String),
+}
+
+impl From<String> for Unwritten {
+    fn from(why: String) -> Unwritten {
+        Unwritten::Failed(why)
+    }
+}
+
+impl From<&str> for Unwritten {
+    fn from(why: &str) -> Unwritten {
+        Unwritten::Failed(why.to_string())
+    }
+}
+
+/// Claude Code's settings at `file` as they are: none where there is no file.
+fn read_settings(file: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Whether `text` is JSON as Claude Code reads its settings (a byte-order mark before it, as some editors write).
+fn is_json(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text.strip_prefix('\u{feff}').unwrap_or(text)).is_ok()
+}
+
+/// Puts it in Claude Code's settings as its status line, what was there kept to be passed on and put back. Settings
+/// that are not JSON are not written: what they hold would be lost, and could not be put back.
+fn put_in() -> Result<(), Unwritten> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let file = settings_file().ok_or("no settings folder")?;
     // (Written where it is, where it is a link.)
     let file = std::fs::canonicalize(&file).unwrap_or(file);
-    let text = match std::fs::read_to_string(&file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}\n".to_string(),
-        Err(error) => return Err(error.to_string()),
-    };
+    let was = read_settings(&file)?;
+    let text = was.clone().unwrap_or_else(|| "{}\n".to_string());
+    if !is_json(&text) {
+        return Err("its settings are not JSON".into());
+    }
     let (members, _) = members(&text).ok_or("its settings are not a JSON object")?;
     let had = members.iter().find(|member| member.key == KEY).map(|member| text[member.value.clone()].to_string());
     if had.as_deref().is_some_and(is_ours) {
@@ -380,22 +427,35 @@ fn put_in() -> Result<(), String> {
     std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
     // (What was there kept first: the status line is never left without it.)
     super::write_whole(&folder, REPLACED, &serde_json::to_vec(&Replaced { value: had }).unwrap_or_default()).map_err(|error| error.to_string())?;
-    write_settings(&file, &written)
+    write_settings(&file, was.as_deref(), &written)
 }
 
 /// Takes it out of Claude Code's settings, the status line it took the place of put back (where another has not taken
-/// its place since), and forgets the limits it was told.
+/// its place since), and forgets the limits it was told (see `follow`, done again where its settings changed meanwhile).
 pub fn take_out() -> Result<(), String> {
+    for _ in 0..TRIES {
+        match take_out_once() {
+            Ok(()) => return Ok(()),
+            Err(Unwritten::Changed) => continue,
+            Err(Unwritten::Failed(error)) => return Err(error),
+        }
+    }
+    Err(CHANGING.into())
+}
+
+/// As `take_out`, once. Its settings not read (but where there are none), what it took the place of is kept, to be put
+/// back as they are.
+fn take_out_once() -> Result<(), Unwritten> {
     let folder = folder();
     let replaced: Option<Replaced> = std::fs::read(folder.join(REPLACED)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let file = settings_file().ok_or("no settings folder")?;
     let file = std::fs::canonicalize(&file).unwrap_or(file);
-    if let Ok(text) = std::fs::read_to_string(&file) {
+    if let Some(text) = read_settings(&file)? {
         let (members, _) = members(&text).ok_or("its settings are not a JSON object")?;
         if members.iter().any(|member| member.key == KEY && is_ours(&text[member.value.clone()])) {
             let back = replaced.and_then(|replaced| replaced.value);
             let written = with_member(&text, KEY, back.as_deref()).ok_or("its settings could not be written")?;
-            write_settings(&file, &written)?;
+            write_settings(&file, Some(&text), &written)?;
         }
     }
     let _ = std::fs::remove_file(folder.join(REPLACED));
@@ -412,11 +472,18 @@ fn ours_from(had: Option<&str>, command: &str) -> String {
     serde_json::to_string_pretty(&value).unwrap_or_default().replace('\n', "\n  ")
 }
 
-/// `text` written as Claude Code's settings at `file`, checked to be JSON first.
-fn write_settings(file: &Path, text: &str) -> Result<(), String> {
-    serde_json::from_str::<serde_json::Value>(text).map_err(|error| error.to_string())?;
+/// `text` written as Claude Code's settings at `file` in place of `was` (as they were read: none where there was no
+/// file), checked to be JSON first; not where they are no longer `was` (`Changed`: Claude Code, or its user, wrote
+/// them since they were read, and what they wrote would be lost), to be done again from what they are now.
+fn write_settings(file: &Path, was: Option<&str>, text: &str) -> Result<(), Unwritten> {
+    if !is_json(text) {
+        return Err("its settings would not be JSON".into());
+    }
+    if read_settings(file)?.as_deref() != was {
+        return Err(Unwritten::Changed);
+    }
     let (dir, name) = (file.parent().ok_or("no folder")?, file.file_name().ok_or("no name")?.to_string_lossy());
-    super::write_whole(dir, &name, text.as_bytes()).map_err(|error| error.to_string())
+    super::write_whole(dir, &name, text.as_bytes()).map_err(|error| Unwritten::Failed(error.to_string()))
 }
 
 /// A member of a JSON object as it is written: where it begins (its key's quote), its key, and where its value is.
@@ -757,6 +824,28 @@ mod tests {
         std::fs::write(&file, &others).unwrap();
         assert_eq!(follow(false), Ok(Standing::Out));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), others);
+        // Settings that are not JSON as Claude Code reads them (a comma before a brace): not written over.
+        let broken = "{\"statusLine\":{\"type\":\"command\",\"command\":\"hud\",},\"model\":\"opus\"}";
+        std::fs::write(&file, broken).unwrap();
+        assert!(follow(true).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+        // Changed by another since they were read: not written over, told so.
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(write_settings(&file, Some("{}"), "{\"a\": 1}"), Err(Unwritten::Changed));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(write_settings(&file, None, "{\"a\": 1}"), Err(Unwritten::Changed), "none read, one there since");
+        // Not read as it is taken out (another holding it, here a folder in its place): what Glance took the place
+        // of kept, put back once they are read.
+        assert_eq!(follow(true), Ok(Standing::In));
+        let ours = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(follow(false).is_err());
+        assert!(folder().join(REPLACED).exists(), "what it took the place of kept");
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, &ours).unwrap();
+        assert_eq!(follow(false), Ok(Standing::Out));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "put back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

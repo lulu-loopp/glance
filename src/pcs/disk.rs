@@ -337,7 +337,7 @@ pub fn asked(id: u64, question: Value, within: Duration) {
                     continue;
                 };
                 last = Instant::now();
-                let answer = answer_for(&asked.question["disk"], &places, &mut kept);
+                let answer = answer_for(drives_told(), &asked.question["disk"], &places, &mut kept);
                 super::served::reply(asked.id, &answer);
             }
         });
@@ -373,13 +373,17 @@ fn ask_of(disk: &Value) -> Option<Ask> {
     Some(Ask { pc: None, root, focus, after, filter, light, area, serial: 0 })
 }
 
-/// What a paired PC is shown of `disk` (see `docs/multi-pc.md`, the `/disk` route), the survey for paired PCs `kept`.
-fn answer_for(disk: &Value, places: &Places, kept: &mut Option<Kept>) -> Value {
-    let drives = drives_told();
+/// What a paired PC is shown of `disk` (see `docs/multi-pc.md`, the `/disk` route), told it may read the `drives` told
+/// (see `drives_told`), the survey for paired PCs `kept`. A drive not among them (a network drive searched here, asked
+/// by its letter) is nowhere for it, not read.
+fn answer_for(drives: Vec<Value>, disk: &Value, places: &Places, kept: &mut Option<Kept>) -> Value {
     if disk["root"].is_null() {
         return json!({ "drives": drives, "state": "drives" });
     }
     let Some(ask) = ask_of(disk) else { return json!({ "refused": "not understood" }) };
+    if !drives.iter().any(|drive| drive["root"].as_str().is_some_and(|root| root.eq_ignore_ascii_case(&ask.root))) {
+        return json!({ "drives": drives, "state": "nowhere" });
+    }
     let root = ask.root.clone();
     let reading = worker::read(&ask, places, kept, true, &mut |_| {}, &|index| shut_on(index, &root), FRESH_FOR);
     answer_of_reading(drives, reading, disk["known"].as_str())

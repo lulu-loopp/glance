@@ -289,8 +289,10 @@ impl Told for Link {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (replied, reply) = mpsc::channel();
         self.questions.lock().unwrap().insert(id, replied);
-        // (Glance lets go of what it found after the time it is told.)
-        if !self.write(&json!({ "kind": "question", "id": id, "question": question, "within_ms": within.as_millis() as u64 })) {
+        // (Glance lets go of what it found after the time it is told, by this PC's clock, which they share: however late
+        // it reads the question, it does nothing for it after that.)
+        let until_ms = super::pcs::now_ms() + within.as_millis() as u64;
+        if !self.write(&json!({ "kind": "question", "id": id, "question": question, "until_ms": until_ms })) {
             self.questions.lock().unwrap().remove(&id);
             return Err(Unreplied::NoGlance);
         }

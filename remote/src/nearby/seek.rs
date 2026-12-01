@@ -283,8 +283,10 @@ impl Asks {
                 }
             };
             let asked = ask(receiver, pc, "POST", path, &body, most, Instant::now() + within, &breakable, false);
-            // (Broken off by a newer ask: what it answers is no longer waited for.)
-            if breakable.broken() {
+            // (Broken off by a newer ask: what it answers is no longer waited for. Broken off by its time alone, none
+            // newer waiting: told late, below.)
+            let newer = self.0.lock().unwrap().get(&(pc.to_string(), kind)).is_some_and(|going| going.waiting.is_some());
+            if breakable.broken() && newer {
                 continue;
             }
             let unread = |why: &str| {

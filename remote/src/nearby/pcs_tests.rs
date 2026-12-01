@@ -1088,7 +1088,7 @@ fn a_sound_set_is_done_only_where_this_pc_may_control_it() {
     ] {
         let (status, answer) = set(&right);
         assert_eq!((status, answer["control"].clone()), (200, json!(true)), "{right}");
-        assert_eq!(both.heard.questions.lock().unwrap().last().unwrap(), &json!({ "sound_set": question }));
+        assert_eq!(both.heard.questions.lock().unwrap().last().unwrap(), &json!({ "sound_set": question, "pc": both.sender.fingerprint }), "{right}: the PC asking named, for Glance to look at its switches again");
     }
     for wrong in [
         json!({ "app": "chrome.exe" }),
@@ -1146,6 +1146,24 @@ fn sound_sets_of_a_paired_pc_go_in_turn_a_newer_level_replacing_one_waiting() {
         assert!(read(job).is_some(), "{job}: {:?}", unread(job));
     }
     let done: Vec<Value> = b.heard.questions.lock().unwrap()[before..].to_vec();
-    let asked: Vec<Value> = [0, 2, 3, 4, 5].iter().map(|at| json!({ "sound_set": sets[*at].1 })).collect();
+    let asked: Vec<Value> = [0, 2, 3, 4, 5].iter().map(|at| json!({ "sound_set": sets[*at].1, "pc": a.receiver.own.fingerprint })).collect();
     assert_eq!(done, asked);
+}
+
+/// An ask of a paired PC that does not answer in its time (none newer asked meanwhile) is told late, as a search is:
+/// a sound page is not left reading forever.
+#[test]
+fn an_ask_not_answered_in_time_is_told_late() {
+    let (a, _) = paired_pair("seek-sound-late");
+    let silent = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let pc = "CD".repeat(32);
+    a.kept.lock().unwrap().pair(&pc, "Silent", &[silent.local_addr().unwrap()]);
+    let asks = Arc::new(seek::Asks::default());
+    let asked = Instant::now();
+    asks.ask(&a.receiver, seek::Newest::Sound, 1, pc, json!({ "pictured": [] }));
+    let late = told_that(&a.heard, |event| match event { Event::SoundUnread { job: 1, why, .. } => Some(why.clone()), _ => None });
+    let took = asked.elapsed();
+    assert_eq!(late.as_deref(), Some("late"));
+    assert!(took >= Duration::from_millis(3900) && took < Duration::from_millis(6000), "{took:?}");
+    drop(silent);
 }

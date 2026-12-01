@@ -301,14 +301,18 @@ impl App {
         let keyed = |lane: &str| ui::view::ai::provider_of(lane).is_some_and(|provider| provider.fields.iter().all(|field| ai::keys::kept(field.id, field.env) != ai::keys::Kept::None));
         let found: Vec<&str> = ui::prefs::AI.iter().copied().filter(|lane| keyed(lane) || recorded.iter().any(|tool| ui::view::ai::module_of(*tool) == Some(*lane))).collect();
         let found = ui::prefs::ai_found(&found);
-        let mut kept = self.settings.lock().unwrap().ai_found.clone();
-        let first = settings::first_found(&found, &mut kept);
-        if kept == self.settings.lock().unwrap().ai_found {
+        let (mut kept, before) = {
+            let settings = self.settings.lock().unwrap();
+            (settings.ai_found.clone(), settings.ai_keys_found.clone())
+        };
+        let first = settings::first_found(&found, &mut kept, before.clone());
+        if kept == self.settings.lock().unwrap().ai_found && before.is_none() {
             return false;
         }
         let known = self.controller.known_modules();
         self.change(|settings| {
             settings.ai_found = kept;
+            settings.ai_keys_found = None;
             if !first.is_empty() {
                 let mut prefs = ui::prefs::Prefs::resolve(&settings.view, &known);
                 for entry in prefs.ai.iter_mut().filter(|entry| first.contains(&entry.id)) {

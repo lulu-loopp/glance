@@ -37,6 +37,8 @@ const AGAIN_LOST: Duration = Duration::from_secs(2);
 const AGAIN_REFUSED: Duration = Duration::from_secs(10);
 /// How long a request is given to be reached and answered, and to answer what waits.
 const QUIET: Duration = Duration::from_secs(10);
+/// How long the whole of a panel's answer is given (all of its readings, the first time, at most `MOST_ANSWER`).
+const WHOLE_ANSWER: Duration = Duration::from_secs(60);
 /// How long Glance is given to search for a paired PC (what it found by then is answered), and to make what quick look
 /// shows of a file (see `docs/multi-pc.md`, step 2).
 const SEARCH_FOR: Duration = Duration::from_millis(1200);
@@ -689,6 +691,10 @@ impl Receiver {
                 // (Its switches looked at again as its turn comes: one turned off meanwhile, it is not done.)
                 let allowed = || (self.kept)().paired_with(&paired.fingerprint).is_some_and(super::Paired::controls_me);
                 let (taken, heard) = self.player.control(&control, &allowed)?;
+                // (What plays now told only to a PC still let view this one.)
+                if !viewing(&paired.fingerprint) {
+                    return Err((403, "not allowed"));
+                }
                 Ok(Some((200, json!({ "taken": taken, "playing": played(&heard, allowed()) }).to_string())))
             }
             ("POST", "/search") => {
@@ -745,7 +751,8 @@ impl Receiver {
                     return Err((403, "not allowed"));
                 }
                 let set = sound_set_asked(&json()?).ok_or((400, "not understood"))?;
-                let mut reply = self.replied(&json!({ "sound_set": set }), SOUND_FOR, &paired.fingerprint)?;
+                // (Glance looks at its switches again as it comes to it: see its `pcs::served`.)
+                let mut reply = self.replied(&json!({ "sound_set": set, "pc": paired.fingerprint }), SOUND_FOR, &paired.fingerprint)?;
                 reply["control"] = json!(allowed());
                 Ok(Some((200, reply.to_string())))
             }
@@ -805,7 +812,8 @@ impl Receiver {
         }
         match said(&reply, "refused") {
             "elevated" => Err((403, "elevated")),
-            "busy" => Err((503, "late")),
+            "busy" | "late" => Err((503, "late")),
+            "not allowed" => Err((403, "not allowed")),
             "too large" => Err((413, "too large")),
             "not understood" => Err((400, "not understood")),
             _ => Ok(reply),
@@ -894,7 +902,7 @@ impl Receiver {
     fn tell_unpaired(&self) {
         let mut let_go = false;
         for gone in (self.kept)().unpaired {
-            let told = super::seconds().saturating_sub(gone.at) > TOLD_FOR || gone.addresses.iter().any(|at| send::ask_pinned(&self.own, *at, &gone.fingerprint, "POST", &format!("{API}/pair/forget"), b"{}", QUIET, 1 << 16).is_ok());
+            let told = super::seconds().saturating_sub(gone.at) > TOLD_FOR || gone.addresses.iter().any(|at| send::ask_pinned(&self.own, *at, &gone.fingerprint, "POST", &format!("{API}/pair/forget"), b"{}", QUIET, QUIET, 1 << 16).is_ok());
             if told {
                 (self.keep)(&|kept| kept.unpaired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(&gone.fingerprint)));
                 let_go = true;
@@ -908,7 +916,7 @@ impl Receiver {
     /// Each paired PC said hello (Glance told how each answered, see `Event::Hello`), and those removed told so.
     pub fn hello_all(&self) {
         for paired in (self.kept)().paired {
-            let answer = self.reached_at(&paired.fingerprint).into_iter().find_map(|at| send::ask_pinned(&self.own, at, &paired.fingerprint, "GET", &format!("{API}/hello"), b"", QUIET, 1 << 16).ok().map(|answer| (at, answer)));
+            let answer = self.reached_at(&paired.fingerprint).into_iter().find_map(|at| send::ask_pinned(&self.own, at, &paired.fingerprint, "GET", &format!("{API}/hello"), b"", QUIET, QUIET, 1 << 16).ok().map(|answer| (at, answer)));
             let (reached, view, loads) = match answer {
                 Some((at, (200, body))) => {
                     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -1091,7 +1099,7 @@ fn answered(answer: std::io::Result<(u16, Vec<u8>)>) -> Answered {
 fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
     let told = &*receiver.told;
     let state = |state: Viewing| stop.unless_stopped(|| told.tell(Event::Viewing { pc: pc.to_string(), state }));
-    let ask = |at: SocketAddr, path: &str| send::ask_pinned(&receiver.own, at, pc, "GET", &format!("{API}{path}"), b"", QUIET, MOST_ANSWER);
+    let ask = |at: SocketAddr, path: &str| send::ask_pinned(&receiver.own, at, pc, "GET", &format!("{API}{path}"), b"", QUIET, WHOLE_ANSWER, MOST_ANSWER);
     let mut reached_once = false;
     state(Viewing::Reaching);
     while !stop.stopped() {

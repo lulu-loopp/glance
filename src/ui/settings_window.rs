@@ -6574,6 +6574,10 @@ impl Ui {
                 if let Some(entry) = list.iter_mut().find(|entry| entry.id == bare) {
                     entry.on ^= true;
                 }
+                // (An AI source's, on or off: as the user left it, not turned on as it is found after.)
+                if id.starts_with(AI) {
+                    crate::settings::switched_by_hand(&id, &mut self.settings.ai_found);
+                }
                 self.save();
                 // (Claude's: Claude Code's status line with it, see `claude_follow`.)
                 if id == crate::ai::statusline::SOURCE {

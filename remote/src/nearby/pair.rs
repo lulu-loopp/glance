@@ -285,7 +285,7 @@ pub type Reached = (SocketAddr, String);
 /// what it calls itself (to be kept as paired: told `Paired` once it is, by the caller).
 pub fn pair(own: &tls::Own, me: &super::Info, fingerprint: &str, at: &[SocketAddr], going: &Going, tell: &dyn Fn(State)) -> Option<Reached> {
     tell(State::Reaching);
-    let ask = |there: SocketAddr, path: &str, body: Value, quiet: Duration| send::ask_pinned(own, there, fingerprint, "POST", &format!("{API}/pair/{path}"), body.to_string().as_bytes(), quiet, 1 << 16);
+    let ask = |there: SocketAddr, path: &str, body: Value, quiet: Duration| send::ask_pinned(own, there, fingerprint, "POST", &format!("{API}/pair/{path}"), body.to_string().as_bytes(), quiet, quiet, 1 << 16);
     let read = |answer: &[u8]| serde_json::from_slice::<Value>(answer).ok();
     let failed = |why: &str| {
         tell(State::Failed { why: why.into() });
@@ -365,7 +365,7 @@ pub fn pair(own: &tls::Own, me: &super::Info, fingerprint: &str, at: &[SocketAdd
     };
     // (Cancelled here as the other allowed it: the other told to forget it again.)
     if allowed && going.cancelled() {
-        let _ = send::ask_pinned(own, there, fingerprint, "POST", &format!("{API}/pair/forget"), b"{}", STEP, 1 << 16);
+        let _ = send::ask_pinned(own, there, fingerprint, "POST", &format!("{API}/pair/forget"), b"{}", STEP, STEP, 1 << 16);
         tell(State::Cancelled);
         return None;
     }

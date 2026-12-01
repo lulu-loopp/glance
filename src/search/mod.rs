@@ -1252,7 +1252,7 @@ pub fn find_while(query: &Query, most: usize, going: impl Fn() -> bool) -> Optio
     }
     let volumes = VOLUMES.lock().unwrap().clone();
     let mut found = Found::default();
-    for volume in &volumes {
+    for volume in volumes.iter().filter(|volume| query.searches(volume.drive.backing)) {
         if !going() {
             return None;
         }

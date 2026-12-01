@@ -232,9 +232,9 @@ enum Told {
         #[serde(default)]
         loads: Option<crate::pcs::Loads>,
     },
-    /// A paired PC asks this one's search or quick look (see `pcs::served`): answered with a `reply` within
-    /// `within_ms`.
-    Question { id: u64, question: serde_json::Value, within_ms: u64 },
+    /// A paired PC asks this one's search, quick look, disk organizer or sound (see `pcs::served`): answered with a
+    /// `reply` by `until_ms` (ms since 1970 by this PC's clock, which the helper shares), let go of after it.
+    Question { id: u64, question: serde_json::Value, until_ms: u64 },
     /// What a paired PC found for search `job` (see `pcs::seek::search`), or why it did not answer.
     Found { job: u64, pc: String, hits: Vec<crate::pcs::seek::Hit>, total: u64, folders: u64 },
     Unsearched { job: u64, pc: String, why: crate::pcs::seek::Unsearched },
@@ -769,7 +769,7 @@ fn heard(told: Told) {
         Told::Samples { pc, samples } => crate::pcs::samples_told(&pc, samples),
         Told::Viewing { pc, state } => crate::pcs::viewing_told(&pc, state),
         Told::Hello { pc, reached, view, loads } => crate::pcs::hello_told(&pc, crate::pcs::Hello { reached, view, loads }),
-        Told::Question { id, question, within_ms } => crate::pcs::served::asked(id, question, std::time::Duration::from_millis(within_ms)),
+        Told::Question { id, question, until_ms } => crate::pcs::served::asked(id, question, std::time::Duration::from_millis(until_ms.saturating_sub(crate::pcs::served::now_ms()))),
         Told::Found { job, pc, hits, total, folders } => crate::pcs::seek::answered(job, &pc, crate::pcs::seek::Answer::Found { hits, total, folders }),
         Told::Unsearched { job, pc, why } => crate::pcs::seek::answered(job, &pc, crate::pcs::seek::Answer::Unsearched(why)),
         Told::Looked { job, look } => crate::pcs::seek::looked(job, look),

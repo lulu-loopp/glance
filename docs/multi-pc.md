@@ -382,10 +382,15 @@ or a removal while it worked is refused). `viewed` is noted as `panel` notes it.
   the same way and against the places not served (else 403 `cannot be read`). A file is read from that same handle
   (no second open by name), and must be a file on a disk (`FILE_TYPE_DISK`, no device).
 - `search` and `look` are answered by Glance (the index and the thumbnails are its), asked by the helper over the
-  link: `{"kind": "question", "id", "question": {"search": {...}}, "within_ms"}` (or `look`), answered by a
-  `reply { id, reply }` command. The helper waits `within_ms` (1.2 s, 5 s) and answers 503 `late` with no reply, 503
-  `not running` with no Glance linked. The helper filters a search's hits through the places not served before it
-  answers.
+  link: `{"kind": "question", "id", "question": {"search": {...}}, "until_ms"}` (or `look`), answered by a
+  `reply { id, reply }` command. `until_ms` is when the helper stops waiting (1.2 s, 5 s on), in ms since 1970 by the
+  PC's clock, which both share: Glance reading the question late does nothing for it after then. The helper answers
+  503 `late` with no reply, 503 `not running` with no Glance linked. The helper filters a search's hits through the
+  places not served before it answers, and a search leaves out the drives on no disk of the PC's (a network drive
+  searched as its user asked) before it counts.
+- A request to a paired PC (each `/hello`, `/panel`, a search, a look) is over by a time of its own however little its
+  answer comes at a time: each read and write on it begins by then (a panel's answer 60 s, the others their own), and
+  an answer's trailer (chunked) is no longer than a head may be.
 - `fetch/list` and `fetch/file` are the helper's own: it runs as the signed-in user, unelevated, so it reads what that
   user may read and nothing more. Glance is not asked.
 
@@ -557,7 +562,8 @@ Glance elevated answers none (403 `elevated`), as search.
 
 One route more under `/api/glance/v1`, for a paired PC it lets view it (403 `not paired` or `not allowed`, checked
 again before it answers, `viewed` noted), answered by Glance (asked by the helper over the link as `search` is:
-`{"kind": "question", "id", "question": {"disk": {...}}, "within_ms"}`).
+`{"kind": "question", "id", "question": {"disk": {...}}, "until_ms"}`). A drive asked that is not among those the
+answer tells (a network drive, asked by its letter) is answered `nowhere`, not read.
 
 | Route | Answer |
 | --- | --- |
@@ -714,11 +720,17 @@ of them itself: Glance on that PC is not asked (it may run elevated, or be busy,
   with `view_me` (else 403): Glance there answers (as it runs, elevated too: its sound holds nothing of the user's
   files) `{ "outputs": [{ "id", "name", "via": "bluetooth" | "usb" | { "card" }, "form", "charge": device | null }],
   "current", "apps": [{ "key", "name", "file", "level", "muted", "sounding", "system" }], "read", "peaks":
-  { key: 0..=1 }, "pictures": { key: { "w", "h", "pixels" } } }`, the pictures (48 px BGRA, base64) only of the
-  programs not among `pictured` and made by then, 24 at most. The helper adds `"control"` (`view_me && control_me`).
+  { key: 0..=1 }, "pictures": { key: { "w", "h", "pixels" } }, "since", "n" }`, the pictures (48 px BGRA, base64) only
+  of the programs not among `pictured` and made by then, 24 at most. `since` (when that Glance started, ms since 1970)
+  and `n` (how many readings it told before since) order its readings: the PC viewing shows a reading only where it is
+  newer than the one it shows (its answers may come in another order: a set and the reading asked before it). The
+  helper adds `"control"` (`view_me && control_me`).
 - `POST /sound/set` `{ "output": id }` | `{ "app": key, "level": 0..=100 }` | `{ "app": key, "muted": bool }`,
   exactly so (else 400), for a PC paired with `view_me` and `control_me` (else 403, Glance not asked): Glance does it
-  (an output only among its own) and answers as `/sound` does, with no pictures.
+  (an output only among its own) and answers as `/sound` does, with no pictures. The helper names the PC asking
+  (`"pc"`), and Glance looks at its switches again as it comes to the set (as the paired PCs are kept): one turned
+  off, or the PC unpaired, while it waited, it is not done (403 `not allowed`), nor is one come to after the helper
+  stopped waiting (503 `late`). `/control` likewise tells what plays after it only to a PC still let view.
 - The PC viewing: Glance tells its helper `sound { job, pc, ask }` while the page is up, one at a time, again 250 ms
   after each answer (a reading of its levels moving as they sound), and `sound_set { job, pc, set }` as something
   is pressed. The helper keeps one sound ask of each PC going (a newer one breaks it off, as disk asks), and puts

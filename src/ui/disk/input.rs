@@ -482,7 +482,7 @@ impl Organizer {
             Target::MenuFetch => {
                 let Some(Menu { of: MenuOf::Item(item), .. }) = self.menu.take() else { return };
                 if let Some(pc) = self.pc.clone().filter(|_| item.file && !item.shut) {
-                    let job = crate::pcs::seek::fetch(&pc, &item.path.to_string_lossy(), false, crate::pcs::seek::Then::Keep);
+                    let job = crate::pcs::seek::fetch(&pc, &item.path.to_string_lossy(), false, crate::pcs::seek::Then::Keep, crate::pcs::seek::By::DiskOrganizer);
                     self.fetching = Some((job, item.name, None));
                 }
             }

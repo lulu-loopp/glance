@@ -5802,7 +5802,7 @@ impl<'a> Panel<'a> {
         match known {
             Some((status, Some(info), samples, seen, interval_ms, _)) if !status.page() && !samples.is_empty() => {
                 // (At the edge it is laid out for now, as `arrange_lanes` has this PC's.)
-                let mut prefs = remote_prefs(&self.drawn, &info);
+                let mut prefs = remote_prefs(&self.drawn, &info, false);
                 prefs.across = self.lays_across();
                 Readings { prefs: Some(prefs), info, samples, seen, interval: Some(Duration::from_millis(interval_ms.max(1))), pcs: Some(pcs) }
             }
@@ -6078,11 +6078,21 @@ impl LitFade {
 
 /// The choices `prefs` made for another PC's hardware (`info`): its GPUs' lanes in place of this PC's, where this PC's
 /// are among them, each as this PC's of its slot is chosen (else as this PC's first; this PC with none, on); the rest
-/// as they are.
-pub(crate) fn remote_prefs(prefs: &Prefs, info: &StaticInfo) -> Prefs {
+/// as they are. Choices of one lane `alone` (a widget's of one lane) are of that lane there too: a GPU's, its GPU of
+/// that slot (else its first), and no GPU's lane added to another's.
+pub(crate) fn remote_prefs(prefs: &Prefs, info: &StaticInfo, alone: bool) -> Prefs {
     use crate::ui::prefs::ModuleEntry;
     let gpu = |entry: &ModuleEntry| entry.id.starts_with("gpu:");
     let mut prefs = prefs.clone();
+    if alone {
+        if let Some(entry) = prefs.modules.iter_mut().find(|entry| gpu(entry)) {
+            let theirs: Vec<String> = info.gpu_modules().collect();
+            if let Some(first) = theirs.first().filter(|_| !theirs.contains(&entry.id)) {
+                entry.id = first.clone();
+            }
+        }
+        return prefs;
+    }
     let modules = std::mem::take(&mut prefs.modules);
     let like = modules.iter().find(|entry| gpu(entry)).cloned();
     let theirs: Vec<ModuleEntry> = info
@@ -6845,9 +6855,16 @@ mod tests {
         let pair = |id: &str, on: bool| (id.to_string(), on);
         let mut prefs = Prefs::default();
         prefs.modules = vec![entry("cpu", true), entry("gpu:1", true), entry("gpu:0", false), entry("memory", true)];
-        assert_eq!(shown(&remote_prefs(&prefs, &info)), [pair("cpu", true), pair("gpu:0", false), pair("gpu:1", true), pair("gpu:2", true), pair("memory", true)]);
+        assert_eq!(shown(&remote_prefs(&prefs, &info, false)), [pair("cpu", true), pair("gpu:0", false), pair("gpu:1", true), pair("gpu:2", true), pair("memory", true)]);
         prefs.modules = vec![entry("cpu", true), entry("memory", true)];
-        assert_eq!(shown(&remote_prefs(&prefs, &info)), [pair("cpu", true), pair("gpu:0", true), pair("gpu:1", true), pair("gpu:2", true), pair("memory", true)]);
+        assert_eq!(shown(&remote_prefs(&prefs, &info, false)), [pair("cpu", true), pair("gpu:0", true), pair("gpu:1", true), pair("gpu:2", true), pair("memory", true)]);
+        // One lane alone (a widget's): that lane there, no GPU's added; a GPU's, its of that slot, else its first.
+        prefs.modules = vec![entry("cpu", true)];
+        assert_eq!(shown(&remote_prefs(&prefs, &info, true)), [pair("cpu", true)]);
+        prefs.modules = vec![entry("gpu:2", true)];
+        assert_eq!(shown(&remote_prefs(&prefs, &info, true)), [pair("gpu:2", true)]);
+        prefs.modules = vec![entry("gpu:5", true)];
+        assert_eq!(shown(&remote_prefs(&prefs, &info, true)), [pair("gpu:0", true)]);
     }
 
     /// The samples drawn from are held as they were taken while a new one comes and others are taken: a drawing however

@@ -51,6 +51,8 @@ pub struct Leaving {
     pub at_roots: Vec<String>,
     /// A folder each of whose names directly in it beginning with a dot is left out.
     pub dotted_in: Option<PathBuf>,
+    /// The drives on no disk of this PC's (a network drive searched as its user asked) left out whole.
+    pub off_disks: bool,
 }
 
 impl Leaving {
@@ -264,6 +266,11 @@ impl Query {
     /// The same, the names in the places `leaving` names not found (see `Leaving`).
     pub fn leaving(self, leaving: Leaving) -> Query {
         Query { leaving, ..self }
+    }
+
+    /// Whether a drive lying on what `backing` tells is searched for it (see `Leaving::off_disks`).
+    pub fn searches(&self, backing: crate::drives::Backing) -> bool {
+        !self.leaving.off_disks || backing == crate::drives::Backing::Disk
     }
 
     /// The names in `index` (of the drive whose root is `root`) meeting it: how many there are, how many of them are
@@ -694,7 +701,7 @@ mod tests {
     fn names_in_places_left_out_are_neither_found_nor_counted() {
         use super::super::index::{Changes, Item};
         let paths = |found: (usize, Vec<Shown>)| (found.0, found.1.into_iter().map(|(path, _)| path).collect::<Vec<_>>());
-        let leaving = |folders: &[&str], at_roots: &[&str]| Leaving { folders: folders.iter().map(PathBuf::from).collect(), at_roots: at_roots.iter().map(|name| name.to_string()).collect(), dotted_in: None };
+        let leaving = |folders: &[&str], at_roots: &[&str]| Leaving { folders: folders.iter().map(PathBuf::from).collect(), at_roots: at_roots.iter().map(|name| name.to_string()).collect(), dotted_in: None, off_disks: false };
         assert_eq!(paths(found_as(Query::read("readme").leaving(leaving(&[r"C:\Windows"], &["readme"])))), (2, vec![r"C:\Docs\Readme.md".to_string(), r"C:\Docs\my readme.txt".to_string()]));
         assert_eq!(paths(found_as(Query::read("readme").leaving(leaving(&[r"D:\Windows", r"C:\Music"], &[])))).0, 4);
         // (C:\Docs\readme.txt, C:\.ssh\readme, C:\.readme.)
@@ -709,6 +716,15 @@ mod tests {
         let (total, _, hits) = dotted.find(&index, "C:\\", 10);
         assert_eq!((total, hits.iter().map(|hit| hit.path.display().to_string()).collect::<Vec<_>>()), (1, vec![r"C:\Docs\readme.txt".to_string()]));
         assert_eq!(Query::read("readme").find(&index, "C:\\", 10).0, 3);
+    }
+
+    /// Leaving the drives on no disk of this PC's, a search goes through those on its disks alone: else through all.
+    #[test]
+    fn drives_off_disks_are_left_as_asked() {
+        use crate::drives::Backing;
+        let off = Query::read("readme").leaving(Leaving { off_disks: true, ..Leaving::default() });
+        assert_eq!([Backing::Disk, Backing::Network, Backing::Unknown].map(|backing| off.searches(backing)), [true, false, false]);
+        assert!([Backing::Disk, Backing::Network, Backing::Unknown].into_iter().all(|backing| Query::read("readme").searches(backing)));
     }
 
     /// Asked for only what is in one folder: names in it at any depth are found, and counted, those elsewhere not (the

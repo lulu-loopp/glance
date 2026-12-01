@@ -1506,7 +1506,7 @@ impl Organizer {
                     }
                     Some(since) if now >= since + FETCH_TOLD_FOR => {
                         self.fetching = None;
-                        crate::pcs::seek::forget(job);
+                        crate::pcs::seek::forget(job, crate::pcs::seek::By::DiskOrganizer);
                         self.next_frame = now;
                     }
                     Some(since) => self.next_frame = self.next_frame.min(since + FETCH_TOLD_FOR),

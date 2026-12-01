@@ -960,6 +960,10 @@ pub struct Settings {
     /// user left them (see `carry_over`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_found: Option<Vec<String>>,
+    /// The AI providers whose keys Glance had found, by their lanes, as 0.4.12 to 0.4.15 kept them before `ai_found`
+    /// was: taken as found before as `ai_found` is first kept (see `first_found`), then let go of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_keys_found: Option<Vec<String>>,
     /// How large what plays is as the panel slides it out, from a side edge and from the top, as the hand made it.
     pub music_rooms: MusicRooms,
     /// The desktop widgets torn off the panel.
@@ -1217,6 +1221,7 @@ impl Default for Settings {
             panels_pinned: Vec::new(),
             gpu_slots: Vec::new(),
             ai_found: None,
+            ai_keys_found: None,
             music_rooms: MusicRooms::default(),
             widgets: Vec::new(),
             music_source: None,
@@ -1462,15 +1467,30 @@ impl Settings {
 
 /// The lanes of `found` (the AI sources found here now, by their lanes) not found before, as `kept` remembers them,
 /// kept with it: to be turned on. With none kept (settings from before it was kept), all are taken as found before,
-/// their lanes left as they are.
-pub fn first_found(found: &[&str], kept: &mut Option<Vec<String>>) -> Vec<String> {
+/// their lanes left as they are, and so are those found `before` (the providers' keys found by the Glance before it,
+/// though they are not there now).
+pub fn first_found(found: &[&str], kept: &mut Option<Vec<String>>, before: Option<Vec<String>>) -> Vec<String> {
     let Some(kept) = kept else {
-        *kept = Some(found.iter().map(|lane| lane.to_string()).collect());
+        let mut all = before.unwrap_or_default();
+        for lane in found {
+            if !all.iter().any(|had| had == lane) {
+                all.push(lane.to_string());
+            }
+        }
+        *kept = Some(all);
         return Vec::new();
     };
     let first: Vec<String> = found.iter().filter(|lane| !kept.iter().any(|had| had == *lane)).map(|lane| lane.to_string()).collect();
     kept.extend(first.iter().cloned());
     first
+}
+
+/// The AI source's `lane` switched on or off by hand: kept as found (`kept`, once it is kept), that its being found
+/// after never turns it on (as it would one not found yet: see `first_found`).
+pub fn switched_by_hand(lane: &str, kept: &mut Option<Vec<String>>) {
+    if let Some(kept) = kept.as_mut().filter(|kept| !kept.iter().any(|had| had == lane)) {
+        kept.push(lane.to_string());
+    }
 }
 
 /// Gives each GPU of `gpus` its number in the module that shows it: the one it was given before, by what it is
@@ -1647,14 +1667,34 @@ mod tests {
     #[test]
     fn a_lane_is_turned_on_as_its_source_is_first_found_alone() {
         let mut kept = None;
-        assert!(first_found(&["ai:deepseek"], &mut kept).is_empty());
+        assert!(first_found(&["ai:deepseek"], &mut kept, None).is_empty());
         assert_eq!(kept.as_deref(), Some(&["ai:deepseek".to_string()][..]));
-        assert_eq!(first_found(&["ai:deepseek", "ai:glm"], &mut kept), vec!["ai:glm".to_string()]);
+        assert_eq!(first_found(&["ai:deepseek", "ai:glm"], &mut kept, None), vec!["ai:glm".to_string()]);
         // (Its lane turned off since, or its key gone and back: found before.)
-        assert!(first_found(&["ai:glm"], &mut kept).is_empty());
-        assert!(first_found(&["ai:deepseek", "ai:glm"], &mut kept).is_empty());
+        assert!(first_found(&["ai:glm"], &mut kept, None).is_empty());
+        assert!(first_found(&["ai:deepseek", "ai:glm"], &mut kept, None).is_empty());
         let mut begun = Some(Vec::new());
-        assert_eq!(first_found(&["ai:kimi"], &mut begun), vec!["ai:kimi".to_string()]);
+        assert_eq!(first_found(&["ai:kimi"], &mut begun, None), vec!["ai:kimi".to_string()]);
+        // Settings of the Glance before, which kept the providers' keys found: those found before, though their keys
+        // are not there now (as they come back, not turned on), with what is found now.
+        let mut carried = None;
+        assert!(first_found(&["ai:codex"], &mut carried, Some(vec!["ai:deepseek".into()])).is_empty());
+        assert!(first_found(&["ai:codex", "ai:deepseek"], &mut carried, None).is_empty());
+        assert_eq!(first_found(&["ai:glm"], &mut carried, None), vec!["ai:glm".to_string()]);
+    }
+
+    /// A lane switched by hand (off, or on) before its source is found is not turned on as it is found after.
+    #[test]
+    fn a_lane_switched_by_hand_is_not_turned_on_as_it_is_found() {
+        let mut kept = Some(vec!["ai:codex".to_string()]);
+        switched_by_hand("ai:claude", &mut kept);
+        switched_by_hand("ai:codex", &mut kept);
+        assert_eq!(kept.as_deref(), Some(&["ai:codex".to_string(), "ai:claude".to_string()][..]));
+        assert!(first_found(&["ai:claude", "ai:codex"], &mut kept, None).is_empty());
+        // (Not looked for yet: nothing kept, the lanes as the user left them once it is.)
+        let mut unlooked = None;
+        switched_by_hand("ai:claude", &mut unlooked);
+        assert_eq!(unlooked, None);
     }
 
     /// Read from its file as Glance reads it: numbers outside what the settings offer brought within it; a file that
