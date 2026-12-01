@@ -107,6 +107,16 @@ Drag files or folders to the foot of the page to move them to the Recycle Bin to
 
 It speaks LocalSend's protocol: phones, tablets and computers on the same network with LocalSend (iPhones and Macs too) appear in the station. Drag a file onto one to send it, or pick files to send on the Nearby sharing page, and what is sent to you lands in the station. Turn it on in the settings' Nearby sharing page (it is off until then). Files from devices you have not trusted can be asked about each time or always declined, and paired phones are trusted. Where devices cannot find each other (on a campus network, say), add one by its IP address, the IPv6 address first across networks. A paired iPhone can send and receive files and text through the remote's web page.
 
+## Multiple PCs
+
+With Glance on two PCs, pair them to view one from the other. On the settings' Devices page, click Pair beside the other PC once it shows under Nearby devices, and make sure both PCs show the same six digits. If the two are on different networks, first add the other by its IP address on the Nearby sharing page.
+
+- **Panel**: the PC's name and dots sit in the middle of the bottom bar. Scroll over the bar, scroll with Shift held anywhere on the panel, swipe sideways on a touchpad or click a dot to switch PCs, and click the name to list them all. The panel then shows that PC's readings, time and music, and can control its playback and volume.
+- **Widgets**: choose PC shown in a widget's menu. A widget showing another PC carries its name and switches by the wheel or a sideways swipe.
+- **Search**: every PC is searched by default, each other PC's results in a group of their own, or pick one PC in the scope. Click the download button beside a result to fetch it into the station, or press Enter to fetch and open it. AppData and folders whose names begin with a dot are not offered to other PCs.
+- **Disk Organizer**: the drive picker lists other PCs' drives too. Another PC's drives can only be viewed: you can fetch files and copy paths, not move or delete them.
+- **Permissions**: open a PC under Paired devices to turn off Can view this PC, Can control playback and volume, or Accept files automatically. These decide what that PC may do on this one. Removing the pairing on either PC unpairs both.
+
 ## Devices and sound
 
 - **Devices**: the Devices lane shows the battery of your wireless devices while they are connected: Bluetooth headphones, mice and keyboards, devices on Logitech's Bolt, Unifying and Lightspeed receivers, and Xbox controllers. A ring turns red at 20% or below. A low-battery notification is off until turned on.
@@ -272,4 +282,4 @@ No account, no ads, and nothing personal collected. Glance goes online only:
 - to fetch files when first needed, such as the full screen's typeface and OpenRGB for the lights
 - to send the diagnostics and reports you choose to send from the settings, shown to you whole first, with a few words of your own and screenshots if you like, and followed as a conversation with the author's replies
 - to ask a platform for its limits and balance once you turn on that source of AI usage, its key sent to it alone
-- for the phone remote and nearby sharing, if you turn them on, which talk to your own devices directly, through no server
+- for the phone remote, nearby sharing and paired PCs, if you turn them on, which talk to your own devices directly, through no server

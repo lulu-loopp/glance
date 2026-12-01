@@ -28,6 +28,7 @@ whichever edge you give it, or onto the desktop as a widget.
 - **AI usage**: the limits, reset times and tokens of AI coding tools such as Claude Code and Codex, and your balance on API platforms.
 - **Disk Organizer**: a map of blocks shows the space each folder takes, lists the largest and oldest files, and moves what you gather to the Recycle Bin.
 - **Nearby sharing**: compatible with LocalSend, to send files and text to and from phones and other computers, also to devices added by IP address.
+- **Multiple PCs**: pair with another PC running Glance to switch the panel and widgets to its readings, playback and volume, search its files with yours and fetch them, and look at its drives in Disk Organizer.
 - **Devices and sound**: the battery of wireless headphones, mice, keyboards and controllers, the output device switched, and each app's volume set.
 - **Phone remote**: turn off the screens and lights, set the volume and brightness from the Android app or an iPhone's browser.
 - **Widgets and overlay**: drag any panel onto the desktop as a widget, and see the frame rate over a game in the overlay.
