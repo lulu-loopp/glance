@@ -363,6 +363,10 @@ Glance elevated (run as administrator) answers no other PC's search or look: its
 the user may not read. Its helper answers those 403 `elevated`. Fetching is the helper's own and goes on (it reads as
 the signed-in user, unelevated: see below).
 
+With its file index turned off (General, File index), Glance answers no other PC's search or look at a drive either:
+nothing of its drives is listed or kept current then. Its helper answers those 503 `index off`, which the asking PC
+tells as `index_off` (「X 的文件索引已关闭」 / "File index is off on X").
+
 ## The channel (step 2)
 
 Four routes more under `/api/glance/v1`, each for a paired PC it lets view it (403 `not paired` or `not allowed` as
@@ -371,7 +375,7 @@ or a removal while it worked is refused). `viewed` is noted as `panel` notes it.
 
 | Route | Answer |
 | --- | --- |
-| `POST /search` `{"typed", "only", "kinds", "order", "most"}` | `{"hits": [{"path", "name", "folder", "marks", "rank", "size", "written"}], "total", "folders"}`: what this PC's search finds for it (`typed` some and at most 1000 characters, `only`: `files`, `folders` or none, `kinds` the extensions a view allows (64 at most) or none, `order` as `search::Order`, `most` 1 to 60 hits in all). `size` of a folder is what it holds where it was summed in time, else none, and `written` is ms since 1970. Hits in the places not served are left out before they are counted and the best taken (Glance's search leaves those places out, and the helper checks each hit again). 503 `late`: not found in 1.2 s. 503 `not running`: no Glance. |
+| `POST /search` `{"typed", "only", "kinds", "order", "most"}` | `{"hits": [{"path", "name", "folder", "marks", "rank", "size", "written"}], "total", "folders"}`: what this PC's search finds for it (`typed` some and at most 1000 characters, `only`: `files`, `folders` or none, `kinds` the extensions a view allows (64 at most) or none, `order` as `search::Order`, `most` 1 to 60 hits in all). `size` of a folder is what it holds where it was summed in time, else none, and `written` is ms since 1970. Hits in the places not served are left out before they are counted and the best taken (Glance's search leaves those places out, and the helper checks each hit again). 503 `late`: not found in 1.2 s. 503 `not running`: no Glance. 503 `index off`: its file index is off. |
 | `POST /look` `{"path", "side"}` | `{"name", "size", "written", "folder", "picture", "words", "cut"}`: what quick look shows of it, made here. `picture` a JPEG (base64) of at most `side` (1 to 1600) px a side and 2 MB (made smaller till it fits): a picture's, a page's first page, a video's frame (the thumbnail Windows makes, as the station's), else none. `words` the first 64 KB of a text file (as quick look reads one), `cut` whether there was more. A file only in the cloud: its name, size and time alone (the helper answers it, Glance is not asked). 503 `late` after 5 s. |
 | `POST /fetch/list` `{"path"}` | `{"root", "files": [{"name", "size", "written"}], "total", "skipped"}`: what fetching it takes. `root` is the name of what is fetched. A file: itself (its name). A folder: every file in it at any depth this user can open to read, by its place from the folder's own name (`trip/day 2/a.jpg`, as nearby transfer names them), no link or junction followed, none of the places not served, none only in the cloud (those counted in `skipped`, as the files that could not be opened are), each file's `written` said, 10 000 files at most (more: 413 `too many files`). Empty folders are not listed. A drive's root is not fetched (400). |
 | `GET /fetch/file?path=P` | The file's bytes, `Content-Length` and `Glance-Written` (ms since 1970) said in the head. 404 `not there`, 403 `cannot be read`, 403 `in the cloud`. The pairing and the switch are checked again every 4 MB sent: turned off, the answer stops short. |
@@ -415,7 +419,7 @@ or a removal while it worked is refused). `viewed` is noted as `panel` notes it.
   only, and goes when that one ends. Each has 1.5 s from when Glance asked it, for everything it takes (each address
   tried, the connection, TLS, the answer read): each socket's timeout is the time left. It tells
   `found { job, pc, hits, total, folders }` as each answers, or `unsearched { job, pc, why }` (`not_reached`, `late`,
-  `refused`, `not_running`, `elevated`).
+  `refused`, `not_running`, `elevated`, `index_off`).
 - `look { job, pc, path, side }` is told back as `looked { job, pc, look }` (`look` none where it could not be had),
   the picture checked to begin as a JPEG does and to be 2 MB at most, the line under the link's 8 MB (a look that is
   no JSON object is none). The PC looked at makes the look of where the path really leads (the helper's opened
@@ -567,7 +571,7 @@ answer tells (a network drive, asked by its letter) is answered `nowhere`, not r
 
 | Route | Answer |
 | --- | --- |
-| `POST /disk` `{"root", "focus", "after", "filter", "light", "area", "known"}` | `{"drives": [{"root", "label", "total", "free", "found", "ready", "system"}], "state", "shown", "stamp"}`: that PC's drives, and what the organizer shows of `focus` on the drive at `root`. `state` is `drives` (`root` none: the drives alone), `shown` (`shown` is the organizer's reading, `stamp` its SHA-256), `same` (`known` is the `stamp` of what it would show now), `listing` (the drive's files are found still) or `nowhere` (no such drive searched). 413 `too large` (see below). 503 `late`: not answered in 15 s. |
+| `POST /disk` `{"root", "focus", "after", "filter", "light", "area", "known"}` | `{"drives": [{"root", "label", "total", "free", "found", "ready", "system"}], "state", "shown", "stamp"}`: that PC's drives, and what the organizer shows of `focus` on the drive at `root`. `state` is `drives` (`root` none: the drives alone), `shown` (`shown` is the organizer's reading, `stamp` its SHA-256), `same` (`known` is the `stamp` of what it would show now), `listing` (the drive's files are found still) or `nowhere` (no such drive searched). 413 `too large` (see below). 503 `late`: not answered in 15 s. 503 `index off`: its file index is off. |
 
 - `shown` is the reading as JSON, deflated, in base64: the crumbs, what is shown of the folder (past `after` in its
   order), the tree as far down as a map of `area` square DIPs could draw (each node's place, name, what it is, what

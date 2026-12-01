@@ -270,6 +270,7 @@ impl App {
             station::recent::follow_settings(&held);
             folders::follow(&held.storage_folders);
             agent::follow(&held);
+            search::follow_settings(&held);
         }
         // The tray reads the shortcut's setting from here: told once it is in.
         tray::follow_settings();
@@ -712,6 +713,8 @@ pub fn run() {
     station::recent::follow_settings(&app().settings.lock().unwrap());
     // What AI tools on this PC may read, if the user lets them (see `agent`).
     agent::follow(&app().settings.lock().unwrap());
+    // Whether the drives' files are indexed (see `search::start`).
+    search::follow_settings(&app().settings.lock().unwrap());
     notes::start(|| app().controller.wake());
     todo::start(|| app().controller.wake());
     // The to-dos told of by Windows' notifications as they come due (see `remind`).

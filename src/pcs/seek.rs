@@ -61,6 +61,8 @@ pub enum Unsearched {
     Refused,
     NotRunning,
     Elevated,
+    /// Its file index turned off (see `search::on`).
+    IndexOff,
 }
 
 /// How a paired PC answered a search: what it found (its best, how many in all, how many folders), or why not.

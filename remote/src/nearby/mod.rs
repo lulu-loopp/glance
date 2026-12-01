@@ -211,7 +211,7 @@ pub enum Event {
     /// What a paired PC found for search `job` (`link::Command::Search`), as it answered.
     Found { job: u64, pc: String, hits: Vec<Value>, total: u64, folders: u64 },
     /// A paired PC searched for `job` that did not answer, and why (`not_reached`, `late`, `refused`, `not_running`,
-    /// `elevated`).
+    /// `elevated`, `index_off`).
     Unsearched { job: u64, pc: String, why: String },
     /// What quick look shows of a file of a paired PC's (`link::Command::Look`), none where it could not be had.
     Looked { job: u64, pc: String, look: Option<Value> },
@@ -226,7 +226,7 @@ pub enum Event {
     /// What a paired PC's disk organizer shows for disk ask `job` (`link::Command::Disk`), as it answered.
     DiskRead { job: u64, pc: String, answer: Value },
     /// A disk ask that was not answered, and why (`not_reached`, `late`, `refused`, `not_running`, `elevated`,
-    /// `too_large`).
+    /// `index_off`, `too_large`).
     DiskUnread { job: u64, pc: String, why: String },
     /// A paired PC's sound, its outputs and programs (see `pcs::sound_asked`), as it answered sound ask or set `job`
     /// (`link::Command::Sound`, `SoundSet`), whether this PC may set it among it (`control`).

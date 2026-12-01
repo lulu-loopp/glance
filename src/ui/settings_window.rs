@@ -1513,6 +1513,8 @@ enum Switch {
     NearbyNotice,
     /// Whether AI tools on this PC may read what Glance knows (see `agent`).
     Agent,
+    /// Whether the files of this PC's drives are indexed (see `Settings::file_index`).
+    FileIndex,
 }
 
 /// The remote's switches, the lights' program fetched (`lights`) or not, on a laptop or not: the lights set, the
@@ -3450,7 +3452,7 @@ impl Ui {
             (Page::General, _) => {
                 rows.push(Row::Choice(Field::Language));
                 rows.push(Row::Group(pick(self.lang, "系统", "System")));
-                rows.extend([Row::Switch(Switch::Startup), Row::Switch(Switch::TrayHidden)]);
+                rows.extend([Row::Switch(Switch::Startup), Row::Switch(Switch::TrayHidden), Row::Switch(Switch::FileIndex)]);
                 rows.push(Row::Group(pick(self.lang, "AI 工具", "AI tools")));
                 rows.push(Row::Switch(Switch::Agent));
                 if self.settings.agent_interface {
@@ -5438,6 +5440,14 @@ impl Ui {
                 Some(p("隐藏后，再次启动 Glance 即可打开设置，通知仍会显示", "When hidden, start Glance again to open Settings. Notifications still show")),
                 self.settings.tray_hidden,
             ),
+            Switch::FileIndex => (
+                p("文件索引", "File index"),
+                Some(p(
+                    "为本机硬盘上的文件建立索引，用于搜索文件、磁盘整理和文件夹大小。首次建立需要几分钟，之后只读取有变化的部分。关闭后不再读取硬盘",
+                    "Indexes the files on this PC's drives for file search, Disk Organizer and folder sizes. The first indexing takes a few minutes, then only changes are read. When off, drives aren't read",
+                )),
+                self.settings.file_index,
+            ),
             Switch::OverlayOutline => (
                 p("文字描边", "Text outline"),
                 Some(p(
@@ -5555,6 +5565,7 @@ impl Ui {
             Switch::TrayHidden => settings.tray_hidden ^= true,
             Switch::NearbyNotice => settings.nearby_notice ^= true,
             Switch::Agent => settings.agent_interface ^= true,
+            Switch::FileIndex => settings.file_index ^= true,
             Switch::Nearby => {
                 // What the system then reports, not what was asked (see `tick`).
                 if self.remote_there && self.switching.is_none() && self.reading_switches.is_none() {

@@ -529,7 +529,7 @@ fn inbox_files(inbox: &Path) -> Vec<String> {
 }
 
 /// A search asked of paired PCs tells what each found, and why one did not answer: one not reached at all, one whose
-/// Glance is not running.
+/// Glance is not running, one whose file index is off.
 #[test]
 fn a_search_of_paired_pcs_tells_what_each_found_or_why_not() {
     let (a, b) = paired_pair("seek-found");
@@ -545,8 +545,11 @@ fn a_search_of_paired_pcs_tells_what_each_found_or_why_not() {
     let why = |heard: &Heard, job: u64, of: &str| told_that(heard, |event| match event { Event::Unsearched { job: told, pc, why } if *told == job && pc == of => Some(why.clone()), _ => None });
     assert_eq!(why(&a.heard, 1, &nowhere).as_deref(), Some("not_reached"));
     *b.heard.reply.lock().unwrap() = None;
-    searches.search(&a.receiver, 2, std::slice::from_ref(&pc), search);
+    searches.search(&a.receiver, 2, std::slice::from_ref(&pc), search.clone());
     assert_eq!(why(&a.heard, 2, &pc).as_deref(), Some("not_running"));
+    *b.heard.reply.lock().unwrap() = Some(Ok(json!({ "refused": "index off" })));
+    searches.search(&a.receiver, 3, std::slice::from_ref(&pc), search);
+    assert_eq!(why(&a.heard, 3, &pc).as_deref(), Some("index_off"));
 }
 
 /// A PC that takes the connection and never answers is given up 1.5 s after it was asked, everything included; a
@@ -785,6 +788,9 @@ fn a_disk_ask_of_a_paired_pc_tells_its_answer_or_why_not() {
     assert_eq!(unread(2).as_deref(), Some("too_large"));
     disks.ask(&a.receiver, seek::Newest::Disk, 3, "EF".repeat(32), json!({ "root": null }));
     assert_eq!(unread(3).as_deref(), Some("not_reached"));
+    *b.heard.reply.lock().unwrap() = Some(Ok(json!({ "refused": "index off" })));
+    disks.ask(&a.receiver, seek::Newest::Disk, 6, pc.clone(), json!({ "root": null }));
+    assert_eq!(unread(6).as_deref(), Some("index_off"));
     // A newer ask breaks off the one going: asked of that PC at once (not after the older is answered), the older
     // told nothing.
     *b.heard.reply.lock().unwrap() = Some(Ok(answer.clone()));

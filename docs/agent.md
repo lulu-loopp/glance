@@ -81,6 +81,7 @@ about a second. The index holds what this Windows user could list when Glance la
 - While Glance runs as administrator its index holds names an ordinary process may not list: a client that is not
   elevated is then refused every file tool (`access_denied`). The index on disk records whether it was listed elevated
   (store version 6), and an index listed with other rights is listed again rather than searched as it was.
+- With the file index turned off in Glance's settings (General, File index), every file tool answers `not_ready`.
 - `current: false` says the index is as kept at Glance's last run and is still being brought up to date.
   `index_listing` says a drive's names are still being found, with how many so far.
 - Sizes are counted as the disk organizer and Explorer count them (a hard-linked file once for each name, compressed

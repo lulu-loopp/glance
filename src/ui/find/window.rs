@@ -1157,7 +1157,17 @@ impl Finder {
         if let Scope::Pc(pc) = &self.scope {
             let alias = self.alias_of(pc);
             let answered = self.answers.iter().any(|(answered, _)| answered.eq_ignore_ascii_case(pc));
-            let unsearched = self.answers.iter().any(|(answered, answer)| answered.eq_ignore_ascii_case(pc) && matches!(answer, seek::Answer::Unsearched(_)));
+            let why = self.answers.iter().find(|(answered, _)| answered.eq_ignore_ascii_case(pc)).and_then(|(_, answer)| match answer {
+                seek::Answer::Unsearched(why) => Some(*why),
+                _ => None,
+            });
+            let unsearched = why.is_some();
+            if !typed.is_empty() && why == Some(seek::Unsearched::IndexOff) {
+                return Some(match lang {
+                    Lang::Zh => format!("{alias} 的文件索引已关闭"),
+                    Lang::En => format!("File index is off on {alias}"),
+                });
+            }
             return Some(match (typed.is_empty(), answered, unsearched, lang) {
                 (true, .., Lang::Zh) => format!("输入名称以搜索 {alias} 上的文件"),
                 (true, .., Lang::En) => format!("Type a name to search files on {alias}"),
@@ -2679,6 +2689,9 @@ fn shell(verb: &str, file: &str, given: &str) {
 
 /// How the drives' index stands, said: being made (and how far), or kept current; and whether it is being made.
 fn standing_said(lang: Lang) -> (String, bool) {
+    if !crate::search::on() {
+        return (lang.pick("文件索引已关闭", "File index is off").into(), false);
+    }
     let standing = crate::search::standing();
     let names: usize = standing.iter().map(|standing| standing.names).sum();
     let building = standing.is_empty() || standing.iter().any(|standing| !standing.ready);

@@ -88,6 +88,9 @@ pub fn asked(id: u64, question: Value, within: Duration) {
     if crate::elevation::is_elevated() {
         return reply(id, &json!({ "refused": "elevated" }));
     }
+    if let Some(refused) = index_refused(&question, crate::search::on()) {
+        return reply(id, &refused);
+    }
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("glance: searched by a paired PC".into()).spawn(|| loop {
             let asked = SEARCHES.take();
@@ -114,6 +117,13 @@ pub fn asked(id: u64, question: Value, within: Duration) {
     } else {
         reply(id, &json!({ "refused": "not understood" }));
     }
+}
+
+/// What `question` is refused while the file index is not `on` (see `search::on`): a search, or a look at a drive,
+/// which this PC's index answers (none of it listed or kept current while it is off).
+fn index_refused(question: &Value, on: bool) -> Option<Value> {
+    let indexed = question.get("search").is_some() || question.get("disk").is_some();
+    (indexed && !on).then(|| json!({ "refused": "index off" }))
 }
 
 /// The sound `set` as the PC of fingerprint `pc` asks, with `within` left of the time the helper waits: done only where
@@ -260,6 +270,21 @@ fn pictured(path: &Path, side: u32) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// While the file index is off, a paired PC's search and look at a drive are refused as such, and nothing else.
+    #[test]
+    fn a_paired_pc_is_told_the_index_is_off() {
+        use super::index_refused;
+        let search = json!({ "search": { "typed": "a" } });
+        let disk = json!({ "disk": { "root": null } });
+        let look = json!({ "look": { "path": "a.txt", "side": 64 } });
+        let refused = json!({ "refused": "index off" });
+        assert_eq!(index_refused(&search, false), Some(refused.clone()));
+        assert_eq!(index_refused(&disk, false), Some(refused));
+        assert_eq!(index_refused(&look, false), None);
+        assert_eq!(index_refused(&search, true), None);
+        assert_eq!(index_refused(&disk, true), None);
+    }
+
     use super::*;
 
     /// A file time is told in ms since 1970, one not known as none.

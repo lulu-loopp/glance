@@ -616,6 +616,8 @@ enum Target {
     FilterPreset,
     /// A drive on no disk of this PC's: read from now on, or no longer (see `search::read_drive_asked`).
     ReadDrive,
+    /// The file index turned on, as it was off (see `search::on`).
+    IndexOn,
     StopReading,
     Map,
     /// The hover tools on the map's block under the pointer: gathered (or told of, a system item's), freed to the cloud.

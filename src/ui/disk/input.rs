@@ -372,6 +372,7 @@ impl Organizer {
                 self.ask();
             }
             Target::ReadDrive => self.read_drive(),
+            Target::IndexOn => crate::app().change(|settings| settings.file_index = true),
             Target::StopReading => self.stop_reading(),
             Target::FilterSize => {
                 let under = self.target_rect(&Target::FilterSize);

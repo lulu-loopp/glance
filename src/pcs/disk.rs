@@ -446,6 +446,8 @@ pub enum Unread {
     Refused,
     NotRunning,
     Elevated,
+    /// Its file index turned off (see `search::on`).
+    IndexOff,
     TooLarge,
     Unreadable,
 }

@@ -800,8 +800,8 @@ impl Receiver {
         (self.kept)().paired_with(fingerprint).is_some_and(|paired| paired.view_me)
     }
 
-    /// Glance's reply to `question` of the paired PC `pc`, waited for `within`: none, it is late, or does not run
-    /// (503); Glance runs elevated, or the PC is no longer let view this one, refused (403).
+    /// Glance's reply to `question` of the paired PC `pc`, waited for `within`: none, it is late, or does not run, or
+    /// its file index is off (503); Glance runs elevated, or the PC is no longer let view this one, refused (403).
     fn replied(&self, question: &Value, within: Duration, pc: &str) -> Result<Value, Refused> {
         let reply = self.told.question(question, within).map_err(|unreplied| match unreplied {
             Unreplied::Late => (503, "late"),
@@ -815,6 +815,7 @@ impl Receiver {
             "busy" | "late" => Err((503, "late")),
             "not allowed" => Err((403, "not allowed")),
             "too large" => Err((413, "too large")),
+            "index off" => Err((503, "index off")),
             "not understood" => Err((400, "not understood")),
             _ => Ok(reply),
         }

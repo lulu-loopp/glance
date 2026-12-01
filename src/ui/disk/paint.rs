@@ -353,7 +353,10 @@ impl Organizer {
         let step = dt / super::FADE.as_secs_f32();
         self.reading = if to > self.reading { (self.reading + step).min(to) } else { (self.reading - step).max(to) };
         moving |= self.reading != to;
-        if self.root.is_empty() {
+        if !crate::search::on() && !self.viewing() {
+            self.paint_index_off(frame, &palette, g, &hot);
+            moving |= self.paint_over(frame, &palette, g, now, &hot);
+        } else if self.root.is_empty() {
             self.paint_no_drive(frame, &palette, g, &hot);
             moving |= self.paint_over(frame, &palette, g, now, &hot);
         } else {
@@ -788,6 +791,19 @@ impl Organizer {
         }
     }
 
+    /// The page with the file index off (see `search::on`), which it reads every drive's files from: what it takes, and
+    /// turning it on.
+    fn paint_index_off(&mut self, frame: &Frame, p: &Palette, g: Geo, hot: &Option<Target>) {
+        let lang = self.lang;
+        let card_at = Rect { x: PAGE_X, y: g.card.y, w: g.page_w, h: g.card.h };
+        let words = lang.pick(
+            "磁盘整理通过文件索引读取各硬盘的文件。开启后，Glance 将在后台为本机硬盘建立索引，首次需要几分钟。",
+            "Disk Organizer reads each drive's files through the file index. When it's on, Glance indexes this PC's drives in the background. The first indexing takes a few minutes.",
+        );
+        let ask = (Icon::Disk, lang.pick("文件索引已关闭", "File index is off"), words, lang.pick("开启文件索引", "Turn on file index"));
+        self.paint_ask(frame, p, card_at, ask, Target::IndexOn, hot);
+    }
+
     /// The map card of a drive on no disk of this PC's not read (see `act::Read::Not`): what it is, that reading it takes
     /// a while and is done again, and its reading asked.
     fn paint_not_read(&mut self, frame: &Frame, p: &Palette, g: Geo, drive: &crate::disk::act::Drive, hot: &Option<Target>) {
@@ -800,11 +816,18 @@ impl Organizer {
             "读取此盘的全部文件需要较长时间。读取后，此盘的文件可在搜索和磁盘整理中找到，Glance 每次启动时和每隔一小时都会重新读取一次。",
             "Reading all of this drive's files takes a while. Once read, its files can be found in search and Disk Organizer, and Glance reads it again each time it starts and every hour.",
         );
+        self.paint_ask(frame, p, g.card, (icon, title, words, lang.pick("读取此盘", "Read this drive")), Target::ReadDrive, hot);
+    }
+
+    /// In the middle of `card`, as one block: an icon, a title, words (their lines as even as they can be) and a button
+    /// that asks for `target` (`ask`: the icon, the title, the words and the button's label).
+    fn paint_ask(&mut self, frame: &Frame, p: &Palette, card: Rect, ask: (Icon, &str, &str, &str), target: Target, hot: &Option<Target>) {
+        let (icon, title, words, label) = ask;
         let title_font = body(15.0, 600.0);
         let words_font = body(13.0, 400.0);
         const LINE: f32 = 21.0;
         // (Its lines as even as they can be: as narrow as the words go in no more lines, none left nearly empty.)
-        let widest = (g.card.w - 48.0).min(400.0);
+        let widest = (card.w - 48.0).min(400.0);
         let count = frame.gfx.wrapped_lines(words, words_font, widest).len();
         let (mut fits, mut over) = (widest, widest / 2.0);
         while fits - over > 1.0 {
@@ -812,23 +835,21 @@ impl Organizer {
             if frame.gfx.wrapped_lines(words, words_font, middle).len() <= count { fits = middle } else { over = middle }
         }
         let lines = frame.gfx.wrapped_lines(words, words_font, fits);
-        let label = lang.pick("读取此盘", "Read this drive");
         let button_w = frame.measure(label, words_font) + 32.0;
         // Icon, title, words and button, as one block in the card's middle.
         let tall = 28.0 + 12.0 + 22.0 + 8.0 + lines.len() as f32 * LINE + 16.0 + BUTTON_H;
-        let mut y = g.card.y + ((g.card.h - tall) / 2.0).max(12.0);
-        let middle = g.card.x + g.card.w / 2.0;
+        let mut y = card.y + ((card.h - tall) / 2.0).max(12.0);
+        let middle = card.x + card.w / 2.0;
         frame.icon(icon, Point { x: middle, y: y + 14.0 }, 28.0, p.text2);
         y += 28.0 + 12.0;
-        centred(frame, title, title_font, p.text, g.card.x, frame.line_in(title_font, y, 22.0), g.card.w);
+        centred(frame, title, title_font, p.text, card.x, frame.line_in(title_font, y, 22.0), card.w);
         y += 22.0 + 8.0;
         for line in &lines {
-            centred(frame, line, words_font, p.text2, g.card.x, frame.line_in(words_font, y, LINE), g.card.w);
+            centred(frame, line, words_font, p.text2, card.x, frame.line_in(words_font, y, LINE), card.w);
             y += LINE;
         }
         y += 16.0;
         let r = Rect { x: middle - button_w / 2.0, y, w: button_w, h: BUTTON_H };
-        let target = Target::ReadDrive;
         let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
         button(frame, p, r, 6.0, 1.0, 1.08, lit);
         centred(frame, label, words_font, p.on_accent, r.x, frame.line_in(words_font, r.y, r.h), r.w);
@@ -2253,6 +2274,8 @@ fn unread_said(why: crate::pcs::disk::Unread, name: &str, lang: Lang) -> String 
         (Unread::NotRunning, Lang::En) => format!("Glance isn't running on {name}"),
         (Unread::Elevated, Lang::Zh) => format!("{name} 上的 Glance 以管理员身份运行"),
         (Unread::Elevated, Lang::En) => format!("Glance is running as administrator on {name}"),
+        (Unread::IndexOff, Lang::Zh) => format!("{name} 的文件索引已关闭"),
+        (Unread::IndexOff, Lang::En) => format!("File index is off on {name}"),
         (Unread::TooLarge | Unread::Unreadable, Lang::Zh) => format!("无法读取 {name} 的磁盘"),
         (Unread::TooLarge | Unread::Unreadable, Lang::En) => format!("Can't read the drives of {name}"),
     }

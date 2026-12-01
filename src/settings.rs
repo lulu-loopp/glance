@@ -1026,6 +1026,10 @@ pub struct Settings {
     pub nearby_folder: Option<std::path::PathBuf>,
     /// Whether AI tools on this PC may read what Glance knows, through `glance-cli.exe` (see `agent`).
     pub agent_interface: bool,
+    /// Whether the files of this PC's drives are indexed (see `search`): what search finds files by, and what the disk
+    /// organizer, the storage panel's folders and AI tools' file tools read. Off, no drive is listed or kept current
+    /// (what was kept of each stays on disk, read on from as it is turned on again).
+    pub file_index: bool,
     pub view: serde_json::Value,
 }
 
@@ -1244,6 +1248,7 @@ impl Default for Settings {
             nearby_notice: true,
             nearby_folder: None,
             agent_interface: false,
+            file_index: true,
             view: serde_json::Value::Null,
         }
     }
@@ -1891,6 +1896,18 @@ mod tests {
         // The same setting changed in both: the window's, made last, stands.
         mine.overlay.at = (1.0, 0.0);
         assert_eq!(super::merged(&held, &base, &mine).overlay.at, (1.0, 0.0));
+    }
+
+    /// The file index is on in settings from before it could be turned off, and stays as it is turned.
+    #[test]
+    fn the_file_index_is_on_unless_turned_off() {
+        assert!(Settings::default().file_index);
+        let before: Settings = serde_json::from_str(r#"{"agent_interface":true}"#).unwrap();
+        assert!(before.file_index, "settings kept before it was a setting");
+        let off: Settings = serde_json::from_str(r#"{"file_index":false}"#).unwrap();
+        assert!(!off.file_index);
+        let kept: Settings = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!kept.file_index);
     }
 
     /// Search's shortcut is Win+Alt+Space in settings from before it was one; cleared, it stays so; one that cannot be
