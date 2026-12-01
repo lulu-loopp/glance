@@ -74,7 +74,8 @@ impl Pairing {
 /// A Glance PC paired with this one, as the helper keeps it: its certificate's fingerprint, what it calls itself,
 /// whether it may view this PC, whether it may control what plays here and the volume (while it may view it), and
 /// whether its files are taken without asking, since when it is paired and when it last viewed this PC (seconds since
-/// 1970, none: 0), where it was last reached (the address that last answered first).
+/// 1970, none: 0), where it was last reached (the address that last answered first), and the certificates the same PC
+/// was paired by before Glance was installed anew on it (see `now_of`).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Paired {
@@ -86,12 +87,24 @@ pub struct Paired {
     pub since: u64,
     pub viewed: u64,
     pub addresses: Vec<SocketAddr>,
+    pub was: Vec<String>,
 }
 
 impl Default for Paired {
     fn default() -> Self {
-        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, control_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new() }
+        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, control_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new(), was: Vec::new() }
     }
+}
+
+/// The PC paired now that was paired by the certificate `pc` before Glance was installed anew on it (the helper keeps
+/// the certificates it was paired by, see `Paired::was`), where `pc` is no longer paired itself: what showed `pc` (a
+/// panel, a widget, the disk organizer) shows that PC from now, as it did before.
+pub fn now_of(pc: &str) -> Option<String> {
+    let paired = listed();
+    if paired.iter().any(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)) {
+        return None;
+    }
+    paired.iter().find(|paired| paired.was.iter().any(|was| was.eq_ignore_ascii_case(pc))).map(|paired| paired.fingerprint.clone())
 }
 
 /// The PCs paired with this one, as the helper keeps them, in the order they were paired (read where it keeps them,
@@ -536,6 +549,23 @@ mod tests {
         forget_unlisted(&kept);
         assert_eq!((machine("GONE-PC", |_| ()), machine("KEPT-PC", |_| ())), (None, Some(())));
         forget_unlisted(&[]);
+    }
+
+    /// A PC paired again after Glance was installed anew on it (as the helper keeps it: the certificates it was paired
+    /// by before among those it was) is what showed one of those shows now; one still paired, or never paired, has
+    /// none in its place.
+    #[test]
+    fn a_pc_paired_again_is_shown_in_place_of_its_pairing_before() {
+        let _pretending = crate::pretending();
+        let paired: Vec<Paired> = serde_json::from_value(json!([
+            { "fingerprint": "LAB", "alias": "Lab" },
+            { "fingerprint": "STUDY-NOW", "alias": "Study", "was": ["STUDY-FIRST", "STUDY-THEN"] },
+        ]))
+        .unwrap();
+        pretend_paired(Some(paired));
+        assert_eq!((now_of("study-first"), now_of("STUDY-THEN")), (Some("STUDY-NOW".to_string()), Some("STUDY-NOW".to_string())));
+        assert_eq!((now_of("STUDY-NOW"), now_of("LAB"), now_of("ELSEWHERE")), (None, None, None));
+        pretend_paired(None);
     }
 
     /// A PC another panel shows already, shown in one more, is as it was: the helper views it already and says nothing

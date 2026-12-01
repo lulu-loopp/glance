@@ -5769,8 +5769,17 @@ impl<'a> Panel<'a> {
     }
 
     /// The PC shown unpaired since (removed here or by it), or the panel turned to show another part: back on this PC.
+    /// The PC shown paired again after Glance was installed anew on it: shown as it is paired now (see `pcs::now_of`).
     fn follow_pcs(&mut self) {
         let Some(pc) = &self.pc else { return };
+        if self.part == Part::Monitor {
+            if let Some(now) = crate::pcs::now_of(pc) {
+                crate::pcs::show(self.window.hwnd.0 as usize, Some(&now));
+                self.pc = Some(now);
+                self.next_frame = Instant::now();
+                return;
+            }
+        }
         if self.part != Part::Monitor || !crate::pcs::listed().iter().any(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)) {
             self.turn_to(None, false);
         }

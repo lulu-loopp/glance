@@ -3101,11 +3101,12 @@ impl Widgets {
         }
         self.music_ground = look.prefs.music.ground;
         // A PC a widget shows unpaired since (removed here or by it): this PC shown again, as a panel showing it turns
-        // back.
+        // back. Paired again after Glance was installed anew on it: shown as it is paired now (see `pcs::now_of`).
         let paired = crate::pcs::listed();
         for widget in &mut self.list {
-            if widget.there.as_ref().is_some_and(|there| !paired.iter().any(|one| one.fingerprint.eq_ignore_ascii_case(&there.pc))) {
-                widget.show_pc(None);
+            let gone = widget.there.as_ref().map(|there| there.pc.clone()).filter(|pc| !paired.iter().any(|one| one.fingerprint.eq_ignore_ascii_case(pc)));
+            if let Some(pc) = gone {
+                widget.show_pc(crate::pcs::now_of(&pc));
             }
         }
         let playing = crate::ui::view::game_shown(history);

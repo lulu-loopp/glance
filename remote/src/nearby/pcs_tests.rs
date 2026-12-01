@@ -47,6 +47,11 @@ fn study_elsewhere() -> SocketAddr {
 /// A pairing asked of `both`'s receiver by its sender (as a Glance PC called "Study", reached at `STUDY_PORT` and
 /// `study_elsewhere`), on a thread of its own: how it goes, state by state, and what it ends with.
 fn pairing(both: &Both, going: Arc<pair::Going>) -> (mpsc::Receiver<pair::State>, std::thread::JoinHandle<Option<pair::Reached>>) {
+    pairing_as(both, going, None)
+}
+
+/// The same, the sender telling it is the PC `machine` (see `pair::machine`).
+fn pairing_as(both: &Both, going: Arc<pair::Going>, machine: Option<String>) -> (mpsc::Receiver<pair::State>, std::thread::JoinHandle<Option<pair::Reached>>) {
     let (said, states) = mpsc::channel();
     // (The sender's own certificate, read again where `both` made it.)
     let own = tls::Own::in_folder(&both.sender_folder).unwrap();
@@ -55,7 +60,7 @@ fn pairing(both: &Both, going: Arc<pair::Going>) -> (mpsc::Receiver<pair::State>
         let tell = |state: pair::State| {
             let _ = said.send(state);
         };
-        let me = Info { alias: "Study".into(), fingerprint: own.fingerprint.clone(), port: Some(STUDY_PORT), addresses: vec![study_elsewhere()], ..Info::default() };
+        let me = Info { alias: "Study".into(), fingerprint: own.fingerprint.clone(), port: Some(STUDY_PORT), addresses: vec![study_elsewhere()], machine, ..Info::default() };
         pair::pair(&own, &me, &fingerprint, &[at], &going, &tell)
     });
     (states, pairing)
@@ -95,14 +100,51 @@ fn a_pc_is_paired_once_both_confirm_the_same_digits() {
             std::thread::sleep(Duration::from_millis(200));
             both.receiver.pairings.answered(&id, true);
         }
-        let (at, alias) = asking.join().unwrap().expect("paired");
+        let (at, alias, machine) = asking.join().unwrap().expect("paired");
         assert_eq!((at.port(), alias.as_str()), (both.device.port, "Glance PC"));
+        assert_eq!(machine, both.receiver.info.machine);
         let kept = both.kept.lock().unwrap().clone();
         assert_eq!(kept.paired.iter().map(|paired| (paired.fingerprint.clone(), paired.alias.clone(), paired.view_me, paired.files)).collect::<Vec<_>>(), [(both.sender.fingerprint.clone(), "Study".to_string(), true, true)]);
         assert_eq!(kept.paired[0].addresses, [SocketAddr::from(([127, 0, 0, 1], STUDY_PORT)), study_elsewhere()]);
         assert!(kept.trusted.is_empty());
         assert!(!both.heard.events.lock().unwrap().iter().any(|event| matches!(event, Event::PairUnasked { .. })));
     }
+}
+
+/// A PC paired again after Glance was installed anew on it (a certificate of its own anew, the same PC as it tells)
+/// takes its pairing of before's place: listed once, its switches as they were, the certificate it was paired by
+/// kept among those it was (and not told it is removed: nothing holds it). Another PC, or one paired before PCs told
+/// which PC they are, is left as it is.
+#[test]
+fn a_pc_paired_again_after_glance_is_installed_anew_takes_its_pairings_place() {
+    let both = both("pair-again", None, Kept::default());
+    let (study, other) = (pair::machine_of("study"), pair::machine_of("other"));
+    let (old, older, untold, another) = ("A".repeat(64), "B".repeat(64), "C".repeat(64), "D".repeat(64));
+    {
+        let mut kept = both.kept.lock().unwrap();
+        kept.pair(&older, "Study", &[], Some(&study));
+        kept.pair(&old, "Study", &[], Some(&study));
+        kept.paired.iter_mut().find(|paired| paired.fingerprint == old).unwrap().view_me = false;
+        kept.pair(&untold, "Study", &[], None);
+        kept.pair(&another, "Lab", &[], Some(&other));
+    }
+    // (Paired anew with the PC it was paired with before: the older pairing went into the later one.)
+    assert_eq!(both.kept.lock().unwrap().paired_with(&old).unwrap().was, [older.clone()]);
+    let going = Arc::new(pair::Going::default());
+    let (states, asking) = pairing_as(&both, going.clone(), Some(study.clone()));
+    let pair::State::Code { .. } = next_state(&states) else { panic!("no digits") };
+    let (id, from, _) = asked_to_pair(&both.heard).expect("asked");
+    assert_eq!(from.machine.as_deref(), Some(study.as_str()));
+    both.receiver.pairings.answered(&id, true);
+    going.confirm();
+    asking.join().unwrap().expect("paired");
+    let kept = both.kept.lock().unwrap().clone();
+    let listed: Vec<(&str, Option<&str>)> = kept.paired.iter().map(|paired| (paired.fingerprint.as_str(), paired.machine.as_deref())).collect();
+    assert_eq!(listed, [(untold.as_str(), None), (another.as_str(), Some(other.as_str())), (both.sender.fingerprint.as_str(), Some(study.as_str()))]);
+    let again = kept.paired_with(&both.sender.fingerprint).unwrap();
+    assert_eq!(again.was, [older, old]);
+    assert!(!again.view_me);
+    assert!(kept.unpaired.is_empty());
 }
 
 /// Declined on the PC asked, or cancelled by the asker (before or after confirming), nothing is kept on either side,
@@ -175,7 +217,7 @@ fn readings_are_asked_only_by_a_pc_paired_that_may_view() {
     let both = both("pcs-who", None, Kept::default());
     assert_eq!(asked_as(&both, "GET", "/hello", b"", true), (403, json!({ "message": "not paired" })));
     assert_eq!(asked_as(&both, "GET", "/panel", b"", false), (403, json!({ "message": "not paired" })));
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
     both.kept.lock().unwrap().paired[0].view_me = false;
     let (status, hello) = asked_as(&both, "GET", "/hello", b"", true);
     assert_eq!((status, hello["view"].as_bool(), hello["loads"].is_null(), hello["pair"].as_u64()), (200, Some(false), true, Some(1)));
@@ -198,7 +240,7 @@ fn sample(t: u64) -> Value {
 #[test]
 fn a_pc_viewed_answers_from_what_its_glance_tells() {
     let both = both("pcs-mirror", None, Kept::default());
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
     // (No Glance to tell its history: not running.)
     assert_eq!(asked_as(&both, "GET", "/panel", b"", true), (503, json!({ "message": "not running" })));
     // Glance, told it is watched, tells its hardware and history.
@@ -285,8 +327,8 @@ fn a_pc_views_another_and_a_removal_reaches_both() {
     let (a, b) = (both("view-a", None, Kept::default()), both("view-b", None, Kept::default()));
     let b_at = SocketAddr::new(b.device.address, b.device.port);
     let a_at = SocketAddr::new(a.device.address, a.device.port);
-    a.kept.lock().unwrap().pair(&b.receiver.own.fingerprint, "Lab", &[b_at]);
-    b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", &[a_at]);
+    a.kept.lock().unwrap().pair(&b.receiver.own.fingerprint, "Lab", &[b_at], None);
+    b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", &[a_at], None);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let glance = glance_answering(&b, stop.clone());
     let views = pcs::Views::default();
@@ -306,6 +348,8 @@ fn a_pc_views_another_and_a_removal_reaches_both() {
     // Said hello: reached, and may view.
     a.receiver.hello_all();
     assert_eq!(told_that(&a.heard, |event| match event { Event::Hello { pc: of, reached, view, .. } if *of == pc => Some((*reached, *view)), _ => None }), Some((true, true)));
+    // (Paired before it told which PC it is: known so from its hello on, see `Kept::pair`.)
+    assert_eq!(a.kept.lock().unwrap().paired_with(&pc).unwrap().machine, b.receiver.info.machine);
     // Removed on A: B told, and no longer has A; A keeps nothing to tell, and its Glance is told its devices as it
     // removes the PC and again once the removal is told (whether the helper still runs for a PC changed with each:
     // Glance settles it, see `phone::follow_pcs`).
@@ -326,7 +370,7 @@ fn a_viewing_stopped_while_asking_tells_nothing_after() {
     let a = both("stopped-a", None, Kept::default());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let pc = "0011223344556677";
-    a.kept.lock().unwrap().pair(pc, "Gone", &[listener.local_addr().unwrap()]);
+    a.kept.lock().unwrap().pair(pc, "Gone", &[listener.local_addr().unwrap()], None);
     let views = pcs::Views::default();
     views.view(&a.receiver, &[pc.to_string()]);
     let (held, _) = listener.accept().unwrap();
@@ -348,8 +392,8 @@ fn a_removal_not_yet_told_leaves_a_pairing_made_since() {
     let a_at = SocketAddr::new(a.device.address, a.device.port);
     let pc = b.receiver.own.fingerprint.clone();
     a.kept.lock().unwrap().unpaired.push(Unpaired { fingerprint: pc.clone(), addresses: vec![b_at], at: seconds() });
-    a.kept.lock().unwrap().pair(&pc, "Lab", &[b_at]);
-    b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", &[a_at]);
+    a.kept.lock().unwrap().pair(&pc, "Lab", &[b_at], None);
+    b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", &[a_at], None);
     a.receiver.hello_all();
     assert!(a.kept.lock().unwrap().unpaired.is_empty());
     assert_eq!((a.kept.lock().unwrap().paired.len(), b.kept.lock().unwrap().paired.len()), (1, 1));
@@ -359,7 +403,7 @@ fn a_removal_not_yet_told_leaves_a_pairing_made_since() {
 fn a_pairing_kept_on_one_side_alone_goes() {
     let (a, b) = (both("alone-a", None, Kept::default()), both("alone-b", None, Kept::default()));
     let b_at = SocketAddr::new(b.device.address, b.device.port);
-    a.kept.lock().unwrap().pair(&b.receiver.own.fingerprint, "Lab", &[b_at]);
+    a.kept.lock().unwrap().pair(&b.receiver.own.fingerprint, "Lab", &[b_at], None);
     a.receiver.hello_all();
     assert_eq!(a.kept.lock().unwrap().paired.len(), 1, "paired just now: kept");
     a.kept.lock().unwrap().paired[0].since -= 120;
@@ -404,7 +448,7 @@ fn files_are_asked_only_by_a_pc_paired_that_may_view() {
         assert_eq!(asked_as(&both, method, route, body.to_string().as_bytes(), true), (403, json!({ "message": "not paired" })), "{route}");
     }
     assert_eq!(fetching(&both, &folder.join("a.txt")).1.status, 403);
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
     both.kept.lock().unwrap().paired[0].view_me = false;
     for (method, route, body) in &asks {
         assert_eq!(asked_as(&both, method, route, body.to_string().as_bytes(), true), (403, json!({ "message": "not allowed" })), "{route}");
@@ -419,7 +463,7 @@ fn files_are_asked_only_by_a_pc_paired_that_may_view() {
 #[test]
 fn a_search_is_answered_by_glance_without_what_is_not_served() {
     let both = both("pcs-search", None, Kept::default());
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
     let folder = served_folder("search");
     let shown = folder.join("report.docx").to_string_lossy().into_owned();
     let hidden = format!(r"{}\dev.weiyi.glance.remote\config.json", std::env::var("APPDATA").unwrap());
@@ -454,7 +498,7 @@ fn a_search_is_answered_by_glance_without_what_is_not_served() {
 #[test]
 fn a_folder_is_fetched_by_its_listing_then_its_files() {
     let both = both("pcs-fetch", None, Kept::default());
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
     let folder = served_folder("fetch");
     let trip = folder.join("trip");
     std::fs::create_dir_all(trip.join("day 2")).unwrap();
@@ -486,7 +530,7 @@ fn a_folder_is_fetched_by_its_listing_then_its_files() {
 #[test]
 fn a_file_stops_coming_once_its_pc_may_not_view() {
     let both = both("pcs-revoked", None, Kept::default());
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
     let folder = served_folder("revoked");
     let large = folder.join("large.bin");
     std::fs::write(&large, vec![7u8; 24 << 20]).unwrap();
@@ -516,8 +560,8 @@ fn paired_pair(name: &str) -> (Both, Both) {
     let (a, b) = (both(&format!("{name}-a"), None, Kept::default()), both(&format!("{name}-b"), None, Kept::default()));
     let b_at = SocketAddr::new(b.device.address, b.device.port);
     let a_at = SocketAddr::new(a.device.address, a.device.port);
-    a.kept.lock().unwrap().pair(&b.receiver.own.fingerprint, "Lab", &[b_at]);
-    b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", &[a_at]);
+    a.kept.lock().unwrap().pair(&b.receiver.own.fingerprint, "Lab", &[b_at], None);
+    b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", &[a_at], None);
     (a, b)
 }
 
@@ -560,7 +604,7 @@ fn a_search_is_given_up_in_time_and_a_newer_one_replaces_it() {
     let silent = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let silent_at = silent.local_addr().unwrap();
     let pc = "CD".repeat(32);
-    a.kept.lock().unwrap().pair(&pc, "Silent", &[silent_at]);
+    a.kept.lock().unwrap().pair(&pc, "Silent", &[silent_at], None);
     let searches = Arc::new(seek::Searches::default());
     let search = json!({ "typed": "a", "most": 3 });
     searches.search(&a.receiver, 1, std::slice::from_ref(&pc), search.clone());
@@ -700,7 +744,7 @@ fn room_taken_is_let_go_of_as_it_is_written() {
 #[test]
 fn a_look_is_asked_by_where_its_path_really_leads() {
     let both = both("pcs-look-real", None, Kept::default());
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
     let folder = served_folder("look-real");
     std::fs::create_dir_all(folder.join("real")).unwrap();
     std::fs::write(folder.join("real").join("a.txt"), b"a").unwrap();
@@ -726,7 +770,7 @@ fn a_look_is_asked_by_where_its_path_really_leads() {
 #[test]
 fn a_disk_ask_is_answered_by_glance_as_it_was_understood() {
     let both = both("pcs-disk", None, Kept::default());
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
     let answer = json!({ "drives": [], "state": "same", "stamp": "a".repeat(64) });
     *both.heard.reply.lock().unwrap() = Some(Ok(answer.clone()));
     let asked = json!({ "root": "c:\\", "focus": "C:\\Users", "after": [[100, 7]], "filter": { "old": true, "least": 0 }, "light": { "extension": "zip" }, "area": 400000.0, "known": "b".repeat(64) });
@@ -856,7 +900,7 @@ fn what_plays_is_controlled_only_by_a_pc_that_may_view_and_control_it() {
     both.receiver.player.pretend(stub.clone());
     let control = |body: &str| asked_as(&both, "POST", "/control", body.as_bytes(), true);
     assert_eq!(control(r#"{"do":"pause"}"#), (403, json!({ "message": "not paired" })));
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
     for (view, controls) in [(false, true), (true, false), (false, false)] {
         {
             let mut kept = both.kept.lock().unwrap();
@@ -983,7 +1027,7 @@ fn a_control_waiting_its_turn_is_not_done_once_its_pc_may_not_control() {
     let both = both("pcs-control-turn", None, Kept::default());
     let stub = Stub::new(Duration::from_millis(600), Duration::ZERO);
     both.receiver.player.pretend(stub.clone());
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
     let both = Arc::new(both);
     let first = {
         let both = both.clone();
@@ -1058,7 +1102,7 @@ fn a_control_heard_is_not_asked_again_at_another_address() {
 #[test]
 fn a_sound_ask_is_answered_by_glance_and_says_whether_it_may_be_set() {
     let both = both("pcs-sound", None, Kept::default());
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
     let answer = json!({ "outputs": [], "current": null, "apps": [], "read": true, "peaks": {}, "pictures": {} });
     *both.heard.reply.lock().unwrap() = Some(Ok(answer.clone()));
     let ask = |body: &Value| asked_as(&both, "POST", "/sound", body.to_string().as_bytes(), true);
@@ -1084,7 +1128,7 @@ fn a_sound_ask_is_answered_by_glance_and_says_whether_it_may_be_set() {
 #[test]
 fn a_sound_set_is_done_only_where_this_pc_may_control_it() {
     let both = both("pcs-sound-set", None, Kept::default());
-    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[]);
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
     *both.heard.reply.lock().unwrap() = Some(Ok(json!({ "outputs": [], "apps": [], "read": true })));
     let set = |body: &Value| asked_as(&both, "POST", "/sound/set", body.to_string().as_bytes(), true);
     for (right, question) in [
@@ -1163,7 +1207,7 @@ fn an_ask_not_answered_in_time_is_told_late() {
     let (a, _) = paired_pair("seek-sound-late");
     let silent = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let pc = "CD".repeat(32);
-    a.kept.lock().unwrap().pair(&pc, "Silent", &[silent.local_addr().unwrap()]);
+    a.kept.lock().unwrap().pair(&pc, "Silent", &[silent.local_addr().unwrap()], None);
     let asks = Arc::new(seek::Asks::default());
     let asked = Instant::now();
     asks.ask(&a.receiver, seek::Newest::Sound, 1, pc, json!({ "pictured": [] }));

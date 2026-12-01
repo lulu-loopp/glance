@@ -63,6 +63,38 @@ fn hashed(bytes: &[u8]) -> Vec<u8> {
     Sha256::digest(bytes).to_vec()
 }
 
+/// This PC as it stays across Glance installed anew (which makes it a certificate anew): Windows' own number for its
+/// installation (MachineGuid, made as Windows is installed, or a copy of it prepared to be installed elsewhere is),
+/// hashed, so that what it is told carries nothing Windows tells of it to another program. A PC that paired again
+/// with this number is taken for the one paired before (see `Kept::pair`). None where Windows does not tell it.
+pub fn machine() -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
+    let mut text = [0u16; 64];
+    let mut size = (text.len() * 2) as u32;
+    let read = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Microsoft\Cryptography"), w!("MachineGuid"), RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, None, Some(text.as_mut_ptr().cast()), Some(&mut size)) };
+    if read.is_err() {
+        return None;
+    }
+    let guid = String::from_utf16_lossy(&text[..(size as usize / 2).saturating_sub(1)]);
+    let guid = guid.trim().to_ascii_lowercase();
+    (!guid.is_empty()).then(|| machine_of(&guid))
+}
+
+/// What a PC whose Windows installation is numbered `guid` is told as (see `machine`): 32 capital hex digits.
+pub(super) fn machine_of(guid: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"glance-machine-1");
+    hash.update(guid.as_bytes());
+    hex(&hash.finalize()[..16]).to_ascii_uppercase()
+}
+
+/// A machine as another PC told it (see `machine`), where it is one.
+pub fn told_machine(said: Option<&Value>) -> Option<String> {
+    let said = said?.as_str()?;
+    (said.len() == 32 && said.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| said.to_ascii_uppercase())
+}
+
 // ---- This PC asked ----
 
 /// The PC asking to pair with this one: the certificate it presented (its fingerprint), what it calls itself, where
@@ -75,6 +107,9 @@ pub struct Asker {
     pub address: IpAddr,
     #[serde(skip)]
     pub at: Vec<SocketAddr>,
+    /// The PC as it stays across Glance installed anew on it (see `machine`), where it told it.
+    #[serde(skip)]
+    pub machine: Option<String>,
 }
 
 /// A pairing asked of this PC, as it goes: its number, who asks, this PC's nonce, when it began, when its digits
@@ -133,9 +168,11 @@ impl Pairings {
     }
 
     /// `begin`, from the PC that presented the certificate of `fingerprint` (none presented: refused), called `alias`,
-    /// reached at `at`, asking from `address`: held (one at a time, one over given up first), its number and the commitment to this PC's nonce
-    /// answered, with this PC's name (`me`).
-    pub fn begin(&self, fingerprint: Option<&str>, alias: &str, at: Vec<SocketAddr>, address: IpAddr, me: &str, told: &dyn Told) -> Result<Value, Refused> {
+    /// reached at `at`, asking from `address`, the PC `machine` says (where it told it): held (one at a time, one over
+    /// given up first), its number and the commitment to this PC's nonce answered, with this PC's name and machine
+    /// (`me`, see `machine`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin(&self, fingerprint: Option<&str>, alias: &str, at: Vec<SocketAddr>, address: IpAddr, machine: Option<String>, me: &super::Info, told: &dyn Told) -> Result<Value, Refused> {
         let fingerprint = fingerprint.ok_or((403, "no certificate presented"))?;
         let mut asked = self.asked.lock().unwrap();
         if asked.as_ref().is_some_and(Asked::over) {
@@ -144,8 +181,8 @@ impl Pairings {
         if asked.is_some() {
             return Err((409, "busy"));
         }
-        let going = Asked { id: super::random(16), from: Asker { fingerprint: fingerprint.to_ascii_uppercase(), alias: super::shown_name(alias), address, at }, nonce: nonce(), began: Instant::now(), shown: None, allowed: None, confirmed: false };
-        let answer = json!({ "id": going.id, "commit": hex(&hashed(&going.nonce)), "alias": me });
+        let going = Asked { id: super::random(16), from: Asker { fingerprint: fingerprint.to_ascii_uppercase(), alias: super::shown_name(alias), address, at, machine }, nonce: nonce(), began: Instant::now(), shown: None, allowed: None, confirmed: false };
+        let answer = json!({ "id": going.id, "commit": hex(&hashed(&going.nonce)), "alias": me.alias, "machine": me.machine });
         crate::journal::note(format!("nearby: {} ({address}) asks to pair", going.from.alias));
         *asked = Some(going);
         Ok(answer)
@@ -276,8 +313,9 @@ impl Going {
     }
 }
 
-/// The PC paired: where it was reached, and what it calls itself.
-pub type Reached = (SocketAddr, String);
+/// The PC paired: where it was reached, what it calls itself, and the PC it is as it stays across Glance installed
+/// anew on it (see `machine`), where it told it.
+pub type Reached = (SocketAddr, String, Option<String>);
 
 /// Pairs with the PC of `fingerprint` as this PC (`own`, as `me` tells of itself: its name, its port and addresses),
 /// reached at the first of `at` that answers:
@@ -292,7 +330,7 @@ pub fn pair(own: &tls::Own, me: &super::Info, fingerprint: &str, at: &[SocketAdd
         None
     };
     // Begun at the first address that answers.
-    let Some((there, (status, answer))) = at.iter().find_map(|there| ask(*there, "begin", json!({ "alias": me.alias, "port": me.port, "addresses": me.addresses }), STEP).ok().map(|answer| (*there, answer))) else { return failed("not reached") };
+    let Some((there, (status, answer))) = at.iter().find_map(|there| ask(*there, "begin", json!({ "alias": me.alias, "port": me.port, "addresses": me.addresses, "machine": me.machine }), STEP).ok().map(|answer| (*there, answer))) else { return failed("not reached") };
     match status {
         200 => {}
         409 => {
@@ -373,12 +411,22 @@ pub fn pair(own: &tls::Own, me: &super::Info, fingerprint: &str, at: &[SocketAdd
         tell(if going.cancelled() { State::Cancelled } else { State::Declined });
         return None;
     }
-    Some((there, called))
+    Some((there, called, told_machine(begun.get("machine"))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This PC is told as its machine: Windows' machine GUID read, hashed (never the GUID itself), the same each time,
+    /// as another PC takes it (`told_machine`).
+    #[test]
+    fn tells_this_pcs_machine() {
+        let machine = super::machine().expect("Windows keeps a machine GUID");
+        assert_eq!(machine.len(), 32);
+        assert_eq!(super::told_machine(Some(&serde_json::json!(machine))), Some(machine.clone()));
+        assert_eq!(super::machine(), Some(machine));
+    }
 
     /// The digits are six, with leading zeros, the same from the same certificates and nonces, and others where any of
     /// them is another (the asker's and the asked one's not interchangeable).

@@ -89,12 +89,12 @@ Older Glance PCs say nothing and are trusted, not paired.
 The order is Bluetooth's numeric comparison: the PC asked commits to its nonce first.
 
 1. **begin.** A, presenting its own certificate, asks B `POST /api/glance/v1/pair/begin` with `{"alias": A's
-   name, "port": A's nearby port, "addresses": [where else A is reached]}`. B requires a certificate presented and
+   name, "port": A's nearby port, "addresses": [where else A is reached], "machine": A's machine}` (see below). B requires a certificate presented and
    the port (else 400), and knows A by the certificate from then on (A's fingerprint is the one it presented, never
    one it says). Allowed, B keeps A reached where it found A nearby, then where A asked from at that port, then the
    addresses A told: B need never have found A nearby (no multicast across a NAT or between networks). B holds one pairing at a time (another is answered 409 `busy`) and gives it up
    90 s after begin. B draws nB, 32 random bytes, and answers `{"id": random, "commit": hex(SHA-256(nB)), "alias":
-   B's name}`.
+   B's name, "machine": B's machine}`.
 2. **reveal.** A draws nA, 32 random bytes, and asks `POST /pair/reveal` with `{"id", "nonce": hex(nA)}`. B answers
    `{"nonce": hex(nB)}`, computes the code, and tells its Glance `pair_asked` (the notice shows). A checks SHA-256(nB)
    is the commit (else it gives up, telling B `cancel`) and computes the code. The code is
@@ -133,6 +133,18 @@ The helper's configuration keeps, in `nearby.paired`, a list of:
 - `files`: what it sends is taken without asking (as a trusted device's, see `Kept::trusts`), while receiving is on.
 - `viewed`: when it last viewed this PC (seconds), written at most once a minute.
 - `addresses`: where it was last reached, the one that last answered first (as a device added by its address).
+- `machine`: the PC as it stays across Glance installed anew on it, as it told it pairing or in its hellos (none for
+  a PC that never told it): 32 capital hex digits, the first 16 bytes of SHA-256("glance-machine-1" ‖ Windows'
+  MachineGuid in lowercase). Windows' number for its installation is never told as it is, and the machine is never
+  announced, only told to a PC pairing and to those paired.
+- `was`: the certificates the same PC was paired by before (Glance installed anew there makes a certificate anew),
+  the latest last.
+
+A PC that pairs again telling the machine of one paired already, by another certificate, takes that pairing's place
+(on both sides, each keeping the other as it is told): its switches and when it last viewed are kept, its old
+certificate goes into `was`, and nothing is told `forget` (no PC holds that certificate any longer). Glance shows the
+PC paired now wherever it showed one of those it `was` (a panel, a widget, the disk organizer). Without this, a PC
+reinstalled and paired again was listed twice under the same name, the stale one never reached again.
 
 Beside it, `nearby.unpaired` keeps the PCs removed here that are still to be told (fingerprint, addresses, when),
 see `forget`.
@@ -164,7 +176,7 @@ files are taken then).
 | `POST /pair/begin` | any certificate presented | see the pairing protocol |
 | `POST /pair/reveal`, `/pair/confirm`, `/pair/cancel` | the certificate the pairing began with | see the pairing protocol |
 | `POST /pair/forget` | a paired PC | removes the asker |
-| `GET /hello` | a paired PC | `{"alias", "pair": 1, "view": bool, "addresses": [...], "loads": {"cpu", "gpu"}}`: `view` says whether the asker may view this PC, `loads` (only where it may) the latest CPU and GPU load (%) Glance left for phones (`reads::read`), `addresses` where this PC is reached. |
+| `GET /hello` | a paired PC | `{"alias", "pair": 1, "view": bool, "addresses": [...], "loads": {"cpu", "gpu"}, "machine"}`: `machine` this PC as it stays across Glance installed anew (see what is kept), `view` says whether the asker may view this PC, `loads` (only where it may) the latest CPU and GPU load (%) Glance left for phones (`reads::read`), `addresses` where this PC is reached. |
 | `GET /panel` | a paired PC it lets view it | `{"generation", "revision", "next", "now", "info": StaticInfo, "interval_ms", "samples": [Sample]}`: the hardware, the sampling interval, the samples of the longest chart span (300 s), oldest first, the mirror's generation, the cursor to ask `next` from, and this PC's clock (ms since 1970). |
 | `GET /panel/next?generation=G&from=N` | a paired PC it lets view it | `{"next", "now", "revision", "samples": [Sample]}`: the samples from cursor `N` on (`next` of the last answer), waited for up to 2 s (none came: an empty list). Another generation than `G`, or none: 409 `start again` (the viewer asks `panel`). |
 

@@ -62,6 +62,7 @@ pub fn start(name: &str) -> std::io::Result<()> {
         device_type: Some("desktop".into()),
         port: Some(port),
         protocol: Some("https".into()),
+        machine: pair::machine(),
         ..Info::default()
     };
     // (Glance's commands reach what is made after the link: handed over once it is.)
@@ -225,9 +226,9 @@ impl Running {
                 std::thread::spawn(move || {
                     let receiver = &running.receiver;
                     let tell = |state: pair::State| running.told.tell(Event::Pairing { job, state });
-                    if let Some((there, alias)) = pair::pair(&receiver.own, &receiver.me(), &fingerprint, &receiver.reached_at(&fingerprint), &going, &tell) {
+                    if let Some((there, alias, machine)) = pair::pair(&receiver.own, &receiver.me(), &fingerprint, &receiver.reached_at(&fingerprint), &going, &tell) {
                         let alias = super::shown_name(&alias);
-                        let _ = Config::change(|config| config.nearby.pair(&fingerprint, &alias, &[there]));
+                        let _ = Config::change(|config| config.nearby.pair(&fingerprint, &alias, &[there], machine.as_deref()));
                         crate::journal::note(format!("nearby: paired with {alias} ({there})"));
                         receiver.tell_devices();
                         tell(pair::State::Paired);
@@ -660,7 +661,7 @@ mod tests {
             added: vec![Added { fingerprint: "AB".into(), addresses: vec![at("10.0.0.1:53320"), at("10.0.0.2:53320")], ..Added::default() }, Added { fingerprint: "EF".into(), ..Added::default() }],
             ..Kept::default()
         };
-        kept.pair("AB", "Desk", &[at("10.0.0.2:53320")]);
+        kept.pair("AB", "Desk", &[at("10.0.0.2:53320")], None);
         assert_eq!(kept.trusted.iter().map(|trusted| trusted.fingerprint.as_str()).collect::<Vec<_>>(), ["CD"]);
         assert_eq!(kept.added.iter().map(|added| added.fingerprint.as_str()).collect::<Vec<_>>(), ["EF"]);
         assert_eq!(kept.paired.len(), 1);

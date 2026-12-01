@@ -610,7 +610,7 @@ impl Receiver {
                 let port = body.get("port").and_then(Value::as_u64).and_then(|port| u16::try_from(port).ok()).filter(|port| *port != 0).ok_or((400, "not understood"))?;
                 let elsewhere: Vec<SocketAddr> = body.get("addresses").and_then(|addresses| serde_json::from_value(addresses.clone()).ok()).unwrap_or_default();
                 let at = std::iter::once(SocketAddr::new(from, port)).chain(elsewhere).collect();
-                self.pairings.begin(verified, said(&body, "alias"), at, from, &self.me().alias, told).map(|answer| Some((200, answer.to_string())))
+                self.pairings.begin(verified, said(&body, "alias"), at, from, pair::told_machine(body.get("machine")), &self.me(), told).map(|answer| Some((200, answer.to_string())))
             }
             ("POST", "/pair/reveal") => {
                 let body = json()?;
@@ -623,7 +623,7 @@ impl Receiver {
                     // tell where it is since.)
                     let found = self.devices_now().into_iter().find(|device| device.fingerprint.eq_ignore_ascii_case(&asker.fingerprint)).map(|device| SocketAddr::new(device.address, device.port));
                     let at: Vec<SocketAddr> = found.into_iter().chain(asker.at.iter().copied()).collect();
-                    (self.keep)(&|kept| kept.pair(&asker.fingerprint, &asker.alias, &at));
+                    (self.keep)(&|kept| kept.pair(&asker.fingerprint, &asker.alias, &at, asker.machine.as_deref()));
                     crate::journal::note(format!("nearby: paired with {} ({})", asker.alias, asker.address));
                     self.tell_devices();
                 }
@@ -653,7 +653,7 @@ impl Receiver {
             }
             ("GET", "/hello") => {
                 let loads = paired.view_me.then(crate::reads::read).flatten().map(|figures| json!({ "cpu": figures.pointer("/cpu/load"), "gpu": figures.pointer("/gpu/load") }));
-                Ok(Some((200, json!({ "alias": self.me().alias, "pair": pair::VERSION, "view": paired.view_me, "addresses": self.me().addresses, "loads": loads }).to_string())))
+                Ok(Some((200, json!({ "alias": self.me().alias, "pair": pair::VERSION, "view": paired.view_me, "addresses": self.me().addresses, "loads": loads, "machine": self.me().machine }).to_string())))
             }
             ("GET", "/panel") => {
                 if !paired.view_me {
@@ -851,7 +851,7 @@ impl Receiver {
     }
 
     /// The paired PC of `fingerprint` reached at `at`, telling of `others`, called `alias`: kept so (where it changed).
-    fn answered_at(&self, fingerprint: &str, at: SocketAddr, others: &[SocketAddr], alias: Option<&str>) {
+    fn answered_at(&self, fingerprint: &str, at: SocketAddr, others: &[SocketAddr], alias: Option<&str>, machine: Option<String>) {
         let alias = alias.map(super::shown_name);
         let changed = AtomicBool::new(false);
         (self.keep)(&|kept| {
@@ -859,6 +859,12 @@ impl Receiver {
             let mut moved = paired.reached_at(at, others);
             if let Some(alias) = alias.as_ref().filter(|alias| **alias != paired.alias) {
                 paired.alias = alias.clone();
+                moved = true;
+            }
+            // (Paired before PCs told it, it is known so as it answers: paired again after Glance is installed anew
+            // there, it is taken for the same PC.)
+            if machine.is_some() && machine != paired.machine {
+                paired.machine = machine.clone();
                 moved = true;
             }
             if moved {
@@ -922,7 +928,7 @@ impl Receiver {
                 Some((at, (200, body))) => {
                     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
                     let others: Vec<SocketAddr> = body.get("addresses").and_then(|addresses| serde_json::from_value(addresses.clone()).ok()).unwrap_or_default();
-                    self.answered_at(&paired.fingerprint, at, &others, body.get("alias").and_then(Value::as_str));
+                    self.answered_at(&paired.fingerprint, at, &others, body.get("alias").and_then(Value::as_str), pair::told_machine(body.get("machine")));
                     (true, body.get("view").and_then(Value::as_bool).unwrap_or(false), body.get("loads").cloned().filter(|loads| !loads.is_null()))
                 }
                 Some((_, (403, body))) if said(&serde_json::from_slice(&body).unwrap_or_default(), "message") == "not paired" => {
@@ -1148,7 +1154,7 @@ fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
             continue;
         }
         reached_once = true;
-        receiver.answered_at(pc, at, &[], None);
+        receiver.answered_at(pc, at, &[], None, None);
         // How far its clock is behind this one's, as it answered (half the way there and back).
         let came = now_ms();
         let offset = |answer: &Value| answer.get("now").and_then(Value::as_u64).map_or(0, |now| (began + came) as i64 / 2 - now as i64);

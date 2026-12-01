@@ -1489,11 +1489,13 @@ impl Organizer {
             self.went = None;
             self.next_frame = now;
         }
-        // The paired PC shown removed, or no longer letting this PC view it: this PC shown.
+        // The paired PC shown removed, or no longer letting this PC view it: this PC shown. Paired again after Glance
+        // was installed anew on it: shown as it is paired now (see `pcs::now_of`).
         if self.pc.is_some() && now >= self.pcs_at + DRIVES_EVERY {
             self.pcs_at = now;
             if !viewable().iter().any(|(pc, _)| Some(pc) == self.pc.as_ref()) {
-                self.pick_pc(None);
+                let now_of = self.pc.as_deref().and_then(crate::pcs::now_of).filter(|now| viewable().iter().any(|(pc, _)| pc == now));
+                self.pick_pc(now_of);
             }
         }
         // The fetch told in the foot, as it goes (its end told a while).

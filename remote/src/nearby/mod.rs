@@ -89,6 +89,10 @@ pub struct Info {
     /// The version of pairing it speaks (see `pair`), as a Glance PC says beside the rest: none, it cannot be paired.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pair: Option<u32>,
+    /// This PC as it stays across Glance installed anew (see `pair::machine`), told only to a PC pairing with it and
+    /// to those paired, never announced.
+    #[serde(skip)]
+    pub machine: Option<String>,
 }
 
 /// A device known on the network: what it said of itself, where it was, when it was last heard.
@@ -334,11 +338,18 @@ pub struct Paired {
     pub since: u64,
     pub viewed: u64,
     pub addresses: Vec<SocketAddr>,
+    /// The PC as it stays across Glance installed anew on it (see `pair::machine`), where it told it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// The certificates the same PC was paired by before Glance was installed anew on it, the latest last: what
+    /// showed one of them (a widget, a panel) shows this one now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub was: Vec<String>,
 }
 
 impl Default for Paired {
     fn default() -> Self {
-        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, control_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new() }
+        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, control_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new(), machine: None, was: Vec::new() }
     }
 }
 
@@ -431,16 +442,40 @@ impl Kept {
     }
 
     /// The PC of `fingerprint`, called `alias`, reached at `at` (the first where it answered, the others where it is
-    /// told to be), paired from now on: trusted no longer
-    /// (being paired holds that), paired before, its switches and when it last viewed this PC kept.
-    pub fn pair(&mut self, fingerprint: &str, alias: &str, at: &[SocketAddr]) {
+    /// told to be), the same PC as it stays across Glance installed anew on it as `machine` says (where it told it),
+    /// paired from now on: trusted no longer (being paired holds that), paired before, its switches and when it last
+    /// viewed this PC kept. Paired before by another certificate as the same PC (Glance installed anew there), that
+    /// pairing is this one now: its switches kept, and the certificate it was paired by kept among those it `was`.
+    pub fn pair(&mut self, fingerprint: &str, alias: &str, at: &[SocketAddr], machine: Option<&str>) {
         self.trusted.retain(|trusted| !trusted.fingerprint.eq_ignore_ascii_case(fingerprint));
         // (Removed before and not yet told so: told now, the removal would undo this pairing on the other PC.)
         self.unpaired.retain(|unpaired| !unpaired.fingerprint.eq_ignore_ascii_case(fingerprint));
         let was = self.paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint)).map(|at| self.paired.remove(at));
+        // (Its pairings of before by the certificates it no longer has, the latest last. None of them is told it is
+        // removed: no PC holds those certificates any longer.)
+        let mut before = Vec::new();
+        if let Some(machine) = machine {
+            let mut index = 0;
+            while index < self.paired.len() {
+                if self.paired[index].machine.as_deref() == Some(machine) {
+                    before.push(self.paired.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        let latest = before.iter().max_by_key(|before| before.since).cloned();
+        let mut certificates: Vec<String> = Vec::new();
+        let known = was.iter().chain(&before).flat_map(|paired| paired.was.iter()).chain(before.iter().map(|before| &before.fingerprint));
+        for certificate in known {
+            if !certificate.eq_ignore_ascii_case(fingerprint) && !certificates.iter().any(|kept| kept.eq_ignore_ascii_case(certificate)) {
+                certificates.push(certificate.to_ascii_uppercase());
+            }
+        }
         // (Added by its address, it is kept paired with them, its addresses known.)
         let added = self.added.iter().position(|added| added.fingerprint.eq_ignore_ascii_case(fingerprint)).map(|at| self.added.remove(at));
-        let mut paired = Paired { fingerprint: fingerprint.to_ascii_uppercase(), alias: alias.to_string(), since: seconds(), ..was.unwrap_or_default() };
+        let kept = was.or(latest).unwrap_or_default();
+        let mut paired = Paired { fingerprint: fingerprint.to_ascii_uppercase(), alias: alias.to_string(), since: seconds(), machine: machine.map(str::to_string).or(kept.machine.clone()), was: certificates, ..kept };
         if let Some(added) = added.filter(|added| !added.addresses.is_empty()) {
             paired.reached_at(added.addresses[0], &added.addresses[1..]);
         }

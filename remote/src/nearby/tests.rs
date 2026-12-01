@@ -83,7 +83,7 @@ fn thinking_on(name: &str, answer: Option<Answer>, thinks: Duration, kept: Kept,
     let kept = Arc::new(Mutex::new(kept));
     let (reading, keeping) = (kept.clone(), kept.clone());
     let port = listener.local_addr().unwrap().port();
-    let info = Info { alias: "Glance PC".into(), device_model: Some("Windows".into()), device_type: Some("desktop".into()), port: Some(port), protocol: Some("https".into()), ..Info::default() };
+    let info = Info { alias: "Glance PC".into(), device_model: Some("Windows".into()), device_type: Some("desktop".into()), port: Some(port), protocol: Some("https".into()), machine: Some(super::pair::machine_of(name)), ..Info::default() };
     let told: Arc<dyn Told> = heard.clone();
     let receiver = Arc::new(Receiver::new(tls::Own::in_folder(&dir.join("receiver")).unwrap(), info, dir.join("inbox"), told, move || reading.lock().unwrap().clone(), move |change| change(&mut keeping.lock().unwrap())).unwrap());
     let serving = receiver.clone();
