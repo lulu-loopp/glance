@@ -147,6 +147,7 @@ mod nearby;
 #[cfg(windows)]
 mod pcs;
 
+mod calendar;
 mod lunar;
 mod notes;
 mod todo;

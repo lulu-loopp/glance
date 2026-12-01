@@ -1,0 +1,128 @@
+# Glance calendar: architecture
+
+How the calendar is built: its records, sync, writes, files, accounts, projection, reminders and holidays.
+
+## A. Records and occurrences
+
+- **Authoritative records** (what a source holds, kept whole): `Series` (a recurring master: rule set RRULE/RDATE/EXDATE,
+  its own start in its own representation, exceptions keyed by original slot, cancelled slots) and `Single` (a
+  non-recurring event). Each with the provider's ids and version (etag / changeKey), and the provider fields Glance must
+  carry on a write it did not make (full body, conference data, attendees) kept raw, never shown truncated, never
+  written back except as provider-specific field patches.
+- **Times as written**: `Start/End = Date(Day) | Zoned(wall, ZoneRef) | Floating(wall) | Utc(instant)`. `ZoneRef` is
+  (source, TZID): a VTIMEZONE is scoped to the file that defines it. Instants are derived, never the record.
+- **Occurrences** are materialised from records for a range, with a stable `OccurrenceKey = (record key, original
+  slot)` (original start as written, never the current start). Half-open ranges throughout: all-day `[first, end)`
+  as ICS and Google write it; timed `[start, end)`. A timed event belongs to a local day when
+  `start < next local midnight && end > local midnight` (zone-aware midnights), so one ending at 00:00 is not on the
+  next day.
+- **Recurrence**: RFC 5545 in full: every FREQ and BY part; DTSTART counts first; generated instances that are invalid
+  dates or nonexistent local times are skipped and not counted (3.3.10); DTSTART/RDATE/explicit times in a gap use the
+  offset before it (3.3.5); RECURRENCE-ID matched by original slot, RANGE=THISANDFUTURE applied; EXDATE/cancelled
+  overrides removed. Unknown rule parts make the series "unsupported" (shown as one event at DTSTART with a marked
+  reason), never silently reinterpreted. Work is bounded: candidates examined per series and per refresh; a
+  truncated expansion marks its coverage incomplete.
+- **Zones**: VTIMEZONE in the same file first; else Windows ICU (`icuin.dll`, present since Windows 10 1703, delay-loaded
+  and guarded; IANA names, Windows names mapped by `ucal_getTimeZoneIDForWindowsID`); a zone that cannot be resolved
+  makes its events "zone unknown": listed with a red dot and the reason, not placed at a guessed time. This PC's
+  zone from Windows (`GetDynamicTimeZoneInformation` + `SystemTimeToTzSpecificLocalTimeEx`). A change of the PC's zone
+  re-materialises (floating events follow it).
+
+## B. Sync
+
+- **Scopes**: each calendar has one *rolling scope* `[today − 60 d, today + 400 d)` with a cursor (Google syncToken
+  with no time filters on incremental calls; Graph deltaLink kept verbatim). When the window has moved more than 30 days,
+  or the cursor expires (Google 410, Graph 410 / syncStateNotFound), the scope is rebuilt by a full snapshot; the old
+  snapshot stays shown, marked stale, until the new one is complete. Months outside the scope that the user browses are
+  *snapshot fetches* (no cursor), cached with their fetch time, evicted LRU, refreshed when viewed after 30 min.
+  Membership: an occurrence is in the union of scopes; removal only within the scope that reported it.
+- **Rounds are staged**: all pages of a round applied to a staging copy, then data and final cursor published together
+  and written to the cache atomically. Tombstones are their own message (Google `status: cancelled` with only ids,
+  Graph `@removed`), applied idempotently; cancelled exception slots kept on their series.
+- **Subscriptions**: 200 with a complete parse replaces that subscription's snapshot; 304 keeps it; a failed or
+  truncated parse keeps the last good snapshot and marks it stale with the reason.
+- **Graph**: `Prefer: IdType="ImmutableId"` on every call; calendarView delta per calendar, verified for primary and
+  secondary calendars on personal and work accounts before release; where a calendar does not support it, paged
+  calendarView snapshots on the timer.
+- **Identity**: an internal account UUID bound to Google `iss+sub` / Microsoft `tid+oid` (from the validated ID token);
+  email/UPN only labels.
+
+## C. Writes
+
+- **Edit sessions**: the picker and edit card change a preview overlay; the picker commits once when it closes
+  (Enter / click away), Esc discards; title and place commit on blur or after 1 s idle. One commit = one operation.
+- **Outbox** (durable, `calendar-outbox.json` in local_dir, separate from the cache): operation id, logical event key,
+  base version, field-level patch, state `pending | sent-unknown | done | conflict | failed`. Per event, operations run
+  in order; pending patches overlay confirmed data in every view. Creates use a client-made id (Google `id`, Graph
+  `transactionId`) so a retry after a lost response is not a duplicate. 412: re-read, three-way compare, fields changed
+  on both sides marked as a conflict on the edit card; never a silent overwrite.
+- **Delete with undo**: hidden at once, the remote delete sent when the 5 s undo ends (or at quit/restart from the
+  outbox); undo cancels it. Deleting a meeting one organises says it sends cancellations.
+- **Moving between calendars** only where the provider moves: Google `events.move` within one account; local ↔ local.
+  Elsewhere the calendar chip on the edit card lists only allowed destinations; no copy-then-delete across providers.
+- **Capabilities per event**: edit time/title/place, delete, move, provider colour, local colour, from the provider's
+  rights (Google accessRole, event type; Graph canEdit, isOrganizer) intersected with the owner's rule (meetings by
+  others: colour only).
+- **Colour**: Google `colorId` (provider); local calendar in its file; Outlook and meetings by others where the provider
+  cannot keep it: a *local colour overlay* kept by Glance (no MailboxSettings permission asked).
+- **Notifications to attendees**: Google `sendUpdates=all` for events with attendees (as Google's own UI does when the
+  organiser saves); Graph sends them itself.
+- **Recurring edits**: 仅此日程 / 此日程及以后 / 所有日程 chooser (to be designed in the mockup); "this and following"
+  as Google does it (end the series, start a new one), recoverable in the outbox as two linked operations.
+
+## D. Local calendar file
+
+`本机日历.ics` in config_dir (roaming, the user's own data like 待办.md). The whole document is kept; unknown properties
+and components of untouched events are written back as read. Before replacing, the file's stamp is compared with the
+one read; a mismatch keeps Glance's version beside it as a conflict copy (as notes and to-dos do). Recurrences and
+exceptions written in RFC 5545 form.
+
+## E. Accounts, tokens, transport
+
+- OAuth: listener bound on 127.0.0.1 before the browser opens; random state + PKCE per attempt; exact callback path;
+  bounded request size and read timeout; wrong or stale requests answered and ignored while waiting; 5 min deadline;
+  a cancel. Microsoft: public client, redirect `http://localhost` registered (any port matches for localhost).
+- Google in Testing status: refresh tokens expire after 7 days; release needs production status + verification
+  (privacy page, domain, scope justification, demo video). Granted scopes checked at sign-in.
+- Refresh tokens and secret subscription URLs: DPAPI (current user) in local_dir, never roaming; refreshes serialised,
+  a replaced refresh token stored atomically; revoked/interaction-required shown as 需要重新登录, not retried in a loop.
+  Disconnect: bump the account generation (late results dropped), cancel its work, purge token, cache, outbox, overlays,
+  reminder state, withdraw its toasts; Google revoke, Microsoft local sign-out.
+- Logs and diagnostics never hold URLs with queries, event text, codes, tokens or response bodies.
+- Transport: a `net` module over WinHTTP: method, headers, body, response status + headers (ETag, Last-Modified,
+  Retry-After, Location) + bytes, typed errors, per-call size limit and deadline, redirects followed only to the same
+  origin for authenticated calls, continuation links checked against the provider's origin, backoff with jitter. Work
+  per account on its own task so a slow subscription or a waiting sign-in blocks nothing else.
+
+## F. Store, projection, wake-up
+
+- `calendar::start()` loads the cache and local file before anything shows; publishes an immutable `Snapshot` (Arc)
+  under a short lock; consumers read the latest Arc. Expansion and parsing never under the lock.
+- A pure projection `calendar::project(&Snapshot, &to-dos, zone, range, now)` gives per-day slices (events and dated
+  to-dos, multi-day labels), dots, next-up/after, ongoing/soon/past, completeness and staleness per source, errors.
+  The lane, picker dots, widgets and reminders all use it.
+- Change path: a dedicated panel message (as LYRIC has) that marks the panel and widgets for redraw; plus a timer for
+  time-driven states (join button windows, countdowns, midnight, zone change, resume).
+- Settings (config): accounts list (UUID, provider, label), per-calendar shown/colour/name overrides, default calendar
+  key (with the rule: account's primary, else local; when the chosen one goes away, back to that rule), lunar, holidays,
+  dated to-dos in calendar, week start, reminder lead and all-day time, whether all-day events remind.
+
+## G. Reminders
+
+A typed source (`Todo(key) | Event(OccurrenceKey)`), UTC trigger instants for timed events, local date rules for to-dos
+and all-day events; delivery state keyed by identity + trigger, not by text. Sources report not-loaded / available /
+unavailable; an unavailable source is not cancellation. Declined meetings and hidden calendars are not reminded.
+Calendar toasts: 加入会议 (meetings), 稍后提醒, open. Missed meeting reminders after the meeting ended are dropped.
+Provider-side reminders are not used (Glance's own lead time).
+
+## H. Holidays
+
+`holidays.json` from glancepc.com: `{ revision, years: { "2027": { status: "published" | "unknown", off: [...],
+work: [...], names: {...} } } }`, signed with the update key under its own message domain ("Glance holidays" +
+revision), revision never goes back, verified cache kept on failure, fetched on its own schedule (daily) as well as with
+update checks. The build embeds every year published at build time; a year not covered is "unknown", shown without tags.
+
+## I. Rest of the suite
+
+The agent interface gets its own calendar permission (off by default, chosen calendars, field policy) when it is
+added; the phone/web remotes get no calendar data (their schemas say what they carry). Not in this branch.
