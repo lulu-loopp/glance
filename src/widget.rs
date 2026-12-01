@@ -226,7 +226,7 @@ pub(crate) fn laid_out(scene: &view::Scene, theme: &Theme, lanes: crate::setting
     let zoom = choice.scale;
     let wanted = match sized_to {
         Some(room) => (room.0 / zoom, room.1 / zoom),
-        None => made_size(choice, (designed.width(), designed.height()), forms::shows(scene).count(), theme.radius),
+        None => made_size(choice, (designed.width(), designed.height()), forms::shows(scene), theme.radius),
     };
     let size = (wanted.0 * zoom, wanted.1 * zoom);
     let floor = (shape_least.0 * zoom, shape_least.1 * zoom);
@@ -250,12 +250,12 @@ pub(crate) fn laid_out(scene: &view::Scene, theme: &Theme, lanes: crate::setting
 
 /// How large a widget of the workbench's lanes or the AI component's is made, as `choice` has it (DIPs): all of its lanes
 /// as designed (`designed`, laid out in its columns) with what it was made larger or smaller by; or, torn off a panel
-/// that showed a form of its own (the AI component's dock), as large as that form showed there for `count` readings, in
+/// that showed a form of its own (the AI component's dock), as large as that form showed there for what it `shows`, in
 /// a skin whose corners are `radius` round, as the panel drew it. (Laid out from all of its lanes, the dock torn off came
 /// off as large a plate as the panel shows all of the component in, not the dock's strip.)
-fn made_size(choice: Choice, designed: (f32, f32), count: usize, radius: f32) -> (f32, f32) {
+fn made_size(choice: Choice, designed: (f32, f32), shows: forms::Shows, radius: f32) -> (f32, f32) {
     match choice.form {
-        Form::Small(small) => small.size_within(count, radius),
+        Form::Small(small) => small.size_within(shows, radius),
         Form::Lanes { .. } => (designed.0 + choice.extra.0, designed.1 + choice.extra.1),
     }
 }
@@ -6660,12 +6660,12 @@ mod tests {
         for (across, shape) in [(true, view::Shape::Across), (false, view::Shape::Down)] {
             let dock = Small::Dock { across, today: true };
             let choice = Choice { form: Form::Small(dock), scale: 1.0, extra: (0.0, 0.0) };
-            let made = made_size(choice, designed, 3, theme.radius);
-            assert_eq!(made, dock.size_within(3, theme.radius), "{dock:?}");
+            let made = made_size(choice, designed, forms::Shows::Ai(3, true), theme.radius);
+            assert_eq!(made, dock.size_within(forms::Shows::Ai(3, true), theme.radius), "{dock:?}");
             assert_eq!(view::Shape::of(made), shape, "{dock:?} {made:?}");
         }
         let lanes = Choice { form: Form::Lanes { detail: view::Detail::Full, columns: 1 }, scale: 1.0, extra: (20.0, -100.0) };
-        assert_eq!(made_size(lanes, designed, 3, theme.radius), (view::COLUMN_WIDTH + 20.0, 520.0));
+        assert_eq!(made_size(lanes, designed, forms::Shows::Ai(3, true), theme.radius), (view::COLUMN_WIDTH + 20.0, 520.0));
     }
 
     /// A note pulled off the panel is its card while the pointer is over the panel, and a note off it (none to be had:

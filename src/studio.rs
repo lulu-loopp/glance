@@ -1027,7 +1027,7 @@ fn film(gfx: &Gfx, script: &Script, shot: &Shot, info: &StaticInfo, desktop: &cr
             None => {
                 let heights = view::heights(scene);
                 let lanes: Vec<(&str, arrange::Heights)> = heights.iter().map(|(id, heights)| (id.as_str(), *heights)).collect();
-                held.insert(arrange::Opening::new(theme, edge, &lanes, view::wide(scene), forms::Shows::Readings(0), (sw, sh), None, shot.size, arrange::Want::Itself, scene.seen.clone()))
+                held.insert(arrange::Opening::new(theme, edge, &lanes, view::wide(scene), forms::Shows::Readings(forms::Tally::of(0)), (sw, sh), None, shot.size, arrange::Want::Itself, scene.seen.clone()))
             }
         };
         let (layout, zoom) = (opening.layout.clone(), opening.zoom);

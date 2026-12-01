@@ -276,7 +276,7 @@ impl Ladder {
         // (The AI component's sources, as its dock.)
         for small in Small::ladder(shows) {
             // (With room for the PC a widget shows named in it, where it names one: see `Small::named_room`.)
-            let ((w, h), (across, down)) = (small.size_within(shows.count(), theme.radius), small.named_room(theme.named));
+            let ((w, h), (across, down)) = (small.size_within(shows, theme.radius), small.named_room(theme.named));
             rungs.push(Rung { form: Form::Small(small), size: (w + across, h + down), stretch: small.stretch(), floor: small.floor() });
         }
         Ladder { rungs }
@@ -540,6 +540,7 @@ impl Opening {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::forms::Tally;
     use crate::ui::theme::Skin;
 
     #[test]
@@ -652,13 +653,13 @@ mod tests {
     #[test]
     fn a_large_room_shows_all_of_each_lane_and_a_small_one_rings() {
         let theme = Theme::new(Skin::Paper, false);
-        let ladder = Ladder::new(&theme, &lanes(), 0.0, Shows::Readings(6));
-        let three = Ladder::new(&theme, &lanes(), 0.0, Shows::Readings(6)).drawn(Choice { form: Form::Lanes { detail: Detail::Full, columns: 3 }, scale: 1.0, extra: (0.0, 0.0) });
+        let ladder = Ladder::new(&theme, &lanes(), 0.0, Shows::Readings(Tally::of(6)));
+        let three = Ladder::new(&theme, &lanes(), 0.0, Shows::Readings(Tally::of(6))).drawn(Choice { form: Form::Lanes { detail: Detail::Full, columns: 3 }, scale: 1.0, extra: (0.0, 0.0) });
         assert_eq!(ladder.choose(three, None).form, Form::Lanes { detail: Detail::Full, columns: 3 });
         assert_eq!(ladder.choose((130.0, 40.0), None).form, Form::Small(Small::Micro));
         assert_eq!(ladder.choose((90.0, 320.0), None).form, Form::Small(Small::Rail));
         // With no readings to show small (the workbench's lanes), sized down, still its lanes, at their least.
-        let none = Ladder::new(&theme, &lanes(), 0.0, Shows::Readings(0));
+        let none = Ladder::new(&theme, &lanes(), 0.0, Shows::Readings(Tally::of(0)));
         assert!(matches!(none.choose((130.0, 40.0), None).form, Form::Lanes { .. }));
         assert!(matches!(ladder.choose((700.0, 36.0), None).form, Form::Small(Small::Strip { .. })));
     }
@@ -666,7 +667,7 @@ mod tests {
     #[test]
     fn between_its_forms_a_panel_grows_with_its_room() {
         let theme = Theme::new(Skin::Paper, false);
-        let ladder = Ladder::new(&theme, &lanes(), 0.0, Shows::Readings(6));
+        let ladder = Ladder::new(&theme, &lanes(), 0.0, Shows::Readings(Tally::of(6)));
         // Within one form, a little more room is a little larger, stretched
         // and scaled: never a jump.
         let a = ladder.choose((480.0, 230.0), None);
@@ -692,11 +693,11 @@ mod tests {
         let theme = Theme::new(Skin::Paper, false);
         let lanes = [("devices", [127.0, 127.0, 199.0]), ("cpu", [300.0, 150.0, 300.0])];
         let made = Choice { form: Form::Lanes { detail: Detail::Full, columns: 1 }, scale: 1.0, extra: (0.0, 72.0) };
-        let opening = Opening::new(&theme, Edge::Right, &lanes, 0.0, Shows::Readings(6), (3000.0, 2000.0), None, 1.0, Want::Kept(made), Seen::default());
+        let opening = Opening::new(&theme, Edge::Right, &lanes, 0.0, Shows::Readings(Tally::of(6)), (3000.0, 2000.0), None, 1.0, Want::Kept(made), Seen::default());
         let boxes = opening.layout.lanes();
         assert!((boxes[0].h - 199.0).abs() < 0.5 && (boxes[1].h - 300.0).abs() < 0.5, "{boxes:?}");
         // Stretched further: the devices' as far as they tell, the rest shared as before.
-        let more = Opening::new(&theme, Edge::Right, &lanes, 0.0, Shows::Readings(6), (3000.0, 2000.0), None, 1.0, Want::Kept(Choice { extra: (0.0, 60.0), ..made }), Seen::default());
+        let more = Opening::new(&theme, Edge::Right, &lanes, 0.0, Shows::Readings(Tally::of(6)), (3000.0, 2000.0), None, 1.0, Want::Kept(Choice { extra: (0.0, 60.0), ..made }), Seen::default());
         let boxes = more.layout.lanes();
         assert!((boxes[0].h - 187.0).abs() < 0.5 && (boxes[1].h - 300.0).abs() < 0.5, "{boxes:?}");
     }
@@ -707,8 +708,8 @@ mod tests {
     fn a_kept_stretch_comes_back_with_what_it_was_for() {
         let theme = Theme::new(Skin::Paper, false);
         let made = Choice { form: Form::Lanes { detail: Detail::Full, columns: 1 }, scale: 1.0, extra: (0.0, 122.0) };
-        let four = Ladder::new(&theme, &[[147.0, 147.0, 269.0]], 0.0, Shows::Readings(6));
-        let three = Ladder::new(&theme, &[[127.0, 127.0, 199.0]], 0.0, Shows::Readings(6));
+        let four = Ladder::new(&theme, &[[147.0, 147.0, 269.0]], 0.0, Shows::Readings(Tally::of(6)));
+        let three = Ladder::new(&theme, &[[127.0, 127.0, 199.0]], 0.0, Shows::Readings(Tally::of(6)));
         assert_eq!(four.keep(made).extra.1, 122.0);
         assert_eq!(three.keep(made).extra.1, 72.0);
         assert_eq!(four.keep(made).extra.1, 122.0);
@@ -723,14 +724,14 @@ mod tests {
         let full = |ladder: &Ladder, columns| ladder.rung(Form::Lanes { detail: Detail::Full, columns }).unwrap().stretch.1;
         let compact = |ladder: &Ladder| ladder.rung(Form::Lanes { detail: Detail::Compact, columns: 1 }).unwrap().stretch.1;
         // Telling no more: as before.
-        let ladder = Ladder::new(&theme, &[[300.0, 150.0, 300.0]], 0.0, Shows::Readings(6));
+        let ladder = Ladder::new(&theme, &[[300.0, 150.0, 300.0]], 0.0, Shows::Readings(Tally::of(6)));
         assert_eq!(full(&ladder, 1), 60.0);
         // The owner's devices widget: three devices' rings in 127, named in 199.
-        let ladder = Ladder::new(&theme, &[[127.0, 127.0, 199.0]], 0.0, Shows::Readings(6));
+        let ladder = Ladder::new(&theme, &[[127.0, 127.0, 199.0]], 0.0, Shows::Readings(Tally::of(6)));
         assert_eq!(full(&ladder, 1), 72.0);
         assert_eq!(compact(&ladder), 60.0);
         // In two columns, each column's lanes together: the devices' with another under it, the other column by itself.
-        let ladder = Ladder::new(&theme, &[[127.0, 127.0, 227.0], [300.0, 150.0, 300.0], [200.0, 100.0, 200.0]], 0.0, Shows::Readings(6));
+        let ladder = Ladder::new(&theme, &[[127.0, 127.0, 227.0], [300.0, 150.0, 300.0], [200.0, 100.0, 200.0]], 0.0, Shows::Readings(Tally::of(6)));
         let layout = Layout::with_columns(vec![127.0, 300.0, 200.0], 2, &theme);
         let with_devices = (0..layout.columns).find(|&column| layout.cuts[column] == 0).unwrap();
         assert_eq!(with_devices, 0);
@@ -744,7 +745,7 @@ mod tests {
     fn a_level_left_comes_back_only_with_room_to_spare() {
         let theme = Theme::new(Skin::Paper, false);
         let lanes = [[196.0, 89.0, 196.0], [177.0, 113.0, 177.0], [134.0, 89.0, 134.0], [111.0, 85.0, 111.0], [85.0, 85.0, 85.0], [159.0, 115.0, 159.0], [89.0, 89.0, 89.0]];
-        let ladder = Ladder::new(&theme, &lanes, 0.0, Shows::Readings(6));
+        let ladder = Ladder::new(&theme, &lanes, 0.0, Shows::Readings(Tally::of(6)));
         // Narrowed a pixel at a time until the level drops, then widened:
         // a few pixels back keep the level it dropped to; `UP` times the
         // room it dropped at, both ways, brings the other back.
@@ -773,7 +774,7 @@ mod tests {
     #[test]
     fn tiles_across_and_down_do_not_swap_as_a_corner_wavers_over_their_line() {
         let theme = Theme::new(Skin::Glass, false);
-        let ladder = Ladder::new(&theme, &lanes(), 0.0, Shows::Readings(6));
+        let ladder = Ladder::new(&theme, &lanes(), 0.0, Shows::Readings(Tally::of(6)));
         // Where, going from wide to tall, three across gives way to two across: the room before and after.
         let room = |i: usize| (560.0 - 2.0 * i as f32, 300.0 + 1.5 * i as f32);
         let mut shown = Shown::after(None, ladder.choose(room(0), None).form, room(0));
@@ -803,7 +804,7 @@ mod tests {
     #[test]
     fn a_rail_widened_a_long_way_gives_way_though_it_is_a_little_shorter() {
         let theme = Theme::new(Skin::Glass, false);
-        let ladder = Ladder::new(&theme, &lanes(), 0.0, Shows::Readings(6));
+        let ladder = Ladder::new(&theme, &lanes(), 0.0, Shows::Readings(Tally::of(6)));
         let tall = (130.0, 330.0);
         let shown = Shown::after(None, ladder.choose(tall, None).form, tall);
         assert_eq!(shown.form, Form::Small(Small::Rail), "{shown:?}");
@@ -817,7 +818,7 @@ mod tests {
     fn a_room_grown_one_way_as_it_shrinks_the_other_turns_its_level_once_at_most() {
         let theme = Theme::new(Skin::Paper, false);
         let lanes = [[196.0, 89.0, 196.0], [177.0, 113.0, 177.0], [134.0, 89.0, 134.0], [111.0, 85.0, 111.0], [85.0, 85.0, 85.0], [159.0, 115.0, 159.0], [89.0, 89.0, 89.0]];
-        let ladder = Ladder::new(&theme, &lanes, 0.0, Shows::Readings(6));
+        let ladder = Ladder::new(&theme, &lanes, 0.0, Shows::Readings(Tally::of(6)));
         // Dragged by a corner, wider and shorter at each step: the level only ever goes down, never back up and
         // down again.
         let (mut width, mut height) = (500.0f32, 700.0f32);
@@ -839,7 +840,7 @@ mod tests {
     fn a_narrow_tall_room_gets_the_corner_on_end() {
         let theme = Theme::new(Skin::Paper, false);
         let lanes = [[196.0, 89.0, 196.0], [177.0, 113.0, 177.0], [134.0, 89.0, 134.0], [111.0, 85.0, 111.0], [85.0, 85.0, 85.0], [159.0, 115.0, 159.0], [89.0, 89.0, 89.0]];
-        let ladder = Ladder::new(&theme, &lanes, 0.0, Shows::Readings(6));
+        let ladder = Ladder::new(&theme, &lanes, 0.0, Shows::Readings(Tally::of(6)));
         assert_eq!(ladder.choose((260.0, 420.0), None).form, Form::Small(Small::Tall));
         assert_eq!(ladder.choose((320.0, 190.0), None).form, Form::Small(Small::Corner));
     }
@@ -848,7 +849,7 @@ mod tests {
     fn the_less_room_the_less_shows_never_back() {
         let theme = Theme::new(Skin::Paper, false);
         let lanes = [[196.0, 89.0, 196.0], [177.0, 113.0, 177.0], [134.0, 89.0, 134.0], [111.0, 85.0, 111.0], [85.0, 85.0, 85.0], [159.0, 115.0, 159.0], [89.0, 89.0, 89.0]];
-        let ladder = Ladder::new(&theme, &lanes, 0.0, Shows::Readings(6));
+        let ladder = Ladder::new(&theme, &lanes, 0.0, Shows::Readings(Tally::of(6)));
         // Narrower and narrower, then shorter and shorter, each from the
         // form shown: the level only goes down, and passes the tiles on the
         // way where they fit at all.
@@ -880,7 +881,7 @@ mod tests {
         let theme = Theme::new(Skin::Paper, false);
         let corner = Choice { form: Form::Small(Small::Corner), scale: 1.0, extra: (0.0, 0.0) };
         for want in [Want::Kept(corner), Want::Room((300.0, 200.0), None)] {
-            let opening = Opening::new(&theme, Edge::Right, &[], 0.0, Shows::Readings(0), (1600.0, 900.0), None, 1.0, want, Seen::default());
+            let opening = Opening::new(&theme, Edge::Right, &[], 0.0, Shows::Readings(Tally::of(0)), (1600.0, 900.0), None, 1.0, want, Seen::default());
             assert_eq!(opening.choice, None);
             assert!(opening.lanes.is_empty());
         }
@@ -892,10 +893,10 @@ mod tests {
         let lanes = [("cpu", [300.0, 150.0, 300.0]), ("gpu:0", [300.0, 150.0, 300.0]), ("memory", [300.0, 150.0, 300.0])];
         let three = Choice { form: Form::Lanes { detail: Detail::Full, columns: 3 }, scale: 1.3, extra: (0.0, 0.0) };
         // Room for it: as kept.
-        let opening = Opening::new(&theme, Edge::Right, &lanes, 0.0, Shows::Readings(6), (3000.0, 2000.0), None, 1.0, Want::Kept(three), Seen::default());
+        let opening = Opening::new(&theme, Edge::Right, &lanes, 0.0, Shows::Readings(Tally::of(6)), (3000.0, 2000.0), None, 1.0, Want::Kept(three), Seen::default());
         assert_eq!(opening.choice, Some(three));
         // A screen too small for it: what best fills the screen.
-        let opening = Opening::new(&theme, Edge::Right, &lanes, 0.0, Shows::Readings(6), (800.0, 600.0), None, 1.0, Want::Kept(three), Seen::default());
+        let opening = Opening::new(&theme, Edge::Right, &lanes, 0.0, Shows::Readings(Tally::of(6)), (800.0, 600.0), None, 1.0, Want::Kept(three), Seen::default());
         assert_ne!(opening.choice.unwrap().form, three.form);
         assert!(opening.size.0 * opening.zoom <= 800.0 && opening.size.1 * opening.zoom <= 600.0);
     }
@@ -930,7 +931,7 @@ mod tests {
         let mut opened = Seen::default();
         opened.gpus.push(crate::ui::seen::GpuSeen { present: true, ..Default::default() });
         let lanes = [("cpu", [700.0; 3]), ("gpu:0", [100.0; 3]), ("memory", [100.0; 3])];
-        let mut opening = Opening::new(&theme, Edge::Right, &lanes, 0.0, Shows::Readings(3), (1400.0, 900.0), None, 1.0, Want::Itself, opened.clone());
+        let mut opening = Opening::new(&theme, Edge::Right, &lanes, 0.0, Shows::Readings(Tally::of(3)), (1400.0, 900.0), None, 1.0, Want::Itself, opened.clone());
         assert_eq!(opening.layout.columns, 2);
         let (layout, zoom) = (opening.layout.height(), opening.zoom);
         // The GPU's clock and power read for the first time together: the

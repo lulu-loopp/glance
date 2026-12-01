@@ -9220,9 +9220,9 @@ otepad.exe", "Notepad"),
                     for scene in &shown {
                         let lanes = lanes(scene);
                         let layout = Layout::with_columns(lanes.iter().map(|lane| lane.height(scene.theme)).collect(), 1, scene.theme);
-                        let count = crate::ui::forms::shows(scene).count();
+                        let shows = crate::ui::forms::shows(scene);
                         let sized = |small: crate::ui::forms::Small| {
-                            let ((w, h), (across, down)) = (small.size_within(count, scene.theme.radius), small.named_room(scene.theme.named));
+                            let ((w, h), (across, down)) = (small.size_within(shows, scene.theme.radius), small.named_room(scene.theme.named));
                             (small, (w + across, h + down))
                         };
                         use crate::ui::forms::Small;
@@ -10606,10 +10606,18 @@ otepad.exe", "Notepad"),
         assert_eq!(ai::pages(&turned(true), &SourceShown::of(None), Vec::new()), None);
     }
 
-    /// A canvas that draws nothing, measuring as `Nothing` does, and keeps every text it is asked to draw (and every key
-    /// what it draws is drawn under).
+    /// A canvas that draws nothing, measuring as `Nothing` does (or, given a device, as its words are written: see
+    /// `Said::measured`), and keeps every text it is asked to draw (and every key what it draws is drawn under), and
+    /// where each text begins and ends across, and its top (its fifth).
     #[derive(Default)]
-    struct Said(std::cell::RefCell<Vec<String>>, std::cell::RefCell<Vec<String>>, std::cell::RefCell<Vec<f32>>, std::cell::RefCell<Vec<(String, f32, f32, f32)>>);
+    struct Said(std::cell::RefCell<Vec<String>>, std::cell::RefCell<Vec<String>>, std::cell::RefCell<Vec<f32>>, std::cell::RefCell<Vec<(String, f32, f32, f32)>>, std::cell::RefCell<Vec<(String, f32, f32, f32)>>, Option<std::rc::Rc<crate::ui::gfx::Gfx>>);
+
+    impl Said {
+        /// One measuring words as `gfx` writes them, in the fonts Glance ships.
+        fn measured(gfx: std::rc::Rc<crate::ui::gfx::Gfx>) -> Self {
+            Said(Default::default(), Default::default(), Default::default(), Default::default(), Default::default(), Some(gfx))
+        }
+    }
 
     impl Said {
         /// A line or shape through `points` drawn: its left, its top and its foot (see `Said`'s fourth).
@@ -10623,22 +10631,29 @@ otepad.exe", "Notepad"),
         fn key(&self, key: &str) {
             self.1.borrow_mut().push(key.to_string());
         }
-        fn text(&self, text: &str, font: Font, _: Color, x: f32, y: f32, _: f32, _: Align) {
+        fn text(&self, text: &str, font: Font, _: Color, x: f32, y: f32, width: f32, align: Align) {
             self.0.borrow_mut().push(text.to_string());
             self.3.borrow_mut().push((text.to_string(), x, y, y + font.size));
+            // (Where it is written: from its box's start, or ending at its box's end.)
+            let measured = self.measure(text, font);
+            let left = match align {
+                Align::Start => x,
+                Align::End => x + width - measured,
+            };
+            self.4.borrow_mut().push((text.to_string(), left, left + measured, y));
         }
         fn markdown(&self, _: &str, _: Font, _: super::super::canvas::Inks, _: f32, _: f32, _: f32, _: f32, _: f32) {}
         fn markdown_tall(&self, _: &str, _: Font, _: f32) -> f32 {
             0.0
         }
         fn measure(&self, text: &str, font: Font) -> f32 {
-            Nothing.measure(text, font)
+            self.5.as_ref().map_or_else(|| Nothing.measure(text, font), |gfx| gfx.measure(text, font))
         }
         fn baseline(&self, font: Font) -> (f32, f32) {
-            Nothing.baseline(font)
+            self.5.as_ref().map_or_else(|| Nothing.baseline(font), |gfx| gfx.baseline(font))
         }
         fn ink(&self, text: &str, font: Font) -> (f32, f32) {
-            Nothing.ink(text, font)
+            self.5.as_ref().map_or_else(|| Nothing.ink(text, font), |gfx| gfx.ink(text, font))
         }
         fn clip(&self, _: f32, _: f32, _: f32, _: f32) {}
         fn unclip(&self) {}
@@ -13808,6 +13823,63 @@ seven".into()));
         }
     }
 
+    /// Every small form writes all of its readings inside itself, from the size it is designed at to the widest it is
+    /// drawn, however wide its figures run (both rates as wide as they are written, every load full, in either language
+    /// and every skin, with the disk's rates shown or not): the short strip, designed 70 DIPs a reading, wrote its
+    /// network's rates past its edge at 340 to 420 wide (seen 11-30).
+    #[test]
+    fn every_small_form_writes_within_itself() {
+        use crate::ui::forms;
+        let info = info();
+        let mut wide = sample(Some(2850.0), None, None);
+        wide.cpu = Some(100.0);
+        wide.gpus[0].usage = Some(100.0);
+        wide.gpus[0].temp = Some(100.0);
+        // (The widest a rate is written short: "88.8M", see `text::rate`.)
+        let widest = Some(88.8 * 1024.0 * 1024.0);
+        (wide.net_down, wide.net_up, wide.disk_read, wide.disk_write) = (widest, widest, widest, widest);
+        wide.memory.used = 1 << 32;
+        let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(wide)]));
+        let seen = Seen::of(history);
+        // (Measured as the words are written, in the fonts Glance ships: a guess at their widths let the strip's run past.)
+        // (Kept off its edges, as every form lays its readings in from them.)
+        const EDGE_CLEAR: f32 = 8.0;
+        let gfx = crate::ui::gfx::held().unwrap();
+        // (What shows of them: the disk's rates are in no strip, though they count in its size.)
+        let shown: [&[&str]; 5] = [&["time", "cpu", "gpu:0", "memory", "network", "disk"], &["cpu", "gpu:0", "memory", "network", "disk"], &["cpu", "gpu:0", "memory", "network"], &["cpu", "memory", "network"], &["network", "disk"]];
+        for (ids, skin) in shown.iter().flat_map(|ids| [Skin::Fluent, Skin::Paper, Skin::Glass].map(|skin| (ids, skin))) {
+            let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            let mut prefs = Prefs::resolve(&serde_json::Value::Null, &ids);
+            prefs.modules.iter_mut().for_each(|entry| entry.on = ids.contains(&entry.id));
+            let prefs = &prefs;
+            let theme = Theme::new(skin, false);
+            for lang in [Lang::Zh, Lang::En] {
+                let scene = Scene { music_apart: false, hint: None, info: &info, prefs, theme: &theme, lang, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: false, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+                let shows = forms::shows(&scene);
+                for small in forms::Small::ladder(shows) {
+                    let designed = small.size_within(shows, theme.radius);
+                    let stretch = small.stretch();
+                    for grown in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                        let size = (designed.0 + stretch.0 * grown, designed.1 + stretch.1 * grown);
+                        let said = Said::measured((*gfx).clone());
+                        forms::paint(&said, &scene, small, size);
+                        for (text, x, right, _) in said.4.borrow().iter() {
+                            assert!(*x >= EDGE_CLEAR && *right <= size.0 - EDGE_CLEAR, "{ids:?} {skin:?} {} {small:?} at {size:?}: {text:?} from {x} to {right}", lang.pick("zh", "en"));
+                        }
+                        // (Nor over one another: the words on a line, each after the one before it.)
+                        let mut lines: Vec<(f32, f32, f32, String)> = said.4.borrow().iter().filter(|word| !word.0.trim().is_empty()).map(|(text, x, right, top)| (*top, *x, *right, text.clone())).collect();
+                        // (A line by its top to the half DIP: words on it are set to the pixel apart.)
+                        lines.iter_mut().for_each(|word| word.0 = (word.0 * 2.0).round());
+                        lines.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                        for pair in lines.windows(2).filter(|pair| pair[0].0 == pair[1].0) {
+                            assert!(pair[1].1 >= pair[0].2 - 0.5, "{ids:?} {skin:?} {small:?} at {size:?}: {:?} over {:?} in {:?}", pair[1], pair[0], lines);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A widget showing another PC names it in itself (as the mockup approved on 2026-11-30): its lanes with no bar under
     /// them (a lane's alone) in a band under them, which its layout leaves room for (the lanes where they were, the room
     /// under them moved down for it); its small forms each at the edge `forms::named_room` gives (a strip in a cell at its start, tiles and a corner
@@ -13877,9 +13949,9 @@ seven".into()));
             let (words, keys, hits) = drawn(&scene(plain, None), None, &bare);
             assert!(!words.contains(&"LAB".to_string()) && !keys.contains(&"named".to_string()) && !hits.iter().any(|hit| hit.4 == Hit::PcNamed), "{skin:?}");
             // Its small forms: each named at its edge, in the room given for that.
-            let count = forms::shows(&scene(theme, Some(current))).count();
+            let shows = forms::shows(&scene(theme, Some(current)));
             for small in [forms::Small::Tiles { across: 2, down: 1 }, forms::Small::Corner, forms::Small::Tall, forms::Small::Strip { rich: false }, forms::Small::Rail, forms::Small::Micro] {
-                let within = small.size_within(count, theme.radius);
+                let within = small.size_within(shows, theme.radius);
                 let (across, down) = small.named_room(theme.named);
                 assert!(across > 0.0 || down > 0.0, "{skin:?} {small:?}");
                 assert_eq!(small.named_room(plain.named), (0.0, 0.0), "{skin:?} {small:?}");
