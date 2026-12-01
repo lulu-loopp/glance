@@ -81,6 +81,7 @@ See the [guide](docs/guide.md#network-and-privacy).
 | Motherboard sensors | ITE and Nuvoton (NCT67xx, and the NCT6683/6686/6687 on most MSI boards) Super I/O chips | ITE IT8689E |
 | Memory temperature | DDR4 and DDR5 modules with a sensor | DDR5 |
 | Graphics power | NVIDIA (NVML), AMD (ADL) discrete cards, Intel Arc (Intel's driver library) | NVIDIA RTX 5070 Ti |
+| VRAM temperature | NVIDIA cards with GDDR6X or GDDR7 memory (NVAPI), and AMD and Intel cards whose driver reports it | NVIDIA RTX 5080, RTX 5060 Ti |
 | Everything else | through Windows (the sources Task Manager uses) | |
 
 On laptops, fans and board temperatures belong to the laptop's embedded

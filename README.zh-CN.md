@@ -61,6 +61,7 @@ Glance 每天检查一次更新，只安装带 Glance 签名的新版本。
 | 主板传感器 | ITE 和 Nuvoton（NCT67xx，以及微星常用的 NCT6683/6686/6687）Super I/O 芯片 | ITE IT8689E |
 | 内存温度 | 带传感器的 DDR4 和 DDR5 内存条 | DDR5 |
 | 显卡功耗 | NVIDIA（NVML）、AMD（ADL）独立显卡，Intel Arc（Intel 驱动库） | NVIDIA RTX 5070 Ti |
+| 显存温度 | 显存为 GDDR6X 或 GDDR7 的 NVIDIA 显卡（NVAPI），以及驱动提供该读数的 AMD 和 Intel 显卡 | NVIDIA RTX 5080、RTX 5060 Ti |
 | 其他读数 | 通过 Windows 获取（与任务管理器相同的数据来源） | |
 
 笔记本的风扇和主板温度由笔记本自己的嵌入式控制器管理，Glance 暂不显示（华硕笔记本的风扇除外）。读数不对或缺少某项时，欢迎在“设置 → 通用 → 诊断信息”中发送诊断信息，或复制后附在 issue 中。
