@@ -68,6 +68,7 @@ pub struct GpuSeen {
     pub present: bool,
     pub temp: bool,
     pub hot_spot: bool,
+    pub memory_temp: bool,
     pub clock: bool,
     pub power: bool,
     pub fan: bool,
@@ -107,6 +108,7 @@ impl Seen {
             seen.present = true;
             seen.temp |= gpu.temp.is_some();
             seen.hot_spot |= gpu.hot_spot.is_some();
+            seen.memory_temp |= gpu.memory_temp.is_some();
             seen.clock |= gpu.clock_mhz.is_some();
             seen.power |= gpu.power.is_some();
             seen.fan |= gpu.fan_rpm.is_some();
@@ -219,6 +221,7 @@ impl Seen {
                 flag(ours.present, theirs.present, Item::Gpu(index, GpuItem::Present));
                 flag(ours.temp, theirs.temp, Item::Gpu(index, GpuItem::Temp));
                 flag(ours.hot_spot, theirs.hot_spot, Item::Gpu(index, GpuItem::HotSpot));
+                flag(ours.memory_temp, theirs.memory_temp, Item::Gpu(index, GpuItem::MemoryTemp));
                 flag(ours.clock, theirs.clock, Item::Gpu(index, GpuItem::Clock));
                 flag(ours.power, theirs.power, Item::Gpu(index, GpuItem::Power));
                 flag(ours.fan, theirs.fan, Item::Gpu(index, GpuItem::Fan));
@@ -320,6 +323,7 @@ impl Seen {
                     GpuItem::Present => ours.present = true,
                     GpuItem::Temp => ours.temp = true,
                     GpuItem::HotSpot => ours.hot_spot = true,
+                    GpuItem::MemoryTemp => ours.memory_temp = true,
                     GpuItem::Clock => ours.clock = true,
                     GpuItem::Power => ours.power = true,
                     GpuItem::Fan => ours.fan = true,
@@ -383,6 +387,7 @@ pub enum GpuItem {
     Present,
     Temp,
     HotSpot,
+    MemoryTemp,
     Clock,
     Power,
     Fan,

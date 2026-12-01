@@ -88,10 +88,11 @@ const CPU: [Item; 7] = [item("chart", true), item("temp", true), item("clock", t
 /// The fan the CPU's lane shows by default, of the board's (as the board's chip and a laptop's firmware name the
 /// CPU's).
 pub const CPU_FAN: &str = "cpu_fan";
-const GPU: [Item; 9] = [
+const GPU: [Item; 10] = [
     item("chart", true),
     item("temp", true),
     item("hotspot", true),
+    item("memtemp", true),
     item("vram", true),
     item("clock", true),
     item("power", true),

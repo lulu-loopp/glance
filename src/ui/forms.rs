@@ -33,19 +33,41 @@ pub enum Small {
     Dock { across: bool, today: bool },
 }
 
-/// What the small layouts show, and how many of it: the readings (see `readings`), or the AI component's sources (and
-/// whether it shows what every source spent today).
+/// What the small layouts show, and how many of it: the readings (see `readings` and `Tally`), or the AI component's
+/// sources (and whether it shows what every source spent today).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shows {
-    Readings(usize),
+    Readings(Tally),
     Ai(usize, bool),
 }
 
 impl Shows {
     pub fn count(self) -> usize {
         match self {
-            Shows::Readings(count) | Shows::Ai(count, _) => count,
+            Shows::Readings(Tally { count, .. }) | Shows::Ai(count, _) => count,
         }
+    }
+}
+
+/// The readings shown: how many, how many of them are two rates (the network's, the disk's: a chip of them is wider
+/// than one of a figure), and whether the disk's is among them (a strip leaves it out).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tally {
+    pub count: usize,
+    pub pairs: usize,
+    pub disk: bool,
+}
+
+impl Tally {
+    /// `count` readings, each of one figure.
+    pub const fn of(count: usize) -> Self {
+        Tally { count, pairs: 0, disk: false }
+    }
+
+    /// Of them, the chips a strip shows: of one figure, and of two rates.
+    fn in_strip(self) -> (f32, f32) {
+        let pairs = self.pairs - usize::from(self.disk);
+        ((self.count - self.pairs) as f32, pairs as f32)
     }
 }
 
@@ -55,6 +77,12 @@ const TILES_PAD: f32 = 12.0;
 /// A strip's line, and one reading's room in it with and without what the
 /// rich strip adds beside it.
 const STRIP: f32 = 44.0;
+/// A corner's room for a chip of two rates in its row of them, as the widest are written short (as `STRIP_PAIR`), and
+/// the room after it (DIPs).
+const CORNER_PAIR: f32 = 148.0;
+/// A short strip's room for a chip of two rates, as the widest are written short (two of "88.8M", in every skin's font: see
+/// `view::tests::every_small_form_writes_within_itself`), and the room after it (DIPs).
+const STRIP_PAIR: f32 = 150.0;
 /// A tall corner's row of two chips, and a pair of rates' row (DIPs).
 const TALL_CHIPS: f32 = 40.0;
 const TALL_PAIR: f32 = 34.0;
@@ -74,26 +102,34 @@ const MICRO_MARK: f32 = view::MARK + 6.0;
 const STRIP_AFTER: f32 = 12.0;
 
 impl Small {
-    /// Its size as designed, for `count` readings (DIPs).
-    pub fn size(self, count: usize) -> (f32, f32) {
-        let count = count.max(1) as f32;
+    /// Its size as designed, for what it `shows` (DIPs): a short strip as wide as its chips are, each of two rates as
+    /// wide as the widest two are written (see `STRIP_PAIR`), and a corner as wide as its row of them.
+    pub fn size(self, shows: Shows) -> (f32, f32) {
+        let count = shows.count().max(1) as f32;
+        let tally = match shows {
+            Shows::Readings(tally) => tally,
+            Shows::Ai(count, _) => Tally::of(count),
+        };
+        let (singles, pairs) = tally.in_strip();
         match self {
             Small::Tiles { across, down } => (across as f32 * TILE.0 + 2.0 * TILES_PAD, down as f32 * TILE.1 + 2.0 * TILES_PAD),
-            Small::Corner => (300.0, 176.0),
+            // (Its rates in a row of their own, each pair as wide as the widest are written: see `CORNER_PAIR`.)
+            Small::Corner => (300f32.max(28.0 + tally.pairs as f32 * CORNER_PAIR - 8.0), 176.0),
             Small::Tall => (240.0, 28.0 + 110.0 + 8.0 + 2.0 * TALL_CHIPS + 2.0 * TALL_PAIR),
+            // (A rich one's busiest process takes what room its chips leave: see `Painter::strip`.)
             Small::Strip { rich: true } => (24.0 + 84.0 + count * 96.0 + 90.0, STRIP),
-            Small::Strip { rich: false } => (24.0 + count * 70.0, STRIP),
+            Small::Strip { rich: false } => (24.0 + singles * 70.0 + pairs * STRIP_PAIR, STRIP),
             Small::Rail => (RAIL, 120.0 + count * RAIL_ROW),
             Small::Micro => (16.0 + 34.0 * count.min(3.0), 38.0),
-            Small::Dock { across, today } => super::view::ai::dock_size(across, count as usize, today),
+            Small::Dock { across, today } => super::view::ai::dock_size(across, shows.count(), today),
         }
     }
 
     /// Its size as drawn for a skin whose corners are `radius` round: as
     /// designed, grown by how much further in from its edges it is laid
     /// (see `inside`), so that its content has the room it was designed with.
-    pub fn size_within(self, count: usize, radius: f32) -> (f32, f32) {
-        let (w, h) = self.size(count);
+    pub fn size_within(self, shows: Shows, radius: f32) -> (f32, f32) {
+        let (w, h) = self.size(shows);
         let Some((pad, taller)) = self.pad() else { return (w, h) };
         let grown = inside(radius, pad) - pad;
         (w + 2.0 * grown, if taller { h + grown } else { h })
@@ -205,9 +241,9 @@ impl Small {
     /// the AI component's dock down a side and across.
     pub fn ladder(shows: Shows) -> Vec<Small> {
         let count = match shows {
-            Shows::Readings(0) | Shows::Ai(0, _) => return Vec::new(),
+            Shows::Readings(Tally { count: 0, .. }) | Shows::Ai(0, _) => return Vec::new(),
             Shows::Ai(_, today) => return vec![Small::Dock { across: false, today }, Small::Dock { across: true, today }],
-            Shows::Readings(count) => count,
+            Shows::Readings(Tally { count, .. }) => count,
         };
         let mut ladder = Vec::new();
         for across in [3, 2] {
@@ -488,7 +524,9 @@ pub fn shows(scene: &Scene) -> Shows {
     if scene.prefs.modules.iter().any(|entry| entry.id.starts_with("ai:")) {
         return Shows::Ai(super::view::ai::docked(scene.prefs).len(), super::view::ai::shows_today(scene.prefs));
     }
-    Shows::Readings(readings(scene).len())
+    let readings = readings(scene);
+    let pairs = readings.iter().filter(|reading| reading.pair.is_some()).count();
+    Shows::Readings(Tally { count: readings.len(), pairs, disk: readings.iter().any(|reading| reading.kind == Kind::Disk) })
 }
 
 /// Draws `small` filling `size` (DIPs), its corner at the frame's origin; where a press or the pointer does something
@@ -989,7 +1027,9 @@ impl Painter<'_> {
             let (baseline, under) = (self.baseline_at(font, middle), self.baseline_at(small, middle + 15.0));
             if reading.pair.is_some() {
                 let first = self.rate(reading, false, x, baseline, font, self.font(10.0, 500.0), true);
-                if wide {
+                // (The second beside it where it fits the rail, as what goes beside a figure.)
+                let second = self.width_of(|p| p.rate(reading, true, 0.0, baseline, font, p.font(10.0, 500.0), true));
+                if wide && x + first + 6.0 + second <= w - pad {
                     self.rate(reading, true, x + first + 6.0, baseline, font, self.font(10.0, 500.0), true);
                 } else {
                     self.rate(reading, true, x, under, small, self.font(9.0, 500.0), true);
@@ -1052,7 +1092,7 @@ mod tests {
 
     #[test]
     fn keeps_each_layout_under_a_name() {
-        for small in Small::ladder(Shows::Readings(6)).into_iter().chain(Small::ladder(Shows::Readings(2))).chain(Small::ladder(Shows::Ai(2, true))).chain(Small::ladder(Shows::Ai(2, false))) {
+        for small in Small::ladder(Shows::Readings(Tally::of(6))).into_iter().chain(Small::ladder(Shows::Readings(Tally::of(2)))).chain(Small::ladder(Shows::Ai(2, true))).chain(Small::ladder(Shows::Ai(2, false))) {
             assert_eq!(Small::from_key(&small.key()), Some(small));
         }
         assert_eq!(Small::from_key("tiles-x"), None);
@@ -1060,9 +1100,9 @@ mod tests {
 
     #[test]
     fn tiles_take_as_many_rows_as_the_readings_need() {
-        assert_eq!(Small::ladder(Shows::Readings(6))[..2], [Small::Tiles { across: 3, down: 2 }, Small::Tiles { across: 2, down: 3 }]);
-        assert_eq!(Small::ladder(Shows::Readings(4))[..2], [Small::Tiles { across: 3, down: 2 }, Small::Tiles { across: 2, down: 2 }]);
-        assert!(Small::ladder(Shows::Readings(0)).is_empty() && Small::ladder(Shows::Ai(0, true)).is_empty());
+        assert_eq!(Small::ladder(Shows::Readings(Tally::of(6)))[..2], [Small::Tiles { across: 3, down: 2 }, Small::Tiles { across: 2, down: 3 }]);
+        assert_eq!(Small::ladder(Shows::Readings(Tally::of(4)))[..2], [Small::Tiles { across: 3, down: 2 }, Small::Tiles { across: 2, down: 2 }]);
+        assert!(Small::ladder(Shows::Readings(Tally::of(0))).is_empty() && Small::ladder(Shows::Ai(0, true)).is_empty());
         // (The AI component's sources only as its dock.)
         assert_eq!(Small::ladder(Shows::Ai(3, true)), [Small::Dock { across: false, today: true }, Small::Dock { across: true, today: true }]);
         assert_eq!(Small::ladder(Shows::Ai(3, false)), [Small::Dock { across: false, today: false }, Small::Dock { across: true, today: false }]);

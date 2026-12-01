@@ -1027,7 +1027,7 @@ fn film(gfx: &Gfx, script: &Script, shot: &Shot, info: &StaticInfo, desktop: &cr
             None => {
                 let heights = view::heights(scene);
                 let lanes: Vec<(&str, arrange::Heights)> = heights.iter().map(|(id, heights)| (id.as_str(), *heights)).collect();
-                held.insert(arrange::Opening::new(theme, edge, &lanes, view::wide(scene), forms::Shows::Readings(0), (sw, sh), None, shot.size, arrange::Want::Itself, scene.seen.clone()))
+                held.insert(arrange::Opening::new(theme, edge, &lanes, view::wide(scene), forms::Shows::Readings(forms::Tally::of(0)), (sw, sh), None, shot.size, arrange::Want::Itself, scene.seen.clone()))
             }
         };
         let (layout, zoom) = (opening.layout.clone(), opening.zoom);
@@ -1357,6 +1357,7 @@ pub(crate) fn made_up(info: &StaticInfo, t_ms: f64, seed: u64, load: f32, game: 
                 shared_used: Some((0.2 * gb as f32) as u64),
                 temp: Some(36.0 + 34.0 * g + 1.5 * noise()),
                 hot_spot: None,
+                memory_temp: None,
                 clock_mhz: Some(if g > 0.05 { 2400.0 + 300.0 * g + 30.0 * noise() } else { 210.0 + 40.0 * noise() }),
                 // A card whose fans turn even at rest, so that its lane
                 // keeps its rows through a shot.

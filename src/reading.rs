@@ -357,6 +357,9 @@ pub struct GpuSample {
     /// How warm the warmest point of its chip is (°C), where its driver
     /// says that apart from its temperature.
     pub hot_spot: Option<f32>,
+    /// How warm its memory is (°C): its warmest chip's, where its driver tells it.
+    #[serde(default)]
+    pub memory_temp: Option<f32>,
     pub clock_mhz: Option<f32>,
     pub fan_rpm: Option<u32>,
     /// Watts, as a discrete card's driver reports them.
