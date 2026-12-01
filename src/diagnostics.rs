@@ -210,10 +210,11 @@ fn readings(sample: &Sample, info: &StaticInfo) -> Vec<String> {
             continue;
         }
         lines.push(format!(
-            "{}: temperature {}, hot spot {}, clock {}, fan {}, power {}",
+            "{}: temperature {}, hot spot {}, memory {}, clock {}, fan {}, power {}",
             gpu.name,
             value(reading.temp, "°C"),
             value(reading.hot_spot, "°C"),
+            value(reading.memory_temp, "°C"),
             value(reading.clock_mhz, "MHz"),
             reading.fan_rpm.map_or("not read".into(), |rpm| format!("{rpm} RPM")),
             value(reading.power, "W"),

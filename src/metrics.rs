@@ -677,6 +677,7 @@ impl Sampler {
                 shared_used: shared.as_ref().and_then(|used| used.get(&adapter.luid).copied().unwrap_or(Some(0))),
                 temp: None,
                 hot_spot: None,
+                memory_temp: None,
                 fan_rpm: None,
                 clock_mhz: None,
                 power: None,
@@ -761,6 +762,7 @@ fn from_driver(libraries: Option<gpu_libraries::Read>, integrated: bool, graphic
     GpuSample {
         temp: perf.and_then(|p| (p.Temperature != 0).then(|| p.Temperature as f32 / 10.0)).or(more.temp),
         hot_spot: more.hot_spot,
+        memory_temp: more.memory_temp,
         fan_rpm: perf.and_then(|p| (p.FanRPM != 0).then_some(p.FanRPM)).or(more.fan_rpm),
         clock_mhz: graphics_clock(adapter.kmt_handle).or(more.clock_mhz),
         // Intel's graphics built into the CPU: what the CPU counts its graphics' plane drew, where it counts it (its

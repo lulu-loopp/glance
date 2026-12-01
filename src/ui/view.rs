@@ -4226,6 +4226,11 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
                 let hot_spot = reading.and_then(|g| g.hot_spot);
                 facts.push((lang.pick("热点温度", "Hot spot").into(), shown(hot_spot, celsius), hot_spot.is_some_and(|t| t > scene.prefs.hot_temp)));
             }
+            // (Its memory's, on the cards whose driver tells it: red as the temperature is.)
+            if on("memtemp") && had.memory_temp {
+                let memory_temp = reading.and_then(|g| g.memory_temp);
+                facts.push((lang.pick("显存温度", "VRAM temperature").into(), shown(memory_temp, celsius), memory_temp.is_some_and(|t| t > scene.prefs.hot_temp)));
+            }
             if on("clock") && had.clock {
                 facts.push((lang.pick("频率", "Clock").into(), shown(reading.and_then(|g| g.clock_mhz), |clock| format!("{clock:.0} MHz")), false));
             }
@@ -12256,7 +12261,7 @@ otepad.exe", "Notepad"),
             cpu_utility: None,
             threads_ghz: Vec::new(),
             memory: MemorySample { used: 1 << 30, committed: 1 << 30, commit_limit: 1 << 31, cached: 0 },
-            gpus: vec![GpuSample { usage: Some(5.0), engines: Some(Vec::new()), mem_used: Some(0), shared_used: Some(0), temp: Some(50.0), hot_spot: None, clock_mhz: clock, fan_rpm: None, power: None, asleep: false }],
+            gpus: vec![GpuSample { usage: Some(5.0), engines: Some(Vec::new()), mem_used: Some(0), shared_used: Some(0), temp: Some(50.0), hot_spot: None, memory_temp: None, clock_mhz: clock, fan_rpm: None, power: None, asleep: false }],
             net_down: Some(0.0),
             net_up: Some(0.0),
             net_total_down: 0,
@@ -12369,6 +12374,38 @@ otepad.exe", "Notepad"),
         assert!(!facts(&lane(&scene(history), "gpu:0", Detail::Full).unwrap()).iter().any(|(label, _)| label == "Clock"));
         assert!(lane(&scene(history), "battery", Detail::Full).is_none());
         assert!(lane(&scene(history), "board", Detail::Full).is_none());
+    }
+
+    /// A card whose driver tells how warm its memory is has a row of it after its hot spot, red past the temperature
+    /// set as hot, as the hot spot's: kept while it goes unread a moment, none on a card that has not told it, and
+    /// none with its switch off.
+    #[test]
+    fn tells_the_memorys_temperature_where_the_card_does() {
+        let (info, theme) = (info(), Theme::new(Skin::Paper, false));
+        let leak = |history: Vec<Sample>| -> &'static [Arc<Sample>] { Box::leak(history.into_iter().map(Arc::new).collect()) };
+        let warm = |memory: Option<f32>| {
+            let mut read = sample(None, None, None);
+            (read.gpus[0].hot_spot, read.gpus[0].memory_temp) = (Some(60.0), memory);
+            read
+        };
+        let rows = |history: &'static [Arc<Sample>], prefs: &Prefs, lang| -> Vec<(String, String, bool)> {
+            let seen = Box::leak(Box::new(Seen::of(history)));
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs, theme: &theme, lang, history, seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+            lane(&scene, "gpu:0", Detail::Full).unwrap().into_iter().flat_map(|block| match block {
+                Block::Facts { rows, .. } => rows.into_iter().map(|(label, value, hot)| (label, value, hot)).collect(),
+                _ => Vec::new(),
+            }).collect()
+        };
+        let prefs = Prefs::default();
+        let told = rows(leak(vec![warm(Some(72.0))]), &prefs, Lang::Zh);
+        assert_eq!(told[..2], [("热点温度".into(), "60 °C".into(), false), ("显存温度".into(), "72 °C".into(), false)]);
+        assert!(rows(leak(vec![warm(Some(96.0))]), &prefs, Lang::En).contains(&("VRAM temperature".into(), "96 °C".into(), true)));
+        assert!(rows(leak(vec![warm(Some(72.0)), warm(None)]), &prefs, Lang::En).contains(&("VRAM temperature".into(), UNREAD.into(), false)));
+        assert!(!rows(leak(vec![warm(None)]), &prefs, Lang::Zh).iter().any(|(label, ..)| label == "显存温度"));
+        let mut off = Prefs::resolve(&serde_json::Value::Null, &["gpu:0".to_string()]);
+        assert!(off.shows("gpu:0", "memtemp"));
+        off.set_item("gpu:0", "memtemp", false);
+        assert!(!rows(leak(vec![warm(Some(72.0))]), &off, Lang::Zh).iter().any(|(label, ..)| label == "显存温度"));
     }
 
     /// A GPU built into the processor tells as its memory what it may take of the system's with the little its firmware

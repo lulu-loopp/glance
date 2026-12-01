@@ -131,6 +131,7 @@ fn readings_of(sample: &Sample, info: &StaticInfo, parts: Option<&[String]>) -> 
                     "shared_used_bytes": gpu.shared_used,
                     "celsius": maybe(gpu.temp),
                     "hot_spot_celsius": maybe(gpu.hot_spot),
+                    "memory_celsius": maybe(gpu.memory_temp),
                     "mhz": maybe(gpu.clock_mhz),
                     "fan_rpm": gpu.fan_rpm,
                     "watts": maybe(gpu.power),

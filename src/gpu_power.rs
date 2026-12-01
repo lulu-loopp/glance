@@ -45,6 +45,8 @@ pub struct More {
     pub temp: Option<f32>,
     /// The warmest point of the chip, where the library says it apart.
     pub hot_spot: Option<f32>,
+    /// How warm its memory is (°C): its warmest chip's, where its maker's library tells it (see `Nvapi::memory_temp`).
+    pub memory_temp: Option<f32>,
     pub clock_mhz: Option<f32>,
     pub fan_rpm: Option<u32>,
 }
@@ -134,7 +136,8 @@ impl GpuPower {
     /// What else the card's maker's library says of it now: Intel's, all
     /// that Windows does not have of its graphics; NVIDIA's and AMD's, the
     /// warmest point of the chip, on the cards that say it, and whether its
-    /// fans stand still (AMD's, their speed). Each call into a library is
+    /// fans stand still (AMD's, their speed). Each's, how warm the card's
+    /// memory is, where it tells it. Each call into a library is
     /// made only as `awake` says the card is just before it (a call before
     /// it may have taken long), as with each of its readings (see `read`
     /// and `limit`): what is not asked is unread.
@@ -146,7 +149,9 @@ impl GpuPower {
                 let at = nvml.devices.get(index)?.0;
                 // Its fans standing still: none turning, not unread (Windows' adapter data has no word for that).
                 let fan_rpm = nvml.fans_still(index, awake).filter(|still| *still).map(|_| 0);
-                Some(More { hot_spot: self.nvapi().and_then(|nvapi| nvapi.hot_spot(at, awake)), fan_rpm, ..More::default() })
+                let nvapi = self.nvapi();
+                let hot_spot = nvapi.and_then(|nvapi| nvapi.hot_spot(at, awake));
+                Some(More { hot_spot, memory_temp: nvapi.and_then(|nvapi| nvapi.memory_temp(at, awake)), fan_rpm, ..More::default() })
             }
             Reader::Amd(index) => self.adl()?.more(index, awake),
         }
@@ -350,6 +355,17 @@ impl Drop for Nvml {
 // RTX 5080 (driver 617.14), it was HWiNFO's hot spot to the tenth of a degree
 // (30.0 °C, its chip at 27). Later architectures, whose register is not
 // known, are not asked.
+//
+// How warm a card's memory is NVIDIA tells nowhere either: it too is read
+// from registers as LACT reads it (read_vram_temps), on the cards whose
+// memory is GDDR6X or GDDR7 (as NVAPI's call naming a card's memory says),
+// whose memory controllers keep each chip's temperature. Each of up to nine
+// of the chip's memory partitions has a status word saying which of its four
+// words hold a chip's temperature (two pairs, of which the first word that
+// holds one is that pair's chip), each word the chip's in its third byte and,
+// where the memory is laid out on both sides of the board (clamshell, told by
+// a bit of its own), the chip behind it in its fourth. Of them all, the
+// warmest is its memory's temperature, as other monitors give one.
 
 const NVAPI_OK: i32 = 0;
 /// The architecture whose cards keep their hot spot in a register of their own (the RTX 50 series', Blackwell).
@@ -361,6 +377,22 @@ const NV_NOTHING: i32 = 255 * 256;
 const NV_BLACKWELL_HOT_SPOT_REGISTER: u32 = 0x00AD_0AA0;
 /// A register read: of 32 bits, of the chip's global space.
 const NV_REGISTER_READ_32_GLOBAL: u16 = 1 | 4 | 16;
+/// The kinds of memory whose chips' temperatures its registers keep (NV_GPU_RAM_TYPE's GDDR6X and GDDR7).
+const NV_RAM_GDDR6X: u32 = 15;
+const NV_RAM_GDDR7: u32 = 16;
+/// Where the memory partitions' words are (each partition's `NV_GDDR_PARTITION` past the one before): the words
+/// holding its chips' temperatures, and the status saying which of them do; and the word whose bit 22 says the
+/// memory is on both sides of the board.
+const NV_GDDR_DATA: u32 = 0x0090_24C0;
+const NV_GDDR_STATUS: u32 = 0x0090_24D0;
+const NV_GDDR_PARTITION: u32 = 0x4000;
+const NV_GDDR_PARTITIONS: u32 = 9;
+const NV_GDDR_CLAMSHELL: u32 = 0x0090_0200;
+/// A partition's two pairs of words, each word where it is in the partition and the bit of its status saying it
+/// holds a chip's temperature.
+const NV_GDDR_PAIRS: [[(u32, u32); 2]; 2] = [[(0x0, 24), (0x8, 26)], [(0x4, 25), (0xC, 27)]];
+/// What a register the chip has nothing in reads, in its high half.
+const NV_POISON: u32 = 0xBADF_0000;
 
 /// One register read or written by NVAPI's register call.
 #[repr(C)]
@@ -410,8 +442,20 @@ struct Nvapi {
     architecture: NvCardQuery<NvArchitecture>,
     /// Every card NVAPI has.
     cards: Vec<*mut c_void>,
-    /// The cards found that tell their hot spot, by where each sits, and how each tells it.
-    devices: Vec<(PciAddress, *mut c_void, HotSpotFrom)>,
+    /// What kind of memory a card has (NV_GPU_RAM_TYPE), where the driver has the call.
+    ram_type: Option<NvCardQuery<u32>>,
+    /// The cards found that tell their hot spot or their memory's temperature.
+    devices: Vec<NvCard>,
+}
+
+/// A card that tells its hot spot or its memory's temperature: where it sits, its handle, where it tells its hot spot
+/// (if it does), and whether its memory tells its temperature.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct NvCard {
+    at: PciAddress,
+    handle: *mut c_void,
+    hot_spot: Option<HotSpotFrom>,
+    memory: bool,
 }
 
 /// Where a card tells its hot spot.
@@ -438,6 +482,53 @@ fn blackwell_hot_spot(raw: u64) -> Option<f32> {
     (celsius > 0.0 && celsius < 255.0).then_some(celsius)
 }
 
+/// The registers a call of `read` reads at once: of 32 bits each, at most 256 (each one's word, where it was read;
+/// nothing, where the call was refused).
+type ReadRegisters<'a> = dyn FnMut(&[u32]) -> Option<Vec<Option<u32>>> + 'a;
+
+/// The warmest of a card's memory chips (°C) whose memory controllers keep their temperatures (see the notes above),
+/// its registers read through `read`: first whether its memory is on both sides and each partition's status, then
+/// the words its statuses say hold a chip's temperature. None told, nothing.
+fn gddr_warmest(read: &mut ReadRegisters) -> Option<f32> {
+    let status_of = |partition: u32| NV_GDDR_STATUS + partition * NV_GDDR_PARTITION;
+    let first: Vec<u32> = std::iter::once(NV_GDDR_CLAMSHELL).chain((0..NV_GDDR_PARTITIONS).map(status_of)).collect();
+    let first = read(&first)?;
+    let clamshell = first[0].is_some_and(|word| word >> 22 & 1 == 1);
+    // Each partition's words holding a chip's temperature, by its status (one with nothing in it, none).
+    let held = |status: u32| move |&&(_, bit): &&(u32, u32)| status >> bit & 1 == 1;
+    let statuses: Vec<(u32, u32)> = (0..NV_GDDR_PARTITIONS).zip(&first[1..]).filter_map(|(partition, status)| Some((partition, (*status)?))).filter(|(_, status)| status & 0xFFFF_0000 != NV_POISON).collect();
+    let words: Vec<u32> = statuses
+        .iter()
+        .flat_map(|&(partition, status)| NV_GDDR_PAIRS.iter().flatten().filter(held(status)).map(move |(slot, _)| NV_GDDR_DATA + partition * NV_GDDR_PARTITION + slot))
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let read_words = read(&words)?;
+    let word_at = |offset: u32| words.iter().position(|&at| at == offset).and_then(|index| read_words[index]);
+    let celsius = |raw: u32| 2.0 * raw.min(0x50) as f32 - 40.0;
+    let told = |byte: u32| byte != 0 && byte != 0xFF;
+    let mut chips = Vec::new();
+    for &(partition, status) in &statuses {
+        for pair in NV_GDDR_PAIRS {
+            // (The pair's chip: in the first of its words that holds a temperature.)
+            let word = pair
+                .iter()
+                .filter(held(status))
+                .filter_map(|(slot, _)| word_at(NV_GDDR_DATA + partition * NV_GDDR_PARTITION + slot))
+                .find(|&word| word != 0 && word != u32::MAX && word & 0xFFFF_0000 != NV_POISON && told(word >> 16 & 0xFF));
+            if let Some(word) = word {
+                chips.push(celsius(word >> 16 & 0xFF));
+                let behind = word >> 24 & 0xFF;
+                if clamshell && told(behind) {
+                    chips.push(celsius(behind));
+                }
+            }
+        }
+    }
+    chips.into_iter().reduce(f32::max)
+}
+
 impl Nvapi {
     fn open() -> Option<Self> {
         let library = system_library(windows::core::w!("nvapi64.dll"))?;
@@ -462,17 +553,19 @@ impl Nvapi {
         let architecture = unsafe { had(query, 0xD826_5D24) }?;
         let sensors = unsafe { had(query, 0x65FE_3AAD) }?;
         let registers = unsafe { had(query, 0x2EB3_C140) };
+        let ram_type = unsafe { had(query, 0x57F7_CAAC) };
         if unsafe { initialize() } != NVAPI_OK {
             return None;
         }
         let (mut cards, mut count) = ([std::ptr::null_mut(); 64], 0u32);
         let listed = unsafe { enumerate(&mut cards, &mut count) } == NVAPI_OK;
         let cards = if listed { cards.into_iter().take(count as usize).collect() } else { Vec::new() };
-        Some(Nvapi { sensors, registers, bus, slot, architecture, cards, devices: Vec::new() })
+        Some(Nvapi { sensors, registers, bus, slot, architecture, ram_type, cards, devices: Vec::new() })
     }
 
-    /// Finds the card at `at`, kept if it is one that tells its hot spot: the cards asked where each sits till it is
-    /// found, and that one alone what it is.
+    /// Finds the card at `at`, kept if it is one that tells its hot spot or its memory's temperature: the cards asked
+    /// where each sits till it is found, and that one alone what it is and, where the driver reads registers, what
+    /// memory it has.
     fn find(&mut self, at: PciAddress) {
         for &card in &self.cards {
             let (mut on_bus, mut in_slot) = (0u32, 0u32);
@@ -481,19 +574,47 @@ impl Nvapi {
                 continue;
             }
             let mut about = NvArchitecture { version: size_of::<NvArchitecture>() as u32 | 2 << 16, architecture: 0, implementation: 0, revision: 0 };
-            if unsafe { (self.architecture)(card, &mut about) } == NVAPI_OK {
-                if let Some(from) = hot_spot_from(about.architecture, self.registers.is_some()) {
-                    self.devices.push((at, card, from));
-                }
+            let known = unsafe { (self.architecture)(card, &mut about) } == NVAPI_OK;
+            let hot_spot = known.then(|| hot_spot_from(about.architecture, self.registers.is_some())).flatten();
+            let memory = self.registers.is_some()
+                && self.ram_type.is_some_and(|ram_type| {
+                    let mut kind = 0u32;
+                    (unsafe { ram_type(card, &mut kind) }) == NVAPI_OK && [NV_RAM_GDDR6X, NV_RAM_GDDR7].contains(&kind)
+                });
+            if hot_spot.is_some() || memory {
+                self.devices.push(NvCard { at, handle: card, hot_spot, memory });
             }
             return;
         }
     }
 
+    /// The registers at `offsets` of the card `card`, read in one call, where the driver reads registers (see
+    /// `ReadRegisters`).
+    fn read_registers(&self, card: *mut c_void, offsets: &[u32]) -> Option<Vec<Option<u32>>> {
+        let registers = self.registers?;
+        // (On the heap: the call's answer is 6 KB.)
+        let mut ops = Box::new(NvRegisterOps { version: size_of::<NvRegisterOps>() as u32 | 1 << 16, count: offsets.len() as u32, ops: [NvRegisterOp::default(); 256] });
+        for (op, &offset) in ops.ops.iter_mut().zip(offsets) {
+            *op = NvRegisterOp { flags: NV_REGISTER_READ_32_GLOBAL, offset, ..NvRegisterOp::default() };
+        }
+        if unsafe { registers(card, &mut *ops) } != NVAPI_OK {
+            return None;
+        }
+        Some(ops.ops[..offsets.len()].iter().map(|op| (op.status == 0).then_some(op.value as u32)).collect())
+    }
+
+    /// How warm the memory of the card at `at` is (°C): its warmest chip's, if it is one whose memory tells it (see
+    /// `gddr_warmest`), each of its reads asked only as `awake` says it is just before.
+    fn memory_temp(&self, at: PciAddress, awake: &mut dyn FnMut() -> bool) -> Option<f32> {
+        let card = self.devices.iter().find(|card| card.at == at && card.memory)?.handle;
+        gddr_warmest(&mut |offsets| if awake() { self.read_registers(card, offsets) } else { None })
+    }
+
     /// The warmest point of the chip of the card at `at` (°C), if it is one that tells it, asked only as `awake` says
     /// it is just before.
     fn hot_spot(&self, at: PciAddress, awake: &mut dyn FnMut() -> bool) -> Option<f32> {
-        let &(_, card, from) = self.devices.iter().find(|(theirs, ..)| *theirs == at)?;
+        let &NvCard { handle: card, hot_spot: from, .. } = self.devices.iter().find(|card| card.at == at)?;
+        let from = from?;
         if !awake() {
             return None;
         }
@@ -504,14 +625,7 @@ impl Nvapi {
                 let raw = read.temperatures[NV_HOT_SPOT];
                 (told && raw > 0 && raw < NV_NOTHING).then(|| raw as f32 / 256.0)
             }
-            HotSpotFrom::Register => {
-                let registers = self.registers?;
-                // (On the heap: the call's answer is 6 KB.)
-                let mut ops = Box::new(NvRegisterOps { version: size_of::<NvRegisterOps>() as u32 | 1 << 16, count: 1, ops: [NvRegisterOp::default(); 256] });
-                ops.ops[0] = NvRegisterOp { flags: NV_REGISTER_READ_32_GLOBAL, offset: NV_BLACKWELL_HOT_SPOT_REGISTER, ..NvRegisterOp::default() };
-                let told = unsafe { registers(card, &mut *ops) } == NVAPI_OK && ops.ops[0].status == 0;
-                told.then(|| blackwell_hot_spot(ops.ops[0].value)).flatten()
-            }
+            HotSpotFrom::Register => blackwell_hot_spot(self.read_registers(card, &[NV_BLACKWELL_HOT_SPOT_REGISTER])?[0]? as u64),
         }
     }
 }
@@ -528,6 +642,8 @@ const ADL_PMLOG_MAX_SENSORS: usize = 256;
 const PMLOG_BOARD_POWER: usize = 73;
 const PMLOG_ASIC_POWER: usize = 23;
 const PMLOG_TEMPERATURE_HOTSPOT: usize = 27;
+/// Its memory's temperature (°C).
+const PMLOG_TEMPERATURE_MEM: usize = 9;
 const PMLOG_FAN_RPM: usize = 14;
 /// AMD's PCI vendor id 1002h, as ADL writes it: the hex digits read as a
 /// decimal number (AMD's sample compares with 1002; ADL also lists other
@@ -654,8 +770,9 @@ impl Adl {
             .map(|(_, watts)| watts as f32)
     }
 
-    /// What its driver logs of the card now: the warmest point of its chip (°C), and its fans' speed (RPM: 0, its
-    /// fans standing still, as a card's do while it is cool, at rest; not unread), each where it logs it.
+    /// What its driver logs of the card now: the warmest point of its chip and its memory's temperature (°C), and its
+    /// fans' speed (RPM: 0, its fans standing still, as a card's do while it is cool, at rest; not unread), each where
+    /// it logs it.
     fn more(&self, index: usize, awake: &mut dyn FnMut() -> bool) -> Option<More> {
         let adapter = self.adapters.get(index)?.1;
         if !awake() {
@@ -667,9 +784,11 @@ impl Adl {
         }
         let (supported, celsius) = data.sensors[PMLOG_TEMPERATURE_HOTSPOT];
         let hot_spot = (supported != 0 && celsius > 0).then_some(celsius as f32);
+        let (supported, celsius) = data.sensors[PMLOG_TEMPERATURE_MEM];
+        let memory_temp = (supported != 0 && celsius > 0).then_some(celsius as f32);
         let (supported, rpm) = data.sensors[PMLOG_FAN_RPM];
         let fan_rpm = (supported != 0 && rpm >= 0).then_some(rpm as u32);
-        Some(More { hot_spot, fan_rpm, ..More::default() })
+        Some(More { hot_spot, memory_temp, fan_rpm, ..More::default() })
     }
 }
 
@@ -918,6 +1037,7 @@ impl Igcl {
             // (The temperature it gives is its warmest sensor's: no other to tell apart from it.)
             hot_spot: None,
             temp: read.gpu_temperature.number().filter(|celsius| *celsius > 0.0).map(|celsius| celsius as f32),
+            memory_temp: read.vram_temperature.number().filter(|celsius| *celsius > 0.0).map(|celsius| celsius as f32),
             clock_mhz: read.gpu_clock.number().filter(|mhz| *mhz > 0.0).map(|mhz| mhz as f32),
             // (The fastest of the fans it reads; one it reads standing still is 0, not unread: a card's fans stop
             // while it is idle.)
@@ -933,7 +1053,14 @@ impl Igcl {
         }
         let Some(read) = self.telemetry_of(index) else { return "telemetry not read".into() };
         let has = |item: &CtlItem| if item.supported { "yes" } else { "no" };
-        format!("temperature {}, clock {}, energy {}, fans {}", has(&read.gpu_temperature), has(&read.gpu_clock), has(&read.gpu_energy), read.fans.iter().filter(|fan| fan.supported).count())
+        format!(
+            "temperature {}, memory temperature {}, clock {}, energy {}, fans {}",
+            has(&read.gpu_temperature),
+            has(&read.vram_temperature),
+            has(&read.gpu_clock),
+            has(&read.gpu_energy),
+            read.fans.iter().filter(|fan| fan.supported).count()
+        )
     }
 }
 
@@ -1028,10 +1155,10 @@ mod tests {
     #[test]
     fn reads_a_blackwell_cards_hot_spot_from_its_register() {
         let at = (2, 0, 0);
-        let with = |registers| Nvapi { sensors: nvapi_sensors_asked, registers, bus: nvapi_bus, slot: nvapi_slot, architecture: nvapi_blackwell, cards: vec![std::ptr::dangling_mut::<c_void>()], devices: Vec::new() };
+        let with = |registers| Nvapi { sensors: nvapi_sensors_asked, registers, bus: nvapi_bus, slot: nvapi_slot, architecture: nvapi_blackwell, ram_type: None, cards: vec![std::ptr::dangling_mut::<c_void>()], devices: Vec::new() };
         let mut nvapi = with(Some(nvapi_registers));
         nvapi.find(at);
-        assert_eq!(nvapi.devices.iter().map(|&(at, _, from)| (at, from)).collect::<Vec<_>>(), [(at, HotSpotFrom::Register)]);
+        assert_eq!(nvapi.devices.iter().map(|card| (card.at, card.hot_spot, card.memory)).collect::<Vec<_>>(), [(at, Some(HotSpotFrom::Register), false)]);
         taken();
         assert_eq!(nvapi.hot_spot(at, &mut || true), Some(30.0));
         assert_eq!(taken(), ["NVAPI: register"]);
@@ -1040,6 +1167,106 @@ mod tests {
         let mut without = with(None);
         without.find(at);
         assert!(without.devices.is_empty());
+    }
+
+    /// A card's memory's temperature is its warmest chip's, of every partition's chips its status says are told: of
+    /// each pair of words, the first holding a temperature (one with nothing in it, of the chip's poison or all ones,
+    /// passed over for the next), the chip behind each where the memory is on both sides of the board, none behind it
+    /// where it is not. A partition whose status is poison, or unread, has none. Its registers are read in two calls,
+    /// the second only of the words its statuses say hold one.
+    #[test]
+    fn reads_the_warmest_memory_chip_from_its_registers() {
+        let partition = |n: u32| n * NV_GDDR_PARTITION;
+        // (A word with chip `front`'s byte and the one behind's.)
+        let word = |front: u32, behind: u32| front << 16 | behind << 24;
+        let registers = |clamshell: bool| {
+            let mut map = std::collections::HashMap::new();
+            map.insert(NV_GDDR_CLAMSHELL, u32::from(clamshell) << 22);
+            // Partition A: both pairs' first words (45 °C and 54 °C), the one behind the first 56 °C.
+            map.insert(NV_GDDR_STATUS + partition(0), 1 << 24 | 1 << 25);
+            map.insert(NV_GDDR_DATA + partition(0), word(0x2D, 0x30));
+            map.insert(NV_GDDR_DATA + partition(0) + 0x4, word(0x2F, 0xFF));
+            // Partition B: poison (whose bits would say its second pair's words are told), its words not read (though
+            // they say 120 °C).
+            map.insert(NV_GDDR_STATUS + partition(1), NV_POISON);
+            map.insert(NV_GDDR_DATA + partition(1) + 0x4, word(0x50, 0));
+            // Partition C: its first pair's first word poison, its second 60 °C, its second pair's first word all ones.
+            map.insert(NV_GDDR_STATUS + partition(2), 1 << 24 | 1 << 26 | 1 << 25);
+            map.insert(NV_GDDR_DATA + partition(2), NV_POISON | 0x2A);
+            map.insert(NV_GDDR_DATA + partition(2) + 0x8, word(0x32, 0));
+            map.insert(NV_GDDR_DATA + partition(2) + 0x4, u32::MAX);
+            map
+        };
+        let read_from = |map: &std::collections::HashMap<u32, u32>, calls: &mut Vec<Vec<u32>>, offsets: &[u32]| {
+            calls.push(offsets.to_vec());
+            Some(offsets.iter().map(|offset| map.get(offset).copied()).collect::<Vec<_>>())
+        };
+        for clamshell in [false, true] {
+            let map = registers(clamshell);
+            let mut calls = Vec::new();
+            assert_eq!(gddr_warmest(&mut |offsets| read_from(&map, &mut calls, offsets)), Some(60.0));
+            assert_eq!(calls.len(), 2);
+            let mut words = calls[1].clone();
+            words.sort();
+            let mut asked = vec![NV_GDDR_DATA, NV_GDDR_DATA + 0x4, NV_GDDR_DATA + partition(2), NV_GDDR_DATA + partition(2) + 0x4, NV_GDDR_DATA + partition(2) + 0x8];
+            asked.sort();
+            assert_eq!(words, asked);
+        }
+        // The chip behind warmest: told only where the memory is on both sides.
+        let mut map = registers(false);
+        map.insert(NV_GDDR_DATA + partition(0), word(0x2D, 0x40));
+        assert_eq!(gddr_warmest(&mut |offsets| read_from(&map, &mut Vec::new(), offsets)), Some(60.0));
+        map.insert(NV_GDDR_CLAMSHELL, 1 << 22);
+        assert_eq!(gddr_warmest(&mut |offsets| read_from(&map, &mut Vec::new(), offsets)), Some(88.0));
+        // (Its byte held at 0x50: 120 °C at most.)
+        map.insert(NV_GDDR_DATA + partition(0) + 0x4, word(0x7F, 0));
+        assert_eq!(gddr_warmest(&mut |offsets| read_from(&map, &mut Vec::new(), offsets)), Some(120.0));
+        // No partition telling one: one call, nothing. A call refused: nothing.
+        let mut calls = Vec::new();
+        let none = std::collections::HashMap::from([(NV_GDDR_STATUS, 0)]);
+        assert_eq!(gddr_warmest(&mut |offsets| read_from(&none, &mut calls, offsets)), None);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(gddr_warmest(&mut |_| None), None);
+    }
+
+    // NVAPI as it stands for a card whose memory is GDDR7 (an RTX 5080's), and for one whose is GDDR6.
+    unsafe extern "C" fn nvapi_gddr7(_: *mut c_void, kind: *mut u32) -> i32 {
+        asked("NVAPI: memory");
+        unsafe { *kind = NV_RAM_GDDR7 };
+        NVAPI_OK
+    }
+    unsafe extern "C" fn nvapi_gddr6(_: *mut c_void, kind: *mut u32) -> i32 {
+        asked("NVAPI: memory");
+        unsafe { *kind = 14 };
+        NVAPI_OK
+    }
+
+    /// A card is found as one whose memory tells its temperature where its memory is GDDR6X or GDDR7 and the driver
+    /// reads registers (an older one, whose hot spot is its sensor's, so too): not where its memory is another kind,
+    /// nor where the driver has no register call (its memory not asked then). Found so, asleep, it is asked nothing.
+    #[test]
+    fn finds_a_cards_memory_temperature_where_its_memory_keeps_it() {
+        let at = (2, 0, 0);
+        let with = |registers, ram_type| Nvapi { sensors: nvapi_sensors_asked, registers, bus: nvapi_bus, slot: nvapi_slot, architecture: nvapi_architecture, ram_type, cards: vec![std::ptr::dangling_mut::<c_void>()], devices: Vec::new() };
+        let found = |mut nvapi: Nvapi| {
+            nvapi.find(at);
+            nvapi.devices.iter().map(|card| (card.hot_spot, card.memory)).collect::<Vec<_>>()
+        };
+        taken();
+        assert_eq!(found(with(Some(nvapi_registers), Some(nvapi_gddr7))), [(Some(HotSpotFrom::Sensor), true)]);
+        assert_eq!(found(with(Some(nvapi_registers), Some(nvapi_gddr6))), [(Some(HotSpotFrom::Sensor), false)]);
+        assert_eq!(taken(), ["NVAPI: where", "NVAPI: what", "NVAPI: memory", "NVAPI: where", "NVAPI: what", "NVAPI: memory"]);
+        assert_eq!(found(with(None, Some(nvapi_gddr7))), [(Some(HotSpotFrom::Sensor), false)]);
+        assert_eq!(found(with(Some(nvapi_registers), None)), [(Some(HotSpotFrom::Sensor), false)]);
+        assert_eq!(taken(), ["NVAPI: where", "NVAPI: what", "NVAPI: where", "NVAPI: what"]);
+        let mut gddr7 = with(Some(nvapi_registers), Some(nvapi_gddr7));
+        gddr7.find(at);
+        taken();
+        assert_eq!(gddr7.memory_temp(at, &mut || false), None);
+        assert!(taken().is_empty());
+        // (Its registers refused but the hot spot's, as `nvapi_registers` stands: none read.)
+        assert_eq!(gddr7.memory_temp(at, &mut || true), None);
+        assert_eq!(taken(), ["NVAPI: register"]);
     }
 
     // NVML and NVAPI as they stand for NVIDIA's card being read below: each call takes long enough for the card to go
@@ -1084,7 +1311,7 @@ mod tests {
             shutdown: nvml_shutdown,
             devices: vec![(at, 1 as NvmlDevice)],
         };
-        let nvapi = Nvapi { sensors: nvapi_sensors_asked, registers: None, bus: nvapi_bus, slot: nvapi_slot, architecture: nvapi_architecture, cards: Vec::new(), devices: vec![(at, std::ptr::dangling_mut::<c_void>(), HotSpotFrom::Sensor)] };
+        let nvapi = Nvapi { sensors: nvapi_sensors_asked, registers: None, bus: nvapi_bus, slot: nvapi_slot, architecture: nvapi_architecture, ram_type: None, cards: Vec::new(), devices: vec![NvCard { at, handle: std::ptr::dangling_mut::<c_void>(), hot_spot: Some(HotSpotFrom::Sensor), memory: false }] };
         let power = GpuPower { nvml: Some(Some(nvml)), nvapi: Some(Some(nvapi)), adl: None, igcl: None };
         let card = Reader::Nvidia(0);
         let mut awake = || !NVIDIA_ASLEEP.get();
@@ -1111,7 +1338,7 @@ mod tests {
     #[test]
     fn asks_each_library_only_as_its_makers_cards_are_awake() {
         let nvml = Nvml { library: HMODULE::default(), by_bus_id: nvml_by_bus_id, power_usage: nvml_power, clock_reasons: None, fans: None, shutdown: nvml_shutdown, devices: Vec::new() };
-        let nvapi = Nvapi { sensors: nvapi_sensors, registers: None, bus: nvapi_bus, slot: nvapi_slot, architecture: nvapi_architecture, cards: vec![std::ptr::dangling_mut::<c_void>()], devices: Vec::new() };
+        let nvapi = Nvapi { sensors: nvapi_sensors, registers: None, bus: nvapi_bus, slot: nvapi_slot, architecture: nvapi_architecture, ram_type: None, cards: vec![std::ptr::dangling_mut::<c_void>()], devices: Vec::new() };
         let mut power = GpuPower { nvml: Some(Some(nvml)), nvapi: Some(Some(nvapi)), adl: None, igcl: None };
         let at = (2, 0, 0);
         let mut awake = [true, false].into_iter();
@@ -1155,7 +1382,7 @@ mod tests {
         let power = GpuPower { nvml: None, nvapi: None, adl: None, igcl: Some(Some(igcl)) };
         let told = power.describe_intel(|at| at != (3, 0, 0) || !ARC_ASLEEP.get());
         assert_eq!(taken(), ["IGCL: telemetry"]);
-        assert_eq!(told.as_deref(), Some("(0, 2, 0): temperature yes, clock no, energy no, fans 0; (3, 0, 0): asleep, not asked"));
+        assert_eq!(told.as_deref(), Some("(0, 2, 0): temperature yes, memory temperature no, clock no, energy no, fans 0; (3, 0, 0): asleep, not asked"));
         std::mem::forget(power);
     }
 
@@ -1223,10 +1450,10 @@ mod tests {
         assert_eq!((size_of::<NvRegisterOp>(), size_of::<NvRegisterOps>()), (24, 8 + 256 * 24));
     }
 
-    /// This PC's NVIDIA cards' hot spots as Glance reads them, once a second for HOT_SPOT_SECS (10) seconds. Run by
-    /// hand: a Blackwell card's needs administrator rights.
+    /// This PC's NVIDIA cards' hot spots and memory temperatures as Glance reads them, once a second for HOT_SPOT_SECS
+    /// (10) seconds. Run by hand: a Blackwell card's hot spot, and any card's memory, need administrator rights.
     #[test]
-    #[ignore = "reads this PC's NVIDIA cards; a Blackwell card's hot spot needs administrator rights"]
+    #[ignore = "reads this PC's NVIDIA cards; registers need administrator rights"]
     fn reads_this_pcs_hot_spots() {
         let mut nvapi = Nvapi::open().expect("NVAPI");
         let mut found = Vec::new();
@@ -1241,8 +1468,9 @@ mod tests {
         }
         let secs: u32 = std::env::var("HOT_SPOT_SECS").ok().and_then(|secs| secs.parse().ok()).unwrap_or(10);
         for _ in 0..secs {
-            for &(at, _, from) in &nvapi.devices {
-                println!("{at:?} by {from:?}: {:?}", nvapi.hot_spot(at, &mut || true));
+            for card in &nvapi.devices {
+                let (hot_spot, memory) = (nvapi.hot_spot(card.at, &mut || true), nvapi.memory_temp(card.at, &mut || true));
+                println!("{:?} by {:?}: hot spot {hot_spot:?}, memory {memory:?} (told: {})", card.at, card.hot_spot, card.memory);
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
