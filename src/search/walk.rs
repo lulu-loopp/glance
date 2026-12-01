@@ -3,7 +3,7 @@
 //! meanwhile.
 //!
 //! The machine's whole share of listing is one `Pool`: however many drives are listed at once, and however many of
-//! them lie on one disk, no more folders are begun to be listed at once than its lanes (half the processors), or one
+//! them lie on one disk, no more folders are begun to be listed at once than its lanes (two: see `LANES`), or one
 //! for each round listing where there are more of those, split evenly between the rounds (see `Using::share`), so
 //! that a drive whose calls hang holds no more than its own share of them and never all of another's, and no more of
 //! what was listed waits to be put in the indexes than its bytes. A folder's names are handed on part by part as they
@@ -87,10 +87,13 @@ fn job(index: &Index, root: &str, place: u32, id: u64) -> (u64, Option<PathBuf>)
     (id, path)
 }
 
-/// How many folders the machine lists at once: half its processors (2 to 16).
-pub fn lanes() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 16)
-}
+/// How many folders the machine lists at once, however many processors it has: listing is the drive's file system's
+/// work (nine tenths of it in the kernel), which more lanes hurry little and cost much, holding the drives' locks and the
+/// processors from what the user does. Measured listing a PC's four drives (4.7 million names, 32 processors) from
+/// nothing: half its processors (16 lanes, as it was) took 74 to 96 s and 545 to 560 s of processor time, 6 to 7 of them
+/// busy all the while (a user saw Glance take a fifth of theirs and their PC stutter), 4 lanes 120 s and 367 s, 2 lanes
+/// 142 s and 325 s (about two busy).
+const LANES: usize = 2;
 
 /// The machine's share of listing (see the module's note), all drives' rounds taking from it.
 pub struct Pool {
@@ -144,7 +147,7 @@ impl Using {
 /// The machine's pool.
 pub fn pool() -> &'static Arc<Pool> {
     static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
-    POOL.get_or_init(|| Arc::new(Pool::new(lanes(), QUEUED_MOST)))
+    POOL.get_or_init(|| Arc::new(Pool::new(LANES, QUEUED_MOST)))
 }
 
 impl Pool {

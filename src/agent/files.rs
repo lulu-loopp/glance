@@ -74,6 +74,7 @@ pub struct Asked {
 /// What `read` reads of the index of the drive `asked` is on, at the folder's place there, held from changing
 /// meanwhile, the drive's search started first where it was not: why not, where it cannot be.
 fn with_folder<R>(asked: &Asked, read: impl FnOnce(&Index, u32) -> Result<R, Failure>) -> Result<R, Failure> {
+    indexed()?;
     crate::search::asked();
     let reading = crate::search::read_drive(&asked.root, None, |index, _| match index.place_of(&asked.rest) {
         Some(place) => read(index, place),
@@ -87,6 +88,14 @@ fn with_folder<R>(asked: &Asked, read: impl FnOnce(&Index, u32) -> Result<R, Fai
         }
         crate::search::Reading::Nowhere => Err(Failure::new("not_local", format!("{} is not on a drive Glance indexes (fixed and removable drives by letter).", asked.root))),
     }
+}
+
+/// The file index on, as the user may turn it off (see `search::on`): not ready, else.
+fn indexed() -> Result<(), Failure> {
+    if crate::search::on() {
+        return Ok(());
+    }
+    Err(Failure::new("not_ready", "Glance's file index is turned off in its settings (General, File index). The file tools read it."))
 }
 
 /// Whether the index of the drive at `root` holds its names as they are now.
@@ -515,6 +524,7 @@ pub fn search_files(args: &Args, call: &Call) -> Result<Value, Failure> {
     if let Some(under) = &under {
         query = query.under(&under.root, &under.rest);
     }
+    indexed()?;
     crate::search::asked();
     let most = offset + limit;
     let found = crate::search::find_while(&query, most, || call.going().is_ok()).ok_or_else(|| call.stopped())?;

@@ -59,6 +59,8 @@ blocks out for the room.
   ejected safely. A sum typed is worked out (Enter copies the answer), a web
   address is opened, and **Alt+Enter** looks for the words in the browser,
   with the search engine chosen in the settings. Nothing is sent until then.
+  The file index can be turned off on the settings' General page: search then
+  lists no files, and Disk Organizer is unavailable.
 - **Quick look**: press **Ctrl+Q** with the pointer over something on the
   station, in Recently copied or Recent files, or with a search result
   picked, and it is shown larger without opening a program. Pictures show

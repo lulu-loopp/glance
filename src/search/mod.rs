@@ -226,10 +226,38 @@ fn found_on(root: &str) -> bool {
     matches!(unsafe { GetDriveTypeW(&HSTRING::from(root)) }, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_REMOTE)
 }
 
-/// Whether a drive at `letter` with `label`, lying on what `backing` tells, is searched: one on a disk, else as asked
-/// (see `settings::AddedDrive`).
+/// Whether a drive at `letter` with `label`, lying on what `backing` tells, is searched (see `wanted`).
 fn searched(letter: char, label: &str, backing: crate::drives::Backing) -> bool {
-    backing == crate::drives::Backing::Disk || crate::app().settings.lock().unwrap().search_added_drives.iter().any(|added| added.letter == letter && added.label == label)
+    on() && wanted(&crate::app().settings.lock().unwrap().search_added_drives, letter, label, backing)
+}
+
+/// Whether, the file index on, a drive at `letter` with `label`, lying on what `backing` tells, is searched: one on a
+/// disk, else as asked (as `added`, see `settings::AddedDrive`).
+fn wanted(added: &[crate::settings::AddedDrive], letter: char, label: &str, backing: crate::drives::Backing) -> bool {
+    backing == crate::drives::Backing::Disk || added.iter().any(|added| added.letter == letter && added.label == label)
+}
+
+/// Whether the file index is on, as the settings were last told (see `follow_settings`, `Settings::file_index`): no
+/// drive is searched while it is off.
+static ON: AtomicBool = AtomicBool::new(true);
+
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// The file index turned on or off as `settings` say: each drive's thread woken to open its drive, or let it go, at
+/// once (else as it next looks, within `DRIVES_EVERY`).
+pub fn follow_settings(settings: &crate::settings::Settings) {
+    turn(&ON, settings.file_index, &SEATS);
+}
+
+/// `on` turned to `to`, and each of `seats` roused where that changes it.
+fn turn(on: &AtomicBool, to: bool, seats: &Mutex<HashMap<String, Arc<Seat>>>) {
+    if on.swap(to, Ordering::Relaxed) != to {
+        for seat in seats.lock().unwrap().values() {
+            seat.rouse();
+        }
+    }
 }
 
 fn held_at(path: &Path, most: usize) -> Holds {
@@ -1290,6 +1318,47 @@ mod tests {
     use std::path::PathBuf;
     use walk::tests::{indexed, on_disk, tree};
 
+    /// What search's first listing of this PC's drives costs (by hand, as on a PC Glance never ran on: this test's own
+    /// folder holds no index): every two seconds, how far each drive is, and this process's processor time and bytes
+    /// read since it began, till every drive is listed whole.
+    #[test]
+    #[ignore = "lists every drive of this PC"]
+    fn times_a_first_listing_of_this_pcs_drives() {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS};
+        let spent = || {
+            let (mut made, mut ended, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let mut io = IO_COUNTERS::default();
+            unsafe {
+                GetProcessTimes(GetCurrentProcess(), &mut made, &mut ended, &mut kernel, &mut user).unwrap();
+                GetProcessIoCounters(GetCurrentProcess(), &mut io).unwrap();
+            }
+            let time = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 1e7;
+            (time(kernel) + time(user), io.ReadTransferCount, io.OtherTransferCount, io.ReadOperationCount + io.OtherOperationCount, time(kernel))
+        };
+        let begun = Instant::now();
+        let first = spent();
+        asked();
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let (cpu, read, other, ops, kernel) = spent();
+            let drives: Vec<String> = standing().iter().map(|drive| format!("{} {:?} {} {} names", drive.root, drive.backing, if drive.ready { "whole" } else { "listing" }, drive.found)).collect();
+            println!(
+                "{:6.1} s  cpu {:7.1} s (kernel {:7.1})  read {:7.1} MB  other {:7.1} MB  ops {:9}  {}",
+                begun.elapsed().as_secs_f64(),
+                cpu - first.0,
+                kernel - first.4,
+                (read - first.1) as f64 / 1e6,
+                (other - first.2) as f64 / 1e6,
+                ops - first.3,
+                drives.join(" | ")
+            );
+            if listed().0 {
+                break;
+            }
+        }
+    }
+
     /// How long files are found by name in a drive's index as it was kept on a PC (by hand: a copy of its kept file in
     /// the folder `GLANCE_TEST_INDEX` names, its drive's serial in hex in `GLANCE_TEST_SERIAL`): each of a few names,
     /// as the lyrics of what plays ask, a few times over.
@@ -1307,6 +1376,26 @@ mod tests {
                 let found = index.files_named(name, &["mp3", "flac"], threads);
                 println!("{name}: {} in {:?}", found.len(), at.elapsed());
             }
+        }
+    }
+
+    /// A drive on a disk is searched, one on none as asked, and none while the file index is off, asked or not: each
+    /// drive's thread lets go of its drive as it is turned off, and opens it again as it is turned on.
+    #[test]
+    fn no_drive_is_searched_while_the_file_index_is_off() {
+        use crate::drives::Backing;
+        let added = [crate::settings::AddedDrive { letter: 'Z', label: "share".into() }];
+        assert!(wanted(&added, 'C', "", Backing::Disk));
+        assert!(wanted(&added, 'Z', "share", Backing::Network));
+        assert!(!wanted(&added, 'Y', "other", Backing::Network));
+        let seat = Arc::new(Seat::new("Q:\\"));
+        let seats = Mutex::new(HashMap::from([(seat.root.clone(), seat.clone())]));
+        let on = AtomicBool::new(true);
+        for (to, woken) in [(true, false), (false, true), (false, false), (true, true)] {
+            *seat.woken.lock().unwrap() = false;
+            turn(&on, to, &seats);
+            assert_eq!(on.load(Ordering::Relaxed), to);
+            assert_eq!(*seat.woken.lock().unwrap(), woken, "turned {to}: its drive's thread woken only as that changes it");
         }
     }
 
