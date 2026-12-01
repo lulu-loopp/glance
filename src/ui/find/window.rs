@@ -2023,6 +2023,9 @@ fn shell(verb: &str, file: &str, given: &str) {
 
 /// How the drives' index stands, said: being made (and how far), or kept current; and whether it is being made.
 fn standing_said(lang: Lang) -> (String, bool) {
+    if !crate::search::on() {
+        return (lang.pick("文件索引已关闭", "File index is off").into(), false);
+    }
     let standing = crate::search::standing();
     let names: usize = standing.iter().map(|standing| standing.names).sum();
     let building = standing.is_empty() || standing.iter().any(|standing| !standing.ready);
