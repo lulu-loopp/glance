@@ -11,8 +11,6 @@
 //! time its words name its new time, the words naming it left out, else its time as it was), Esc leaves it as it was,
 //! and so does nothing written: an item is taken out by its button. It keeps its place.
 
-pub mod pick;
-
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -66,7 +64,7 @@ pub enum Act {
     Nothing,
     /// The field written in: the window is to take the keys (see `write_in`).
     Write,
-    /// The picker of a time opened, from where on the lane it was pressed (see `pick::open`).
+    /// The picker of a time opened, from where on the lane it was pressed (see `ui::pick::open_todo`).
     Pick(PickFor),
     /// The `n`th item, as it is, written in where it shows (see `edit`).
     Edit(usize, Item),
@@ -340,8 +338,8 @@ pub fn stop(owner: HWND) {
 /// The window `owner` gone: its field written in no more (what was written stays), the picker opened from it put away.
 pub fn went(owner: HWND) {
     stop(owner);
-    if pick::up_for(owner) {
-        pick::close(false);
+    if super::pick::up_for(owner) {
+        super::pick::close(false);
     }
 }
 
@@ -355,7 +353,7 @@ pub fn writing(owner: HWND) -> bool {
 /// the keys with nothing in it holds nothing: once Enter has added what was written, the panel goes as the pointer
 /// leaves it, as it would have before the field was pressed (going, it gives the keys back: see `went`).
 pub fn holds(owner: HWND) -> bool {
-    pick::up_for(owner) || WRITING.with_borrow(|writing| writing.as_ref().is_some_and(|writing| writing.owner == owner.0 as isize && unkept(writing)))
+    super::pick::up_for(owner) || WRITING.with_borrow(|writing| writing.as_ref().is_some_and(|writing| writing.owner == owner.0 as isize && unkept(writing)))
 }
 
 /// Whether the field takes the keys and holds what would be lost if it went now (an item written in where it shows

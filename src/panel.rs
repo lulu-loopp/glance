@@ -860,7 +860,7 @@ impl Controller {
                     self.end_menu(&mut menu, None, &mut panels, &mut menu_of, &mut widgets, &mut overlay);
                 }
                 // The picker of a to-do's time left as well.
-                if crate::ui::todo::pick::left() {
+                if crate::ui::pick::left() {
                     end_pick(false, &mut panels, &mut widgets);
                 }
                 // An event's card as well.
@@ -924,6 +924,17 @@ impl Controller {
                     // (The box a name is written in beside a picture: its caret blinking.)
                     if let Some(due) = crate::ui::rename::tick(now) {
                         wait = Some(wait.map_or(due, |wait: Duration| wait.min(due)));
+                    }
+                    // (The picker of a time: what moves on it.)
+                    let (due, picked) = crate::ui::pick::tick(now);
+                    if let Some(due) = due {
+                        wait = Some(wait.map_or(due, |wait: Duration| wait.min(due)));
+                    }
+                    if picked {
+                        for panel in panels.iter_mut().filter(|panel| panel.is_shown()) {
+                            panel.next_frame = now;
+                        }
+                        widgets.draw_soon();
                     }
                     // (An event's card: the caret of the field written in blinking.)
                     if let Some(due) = crate::ui::calendar::edit::tick(now) {
@@ -1052,7 +1063,7 @@ impl Controller {
             // The panel whose window the message is for, where it is one's.
             let owner = panels.iter().position(|panel| panel.window.hwnd == msg.hwnd);
             if matches!(msg.message, windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN | windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONDOWN | windows::Win32::UI::WindowsAndMessaging::WM_MBUTTONDOWN)
-                && (owner.is_some() || menu.as_ref().is_some_and(|(open, _)| open.owns(msg.hwnd)) || crate::ui::todo::pick::owns(msg.hwnd) || crate::ui::rename::owns(msg.hwnd) || crate::ui::calendar::edit::owns(msg.hwnd))
+                && (owner.is_some() || menu.as_ref().is_some_and(|(open, _)| open.owns(msg.hwnd)) || crate::ui::pick::owns(msg.hwnd) || crate::ui::rename::owns(msg.hwnd) || crate::ui::calendar::edit::owns(msg.hwnd))
             {
                 OURS.fetch_add(1, Ordering::Relaxed);
             }
@@ -1061,12 +1072,16 @@ impl Controller {
             }
             // The picker of a to-do's time, as a menu: its own messages, a shortcut leaving it (Esc only that, putting it
             // away as its own Esc would).
-            if crate::ui::todo::pick::is_up() {
-                use crate::ui::todo::pick::{self, Handled as Picked};
+            if crate::ui::pick::is_up() {
+                use crate::ui::pick::{self, Handled as Picked};
                 let esc = msg.hwnd.is_invalid() && msg.message == WM_HOTKEY && msg.wParam.0 == ESCAPE_HOTKEY as usize;
                 let handled = if pick::owns(msg.hwnd) {
                     pick::handle(&msg)
                 } else if matches!(msg.message, WM_HOTKEY | TOGGLE | OPEN_FROM_TRAY) {
+                    // (Esc: what it was first put back, as its own Esc puts it back.)
+                    if esc {
+                        pick::revert();
+                    }
                     Picked::Done { asked: esc }
                 } else {
                     Picked::Not
@@ -2097,7 +2112,7 @@ static KEPT: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync::
 /// The picker of a to-do's time put away (`asked`: by its own buttons or Esc), what it set drawn so, the pointer taken
 /// to have not yet come onto the panel (as a menu's going leaves it: see `Controller::end_menu`).
 fn end_pick(asked: bool, panels: &mut [Panel], widgets: &mut crate::widget::Widgets) {
-    crate::ui::todo::pick::close(asked);
+    crate::ui::pick::close(asked);
     for panel in panels.iter_mut() {
         panel.not_yet_on();
         if panel.is_shown() {
@@ -3608,8 +3623,8 @@ impl<'a> Panel<'a> {
     fn let_go_todo(&mut self) {
         self.stop_todo(false);
         self.stop_naming(false);
-        if crate::ui::todo::pick::up_for(self.window.hwnd) {
-            crate::ui::todo::pick::close(false);
+        if crate::ui::pick::up_for(self.window.hwnd) {
+            crate::ui::pick::close(false);
         }
         if crate::ui::calendar::edit::up_for(self.window.hwnd) {
             crate::ui::calendar::edit::close(false);
@@ -5621,7 +5636,7 @@ impl<'a> Panel<'a> {
                 crate::ui::todo::Act::Edit(n, item) => self.edit_todo(hit, n, item, client),
                 crate::ui::todo::Act::Pick(of) => {
                     if let Some(anchor) = self.on_screen(Hit::Todo(hit)) {
-                        crate::ui::todo::pick::open(self.window.hwnd, of, anchor, self.menu_look(), self.lang);
+                        crate::ui::pick::open_todo(self.window.hwnd, of, anchor, self.menu_look(), self.lang, crate::ui::calendar::lunar(&self.prefs, self.lang));
                     }
                 }
             },
@@ -5637,7 +5652,7 @@ impl<'a> Panel<'a> {
                             Edge::Top => Side::Below,
                         };
                         let whole = placement.panel;
-                        if crate::ui::calendar::open_card(self.window.hwnd, key, whole, row, side, self.menu_look(), self.lang) {
+                        if crate::ui::calendar::open_card(self.window.hwnd, key, whole, row, side, self.menu_look(), self.lang, crate::ui::calendar::lunar(&self.prefs, self.lang)) {
                             self.carding = false;
                         }
                     }

@@ -869,6 +869,8 @@ struct Widget {
     /// The card beside it shown, of what the pointer rests on (see `follow_card`), and what that is.
     carding: bool,
     resting: crate::ui::hover_card::Resting,
+    /// Whether the calendar's days say their lunar days, as it was last drawn (for the picker of a time it opens).
+    lunar: bool,
     /// The pointer on the output's name, resting there and leaving (see `outputs::Rest`).
     sound_rest: crate::ui::outputs::Rest,
     /// Its sliders' knobs' dots, easing (see `thumb::Dots`).
@@ -3915,6 +3917,7 @@ impl Widget {
             saying: false,
             said: None,
             carding: false,
+            lunar: false,
             resting: Default::default(),
             sound_rest: Default::default(),
             thumbs: crate::ui::thumb::Dots::new(),
@@ -4886,7 +4889,7 @@ impl Widget {
                                     }
                                     crate::ui::todo::Act::Pick(of) => {
                                         if let Some(anchor) = self.hits_on_screen().into_iter().find(|(_, on)| *on == view::Hit::Todo(hit)).map(|(rect, _)| rect) {
-                                            crate::ui::todo::pick::open(self.window.hwnd, of, anchor, self.menu_look(), crate::update::language());
+                                            crate::ui::pick::open_todo(self.window.hwnd, of, anchor, self.menu_look(), crate::update::language(), self.lunar);
                                         }
                                     }
                                 },
@@ -4902,7 +4905,7 @@ impl Widget {
                                         if let Some(row) = self.box_on_screen(view::Hit::Calendar(view::calendar::CalendarHit::Event(key))) {
                                             let whole = self.rect();
                                             let side = side_of(view::Hit::Calendar(hit), whole, self.contact.monitor);
-                                            if crate::ui::calendar::open_card(self.window.hwnd, key, whole, row, side, self.menu_look(), crate::update::language()) {
+                                            if crate::ui::calendar::open_card(self.window.hwnd, key, whole, row, side, self.menu_look(), crate::update::language(), self.lunar) {
                                                 self.carding = false;
                                             }
                                         }
@@ -5366,6 +5369,7 @@ impl Widget {
         // Merged with what plays, the readings without the music lane (what plays shows itself).
         let prefs = self.content.prefs(look.prefs);
         let prefs = prefs.as_ref().unwrap_or(look.prefs);
+        self.lunar = crate::ui::calendar::lunar(prefs, look.lang);
         // Another PC shown: its readings, by the choices made for its hardware, its charts by its interval; where it has
         // none to show, its page (see `there_now`). (Before its theme: its name is measured into it, see `dressed`.)
         let there = self.there_now(now, prefs);

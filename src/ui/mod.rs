@@ -60,6 +60,7 @@ pub mod text;
 pub mod theme;
 pub mod calendar;
 pub mod todo;
+pub mod pick;
 pub mod thumb;
 #[cfg(windows)]
 pub mod tip;

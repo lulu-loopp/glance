@@ -42,14 +42,19 @@ pub fn pressed(hit: CalendarHit) -> Act {
     Act::Nothing
 }
 
+/// Whether the calendar's days say their lunar days, as `prefs` have it in `lang` (in Chinese unless switched off).
+pub fn lunar(prefs: &crate::ui::prefs::Prefs, lang: crate::ui::text::Lang) -> bool {
+    crate::ui::prefs::by_language(&prefs.modules, "calendar", "lunar", lang)
+}
+
 /// The card of the event of the row keyed `key` (as the lane last made it) opened from the window `owner`, beside
 /// `whole` (what it is drawn in, on the screen) on `side`, level with `row` (the row, on the screen): any card resting
 /// over it put away. Whether it is up.
 #[allow(clippy::too_many_arguments)]
-pub fn open_card(owner: windows::Win32::Foundation::HWND, key: u64, whole: windows::Win32::Foundation::RECT, row: windows::Win32::Foundation::RECT, side: crate::ui::hover_card::Side, look: crate::ui::menu::Look, lang: crate::ui::text::Lang) -> bool {
+pub fn open_card(owner: windows::Win32::Foundation::HWND, key: u64, whole: windows::Win32::Foundation::RECT, row: windows::Win32::Foundation::RECT, side: crate::ui::hover_card::Side, look: crate::ui::menu::Look, lang: crate::ui::text::Lang, lunar: bool) -> bool {
     let Some(RowOf::Event { calendar, uid, slot, when }) = lane::drawn(key).map(|row| row.of) else { return false };
     crate::ui::hover_card::hide();
-    edit::open(owner, edit::Of { calendar, uid, slot, when }, whole, row, side, look, lang)
+    edit::open(owner, edit::Of { calendar, uid, slot, when }, whole, row, side, look, lang, lunar)
 }
 
 /// `url` (a meeting's, an `https` link of a service Glance knows: see `calendar::meeting`) opened as Windows opens a

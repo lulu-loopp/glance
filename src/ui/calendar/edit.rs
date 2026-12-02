@@ -188,6 +188,10 @@ struct Card {
     /// When its caret is next drawn.
     due: Option<Instant>,
     before: HWND,
+    /// Whether the days of the picker of its time say their lunar days, and the time being picked there (shown as it
+    /// is chosen, set as the picker is put away: see `pick`).
+    lunar: bool,
+    picking: Option<When>,
 }
 
 thread_local! {
@@ -196,9 +200,10 @@ thread_local! {
 
 /// The card of `of` opened from the window `owner`, beside `whole` (what it is drawn in, on the screen) on `side`, level
 /// with `row` (the event's row, on the screen), in `look`: any up before put away first. Whether it is up.
-pub fn open(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang) -> bool {
+#[allow(clippy::too_many_arguments)]
+pub fn open(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, lunar: bool) -> bool {
     close(false);
-    let Some(card) = Card::new(owner, of, whole, row, side, look, lang) else { return false };
+    let Some(card) = Card::new(owner, of, whole, row, side, look, lang, lunar) else { return false };
     CARD.with_borrow_mut(|kept| *kept = Some(card));
     true
 }
@@ -218,9 +223,35 @@ pub fn owns(hwnd: HWND) -> bool {
     CARD.with_borrow(|card| card.as_ref().is_some_and(|card| card.plate.window.hwnd == hwnd || card.sub.as_ref().is_some_and(|sub| sub.plate.window.hwnd == hwnd)))
 }
 
-/// Whether it was left by something else coming in front.
+/// Whether it was left by something else coming in front (the picker of its time not among those).
 pub fn left() -> bool {
-    CARD.with_borrow(|card| card.as_ref().is_some_and(|card| unsafe { GetForegroundWindow() } != card.plate.window.hwnd))
+    CARD.with_borrow(|card| card.as_ref().is_some_and(|card| unsafe { GetForegroundWindow() } != card.plate.window.hwnd && !crate::ui::pick::up_for(card.plate.window.hwnd)))
+}
+
+/// The time being chosen on the picker of its time, shown on it (none: as it is).
+pub fn picking(when: Option<When>) {
+    CARD.with_borrow_mut(|card| {
+        if let Some(card) = card.as_mut() {
+            card.picking = when;
+            card.redraw();
+        }
+    });
+}
+
+/// The picker of its time put away, `chosen` (none: nothing, or put back): that made the event's time, the mouse its
+/// own again (what shows the event is drawn again as the picker goes).
+pub fn picked(chosen: Option<When>) {
+    CARD.with_borrow_mut(|card| {
+        let Some(card) = card.as_mut() else { return };
+        card.picking = None;
+        if let Some(when) = chosen {
+            card.set_when(when);
+        }
+        if unsafe { GetForegroundWindow() } == card.plate.window.hwnd {
+            unsafe { SetCapture(card.plate.window.hwnd) };
+        }
+        card.redraw();
+    });
 }
 
 /// A message for its windows.
@@ -305,7 +336,8 @@ struct Shown {
 }
 
 impl Card {
-    fn new(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang) -> Option<Card> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, lunar: bool) -> Option<Card> {
         let contact = crate::mouse::monitor_at(POINT { x: (row.left + row.right) / 2, y: (row.top + row.bottom) / 2 })?;
         let look = look.over_what_opened_it();
         let plate = Plate::new(row, look, true)?;
@@ -329,6 +361,8 @@ impl Card {
             sub_hits: Vec::new(),
             due: None,
             before: HWND::default(),
+            lunar,
+            picking: None,
         };
         let shown = card.shown()?;
         let tall = card.height(&shown);
@@ -394,7 +428,7 @@ impl Card {
         Some(Shown {
             title: occurrence.title.clone(),
             place: occurrence.place.clone(),
-            when: crate::ui::view::calendar::when_said(&occurrence.when, here.as_ref(), self.zh()),
+            when: crate::ui::view::calendar::when_said(self.picking.as_ref().unwrap_or(&occurrence.when), here.as_ref(), self.zh()),
             calendar: source.map_or(calendar.name.clone(), |source| format!("{} · {source}", calendar.name)),
             calendar_colour: calendar.colour,
             colour: occurrence.colour,
@@ -525,10 +559,31 @@ impl Card {
                 }
                 Handled::Done { asked: true }
             }
+            // (The mouse taken by the picker of its time: its own again as that is put away.)
+            CAPTURE_LOST if crate::ui::pick::up_for(self.plate.window.hwnd) => Handled::Taken,
             // Alt, as with a menu, or the mouse taken from it.
             WM_SYSKEYDOWN | CAPTURE_LOST => Handled::Done { asked: false },
             _ => Handled::Not,
         }
+    }
+
+    /// The event made to be `when`: whether it changed. What the card is of follows it (the slot of a time moved with
+    /// its series, or of an event that does not repeat, moved as its start is).
+    fn set_when(&mut self, when: When) -> bool {
+        let Some(found) = self.found() else { return false };
+        if found.occurrence.when == when || !self.change(Change::Set(Field::When(when))) {
+            return false;
+        }
+        if !(found.repeats && self.scope == Scope::One) {
+            self.of.slot = moved_slot(self.of.slot, found.occurrence.when, when);
+        }
+        self.of.when = when;
+        true
+    }
+
+    fn found(&self) -> Option<store::Found> {
+        let here = crate::calendar::zone::windows_zones::this_pc();
+        store::find(&self.of.calendar, &self.of.uid, self.of.slot, self.of.when, here.as_ref())
     }
 
     /// A press on `hit`, let go on it.
@@ -540,8 +595,20 @@ impl Card {
                 Handled::Taken
             }
             EditHit::Title | EditHit::Place => Handled::Taken,
-            // (The picker of an event's time: see `todo::pick`.)
-            EditHit::When => Handled::Taken,
+            EditHit::When => {
+                self.stop_writing(true);
+                self.close_sub();
+                let Some(((x, y, w, h), _)) = self.shown().and_then(|shown| self.layout(&shown).0.into_iter().find(|(_, hit)| *hit == EditHit::When)) else { return Handled::Taken };
+                let px = |dips: f32| (dips * self.scale).round() as i32;
+                let (left, top) = (self.plate.rect.left + px(self.plate.room + x), self.plate.rect.top + px(self.plate.room + y));
+                let anchor = RECT { left, top, right: left + px(w), bottom: top + px(h) };
+                let room = px(self.plate.room);
+                let card = RECT { left: self.plate.rect.left + room, top: self.plate.rect.top + room, right: self.plate.rect.right - room, bottom: self.plate.rect.bottom - room };
+                let when = self.picking.unwrap_or(self.of.when);
+                crate::ui::pick::open_event(self.plate.window.hwnd, when, anchor, card, self.look, self.lang, self.lunar);
+                self.redraw();
+                Handled::Taken
+            }
             EditHit::Calendars => self.toggle_sub(SubOf::Calendars),
             EditHit::Colours => self.toggle_sub(SubOf::Colours),
             EditHit::Calendar(_) => {
@@ -813,7 +880,13 @@ impl Card {
                     }
                 }
                 EditHit::When => {
+                    if !fixed && (lit(hit) || crate::ui::pick::up_for(self.plate.window.hwnd)) {
+                        frame.fill_rounded(highlight, x, y, w, h, round);
+                    }
                     self.paint_row(frame, (x, y, w, h), Some(Icon::Clock), None, &shown.when);
+                    if !fixed {
+                        hits.push((x, y, w, h, hit));
+                    }
                 }
                 EditHit::Calendars => {
                     if lit(hit) {
@@ -1030,6 +1103,32 @@ fn colour_named(colour: Option<u8>, calendar: u32, zh: bool) -> (u32, String) {
     }
 }
 
+/// The slot of a time that was `from` and is now `to`, moved with it: on as many days as its start moved, at the time of
+/// day it starts at now, a slot of the kind its new time is told in (a day's, an instant's, a wall clock's).
+fn moved_slot(slot: Slot, from: When, to: When) -> Slot {
+    use crate::calendar::{values, zone};
+    let here = zone::windows_zones::this_pc();
+    let here = here.as_ref();
+    let wall = |when: When| match when {
+        When::Days { first, .. } => values::wall(first, 0),
+        When::Timed { start, .. } => zone::wall_of(here, start),
+        When::Floating { start, .. } => start,
+    };
+    let slot_day = match slot {
+        Slot::Day(day) => day,
+        Slot::Instant(utc) => values::day_of(zone::wall_of(here, utc)),
+        Slot::Floating(wall) => values::day_of(wall),
+    };
+    let (was, now) = (wall(from), wall(to));
+    let day = slot_day.plus(values::day_of(now).number() - values::day_of(was).number());
+    let at = values::wall(day, values::seconds_of(now));
+    match to {
+        When::Days { .. } => Slot::Day(day),
+        When::Timed { .. } => Slot::Instant(zone::instant(here, at)),
+        When::Floating { .. } => Slot::Floating(at),
+    }
+}
+
 /// `text` in lines no wider than `width`, broken between characters (a word of Latin letters kept whole where it fits
 /// on a line), a line broken after its last comma or full stop where that is in its latter half (no word or two left
 /// alone on the next).
@@ -1146,6 +1245,8 @@ impl Card {
             sub_hits: Vec::new(),
             due: None,
             before: HWND::default(),
+            lunar: false,
+            picking: None,
         }
     }
 }
