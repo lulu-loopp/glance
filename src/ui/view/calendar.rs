@@ -927,21 +927,20 @@ mod tests {
     }
 
     /// The lane's weeks start on Sunday where that is chosen, its heads and its first cell alike. Its switches are
-    /// those of the workbench's calendar, where the settings keep them (they were read among the readings', where the
-    /// calendar is none: switched off, its lunar days stayed).
+    /// those of the workbench's calendar, as a panel showing the workbench holds them.
     #[test]
     fn the_lane_s_weeks_start_on_the_day_chosen_and_its_switches_are_the_workbench_s() {
         let lane = |prefs: &Prefs| match calendar_lane(true, prefs, Lang::Zh).pop() {
             Some(Block::Calendar(lane)) => lane,
             _ => panic!("no calendar"),
         };
-        let mut prefs = Prefs::resolve(&serde_json::Value::Null, &[]);
+        let mut prefs = Prefs::resolve(&serde_json::Value::Null, &[]).holding(crate::settings::Part::Workbench);
         let monday = lane(&prefs);
         assert_eq!(monday.weekdays[0], "一");
         assert_eq!(monday.cells[0].day.weekday(), 0);
         assert!(monday.cells.iter().any(|cell| cell.lunar.is_some()));
         prefs.calendar.sunday_first = true;
-        crate::ui::prefs::set_item_in(&mut prefs.workbench, "calendar", "lunar", false);
+        crate::ui::prefs::set_item_in(&mut prefs.modules, "calendar", "lunar", false);
         let sunday = lane(&prefs);
         assert_eq!(sunday.weekdays, ["日", "一", "二", "三", "四", "五", "六"]);
         assert_eq!(sunday.cells[0].day.weekday(), 6);

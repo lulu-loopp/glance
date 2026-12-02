@@ -66,10 +66,11 @@ pub fn pressed(hit: CalendarHit) -> Act {
 }
 
 /// Whether the calendar shows its item `name` (its days' lunar days, the holidays, the to-dos), as `prefs` have it in
-/// `lang`: as it was switched, else as it is by default (the first two in Chinese only). (A component of the
-/// workbench's, its items are kept among the workbench's.)
+/// `lang`: as it was switched, else as it is by default (the first two in Chinese only). `prefs` are those of what
+/// holds it, as a panel or a widget showing the workbench draws its lanes (see `Prefs::holding`): the workbench's
+/// modules among them as the modules.
 pub fn shows(prefs: &crate::ui::prefs::Prefs, name: &str, lang: crate::ui::text::Lang) -> bool {
-    crate::ui::prefs::by_language(&prefs.workbench, "calendar", name, lang)
+    crate::ui::prefs::by_language(&prefs.modules, "calendar", name, lang)
 }
 
 /// Whether the calendar's days say their lunar days, as `prefs` have it in `lang` (in Chinese unless switched off).
@@ -126,5 +127,19 @@ mod tests {
         let names = ["一", "二", "三", "四", "五", "六", "日"];
         assert_eq!(weekdays_from(names, 0), names);
         assert_eq!(weekdays_from(names, 6), ["日", "一", "二", "三", "四", "五", "六"]);
+    }
+
+    /// The calendar's switches as the settings keep them (among the workbench's) are those its months are laid out by,
+    /// in a panel or a widget showing the workbench, and in the picker either opens.
+    #[test]
+    fn the_months_follow_the_switches_kept_for_the_workbench() {
+        use crate::settings::Part;
+        use crate::ui::text::Lang;
+        let stored = serde_json::json!({ "workbench": [{ "id": "calendar", "on": true, "items": { "lunar": false } }], "calendar": { "sunday_first": true } });
+        let held = crate::ui::prefs::Prefs::resolve(&stored, &[]).holding(Part::Workbench);
+        assert_eq!(grid(&held, Lang::Zh), Grid { lunar: false, week_start: 6 });
+        let default = crate::ui::prefs::Prefs::resolve(&serde_json::Value::Null, &[]).holding(Part::Workbench);
+        assert_eq!(grid(&default, Lang::Zh), Grid { lunar: true, week_start: 0 });
+        assert_eq!(grid(&default, Lang::En), Grid { lunar: false, week_start: 0 });
     }
 }
