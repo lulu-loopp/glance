@@ -86,6 +86,8 @@ pub struct EventRow {
     past: bool,
     pub meeting: Option<Meeting>,
     join: bool,
+    /// What its card says (see `card`): when it is, in words, and its calendar's colour and name. None for a to-do.
+    told: Option<(String, u32, String)>,
 }
 
 /// The lane as it shows: the month shown and the day chosen, today, the month's cells, the day's line and its rows,
@@ -210,7 +212,7 @@ pub(super) fn calendar_lane(full: bool, prefs: &Prefs, lang: Lang) -> Vec<Block>
             };
             rows.push((
                 at,
-                EventRow { key: key_of(&of), of, time, title: item.text.clone(), under: Some((Icon::SquareCheck, lang.pick("待办", "To-do").to_string())), colour: 0, past: item.done, meeting: None, join: false },
+                EventRow { key: key_of(&of), of, time, title: item.text.clone(), under: Some((Icon::SquareCheck, lang.pick("待办", "To-do").to_string())), colour: 0, past: item.done, meeting: None, join: false, told: None },
             ));
         }
     }
@@ -298,11 +300,113 @@ fn event_row(snapshot: &store::Snapshot, shown: &Shown, day: Day, here: &dyn Zon
         (None, true) => None,
     };
     let join = occurrence.meeting.is_some() && now >= begins - JOIN_BEFORE && now < end;
-    let row = EventRow { key: key_of(&of), of, time, title: if occurrence.title.is_empty() { pick("（无标题）", "(No title)").to_string() } else { occurrence.title.clone() }, under, colour: shown.colour, past: end <= now, meeting: occurrence.meeting.clone(), join };
+    let when_said = when_said(&occurrence.when, here, zh);
+    let calendar_said = match calendar.kind {
+        store::Kind::Google => format!("{} · {}", calendar.name, pick("Google 日历", "Google Calendar")),
+        store::Kind::Outlook => format!("{} · {}", calendar.name, pick("Outlook 日历", "Outlook Calendar")),
+        store::Kind::Local | store::Kind::Subscription => calendar.name.clone(),
+    };
+    let title = if occurrence.title.is_empty() { pick("（无标题）", "(No title)").to_string() } else { occurrence.title.clone() };
+    let row = EventRow { key: key_of(&of), of, time, title, under, colour: shown.colour, past: end <= now, meeting: occurrence.meeting.clone(), join, told: Some((when_said, calendar.colour, calendar_said)) };
     (at, row)
 }
 
+/// When an occurrence is, in words, as its card says it: "12月1日 周二 19:30 至 21:00", "12月17日 周四 至 12月19日 周六",
+/// "Tue, Dec 1, 19:30 to 21:00".
+fn when_said(when: &When, here: &dyn Zone, zh: bool) -> String {
+    let lang = if zh { Lang::Zh } else { Lang::En };
+    let date = |day: Day| {
+        let weekday = if zh { ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][day.weekday() as usize] } else { ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][day.weekday() as usize] };
+        if zh {
+            format!("{}月{}日 {weekday}", day.month, day.day)
+        } else {
+            format!("{weekday}, {} {}", &MONTHS_EN[day.month as usize - 1][..3], day.day)
+        }
+    };
+    let to = lang.pick(" 至 ", " to ");
+    match *when {
+        When::Days { first, end } => {
+            let last = end.plus(-1);
+            if last == first {
+                format!("{} · {}", date(first), lang.pick("全天", "All day"))
+            } else {
+                format!("{}{to}{}", date(first), date(last))
+            }
+        }
+        When::Timed { start, end } => {
+            let (from_day, to_day) = (values::day_of(zone::wall_of(here, start)), values::day_of(zone::wall_of(here, end)));
+            if start == end {
+                format!("{}{} {}", date(from_day), lang.pick("", ","), clock(here, start))
+            } else if from_day == to_day {
+                format!("{}{} {}{to}{}", date(from_day), lang.pick("", ","), clock(here, start), clock(here, end))
+            } else {
+                format!("{}{} {}{to}{}{} {}", date(from_day), lang.pick("", ","), clock(here, start), date(to_day), lang.pick("", ","), clock(here, end))
+            }
+        }
+        When::Floating { start, end } => {
+            let (start, end) = (zone::instant(here, start), zone::instant(here, end));
+            when_said(&When::Timed { start, end }, here, zh)
+        }
+    }
+}
+
+/// The card of the event keyed `key` (as the lane last made it): its title, when it is, its meeting, where, its
+/// calendar. None for one shown no more.
+pub fn card(scene: &Scene, key: u64) -> Option<Lane> {
+    let row = drawn(key)?;
+    let (when, colour, calendar) = row.told.clone()?;
+    let mut lines = vec![(Icon::Clock, None, when)];
+    if let Some(meeting) = &row.meeting {
+        lines.push((Icon::Video, None, meeting.service.name(scene.lang == Lang::Zh).to_string()));
+    }
+    if let Some((Icon::MapPin, place)) = &row.under {
+        lines.push((Icon::MapPin, None, place.clone()));
+    }
+    lines.push((Icon::Calendar, Some(colour), calendar));
+    Some(Lane { id: "calendar".into(), blocks: vec![Block::EventCard(EventCard { title: row.title.clone(), lines })], ink: scene.theme.ink("calendar") })
+}
+
+/// What an event's card says: its title, and its lines (each an icon, or a colour's square in its stead, and words).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct EventCard {
+    title: String,
+    lines: Vec<(Icon, Option<u32>, String)>,
+}
+
+/// A line of an event's card, and its title's.
+const CARD_LINE: f32 = 26.0;
+const CARD_TITLE: f32 = 30.0;
+
+impl EventCard {
+    pub fn height(&self) -> f32 {
+        CARD_TITLE + self.lines.len() as f32 * CARD_LINE
+    }
+
+    pub fn paint(&self, frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32)) {
+        let theme = scene.theme;
+        let title = Font { weight: 600.0, ..theme.body };
+        frame.text(&fitted(frame, &self.title, title, width), title, theme.text, left, frame.line_in(title, y, CARD_TITLE), width + 1.0, Align::Start);
+        let small = theme.small;
+        for (n, (icon, colour, words)) in self.lines.iter().enumerate() {
+            let top = y + CARD_TITLE + n as f32 * CARD_LINE;
+            let middle = top + CARD_LINE / 2.0;
+            match colour {
+                Some(colour) => frame.fill_rounded(Color::hex(*colour, 1.0), left + 2.0, middle - 5.0, 10.0, 10.0, 3.0),
+                None => frame.icon(*icon, Point { x: left + 7.0, y: middle }, 14.0, theme.text2),
+            }
+            let room = width - 22.0;
+            frame.text(&fitted(frame, words, small, room), small, theme.text, left + 22.0, frame.line_top(small, middle), room + 1.0, Align::Start);
+        }
+    }
+}
+
 /// The row keyed `key` as the lane last made it, for a press on it to be answered (see `ui::calendar`).
+/// The key of the row titled `title` as the lane last made it (a test's).
+#[cfg(test)]
+pub fn titled(title: &str) -> Option<u64> {
+    DRAWN.with_borrow(|rows| rows.iter().find(|row| row.title == title).map(|row| row.key))
+}
+
 pub fn drawn(key: u64) -> Option<EventRow> {
     DRAWN.with_borrow(|rows| rows.iter().find(|row| row.key == key).cloned())
 }

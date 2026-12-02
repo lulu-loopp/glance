@@ -422,7 +422,7 @@ impl Hit {
 
     /// Whether a card tells of it beside the window it is drawn in as the pointer rests on it (see `ui::hover_card`).
     pub fn carded(self) -> bool {
-        matches!(self, Hit::AiSlot(_) | Hit::Folder(_))
+        matches!(self, Hit::AiSlot(_) | Hit::Folder(_) | Hit::Calendar(calendar::CalendarHit::Event(_)))
     }
 
     /// The track it is, where it is one dragged along.
@@ -1359,6 +1359,8 @@ enum Block {
     Todo { lane: todo::TodoLane, tall: f32 },
     /// The calendar's month and the day chosen (see `calendar`).
     Calendar(Box<calendar::CalendarLane>),
+    /// What an event's card tells (see `calendar::card`).
+    EventCard(calendar::EventCard),
     /// What the AI component shows (see `ai`).
     Ai(ai::AiBlock),
     /// The folders' rows in the storage lane (see `folders`), `divided` from its drives over them; `over`, a folder
@@ -3459,6 +3461,7 @@ impl Block {
             Block::PcPage { tall, .. } => *tall,
             Block::Todo { lane, tall } => todo::height(lane, *tall),
             Block::Calendar(lane) => calendar::height(lane),
+            Block::EventCard(card) => card.height(),
             Block::Ai(block) => block.height(),
             Block::Folders { rows, divided, .. } => folders::height(rows, *divided),
             Block::Folder(card) => card.height(),
@@ -3501,6 +3504,7 @@ impl Hash for Block {
             Block::Notes { notes, view, tall } => (notes, view, tall.to_bits()).hash(state),
             Block::Todo { lane, tall } => (lane, tall.to_bits()).hash(state),
             Block::Calendar(lane) => lane.hash(state),
+            Block::EventCard(card) => card.hash(state),
             Block::Ai(block) => block.hash(state),
             Block::Folders { rows, divided, over } => (rows, divided, over).hash(state),
             Block::Folder(card) => card.hash(state),
@@ -5428,6 +5432,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             Block::PcPage { .. } => "pc",
             Block::Todo { .. } => "todo",
             Block::Calendar(_) => "calendar",
+            Block::EventCard(_) => "event",
             Block::Ai(_) => "ai",
             Block::Folders { .. } => "folders",
             Block::Folder(_) => "folder",
@@ -5478,6 +5483,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 });
                 calendar::paint_head(frame, scene, (left, y, width), title, shown, hits)
             }
+            (Block::EventCard(card), Pass::Content) => card.paint(frame, scene, (left, y, width)),
             (Block::Calendar(shown), Pass::Content) => calendar::paint(frame, scene, (left, y, width), shown, height + spare, hits),
             (Block::Ai(ai::AiBlock::Shaped { dock, mounted, rich, .. }), Pass::Content) => ai::paint_shaped(frame, scene, ink, (dock, mounted, rich), (area.x, area.y, area.w, area.h), hits),
             (Block::Ai(block), Pass::Content) => ai::paint(frame, scene, ink, block, (left, y, width), &part, hits),

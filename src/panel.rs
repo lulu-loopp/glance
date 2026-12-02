@@ -6884,8 +6884,23 @@ END:VEVENT
                             layers.draw(frame, &picture, Matrix3x2::identity(), scale).unwrap();
                         })
                         .unwrap();
-                    let name = format!("{skin:?}-{}-{}.png", if dark { "dark" } else { "light" }, if lang == Lang::Zh { "zh" } else { "en" });
-                    crate::studio::save_png(&out.join(name), size.0, size.1, &pixels).unwrap();
+                    let name = format!("{skin:?}-{}-{}", if dark { "dark" } else { "light" }, if lang == Lang::Zh { "zh" } else { "en" });
+                    crate::studio::save_png(&out.join(format!("{name}.png")), size.0, size.1, &pixels).unwrap();
+                    // Each event's card, as the pointer resting on its row shows it.
+                    for title in ["与导师讨论开题", "羽毛球"] {
+                        let key = view::calendar::titled(title).unwrap();
+                        let lanes = vec![view::calendar::card(&scene, key).unwrap()];
+                        let layout = Layout::with_columns(lanes.iter().map(|lane| lane.height(&theme)).collect(), 1, &theme);
+                        let size = ((layout.width() * scale).ceil() as u32, (layout.height() * scale).ceil() as u32);
+                        let pixels = gfx
+                            .draw_offscreen(size, scale, |frame| {
+                                let mut layers = PanelLayers::default();
+                                let picture = render::Picture { scene: &scene, lanes: &lanes, layout: &layout, small: None, size: (layout.width(), layout.height()), at: (0.0, 0.0), edge: None, backdrop: None, frost: 0.4, rough: false };
+                                layers.draw(frame, &picture, Matrix3x2::identity(), scale).unwrap();
+                            })
+                            .unwrap();
+                        crate::studio::save_png(&out.join(format!("{name}-card-{key:x}.png")), size.0, size.1, &pixels).unwrap();
+                    }
                 }
             }
         }
