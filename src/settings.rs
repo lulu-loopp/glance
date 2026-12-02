@@ -1022,6 +1022,9 @@ pub struct Settings {
     pub event_lead: Option<u32>,
     /// Whether an event of whole days is told of on its first day, when a to-do of the whole day is.
     pub event_all_day: bool,
+    /// Whether an edge that opens what plays opens it only while music plays (see `panel::edge_opens`).
+    #[serde(default)]
+    pub music_when_playing: bool,
     /// The calendars whose events are not shown, by their keys (see `calendar::store`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calendars_hidden: Vec<String>,
@@ -1268,6 +1271,7 @@ impl Default for Settings {
             todo_day_at: "09:00".into(),
             event_lead: Some(5),
             event_all_day: false,
+            music_when_playing: false,
             calendars_hidden: Vec::new(),
             calendar_home: None,
             calendar_subscriptions: Vec::new(),

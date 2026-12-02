@@ -1546,6 +1546,8 @@ enum Switch {
     FileIndex,
     /// Whether events of whole days are told of (see `Settings::event_all_day`).
     EventAllDay,
+    /// Whether an edge opens what plays only while music plays (see `Settings::music_when_playing`).
+    MusicWhenPlaying,
 }
 
 /// The remote's switches, the lights' program fetched (`lights`) or not, on a laptop or not: the lights set, the
@@ -3706,6 +3708,7 @@ impl Ui {
             }
             (Page::Music, _) => {
                 rows.push(Row::Choice(Field::MusicSource));
+                rows.push(Row::Switch(Switch::MusicWhenPlaying));
                 // (Only where NetEase is installed.)
                 if self.netease.is_some() {
                     rows.push(Row::NetEase);
@@ -5793,6 +5796,11 @@ impl Ui {
                 };
                 return (p("提醒全天日程", "Remind me of all-day events"), Some(Cow::Owned(hint)), self.settings.event_all_day);
             }
+            Switch::MusicWhenPlaying => (
+                p("仅在播放时从边缘展开", "Open from the edge only while playing"),
+                Some(p("未播放音乐时，指针移到边缘不会展开，快捷键仍可打开", "While no music plays, the edge stays closed. The shortcut still opens it")),
+                self.settings.music_when_playing,
+            ),
             Switch::OverlayOutline => (
                 p("文字描边", "Text outline"),
                 Some(p(
@@ -5912,6 +5920,7 @@ impl Ui {
             Switch::Agent => settings.agent_interface ^= true,
             Switch::FileIndex => settings.file_index ^= true,
             Switch::EventAllDay => settings.event_all_day ^= true,
+            Switch::MusicWhenPlaying => settings.music_when_playing ^= true,
             Switch::Nearby => {
                 // What the system then reports, not what was asked (see `tick`).
                 if self.remote_there && self.switching.is_none() && self.reading_switches.is_none() {

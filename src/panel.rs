@@ -232,6 +232,8 @@ struct Config {
     /// The panels pinned open at their edges (see `Settings::panels_pinned`).
     panels_pinned: Vec<((i32, i32), Option<Edge>)>,
     music_rooms: crate::settings::MusicRooms,
+    /// Whether an edge that opens what plays opens it only while music plays (see `edge_opens`).
+    music_when_playing: bool,
     /// (Shared: taken at every frame of the widgets, as they are, not copied.)
     widgets: Arc<[crate::settings::WidgetAt]>,
     over_fullscreen: OverFullscreen,
@@ -266,6 +268,7 @@ fn config_from(settings: &Settings) -> Config {
         panel_at: settings.panel_at,
         panels_pinned: settings.panels_pinned.clone(),
         music_rooms: settings.music_rooms,
+        music_when_playing: settings.music_when_playing,
         widgets: settings.widgets.as_slice().into(),
         over_fullscreen: settings.over_fullscreen,
         close_delay: settings.close_delay(),
@@ -1235,7 +1238,7 @@ impl Controller {
             // then not again till the pointer has left the edge).
             // (That edge's panel: the one up there already, which stays as it is, else one opened there.)
             let open_pushed = |(cursor, contact, edge): crate::push::Pushed, panels: &mut Vec<Panel<'s>>, last_place: &mut Option<(POINT, Edge)>| {
-                if may_open(fullscreen_edge) {
+                if may_open(fullscreen_edge) && self.opens_at(contact.monitor, edge) {
                     let at = panel_for(panels, self, contact.monitor, edge);
                     if !panels[at].is_open() {
                         panels[at].open(cursor, contact, edge, None, true, now);
@@ -1281,7 +1284,7 @@ impl Controller {
                 };
                 if now.duration_since(since) >= SEAM_DWELL {
                     seam_rest = None;
-                    if may_open(fullscreen_edge) {
+                    if may_open(fullscreen_edge) && self.opens_at(contact.monitor, edge) {
                         let at = panel_for(panels, self, contact.monitor, edge);
                         panels[at].open(cursor, contact, edge, None, true, now);
                         *last_place = Some((cursor, edge));
@@ -2322,6 +2325,13 @@ impl Controller {
         (edge, part)
     }
 
+    /// Whether `edge` of the screen at `monitor` opens its panel now, as the pointer comes to it (see `edge_opens`).
+    fn opens_at(&self, monitor: RECT, edge: Edge) -> bool {
+        let config = self.config.lock().unwrap();
+        let part = crate::screens::id_of(monitor).and_then(|id| config.edges.places.part(&id, edge));
+        edge_opens(part, config.music_when_playing, crate::playing::music().is_some_and(|now| now.playing))
+    }
+
     /// `panel` opened by hand (the shortcut, the tray): where the panel is kept moved away from its edge, or at the
     /// edge a panel was last opened at (`last`), where it was; else as by hand ever (see `Panel::open_by_hand`).
     fn open_by_hand(&self, panel: &mut Panel, last: Option<(POINT, Edge)>, now: Instant) {
@@ -2554,6 +2564,12 @@ impl Controller {
 
 /// The panel to open at `edge` of the screen `monitor`: the one up there already, else one hidden (kept from before),
 /// else one made (see the top).
+/// Whether an edge that holds `part` opens it as the pointer comes to it: what plays, where it is to open only while
+/// music plays (`when_playing`), not while none does. The shortcut opens it all the same.
+fn edge_opens(part: Option<Part>, when_playing: bool, playing: bool) -> bool {
+    !(part == Some(Part::Music) && when_playing && !playing)
+}
+
 fn panel_for<'a>(panels: &mut Vec<Panel<'a>>, controller: &'a Controller, monitor: RECT, edge: Edge) -> usize {
     if let Some(at) = panels.iter().position(|panel| panel.at(monitor, edge)) {
         return at;
@@ -6783,6 +6799,16 @@ mod tests {
     /// The wheel and a touchpad turning a panel or a widget to another PC (see `Swipe::turns`): a wheel's notch one PC
     /// each, down to the next; a touchpad's small steps one as they add up to a notch, across to the right the next, and
     /// no more till it rests however far it goes on; after a rest, one again.
+    /// An edge that holds what plays, set to open only while music plays, does not open while none does (the empty
+    /// panel slid out at every pass of the pointer). Another component's edge opens as ever.
+    #[test]
+    fn an_edge_of_music_waits_for_music_where_asked() {
+        assert!(!edge_opens(Some(Part::Music), true, false));
+        assert!(edge_opens(Some(Part::Music), true, true));
+        assert!(edge_opens(Some(Part::Music), false, false));
+        assert!(edge_opens(Some(Part::Monitor), true, false));
+    }
+
     #[test]
     fn the_wheel_and_a_swipe_turn_one_pc_at_a_time() {
         use super::{Swipe, NOTCH, SWIPE_REST};
