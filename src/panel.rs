@@ -1440,8 +1440,8 @@ impl Controller {
                 // What a name written in where it shows was tried as, answered (see `ui::naming`).
                 crate::ui::naming::ANSWERED if owner.is_some() => panels[owner.unwrap()].naming_answered(),
                 crate::ui::naming::ANSWERED if widgets.owns(msg.hwnd) => widgets.naming_answered(msg.hwnd),
-                crate::ui::todo::RESUME if owner.is_some() => panels[owner.unwrap()].write_todo(),
-                crate::ui::todo::RESUME if widgets.owns(msg.hwnd) => widgets.write_todo(msg.hwnd),
+                crate::ui::todo::RESUME if owner.is_some() => panels[owner.unwrap()].write_todo(crate::ui::todo::Into::Again),
+                crate::ui::todo::RESUME if widgets.owns(msg.hwnd) => widgets.write_todo(msg.hwnd, crate::ui::todo::Into::Again),
                 // (Alt+F4 on a note written in where it is: as Esc. Other windows of Glance's are not closed so.)
                 crate::ui::window::CLOSE_ASKED if widgets.owns(msg.hwnd) => widgets.keys_left(msg.hwnd, true),
                 KEEP_WRITING => {
@@ -2182,6 +2182,8 @@ enum MenuFor {
     Pcs(Vec<Option<String>>),
     /// The PCs a widget may show (see `Widgets::take_pcs_menu`), and the one each row shows (none: this PC).
     WidgetPcs(HWND, Vec<Option<String>>),
+    /// The calendars an event added in the calendar's form may go to (see `calendar::add::calendars`), by their keys.
+    Calendars(Vec<String>),
 }
 
 /// The menu a button of the station's lane opens where the pointer is (`hit`, the page `tab` shown, see
@@ -2191,6 +2193,11 @@ fn lane_menu(hit: Hit, tab: view::Tab, over_the_panel: bool, look: crate::ui::me
     match hit {
         Hit::TagThing(thing) => crate::station::tags_menu(thing, at, over_the_panel, look).map(|(open, choices)| (open, MenuFor::Tags(thing, choices))),
         Hit::TagMore(tag) => crate::station::tag_menu(tag, at, over_the_panel, look).map(|(open, choices, name)| (open, MenuFor::Tag(tag, name, choices))),
+        Hit::Calendar(view::calendar::CalendarHit::Calendars) => {
+            let chosen = crate::ui::todo::form().and_then(|adding| adding.calendar);
+            let (items, keys) = crate::ui::calendar::add::calendars(chosen.as_deref(), crate::update::language());
+            crate::ui::menu::Menu::open_at(items, look, at, false, over_the_panel).map(|open| (open, MenuFor::Calendars(keys)))
+        }
         _ => crate::station::head_menu(hit, tab, at, over_the_panel, look).map(|(open, choices)| (open, MenuFor::StationHead(choices, on))),
     }
 }
@@ -2363,6 +2370,21 @@ impl Controller {
             MenuFor::Overlay => {
                 if let (Some(row), Some(overlay)) = (choice, overlay.as_ref()) {
                     self.overlay_chosen(overlay.chose(row), place, panels);
+                }
+            }
+            // The calendar chosen for the form's event, the form written in again as it was.
+            MenuFor::Calendars(keys) => {
+                if let Some(key) = choice.and_then(|row| keys.get(row)) {
+                    crate::ui::todo::change_form(|adding| adding.set_calendar(key.clone()));
+                }
+                match menu_on {
+                    Some(MenuOn::Panel(at)) => {
+                        if let Some(panel) = panels.get_mut(at) {
+                            panel.write_todo(crate::ui::todo::Into::Again);
+                        }
+                    }
+                    Some(MenuOn::Widget(hwnd)) => widgets.write_todo(hwnd, crate::ui::todo::Into::Again),
+                    None => {}
                 }
             }
             MenuFor::WidgetPcs(hwnd, shows) => match choice {
@@ -3562,12 +3584,12 @@ impl<'a> Panel<'a> {
         (open && !floating).then_some(Reopen { anchor, edge, pinned, game })
     }
 
-    /// A to-do written on it: its field written in, it taking the keys (see `ui::todo::begin`). (A name written in
-    /// where it shows on it kept first.)
-    fn write_todo(&mut self) {
+    /// What is written on its lanes written in `into` the to-dos' field, the calendar's form or where it was, it taking
+    /// the keys (see `ui::todo::begin`). (A name written in where it shows on it kept first.)
+    fn write_todo(&mut self, into: crate::ui::todo::Into) {
         if self.is_open() {
             self.stop_naming(false);
-            crate::ui::todo::begin(&self.window);
+            crate::ui::todo::begin(&self.window, into);
             self.next_frame = Instant::now();
         }
     }
@@ -3618,10 +3640,11 @@ impl<'a> Panel<'a> {
         }
     }
 
-    /// Going: a to-do written on it given back the keys, the picker of a time opened from it put away; a name written
-    /// in where it shows on it kept.
+    /// Going: a to-do written on it given back the keys, the calendar's form put away where it is empty, the picker of a
+    /// time opened from it put away. A name written in where it shows on it kept.
     fn let_go_todo(&mut self) {
         self.stop_todo(false);
+        crate::ui::todo::put_away_empty_form(self.window.hwnd);
         self.stop_naming(false);
         if crate::ui::pick::up_for(self.window.hwnd) {
             crate::ui::pick::close(false);
@@ -5222,7 +5245,7 @@ impl<'a> Panel<'a> {
             self.next_frame = self.next_frame.min(due);
         }
         if crate::ui::todo::writing(hwnd) {
-            if let Some(field) = self.on_screen(Hit::Todo(crate::ui::todo::caret_in(hwnd))) {
+            if let Some(field) = self.on_screen(crate::ui::todo::caret_in(hwnd)) {
                 crate::ui::todo::placed(hwnd, field, px);
             }
         }
@@ -5611,7 +5634,7 @@ impl<'a> Panel<'a> {
             crate::ui::window::let_go_of_capture(self.window.hwnd);
         }
         // A to-do being written: a press away from where it is written gives back the keys (see `ui::todo::keeps`).
-        if !matches!(hit, Some(Hit::Todo(hit)) if crate::ui::todo::keeps(hit)) {
+        if !hit.is_some_and(crate::ui::todo::keeps) {
             self.stop_todo(false);
         }
         // A name written in where it shows: a press on it puts the caret there, one away from it keeps it (see
@@ -5633,7 +5656,7 @@ impl<'a> Panel<'a> {
         match hit {
             Some(Hit::Todo(hit)) => match crate::ui::todo::pressed(hit) {
                 crate::ui::todo::Act::Nothing => {}
-                crate::ui::todo::Act::Write => self.write_todo(),
+                crate::ui::todo::Act::Write => self.write_todo(crate::ui::todo::Into::Field),
                 crate::ui::todo::Act::Edit(n, item) => self.edit_todo(hit, n, item, client),
                 crate::ui::todo::Act::Pick(of) => {
                     if let Some(anchor) = self.on_screen(Hit::Todo(hit)) {
@@ -5658,7 +5681,13 @@ impl<'a> Panel<'a> {
                         }
                     }
                 }
-                crate::ui::calendar::Act::Add | crate::ui::calendar::Act::Problem => {}
+                crate::ui::calendar::Act::Write => self.write_todo(crate::ui::todo::Into::Form),
+                crate::ui::calendar::Act::Pick => {
+                    if let (Some(anchor), Some(placement)) = (self.on_screen(Hit::Calendar(view::calendar::CalendarHit::When)), self.placement.as_ref()) {
+                        crate::ui::pick::open_form(self.window.hwnd, anchor, placement.panel, self.menu_look(), self.lang, crate::ui::calendar::lunar(&self.prefs, self.lang));
+                    }
+                }
+                crate::ui::calendar::Act::Problem => {}
             },
             Some(Hit::Ai(source)) => view::ai::toggle(source),
             Some(Hit::Pc(at)) => {
@@ -6979,6 +7008,31 @@ END:VEVENT
                             })
                             .unwrap();
                         crate::studio::save_png(&out.join(format!("{name}-card-{key:x}.png")), size.0, size.1, &pixels).unwrap();
+                    }
+                    // The form to add, written in: empty, with words, a to-do's, and its thumb sliding to the event.
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+                    for (form, words, event, sliding) in [("form", "", true, false), ("form-words", "组会：讨论开题报告的修改意见和下一步的实验安排", true, false), ("form-todo", "交报告", false, false), ("form-sliding", "", true, true)] {
+                        let mut adding = crate::ui::calendar::add::Adding::new(today, now, Some(store::LOCAL.into()));
+                        adding.switch(event);
+                        if sliding {
+                            adding.switch(false);
+                            adding.switch(true);
+                            adding.switched = Some(Instant::now() - Duration::from_millis(90));
+                        } else {
+                            adding.switched = None;
+                        }
+                        adding.typing.put(&words.encode_utf16().collect::<Vec<_>>());
+                        let field = view::todo::Field { form: Some(view::calendar::Form::of(&adding, true, true, today, lang, Instant::now())), ..Default::default() };
+                        let mut lanes = view::lanes(&scene);
+                        view::todo::write_in(&mut lanes, &field);
+                        let pixels = gfx
+                            .draw_offscreen(size, scale, |frame| {
+                                let mut layers = PanelLayers::default();
+                                let picture = render::Picture { scene: &scene, lanes: &lanes, layout: &layout, small: None, size: (layout.width(), layout.height()), at: (0.0, 0.0), edge: None, backdrop: None, frost: 0.4, rough: false };
+                                layers.draw(frame, &picture, Matrix3x2::identity(), scale).unwrap();
+                            })
+                            .unwrap();
+                        crate::studio::save_png(&out.join(format!("{name}-{form}.png")), size.0, size.1, &pixels).unwrap();
                     }
                 }
             }

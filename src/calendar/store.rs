@@ -200,6 +200,35 @@ pub fn change(key: &str, uid: &str, slot: events::Slot, shown: When, scope: edit
     Some(before)
 }
 
+/// `event` added to the calendar `key` (see `edit::new_event`): shown at once, written after. Whether it was (the
+/// calendar is one written here: the local one alone, for now, and readable).
+pub fn add(key: &str, event: Component) -> bool {
+    if key != LOCAL {
+        return false;
+    }
+    let mut own = OWN.lock().unwrap();
+    if own.local.as_ref().is_some_and(|l| matches!(l.problem, Some(local::Problem::Unreadable(_)))) {
+        return false;
+    }
+    edit::add(&mut own.shown, event.clone());
+    own.waiting.push(Arc::new(move |calendar: &mut Component| edit::add(calendar, event.clone())));
+    publish_own(&own);
+    WRITE.notify_one();
+    true
+}
+
+/// The calendars an event may be added to: those shown that are written here, in the order they are shown.
+pub fn writable(snapshot: &Snapshot) -> Vec<&Calendar> {
+    snapshot.calendars.iter().filter(|c| c.writable && c.shown).collect()
+}
+
+/// The calendar a new event goes to unless another is chosen: the local one (an account's own calendar first, once
+/// accounts are connected), where it may be written. Else the first that may.
+pub fn home(snapshot: &Snapshot) -> Option<&Calendar> {
+    let writable = writable(snapshot);
+    writable.iter().find(|c| c.key == LOCAL).or(writable.first()).copied()
+}
+
 /// A time of an event found again as it is now: its calendar, the time, and whether its event repeats.
 pub struct Found {
     pub calendar: Calendar,

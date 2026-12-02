@@ -476,7 +476,7 @@ impl Hit {
 
     /// Whether a press on it opens a menu (the station's head's buttons, a thing's tags', a tag's).
     pub fn opens_menu(self) -> bool {
-        matches!(self, Hit::StationView | Hit::StationPages | Hit::TagThing(_) | Hit::TagMore(_) | Hit::PcName)
+        matches!(self, Hit::StationView | Hit::StationPages | Hit::TagThing(_) | Hit::TagMore(_) | Hit::PcName | Hit::Calendar(calendar::CalendarHit::Calendars))
     }
 
     /// The thing on the station's lane it is a button of, as a press on that finds it (`items`: what is on the station).
@@ -8909,7 +8909,12 @@ pub(crate) fn field_fit(theme: &Theme, corner: f32, pad: f32) -> (f32, f32) {
 /// what marks it so (Windows 11's look its accent along its foot, the others a ring of it). Its icon, at
 /// `FIELD_ICON_AT`, and its words, from `FIELD_WORDS`, are the caller's.
 pub(crate) fn paint_field_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w): (f32, f32, f32), round: f32, lit: bool, writing: bool) {
-    let h = FIELD_TALL;
+    paint_ground(frame, theme, (x, y, w, FIELD_TALL), round, lit, writing);
+}
+
+/// The ground of what is written in, `(x, y, w, h)`, as a field's is (see `paint_field_ground`): a form of more than
+/// one line's.
+pub(crate) fn paint_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), round: f32, lit: bool, writing: bool) {
     frame.fill_rounded(if lit { theme.hover } else { theme.track }, x, y, w, h, round);
     if writing {
         let (mark, _) = todo::mark(theme);

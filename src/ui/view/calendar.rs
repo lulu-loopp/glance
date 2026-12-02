@@ -6,6 +6,7 @@
 //! The month shown and the day chosen are the lane's own, in every window that shows it alike (see `SHOWN`).
 
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::calendar::events::When;
@@ -53,6 +54,12 @@ pub enum CalendarHit {
     Problem,
     /// The event just taken away put back.
     Undo,
+    /// The form to add (see `Form`): its words, its segments (an event, else a to-do), its time's chip and its
+    /// calendar's.
+    Field,
+    Kind(bool),
+    When,
+    Calendars,
 }
 
 /// A cell of the month: its day, whether it is of the month shown, its lunar day (and whether that is a festival or
@@ -104,12 +111,71 @@ pub struct CalendarLane {
     day_said: (String, String),
     rows: Vec<EventRow>,
     problem: bool,
-    full: bool,
+    pub(super) full: bool,
     /// How tall its cells are (as they hold a lunar day or not: see `CELL`).
     cell: u32,
     /// The title of the event just taken away, while it may be put back (see `deleted`).
     undo: Option<String>,
+    /// The form to add an event or a to-do, where it is up (see `write_in`).
+    pub form: Option<Form>,
 }
+
+/// The form to add an event or a to-do on the day chosen, as it shows (see `ui::calendar::add`): whether it is written
+/// in, what it adds (an event, else a to-do), its words (UTF-16), the caret and where the selection began, whether the
+/// caret shows now, its time as its chip says it, an event's calendar (its colour and name), since when what it adds
+/// was switched and its time changed, and, while either moves, when it was made (its motion drawn again).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Form {
+    writing: bool,
+    event: bool,
+    text: Vec<u16>,
+    caret: usize,
+    anchor: usize,
+    caret_on: bool,
+    when: String,
+    calendar: Option<(u32, String)>,
+    switched: Option<Instant>,
+    timed: Option<Instant>,
+    moving: u64,
+}
+
+/// How long the form's thumb slides to what it adds, and its time's chip pops as the time changes.
+const SWITCH: Duration = Duration::from_millis(260);
+const POP: Duration = Duration::from_millis(380);
+
+impl Form {
+    /// The form `adding` as it shows on `today` at `now` in `lang`: written in where `writing`, its caret shown where
+    /// `caret_on`.
+    pub fn of(adding: &crate::ui::calendar::add::Adding, writing: bool, caret_on: bool, today: Day, lang: Lang, now: Instant) -> Form {
+        let snapshot = store::snapshot();
+        let calendar = adding.calendar.as_deref().and_then(|key| snapshot.calendars.iter().find(|c| c.key == key)).map(|c| (c.colour, c.name.clone()));
+        let within = |since: Option<Instant>, long: Duration| since.is_some_and(|since| now.saturating_duration_since(since) < long);
+        let moving = if within(adding.switched, SWITCH) || within(adding.timed, POP) { crate::station::now_ms() } else { 0 };
+        Form {
+            writing,
+            event: adding.event,
+            text: adding.typing.text.clone(),
+            caret: adding.typing.caret,
+            anchor: adding.typing.anchor,
+            caret_on,
+            when: adding.when_said(today, lang),
+            calendar,
+            switched: adding.switched,
+            timed: adding.timed,
+            moving,
+        }
+    }
+}
+
+/// The form: its room down the lane (its margins round it), how far its words and chips are in from its edges, its
+/// rows' heights and the gap between them, how round its chips are.
+const FORM: f32 = FORM_TOP + FORM_PAD + FORM_ROW + FORM_GAP + CHIP + FORM_PAD + FORM_BOTTOM;
+const FORM_TOP: f32 = 2.0;
+const FORM_BOTTOM: f32 = 8.0;
+const FORM_PAD: f32 = 10.0;
+const FORM_ROW: f32 = 30.0;
+const FORM_GAP: f32 = 8.0;
+const CHIP: f32 = 26.0;
 
 thread_local! {
     /// The month shown (its year and month) and the day chosen, none, this month and today.
@@ -279,6 +345,7 @@ pub(super) fn calendar_lane(full: bool, prefs: &Prefs, lang: Lang) -> Vec<Block>
         full,
         cell: if lunar_on { CELL as u32 } else { CELL_PLAIN as u32 },
         undo: undoable(),
+        form: None,
     };
     vec![head(title, String::new(), String::new(), false), Block::Calendar(Box::new(lane))]
 }
@@ -496,8 +563,11 @@ pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f
             hits.push((x, button, wide, MEDIA_ROW, hit));
         }
     }
+    // (The plus where the day chosen shows, lit while its form is up.)
     let mut right = left + width - MEDIA_ROW;
-    pressed(frame, scene, hits, Hit::Calendar(CalendarHit::Add), Icon::Add, right, button, false);
+    if lane.is_none_or(|lane| lane.full) {
+        pressed(frame, scene, hits, Hit::Calendar(CalendarHit::Add), Icon::Add, right, button, lane.is_some_and(|lane| lane.form.is_some()));
+    }
     if lane.is_some_and(|lane| lane.problem) {
         right -= MEDIA_ROW;
         let hit = Hit::Calendar(CalendarHit::Problem);
@@ -594,6 +664,11 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
         frame.text(&lane.day_said.1, small, theme.text2, after, frame.line_in(small, top, DAY_HEAD), width, Align::Start);
     }
     top += DAY_HEAD;
+    // The form to add, under the day's line: what of the list there is room for after it.
+    if let Some(form) = &lane.form {
+        paint_form(frame, scene, (left - 4.0, top + FORM_TOP, width + 8.0), form, hits);
+        top += FORM;
+    }
     let room = (tall - (top - y)).max(0.0);
     // (The last row's room the line that puts back the event just taken away, while it shows.)
     let fit = ((room / ROW).floor() as usize).saturating_sub(usize::from(lane.undo.is_some()));
@@ -643,6 +718,111 @@ fn paint_undo(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f3
         said = quoted(&format!("{}…", cut.iter().collect::<String>()));
     }
     frame.text(&said, small, theme.text, x + 14.0, frame.line_in(small, top, h), room, Align::Start);
+}
+
+/// The form to add at (`x`, `y`), `width` across (see `Form`): on a field's ground (ringed while it is written in),
+/// its segments (an event, a to-do: the thumb sliding to the one chosen) and its words (what to write where none are,
+/// the caret and what is chosen where it is written in) on its first row. Its time's chip (popping as the time
+/// changes) and an event's calendar's chip on its second.
+fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32), form: &Form, hits: &mut Vec<HitBox>) {
+    let theme = scene.theme;
+    let now = Instant::now();
+    let tall = FORM - FORM_TOP - FORM_BOTTOM;
+    let round = theme.control_radius.min(14.0);
+    let lit = scene.hover == Some(Hit::Calendar(CalendarHit::Field)) && !form.writing;
+    crate::ui::view::paint_ground(frame, theme, (x, y, width, tall), round, lit, form.writing);
+    let small = theme.small;
+    // The segments, on their track: as wide as their words, the thumb under the one chosen.
+    let row = y + FORM_PAD;
+    let inner = x + FORM_PAD;
+    let says = [(true, scene.lang.pick("日程", "Event")), (false, scene.lang.pick("待办", "To-do"))];
+    let pad = 2.0;
+    let wide: Vec<f32> = says.iter().map(|(_, words)| frame.measure(words, small) + 20.0).collect();
+    let track = pad * 2.0 + wide.iter().sum::<f32>();
+    frame.fill_rounded(theme.track, inner, row, track, FORM_ROW, 10.0);
+    let span = |i: usize| (inner + pad + wide[..i].iter().sum::<f32>(), wide[i]);
+    let chosen = usize::from(!form.event);
+    let (to_x, to_w) = span(chosen);
+    let (from_x, from_w) = span(1 - chosen);
+    let t = form.switched.map_or(1.0, |since| (now.saturating_duration_since(since).as_secs_f32() / SWITCH.as_secs_f32()).min(1.0));
+    let eased = 1.0 - (1.0 - t).powi(3);
+    let (thumb_x, thumb_w) = (from_x + (to_x - from_x) * eased, from_w + (to_w - from_w) * eased);
+    crate::ui::pick::thumb(frame, theme, (thumb_x, row + pad, thumb_w, FORM_ROW - 2.0 * pad), 8.0, false);
+    for (i, (event, words)) in says.iter().enumerate() {
+        let (bx, bw) = span(i);
+        let hit = Hit::Calendar(CalendarHit::Kind(*event));
+        if scene.hover == Some(hit) && i != chosen {
+            frame.fill_rounded(theme.hover, bx, row + pad, bw, FORM_ROW - 2.0 * pad, 8.0);
+        }
+        let ink = if i == chosen { theme.text } else { theme.text2 };
+        centred(frame, words, small, ink, bx, frame.line_in(small, row, FORM_ROW), bw);
+        hits.push((bx, row, bw, FORM_ROW, hit));
+    }
+    // Its words, after the segments, scrolled so that the caret shows.
+    let words_left = inner + track + 10.0;
+    let room = (x + width - FORM_PAD - words_left).max(0.0);
+    let font = theme.body;
+    let middle = row + FORM_ROW / 2.0;
+    let line_y = frame.line_top(font, middle);
+    let (caret_top, caret_tall) = (middle - font.size * 0.65, font.size * 1.3);
+    if form.text.is_empty() {
+        let says = if form.event { scene.lang.pick("添加日程，回车保存", "Add an event, Enter to save") } else { scene.lang.pick("添加待办，回车保存", "Add a to-do, Enter to save") };
+        frame.text(&fitted(frame, says, font, room), font, theme.text3, words_left, line_y, room + 1.0, Align::Start);
+    }
+    let text = String::from_utf16_lossy(&form.text);
+    let before = |at: usize| frame.measure(&String::from_utf16_lossy(&form.text[..at.min(form.text.len())]), font);
+    let caret_x = before(form.caret);
+    let shift = (caret_x - room + 2.0).max(0.0);
+    frame.clip(words_left, row, room, FORM_ROW);
+    if form.caret != form.anchor {
+        let (mark, _) = super::todo::mark(theme);
+        let (from, to) = (before(form.caret.min(form.anchor)), before(form.caret.max(form.anchor)));
+        frame.fill(mark.alpha(0.3), words_left + from - shift, caret_top, to - from, caret_tall);
+    }
+    frame.text(&text, font, theme.text, words_left - shift, line_y, room + shift + 200.0, Align::Start);
+    if form.writing && form.caret_on {
+        frame.fill(theme.text, words_left + caret_x - shift, caret_top, 1.2, caret_tall);
+    }
+    frame.unclip();
+    if form.writing {
+        super::todo::caret_drawn((caret_x - shift, caret_top - row, caret_tall, font.size));
+    }
+    // The chips: its time (popping as it changes: larger a moment, and back), and an event's calendar.
+    let chips = row + FORM_ROW + FORM_GAP;
+    let mut chip = |at: f32, wide: f32, hit: Hit, scale: f32, inside: &dyn Fn(f32, f32)| {
+        let lit = scene.hover == Some(hit);
+        let (cx, cy) = (at + wide / 2.0, chips + CHIP / 2.0);
+        let (w, h) = (wide * scale, CHIP * scale);
+        frame.fill_rounded(if lit { theme.hover } else { theme.track }, cx - w / 2.0, cy - h / 2.0, w, h, 8.0 * scale);
+        inside(cx - w / 2.0, scale);
+        hits.push((at, chips, wide, CHIP, hit));
+    };
+    let pop = form.timed.map_or(0.0, |since| (now.saturating_duration_since(since).as_secs_f32() / POP.as_secs_f32()).min(1.0));
+    let scale = 1.0 + 0.1 * (std::f32::consts::PI * pop).sin() * (1.0 - pop);
+    // (Its words as far as they fit, the chip as wide as they are.)
+    let when = fitted(frame, &form.when, small, (width - 2.0 * FORM_PAD - 9.0 - 14.0 - 5.0 - 9.0).max(0.0));
+    let when_words = frame.measure(&when, small);
+    let when_wide = 9.0 + 14.0 + 5.0 + when_words + 9.0;
+    chip(inner, when_wide, Hit::Calendar(CalendarHit::When), scale, &|left, scale| {
+        frame.icon(Icon::Clock, Point { x: left + (9.0 + 7.0) * scale, y: chips + CHIP / 2.0 }, 13.0 * scale, theme.text2);
+        let words_at = left + (9.0 + 14.0 + 5.0) * scale;
+        frame.text_scaled(&when, small, theme.text, words_at, frame.line_top(small, chips + CHIP / 2.0), (when_words + 2.0) * scale, Align::Start, scale);
+    });
+    if let (true, Some((colour, name))) = (form.event, &form.calendar) {
+        let at = inner + when_wide + 6.0;
+        let room = (x + width - FORM_PAD - at - 9.0 - 9.0 - 6.0 - 9.0).max(0.0);
+        let name = fitted(frame, name, small, room);
+        let wide = 9.0 + 9.0 + 6.0 + frame.measure(&name, small) + 9.0;
+        chip(at, wide, Hit::Calendar(CalendarHit::Calendars), 1.0, &|left, _| {
+            frame.fill_circle(Color::hex(*colour, 1.0), Point { x: left + 9.0 + 4.5, y: chips + CHIP / 2.0 }, 4.5);
+            frame.text(&name, small, theme.text, left + 9.0 + 9.0 + 6.0, frame.line_top(small, chips + CHIP / 2.0), wide, Align::Start);
+        });
+    }
+    if form.moving != 0 {
+        GLIDING.with(|gliding| gliding.set(true));
+    }
+    hits.push((words_left, row, room, FORM_ROW, Hit::Calendar(CalendarHit::Field)));
+    hits.push((x, y, width, tall, Hit::Calendar(CalendarHit::Field)));
 }
 
 /// A row of the day's list at (`left`, `y`), `width` across: its time, its colour's bar (a to-do's box), its title and

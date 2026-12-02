@@ -19,8 +19,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{WM_APP, WM_CHAR, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP};
 
+use super::calendar::add::Adding;
 use super::typing::Typing;
+use super::view::calendar::{CalendarHit, Form};
 use super::view::todo::{self as lane, key_of, Field, TodoHit};
+use super::view::Hit;
 use crate::todo::{Day, Due, Item, List};
 
 /// Posted to the window an item's field was written in as the picker opened from it goes: it is written in again.
@@ -141,6 +144,10 @@ struct Writing {
     composing: bool,
     /// The item written in where it shows, in the field's stead (what is written in the field kept meanwhile).
     edit: Option<Edit>,
+    /// The calendar's form to add an event or a to-do, where it is up (see `calendar::add`), and whether it is what is
+    /// written in (else the field: each keeps what is written in it meanwhile).
+    adding: Option<Adding>,
+    on_form: bool,
 }
 
 /// An item written in where it shows: the `n`th, keyed `key` (see `key_of`), as it was, and what is written for it.
@@ -152,13 +159,33 @@ struct Edit {
 }
 
 impl Writing {
-    /// What the keys write in: the item written in where it shows, else the field.
+    fn new(owner: isize, taking: bool) -> Writing {
+        Writing { owner, taking, typing: Typing::most(MOST), due: None, blink_from: Instant::now(), at: None, before: 0, composing: false, edit: None, adding: None, on_form: false }
+    }
+
+    /// What the keys write in: the item written in where it shows, else the calendar's form where it is written in,
+    /// else the field.
     fn typing(&mut self) -> &mut Typing {
-        match &mut self.edit {
-            Some(edit) => &mut edit.typing,
-            None => &mut self.typing,
+        match (&mut self.edit, &mut self.adding) {
+            (Some(edit), _) => &mut edit.typing,
+            (None, Some(adding)) if self.on_form => &mut adding.typing,
+            _ => &mut self.typing,
         }
     }
+
+    /// Whether the calendar's form is what is written in (no item written in where it shows).
+    fn on_form(&self) -> bool {
+        self.on_form && self.adding.is_some() && self.edit.is_none()
+    }
+}
+
+/// Where what is written on a lane is written in as its window takes the keys (see `begin`): the to-dos' field, the
+/// calendar's form, or where it was written in before (its keys given back meanwhile: the picker, a menu).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Into {
+    Field,
+    Form,
+    Again,
 }
 
 thread_local! {
@@ -182,7 +209,7 @@ pub fn write_in(owner: HWND) -> super::keys::Answer {
                 }
                 (writing.owner, writing.taking, writing.blink_from, writing.composing) = (owner.0 as isize, true, now, false);
             }
-            None => *writing = Some(Writing { owner: owner.0 as isize, taking: true, typing: Typing::most(MOST), due: None, blink_from: now, at: None, before: 0, composing: false, edit: None }),
+            None => *writing = Some(Writing::new(owner.0 as isize, true)),
         }
     });
     // (An item written in where it shows in the window it left: kept, written in there no more.)
@@ -192,11 +219,59 @@ pub fn write_in(owner: HWND) -> super::keys::Answer {
     Rc::new(answer)
 }
 
-/// The field written in in `window` (see `write_in`): it comes to the front with the keys, the caret shown at once. An
-/// item written in where it shows kept first.
-pub fn begin(window: &super::window::Window) {
+/// What is written on a lane written in in `window`, `into` the field, the calendar's form or where it was (see
+/// `write_in`): it comes to the front with the keys, the caret shown at once. An item written in where it shows kept
+/// first.
+pub fn begin(window: &super::window::Window, into: Into) {
     keep_edit();
     take(window);
+    aim(into);
+}
+
+/// What the keys write in aimed `into` the field, the calendar's form (where it is up) or where they wrote.
+fn aim(into: Into) {
+    WRITING.with_borrow_mut(|writing| {
+        if let Some(writing) = writing.as_mut() {
+            match into {
+                Into::Field => writing.on_form = false,
+                Into::Form => writing.on_form = writing.adding.is_some(),
+                Into::Again => {}
+            }
+        }
+    });
+}
+
+/// The calendar's form put up on `day`, at `now` (seconds since 1970), an event's calendar `home` (see
+/// `calendar::add`), in place of any up before: to be written in (see `begin`).
+pub fn open_form(day: Day, now: i64, home: Option<String>) {
+    WRITING.with_borrow_mut(|writing| {
+        let writing = writing.get_or_insert_with(|| Writing::new(0, false));
+        writing.adding = Some(Adding::new(day, now, home));
+    });
+}
+
+/// The calendar's form put away, what is written in it with it.
+pub fn close_form() {
+    WRITING.with_borrow_mut(|writing| {
+        if let Some(writing) = writing.as_mut() {
+            (writing.adding, writing.on_form) = (None, false);
+        }
+    });
+}
+
+/// Whether the calendar's form is up.
+pub fn form_up() -> bool {
+    WRITING.with_borrow(|writing| writing.as_ref().is_some_and(|writing| writing.adding.is_some()))
+}
+
+/// The calendar's form, where it is up, changed by `change`: what that gives back.
+pub fn change_form<R>(change: impl FnOnce(&mut Adding) -> R) -> Option<R> {
+    WRITING.with_borrow_mut(|writing| writing.as_mut().and_then(|writing| writing.adding.as_mut()).map(change))
+}
+
+/// The calendar's form as it is, where it is up.
+pub fn form() -> Option<Adding> {
+    WRITING.with_borrow(|writing| writing.as_ref().and_then(|writing| writing.adding.clone()))
 }
 
 /// `window` taking the keys for what is written on its lane (unless it does), the caret shown at once.
@@ -267,22 +342,25 @@ fn edited(item: &Item, written: &str, today: Day) -> Option<Item> {
     (kept != *item).then_some(kept)
 }
 
-/// Whether a press on `hit` keeps what is written on the lane being written in: the field, its time's button and the
-/// head's plus, where the field is written in; the words of the item written in where it shows, where one is. (A press
-/// anywhere else gives the keys back: see `end`.)
-pub fn keeps(hit: TodoHit) -> bool {
-    WRITING.with_borrow(|writing| match writing.as_ref().and_then(|writing| writing.edit.as_ref()) {
-        Some(edit) => hit == TodoHit::Words(edit.n as u32, edit.key),
-        None => matches!(hit, TodoHit::Field | TodoHit::Add | TodoHit::FieldDue),
+/// Whether a press on `hit` keeps what is written on a lane being written in: the field, its time's button and the
+/// head's plus, where the field is written in. The words of the item written in where it shows, where one is. The
+/// calendar's form's words, its segments and its chips, where it is written in. (A press anywhere else gives the keys
+/// back: see `end`.)
+pub fn keeps(hit: Hit) -> bool {
+    WRITING.with_borrow(|writing| match writing.as_ref() {
+        Some(Writing { edit: Some(edit), .. }) => hit == Hit::Todo(TodoHit::Words(edit.n as u32, edit.key)),
+        Some(writing) if writing.on_form() => matches!(hit, Hit::Calendar(CalendarHit::Field | CalendarHit::Kind(_) | CalendarHit::When | CalendarHit::Calendars)),
+        _ => matches!(hit, Hit::Todo(TodoHit::Field | TodoHit::Add | TodoHit::FieldDue)),
     })
 }
 
-/// Where on the lane of the window `owner` the caret is drawn: in the words of the item written in where it shows, else
-/// in the field (the input method's words put there: see `placed`).
-pub fn caret_in(owner: HWND) -> TodoHit {
-    WRITING.with_borrow(|writing| match writing.as_ref().filter(|writing| writing.owner == owner.0 as isize).and_then(|writing| writing.edit.as_ref()) {
-        Some(edit) => TodoHit::Words(edit.n as u32, edit.key),
-        None => TodoHit::Field,
+/// Where on the lanes of the window `owner` the caret is drawn: in the words of the item written in where it shows, in
+/// the calendar's form where it is written in, else in the field (the input method's words put there: see `placed`).
+pub fn caret_in(owner: HWND) -> Hit {
+    WRITING.with_borrow(|writing| match writing.as_ref().filter(|writing| writing.owner == owner.0 as isize) {
+        Some(Writing { edit: Some(edit), .. }) => Hit::Todo(TodoHit::Words(edit.n as u32, edit.key)),
+        Some(writing) if writing.on_form() => Hit::Calendar(CalendarHit::Field),
+        _ => Hit::Todo(TodoHit::Field),
     })
 }
 
@@ -306,11 +384,7 @@ pub fn end(window: &super::window::Window, escaped: bool) {
         return;
     }
     if escaped {
-        WRITING.with_borrow_mut(|writing| {
-            if let Some(writing) = writing.as_mut() {
-                writing.edit = None;
-            }
-        });
+        escape();
     }
     super::keys::give_back(owner);
     stop(owner);
@@ -320,6 +394,18 @@ pub fn end(window: &super::window::Window, escaped: bool) {
     if escaped && !before.is_invalid() && unsafe { IsWindow(Some(before)) }.as_bool() {
         let _ = unsafe { SetForegroundWindow(before) };
     }
+}
+
+/// Esc pressed where what is written takes the keys: an item written in where it shows left as it was, else the
+/// calendar's form written in put away.
+fn escape() {
+    WRITING.with_borrow_mut(|writing| {
+        if let Some(writing) = writing.as_mut() {
+            if writing.edit.take().is_none() && writing.on_form() {
+                (writing.adding, writing.on_form) = (None, false);
+            }
+        }
+    });
 }
 
 /// The window `owner` gives back the keys its field took: what was written stays, what was written in an item where it
@@ -336,11 +422,25 @@ pub fn stop(owner: HWND) {
 }
 
 /// The window `owner` gone: its field written in no more (what was written stays), the picker opened from it put away.
+/// The calendar's form written in there put away where nothing is written in it.
 pub fn went(owner: HWND) {
     stop(owner);
     if super::pick::up_for(owner) {
         super::pick::close(false);
     }
+    put_away_empty_form(owner);
+}
+
+/// The calendar's form written in in the window `owner` put away where nothing is written in it (the window gone, or
+/// hidden: shown again, it does not open on a form left empty).
+pub fn put_away_empty_form(owner: HWND) {
+    WRITING.with_borrow_mut(|writing| {
+        if let Some(writing) = writing.as_mut().filter(|writing| writing.owner == owner.0 as isize) {
+            if writing.adding.as_ref().is_some_and(|adding| adding.typing.text.is_empty()) {
+                (writing.adding, writing.on_form) = (None, false);
+            }
+        }
+    });
 }
 
 /// Whether the window `owner` takes the keys for its field now.
@@ -359,7 +459,8 @@ pub fn holds(owner: HWND) -> bool {
 /// Whether the field takes the keys and holds what would be lost if it went now (an item written in where it shows
 /// among that).
 fn unkept(writing: &Writing) -> bool {
-    writing.taking && (!writing.typing.text.is_empty() || writing.due.is_some() || writing.composing || writing.edit.is_some())
+    let form = writing.on_form() && writing.adding.as_ref().is_some_and(|adding| !adding.typing.text.is_empty());
+    writing.taking && (!writing.typing.text.is_empty() || writing.due.is_some() || writing.composing || writing.edit.is_some() || form)
 }
 
 /// The input method begins (`true`) or ends putting words together for the field.
@@ -381,15 +482,20 @@ pub fn field(owner: HWND, now: Instant) -> (Field, Option<Instant>) {
         let next = writing.taking.then(|| writing.blink_from + BLINK * (blinks + 1));
         let today = Day::today();
         let caret_on = writing.taking && blinks.is_multiple_of(2);
+        // (The language asked for only where something is said in it.)
+        let lang = crate::update::language;
         let edit = writing.edit.as_ref().map(|edit| lane::Editing { n: edit.n as u32, key: edit.key, text: edit.typing.text.clone(), caret: edit.typing.caret, anchor: edit.typing.anchor, caret_on });
+        let on_form = writing.on_form();
+        let form = writing.adding.as_ref().map(|adding| Form::of(adding, writing.taking && on_form, caret_on && on_form, today, lang(), now));
         let field = Field {
-            writing: writing.taking && edit.is_none(),
+            writing: writing.taking && edit.is_none() && !on_form,
             text: writing.typing.text.clone(),
             caret: writing.typing.caret,
             anchor: writing.typing.anchor,
-            caret_on: caret_on && edit.is_none(),
-            due: writing.due.map(|due| due.label(today, crate::update::language() == super::text::Lang::Zh)),
+            caret_on: caret_on && edit.is_none() && !on_form,
+            due: writing.due.map(|due| due.label(today, lang() == super::text::Lang::Zh)),
             edit,
+            form,
         };
         (field, next)
     })
@@ -408,7 +514,7 @@ pub fn placed(owner: HWND, field: RECT, scale: f32) {
 /// The time set for the item being written (from the picker).
 pub fn set_field_due(due: Option<Due>) {
     WRITING.with_borrow_mut(|writing| {
-        let writing = writing.get_or_insert_with(|| Writing { owner: 0, taking: false, typing: Typing::most(MOST), due: None, blink_from: Instant::now(), at: None, before: 0, composing: false, edit: None });
+        let writing = writing.get_or_insert_with(|| Writing::new(0, false));
         writing.due = due;
     });
 }
@@ -448,16 +554,23 @@ fn answer(hwnd: HWND, message: u32, wparam: WPARAM, _lparam: LPARAM) -> Option<O
     }
 }
 
-/// A key down in the field (or the item written in where it shows): the caret moved (with Shift, the selection), words
-/// erased, all chosen, pasted; Enter adds what is written (keeps what is written for the item, its window giving the
-/// keys back: see `keys::LEFT`).
+/// A key down in the field (or the item written in where it shows, or the calendar's form): the caret moved (with
+/// Shift, the selection), words erased, all chosen, pasted. Enter adds what is written (keeps what is written for the
+/// item, or adds what the form is for and puts it away, its window giving the keys back: see `keys::LEFT`).
 fn key_down(hwnd: HWND, key: VIRTUAL_KEY) {
     let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } < 0;
     let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
     let pasted = (ctrl && key.0 == u16::from(b'V')).then(|| crate::clipboard::text(hwnd).unwrap_or_default());
+    let give_back = || unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), super::keys::LEFT, WPARAM(0), LPARAM(0)) };
     if key == VK_RETURN && WRITING.with_borrow(|writing| writing.as_ref().is_some_and(|writing| writing.edit.is_some())) {
         keep_edit();
-        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), super::keys::LEFT, WPARAM(0), LPARAM(0)) };
+        let _ = give_back();
+        return;
+    }
+    if key == VK_RETURN && WRITING.with_borrow(|writing| writing.as_ref().is_some_and(Writing::on_form)) {
+        if submit_form() {
+            let _ = give_back();
+        }
         return;
     }
     WRITING.with_borrow_mut(|writing| {
@@ -503,13 +616,33 @@ fn typed(unit: u16) {
 /// the one set for it, else the one its words name; the field emptied.
 fn add(writing: &mut Writing) {
     let Some(words) = crate::todo::add(&writing.typing.string(), writing.due) else { return };
-    // (It drops into the list from the field: the first of its words among those not done, as it now is.)
+    dropped(&words);
+    (writing.typing, writing.due) = (Typing::most(MOST), None);
+}
+
+/// The item just added with `words` dropping into the to-dos' list from where it was written: the first of its words
+/// among those not done, as it now is.
+fn dropped(words: &str) {
     let list = crate::todo::list();
     let items = list.items();
     if let Some(n) = items.iter().position(|item| !item.done && item.text == words) {
         lane::added(key_of(&items, n));
     }
-    (writing.typing, writing.due) = (Typing::most(MOST), None);
+}
+
+/// What the calendar's form is for added (see `Adding::submit`): its day chosen on the lane, the form put away.
+/// Whether it was.
+fn submit_form() -> bool {
+    let Some(adding) = form() else { return false };
+    let Some(day) = adding.submit() else { return false };
+    if !adding.event {
+        dropped(&crate::todo::words(adding.typing.string().trim(), Day::today()).0);
+    }
+    if let Some(day) = day {
+        super::view::calendar::choose(day);
+    }
+    close_form();
+    true
 }
 
 /// The input method's words and choices put at the field's caret in `hwnd`, where it was last drawn, as its words.
@@ -608,8 +741,8 @@ mod tests {
         WRITING.with_borrow_mut(|writing| *writing = None);
         let _ = write_in(owner);
         typed(u16::from(b'a'));
-        assert!(keeps(TodoHit::Field) && keeps(TodoHit::Add) && keeps(TodoHit::FieldDue));
-        assert_eq!(caret_in(owner), TodoHit::Field);
+        assert!(keeps(Hit::Todo(TodoHit::Field)) && keeps(Hit::Todo(TodoHit::Add)) && keeps(Hit::Todo(TodoHit::FieldDue)));
+        assert_eq!(caret_in(owner), Hit::Todo(TodoHit::Field));
         let item = Item { text: "交房租".into(), done: false, due: None };
         WRITING.with_borrow_mut(|writing| {
             let mut typing = Typing::most(MOST);
@@ -624,17 +757,102 @@ mod tests {
         assert_eq!(String::from_utf16_lossy(&shown.text), "a", "the field's words kept");
         assert!(!shown.writing && !shown.caret_on, "the field not written in meanwhile");
         assert!(holds(owner));
-        assert_eq!(caret_in(owner), TodoHit::Words(2, 77));
-        assert_eq!(caret_in(HWND(0x7272 as *mut _)), TodoHit::Field, "another window's");
-        assert!(keeps(TodoHit::Words(2, 77)));
+        assert_eq!(caret_in(owner), Hit::Todo(TodoHit::Words(2, 77)));
+        assert_eq!(caret_in(HWND(0x7272 as *mut _)), Hit::Todo(TodoHit::Field), "another window's");
+        assert!(keeps(Hit::Todo(TodoHit::Words(2, 77))));
         for away in [TodoHit::Field, TodoHit::Add, TodoHit::Words(3, 78), TodoHit::Row(2, 77), TodoHit::Tick(2, 77), TodoHit::Due(2, 77)] {
-            assert!(!keeps(away), "{away:?}");
+            assert!(!keeps(Hit::Todo(away)), "{away:?}");
         }
         stop(owner);
         WRITING.with_borrow(|writing| assert!(writing.as_ref().unwrap().edit.is_none(), "written in no more"));
         let (shown, _) = field(owner, Instant::now());
         assert_eq!(String::from_utf16_lossy(&shown.text), "a");
         assert!(shown.edit.is_none());
+        WRITING.with_borrow_mut(|writing| *writing = None);
+    }
+
+    /// The calendar's form takes what is typed while it is written in, the field's words kept meanwhile and the field's
+    /// own again as it is pressed (the form's kept then). Its own segments and chips keep the keys, the field's do not.
+    /// Its caret is where the input method's words go. It holds the panel only with words in it. Esc puts it away (but
+    /// only an item written in where it shows, where one is). Its window going puts it away only where it is empty.
+    #[test]
+    fn a_window_hidden_puts_its_empty_form_away_and_keeps_one_written_in() {
+        let owner = HWND(0x8282 as *mut _);
+        let day = Day::of(2026, 12, 1).unwrap();
+        WRITING.with_borrow_mut(|writing| *writing = None);
+        let _ = write_in(owner);
+        open_form(day, 0, Some("local".into()));
+        aim(Into::Form);
+        put_away_empty_form(HWND(0x8383 as *mut _));
+        assert!(form_up(), "another window's going leaves it");
+        put_away_empty_form(owner);
+        assert!(!form_up(), "nothing written in it: put away");
+        let _ = write_in(owner);
+        open_form(day, 0, Some("local".into()));
+        aim(Into::Form);
+        typed(u16::from(b'a'));
+        put_away_empty_form(owner);
+        assert_eq!(form().unwrap().typing.string(), "a", "words in it: kept");
+        WRITING.with_borrow_mut(|writing| *writing = None);
+    }
+
+    #[test]
+    fn the_calendar_s_form_takes_the_keys_in_the_field_s_stead() {
+        let owner = HWND(0x8181 as *mut _);
+        let day = Day::of(2026, 12, 1).unwrap();
+        WRITING.with_borrow_mut(|writing| *writing = None);
+        let _ = write_in(owner);
+        typed(u16::from(b'a'));
+        open_form(day, 0, Some("local".into()));
+        aim(Into::Form);
+        assert!(form_up());
+        for unit in "组会".encode_utf16() {
+            typed(unit);
+        }
+        assert_eq!(form().unwrap().typing.string(), "组会");
+        WRITING.with_borrow(|writing| assert_eq!(writing.as_ref().unwrap().typing.string(), "a", "the field's words kept"));
+        for hit in [CalendarHit::Field, CalendarHit::Kind(false), CalendarHit::When, CalendarHit::Calendars] {
+            assert!(keeps(Hit::Calendar(hit)), "{hit:?}");
+        }
+        for hit in [Hit::Todo(TodoHit::Field), Hit::Todo(TodoHit::FieldDue), Hit::Calendar(CalendarHit::Day(0)), Hit::Calendar(CalendarHit::Add)] {
+            assert!(!keeps(hit), "{hit:?}");
+        }
+        assert_eq!(caret_in(owner), Hit::Calendar(CalendarHit::Field));
+        assert!(holds(owner), "words in it");
+        // The field pressed: its own again, the form's words kept.
+        aim(Into::Field);
+        typed(u16::from(b'b'));
+        WRITING.with_borrow(|writing| assert_eq!(writing.as_ref().unwrap().typing.string(), "ab"));
+        assert_eq!(form().unwrap().typing.string(), "组会");
+        assert_eq!(caret_in(owner), Hit::Todo(TodoHit::Field));
+        assert!(keeps(Hit::Todo(TodoHit::Field)) && !keeps(Hit::Calendar(CalendarHit::Field)));
+        // Written in again where it was: the field. The form: its own.
+        aim(Into::Again);
+        assert_eq!(caret_in(owner), Hit::Todo(TodoHit::Field));
+        aim(Into::Form);
+        aim(Into::Again);
+        assert_eq!(caret_in(owner), Hit::Calendar(CalendarHit::Field));
+        // Esc: an item written in where it shows left as it was, the form kept. Again, the form put away.
+        WRITING.with_borrow_mut(|writing| {
+            let item = Item { text: "交房租".into(), done: false, due: None };
+            writing.as_mut().unwrap().edit = Some(Edit { n: 0, key: 1, typing: Typing::most(MOST), item });
+        });
+        escape();
+        assert!(form_up(), "Esc left the item, not the form");
+        escape();
+        assert!(!form_up());
+        assert_eq!(caret_in(owner), Hit::Todo(TodoHit::Field), "the field's again");
+        // The window going: an empty form put away, one with words kept.
+        open_form(day, 0, None);
+        aim(Into::Form);
+        went(owner);
+        assert!(!form_up(), "empty");
+        let _ = write_in(owner);
+        open_form(day, 0, None);
+        aim(Into::Form);
+        typed(u16::from(b'x'));
+        went(owner);
+        assert!(form_up(), "words in it");
         WRITING.with_borrow_mut(|writing| *writing = None);
     }
 

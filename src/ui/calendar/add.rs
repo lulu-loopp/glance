@@ -1,0 +1,221 @@
+//! The calendar lane's form to add an event or a to-do on the day chosen (see `view::calendar`): what it adds (switched
+//! by its two segments), what is written for it, its time (set in the picker, see `ui::pick`), and an event's calendar
+//! (chosen in a menu of those it may be added to). Its words are written as the to-do field's are, its window taking
+//! the keys (see `ui::todo`, which holds it): Enter adds what is written, Esc puts the form away.
+//!
+//! An event is first an hour: today, from the next whole hour (none later than 22:00), another day from nine. A to-do
+//! is first due on the day chosen, with no time, unless its words name one (see `todo::words`). An event goes to the
+//! calendar new events go to (see `store::home`) unless another is chosen.
+
+use std::time::Instant;
+
+use crate::calendar::events::When;
+use crate::calendar::store;
+use crate::calendar::{edit, local, values, zone};
+use crate::todo::{Day, Due};
+use crate::ui::text::Lang;
+use crate::ui::typing::Typing;
+
+/// The most what is written holds (UTF-16 units), as a to-do's.
+const MOST: usize = 500;
+
+/// The form: whether it adds an event (else a to-do), what is written, an event's time and calendar, a to-do's time,
+/// the day it was opened on, and when what it adds was last switched and its time last changed (their motion: see
+/// `view::calendar::Form`).
+#[derive(Clone)]
+pub struct Adding {
+    pub event: bool,
+    pub typing: Typing,
+    pub when: When,
+    pub due: Option<Due>,
+    pub calendar: Option<String>,
+    pub day: Day,
+    pub switched: Option<Instant>,
+    pub timed: Option<Instant>,
+}
+
+impl Adding {
+    /// The form opened on `day` at `now` (seconds since 1970), an event's calendar `home`.
+    pub fn new(day: Day, now: i64, home: Option<String>) -> Adding {
+        Adding { event: true, typing: Typing::most(MOST), when: first_event(day, now), due: Some(Due { day, time: None }), calendar: home, day, switched: None, timed: None }
+    }
+
+    /// What is added switched: an event (`event`), else a to-do.
+    pub fn switch(&mut self, event: bool) {
+        if self.event != event {
+            self.event = event;
+            self.switched = Some(Instant::now());
+        }
+    }
+
+    /// An event's time set to `when`.
+    pub fn set_when(&mut self, when: When) {
+        if self.when != when {
+            self.when = when;
+            self.timed = Some(Instant::now());
+        }
+    }
+
+    /// A to-do's time set to `due`.
+    pub fn set_due(&mut self, due: Option<Due>) {
+        if self.due != due {
+            self.due = due;
+            self.timed = Some(Instant::now());
+        }
+    }
+
+    /// An event's calendar set to `key`.
+    pub fn set_calendar(&mut self, key: String) {
+        self.calendar = Some(key);
+    }
+
+    /// Its time, as its chip says it, on `today`, in `lang`.
+    pub fn when_said(&self, today: Day, lang: Lang) -> String {
+        let zh = lang == Lang::Zh;
+        if !self.event {
+            return self.due.map_or_else(|| lang.pick("不设日期", "No date").to_string(), |due| due.label(today, zh));
+        }
+        let day = |day: Day| Due { day, time: None }.label(today, zh);
+        let here = zone::windows_zones::this_pc();
+        let clock = |wall: values::Wall| {
+            let seconds = values::seconds_of(wall);
+            format!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60)
+        };
+        let all = lang.pick("全天", "all day");
+        let (from, to) = match self.when {
+            When::Days { first, end } => {
+                let last = end.plus(-1).max(first);
+                return if last == first { format!("{} {all}", day(first)) } else { format!("{} – {} {all}", day(first), day(last)) };
+            }
+            When::Timed { start, end } => (zone::wall_of(here.as_ref(), start), zone::wall_of(here.as_ref(), end)),
+            When::Floating { start, end } => (start, end),
+        };
+        let (first, last) = (values::day_of(from), values::day_of(to));
+        if first == last {
+            format!("{} {} – {}", day(first), clock(from), clock(to))
+        } else {
+            format!("{} {} – {} {}", day(first), clock(from), day(last), clock(to))
+        }
+    }
+
+    /// The day what is added is on (an event's first, a to-do's, none: a to-do with no date).
+    fn on(&self) -> Option<Day> {
+        if !self.event {
+            return self.due.map(|due| due.day);
+        }
+        let here = zone::windows_zones::this_pc();
+        Some(match self.when {
+            When::Days { first, .. } => first,
+            When::Timed { start, .. } => values::day_of(zone::wall_of(here.as_ref(), start)),
+            When::Floating { start, .. } => values::day_of(start),
+        })
+    }
+
+    /// What is written added (an event to its calendar, a to-do to the to-dos): the day it is on, where it was added.
+    /// Nothing written adds nothing, nor does an event with no calendar to go to, or whose calendar takes none now.
+    pub fn submit(&self) -> Option<Option<Day>> {
+        let written = self.typing.string();
+        let written = written.trim();
+        if written.is_empty() {
+            return None;
+        }
+        if self.event {
+            let calendar = self.calendar.as_deref()?;
+            store::add(calendar, edit::new_event(&local::new_uid(), written, self.when)).then_some(self.on())
+        } else {
+            // A time its words name its time, unless another than its first was chosen.
+            let first = Some(Due { day: self.day, time: None });
+            let due = if self.due == first { crate::todo::words(written, Day::today()).1.or(first) } else { self.due };
+            crate::todo::add(written, due)?;
+            Some(due.map(|due| due.day))
+        }
+    }
+}
+
+/// An event's first time on `day`, at `now` (seconds since 1970): an hour, today from the next whole hour (none
+/// later than 22:00), another day from nine, in this PC's zone.
+pub fn first_event(day: Day, now: i64) -> When {
+    let here = zone::windows_zones::this_pc();
+    let wall_now = zone::wall_of(here.as_ref(), now);
+    let start = if values::day_of(wall_now) == day {
+        let minutes = values::seconds_of(wall_now) / 60;
+        ((minutes / 60 + 1) * 60).min(22 * 60)
+    } else {
+        9 * 60
+    };
+    let at = |minutes: i64| zone::instant(here.as_ref(), values::wall(day, minutes * 60));
+    When::Timed { start: at(start), end: at(start + 60) }
+}
+
+/// The calendars an event may go to, as the menu of its chip lists them (`chosen` ticked), in `lang`: those it may be
+/// added to, each by its colour and name (an account's saying whose), then those subscribed to, dimmed, as they may
+/// only be looked at. The key of each that may be chosen, in order.
+pub fn calendars(chosen: Option<&str>, lang: Lang) -> (Vec<crate::ui::menu::Item<'static>>, Vec<String>) {
+    use crate::ui::canvas::Color;
+    use crate::ui::menu::{Item, Mark};
+    let snapshot = store::snapshot();
+    let mut items = Vec::new();
+    let mut keys = Vec::new();
+    for calendar in store::writable(&snapshot) {
+        let mut item = Item::new(calendar.name.clone(), Some(Mark::Colour(Color::hex(calendar.colour, 1.0))), chosen == Some(calendar.key.as_str()), false);
+        item.detail = match calendar.kind {
+            store::Kind::Google => Some(lang.pick("Google 日历", "Google Calendar").into()),
+            store::Kind::Outlook => Some(lang.pick("Outlook 日历", "Outlook Calendar").into()),
+            store::Kind::Local | store::Kind::Subscription => None,
+        };
+        items.push(item);
+        keys.push(calendar.key.clone());
+    }
+    for calendar in snapshot.calendars.iter().filter(|c| c.shown && !c.writable && c.kind == store::Kind::Subscription) {
+        let mut item = Item::new(calendar.name.clone(), Some(Mark::Colour(Color::hex(calendar.colour, 1.0))), false, keys.len() == items.len() && !items.is_empty());
+        item.detail = Some(lang.pick("只能查看", "View only").into());
+        item.dimmed = true;
+        items.push(item);
+    }
+    (items, keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An event is first an hour: today from the next whole hour after now (an hour on where it is one now), none
+    /// later than 22:00. Another day from nine.
+    #[test]
+    fn an_event_is_first_the_next_whole_hour_today_else_nine() {
+        let here = zone::windows_zones::this_pc();
+        let day = Day::of(2026, 12, 1).unwrap();
+        let at = |d: Day, h: i64, m: i64| zone::instant(here.as_ref(), values::wall(d, h * 3600 + m * 60));
+        let hour = |d: Day, h: i64| When::Timed { start: at(d, h, 0), end: at(d, h + 1, 0) };
+        assert_eq!(first_event(day, at(day, 14, 20)), hour(day, 15));
+        assert_eq!(first_event(day, at(day, 14, 0)), hour(day, 15), "on the hour: the next");
+        assert_eq!(first_event(day, at(day, 21, 59)), hour(day, 22));
+        assert_eq!(first_event(day, at(day, 23, 30)), hour(day, 22), "none later than 22:00");
+        assert_eq!(first_event(day.plus(1), at(day, 14, 20)), hour(day.plus(1), 9));
+        assert_eq!(first_event(day.plus(-3), at(day, 14, 20)), hour(day.plus(-3), 9));
+    }
+
+    /// Its chip says its time as the to-dos' do their days: an hour "今天 15:00 – 16:00", over midnight its last day
+    /// too, whole days "全天", several their first and last. A to-do its time, or that it has no date.
+    #[test]
+    fn its_time_is_said_as_its_chip_says_it() {
+        let here = zone::windows_zones::this_pc();
+        let today = Day::of(2026, 12, 1).unwrap();
+        let at = |d: Day, h: i64| zone::instant(here.as_ref(), values::wall(d, h * 3600));
+        let mut adding = Adding::new(today, at(today, 10), None);
+        assert_eq!(adding.when_said(today, Lang::Zh), "今天 11:00 – 12:00");
+        assert_eq!(adding.when_said(today, Lang::En), "Today 11:00 – 12:00");
+        adding.set_when(When::Timed { start: at(today, 22), end: at(today.plus(1), 1) });
+        assert_eq!(adding.when_said(today, Lang::Zh), "今天 22:00 – 明天 01:00");
+        adding.set_when(When::Days { first: today.plus(1), end: today.plus(2) });
+        assert_eq!(adding.when_said(today, Lang::Zh), "明天 全天");
+        adding.set_when(When::Days { first: today.plus(1), end: today.plus(4) });
+        assert_eq!(adding.when_said(today, Lang::Zh), "明天 – 周五 全天");
+        adding.switch(false);
+        assert_eq!(adding.when_said(today, Lang::Zh), "今天");
+        adding.set_due(Some(Due { day: today.plus(1), time: Some((18, 30)) }));
+        assert_eq!(adding.when_said(today, Lang::Zh), "明天 18:30");
+        adding.set_due(None);
+        assert_eq!(adding.when_said(today, Lang::En), "No date");
+    }
+}

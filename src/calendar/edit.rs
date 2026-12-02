@@ -242,6 +242,24 @@ fn to_day(wall: Wall) -> i64 {
     values::day_of(wall).number()
 }
 
+/// A new event, `uid`, titled `title`, `when`: written as a change to one is (its times this PC's zone's, or days),
+/// made now (DTSTAMP, CREATED and LAST-MODIFIED), its SEQUENCE the first.
+pub fn new_event(uid: &str, title: &str, when: When) -> Component {
+    let now = local::now_text();
+    let plain = |name: &str, value: String| Property { name: name.into(), parameters: Vec::new(), value };
+    let mut event = Component { name: "VEVENT".into(), properties: vec![plain("UID", uid.into()), plain("DTSTAMP", now.clone()), plain("CREATED", now.clone()), plain("LAST-MODIFIED", now), plain("SEQUENCE", "0".into())], components: Vec::new() };
+    set(&mut event, &Field::Title(title.into()));
+    set_when(&mut event, when);
+    event
+}
+
+/// `event` added to `calendar` (where one of its UID is, in its place), this PC's zone defined in it where its times
+/// are in that zone.
+pub fn add(calendar: &mut Component, event: Component) {
+    local::put(calendar, event);
+    zone_defined(calendar);
+}
+
 /// `event` marked as changed now: LAST-MODIFIED and DTSTAMP now, SEQUENCE one on.
 fn marked(event: &mut Component) {
     let now = local::now_text();
@@ -391,5 +409,32 @@ mod tests {
         assert!(apply(&mut calendar, "h", Slot::Day(day(2026, 12, 7)), first, Scope::All, &Change::Set(Field::When(to))));
         let whens: Vec<When> = times(&calendar).into_iter().map(|(_, when)| when).collect();
         assert_eq!(whens, vec![to, timed(at(14, 18), at(14, 19)), timed(at(21, 18), at(21, 19))]);
+    }
+
+    /// A new event comes once, as it was made: an hour in this PC's zone (the zone defined in the calendar, once for
+    /// two such), whole days as days. Its title written as text is (a comma kept). Made now, its SEQUENCE the first.
+    #[test]
+    fn a_new_event_comes_once_as_it_was_made() {
+        let mut calendar = calendar("");
+        let here = zone::windows_zones::this_pc();
+        let at = |d: u32, h: i64| zone::instant(here.as_ref(), values::wall(day(2026, 12, d), h * 3600));
+        let hour = timed(at(3, 15), at(3, 16));
+        add(&mut calendar, new_event("a@glance", "组会, 讨论选题", hour));
+        add(&mut calendar, new_event("b@glance", "Dentist", timed(at(4, 9), at(4, 10))));
+        let fair = When::Days { first: day(2026, 12, 9), end: day(2026, 12, 12) };
+        add(&mut calendar, new_event("c@glance", "学术会议", fair));
+        assert_eq!(times(&calendar), vec![("组会, 讨论选题".to_string(), hour), ("Dentist".to_string(), timed(at(4, 9), at(4, 10))), ("学术会议".to_string(), fair)]);
+        let name = zone::windows_zones::this_pc_name();
+        assert_eq!(calendar.components.iter().filter(|c| c.name == "VTIMEZONE" && c.property("TZID").is_some_and(|p| p.value.trim() == name)).count(), 1, "its zone defined once");
+        let made = calendar.components.iter().find(|c| c.property("UID").is_some_and(|p| p.value == "a@glance")).unwrap();
+        assert_eq!(made.property("DTSTART").and_then(|p| p.parameter("TZID")), Some(name.as_str()));
+        assert_eq!(made.property("SEQUENCE").map(|p| p.value.as_str()), Some("0"));
+        for name in ["DTSTAMP", "CREATED", "LAST-MODIFIED"] {
+            assert!(made.property(name).is_some_and(|p| p.value.ends_with('Z')), "{name}");
+        }
+        // Added again (the same UID): in its place, not twice.
+        add(&mut calendar, new_event("a@glance", "组会", hour));
+        assert_eq!(times(&calendar)[0].0, "组会");
+        assert_eq!(times(&calendar).len(), 3);
     }
 }

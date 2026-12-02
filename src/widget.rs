@@ -2842,10 +2842,11 @@ impl Widgets {
         self.list.iter().find(|w| w.window.hwnd == hwnd).map_or_else(Vec::new, Widget::hits_on_screen)
     }
 
-    /// A to-do written on the widget at `hwnd` again (the picker of its time put away: see `ui::todo::RESUME`).
-    pub fn write_todo(&mut self, hwnd: HWND) {
+    /// What is written on the widget at `hwnd` written in `into` where it is (the picker of its time put away, the
+    /// menu of the calendars: see `ui::todo::RESUME`).
+    pub fn write_todo(&mut self, hwnd: HWND, into: crate::ui::todo::Into) {
         if let Some(widget) = self.list.iter_mut().find(|w| w.window.hwnd == hwnd) {
-            widget.write_todo();
+            widget.write_todo(into);
         }
     }
 
@@ -3191,9 +3192,9 @@ impl Widgets {
             }
             if crate::ui::todo::writing(widget.window.hwnd) {
                 let at = crate::ui::todo::caret_in(widget.window.hwnd);
-                if let Some((rect, _)) = widget.hits_on_screen().into_iter().find(|(_, hit)| *hit == view::Hit::Todo(at)) {
+                if let Some((rect, _)) = widget.hits_on_screen().into_iter().find(|(_, hit)| *hit == at) {
                     // (As large as the part it is in draws it, in a merged widget.)
-                    crate::ui::todo::placed(widget.window.hwnd, rect, widget.contact.scale * widget.zoom * widget.part_zoom(view::Hit::Todo(at)));
+                    crate::ui::todo::placed(widget.window.hwnd, rect, widget.contact.scale * widget.zoom * widget.part_zoom(at));
                 }
             }
             // A name written in where it shows on it (see `ui::naming`): a tag just made, its page turned to as it is
@@ -3630,14 +3631,14 @@ impl Widget {
         true
     }
 
-    /// A to-do written on it: its field written in, it taking the keys (see `ui::todo::begin`). (Not while a note on it
-    /// takes them.)
-    fn write_todo(&mut self) {
+    /// What is written on its lanes written in `into` the to-dos' field, the calendar's form or where it was, it taking
+    /// the keys (see `ui::todo::begin`). (Not while a note on it takes them.)
+    fn write_todo(&mut self, into: crate::ui::todo::Into) {
         if self.in_place.as_ref().is_some_and(|in_place| in_place.taking) {
             return;
         }
         self.stop_naming(false);
-        crate::ui::todo::begin(&self.window);
+        crate::ui::todo::begin(&self.window, into);
         self.next_frame = Instant::now();
     }
 
@@ -4868,7 +4869,7 @@ impl Widget {
                             let hit = self.hits.iter().find(|(hx, hy, w, h, _)| lx >= *hx && lx < hx + w && ly >= *hy && ly < hy + h).map(|hit| hit.4);
                             // A to-do being written: a press away from where it is written gives back the keys (see
                             // `ui::todo::keeps`).
-                            if !matches!(hit, Some(view::Hit::Todo(hit)) if crate::ui::todo::keeps(hit)) {
+                            if !hit.is_some_and(crate::ui::todo::keeps) {
                                 self.stop_todo(false);
                             }
                             // A name written in where it shows: a press on it puts the caret there (in its own DIPs,
@@ -4879,7 +4880,7 @@ impl Widget {
                             match hit {
                                 Some(view::Hit::Todo(hit)) => match crate::ui::todo::pressed(hit) {
                                     crate::ui::todo::Act::Nothing => {}
-                                    crate::ui::todo::Act::Write => self.write_todo(),
+                                    crate::ui::todo::Act::Write => self.write_todo(crate::ui::todo::Into::Field),
                                     crate::ui::todo::Act::Edit(n, item) => {
                                         // (In the row's own DIPs: as large as the part it is in draws it, in a
                                         // merged widget.)
@@ -4911,7 +4912,14 @@ impl Widget {
                                             }
                                         }
                                     }
-                                    crate::ui::calendar::Act::Add | crate::ui::calendar::Act::Problem => {}
+                                    crate::ui::calendar::Act::Write => self.write_todo(crate::ui::todo::Into::Form),
+                                    crate::ui::calendar::Act::Pick => {
+                                        let chip = view::Hit::Calendar(view::calendar::CalendarHit::When);
+                                        if let Some(anchor) = self.hits_on_screen().into_iter().find(|(_, on)| *on == chip).map(|(rect, _)| rect) {
+                                            crate::ui::pick::open_form(self.window.hwnd, anchor, self.rect(), self.menu_look(), crate::update::language(), self.lunar);
+                                        }
+                                    }
+                                    crate::ui::calendar::Act::Problem => {}
                                 },
                                 Some(view::Hit::Ai(source)) => view::ai::toggle(source),
                                 Some(view::Hit::Media(key, follow)) => match &self.there {

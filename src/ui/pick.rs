@@ -104,6 +104,8 @@ pub enum For {
     /// An event's, on its card (see `calendar::edit`, whose window the picker is opened from): told by a wall clock of
     /// its own (`floating`) or this PC's.
     Event { floating: bool },
+    /// What the calendar's form adds (see `calendar::add`): an event's, in this PC's time, or a to-do's.
+    Form,
 }
 
 /// What a message to it came to.
@@ -303,12 +305,26 @@ pub fn open_todo(owner: HWND, of: PickFor, anchor: RECT, look: Look, lang: Lang,
         PickFor::Field => crate::ui::todo::field_due(),
         PickFor::Item(_, item) => item.due,
     };
-    let today = Day::today();
-    let rest = 9 * 60;
-    let value = Value { day: due.map(|due| due.day), time: due.and_then(|due| due.time).map(|(h, m)| h * 60 + m), eday: due.map_or(today, |due| due.day), start: rest, end: rest + 60, all: false };
-    let Some(picker) = Picker::new(owner, For::Todo(of), Mode::Todo, value, anchor, None, look, lang, lunar) else { return false };
+    let Some(picker) = Picker::new(owner, For::Todo(of), Mode::Todo, value_of_due(due), anchor, None, look, lang, lunar) else { return false };
     PICK.with_borrow_mut(|pick| *pick = Some(picker));
     true
+}
+
+/// The picker of the time of what the calendar's form adds (see `calendar::add`), from the window `owner` (at `whole`
+/// on the screen), by its chip at `anchor` (on the screen). Whether it is up.
+pub fn open_form(owner: HWND, anchor: RECT, whole: RECT, look: Look, lang: Lang, lunar: bool) -> bool {
+    close(false);
+    let Some(adding) = crate::ui::todo::form() else { return false };
+    let (mode, value) = if adding.event { (Mode::Event, value_of(adding.when).0) } else { (Mode::Todo, value_of_due(adding.due)) };
+    let Some(picker) = Picker::new(owner, For::Form, mode, value, anchor, Some(whole), look, lang, lunar) else { return false };
+    PICK.with_borrow_mut(|pick| *pick = Some(picker));
+    true
+}
+
+/// A to-do's time as the picker has it (its ruler resting at nine where it has no time).
+fn value_of_due(due: Option<Due>) -> Value {
+    let rest = 9 * 60;
+    Value { day: due.map(|due| due.day), time: due.and_then(|due| due.time).map(|(h, m)| h * 60 + m), eday: due.map_or(Day::today(), |due| due.day), start: rest, end: rest + 60, all: false }
 }
 
 /// The picker of an event's time opened, `when` it is now, from its card (the window `owner`), by its row at `anchor`
@@ -387,11 +403,12 @@ pub fn close(asked: bool) {
     picker.window.destroy();
     crate::widget::own_window_changed(rect);
     let owner = HWND(owner as *mut _);
-    if held && !before.is_invalid() && !(asked && of == For::Todo(PickFor::Field)) {
+    let resumes = matches!(of, For::Todo(PickFor::Field) | For::Form);
+    if held && !before.is_invalid() && !(asked && resumes) {
         let _ = unsafe { SetForegroundWindow(before) };
     }
     match of {
-        For::Todo(PickFor::Field) if asked => {
+        For::Todo(PickFor::Field) | For::Form if asked => {
             let _ = unsafe { PostMessageW(Some(owner), crate::ui::todo::RESUME, WPARAM(0), LPARAM(0)) };
         }
         For::Event { .. } => crate::ui::calendar::edit::picked(chosen.flatten()),
@@ -412,6 +429,37 @@ fn value_of(when: When) -> (Value, bool) {
         When::Timed { start, end } => (of_wall(zone::wall_of(here.as_ref(), start), zone::wall_of(here.as_ref(), end)), false),
         When::Floating { start, end } => (of_wall(start, end), true),
     }
+}
+
+/// Where a picker opened by the button at `anchor` is placed on the screen whose work area is `work` (pixels, `scale` of
+/// them a DIP, with `room` DIPs round it for its shadow), as tall as its month makes it now and at most (`tall`, DIPs),
+/// and whether it is above the button. Below the button where it fits, else beside what holds it (`beside`, where it is
+/// opened beside that), else above where it fits, else as low as the screen lets it be (over the button).
+fn placed(anchor: RECT, beside: Option<RECT>, work: RECT, scale: f32, room: f32, (now, most): (f32, f32)) -> (RECT, bool) {
+    let px = |dips: f32| (dips * scale).round() as i32;
+    let (w, h) = (px(WIDTH + 2.0 * room), px(most + 2.0 * room));
+    let below = anchor.bottom + px(APART) - px(room);
+    let across = (anchor.right - w + px(room)).clamp(work.left - px(room), (work.right - w + px(room)).max(work.left - px(room)));
+    let beside = beside.and_then(|by| {
+        let right = by.right + px(BESIDE) - px(room);
+        let left = by.left - px(BESIDE) - w + px(room);
+        if right + w - px(room) <= work.right {
+            Some(right)
+        } else {
+            (left + px(room) >= work.left).then_some(left)
+        }
+    });
+    let ((left, top), above) = if below + h - px(room) <= work.bottom {
+        ((across, below), false)
+    } else if let Some(left) = beside {
+        ((left, (anchor.top - px(90.0) - px(room)).clamp(work.top - px(room), (work.bottom - h + px(room)).max(work.top - px(room)))), false)
+    } else if anchor.top - px(APART) - px(now) >= work.top {
+        ((across, anchor.top - px(APART) + px(room) - px(now + 2.0 * room)), true)
+    } else {
+        ((across, (work.bottom - h + px(room)).max(work.top - px(room))), false)
+    };
+    let tall = if above { px(now + 2.0 * room) } else { h };
+    (RECT { left, top, right: left + w, bottom: top + tall }, above)
 }
 
 impl Picker {
@@ -435,31 +483,9 @@ impl Picker {
         picker.kept = kept_times();
         picker.scale = look.px(contact.scale);
         picker.work = contact.work;
-        // Below the button where it fits, else beside what holds it (where it is opened beside that), else above.
-        let px = |dips: f32| (dips * picker.scale).round() as i32;
-        let room = picker.room;
-        let (w, h) = (px(WIDTH + 2.0 * room), px(picker.height_of(6) + 2.0 * room));
-        let work = contact.work;
-        let below = anchor.bottom + px(APART) - px(room);
-        let across = (anchor.right - w + px(room)).clamp(work.left - px(room), (work.right - w + px(room)).max(work.left - px(room)));
-        let (left, top) = if below + h - px(room) <= work.bottom {
-            (across, below)
-        } else if let Some(left) = beside.and_then(|by| {
-            let right = by.right + px(BESIDE) - px(room);
-            let left = by.left - px(BESIDE) - w + px(room);
-            if right + w - px(room) <= work.right {
-                Some(right)
-            } else {
-                (left + px(room) >= work.left).then_some(left)
-            }
-        }) {
-            (left, (anchor.top - px(90.0) - px(room)).clamp(work.top - px(room), (work.bottom - h + px(room)).max(work.top - px(room))))
-        } else {
-            picker.above = true;
-            (across, anchor.top - px(APART) + px(room) - px(picker.height() + 2.0 * room))
-        };
-        let tall = if picker.above { px(picker.height() + 2.0 * room) } else { h };
-        picker.rect = RECT { left, top, right: left + w, bottom: top + tall };
+        let (rect, above) = placed(anchor, beside, contact.work, picker.scale, picker.room, (picker.height(), picker.height_of(6)));
+        picker.rect = rect;
+        picker.above = above;
         if !picker.draw() {
             picker.window.destroy();
             return None;
@@ -673,16 +699,17 @@ impl Picker {
     /// What is chosen told where it is for: a to-do's time set (unless the hand is still on it: then as it lets go), an
     /// event's card saying it. Whether a to-do's time was set.
     fn told(&mut self) -> bool {
-        match self.of {
-            For::Todo(_) if self.drag.is_some() || self.fling.is_some() => {
+        match (&self.of, self.mode) {
+            (For::Todo(_), _) | (For::Form, Mode::Todo) if self.drag.is_some() || self.fling.is_some() => {
                 self.unset = true;
                 false
             }
-            For::Todo(_) => self.apply(),
-            For::Event { .. } => {
+            (For::Todo(_), _) | (For::Form, Mode::Todo) => self.apply(),
+            (For::Event { .. }, _) => {
                 crate::ui::calendar::edit::picking(self.when());
                 false
             }
+            (For::Form, Mode::Event) => self.when().and_then(|when| crate::ui::todo::change_form(|adding| adding.set_when(when))).is_some(),
         }
     }
 
@@ -704,6 +731,12 @@ impl Picker {
                 item.due = due;
                 true
             }
+            For::Form => crate::ui::todo::change_form(|adding| {
+                let changed = adding.due != due;
+                adding.set_due(due);
+                changed
+            })
+            .unwrap_or(false),
             For::Event { .. } => false,
         }
     }
@@ -718,6 +751,9 @@ impl Picker {
                 self.apply();
             }
             For::Event { .. } => crate::ui::calendar::edit::picking(None),
+            For::Form => {
+                self.told();
+            }
         }
     }
 
@@ -732,7 +768,11 @@ impl Picker {
 
     /// The event's time as chosen (none for a to-do).
     fn when(&self) -> Option<When> {
-        let For::Event { floating } = self.of else { return None };
+        let floating = match self.of {
+            For::Event { floating } => floating,
+            For::Form if self.mode == Mode::Event => false,
+            _ => return None,
+        };
         let v = self.value;
         let first = v.first();
         if v.all {
@@ -2061,6 +2101,47 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+    const TALL: (f32, f32) = (520.0, 560.0);
+
+    fn on_screen(rect: RECT, room: i32) -> bool {
+        rect.left + room >= WORK.left && rect.top + room >= WORK.top && rect.right - room <= WORK.right && rect.bottom - room <= WORK.bottom
+    }
+
+    #[test]
+    fn a_picker_is_below_its_button_where_it_fits() {
+        let anchor = RECT { left: 600, top: 100, right: 700, bottom: 126 };
+        let (rect, above) = placed(anchor, None, WORK, 1.0, 16.0, TALL);
+        assert!(!above);
+        assert_eq!(rect.top, anchor.bottom + APART as i32 - 16);
+    }
+
+    #[test]
+    fn a_picker_is_beside_what_holds_it_where_it_fits_there() {
+        let anchor = RECT { left: 30, top: 560, right: 230, bottom: 586 };
+        let panel = RECT { left: 0, top: 20, right: 487, bottom: 900 };
+        let (rect, above) = placed(anchor, Some(panel), WORK, 1.0, 16.0, TALL);
+        assert!(!above);
+        assert_eq!(rect.left + 16, panel.right + BESIDE as i32);
+        assert!(on_screen(rect, 16));
+    }
+
+    /// A button too low for the picker below it and too high for it above, nothing to open it beside: the picker is on
+    /// the screen all the same, never past its top.
+    #[test]
+    fn a_picker_is_never_past_the_screen_s_top() {
+        for top in (300..=520).step_by(20) {
+            let anchor = RECT { left: 30, top, right: 230, bottom: top + 26 };
+            let (rect, above) = placed(anchor, None, WORK, 1.0, 16.0, TALL);
+            assert!(on_screen(rect, 16), "a button at {top}: {:?}, above {above}", (rect.left, rect.top, rect.right, rect.bottom));
         }
     }
 }

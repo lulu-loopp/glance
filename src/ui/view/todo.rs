@@ -85,6 +85,8 @@ pub struct Field {
     pub caret_on: bool,
     pub due: Option<String>,
     pub edit: Option<Editing>,
+    /// The calendar's form to add, where it is up (see `calendar::Form`).
+    pub form: Option<super::calendar::Form>,
 }
 
 /// An item written in where it shows (see `ui::todo::edit`): the `n`th, keyed `key`, its words as written (UTF-16), the
@@ -183,6 +185,11 @@ pub fn caret() -> (f32, f32, f32, f32) {
     CARET.with(std::cell::Cell::get)
 }
 
+/// The caret drawn at `at` in what else is written in as the field is (the calendar's form: see `CARET`).
+pub(super) fn caret_drawn(at: (f32, f32, f32, f32)) {
+    CARET.with(|caret| caret.set(at));
+}
+
 /// How far the words of the item written in where it shows were last drawn scrolled (see `EDIT_SHIFT`).
 pub fn edit_shift() -> f32 {
     EDIT_SHIFT.with(std::cell::Cell::get)
@@ -271,9 +278,9 @@ fn shown_first(items: &[&Item], lits: &[f32]) -> Option<usize> {
 }
 
 /// The field of `lanes`' to-do lane shown as it is being written (see `Field`), and the item written in where it shows
-/// as it is, in the lane whole, small or in a shape.
+/// as it is, in the lane whole, small or in a shape. The calendar's form to add on its lane, whole, where it is up.
 pub fn write_in(lanes: &mut [Lane], field: &Field) {
-    for lane in lanes.iter_mut().filter(|lane| lane.id == "todo") {
+    for lane in lanes.iter_mut().filter(|lane| lane.id == "todo" || lane.id == "calendar") {
         for block in &mut lane.blocks {
             match block {
                 Block::Todo { lane, .. } => {
@@ -283,6 +290,7 @@ pub fn write_in(lanes: &mut [Lane], field: &Field) {
                     lane.edit = field.edit.clone();
                 }
                 Block::Bench(Bench::Todo(_, edit)) => *edit = field.edit.clone(),
+                Block::Calendar(lane) if lane.full => lane.form = field.form.clone(),
                 _ => {}
             }
         }

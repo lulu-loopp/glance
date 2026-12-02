@@ -1,6 +1,7 @@
 //! Presses on the calendar's lane (see `view::calendar`): the month turned, a day chosen, a to-do ticked, a meeting
 //! joined, what its window must do for the rest (see `Act`).
 
+pub mod add;
 pub mod edit;
 
 use crate::ui::view::calendar::{self as lane, CalendarHit, RowOf};
@@ -10,8 +11,10 @@ use crate::ui::view::TodoHit;
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
     Nothing,
-    /// Something to be added on the day chosen.
-    Add,
+    /// The form to add written in: the window is to take the keys (see `todo::begin`).
+    Write,
+    /// The picker of the form's time opened, from its chip (see `pick::open_form`).
+    Pick,
     /// The event of the row keyed so opened (its card).
     Event(u64),
     /// Why a calendar could not be read told (its card).
@@ -20,6 +23,11 @@ pub enum Act {
 
 /// A press on the lane, on `hit`: done, or asked of its window (see `Act`).
 pub fn pressed(hit: CalendarHit) -> Act {
+    use crate::ui::todo;
+    // (Another day chosen: the form to add on the one chosen put away.)
+    if matches!(hit, CalendarHit::Before | CalendarHit::After | CalendarHit::Back | CalendarHit::Day(_)) {
+        todo::close_form();
+    }
     match hit {
         CalendarHit::Before => lane::turn(-1),
         CalendarHit::After => lane::turn(1),
@@ -35,7 +43,22 @@ pub fn pressed(hit: CalendarHit) -> Act {
         }
         CalendarHit::Todo(..) => {}
         CalendarHit::Event(key) => return lane::drawn(key).filter(|row| matches!(row.of, RowOf::Event { .. })).map_or(Act::Nothing, |row| Act::Event(row.key)),
-        CalendarHit::Add => return Act::Add,
+        // The plus: the form put up on the day chosen, else (up) put away.
+        CalendarHit::Add if todo::form_up() => todo::close_form(),
+        CalendarHit::Add => {
+            let snapshot = crate::calendar::store::snapshot();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            todo::open_form(lane::shown().1, now, crate::calendar::store::home(&snapshot).map(|calendar| calendar.key.clone()));
+            return Act::Write;
+        }
+        CalendarHit::Field => return Act::Write,
+        CalendarHit::Kind(event) => {
+            todo::change_form(|adding| adding.switch(event));
+            return Act::Write;
+        }
+        CalendarHit::When => return Act::Pick,
+        // (Its menu opened by the window: see `Hit::opens_menu`.)
+        CalendarHit::Calendars => {}
         CalendarHit::Problem => return Act::Problem,
         CalendarHit::Undo => lane::undo(),
     }

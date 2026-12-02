@@ -9,7 +9,7 @@ use windows::Win32::Graphics::DirectWrite::{IDWriteTextLayout, DWRITE_HIT_TEST_M
 /// DirectWrite counts them; where the caret is and where the selection
 /// started (the same, with none); how far the box is scrolled; and whether
 /// it is to scroll to show the caret when next drawn.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Typing {
     pub text: Vec<u16>,
     pub caret: usize,
