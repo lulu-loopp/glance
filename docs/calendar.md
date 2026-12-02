@@ -44,7 +44,7 @@ How the calendar is built: its records, sync, writes, files, accounts, projectio
 - **Graph**: `Prefer: IdType="ImmutableId"` on every call, calendarView delta per calendar, verified for primary and
   secondary calendars on personal and work accounts before release, where a calendar does not support it, paged
   calendarView snapshots on the timer.
-- **Identity**: an internal account UUID bound to Google `iss+sub` / Microsoft `tid+oid` (from the validated ID token);
+- **Identity**: an internal account UUID bound to Google `iss+sub` / Microsoft `tid+oid` (from the validated ID token),
   email/UPN only labels.
 
 ## C. Writes
@@ -79,8 +79,8 @@ exceptions written in RFC 5545 form.
 
 ## E. Accounts, tokens, transport
 
-- OAuth: listener bound on 127.0.0.1 before the browser opens, random state + PKCE per attempt, exact callback path;
-  bounded request size and read timeout, wrong or stale requests answered and ignored while waiting, 5 min deadline;
+- OAuth: listener bound on 127.0.0.1 before the browser opens, random state + PKCE per attempt, exact callback path,
+  bounded request size and read timeout, wrong or stale requests answered and ignored while waiting, 5 min deadline,
   a cancel. Microsoft: public client, redirect `http://localhost` registered (any port matches for localhost).
 - Google in Testing status: refresh tokens expire after 7 days, release needs production status + verification
   (privacy page, domain, scope justification, demo video). Granted scopes checked at sign-in.
