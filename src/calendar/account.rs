@@ -722,12 +722,44 @@ fn backoff(tries: u32, asked: Option<u64>) -> Duration {
     doubled.min(Duration::from_secs(15 * 60)).max(Duration::from_secs(asked.unwrap_or(0)))
 }
 
+/// What comes of a round of an account's: read, the next made in the time given, the token it was made with refused
+/// for the first time (a new one had, and the round made again at once), or failed, said as why, the next made no
+/// sooner than the time given.
+#[derive(Debug, PartialEq)]
+enum Settled {
+    Read(Duration),
+    Anew,
+    Failed(Why, Duration),
+}
+
+/// What comes of a round that came to `round`, after `tries` failed in a row before it, the one before it made again
+/// for its token refused where `anew` says so. A token refused is not a connection failing: the provider let go of it
+/// before its time (its owner signed out, for one), and a new one is had at once. Only a new one refused as well is a
+/// failure (the refresh token given up on is said as "sign in again", see `run`).
+fn settle(round: Result<Option<Duration>, Failure>, tries: u32, anew: bool) -> Settled {
+    match round {
+        Ok(waiting) => Settled::Read(waiting.map_or(EVERY, |waiting| waiting.min(EVERY))),
+        Err(Failure::Token) if !anew => Settled::Anew,
+        Err(failure) => {
+            let (why, asked) = match failure {
+                Failure::Refused(status) | Failure::Server(status) => (Why::Answer(status), None),
+                Failure::Token => (Why::Answer(401), None),
+                Failure::Limited(asked) => (Why::Unreached, asked),
+                Failure::Unreached | Failure::Gone => (Why::Unreached, None),
+            };
+            Settled::Failed(why, backoff(tries + 1, asked))
+        }
+    }
+}
+
 /// `account` read and its changes sent, again and again, till it is disconnected.
 fn run(account: Arc<Account>) {
     let mut next = Instant::now();
     // (After a round failed: no call before then, not even for a change made.)
     let mut hold: Option<Instant> = None;
     let mut tries = 0;
+    // (The round before made again for its token refused.)
+    let mut anew = false;
     loop {
         {
             let live = account.live.lock().unwrap();
@@ -761,13 +793,7 @@ fn run(account: Arc<Account>) {
         }
         let token = access(&account.live);
         let round = match token {
-            Ok(token) => send_outbox(&account, &token).and_then(|waiting| read(&account, &token).map(|()| waiting)).map_err(|failure| {
-                if failure == Failure::Token {
-                    // (The token was refused: had anew next time.)
-                    account.live.lock().unwrap().access = None;
-                }
-                failure
-            }),
+            Ok(token) => send_outbox(&account, &token).and_then(|waiting| read(&account, &token).map(|()| waiting)),
             Err(Why::SignInAgain) => {
                 let mut live = account.live.lock().unwrap();
                 live.standing = Standing::SignInAgain;
@@ -777,23 +803,26 @@ fn run(account: Arc<Account>) {
                 continue;
             }
             Err(Why::Cancelled) => continue,
+            Err(Why::Answer(status)) => Err(Failure::Server(status)),
             Err(_) => Err(Failure::Unreached),
         };
         let mut live = account.live.lock().unwrap();
-        next = match round {
-            Ok(waiting) => {
+        let settled = settle(round, tries, anew);
+        anew = settled == Settled::Anew;
+        next = match settled {
+            Settled::Read(wait) => {
                 tries = 0;
-                Instant::now() + waiting.map_or(EVERY, |waiting| waiting.min(EVERY))
+                Instant::now() + wait
             }
-            Err(failure) => {
+            Settled::Anew => {
+                // (Nothing said of it: the round is made again at once, with a new token, see `access`.)
+                live.access = None;
+                Instant::now()
+            }
+            Settled::Failed(why, wait) => {
                 tries += 1;
-                let (why, asked) = match failure {
-                    Failure::Refused(status) | Failure::Server(status) => (Why::Answer(status), None),
-                    Failure::Limited(asked) => (Why::Unreached, asked),
-                    Failure::Unreached | Failure::Token | Failure::Gone => (Why::Unreached, None),
-                };
                 live.standing = Standing::Failing(why);
-                let until = Instant::now() + backoff(tries, asked);
+                let until = Instant::now() + wait;
                 hold = Some(until);
                 until
             }
@@ -1038,6 +1067,20 @@ mod tests {
 
     fn calendar_of(events: &str) -> Component {
         calendar(events)
+    }
+
+    /// A token the provider refused (its grant taken back, for one) is had anew at once, the round made again, nothing
+    /// said of it. A new one refused as well is said as the provider's answer, never as the server unreached.
+    #[test]
+    fn a_token_refused_is_had_anew_at_once_not_said_as_unreached() {
+        // A token refused the first time: the round made again at once, nothing said.
+        assert_eq!(settle(Err(Failure::Token), 0, false), Settled::Anew);
+        // A new one refused as well: a failure, said as the provider's answer, not as the server unreached.
+        assert_eq!(settle(Err(Failure::Token), 0, true), Settled::Failed(Why::Answer(401), RETRY));
+        assert_eq!(settle(Err(Failure::Unreached), 0, true), Settled::Failed(Why::Unreached, RETRY));
+        assert_eq!(settle(Err(Failure::Limited(Some(300))), 2, false), Settled::Failed(Why::Unreached, Duration::from_secs(300)));
+        assert_eq!(settle(Ok(None), 3, true), Settled::Read(EVERY));
+        assert_eq!(settle(Ok(Some(Duration::from_secs(4))), 0, false), Settled::Read(Duration::from_secs(4)));
     }
 
     /// A change is sent once it can no longer be undone, at once where the clock was set back. After rounds failed,
