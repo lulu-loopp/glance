@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 
+use super::edit;
 use super::events::{self, Expanded, Occurrence, Range, Record, When, Zones};
 use super::ics::Component;
 use super::local::{self, Local};
@@ -162,6 +163,57 @@ pub fn change_local(edit: Edit) {
     own.waiting.push(edit);
     publish_own(&own);
     WRITE.notify_one();
+}
+
+/// What an event was before a change made to it: its calendar, its UID, its series and exceptions as they were written
+/// (see `undo`).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Before {
+    calendar: String,
+    uid: String,
+    events: Vec<Component>,
+}
+
+/// The event `uid`'s time at `slot` of the calendar `key`, shown `shown`, changed by `change` made to `scope` (see
+/// `edit::apply`): shown at once, written after. What it was before, to be put back so (see `undo`); none where the
+/// calendar is none written here (the local one alone, for now), or the event is not in it.
+pub fn change(key: &str, uid: &str, slot: events::Slot, shown: When, scope: edit::Scope, change: edit::Change) -> Option<Before> {
+    if key != LOCAL {
+        return None;
+    }
+    let mut own = OWN.lock().unwrap();
+    if own.local.as_ref().is_some_and(|l| matches!(l.problem, Some(local::Problem::Unreadable(_)))) {
+        return None;
+    }
+    let before = Before { calendar: key.to_string(), uid: uid.to_string(), events: of_uid(&own.shown, uid) };
+    let mut changed = own.shown.clone();
+    if !edit::apply(&mut changed, uid, slot, shown, scope, &change) {
+        return None;
+    }
+    own.shown = changed;
+    let uid = uid.to_string();
+    own.waiting.push(Arc::new(move |calendar: &mut Component| {
+        edit::apply(calendar, &uid, slot, shown, scope, &change);
+    }));
+    publish_own(&own);
+    WRITE.notify_one();
+    Some(before)
+}
+
+/// The event changed put back as it was `before` the change (its series and exceptions as they were written then).
+pub fn undo(before: Before) {
+    if before.calendar != LOCAL {
+        return;
+    }
+    change_local(Arc::new(move |calendar: &mut Component| {
+        calendar.components.retain(|c| !(c.name == "VEVENT" && c.property("UID").is_some_and(|p| p.value.trim() == before.uid)));
+        calendar.components.extend(before.events.iter().cloned());
+    }));
+}
+
+/// The events of `uid` in `calendar` (its series and exceptions).
+fn of_uid(calendar: &Component, uid: &str) -> Vec<Component> {
+    calendar.components.iter().filter(|c| c.name == "VEVENT" && c.property("UID").is_some_and(|p| p.value.trim() == uid)).cloned().collect()
 }
 
 /// The conflict's copy the last write of the local calendar made, if it made one (taken: told once).

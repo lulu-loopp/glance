@@ -161,7 +161,7 @@ pub fn put(calendar: &mut Component, event: Component) {
 /// This PC's zone, named `name`, defined in `calendar` where it is not (from 1970 to 2100: years enough for any event
 /// written here).
 #[cfg(windows)]
-fn define(calendar: &mut Component, name: &str) {
+pub fn define(calendar: &mut Component, name: &str) {
     let defined = calendar.components.iter().any(|c| c.name == "VTIMEZONE" && c.property("TZID").is_some_and(|p| p.value.trim() == name));
     if defined || name != zone::windows_zones::this_pc_name() {
         return;
@@ -172,7 +172,7 @@ fn define(calendar: &mut Component, name: &str) {
 }
 
 #[cfg(not(windows))]
-fn define(_: &mut Component, _: &str) {}
+pub fn define(_: &mut Component, _: &str) {}
 
 /// The event `uid` taken out of `calendar`, every time it comes.
 pub fn remove(calendar: &mut Component, uid: &str) {
