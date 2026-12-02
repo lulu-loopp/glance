@@ -45,6 +45,8 @@ const INNER: f32 = WIDTH - 2.0 * PAD;
 const SEG: f32 = 36.0;
 const SEG_PAD: f32 = 3.0;
 const SEG_GAP: f32 = 2.0;
+/// The least room left on each side of what a button of a row says.
+const SEG_INSET: f32 = 8.0;
 const ROW_GAP: f32 = 8.0;
 const CELL: f32 = 40.0;
 const COLUMN: f32 = INNER / 7.0;
@@ -1439,7 +1441,17 @@ impl Picker {
             if self.hover == Some(*hit) && chosen != Some(i) {
                 frame.fill_rounded(highlight, bx, by, bw, bh, 9.0);
             }
-            let (plain, heavy) = (frame.measure(words, font), if strong.is_empty() { 0.0 } else { frame.measure(strong, bold) + if words.is_empty() { 0.0 } else { 4.0 } });
+            let measured = |font: Font, bold: Font| (frame.measure(words, font), if strong.is_empty() { 0.0 } else { frame.measure(strong, bold) + if words.is_empty() { 0.0 } else { 4.0 } });
+            // (Smaller where it is wider than its button, as an end on another day with its time is, down to 11 px.)
+            let (wide, strong_wide) = measured(font, bold);
+            let room = bw - 2.0 * SEG_INSET;
+            let (font, bold) = if wide + strong_wide > room {
+                let size = (font.size * room / (wide + strong_wide)).max(11.0);
+                (Font { size, ..font }, Font { size, ..bold })
+            } else {
+                (font, bold)
+            };
+            let (plain, heavy) = measured(font, bold);
             let left = bx + (bw - plain - heavy).max(0.0) / 2.0;
             // (Smaller while pressed, a time just kept growing in.)
             let mut shrink = if self.pressed == Some(*hit) { 0.95 } else { 1.0 };
@@ -2017,6 +2029,7 @@ mod tests {
             ("event-days", Mode::Event, event(today.plus(2), 15 * 60, 16 * 60, false), None),
             ("event-all", Mode::Event, event(today, 540, 600, true), None),
             ("event-held", Mode::Event, event(today, 15 * 60, 16 * 60 + 30, false), Some(OnRuler::Grip(End::End))),
+            ("event-far", Mode::Event, event(today.plus(10), 15 * 60, 16 * 60 + 30, false), None),
         ];
         let at = RECT { left: 0, top: 0, right: 100, bottom: 100 };
         let gfx = gfx::held().unwrap();

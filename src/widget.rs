@@ -4546,8 +4546,9 @@ impl Widget {
     /// folder, one of a list down its lane, as on a panel; for the dock's spots, under or over a widget laid across, as
     /// they are laid along it.)
     fn follow_card(&mut self, theme: &Theme, prefs: &crate::ui::prefs::Prefs, lang: crate::ui::text::Lang) {
+        // (None while a card or a picker it opened is up over it: that is what the pointer is about.)
         let hit = match self.hit_hover {
-            Some(hit) if hit.carded() => hit,
+            Some(hit) if hit.carded() && !crate::ui::calendar::edit::up_for(self.window.hwnd) && !crate::ui::pick::up_for(self.window.hwnd) => hit,
             _ => {
                 self.resting.off();
                 if std::mem::take(&mut self.carding) {

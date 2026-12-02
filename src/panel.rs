@@ -5484,8 +5484,9 @@ impl<'a> Panel<'a> {
     /// source's ring, the sessions at work), or of the folder in the storage lane it rests on, beside the panel away
     /// from its edge (kept as what it tells changes); else none.
     fn follow_card(&mut self) {
+        // (None while a card or a picker it opened is up over it: that is what the pointer is about.)
         let hit = match self.hover {
-            Some(hit) if hit.carded() => hit,
+            Some(hit) if hit.carded() && !crate::ui::calendar::edit::up_for(self.window.hwnd) && !crate::ui::pick::up_for(self.window.hwnd) => hit,
             _ => {
                 self.resting.off();
                 if std::mem::take(&mut self.carding) {

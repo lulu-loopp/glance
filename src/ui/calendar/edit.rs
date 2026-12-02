@@ -38,6 +38,8 @@ const WIDTH: f32 = 300.0;
 const PAD: f32 = 14.0;
 const TITLE: f32 = 34.0;
 const ROW: f32 = 36.0;
+/// How far each line of a row's words after its first is below the one before.
+const LINE: f32 = 20.0;
 const SCOPE: f32 = 30.0;
 const FOOT: f32 = 40.0;
 /// How far a row's words are in from its icon's edge, and its icon from the row's.
@@ -463,11 +465,14 @@ impl Card {
         }
         placed.push(((PAD, y, inner, TITLE), EditHit::Title));
         y += TITLE + 4.0;
+        // (Its time, on as many lines as it takes: see `when_lines`.)
+        let when = ROW + (self.when_lines(shown).len() as f32 - 1.0) * LINE;
+        placed.push(((PAD, y, inner, when), EditHit::When));
+        y += when;
         let mut row = |hit: EditHit, y: &mut f32| {
             placed.push(((PAD, *y, inner, ROW), hit));
             *y += ROW;
         };
-        row(EditHit::When, &mut y);
         if shown.fixed.is_none() {
             row(EditHit::Calendars, &mut y);
             row(EditHit::Colours, &mut y);
@@ -490,6 +495,21 @@ impl Card {
             y += FOOT;
         }
         (placed, y + PAD - if foot { 6.0 } else { 0.0 })
+    }
+
+    /// Its time in the lines it is written on: one, else broken where its end is said after its start ("至", "to"),
+    /// that word on the first.
+    fn when_lines(&self, shown: &Shown) -> Vec<String> {
+        let room = WIDTH - 2.0 * PAD - 2.0 * INSET - ICON - 10.0;
+        let font = self.font();
+        if self.plate.gfx.measure(&shown.when, font) <= room {
+            return vec![shown.when.clone()];
+        }
+        let joint = format!(" {} ", self.pick("至", "to"));
+        match shown.when.split_once(&joint) {
+            Some((start, end)) => vec![format!("{start}{}", joint.trim_end()), end.to_string()],
+            None => vec![shown.when.clone()],
+        }
     }
 
     /// Why it cannot be changed, in the lines it is written on.
@@ -865,6 +885,7 @@ impl Card {
                     }
                     let wide = frame.measure(label, font);
                     frame.text(label, font, if chosen { theme.text } else { theme.text2 }, x + (w - wide) / 2.0, frame.line_in(font, y, h), wide + 1.0, Align::Start);
+                    hits.push((x, y, w, h, hit));
                 }
                 EditHit::Title => {
                     let writing = self.writing.as_ref().filter(|(writes, ..)| *writes == Writes::Title);
@@ -883,7 +904,12 @@ impl Card {
                     if !fixed && (lit(hit) || crate::ui::pick::up_for(self.plate.window.hwnd)) {
                         frame.fill_rounded(highlight, x, y, w, h, round);
                     }
-                    self.paint_row(frame, (x, y, w, h), Some(Icon::Clock), None, &shown.when);
+                    let lines = self.when_lines(shown);
+                    self.paint_row(frame, (x, y, w, ROW), Some(Icon::Clock), None, &lines[0]);
+                    for (n, line) in lines.iter().enumerate().skip(1) {
+                        // (Under the first line's words, past its icon.)
+                        self.paint_row(frame, (x + ICON + 10.0, y + n as f32 * LINE, w - ICON - 10.0, ROW), None, None, line);
+                    }
                     if !fixed {
                         hits.push((x, y, w, h, hit));
                     }
@@ -916,7 +942,7 @@ impl Card {
                 }
                 EditHit::Delete => {
                     frame.fill(theme.rule, x, y, w, 1.0);
-                    let saved = self.pick("修改即时保存", "Changes are saved as you make them");
+                    let saved = self.pick("修改即时保存", "Saved as you edit");
                     frame.text(&fitted(frame, saved, small, w - 110.0), small, theme.text3, x + 4.0, frame.line_in(small, y + 4.0, h - 4.0), w - 110.0, Align::Start);
                     let label = self.pick("删除日程", "Delete event");
                     let wide = frame.measure(label, font) + 16.0;
@@ -1269,10 +1295,12 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         let today = crate::todo::Day::today();
         let date = format!("{:04}{:02}{:02}", today.year, today.month, today.day);
+        let after = today.plus(2);
+        let later = format!("{:04}{:02}{:02}", after.year, after.month, after.day);
         let name = zone::windows_zones::this_pc_name();
         let here = zone::windows_zones::this_pc();
         let read = |events: String| ics::read(format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{events}END:VCALENDAR\r\n").as_bytes()).unwrap().remove(0);
-        let own = read(format!("BEGIN:VEVENT\r\nUID:game\r\nSUMMARY:羽毛球\r\nLOCATION:体育馆 2 号场\r\nDTSTART;TZID={name}:{date}T193000\r\nDTEND;TZID={name}:{date}T210000\r\nRRULE:FREQ=WEEKLY\r\nX-GLANCE-COLOR:6\r\nEND:VEVENT\r\n"));
+        let own = read(format!("BEGIN:VEVENT\r\nUID:game\r\nSUMMARY:羽毛球\r\nLOCATION:体育馆 2 号场\r\nDTSTART;TZID={name}:{date}T193000\r\nDTEND;TZID={name}:{date}T210000\r\nRRULE:FREQ=WEEKLY\r\nX-GLANCE-COLOR:6\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:fair\r\nSUMMARY:学术会议\r\nDTSTART;TZID={name}:{date}T090000\r\nDTEND;TZID={name}:{later}T180000\r\nEND:VEVENT\r\n"));
         let class = read(format!("BEGIN:VEVENT\r\nUID:class\r\nSUMMARY:操作系统\r\nLOCATION:教学楼 A 302\r\nDESCRIPTION:https://meeting.tencent.com/dm/AbCdEf\r\nDTSTART;TZID={name}:{date}T080000\r\nDTEND;TZID={name}:{date}T093500\r\nEND:VEVENT\r\n"));
         store::pretend(vec![
             store::Calendar::of(store::LOCAL, "本机日历", store::ACCENT, Kind::Local, true, &own, store::State::Ready),
@@ -1280,13 +1308,14 @@ mod tests {
         ]);
         let at = |hours: i64, minutes: i64| zone::instant(here.as_ref(), values::wall(today, hours * 3600 + minutes * 60));
         let game = Of { calendar: store::LOCAL.into(), uid: "game".into(), slot: Slot::Instant(at(19, 30)), when: When::Timed { start: at(19, 30), end: at(21, 0) } };
+        let fair = Of { calendar: store::LOCAL.into(), uid: "fair".into(), slot: Slot::Instant(at(9, 0)), when: When::Timed { start: at(9, 0), end: zone::instant(here.as_ref(), values::wall(after, 18 * 3600)) } };
         let lesson = Of { calendar: "class".into(), uid: "class".into(), slot: Slot::Instant(at(8, 0)), when: When::Timed { start: at(8, 0), end: at(9, 35) } };
         let gfx = gfx::held().unwrap();
         for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
             for dark in [true, false] {
                 for lang in [Lang::Zh, Lang::En] {
                     let look = Look { skin: Some(skin), dark, frost: 1.0, zoom: 1.0 };
-                    for (picture, of, writes, sub) in [("own", &game, false, None), ("writing", &game, true, None), ("colours", &game, false, Some(SubOf::Colours)), ("calendars", &game, false, Some(SubOf::Calendars)), ("subscribed", &lesson, false, None)] {
+                    for (picture, of, writes, sub) in [("own", &game, false, None), ("writing", &game, true, None), ("colours", &game, false, Some(SubOf::Colours)), ("calendars", &game, false, Some(SubOf::Calendars)), ("subscribed", &lesson, false, None), ("days", &fair, false, None)] {
                         let mut card = Card::pictured(of.clone(), look, lang);
                         let shown = card.shown().unwrap();
                         if writes {
@@ -1318,5 +1347,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every place on the card of an event of one's own, a repeating one, answers the pointer: each is among what
+    /// it was drawn to be pressed (as the choice of this event or all of them was not).
+    #[test]
+    fn every_place_answers_the_pointer() {
+        let _pretending = crate::pretending();
+        let today = crate::todo::Day::today();
+        let date = format!("{:04}{:02}{:02}", today.year, today.month, today.day);
+        let name = zone::windows_zones::this_pc_name();
+        let here = zone::windows_zones::this_pc();
+        let own = ics::read(format!("BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:game
+SUMMARY:羽毛球
+DTSTART;TZID={name}:{date}T193000
+DTEND;TZID={name}:{date}T210000
+RRULE:FREQ=WEEKLY
+END:VEVENT
+END:VCALENDAR
+").as_bytes()).unwrap().remove(0);
+        store::pretend(vec![store::Calendar::of(store::LOCAL, "本机日历", store::ACCENT, Kind::Local, true, &own, store::State::Ready)]);
+        let at = zone::instant(here.as_ref(), values::wall(today, 19 * 3600 + 30 * 60));
+        let end = zone::instant(here.as_ref(), values::wall(today, 21 * 3600));
+        let of = Of { calendar: store::LOCAL.into(), uid: "game".into(), slot: Slot::Instant(at), when: When::Timed { start: at, end } };
+        let look = Look { skin: Some(Skin::Fluent), dark: false, frost: 1.0, zoom: 1.0 };
+        let card = Card::pictured(of, look, Lang::Zh);
+        let shown = card.shown().unwrap();
+        let (placed, tall) = card.layout(&shown);
+        let mut hits = Vec::new();
+        gfx::held().unwrap().draw_offscreen(((WIDTH * 2.0) as u32, (tall * 2.0) as u32), 2.0, |frame| card.paint(frame, &shown, &placed, false, Instant::now(), &mut hits)).unwrap();
+        for (_, hit) in placed.iter().filter(|(_, hit)| !matches!(hit, EditHit::Calendar(_) | EditHit::Colour(_))) {
+            assert!(hits.iter().any(|one| one.4 == *hit), "{hit:?} drawn, not to be pressed");
+        }
+        card.plate.window.destroy();
     }
 }
