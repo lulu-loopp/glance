@@ -1,8 +1,8 @@
 //! Time zones: how far a zone's wall clock is from UTC at an instant, and the instant a wall time of a zone is.
 //!
 //! Every zone is told the same way, by the changes of its clock (`Changes`), whoever tells them: a calendar's file,
-//! where it defines a zone (VTIMEZONE, RFC 5545 3.6.5: used for that file's times alone); Windows' ICU, for a zone a
-//! file names without defining (by its IANA name, or its Windows name); Windows itself, for this PC's zone.
+//! where it defines a zone (VTIMEZONE, RFC 5545 3.6.5: used for that file's times alone), Windows' ICU, for a zone a
+//! file names without defining (by its IANA name, or its Windows name), Windows itself, for this PC's zone.
 
 use super::ics::Component;
 use super::rule::{Judged, Rule};
@@ -20,7 +20,7 @@ pub fn wall_of(zone: &dyn Zone, utc: Utc) -> Wall {
 }
 
 /// The instant `wall` is in `zone`, as RFC 5545 3.3.5 tells it where the clock was changed: a wall time that came twice
-/// (the clock turned back) is the first of them; one that never came (the clock turned forward past it) is read with
+/// (the clock turned back) is the first of them, one that never came (the clock turned forward past it) is read with
 /// the offset before the change (so it lands as far after the change as it was meant to be after the time before).
 pub fn instant(zone: &dyn Zone, wall: Wall) -> Utc {
     // The offsets about it: a zone's clock changes at most once in a day.

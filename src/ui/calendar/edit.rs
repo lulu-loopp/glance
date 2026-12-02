@@ -1,0 +1,1221 @@
+//! The card an event is changed on, opened by a press on its row in the calendar's lane: a plate in the look of what it
+//! is opened from (the panel's, a widget's), beside it, level with the row. Its title and its place written in where
+//! they show, when it is, its calendar, its colour, "删除日程" at its foot. Each change is made at once (see
+//! `store::change`): a word written as the keys are given back (Enter, a press elsewhere, the card put away), the rest
+//! as they are chosen. A repeating event's card asks first which of its times are changed: the one pressed, or all.
+//!
+//! An event of a calendar that is not written here (a subscription) is shown as it is, and why it cannot be changed.
+//! A meeting's card has its "加入会议".
+//!
+//! The calendars and the colours are chosen on a plate of their own under their rows (see `Sub`), drawn by this
+//! module, the card keeps the mouse meanwhile. Run by the loop of the thread that opened it, as a menu is (see
+//! `menu::Menu`): in front, the mouse its own, put away as anything else comes in front, or by a press away from it,
+//! or Esc.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetCapture, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, SetForegroundWindow, MSG, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN};
+
+use crate::calendar::edit::{Change, Field, Scope};
+use crate::calendar::events::{Slot, When};
+use crate::calendar::store::{self, Kind, COLOURS};
+use crate::ui::canvas::{fitted, Align, Canvas, Color, Fill, Font, Point};
+use crate::ui::gfx;
+use crate::ui::hover_card::Side;
+use crate::ui::icons::Icon;
+use crate::ui::menu::{self, Look};
+use crate::ui::text::Lang;
+use crate::ui::theme::{Skin, Theme};
+use crate::ui::typing::Typing;
+use crate::ui::window::{Window, CAPTURE_LOST};
+
+/// Its measures (DIPs), as the agreed design has them.
+const WIDTH: f32 = 300.0;
+const PAD: f32 = 14.0;
+const TITLE: f32 = 34.0;
+const ROW: f32 = 36.0;
+const SCOPE: f32 = 30.0;
+const FOOT: f32 = 40.0;
+/// How far a row's words are in from its icon's edge, and its icon from the row's.
+const INSET: f32 = 8.0;
+const ICON: f32 = 15.0;
+const WORDS: f32 = INSET + ICON + 10.0;
+/// How far from what it is opened beside, and how far above the row it is level with.
+const APART: f32 = 14.0;
+const ABOVE: f32 = 10.0;
+/// The plate the calendars and colours are chosen on: its width (the colours' as wide as their grid), a calendar's row,
+/// a colour's square and the gap between them, the line naming the colour under the pointer.
+const SUB_W: f32 = 236.0;
+const SUB_PAD: f32 = 6.0;
+const SUB_ROW: f32 = 34.0;
+const SWATCH: f32 = 26.0;
+const SWATCH_GAP: f32 = 6.0;
+const SWATCH_NAME: f32 = 22.0;
+/// How long the caret shows, and is hidden, as it blinks.
+const BLINK: Duration = Duration::from_millis(530);
+/// The most a title or a place holds (UTF-16 units).
+const MOST: usize = 1024;
+
+/// A box on a plate: across, down, wide, tall (DIPs from its corner).
+type Area = (f32, f32, f32, f32);
+
+/// What a message to it came to.
+pub enum Handled {
+    /// None of its own.
+    Not,
+    /// Taken, nothing changed.
+    Taken,
+    /// The event changed (or taken away): what shows it to be drawn again.
+    Changed,
+    /// Put away (`asked`: by Esc or its own buttons, not left).
+    Done { asked: bool },
+}
+
+/// What a place on it, or on its plate under a row, does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum EditHit {
+    Scope(Scope),
+    /// A field written in: the title, the place.
+    Title,
+    Place,
+    When,
+    Calendars,
+    Colours,
+    Delete,
+    Join,
+    /// On the plate under a row: a calendar (by its place in the snapshot's list), a colour (none: its calendar's).
+    Calendar(usize),
+    Colour(Option<u8>),
+}
+
+/// Which field is written in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Writes {
+    Title,
+    Place,
+}
+
+/// The event it is of: its calendar's key, its UID, the slot of the time it was opened on, when that time is.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Of {
+    pub calendar: String,
+    pub uid: String,
+    pub slot: Slot,
+    pub when: When,
+}
+
+/// The plate under a row: the calendars', or the colours'.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SubOf {
+    Calendars,
+    Colours,
+}
+
+struct Sub {
+    of: SubOf,
+    plate: Plate,
+}
+
+/// A window drawn as a menu's sheet: its device, its window, what it shows (taken out while it is drawn on), the room
+/// round it for its shadows, what is on it as drawn and how often it was, where it is (physical px).
+struct Plate {
+    gfx: Rc<gfx::Gfx>,
+    window: Window,
+    surface: Option<menu::Drawn>,
+    room: f32,
+    words: gfx::Layer,
+    drawn: u64,
+    rect: RECT,
+    _showing: crate::ui::life::Showing,
+}
+
+impl Plate {
+    fn new(at: RECT, look: Look, activating: bool) -> Option<Plate> {
+        let gfx = gfx::for_area(at).ok()?;
+        let showing = crate::ui::life::Showing::of(&gfx);
+        let window = if activating { Window::activating() } else { Window::new() }.ok()?;
+        match menu::Drawn::new(&gfx, window.hwnd, look) {
+            Ok(surface) => Some(Plate { gfx, room: surface.room(look), surface: Some(surface), window, words: gfx::Layer::default(), drawn: 0, rect: RECT::default(), _showing: showing }),
+            Err(error) => {
+                window.destroy();
+                gfx::failed("calendar card", &gfx, Some(&error));
+                None
+            }
+        }
+    }
+
+    /// Drawn `plate` large (DIPs) at `scale` in `look`, by `paint`. Whether it was.
+    fn draw(&mut self, scale: f32, look: Look, plate: (f32, f32), paint: impl FnOnce(&dyn Canvas, bool)) -> bool {
+        let size = ((self.rect.right - self.rect.left).max(1) as u32, (self.rect.bottom - self.rect.top).max(1) as u32);
+        let Some(mut surface) = self.surface.take() else { return false };
+        let mut words = std::mem::take(&mut self.words);
+        self.drawn += 1;
+        let drawn = surface.draw(&self.gfx.clone(), size, scale, look, self.room, plate, menu::sheet_radius(look, true, plate.1), &mut words, self.drawn, |_, _| {}, |frame, frosted| paint(frame, frosted));
+        (self.surface, self.words) = (Some(surface), words);
+        if let Err(error) = &drawn {
+            gfx::failed("calendar card", &self.gfx, Some(error));
+        }
+        drawn.is_ok()
+    }
+}
+
+/// The card up.
+struct Card {
+    plate: Plate,
+    theme: Theme,
+    look: Look,
+    lang: Lang,
+    scale: f32,
+    work: RECT,
+    /// Whether it opened above the row it is level with's middle (its bottom kept as it grows), and the window it was
+    /// opened from.
+    owner: isize,
+    of: Of,
+    scope: Scope,
+    /// The field written in, what is written there, since when its caret blinks.
+    writing: Option<(Writes, Typing, Instant)>,
+    sub: Option<Sub>,
+    /// The colour under the pointer on the colours' plate (none: its calendar's), for the line naming it.
+    pointed: Option<Option<u8>>,
+    hover: Option<EditHit>,
+    pressed: Option<EditHit>,
+    hits: Vec<(f32, f32, f32, f32, EditHit)>,
+    sub_hits: Vec<(f32, f32, f32, f32, EditHit)>,
+    /// When its caret is next drawn.
+    due: Option<Instant>,
+    before: HWND,
+}
+
+thread_local! {
+    static CARD: RefCell<Option<Card>> = const { RefCell::new(None) };
+}
+
+/// The card of `of` opened from the window `owner`, beside `whole` (what it is drawn in, on the screen) on `side`, level
+/// with `row` (the event's row, on the screen), in `look`: any up before put away first. Whether it is up.
+pub fn open(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang) -> bool {
+    close(false);
+    let Some(card) = Card::new(owner, of, whole, row, side, look, lang) else { return false };
+    CARD.with_borrow_mut(|kept| *kept = Some(card));
+    true
+}
+
+/// Whether it is up.
+pub fn is_up() -> bool {
+    CARD.with_borrow(Option::is_some)
+}
+
+/// Whether it is up, opened from the window `owner`.
+pub fn up_for(owner: HWND) -> bool {
+    CARD.with_borrow(|card| card.as_ref().is_some_and(|card| card.owner == owner.0 as isize))
+}
+
+/// Whether `hwnd` is one of its windows (its plate, or the one under a row).
+pub fn owns(hwnd: HWND) -> bool {
+    CARD.with_borrow(|card| card.as_ref().is_some_and(|card| card.plate.window.hwnd == hwnd || card.sub.as_ref().is_some_and(|sub| sub.plate.window.hwnd == hwnd)))
+}
+
+/// Whether it was left by something else coming in front.
+pub fn left() -> bool {
+    CARD.with_borrow(|card| card.as_ref().is_some_and(|card| unsafe { GetForegroundWindow() } != card.plate.window.hwnd))
+}
+
+/// A message for its windows.
+pub fn handle(msg: &MSG) -> Handled {
+    let handled = CARD.with_borrow_mut(|card| match card.as_mut() {
+        Some(card) if card.plate.window.hwnd == msg.hwnd => card.handle(msg),
+        _ => Handled::Not,
+    });
+    if let Handled::Done { asked } = handled {
+        close(asked);
+    }
+    handled
+}
+
+/// What its keys wrote in it (see `ui::keys::took`), drawn, where `hwnd` is its window.
+pub fn written(hwnd: HWND) {
+    CARD.with_borrow_mut(|card| {
+        if let Some(card) = card.as_mut().filter(|card| card.plate.window.hwnd == hwnd) {
+            card.redraw();
+        }
+    });
+}
+
+/// Its keys left (see `ui::keys::LEFT`, posted to its window with `wparam`): Esc (what is written left as it was), else
+/// Enter or another window in front (kept). Whether the event changed.
+pub fn keys_left(wparam: WPARAM) -> bool {
+    CARD.with_borrow_mut(|card| card.as_mut().is_some_and(|card| card.stop_writing(wparam.0 != 1)))
+}
+
+/// Its caret blinked as it is due by `now`: when it is due next (none where it is not up, or none blinks).
+pub fn tick(now: Instant) -> Option<Duration> {
+    CARD.with_borrow_mut(|card| {
+        let card = card.as_mut()?;
+        let due = card.due?;
+        if due <= now {
+            card.redraw();
+        }
+        Some(card.due?.saturating_duration_since(now))
+    })
+}
+
+/// Drawn again as the event is now (it changed: a calendar read again), or put away where it is no more.
+pub fn refresh() {
+    let gone = CARD.with_borrow_mut(|card| card.as_mut().is_some_and(|card| !card.redraw()));
+    if gone {
+        close(false);
+    }
+}
+
+/// Put away, if it is up, what is written in it kept: the front given back to what had it, where it still has it.
+pub fn close(_asked: bool) {
+    let Some(mut card) = CARD.with_borrow_mut(Option::take) else { return };
+    card.stop_writing(true);
+    let hwnd = card.plate.window.hwnd;
+    let held = unsafe { GetForegroundWindow() } == hwnd;
+    crate::ui::window::let_go_of_capture(hwnd);
+    if let Some(sub) = card.sub.take() {
+        let rect = sub.plate.rect;
+        sub.plate.window.destroy();
+        crate::widget::own_window_changed(rect);
+    }
+    let (rect, before) = (card.plate.rect, card.before);
+    card.plate.window.destroy();
+    crate::widget::own_window_changed(rect);
+    if held && !before.is_invalid() {
+        let _ = unsafe { SetForegroundWindow(before) };
+    }
+}
+
+/// What it shows of the event, as it is now.
+struct Shown {
+    title: String,
+    place: String,
+    when: String,
+    calendar: String,
+    calendar_colour: u32,
+    colour: Option<u8>,
+    meeting: Option<crate::calendar::meeting::Meeting>,
+    repeats: bool,
+    /// Why it cannot be changed here, where it cannot.
+    fixed: Option<&'static str>,
+}
+
+impl Card {
+    fn new(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang) -> Option<Card> {
+        let contact = crate::mouse::monitor_at(POINT { x: (row.left + row.right) / 2, y: (row.top + row.bottom) / 2 })?;
+        let look = look.over_what_opened_it();
+        let plate = Plate::new(row, look, true)?;
+        let theme = Theme::new(look.skin.unwrap_or(Skin::Fluent), look.dark);
+        let mut card = Card {
+            plate,
+            theme,
+            look,
+            lang,
+            scale: look.px(contact.scale),
+            work: contact.work,
+            owner: owner.0 as isize,
+            of,
+            scope: Scope::One,
+            writing: None,
+            sub: None,
+            pointed: None,
+            hover: None,
+            pressed: None,
+            hits: Vec::new(),
+            sub_hits: Vec::new(),
+            due: None,
+            before: HWND::default(),
+        };
+        let shown = card.shown()?;
+        let tall = card.height(&shown);
+        // Beside what it is opened from, on the side away from the screen's edge (as a card of it is), its top a little
+        // above the row's, all of it on the screen.
+        let px = |dips: f32| (dips * card.scale).round() as i32;
+        let room = card.plate.room;
+        let (w, h) = (px(WIDTH + 2.0 * room), px(tall + 2.0 * room));
+        let work = card.work;
+        let left = match side {
+            Side::Right => whole.right + px(APART) - px(room),
+            Side::Left => whole.left - px(APART) - w + px(room),
+            Side::Below | Side::Above => row.left - px(room),
+        };
+        let top = match side {
+            Side::Below => whole.bottom + px(APART) - px(room),
+            Side::Above => whole.top - px(APART) - h + px(room),
+            Side::Left | Side::Right => row.top - px(ABOVE) - px(room),
+        };
+        let left = left.clamp(work.left - px(room), (work.right - w + px(room)).max(work.left - px(room)));
+        let top = top.clamp(work.top - px(room), (work.bottom - h + px(room)).max(work.top - px(room)));
+        card.plate.rect = RECT { left, top, right: left + w, bottom: top + h };
+        if !card.draw(&shown) {
+            card.plate.window.destroy();
+            return None;
+        }
+        card.plate.window.place(card.plate.rect);
+        card.plate.window.show();
+        crate::widget::own_window_changed(card.plate.rect);
+        card.before = unsafe { GetForegroundWindow() };
+        if !unsafe { SetForegroundWindow(card.plate.window.hwnd) }.as_bool() {
+            crate::journal::note("calendar card: not let to the front; not shown");
+            card.plate.window.destroy();
+            return None;
+        }
+        unsafe { SetCapture(card.plate.window.hwnd) };
+        Some(card)
+    }
+
+    fn zh(&self) -> bool {
+        self.lang == Lang::Zh
+    }
+
+    fn pick<'a>(&self, chinese: &'a str, english: &'a str) -> &'a str {
+        self.lang.pick(chinese, english)
+    }
+
+    /// The event as it is now: none where it is no more.
+    fn shown(&self) -> Option<Shown> {
+        let here = crate::calendar::zone::windows_zones::this_pc();
+        let found = store::find(&self.of.calendar, &self.of.uid, self.of.slot, self.of.when, here.as_ref())?;
+        let (calendar, occurrence) = (&found.calendar, &found.occurrence);
+        let source = match calendar.kind {
+            Kind::Google => Some(self.pick("Google 日历", "Google Calendar")),
+            Kind::Outlook => Some(self.pick("Outlook 日历", "Outlook Calendar")),
+            Kind::Subscription => Some(self.pick("订阅", "Subscription")),
+            Kind::Local => None,
+        };
+        let fixed = (!calendar.writable).then(|| match calendar.kind {
+            Kind::Subscription => self.pick("订阅的日历只能查看，请在提供它的应用中修改。", "A subscribed calendar is read-only. Change it in the app that provides it."),
+            _ => self.pick("此日历暂时无法修改。", "This calendar can't be changed right now."),
+        });
+        Some(Shown {
+            title: occurrence.title.clone(),
+            place: occurrence.place.clone(),
+            when: crate::ui::view::calendar::when_said(&occurrence.when, here.as_ref(), self.zh()),
+            calendar: source.map_or(calendar.name.clone(), |source| format!("{} · {source}", calendar.name)),
+            calendar_colour: calendar.colour,
+            colour: occurrence.colour,
+            meeting: occurrence.meeting.clone(),
+            repeats: found.repeats,
+            fixed,
+        })
+    }
+
+    fn font(&self) -> Font {
+        Font { size: 13.5, weight: 400.0, ..self.theme.body }
+    }
+
+    fn title_font(&self) -> Font {
+        Font { size: 16.0, weight: 700.0, ..self.theme.body }
+    }
+
+    fn small(&self) -> Font {
+        Font { size: 12.5, weight: 400.0, ..self.theme.body }
+    }
+
+    /// Where everything on it goes, the event shown as `shown`: each place and what it does, and how tall it is.
+    fn layout(&self, shown: &Shown) -> (Vec<(Area, EditHit)>, f32) {
+        let inner = WIDTH - 2.0 * PAD;
+        let mut y = PAD;
+        let mut placed = Vec::new();
+        if shown.fixed.is_none() && shown.repeats {
+            let half = inner / 2.0;
+            placed.push(((PAD, y, half, SCOPE), EditHit::Scope(Scope::One)));
+            placed.push(((PAD + half, y, half, SCOPE), EditHit::Scope(Scope::All)));
+            y += SCOPE + 8.0;
+        }
+        placed.push(((PAD, y, inner, TITLE), EditHit::Title));
+        y += TITLE + 4.0;
+        let mut row = |hit: EditHit, y: &mut f32| {
+            placed.push(((PAD, *y, inner, ROW), hit));
+            *y += ROW;
+        };
+        row(EditHit::When, &mut y);
+        if shown.fixed.is_none() {
+            row(EditHit::Calendars, &mut y);
+            row(EditHit::Colours, &mut y);
+            row(EditHit::Place, &mut y);
+        } else {
+            // (Shown, not pressed: rows of words alone, the meeting's among them.)
+            if !shown.place.is_empty() {
+                y += ROW;
+            }
+            if shown.meeting.is_some() {
+                y += ROW;
+            }
+            y += ROW;
+            y += self.note_lines(shown).len() as f32 * 18.0 + 6.0;
+        }
+        y += 4.0;
+        let foot = shown.fixed.is_none() || shown.meeting.is_some();
+        if foot {
+            placed.push(((PAD, y, inner, FOOT), if shown.fixed.is_none() { EditHit::Delete } else { EditHit::Join }));
+            y += FOOT;
+        }
+        (placed, y + PAD - if foot { 6.0 } else { 0.0 })
+    }
+
+    /// Why it cannot be changed, in the lines it is written on.
+    fn note_lines(&self, shown: &Shown) -> Vec<String> {
+        let Some(note) = shown.fixed else { return Vec::new() };
+        wrapped(&self.plate.gfx, note, self.small(), WIDTH - 2.0 * PAD - 2.0 * INSET)
+    }
+
+    fn height(&self, shown: &Shown) -> f32 {
+        self.layout(shown).1
+    }
+
+    fn handle(&mut self, msg: &MSG) -> Handled {
+        let (x, y) = ((msg.lParam.0 & 0xFFFF) as i16 as i32, ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32);
+        // (On the screen: the plate under a row is a window of its own, the mouse the card's.)
+        let at = POINT { x: self.plate.rect.left + x, y: self.plate.rect.top + y };
+        match msg.message {
+            WM_MOUSEMOVE => {
+                let hover = self.hit_at(at);
+                let pointed = match hover {
+                    Some(EditHit::Colour(colour)) => Some(colour),
+                    _ => None,
+                };
+                if hover != self.hover || (pointed.is_some() && pointed != self.pointed) {
+                    self.hover = hover;
+                    if pointed.is_some() {
+                        self.pointed = pointed;
+                    }
+                    self.redraw();
+                }
+                Handled::Taken
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if !self.inside(at) => {
+                // (Away from the plate under a row: that alone put away.)
+                if self.sub.is_some() {
+                    self.close_sub();
+                    self.redraw();
+                    return Handled::Taken;
+                }
+                Handled::Done { asked: false }
+            }
+            WM_LBUTTONDOWN => {
+                self.pressed = self.hit_at(at);
+                // A press in a field: the caret there, anywhere else on it, what is written kept.
+                match self.pressed {
+                    Some(EditHit::Title) => self.write(Writes::Title, at),
+                    Some(EditHit::Place) => self.write(Writes::Place, at),
+                    _ => {
+                        if self.stop_writing(true) {
+                            self.redraw();
+                            return Handled::Changed;
+                        }
+                    }
+                }
+                Handled::Taken
+            }
+            WM_LBUTTONUP => match self.pressed.take().filter(|pressed| self.hit_at(at).as_ref() == Some(pressed)) {
+                Some(hit) => self.press(hit),
+                None => Handled::Taken,
+            },
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONUP => Handled::Taken,
+            WM_KEYDOWN if VIRTUAL_KEY(msg.wParam.0 as u16) == VK_ESCAPE => {
+                if self.sub.is_some() {
+                    self.close_sub();
+                    self.redraw();
+                    return Handled::Taken;
+                }
+                Handled::Done { asked: true }
+            }
+            // Alt, as with a menu, or the mouse taken from it.
+            WM_SYSKEYDOWN | CAPTURE_LOST => Handled::Done { asked: false },
+            _ => Handled::Not,
+        }
+    }
+
+    /// A press on `hit`, let go on it.
+    fn press(&mut self, hit: EditHit) -> Handled {
+        match hit {
+            EditHit::Scope(scope) => {
+                self.scope = scope;
+                self.redraw();
+                Handled::Taken
+            }
+            EditHit::Title | EditHit::Place => Handled::Taken,
+            // (The picker of an event's time: see `todo::pick`.)
+            EditHit::When => Handled::Taken,
+            EditHit::Calendars => self.toggle_sub(SubOf::Calendars),
+            EditHit::Colours => self.toggle_sub(SubOf::Colours),
+            EditHit::Calendar(_) => {
+                // (Only the calendar it is in is offered: an event moves between calendars of one account alone, and
+                // this PC's has one.)
+                self.close_sub();
+                self.redraw();
+                Handled::Taken
+            }
+            EditHit::Colour(colour) => {
+                let changed = self.change(Change::Set(Field::Colour(colour)));
+                self.close_sub();
+                self.redraw();
+                if changed { Handled::Changed } else { Handled::Taken }
+            }
+            EditHit::Delete => {
+                let Some(shown) = self.shown() else { return Handled::Done { asked: true } };
+                let of = self.of.clone();
+                if let Some(before) = store::change(&of.calendar, &of.uid, of.slot, of.when, self.scope, Change::Delete) {
+                    crate::ui::view::calendar::deleted(before, shown.title);
+                }
+                self.writing = None;
+                Handled::Done { asked: true }
+            }
+            EditHit::Join => {
+                if let Some(meeting) = self.shown().and_then(|shown| shown.meeting) {
+                    super::open(&meeting.url);
+                }
+                Handled::Done { asked: true }
+            }
+        }
+    }
+
+    /// `change` made to the event, to its times `scope` names: whether it was.
+    fn change(&mut self, change: Change) -> bool {
+        let of = &self.of;
+        store::change(&of.calendar, &of.uid, of.slot, of.when, self.scope, change).is_some()
+    }
+
+    /// The field `writes` written in, its caret where `at` is (on the screen), the keys its window's.
+    fn write(&mut self, writes: Writes, at: POINT) {
+        let Some(shown) = self.shown() else { return };
+        if self.writing.as_ref().is_some_and(|(was, ..)| *was != writes) {
+            self.stop_writing(true);
+        }
+        let font = if writes == Writes::Title { self.title_font() } else { self.font() };
+        let into = (at.x - self.plate.rect.left) as f32 / self.scale - self.plate.room - self.field_left(writes);
+        let writing = self.writing.get_or_insert_with(|| {
+            let mut typing = Typing::most(MOST);
+            let text = if writes == Writes::Title { &shown.title } else { &shown.place };
+            typing.put(&text.encode_utf16().collect::<Vec<_>>());
+            (writes, typing, Instant::now())
+        });
+        // (The caret before the character the press is nearer the start of.)
+        let typing = &mut writing.1;
+        let gfx = &self.plate.gfx;
+        let mut caret = 0;
+        while caret < typing.text.len() {
+            let next = typing.step(caret, true);
+            let (to, past) = (gfx.measure(&String::from_utf16_lossy(&typing.text[..caret]), font), gfx.measure(&String::from_utf16_lossy(&typing.text[..next]), font));
+            if into < (to + past) / 2.0 {
+                break;
+            }
+            caret = next;
+        }
+        let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+        typing.go(caret, shift);
+        writing.2 = Instant::now();
+        crate::ui::keys::take(self.plate.window.hwnd, Rc::new(answer));
+        self.redraw();
+    }
+
+    /// Where the field `writes` starts on its plate (DIPs across).
+    fn field_left(&self, writes: Writes) -> f32 {
+        match writes {
+            Writes::Title => PAD + INSET,
+            Writes::Place => PAD + WORDS,
+        }
+    }
+
+    /// The field written in left, what is written made the event's where `keep` and it is another: whether the event
+    /// changed.
+    fn stop_writing(&mut self, keep: bool) -> bool {
+        let Some((writes, typing, _)) = self.writing.take() else { return false };
+        crate::ui::keys::give_back(self.plate.window.hwnd);
+        let written = typing.string();
+        let Some(shown) = self.shown().filter(|_| keep) else {
+            self.redraw();
+            return false;
+        };
+        let changed = match writes {
+            Writes::Title if written.trim() != shown.title.trim() => self.change(Change::Set(Field::Title(written))),
+            Writes::Place if written.trim() != shown.place.trim() => self.change(Change::Set(Field::Place(written))),
+            _ => false,
+        };
+        self.redraw();
+        changed
+    }
+
+    fn toggle_sub(&mut self, of: SubOf) -> Handled {
+        let open = self.sub.as_ref().map(|sub| sub.of);
+        self.close_sub();
+        if open != Some(of) {
+            self.open_sub(of);
+        }
+        self.redraw();
+        Handled::Taken
+    }
+
+    fn close_sub(&mut self) {
+        if let Some(sub) = self.sub.take() {
+            let rect = sub.plate.rect;
+            sub.plate.window.destroy();
+            crate::widget::own_window_changed(rect);
+        }
+        self.sub_hits.clear();
+        self.pointed = None;
+    }
+
+    /// The plate under the row of `of` opened, its left edge with the row's, under it where it fits, else over it.
+    fn open_sub(&mut self, of: SubOf) {
+        let Some(shown) = self.shown() else { return };
+        let row = if of == SubOf::Calendars { EditHit::Calendars } else { EditHit::Colours };
+        let Some(&((x, y, _, h), _)) = self.layout(&shown).0.iter().find(|(_, hit)| *hit == row) else { return };
+        let tall = self.sub_height(of);
+        let look = self.look;
+        let Some(mut plate) = Plate::new(self.plate.rect, look, false) else { return };
+        let px = |dips: f32| (dips * self.scale).round() as i32;
+        let (room, card_room) = (plate.room, self.plate.room);
+        let (w, hh) = (px(SUB_W + 2.0 * room), px(tall + 2.0 * room));
+        let left = self.plate.rect.left + px(card_room + x) - px(room);
+        let below = self.plate.rect.top + px(card_room + y + h + 6.0) - px(room);
+        let above = self.plate.rect.top + px(card_room + y - 6.0 - tall) - px(room);
+        let top = if below + hh - px(room) <= self.work.bottom { below } else { above };
+        plate.rect = RECT { left, top, right: left + w, bottom: top + hh };
+        // (Never part of what is behind a glass of Glance's, as a tip is not.)
+        crate::ui::scene::leave_out(plate.window.hwnd, true);
+        plate.window.set_click_through(true);
+        self.sub = Some(Sub { of, plate });
+        self.pointed = None;
+    }
+
+    fn sub_height(&self, of: SubOf) -> f32 {
+        match of {
+            SubOf::Calendars => 2.0 * SUB_PAD + store::snapshot().calendars.len() as f32 * SUB_ROW,
+            SubOf::Colours => 2.0 * SUB_PAD + 2.0 * SWATCH + SWATCH_GAP + SWATCH_NAME,
+        }
+    }
+
+    /// Whether `at` (on the screen) is on its plate, or the one under a row.
+    fn inside(&self, at: POINT) -> bool {
+        let on = |plate: &Plate, w: f32| {
+            let (x, y) = ((at.x - plate.rect.left) as f32 / self.scale - plate.room, (at.y - plate.rect.top) as f32 / self.scale - plate.room);
+            let h = (plate.rect.bottom - plate.rect.top) as f32 / self.scale - 2.0 * plate.room;
+            (0.0..=w).contains(&x) && (0.0..=h).contains(&y)
+        };
+        on(&self.plate, WIDTH) || self.sub.as_ref().is_some_and(|sub| on(&sub.plate, SUB_W))
+    }
+
+    fn hit_at(&self, at: POINT) -> Option<EditHit> {
+        let find = |plate: &Plate, hits: &[(f32, f32, f32, f32, EditHit)]| {
+            let (x, y) = ((at.x - plate.rect.left) as f32 / self.scale - plate.room, (at.y - plate.rect.top) as f32 / self.scale - plate.room);
+            hits.iter().find(|(hx, hy, w, h, _)| x >= *hx && x < hx + w && y >= *hy && y < hy + h).map(|hit| hit.4)
+        };
+        if let Some(sub) = self.sub.as_ref() {
+            if let Some(hit) = find(&sub.plate, &self.sub_hits) {
+                return Some(hit);
+            }
+        }
+        find(&self.plate, &self.hits)
+    }
+
+    /// Drawn again as the event is now: whether it is still there.
+    fn redraw(&mut self) -> bool {
+        let Some(shown) = self.shown() else { return false };
+        // (As tall as it is now: its top kept.)
+        let px = |dips: f32| (dips * self.scale).round() as i32;
+        let h = px(self.height(&shown) + 2.0 * self.plate.room);
+        let grew = self.plate.rect.bottom - self.plate.rect.top != h;
+        if grew {
+            self.plate.rect.bottom = self.plate.rect.top + h;
+        }
+        self.draw(&shown);
+        if grew {
+            self.plate.window.place(self.plate.rect);
+            crate::widget::own_window_changed(self.plate.rect);
+        }
+        self.draw_sub(&shown);
+        true
+    }
+
+    fn draw(&mut self, shown: &Shown) -> bool {
+        let (placed, tall) = self.layout(shown);
+        let mut hits = Vec::new();
+        let now = Instant::now();
+        let size = ((self.plate.rect.right - self.plate.rect.left).max(1) as u32, (self.plate.rect.bottom - self.plate.rect.top).max(1) as u32);
+        let Some(mut surface) = self.plate.surface.take() else { return false };
+        let mut words = std::mem::take(&mut self.plate.words);
+        self.plate.drawn += 1;
+        let drawn = surface.draw(&self.plate.gfx.clone(), size, self.scale, self.look, self.plate.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.plate.drawn, |_, _| {}, |frame, frosted| {
+            self.paint(frame, shown, &placed, frosted, now, &mut hits)
+        });
+        (self.plate.surface, self.plate.words) = (Some(surface), words);
+        if let Err(error) = &drawn {
+            gfx::failed("calendar card", &self.plate.gfx, Some(error));
+        }
+        let drawn = drawn.is_ok();
+        self.hits = hits;
+        // (The field written in on the screen: the input method's words put at its caret.)
+        self.due = self.writing.as_ref().map(|(.., from)| *from + BLINK * ((now.duration_since(*from).as_millis() / BLINK.as_millis()) as u32 + 1));
+        drawn
+    }
+
+    fn draw_sub(&mut self, shown: &Shown) {
+        let Some(mut sub) = self.sub.take() else { return };
+        let tall = self.sub_height(sub.of);
+        let mut hits = Vec::new();
+        let first = sub.plate.drawn == 0;
+        let drawn = sub.plate.draw(self.scale, self.look, (SUB_W, tall), |frame, frosted| self.paint_sub(frame, sub.of, shown, frosted, &mut hits));
+        self.sub_hits = hits;
+        if drawn && first {
+            sub.plate.window.place(sub.plate.rect);
+            sub.plate.window.show();
+            crate::widget::own_window_changed(sub.plate.rect);
+        }
+        self.sub = Some(sub);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint(&self, frame: &dyn Canvas, shown: &Shown, placed: &[(Area, EditHit)], frosted: bool, now: Instant, hits: &mut Vec<(f32, f32, f32, f32, EditHit)>) {
+        let theme = &self.theme;
+        let (font, small, title_font) = (self.font(), self.small(), self.title_font());
+        let highlight = menu::Colours::new(self.look, frosted).highlight;
+        let round = 10.0;
+        let lit = |hit: EditHit| self.hover == Some(hit) || self.sub.as_ref().is_some_and(|sub| (sub.of == SubOf::Calendars && hit == EditHit::Calendars) || (sub.of == SubOf::Colours && hit == EditHit::Colours));
+        let inner = WIDTH - 2.0 * PAD;
+        let fixed = shown.fixed.is_some();
+        for &((x, y, w, h), hit) in placed {
+            match hit {
+                EditHit::Scope(scope) => {
+                    let label = match scope {
+                        Scope::One => self.pick("仅此日程", "This event"),
+                        Scope::All => self.pick("所有日程", "All events"),
+                    };
+                    let chosen = self.scope == scope;
+                    if chosen {
+                        if theme.skin == Skin::Glass {
+                            crate::ui::view::glass_pill(frame, theme, (x, y, w, h), h / 2.0, lit(hit));
+                        } else {
+                            frame.fill_rounded(theme.track, x, y, w, h, 8.0);
+                        }
+                    } else if lit(hit) {
+                        frame.fill_rounded(highlight, x, y, w, h, 8.0);
+                    }
+                    let wide = frame.measure(label, font);
+                    frame.text(label, font, if chosen { theme.text } else { theme.text2 }, x + (w - wide) / 2.0, frame.line_in(font, y, h), wide + 1.0, Align::Start);
+                }
+                EditHit::Title => {
+                    let writing = self.writing.as_ref().filter(|(writes, ..)| *writes == Writes::Title);
+                    if writing.is_some() {
+                        frame.fill_rounded(highlight, x, y, w, h, round);
+                    } else if lit(hit) && !fixed {
+                        frame.fill_rounded(highlight.alpha(0.6), x, y, w, h, round);
+                    }
+                    let untitled = self.pick("（无标题）", "(No title)");
+                    self.paint_field(frame, writing.map(|(_, typing, from)| (typing, *from)), &shown.title, untitled, title_font, (x + INSET, y, w - 2.0 * INSET, h), now);
+                    if !fixed {
+                        hits.push((x, y, w, h, hit));
+                    }
+                }
+                EditHit::When => {
+                    self.paint_row(frame, (x, y, w, h), Some(Icon::Clock), None, &shown.when);
+                }
+                EditHit::Calendars => {
+                    if lit(hit) {
+                        frame.fill_rounded(highlight, x, y, w, h, round);
+                    }
+                    self.paint_row(frame, (x, y, w, h), None, Some(shown.calendar_colour), &shown.calendar);
+                    hits.push((x, y, w, h, hit));
+                }
+                EditHit::Colours => {
+                    if lit(hit) {
+                        frame.fill_rounded(highlight, x, y, w, h, round);
+                    }
+                    let (colour, name) = colour_named(shown.colour, shown.calendar_colour, self.zh());
+                    self.paint_row(frame, (x, y, w, h), Some(Icon::Palette), Some(colour), &name);
+                    hits.push((x, y, w, h, hit));
+                }
+                EditHit::Place => {
+                    let writing = self.writing.as_ref().filter(|(writes, ..)| *writes == Writes::Place);
+                    if writing.is_some() {
+                        frame.fill_rounded(highlight, x, y, w, h, round);
+                    } else if lit(hit) {
+                        frame.fill_rounded(highlight.alpha(0.6), x, y, w, h, round);
+                    }
+                    frame.icon(Icon::MapPin, Point { x: x + INSET + ICON / 2.0, y: y + h / 2.0 }, ICON, theme.text2);
+                    self.paint_field(frame, writing.map(|(_, typing, from)| (typing, *from)), &shown.place, self.pick("添加地点", "Add a place"), font, (x + WORDS, y, w - WORDS - INSET, h), now);
+                    hits.push((x, y, w, h, hit));
+                }
+                EditHit::Delete => {
+                    frame.fill(theme.rule, x, y, w, 1.0);
+                    let saved = self.pick("修改即时保存", "Changes are saved as you make them");
+                    frame.text(&fitted(frame, saved, small, w - 110.0), small, theme.text3, x + 4.0, frame.line_in(small, y + 4.0, h - 4.0), w - 110.0, Align::Start);
+                    let label = self.pick("删除日程", "Delete event");
+                    let wide = frame.measure(label, font) + 16.0;
+                    let (bx, by, bh) = (x + w - wide, y + 8.0, h - 12.0);
+                    if lit(hit) {
+                        frame.fill_rounded(highlight, bx, by, wide, bh, 8.0);
+                    }
+                    frame.text(label, font, theme.signal, bx + 8.0, frame.line_in(font, by, bh), wide, Align::Start);
+                    hits.push((bx, by, wide, bh, hit));
+                }
+                EditHit::Join => {
+                    // (As the lane's join button is.)
+                    let label = self.pick("加入会议", "Join meeting");
+                    let bold = Font { weight: 600.0, ..font };
+                    let wide = frame.measure(label, bold) + 40.0;
+                    let (bx, by, bh) = (x + w - wide, y + 8.0, h - 12.0);
+                    let fill = crate::ui::view::calendar::accent(theme);
+                    frame.fill_rounded(if lit(hit) { fill.alpha(0.85) } else { fill }, bx, by, wide, bh, bh / 2.0);
+                    let ink = crate::ui::view::calendar::ink_on(fill);
+                    frame.icon(Icon::Video, Point { x: bx + 17.0, y: by + bh / 2.0 }, 14.0, ink);
+                    frame.text(label, bold, ink, bx + 30.0, frame.line_in(bold, by, bh), wide - 30.0, Align::Start);
+                    hits.push((bx, by, wide, bh, hit));
+                }
+                EditHit::Calendar(_) | EditHit::Colour(_) => {}
+            }
+        }
+        // A card it cannot change: its place, its meeting, its calendar, and why, under its time.
+        if fixed {
+            let Some(&((x, mut y, w, _), _)) = placed.iter().find(|(_, hit)| *hit == EditHit::When) else { return };
+            y += ROW;
+            if !shown.place.is_empty() {
+                self.paint_row(frame, (x, y, w, ROW), Some(Icon::MapPin), None, &shown.place);
+                y += ROW;
+            }
+            if let Some(meeting) = &shown.meeting {
+                self.paint_row(frame, (x, y, w, ROW), Some(Icon::Video), None, meeting.service.name(self.zh()));
+                y += ROW;
+            }
+            self.paint_row(frame, (x, y, w, ROW), None, Some(shown.calendar_colour), &shown.calendar);
+            y += ROW;
+            for line in self.note_lines(shown) {
+                frame.text(&line, small, theme.text3, x + INSET, frame.line_in(small, y, 18.0), inner, Align::Start);
+                y += 18.0;
+            }
+        }
+    }
+
+    /// A row: its icon, or a colour's square in its place (or both, the square after the icon), its words.
+    fn paint_row(&self, frame: &dyn Canvas, (x, y, w, h): Area, icon: Option<Icon>, square: Option<u32>, words: &str) {
+        let theme = &self.theme;
+        let font = self.font();
+        let middle = y + h / 2.0;
+        let mut at = x + INSET;
+        if let Some(icon) = icon {
+            frame.icon(icon, Point { x: at + ICON / 2.0, y: middle }, ICON, theme.text2);
+            at += ICON + 10.0;
+        }
+        if let Some(colour) = square {
+            frame.fill_rounded(Color::hex(colour, 1.0), at + (if icon.is_some() { 0.0 } else { 3.0 }), middle - 4.5, 9.0, 9.0, 3.0);
+            at += if icon.is_some() { 9.0 + 9.0 } else { ICON + 10.0 };
+        }
+        let room = x + w - INSET - at;
+        frame.text(&fitted(frame, words, font, room), font, theme.text, at, frame.line_in(font, y, h), room + 1.0, Align::Start);
+    }
+
+    /// A field's words: as written in (its selection, its caret as it blinks), else as it is (`hint` where it is empty).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_field(&self, frame: &dyn Canvas, writing: Option<(&Typing, Instant)>, text: &str, hint: &str, font: Font, (x, y, w, h): Area, now: Instant) {
+        let theme = &self.theme;
+        let line = frame.line_in(font, y, h);
+        let Some((typing, from)) = writing else {
+            if text.is_empty() {
+                frame.text(&fitted(frame, hint, font, w), font, theme.text3, x, line, w + 1.0, Align::Start);
+            } else {
+                frame.text(&fitted(frame, text, font, w), font, theme.text, x, line, w + 1.0, Align::Start);
+            }
+            return;
+        };
+        let written = typing.string();
+        let before = |at: usize| frame.measure(&String::from_utf16_lossy(&typing.text[..at]), font);
+        // (Moved along so the caret shows, where the words are wider than the field.)
+        let caret = before(typing.caret);
+        let shift = (caret - w + 2.0).max(0.0);
+        frame.clip(x, y, w, h);
+        let selection = typing.selection();
+        if !selection.is_empty() {
+            let (from_x, to_x) = (before(selection.start), before(selection.end));
+            frame.fill(theme.hover, x + from_x - shift, y + 7.0, to_x - from_x, h - 14.0);
+        }
+        if written.is_empty() {
+            frame.text(hint, font, theme.text3, x, line, w + 1.0, Align::Start);
+        } else {
+            frame.text(&written, font, theme.text, x - shift, line, caret.max(frame.measure(&written, font)) + 2.0, Align::Start);
+        }
+        let blinks = now.duration_since(from).as_millis() / BLINK.as_millis();
+        if blinks % 2 == 0 {
+            frame.fill(theme.text, x + caret - shift, y + 8.0, 1.2, h - 16.0);
+        }
+        frame.unclip();
+        // (Its caret on the screen: the input method's words put there.)
+        let px = |dips: f32| (dips * self.scale).round() as i32;
+        let room = self.plate.room;
+        crate::ui::typing::place_ime(self.plate.window.hwnd, POINT { x: px(room + x + caret - shift), y: px(room + y + 8.0) }, px(h - 16.0), "Microsoft YaHei UI", px(font.size));
+    }
+
+    fn paint_sub(&self, frame: &dyn Canvas, of: SubOf, shown: &Shown, frosted: bool, hits: &mut Vec<(f32, f32, f32, f32, EditHit)>) {
+        let theme = &self.theme;
+        let font = self.font();
+        let small = self.small();
+        let highlight = menu::Colours::new(self.look, frosted).highlight;
+        match of {
+            SubOf::Calendars => {
+                let snapshot = store::snapshot();
+                for (n, calendar) in snapshot.calendars.iter().enumerate() {
+                    let (x, y, w, h) = (SUB_PAD, SUB_PAD + n as f32 * SUB_ROW, SUB_W - 2.0 * SUB_PAD, SUB_ROW);
+                    let current = calendar.key == self.of.calendar;
+                    // (An event moves only within its account: of this PC's calendars, the one it is in.)
+                    let open = current;
+                    let hit = EditHit::Calendar(n);
+                    if open && self.hover == Some(hit) {
+                        frame.fill_rounded(highlight, x, y, w, h, 8.0);
+                    }
+                    let fade = if open { 1.0 } else { 0.45 };
+                    frame.fill_rounded(Color::hex(calendar.colour, fade), x + 10.0, y + h / 2.0 - 4.5, 9.0, 9.0, 3.0);
+                    let said = match calendar.kind {
+                        _ if !calendar.writable => Some(self.pick("只能查看", "Read-only")),
+                        Kind::Google => Some("Google"),
+                        Kind::Outlook => Some("Outlook"),
+                        _ => None,
+                    };
+                    let said_w = said.map_or(0.0, |said| frame.measure(said, small) + 8.0);
+                    let room = w - 29.0 - said_w - 26.0;
+                    frame.text(&fitted(frame, &calendar.name, font, room), font, theme.text.alpha(fade), x + 29.0, frame.line_in(font, y, h), room + 1.0, Align::Start);
+                    if let Some(said) = said {
+                        frame.text(said, small, theme.text3.alpha(fade), x + w - 26.0 - said_w + 8.0, frame.line_in(small, y, h), said_w, Align::Start);
+                    }
+                    if current {
+                        frame.icon(Icon::Check, Point { x: x + w - 14.0, y: y + h / 2.0 }, 14.0, theme.text);
+                    }
+                    if open {
+                        hits.push((x, y, w, h, hit));
+                    }
+                }
+            }
+            SubOf::Colours => {
+                let options: Vec<Option<u8>> = std::iter::once(None).chain(COLOURS.iter().map(|c| Some(c.0))).collect();
+                let across = 6;
+                let grid = across as f32 * SWATCH + (across - 1) as f32 * SWATCH_GAP;
+                let left = (SUB_W - grid) / 2.0;
+                for (n, option) in options.iter().enumerate() {
+                    let (x, y) = (left + (n % across) as f32 * (SWATCH + SWATCH_GAP), SUB_PAD + (n / across) as f32 * (SWATCH + SWATCH_GAP));
+                    let hit = EditHit::Colour(*option);
+                    let chosen = shown.colour == *option;
+                    if chosen {
+                        frame.fill_rounded(theme.hover, x, y, SWATCH, SWATCH, 9.0);
+                        frame.stroke_rounded(Fill::Solid(theme.text3), x, y, SWATCH, SWATCH, 9.0, 1.0);
+                    } else if self.hover == Some(hit) {
+                        frame.fill_rounded(highlight, x, y, SWATCH, SWATCH, 9.0);
+                    }
+                    let grow = if self.hover == Some(hit) { 1.0 } else { 0.0 };
+                    let colour = option.and_then(store::colour_of).unwrap_or(shown.calendar_colour);
+                    let (sx, sy, size) = (x + 5.0 - grow, y + 5.0 - grow, 16.0 + 2.0 * grow);
+                    frame.fill_rounded(Color::hex(colour, 1.0), sx, sy, size, size, 5.0);
+                    // (Its calendar's: ringed, as it is no colour of its own.)
+                    if option.is_none() {
+                        frame.stroke_rounded(Fill::Solid(theme.text2), sx - 2.0, sy - 2.0, size + 4.0, size + 4.0, 6.5, 1.0);
+                    }
+                    hits.push((x, y, SWATCH, SWATCH, hit));
+                }
+                let named = self.pointed.unwrap_or(shown.colour);
+                let (_, name) = colour_named(named, shown.calendar_colour, self.zh());
+                let y = SUB_PAD + 2.0 * SWATCH + SWATCH_GAP;
+                frame.text(&name, small, theme.text3, left + 2.0, frame.line_in(small, y, SWATCH_NAME), grid, Align::Start);
+            }
+        }
+    }
+}
+
+/// A colour of an event (none: its calendar's, `calendar`) and its name.
+fn colour_named(colour: Option<u8>, calendar: u32, zh: bool) -> (u32, String) {
+    match colour.and_then(|id| COLOURS.iter().find(|c| c.0 == id)) {
+        Some(&(_, rgb, chinese, english)) => (rgb, if zh { chinese } else { english }.to_string()),
+        None => (calendar, if zh { "跟随日历" } else { "Calendar color" }.to_string()),
+    }
+}
+
+/// `text` in lines no wider than `width`, broken between characters (a word of Latin letters kept whole where it fits
+/// on a line), a line broken after its last comma or full stop where that is in its latter half (no word or two left
+/// alone on the next).
+fn wrapped(gfx: &gfx::Gfx, text: &str, font: Font, width: f32) -> Vec<String> {
+    let pause = |c: char| matches!(c, '，' | '。' | '、' | ',' | '.');
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
+        let tried = format!("{line}{word}");
+        if gfx.measure(tried.trim_end(), font) <= width || line.is_empty() {
+            line = tried;
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let at = chars.iter().rposition(|c| pause(*c)).filter(|at| *at + 1 >= chars.len() / 2 && *at + 1 < chars.len());
+        match at {
+            Some(at) => {
+                lines.push(chars[..=at].iter().collect::<String>().trim_end().to_string());
+                line = chars[at + 1..].iter().collect::<String>().trim_start().to_string() + word;
+            }
+            None => {
+                lines.push(line.trim_end().to_string());
+                line = word.to_string();
+            }
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line.trim_end().to_string());
+    }
+    lines
+}
+
+/// A message for the card's window while a field on it takes the keys (see `ui::keys::Answer`): Enter keeps what is
+/// written (told as `keys::LEFT`), Esc is not its (the keys given back leave it as it was), the rest write in it.
+fn answer(hwnd: HWND, message: u32, wparam: WPARAM, _: LPARAM) -> Option<Option<LRESULT>> {
+    match message {
+        WM_KEYDOWN => {
+            let key = VIRTUAL_KEY(wparam.0 as u16);
+            if key == VK_ESCAPE {
+                return None;
+            }
+            if key == VK_RETURN {
+                let _ = unsafe { PostMessageW(Some(hwnd), crate::ui::keys::LEFT, WPARAM(2), LPARAM(0)) };
+                return Some(Some(LRESULT(0)));
+            }
+            let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } < 0;
+            let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
+            let pasted = (ctrl && key.0 == u16::from(b'V')).then(|| crate::clipboard::text(hwnd).unwrap_or_default());
+            typed(|typing| match key {
+                VK_LEFT => typing.go(if typing.caret != typing.anchor && !shift { typing.selection().start } else { typing.step(typing.caret, false) }, shift),
+                VK_RIGHT => typing.go(if typing.caret != typing.anchor && !shift { typing.selection().end } else { typing.step(typing.caret, true) }, shift),
+                VK_HOME => typing.go(0, shift),
+                VK_END => typing.go(typing.text.len(), shift),
+                VK_BACK => typing.erase(false),
+                VK_DELETE => typing.erase(true),
+                _ if ctrl && key.0 == u16::from(b'A') => {
+                    typing.go(0, false);
+                    typing.go(typing.text.len(), true);
+                }
+                // (One line of what was pasted: a title and a place are a line.)
+                _ if pasted.is_some() => {
+                    let line: Vec<u16> = pasted.as_deref().unwrap_or_default().lines().next().unwrap_or_default().encode_utf16().collect();
+                    typing.put(&line);
+                }
+                _ => {}
+            });
+            Some(Some(LRESULT(0)))
+        }
+        WM_CHAR => {
+            let unit = wparam.0 as u16;
+            if unit >= 0x20 && unit != 0x7F {
+                typed(|typing| typing.put(&[unit]));
+            }
+            Some(Some(LRESULT(0)))
+        }
+        WM_KEYUP => Some(Some(LRESULT(0))),
+        // (Where its caret is: placed as the field is drawn, see `paint_field`.)
+        WM_IME_STARTCOMPOSITION => Some(None),
+        _ => None,
+    }
+}
+
+/// `change` made to what is written in the card's field, its caret shown at once.
+fn typed(change: impl FnOnce(&mut Typing)) {
+    CARD.with_borrow_mut(|card| {
+        if let Some((_, typing, from)) = card.as_mut().and_then(|card| card.writing.as_mut()) {
+            change(typing);
+            *from = Instant::now();
+        }
+    });
+}
+
+#[cfg(test)]
+impl Card {
+    /// A card of `of` as it would show, its window made but never shown (for its pictures).
+    fn pictured(of: Of, look: Look, lang: Lang) -> Card {
+        let at = RECT { left: 0, top: 0, right: 100, bottom: 100 };
+        Card {
+            plate: Plate::new(at, look, true).unwrap(),
+            theme: Theme::new(look.skin.unwrap_or(Skin::Fluent), look.dark),
+            look,
+            lang,
+            scale: 2.0,
+            work: at,
+            owner: 0,
+            of,
+            scope: Scope::One,
+            writing: None,
+            sub: None,
+            pointed: None,
+            hover: None,
+            pressed: None,
+            hits: Vec::new(),
+            sub_hits: Vec::new(),
+            due: None,
+            before: HWND::default(),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "studio"))]
+mod tests {
+    use super::*;
+    use crate::calendar::{ics, store, values, zone};
+
+    /// The card of an event of this PC's calendar that repeats (its title written in, then its colours' plate open), and
+    /// of a subscription's meeting, in each skin, light and dark, in Chinese and English (in `target/calendar`).
+    #[test]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn draws_the_card() {
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let out = std::path::PathBuf::from(format!("{}/target/calendar", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        let today = crate::todo::Day::today();
+        let date = format!("{:04}{:02}{:02}", today.year, today.month, today.day);
+        let name = zone::windows_zones::this_pc_name();
+        let here = zone::windows_zones::this_pc();
+        let read = |events: String| ics::read(format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{events}END:VCALENDAR\r\n").as_bytes()).unwrap().remove(0);
+        let own = read(format!("BEGIN:VEVENT\r\nUID:game\r\nSUMMARY:羽毛球\r\nLOCATION:体育馆 2 号场\r\nDTSTART;TZID={name}:{date}T193000\r\nDTEND;TZID={name}:{date}T210000\r\nRRULE:FREQ=WEEKLY\r\nX-GLANCE-COLOR:6\r\nEND:VEVENT\r\n"));
+        let class = read(format!("BEGIN:VEVENT\r\nUID:class\r\nSUMMARY:操作系统\r\nLOCATION:教学楼 A 302\r\nDESCRIPTION:https://meeting.tencent.com/dm/AbCdEf\r\nDTSTART;TZID={name}:{date}T080000\r\nDTEND;TZID={name}:{date}T093500\r\nEND:VEVENT\r\n"));
+        store::pretend(vec![
+            store::Calendar::of(store::LOCAL, "本机日历", store::ACCENT, Kind::Local, true, &own, store::State::Ready),
+            store::Calendar::of("class", "课表", 0x79d7a6, Kind::Subscription, false, &class, store::State::Ready),
+        ]);
+        let at = |hours: i64, minutes: i64| zone::instant(here.as_ref(), values::wall(today, hours * 3600 + minutes * 60));
+        let game = Of { calendar: store::LOCAL.into(), uid: "game".into(), slot: Slot::Instant(at(19, 30)), when: When::Timed { start: at(19, 30), end: at(21, 0) } };
+        let lesson = Of { calendar: "class".into(), uid: "class".into(), slot: Slot::Instant(at(8, 0)), when: When::Timed { start: at(8, 0), end: at(9, 35) } };
+        let gfx = gfx::held().unwrap();
+        for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
+            for dark in [true, false] {
+                for lang in [Lang::Zh, Lang::En] {
+                    let look = Look { skin: Some(skin), dark, frost: 1.0, zoom: 1.0 };
+                    for (picture, of, writes, sub) in [("own", &game, false, None), ("writing", &game, true, None), ("colours", &game, false, Some(SubOf::Colours)), ("calendars", &game, false, Some(SubOf::Calendars)), ("subscribed", &lesson, false, None)] {
+                        let mut card = Card::pictured(of.clone(), look, lang);
+                        let shown = card.shown().unwrap();
+                        if writes {
+                            let mut typing = Typing::most(MOST);
+                            typing.put(&"羽毛球（双打）".encode_utf16().collect::<Vec<_>>());
+                            card.writing = Some((Writes::Title, typing, Instant::now()));
+                        }
+                        let (placed, tall) = card.layout(&shown);
+                        let sheet = menu::Colours::new(look, false).sheet;
+                        let scale = 2.0;
+                        // The card, and the plate under its row beside it.
+                        let sub_tall = sub.map_or(0.0, |of| card.sub_height(of));
+                        let (w, h) = (WIDTH + if sub.is_some() { SUB_W + 20.0 } else { 0.0 }, tall.max(sub_tall));
+                        let pixels = gfx
+                            .draw_offscreen(((w * scale) as u32, (h * scale) as u32), scale, |frame| {
+                                frame.fill_rounded(sheet, 0.0, 0.0, WIDTH, tall, 16.0);
+                                card.paint(frame, &shown, &placed, false, Instant::now(), &mut Vec::new());
+                                if let Some(of) = sub {
+                                    let x = WIDTH + 20.0;
+                                    frame.fill_rounded(sheet, x, 0.0, SUB_W, sub_tall, 16.0);
+                                    frame.within(windows_numerics::Matrix3x2::translation(x, 0.0), |frame| card.paint_sub(frame, of, &shown, false, &mut Vec::new()));
+                                }
+                            })
+                            .unwrap();
+                        let file = format!("card-{skin:?}-{}-{}-{picture}.png", if dark { "dark" } else { "light" }, if lang == Lang::Zh { "zh" } else { "en" });
+                        crate::studio::save_png(&out.join(file), (w * scale) as u32, (h * scale) as u32, &pixels).unwrap();
+                        card.plate.window.destroy();
+                    }
+                }
+            }
+        }
+    }
+}

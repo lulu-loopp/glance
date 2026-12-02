@@ -1,7 +1,7 @@
 //! China's arrangement of public holidays, as the State Council publishes it each year (days off, and the work days
 //! in place of some of them): the cells of the calendar mark them 休 and 班. A year not published yet marks nothing.
 //!
-//! The years published when Glance was built are in it; later years come from Glance's site (`holidays.json`, signed
+//! The years published when Glance was built are in it, later years come from Glance's site (`holidays.json`, signed
 //! as an update is, with a revision that never goes back: see `take`).
 
 use std::sync::Mutex;

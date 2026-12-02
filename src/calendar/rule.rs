@@ -1,7 +1,7 @@
 //! Recurrence rules (RRULE, RFC 5545 3.3.10 and 3.8.5.3): the times a rule makes, on the wall clock of its event's
 //! zone. Every frequency and every BY part, as the RFC's table has each expand or limit the set for each frequency.
 //!
-//! The rule is told on the wall clock (a meeting every Monday at nine stays at nine across a change of summer time);
+//! The rule is told on the wall clock (a meeting every Monday at nine stays at nine across a change of summer time),
 //! the caller turns each time into an instant in its zone, and tells whether one is past the rule's UNTIL.
 
 use crate::todo::Day;
@@ -47,7 +47,7 @@ pub struct Rule {
     pub seconds: Vec<u32>,
     pub minutes: Vec<u32>,
     pub hours: Vec<u32>,
-    /// BYDAY: which in its month or year (0: every; 1 the first, -1 the last…), and the weekday (Monday 0).
+    /// BYDAY: which in its month or year (0: every, 1 the first, -1 the last…), and the weekday (Monday 0).
     pub weekdays: Vec<(i32, u32)>,
     pub month_days: Vec<i32>,
     pub year_days: Vec<i32>,
@@ -153,7 +153,7 @@ impl Rule {
         Some(rule)
     }
 
-    /// The times the rule makes for an event begun at `start` (its wall clock; `date_only` an event of whole days), in
+    /// The times the rule makes for an event begun at `start` (its wall clock, `date_only` an event of whole days), in
     /// order, from `start` itself (always the first, as RFC 5545 counts it) to `last` at most: as many as COUNT allows,
     /// each judged by the caller, who knows the event's zone (whether the zone's clock ever showed it, whether it is past
     /// a UNTIL in UTC). No more than `budget` times are looked at (a rule may make many that are not kept): where that is
@@ -316,7 +316,7 @@ impl Rule {
         }
     }
 
-    /// Whether the rule keeps `day` of a period (its BY parts on days, as each limits or expands for the frequency;
+    /// Whether the rule keeps `day` of a period (its BY parts on days, as each limits or expands for the frequency,
     /// with none of them, the day of the month, week or year the event began on).
     fn keeps_day(&self, day: Day, first: Day) -> bool {
         use Frequency::*;
@@ -337,8 +337,8 @@ impl Rule {
         }
         if !self.weekdays.is_empty() {
             let weekday = day.weekday();
-            // Which of its weekday it is in its month (Monthly; Yearly with BYMONTH) or year (Yearly), counted from
-            // either end; elsewhere (or with BYWEEKNO) its weekday alone counts.
+            // Which of its weekday it is in its month (Monthly, Yearly with BYMONTH) or year (Yearly), counted from
+            // either end, elsewhere (or with BYWEEKNO) its weekday alone counts.
             let scope = match self.frequency {
                 Monthly => Some((day.day as i32, month_length)),
                 Yearly if self.weeks.is_empty() && !self.months.is_empty() => Some((day.day as i32, month_length)),
@@ -370,7 +370,7 @@ impl Rule {
     }
 
     /// The times of a kept day (seconds from its beginning): BYHOUR, BYMINUTE, BYSECOND, each expanding where the
-    /// frequency is longer than it, limiting the period's own where not; the event's own where a part is not given.
+    /// frequency is longer than it, limiting the period's own where not, the event's own where a part is not given.
     /// `within`: the period's own time, where it is shorter than a day.
     fn times_of_day(&self, within: Option<Wall>, start_time: i64) -> Vec<i64> {
         use Frequency::*;

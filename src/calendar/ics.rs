@@ -1,5 +1,5 @@
 //! iCalendar (RFC 5545) as text: read into components and their properties, and written back. What the values mean
-//! (times, rules) is read by `values`, `zone` and `rule`; what an event is, by `events`.
+//! (times, rules) is read by `values`, `zone` and `rule`, what an event is, by `events`.
 //!
 //! Read as a calendar's file comes: lines folded anywhere (a fold may fall inside a character of several bytes, so
 //! lines are joined as bytes before they are read as UTF-8), ended by CRLF or LF alone, names in any case.
@@ -30,7 +30,7 @@ impl Property {
         self.parameters.iter().find(|(n, _)| n == name).and_then(|(_, values)| values.first()).map(String::as_str)
     }
 
-    /// Its value read as TEXT (RFC 5545 3.3.11): `\n` a new line, `\,` `\;` `\\` themselves.
+    /// Its value read as TEXT (RFC 5545 3.3.11): `\n` a new line, `\,` `\,` `\\` themselves.
     pub fn text(&self) -> String {
         text(&self.value)
     }
@@ -76,7 +76,7 @@ pub enum Wrong {
     Empty,
 }
 
-/// The components of `bytes`, a calendar's text (usually one `VCALENDAR`; a file may hold several).
+/// The components of `bytes`, a calendar's text (usually one `VCALENDAR`, a file may hold several).
 pub fn read(bytes: &[u8]) -> Result<Vec<Component>, Wrong> {
     let mut done: Vec<Component> = Vec::new();
     let mut open: Vec<Component> = Vec::new();
@@ -127,7 +127,7 @@ fn unfolded(bytes: &[u8]) -> Vec<Vec<u8>> {
     lines
 }
 
-/// One unfolded content line: `name *(";" param) ":" value`, a parameter's values quoted where they hold `:;,`
+/// One unfolded content line: `name *("," param) ":" value`, a parameter's values quoted where they hold `:,,`
 /// (RFC 6868's `^n` `^^` `^'` in them read too).
 fn content_line(line: &str) -> Option<Property> {
     let mut chars = line.char_indices().peekable();
@@ -148,7 +148,7 @@ fn content_line(line: &str) -> Option<Property> {
         if c == ':' {
             return Some(Property { name: name.trim().to_ascii_uppercase(), parameters, value: line[at + 1..].to_string() });
         }
-        // c == ';': a parameter, `name=value *("," value)`.
+        // c == ',': a parameter, `name=value *("," value)`.
         let mut key = String::new();
         while let Some(&(_, c)) = chars.peek() {
             if c == '=' || c == ';' || c == ':' {

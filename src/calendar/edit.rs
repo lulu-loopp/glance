@@ -1,6 +1,6 @@
-//! A change made to an event in Glance (its title, its place, its colour, when it is; or the event taken away), made to
+//! A change made to an event in Glance (its title, its place, its colour, when it is, or the event taken away), made to
 //! a calendar as iCalendar holds it: the local calendar's file (see `store::change`). A repeating event's change is
-//! made to the one time it was made from (an exception of the series, a RECURRENCE-ID: its other times as they were;
+//! made to the one time it was made from (an exception of the series, a RECURRENCE-ID: its other times as they were,
 //! one taken away, an EXDATE) or to every time (the series and its exceptions).
 //!
 //! Every event changed is marked so (LAST-MODIFIED and DTSTAMP now, SEQUENCE one on), as a calendar app that reads it
@@ -135,7 +135,7 @@ fn set(event: &mut Component, field: &Field) {
     }
 }
 
-/// `event` made to be `when`: whole days as days; a time this PC's zone's, a floating one floating still.
+/// `event` made to be `when`: whole days as days, a time this PC's zone's, a floating one floating still.
 fn set_when(event: &mut Component, when: When) {
     let (start, end) = written_when(when);
     local::set(event, "DURATION", None);

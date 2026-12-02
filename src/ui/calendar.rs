@@ -1,5 +1,7 @@
 //! Presses on the calendar's lane (see `view::calendar`): the month turned, a day chosen, a to-do ticked, a meeting
-//! joined; what its window must do for the rest (see `Act`).
+//! joined, what its window must do for the rest (see `Act`).
+
+pub mod edit;
 
 use crate::ui::view::calendar::{self as lane, CalendarHit, RowOf};
 use crate::ui::view::TodoHit;
@@ -35,8 +37,19 @@ pub fn pressed(hit: CalendarHit) -> Act {
         CalendarHit::Event(key) => return lane::drawn(key).filter(|row| matches!(row.of, RowOf::Event { .. })).map_or(Act::Nothing, |row| Act::Event(row.key)),
         CalendarHit::Add => return Act::Add,
         CalendarHit::Problem => return Act::Problem,
+        CalendarHit::Undo => lane::undo(),
     }
     Act::Nothing
+}
+
+/// The card of the event of the row keyed `key` (as the lane last made it) opened from the window `owner`, beside
+/// `whole` (what it is drawn in, on the screen) on `side`, level with `row` (the row, on the screen): any card resting
+/// over it put away. Whether it is up.
+#[allow(clippy::too_many_arguments)]
+pub fn open_card(owner: windows::Win32::Foundation::HWND, key: u64, whole: windows::Win32::Foundation::RECT, row: windows::Win32::Foundation::RECT, side: crate::ui::hover_card::Side, look: crate::ui::menu::Look, lang: crate::ui::text::Lang) -> bool {
+    let Some(RowOf::Event { calendar, uid, slot, when }) = lane::drawn(key).map(|row| row.of) else { return false };
+    crate::ui::hover_card::hide();
+    edit::open(owner, edit::Of { calendar, uid, slot, when }, whole, row, side, look, lang)
 }
 
 /// `url` (a meeting's, an `https` link of a service Glance knows: see `calendar::meeting`) opened as Windows opens a

@@ -802,6 +802,7 @@ impl Controller {
             // on before it), seen to.
             for hwnd in crate::ui::keys::took() {
                 crate::ui::rename::written(hwnd);
+                crate::ui::calendar::edit::written(hwnd);
                 widgets.written(hwnd);
                 for panel in panels.iter_mut().filter(|panel| panel.window.hwnd == hwnd) {
                     panel.next_frame = Instant::now();
@@ -862,6 +863,11 @@ impl Controller {
                 if crate::ui::todo::pick::left() {
                     end_pick(false, &mut panels, &mut widgets);
                 }
+                // An event's card as well.
+                if crate::ui::calendar::edit::left() {
+                    crate::ui::calendar::edit::close(false);
+                    rename_closed(&mut panels, &mut widgets);
+                }
                 // The panels under what is in front of them: a menu up; the settings, but for one pressed since they came
                 // in front (in use). Not under the page beside: over it, always (its window's room for its shadow lay
                 // over the panel's edge, taking presses meant for the panel's buttons there; placed again above all as
@@ -917,6 +923,10 @@ impl Controller {
                     }
                     // (The box a name is written in beside a picture: its caret blinking.)
                     if let Some(due) = crate::ui::rename::tick(now) {
+                        wait = Some(wait.map_or(due, |wait: Duration| wait.min(due)));
+                    }
+                    // (An event's card: the caret of the field written in blinking.)
+                    if let Some(due) = crate::ui::calendar::edit::tick(now) {
                         wait = Some(wait.map_or(due, |wait: Duration| wait.min(due)));
                     }
                     let pressed = panels.iter().find_map(|panel| panel.shelf_press.map(|press| press.hit)).or_else(|| widgets.shelf_pressed());
@@ -1029,6 +1039,7 @@ impl Controller {
             if crate::ui::keys::queued(&msg) {
                 for hwnd in crate::ui::keys::took() {
                     crate::ui::rename::written(hwnd);
+                    crate::ui::calendar::edit::written(hwnd);
                     widgets.written(hwnd);
                     for panel in panels.iter_mut().filter(|panel| panel.window.hwnd == hwnd) {
                         panel.next_frame = Instant::now();
@@ -1041,7 +1052,7 @@ impl Controller {
             // The panel whose window the message is for, where it is one's.
             let owner = panels.iter().position(|panel| panel.window.hwnd == msg.hwnd);
             if matches!(msg.message, windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN | windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONDOWN | windows::Win32::UI::WindowsAndMessaging::WM_MBUTTONDOWN)
-                && (owner.is_some() || menu.as_ref().is_some_and(|(open, _)| open.owns(msg.hwnd)) || crate::ui::todo::pick::owns(msg.hwnd) || crate::ui::rename::owns(msg.hwnd))
+                && (owner.is_some() || menu.as_ref().is_some_and(|(open, _)| open.owns(msg.hwnd)) || crate::ui::todo::pick::owns(msg.hwnd) || crate::ui::rename::owns(msg.hwnd) || crate::ui::calendar::edit::owns(msg.hwnd))
             {
                 OURS.fetch_add(1, Ordering::Relaxed);
             }
@@ -1077,6 +1088,40 @@ impl Controller {
                     }
                     Picked::Taken => continue,
                     Picked::Not => {}
+                }
+            }
+            // An event's card, as the picker: its own messages (its field's keys given back told as `keys::LEFT`), a
+            // shortcut leaving it.
+            if crate::ui::calendar::edit::is_up() {
+                use crate::ui::calendar::edit::{self, Handled as Edited};
+                let esc = msg.hwnd.is_invalid() && msg.message == WM_HOTKEY && msg.wParam.0 == ESCAPE_HOTKEY as usize;
+                let handled = if edit::owns(msg.hwnd) && msg.message == crate::ui::keys::LEFT {
+                    if edit::keys_left(msg.wParam) { Edited::Changed } else { Edited::Taken }
+                } else if edit::owns(msg.hwnd) {
+                    edit::handle(&msg)
+                } else if matches!(msg.message, WM_HOTKEY | TOGGLE | OPEN_FROM_TRAY) {
+                    edit::close(esc);
+                    Edited::Done { asked: esc }
+                } else {
+                    Edited::Not
+                };
+                match handled {
+                    Edited::Done { .. } => {
+                        closing_press.closed_by(msg.message);
+                        rename_closed(&mut panels, &mut widgets);
+                        if !matches!(msg.message, WM_HOTKEY | TOGGLE | OPEN_FROM_TRAY) || esc {
+                            continue;
+                        }
+                    }
+                    Edited::Changed => {
+                        for panel in panels.iter_mut().filter(|panel| panel.is_shown()) {
+                            panel.next_frame = Instant::now();
+                        }
+                        widgets.draw_soon();
+                        continue;
+                    }
+                    Edited::Taken => continue,
+                    Edited::Not => {}
                 }
             }
             // The box a thing kept at hand is renamed in, as the picker: the pointer's messages its own, its keys' end
@@ -3566,6 +3611,9 @@ impl<'a> Panel<'a> {
         if crate::ui::todo::pick::up_for(self.window.hwnd) {
             crate::ui::todo::pick::close(false);
         }
+        if crate::ui::calendar::edit::up_for(self.window.hwnd) {
+            crate::ui::calendar::edit::close(false);
+        }
     }
 
     /// Takes the panel down at once (for the settings, or screens no longer
@@ -3905,7 +3953,7 @@ impl<'a> Panel<'a> {
         // (With the page beside it up: the two are one place, left by the page's own going. With a menu of its own up,
         // as large as it may be past its edge: a press on the menu is on the panel's behalf, and one away from both
         // closes the menu first.)
-        self.pinned || self.floating() || crate::ui::beside::up_for(self.window.hwnd) || crate::ui::look::up_for(self.window.hwnd) || self.menu_up || crate::ui::todo::holds(self.window.hwnd) || crate::ui::naming::holds(self.window.hwnd) || crate::ui::rename::up_for(self.window.hwnd)
+        self.pinned || self.floating() || crate::ui::beside::up_for(self.window.hwnd) || crate::ui::look::up_for(self.window.hwnd) || self.menu_up || crate::ui::todo::holds(self.window.hwnd) || crate::ui::naming::holds(self.window.hwnd) || crate::ui::rename::up_for(self.window.hwnd) || crate::ui::calendar::edit::up_for(self.window.hwnd)
     }
 
     /// What may be looked at larger on it, as it was just drawn (see `ui::look`): each such thing, and where its tile is
@@ -5579,7 +5627,22 @@ impl<'a> Panel<'a> {
             },
             Some(Hit::Calendar(hit)) => match crate::ui::calendar::pressed(hit) {
                 crate::ui::calendar::Act::Nothing => {}
-                crate::ui::calendar::Act::Add | crate::ui::calendar::Act::Event(_) | crate::ui::calendar::Act::Problem => {}
+                crate::ui::calendar::Act::Event(key) => {
+                    let row = self.hits.iter().find(|one| one.4 == Hit::Calendar(view::calendar::CalendarHit::Event(key))).and_then(|&(x, y, w, h, _)| self.box_on_screen((x, y, w, h)));
+                    if let (Some(row), Some(placement)) = (row, self.placement.as_ref()) {
+                        use crate::ui::hover_card::Side;
+                        let side = match self.edge {
+                            Edge::Left => Side::Right,
+                            Edge::Right => Side::Left,
+                            Edge::Top => Side::Below,
+                        };
+                        let whole = placement.panel;
+                        if crate::ui::calendar::open_card(self.window.hwnd, key, whole, row, side, self.menu_look(), self.lang) {
+                            self.carding = false;
+                        }
+                    }
+                }
+                crate::ui::calendar::Act::Add | crate::ui::calendar::Act::Problem => {}
             },
             Some(Hit::Ai(source)) => view::ai::toggle(source),
             Some(Hit::Pc(at)) => {

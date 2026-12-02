@@ -4898,7 +4898,16 @@ impl Widget {
                                 }
                                 Some(view::Hit::Calendar(hit)) => match crate::ui::calendar::pressed(hit) {
                                     crate::ui::calendar::Act::Nothing => {}
-                                    crate::ui::calendar::Act::Add | crate::ui::calendar::Act::Event(_) | crate::ui::calendar::Act::Problem => {}
+                                    crate::ui::calendar::Act::Event(key) => {
+                                        if let Some(row) = self.box_on_screen(view::Hit::Calendar(view::calendar::CalendarHit::Event(key))) {
+                                            let whole = self.rect();
+                                            let side = side_of(view::Hit::Calendar(hit), whole, self.contact.monitor);
+                                            if crate::ui::calendar::open_card(self.window.hwnd, key, whole, row, side, self.menu_look(), crate::update::language()) {
+                                                self.carding = false;
+                                            }
+                                        }
+                                    }
+                                    crate::ui::calendar::Act::Add | crate::ui::calendar::Act::Problem => {}
                                 },
                                 Some(view::Hit::Ai(source)) => view::ai::toggle(source),
                                 Some(view::Hit::Media(key, follow)) => match &self.there {
@@ -6606,13 +6615,14 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Vec<Point> {
 /// What a widget's buttons do: the window in front taken for a game (one
 /// played in a window, that would not be found), the settings, pinned,
 /// put away.
-/// Which side of a widget at `by` (on `screen`) the card of `hit` shows on, toward the more room: a folder's beside it,
+/// Which side of a widget at `by` (on `screen`) the card of `hit` shows on, toward the more room: a folder's (and an
+/// event's) beside it,
 /// left or right, as a folder is one of a list down its lane (the card along its row, as on a panel at a side); the
 /// dock's spots', as they are laid along it: under or over a widget laid across, beside one laid down.
 fn side_of(hit: view::Hit, by: RECT, screen: RECT) -> crate::ui::hover_card::Side {
     use crate::ui::hover_card::Side;
     let across = by.right - by.left > by.bottom - by.top;
-    if across && !matches!(hit, view::Hit::Folder(_)) {
+    if across && !matches!(hit, view::Hit::Folder(_) | view::Hit::Calendar(_)) {
         if (by.top + by.bottom) / 2 < (screen.top + screen.bottom) / 2 { Side::Below } else { Side::Above }
     } else if (by.left + by.right) / 2 < (screen.left + screen.right) / 2 {
         Side::Right

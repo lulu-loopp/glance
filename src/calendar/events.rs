@@ -1,6 +1,6 @@
 //! Events as a calendar's text holds them (VEVENT), kept whole as records, and told as the occurrences that fall in a
 //! range of days: every time a recurring one comes (its rules and dates, less those taken out), each as its exception
-//! says where it has one (moved, changed, cancelled; one that changes it from then on, too), each told in its own zone.
+//! says where it has one (moved, changed, cancelled, one that changes it from then on, too), each told in its own zone.
 //!
 //! An occurrence is known by its record's UID and its *slot*: when it was to come by its rules (never when it was moved
 //! to), so a moved or changed one is the same occurrence as before.
@@ -15,7 +15,7 @@ use super::values::{self, Duration, Moment, Utc, Wall, DAY};
 use super::zone::{self, Changes, Zone};
 use crate::todo::Day;
 
-/// The zones a calendar's file defines (its VTIMEZONEs), for its own times only; a zone it names and does not define is
+/// The zones a calendar's file defines (its VTIMEZONEs), for its own times only, a zone it names and does not define is
 /// Windows' of that name.
 #[derive(Default)]
 pub struct Zones {
@@ -82,7 +82,7 @@ pub enum Slot {
 
 /// When an occurrence is: whole days (`end` the day after its last), from an instant to another, or between two wall
 /// times of whatever clock reads them (floating: this PC's).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum When {
     Days { first: Day, end: Day },
     Timed { start: Utc, end: Utc },
@@ -384,7 +384,7 @@ pub fn expand(record: &Record, zones: &Zones, range: &Range) -> Expanded {
         }
     }
 
-    // The exceptions: each of one occurrence, by its slot; those from then on, in order of their slots.
+    // The exceptions: each of one occurrence, by its slot, those from then on, in order of their slots.
     let mut one: HashMap<Slot, &Component> = HashMap::new();
     let mut onward: Vec<(Slot, &Component)> = Vec::new();
     for exception in &record.exceptions {

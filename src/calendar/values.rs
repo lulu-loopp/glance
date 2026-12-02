@@ -5,7 +5,7 @@ use crate::todo::Day;
 
 use super::ics::Property;
 
-/// A moment told by a clock: seconds from 1970-01-01 00:00 of that clock. In UTC, an instant; told by a zone's wall
+/// A moment told by a clock: seconds from 1970-01-01 00:00 of that clock. In UTC, an instant, told by a zone's wall
 /// clock (`Wall`), a time of a day there, the same count as `remind::Local` keeps of this PC's.
 pub type Utc = i64;
 pub type Wall = i64;

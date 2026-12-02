@@ -175,7 +175,7 @@ pub struct Before {
 }
 
 /// The event `uid`'s time at `slot` of the calendar `key`, shown `shown`, changed by `change` made to `scope` (see
-/// `edit::apply`): shown at once, written after. What it was before, to be put back so (see `undo`); none where the
+/// `edit::apply`): shown at once, written after. What it was before, to be put back so (see `undo`), none where the
 /// calendar is none written here (the local one alone, for now), or the event is not in it.
 pub fn change(key: &str, uid: &str, slot: events::Slot, shown: When, scope: edit::Scope, change: edit::Change) -> Option<Before> {
     if key != LOCAL {
@@ -200,6 +200,36 @@ pub fn change(key: &str, uid: &str, slot: events::Slot, shown: When, scope: edit
     Some(before)
 }
 
+/// A time of an event found again as it is now: its calendar, the time, and whether its event repeats.
+pub struct Found {
+    pub calendar: Calendar,
+    pub occurrence: Occurrence,
+    pub repeats: bool,
+}
+
+/// The time at `slot` of the event `uid` in the calendar `key`, last known to be `when` (where its exception moved it),
+/// as it is now, its days read by `here`.
+pub fn find(key: &str, uid: &str, slot: events::Slot, when: When, here: &dyn Zone) -> Option<Found> {
+    let snapshot = snapshot();
+    let calendar = snapshot.calendars.iter().find(|c| c.key == key)?;
+    let record = calendar.records.iter().find(|r| r.uid == uid)?;
+    let day_of = |slot: events::Slot| match slot {
+        events::Slot::Day(day) => day,
+        events::Slot::Instant(utc) => values::day_of(zone::wall_of(here, utc)),
+        events::Slot::Floating(wall) => values::day_of(wall),
+    };
+    let shown = day_of(match when {
+        When::Days { first, .. } => events::Slot::Day(first),
+        When::Timed { start, .. } => events::Slot::Instant(start),
+        When::Floating { start, .. } => events::Slot::Floating(start),
+    });
+    let (first, last) = (day_of(slot).min(shown), day_of(slot).max(shown));
+    let range = Range { from: first.plus(-1), to: last.plus(2), here };
+    let occurrence = events::expand(record, &calendar.zones, &range).occurrences.into_iter().find(|o| o.slot == slot)?;
+    let repeats = record.master.as_ref().is_some_and(|master| master.properties.iter().any(|p| p.name == "RRULE" || p.name == "RDATE"));
+    Some(Found { calendar: calendar.clone(), occurrence, repeats })
+}
+
 /// The event changed put back as it was `before` the change (its series and exceptions as they were written then).
 pub fn undo(before: Before) {
     if before.calendar != LOCAL {
@@ -221,7 +251,7 @@ pub fn take_apart() -> Option<String> {
     OWN.lock().unwrap().apart.take()
 }
 
-/// Reads the calendars and writes what is changed here, on a thread of its own; `told` after each change to what is
+/// Reads the calendars and writes what is changed here, on a thread of its own, `told` after each change to what is
 /// shown. The local calendar's file is read again where it changed outside, looked at every `LOOK`.
 pub fn start(told: impl Fn() + Send + 'static) {
     {
@@ -378,7 +408,7 @@ mod tests {
             ],
             generation: 1,
         };
-        // Here +8: Late is 23:00 on the 1st to 01:00 on the 2nd; Early 08:00 on the 1st.
+        // Here +8: Late is 23:00 on the 1st to 01:00 on the 2nd, Early 08:00 on the 1st.
         let here = zone::Changes::fixed(8 * 3600);
         let days = project(&snapshot, day(2026, 12, 1), day(2026, 12, 4), &here);
         let titles = |n: usize| days.days[n].iter().map(|s| s.occurrence.title.as_str()).collect::<Vec<_>>();

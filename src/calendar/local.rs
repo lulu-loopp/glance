@@ -1,7 +1,7 @@
 //! The calendar of this PC's own: an iCalendar file in Glance's settings folder, readable by any calendar app. Kept
 //! whole: what Glance does not change of it (properties and components it does not know, events it is not changing) is
 //! written back as it was read. Written as notes are (see `notes::store`): one changed outside since it was read is
-//! never written over, what was written here kept beside it as a conflict's copy; one that is not iCalendar is never
+//! never written over, what was written here kept beside it as a conflict's copy, one that is not iCalendar is never
 //! written over at all.
 
 use std::path::PathBuf;

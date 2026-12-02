@@ -29,7 +29,7 @@ const TIME: f32 = 46.0;
 const BAR: f32 = 3.0;
 const BAR_GAP: f32 = 12.0;
 const BOX: f32 = 16.0;
-/// How many rows the day's list is laid out for, whole; the small lane's one.
+/// How many rows the day's list is laid out for, whole, the small lane's one.
 const LIST_ROWS: usize = 5;
 /// The most dots a cell shows.
 const DOTS: usize = 3;
@@ -51,6 +51,8 @@ pub enum CalendarHit {
     Todo(u32, u64),
     Tick(u32, u64),
     Problem,
+    /// The event just taken away put back.
+    Undo,
 }
 
 /// A cell of the month: its day, whether it is of the month shown, its lunar day (and whether that is a festival or
@@ -67,13 +69,13 @@ struct MonthCell {
 /// What a row of the day's list is of.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum RowOf {
-    /// An event: its calendar's key, its UID, and the slot of the occurrence (see `events::Slot`).
-    Event { calendar: String, uid: String, slot: crate::calendar::events::Slot },
+    /// An event: its calendar's key, its UID, the slot of the occurrence (see `events::Slot`), and when it is.
+    Event { calendar: String, uid: String, slot: crate::calendar::events::Slot, when: crate::calendar::events::When },
     /// A to-do: its place among the note's, what it is known by (see `todo::key_of`), whether it is done.
     Todo { n: u32, key: u64, done: bool },
 }
 
-/// A row of the day's list: what it is of (and its key), its time (two lines: when it begins and ends; one, of a whole
+/// A row of the day's list: what it is of (and its key), its time (two lines: when it begins and ends, one, of a whole
 /// day), its title, what it says under it (an icon and words), its colour, whether it is over, its meeting.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct EventRow {
@@ -105,13 +107,49 @@ pub struct CalendarLane {
     full: bool,
     /// How tall its cells are (as they hold a lunar day or not: see `CELL`).
     cell: u32,
+    /// The title of the event just taken away, while it may be put back (see `deleted`).
+    undo: Option<String>,
 }
 
 thread_local! {
-    /// The month shown (its year and month) and the day chosen; none, this month and today.
+    /// The month shown (its year and month) and the day chosen, none, this month and today.
     static SHOWN: Cell<Option<((i32, u32), Day)>> = const { Cell::new(None) };
     /// The rows the lane was last made with (see `drawn`).
     static DRAWN: std::cell::RefCell<Vec<EventRow>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The event just taken away: what puts it back, its title, till when it may be.
+    static DELETED: std::cell::RefCell<Option<(store::Before, String, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How long an event taken away may be put back.
+const UNDO: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The event titled `title` taken away (`before`: what puts it back): the lane says so, with "撤销", for `UNDO`.
+pub fn deleted(before: store::Before, title: String) {
+    DELETED.with_borrow_mut(|deleted| *deleted = Some((before, title, std::time::Instant::now() + UNDO)));
+    // (Drawn again as it may be put back no more.)
+    std::thread::spawn(|| {
+        std::thread::sleep(UNDO + std::time::Duration::from_millis(50));
+        crate::app().controller.calendar_changed();
+    });
+}
+
+/// The event just taken away put back, where it still may be.
+pub fn undo() {
+    if let Some((before, _, until)) = DELETED.with_borrow_mut(Option::take) {
+        if std::time::Instant::now() < until {
+            store::undo(before);
+        }
+    }
+}
+
+/// The title of the event just taken away, while it may be put back.
+fn undoable() -> Option<String> {
+    DELETED.with_borrow_mut(|deleted| {
+        if deleted.as_ref().is_some_and(|(_, _, until)| std::time::Instant::now() >= *until) {
+            *deleted = None;
+        }
+        deleted.as_ref().map(|(_, title, _)| title.clone())
+    })
 }
 
 /// The month shown and the day chosen.
@@ -158,7 +196,7 @@ fn clock(here: &dyn Zone, utc: i64) -> String {
 const WEEK_ZH: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 const WEEK_EN: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
 
-/// The calendar's lane: whole (`full`), the head, the month and the day chosen; small, the head and what comes next.
+/// The calendar's lane: whole (`full`), the head, the month and the day chosen, small, the head and what comes next.
 pub(super) fn calendar_lane(full: bool, prefs: &Prefs, lang: Lang) -> Vec<Block> {
     let zh = lang == Lang::Zh;
     let today = Day::today();
@@ -216,7 +254,7 @@ pub(super) fn calendar_lane(full: bool, prefs: &Prefs, lang: Lang) -> Vec<Block>
             ));
         }
     }
-    // Timed first, in order; those of the whole day after.
+    // Timed first, in order, those of the whole day after.
     rows.sort_by_key(|(at, _)| *at);
     let rows: Vec<EventRow> = rows.into_iter().map(|(_, row)| row).collect();
     DRAWN.with_borrow_mut(|drawn| drawn.clone_from(&rows));
@@ -240,6 +278,7 @@ pub(super) fn calendar_lane(full: bool, prefs: &Prefs, lang: Lang) -> Vec<Block>
         problem,
         full,
         cell: if lunar_on { CELL as u32 } else { CELL_PLAIN as u32 },
+        undo: undoable(),
     };
     vec![head(title, String::new(), String::new(), false), Block::Calendar(Box::new(lane))]
 }
@@ -265,11 +304,11 @@ fn day_said(day: Day, today: Day, lang: Lang) -> String {
 
 /// An event's row on `day`: its time as that day sees it (one begun before it "至 10:00", one going on past it its
 /// beginning and "次日"), what it says under its title (its meeting, else its place), whether it is over, and whether
-/// its meeting may be joined now. With where it sorts (its beginning; those of whole days last).
+/// its meeting may be joined now. With where it sorts (its beginning, those of whole days last).
 fn event_row(snapshot: &store::Snapshot, shown: &Shown, day: Day, here: &dyn Zone, now: i64, zh: bool) -> (i64, EventRow) {
     let calendar = &snapshot.calendars[shown.calendar];
     let occurrence = &shown.occurrence;
-    let of = RowOf::Event { calendar: calendar.key.clone(), uid: occurrence.uid.clone(), slot: occurrence.slot };
+    let of = RowOf::Event { calendar: calendar.key.clone(), uid: occurrence.uid.clone(), slot: occurrence.slot, when: occurrence.when };
     let pick = |a: &'static str, b: &'static str| if zh { a } else { b };
     let midnight = |d: Day| zone::instant(here, values::wall(d, 0));
     let (time, at, end) = match occurrence.when {
@@ -313,7 +352,7 @@ fn event_row(snapshot: &store::Snapshot, shown: &Shown, day: Day, here: &dyn Zon
 
 /// When an occurrence is, in words, as its card says it: "12月1日 周二 19:30 至 21:00", "12月17日 周四 至 12月19日 周六",
 /// "Tue, Dec 1, 19:30 to 21:00".
-fn when_said(when: &When, here: &dyn Zone, zh: bool) -> String {
+pub(crate) fn when_said(when: &When, here: &dyn Zone, zh: bool) -> String {
     let lang = if zh { Lang::Zh } else { Lang::En };
     let date = |day: Day| {
         let weekday = if zh { ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][day.weekday() as usize] } else { ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][day.weekday() as usize] };
@@ -420,7 +459,7 @@ pub(super) fn height(lane: &CalendarLane) -> f32 {
     WEEKDAYS + weeks as f32 * lane.cell as f32 + DAY_HEAD + LIST_ROWS as f32 * ROW
 }
 
-/// How tall the day's list is laid out (what of it gives way, as a widget is sized down); none in a small lane.
+/// How tall the day's list is laid out (what of it gives way, as a widget is sized down), none in a small lane.
 pub(super) fn list_tall(lane: &CalendarLane) -> Option<f32> {
     lane.full.then_some(LIST_ROWS as f32 * ROW)
 }
@@ -469,8 +508,16 @@ pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f
 }
 
 /// The colour that marks what is chosen and today's number: Glance's accent.
-fn accent(theme: &Theme) -> Color {
+pub(crate) fn accent(theme: &Theme) -> Color {
     super::todo::soon(theme)
+}
+
+/// The ink of words on `fill`: dark on a light one, white on a deep one (Fluent's deep blue, light).
+pub(crate) fn ink_on(fill: Color) -> Color {
+    // (Relative luminance, as WCAG reckons it.)
+    let linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let luminance = 0.2126 * linear(fill.r) + 0.7152 * linear(fill.g) + 0.0722 * linear(fill.b);
+    if luminance > 0.18 { Color::hex(0x0B1A2E, 1.0) } else { Color::hex(0xFFFFFF, 1.0) }
 }
 
 /// The month and the day chosen, from (`left`, `y`), `width` across, in room `tall` high.
@@ -548,7 +595,8 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
     }
     top += DAY_HEAD;
     let room = (tall - (top - y)).max(0.0);
-    let fit = (room / ROW).floor() as usize;
+    // (The last row's room the line that puts back the event just taken away, while it shows.)
+    let fit = ((room / ROW).floor() as usize).saturating_sub(usize::from(lane.undo.is_some()));
     frame.clip(left - 4.0, top, width + 8.0, room);
     if lane.rows.is_empty() {
         frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), width, Align::Start);
@@ -563,11 +611,42 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
         let says = if scene.lang == Lang::Zh { format!("还有 {n} 项") } else { format!("{n} more") };
         frame.text(&says, small, theme.text3, left + TIME + BAR + BAR_GAP, frame.line_in(small, top + shown as f32 * ROW, ROW), width, Align::Start);
     }
+    if let Some(title) = &lane.undo {
+        let at = top + fit.max(1) as f32 * ROW;
+        paint_undo(frame, scene, (left, at.min(y + tall - ROW), width), title, hits);
+    }
     frame.unclip();
 }
 
+/// The line that puts back the event titled `title`, just taken away: "已删除「…」" and its button.
+fn paint_undo(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), title: &str, hits: &mut Vec<HitBox>) {
+    let theme = scene.theme;
+    let small = theme.small;
+    let (x, top, w, h) = (left - 4.0, y + 4.0, width + 8.0, ROW - 8.0);
+    frame.fill_rounded(theme.track, x, top, w, h, theme.control_radius.min(12.0));
+    let label = scene.lang.pick("撤销", "Undo");
+    let button_w = frame.measure(label, small) + 24.0;
+    let (bx, by, bh) = (x + w - button_w - 5.0, top + 5.0, h - 10.0);
+    let hit = Hit::Calendar(CalendarHit::Undo);
+    frame.fill_rounded(if scene.hover == Some(hit) { theme.hover } else { theme.track }, bx, by, button_w, bh, theme.control_radius.min(8.0));
+    centred(frame, label, small, theme.text, bx, frame.line_in(small, by, bh), button_w);
+    hits.push((bx, by, button_w, bh, hit));
+    let room = bx - x - 22.0;
+    let quoted = |title: &str| if scene.lang == Lang::Zh { format!("已删除「{title}」") } else { format!("Deleted “{title}”") };
+    // (A long title cut, the words round it kept.)
+    let mut said = quoted(title);
+    if frame.measure(&said, small) > room {
+        let mut cut: Vec<char> = title.chars().collect();
+        while !cut.is_empty() && frame.measure(&quoted(&format!("{}…", cut.iter().collect::<String>())), small) > room {
+            cut.pop();
+        }
+        said = quoted(&format!("{}…", cut.iter().collect::<String>()));
+    }
+    frame.text(&said, small, theme.text, x + 14.0, frame.line_in(small, top, h), room, Align::Start);
+}
+
 /// A row of the day's list at (`left`, `y`), `width` across: its time, its colour's bar (a to-do's box), its title and
-/// what it says under it, its join button where its meeting may be joined now; faded, where it is over.
+/// what it says under it, its join button where its meeting may be joined now, faded, where it is over.
 fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), row: &EventRow, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let small = theme.small;
@@ -618,7 +697,7 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
         let lit = scene.hover == Some(hit);
         let fill = accent(theme);
         frame.fill_rounded(if lit { fill.alpha(0.85) } else { fill }, x, middle - tall / 2.0, wide, tall, tall / 2.0);
-        let ink = Color::hex(0x0B1A2E, 1.0);
+        let ink = ink_on(fill);
         frame.icon(Icon::Video, Point { x: x + 16.0, y: middle }, 14.0, ink);
         frame.text(says, font, ink, x + 28.0, frame.line_top(font, middle), wide - 28.0, Align::Start);
         hits.push((x, middle - tall / 2.0, wide, tall, hit));

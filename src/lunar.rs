@@ -177,7 +177,7 @@ impl Lunar {
     }
 
     /// The day as a calendar's cell says it under the day's number: its festival or term, else its month on a month's
-    /// first day ("十一月", "闰六月"), else its day ("廿三"); in English its month and day ("11/1"). Whether it is a
+    /// first day ("十一月", "闰六月"), else its day ("廿三"), in English its month and day ("11/1"). Whether it is a
     /// festival or term (said stronger).
     pub fn in_cell(self, lang: Lang) -> (String, bool) {
         if let Some(marked) = self.marked(lang) {
