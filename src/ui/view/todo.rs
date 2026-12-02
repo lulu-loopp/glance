@@ -291,6 +291,7 @@ pub fn write_in(lanes: &mut [Lane], field: &Field) {
                 }
                 Block::Bench(Bench::Todo(_, edit)) => *edit = field.edit.clone(),
                 Block::Calendar(lane) if lane.full => lane.form = field.form.clone(),
+                Block::Bench(Bench::Calendar(shaped)) => *shaped.form_mut() = field.form.clone(),
                 _ => {}
             }
         }

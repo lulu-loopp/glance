@@ -224,8 +224,11 @@ pub(crate) fn laid_out(scene: &view::Scene, theme: &Theme, lanes: crate::setting
     // there, and kept so (it came off larger than the panel showed it, drawn as large as its lanes are designed). The
     // hand's room is on the screen: its lanes', so much smaller or larger.
     let zoom = choice.scale;
+    let alone = matches!(heights.as_slice(), [(id, _)] if id == "calendar");
     let wanted = match sized_to {
         Some(room) => (room.0 / zoom, room.1 / zoom),
+        // (The calendar alone at rest as its layout rests: see `view::calendar_rests_at`.)
+        None if alone => view::calendar_rests_at(theme, made_size(choice, (designed.width(), designed.height()), forms::shows(scene), theme.radius)),
         None => made_size(choice, (designed.width(), designed.height()), forms::shows(scene), theme.radius),
     };
     let size = (wanted.0 * zoom, wanted.1 * zoom);
@@ -235,7 +238,9 @@ pub(crate) fn laid_out(scene: &view::Scene, theme: &Theme, lanes: crate::setting
     // Smaller than all of it fits in: each lane in a shape of its own (see `view::Shape`), across side by side, else one
     // over another. The AI component's always: it shows more in the room it has the larger it is (see
     // `view::ai::paint_shaped`), where all of its lane laid out down left the rest of a widget made larger empty under it.
-    let (detail, layout) = if lanes != crate::settings::Part::Ai && size.0 >= least.0 && size.1 >= least.1 {
+    // The calendar alone likewise: laid out as it fits, all of it (see `view::calendar::paint_shaped`).
+    let by_size = lanes == crate::settings::Part::Ai || alone;
+    let (detail, layout) = if !by_size && size.0 >= least.0 && size.1 >= least.1 {
         (view::Detail::Full, designed.fitted(size))
     } else {
         let shape = view::Shape::of(size);

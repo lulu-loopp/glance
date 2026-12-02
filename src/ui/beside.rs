@@ -2617,6 +2617,7 @@ mod timed {
     #[test]
     #[ignore = "puts a note's page on this PC's screen"]
     fn a_note_s_page_comes_up() {
+        let _pretending = crate::pretending();
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }

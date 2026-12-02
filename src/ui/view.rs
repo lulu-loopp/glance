@@ -1485,6 +1485,8 @@ pub enum Bench {
     Time { figure: String, unit: String, dates: Vec<String> },
     /// The search box (see `Block::Search`).
     Search { keys: String },
+    /// The calendar alone, drawn by its size (see `calendar::paint_shaped`).
+    Calendar(Box<calendar::Shaped>),
     /// The to-dos not done, the one lit or due soonest first: each one's words, time, whether it is due by today, its
     /// place among the note's, its key (see `todo::key_of`) and how lit it is (an `f32`'s bits); and the one written in
     /// where it shows, where one is (see `todo::write_in`).
@@ -1506,6 +1508,32 @@ const BENCH_BREATH: f32 = 12.0;
 /// How a workbench lane in a shape is padded (across, over, under): as `theme`'s lanes, at most `BENCH_PAD`.
 fn bench_pads(theme: &Theme) -> (f32, f32, f32) {
     (theme.pad_x.min(BENCH_PAD), theme.pad_top.min(BENCH_PAD), theme.pad_bottom.min(BENCH_PAD))
+}
+
+/// How far a workbench lane in a shape, `lane` large, keeps what it shows off its edge (see `paint_bench`).
+fn bench_inset(theme: &Theme, (w, h): (f32, f32)) -> f32 {
+    let radius = theme.radius.min(w.min(h) / 2.0);
+    (radius * 0.6).max(BENCH_BREATH).min(w.min(h) / 5.0)
+}
+
+/// The size a widget showing the calendar alone, made `size`, rests at once let go: on one line (see
+/// `calendar::Look::Strip`), as tall as that line wants, else as it was made (its other layouts fill what they are given).
+pub fn calendar_rests_at(theme: &Theme, size: (f32, f32)) -> (f32, f32) {
+    let (_, pad_top, pad_bottom) = bench_pads(theme);
+    let room = |tall: f32| {
+        let inset = bench_inset(theme, (size.0, tall));
+        tall - pad_top.max(inset) - pad_bottom.max(inset)
+    };
+    if !calendar::on_one_line(room(size.1)) {
+        return size;
+    }
+    // (Its insets grow with it, small, slower than it does: the room grows with its height, which is found by halves.)
+    let (mut low, mut high) = (calendar::STRIP_TALL, calendar::STRIP_TALL / 0.6 + 2.0 * BENCH_PAD);
+    while high - low > 0.01 {
+        let mid = (low + high) / 2.0;
+        if room(mid) < calendar::STRIP_TALL { low = mid } else { high = mid }
+    }
+    (size.0, high)
 }
 
 /// A note as its card shows it: its title, its first lines, how long ago it was written, its colour, and whether it is
@@ -8192,6 +8220,7 @@ fn bench(scene: &Scene, id: &str) -> Option<Bench> {
         }
         "search" => Bench::Search { keys: crate::tray::search_keys() },
         "todo" => todo::bench(lang),
+        "calendar" => Bench::Calendar(Box::new(calendar::shaped(scene.prefs, lang))),
         _ => return None,
     })
 }
@@ -8506,7 +8535,7 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
     // What it shows kept off its edge as far as its rounded corners take, and room to breathe round it (at the lane's
     // padding alone, its things ran into the curve and it read crammed); a fifth of it at most, small.
     let radius = theme.radius.min(lane.w.min(lane.h) / 2.0);
-    let inset = (radius * 0.6).max(BENCH_BREATH).min(lane.w.min(lane.h) / 5.0);
+    let inset = bench_inset(theme, (lane.w, lane.h));
     let (left, top) = (x.max(lane.x + inset), y.max(lane.y + inset));
     let (x, y, w, h) = (left, top, ((x + w).min(lane.x + lane.w - inset) - left).max(0.0), ((y + h).min(lane.y + lane.h - inset) - top).max(0.0));
     let lit = |hit: Hit| scene.hover == Some(hit);
@@ -8838,6 +8867,7 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
             }
         }
         Bench::Todo(rows, edit) => todo::paint_bench(frame, scene, (x, y, w, h), rows, edit.as_ref(), hits),
+        Bench::Calendar(shaped) => calendar::paint_shaped(frame, scene, (x, y, w, h), shaped, hits),
         Bench::Search { keys } => {
             // The lane itself what is searched in, where its words fit across it; else its mark alone, a button.
             if h >= SEARCH_BOX * 0.75 && w >= SEARCH_BOX * 4.0 {
@@ -9403,6 +9433,109 @@ otepad.exe", "Notepad"),
             }
             std::thread::sleep(std::time::Duration::from_millis(1500));
         }
+    }
+
+    /// A widget of the calendar alone let go on one line rests as tall as the line wants, in each skin, whatever height
+    /// it was let go at, still on one line. Let go taller, it rests as it was made.
+    #[test]
+    fn the_calendar_on_one_line_rests_as_tall_as_its_line() {
+        for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
+            let theme = Theme::new(skin, false);
+            let rested: Vec<(f32, f32)> = [40.0, 56.0, 70.0, 90.0].map(|tall| calendar_rests_at(&theme, (360.0, tall))).to_vec();
+            assert!(rested.windows(2).all(|two| two[0] == two[1]), "{skin:?} {rested:?}");
+            assert!(rested[0].1 < 90.0, "{skin:?} {rested:?}");
+            let (wide, tall) = rested[0];
+            assert_eq!(wide, 360.0);
+            let (_, pad_top, pad_bottom) = bench_pads(&theme);
+            let inset = bench_inset(&theme, (wide, tall));
+            let room = tall - pad_top.max(inset) - pad_bottom.max(inset);
+            assert!((room - calendar::STRIP_TALL).abs() < 0.5 && calendar::on_one_line(room), "{skin:?} {tall} {room}");
+            assert_eq!(calendar_rests_at(&theme, (360.0, 200.0)), (360.0, 200.0));
+        }
+    }
+
+    /// The calendar alone in widgets of the sizes mockup v7 shows its layouts at, and of sizes between them, over made-up
+    /// events (a meeting about to begin among them), in each skin, light and dark (`cargo test --features studio --lib --
+    /// --ignored calendar_widgets` writes `target/calendar/<skin>-<light|dark>.png`).
+    #[test]
+    #[ignore = "writes pictures to look at"]
+    #[cfg(feature = "studio")]
+    fn calendar_widgets() {
+        let _device = crate::ui::gfx::held().unwrap();
+        use super::*;
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        pretend_workbench();
+        let today = crate::todo::Day::today();
+        let date = |n: i64| {
+            let day = today.plus(n);
+            format!("{:04}{:02}{:02}", day.year, day.month, day.day)
+        };
+        // (The meeting at the next quarter hour but one, today.)
+        let local = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let soon = ((u32::from(local.wHour) * 60 + u32::from(local.wMinute)) / 15 + 2) * 15;
+        let (soon_h, soon_m) = ((soon / 60).min(23), if soon / 60 > 23 { 45 } else { soon % 60 });
+        let mut text = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
+        text += &format!("BEGIN:VEVENT\r\nUID:meet\r\nSUMMARY:项目例会\r\nLOCATION:https://meeting.tencent.com/dm/abc123\r\nDTSTART:{}T{soon_h:02}{soon_m:02}00\r\nDTEND:{}T{:02}{soon_m:02}00\r\nEND:VEVENT\r\n", date(0), date(0), (soon_h + 1).min(23));
+        for n in 1..15 {
+            for (hour, title, place) in [(8, "高等数学", "教三 201"), (14, "设计评审", "")] {
+                let place = if place.is_empty() { String::new() } else { format!("LOCATION:{place}\r\n") };
+                text += &format!("BEGIN:VEVENT\r\nUID:{n}-{hour}\r\nSUMMARY:{title}\r\n{place}DTSTART:{}T{hour:02}0000\r\nDTEND:{}T{:02}3500\r\nEND:VEVENT\r\n", date(n), date(n), hour + 1);
+            }
+        }
+        text += &format!("BEGIN:VEVENT\r\nUID:trip\r\nSUMMARY:会议出差\r\nDTSTART;VALUE=DATE:{}\r\nDTEND;VALUE=DATE:{}\r\nX-GLANCE-COLOR:11\r\nEND:VEVENT\r\n", date(3), date(6));
+        text += "END:VCALENDAR\r\n";
+        let component = crate::calendar::ics::read(text.as_bytes()).unwrap().remove(0);
+        crate::calendar::store::pretend(vec![crate::calendar::store::Calendar::of("local", "本机日历", 0x4ea1ff, crate::calendar::store::Kind::Local, true, &component, crate::calendar::store::State::Ready)]);
+        calendar::choose(today);
+        let (width, height, px) = (1500u32, 1000u32, 1.5f32);
+        let desktop = crate::ui::wallpaper::picture(r"C:\Windows\Web\Wallpaper\Windows\img19.jpg", (width as f32 * px) as u32, (height as f32 * px) as u32).expect("wallpaper");
+        let gfx = crate::ui::gfx::Gfx::new().expect("graphics");
+        let out = std::path::PathBuf::from(format!("{}/target/calendar", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        // Each widget: its size and where it is.
+        let widgets: [((f32, f32), (f32, f32)); 9] = [
+            ((330.0, 70.0), (30.0, 30.0)),
+            ((620.0, 70.0), (30.0, 120.0)),
+            ((300.0, 260.0), (30.0, 210.0)),
+            ((240.0, 160.0), (350.0, 210.0)),
+            ((340.0, 520.0), (30.0, 490.0)),
+            ((260.0, 470.0), (390.0, 490.0)),
+            ((640.0, 420.0), (680.0, 30.0)),
+            ((520.0, 340.0), (680.0, 470.0)),
+            ((760.0, 160.0), (680.0, 830.0)),
+        ];
+        for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
+            for dark in [false, true] {
+                let mut theme = Theme::new(skin, dark);
+                (theme.bar_gap, theme.bar_height) = (0.0, 0.0);
+                let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &[]).holding(crate::settings::Part::Workbench));
+                let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(Some(4200.0), None, None))]));
+                let seen = Seen::of(history);
+                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: history[0].t as f64, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+                let pixels = gfx.draw_offscreen(((width as f32 * px) as u32, (height as f32 * px) as u32), px, |frame| {
+                    if let Ok(bitmap) = desktop.bitmap(&frame.dc, px) {
+                        unsafe { frame.dc.DrawBitmap(&bitmap, None, 1.0, windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
+                    }
+                    let behind = desktop.bitmap(&frame.dc, px).ok();
+                    for (size, at) in &widgets {
+                        let shape = Shape::of(*size);
+                        let lanes: Vec<Lane> = vec![Lane { id: "calendar".into(), blocks: lane(&scene, "calendar", Detail::Shape(shape)).unwrap(), ink: theme.ink("calendar") }];
+                        let heights: Vec<f32> = lanes.iter().map(|lane| lane.height(&theme)).collect();
+                        let layout = Layout::with_columns(heights, 1, &theme).fitted(*size);
+                        let backdrop = behind.as_ref().map(|bitmap| (bitmap, windows_numerics::Vector2 { X: at.0, Y: at.1 }, desktop.digest, px));
+                        let picture = crate::ui::render::Picture { scene: &scene, lanes: &lanes, layout: &layout, small: None, size: (layout.width(), layout.height()), at: (0.0, 0.0), edge: None, backdrop, frost: 0.4, rough: false };
+                        let mut layers = crate::ui::render::PanelLayers::default();
+                        let _ = layers.draw(frame, &picture, windows_numerics::Matrix3x2::translation(at.0, at.1), px);
+                    }
+                }).expect("drawn");
+                let name = format!("{}-{}.png", match skin { Skin::Glass => "glass", Skin::Fluent => "fluent", Skin::Paper => "paper" }, if dark { "dark" } else { "light" });
+                crate::studio::save_png(&out.join(name), (width as f32 * px) as u32, (height as f32 * px) as u32, &pixels).unwrap();
+            }
+        }
+        crate::calendar::store::pretend(Vec::new());
     }
 
     /// The AI component's lanes over a made-up day (see `ai::tests::lanes::accounts`): what was spent today, Claude's,
@@ -15255,5 +15388,62 @@ seven".into()));
         assert_eq!(round_up_rate(1500.0 * 1024.0), 2.0 * 1024.0 * 1024.0);
         assert_eq!(round_up_rate(30.0 * 1024.0), 50.0 * 1024.0);
         assert_eq!(round_up_rate(10.0 * 1024.0), 10.0 * 1024.0);
+    }
+
+    /// The calendar alone in a widget is laid out as the most of it fits, never less as it is made larger, and shows no
+    /// fewer of its rows made larger, but where the month comes in, over its days or beside them (its grid then takes
+    /// the room of the rows it shows fewer of, as mockup v7 has it). What comes next on its
+    /// strip is the first of the days listed from today.
+    #[test]
+    fn the_calendar_alone_shows_more_the_larger_it_is() {
+        let _pretending = crate::pretending();
+        let theme = Theme::new(Skin::Glass, false);
+        let (info, prefs) = (info(), Prefs::default());
+        let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
+        let seen = Seen::of(history);
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+        // Two events a day from tomorrow on for a fortnight, and one of a whole day.
+        let today = crate::todo::Day::today();
+        let date = |n: i64| {
+            let day = today.plus(n);
+            format!("{:04}{:02}{:02}", day.year, day.month, day.day)
+        };
+        let mut text = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
+        for n in 1..15 {
+            for (hour, title) in [(9, "早会"), (15, "评审")] {
+                text += &format!("BEGIN:VEVENT\r\nUID:{n}-{hour}\r\nSUMMARY:{title}\r\nDTSTART:{}T{hour:02}0000\r\nDTEND:{}T{:02}0000\r\nEND:VEVENT\r\n", date(n), date(n), hour + 1);
+            }
+        }
+        text += &format!("BEGIN:VEVENT\r\nUID:trip\r\nSUMMARY:出差\r\nDTSTART;VALUE=DATE:{}\r\nDTEND;VALUE=DATE:{}\r\nEND:VEVENT\r\n", date(3), date(4));
+        text += "END:VCALENDAR\r\n";
+        let component = crate::calendar::ics::read(text.as_bytes()).unwrap().remove(0);
+        crate::calendar::store::pretend(vec![crate::calendar::store::Calendar::of("local", "本机日历", 0x4ea1ff, crate::calendar::store::Kind::Local, true, &component, crate::calendar::store::State::Ready)]);
+        calendar::choose(today);
+        let shaped = calendar::shaped(&prefs, Lang::Zh);
+        let shows = |w: f32, h: f32| {
+            let mut hits = Vec::new();
+            calendar::paint_shaped(&Nothing, &scene, (0.0, 0.0, w, h), &shaped, &mut hits);
+            let rows: Vec<Hit> = hits.iter().map(|hit| hit.4).filter(|hit| matches!(hit, Hit::Calendar(calendar::CalendarHit::Event(_) | calendar::CalendarHit::Todo(..)))).collect();
+            (calendar::look_at(w, h, &shaped), rows)
+        };
+        let sizes = |from: f32, to: f32, step: f32| (0..).map(move |n| from + n as f32 * step).take_while(move |at| *at <= to);
+        for w in sizes(120.0, 900.0, 20.0) {
+            for h in sizes(40.0, 760.0, 20.0) {
+                let (look, rows) = shows(w, h);
+                for (larger, (more, more_rows)) in [((w + 20.0, h), shows(w + 20.0, h)), ((w, h + 20.0), shows(w, h + 20.0))] {
+                    assert!(more >= look, "{w} x {h}: {look:?}, {larger:?}: {more:?}");
+                    let month_comes = look < calendar::Look::Month && more >= calendar::Look::Month;
+                    assert!(month_comes || more_rows.len() >= rows.len(), "{w} x {h}: {look:?} {} rows, {larger:?}: {more:?} {} rows", rows.len(), more_rows.len());
+                }
+            }
+        }
+        // (Each layout taken somewhere, its strip's first what the days from today list first.)
+        let (strip, first) = shows(400.0, 56.0);
+        let (listed, rows) = shows(300.0, 300.0);
+        assert_eq!((strip, listed), (calendar::Look::Strip, calendar::Look::Today));
+        assert_eq!(first.first(), rows.first());
+        assert_eq!(shows(320.0, 600.0).0, calendar::Look::Month);
+        assert_eq!(shows(640.0, 420.0).0, calendar::Look::Beside);
+        crate::calendar::store::pretend(Vec::new());
     }
 }
