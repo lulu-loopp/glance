@@ -422,7 +422,7 @@ impl Hit {
 
     /// Whether a card tells of it beside the window it is drawn in as the pointer rests on it (see `ui::hover_card`).
     pub fn carded(self) -> bool {
-        matches!(self, Hit::AiSlot(_) | Hit::Folder(_) | Hit::Calendar(calendar::CalendarHit::Event(_)))
+        matches!(self, Hit::AiSlot(_) | Hit::Folder(_) | Hit::Calendar(calendar::CalendarHit::Event(_) | calendar::CalendarHit::Problem))
     }
 
     /// The track it is, where it is one dragged along.

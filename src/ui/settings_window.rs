@@ -339,6 +339,8 @@ const TO_DISK: u32 = WM_APP + 54;
 const TO_DEVICES: u32 = WM_APP + 55;
 /// Asked to turn to an AI provider's key (which, kept in `AI_KEY_ASKED`): from its lane's line saying it is not set.
 const TO_AI_KEY: u32 = WM_APP + 56;
+/// Asked to turn to the calendar's page: from the red dot of a calendar not read.
+const TO_CALENDAR: u32 = WM_APP + 57;
 const GUIDE_TOLD: u32 = WM_APP + 47;
 /// What the window of a report's thread tells it (see `ask::thread::open`): the user sent what they wrote there,
 /// closed the report or opened it again, or closed the window. Kept as told (`THREAD_SEND`, `THREAD_TURN`,
@@ -410,6 +412,11 @@ pub fn open_at_workbench(place: Option<RECT>) {
     open_at(Asked { to: Some(To::Workbench), place });
 }
 
+/// Opens the window (as `open`) at the calendar's page: from the red dot of a calendar not read.
+pub fn open_at_calendar(place: Option<RECT>) {
+    open_at(Asked { to: Some(To::Calendar), place });
+}
+
 /// Opens the window (as `open`) at the page of the reports this PC sent: from a notification of news of one.
 pub fn open_at_reports(place: Option<RECT>) {
     open_at(Asked { to: Some(To::Reports), place });
@@ -474,6 +481,8 @@ enum To {
     Devices,
     /// An AI provider's key (see `open_at_ai_key`).
     AiKey,
+    /// The calendar's page (see `open_at_calendar`).
+    Calendar,
 }
 
 impl Asked {
@@ -497,6 +506,7 @@ impl To {
             Some(To::Disk) => 7,
             Some(To::Devices) => 8,
             Some(To::AiKey) => 9,
+            Some(To::Calendar) => 10,
         }
     }
 
@@ -511,6 +521,7 @@ impl To {
             7 => Some(To::Disk),
             8 => Some(To::Devices),
             9 => Some(To::AiKey),
+            10 => Some(To::Calendar),
             _ => None,
         }
     }
@@ -530,6 +541,7 @@ fn open_at(asked: Asked) {
             Some(To::Disk) => Some(TO_DISK),
             Some(To::Devices) => Some(TO_DEVICES),
             Some(To::AiKey) => Some(TO_AI_KEY),
+            Some(To::Calendar) => Some(TO_CALENDAR),
             None => None,
         };
         if let Some(message) = message {
@@ -1622,7 +1634,21 @@ enum Named {
     Words,
     /// The address of a device to add (see `send::Adder`): on one line, kept till added or left.
     Address,
+    /// The address of a calendar to subscribe to (see `Subscribing`): on one line, kept as it is left.
+    Subscription,
 }
+
+/// The calendar being subscribed to (see `Row::Subscribe`): its address as last written, its reading under way, and
+/// why the last was not added.
+#[derive(Default)]
+struct Subscribing {
+    written: String,
+    job: Option<std::thread::JoinHandle<Result<crate::settings::CalendarSubscription, crate::calendar::subscribe::Why>>>,
+    said: Option<crate::calendar::subscribe::Why>,
+}
+
+/// The most a calendar's address is written in (UTF-16 units).
+const SUBSCRIPTION_MOST: usize = 2048;
 
 /// Something being named in its row (see `Named`): the words written, since when its caret blinks, whether the input
 /// method is putting words together, and as they were last drawn (the window's DIPs), where the words are, how far
@@ -1738,8 +1764,12 @@ enum Target {
     Tab(Tab),
     /// One of what a component shows (see `Row::Element`).
     Element(&'static str, &'static str),
-    /// A calendar's switch (see `Row::Calendar`).
+    /// A calendar's switch (see `Row::Calendar`), and the button taking one subscribed to away.
     Calendar(String),
+    CalendarRemove(String),
+    /// The box a calendar's address is written in, and the button that subscribes to it (see `Row::Subscribe`).
+    SubscribeField,
+    Subscribe,
     /// A drive Recent files reads, by its volume (see `Row::Drive`): listed, or left out.
     Drive(String),
     /// A folder taken off those Recent files lists only, and Windows' chooser opened, to add more.
@@ -1868,8 +1898,10 @@ enum Row {
     /// One of what a component shows, on or off, on a page of its own (an item of its module `0`: the lyrics', see
     /// `music::Shows`, and the calendar's).
     Element(&'static str, &'static str),
-    /// A calendar, by its key: shown or not (see `calendar::store`).
+    /// A calendar, by its key: shown or not (see `calendar::store`), one subscribed to taken away.
     Calendar(String),
+    /// The box a calendar's address is written in to subscribe to it, and its button.
+    Subscribe,
     /// A drive Recent files reads, by its volume, or one left out that is away (see `Ui::drives_offered`): its files
     /// listed or not.
     Drive(String),
@@ -2430,6 +2462,7 @@ struct Ui {
     needs_modifier: bool,
     /// A board's sensor being named, in its row.
     renaming: Option<Renaming>,
+    subscribing: Subscribing,
     pointer: Option<(f32, f32)>,
     pressed: Option<Target>,
     /// What the pointer is over as the frame being drawn is drawn: found among the last frame's targets before they
@@ -2748,6 +2781,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             recording: None,
             needs_modifier: false,
             renaming: None,
+            subscribing: Subscribing::default(),
             pointer: None,
             pressed: None,
             hovered_now: None,
@@ -2964,6 +2998,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         TO_DEVICES => {
             with_ui(|ui| ui.turn_as_asked(To::Devices));
+            LRESULT(0)
+        }
+        TO_CALENDAR => {
+            with_ui(|ui| ui.turn_as_asked(To::Calendar));
             LRESULT(0)
         }
         TO_AI_KEY => {
@@ -3387,6 +3425,7 @@ impl Ui {
         let snapshot = crate::calendar::store::snapshot();
         rows.push(Row::Group(pick(lang, "日历", "Calendars")));
         rows.extend(snapshot.calendars.iter().map(|calendar| Row::Calendar(calendar.key.clone())));
+        rows.push(Row::Subscribe);
         if crate::calendar::store::writable(&snapshot).len() > 1 {
             rows.push(Row::Group(pick(lang, "新建日程", "New events")));
             rows.push(Row::Choice(Field::CalendarHome));
@@ -3407,10 +3446,15 @@ impl Ui {
         let snapshot = crate::calendar::store::snapshot();
         let calendar = snapshot.calendars.iter().find(|calendar| calendar.key == key)?;
         let (kind, icon) = match calendar.kind {
-            Kind::Local => (pick(lang, "保存在本机，不需要账号", "Kept on this PC, no account needed"), Icon::Monitor),
-            Kind::Subscription => (pick(lang, "订阅地址", "Subscription"), Icon::Globe),
-            Kind::Google => ("Google", Icon::Calendar),
-            Kind::Outlook => ("Outlook", Icon::Calendar),
+            Kind::Local => (Cow::Borrowed(pick(lang, "保存在本机，不需要账号", "Kept on this PC, no account needed")), Icon::Monitor),
+            // (By the site it is read from.)
+            Kind::Subscription => {
+                let site = self.settings.calendar_subscriptions.iter().find(|subscription| subscription.key == key).map(|subscription| subscription.site.as_str());
+                let said = pick(lang, "订阅", "Subscription");
+                (site.map_or(Cow::Borrowed(said), |site| Cow::Owned(format!("{said} · {site}"))), Icon::Globe)
+            }
+            Kind::Google => (Cow::Borrowed("Google"), Icon::Calendar),
+            Kind::Outlook => (Cow::Borrowed("Outlook"), Icon::Calendar),
         };
         let word = match &calendar.state {
             State::Stale(why) | State::Problem(why) => format!("{kind} · {why}"),
@@ -3418,6 +3462,56 @@ impl Ui {
             State::Ready => kind.to_string(),
         };
         Some((calendar.name.clone(), word, icon, !self.settings.calendars_hidden.iter().any(|hidden| hidden == key)))
+    }
+
+    /// How wide a button saying `text` is (see `button`).
+    fn button_width(&self, text: &str) -> f32 {
+        self.gfx.measure(text, Font::new(Family::Segoe, 14.0, 400.0)) + 2.0 * BUTTON_PAD
+    }
+
+    /// What the row a calendar's address is written in says under its name: how the reading goes, why the last was not
+    /// added, else what to write there.
+    fn subscribe_said(&self) -> String {
+        let lang = self.lang;
+        match (&self.subscribing.job, self.subscribing.said) {
+            (Some(_), _) => pick(lang, "正在读取", "Reading").to_string(),
+            (None, Some(why)) => why.said(lang),
+            (None, None) => pick(lang, "粘贴日历提供的 iCal 订阅地址", "Paste the iCal address the calendar provides").to_string(),
+        }
+    }
+
+    /// How wide the box and the button of that row are together.
+    fn subscribe_room(&self) -> f32 {
+        KEY_FIELD + 8.0 + self.button_width(pick(self.lang, "添加", "Add"))
+    }
+
+    /// Whether the calendar `key` is one subscribed to (to be taken away).
+    fn subscribed(&self, key: &str) -> bool {
+        self.settings.calendar_subscriptions.iter().any(|subscription| subscription.key == key)
+    }
+
+    /// The calendar whose address is written read on a thread of its own, to be subscribed to as it is (see
+    /// `advance`), unless one is being read (nothing written: written in).
+    fn subscribe(&mut self) {
+        if self.subscribing.job.is_some() {
+            return;
+        }
+        let written = self.subscribing.written.trim().to_string();
+        if written.is_empty() {
+            self.begin_naming(Named::Subscription, "", SUBSCRIPTION_MOST);
+            return;
+        }
+        self.subscribing.said = None;
+        let kept = self.settings.calendar_subscriptions.clone();
+        self.subscribing.job = Some(std::thread::spawn(move || crate::calendar::subscribe::add(&written, &kept)));
+        self.next_frame = Instant::now();
+    }
+
+    /// The calendar subscribed to `key` taken away (its events no longer shown, nor told of), with what was chosen of it.
+    fn unsubscribe(&mut self, key: &str) {
+        self.settings.calendar_subscriptions.retain(|subscription| subscription.key != key);
+        self.settings.calendars_hidden.retain(|hidden| hidden != key);
+        self.save();
     }
 
     /// Takes `settings`, as they are now, as its own.
@@ -3861,6 +3955,7 @@ impl Ui {
             }
             To::Disk => self.turn_to(Page::Disk),
             To::Devices => self.turn_to(Page::Devices),
+            To::Calendar => self.turn_to(Page::Calendar),
             // The provider's card opened, its first key not set (else its first) being written and marked a moment.
             To::AiKey => {
                 let Some(id) = AI_KEY_ASKED.lock().unwrap().take() else { return };
@@ -4395,9 +4490,13 @@ impl Ui {
                 None => return 0.0,
             },
             Row::Calendar(key) => match self.calendar_row(key) {
-                Some((_, word, _, _)) => (Cow::Owned(word), width - ITEM_INSET - ROW_SIDE - 40.0 - 16.0),
+                Some((_, word, _, _)) => {
+                    let removed = if self.subscribed(key) { self.button_width(pick(self.lang, "移除", "Remove")) + 8.0 } else { 0.0 };
+                    (Cow::Owned(word), width - ITEM_INSET - ROW_SIDE - 40.0 - 16.0 - removed)
+                }
                 None => return 0.0,
             },
+            Row::Subscribe => (Cow::Owned(self.subscribe_said()), width - 2.0 * ROW_SIDE - self.subscribe_room() - 16.0),
             Row::Item(id, name) => match self.item_label(id, name).1 {
                 Some(word) => (word, width - ROW_SIDE - CHEVRON_ROOM - 40.0 - 12.0 - ITEM_INSET),
                 None => return 0.0,
@@ -5136,7 +5235,7 @@ impl Ui {
         typing.go(0, false);
         typing.go(typing.text.len(), true);
         // (A key and an address are written as they are, no input method putting words together.)
-        let words = !matches!(of, Named::Key(..) | Named::Address);
+        let words = !matches!(of, Named::Key(..) | Named::Address | Named::Subscription);
         self.renaming = Some(Renaming { of, typing, blink_from: Instant::now(), composing: false, field: None, along: 0.0, caret: None });
         unsafe {
             let mut typed = MSG::default();
@@ -5190,6 +5289,10 @@ impl Ui {
                 self.send_add(written);
                 return;
             }
+            Named::Subscription => {
+                self.subscribing.written = written;
+                return;
+            }
             Named::Sensor(_, name) => name,
         };
         let Some((group, sensor)) = sensor_of(&name) else { return };
@@ -5209,6 +5312,10 @@ impl Ui {
     /// (one line of it). Every other key is taken too (the characters come as `WM_CHAR`: see `rename_char`).
     fn rename_key(&mut self, key: VIRTUAL_KEY, shift: bool) -> bool {
         match key {
+            VK_RETURN if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Subscription) => {
+                self.end_rename(true);
+                self.subscribe();
+            }
             VK_RETURN => self.end_rename(true),
             VK_ESCAPE if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Address) => self.close_adder(),
             VK_ESCAPE => self.end_rename(false),
@@ -6689,6 +6796,14 @@ impl Ui {
                 self.set_item(id, name, !on);
                 self.save();
             }
+            Target::CalendarRemove(key) => self.unsubscribe(&key),
+            // (Written in as it was left, unless it is being read.)
+            Target::SubscribeField if self.subscribing.job.is_none() => {
+                let written = self.subscribing.written.clone();
+                self.begin_naming(Named::Subscription, &written, SUBSCRIPTION_MOST);
+            }
+            Target::SubscribeField => {}
+            Target::Subscribe => self.subscribe(),
             Target::Calendar(key) => {
                 let hidden = &mut self.settings.calendars_hidden;
                 match hidden.iter().position(|kept| *kept == key) {
@@ -7105,7 +7220,10 @@ impl Ui {
                 Row::More(_) => vec![Target::More],
                 Row::Tabs => TABS.iter().map(|tab| Target::Tab(*tab)).collect(),
                 Row::Element(id, name) => vec![Target::Element(id, name)],
+                Row::Calendar(key) if self.subscribed(&key) => vec![Target::CalendarRemove(key.clone()), Target::Calendar(key)],
                 Row::Calendar(key) => vec![Target::Calendar(key)],
+                Row::Subscribe if self.subscribing.job.is_some() => vec![],
+                Row::Subscribe => vec![Target::SubscribeField, Target::Subscribe],
                 Row::Drive(volume) => vec![Target::Drive(volume)],
                 Row::RecentFolder(folder) => vec![Target::RecentFolder(folder)],
                 Row::AddRecentFolder if self.choosing_folders.is_some() => vec![],
@@ -7301,7 +7419,8 @@ impl Ui {
             (Row::Choice(f), Target::Choice(g, _) | Target::ChoiceMenu(g)) => f == g,
             (Row::Switch(s), Target::Switch(t)) => s == t,
             (Row::Element(m, a), Target::Element(n, b)) => m == n && a == b,
-            (Row::Calendar(a), Target::Calendar(b)) => a == b,
+            (Row::Calendar(a), Target::Calendar(b) | Target::CalendarRemove(b)) => a == b,
+            (Row::Subscribe, Target::SubscribeField | Target::Subscribe) => true,
             (Row::Title, Target::Nav(Page::Workbench)) => self.page == Page::Calendar,
             (Row::Tabs, Target::Tab(_)) => true,
             (Row::Slider(f), Target::Slider(g)) => f == g,
@@ -7589,6 +7708,21 @@ impl Ui {
     /// (see `gfx::Frame::whole`).
     fn advance(&mut self, now: Instant) {
         let lang = self.lang;
+        // A calendar to subscribe to read: subscribed to, its address written no more, or why not said.
+        if self.subscribing.job.as_ref().is_some_and(|job| job.is_finished()) {
+            let read = self.subscribing.job.take().unwrap().join().unwrap_or(Err(crate::calendar::subscribe::Why::Unreached));
+            match read {
+                Ok(subscription) => {
+                    self.subscribing.written.clear();
+                    self.settings.calendar_subscriptions.push(subscription);
+                    self.save();
+                }
+                Err(why) => self.subscribing.said = Some(why),
+            }
+        }
+        if self.subscribing.job.is_some() {
+            self.next_frame = now + Duration::from_millis(300);
+        }
         // The diagnostics sent: how that went, once it is over.
         if self.sending.as_ref().is_some_and(|sending| sending.is_finished()) {
             self.sent = Some(self.sending.take().unwrap().join().ok().flatten());
@@ -8081,14 +8215,49 @@ impl Ui {
                     self.toggle(frame, palette, format!("element:{id}:{name}"), on, true, switch_left, y + row_height / 2.0, now, pressed);
                     self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                 }
+                // Its name and what it says, the box the address is written in, and the button that subscribes to it
+                // (quiet while one is read).
+                Row::Subscribe => {
+                    card(frame, palette, left, y, width, row_height, palette.card);
+                    let cy = y + row_height / 2.0;
+                    let reading = self.subscribing.job.is_some();
+                    let add = pick(lang, "添加", "Add");
+                    let right = self.button(frame, palette, add, left + width - ROW_SIDE, cy, Target::Subscribe, if reading { Button::Quiet } else { Button::Plain }, &hovered);
+                    let boxed = Rect { x: right - 8.0 - KEY_FIELD, y: cy - 14.0, w: KEY_FIELD, h: 28.0 };
+                    frame.icon(Icon::Globe, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
+                    let said = self.subscribe_said();
+                    field_label(frame, palette, pick(lang, "订阅日历", "Subscribe to a calendar"), Some(&said), label, hint, left + ITEM_INSET, cy, boxed.x - 16.0 - left - ITEM_INSET);
+                    if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Subscription) {
+                        self.paint_rename(frame, palette, label, boxed.x + 8.0, cy, boxed.w - 8.0, now);
+                    } else {
+                        let target = Target::SubscribeField;
+                        let lit = !reading && hovered.as_ref() == Some(&target);
+                        fill(frame, if lit { palette.hover } else { palette.control }, boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
+                        stroke_inside(frame, boxed, 6.0, palette.rule);
+                        let written = &self.subscribing.written;
+                        let (shown, color) = if written.is_empty() { ("https:// 或 webcal://", palette.text3) } else { (written.as_str(), if reading { palette.text3 } else { palette.text }) };
+                        let shown = if written.is_empty() && lang == Lang::En { "https:// or webcal://" } else { shown };
+                        frame.clip(boxed.x + 8.0, boxed.y, boxed.w - 16.0, boxed.h);
+                        text_centred(frame, shown, label, color, boxed.x + 8.0, cy, boxed.w - 16.0, Align::Start);
+                        frame.unclip();
+                        if !reading {
+                            self.targets.push((boxed, target));
+                        }
+                    }
+                }
                 // Its icon by what kind it is, its name and what it is, and its switch.
                 Row::Calendar(key) => {
                     let Some((name, word, icon, on)) = self.calendar_row(&key) else { continue };
                     card(frame, palette, left, y, width, row_height, palette.card);
                     let cy = y + row_height / 2.0;
                     let switch_left = left + width - ROW_SIDE - 40.0;
+                    // (One subscribed to: taken away by a button before its switch.)
+                    let mut right = switch_left - 16.0;
+                    if self.subscribed(&key) {
+                        right = self.button(frame, palette, pick(lang, "移除", "Remove"), switch_left - 16.0, cy, Target::CalendarRemove(key.clone()), Button::Plain, &hovered) - 8.0;
+                    }
                     frame.icon(icon, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
-                    field_label(frame, palette, &name, Some(&word), label, hint, left + ITEM_INSET, cy, switch_left - 16.0 - left - ITEM_INSET);
+                    field_label(frame, palette, &name, Some(&word), label, hint, left + ITEM_INSET, cy, right - left - ITEM_INSET);
                     let target = Target::Calendar(key.clone());
                     let pressed = self.pressed == Some(target.clone());
                     self.toggle(frame, palette, format!("calendar:{key}"), on, true, switch_left, cy, now, pressed);
@@ -10589,6 +10758,9 @@ mod pictures {
                     }
                     if page == Page::Calendar {
                         ui.settings.calendars_hidden = vec!["google:birthdays".into()];
+                        ui.settings.calendar_subscriptions = vec![crate::settings::CalendarSubscription { key: "timetable".into(), name: "课程表".into(), colour: 0x79d7a6, site: "jw.example.edu.cn".into() }];
+                        ui.subscribing.written = "webcal://p.example.com/holidays.ics".into();
+                        ui.subscribing.said = Some(crate::calendar::subscribe::Why::Status(404));
                     }
                     // Cards opened whose choices are in lists under buttons (see `in_menu`): the network's ping target,
                     // the web search's engine, the to-do's reminders. (The others folded, as they open at first.)
@@ -11327,6 +11499,27 @@ mod pictures {
             assert_eq!(ui.settings.event_lead, Some(10));
             ui.choose(Field::EventLead, 2);
             assert_eq!(ui.settings.event_lead, Some(5));
+            // One subscribed to taken away by its button, with what was chosen of it.
+            ui.settings.calendar_subscriptions = vec![crate::settings::CalendarSubscription { key: "timetable".into(), name: "t".into(), colour: 0, site: "a.b".into() }];
+            ui.settings.calendars_hidden = vec!["timetable".into()];
+            let stops = ui.stops();
+            assert!(stops.contains(&Target::CalendarRemove("timetable".into())) && !stops.contains(&Target::CalendarRemove(LOCAL.into())), "{stops:?}");
+            assert!(stops.contains(&Target::SubscribeField) && stops.contains(&Target::Subscribe));
+            ui.activate(Target::CalendarRemove("timetable".into()));
+            assert!(ui.settings.calendar_subscriptions.is_empty() && ui.settings.calendars_hidden.is_empty());
+            // An address written that is none: why said, nothing added. Nothing written: written in.
+            ui.subscribing.written = "calendar.ics".into();
+            ui.activate(Target::Subscribe);
+            while ui.subscribing.job.as_ref().is_some_and(|job| !job.is_finished()) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ui.advance(Instant::now());
+            assert_eq!(ui.subscribing.said, Some(crate::calendar::subscribe::Why::Scheme));
+            assert!(ui.settings.calendar_subscriptions.is_empty());
+            ui.subscribing.written.clear();
+            ui.activate(Target::Subscribe);
+            assert!(ui.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Subscription));
+            ui.end_rename(false);
             ui.activate(Target::Nav(Page::Workbench));
             assert_eq!(ui.page, Page::Workbench);
         });

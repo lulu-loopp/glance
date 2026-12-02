@@ -178,6 +178,8 @@ const FORM_GAP: f32 = 8.0;
 const CHIP: f32 = 26.0;
 
 thread_local! {
+    /// How many events the lane was last made with could not be told as written (see `problem_card`).
+    static PROBLEMS: Cell<usize> = const { Cell::new(0) };
     /// The month shown (its year and month) and the day chosen, none, this month and today.
     static SHOWN: Cell<Option<((i32, u32), Day)>> = const { Cell::new(None) };
     /// The rows the lane was last made with (see `drawn`).
@@ -325,6 +327,7 @@ pub(super) fn calendar_lane(full: bool, prefs: &Prefs, lang: Lang) -> Vec<Block>
     rows.sort_by_key(|(at, _)| *at);
     let rows: Vec<EventRow> = rows.into_iter().map(|(_, row)| row).collect();
     DRAWN.with_borrow_mut(|drawn| drawn.clone_from(&rows));
+    PROBLEMS.set(days.problems.len());
     let problem = !days.problems.is_empty() || snapshot.calendars.iter().any(|c| c.shown && matches!(c.state, store::State::Stale(_) | store::State::Problem(_)));
     let said_day = day_said(chosen, today, lang);
     let lunar_said = if lunar_on { crate::lunar::Lunar::of(chosen).map(|lunar| lunar.told(lang)).unwrap_or_default() } else { String::new() };
@@ -471,6 +474,34 @@ pub fn card(scene: &Scene, key: u64) -> Option<Lane> {
     }
     lines.push((Icon::Calendar, Some(colour), calendar));
     Some(Lane { id: "calendar".into(), blocks: vec![Block::EventCard(EventCard { title: row.title.clone(), lines })], ink: scene.theme.ink("calendar") })
+}
+
+/// What the card of the calendar's red dot says: which calendars were not read as they last were, and why (each by its
+/// colour), and how many events could not be told as written. None while nothing is wrong.
+pub fn problem_card(scene: &Scene) -> Option<Lane> {
+    let lines = problems_told(scene.lang);
+    (!lines.is_empty()).then(|| Lane { id: "calendar".into(), blocks: vec![Block::EventCard(EventCard { title: scene.lang.pick("日历未能更新", "Calendars not updated").to_string(), lines })], ink: scene.theme.ink("calendar") })
+}
+
+/// The lines of that card, in `lang`.
+fn problems_told(lang: Lang) -> Vec<(Icon, Option<u32>, String)> {
+    let snapshot = store::snapshot();
+    let mut lines = Vec::new();
+    let mut stale = false;
+    for calendar in snapshot.calendars.iter().filter(|calendar| calendar.shown) {
+        let (store::State::Stale(why) | store::State::Problem(why)) = &calendar.state else { continue };
+        stale |= matches!(calendar.state, store::State::Stale(_));
+        lines.push((Icon::Calendar, Some(calendar.colour), format!("{} · {why}", calendar.name)));
+    }
+    // (What was read before shown meanwhile.)
+    if stale {
+        lines.push((Icon::Info, None, lang.pick("显示的是上次读取的日程", "Showing what was last read").to_string()));
+    }
+    let unplaced = PROBLEMS.get();
+    if unplaced > 0 {
+        lines.push((Icon::Info, None, if lang == Lang::Zh { format!("本月有 {unplaced} 个日程无法按原样显示时间") } else { format!("{unplaced} events this month can't be shown at their times as written") }));
+    }
+    lines
 }
 
 /// What an event's card says: its title, and its lines (each an icon, or a colour's square in its stead, and words).
@@ -945,5 +976,24 @@ mod tests {
         assert_eq!(sunday.weekdays, ["日", "一", "二", "三", "四", "五", "六"]);
         assert_eq!(sunday.cells[0].day.weekday(), 6);
         assert!(sunday.cells.iter().all(|cell| cell.lunar.is_none()));
+    }
+
+    /// The red dot's card says which calendars were not read and why, and that those read before show as they were
+    /// (none hidden told of, none read well).
+    #[test]
+    fn the_red_dot_tells_which_calendars_were_not_read_and_why() {
+        let text = "BEGIN:VCALENDAR
+END:VCALENDAR
+";
+        let calendar = |key: &str, colour, state| store::Calendar::of(key, key, colour, store::Kind::Subscription, false, &crate::calendar::ics::read(text.as_bytes()).unwrap()[0], state);
+        PROBLEMS.set(0);
+        store::pretend(vec![calendar("课程表", 1, store::State::Ready)]);
+        assert!(problems_told(Lang::Zh).is_empty());
+        let mut hidden = calendar("生日", 3, store::State::Problem("x".into()));
+        hidden.shown = false;
+        store::pretend(vec![calendar("课程表", 1, store::State::Stale("无法连接到服务器".into())), calendar("假期", 2, store::State::Problem("找不到此日历".into())), hidden]);
+        let told: Vec<(Option<u32>, String)> = problems_told(Lang::Zh).into_iter().map(|(_, colour, words)| (colour, words)).collect();
+        assert_eq!(told, vec![(Some(1), "课程表 · 无法连接到服务器".into()), (Some(2), "假期 · 找不到此日历".into()), (None, "显示的是上次读取的日程".into())]);
+        store::pretend(Vec::new());
     }
 }

@@ -4919,7 +4919,7 @@ impl Widget {
                                             crate::ui::pick::open_form(self.window.hwnd, anchor, self.rect(), self.menu_look(), crate::update::language(), self.grid);
                                         }
                                     }
-                                    crate::ui::calendar::Act::Problem => {}
+                                    crate::ui::calendar::Act::Problem => crate::show_calendar_settings(self.box_on_screen(view::Hit::Calendar(view::calendar::CalendarHit::Problem))),
                                 },
                                 Some(view::Hit::Ai(source)) => view::ai::toggle(source),
                                 Some(view::Hit::Media(key, follow)) => match &self.there {

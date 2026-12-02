@@ -262,6 +262,7 @@ fn told(scene: &Scene, hit: Hit) -> Option<view::Lane> {
         Hit::AiSlot(spot) => view::ai::card(scene, spot),
         Hit::Folder(number) => view::folders::card(scene, number),
         Hit::Calendar(view::calendar::CalendarHit::Event(key)) => view::calendar::card(scene, key),
+        Hit::Calendar(view::calendar::CalendarHit::Problem) => view::calendar::problem_card(scene),
         _ => None,
     }
 }

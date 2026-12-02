@@ -6,8 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use windows::Win32::Foundation::{LocalFree, HLOCAL};
-use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+use crate::secret;
 
 /// The file the keys given are kept in (in the local folder): each provider's, protected, as hex.
 const FILE: &str = "ai-keys.json";
@@ -44,7 +43,7 @@ pub fn key(id: &str, env: &[&'static str]) -> Option<String> {
 
 fn key_in(dir: &Path, id: &str, env: &[&'static str]) -> Option<String> {
     match read(dir).get(id) {
-        Some(given) => unprotect(&hex_bytes(given)?).and_then(|bytes| String::from_utf8(bytes).ok()),
+        Some(given) => secret::unprotect_text(given, ENTROPY),
         None => env.iter().find_map(|name| from_env(name)),
     }
 }
@@ -63,7 +62,7 @@ fn give_in(dir: &Path, id: &str, key: &str) -> std::io::Result<()> {
     let mut keys = read(dir);
     match key.trim() {
         "" => keys.remove(id),
-        key => keys.insert(id.to_string(), hex(&protect(key.as_bytes()).ok_or_else(std::io::Error::last_os_error)?)),
+        key => keys.insert(id.to_string(), secret::protect_text(key, ENTROPY).ok_or_else(std::io::Error::last_os_error)?),
     };
     std::fs::create_dir_all(dir)?;
     super::write_whole(dir, FILE, &serde_json::to_vec_pretty(&keys).unwrap_or_default())
@@ -72,40 +71,6 @@ fn give_in(dir: &Path, id: &str, key: &str) -> std::io::Result<()> {
 /// The keys given, by provider, protected (none where the file is not there or does not read).
 fn read(dir: &Path) -> BTreeMap<String, String> {
     std::fs::read(dir.join(FILE)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
-}
-
-/// `plain` protected for this Windows user (and Glance's entropy).
-fn protect(plain: &[u8]) -> Option<Vec<u8>> {
-    let given = CRYPT_INTEGER_BLOB { cbData: plain.len() as u32, pbData: plain.as_ptr() as *mut u8 };
-    let entropy = CRYPT_INTEGER_BLOB { cbData: ENTROPY.len() as u32, pbData: ENTROPY.as_ptr() as *mut u8 };
-    let mut out = CRYPT_INTEGER_BLOB::default();
-    unsafe { CryptProtectData(&given, windows::core::PCWSTR::null(), Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out) }.ok()?;
-    Some(taken(out))
-}
-
-/// What `protected` was, where it was protected for this Windows user with Glance's entropy.
-fn unprotect(protected: &[u8]) -> Option<Vec<u8>> {
-    let given = CRYPT_INTEGER_BLOB { cbData: protected.len() as u32, pbData: protected.as_ptr() as *mut u8 };
-    let entropy = CRYPT_INTEGER_BLOB { cbData: ENTROPY.len() as u32, pbData: ENTROPY.as_ptr() as *mut u8 };
-    let mut out = CRYPT_INTEGER_BLOB::default();
-    unsafe { CryptUnprotectData(&given, None, Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out) }.ok()?;
-    Some(taken(out))
-}
-
-/// The bytes of `blob` (as DPAPI gives them), its memory let go of.
-fn taken(blob: CRYPT_INTEGER_BLOB) -> Vec<u8> {
-    let bytes = unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize) }.to_vec();
-    unsafe { LocalFree(Some(HLOCAL(blob.pbData.cast()))) };
-    bytes
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn hex_bytes(text: &str) -> Option<Vec<u8>> {
-    text.len().is_multiple_of(2).then_some(())?;
-    (0..text.len()).step_by(2).map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok()).collect()
 }
 
 #[cfg(test)]
@@ -120,7 +85,7 @@ mod tests {
         let made_up = "sk-made-up-0123456789";
         give_in(&dir, "deepseek", &format!(" {made_up} ")).unwrap();
         let file = std::fs::read_to_string(dir.join(FILE)).unwrap();
-        assert!(!file.contains(made_up) && !file.contains(&hex(made_up.as_bytes())));
+        assert!(!file.contains(made_up) && !file.contains(&secret::hex(made_up.as_bytes())));
         assert_eq!(key_in(&dir, "deepseek", &[]).as_deref(), Some(made_up));
         assert_eq!((kept_in(&dir, "deepseek", &[]), kept_in(&dir, "kimi", &[])), (Kept::Given, Kept::None));
         // (A variable only this test sets.)
@@ -133,8 +98,6 @@ mod tests {
         assert_eq!(kept_in(&dir, "deepseek", &[VARIABLE]), Kept::Env(VARIABLE));
         unsafe { std::env::remove_var(VARIABLE) };
         assert_eq!((key_in(&dir, "deepseek", &[]), kept_in(&dir, "deepseek", &[])), (None, Kept::None));
-        // Protected data that is not Glance's reads as none.
-        assert!(unprotect(b"not protected").is_none() && hex_bytes("abc").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

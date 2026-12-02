@@ -5703,7 +5703,7 @@ impl<'a> Panel<'a> {
                         crate::ui::pick::open_form(self.window.hwnd, anchor, placement.panel, self.menu_look(), self.lang, crate::ui::calendar::grid(&self.drawn, self.lang));
                     }
                 }
-                crate::ui::calendar::Act::Problem => {}
+                crate::ui::calendar::Act::Problem => crate::show_calendar_settings(self.on_screen(Hit::Calendar(view::calendar::CalendarHit::Problem))),
             },
             Some(Hit::Ai(source)) => view::ai::toggle(source),
             Some(Hit::Pc(at)) => {

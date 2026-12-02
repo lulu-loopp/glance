@@ -128,7 +128,7 @@ pub fn snapshot() -> Arc<Snapshot> {
 }
 
 /// `calendar` published in the place of the one of its key (or after the others).
-fn publish(calendar: Calendar) {
+pub(super) fn publish(calendar: Calendar) {
     let mut shown = SNAPSHOT.lock().unwrap();
     let now = shown.get_or_insert_with(|| Arc::new(Snapshot::default()));
     let mut next = (**now).clone();
@@ -140,6 +140,21 @@ fn publish(calendar: Calendar) {
     }
     next.generation += 1;
     *now = Arc::new(next);
+}
+
+/// The calendar `key` no longer shown (a subscription taken away).
+pub(super) fn unpublish(key: &str) {
+    let mut shown = SNAPSHOT.lock().unwrap();
+    let Some(now) = shown.as_mut() else { return };
+    let mut next = (**now).clone();
+    next.calendars.retain(|calendar| calendar.key != key);
+    next.generation += 1;
+    *now = Arc::new(next);
+}
+
+/// How the calendar `key` is, as last published.
+pub(super) fn state_of(key: &str) -> Option<State> {
+    snapshot().calendars.iter().find(|calendar| calendar.key == key).map(|calendar| calendar.state.clone())
 }
 
 /// `calendars` shown in place of those there (a test's, or the studio's made-up ones).

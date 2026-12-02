@@ -151,6 +151,8 @@ mod calendar;
 mod lunar;
 mod net;
 mod notes;
+#[cfg(windows)]
+mod secret;
 mod todo;
 mod remind;
 #[cfg(windows)]
@@ -274,6 +276,7 @@ impl App {
             agent::follow(&held);
             search::follow_settings(&held);
             calendar::store::follow_settings(&held);
+            calendar::subscribe::follow_settings(&held);
         }
         // The tray reads the shortcut's setting from here: told once it is in.
         tray::follow_settings();
@@ -441,6 +444,13 @@ pub(crate) fn show_devices(place: Option<windows::Win32::Foundation::RECT>) {
 pub(crate) fn show_ai_key(id: &str, place: Option<windows::Win32::Foundation::RECT>) {
     app().controller.dismiss();
     ui::settings_window::open_at_ai_key(id, place);
+}
+
+/// The settings shown at the calendar's page, poured out of `place`: from the red dot of a calendar not read.
+#[cfg(windows)]
+pub(crate) fn show_calendar_settings(place: Option<windows::Win32::Foundation::RECT>) {
+    app().controller.dismiss();
+    ui::settings_window::open_at_calendar(place);
 }
 
 /// The settings shown at the workbench's page (the station's choices are there), poured out of `place`.
@@ -723,6 +733,9 @@ pub fn run() {
     // The calendars, read and written on a thread of their own (see `calendar::store`), those the user hid not shown.
     calendar::store::follow_settings(&app().settings.lock().unwrap());
     calendar::store::start(|| app().controller.calendar_changed());
+    // The calendars subscribed to, read on a thread of their own (see `calendar::subscribe`).
+    calendar::subscribe::follow_settings(&app().settings.lock().unwrap());
+    calendar::subscribe::start(|| app().controller.calendar_changed());
     // The to-dos told of by Windows' notifications as they come due (see `remind`).
     remind::start();
     // The phone remote, if it is on: running from now, whatever stopped it.

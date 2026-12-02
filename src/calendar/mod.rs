@@ -9,5 +9,6 @@ pub mod local;
 pub mod meeting;
 pub mod rule;
 pub mod store;
+pub mod subscribe;
 pub mod values;
 pub mod zone;

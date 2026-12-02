@@ -1028,6 +1028,9 @@ pub struct Settings {
     /// The calendar a new event goes to, by its key, where the user chose one (none: see `calendar::store::home`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar_home: Option<String>,
+    /// The calendars subscribed to by their addresses, in the order they were added (see `calendar::subscribe`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calendar_subscriptions: Vec<CalendarSubscription>,
     /// Whether what a device nearby sends is told at the screen's edge while the panel is put away (see `ui::peek`): a
     /// device asking to send is asked about there either way.
     pub nearby_notice: bool,
@@ -1263,6 +1266,7 @@ impl Default for Settings {
             event_all_day: false,
             calendars_hidden: Vec::new(),
             calendar_home: None,
+            calendar_subscriptions: Vec::new(),
             nearby_notice: true,
             nearby_folder: None,
             agent_interface: false,
@@ -1325,6 +1329,16 @@ impl Settings {
     pub fn interval(&self) -> Duration {
         Duration::from_millis(self.interval_ms)
     }
+}
+
+/// A calendar subscribed to by its address (see `calendar::subscribe`): what it is known by, its name and colour as it
+/// was added, and the site it is read from (its address, which may hold its key, is kept on this PC alone).
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
+pub struct CalendarSubscription {
+    pub key: String,
+    pub name: String,
+    pub colour: u32,
+    pub site: String,
 }
 
 /// Where Glance keeps its settings: the user's roaming application data,
