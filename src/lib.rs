@@ -149,6 +149,7 @@ mod pcs;
 
 mod calendar;
 mod lunar;
+mod net;
 mod notes;
 mod todo;
 mod remind;

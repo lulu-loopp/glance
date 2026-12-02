@@ -19,12 +19,6 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND};
-use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Security::Cryptography::{
     CertGetCertificateContextProperty, CertGetEnhancedKeyUsage, CertNameToStrW, CERT_CONTEXT, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, CERT_STRING_TYPE, CTL_USAGE,
@@ -53,7 +47,7 @@ const SOURCES: [&str; 2] = [
     "https://gitee.com/api/v5/repos/lulu-loopp/glance/releases/latest",
 ];
 /// Glance's own site, where Glance asks for the latest release and sends its reports. A debug build may be pointed
-/// at another (`GLANCE_SITE`, a copy of the site run on this PC, see `on_this_pc`) to be tried against: a release
+/// at another (`GLANCE_SITE`, a copy of the site run on this PC, which `net` reaches over plain HTTP in a debug build) to be tried against: a release
 /// build has no such switch.
 pub(crate) fn own_site() -> String {
     #[cfg(debug_assertions)]
@@ -90,15 +84,6 @@ const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRIES: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(5 * 60), Duration::from_secs(60 * 60)];
 /// How long the second site is waited for once the first has answered.
 const STRAGGLER: Duration = Duration::from_secs(3);
-/// How long a request waits to find, reach, and hear from a site: a site
-/// out of reach is given up in seconds, not the minute and more Windows
-/// waits by itself. Downloading the installer reads on as long as data
-/// comes.
-const RESOLVE_MS: i32 = 10_000;
-const CONNECT_MS: i32 = 10_000;
-const ANSWER_MS: i32 = 15_000;
-/// The slowest line that what is sent is waited for on (bytes a millisecond: a quarter of a megabit a second).
-const SLOWEST: usize = 32;
 /// More than any installer of Glance's: an answer this large is not one.
 const MOST: usize = 64 << 20;
 
@@ -732,17 +717,6 @@ fn preview_order(a: &[&str], b: &[&str]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-/// A WinHTTP handle, closed when dropped.
-struct Handle(*mut core::ffi::c_void);
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            let _ = unsafe { WinHttpCloseHandle(self.0) };
-        }
-    }
-}
-
 /// The body of an HTTPS GET of `url`, if it answered 200 (redirects
 /// followed, never from HTTPS to HTTP).
 pub(crate) fn get(url: &str) -> Option<Vec<u8>> {
@@ -806,85 +780,18 @@ fn asked_as(url: &str, sent: Option<&[u8]>, accept: &str, referer: Option<&str>)
 /// What `url` answered to a request with the header lines `headers` (each ending in CRLF), `sent` POSTed or else a GET,
 /// redirects followed (never from HTTPS to HTTP) where `follow`.
 fn answered(url: &str, sent: Option<&[u8]>, headers: &str, follow: bool) -> Option<(u32, Vec<u8>)> {
-    // Over HTTPS, or (a debug build only) over plain HTTP to a site run on this PC (see `own_site`).
-    let (secure, rest) = match url.strip_prefix("https://") {
-        Some(rest) => (true, rest),
-        None => (false, on_this_pc(url)?),
+    let pairs: Vec<(&str, &str)> = headers.split("
+").filter_map(|line| line.split_once(':')).map(|(name, value)| (name.trim(), value.trim())).collect();
+    let request = crate::net::Request {
+        method: if sent.is_some() { "POST" } else { "GET" },
+        url,
+        headers: &pairs,
+        body: sent,
+        most: MOST,
+        redirects: if follow { crate::net::Redirects::Follow } else { crate::net::Redirects::Never },
     };
-    let (host, path) = rest.split_at(rest.find('/')?);
-    let (host, port) = match host.rsplit_once(':') {
-        Some((name, port)) if !secure => (name, port.parse().ok()?),
-        _ => (host, INTERNET_DEFAULT_HTTPS_PORT),
-    };
-    let agent = HSTRING::from(format!("Glance/{}", env!("CARGO_PKG_VERSION")));
-    unsafe {
-        let session = Handle(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
-        if session.0.is_null() {
-            return None;
-        }
-        let protocols = (WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3).to_ne_bytes();
-        // Older systems know no TLS 1.3: then 1.2 alone.
-        if WinHttpSetOption(Some(session.0), WINHTTP_OPTION_SECURE_PROTOCOLS, Some(&protocols)).is_err() {
-            let _ = WinHttpSetOption(Some(session.0), WINHTTP_OPTION_SECURE_PROTOCOLS, Some(&WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2.to_ne_bytes()));
-        }
-        // (Longer for the sending by what is sent, were the line that slow.)
-        let _ = WinHttpSetTimeouts(session.0, RESOLVE_MS, CONNECT_MS, ANSWER_MS + (sent.map_or(0, <[u8]>::len) / SLOWEST) as i32, ANSWER_MS);
-        let connection = Handle(WinHttpConnect(session.0, &HSTRING::from(host), port, 0));
-        if connection.0.is_null() {
-            return None;
-        }
-        let method = if sent.is_some() { w!("POST") } else { w!("GET") };
-        let flags = if secure { WINHTTP_FLAG_SECURE } else { Default::default() };
-        let request = Handle(WinHttpOpenRequest(connection.0, method, &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags));
-        if request.0.is_null() {
-            return None;
-        }
-        if !follow {
-            WinHttpSetOption(Some(request.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes())).ok()?;
-        }
-        let headers: Vec<u16> = headers.encode_utf16().collect();
-        match sent {
-            None => WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0).ok()?,
-            Some(body) => WinHttpSendRequest(request.0, Some(&headers), Some(body.as_ptr().cast()), body.len() as u32, body.len() as u32, 0).ok()?,
-        }
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).ok()?;
-        let mut status = 0u32;
-        let mut size = size_of::<u32>() as u32;
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&mut status as *mut u32).cast()),
-            &mut size,
-            std::ptr::null_mut(),
-        )
-        .ok()?;
-        let mut body = Vec::new();
-        let mut chunk = vec![0u8; 64 << 10];
-        loop {
-            let mut read = 0u32;
-            WinHttpReadData(request.0, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut read).ok()?;
-            if read == 0 {
-                return Some((status, body));
-            }
-            body.extend_from_slice(&chunk[..read as usize]);
-            if body.len() > MOST {
-                return None;
-            }
-        }
-    }
-}
-
-/// What follows `http://` in `url`, where it is a site run on this PC (its address and port), for a debug build to
-/// be tried against (see `own_site`). A release build asks nothing but over HTTPS.
-#[cfg(debug_assertions)]
-fn on_this_pc(url: &str) -> Option<&str> {
-    url.strip_prefix("http://").filter(|rest| rest.starts_with("127.0.0.1:") || rest.starts_with("localhost:"))
-}
-
-#[cfg(not(debug_assertions))]
-fn on_this_pc(_url: &str) -> Option<&str> {
-    None
+    let answer = crate::net::call(&request).ok()?;
+    Some((answer.status, answer.body))
 }
 
 /// A file's Authenticode signature, verified (the whole chain, revocation
