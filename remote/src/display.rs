@@ -408,6 +408,57 @@ impl Feature for Panel {
     }
 }
 
+/// Which of `held` (monitors put out one by one) is the monitor at `index` of those Windows has now (`there`: each
+/// one's place and name): the one put out at that place with that name, else one of that name put out at a place
+/// where Windows now has no monitor of that name (the monitors before it moved up, one having gone).
+fn held_by(held: &[Darkened], there: &[(usize, String)], index: usize) -> Option<usize> {
+    let name = &there.iter().find(|(at, _)| *at == index)?.1;
+    held.iter()
+        .position(|one| one.index == index && one.name == *name)
+        .or_else(|| held.iter().position(|one| one.name == *name && !there.iter().any(|(at, other)| *at == one.index && other == name)))
+}
+
+/// Each monitor Windows has now: its place among them and its name (see `each_monitor`).
+fn there() -> Vec<(usize, String)> {
+    let mut there = Vec::new();
+    each_monitor(|index, name, _, _, _| there.push((index, name)));
+    there
+}
+
+/// How long a monitor turned off by itself is watched for going from Windows (see `watch_going`), and how often.
+const GOING_WITHIN: Duration = Duration::from_secs(20);
+const GOING_ASKED_EVERY: Duration = Duration::from_millis(500);
+
+/// Watches, on a thread of its own, whether the monitor called `name`, just turned off by itself, goes from Windows:
+/// one on DisplayPort may let go of its link in standby, and then has no signal and nothing over DDC/CI to wake it by
+/// (only another computer's signal on another of its inputs did). Gone, it is noted as one that goes, to be covered
+/// in black from then on (see `turned_off_so`).
+fn watch_going(name: String) {
+    let count = |there: Vec<(usize, String)>, name: &str| there.iter().filter(|(_, one)| one == name).count();
+    let before = count(there(), &name);
+    std::thread::spawn(move || {
+        let since = Instant::now();
+        while since.elapsed() < GOING_WITHIN {
+            std::thread::sleep(GOING_ASKED_EVERY);
+            if count(there(), &name) < before {
+                crate::journal::note(format!("monitor {name}: went from Windows once it turned off: covered in black from now on"));
+                let _ = crate::config::Config::change(|config| {
+                    if !config.gone_when_off.contains(&name) {
+                        config.gone_when_off.push(name.clone());
+                    }
+                });
+                return;
+            }
+        }
+    });
+}
+
+/// Whether a monitor called `name` is turned off by itself to be put out (one that says how it is powered), not
+/// covered in black: not where it went from Windows before once it was (`gone`, see `Config::gone_when_off`).
+fn turned_off_so(says_power: bool, name: &str, gone: &[String]) -> bool {
+    says_power && !gone.iter().any(|one| one == name)
+}
+
 /// Why a monitor is not as it was asked to be.
 const NO_SUCH: &str = "there is no such monitor";
 const NOT_ON: &str = "the monitor did not come on";
@@ -504,12 +555,16 @@ fn uncover(covering: Covering) {
 /// (whether it is to be covered comes with what was done to it).
 fn put_out(index: usize, name: String, built_in: bool, monitor: HANDLE) -> Darkened {
     // Told to turn off, it is off once it no longer says it is on (one that says nothing of its power is not told).
+    // (One that went from Windows before once it turned off is covered: see `watch_going`.)
     let mut off = false;
-    if ask(monitor, POWER_MODE).is_some() && unsafe { SetVCPFeature(monitor, POWER_MODE, POWER_OFF) } != 0 {
+    if turned_off_so(ask(monitor, POWER_MODE).is_some(), &name, &crate::config::Config::load().gone_when_off) && unsafe { SetVCPFeature(monitor, POWER_MODE, POWER_OFF) } != 0 {
         let told = Instant::now();
         while !off && told.elapsed() < TURNING_OFF {
             std::thread::sleep(ASKED_EVERY);
             off = ask(monitor, POWER_MODE) != Some(POWER_ON);
+        }
+        if off {
+            watch_going(name.clone());
         }
     }
     // Covered, it is told to be dim where how bright it was is known (so it can be put back): put back so whether
@@ -542,11 +597,12 @@ pub fn darken() {
         out(crate::actions::tick());
         return;
     }
-    let singly: Vec<usize> = SINGLY.lock().unwrap().iter().map(|(one, _)| one.index).collect();
+    let singly: Vec<Darkened> = SINGLY.lock().unwrap().iter().map(|(one, _)| one.clone()).collect();
+    let there = there();
     let mut monitors = Vec::new();
     let mut covered = Vec::new();
     each_monitor(|index, name, place, built_in, monitor| {
-        if singly.contains(&index) {
+        if held_by(&singly, &there, index).is_some() {
             return;
         }
         let done = put_out(index, name, built_in, monitor);
@@ -835,19 +891,37 @@ fn set_panel_brightness(percent: u8) -> bool {
 /// Every monitor that is connected, as it answered within `KNOWN_FOR`.
 pub fn monitors() -> Vec<Monitor> {
     // (Those put out one by one first: `turn` holds them while it changes what is known.)
-    let singly: Vec<usize> = SINGLY.lock().unwrap().iter().map(|(one, _)| one.index).collect();
+    let mut singly = SINGLY.lock().unwrap();
     let mut known = KNOWN.lock().unwrap();
     if let Some((_, monitors)) = known.as_ref().filter(|(at, _)| at.elapsed() < KNOWN_FOR) {
         return monitors.clone();
     }
+    let held: Vec<Darkened> = singly.iter().map(|(one, _)| one.clone()).collect();
+    let there = there();
     let mut found = Vec::new();
+    let mut lit = Vec::new();
     each_monitor(|index, name, place, built_in, monitor| {
         // A laptop's own screen says how bright it is through Windows, not over DDC/CI.
         let bright = brightness(monitor).or_else(|| built_in.then(panel_brightness).flatten());
+        let mode = ask(monitor, POWER_MODE);
+        // One turned off by itself that says it is on was turned on by other means (its own button, a cable put back):
+        // held no longer.
+        let held = held_by(&held, &there, index).filter(|&at| {
+            let by_hand = held[at].off && mode == Some(POWER_ON);
+            if by_hand {
+                lit.push(at);
+            }
+            !by_hand
+        });
         // On, unless this helper has put it out by itself or it says it is off (one that says nothing of its power is on).
-        let on = !singly.contains(&index) && ask(monitor, POWER_MODE).is_none_or(|mode| mode == POWER_ON);
+        let on = held.is_none() && mode.is_none_or(|mode| mode == POWER_ON);
         found.push(Monitor { name, place, on: Some(on), brightness: bright })
     });
+    lit.sort_unstable();
+    for at in lit.into_iter().rev() {
+        let (one, _) = singly.remove(at);
+        crate::journal::note(format!("monitor {} {}: on again by other means than this helper's", one.index, one.name));
+    }
     *known = Some((Instant::now(), found.clone()));
     found
 }
@@ -885,7 +959,7 @@ pub fn dim(index: usize, percent: u8) -> std::result::Result<(), &'static str> {
 /// One that does not come on is held as off still.
 pub fn turn(index: usize, on: bool) -> std::result::Result<(), &'static str> {
     let mut singly = SINGLY.lock().unwrap();
-    let held = singly.iter().position(|(one, _)| one.index == index);
+    let held = held_by(&singly.iter().map(|(one, _)| one.clone()).collect::<Vec<_>>(), &there(), index);
     let done = match (on, held) {
         (false, Some(_)) => Ok(()),
         (false, None) => match with_monitor(index, |name, place, built_in, monitor| (put_out(index, name, built_in, monitor), place)) {
@@ -1082,6 +1156,35 @@ mod tests {
     }
 
     /// A monitor whose brightness is held by a mode of its own takes the telling and stays as bright.
+    fn dark(index: usize, name: &str) -> Darkened {
+        Darkened { index, name: name.into(), off: true, brightness: None }
+    }
+
+    /// A monitor put out by itself is known by its name where the others moved up (one before it went from Windows):
+    /// another now at its place is not taken for it (said to be off, told to turn on). Of two alike, the one at its
+    /// place is.
+    #[test]
+    fn a_monitor_held_dark_is_known_by_its_name_not_its_place() {
+        let held = [dark(1, "LG")];
+        let there = |names: &[&str]| names.iter().enumerate().map(|(at, name)| (at, name.to_string())).collect::<Vec<_>>();
+        assert_eq!(held_by(&held, &there(&["Dell", "LG"]), 1), Some(0));
+        assert_eq!(held_by(&held, &there(&["LG"]), 0), Some(0));
+        assert_eq!(held_by(&held, &there(&["Dell"]), 1), None);
+        assert_eq!(held_by(&held, &there(&["Dell", "MI"]), 1), None);
+        assert_eq!(held_by(&held, &there(&["LG", "LG"]), 0), None);
+        assert_eq!(held_by(&held, &there(&["LG", "LG"]), 1), Some(0));
+    }
+
+    /// A monitor that went from Windows once it turned off by itself (one on DisplayPort that lets go of the link in
+    /// standby: no signal, nothing over DDC/CI to wake it by) is covered from then on. Others are turned off as ever.
+    #[test]
+    fn a_monitor_that_went_once_turned_off_is_covered_from_then_on() {
+        let gone = ["雷鸟 U8".to_string()];
+        assert!(!turned_off_so(true, "雷鸟 U8", &gone));
+        assert!(turned_off_so(true, "DELL S2725QS", &gone));
+        assert!(!turned_off_so(false, "DELL S2725QS", &gone));
+    }
+
     #[test]
     fn brightness_a_monitor_keeps_is_not_taken() {
         let mut monitor = Made { lets_go: usize::MAX, ..Made::standing(80) };
