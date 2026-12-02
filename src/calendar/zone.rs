@@ -129,6 +129,46 @@ pub fn defined(component: &Component) -> Option<(String, Changes)> {
     Some((name, Changes::ordered(before, list)))
 }
 
+/// A VTIMEZONE named `name` telling `changes` from `from` up to `to`: an observance for each kind of change (from one
+/// offset to another), first at its first change, then at each of its others (RDATE), as any calendar reads them.
+/// Each is DAYLIGHT where it turns the clock forward, STANDARD where back (a name only: the offsets tell the times).
+pub fn vtimezone(name: &str, changes: &Changes, from: Utc, to: Utc) -> Component {
+    use super::ics::Property;
+    let property = |name: &str, value: String| Property { name: name.to_string(), parameters: Vec::new(), value };
+    let offset_text = |offset: i64| {
+        let sign = if offset < 0 { '-' } else { '+' };
+        let offset = offset.abs();
+        if offset % 60 == 0 {
+            format!("{sign}{:02}{:02}", offset / 3600, offset / 60 % 60)
+        } else {
+            format!("{sign}{:02}{:02}{:02}", offset / 3600, offset / 60 % 60, offset % 60)
+        }
+    };
+    let wall_text = |wall: Wall| values::written("DTSTART", &Moment::Floating(wall)).value;
+    // The offset at `from`, held from then (the first observance), and each kind of change after it.
+    let at_from = changes.offset(from);
+    let mut kinds: Vec<((i64, i64), Vec<Wall>)> = Vec::new();
+    let mut was = at_from;
+    for &(at, offset) in changes.list.iter().filter(|&&(at, _)| at > from && at < to) {
+        let wall = at + was;
+        match kinds.iter_mut().find(|(kind, _)| *kind == (was, offset)) {
+            Some((_, walls)) => walls.push(wall),
+            None => kinds.push(((was, offset), vec![wall])),
+        }
+        was = offset;
+    }
+    let observance = |kind: &str, before: i64, after: i64, walls: &[Wall]| {
+        let mut properties = vec![property("DTSTART", wall_text(walls[0])), property("TZOFFSETFROM", offset_text(before)), property("TZOFFSETTO", offset_text(after))];
+        properties.extend(walls[1..].iter().map(|&wall| property("RDATE", wall_text(wall))));
+        Component { name: kind.to_string(), properties, components: Vec::new() }
+    };
+    let mut components = vec![observance("STANDARD", at_from, at_from, &[from + at_from])];
+    for ((before, after), walls) in &kinds {
+        components.push(observance(if after > before { "DAYLIGHT" } else { "STANDARD" }, *before, *after, walls));
+    }
+    Component { name: "VTIMEZONE".to_string(), properties: vec![property("TZID", name.to_string())], components }
+}
+
 /// A UTC-OFFSET (`+0800`, `-0530`, `+013045`): seconds east of UTC.
 pub fn offset(value: &str) -> Option<i64> {
     let value = value.trim();
@@ -200,7 +240,7 @@ pub mod windows_zones {
 
     use windows::core::PCSTR;
     use windows::Win32::Globalization::{
-        ucal_close, ucal_get, ucal_getCanonicalTimeZoneID, ucal_getTimeZoneIDForWindowsID, ucal_getTimeZoneTransitionDate, ucal_open, ucal_setMillis, UErrorCode, UCAL_DST_OFFSET, UCAL_GREGORIAN, UCAL_TZ_TRANSITION_NEXT, UCAL_ZONE_OFFSET,
+        ucal_close, ucal_get, ucal_getCanonicalTimeZoneID, ucal_getDefaultTimeZone, ucal_getTimeZoneIDForWindowsID, ucal_getTimeZoneTransitionDate, ucal_open, ucal_setMillis, UErrorCode, UCAL_DST_OFFSET, UCAL_GREGORIAN, UCAL_TZ_TRANSITION_NEXT, UCAL_ZONE_OFFSET,
     };
     use windows::Win32::System::Time::{GetDynamicTimeZoneInformation, GetTimeZoneInformationForYear, DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_INFORMATION};
 
@@ -272,6 +312,26 @@ pub mod windows_zones {
         })();
         unsafe { ucal_close(calendar) };
         told
+    }
+
+    /// The name of this PC's zone: its IANA name (ICU's, where this Windows has it), else Windows' own.
+    pub fn this_pc_name() -> String {
+        if Optional::Icu.present() {
+            let mut id = [0u16; 128];
+            let mut status = UErrorCode::default();
+            let length = unsafe { ucal_getDefaultTimeZone(id.as_mut_ptr(), id.len() as i32, &mut status) };
+            if !failed(status) && length > 0 {
+                let name = String::from_utf16_lossy(&id[..length as usize]);
+                // ("Etc/Unknown" where ICU could not tell it.)
+                if name != "Etc/Unknown" {
+                    return name;
+                }
+            }
+        }
+        let mut dynamic = DYNAMIC_TIME_ZONE_INFORMATION::default();
+        unsafe { GetDynamicTimeZoneInformation(&mut dynamic) };
+        let key = &dynamic.TimeZoneKeyName;
+        String::from_utf16_lossy(&key[..key.iter().position(|&c| c == 0).unwrap_or(key.len())])
     }
 
     /// This PC's zone as Windows keeps it, year by year (as it changed over the years where Windows knows it did).
@@ -359,6 +419,22 @@ mod tests {
         assert_eq!(offset("-0530"), Some(-(5 * 3600 + 30 * 60)));
         assert_eq!(offset("+013045"), Some(3600 + 30 * 60 + 45));
         assert_eq!(offset("0800"), None);
+    }
+
+    #[test]
+    fn a_zone_written_reads_back_the_same() {
+        let zone = new_york();
+        let (from, to) = (wall(2020, 1, 1, 0, 0), wall(2030, 1, 1, 0, 0));
+        let text = ics::written(&[vtimezone("America/New_York", &zone, from, to)]);
+        let (name, again) = defined(&ics::read(text.as_bytes()).unwrap()[0]).unwrap();
+        assert_eq!(name, "America/New_York");
+        let mut at = from;
+        while at < to {
+            assert_eq!(again.offset(at), zone.offset(at), "{at}");
+            at += 3 * 3600;
+        }
+        // Two kinds of change and the first observance: three, the rest as RDATEs.
+        assert_eq!(ics::read(text.as_bytes()).unwrap()[0].components.len(), 3);
     }
 
     #[test]

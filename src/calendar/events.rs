@@ -260,7 +260,7 @@ fn wall_of_slot(slot: Slot, clock: &Clock) -> Wall {
 }
 
 /// The slot `moment` (a RECURRENCE-ID, an EXDATE) names, told by its own clock.
-fn slot_of(moment: &Moment, zones: &Zones) -> Option<Slot> {
+pub fn slot_of(moment: &Moment, zones: &Zones) -> Option<Slot> {
     Some(match moment {
         Moment::Date(day) => Slot::Day(*day),
         Moment::Floating(wall) => Slot::Floating(*wall),

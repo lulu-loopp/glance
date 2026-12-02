@@ -1,0 +1,348 @@
+//! The calendar of this PC's own: an iCalendar file in Glance's settings folder, readable by any calendar app. Kept
+//! whole: what Glance does not change of it (properties and components it does not know, events it is not changing) is
+//! written back as it was read. Written as notes are (see `notes::store`): one changed outside since it was read is
+//! never written over, what was written here kept beside it as a conflict's copy; one that is not iCalendar is never
+//! written over at all.
+
+use std::path::PathBuf;
+
+use super::events::{self, Zones};
+use super::ics::{self, Component, Property};
+use super::values::{self, Moment};
+use super::zone;
+use crate::notes::store::{Folder, Stamp, Written};
+
+/// Its file's name in the folder.
+pub const FILE: &str = "calendar.ics";
+
+/// What keeps it from being written.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Problem {
+    /// Its file is there and is not iCalendar (what is wrong with it): left as it is.
+    Unreadable(ics::Wrong),
+    /// It could not be written (the system's error).
+    Unwritten(String),
+}
+
+pub struct Local {
+    folder: Folder,
+    /// Its calendar (the file's first VCALENDAR), and any other component the file holds after it, kept as read.
+    calendar: Component,
+    rest: Vec<Component>,
+    /// Its file as last read or written here (none: not there).
+    stamp: Option<Stamp>,
+    pub problem: Option<Problem>,
+}
+
+/// An empty calendar, as Glance writes one.
+pub fn empty() -> Component {
+    Component {
+        name: "VCALENDAR".into(),
+        properties: vec![property("VERSION", "2.0"), property("PRODID", "-//Glance//Calendar//EN"), property("CALSCALE", "GREGORIAN")],
+        components: Vec::new(),
+    }
+}
+
+/// A property with no parameters.
+pub fn property(name: &str, value: &str) -> Property {
+    Property { name: name.into(), parameters: Vec::new(), value: value.into() }
+}
+
+impl Local {
+    /// The calendar in `folder` (its file read, if there).
+    pub fn open(folder: Folder) -> Local {
+        let mut local = Local { folder, calendar: empty(), rest: Vec::new(), stamp: None, problem: None };
+        local.read();
+        local
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.folder.path.join(FILE)
+    }
+
+    pub fn calendar(&self) -> &Component {
+        &self.calendar
+    }
+
+    /// Its file read again where it changed outside since last read or written here (whether it did).
+    pub fn refresh(&mut self) -> bool {
+        let now = self.folder.read(FILE).map(|(_, stamp)| stamp);
+        let same = match (&now, &self.stamp) {
+            (Some(now), Some(was)) => now.same(was),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        self.read();
+        true
+    }
+
+    fn read(&mut self) {
+        self.problem = None;
+        let Some((text, stamp)) = self.folder.read(FILE) else {
+            self.calendar = empty();
+            self.rest.clear();
+            self.stamp = None;
+            return;
+        };
+        self.stamp = Some(stamp);
+        match ics::read(text.as_bytes()) {
+            Ok(mut components) => {
+                let at = components.iter().position(|c| c.name == "VCALENDAR");
+                self.calendar = at.map_or_else(empty, |at| components.remove(at));
+                self.rest = components;
+            }
+            Err(wrong) => {
+                self.calendar = empty();
+                self.rest.clear();
+                self.problem = Some(Problem::Unreadable(wrong));
+            }
+        }
+    }
+
+    /// `edit` made to the calendar and written (see the module): what became of it. Not written where its file is not
+    /// iCalendar. Where its file had changed outside, the calendar is as the file is now, and what was written here is
+    /// in the conflict's copy named.
+    pub fn change(&mut self, edit: impl FnOnce(&mut Component)) -> Result<Written, Problem> {
+        if let Some(Problem::Unreadable(wrong)) = &self.problem {
+            return Err(Problem::Unreadable(wrong.clone()));
+        }
+        let mut calendar = self.calendar.clone();
+        edit(&mut calendar);
+        let mut all = vec![calendar.clone()];
+        all.extend(self.rest.iter().cloned());
+        match self.folder.write(FILE, &ics::written(&all), self.stamp) {
+            Ok(Written::Done(stamp)) => {
+                self.calendar = calendar;
+                self.stamp = Some(stamp);
+                self.problem = None;
+                Ok(Written::Done(stamp))
+            }
+            Ok(apart) => {
+                self.read();
+                Ok(apart)
+            }
+            Err(error) => {
+                let problem = Problem::Unwritten(error.to_string());
+                self.problem = Some(problem.clone());
+                Err(problem)
+            }
+        }
+    }
+}
+
+/// Whether `event` is the one of `uid` at `recurrence` (its RECURRENCE-ID's slot: none, the series itself).
+fn is(event: &Component, uid: &str, recurrence: Option<events::Slot>, zones: &Zones) -> bool {
+    event.name == "VEVENT"
+        && event.property("UID").is_some_and(|p| p.value.trim() == uid)
+        && event.property("RECURRENCE-ID").and_then(values::moment).and_then(|m| events::slot_of(&m, zones)) == recurrence
+}
+
+/// `event` put in `calendar`: in the place of the one of its UID and RECURRENCE-ID, else after the others. Where its
+/// times are in a zone the calendar does not define, that zone (this PC's: the only one Glance writes in) is defined
+/// in it too.
+pub fn put(calendar: &mut Component, event: Component) {
+    let zones = Zones::of(calendar);
+    let uid = event.property("UID").map(|p| p.value.trim().to_string()).unwrap_or_default();
+    let recurrence = event.property("RECURRENCE-ID").and_then(values::moment).and_then(|m| events::slot_of(&m, &zones));
+    for name in ["DTSTART", "DTEND", "RECURRENCE-ID"] {
+        if let Some(Moment::Zoned(_, zone_name)) = event.property(name).and_then(values::moment) {
+            define(calendar, &zone_name);
+        }
+    }
+    match calendar.components.iter().position(|c| is(c, &uid, recurrence, &zones)) {
+        Some(at) => calendar.components[at] = event,
+        None => calendar.components.push(event),
+    }
+}
+
+/// This PC's zone, named `name`, defined in `calendar` where it is not (from 1970 to 2100: years enough for any event
+/// written here).
+#[cfg(windows)]
+fn define(calendar: &mut Component, name: &str) {
+    let defined = calendar.components.iter().any(|c| c.name == "VTIMEZONE" && c.property("TZID").is_some_and(|p| p.value.trim() == name));
+    if defined || name != zone::windows_zones::this_pc_name() {
+        return;
+    }
+    let (from, to) = (values::wall(crate::todo::Day { year: 1970, month: 1, day: 1 }, 0), values::wall(crate::todo::Day { year: 2100, month: 1, day: 1 }, 0));
+    let at = calendar.components.iter().position(|c| c.name == "VEVENT").unwrap_or(calendar.components.len());
+    calendar.components.insert(at, zone::vtimezone(name, &zone::windows_zones::this_pc(), from, to));
+}
+
+#[cfg(not(windows))]
+fn define(_: &mut Component, _: &str) {}
+
+/// The event `uid` taken out of `calendar`, every time it comes.
+pub fn remove(calendar: &mut Component, uid: &str) {
+    calendar.components.retain(|c| !(c.name == "VEVENT" && c.property("UID").is_some_and(|p| p.value.trim() == uid)));
+}
+
+/// The time of the event `uid` that its rules had come at `slot` (as its DTSTART is written) taken out: an EXDATE on
+/// the series, and its exception, if it has one, taken away.
+pub fn exclude(calendar: &mut Component, uid: &str, slot: &Moment) {
+    let zones = Zones::of(calendar);
+    let Some(at) = events::slot_of(slot, &zones) else { return };
+    calendar.components.retain(|c| !is(c, uid, Some(at), &zones));
+    if let Some(master) = calendar.components.iter_mut().find(|c| is(c, uid, None, &zones)) {
+        master.properties.push(values::written("EXDATE", slot));
+    }
+}
+
+/// The event `uid` ended before the time its rules had come at `slot` (as its DTSTART is written): its rules end
+/// there (UNTIL in place of any COUNT or UNTIL), its exceptions from then on taken away. Where that is its first time,
+/// the whole event is taken away. Whether it was.
+pub fn end_before(calendar: &mut Component, uid: &str, slot: &Moment) -> bool {
+    let zones = Zones::of(calendar);
+    let Some(at) = events::slot_of(slot, &zones) else { return false };
+    let Some(master) = calendar.components.iter().find(|c| is(c, uid, None, &zones)) else { return false };
+    let Some(start) = master.property("DTSTART").and_then(values::moment).and_then(|m| events::slot_of(&m, &zones)) else { return false };
+    if at <= start {
+        remove(calendar, uid);
+        return true;
+    }
+    // UNTIL a second (a day, of an event of days) before it, of the kind DTSTART is (a zone's time in UTC).
+    let until = match slot {
+        Moment::Date(day) => Moment::Date(day.plus(-1)),
+        Moment::Floating(wall) => Moment::Floating(wall - 1),
+        Moment::Utc(wall) => Moment::Utc(wall - 1),
+        Moment::Zoned(..) => match at {
+            events::Slot::Instant(utc) => Moment::Utc(utc - 1),
+            _ => return false,
+        },
+    };
+    let until = values::written("UNTIL", &until).value;
+    calendar.components.retain(|c| {
+        !(c.name == "VEVENT"
+            && c.property("UID").is_some_and(|p| p.value.trim() == uid)
+            && c.property("RECURRENCE-ID").and_then(values::moment).and_then(|m| events::slot_of(&m, &zones)).is_some_and(|s| s >= at))
+    });
+    let Some(master) = calendar.components.iter_mut().find(|c| is(c, uid, None, &zones)) else { return false };
+    for rule in master.properties.iter_mut().filter(|p| p.name == "RRULE") {
+        let mut parts: Vec<String> = rule.value.split(';').filter(|part| !part.to_ascii_uppercase().starts_with("COUNT=") && !part.to_ascii_uppercase().starts_with("UNTIL=")).map(str::to_string).collect();
+        parts.push(format!("UNTIL={until}"));
+        rule.value = parts.join(";");
+    }
+    // Dates added past the end, no more.
+    master.properties.retain(|p| {
+        p.name != "RDATE" || values::moments(p).iter().all(|m| events::slot_of(m, &zones).is_none_or(|s| s < at))
+    });
+    true
+}
+
+/// `event`'s property `name` set to `property` alone (none: taken away).
+pub fn set(event: &mut Component, name: &str, property: Option<Property>) {
+    match event.properties.iter().position(|p| p.name == name) {
+        Some(at) => {
+            event.properties.retain(|p| p.name != name);
+            if let Some(property) = property {
+                event.properties.insert(at.min(event.properties.len()), property);
+            }
+        }
+        None => event.properties.extend(property),
+    }
+}
+
+/// A new event's UID: unique, from the time and a random number.
+pub fn new_uid() -> String {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut bytes = [0u8; 12];
+    unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok().expect("the system's random numbers");
+    let random: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{random}@glance", now_text())
+}
+
+/// Now, as DTSTAMP and LAST-MODIFIED are written (UTC).
+pub fn now_text() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    values::written("DTSTAMP", &Moment::Utc(now)).value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::todo::Day;
+
+    fn folder(name: &str) -> Folder {
+        let path = std::env::temp_dir().join(format!("glance-calendar-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        Folder { path, apart: " (conflicted copy)" }
+    }
+
+    fn event(uid: &str, start: Moment, rule: Option<&str>) -> Component {
+        let mut properties = vec![property("UID", uid), property("DTSTAMP", "20261201T000000Z"), values::written("DTSTART", &start), property("SUMMARY", "Test")];
+        properties.extend(rule.map(|rule| property("RRULE", rule)));
+        Component { name: "VEVENT".into(), properties, components: Vec::new() }
+    }
+
+    fn at(y: i32, m: u32, d: u32, h: i64) -> i64 {
+        values::wall(Day::of(y, m, d).unwrap(), h * 3600)
+    }
+
+    #[test]
+    fn what_glance_does_not_know_is_written_back_as_read() {
+        let folder = folder("keep");
+        std::fs::create_dir_all(&folder.path).unwrap();
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Other//EN\r\nX-WR-CALNAME:Mine\r\nBEGIN:VTODO\r\nUID:t\r\nSUMMARY:kept\r\nEND:VTODO\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261201T010000Z\r\nX-OTHER;P=\"a:b\":kept too\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        std::fs::write(folder.path.join(FILE), text).unwrap();
+        let mut local = Local::open(folder);
+        let written = local.change(|calendar| put(calendar, event("b", Moment::Utc(at(2026, 12, 2, 1)), None))).unwrap();
+        assert!(matches!(written, Written::Done(_)));
+        let now = std::fs::read_to_string(local.path()).unwrap();
+        assert!(now.starts_with("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Other//EN\r\nX-WR-CALNAME:Mine\r\nBEGIN:VTODO\r\nUID:t\r\nSUMMARY:kept\r\nEND:VTODO\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261201T010000Z\r\nX-OTHER;P=\"a:b\":kept too\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:b\r\n"), "{now}");
+    }
+
+    #[test]
+    fn a_file_changed_outside_is_not_written_over() {
+        let folder = folder("outside");
+        let mut local = Local::open(folder);
+        local.change(|calendar| put(calendar, event("a", Moment::Utc(at(2026, 12, 1, 1)), None))).unwrap();
+        let outside = std::fs::read_to_string(local.path()).unwrap().replace("SUMMARY:Test", "SUMMARY:Changed outside");
+        std::fs::write(local.path(), &outside).unwrap();
+        let written = local.change(|calendar| put(calendar, event("b", Moment::Utc(at(2026, 12, 2, 1)), None))).unwrap();
+        let Written::Apart(name, _) = written else { panic!("kept apart") };
+        assert_eq!(name, "calendar (conflicted copy).ics");
+        assert_eq!(std::fs::read_to_string(local.path()).unwrap(), outside);
+        // The calendar is as the file is now.
+        assert_eq!(local.calendar().components[0].text("SUMMARY").unwrap(), "Changed outside");
+    }
+
+    #[test]
+    fn a_file_that_is_not_icalendar_is_never_written() {
+        let folder = folder("unreadable");
+        std::fs::create_dir_all(&folder.path).unwrap();
+        std::fs::write(folder.path.join(FILE), "not a calendar\r\n").unwrap();
+        let mut local = Local::open(folder);
+        assert!(matches!(local.problem, Some(Problem::Unreadable(_))));
+        assert!(local.change(|calendar| put(calendar, event("a", Moment::Utc(0), None))).is_err());
+        assert_eq!(std::fs::read_to_string(local.path()).unwrap(), "not a calendar\r\n");
+    }
+
+    #[test]
+    fn a_time_taken_out_and_a_series_ended() {
+        let mut calendar = empty();
+        put(&mut calendar, event("s", Moment::Utc(at(2026, 12, 1, 1)), Some("FREQ=DAILY;COUNT=10")));
+        let mut moved = event("s", Moment::Utc(at(2026, 12, 6, 5)), None);
+        moved.properties.push(values::written("RECURRENCE-ID", &Moment::Utc(at(2026, 12, 6, 1))));
+        put(&mut calendar, moved.clone());
+        // Put again: in its place, not twice.
+        put(&mut calendar, moved);
+        assert_eq!(calendar.components.len(), 2);
+        exclude(&mut calendar, "s", &Moment::Utc(at(2026, 12, 3, 1)));
+        assert!(end_before(&mut calendar, "s", &Moment::Utc(at(2026, 12, 5, 1))));
+        assert_eq!(calendar.components.len(), 1);
+        let master = &calendar.components[0];
+        assert_eq!(master.property("RRULE").unwrap().value, "FREQ=DAILY;UNTIL=20261205T005959Z");
+        assert_eq!(master.property("EXDATE").unwrap().value, "20261203T010000Z");
+        // Told again: the 1st, 2nd and 4th.
+        let zones = Zones::of(&calendar);
+        let here = zone::Changes::fixed(0);
+        let range = events::Range { from: Day::of(2026, 11, 1).unwrap(), to: Day::of(2027, 1, 1).unwrap(), here: &here };
+        let told = events::expand(&events::records(&calendar)[0], &zones, &range);
+        assert_eq!(told.occurrences.len(), 3);
+        // Ended before its first time: taken away.
+        assert!(end_before(&mut calendar, "s", &Moment::Utc(at(2026, 12, 1, 1))));
+        assert!(calendar.components.is_empty());
+    }
+}

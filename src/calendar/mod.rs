@@ -3,6 +3,7 @@
 
 pub mod events;
 pub mod ics;
+pub mod local;
 pub mod meeting;
 pub mod rule;
 pub mod values;

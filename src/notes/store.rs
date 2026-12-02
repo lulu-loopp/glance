@@ -204,7 +204,6 @@ impl Folder {
     fn put_back(&self, name: &str, text: &str, displaced: &Path) -> std::io::Result<Written> {
         let path = self.path.join(name);
         let written = self.apart(name, text)?;
-        let stem = Path::new(name).file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
         // In its place still what was written here, kept apart now: taken away; anything else there is another's, and
         // stays. Moved aside first, in one move, and looked at where no one else writes: looked at in its place and
         // then taken away by its name, a file written there in between was taken away in its stead.
@@ -214,21 +213,20 @@ impl Folder {
                 std::fs::remove_file(&taken)?;
             } else if crate::os::move_new(&taken, &path).is_err() {
                 // (Another's, and yet another written in its place meanwhile: kept beside it, never over it.)
-                self.put_new_named(&format!("{stem}{}.md", self.apart), &taken)?;
+                self.put_new_named(&self.apart_name(name), &taken)?;
             }
         }
         if crate::os::move_new(displaced, &path).is_err() {
-            self.put_new_named(&format!("{stem}{}.md", self.apart), displaced)?;
+            self.put_new_named(&self.apart_name(name), displaced)?;
         }
         Ok(written)
     }
 
     /// What was written here as the note `name` put in a conflict's copy beside it (never over another file).
     fn apart(&self, name: &str, text: &str) -> std::io::Result<Written> {
-        let stem = Path::new(name).file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
         let beside = self.path.join(format!(".{name}.glance-apart"));
         std::fs::write(&beside, text.as_bytes())?;
-        let apart = self.put_new_named(&format!("{stem}{}.md", self.apart), &beside).inspect_err(|_| {
+        let apart = self.put_new_named(&self.apart_name(name), &beside).inspect_err(|_| {
             let _ = std::fs::remove_file(&beside);
         })?;
         let written = written_ms(&self.path.join(&apart)).unwrap_or_default();
@@ -239,6 +237,16 @@ impl Folder {
             let _ = self.keep(&kept);
         }
         Ok(Written::Apart(apart, Stamp::of(text.as_bytes(), written)))
+    }
+
+    /// What a conflict's copy of the file `name` is called: its stem, then the words saying so, then its extension.
+    fn apart_name(&self, name: &str) -> String {
+        let path = Path::new(name);
+        let stem = path.file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+        match path.extension() {
+            Some(extension) => format!("{stem}{}.{}", self.apart, extension.to_string_lossy()),
+            None => format!("{stem}{}", self.apart),
+        }
     }
 
     /// The file at `from` given `name`, or that with a number after its stem, a name no file has (taken by another
