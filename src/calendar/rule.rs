@@ -56,6 +56,9 @@ pub struct Rule {
     pub set_positions: Vec<i32>,
     /// The day weeks begin on (Monday 0), for WEEKLY and BYWEEKNO.
     pub week_start: u32,
+    /// A part it holds that Glance does not tell times by (another calendar's scale, RFC 7529): the rule is not to be
+    /// told as if it were not there.
+    pub unknown: bool,
 }
 
 fn weekday(text: &str) -> Option<u32> {
@@ -80,6 +83,7 @@ impl Rule {
             months: vec![],
             set_positions: vec![],
             week_start: 0,
+            unknown: false,
         };
         let mut frequency = None;
         fn list<T: std::str::FromStr>(text: &str, ok: impl Fn(&T) -> bool) -> Option<Vec<T>> {
@@ -138,8 +142,11 @@ impl Rule {
                 "BYMONTH" => rule.months = list(text, |&n: &u32| (1..=12).contains(&n))?,
                 "BYSETPOS" => rule.set_positions = list(text, |&n: &i32| n != 0 && n.abs() <= 366)?,
                 "WKST" => rule.week_start = weekday(text.trim())?,
-                // Parts of later standards (RSCALE, SKIP) and any unknown: the rule as the rest of it says.
-                _ => {}
+                // RFC 7529's, where they say what RFC 5545 does without them: the Gregorian calendar, an invalid day
+                // passed over.
+                "RSCALE" if text.trim().eq_ignore_ascii_case("GREGORIAN") => {}
+                "SKIP" if text.trim().eq_ignore_ascii_case("OMIT") => {}
+                _ => rule.unknown = true,
             }
         }
         rule.frequency = frequency?;
