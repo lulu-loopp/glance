@@ -6003,10 +6003,13 @@ impl Ui {
         if let Some(on) = self.settings_item(id, name) {
             return on;
         }
-        match (id, name) {
-            ("time", "lunar") => return prefs::lunar(&self.prefs.modules, self.lang),
-            ("workbench:time", "lunar") => return prefs::lunar(&self.prefs.workbench, self.lang),
-            _ => {}
+        // (One on in Chinese only: as the language is, unless it was switched.)
+        let (list, bare) = match id.strip_prefix(WORKBENCH) {
+            Some(bare) => (&self.prefs.workbench, bare),
+            None => (&self.prefs.modules, id),
+        };
+        if prefs::chinese(bare, name) {
+            return prefs::by_language(list, bare, name, self.lang);
         }
         if let Some(bare) = id.strip_prefix(WORKBENCH) {
             return prefs::shows_in(&self.prefs.workbench, bare, name);

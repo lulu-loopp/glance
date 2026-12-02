@@ -176,6 +176,23 @@ impl Lunar {
         }
     }
 
+    /// The day as a calendar's cell says it under the day's number: its festival or term, else its month on a month's
+    /// first day ("十一月", "闰六月"), else its day ("廿三"); in English its month and day ("11/1"). Whether it is a
+    /// festival or term (said stronger).
+    pub fn in_cell(self, lang: Lang) -> (String, bool) {
+        if let Some(marked) = self.marked(lang) {
+            return (marked.to_string(), true);
+        }
+        match lang {
+            Lang::Zh if self.day == 1 => (format!("{}{}", if self.leap { "闰" } else { "" }, MONTHS[self.month as usize - 1]), false),
+            Lang::Zh => {
+                let told = self.told(lang);
+                (told.chars().skip(told.chars().count() - 2).collect(), false)
+            }
+            Lang::En => (format!("{}/{}", self.month, self.day), false),
+        }
+    }
+
     /// The festival the day is, else the solar term.
     pub fn marked(self, lang: Lang) -> Option<&'static str> {
         let festival = || FESTIVALS.iter().find(|(at, _)| !self.leap && *at == (self.month, self.day)).map(|(_, name)| *name);

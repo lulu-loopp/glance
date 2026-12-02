@@ -4896,6 +4896,10 @@ impl Widget {
                                         crate::ui::naming::press(&self.window, &self.gfx, into);
                                     }
                                 }
+                                Some(view::Hit::Calendar(hit)) => match crate::ui::calendar::pressed(hit) {
+                                    crate::ui::calendar::Act::Nothing => {}
+                                    crate::ui::calendar::Act::Add | crate::ui::calendar::Act::Event(_) | crate::ui::calendar::Act::Problem => {}
+                                },
                                 Some(view::Hit::Ai(source)) => view::ai::toggle(source),
                                 Some(view::Hit::Media(key, follow)) => match &self.there {
                                     Some(there) => crate::pcs::playback::act(&there.pc, crate::playing::Act::Key(key)),

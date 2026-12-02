@@ -412,6 +412,12 @@ impl Controller {
         self.post(LYRIC);
     }
 
+    /// The calendars shown have changed (from any thread): drawn again soon where they show, as a line of the lyrics
+    /// is.
+    pub fn calendar_changed(&self) {
+        self.post(LYRIC);
+    }
+
     fn post(&self, message: u32) {
         self.post_with(message, 0);
     }
@@ -5571,6 +5577,10 @@ impl<'a> Panel<'a> {
                     }
                 }
             },
+            Some(Hit::Calendar(hit)) => match crate::ui::calendar::pressed(hit) {
+                crate::ui::calendar::Act::Nothing => {}
+                crate::ui::calendar::Act::Add | crate::ui::calendar::Act::Event(_) | crate::ui::calendar::Act::Problem => {}
+            },
             Some(Hit::Ai(source)) => view::ai::toggle(source),
             Some(Hit::Pc(at)) => {
                 let shown = self.pcs_shown.as_ref().map_or(0, |pcs| pcs.shown);
@@ -6790,6 +6800,92 @@ mod tests {
                         .unwrap();
                     let theme_name = if dark { "dark" } else { "light" };
                     crate::studio::save_png(&out.join(format!("{skin:?}-{theme_name}-{name}.png")), size.0, size.1, &pixels).unwrap();
+                }
+            }
+        }
+    }
+
+    /// The calendar's lane, with made-up events today and on days about it, in each skin, light and dark, in Chinese and
+    /// English (in `target/calendar`).
+    #[test]
+    #[cfg(feature = "studio")]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn draws_the_calendar_lane() {
+        use crate::calendar::{ics, store};
+        use crate::ui::theme::Skin;
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        let gfx = gfx::held().unwrap();
+        let out = std::path::PathBuf::from(format!("{}/target/calendar", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        let today = crate::todo::Day::today();
+        let date = |day: crate::todo::Day| format!("{:04}{:02}{:02}", day.year, day.month, day.day);
+        let here = crate::calendar::zone::windows_zones::this_pc_name();
+        let event = |uid: &str, day: crate::todo::Day, from: &str, to: &str, more: &str| {
+            format!("BEGIN:VEVENT
+UID:{uid}
+DTSTART;TZID={here}:{}T{from}00
+DTEND;TZID={here}:{}T{to}00
+{more}END:VEVENT
+", date(day), date(day))
+        };
+        let mut text = String::from("BEGIN:VCALENDAR
+VERSION:2.0
+");
+        text += &event("weekly", today, "1000", "1100", "SUMMARY:项目周会
+DESCRIPTION:https://us02web.zoom.us/j/8123456789
+RRULE:FREQ=WEEKLY
+");
+        text += &event("talk", today, "1500", "1545", "SUMMARY:与导师讨论开题
+LOCATION:https://meeting.tencent.com/dm/AbCdEf
+");
+        text += &event("game", today, "1930", "2100", "SUMMARY:羽毛球
+LOCATION:体育馆 2 号场
+X-GLANCE-COLOR:6
+");
+        text += &event("lab", today.plus(2), "0900", "1130", "SUMMARY:实验课
+X-GLANCE-COLOR:2
+");
+        text += &format!("BEGIN:VEVENT
+UID:trip
+SUMMARY:会议出差
+DTSTART;VALUE=DATE:{}
+DTEND;VALUE=DATE:{}
+X-GLANCE-COLOR:11
+END:VEVENT
+", date(today.plus(9)), date(today.plus(12)));
+        text += "END:VCALENDAR
+";
+        let calendar = ics::read(text.as_bytes()).unwrap().remove(0);
+        store::pretend(vec![store::Calendar::of(store::LOCAL, "本机日历", store::ACCENT, store::Kind::Local, true, &calendar, store::State::Ready)]);
+        let mut prefs = Prefs::resolve(&serde_json::Value::Null, &["cpu".to_string()]).holding(crate::settings::Part::Workbench);
+        for module in &mut prefs.modules {
+            module.on = module.id == "calendar";
+        }
+        let history: Vec<Arc<Sample>> = (0..4).map(|at| Arc::new(crate::studio::made_up(&info, 1_760_000_000_000.0 + at as f64 * 1000.0, at as u64, 0.4, None))).collect();
+        let seen = Seen::of(&history);
+        let pen = history.last().unwrap().t as f64 - 1000.0 - PEN_LAG_MS;
+        let scale = 2.0;
+        for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
+            for dark in [true, false] {
+                for lang in [Lang::Zh, Lang::En] {
+                    let theme = Theme::new(skin, dark);
+                    let scene = Scene { music_apart: false, hint: None, thumbs: &crate::ui::view::RESTING, info: &info, prefs: &prefs, theme: &theme, lang, history: &history, seen: &seen, pen_ms: pen, scrolls: view::Scrolls::default(), tab: view::Tab::default(), hover: None, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+                    let lanes = view::lanes(&scene);
+                    let layout = Layout::with_columns(lanes.iter().map(|lane| lane.height(&theme)).collect(), 1, &theme);
+                    let size = ((layout.width() * scale).ceil() as u32, (layout.height() * scale).ceil() as u32);
+                    let pixels = gfx
+                        .draw_offscreen(size, scale, |frame| {
+                            let mut layers = PanelLayers::default();
+                            let picture = render::Picture { scene: &scene, lanes: &lanes, layout: &layout, small: None, size: (layout.width(), layout.height()), at: (0.0, 0.0), edge: None, backdrop: None, frost: 0.4, rough: false };
+                            layers.draw(frame, &picture, Matrix3x2::identity(), scale).unwrap();
+                        })
+                        .unwrap();
+                    let name = format!("{skin:?}-{}-{}.png", if dark { "dark" } else { "light" }, if lang == Lang::Zh { "zh" } else { "en" });
+                    crate::studio::save_png(&out.join(name), size.0, size.1, &pixels).unwrap();
                 }
             }
         }

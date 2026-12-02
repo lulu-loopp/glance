@@ -14,6 +14,7 @@ use crate::settings::ShelfView;
 use crate::reading::{DeviceKind, DeviceSample, DeviceVia, GpuLimit, ProcessSample, Sample, StaticInfo};
 
 pub mod ai;
+pub mod calendar;
 pub mod folders;
 pub mod naming;
 pub mod todo;
@@ -397,6 +398,8 @@ pub enum Hit {
     Search,
     /// The to-dos' lane (see `todo`).
     Todo(TodoHit),
+    /// The calendar's lane (see `calendar`).
+    Calendar(calendar::CalendarHit),
     /// An AI source's head: its lane opened or closed (see `ai`).
     Ai(ai::Source),
     /// A spot of the AI component's dock (what every source spent today, a source's ring, the sessions at work): its
@@ -1354,6 +1357,8 @@ enum Block {
     PcPage { name: String, status: PcStatus, tall: f32, wide: f32 },
     /// The to-dos (see `todo`), their list in room `tall` high.
     Todo { lane: todo::TodoLane, tall: f32 },
+    /// The calendar's month and the day chosen (see `calendar`).
+    Calendar(Box<calendar::CalendarLane>),
     /// What the AI component shows (see `ai`).
     Ai(ai::AiBlock),
     /// The folders' rows in the storage lane (see `folders`), `divided` from its drives over them; `over`, a folder
@@ -3413,6 +3418,7 @@ impl Block {
             Block::Shelf { tall, .. } | Block::Copies { tall, .. } | Block::Recent { tall, .. } | Block::Notes { tall, .. } | Block::Todo { tall, .. } => Some(*tall),
             // (Quick launch's named cells: its pictures in one row stay as they are.)
             Block::Apps { rows, named: true, .. } => Some(apps_tall(*rows, true)),
+            Block::Calendar(lane) => calendar::list_tall(lane),
             _ => None,
         }
     }
@@ -3452,6 +3458,7 @@ impl Block {
             Block::Search { .. } => SEARCH_BOX,
             Block::PcPage { tall, .. } => *tall,
             Block::Todo { lane, tall } => todo::height(lane, *tall),
+            Block::Calendar(lane) => calendar::height(lane),
             Block::Ai(block) => block.height(),
             Block::Folders { rows, divided, .. } => folders::height(rows, *divided),
             Block::Folder(card) => card.height(),
@@ -3493,6 +3500,7 @@ impl Hash for Block {
             Block::PcPage { name, status, tall, wide } => (name, status, tall.to_bits(), wide.to_bits()).hash(state),
             Block::Notes { notes, view, tall } => (notes, view, tall.to_bits()).hash(state),
             Block::Todo { lane, tall } => (lane, tall.to_bits()).hash(state),
+            Block::Calendar(lane) => lane.hash(state),
             Block::Ai(block) => block.hash(state),
             Block::Folders { rows, divided, over } => (rows, divided, over).hash(state),
             Block::Folder(card) => card.hash(state),
@@ -4812,6 +4820,7 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
         "apps" => apps_lane(full, crate::station::apps::always_named(), scene.theme, lang),
         "notes" => notes_lane(full, lang),
         "todo" => todo::todo_lane(full, lang),
+        "calendar" => calendar::calendar_lane(full, prefs, lang),
         "search" => vec![Block::Search { keys: crate::tray::search_keys() }],
         id if id.starts_with(STUCK_NOTE_LANE) => return stuck_note_lane(&id[STUCK_NOTE_LANE.len()..], lang),
         // What plays, in a widget merged with readings: drawn apart (see `Scene::music_apart`), its lane its head and
@@ -5418,6 +5427,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             Block::Search { .. } => "search",
             Block::PcPage { .. } => "pc",
             Block::Todo { .. } => "todo",
+            Block::Calendar(_) => "calendar",
             Block::Ai(_) => "ai",
             Block::Folders { .. } => "folders",
             Block::Folder(_) => "folder",
@@ -5461,6 +5471,14 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             (_, Pass::Plots) => {}
             (Block::Head { title, device, .. }, Pass::Content) if lane.id == "todo" => todo::paint_head(frame, scene, (left, y, width), title, device, hits),
             (Block::Todo { lane, tall }, Pass::Content) => todo::paint(frame, scene, (left, y, width), pad_x, lane, *tall + spare, hits),
+            (Block::Head { title, .. }, Pass::Content) if lane.id == "calendar" => {
+                let shown = lane.blocks.iter().find_map(|block| match block {
+                    Block::Calendar(shown) => Some(shown.as_ref()),
+                    _ => None,
+                });
+                calendar::paint_head(frame, scene, (left, y, width), title, shown, hits)
+            }
+            (Block::Calendar(shown), Pass::Content) => calendar::paint(frame, scene, (left, y, width), shown, height + spare, hits),
             (Block::Ai(ai::AiBlock::Shaped { dock, mounted, rich, .. }), Pass::Content) => ai::paint_shaped(frame, scene, ink, (dock, mounted, rich), (area.x, area.y, area.w, area.h), hits),
             (Block::Ai(block), Pass::Content) => ai::paint(frame, scene, ink, block, (left, y, width), &part, hits),
             (Block::Folders { rows, divided, over }, Pass::Content) => folders::paint(frame, scene, (left, y, width), area, rows, (*divided, *over), hits),

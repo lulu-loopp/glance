@@ -58,6 +58,7 @@ pub mod skins;
 pub mod smoke;
 pub mod text;
 pub mod theme;
+pub mod calendar;
 pub mod todo;
 pub mod thumb;
 #[cfg(windows)]

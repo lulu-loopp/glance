@@ -3,7 +3,7 @@
 //! knows, so a button never opens anything else.
 
 /// The services whose meetings are joined from an event.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Service {
     Zoom,
     Tencent,
@@ -37,7 +37,7 @@ impl Service {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Meeting {
     pub service: Service,
     pub url: String,

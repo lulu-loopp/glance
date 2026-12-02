@@ -719,6 +719,8 @@ pub fn run() {
     search::follow_settings(&app().settings.lock().unwrap());
     notes::start(|| app().controller.wake());
     todo::start(|| app().controller.wake());
+    // The calendars, read and written on a thread of their own (see `calendar::store`).
+    calendar::store::start(|| app().controller.calendar_changed());
     // The to-dos told of by Windows' notifications as they come due (see `remind`).
     remind::start();
     // The phone remote, if it is on: running from now, whatever stopped it.

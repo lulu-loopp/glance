@@ -1,0 +1,564 @@
+//! The calendar's lane (see `crate::calendar`): its head (the month shown, the buttons that turn it, back to this
+//! month where another is shown, and a plus to add), a month's cells (each day's number, its lunar day or festival,
+//! its holiday mark, a dot for each of its first events), and under them the day chosen: its events and the to-dos due
+//! that day, in the order they come, a meeting's join button from a little before it begins till it ends.
+//!
+//! The month shown and the day chosen are the lane's own, in every window that shows it alike (see `SHOWN`).
+
+use std::cell::Cell;
+
+use super::*;
+use crate::calendar::events::When;
+use crate::calendar::holidays::Holiday;
+use crate::calendar::meeting::Meeting;
+use crate::calendar::store::{self, Shown};
+use crate::calendar::values;
+use crate::calendar::zone::{self, Zone};
+use crate::todo::Day;
+
+/// A cell of the month (DIPs: as tall as its number, its lunar day and its dots), the row of weekdays, the line saying
+/// the day chosen, and an event's or to-do's row.
+const CELL: f32 = 50.0;
+/// A cell with no lunar day under its number.
+const CELL_PLAIN: f32 = 38.0;
+const WEEKDAYS: f32 = 22.0;
+const DAY_HEAD: f32 = 34.0;
+const ROW: f32 = 47.0;
+/// The time's column, the colour's bar (wide, and the gap after it) and a to-do's box.
+const TIME: f32 = 46.0;
+const BAR: f32 = 3.0;
+const BAR_GAP: f32 = 12.0;
+const BOX: f32 = 16.0;
+/// How many rows the day's list is laid out for, whole; the small lane's one.
+const LIST_ROWS: usize = 5;
+/// The most dots a cell shows.
+const DOTS: usize = 3;
+/// How long before a meeting begins its join button shows (s).
+const JOIN_BEFORE: i64 = 10 * 60;
+
+/// What a press on the lane lands on: the buttons of its head, a day's cell (its day number, see `Day::number`), an
+/// event's row (its key, see `EventRow`) and its join button, a to-do's row and its box (its place among the note's,
+/// and what it is), the mark saying a calendar could not be read.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CalendarHit {
+    Before,
+    After,
+    Back,
+    Add,
+    Day(i64),
+    Event(u64),
+    Join(u64),
+    Todo(u32, u64),
+    Tick(u32, u64),
+    Problem,
+}
+
+/// A cell of the month: its day, whether it is of the month shown, its lunar day (and whether that is a festival or
+/// term), its holiday mark, the colours of its first events.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct MonthCell {
+    day: Day,
+    inside: bool,
+    lunar: Option<(String, bool)>,
+    mark: Option<Holiday>,
+    dots: Vec<u32>,
+}
+
+/// What a row of the day's list is of.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum RowOf {
+    /// An event: its calendar's key, its UID, and the slot of the occurrence (see `events::Slot`).
+    Event { calendar: String, uid: String, slot: crate::calendar::events::Slot },
+    /// A to-do: its place among the note's, what it is known by (see `todo::key_of`), whether it is done.
+    Todo { n: u32, key: u64, done: bool },
+}
+
+/// A row of the day's list: what it is of (and its key), its time (two lines: when it begins and ends; one, of a whole
+/// day), its title, what it says under it (an icon and words), its colour, whether it is over, its meeting.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct EventRow {
+    pub of: RowOf,
+    pub key: u64,
+    time: (String, String),
+    title: String,
+    under: Option<(Icon, String)>,
+    colour: u32,
+    past: bool,
+    pub meeting: Option<Meeting>,
+    join: bool,
+}
+
+/// The lane as it shows: the month shown and the day chosen, today, the month's cells, the day's line and its rows,
+/// whether a calendar could not be read, and whether it is whole (else small: the head and the next thing alone).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CalendarLane {
+    month: (i32, u32),
+    chosen: Day,
+    today: Day,
+    cells: Vec<MonthCell>,
+    weekdays: [&'static str; 7],
+    day_said: (String, String),
+    rows: Vec<EventRow>,
+    problem: bool,
+    full: bool,
+    /// How tall its cells are (as they hold a lunar day or not: see `CELL`).
+    cell: u32,
+}
+
+thread_local! {
+    /// The month shown (its year and month) and the day chosen; none, this month and today.
+    static SHOWN: Cell<Option<((i32, u32), Day)>> = const { Cell::new(None) };
+    /// The rows the lane was last made with (see `drawn`).
+    static DRAWN: std::cell::RefCell<Vec<EventRow>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The month shown and the day chosen.
+pub fn shown() -> ((i32, u32), Day) {
+    let today = Day::today();
+    SHOWN.with(Cell::get).unwrap_or(((today.year, today.month), today))
+}
+
+/// The day `day` chosen, its month shown.
+pub fn choose(day: Day) {
+    SHOWN.with(|shown| shown.set(Some(((day.year, day.month), day))));
+}
+
+/// The month `by` months after the one shown (before, negative), the day chosen in it the same day of the month (or
+/// its last), today where it is this month.
+pub fn turn(by: i32) {
+    let ((year, month), chosen) = shown();
+    let at = year * 12 + month as i32 - 1 + by;
+    let (year, month) = (at.div_euclid(12), at.rem_euclid(12) as u32 + 1);
+    let today = Day::today();
+    let day = if (year, month) == (today.year, today.month) { today } else { Day { year, month, day: chosen.day.min(Day::month_days(year, month)) } };
+    SHOWN.with(|shown| shown.set(Some(((year, month), day))));
+}
+
+/// This month shown again, today chosen.
+pub fn back() {
+    SHOWN.with(|shown| shown.set(None));
+}
+
+/// What a key of a row is made from.
+fn key_of(of: &RowOf) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    of.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The time of day `utc` is here, `HH:MM`.
+fn clock(here: &dyn Zone, utc: i64) -> String {
+    let seconds = values::seconds_of(zone::wall_of(here, utc));
+    format!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60)
+}
+
+/// Monday first: the weekdays as the cells' heads say them.
+const WEEK_ZH: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
+const WEEK_EN: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
+
+/// The calendar's lane: whole (`full`), the head, the month and the day chosen; small, the head and what comes next.
+pub(super) fn calendar_lane(full: bool, prefs: &Prefs, lang: Lang) -> Vec<Block> {
+    let zh = lang == Lang::Zh;
+    let today = Day::today();
+    let ((year, month), chosen) = shown();
+    let here = crate::calendar::zone::windows_zones::this_pc();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let snapshot = store::snapshot();
+    // The cells: from the Monday on or before the 1st, whole weeks to the month's last day.
+    let first = Day { year, month, day: 1 };
+    let start = first.plus(-(first.weekday() as i64));
+    let last = Day { year, month, day: Day::month_days(year, month) };
+    let weeks = ((last.number() - start.number()) / 7 + 1) as usize;
+    let end = start.plus(weeks as i64 * 7);
+    let days = store::project(&snapshot, start, end, here.as_ref());
+    let lunar_on = crate::ui::prefs::by_language(&prefs.modules, "calendar", "lunar", lang);
+    let marks_on = crate::ui::prefs::by_language(&prefs.modules, "calendar", "holidays", lang);
+    let todos_on = prefs.shows("calendar", "todos");
+    let list = crate::todo::list();
+    let items = list.items();
+    let todo_days: Vec<Day> = if todos_on { items.iter().filter(|item| !item.done).filter_map(|item| item.due.map(|due| due.day)).collect() } else { Vec::new() };
+    let cells: Vec<MonthCell> = (0..weeks * 7)
+        .map(|n| {
+            let day = start.plus(n as i64);
+            let mut dots: Vec<u32> = days.days[n].iter().map(|shown| shown.colour).take(DOTS).collect();
+            if dots.len() < DOTS && todo_days.contains(&day) {
+                dots.push(0);
+            }
+            MonthCell {
+                day,
+                inside: day.month == month,
+                lunar: lunar_on.then(|| crate::lunar::Lunar::of(day).map(|lunar| lunar.in_cell(lang))).flatten(),
+                mark: if marks_on { crate::calendar::holidays::mark(day) } else { None },
+                dots,
+            }
+        })
+        .collect();
+    // The day chosen: its events (of the cells', where it is among them) and the to-dos due that day.
+    let chosen_days = if chosen.number() >= start.number() && chosen.number() < end.number() {
+        days.days[(chosen.number() - start.number()) as usize].clone()
+    } else {
+        store::project(&snapshot, chosen, chosen.plus(1), here.as_ref()).days.remove(0)
+    };
+    let mut rows: Vec<(i64, EventRow)> = chosen_days.iter().map(|shown| event_row(&snapshot, shown, chosen, here.as_ref(), now, zh)).collect();
+    if todos_on {
+        for (n, item) in items.iter().enumerate() {
+            let Some(due) = item.due.filter(|due| due.day == chosen) else { continue };
+            let of = RowOf::Todo { n: n as u32, key: todo::key_of(&items, n), done: item.done };
+            let (time, at) = match due.time {
+                Some((h, m)) => ((format!("{h:02}:{m:02}"), String::new()), zone::instant(here.as_ref(), values::wall(chosen, (h * 3600 + m * 60) as i64))),
+                None => ((lang.pick("全天", "All day").to_string(), String::new()), i64::MAX),
+            };
+            rows.push((
+                at,
+                EventRow { key: key_of(&of), of, time, title: item.text.clone(), under: Some((Icon::SquareCheck, lang.pick("待办", "To-do").to_string())), colour: 0, past: item.done, meeting: None, join: false },
+            ));
+        }
+    }
+    // Timed first, in order; those of the whole day after.
+    rows.sort_by_key(|(at, _)| *at);
+    let rows: Vec<EventRow> = rows.into_iter().map(|(_, row)| row).collect();
+    DRAWN.with_borrow_mut(|drawn| drawn.clone_from(&rows));
+    let problem = !days.problems.is_empty() || snapshot.calendars.iter().any(|c| matches!(c.state, store::State::Stale(_) | store::State::Problem(_)));
+    let said_day = day_said(chosen, today, lang);
+    let lunar_said = if lunar_on { crate::lunar::Lunar::of(chosen).map(|lunar| lunar.told(lang)).unwrap_or_default() } else { String::new() };
+    let title = if zh { format!("{year}年{month}月") } else { format!("{} {year}", MONTHS_EN[month as usize - 1]) };
+    let lane = CalendarLane {
+        month: (year, month),
+        chosen,
+        today,
+        cells: if full { cells } else { Vec::new() },
+        weekdays: if zh { WEEK_ZH } else { WEEK_EN },
+        day_said: (said_day, lunar_said),
+        rows: if full {
+            rows
+        } else {
+            // Small: what comes next today (else the first of the day).
+            rows.iter().find(|row| !row.past).or(rows.first()).cloned().into_iter().collect()
+        },
+        problem,
+        full,
+        cell: if lunar_on { CELL as u32 } else { CELL_PLAIN as u32 },
+    };
+    vec![head(title, String::new(), String::new(), false), Block::Calendar(Box::new(lane))]
+}
+
+const MONTHS_EN: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+/// The day chosen as its line says it: "12月1日 周二 · 今天", "Tue, Dec 1 · Today".
+fn day_said(day: Day, today: Day, lang: Lang) -> String {
+    let zh = lang == Lang::Zh;
+    let weekday = if zh { ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][day.weekday() as usize] } else { ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][day.weekday() as usize] };
+    let base = if zh { format!("{}月{}日 {weekday}", day.month, day.day) } else { format!("{weekday}, {} {}", &MONTHS_EN[day.month as usize - 1][..3], day.day) };
+    let near = match day.number() - today.number() {
+        0 => Some(lang.pick("今天", "Today")),
+        1 => Some(lang.pick("明天", "Tomorrow")),
+        -1 => Some(lang.pick("昨天", "Yesterday")),
+        _ => None,
+    };
+    match near {
+        Some(near) => format!("{base} · {near}"),
+        None => base,
+    }
+}
+
+/// An event's row on `day`: its time as that day sees it (one begun before it "至 10:00", one going on past it its
+/// beginning and "次日"), what it says under its title (its meeting, else its place), whether it is over, and whether
+/// its meeting may be joined now. With where it sorts (its beginning; those of whole days last).
+fn event_row(snapshot: &store::Snapshot, shown: &Shown, day: Day, here: &dyn Zone, now: i64, zh: bool) -> (i64, EventRow) {
+    let calendar = &snapshot.calendars[shown.calendar];
+    let occurrence = &shown.occurrence;
+    let of = RowOf::Event { calendar: calendar.key.clone(), uid: occurrence.uid.clone(), slot: occurrence.slot };
+    let pick = |a: &'static str, b: &'static str| if zh { a } else { b };
+    let midnight = |d: Day| zone::instant(here, values::wall(d, 0));
+    let (time, at, end) = match occurrence.when {
+        When::Days { end, .. } => ((pick("全天", "All day").to_string(), String::new()), i64::MAX, midnight(end)),
+        When::Timed { start, end } => {
+            let (open, close) = (midnight(day), midnight(day.plus(1)));
+            match (start < open, end > close) {
+                (true, true) => ((pick("全天", "All day").to_string(), String::new()), i64::MAX - 1, end),
+                (true, false) => ((pick("至", "Until").to_string(), clock(here, end)), open, end),
+                (false, true) => ((clock(here, start), pick("次日", "Next day").to_string()), start, end),
+                (false, false) if start == end => ((clock(here, start), String::new()), start, end),
+                (false, false) => ((clock(here, start), clock(here, end)), start, end),
+            }
+        }
+        When::Floating { start, end } => {
+            let (start, end) = (zone::instant(here, start), zone::instant(here, end));
+            ((clock(here, start), if end > start { clock(here, end) } else { String::new() }), start, end)
+        }
+    };
+    let begins = match occurrence.when {
+        When::Days { first, .. } => midnight(first),
+        When::Timed { start, .. } => start,
+        When::Floating { start, .. } => zone::instant(here, start),
+    };
+    let under = match (&occurrence.meeting, occurrence.place.is_empty()) {
+        (Some(meeting), _) => Some((Icon::Video, meeting.service.name(zh).to_string())),
+        (None, false) => Some((Icon::MapPin, occurrence.place.clone())),
+        (None, true) => None,
+    };
+    let join = occurrence.meeting.is_some() && now >= begins - JOIN_BEFORE && now < end;
+    let row = EventRow { key: key_of(&of), of, time, title: if occurrence.title.is_empty() { pick("（无标题）", "(No title)").to_string() } else { occurrence.title.clone() }, under, colour: shown.colour, past: end <= now, meeting: occurrence.meeting.clone(), join };
+    (at, row)
+}
+
+/// The row keyed `key` as the lane last made it, for a press on it to be answered (see `ui::calendar`).
+pub fn drawn(key: u64) -> Option<EventRow> {
+    DRAWN.with_borrow(|rows| rows.iter().find(|row| row.key == key).cloned())
+}
+
+/// How tall the lane's block is: the month's weekdays and cells, the day's line and its list's room (small: one row).
+pub(super) fn height(lane: &CalendarLane) -> f32 {
+    if !lane.full {
+        return SHELF_GAP + ROW;
+    }
+    let weeks = lane.cells.len() / 7;
+    WEEKDAYS + weeks as f32 * lane.cell as f32 + DAY_HEAD + LIST_ROWS as f32 * ROW
+}
+
+/// How tall the day's list is laid out (what of it gives way, as a widget is sized down); none in a small lane.
+pub(super) fn list_tall(lane: &CalendarLane) -> Option<f32> {
+    lane.full.then_some(LIST_ROWS as f32 * ROW)
+}
+
+/// `text` in the middle of the room `width` across from `x`.
+#[allow(clippy::too_many_arguments)]
+fn centred(frame: &dyn Canvas, text: &str, font: Font, color: Color, x: f32, y: f32, width: f32) {
+    let wide = frame.measure(text, font);
+    frame.text(text, font, color, x + (width - wide) / 2.0, y, wide + 1.0, Align::Start);
+}
+
+/// The calendar's head: the month shown, the buttons that turn it (and back to this month, where another is shown),
+/// the mark of a calendar not read, and the plus.
+pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), title: &str, lane: Option<&CalendarLane>, hits: &mut Vec<HitBox>) {
+    let theme = scene.theme;
+    let title_width = frame.measure(title, theme.title);
+    let row = y + (HEAD - theme.title.size) / 2.0 - 1.0;
+    frame.text(title, theme.title, theme.text, left, row, width, Align::Start);
+    let button = y + (HEAD - MEDIA_ROW) / 2.0;
+    let mut x = left + title_width + 8.0;
+    if lane.is_some_and(|lane| lane.full) {
+        pressed(frame, scene, hits, Hit::Calendar(CalendarHit::Before), Icon::ChevronLeft, x, button, false);
+        x += MEDIA_ROW;
+        pressed(frame, scene, hits, Hit::Calendar(CalendarHit::After), Icon::ChevronRight, x, button, false);
+        x += MEDIA_ROW + 6.0;
+        if let Some(lane) = lane.filter(|lane| lane.month != (lane.today.year, lane.today.month)) {
+            let says = if scene.lang == Lang::Zh { format!("回到 {} 月", lane.today.month) } else { "Today".to_string() };
+            let small = theme.small;
+            let wide = frame.measure(&says, small) + 16.0;
+            let hit = Hit::Calendar(CalendarHit::Back);
+            let lit = scene.hover == Some(hit);
+            frame.fill_rounded(if lit { theme.hover } else { theme.track }, x, button + 2.0, wide, MEDIA_ROW - 4.0, (MEDIA_ROW - 4.0) / 2.0);
+            frame.text(&says, small, theme.text, x + 8.0, frame.line_in(small, button, MEDIA_ROW), wide, Align::Start);
+            hits.push((x, button, wide, MEDIA_ROW, hit));
+        }
+    }
+    let mut right = left + width - MEDIA_ROW;
+    pressed(frame, scene, hits, Hit::Calendar(CalendarHit::Add), Icon::Add, right, button, false);
+    if lane.is_some_and(|lane| lane.problem) {
+        right -= MEDIA_ROW;
+        let hit = Hit::Calendar(CalendarHit::Problem);
+        frame.icon(Icon::Calendar, Point { x: right + MEDIA_ROW / 2.0, y: button + MEDIA_ROW / 2.0 }, 15.0, theme.text2);
+        frame.fill_circle(theme.signal, Point { x: right + MEDIA_ROW / 2.0 + 6.0, y: button + MEDIA_ROW / 2.0 - 6.0 }, 3.5);
+        hits.push((right, button, MEDIA_ROW, MEDIA_ROW, hit));
+    }
+}
+
+/// The colour that marks what is chosen and today's number: Glance's accent.
+fn accent(theme: &Theme) -> Color {
+    super::todo::soon(theme)
+}
+
+/// The month and the day chosen, from (`left`, `y`), `width` across, in room `tall` high.
+pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), lane: &CalendarLane, tall: f32, hits: &mut Vec<HitBox>) {
+    let theme = scene.theme;
+    let mut top = y;
+    if !lane.full {
+        top += SHELF_GAP;
+        match lane.rows.first() {
+            Some(row) => paint_row(frame, scene, (left, top, width), row, hits),
+            None => frame.text(scene.lang.pick("今天没有日程", "Nothing today"), theme.small, theme.text3, left, frame.line_in(theme.small, top, ROW), width, Align::Start),
+        }
+        return;
+    }
+    let column = width / 7.0;
+    let small = theme.small;
+    for (n, name) in lane.weekdays.iter().enumerate() {
+        centred(frame, name, small, theme.text3, left + n as f32 * column, frame.line_in(small, top, WEEKDAYS), column);
+    }
+    top += WEEKDAYS;
+    let cell_tall = lane.cell as f32;
+    let number = Font { weight: 600.0, ..theme.body };
+    let tiny = Font { size: (small.size - 2.0).max(9.0), ..small };
+    let tiny_bold = Font { weight: 700.0, ..tiny };
+    let (mark, _) = super::todo::mark(theme);
+    for (n, cell) in lane.cells.iter().enumerate() {
+        let (x, cy) = (left + (n % 7) as f32 * column, top + (n / 7) as f32 * cell_tall);
+        let hit = Hit::Calendar(CalendarHit::Day(cell.day.number()));
+        let chosen = cell.day == lane.chosen;
+        let inset = 3.0;
+        if chosen {
+            frame.fill_rounded(mark.alpha(if theme.dark { 0.22 } else { 0.16 }), x + inset, cy + 1.0, column - 2.0 * inset, cell_tall - 2.0, theme.control_radius.min(10.0));
+            frame.stroke_rounded(Fill::Solid(mark.alpha(0.35)), x + inset + 0.5, cy + 1.5, column - 2.0 * inset - 1.0, cell_tall - 3.0, theme.control_radius.min(10.0), 1.0);
+        } else if scene.hover == Some(hit) {
+            frame.fill_rounded(theme.hover, x + inset, cy + 1.0, column - 2.0 * inset, cell_tall - 2.0, theme.control_radius.min(10.0));
+        }
+        let today = cell.day == lane.today;
+        let fade = if cell.inside { 1.0 } else { 0.4 };
+        let ink = if today && !chosen { accent(theme) } else { theme.text };
+        centred(frame, &cell.day.day.to_string(), number, ink.alpha(fade), x, cy + 5.0, column);
+        if let Some((lunar, strong)) = &cell.lunar {
+            let font = if *strong { tiny_bold } else { tiny };
+            let ink = if *strong { theme.text } else { theme.text2 };
+            centred(frame, &fitted(frame, lunar, font, column - 4.0), font, ink.alpha(fade), x, cy + 9.0 + number.size, column);
+        }
+        if let Some(holiday) = cell.mark {
+            let (says, ink) = match holiday {
+                Holiday::Off => (scene.lang.pick("休", "Off"), Color::hex(0xFF6B6B, 1.0)),
+                Holiday::Work => (scene.lang.pick("班", "Work"), theme.text2),
+            };
+            let badge = Font { size: 9.0, weight: 600.0, ..small };
+            let wide = frame.measure(says, badge) + 6.0;
+            let bx = x + column / 2.0 + 7.0;
+            frame.fill_rounded(ink.alpha(0.18 * fade), bx, cy + 2.0, wide, 13.0, 6.5);
+            centred(frame, says, badge, ink.alpha(fade), bx, cy + 2.5, wide);
+        }
+        // The dots: its first events' colours (a to-do's in the text's), side by side under its words.
+        let gap = 6.0;
+        let first = x + column / 2.0 - (cell.dots.len().saturating_sub(1)) as f32 * gap / 2.0;
+        for (at, colour) in cell.dots.iter().enumerate() {
+            let ink = if *colour == 0 { theme.text2 } else { Color::hex(*colour, 1.0) };
+            frame.fill_circle(ink.alpha(fade), Point { x: first + at as f32 * gap, y: cy + cell_tall - 6.0 }, 1.8);
+        }
+        hits.push((x, cy, column, cell_tall, hit));
+    }
+    top += (lane.cells.len() / 7) as f32 * cell_tall;
+    // The day chosen: its line, then its rows.
+    let bold = Font { weight: 600.0, ..small };
+    let said = &lane.day_said.0;
+    let said_x = left + 4.0;
+    frame.text(said, bold, theme.text, said_x, frame.line_in(bold, top, DAY_HEAD), width, Align::Start);
+    if !lane.day_said.1.is_empty() {
+        let after = said_x + frame.measure(said, bold) + 8.0;
+        frame.text(&lane.day_said.1, small, theme.text2, after, frame.line_in(small, top, DAY_HEAD), width, Align::Start);
+    }
+    top += DAY_HEAD;
+    let room = (tall - (top - y)).max(0.0);
+    let fit = (room / ROW).floor() as usize;
+    frame.clip(left - 4.0, top, width + 8.0, room);
+    if lane.rows.is_empty() {
+        frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), width, Align::Start);
+    }
+    let more = lane.rows.len().saturating_sub(fit);
+    let shown = if more > 0 { fit.saturating_sub(1) } else { lane.rows.len() };
+    for (at, row) in lane.rows.iter().take(shown).enumerate() {
+        paint_row(frame, scene, (left, top + at as f32 * ROW, width), row, hits);
+    }
+    if more > 0 {
+        let n = lane.rows.len() - shown;
+        let says = if scene.lang == Lang::Zh { format!("还有 {n} 项") } else { format!("{n} more") };
+        frame.text(&says, small, theme.text3, left + TIME + BAR + BAR_GAP, frame.line_in(small, top + shown as f32 * ROW, ROW), width, Align::Start);
+    }
+    frame.unclip();
+}
+
+/// A row of the day's list at (`left`, `y`), `width` across: its time, its colour's bar (a to-do's box), its title and
+/// what it says under it, its join button where its meeting may be joined now; faded, where it is over.
+fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), row: &EventRow, hits: &mut Vec<HitBox>) {
+    let theme = scene.theme;
+    let small = theme.small;
+    let fade = if row.past { 0.5 } else { 1.0 };
+    let row_hit = match row.of {
+        RowOf::Event { .. } => Hit::Calendar(CalendarHit::Event(row.key)),
+        RowOf::Todo { n, key, .. } => Hit::Calendar(CalendarHit::Todo(n, key)),
+    };
+    if scene.hover == Some(row_hit) {
+        frame.fill_rounded(theme.hover, left - 4.0, y + 2.0, width + 8.0, ROW - 4.0, theme.control_radius.min(10.0));
+    }
+    let bold = Font { weight: 600.0, ..small };
+    let tiny = Font { size: (small.size - 1.0).max(9.0), ..small };
+    let middle = y + ROW / 2.0;
+    if row.time.1.is_empty() {
+        frame.text(&row.time.0, bold, theme.text2.alpha(fade), left + 4.0, frame.line_top(bold, middle), TIME, Align::Start);
+    } else {
+        frame.text(&row.time.0, bold, theme.text.alpha(fade), left + 4.0, frame.line_top(bold, middle - 8.0), TIME, Align::Start);
+        frame.text(&row.time.1, tiny, theme.text3.alpha(fade), left + 4.0, frame.line_top(tiny, middle + 8.0), TIME, Align::Start);
+    }
+    let mark_x = left + TIME;
+    match row.of {
+        RowOf::Event { .. } => frame.fill_rounded(Color::hex(row.colour, fade), mark_x, y + 8.0, BAR, ROW - 16.0, BAR / 2.0),
+        RowOf::Todo { n, key, done } => {
+            let hit = Hit::Calendar(CalendarHit::Tick(n, key));
+            let (mark, on_mark) = super::todo::mark(theme);
+            let bx = mark_x - (BOX - BAR) / 2.0;
+            let by = middle - BOX / 2.0;
+            if done {
+                frame.fill_rounded(mark.alpha(fade), bx, by, BOX, BOX, BOX / 2.0);
+                frame.icon(Icon::Check, Point { x: bx + BOX / 2.0, y: middle }, BOX * 0.72, on_mark);
+            } else {
+                let edge = if scene.hover == Some(hit) { mark } else { theme.text2 };
+                frame.stroke_rounded(Fill::Solid(edge), bx + 0.8, by + 0.8, BOX - 1.6, BOX - 1.6, BOX / 2.0, 1.6);
+            }
+            hits.push((bx - 6.0, y, BOX + 12.0, ROW, hit));
+        }
+    }
+    let words = mark_x + BAR + BAR_GAP;
+    let mut right = left + width;
+    if row.join {
+        let says = scene.lang.pick("加入", "Join");
+        let font = bold;
+        let wide = frame.measure(says, font) + 38.0;
+        let tall = 26.0;
+        let x = right - wide;
+        let hit = Hit::Calendar(CalendarHit::Join(row.key));
+        let lit = scene.hover == Some(hit);
+        let fill = accent(theme);
+        frame.fill_rounded(if lit { fill.alpha(0.85) } else { fill }, x, middle - tall / 2.0, wide, tall, tall / 2.0);
+        let ink = Color::hex(0x0B1A2E, 1.0);
+        frame.icon(Icon::Video, Point { x: x + 16.0, y: middle }, 14.0, ink);
+        frame.text(says, font, ink, x + 28.0, frame.line_top(font, middle), wide - 28.0, Align::Start);
+        hits.push((x, middle - tall / 2.0, wide, tall, hit));
+        right = x - 8.0;
+    }
+    let room = (right - words).max(0.0);
+    let title_font = Font { weight: 600.0, ..theme.body };
+    let struck = matches!(row.of, RowOf::Todo { done: true, .. });
+    let title_ink = if struck { theme.text3 } else { theme.text.alpha(fade) };
+    let title = fitted(frame, &row.title, title_font, room);
+    let has_under = row.under.is_some();
+    let title_middle = if has_under { middle - 8.0 } else { middle };
+    frame.text(&title, title_font, title_ink, words, frame.line_top(title_font, title_middle), room + 1.0, Align::Start);
+    if struck {
+        frame.fill(title_ink, words, title_middle + 0.5, frame.measure(&title, title_font).min(room), 1.2);
+    }
+    if let Some((icon, says)) = &row.under {
+        let under_middle = middle + 9.0;
+        frame.icon(*icon, Point { x: words + 6.0, y: under_middle }, 12.0, theme.text3.alpha(fade));
+        frame.text(&fitted(frame, says, tiny, room - 16.0), tiny, theme.text2.alpha(fade), words + 16.0, frame.line_top(tiny, under_middle), room - 16.0, Align::Start);
+    }
+    hits.push((left, y, width, ROW, row_hit));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_day_chosen_is_said_as_near_as_it_is() {
+        let today = Day::of(2026, 12, 1).unwrap();
+        assert_eq!(day_said(today, today, Lang::Zh), "12月1日 周二 · 今天");
+        assert_eq!(day_said(today.plus(1), today, Lang::Zh), "12月2日 周三 · 明天");
+        assert_eq!(day_said(today.plus(5), today, Lang::En), "Sun, Dec 6");
+    }
+
+    #[test]
+    fn a_month_turned_keeps_the_day_where_it_can() {
+        choose(Day::of(2027, 1, 31).unwrap());
+        turn(1);
+        assert_eq!(shown(), ((2027, 2), Day::of(2027, 2, 28).unwrap()));
+        turn(-14);
+        assert_eq!(shown().0, (2025, 12));
+        back();
+        assert_eq!(shown().1, Day::today());
+    }
+}

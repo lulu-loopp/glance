@@ -76,11 +76,20 @@ pub struct ModuleEntry {
 pub struct Item {
     pub name: &'static str,
     pub on: bool,
+    /// On by default where the interface is in Chinese only (the lunar calendar, China's holidays): read by
+    /// `by_language`, its choice always kept as made (its default is the language's).
+    pub chinese: bool,
 }
 
 const fn item(name: &'static str, on: bool) -> Item {
-    Item { name, on }
+    Item { name, on, chinese: false }
 }
+
+/// An item on by default where the interface is in Chinese, else off (see `Item::chinese`).
+const fn chinese_item(name: &'static str) -> Item {
+    Item { name, on: false, chinese: true }
+}
+
 
 // The items of each kind of module, in the order the settings list them.
 /// (The CPU's fans: of the board's, as its group, "fans:cpu_fan"; see `CPU_FAN`.)
@@ -122,7 +131,7 @@ const WSL: [Item; 4] = [item("chart", true), item("memory", true), item("gpu", t
 /// The wireless devices': a notification as one runs low (see `devices`), off till asked for.
 const DEVICES: [Item; 1] = [item("notice", false)];
 /// (The lunar date's as the language has it: see `lunar`.)
-const TIME: [Item; 4] = [item("lunar", false), item("sound", true), item("media", true), item("lyrics", false)];
+const TIME: [Item; 4] = [chinese_item("lunar"), item("sound", true), item("media", true), item("lyrics", false)];
 /// What plays, as the music widgets show it (see `music::Shows`): the translation under the line sung now, else the
 /// next line; the cover, what plays, the lines round the one sung now, the spectrum, the controls kept showing. (What
 /// they are drawn on is a choice of its own: see `MusicGround`.)
@@ -131,6 +140,9 @@ const LYRICS: [Item; 5] = [item("translation", true), item("cover", true), item(
 const AI_ITEMS: [Item; 2] = [item("models", true), item("sessions", true)];
 /// The station: what was copied lately under what is on it.
 const STATION: [Item; 0] = [];
+/// The calendar's: the lunar day in each cell, China's holidays marked (休, 班), the to-dos due on a day among its
+/// events.
+const CALENDAR: [Item; 3] = [chinese_item("lunar"), chinese_item("holidays"), item("todos", true)];
 const SYSTEM: [Item; 4] = [item("uptime", true), item("processes", true), item("threads", true), item("handles", true)];
 const GAME: [Item; 9] = [
     item("chart", true),
@@ -174,6 +186,7 @@ pub fn items(module: &str) -> &'static [Item] {
         "battery" => &BATTERY,
         "system" => &SYSTEM,
         "time" => &TIME,
+        "calendar" => &CALENDAR,
         "station" => &STATION,
         "lyrics" => &LYRICS,
         "wsl" => &WSL,
@@ -380,7 +393,7 @@ impl Default for ProcessPrefs {
 }
 
 /// The workbench's modules, in default order (each on until chosen otherwise).
-pub const WORKBENCH: [&str; 6] = ["search", "time", "station", "notes", "todo", "apps"];
+pub const WORKBENCH: [&str; 7] = ["search", "time", "station", "notes", "calendar", "todo", "apps"];
 
 /// The AI component's modules, in default order: what all its sources spent today, then each source's lane (Claude
 /// Code's, Codex's: ChatGPT's, Qwen Code's), then each provider's whose account is read by the user's key.
@@ -412,16 +425,32 @@ fn shows_by_default(entries: &[ModuleEntry], id: &str, name: &str) -> bool {
 
 /// Whether the time among `entries` tells the lunar date, shown in `lang`: as it was switched, else in Chinese.
 pub fn lunar(entries: &[ModuleEntry], lang: super::text::Lang) -> bool {
-    let chosen = entries.iter().find(|entry| entry.id == "time").and_then(|entry| entry.items.get("lunar").copied());
-    chosen.unwrap_or(lang == super::text::Lang::Zh)
+    by_language(entries, "time", "lunar", lang)
+}
+
+/// Whether module `id` among `entries` shows item `name`, the interface in `lang`: as it was switched, else as it is by
+/// default (one on in Chinese only, see `Item::chinese`, as the language is).
+pub fn by_language(entries: &[ModuleEntry], id: &str, name: &str, lang: super::text::Lang) -> bool {
+    let chinese = items(id).iter().any(|item| item.name == name && item.chinese);
+    let chosen = entries.iter().find(|entry| entry.id == id).and_then(|entry| entry.items.get(name).copied());
+    match chosen {
+        Some(on) => on,
+        None if chinese => lang == super::text::Lang::Zh,
+        None => shows_in(entries, id, name),
+    }
+}
+
+/// Whether item `name` of module `id` is on by default in Chinese only (see `Item::chinese`).
+pub fn chinese(id: &str, name: &str) -> bool {
+    items(id).iter().any(|item| item.name == name && item.chinese)
 }
 
 /// Turns module `id`'s item `name` among `entries` on or off.
 pub fn set_item_in(entries: &mut [ModuleEntry], id: &str, name: &str, on: bool) {
     let default = shows_by_default(entries, id, name);
     if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
-        // Only what differs from the default is kept (the lunar date's, always: its default is the language's).
-        if on == default && (id, name) != ("time", "lunar") {
+        // Only what differs from the default is kept (one on in Chinese only, always: its default is the language's).
+        if on == default && !chinese(id, name) {
             entry.items.remove(name);
         } else {
             entry.items.insert(name.to_string(), on);
@@ -723,10 +752,10 @@ mod tests {
         let stored = serde_json::json!({ "modules": [{ "id": "cpu", "on": true }, { "id": "lyrics", "on": true }, { "id": "time", "on": false }] });
         let mut prefs = super::Prefs::resolve(&stored, &known);
         let on = |prefs: &super::Prefs| prefs.modules.iter().filter(|module| module.on).map(|module| module.id.clone()).collect::<Vec<_>>();
-        // The readings without what plays; the workbench its search, time, station, notes, to-dos and quick launch, on,
-        // on their own.
+        // The readings without what plays; the workbench its search, time, station, notes, calendar, to-dos and quick
+        // launch, on, on their own.
         assert_eq!(on(&prefs.clone().holding(Monitor)), ["cpu", "memory"]);
-        assert_eq!(on(&prefs.clone().holding(Workbench)), ["search", "time", "station", "notes", "todo", "apps"]);
+        assert_eq!(on(&prefs.clone().holding(Workbench)), ["search", "time", "station", "notes", "calendar", "todo", "apps"]);
         // Its items its own: the workbench's time switched, the readings' as it was.
         super::set_item_in(&mut prefs.workbench, "time", "lyrics", true);
         assert!(prefs.clone().holding(Workbench).shows("time", "lyrics"));

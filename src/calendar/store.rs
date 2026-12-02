@@ -114,6 +114,14 @@ fn publish(calendar: Calendar) {
     *now = Arc::new(next);
 }
 
+/// `calendars` shown in place of those there (a test's, or the studio's made-up ones).
+#[cfg(test)]
+pub fn pretend(calendars: Vec<Calendar>) {
+    let mut shown = SNAPSHOT.lock().unwrap();
+    let generation = shown.as_ref().map_or(0, |s| s.generation) + 1;
+    *shown = Some(Arc::new(Snapshot { calendars, generation }));
+}
+
 /// A change to the local calendar's text (see `local`), made where it is shown and again where it is written.
 pub type Edit = Arc<dyn Fn(&mut Component) + Send + Sync>;
 
