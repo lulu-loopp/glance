@@ -5676,7 +5676,7 @@ impl<'a> Panel<'a> {
                 crate::ui::todo::Act::Edit(n, item) => self.edit_todo(hit, n, item, client),
                 crate::ui::todo::Act::Pick(of) => {
                     if let Some(anchor) = self.on_screen(Hit::Todo(hit)) {
-                        crate::ui::pick::open_todo(self.window.hwnd, of, anchor, self.menu_look(), self.lang, crate::ui::calendar::lunar(&self.prefs, self.lang));
+                        crate::ui::pick::open_todo(self.window.hwnd, of, anchor, self.menu_look(), self.lang, crate::ui::calendar::grid(&self.prefs, self.lang));
                     }
                 }
             },
@@ -5692,7 +5692,7 @@ impl<'a> Panel<'a> {
                             Edge::Top => Side::Below,
                         };
                         let whole = placement.panel;
-                        if crate::ui::calendar::open_card(self.window.hwnd, key, whole, row, side, self.menu_look(), self.lang, crate::ui::calendar::lunar(&self.prefs, self.lang)) {
+                        if crate::ui::calendar::open_card(self.window.hwnd, key, whole, row, side, self.menu_look(), self.lang, crate::ui::calendar::grid(&self.prefs, self.lang)) {
                             self.carding = false;
                         }
                     }
@@ -5700,7 +5700,7 @@ impl<'a> Panel<'a> {
                 crate::ui::calendar::Act::Write => self.write_todo(crate::ui::todo::Into::Form),
                 crate::ui::calendar::Act::Pick => {
                     if let (Some(anchor), Some(placement)) = (self.on_screen(Hit::Calendar(view::calendar::CalendarHit::When)), self.placement.as_ref()) {
-                        crate::ui::pick::open_form(self.window.hwnd, anchor, placement.panel, self.menu_look(), self.lang, crate::ui::calendar::lunar(&self.prefs, self.lang));
+                        crate::ui::pick::open_form(self.window.hwnd, anchor, placement.panel, self.menu_look(), self.lang, crate::ui::calendar::grid(&self.prefs, self.lang));
                     }
                 }
                 crate::ui::calendar::Act::Problem => {}

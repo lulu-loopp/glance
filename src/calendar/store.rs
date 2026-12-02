@@ -94,6 +94,34 @@ pub const LOCAL: &str = "local";
 
 static SNAPSHOT: Mutex<Option<Arc<Snapshot>>> = Mutex::new(None);
 
+/// What the user chose of the calendars (see `follow_settings`): those not shown, by their keys, and the one new events
+/// go to.
+struct Chosen {
+    hidden: Vec<String>,
+    home: Option<String>,
+}
+
+static CHOSEN: Mutex<Chosen> = Mutex::new(Chosen { hidden: Vec::new(), home: None });
+
+/// The calendars shown and the one new events go to as `settings` have them: the calendars published again where
+/// which are shown changed.
+pub fn follow_settings(settings: &crate::settings::Settings) {
+    let mut chosen = CHOSEN.lock().unwrap();
+    chosen.home = settings.calendar_home.clone();
+    if chosen.hidden == settings.calendars_hidden {
+        return;
+    }
+    chosen.hidden = settings.calendars_hidden.clone();
+    let mut shown = SNAPSHOT.lock().unwrap();
+    let Some(now) = shown.as_mut() else { return };
+    let mut next = (**now).clone();
+    for calendar in &mut next.calendars {
+        calendar.shown = !chosen.hidden.contains(&calendar.key);
+    }
+    next.generation += 1;
+    *now = Arc::new(next);
+}
+
 /// The calendars as they are now.
 pub fn snapshot() -> Arc<Snapshot> {
     SNAPSHOT.lock().unwrap().get_or_insert_with(|| Arc::new(Snapshot::default())).clone()
@@ -104,11 +132,10 @@ fn publish(calendar: Calendar) {
     let mut shown = SNAPSHOT.lock().unwrap();
     let now = shown.get_or_insert_with(|| Arc::new(Snapshot::default()));
     let mut next = (**now).clone();
+    let shown = !CHOSEN.lock().unwrap().hidden.contains(&calendar.key);
+    let calendar = Calendar { shown, ..calendar };
     match next.calendars.iter().position(|c| c.key == calendar.key) {
-        Some(at) => {
-            let shown_was = next.calendars[at].shown;
-            next.calendars[at] = Calendar { shown: shown_was, ..calendar };
-        }
+        Some(at) => next.calendars[at] = calendar,
         None => next.calendars.push(calendar),
     }
     next.generation += 1;
@@ -222,11 +249,19 @@ pub fn writable(snapshot: &Snapshot) -> Vec<&Calendar> {
     snapshot.calendars.iter().filter(|c| c.writable && c.shown).collect()
 }
 
-/// The calendar a new event goes to unless another is chosen: the local one (an account's own calendar first, once
-/// accounts are connected), where it may be written. Else the first that may.
+/// The calendar a new event goes to unless another is chosen there: the one the user chose (see `follow_settings`),
+/// else the local one (an account's own calendar first, once accounts are connected), where it may be written. Else
+/// the first that may.
 pub fn home(snapshot: &Snapshot) -> Option<&Calendar> {
+    let chosen = CHOSEN.lock().unwrap().home.clone();
+    home_of(snapshot, chosen.as_deref())
+}
+
+/// The same, the user having chosen `chosen`.
+pub fn home_of<'a>(snapshot: &'a Snapshot, chosen: Option<&str>) -> Option<&'a Calendar> {
     let writable = writable(snapshot);
-    writable.iter().find(|c| c.key == LOCAL).or(writable.first()).copied()
+    let chosen = chosen.and_then(|key| writable.iter().find(|c| c.key == key));
+    chosen.or(writable.iter().find(|c| c.key == LOCAL)).or(writable.first()).copied()
 }
 
 /// A time of an event found again as it is now: its calendar, the time, and whether its event repeats.
@@ -514,5 +549,21 @@ mod tests {
         let days = project(&snapshot, day(2026, 12, 1), day(2026, 12, 2), &here);
         assert!(days.days[0].is_empty());
         assert_eq!(days.problems, vec![(1, events::Problem::Zone("Nowhere/Never".into()))]);
+    }
+
+    #[test]
+    fn new_events_go_to_the_calendar_chosen_where_it_may_be_written_and_is_shown() {
+        let own = |key: &str, writable: bool, shown: bool| Calendar { writable, shown, ..calendar(key, "") };
+        let snapshot = |calendars| Snapshot { calendars, generation: 1 };
+        let all = snapshot(vec![own("subscribed", false, true), own(LOCAL, true, true), own("google:a", true, true)]);
+        assert_eq!(home_of(&all, None).unwrap().key, LOCAL);
+        assert_eq!(home_of(&all, Some("google:a")).unwrap().key, "google:a");
+        // One that may not be written, or is gone: the local one.
+        assert_eq!(home_of(&all, Some("subscribed")).unwrap().key, LOCAL);
+        assert_eq!(home_of(&all, Some("outlook:b")).unwrap().key, LOCAL);
+        // Hidden: not chosen. The local one hidden: the first that may be written.
+        let hidden = snapshot(vec![own(LOCAL, true, false), own("google:a", true, false), own("outlook:b", true, true)]);
+        assert_eq!(home_of(&hidden, Some("google:a")).unwrap().key, "outlook:b");
+        assert!(home_of(&snapshot(vec![own(LOCAL, true, false)]), None).is_none());
     }
 }

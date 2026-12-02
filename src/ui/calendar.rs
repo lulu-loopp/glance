@@ -65,19 +65,44 @@ pub fn pressed(hit: CalendarHit) -> Act {
     Act::Nothing
 }
 
+/// Whether the calendar shows its item `name` (its days' lunar days, the holidays, the to-dos), as `prefs` have it in
+/// `lang`: as it was switched, else as it is by default (the first two in Chinese only). (A component of the
+/// workbench's, its items are kept among the workbench's.)
+pub fn shows(prefs: &crate::ui::prefs::Prefs, name: &str, lang: crate::ui::text::Lang) -> bool {
+    crate::ui::prefs::by_language(&prefs.workbench, "calendar", name, lang)
+}
+
 /// Whether the calendar's days say their lunar days, as `prefs` have it in `lang` (in Chinese unless switched off).
 pub fn lunar(prefs: &crate::ui::prefs::Prefs, lang: crate::ui::text::Lang) -> bool {
-    crate::ui::prefs::by_language(&prefs.modules, "calendar", "lunar", lang)
+    shows(prefs, "lunar", lang)
+}
+
+/// How the calendar's months are laid out: whether their days say their lunar days, and the weekday their weeks start
+/// on (0 Monday to 6 Sunday).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Grid {
+    pub lunar: bool,
+    pub week_start: u32,
+}
+
+/// The calendar's months as `prefs` have them in `lang`.
+pub fn grid(prefs: &crate::ui::prefs::Prefs, lang: crate::ui::text::Lang) -> Grid {
+    Grid { lunar: lunar(prefs, lang), week_start: if prefs.calendar.sunday_first { 6 } else { 0 } }
+}
+
+/// The weekdays' names from `start` on (0 Monday to 6 Sunday), from `names` (Monday's first).
+pub fn weekdays_from<T: Copy>(names: [T; 7], start: u32) -> [T; 7] {
+    std::array::from_fn(|n| names[(n + start as usize) % 7])
 }
 
 /// The card of the event of the row keyed `key` (as the lane last made it) opened from the window `owner`, beside
 /// `whole` (what it is drawn in, on the screen) on `side`, level with `row` (the row, on the screen): any card resting
 /// over it put away. Whether it is up.
 #[allow(clippy::too_many_arguments)]
-pub fn open_card(owner: windows::Win32::Foundation::HWND, key: u64, whole: windows::Win32::Foundation::RECT, row: windows::Win32::Foundation::RECT, side: crate::ui::hover_card::Side, look: crate::ui::menu::Look, lang: crate::ui::text::Lang, lunar: bool) -> bool {
+pub fn open_card(owner: windows::Win32::Foundation::HWND, key: u64, whole: windows::Win32::Foundation::RECT, row: windows::Win32::Foundation::RECT, side: crate::ui::hover_card::Side, look: crate::ui::menu::Look, lang: crate::ui::text::Lang, grid: Grid) -> bool {
     let Some(RowOf::Event { calendar, uid, slot, when }) = lane::drawn(key).map(|row| row.of) else { return false };
     crate::ui::hover_card::hide();
-    edit::open(owner, edit::Of { calendar, uid, slot, when }, whole, row, side, look, lang, lunar)
+    edit::open(owner, edit::Of { calendar, uid, slot, when }, whole, row, side, look, lang, grid)
 }
 
 /// `url` (a meeting's, an `https` link of a service Glance knows: see `calendar::meeting`) opened as Windows opens a
@@ -89,5 +114,17 @@ pub fn open(url: &str) {
     }
     unsafe {
         windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_weekdays_are_named_from_the_one_weeks_start_on() {
+        let names = ["一", "二", "三", "四", "五", "六", "日"];
+        assert_eq!(weekdays_from(names, 0), names);
+        assert_eq!(weekdays_from(names, 6), ["日", "一", "二", "三", "四", "五", "六"]);
     }
 }

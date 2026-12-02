@@ -25,6 +25,7 @@ use windows_numerics::Matrix3x2;
 use crate::calendar::events::When;
 use crate::calendar::{store, values, zone};
 use crate::todo::{clock, Day, Due};
+use crate::ui::calendar::Grid;
 use crate::ui::canvas::{fitted, Align, Canvas, Color, Fill, Font, Point};
 use crate::ui::gfx::{self, Frame};
 use crate::ui::icons::Icon;
@@ -248,8 +249,9 @@ pub struct Picker {
     owner: isize,
     of: For,
     mode: Mode,
-    /// Whether the days say their lunar days, and the times kept for to-dos (minutes, in order).
-    lunar: bool,
+    /// How its month is laid out (lunar days, the weekday weeks start on), and the times kept for to-dos (minutes, in
+    /// order).
+    grid: Grid,
     kept: Vec<u32>,
     value: Value,
     /// What it was when opened (put back by Esc).
@@ -299,24 +301,24 @@ thread_local! {
 
 /// The picker of a to-do's time opened, `of` it, from the window `owner`, by the button at `anchor` (on the screen),
 /// in `look`, its days saying their lunar days where `lunar`: any up before put away first. Whether it is up.
-pub fn open_todo(owner: HWND, of: PickFor, anchor: RECT, look: Look, lang: Lang, lunar: bool) -> bool {
+pub fn open_todo(owner: HWND, of: PickFor, anchor: RECT, look: Look, lang: Lang, grid: Grid) -> bool {
     close(false);
     let due = match &of {
         PickFor::Field => crate::ui::todo::field_due(),
         PickFor::Item(_, item) => item.due,
     };
-    let Some(picker) = Picker::new(owner, For::Todo(of), Mode::Todo, value_of_due(due), anchor, None, look, lang, lunar) else { return false };
+    let Some(picker) = Picker::new(owner, For::Todo(of), Mode::Todo, value_of_due(due), anchor, None, look, lang, grid) else { return false };
     PICK.with_borrow_mut(|pick| *pick = Some(picker));
     true
 }
 
 /// The picker of the time of what the calendar's form adds (see `calendar::add`), from the window `owner` (at `whole`
 /// on the screen), by its chip at `anchor` (on the screen). Whether it is up.
-pub fn open_form(owner: HWND, anchor: RECT, whole: RECT, look: Look, lang: Lang, lunar: bool) -> bool {
+pub fn open_form(owner: HWND, anchor: RECT, whole: RECT, look: Look, lang: Lang, grid: Grid) -> bool {
     close(false);
     let Some(adding) = crate::ui::todo::form() else { return false };
     let (mode, value) = if adding.event { (Mode::Event, value_of(adding.when).0) } else { (Mode::Todo, value_of_due(adding.due)) };
-    let Some(picker) = Picker::new(owner, For::Form, mode, value, anchor, Some(whole), look, lang, lunar) else { return false };
+    let Some(picker) = Picker::new(owner, For::Form, mode, value, anchor, Some(whole), look, lang, grid) else { return false };
     PICK.with_borrow_mut(|pick| *pick = Some(picker));
     true
 }
@@ -330,10 +332,10 @@ fn value_of_due(due: Option<Due>) -> Value {
 /// The picker of an event's time opened, `when` it is now, from its card (the window `owner`), by its row at `anchor`
 /// beside the card at `card` (both on the screen). Whether it is up.
 #[allow(clippy::too_many_arguments)]
-pub fn open_event(owner: HWND, when: When, anchor: RECT, card: RECT, look: Look, lang: Lang, lunar: bool) -> bool {
+pub fn open_event(owner: HWND, when: When, anchor: RECT, card: RECT, look: Look, lang: Lang, grid: Grid) -> bool {
     close(false);
     let (value, floating) = value_of(when);
-    let Some(picker) = Picker::new(owner, For::Event { floating }, Mode::Event, value, anchor, Some(card), look, lang, lunar) else { return false };
+    let Some(picker) = Picker::new(owner, For::Event { floating }, Mode::Event, value, anchor, Some(card), look, lang, grid) else { return false };
     PICK.with_borrow_mut(|pick| *pick = Some(picker));
     true
 }
@@ -464,7 +466,7 @@ fn placed(anchor: RECT, beside: Option<RECT>, work: RECT, scale: f32, room: f32,
 
 impl Picker {
     #[allow(clippy::too_many_arguments)]
-    fn new(owner: HWND, of: For, mode: Mode, value: Value, anchor: RECT, beside: Option<RECT>, look: Look, lang: Lang, lunar: bool) -> Option<Picker> {
+    fn new(owner: HWND, of: For, mode: Mode, value: Value, anchor: RECT, beside: Option<RECT>, look: Look, lang: Lang, grid: Grid) -> Option<Picker> {
         let contact = crate::mouse::monitor_at(POINT { x: anchor.left, y: anchor.top })?;
         // (On the device for its screen: see `gfx::on_screen`.)
         let gfx = gfx::for_area(contact.monitor).ok()?;
@@ -478,7 +480,7 @@ impl Picker {
                 return None;
             }
         };
-        let mut picker = Picker::made(gfx, window, surface, of, mode, value, look, lang, lunar);
+        let mut picker = Picker::made(gfx, window, surface, of, mode, value, look, lang, grid);
         picker.owner = owner.0 as isize;
         picker.kept = kept_times();
         picker.scale = look.px(contact.scale);
@@ -506,7 +508,7 @@ impl Picker {
 
     /// One made, not yet placed.
     #[allow(clippy::too_many_arguments)]
-    fn made(gfx: Rc<gfx::Gfx>, window: Window, surface: menu::Drawn, of: For, mode: Mode, value: Value, look: Look, lang: Lang, lunar: bool) -> Picker {
+    fn made(gfx: Rc<gfx::Gfx>, window: Window, surface: menu::Drawn, of: For, mode: Mode, value: Value, look: Look, lang: Lang, grid: Grid) -> Picker {
         let today = Day::today();
         let shown = value.day.unwrap_or(today);
         let theme = Theme::new(look.skin.unwrap_or(Skin::Fluent), look.dark);
@@ -532,7 +534,7 @@ impl Picker {
             owner: 0,
             of,
             mode,
-            lunar,
+            grid,
             kept: Vec::new(),
             value,
             first: value,
@@ -587,15 +589,14 @@ impl Picker {
         Font { size: 13.0, weight: 400.0, ..self.theme.body }
     }
 
-    /// How many weeks the month `month` takes, from the Monday on or before its first.
-    fn weeks((year, month): (i32, u32)) -> u32 {
-        (Day { year, month, day: 1 }.weekday() + Day::month_days(year, month)).div_ceil(7)
+    /// How many weeks the month `month` takes, from the first day of the week its first is in.
+    fn weeks(&self, (year, month): (i32, u32)) -> u32 {
+        Day::weeks_of(year, month, self.grid.week_start)
     }
 
-    /// The first day shown of `month`: the Monday on or before its first.
-    fn first_shown((year, month): (i32, u32)) -> Day {
-        let first = Day { year, month, day: 1 };
-        first.plus(-i64::from(first.weekday()))
+    /// The first day shown of `month`: the first day of the week its first is in.
+    fn first_shown(&self, (year, month): (i32, u32)) -> Day {
+        Day { year, month, day: 1 }.week_from(self.grid.week_start)
     }
 
     /// Where its time's row is, its month `weeks` long, and its ruler, and how tall it is so.
@@ -612,12 +613,12 @@ impl Picker {
     }
 
     fn height(&self) -> f32 {
-        self.height_of(Self::weeks(self.month))
+        self.height_of(self.weeks(self.month))
     }
 
     /// Where the ruler is (DIPs), as the month shown takes its room.
     fn ruler_area(&self) -> Area {
-        (PAD, self.ruler_y(Self::weeks(self.month) as f32 * CELL), INNER, RULER)
+        (PAD, self.ruler_y(self.weeks(self.month) as f32 * CELL), INNER, RULER)
     }
 
     // What is chosen, and how it changes (as the agreed design's picker has it).
@@ -1110,7 +1111,7 @@ impl Picker {
             self.in_view(true, None);
             return set;
         }
-        let grid = Self::weeks(self.month) as f32 * CELL;
+        let grid = self.weeks(self.month) as f32 * CELL;
         if at.1 >= HEAD_Y && at.1 < GRID_Y + grid && self.wheeled.is_none_or(|was| was.elapsed() >= WHEEL_MONTHS) {
             self.wheeled = Some(Instant::now());
             self.shift_month(if down { 1 } else { -1 });
@@ -1293,17 +1294,17 @@ impl Picker {
 
     /// The day of the month shown under `at`.
     fn day_at(&self, (x, y): (f32, f32)) -> Option<Day> {
-        let weeks = Self::weeks(self.month);
+        let weeks = self.weeks(self.month);
         if x < PAD || x >= PAD + INNER || y < GRID_Y || y >= GRID_Y + weeks as f32 * CELL {
             return None;
         }
         let (column, row) = (((x - PAD) / COLUMN) as i64, ((y - GRID_Y) / CELL) as i64);
-        Some(Self::first_shown(self.month).plus(row * 7 + column))
+        Some(self.first_shown(self.month).plus(row * 7 + column))
     }
 
     fn draw(&mut self) -> bool {
         let now = Instant::now();
-        let weeks = Self::weeks(self.month);
+        let weeks = self.weeks(self.month);
         let grid = self.animate("grid", weeks as f32 * CELL, GROW, now, self.above);
         let tall = self.ruler_y(grid) + RULER + FOOT;
         let size = ((self.rect.right - self.rect.left).max(1) as u32, (self.rect.bottom - self.rect.top).max(1) as u32);
@@ -1403,7 +1404,7 @@ impl Picker {
         };
         let under = v.day.map_or(String::new(), |day| {
             let far = far_said(day, zh);
-            match crate::lunar::Lunar::of(day).filter(|_| self.lunar) {
+            match crate::lunar::Lunar::of(day).filter(|_| self.grid.lunar) {
                 Some(lunar) => format!("{far} · {}", lunar.told(self.lang)),
                 None => far,
             }
@@ -1577,7 +1578,7 @@ impl Picker {
         }
         // The weekdays.
         let small = Font { size: 11.5, weight: 400.0, ..theme.body };
-        let names: [&str; 7] = if zh { ["一", "二", "三", "四", "五", "六", "日"] } else { ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] };
+        let names = crate::ui::calendar::weekdays_from(if zh { ["一", "二", "三", "四", "五", "六", "日"] } else { ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] }, self.grid.week_start);
         for (n, name) in names.iter().enumerate() {
             let wide = frame.measure(name, small);
             frame.text(name, small, theme.text3, PAD + COLUMN * n as f32 + (COLUMN - wide) / 2.0, frame.line_in(small, WEEK_Y, WEEK_H), wide + 1.0, Align::Start);
@@ -1589,8 +1590,8 @@ impl Picker {
         if let Some(dots) = self.dots.borrow().get(&month) {
             return dots.clone();
         }
-        let start = Self::first_shown(month);
-        let days = Self::weeks(month) as i64 * 7;
+        let start = self.first_shown(month);
+        let days = self.weeks(month) as i64 * 7;
         let here = zone::windows_zones::this_pc();
         let projected = store::project(&store::snapshot(), start, start.plus(days), here.as_ref());
         let dots: Vec<Vec<u32>> = projected
@@ -1637,8 +1638,8 @@ impl Picker {
         let theme = &self.theme;
         let v = self.value;
         let today = Day::today();
-        let start = Self::first_shown(month);
-        let count = Self::weeks(month) as usize * 7;
+        let start = self.first_shown(month);
+        let count = self.weeks(month) as usize * 7;
         let dots = self.dots_of(month);
         let multi = self.mode == Mode::Event && v.multi();
         let first = v.first();
@@ -2082,11 +2083,11 @@ mod tests {
                         let own = gfx::for_area(at).unwrap();
                         let surface = menu::Drawn::new(&own, window.hwnd, look).unwrap();
                         let of = if mode == Mode::Todo { For::Todo(PickFor::Field) } else { For::Event { floating: false } };
-                        let mut picker = Picker::made(own, window, surface, of, mode, value, look, lang, lang == Lang::Zh);
+                        let mut picker = Picker::made(own, window, surface, of, mode, value, look, lang, Grid { lunar: lang == Lang::Zh, week_start: 0 });
                         picker.opened = Instant::now() - Duration::from_secs(5);
                         picker.ruler_hover = pointed;
                         picker.kept = vec![9 * 60, 18 * 60];
-                        let grid = Picker::weeks(picker.month) as f32 * CELL;
+                        let grid = picker.weeks(picker.month) as f32 * CELL;
                         let tall = picker.ruler_y(grid) + RULER + FOOT;
                         let scale = 2.0;
                         let pixels = gfx
@@ -2106,7 +2107,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod placing {
     use super::*;
 
     const WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };

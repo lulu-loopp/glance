@@ -258,7 +258,7 @@ fn clock(here: &dyn Zone, utc: i64) -> String {
     format!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60)
 }
 
-/// Monday first: the weekdays as the cells' heads say them.
+/// The weekdays as the cells' heads say them, Monday's first (see `ui::calendar::weekdays_from`).
 const WEEK_ZH: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 const WEEK_EN: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
 
@@ -270,16 +270,17 @@ pub(super) fn calendar_lane(full: bool, prefs: &Prefs, lang: Lang) -> Vec<Block>
     let here = crate::calendar::zone::windows_zones::this_pc();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let snapshot = store::snapshot();
-    // The cells: from the Monday on or before the 1st, whole weeks to the month's last day.
+    // The cells: from the first day of the week the 1st is in, whole weeks to the month's last day.
+    let week_start = crate::ui::calendar::grid(prefs, lang).week_start;
     let first = Day { year, month, day: 1 };
-    let start = first.plus(-(first.weekday() as i64));
+    let start = first.week_from(week_start);
     let last = Day { year, month, day: Day::month_days(year, month) };
     let weeks = ((last.number() - start.number()) / 7 + 1) as usize;
     let end = start.plus(weeks as i64 * 7);
     let days = store::project(&snapshot, start, end, here.as_ref());
-    let lunar_on = crate::ui::prefs::by_language(&prefs.modules, "calendar", "lunar", lang);
-    let marks_on = crate::ui::prefs::by_language(&prefs.modules, "calendar", "holidays", lang);
-    let todos_on = prefs.shows("calendar", "todos");
+    let lunar_on = crate::ui::calendar::shows(prefs, "lunar", lang);
+    let marks_on = crate::ui::calendar::shows(prefs, "holidays", lang);
+    let todos_on = crate::ui::calendar::shows(prefs, "todos", lang);
     let list = crate::todo::list();
     let items = list.items();
     let todo_days: Vec<Day> = if todos_on { items.iter().filter(|item| !item.done).filter_map(|item| item.due.map(|due| due.day)).collect() } else { Vec::new() };
@@ -324,7 +325,7 @@ pub(super) fn calendar_lane(full: bool, prefs: &Prefs, lang: Lang) -> Vec<Block>
     rows.sort_by_key(|(at, _)| *at);
     let rows: Vec<EventRow> = rows.into_iter().map(|(_, row)| row).collect();
     DRAWN.with_borrow_mut(|drawn| drawn.clone_from(&rows));
-    let problem = !days.problems.is_empty() || snapshot.calendars.iter().any(|c| matches!(c.state, store::State::Stale(_) | store::State::Problem(_)));
+    let problem = !days.problems.is_empty() || snapshot.calendars.iter().any(|c| c.shown && matches!(c.state, store::State::Stale(_) | store::State::Problem(_)));
     let said_day = day_said(chosen, today, lang);
     let lunar_said = if lunar_on { crate::lunar::Lunar::of(chosen).map(|lunar| lunar.told(lang)).unwrap_or_default() } else { String::new() };
     let title = if zh { format!("{year}年{month}月") } else { format!("{} {year}", MONTHS_EN[month as usize - 1]) };
@@ -333,7 +334,7 @@ pub(super) fn calendar_lane(full: bool, prefs: &Prefs, lang: Lang) -> Vec<Block>
         chosen,
         today,
         cells: if full { cells } else { Vec::new() },
-        weekdays: if zh { WEEK_ZH } else { WEEK_EN },
+        weekdays: crate::ui::calendar::weekdays_from(if zh { WEEK_ZH } else { WEEK_EN }, week_start),
         day_said: (said_day, lunar_said),
         rows: if full {
             rows
@@ -923,5 +924,27 @@ mod tests {
         assert_eq!(shown().0, (2025, 12));
         back();
         assert_eq!(shown().1, Day::today());
+    }
+
+    /// The lane's weeks start on Sunday where that is chosen, its heads and its first cell alike. Its switches are
+    /// those of the workbench's calendar, where the settings keep them (they were read among the readings', where the
+    /// calendar is none: switched off, its lunar days stayed).
+    #[test]
+    fn the_lane_s_weeks_start_on_the_day_chosen_and_its_switches_are_the_workbench_s() {
+        let lane = |prefs: &Prefs| match calendar_lane(true, prefs, Lang::Zh).pop() {
+            Some(Block::Calendar(lane)) => lane,
+            _ => panic!("no calendar"),
+        };
+        let mut prefs = Prefs::resolve(&serde_json::Value::Null, &[]);
+        let monday = lane(&prefs);
+        assert_eq!(monday.weekdays[0], "一");
+        assert_eq!(monday.cells[0].day.weekday(), 0);
+        assert!(monday.cells.iter().any(|cell| cell.lunar.is_some()));
+        prefs.calendar.sunday_first = true;
+        crate::ui::prefs::set_item_in(&mut prefs.workbench, "calendar", "lunar", false);
+        let sunday = lane(&prefs);
+        assert_eq!(sunday.weekdays, ["日", "一", "二", "三", "四", "五", "六"]);
+        assert_eq!(sunday.cells[0].day.weekday(), 6);
+        assert!(sunday.cells.iter().all(|cell| cell.lunar.is_none()));
     }
 }

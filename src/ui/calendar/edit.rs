@@ -190,9 +190,9 @@ struct Card {
     /// When its caret is next drawn.
     due: Option<Instant>,
     before: HWND,
-    /// Whether the days of the picker of its time say their lunar days, and the time being picked there (shown as it
-    /// is chosen, set as the picker is put away: see `pick`).
-    lunar: bool,
+    /// How the picker of its time lays out its month, and the time being picked there (shown as it is chosen, set as
+    /// the picker is put away: see `pick`).
+    grid: crate::ui::calendar::Grid,
     picking: Option<When>,
 }
 
@@ -203,9 +203,9 @@ thread_local! {
 /// The card of `of` opened from the window `owner`, beside `whole` (what it is drawn in, on the screen) on `side`, level
 /// with `row` (the event's row, on the screen), in `look`: any up before put away first. Whether it is up.
 #[allow(clippy::too_many_arguments)]
-pub fn open(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, lunar: bool) -> bool {
+pub fn open(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid) -> bool {
     close(false);
-    let Some(card) = Card::new(owner, of, whole, row, side, look, lang, lunar) else { return false };
+    let Some(card) = Card::new(owner, of, whole, row, side, look, lang, grid) else { return false };
     CARD.with_borrow_mut(|kept| *kept = Some(card));
     true
 }
@@ -339,7 +339,7 @@ struct Shown {
 
 impl Card {
     #[allow(clippy::too_many_arguments)]
-    fn new(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, lunar: bool) -> Option<Card> {
+    fn new(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid) -> Option<Card> {
         let contact = crate::mouse::monitor_at(POINT { x: (row.left + row.right) / 2, y: (row.top + row.bottom) / 2 })?;
         let look = look.over_what_opened_it();
         let plate = Plate::new(row, look, true)?;
@@ -363,7 +363,7 @@ impl Card {
             sub_hits: Vec::new(),
             due: None,
             before: HWND::default(),
-            lunar,
+            grid,
             picking: None,
         };
         let shown = card.shown()?;
@@ -625,7 +625,7 @@ impl Card {
                 let room = px(self.plate.room);
                 let card = RECT { left: self.plate.rect.left + room, top: self.plate.rect.top + room, right: self.plate.rect.right - room, bottom: self.plate.rect.bottom - room };
                 let when = self.picking.unwrap_or(self.of.when);
-                crate::ui::pick::open_event(self.plate.window.hwnd, when, anchor, card, self.look, self.lang, self.lunar);
+                crate::ui::pick::open_event(self.plate.window.hwnd, when, anchor, card, self.look, self.lang, self.grid);
                 self.redraw();
                 Handled::Taken
             }
@@ -1271,7 +1271,7 @@ impl Card {
             sub_hits: Vec::new(),
             due: None,
             before: HWND::default(),
-            lunar: false,
+            grid: Default::default(),
             picking: None,
         }
     }

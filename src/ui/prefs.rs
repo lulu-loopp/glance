@@ -29,6 +29,7 @@ pub struct Prefs {
     pub processes: ProcessPrefs,
     pub music: MusicPrefs,
     pub devices: DevicesPrefs,
+    pub calendar: CalendarPrefs,
     #[serde(rename = "chartSeconds")]
     pub chart_seconds: f64,
     #[serde(rename = "hotTemp")]
@@ -282,6 +283,13 @@ pub struct MusicPrefs {
     pub ground: MusicGround,
 }
 
+/// The calendar's: whether its weeks start on Sunday (else on Monday), in its lane, its widgets and the picker of a time.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CalendarPrefs {
+    pub sunday_first: bool,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DevicesPrefs {
@@ -363,6 +371,7 @@ impl Default for Prefs {
             processes: ProcessPrefs::default(),
             music: MusicPrefs::default(),
             devices: DevicesPrefs::default(),
+            calendar: CalendarPrefs::default(),
             chart_seconds: 60.0,
             hot_temp: 85.0,
             ai_left: false,
@@ -570,7 +579,7 @@ impl Prefs {
     pub fn hash_drawn(&self, key: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         (&self.modules, self.across).hash(key);
-        (self.hot_temp.to_bits(), self.chart_seconds.to_bits(), self.ai_left, self.devices.form).hash(key);
+        (self.hot_temp.to_bits(), self.chart_seconds.to_bits(), self.ai_left, self.devices.form, self.calendar.sunday_first).hash(key);
     }
 
     /// The same, the AI component laid out across or not (see `across`).

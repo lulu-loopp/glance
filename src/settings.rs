@@ -1022,6 +1022,12 @@ pub struct Settings {
     pub event_lead: Option<u32>,
     /// Whether an event of whole days is told of on its first day, when a to-do of the whole day is.
     pub event_all_day: bool,
+    /// The calendars whose events are not shown, by their keys (see `calendar::store`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calendars_hidden: Vec<String>,
+    /// The calendar a new event goes to, by its key, where the user chose one (none: see `calendar::store::home`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_home: Option<String>,
     /// Whether what a device nearby sends is told at the screen's edge while the panel is put away (see `ui::peek`): a
     /// device asking to send is asked about there either way.
     pub nearby_notice: bool,
@@ -1255,6 +1261,8 @@ impl Default for Settings {
             todo_day_at: "09:00".into(),
             event_lead: Some(5),
             event_all_day: false,
+            calendars_hidden: Vec::new(),
+            calendar_home: None,
             nearby_notice: true,
             nearby_folder: None,
             agent_interface: false,

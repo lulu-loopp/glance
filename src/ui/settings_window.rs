@@ -1121,6 +1121,14 @@ fn module_fields(id: &str) -> &'static [Field] {
     }
 }
 
+/// The page module `id`'s row leads to, where its settings are too many for its card: the calendar's.
+fn leads_to(id: &str) -> Option<Page> {
+    (id == "workbench:calendar").then_some(Page::Calendar)
+}
+
+/// The calendar's module, as its page's switches name it.
+const CALENDAR: &str = "workbench:calendar";
+
 /// Whether module `id`'s setting `field` is in force with the module off: search's are, opened by its shortcut as it is.
 fn holds_off(field: Field) -> bool {
     matches!(field, Field::WebSearch)
@@ -1174,6 +1182,9 @@ enum Page {
     General,
     /// The reports this PC sent, as threads: a page of General's, opened from it (see `Row::MyReports`).
     Reports,
+    /// The calendar's: its calendars, where new events go, what its months show and how its events are told of. A page
+    /// of the workbench's, opened from the calendar's row there (see `leads_to`).
+    Calendar,
 }
 
 /// The monitor's settings, a group to a tab: what it shows, how it reads and warns, and its overlay.
@@ -1229,7 +1240,7 @@ impl NavItem {
             NavItem::Components => pick(lang, "组件", "Components"),
             NavItem::Rule => "",
             NavItem::Page(Page::Monitor) => pick(lang, "监控", "Monitor"),
-            NavItem::Page(Page::Workbench) => pick(lang, "工作台", "Workbench"),
+            NavItem::Page(Page::Workbench | Page::Calendar) => pick(lang, "工作台", "Workbench"),
             NavItem::Page(Page::Music) => pick(lang, "音乐", "Music"),
             NavItem::Page(Page::Ai) => pick(lang, "AI 用量", "AI usage"),
             NavItem::Page(Page::Devices) => pick(lang, "设备", "Devices"),
@@ -1248,7 +1259,7 @@ impl Page {
             Page::Layout => Icon::LayoutGrid,
             Page::Look => Icon::Palette,
             Page::Monitor => Icon::Gauge,
-            Page::Workbench => Icon::PencilRuler,
+            Page::Workbench | Page::Calendar => Icon::PencilRuler,
             Page::Music => Icon::Music,
             Page::Ai => Icon::Ai,
             Page::Devices => Icon::MonitorSmartphone,
@@ -1262,6 +1273,7 @@ impl Page {
     fn name(self, lang: Lang) -> &'static str {
         match self {
             Page::Reports => pick(lang, "我的反馈", "My reports"),
+            Page::Calendar => pick(lang, "日历", "Calendar"),
             page => NavItem::Page(page).name(lang),
         }
     }
@@ -1320,6 +1332,11 @@ enum Field {
     /// How long before a to-do's time it is told of, and when on its day one of the whole day (see `remind`).
     TodoLead,
     TodoDayAt,
+    /// The calendar's (see its page): the calendar new events go to, the weekday its weeks start on, and how long before
+    /// an event begins it is told of.
+    CalendarHome,
+    WeekStart,
+    EventLead,
     /// What Recent files lists from: the drives, each on or off, or only the folders chosen, whatever drive they are
     /// on (see `Settings::recent_only`). Each kept as the other is chosen.
     RecentScope,
@@ -1515,6 +1532,8 @@ enum Switch {
     Agent,
     /// Whether the files of this PC's drives are indexed (see `Settings::file_index`).
     FileIndex,
+    /// Whether events of whole days are told of (see `Settings::event_all_day`).
+    EventAllDay,
 }
 
 /// The remote's switches, the lights' program fetched (`lights`) or not, on a laptop or not: the lights set, the
@@ -1717,8 +1736,10 @@ enum Target {
     Nav(Page),
     /// One of the monitor's tabs.
     Tab(Tab),
-    /// One of what plays shows (see `Row::Element`).
-    Element(&'static str),
+    /// One of what a component shows (see `Row::Element`).
+    Element(&'static str, &'static str),
+    /// A calendar's switch (see `Row::Calendar`).
+    Calendar(String),
     /// A drive Recent files reads, by its volume (see `Row::Drive`): listed, or left out.
     Drive(String),
     /// A folder taken off those Recent files lists only, and Windows' chooser opened, to add more.
@@ -1844,8 +1865,11 @@ enum Row {
     Title,
     /// The monitor's tabs, under its page's name.
     Tabs,
-    /// One of what plays shows, on or off (an item of the lyrics module: see `music::Shows`).
-    Element(&'static str),
+    /// One of what a component shows, on or off, on a page of its own (an item of its module `0`: the lyrics', see
+    /// `music::Shows`, and the calendar's).
+    Element(&'static str, &'static str),
+    /// A calendar, by its key: shown or not (see `calendar::store`).
+    Calendar(String),
     /// A drive Recent files reads, by its volume, or one left out that is away (see `Ui::drives_offered`): its files
     /// listed or not.
     Drive(String),
@@ -3356,6 +3380,46 @@ impl Ui {
         self.next_frame = Instant::now();
     }
 
+    /// The calendar's page: its calendars, each shown or not, the calendar new events go to (where more than one may
+    /// take them), what its months show, and how its events are told of.
+    fn calendar_rows(&self, rows: &mut Vec<Row>) {
+        let lang = self.lang;
+        let snapshot = crate::calendar::store::snapshot();
+        rows.push(Row::Group(pick(lang, "日历", "Calendars")));
+        rows.extend(snapshot.calendars.iter().map(|calendar| Row::Calendar(calendar.key.clone())));
+        if crate::calendar::store::writable(&snapshot).len() > 1 {
+            rows.push(Row::Group(pick(lang, "新建日程", "New events")));
+            rows.push(Row::Choice(Field::CalendarHome));
+        }
+        rows.push(Row::Group(pick(lang, "显示", "Display")));
+        rows.extend(["lunar", "holidays", "todos"].map(|name| Row::Element(CALENDAR, name)));
+        rows.push(Row::Choice(Field::WeekStart));
+        rows.push(Row::Group(pick(lang, "提醒", "Reminders")));
+        rows.extend([Row::Choice(Field::EventLead), Row::Switch(Switch::EventAllDay)]);
+        rows.push(Row::Note(pick(lang, "日程只保存在本机，不会发送到 Glance 的服务器。", "Events are kept on this PC only and are never sent to Glance's servers.")));
+    }
+
+    /// A calendar's row, by its key: its name, a word on what it is (and how it was last read, where that failed), its
+    /// icon, and whether it is shown.
+    fn calendar_row(&self, key: &str) -> Option<(String, String, Icon, bool)> {
+        use crate::calendar::store::{Kind, State};
+        let lang = self.lang;
+        let snapshot = crate::calendar::store::snapshot();
+        let calendar = snapshot.calendars.iter().find(|calendar| calendar.key == key)?;
+        let (kind, icon) = match calendar.kind {
+            Kind::Local => (pick(lang, "保存在本机，不需要账号", "Kept on this PC, no account needed"), Icon::Monitor),
+            Kind::Subscription => (pick(lang, "订阅地址", "Subscription"), Icon::Globe),
+            Kind::Google => ("Google", Icon::Calendar),
+            Kind::Outlook => ("Outlook", Icon::Calendar),
+        };
+        let word = match &calendar.state {
+            State::Stale(why) | State::Problem(why) => format!("{kind} · {why}"),
+            State::Reading => format!("{kind} · {}", pick(lang, "正在读取", "Reading")),
+            State::Ready => kind.to_string(),
+        };
+        Some((calendar.name.clone(), word, icon, !self.settings.calendars_hidden.iter().any(|hidden| hidden == key)))
+    }
+
     /// Takes `settings`, as they are now, as its own.
     fn take(&mut self, settings: Settings) {
         self.prefs = Prefs::resolve(&settings.view, &crate::app().controller.known_modules());
@@ -3395,7 +3459,7 @@ impl Ui {
                 for entry in &self.prefs.workbench {
                     let id = format!("{WORKBENCH}{}", entry.id);
                     rows.push(Row::Module(id.clone()));
-                    if self.opened(&id) > 0.0 {
+                    if self.opened(&id) > 0.0 && leads_to(&id).is_none() {
                         rows.extend(self.items_here(&id).into_iter().map(|name| Row::Item(id.clone(), name)));
                         rows.extend(self.fields_here(&entry.id).map(|field| Row::ModuleChoice(id.clone(), field)));
                     }
@@ -3429,13 +3493,14 @@ impl Ui {
                 // (Its elements as they stand in the widget, top to bottom.)
                 let mut elements: Vec<&'static str> = super::prefs::items("lyrics").iter().map(|item| item.name).collect();
                 elements.sort_by_key(|name| ["cover", "title", "translation", "spectrum", "controls"].iter().position(|at| at == name));
-                rows.extend(elements.into_iter().map(Row::Element));
+                rows.extend(elements.into_iter().map(|name| Row::Element("lyrics", name)));
                 rows.push(Row::Note(pick(
                     self.lang,
                     "在线查找歌词时，会将歌名发送至网易云音乐、QQ 音乐、酷狗或 LRCLIB。",
                     "To find lyrics online, the track title is sent to NetEase Cloud Music, QQ Music, Kugou or LRCLIB.",
                 )));
             }
+            (Page::Calendar, _) => self.calendar_rows(&mut rows),
             (Page::Devices, _) => self.device_rows(&mut rows),
             (Page::Phone, _) => self.remote_rows(&mut rows),
             (Page::Nearby, _) => self.nearby_rows(&mut rows),
@@ -4029,7 +4094,7 @@ impl Ui {
     /// too long for a row (the hour all-day to-dos are told at, the music's sources, the web search's engines, the
     /// ping's targets, how long before a to-do with a time).
     fn in_menu(field: Field) -> bool {
-        matches!(field, Field::TodoDayAt | Field::TodoLead | Field::MusicSource | Field::WebSearch | Field::PingTarget)
+        matches!(field, Field::TodoDayAt | Field::TodoLead | Field::EventLead | Field::CalendarHome | Field::MusicSource | Field::WebSearch | Field::PingTarget)
     }
 
     /// How wide `field`'s button is at the widest (saying the longest of `options`): the room its row keeps for it.
@@ -4265,7 +4330,7 @@ impl Ui {
     /// The component the preview shows: the workbench on its page, what plays on the music's, else the readings.
     fn previewed(&self) -> Part {
         match self.page {
-            Page::Workbench => Part::Workbench,
+            Page::Workbench | Page::Calendar => Part::Workbench,
             Page::Music => Part::Music,
             Page::Ai => Part::Ai,
             _ => Part::Monitor,
@@ -4325,8 +4390,12 @@ impl Ui {
                 Some(word) => (Cow::Borrowed(word), width - 2.0 * ROW_SIDE - 40.0 - 16.0),
                 None => return 0.0,
             },
-            Row::Element(name) => match self.item_label("lyrics", name).1 {
+            Row::Element(id, name) => match self.item_label(id, name).1 {
                 Some(word) => (word, width - 2.0 * ROW_SIDE - 40.0 - 16.0),
+                None => return 0.0,
+            },
+            Row::Calendar(key) => match self.calendar_row(key) {
+                Some((_, word, _, _)) => (Cow::Owned(word), width - ITEM_INSET - ROW_SIDE - 40.0 - 16.0),
                 None => return 0.0,
             },
             Row::Item(id, name) => match self.item_label(id, name).1 {
@@ -4934,6 +5003,27 @@ impl Ui {
                 let chosen = times.iter().position(|time| *time == settings.todo_day_at);
                 (pick(lang, "全天的待办", "All-day to-dos"), times, chosen)
             }
+            Field::CalendarHome => {
+                let snapshot = crate::calendar::store::snapshot();
+                let writable = crate::calendar::store::writable(&snapshot);
+                let home = crate::calendar::store::home_of(&snapshot, settings.calendar_home.as_deref()).map(|calendar| calendar.key.clone());
+                let chosen = writable.iter().position(|calendar| Some(&calendar.key) == home.as_ref());
+                (pick(lang, "默认存到", "Save new events to"), writable.iter().map(|calendar| calendar.name.clone()).collect(), chosen)
+            }
+            Field::WeekStart => (pick(lang, "每周的第一天", "First day of the week"), vec![s("周一", "Monday"), s("周日", "Sunday")], Some(usize::from(prefs.calendar.sunday_first))),
+            Field::EventLead => {
+                let mut options = vec![s("不提醒", "Off")];
+                options.extend(crate::settings::EVENT_LEADS.iter().map(|&lead| match lead {
+                    0 => s("准时", "On time"),
+                    lead if lang == Lang::Zh => format!("提前 {lead} 分钟"),
+                    lead => format!("{lead} min before"),
+                }));
+                let chosen = match settings.event_lead {
+                    None => Some(0),
+                    Some(lead) => crate::settings::EVENT_LEADS.iter().position(|&at| at == lead).map(|at| at + 1),
+                };
+                (pick(lang, "日程提醒", "Event reminders"), options, chosen)
+            }
             Field::RecentScope => (pick(lang, "列出范围", "List from"), vec![s("按磁盘", "By drive"), s("指定文件夹", "Chosen folders")], Some(usize::from(settings.recent_only))),
             Field::TempAlert => (
                 pick(lang, "温度警示", "Temperature alert"),
@@ -4980,6 +5070,12 @@ impl Ui {
             Field::RecentScope => settings.recent_only = index == 1,
             Field::TodoLead => settings.todo_lead = crate::settings::TODO_LEADS[index],
             Field::TodoDayAt => settings.todo_day_at = crate::settings::todo_day_times()[index].clone(),
+            Field::CalendarHome => {
+                let snapshot = crate::calendar::store::snapshot();
+                settings.calendar_home = crate::calendar::store::writable(&snapshot).get(index).map(|calendar| calendar.key.clone());
+            }
+            Field::WeekStart => prefs.calendar.sunday_first = index == 1,
+            Field::EventLead => settings.event_lead = index.checked_sub(1).map(|at| crate::settings::EVENT_LEADS[at]),
             // (Not kept: the stage shows the pairing code each time the page is opened.)
             Field::Adding => {
                 self.stage_shows = [CodeFor::Pairing, CodeFor::App][index];
@@ -5448,6 +5544,15 @@ impl Ui {
                 )),
                 self.settings.file_index,
             ),
+            // (When on its day: as the to-dos of whole days are told of, see `Field::TodoDayAt`.)
+            Switch::EventAllDay => {
+                let at = &self.settings.todo_day_at;
+                let hint = match lang {
+                    Lang::Zh => format!("在当天 {at} 提醒，与全天的待办相同"),
+                    Lang::En => format!("On the day at {at}, as all-day to-dos are"),
+                };
+                return (p("提醒全天日程", "Remind me of all-day events"), Some(Cow::Owned(hint)), self.settings.event_all_day);
+            }
             Switch::OverlayOutline => (
                 p("文字描边", "Text outline"),
                 Some(p(
@@ -5566,6 +5671,7 @@ impl Ui {
             Switch::NearbyNotice => settings.nearby_notice ^= true,
             Switch::Agent => settings.agent_interface ^= true,
             Switch::FileIndex => settings.file_index ^= true,
+            Switch::EventAllDay => settings.event_all_day ^= true,
             Switch::Nearby => {
                 // What the system then reports, not what was asked (see `tick`).
                 if self.remote_there && self.switching.is_none() && self.reading_switches.is_none() {
@@ -5959,6 +6065,7 @@ impl Ui {
                 )),
             ),
             "apps" => (p("快捷启动", "Quick launch"), None),
+            "calendar" => (p("日历", "Calendar"), None),
             "search" => (p("搜索", "Search"), None),
             _ => (p("系统", "System"), None),
         }
@@ -6020,6 +6127,22 @@ impl Ui {
         match id.strip_prefix(OVERLAY) {
             Some(group) => super::overlay::shows(&self.settings.overlay.groups, group, name),
             None => self.prefs.shows(id, name),
+        }
+    }
+
+    /// Turns module `id`'s item `name` on or off (kept as it is saved).
+    fn set_item(&mut self, id: &str, name: &str, on: bool) {
+        match (id.strip_prefix(OVERLAY), id.strip_prefix(WORKBENCH)) {
+            _ if self.settings_item(id, name).is_some() => match name {
+                "history" => self.settings.station.history = on,
+                "remind" => self.settings.todo_remind = on,
+                "names" => self.settings.apps_named = on,
+                _ => self.settings.station.recent = on,
+            },
+            (Some(group), _) => super::overlay::set_item(&mut self.settings.overlay.groups, group, name, on),
+            (None, Some(bare)) => prefs::set_item_in(&mut self.prefs.workbench, bare, name, on),
+            (None, None) if id.starts_with(AI) => prefs::set_item_in(&mut self.prefs.ai, id, name, on),
+            (None, None) => self.prefs.set_item(id, name, on),
         }
     }
 
@@ -6141,7 +6264,7 @@ impl Ui {
 
     /// Whether module `id` has a card to open: items, or choices of its own.
     fn opens(&self, id: &str) -> bool {
-        id == STORAGE || !module_fields(id.trim_start_matches(WORKBENCH)).is_empty() || !self.items_here(id).is_empty() || super::view::ai::provider_of(id).is_some()
+        id == STORAGE || leads_to(id).is_some() || !module_fields(id.trim_start_matches(WORKBENCH)).is_empty() || !self.items_here(id).is_empty() || super::view::ai::provider_of(id).is_some()
     }
 
     /// The key of the AI provider whose lane is module `id`, its field `field`, and where it is taken from.
@@ -6267,6 +6390,9 @@ impl Ui {
             ("apps", "names") => (p("始终显示名称", "Always show names"), Some(p("图标下方显示名称，不再显示角标", "Show names under icons instead of tags"))),
             ("todo", "remind") => (p("到时提醒", "Remind when due"), Some(p("通过 Windows 通知提醒设了日期的待办，Glance 运行时有效", "Windows notifications remind you of dated to-dos while Glance runs"))),
             ("time", "lunar") => (p("农历", "Lunar date"), Some(p("日期后显示农历日、节气与传统节日", "Shows the lunar day, solar term and festival after the date"))),
+            ("calendar", "lunar") => (p("农历", "Lunar calendar"), Some(p("在日期下方显示农历日、节气与传统节日", "Shows the lunar day, solar term and festival under each date"))),
+            ("calendar", "holidays") => (p("节假日安排", "Holidays in China"), Some(p("标出法定节假日与调休上班日", "Marks public holidays and make-up workdays in China"))),
+            ("calendar", "todos") => (p("待办", "To-dos"), Some(p("有日期的待办显示在对应的日期上", "To-dos with a date show on that day"))),
             ("time", "sound") => (p("音量", "Volume"), None),
             ("time", "media") => (p("正在播放", "Now playing"), None),
             ("time", "lyrics") => (p("歌词", "Lyrics"), Some(p("正在演唱的一句与下一句", "The current line and the next"))),
@@ -6558,9 +6684,19 @@ impl Ui {
             Target::ClearShortcut(which) => self.set_shortcut(which, None),
             Target::Nav(page) => self.turn_to(page),
             Target::Tab(tab) => self.turn_tab(tab),
-            Target::Element(name) => {
-                let on = self.item_on("lyrics", name);
-                self.prefs.set_item("lyrics", name, !on);
+            Target::Element(id, name) => {
+                let on = self.item_on(id, name);
+                self.set_item(id, name, !on);
+                self.save();
+            }
+            Target::Calendar(key) => {
+                let hidden = &mut self.settings.calendars_hidden;
+                match hidden.iter().position(|kept| *kept == key) {
+                    Some(at) => {
+                        hidden.remove(at);
+                    }
+                    None => hidden.push(key),
+                }
                 self.save();
             }
             Target::Drive(volume) => {
@@ -6604,10 +6740,13 @@ impl Ui {
                     crate::ai::look_now();
                 }
             }
-            Target::Expand(id) => {
-                let open = !self.expanded.contains(&id);
-                self.set_open(&id, open, false);
-            }
+            Target::Expand(id) => match leads_to(&id) {
+                Some(page) => self.turn_to(page),
+                None => {
+                    let open = !self.expanded.contains(&id);
+                    self.set_open(&id, open, false);
+                }
+            },
             Target::More => {
                 self.more_open ^= true;
                 self.animate("chevron:more".into(), if self.more_open { 180.0 } else { 0.0 }, SLIDE, Instant::now(), false);
@@ -6615,18 +6754,7 @@ impl Ui {
             // An item is changed only while its module is on.
             Target::Item(id, name) if self.module_on(&id) => {
                 let on = self.item_on(&id, &name);
-                match (id.strip_prefix(OVERLAY), id.strip_prefix(WORKBENCH)) {
-                    _ if self.settings_item(&id, &name).is_some() => match name.as_str() {
-                        "history" => self.settings.station.history = !on,
-                        "remind" => self.settings.todo_remind = !on,
-                        "names" => self.settings.apps_named = !on,
-                        _ => self.settings.station.recent = !on,
-                    },
-                    (Some(group), _) => super::overlay::set_item(&mut self.settings.overlay.groups, group, &name, !on),
-                    (None, Some(bare)) => prefs::set_item_in(&mut self.prefs.workbench, bare, &name, !on),
-                    (None, None) if id.starts_with(AI) => prefs::set_item_in(&mut self.prefs.ai, &id, &name, !on),
-                    (None, None) => self.prefs.set_item(&id, &name, !on),
-                }
+                self.set_item(&id, &name, !on);
                 self.save();
             }
             Target::Item(..) => {}
@@ -6976,11 +7104,13 @@ impl Ui {
                 Row::Group(_) => vec![],
                 Row::More(_) => vec![Target::More],
                 Row::Tabs => TABS.iter().map(|tab| Target::Tab(*tab)).collect(),
-                Row::Element(name) => vec![Target::Element(name)],
+                Row::Element(id, name) => vec![Target::Element(id, name)],
+                Row::Calendar(key) => vec![Target::Calendar(key)],
                 Row::Drive(volume) => vec![Target::Drive(volume)],
                 Row::RecentFolder(folder) => vec![Target::RecentFolder(folder)],
                 Row::AddRecentFolder if self.choosing_folders.is_some() => vec![],
                 Row::AddRecentFolder => vec![Target::AddRecentFolder],
+                Row::Title if self.page == Page::Calendar => vec![Target::Nav(Page::Workbench)],
                 Row::Title | Row::Note(_) => vec![],
             }))
             .chain(editor)
@@ -7170,7 +7300,9 @@ impl Ui {
             (Row::Folder(a), Target::RaiseFolder(b) | Target::DropFolder(b)) => a == b,
             (Row::Choice(f), Target::Choice(g, _) | Target::ChoiceMenu(g)) => f == g,
             (Row::Switch(s), Target::Switch(t)) => s == t,
-            (Row::Element(a), Target::Element(b)) => a == b,
+            (Row::Element(m, a), Target::Element(n, b)) => m == n && a == b,
+            (Row::Calendar(a), Target::Calendar(b)) => a == b,
+            (Row::Title, Target::Nav(Page::Workbench)) => self.page == Page::Calendar,
             (Row::Tabs, Target::Tab(_)) => true,
             (Row::Slider(f), Target::Slider(g)) => f == g,
             (Row::Module(m), Target::Module(n) | Target::Expand(n)) => m == n,
@@ -7793,8 +7925,9 @@ impl Ui {
             let r = Rect { x: left, y, w: width, h: item_h };
             y += item_h + 4.0;
             let target = Target::Nav(page);
-            // (The reports' page is General's own.)
-            let (shown, hover) = (page == self.page || (page == Page::General && self.page == Page::Reports), hovered.as_ref() == Some(&target));
+            // (The reports' page is General's own, the calendar's the workbench's.)
+            let own = (page == Page::General && self.page == Page::Reports) || (page == Page::Workbench && self.page == Page::Calendar);
+            let (shown, hover) = (page == self.page || own, hovered.as_ref() == Some(&target));
             if shown || hover {
                 fill(frame, if shown { palette.control } else { palette.hover }, r.x, r.y, r.w, r.h, 6.0);
             }
@@ -7885,6 +8018,18 @@ impl Ui {
             let usable = inside.unwrap_or(true);
             match row {
                 Row::More(count) => self.more_row(frame, palette, count, left, y, width, row_height, now),
+                // (A page of another's: that one's name before its own, pressed to turn back to it.)
+                Row::Title if self.page == Page::Calendar => {
+                    let title = Font::new(Family::SegoeDisplay, 28.0, 600.0);
+                    let back = Target::Nav(Page::Workbench);
+                    let up = NavItem::Page(Page::Workbench).name(lang);
+                    let up_w = frame.gfx.measure(up, title);
+                    let hover = hovered.as_ref() == Some(&back);
+                    text_centred(frame, up, title, if hover { palette.text } else { palette.text2 }, left, y + 22.0, up_w + 1.0, Align::Start);
+                    self.targets.push((Rect { x: left, y: y + 2.0, w: up_w, h: 40.0 }, back));
+                    frame.icon(Icon::ChevronRight, Point { x: left + up_w + 18.0, y: y + 24.0 }, 20.0, palette.text2);
+                    text_centred(frame, self.page.name(lang), title, palette.text, left + up_w + 36.0, y + 22.0, width - up_w - 36.0, Align::Start);
+                }
                 Row::Title => {
                     let title = Font::new(Family::SegoeDisplay, 28.0, 600.0);
                     text_centred(frame, self.page.name(lang), title, palette.text, left, y + 22.0, width, Align::Start);
@@ -7925,15 +8070,28 @@ impl Ui {
                         fill(frame, palette.selection, from, base - 2.0, to - from, 3.0, 1.5);
                     }
                 }
-                Row::Element(name) => {
+                Row::Element(id, name) => {
                     card(frame, palette, left, y, width, row_height, palette.card);
-                    let (title, word) = self.item_label("lyrics", name);
-                    let on = self.item_on("lyrics", name);
+                    let (title, word) = self.item_label(id, name);
+                    let on = self.item_on(id, name);
                     let switch_left = left + width - ROW_SIDE - 40.0;
                     field_label(frame, palette, &title, word.as_deref(), label, hint, left + ROW_SIDE, y + row_height / 2.0, switch_left - 16.0 - left - ROW_SIDE);
-                    let target = Target::Element(name);
+                    let target = Target::Element(id, name);
                     let pressed = self.pressed == Some(target.clone());
-                    self.toggle(frame, palette, format!("element:{name}"), on, true, switch_left, y + row_height / 2.0, now, pressed);
+                    self.toggle(frame, palette, format!("element:{id}:{name}"), on, true, switch_left, y + row_height / 2.0, now, pressed);
+                    self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
+                }
+                // Its icon by what kind it is, its name and what it is, and its switch.
+                Row::Calendar(key) => {
+                    let Some((name, word, icon, on)) = self.calendar_row(&key) else { continue };
+                    card(frame, palette, left, y, width, row_height, palette.card);
+                    let cy = y + row_height / 2.0;
+                    let switch_left = left + width - ROW_SIDE - 40.0;
+                    frame.icon(icon, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
+                    field_label(frame, palette, &name, Some(&word), label, hint, left + ITEM_INSET, cy, switch_left - 16.0 - left - ITEM_INSET);
+                    let target = Target::Calendar(key.clone());
+                    let pressed = self.pressed == Some(target.clone());
+                    self.toggle(frame, palette, format!("calendar:{key}"), on, true, switch_left, cy, now, pressed);
                     self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                 }
                 Row::Drive(volume) => {
@@ -8517,7 +8675,9 @@ impl Ui {
         let open = self.expanded.contains(id);
         let cy = y + height / 2.0;
         let switch_left = left + width - ROW_SIDE - CHEVRON_ROOM - 40.0;
-        if opens {
+        if leads_to(id).is_some() {
+            frame.icon(Icon::ChevronRight, Point { x: left + width - ROW_SIDE - 6.0, y: cy }, CHEVRON, palette.text2);
+        } else if opens {
             let turn = self.animate(format!("chevron:{id}"), if open { 180.0 } else { 0.0 }, SLIDE, now, false);
             let cx = left + width - ROW_SIDE - 6.0;
             frame.place(Matrix3x2::rotation_around(turn, Vector2 { X: cx, Y: cy }));
@@ -10356,6 +10516,17 @@ mod pictures {
         crate::pictured(info, history);
         // Reports sent from here, followed (see `Page::Reports`).
         crate::reports::pretend(now_ms as u64, &[]);
+        // The calendars: this PC's, an account's two (one hidden) and an address subscribed to, its last reading failed.
+        {
+            use crate::calendar::store::{pretend, Calendar, Kind, State, LOCAL};
+            let calendar = |key: &str, name: &str, kind: Kind, writable: bool, shown: bool, state: State| Calendar { key: key.into(), name: name.into(), colour: 0x4ea1ff, kind, writable, shown, records: Default::default(), zones: Default::default(), state };
+            pretend(vec![
+                calendar(LOCAL, "本机日历", Kind::Local, true, true, State::Ready),
+                calendar("google:work", "工作", Kind::Google, true, true, State::Ready),
+                calendar("google:birthdays", "生日", Kind::Google, false, false, State::Ready),
+                calendar("timetable", "课程表", Kind::Subscription, false, true, State::Stale("无法连接到服务器".into())),
+            ]);
+        }
         // The station holding a few things (files of this repository, pictured as Explorer shows them).
         {
             use crate::station::shelf::{Item, What};
@@ -10397,6 +10568,7 @@ mod pictures {
             (Page::Disk, Tab::Shown, "disk"),
             (Page::General, Tab::Shown, "general"),
             (Page::Reports, Tab::Shown, "reports"),
+            (Page::Calendar, Tab::Shown, "calendar"),
         ];
         let scale = with_ui(|ui| ui.scale).unwrap();
         for (w, h) in [MIN_SIZE, SIZE, (1700.0, 900.0)] {
@@ -10414,6 +10586,9 @@ mod pictures {
                     // settings in a test are none.)
                     if page == Page::Ai {
                         ui.claude_limits = crate::ai::statusline::Standing::In;
+                    }
+                    if page == Page::Calendar {
+                        ui.settings.calendars_hidden = vec!["google:birthdays".into()];
                     }
                     // Cards opened whose choices are in lists under buttons (see `in_menu`): the network's ping target,
                     // the web search's engine, the to-do's reminders. (The others folded, as they open at first.)
@@ -11113,6 +11288,60 @@ mod pictures {
         if let Err(failed) = outcome {
             std::panic::resume_unwind(failed);
         }
+    }
+
+    /// The calendar's row on the workbench's page leads to its page, where its settings are: its calendars each shown or
+    /// not (kept by their keys), where new events go (offered where more than one calendar may take them), the weekday
+    /// its weeks start on, and how long before an event begins it is told of (or not at all). Its title turns back.
+    #[test]
+    fn the_calendar_s_settings_are_on_its_own_page() {
+        use crate::calendar::store::{self, Calendar, Kind, State, LOCAL};
+        let _gfx = pretended();
+        let calendar = |key: &str, kind: Kind, writable: bool| Calendar { key: key.into(), name: key.into(), colour: 0, kind, writable, shown: true, records: Default::default(), zones: Default::default(), state: State::Ready };
+        store::pretend(vec![calendar(LOCAL, Kind::Local, true), calendar("timetable", Kind::Subscription, false)]);
+        with_ui(|ui| {
+            ui.turn_to(Page::Workbench);
+            assert!(ui.opens(CALENDAR));
+            ui.activate(Target::Expand(CALENDAR.into()));
+            assert_eq!(ui.page, Page::Calendar);
+            assert!(!ui.expanded.contains(CALENDAR));
+            let rows = ui.rows();
+            let calendars: Vec<&str> = rows.iter().filter_map(|row| if let Row::Calendar(key) = row { Some(key.as_str()) } else { None }).collect();
+            assert_eq!(calendars, [LOCAL, "timetable"]);
+            // (One calendar alone may take new events: nothing to choose.)
+            assert!(!rows.iter().any(|row| matches!(row, Row::Choice(Field::CalendarHome))));
+            ui.activate(Target::Calendar("timetable".into()));
+            assert_eq!(ui.settings.calendars_hidden, ["timetable"]);
+            assert!(!ui.calendar_row("timetable").unwrap().3);
+            ui.activate(Target::Calendar("timetable".into()));
+            assert!(ui.settings.calendars_hidden.is_empty());
+            ui.choose(Field::WeekStart, 1);
+            assert!(ui.prefs.calendar.sunday_first);
+            ui.choose(Field::WeekStart, 0);
+            assert!(!ui.prefs.calendar.sunday_first);
+            let (_, options, chosen) = ui.choices(Field::EventLead);
+            assert_eq!((options.len(), chosen), (crate::settings::EVENT_LEADS.len() + 1, Some(2)));
+            ui.choose(Field::EventLead, 0);
+            assert_eq!(ui.settings.event_lead, None);
+            ui.choose(Field::EventLead, 3);
+            assert_eq!(ui.settings.event_lead, Some(10));
+            ui.choose(Field::EventLead, 2);
+            assert_eq!(ui.settings.event_lead, Some(5));
+            ui.activate(Target::Nav(Page::Workbench));
+            assert_eq!(ui.page, Page::Workbench);
+        });
+        // Two that may take new events: chosen, the one chosen kept by its key.
+        store::pretend(vec![calendar(LOCAL, Kind::Local, true), calendar("google:work", Kind::Google, true)]);
+        with_ui(|ui| {
+            ui.turn_to(Page::Calendar);
+            assert!(ui.rows().iter().any(|row| matches!(row, Row::Choice(Field::CalendarHome))));
+            assert_eq!(ui.choices(Field::CalendarHome).2, Some(0));
+            ui.choose(Field::CalendarHome, 1);
+            assert_eq!(ui.settings.calendar_home.as_deref(), Some("google:work"));
+            assert_eq!(ui.choices(Field::CalendarHome).2, Some(1));
+            ui.settings.calendar_home = None;
+        });
+        store::pretend(Vec::new());
     }
 
     /// The preview's charts set how soon the window is drawn again: the readings' creep along, and a workbench with

@@ -273,6 +273,7 @@ impl App {
             folders::follow(&held.storage_folders);
             agent::follow(&held);
             search::follow_settings(&held);
+            calendar::store::follow_settings(&held);
         }
         // The tray reads the shortcut's setting from here: told once it is in.
         tray::follow_settings();
@@ -719,7 +720,8 @@ pub fn run() {
     search::follow_settings(&app().settings.lock().unwrap());
     notes::start(|| app().controller.wake());
     todo::start(|| app().controller.wake());
-    // The calendars, read and written on a thread of their own (see `calendar::store`).
+    // The calendars, read and written on a thread of their own (see `calendar::store`), those the user hid not shown.
+    calendar::store::follow_settings(&app().settings.lock().unwrap());
     calendar::store::start(|| app().controller.calendar_changed());
     // The to-dos told of by Windows' notifications as they come due (see `remind`).
     remind::start();

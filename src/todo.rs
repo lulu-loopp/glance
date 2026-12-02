@@ -56,6 +56,17 @@ impl Day {
         (self.number() + 3).rem_euclid(7) as u32
     }
 
+    /// The first day of the week it is in, weeks starting on the weekday `start` (0 Monday to 6 Sunday).
+    pub fn week_from(self, start: u32) -> Day {
+        self.plus(-i64::from((self.weekday() + 7 - start) % 7))
+    }
+
+    /// How many weeks the month `month` of `year` takes, from the first day of the week its first is in (weeks starting
+    /// on the weekday `start`) to its last.
+    pub fn weeks_of(year: i32, month: u32, start: u32) -> u32 {
+        ((Day { year, month, day: 1 }.weekday() + 7 - start) % 7 + Day::month_days(year, month)).div_ceil(7)
+    }
+
     /// How many days its month has.
     pub fn month_days(year: i32, month: u32) -> u32 {
         match month {
@@ -741,5 +752,24 @@ mod tests {
         assert_eq!(Due { day: day(2026, 11, 5), time: None }.label(today, false), "Thu");
         assert_eq!(Due { day: day(2026, 12, 25), time: Some((9, 0)) }.label(today, false), "Dec 25 09:00");
         assert!(Due { day: day(2026, 11, 1), time: None }.by(today) && !Due { day: day(2026, 11, 4), time: None }.by(today));
+    }
+
+    #[test]
+    fn a_month_s_weeks_start_on_the_weekday_asked() {
+        // December 2026: its 1st a Tuesday, its 31st a Thursday.
+        let first = Day { year: 2026, month: 12, day: 1 };
+        assert_eq!(first.weekday(), 1);
+        assert_eq!(first.week_from(0), Day { year: 2026, month: 11, day: 30 });
+        assert_eq!(first.week_from(6), Day { year: 2026, month: 11, day: 29 });
+        assert_eq!(Day::weeks_of(2026, 12, 0), 5);
+        assert_eq!(Day::weeks_of(2026, 12, 6), 5);
+        // February 2026: its 1st a Sunday, 28 days. Four weeks from Sunday, five from Monday.
+        let february = Day { year: 2026, month: 2, day: 1 };
+        assert_eq!(february.week_from(6), february);
+        assert_eq!(Day::weeks_of(2026, 2, 6), 4);
+        assert_eq!(Day::weeks_of(2026, 2, 0), 5);
+        // A Sunday is the first of its own week from Sunday, the last of its week from Monday.
+        let sunday = Day { year: 2026, month: 11, day: 29 };
+        assert_eq!(sunday.week_from(0), Day { year: 2026, month: 11, day: 23 });
     }
 }
