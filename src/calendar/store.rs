@@ -288,7 +288,9 @@ pub fn home(snapshot: &Snapshot) -> Option<&Calendar> {
 pub fn home_of<'a>(snapshot: &'a Snapshot, chosen: Option<&str>) -> Option<&'a Calendar> {
     let writable = writable(snapshot);
     let chosen = chosen.and_then(|key| writable.iter().find(|c| c.key == key));
-    chosen.or(writable.iter().find(|c| c.primary)).or(writable.iter().find(|c| c.key == LOCAL)).or(writable.first()).copied()
+    // (The first account's own calendar, in the order the accounts were connected: not the one read first.)
+    let primary = writable.iter().filter(|c| c.primary).min_by_key(|c| super::account::rank(&c.key).unwrap_or(usize::MAX));
+    chosen.or(primary).or(writable.iter().find(|c| c.key == LOCAL)).or(writable.first()).copied()
 }
 
 /// A time of an event found again as it is now: its calendar, the time, and whether its event repeats.

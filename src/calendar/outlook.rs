@@ -46,7 +46,8 @@ pub fn calendars(token: &str) -> Result<Vec<Listed>, Failure> {
     let mut url = format!("{API}/me/calendars?$top=100&$select=id,name,hexColor,color,isDefaultCalendar,canEdit");
     loop {
         let (_, json) = remote::call(token, &Call { method: "GET", url: &url, json: None, headers: &[("Prefer", PREFER)] })?;
-        for item in json.get("value").and_then(Value::as_array).into_iter().flatten() {
+        // (A list with no items is no list: the server failed, nothing taken from it.)
+        for item in json.get("value").and_then(Value::as_array).ok_or(Failure::Server(200))? {
             let Some(id) = remote::text(item, "id") else { continue };
             let own = remote::text(item, "hexColor").and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok());
             let colour = own.or_else(|| remote::text(item, "color").and_then(named_colour)).unwrap_or(0x4ea1ff);
@@ -96,9 +97,7 @@ fn pages(token: &str, url: &str, delta: bool) -> Result<(Vec<Value>, Option<Stri
     let mut url = url.to_string();
     loop {
         let (_, json) = remote::call(token, &Call { method: "GET", url: &url, json: None, headers: &[("Prefer", PREFER)] })?;
-        if let Some(items) = json.get("value").and_then(Value::as_array) {
-            events.extend(items.iter().cloned());
-        }
+        events.extend(json.get("value").and_then(Value::as_array).ok_or(Failure::Server(200))?.iter().cloned());
         if let Some(next) = remote::text(&json, "@odata.nextLink").filter(|next| graphs(next)) {
             url = next.to_string();
             continue;

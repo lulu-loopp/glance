@@ -35,7 +35,8 @@ pub fn calendars(token: &str) -> Result<Vec<Listed>, Failure> {
             None => format!("{API}/users/me/calendarList?maxResults=250"),
         };
         let (_, json) = remote::call(token, &Call::get(&url))?;
-        for item in json.get("items").and_then(Value::as_array).into_iter().flatten() {
+        // (A list with no items is no list: the server failed, nothing taken from it.)
+        for item in json.get("items").and_then(Value::as_array).ok_or(Failure::Server(200))? {
             if item.get("hidden").and_then(Value::as_bool) == Some(true) || item.get("deleted").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
@@ -71,9 +72,7 @@ pub fn read(token: &str, id: &str, cursor: Option<&str>, from: Day, to: Day) -> 
     let mut url = first;
     loop {
         let (_, json) = remote::call(token, &Call::get(&url))?;
-        if let Some(items) = json.get("items").and_then(Value::as_array) {
-            events.extend(items.iter().cloned());
-        }
+        events.extend(json.get("items").and_then(Value::as_array).ok_or(Failure::Server(200))?.iter().cloned());
         if let Some(next) = remote::text(&json, "nextPageToken") {
             url = match cursor {
                 Some(cursor) => format!("{base}&syncToken={}&pageToken={}", super::oauth::escaped(cursor), super::oauth::escaped(next)),
@@ -148,7 +147,8 @@ pub fn vevent(event: &Value) -> Option<Component> {
         }
         None => properties.push(plain("UID", id.into())),
     }
-    if cancelled {
+    // (A time of a series declined alone: as a time taken out of it, for the user.)
+    if cancelled || (series.is_some() && declined(event)) {
         // (A time taken out of its series.)
         series?;
         properties.push(plain("STATUS", "CANCELLED".into()));
@@ -196,16 +196,26 @@ pub fn calendar_of(events: &std::collections::BTreeMap<String, Value>) -> Compon
     Component { name: "VCALENDAR".into(), properties: vec![plain("VERSION", "2.0".into())], components: events.values().filter_map(vevent).collect() }
 }
 
-/// A time as Google takes one: a day, else a zone's time with its zone (this PC's for a floating one), else UTC.
+/// A time as Google takes one: a day, else a zone's time with its zone (this PC's for a floating one), else UTC. The
+/// members of the other kind are written empty, so that a patch turning a day into a time (or a time into a day)
+/// takes away what the event had of the other (Google merges a patch's objects into the event's).
 fn time_of(moment: &Moment) -> Value {
     match moment {
-        Moment::Date(day) => json!({ "date": remote::day_text(*day) }),
-        Moment::Zoned(wall, zone) => json!({ "dateTime": remote::wall_text(*wall), "timeZone": zone }),
-        Moment::Utc(utc) => json!({ "dateTime": remote::utc_text(*utc) }),
+        Moment::Date(day) => json!({ "date": remote::day_text(*day), "dateTime": null, "timeZone": null }),
+        Moment::Zoned(wall, zone) => json!({ "date": null, "dateTime": remote::wall_text(*wall), "timeZone": zone }),
+        Moment::Utc(utc) => json!({ "date": null, "dateTime": remote::utc_text(*utc), "timeZone": "UTC" }),
         #[cfg(windows)]
-        Moment::Floating(wall) => json!({ "dateTime": remote::wall_text(*wall), "timeZone": super::zone::windows_zones::this_pc_name() }),
+        Moment::Floating(wall) => json!({ "date": null, "dateTime": remote::wall_text(*wall), "timeZone": super::zone::windows_zones::this_pc_name() }),
         #[cfg(not(windows))]
-        Moment::Floating(wall) => json!({ "dateTime": remote::wall_text(*wall) }),
+        Moment::Floating(wall) => json!({ "date": null, "dateTime": remote::wall_text(*wall), "timeZone": null }),
+    }
+}
+
+/// `body` without its empty members (a new event has nothing to take away).
+fn without_empty(body: Value) -> Value {
+    match body {
+        Value::Object(map) => Value::Object(map.into_iter().filter(|(_, value)| !value.is_null()).map(|(name, value)| (name, without_empty(value))).collect()),
+        other => other,
     }
 }
 
@@ -287,7 +297,7 @@ pub fn send(token: &str, calendar: &str, uid: &str, before: Option<&Component>, 
         },
         // A new event, by its own id: sent again after an answer lost, it is not made twice (Google answers 409).
         (None, Some(event)) if !exception => {
-            let mut body = patch(None, event);
+            let mut body = without_empty(patch(None, event));
             body["id"] = uid.into();
             let url = format!("{API}/calendars/{calendar}/events{notify}");
             match remote::call(token, &Call { method: "POST", url: &url, json: Some(&body), headers: &[] }) {
@@ -341,6 +351,16 @@ mod tests {
         assert_eq!(starts, [When::Timed { start: at(7, 10), end: at(7, 11) }, When::Timed { start: at(15, 14), end: at(15, 15) }, When::Timed { start: at(28, 10), end: at(28, 11) }]);
     }
 
+    /// One time of a meeting declined alone is not shown, the meeting's other times are.
+    #[test]
+    fn one_time_declined_alone_is_not_shown() {
+        let series = json!({ "id": "s1", "summary": "周会", "start": { "dateTime": "2026-12-07T10:00:00+08:00", "timeZone": "Asia/Shanghai" }, "end": { "dateTime": "2026-12-07T11:00:00+08:00", "timeZone": "Asia/Shanghai" }, "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=3"], "attendees": [{ "self": true, "responseStatus": "accepted" }] });
+        let declined = json!({ "id": "s1_20261214T020000Z", "recurringEventId": "s1", "originalStartTime": { "dateTime": "2026-12-14T10:00:00+08:00", "timeZone": "Asia/Shanghai" }, "summary": "周会", "start": { "dateTime": "2026-12-14T10:00:00+08:00" }, "end": { "dateTime": "2026-12-14T11:00:00+08:00" }, "attendees": [{ "self": true, "responseStatus": "declined" }] });
+        let told = occurrences(vec![series, declined], day(2026, 12, 1), day(2027, 1, 1));
+        let days: Vec<i64> = told.iter().map(|o| match o.when { When::Timed { start, .. } => (start + 8 * 3600).div_euclid(values::DAY), _ => 0 }).collect();
+        assert_eq!(days, [day(2026, 12, 7).number(), day(2026, 12, 21).number()]);
+    }
+
     /// A series cancelled takes its exceptions with it, a day's event is told as days, a meeting declined is not told,
     /// another's meeting is marked so.
     #[test]
@@ -372,12 +392,15 @@ mod tests {
         let eleven = values::wall(day(2026, 12, 7), 11 * 3600);
         crate::calendar::local::set(&mut moved, "DTSTART", Some(values::written("DTSTART", &Moment::Zoned(eleven, "Asia/Shanghai".into()))));
         crate::calendar::local::set(&mut moved, "X-GLANCE-COLOR", None);
-        assert_eq!(patch(Some(&event), &moved), json!({ "start": { "dateTime": "2026-12-07T11:00:00", "timeZone": "Asia/Shanghai" }, "colorId": null }));
+        assert_eq!(patch(Some(&event), &moved), json!({ "start": { "date": null, "dateTime": "2026-12-07T11:00:00", "timeZone": "Asia/Shanghai" }, "colorId": null }));
         assert_eq!(patch(Some(&event), &event), json!({}));
         let mut days = event.clone();
         crate::calendar::local::set(&mut days, "DTSTART", Some(values::written("DTSTART", &Moment::Date(day(2026, 12, 7)))));
         crate::calendar::local::set(&mut days, "DTEND", Some(values::written("DTEND", &Moment::Date(day(2026, 12, 8)))));
-        assert_eq!(patch(Some(&event), &days), json!({ "start": { "date": "2026-12-07" }, "end": { "date": "2026-12-08" } }));
+        // (A time made a day: its time taken away, or Google keeps both.)
+        assert_eq!(patch(Some(&event), &days), json!({ "start": { "date": "2026-12-07", "dateTime": null, "timeZone": null }, "end": { "date": "2026-12-08", "dateTime": null, "timeZone": null } }));
+        // (A new event sends nothing empty.)
+        assert_eq!(without_empty(patch(None, &days))["start"], json!({ "date": "2026-12-07" }));
     }
 
     /// A time of a series is known by the id Google gave its exception, else by the one Google makes for it.

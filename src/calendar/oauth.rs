@@ -118,6 +118,8 @@ pub enum Why {
     NoListener,
     /// The provider answered in a way not understood (its status).
     Answer(u32),
+    /// What the sign-in gave could not be kept on this PC.
+    Unkept,
 }
 
 impl Why {
@@ -131,6 +133,7 @@ impl Why {
             Why::Unreached => if zh { "无法连接到服务器" } else { "Cannot connect to the server" }.into(),
             Why::NoListener => if zh { "无法接收登录结果" } else { "Cannot receive the sign-in result" }.into(),
             Why::Answer(status) => if zh { format!("服务器返回错误 {status}") } else { format!("The server returned error {status}") },
+            Why::Unkept => if zh { "无法保存登录信息" } else { "Couldn't save the sign-in" }.into(),
         }
     }
 }
@@ -278,7 +281,7 @@ fn back_of(request: &str, state: &str) -> Option<Back> {
 /// The page the browser shows as it comes back: whether it is done, in the user's language.
 fn page(done: bool, lang: Lang) -> String {
     let (title, line) = match done {
-        true => (lang.pick("已连接 Glance", "Connected to Glance"), lang.pick("可以关闭此页面，回到 Glance。", "You can close this page and return to Glance.")),
+        true => (lang.pick("已完成授权", "Authorization complete"), lang.pick("可以关闭此页面，回到 Glance 查看连接结果。", "You can close this page and return to Glance to see the result.")),
         false => (lang.pick("未连接", "Not connected"), lang.pick("Glance 未获得授权。可以关闭此页面。", "Glance was not authorized. You can close this page.")),
     };
     let body = format!(
@@ -453,6 +456,10 @@ pub fn sign_in(provider: Provider, cancel: &AtomicBool, opened: impl FnOnce(Stri
     let code = listener.wait(&attempt.state, cancel, crate::update::language())?;
     drop(listener);
     let answer = ask_token(provider, &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &redirect), ("code_verifier", &attempt.verifier)])?;
+    // (Cancelled while the token was asked for: nothing taken from it.)
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Why::Cancelled);
+    }
     if !all_granted(provider, answer.scope.as_deref()) {
         return Err(Why::Refused);
     }

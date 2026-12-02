@@ -136,26 +136,39 @@ added, the phone/web remotes get no calendar data (their schemas say what they c
   state per attempt, path `/` only, 16 KB and 5 s per request, 5 min deadline, cancel). Google's redirect is
   `http://127.0.0.1:<port>/`, Microsoft's `http://localhost:<port>`. Who signed in is read from the ID token (audience
   Glance's client, Google's issuer), which came straight from the token endpoint over TLS (OIDC Core 3.1.3.7).
-  Google's granted scopes are checked, a sign-in without both calendar scopes is refused.
+  Google's granted scopes are checked, a sign-in without both calendar scopes is refused. The sign-in gives tokens
+  alone: the settings connect the account as it ends, among the accounts there are then, and a sign-in cancelled (or
+  under way as the settings close) keeps nothing. The browser's page says the authorization is done, not that the
+  account is connected (Glance says that).
 - `calendar::account`: settings hold `calendar_accounts` (key, provider, email label, a hash of `iss+sub` /
   `tid+oid`). In `local_dir\calendars`: `<key>.token` (the refresh token, DPAPI with its own entropy) and `<key>.json`
   (each calendar's id, name, colour, primary, writable, cursor, window start, events as the provider's JSON, then the
-  outbox and Outlook's colour overlay). One thread per account: outbox first, then every calendar read. A round
-  publishes only once every calendar of the account read (the last good data stays shown, marked stale, otherwise).
-  Read every 5 minutes, a minute after a failure, at once after a change. A token refused once is had anew, a refresh
+  outbox and Outlook's colour overlay). One thread per account: outbox first, then every calendar read. A calendar
+  refused (a shared one whose sharing changed) keeps its last data and is read whole next, the others are read still.
+  A round failing otherwise publishes nothing new (the last good data stays shown, marked stale). Read every 5
+  minutes, at once after a change. After a failure: a minute, doubled each time to at most 15 minutes, never sooner
+  than a 429's Retry-After, and no call before then even for a change made. A token refused once is had anew, a refresh
   refused (`invalid_grant` and the like) is 需要重新登录: shown on the account's row and as the calendars' red dot, not
   retried till the account is signed in to again (the same account signed in to again replaces its token).
+  Disconnected, its calendars go from the store and its files from the folder at once, its thread tells Google to take
+  the token back and ends. Files of accounts the settings do not have are removed as Glance starts. The language
+  states are said in is kept by `follow_settings`, so no account lock is held while the settings' is taken.
 - Events are told as VEVENTs: Google's series with their rules, exceptions by RECURRENCE-ID (their own id in
-  `X-GLANCE-ID`), a cancelled time as a cancelled exception, declined meetings left out, another's meeting (organizer
+  `X-GLANCE-ID`), a cancelled time (or one time declined alone) as a cancelled exception, declined meetings left out,
+  another's meeting (organizer
   not this calendar, or a Google-made event type) marked `X-GLANCE-OTHERS` and read-only on the card. Graph's calendar
   view gives each time as an event of its own: changes made in Glance apply to that time only.
 - Writes: a change is diffed event by event (UID + the slot of its RECURRENCE-ID) and kept as the event's iCalendar
   text before and after. Sending computes a field-level patch (title, place, colour for Google, start, end, rules)
   from the two. Google: create by its own id (base32hex, 409 = made already), patch, delete, an exception by its
   instance id (`<series>_<UTC start>` or `<series>_<day>` where Google gave none), `sendUpdates=all` for one's own
-  events. Graph: create with `transactionId`, patch and delete by the event's id. A deletion waits 6 s (the lane's
-  undo), and put back meanwhile the two cancel out. A change the provider refuses is let go of and the calendar read
-  whole again.
+  events. Graph: create with `transactionId`, patch and delete by the event's id, and the id Graph gives an event made
+  replaces Glance's in the changes waiting to it. Every change waits 6 s (the lane's undo): another change to the
+  same event meanwhile makes the two one, and none is left where it comes back as it was. The first change made to one
+  time of a series is diffed against that time as the series has it, so only what changed of it is sent. Google's
+  times and days are sent with the other kind's members empty, so a time made a day (or back) keeps nothing of the
+  other. A change the provider refuses is let go of, said on the account's row and as its calendars' red dot till a
+  change is taken, and the calendar read whole again.
 - Not built yet: snapshot fetches of months outside the window, If-Match and the three-way conflict on 412 (a patch
   carries only the fields changed, so the last writer wins per field), 此日程及以后, the colour of another's meeting,
   withdrawing an account's reminders and toasts on disconnect.

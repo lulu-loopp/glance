@@ -19,8 +19,8 @@ pub enum Failure {
     /// Not reached, or the server failed (its status): tried again later.
     Unreached,
     Server(u32),
-    /// Too many calls: tried again later.
-    Limited,
+    /// Too many calls: tried again later (no sooner than the seconds the server asked, where it said).
+    Limited(Option<u64>),
     /// Refused as asked (its status: 400, 403, 404, 409, 412): not tried again.
     Refused(u32),
 }
@@ -28,7 +28,7 @@ pub enum Failure {
 impl Failure {
     /// Whether what failed is tried again later as it was.
     pub fn passes(&self) -> bool {
-        matches!(self, Failure::Unreached | Failure::Server(_) | Failure::Limited | Failure::Token)
+        matches!(self, Failure::Unreached | Failure::Server(_) | Failure::Limited(_) | Failure::Token)
     }
 }
 
@@ -58,13 +58,17 @@ pub fn call(token: &str, call: &Call) -> Result<(u32, Value), Failure> {
     let request = Request { method: call.method, url: call.url, headers: &headers, body: body.as_deref().map(str::as_bytes), most: MOST, redirects: Redirects::SameSite };
     let answer = crate::net::call(&request).map_err(|_| Failure::Unreached)?;
     let json = if answer.body.is_empty() { Value::Null } else { serde_json::from_slice(&answer.body).unwrap_or(Value::Null) };
+    // (How long the server asked to wait, where it said in seconds.)
+    let wait = answer.header("Retry-After").and_then(|after| after.trim().parse().ok());
     match answer.status {
+        // (An answer that is no JSON, where JSON was sent: the server failed.)
+        200..=299 if json.is_null() && !answer.body.is_empty() => Err(Failure::Server(answer.status)),
         200..=299 => Ok((answer.status, json)),
         401 => Err(Failure::Token),
         410 => Err(Failure::Gone),
-        429 => Err(Failure::Limited),
+        429 => Err(Failure::Limited(wait)),
         // (Google says a rate's limit with a 403, its reason telling it.)
-        403 if reason_of(&json).is_some_and(|reason| reason.contains("ateLimit")) => Err(Failure::Limited),
+        403 if reason_of(&json).is_some_and(|reason| reason.contains("ateLimit")) => Err(Failure::Limited(wait)),
         // (Graph says a delta's state is gone with a 400 at times.)
         400 if reason_of(&json).is_some_and(|reason| reason.contains("syncStateNotFound") || reason.contains("SyncStateNotFound")) => Err(Failure::Gone),
         status @ 500..=599 => Err(Failure::Server(status)),

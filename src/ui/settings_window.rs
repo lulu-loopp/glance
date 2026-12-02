@@ -1647,14 +1647,23 @@ struct Subscribing {
     said: Option<crate::calendar::subscribe::Why>,
 }
 
-/// An account being connected for its calendars (see `Row::Connect`): whose, what cancels its sign-in, the sign-in
-/// page's address (to be opened again), the sign-in under way, and why the last came to nothing.
+/// An account being connected for its calendars (see `Row::Connect`): of which provider, what cancels its sign-in, the
+/// sign-in page's address (to be opened again), the sign-in under way, and why the last came to nothing. The sign-in
+/// gives its tokens alone: the account is connected as it ends (see `advance`), among the accounts there are then.
 #[derive(Default)]
 struct Connecting {
+    provider: Option<crate::calendar::oauth::Provider>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     address: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    job: Option<std::thread::JoinHandle<Result<crate::calendar::account::Connected, crate::calendar::oauth::Why>>>,
+    job: Option<std::thread::JoinHandle<Result<crate::calendar::oauth::Tokens, crate::calendar::oauth::Why>>>,
     said: Option<crate::calendar::oauth::Why>,
+}
+
+/// A sign-in under way as the settings close (or another takes its place): cancelled, its page no longer waited for.
+impl Drop for Connecting {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The most a calendar's address is written in (UTF-16 units).
@@ -3581,16 +3590,13 @@ impl Ui {
         }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let address = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let accounts = self.settings.calendar_accounts.clone();
         let (cancelled, opened) = (cancel.clone(), address.clone());
         self.connecting = Connecting {
+            provider: Some(provider),
             cancel,
             address,
             said: None,
-            job: Some(std::thread::spawn(move || {
-                let tokens = crate::calendar::oauth::sign_in(provider, &cancelled, |page| *opened.lock().unwrap() = Some(page))?;
-                crate::calendar::account::connect(provider, tokens, &accounts)
-            })),
+            job: Some(std::thread::spawn(move || crate::calendar::oauth::sign_in(provider, &cancelled, |page| *opened.lock().unwrap() = Some(page)))),
         };
         self.next_frame = Instant::now();
     }
@@ -7869,7 +7875,16 @@ impl Ui {
         }
         // An account signed in to: connected (added to the settings, read from then on), or why not said.
         if self.connecting.job.as_ref().is_some_and(|job| job.is_finished()) {
-            let connected = self.connecting.job.take().unwrap().join().unwrap_or(Err(crate::calendar::oauth::Why::Unreached));
+            use crate::calendar::oauth::Why;
+            let signed_in = self.connecting.job.take().unwrap().join().unwrap_or(Err(Why::Unreached));
+            // (Cancelled as it ended: nothing kept of it.)
+            let cancelled = self.connecting.cancel.load(std::sync::atomic::Ordering::Relaxed);
+            let connected = match (signed_in, self.connecting.provider) {
+                (Ok(_), _) if cancelled => Err(Why::Cancelled),
+                (Ok(tokens), Some(provider)) => crate::calendar::account::connect(provider, tokens, &self.settings.calendar_accounts),
+                (Ok(_), None) => Err(Why::Cancelled),
+                (Err(why), _) => Err(why),
+            };
             match connected {
                 Ok(crate::calendar::account::Connected::New(account)) => {
                     self.settings.calendar_accounts.push(account);
@@ -11746,6 +11761,14 @@ mod pictures {
             ui.activate(Target::Disconnect("acc-a".into()));
             assert!(ui.settings.calendar_accounts.is_empty() && ui.settings.calendars_hidden.is_empty() && ui.settings.calendar_home.is_none());
         });
+        // Two accounts: new events go to the own calendar of the one connected first, whichever was read first.
+        let account = |key: &str| crate::settings::CalendarAccount { key: key.into(), provider: Provider::Google, email: String::new(), who: key.into() };
+        store::pretend(vec![Calendar { primary: true, ..calendar("acc-b:01", Kind::Google, true) }, Calendar { primary: true, ..calendar("acc-a:01", Kind::Google, true) }]);
+        let mut settings = crate::settings::Settings::default();
+        settings.calendar_accounts = vec![account("acc-a"), account("acc-b")];
+        crate::calendar::account::follow_settings(&settings);
+        assert_eq!(store::home_of(&store::snapshot(), None).map(|c| c.key.clone()).as_deref(), Some("acc-a:01"));
+        crate::calendar::account::follow_settings(&crate::settings::Settings::default());
         store::pretend(Vec::new());
     }
 
