@@ -423,10 +423,13 @@ impl Card {
             Kind::Subscription => Some(self.pick("订阅", "Subscription")),
             Kind::Local => None,
         };
-        let fixed = (!calendar.writable).then(|| match calendar.kind {
-            Kind::Subscription => self.pick("订阅的日历只能查看，请在提供它的应用中修改。", "A subscribed calendar is read-only. Change it in the app that provides it."),
-            _ => self.pick("此日历暂时无法修改。", "This calendar can't be changed right now."),
-        });
+        let fixed = match calendar.kind {
+            Kind::Subscription if !calendar.writable => Some(self.pick("订阅的日历只能查看，请在提供它的应用中修改。", "A subscribed calendar is read-only. Change it in the app that provides it.")),
+            Kind::Local if !calendar.writable => Some(self.pick("此日历暂时无法修改。", "This calendar can't be changed right now.")),
+            _ if !calendar.writable => Some(self.pick("此日历只能查看。", "This calendar is read-only.")),
+            _ if occurrence.others => Some(self.pick("此会议由他人组织，只能查看。", "This meeting is organized by someone else and is read-only.")),
+            _ => None,
+        };
         Some(Shown {
             title: occurrence.title.clone(),
             place: occurrence.place.clone(),

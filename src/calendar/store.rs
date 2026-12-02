@@ -73,12 +73,14 @@ pub struct Calendar {
     pub records: Arc<Vec<Record>>,
     pub zones: Arc<Zones>,
     pub state: State,
+    /// Whether it is its account's own (the one new events go to unless another is chosen).
+    pub primary: bool,
 }
 
 impl Calendar {
     /// A calendar read from its iCalendar text (its VCALENDAR).
     pub fn of(key: &str, name: &str, colour: u32, kind: Kind, writable: bool, calendar: &Component, state: State) -> Calendar {
-        Calendar { key: key.into(), name: name.into(), colour, kind, writable, shown: true, records: Arc::new(events::records(calendar)), zones: Arc::new(Zones::of(calendar)), state }
+        Calendar { key: key.into(), name: name.into(), colour, kind, writable, shown: true, records: Arc::new(events::records(calendar)), zones: Arc::new(Zones::of(calendar)), state, primary: false }
     }
 }
 
@@ -217,11 +219,20 @@ pub struct Before {
 }
 
 /// The event `uid`'s time at `slot` of the calendar `key`, shown `shown`, changed by `change` made to `scope` (see
-/// `edit::apply`): shown at once, written after. What it was before, to be put back so (see `undo`), none where the
-/// calendar is none written here (the local one alone, for now), or the event is not in it.
+/// `edit::apply`): shown at once, written after (to the local calendar's file, or sent to the account's calendar). What
+/// it was before, to be put back so (see `undo`), none where the calendar may not be written, or the event is not in
+/// it.
 pub fn change(key: &str, uid: &str, slot: events::Slot, shown: When, scope: edit::Scope, change: edit::Change) -> Option<Before> {
     if key != LOCAL {
-        return None;
+        // An account's: made there (see `account::change`).
+        let mut before = None;
+        let changed = super::account::change(key, |calendar| {
+            let events = of_uid(calendar, uid);
+            if edit::apply(calendar, uid, slot, shown, scope, &change) {
+                before = Some(events);
+            }
+        });
+        return before.filter(|_| changed).map(|events| Before { calendar: key.to_string(), uid: uid.to_string(), events });
     }
     let mut own = OWN.lock().unwrap();
     if own.local.as_ref().is_some_and(|l| matches!(l.problem, Some(local::Problem::Unreadable(_)))) {
@@ -243,10 +254,11 @@ pub fn change(key: &str, uid: &str, slot: events::Slot, shown: When, scope: edit
 }
 
 /// `event` added to the calendar `key` (see `edit::new_event`): shown at once, written after. Whether it was (the
-/// calendar is one written here: the local one alone, for now, and readable).
+/// calendar may be written).
 pub fn add(key: &str, event: Component) -> bool {
     if key != LOCAL {
-        return false;
+        let event = super::account::new_event_for(key, event);
+        return super::account::change(key, move |calendar| edit::add(calendar, event));
     }
     let mut own = OWN.lock().unwrap();
     if own.local.as_ref().is_some_and(|l| matches!(l.problem, Some(local::Problem::Unreadable(_)))) {
@@ -265,8 +277,8 @@ pub fn writable(snapshot: &Snapshot) -> Vec<&Calendar> {
 }
 
 /// The calendar a new event goes to unless another is chosen there: the one the user chose (see `follow_settings`),
-/// else the local one (an account's own calendar first, once accounts are connected), where it may be written. Else
-/// the first that may.
+/// else an account's own calendar (the first account's, as they are shown), else the local one, where it may be
+/// written. Else the first that may.
 pub fn home(snapshot: &Snapshot) -> Option<&Calendar> {
     let chosen = CHOSEN.lock().unwrap().home.clone();
     home_of(snapshot, chosen.as_deref())
@@ -276,7 +288,7 @@ pub fn home(snapshot: &Snapshot) -> Option<&Calendar> {
 pub fn home_of<'a>(snapshot: &'a Snapshot, chosen: Option<&str>) -> Option<&'a Calendar> {
     let writable = writable(snapshot);
     let chosen = chosen.and_then(|key| writable.iter().find(|c| c.key == key));
-    chosen.or(writable.iter().find(|c| c.key == LOCAL)).or(writable.first()).copied()
+    chosen.or(writable.iter().find(|c| c.primary)).or(writable.iter().find(|c| c.key == LOCAL)).or(writable.first()).copied()
 }
 
 /// A time of an event found again as it is now: its calendar, the time, and whether its event repeats.
@@ -311,13 +323,16 @@ pub fn find(key: &str, uid: &str, slot: events::Slot, when: When, here: &dyn Zon
 
 /// The event changed put back as it was `before` the change (its series and exceptions as they were written then).
 pub fn undo(before: Before) {
-    if before.calendar != LOCAL {
-        return;
-    }
-    change_local(Arc::new(move |calendar: &mut Component| {
+    let put_back = move |calendar: &mut Component| {
         calendar.components.retain(|c| !(c.name == "VEVENT" && c.property("UID").is_some_and(|p| p.value.trim() == before.uid)));
         calendar.components.extend(before.events.iter().cloned());
-    }));
+    };
+    if before.calendar != LOCAL {
+        let key = before.calendar.clone();
+        super::account::change(&key, put_back);
+        return;
+    }
+    change_local(Arc::new(put_back));
 }
 
 /// The events of `uid` in `calendar` (its series and exceptions).
@@ -423,7 +438,8 @@ pub fn project(snapshot: &Snapshot, from: Day, to: Day, here: &dyn Zone) -> Days
             }
             for occurrence in occurrences {
                 let colour = occurrence.colour.and_then(colour_of).unwrap_or(calendar.colour);
-                let shown = Shown { calendar: at, occurrence, colour, writable: calendar.writable };
+                let writable = calendar.writable && !occurrence.others;
+                let shown = Shown { calendar: at, occurrence, colour, writable };
                 for n in days_of(&shown.occurrence.when, from, to, here) {
                     days.days[(n.number() - from.number()) as usize].push(shown.clone());
                 }

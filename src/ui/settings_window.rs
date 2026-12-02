@@ -1647,6 +1647,16 @@ struct Subscribing {
     said: Option<crate::calendar::subscribe::Why>,
 }
 
+/// An account being connected for its calendars (see `Row::Connect`): whose, what cancels its sign-in, the sign-in
+/// page's address (to be opened again), the sign-in under way, and why the last came to nothing.
+#[derive(Default)]
+struct Connecting {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    address: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    job: Option<std::thread::JoinHandle<Result<crate::calendar::account::Connected, crate::calendar::oauth::Why>>>,
+    said: Option<crate::calendar::oauth::Why>,
+}
+
 /// The most a calendar's address is written in (UTF-16 units).
 const SUBSCRIPTION_MOST: usize = 2048;
 
@@ -1770,6 +1780,14 @@ enum Target {
     /// The box a calendar's address is written in, and the button that subscribes to it (see `Row::Subscribe`).
     SubscribeField,
     Subscribe,
+    /// An account's buttons (see `Row::Account`): signed in to again, disconnected.
+    SignInAgain(String),
+    Disconnect(String),
+    /// The buttons that connect an account of a provider's, cancel the sign-in under way, open its page again (see
+    /// `Row::Connect`).
+    Connect(crate::calendar::oauth::Provider),
+    ConnectCancel,
+    ConnectReopen,
     /// A drive Recent files reads, by its volume (see `Row::Drive`): listed, or left out.
     Drive(String),
     /// A folder taken off those Recent files lists only, and Windows' chooser opened, to add more.
@@ -1902,6 +1920,11 @@ enum Row {
     Calendar(String),
     /// The box a calendar's address is written in to subscribe to it, and its button.
     Subscribe,
+    /// An account connected for its calendars, by its key: whose, how it is, signed in to again, disconnected. Its
+    /// calendars follow it.
+    Account(String),
+    /// The row that connects a Google or Outlook account.
+    Connect,
     /// A drive Recent files reads, by its volume, or one left out that is away (see `Ui::drives_offered`): its files
     /// listed or not.
     Drive(String),
@@ -2463,6 +2486,7 @@ struct Ui {
     /// A board's sensor being named, in its row.
     renaming: Option<Renaming>,
     subscribing: Subscribing,
+    connecting: Connecting,
     pointer: Option<(f32, f32)>,
     pressed: Option<Target>,
     /// What the pointer is over as the frame being drawn is drawn: found among the last frame's targets before they
@@ -2782,6 +2806,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             needs_modifier: false,
             renaming: None,
             subscribing: Subscribing::default(),
+            connecting: Connecting::default(),
             pointer: None,
             pressed: None,
             hovered_now: None,
@@ -3424,7 +3449,15 @@ impl Ui {
         let lang = self.lang;
         let snapshot = crate::calendar::store::snapshot();
         rows.push(Row::Group(pick(lang, "日历", "Calendars")));
-        rows.extend(snapshot.calendars.iter().map(|calendar| Row::Calendar(calendar.key.clone())));
+        // This PC's and those subscribed to, then each account with its calendars under it.
+        let accounts = &self.settings.calendar_accounts;
+        let of_account = |key: &str| key.rsplit_once(':').is_some_and(|(account, _)| accounts.iter().any(|a| a.key == account));
+        rows.extend(snapshot.calendars.iter().filter(|calendar| !of_account(&calendar.key)).map(|calendar| Row::Calendar(calendar.key.clone())));
+        for account in accounts {
+            rows.push(Row::Account(account.key.clone()));
+            rows.extend(crate::calendar::account::calendars_of(&account.key).into_iter().map(Row::Calendar));
+        }
+        rows.push(Row::Connect);
         rows.push(Row::Subscribe);
         if crate::calendar::store::writable(&snapshot).len() > 1 {
             rows.push(Row::Group(pick(lang, "新建日程", "New events")));
@@ -3453,6 +3486,7 @@ impl Ui {
                 let said = pick(lang, "订阅", "Subscription");
                 (site.map_or(Cow::Borrowed(said), |site| Cow::Owned(format!("{said} · {site}"))), Icon::Globe)
             }
+            Kind::Google | Kind::Outlook if calendar.primary => (Cow::Borrowed(pick(lang, "主日历", "Primary calendar")), Icon::Calendar),
             Kind::Google => (Cow::Borrowed("Google"), Icon::Calendar),
             Kind::Outlook => (Cow::Borrowed("Outlook"), Icon::Calendar),
         };
@@ -3483,6 +3517,94 @@ impl Ui {
     /// How wide the box and the button of that row are together.
     fn subscribe_room(&self) -> f32 {
         KEY_FIELD + 8.0 + self.button_width(pick(self.lang, "添加", "Add"))
+    }
+
+    /// An account's row, by its key: its name (whose calendars), and what it says (the address it is known by, and how
+    /// it is where it is not read).
+    fn account_row(&self, key: &str) -> Option<(&'static str, String)> {
+        use crate::calendar::oauth::Provider;
+        let lang = self.lang;
+        let account = self.settings.calendar_accounts.iter().find(|account| account.key == key)?;
+        let name = match account.provider {
+            Provider::Google => pick(lang, "Google 日历", "Google Calendar"),
+            Provider::Microsoft => pick(lang, "Outlook 日历", "Outlook Calendar"),
+        };
+        let word = match crate::calendar::account::standing(key) {
+            None => format!("{} · {}", account.email, pick(lang, "正在读取", "Reading")),
+            Some(Ok(())) => account.email.clone(),
+            Some(Err(why)) => format!("{} · {why}", account.email),
+        };
+        Some((name, word))
+    }
+
+    /// What the row that connects an account says: how its sign-in goes, why the last came to nothing, else what it
+    /// does.
+    fn connect_said(&self) -> String {
+        let lang = self.lang;
+        match (&self.connecting.job, &self.connecting.said) {
+            (Some(_), _) => pick(lang, "已在浏览器中打开登录页。登录并授权后，回到此处。", "The sign-in page is open in your browser. Sign in and allow access, then come back here.").to_string(),
+            (None, Some(why)) => why.said(lang),
+            (None, None) => pick(lang, "连接 Google 或 Outlook 账号，在 Glance 中查看和修改日程", "Connect a Google or Outlook account to see and change its events in Glance").to_string(),
+        }
+    }
+
+    /// The buttons of that row, from the right: Outlook's and Google's, or while a sign-in waits, cancel and open again.
+    fn connect_buttons(&self) -> Vec<(&'static str, Target)> {
+        use crate::calendar::oauth::Provider;
+        let lang = self.lang;
+        match self.connecting.job {
+            Some(_) => vec![(pick(lang, "取消", "Cancel"), Target::ConnectCancel), (pick(lang, "重新打开登录页", "Open again"), Target::ConnectReopen)],
+            None => vec![("Outlook", Target::Connect(Provider::Microsoft)), ("Google", Target::Connect(Provider::Google))],
+        }
+    }
+
+    /// The buttons of an account's row, from the right: disconnect, and sign in again where it must be.
+    fn account_buttons(&self, key: &str) -> Vec<(&'static str, Target)> {
+        let lang = self.lang;
+        let mut buttons = vec![(pick(lang, "断开连接", "Disconnect"), Target::Disconnect(key.to_string()))];
+        if crate::calendar::account::signs_in_again(key) && self.connecting.job.is_none() {
+            buttons.push((pick(lang, "重新登录", "Sign in again"), Target::SignInAgain(key.to_string())));
+        }
+        buttons
+    }
+
+    /// How wide `buttons` are together, set side by side.
+    fn buttons_room(&self, buttons: &[(&str, Target)]) -> f32 {
+        buttons.iter().map(|(text, _)| self.button_width(text) + 8.0).sum()
+    }
+
+    /// An account of `provider`'s signed in to in the default browser, on a thread of its own (see `advance`), unless
+    /// one is being signed in to.
+    fn connect(&mut self, provider: crate::calendar::oauth::Provider) {
+        if self.connecting.job.is_some() {
+            return;
+        }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let address = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let accounts = self.settings.calendar_accounts.clone();
+        let (cancelled, opened) = (cancel.clone(), address.clone());
+        self.connecting = Connecting {
+            cancel,
+            address,
+            said: None,
+            job: Some(std::thread::spawn(move || {
+                let tokens = crate::calendar::oauth::sign_in(provider, &cancelled, |page| *opened.lock().unwrap() = Some(page))?;
+                crate::calendar::account::connect(provider, tokens, &accounts)
+            })),
+        };
+        self.next_frame = Instant::now();
+    }
+
+    /// The account `key` disconnected: its calendars no longer shown, its token and what was kept of it let go of
+    /// (see `calendar::account`), and what was chosen of its calendars.
+    fn disconnect(&mut self, key: &str) {
+        let calendars = crate::calendar::account::calendars_of(key);
+        self.settings.calendar_accounts.retain(|account| account.key != key);
+        self.settings.calendars_hidden.retain(|hidden| !calendars.contains(hidden));
+        if self.settings.calendar_home.as_ref().is_some_and(|home| calendars.contains(home)) {
+            self.settings.calendar_home = None;
+        }
+        self.save();
     }
 
     /// Whether the calendar `key` is one subscribed to (to be taken away).
@@ -4497,6 +4619,11 @@ impl Ui {
                 None => return 0.0,
             },
             Row::Subscribe => (Cow::Owned(self.subscribe_said()), width - 2.0 * ROW_SIDE - self.subscribe_room() - 16.0),
+            Row::Account(key) => match self.account_row(key) {
+                Some((_, word)) => (Cow::Owned(word), width - ITEM_INSET - ROW_SIDE - self.buttons_room(&self.account_buttons(key)) - 8.0),
+                None => return 0.0,
+            },
+            Row::Connect => (Cow::Owned(self.connect_said()), width - ITEM_INSET - ROW_SIDE - self.buttons_room(&self.connect_buttons()) - 8.0),
             Row::Item(id, name) => match self.item_label(id, name).1 {
                 Some(word) => (word, width - ROW_SIDE - CHEVRON_ROOM - 40.0 - 12.0 - ITEM_INSET),
                 None => return 0.0,
@@ -6804,6 +6931,19 @@ impl Ui {
             }
             Target::SubscribeField => {}
             Target::Subscribe => self.subscribe(),
+            Target::Connect(provider) => self.connect(provider),
+            Target::SignInAgain(key) => {
+                if let Some(provider) = self.settings.calendar_accounts.iter().find(|account| account.key == key).map(|account| account.provider) {
+                    self.connect(provider);
+                }
+            }
+            Target::ConnectCancel => self.connecting.cancel.store(true, std::sync::atomic::Ordering::Relaxed),
+            Target::ConnectReopen => {
+                if let Some(address) = self.connecting.address.lock().unwrap().clone() {
+                    crate::folders::open(address);
+                }
+            }
+            Target::Disconnect(key) => self.disconnect(&key),
             Target::Calendar(key) => {
                 let hidden = &mut self.settings.calendars_hidden;
                 match hidden.iter().position(|kept| *kept == key) {
@@ -7224,6 +7364,8 @@ impl Ui {
                 Row::Calendar(key) => vec![Target::Calendar(key)],
                 Row::Subscribe if self.subscribing.job.is_some() => vec![],
                 Row::Subscribe => vec![Target::SubscribeField, Target::Subscribe],
+                Row::Account(key) => self.account_buttons(&key).into_iter().rev().map(|(_, target)| target).collect(),
+                Row::Connect => self.connect_buttons().into_iter().rev().map(|(_, target)| target).collect(),
                 Row::Drive(volume) => vec![Target::Drive(volume)],
                 Row::RecentFolder(folder) => vec![Target::RecentFolder(folder)],
                 Row::AddRecentFolder if self.choosing_folders.is_some() => vec![],
@@ -7421,6 +7563,8 @@ impl Ui {
             (Row::Element(m, a), Target::Element(n, b)) => m == n && a == b,
             (Row::Calendar(a), Target::Calendar(b) | Target::CalendarRemove(b)) => a == b,
             (Row::Subscribe, Target::SubscribeField | Target::Subscribe) => true,
+            (Row::Account(a), Target::SignInAgain(b) | Target::Disconnect(b)) => a == b,
+            (Row::Connect, Target::Connect(_) | Target::ConnectCancel | Target::ConnectReopen) => true,
             (Row::Title, Target::Nav(Page::Workbench)) => self.page == Page::Calendar,
             (Row::Tabs, Target::Tab(_)) => true,
             (Row::Slider(f), Target::Slider(g)) => f == g,
@@ -7721,6 +7865,22 @@ impl Ui {
             }
         }
         if self.subscribing.job.is_some() {
+            self.next_frame = now + Duration::from_millis(300);
+        }
+        // An account signed in to: connected (added to the settings, read from then on), or why not said.
+        if self.connecting.job.as_ref().is_some_and(|job| job.is_finished()) {
+            let connected = self.connecting.job.take().unwrap().join().unwrap_or(Err(crate::calendar::oauth::Why::Unreached));
+            match connected {
+                Ok(crate::calendar::account::Connected::New(account)) => {
+                    self.settings.calendar_accounts.push(account);
+                    self.save();
+                }
+                Ok(crate::calendar::account::Connected::Again(_)) | Err(crate::calendar::oauth::Why::Cancelled) => {}
+                Err(why) => self.connecting.said = Some(why),
+            }
+            *self.connecting.address.lock().unwrap() = None;
+        }
+        if self.connecting.job.is_some() {
             self.next_frame = now + Duration::from_millis(300);
         }
         // The diagnostics sent: how that went, once it is over.
@@ -8244,6 +8404,30 @@ impl Ui {
                             self.targets.push((boxed, target));
                         }
                     }
+                }
+                // Whose calendars, the address it is known by and how it is, and its buttons.
+                Row::Account(key) => {
+                    let Some((name, word)) = self.account_row(&key) else { continue };
+                    card(frame, palette, left, y, width, row_height, palette.card);
+                    let cy = y + row_height / 2.0;
+                    let mut right = left + width - ROW_SIDE;
+                    for (text, target) in self.account_buttons(&key) {
+                        right = self.button(frame, palette, text, right, cy, target, Button::Plain, &hovered) - 8.0;
+                    }
+                    frame.icon(Icon::User, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
+                    field_label(frame, palette, name, Some(&word), label, hint, left + ITEM_INSET, cy, right - left - ITEM_INSET);
+                }
+                // What it does (or how the sign-in goes), and its buttons.
+                Row::Connect => {
+                    card(frame, palette, left, y, width, row_height, palette.card);
+                    let cy = y + row_height / 2.0;
+                    let mut right = left + width - ROW_SIDE;
+                    for (text, target) in self.connect_buttons() {
+                        right = self.button(frame, palette, text, right, cy, target, Button::Plain, &hovered) - 8.0;
+                    }
+                    frame.icon(Icon::UserPlus, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
+                    let said = self.connect_said();
+                    field_label(frame, palette, pick(lang, "添加账号", "Add an account"), Some(&said), label, hint, left + ITEM_INSET, cy, right - left - ITEM_INSET);
                 }
                 // Its icon by what kind it is, its name and what it is, and its switch.
                 Row::Calendar(key) => {
@@ -10688,7 +10872,7 @@ mod pictures {
         // The calendars: this PC's, an account's two (one hidden) and an address subscribed to, its last reading failed.
         {
             use crate::calendar::store::{pretend, Calendar, Kind, State, LOCAL};
-            let calendar = |key: &str, name: &str, kind: Kind, writable: bool, shown: bool, state: State| Calendar { key: key.into(), name: name.into(), colour: 0x4ea1ff, kind, writable, shown, records: Default::default(), zones: Default::default(), state };
+            let calendar = |key: &str, name: &str, kind: Kind, writable: bool, shown: bool, state: State| Calendar { key: key.into(), name: name.into(), colour: 0x4ea1ff, kind, writable, shown, records: Default::default(), zones: Default::default(), state, primary: false };
             pretend(vec![
                 calendar(LOCAL, "本机日历", Kind::Local, true, true, State::Ready),
                 calendar("google:work", "工作", Kind::Google, true, true, State::Ready),
@@ -11469,7 +11653,7 @@ mod pictures {
     fn the_calendar_s_settings_are_on_its_own_page() {
         use crate::calendar::store::{self, Calendar, Kind, State, LOCAL};
         let _gfx = pretended();
-        let calendar = |key: &str, kind: Kind, writable: bool| Calendar { key: key.into(), name: key.into(), colour: 0, kind, writable, shown: true, records: Default::default(), zones: Default::default(), state: State::Ready };
+        let calendar = |key: &str, kind: Kind, writable: bool| Calendar { key: key.into(), name: key.into(), colour: 0, kind, writable, shown: true, records: Default::default(), zones: Default::default(), state: State::Ready, primary: false };
         store::pretend(vec![calendar(LOCAL, Kind::Local, true), calendar("timetable", Kind::Subscription, false)]);
         with_ui(|ui| {
             ui.turn_to(Page::Workbench);
@@ -11533,6 +11717,34 @@ mod pictures {
             assert_eq!(ui.settings.calendar_home.as_deref(), Some("google:work"));
             assert_eq!(ui.choices(Field::CalendarHome).2, Some(1));
             ui.settings.calendar_home = None;
+        });
+        // An account: its row, its calendars under it, then the row that connects another. New events go to its own
+        // calendar, none chosen. Disconnected, it goes with what was chosen of its calendars.
+        use crate::calendar::oauth::Provider;
+        let primary = Calendar { primary: true, ..calendar("acc-a:01", Kind::Google, true) };
+        store::pretend(vec![calendar(LOCAL, Kind::Local, true), primary, calendar("acc-a:02", Kind::Google, false)]);
+        with_ui(|ui| {
+            ui.turn_to(Page::Calendar);
+            ui.settings.calendar_accounts = vec![crate::settings::CalendarAccount { key: "acc-a".into(), provider: Provider::Google, email: "a@gmail.com".into(), who: "w".into() }];
+            ui.settings.calendars_hidden = vec!["acc-a:02".into()];
+            ui.settings.calendar_home = Some("acc-a:02".into());
+            let rows = ui.rows();
+            let at = |found: &dyn Fn(&Row) -> bool| rows.iter().position(found).unwrap();
+            let calendar_at = |wanted: &str| at(&|row: &Row| matches!(row, Row::Calendar(key) if key == wanted));
+            let account = at(&|row: &Row| matches!(row, Row::Account(key) if key == "acc-a"));
+            let (connect, subscribe) = (at(&|row: &Row| matches!(row, Row::Connect)), at(&|row: &Row| matches!(row, Row::Subscribe)));
+            assert!(calendar_at(LOCAL) < account);
+            assert_eq!(account + 1, calendar_at("acc-a:01"));
+            assert!(calendar_at("acc-a:02") < connect && connect < subscribe);
+            assert_eq!(ui.calendar_row("acc-a:01").unwrap().1, pick(ui.lang, "主日历", "Primary calendar"));
+            assert!(ui.account_row("acc-a").unwrap().1.starts_with("a@gmail.com"));
+            assert_eq!(store::home_of(&store::snapshot(), None).map(|c| c.key.clone()).as_deref(), Some("acc-a:01"));
+            let stops = ui.stops();
+            for wanted in [Target::Disconnect("acc-a".into()), Target::Connect(Provider::Google), Target::Connect(Provider::Microsoft)] {
+                assert!(stops.contains(&wanted), "{wanted:?}");
+            }
+            ui.activate(Target::Disconnect("acc-a".into()));
+            assert!(ui.settings.calendar_accounts.is_empty() && ui.settings.calendars_hidden.is_empty() && ui.settings.calendar_home.is_none());
         });
         store::pretend(Vec::new());
     }

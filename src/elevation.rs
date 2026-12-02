@@ -1394,11 +1394,13 @@ pub fn remove_settings() -> bool {
         && remove_all_kept(&crate::ai::statusline::folder());
     let local = crate::settings::local_dir();
     let station = remove_all_kept(&local.join(crate::station::folder::OWN));
+    // (The calendars subscribed to and the accounts connected, as last read, their addresses and tokens with them.)
+    let calendars = remove_all_kept(&local.join("calendars"));
     let fetched = remove_kept(&crate::lyrics::kept::folder(), &lyrics.iter().map(String::as_str).collect::<Vec<_>>())
         && remove_kept(&local, &[crate::library::INDEX_FILE, crate::serif::FILE, crate::station::recent::FILE, crate::remind::KEPT, crate::calendar::holidays::KEPT, crate::toast::ICON_FILE]);
     // (Glance named to Windows for its notifications, and those it showed: see `toast`.)
     let named = crate::toast::forget();
-    reports && hangs && own && remotes && station && fetched && named && claude
+    reports && hangs && own && remotes && station && calendars && fetched && named && claude
 }
 
 /// Takes all that is in `folder` out of it, the folders in it each so too, then `folder`: as `remove_kept` takes each

@@ -277,6 +277,7 @@ impl App {
             search::follow_settings(&held);
             calendar::store::follow_settings(&held);
             calendar::subscribe::follow_settings(&held);
+            calendar::account::follow_settings(&held);
         }
         // The tray reads the shortcut's setting from here: told once it is in.
         tray::follow_settings();
@@ -736,6 +737,7 @@ pub fn run() {
     // The calendars subscribed to, read on a thread of their own (see `calendar::subscribe`).
     calendar::subscribe::follow_settings(&app().settings.lock().unwrap());
     calendar::subscribe::start(|| app().controller.calendar_changed());
+    calendar::account::start(|| app().controller.calendar_changed());
     // The to-dos told of by Windows' notifications as they come due (see `remind`).
     remind::start();
     // The phone remote, if it is on: running from now, whatever stopped it.

@@ -264,29 +264,34 @@ pub fn written(components: &[Component]) -> String {
 fn write_component(out: &mut String, component: &Component) {
     folded(out, &format!("BEGIN:{}", component.name));
     for property in &component.properties {
-        let mut line = property.name.clone();
-        for (name, values) in &property.parameters {
-            let _ = write!(line, ";{name}=");
-            for (n, value) in values.iter().enumerate() {
-                if n > 0 {
-                    line.push(',');
-                }
-                let value = value.replace('^', "^^").replace('\n', "^n").replace('"', "^'");
-                if value.contains([':', ';', ',']) {
-                    let _ = write!(line, "\"{value}\"");
-                } else {
-                    line.push_str(&value);
-                }
-            }
-        }
-        line.push(':');
-        line.push_str(&property.value);
-        folded(out, &line);
+        folded(out, &line(property));
     }
     for inner in &component.components {
         write_component(out, inner);
     }
     folded(out, &format!("END:{}", component.name));
+}
+
+/// `property` written as its line (not folded): its name, its parameters, its value.
+pub fn line(property: &Property) -> String {
+    let mut line = property.name.clone();
+    for (name, values) in &property.parameters {
+        let _ = write!(line, ";{name}=");
+        for (n, value) in values.iter().enumerate() {
+            if n > 0 {
+                line.push(',');
+            }
+            let value = value.replace('^', "^^").replace('\n', "^n").replace('"', "^'");
+            if value.contains([':', ';', ',']) {
+                let _ = write!(line, "\"{value}\"");
+            } else {
+                line.push_str(&value);
+            }
+        }
+    }
+    line.push(':');
+    line.push_str(&property.value);
+    line
 }
 
 /// `line` written folded: at most 75 bytes a line, a continuation begun by a space.

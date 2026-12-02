@@ -101,6 +101,8 @@ pub struct Occurrence {
     pub meeting: Option<Meeting>,
     /// The colour chosen for it (an index into the event colours), where one is.
     pub colour: Option<u8>,
+    /// Whether it is another's (a meeting the user was invited to, or one the provider made): shown, not changed here.
+    pub others: bool,
 }
 
 /// Why an event is not told as it is written.
@@ -300,6 +302,7 @@ fn told(event: &Component, uid: &str, slot: Slot, when: When) -> Occurrence {
         tentative: event.property("STATUS").is_some_and(|p| p.value.trim().eq_ignore_ascii_case("TENTATIVE")),
         meeting: meeting::find(&texts),
         colour: event.property("X-GLANCE-COLOR").and_then(|p| p.value.trim().parse().ok()),
+        others: event.property("X-GLANCE-OTHERS").is_some(),
     }
 }
 

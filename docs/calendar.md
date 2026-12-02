@@ -117,12 +117,45 @@ Provider-side reminders are not used (Glance's own lead time).
 
 ## H. Holidays
 
-`holidays.json` from glancepc.com: `{ revision, years: { "2027": { status: "published" | "unknown", off: [...],
-work: [...], names: {...} } } }`, signed with the update key under its own message domain ("Glance holidays" +
-revision), revision never goes back, verified cache kept on failure, fetched on its own schedule (daily) as well as with
-update checks. The build embeds every year published at build time, a year not covered is "unknown", shown without tags.
+`holidays.json` from glancepc.com: `{ revision, years: { "2027": { status: "published" | "unknown", off: [{ name:
+[zh, en], from, to }], work: [...] } } }`, with `holidays.json.sig` beside it, signed with the update key under its own
+message domain ("Glance holidays" + revision, `scripts\update-signature.ps1 -Holidays`). A revision never goes back.
+Asked for when the holidays are first marked, then daily, hourly after a failure or a bad signature. A table taken is
+kept with its signature in local_dir (`holidays`) and checked again when read. The build embeds every year published
+at build time (`src\calendar\holidays.json`, the same bytes the site serves), a year not covered is "unknown", shown
+without tags.
 
 ## I. Rest of the suite
 
 The agent interface gets its own calendar permission (off by default, chosen calendars, field policy) when it is
 added, the phone/web remotes get no calendar data (their schemas say what they carry). Not in this branch.
+
+## J. Google and Outlook as built
+
+- `calendar::oauth`: the sign-in (loopback on 127.0.0.1, and on [::1] at the same port where it binds, PKCE S256, a
+  state per attempt, path `/` only, 16 KB and 5 s per request, 5 min deadline, cancel). Google's redirect is
+  `http://127.0.0.1:<port>/`, Microsoft's `http://localhost:<port>`. Who signed in is read from the ID token (audience
+  Glance's client, Google's issuer), which came straight from the token endpoint over TLS (OIDC Core 3.1.3.7).
+  Google's granted scopes are checked, a sign-in without both calendar scopes is refused.
+- `calendar::account`: settings hold `calendar_accounts` (key, provider, email label, a hash of `iss+sub` /
+  `tid+oid`). In `local_dir\calendars`: `<key>.token` (the refresh token, DPAPI with its own entropy) and `<key>.json`
+  (each calendar's id, name, colour, primary, writable, cursor, window start, events as the provider's JSON, then the
+  outbox and Outlook's colour overlay). One thread per account: outbox first, then every calendar read. A round
+  publishes only once every calendar of the account read (the last good data stays shown, marked stale, otherwise).
+  Read every 5 minutes, a minute after a failure, at once after a change. A token refused once is had anew, a refresh
+  refused (`invalid_grant` and the like) is 需要重新登录: shown on the account's row and as the calendars' red dot, not
+  retried till the account is signed in to again (the same account signed in to again replaces its token).
+- Events are told as VEVENTs: Google's series with their rules, exceptions by RECURRENCE-ID (their own id in
+  `X-GLANCE-ID`), a cancelled time as a cancelled exception, declined meetings left out, another's meeting (organizer
+  not this calendar, or a Google-made event type) marked `X-GLANCE-OTHERS` and read-only on the card. Graph's calendar
+  view gives each time as an event of its own: changes made in Glance apply to that time only.
+- Writes: a change is diffed event by event (UID + the slot of its RECURRENCE-ID) and kept as the event's iCalendar
+  text before and after. Sending computes a field-level patch (title, place, colour for Google, start, end, rules)
+  from the two. Google: create by its own id (base32hex, 409 = made already), patch, delete, an exception by its
+  instance id (`<series>_<UTC start>` or `<series>_<day>` where Google gave none), `sendUpdates=all` for one's own
+  events. Graph: create with `transactionId`, patch and delete by the event's id. A deletion waits 6 s (the lane's
+  undo), and put back meanwhile the two cancel out. A change the provider refuses is let go of and the calendar read
+  whole again.
+- Not built yet: snapshot fetches of months outside the window, If-Match and the three-way conflict on 412 (a patch
+  carries only the fields changed, so the last writer wins per field), 此日程及以后, the colour of another's meeting,
+  withdrawing an account's reminders and toasts on disconnect.

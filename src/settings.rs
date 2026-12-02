@@ -1031,6 +1031,10 @@ pub struct Settings {
     /// The calendars subscribed to by their addresses, in the order they were added (see `calendar::subscribe`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calendar_subscriptions: Vec<CalendarSubscription>,
+    /// The Google and Outlook accounts connected for their calendars, in the order they were added (see
+    /// `calendar::account`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calendar_accounts: Vec<CalendarAccount>,
     /// Whether what a device nearby sends is told at the screen's edge while the panel is put away (see `ui::peek`): a
     /// device asking to send is asked about there either way.
     pub nearby_notice: bool,
@@ -1267,6 +1271,7 @@ impl Default for Settings {
             calendars_hidden: Vec::new(),
             calendar_home: None,
             calendar_subscriptions: Vec::new(),
+            calendar_accounts: Vec::new(),
             nearby_notice: true,
             nearby_folder: None,
             agent_interface: false,
@@ -1339,6 +1344,17 @@ pub struct CalendarSubscription {
     pub name: String,
     pub colour: u32,
     pub site: String,
+}
+
+/// A Google or Outlook account connected for its calendars (see `calendar::account`): what it is known by, whose it is
+/// (the provider), the address it is known by (a label), and whose account it is made one way (so the same account is
+/// not connected twice). Its token is kept on this PC alone.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
+pub struct CalendarAccount {
+    pub key: String,
+    pub provider: crate::calendar::oauth::Provider,
+    pub email: String,
+    pub who: String,
 }
 
 /// Where Glance keeps its settings: the user's roaming application data,
