@@ -311,6 +311,8 @@ pub struct Controller {
     widgets_seen: AtomicBool,
     /// The workbench asked for from a notification, not yet opened, and the to-do to light in it (see `open_todo`).
     todo_asked: Mutex<Option<Option<String>>>,
+    /// The day the workbench is asked to show in the calendar, as `todo_asked` is asked (see `open_calendar`).
+    calendar_asked: Mutex<Option<crate::todo::Day>>,
     /// The workbench asked for from the settings, to show its station, not yet opened (see `open_station`).
     station_asked: AtomicBool,
     /// The menu of a file the look shows asked for by a right click on it, not yet up: what it is, where the pointer
@@ -336,6 +338,7 @@ impl Controller {
             widget_processes: AtomicBool::new(false),
             widgets_seen: AtomicBool::new(false),
             todo_asked: Mutex::new(None),
+            calendar_asked: Mutex::new(None),
             station_asked: AtomicBool::new(false),
             look_menu_asked: Mutex::new(None),
             look_lifted: Mutex::new(None),
@@ -526,6 +529,13 @@ impl Controller {
     /// has anything to show, it is opened once it has (its first reading told: see `record`).
     pub fn open_todo(&self, key: Option<String>) {
         *self.todo_asked.lock().unwrap() = Some(key);
+        self.post(OPEN_TODO);
+    }
+
+    /// Opens the workbench, where the calendar is, as a notice opens it (see `open_workbench`), the calendar on `day`, from
+    /// any thread, as `open_todo` opens it.
+    pub fn open_calendar(&self, day: crate::todo::Day) {
+        *self.calendar_asked.lock().unwrap() = Some(day);
         self.post(OPEN_TODO);
     }
 
@@ -835,6 +845,12 @@ impl Controller {
                 let asked = if self.history.latest().is_some() { self.todo_asked.lock().unwrap().take() } else { None };
                 if let Some(key) = asked {
                     crate::ui::todo::light(key);
+                    self.open_workbench(&mut panels, &mut last_place, None, now);
+                }
+                // The same of the calendar, on the day asked.
+                let asked = if self.history.latest().is_some() { self.calendar_asked.lock().unwrap().take() } else { None };
+                if let Some(day) = asked {
+                    view::calendar::choose(day);
                     self.open_workbench(&mut panels, &mut last_place, None, now);
                 }
                 // The station asked for from the settings: the workbench over them, as one pressed is (in use), on the

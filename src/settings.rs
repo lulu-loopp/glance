@@ -1017,6 +1017,11 @@ pub struct Settings {
     pub todo_lead: u32,
     /// When on its day a to-do of the whole day is told of (`HH:MM`).
     pub todo_day_at: String,
+    /// How many minutes before it begins an event with times is told of by a notification of Windows' (one of
+    /// `EVENT_LEADS`), while Glance runs (none: not told of, see `remind`).
+    pub event_lead: Option<u32>,
+    /// Whether an event of whole days is told of on its first day, when a to-do of the whole day is.
+    pub event_all_day: bool,
     /// Whether what a device nearby sends is told at the screen's edge while the panel is put away (see `ui::peek`): a
     /// device asking to send is asked about there either way.
     pub nearby_notice: bool,
@@ -1047,6 +1052,9 @@ pub enum ShelfView {
 
 /// How many minutes before its time a to-do with a time of day may be told of: as it comes, or so many before.
 pub const TODO_LEADS: [u32; 5] = [0, 5, 10, 15, 30];
+
+/// How many minutes before it begins an event with times may be told of: as it begins, or so many before.
+pub const EVENT_LEADS: [u32; 5] = [0, 5, 10, 15, 30];
 
 /// The times of day a to-do of the whole day may be told of on its day: each hour of the day, from midnight to eleven at
 /// night (from six to ten, one who works at night could not be told of theirs at night).
@@ -1245,6 +1253,8 @@ impl Default for Settings {
             todo_remind: true,
             todo_lead: 10,
             todo_day_at: "09:00".into(),
+            event_lead: Some(5),
+            event_all_day: false,
             nearby_notice: true,
             nearby_folder: None,
             agent_interface: false,
@@ -1387,6 +1397,9 @@ impl Settings {
         settings.station.keep_days = settings.station.keep_days.clamp(1, 365);
         if !TODO_LEADS.contains(&settings.todo_lead) {
             settings.todo_lead = Settings::default().todo_lead;
+        }
+        if settings.event_lead.is_some_and(|lead| !EVENT_LEADS.contains(&lead)) {
+            settings.event_lead = Settings::default().event_lead;
         }
         if crate::todo::clock(&settings.todo_day_at).is_none() || settings.todo_day_at.len() != 5 {
             settings.todo_day_at = Settings::default().todo_day_at;

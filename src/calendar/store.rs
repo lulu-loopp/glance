@@ -386,6 +386,32 @@ pub fn project(snapshot: &Snapshot, from: Day, to: Day, here: &dyn Zone) -> Days
     days
 }
 
+/// The events to be told of (see `remind`): the occurrences of the calendars shown in `snapshot` from the day before
+/// `today` up to the day after the next, their times as this PC's zone `here` tells them, and the calendars shown that
+/// are not read now (being read, or not to be read).
+pub fn comings(snapshot: &Snapshot, today: Day, here: &dyn Zone) -> crate::remind::Events {
+    let range = Range { from: today.plus(-1), to: today.plus(3), here };
+    let mut found = crate::remind::Events::default();
+    for calendar in snapshot.calendars.iter().filter(|calendar| calendar.shown) {
+        if matches!(calendar.state, State::Reading | State::Problem(_)) {
+            found.unread.push(calendar.key.clone());
+            continue;
+        }
+        for record in calendar.records.iter() {
+            for occurrence in events::expand(record, &calendar.zones, &range).occurrences {
+                let (start, end, all_day) = match occurrence.when {
+                    When::Days { first, end } => (values::wall(first, 0), values::wall(end, 0), true),
+                    When::Timed { start, end } => (zone::wall_of(here, start), zone::wall_of(here, end), false),
+                    When::Floating { start, end } => (start, end, false),
+                };
+                let key = crate::remind::event_key(&calendar.key, &occurrence.uid, start);
+                found.comings.push(crate::remind::Coming { key, title: occurrence.title, place: occurrence.place, meeting: occurrence.meeting, start, end, all_day });
+            }
+        }
+    }
+    found
+}
+
 /// The days from `from` up to `to` that `when` is on: those it touches (one ending at a midnight is not on the day
 /// after it), as this PC's zone tells its days.
 pub fn days_of(when: &When, from: Day, to: Day, here: &dyn Zone) -> Vec<Day> {
@@ -448,6 +474,34 @@ mod tests {
         assert_eq!(days.days[0][0].colour, 0xff7b70);
         assert_eq!(days.days[0][1].colour, 0x123456);
         assert_eq!(days.days[0][1].calendar, 1);
+    }
+
+    #[test]
+    fn events_to_be_told_of_are_those_of_calendars_shown_and_read_near_today_in_this_pc_s_time() {
+        let meet = "BEGIN:VEVENT\r\nUID:meet\r\nSUMMARY:Review\r\nDTSTART:20261201T060000Z\r\nDTEND:20261201T070000Z\r\nLOCATION:https://meet.google.com/abc-defg-hij\r\nEND:VEVENT\r\n";
+        let trip = "BEGIN:VEVENT\r\nUID:trip\r\nSUMMARY:Trip\r\nDTSTART;VALUE=DATE:20261202\r\nDTEND;VALUE=DATE:20261204\r\nEND:VEVENT\r\n";
+        let far = "BEGIN:VEVENT\r\nUID:far\r\nSUMMARY:Far\r\nDTSTART:20261210T060000Z\r\nEND:VEVENT\r\n";
+        let weekly = "BEGIN:VEVENT\r\nUID:gym\r\nSUMMARY:Gym\r\nDTSTART:20261124T190000\r\nDTEND:20261124T200000\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n";
+        let mut hidden = calendar("h", meet);
+        hidden.shown = false;
+        let mut reading = calendar("r", meet);
+        reading.state = State::Reading;
+        let snapshot = Snapshot { calendars: vec![calendar("a", &format!("{meet}{trip}{far}")), calendar("b", weekly), hidden, reading], generation: 1 };
+        // Here +8: the review is 14:00 to 15:00 on the 1st.
+        let here = zone::Changes::fixed(8 * 3600);
+        let found = comings(&snapshot, day(2026, 12, 1), &here);
+        let review = found.comings.iter().find(|c| c.title == "Review").unwrap();
+        assert_eq!((review.start, review.end, review.all_day), (values::wall(day(2026, 12, 1), 14 * 3600), values::wall(day(2026, 12, 1), 15 * 3600), false));
+        assert_eq!(review.meeting.as_ref().map(|m| m.service), Some(crate::calendar::meeting::Service::Meet));
+        assert_eq!(review.key, crate::remind::event_key("a", "meet", review.start));
+        let trip = found.comings.iter().find(|c| c.title == "Trip").unwrap();
+        assert_eq!((trip.start, trip.end, trip.all_day), (values::wall(day(2026, 12, 2), 0), values::wall(day(2026, 12, 4), 0), true));
+        // A floating one each day, from the day before today up to the day after tomorrow, at 19:00 wherever the PC is.
+        let gyms: Vec<_> = found.comings.iter().filter(|c| c.title == "Gym").map(|c| c.start).collect();
+        assert_eq!(gyms, (-1..3).map(|n| values::wall(day(2026, 12, 1).plus(n), 19 * 3600)).collect::<Vec<_>>());
+        assert!(found.comings.iter().all(|c| c.title != "Far"));
+        assert_eq!(found.comings.iter().filter(|c| c.title == "Review").count(), 1, "a hidden calendar's not told of");
+        assert_eq!(found.unread, vec!["r".to_string()]);
     }
 
     #[test]
