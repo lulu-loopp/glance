@@ -1,14 +1,13 @@
 //! Time zones: how far a zone's wall clock is from UTC at an instant, and the instant a wall time of a zone is.
 //!
-//! A calendar's file defines the zones its times are told in (VTIMEZONE, RFC 5545 3.6.5): those definitions are read
-//! here and used as they are. A zone named and not defined in the file is told by Windows' own zone data (see
-//! `windows_zone`); this PC's own zone, for what is shown, as Windows keeps it.
-
-use std::sync::OnceLock;
+//! Every zone is told the same way, by the changes of its clock (`Changes`), whoever tells them: a calendar's file,
+//! where it defines a zone (VTIMEZONE, RFC 5545 3.6.5: used for that file's times alone); Windows' ICU, for a zone a
+//! file names without defining (by its IANA name, or its Windows name); Windows itself, for this PC's zone.
 
 use super::ics::Component;
 use super::rule::{Judged, Rule};
 use super::values::{self, Moment, Utc, Wall, DAY};
+use crate::todo::Day;
 
 /// A time zone: how many seconds its wall clock is ahead of UTC at `utc`.
 pub trait Zone: Send + Sync {
@@ -37,102 +36,97 @@ pub fn instant(zone: &dyn Zone, wall: Wall) -> Utc {
     found.unwrap_or(wall - before)
 }
 
-/// A zone whose clock is never changed.
-pub struct Fixed(pub i64);
+/// Whether `zone`'s clock ever showed `wall` (not, where it was turned forward past it).
+pub fn shows(zone: &dyn Zone, wall: Wall) -> bool {
+    wall_of(zone, instant(zone, wall)) == wall
+}
 
-impl Zone for Fixed {
-    fn offset(&self, _: Utc) -> i64 {
-        self.0
+/// A zone told by the changes of its clock: the offset before the first, and each change's instant and the offset from
+/// it, in order.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Changes {
+    pub before: i64,
+    pub list: Vec<(Utc, i64)>,
+}
+
+impl Changes {
+    /// A zone whose clock is never changed.
+    pub fn fixed(offset: i64) -> Changes {
+        Changes { before: offset, list: Vec::new() }
+    }
+
+    /// `list` put in order, and changes that change nothing left out.
+    fn ordered(before: i64, mut list: Vec<(Utc, i64)>) -> Changes {
+        list.sort_unstable();
+        list.dedup_by_key(|change| change.0);
+        let mut kept: Vec<(Utc, i64)> = Vec::with_capacity(list.len());
+        let mut was = before;
+        for (at, offset) in list {
+            if offset != was {
+                kept.push((at, offset));
+                was = offset;
+            }
+        }
+        Changes { before, list: kept }
     }
 }
 
-/// A zone as a VTIMEZONE defines it: the changes of its clock, each the instant from which an offset holds, in order.
-pub struct Defined {
-    pub name: String,
-    observances: Vec<Observance>,
-    changes: OnceLock<Vec<(Utc, i64)>>,
+impl Zone for Changes {
+    fn offset(&self, utc: Utc) -> i64 {
+        match self.list.partition_point(|&(at, _)| at <= utc) {
+            0 => self.before,
+            n => self.list[n - 1].1,
+        }
+    }
 }
 
-/// One STANDARD or DAYLIGHT of a VTIMEZONE: from when (its wall time, told with the offset before it), the offsets
-/// before and after, and when again (a rule, days).
-struct Observance {
-    start: Wall,
-    from: i64,
-    to: i64,
-    rule: Option<Rule>,
-    dates: Vec<Wall>,
-}
-
-/// The last year a zone's rule is told for: later instants keep the last change before it.
+/// The first and last years zones are told for: before and after, the first and last offsets hold.
+const FIRST_YEAR: i32 = 1900;
 const LAST_YEAR: i32 = 2200;
 
-impl Defined {
-    /// The zone a VTIMEZONE defines. None where it defines no observance it can be told by.
-    pub fn read(component: &Component) -> Option<Defined> {
-        let name = component.property("TZID")?.value.trim().to_string();
-        let mut observances = Vec::new();
-        for part in &component.components {
-            if part.name != "STANDARD" && part.name != "DAYLIGHT" {
-                continue;
-            }
-            let Some(start) = part.property("DTSTART").and_then(values::moment) else { continue };
-            let (Some(from), Some(to)) = (part.property("TZOFFSETFROM").and_then(|p| offset(&p.value)), part.property("TZOFFSETTO").and_then(|p| offset(&p.value))) else { continue };
-            let rule = part.property("RRULE").and_then(|p| Rule::read(&p.value));
-            let dates = part.all("RDATE").flat_map(values::moments).map(|m| m.wall()).collect();
-            observances.push(Observance { start: start.wall(), from, to, rule, dates });
+/// The zone a VTIMEZONE defines, and its name (TZID). None where it defines no observance it can be told by.
+pub fn defined(component: &Component) -> Option<(String, Changes)> {
+    let name = component.property("TZID")?.value.trim().to_string();
+    let last = values::wall(Day { year: LAST_YEAR, month: 1, day: 1 }, 0);
+    // Each STANDARD and DAYLIGHT: from when (its wall time, told with the offset before it), the offsets before and
+    // after, and when again (a rule, days).
+    let mut list = Vec::new();
+    let mut first: Option<(Utc, i64)> = None;
+    for part in &component.components {
+        if part.name != "STANDARD" && part.name != "DAYLIGHT" {
+            continue;
         }
-        (!observances.is_empty()).then(|| Defined { name, observances, changes: OnceLock::new() })
-    }
-
-    fn changes(&self) -> &[(Utc, i64)] {
-        self.changes.get_or_init(|| {
-            let last = values::wall(crate::todo::Day { year: LAST_YEAR, month: 1, day: 1 }, 0);
-            let mut changes = Vec::new();
-            for observance in &self.observances {
-                let mut walls = vec![observance.start];
-                if let Some(rule) = &observance.rule {
-                    // A rule's UNTIL in a VTIMEZONE is in UTC: the wall time with the offset before the change.
-                    let until = rule.until.clone();
-                    let from = observance.from;
-                    let judge = move |wall: Wall| {
-                        let past = match &until {
-                            Some(Moment::Utc(u)) => wall - from > *u,
-                            Some(Moment::Date(day)) => values::day_of(wall) > *day,
-                            Some(other) => wall > other.wall(),
-                            None => false,
-                        };
-                        if past {
-                            Judged::Stop
-                        } else {
-                            Judged::Keep
-                        }
-                    };
-                    // A change a year, or a few: years enough, whatever the rule.
-                    walls = rule.times(observance.start, false, last, &judge, 1_000_000).walls;
+        let Some(start) = part.property("DTSTART").and_then(values::moment) else { continue };
+        let (Some(from), Some(to)) = (part.property("TZOFFSETFROM").and_then(|p| offset(&p.value)), part.property("TZOFFSETTO").and_then(|p| offset(&p.value))) else { continue };
+        let start = start.wall();
+        let mut walls = vec![start];
+        if let Some(rule) = part.property("RRULE").and_then(|p| Rule::read(&p.value)) {
+            // A rule's UNTIL in a VTIMEZONE is in UTC: the wall time with the offset before the change.
+            let until = rule.until.clone();
+            let judge = move |wall: Wall| {
+                let past = match &until {
+                    Some(Moment::Utc(u)) => wall - from > *u,
+                    Some(Moment::Date(day)) => values::day_of(wall) > *day,
+                    Some(other) => wall > other.wall(),
+                    None => false,
+                };
+                if past {
+                    Judged::Stop
+                } else {
+                    Judged::Keep
                 }
-                walls.extend(observance.dates.iter().copied());
-                changes.extend(walls.into_iter().map(|wall| (wall - observance.from, observance.to)));
-            }
-            changes.sort_unstable();
-            changes.dedup_by_key(|change| change.0);
-            changes
-        })
-    }
-
-    /// The offset before the first change it tells: the first observance's `from`.
-    fn first_from(&self) -> i64 {
-        self.observances.iter().min_by_key(|o| o.start - o.from).map_or(0, |o| o.from)
-    }
-}
-
-impl Zone for Defined {
-    fn offset(&self, utc: Utc) -> i64 {
-        let changes = self.changes();
-        match changes.partition_point(|&(at, _)| at <= utc) {
-            0 => self.first_from(),
-            n => changes[n - 1].1,
+            };
+            // A change a year, or a few: years enough, whatever the rule.
+            walls = rule.times(start, false, last, &judge, 1_000_000).walls;
         }
+        walls.extend(part.all("RDATE").flat_map(values::moments).map(|m| m.wall()));
+        if first.is_none_or(|(at, _)| start - from < at) {
+            first = Some((start - from, from));
+        }
+        list.extend(walls.into_iter().map(|wall| (wall - from, to)));
     }
+    let (_, before) = first?;
+    Some((name, Changes::ordered(before, list)))
 }
 
 /// A UTC-OFFSET (`+0800`, `-0530`, `+013045`): seconds east of UTC.
@@ -152,16 +146,181 @@ pub fn offset(value: &str) -> Option<i64> {
     Some(sign * (hours * 3600 + minutes * 60 + seconds))
 }
 
+/// A rule of the Windows kind for a change of the clock (`SYSTEMTIME` in a `TIME_ZONE_INFORMATION`): in `month`, the
+/// `week`th (5: the last) `weekday` (Sunday 0), at `seconds` of that day. Its day in `year`.
+pub fn rule_day(year: i32, month: u32, weekday: u32, week: u32) -> Option<Day> {
+    let first = Day::of(year, month, 1)?;
+    let first_weekday = (first.weekday() + 1) % 7;
+    let mut day = 1 + (weekday + 7 - first_weekday) % 7 + (week.clamp(1, 5) - 1) * 7;
+    while day > Day::month_days(year, month) {
+        day -= 7;
+    }
+    Day::of(year, month, day)
+}
+
+/// One year's rule of a zone of the Windows kind: its offset in standard time and in daylight time, and when each
+/// begins (its day and the seconds of it, told by the clock before the change). No daylight time: `None`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct YearRule {
+    pub standard: i64,
+    pub daylight: i64,
+    pub changes: Option<((Day, i64), (Day, i64))>,
+}
+
+/// The changes of a zone told year by year as Windows tells them (see `YearRule`): `rule_of` each year's.
+pub fn from_years(rule_of: impl Fn(i32) -> YearRule) -> Changes {
+    let mut list = Vec::new();
+    let mut before = None;
+    for year in FIRST_YEAR..=LAST_YEAR {
+        let rule = rule_of(year);
+        let january = values::wall(Day { year, month: 1, day: 1 }, 0);
+        let Some(((daylight_day, daylight_at), (standard_day, standard_at))) = rule.changes else {
+            before.get_or_insert(rule.standard);
+            list.push((january - rule.standard, rule.standard));
+            continue;
+        };
+        let daylight_from = values::wall(daylight_day, daylight_at);
+        let standard_from = values::wall(standard_day, standard_at);
+        // Where daylight time begins later in the year than it ends, the year begins in it (south of the equator).
+        let at_new_year = if daylight_from > standard_from { rule.daylight } else { rule.standard };
+        before.get_or_insert(at_new_year);
+        list.push((january - at_new_year, at_new_year));
+        list.push((daylight_from - rule.standard, rule.daylight));
+        list.push((standard_from - rule.daylight, rule.standard));
+    }
+    Changes::ordered(before.unwrap_or(0), list)
+}
+
+/// Windows' own zone data: a zone by its IANA or Windows name (ICU's, which Windows has had since Windows 10 1703), and
+/// this PC's zone.
+#[cfg(windows)]
+pub mod windows_zones {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use windows::core::PCSTR;
+    use windows::Win32::Globalization::{
+        ucal_close, ucal_get, ucal_getCanonicalTimeZoneID, ucal_getTimeZoneIDForWindowsID, ucal_getTimeZoneTransitionDate, ucal_open, ucal_setMillis, UErrorCode, UCAL_DST_OFFSET, UCAL_GREGORIAN, UCAL_TZ_TRANSITION_NEXT, UCAL_ZONE_OFFSET,
+    };
+    use windows::Win32::System::Time::{GetDynamicTimeZoneInformation, GetTimeZoneInformationForYear, DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_INFORMATION};
+
+    use super::{from_years, rule_day, Changes, YearRule, FIRST_YEAR, LAST_YEAR};
+    use crate::system_libraries::Optional;
+    use crate::todo::Day;
+
+    /// The zones asked for by name, as ICU told them (None: not a zone ICU knows, or no ICU on this Windows).
+    static NAMED: Mutex<Option<HashMap<String, Option<Arc<Changes>>>>> = Mutex::new(None);
+
+    /// The zone named `name` (an IANA name, `Asia/Shanghai`, or a Windows one, `China Standard Time`).
+    pub fn named(name: &str) -> Option<Arc<Changes>> {
+        let mut named = NAMED.lock().unwrap();
+        named.get_or_insert_with(HashMap::new).entry(name.to_string()).or_insert_with(|| told_by_icu(name).map(Arc::new)).clone()
+    }
+
+    fn failed(status: UErrorCode) -> bool {
+        status.0 > 0
+    }
+
+    fn told_by_icu(name: &str) -> Option<Changes> {
+        if !Optional::Icu.present() {
+            return None;
+        }
+        let wide: Vec<u16> = name.trim().encode_utf16().collect();
+        let mut id = [0u16; 128];
+        let mut system: i8 = 0;
+        let mut status = UErrorCode::default();
+        let length = unsafe { ucal_getCanonicalTimeZoneID(wide.as_ptr(), wide.len() as i32, id.as_mut_ptr(), id.len() as i32, &mut system, &mut status) };
+        let length = if !failed(status) && system != 0 && length > 0 {
+            length
+        } else {
+            let mut status = UErrorCode::default();
+            let length = unsafe { ucal_getTimeZoneIDForWindowsID(wide.as_ptr(), wide.len() as i32, PCSTR::null(), id.as_mut_ptr(), id.len() as i32, &mut status) };
+            if failed(status) || length <= 0 {
+                return None;
+            }
+            length
+        };
+        let mut status = UErrorCode::default();
+        let calendar = unsafe { ucal_open(id.as_ptr(), length, PCSTR(c"en_US".as_ptr().cast()), UCAL_GREGORIAN, &mut status) };
+        if failed(status) || calendar.is_null() {
+            return None;
+        }
+        let offset_at = |ms: f64| -> Option<i64> {
+            let mut status = UErrorCode::default();
+            unsafe { ucal_setMillis(calendar, ms, &mut status) };
+            let zone = unsafe { ucal_get(calendar as _, UCAL_ZONE_OFFSET, &mut status) };
+            let daylight = unsafe { ucal_get(calendar as _, UCAL_DST_OFFSET, &mut status) };
+            (!failed(status)).then(|| (zone as i64 + daylight as i64) / 1000)
+        };
+        let first = super::values::wall(Day { year: FIRST_YEAR, month: 1, day: 1 }, 0) as f64 * 1000.0;
+        let last = super::values::wall(Day { year: LAST_YEAR, month: 1, day: 1 }, 0) as f64 * 1000.0;
+        let told = (|| {
+            let before = offset_at(first)?;
+            let mut list = Vec::new();
+            let mut at = first;
+            loop {
+                let mut status = UErrorCode::default();
+                let mut next = 0f64;
+                let found = unsafe { ucal_getTimeZoneTransitionDate(calendar as _, UCAL_TZ_TRANSITION_NEXT, &mut next, &mut status) };
+                if failed(status) || found == 0 || next > last || next <= at {
+                    break;
+                }
+                list.push(((next / 1000.0).floor() as i64, offset_at(next)?));
+                at = next;
+            }
+            Some(Changes::ordered(before, list))
+        })();
+        unsafe { ucal_close(calendar) };
+        told
+    }
+
+    /// This PC's zone as Windows keeps it, year by year (as it changed over the years where Windows knows it did).
+    static THIS_PC: Mutex<Option<Arc<Changes>>> = Mutex::new(None);
+
+    pub fn this_pc() -> Arc<Changes> {
+        THIS_PC.lock().unwrap().get_or_insert_with(|| Arc::new(told_by_windows())).clone()
+    }
+
+    /// This PC's zone told again: after Windows says its time or zone changed.
+    pub fn this_pc_changed() {
+        *THIS_PC.lock().unwrap() = None;
+    }
+
+    fn told_by_windows() -> Changes {
+        let mut dynamic = DYNAMIC_TIME_ZONE_INFORMATION::default();
+        unsafe { GetDynamicTimeZoneInformation(&mut dynamic) };
+        from_years(|year| {
+            let mut info = TIME_ZONE_INFORMATION::default();
+            if unsafe { GetTimeZoneInformationForYear(year as u16, Some(&dynamic), &mut info) }.is_err() {
+                info.Bias = dynamic.Bias;
+            }
+            let standard = -((info.Bias + info.StandardBias) as i64) * 60;
+            let daylight = -((info.Bias + info.DaylightBias) as i64) * 60;
+            let when = |at: &windows::Win32::Foundation::SYSTEMTIME| -> Option<(Day, i64)> {
+                if at.wMonth == 0 {
+                    return None;
+                }
+                let day = if at.wYear != 0 { Day::of(at.wYear as i32, at.wMonth as u32, at.wDay as u32)? } else { rule_day(year, at.wMonth as u32, at.wDayOfWeek as u32, at.wDay as u32)? };
+                Some((day, at.wHour as i64 * 3600 + at.wMinute as i64 * 60 + at.wSecond as i64))
+            };
+            let changes = match (when(&info.DaylightDate), when(&info.StandardDate)) {
+                (Some(d), Some(s)) if info.DaylightBias != info.StandardBias => Some((d, s)),
+                _ => None,
+            };
+            YearRule { standard, daylight, changes }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::calendar::ics;
-    use crate::todo::Day;
 
     const NEW_YORK: &str = "BEGIN:VTIMEZONE\r\nTZID:America/New_York\r\nBEGIN:DAYLIGHT\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nDTSTART:20070311T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\nTZNAME:EDT\r\nEND:DAYLIGHT\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nDTSTART:20071104T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\nTZNAME:EST\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n";
 
-    fn new_york() -> Defined {
-        Defined::read(&ics::read(NEW_YORK.as_bytes()).unwrap()[0]).unwrap()
+    fn new_york() -> Changes {
+        defined(&ics::read(NEW_YORK.as_bytes()).unwrap()[0]).unwrap().1
     }
 
     fn wall(y: i32, m: u32, d: u32, h: i64, min: i64) -> Wall {
@@ -188,6 +347,8 @@ mod tests {
         // 02:30 on March 8 never came: read with the offset before (-5), 07:30 UTC, which is 03:30 summer time.
         assert_eq!(instant(&zone, wall(2026, 3, 8, 2, 30)), wall(2026, 3, 8, 7, 30));
         assert_eq!(wall_of(&zone, instant(&zone, wall(2026, 3, 8, 2, 30))), wall(2026, 3, 8, 3, 30));
+        assert!(!shows(&zone, wall(2026, 3, 8, 2, 30)));
+        assert!(shows(&zone, wall(2026, 11, 1, 1, 30)));
         // An ordinary time.
         assert_eq!(instant(&zone, wall(2026, 7, 4, 9, 0)), wall(2026, 7, 4, 13, 0));
     }
@@ -198,5 +359,47 @@ mod tests {
         assert_eq!(offset("-0530"), Some(-(5 * 3600 + 30 * 60)));
         assert_eq!(offset("+013045"), Some(3600 + 30 * 60 + 45));
         assert_eq!(offset("0800"), None);
+    }
+
+    #[test]
+    fn a_windows_rule_tells_its_day() {
+        // The second Sunday of March 2026, the first of November, the last Sunday of October (Europe).
+        assert_eq!(rule_day(2026, 3, 0, 2), Day::of(2026, 3, 8));
+        assert_eq!(rule_day(2026, 11, 0, 1), Day::of(2026, 11, 1));
+        assert_eq!(rule_day(2026, 10, 0, 5), Day::of(2026, 10, 25));
+    }
+
+    #[test]
+    fn zones_told_year_by_year_on_both_sides_of_the_equator() {
+        // Sydney: daylight time from the first Sunday of October 02:00 to the first Sunday of April 03:00 (+11 / +10).
+        let sydney = from_years(|year| YearRule {
+            standard: 10 * 3600,
+            daylight: 11 * 3600,
+            changes: Some(((rule_day(year, 10, 0, 1).unwrap(), 2 * 3600), (rule_day(year, 4, 0, 1).unwrap(), 3 * 3600))),
+        });
+        assert_eq!(sydney.offset(wall(2027, 1, 15, 0, 0)), 11 * 3600);
+        assert_eq!(sydney.offset(wall(2027, 6, 15, 0, 0)), 10 * 3600);
+        // April 4, 2027, 03:00 daylight time is 16:00 UTC the day before.
+        assert_eq!(sydney.offset(wall(2027, 4, 3, 15, 59)), 11 * 3600);
+        assert_eq!(sydney.offset(wall(2027, 4, 3, 16, 0)), 10 * 3600);
+        // China: no daylight time, one change table entry at most.
+        let china = from_years(|_| YearRule { standard: 8 * 3600, daylight: 8 * 3600, changes: None });
+        assert!(china.list.is_empty());
+        assert_eq!(china.offset(wall(2027, 1, 1, 0, 0)), 8 * 3600);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tells_zones_by_iana_and_windows_names() {
+        use crate::system_libraries::Optional;
+        if !Optional::Icu.present() {
+            return;
+        }
+        let berlin = windows_zones::named("Europe/Berlin").unwrap();
+        assert_eq!(berlin.offset(wall(2026, 7, 1, 12, 0)), 2 * 3600);
+        assert_eq!(berlin.offset(wall(2026, 12, 1, 12, 0)), 3600);
+        let shanghai = windows_zones::named("China Standard Time").unwrap();
+        assert_eq!(shanghai.offset(wall(2026, 7, 1, 12, 0)), 8 * 3600);
+        assert!(windows_zones::named("Not/A_Zone").is_none());
     }
 }
