@@ -14,12 +14,18 @@ const PUBLIC: &str = "c452fb3d3f2618e0b4b0cc0d46b5f9e3c2d3c3f3629484509981f0d5b7
 
 /// Whether `signature` (what the installer's `.sig` holds) is Glance's own, on these bytes as this version.
 pub fn is_glances(version: &str, installer: &[u8], signature: &[u8]) -> bool {
-    verifies(PUBLIC, version, installer, signature)
+    verifies(PUBLIC, "installer", version, installer, signature)
 }
 
-fn verifies(public: &str, version: &str, installer: &[u8], signature: &[u8]) -> bool {
+/// Whether `signature` (what `holidays.json.sig` holds) is Glance's own, on these bytes (`holidays.json`) as this
+/// revision (see `calendar::holidays`). Each is signed as what it is: an installer's signature is no table's.
+pub fn is_glances_holidays(revision: u32, table: &[u8], signature: &[u8]) -> bool {
+    verifies(PUBLIC, "holidays", &revision.to_string(), table, signature)
+}
+
+fn verifies(public: &str, what: &str, version: &str, bytes: &[u8], signature: &[u8]) -> bool {
     let (Some(public), Some(signature)) = (unhexed(public.as_bytes()), unhexed(signature.trim_ascii())) else { return false };
-    let Some(message) = message(version, installer) else { return false };
+    let Some(message) = message(what, version, bytes) else { return false };
     let Some(digest) = sha256(message.as_bytes()) else { return false };
     // (As Windows has a public key: what it is, how long each of its two numbers is, and the numbers.)
     let mut blob = Vec::with_capacity(8 + public.len());
@@ -37,9 +43,9 @@ fn verifies(public: &str, version: &str, installer: &[u8], signature: &[u8]) -> 
     }
 }
 
-/// What is signed.
-fn message(version: &str, installer: &[u8]) -> Option<String> {
-    Some(format!("Glance installer\n{version}\n{}\n", hex(&sha256(installer)?)))
+/// What is signed: what it is (an installer, the holidays' table), its version, its bytes' digest.
+fn message(what: &str, version: &str, bytes: &[u8]) -> Option<String> {
+    Some(format!("Glance {what}\n{version}\n{}\n", hex(&sha256(bytes)?)))
 }
 
 /// 64 bytes, from their 128 hexadecimal digits, or nothing.
@@ -98,7 +104,7 @@ mod tests {
     fn another_key_is_refused() {
         // (Another point on the curve: the base point's, the public half of the key that is 1.)
         let another = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
-        assert!(!verifies(another, VERSION, INSTALLER, SIGNATURE));
-        assert!(!verifies("not a key", VERSION, INSTALLER, SIGNATURE));
+        assert!(!verifies(another, "installer", VERSION, INSTALLER, SIGNATURE));
+        assert!(!verifies("not a key", "installer", VERSION, INSTALLER, SIGNATURE));
     }
 }
