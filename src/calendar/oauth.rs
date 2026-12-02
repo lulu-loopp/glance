@@ -574,6 +574,174 @@ mod tests {
         assert!(!all_granted(Provider::Microsoft, Some("openid profile")));
     }
 
+    /// Against the real provider (run by hand, with the owner's leave): signed in to as the address written to the file
+    /// `GLANCE_LIVE_ADDRESS_FILE` is opened, for `GLANCE_LIVE_PROVIDER` (google or microsoft). Its calendars listed and
+    /// the primary one read whole then by its cursor, a test event made, changed and taken away in it (each seen by
+    /// the next reading), the token refreshed, and Google's taken back. Says counts only, never what an event says.
+    #[test]
+    #[ignore]
+    fn live_sign_in_read_and_write() {
+        use crate::calendar::{google, outlook, remote, values};
+        let provider = match std::env::var("GLANCE_LIVE_PROVIDER").as_deref() {
+            Ok("microsoft") => Provider::Microsoft,
+            _ => Provider::Google,
+        };
+        let listener = Listener::bind().unwrap();
+        let attempt = Attempt::new();
+        let redirect = provider.redirect(listener.port);
+        std::fs::write(std::env::var("GLANCE_LIVE_ADDRESS_FILE").unwrap(), sign_in_address(provider, &attempt, &redirect)).unwrap();
+        let code = listener.wait(&attempt.state, &AtomicBool::new(false), Lang::Zh).unwrap();
+        let answer = ask_token(provider, &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &redirect), ("code_verifier", &attempt.verifier)]).unwrap();
+        assert!(all_granted(provider, answer.scope.as_deref()), "scopes granted");
+        let who = who_of(provider, answer.id_token.as_deref().unwrap()).unwrap();
+        println!("signed in: id kind {}, email given {}", who.id.split(':').next().unwrap(), !who.email.is_empty());
+        let token = answer.access_token.unwrap();
+        let refresh_token = answer.refresh_token.expect("a refresh token");
+
+        let listed = match provider {
+            Provider::Google => google::calendars(&token).unwrap(),
+            Provider::Microsoft => outlook::calendars(&token).unwrap(),
+        };
+        println!("calendars: {}, writable {}, primary {}", listed.len(), listed.iter().filter(|c| c.writable).count(), listed.iter().filter(|c| c.primary).count());
+        let primary = listed.iter().find(|c| c.primary).expect("a primary calendar").id.clone();
+        let today = crate::todo::Day::today();
+        let (from, to) = (today.plus(-60), today.plus(400));
+        // One reading: whole (no cursor) or by its cursor, what changed taken into `events`. The next cursor.
+        let read = |cursor: Option<&str>, events: &mut std::collections::BTreeMap<String, serde_json::Value>| -> Result<Option<String>, remote::Failure> {
+            match provider {
+                Provider::Google => {
+                    let got = google::read(&token, &primary, cursor, from, to)?;
+                    let changed = got.events.len();
+                    google::take(events, got.events);
+                    println!("read {}: {changed} changed, {} kept", if cursor.is_some() { "by cursor" } else { "whole" }, events.len());
+                    Ok(Some(got.cursor))
+                }
+                Provider::Microsoft => {
+                    let got = outlook::read(&token, &primary, cursor, from, to)?;
+                    let changed = got.events.len();
+                    outlook::take(events, got.events, got.whole);
+                    println!("read {}: {changed} changed, {} kept, delta {}", if cursor.is_some() { "by cursor" } else { "whole" }, events.len(), got.cursor.is_some());
+                    Ok(got.cursor)
+                }
+            }
+        };
+        // By the cursor, else (gone) whole again, as an account's thread does.
+        let mut gone = 0;
+        let mut go_on = |cursor: Option<String>, events: &mut std::collections::BTreeMap<String, serde_json::Value>| -> Option<String> {
+            match read(cursor.as_deref(), events) {
+                Err(remote::Failure::Gone) => {
+                    gone += 1;
+                    println!("cursor gone: read whole again");
+                    events.clear();
+                    read(None, events).unwrap()
+                }
+                got => got.unwrap(),
+            }
+        };
+        let mut events = std::collections::BTreeMap::new();
+        let mut cursor = read(None, &mut events).unwrap();
+        let event_of = |event: &serde_json::Value| match provider {
+            Provider::Google => google::vevent(event),
+            Provider::Microsoft => outlook::vevent(event, None),
+        };
+        let send = |before: Option<&crate::calendar::ics::Component>, after: Option<&crate::calendar::ics::Component>, uid: &str| match provider {
+            Provider::Google => google::send(&token, &primary, uid, before, after),
+            Provider::Microsoft => outlook::send(&token, &primary, uid, before, after),
+        };
+        // What an earlier run left (its title is this test's own): taken away first.
+        let left: Vec<(String, crate::calendar::ics::Component)> = events.iter().filter_map(|(id, event)| event_of(event).filter(|e| e.text("SUMMARY").is_some_and(|t| t.starts_with("Glance 测试"))).map(|e| (id.clone(), e))).collect();
+        for (id, event) in &left {
+            send(Some(event), None, id).unwrap();
+        }
+        println!("left by an earlier run, taken away: {}", left.len());
+        if !left.is_empty() {
+            cursor = go_on(cursor, &mut events);
+        }
+        let calendar = match provider {
+            Provider::Google => google::calendar_of(&events),
+            Provider::Microsoft => outlook::calendar_of(&events, &Default::default()),
+        };
+        println!("records told: {}", crate::calendar::events::records(&calendar).len());
+        cursor = go_on(cursor, &mut events);
+        // (Google: a cursor of a reading without time bounds, to compare with the window's.)
+        let unbounded = (provider == Provider::Google).then(|| {
+            let url = format!("https://www.googleapis.com/calendar/v3/calendars/{}/events?maxResults=2500&showDeleted=true&singleEvents=false", escaped(&primary));
+            let mut page = url.clone();
+            loop {
+                let (_, json) = remote::call(&token, &remote::Call::get(&page)).unwrap();
+                if let Some(next) = remote::text(&json, "nextPageToken") {
+                    page = format!("{url}&pageToken={}", escaped(next));
+                    continue;
+                }
+                break remote::text(&json, "nextSyncToken").unwrap().to_string();
+            }
+        });
+
+        // A test event tomorrow 10:00 to 11:00 here, changed to 11:00 to 12:00 and renamed, then taken away.
+        let here = crate::calendar::zone::windows_zones::this_pc_name();
+        let tomorrow = today.plus(1);
+        let at = |hour: i64| values::Moment::Zoned(values::wall(tomorrow, hour * 3600), here.clone());
+        let uid = match provider {
+            Provider::Google => remote::new_id(16),
+            Provider::Microsoft => format!("glance-live-{}", remote::new_id(8)),
+        };
+        let mut event = crate::calendar::edit::new_event(&uid, "Glance 测试", crate::calendar::events::When::Floating { start: 0, end: 0 });
+        crate::calendar::local::set(&mut event, "DTSTART", Some(values::written("DTSTART", &at(10))));
+        crate::calendar::local::set(&mut event, "DTEND", Some(values::written("DTEND", &at(11))));
+        let made = send(None, Some(&event), &uid).unwrap().expect("the event made");
+        let id = remote::text(&made, "id").unwrap().to_string();
+        // (Whatever fails from here, the event made is taken away.)
+        let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            println!("made: id is ours {}", id == uid);
+            // (Made twice by the same id: Google answers it is made already, nothing more made.)
+            if provider == Provider::Google {
+                assert!(send(None, Some(&event), &uid).unwrap().is_none());
+                let url = format!("https://www.googleapis.com/calendar/v3/calendars/{}/events?maxResults=2500&showDeleted=true&singleEvents=false&syncToken={}", escaped(&primary), escaped(unbounded.as_deref().unwrap()));
+                match remote::call(&token, &remote::Call::get(&url)) {
+                    Ok((_, json)) => println!("unbounded cursor after the event made: {} changed", json.get("items").and_then(serde_json::Value::as_array).map_or(0, Vec::len)),
+                    Err(failure) => println!("unbounded cursor after the event made: {failure:?}"),
+                }
+            }
+            cursor = go_on(cursor.take(), &mut events);
+            assert!(events.contains_key(&id), "the event made is read back");
+            let before = event_of(&events[&id]).unwrap();
+            let mut after = before.clone();
+            crate::calendar::local::set(&mut after, "SUMMARY", Some(crate::calendar::ics::Property { name: "SUMMARY".into(), parameters: Vec::new(), value: "Glance 测试（已修改）".into() }));
+            crate::calendar::local::set(&mut after, "DTSTART", Some(values::written("DTSTART", &at(11))));
+            crate::calendar::local::set(&mut after, "DTEND", Some(values::written("DTEND", &at(12))));
+            send(Some(&before), Some(&after), &id).unwrap();
+            cursor = go_on(cursor.take(), &mut events);
+            let changed = event_of(&events[&id]).unwrap();
+            assert_eq!(changed.text("SUMMARY").as_deref(), Some("Glance 测试（已修改）"));
+            let instant = |event: &crate::calendar::ics::Component| match values::moment(event.property("DTSTART").unwrap()).unwrap() {
+                values::Moment::Utc(utc) => utc,
+                values::Moment::Zoned(wall, zone) => crate::calendar::zone::instant(crate::calendar::zone::windows_zones::named(&zone).unwrap().as_ref(), wall),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(instant(&changed), crate::calendar::zone::instant(crate::calendar::zone::windows_zones::this_pc().as_ref(), values::wall(tomorrow, 11 * 3600)));
+            println!("changed: title and time read back as sent");
+            changed
+        }));
+        let last = match &tried {
+            Ok(changed) => changed.clone(),
+            Err(_) => event_of(&made).unwrap(),
+        };
+        send(Some(&last), None, &id).unwrap();
+        go_on(cursor.take(), &mut events);
+        println!("taken away: gone from the next reading {}", !events.contains_key(&id) || events[&id].get("status").and_then(serde_json::Value::as_str) == Some("cancelled"));
+        println!("cursors gone: {gone}");
+
+        let again = refresh(provider, &refresh_token).unwrap();
+        println!("refreshed: token {}, a new refresh token {}", !again.access.is_empty(), again.refresh.is_some());
+        revoke(provider, again.refresh.as_deref().unwrap_or(&refresh_token));
+        if provider == Provider::Google {
+            println!("revoked: the refresh token works no more {}", refresh(provider, &refresh_token) == Err(Why::SignInAgain));
+        }
+        if let Err(panic) = tried {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     /// The listener answers the browser's return with a page, and a stray request with nothing, then takes the code.
     #[test]
     fn the_listener_takes_the_code_the_browser_brings_back() {
