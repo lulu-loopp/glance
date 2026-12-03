@@ -872,12 +872,16 @@ pub fn connect(provider: Provider, tokens: Tokens, accounts: &[CalendarAccount])
     if !keep_token(&key, refresh) {
         return Err(Why::Unkept);
     }
-    Ok(Connected::New(CalendarAccount { key, provider, email: who.email.clone(), who: who_key }))
+    Ok(Connected::New(CalendarAccount { key, provider, email: who.email.clone(), who: who_key, open: None }))
 }
 
 /// How the account `key` is, for its row in the settings: when it was last read, and why not where it was not (none:
 /// it is being read).
 pub fn standing(key: &str) -> Option<Result<(), String>> {
+    #[cfg(test)]
+    if let Some((_, standing)) = PRETENDED.lock().unwrap().iter().find(|(of, _)| of == key) {
+        return Some(standing.clone());
+    }
     let accounts = ACCOUNTS.lock().unwrap();
     let account = accounts.iter().find(|a| a.live.lock().unwrap().account.key == key)?;
     let live = account.live.lock().unwrap();
@@ -897,6 +901,15 @@ pub fn signs_in_again(key: &str) -> bool {
 }
 
 /// The keys of the calendars of the account `key`, as shown.
+/// How the accounts of these keys are said to stand, for a test (see `standing`).
+#[cfg(test)]
+static PRETENDED: Mutex<Vec<(String, Result<(), String>)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn pretend_standing(standing: Vec<(String, Result<(), String>)>) {
+    *PRETENDED.lock().unwrap() = standing;
+}
+
 pub fn calendars_of(key: &str) -> Vec<String> {
     store::snapshot().calendars.iter().filter(|c| c.key.rsplit_once(':').is_some_and(|(account, _)| account == key)).map(|c| c.key.clone()).collect()
 }
@@ -964,7 +977,7 @@ mod tests {
         let mut events = BTreeMap::new();
         events.insert("e1".to_string(), read);
         let kept = Kept { calendars: vec![KeptCalendar { id: "primary".into(), writable: true, events, ..KeptCalendar::default() }], ..Kept::default() };
-        let account = CalendarAccount { key: format!("acc-undo{}", super::super::remote::new_id(4)), provider: Provider::Google, email: String::new(), who: String::new() };
+        let account = CalendarAccount { key: format!("acc-undo{}", super::super::remote::new_id(4)), provider: Provider::Google, email: String::new(), who: String::new(), open: None };
         let key = calendar_key(&account.key, "primary");
         let live = Live { standing: Standing::Ready, nudged: false, ..Live::new(account.clone(), kept) };
         let running = Arc::new(Account { live: Mutex::new(live), wake: Condvar::new() });
@@ -992,7 +1005,7 @@ mod tests {
     /// A running Google account of one calendar ("primary") holding `events`, published: its calendar's key.
     fn running_google(events: Vec<Value>) -> (Arc<Account>, String) {
         let kept = Kept { calendars: vec![KeptCalendar { id: "primary".into(), writable: true, events: events.into_iter().map(|e| (e["id"].as_str().unwrap().to_string(), e)).collect(), ..KeptCalendar::default() }], ..Kept::default() };
-        let account = CalendarAccount { key: format!("acc-t{}", super::super::remote::new_id(6)), provider: Provider::Google, email: String::new(), who: String::new() };
+        let account = CalendarAccount { key: format!("acc-t{}", super::super::remote::new_id(6)), provider: Provider::Google, email: String::new(), who: String::new(), open: None };
         let key = calendar_key(&account.key, "primary");
         let running = Arc::new(Account { live: Mutex::new(Live { standing: Standing::Ready, nudged: false, ..Live::new(account, kept) }), wake: Condvar::new() });
         publish(&mut running.live.lock().unwrap());
@@ -1108,7 +1121,7 @@ mod tests {
         for name in ["acc-keep.json", "acc-keep.token", "acc-gone.json", "acc-gone.token", "timetable.ics"] {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
-        forget_others(&[CalendarAccount { key: "acc-keep".into(), provider: Provider::Google, email: String::new(), who: String::new() }]);
+        forget_others(&[CalendarAccount { key: "acc-keep".into(), provider: Provider::Google, email: String::new(), who: String::new(), open: None }]);
         let left = |name: &str| dir.join(name).exists();
         assert!(left("acc-keep.json") && left("acc-keep.token") && left("timetable.ics"));
         assert!(!left("acc-gone.json") && !left("acc-gone.token"));

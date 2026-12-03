@@ -34,6 +34,8 @@ pub enum Mark {
     Grok,
     /// Cursor's.
     Cursor,
+    /// Microsoft's four squares (Outlook's calendars are read through it).
+    Microsoft,
 }
 
 /// How a layer of a mark is filled.
@@ -100,6 +102,12 @@ impl Mark {
             Mark::Cursor => &[
                 Layer { data: "M22.106 5.68L12.5.135a.998.998 0 00-.998 0L1.893 5.68a.84.84 0 00-.419.726v11.186c0 .3.16.577.42.727l9.607 5.547a.999.999 0 00.998 0l9.608-5.547a.84.84 0 00.42-.727V6.407a.84.84 0 00-.42-.726zm-.603 1.176L12.228 22.92c-.063.108-.228.064-.228-.061V12.34a.59.59 0 00-.295-.51l-9.11-5.26c-.107-.062-.063-.228.062-.228h18.55c.264 0 .428.286.296.514z", paint: Paint::Text, even_odd: true },
             ],
+            Mark::Microsoft => &[
+                Layer { data: "M1 1h10.5v10.5H1z", paint: Paint::Own(0xF25022), even_odd: false },
+                Layer { data: "M12.5 1H23v10.5H12.5z", paint: Paint::Own(0x7FBA00), even_odd: false },
+                Layer { data: "M1 12.5h10.5V23H1z", paint: Paint::Own(0x00A4EF), even_odd: false },
+                Layer { data: "M12.5 12.5H23V23H12.5z", paint: Paint::Own(0xFFB900), even_odd: false },
+            ],
             Mark::Volcengine => &[
                 Layer { data: "M19.44 10.153l-2.936 11.586a.215.215 0 00.214.261h5.87a.215.215 0 00.214-.261l-2.95-11.586a.214.214 0 00-.412 0zM3.28 12.778l-2.275 8.96A.214.214 0 001.22 22h4.532a.212.212 0 00.214-.165.214.214 0 000-.097l-2.276-8.96a.214.214 0 00-.41 0z", paint: Paint::Own(0x00E5E5), even_odd: false },
                 Layer { data: "M7.29 5.359L3.148 21.738a.215.215 0 00.203.261h8.29a.214.214 0 00.215-.261L7.7 5.358a.214.214 0 00-.41 0z", paint: Paint::Own(0x006EFF), even_odd: false },
@@ -116,7 +124,7 @@ mod tests {
 
     #[test]
     fn every_mark_reads_whole_on_its_grid() {
-        for mark in [Mark::Claude, Mark::OpenAi, Mark::Kimi, Mark::Zai, Mark::MiniMax, Mark::DeepSeek, Mark::OpenRouter, Mark::Qwen, Mark::Moonshot, Mark::Volcengine, Mark::Google, Mark::Grok, Mark::Cursor] {
+        for mark in [Mark::Claude, Mark::OpenAi, Mark::Kimi, Mark::Zai, Mark::MiniMax, Mark::DeepSeek, Mark::OpenRouter, Mark::Qwen, Mark::Moonshot, Mark::Volcengine, Mark::Google, Mark::Grok, Mark::Cursor, Mark::Microsoft] {
             for layer in mark.layers() {
                 let figures = super::super::icons::parse(layer.data);
                 assert!(!figures.is_empty(), "{mark:?}");

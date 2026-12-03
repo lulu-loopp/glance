@@ -1359,6 +1359,10 @@ pub struct CalendarAccount {
     pub provider: crate::calendar::oauth::Provider,
     pub email: String,
     pub who: String,
+    /// Whether its card on the calendar's page was last left open, where it was opened or closed (else open where it
+    /// is the only account, closed among several).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<bool>,
 }
 
 /// Where Glance keeps its settings: the user's roaming application data,
