@@ -877,6 +877,19 @@ impl Picker {
     }
 
     /// The part of the ruler under (`x`, `y`), where it is on it.
+    /// The pointer's shape over `hover` (`ruler`: where on the ruler), or holding what it holds: an end of the event's
+    /// band resized across, the band moved, what is pressed pressed (the ruler's bare part, panned, as it is).
+    fn shape(&self, hover: Option<Hit>, ruler: Option<OnRuler>) -> windows::core::PCWSTR {
+        use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZEWE};
+        match (&self.drag, ruler) {
+            (Some(Drag::Grip(_)), _) | (None, Some(OnRuler::Grip(_))) => IDC_SIZEWE,
+            (Some(Drag::Whole { .. }), _) | (None, Some(OnRuler::Band)) => IDC_SIZEALL,
+            (Some(_), _) => IDC_ARROW,
+            (None, _) if hover.is_some_and(|hit| hit != Hit::Ruler) => IDC_HAND,
+            (None, _) => IDC_ARROW,
+        }
+    }
+
     fn on_ruler(&self, (x, y): (f32, f32)) -> Option<OnRuler> {
         let (rx, ry, rw, rh) = self.ruler_area();
         if !(x >= rx && x < rx + rw && y >= ry && y < ry + rh) {
@@ -912,6 +925,7 @@ impl Picker {
                 let set = self.dragged(at);
                 let hover = self.hit_at(at);
                 let ruler_hover = self.on_ruler(at);
+                self.window.point(self.shape(hover, ruler_hover));
                 if hover != self.hover || ruler_hover != self.ruler_hover || self.drag.is_some() {
                     self.hover = hover;
                     self.ruler_hover = ruler_hover;

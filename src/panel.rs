@@ -3812,7 +3812,10 @@ impl<'a> Panel<'a> {
         // Around the panel the window is only shadow; clicks there belong
         // to whatever is underneath.
         self.window.set_click_through(!on_panel);
-        let stays = self.stays();
+        // (What is being written on it, a to-do or an event being added, holds it as the pointer leaves it, but a press
+        // away from it still sends it away: what was written is kept, see `todo::went`.)
+        let writing = crate::ui::todo::holds(self.window.hwnd);
+        let stays = self.stays_firm();
         let Phase::Open { entered, outside_since, dragging } = &mut self.phase else { return };
         if stays {
             *outside_since = None;
@@ -3828,7 +3831,7 @@ impl<'a> Panel<'a> {
             self.game = None;
             return self.begin_close(now);
         }
-        if in_reach || *dragging || !*entered {
+        if in_reach || *dragging || !*entered || writing {
             *outside_since = None;
         } else if now.duration_since(*outside_since.get_or_insert(now)) >= close_delay {
             self.begin_close(now);
@@ -4029,10 +4032,16 @@ impl<'a> Panel<'a> {
     /// from the edge (it lives there until it is closed by hand, or moved
     /// back to the edge).
     fn stays(&self) -> bool {
+        self.stays_firm() || crate::ui::todo::holds(self.window.hwnd)
+    }
+
+    /// Whether it stays up even as the pointer presses away from it: all that makes it stay but what is being written
+    /// on it (a to-do, an event being added: kept as the pointer leaves, gone with a press away, see `track`).
+    fn stays_firm(&self) -> bool {
         // (With the page beside it up: the two are one place, left by the page's own going. With a menu of its own up,
-        // as large as it may be past its edge: a press on the menu is on the panel's behalf, and one away from both
-        // closes the menu first.)
-        self.pinned || self.floating() || crate::ui::beside::up_for(self.window.hwnd) || crate::ui::look::up_for(self.window.hwnd) || self.menu_up || crate::ui::todo::holds(self.window.hwnd) || crate::ui::naming::holds(self.window.hwnd) || crate::ui::rename::up_for(self.window.hwnd) || crate::ui::calendar::edit::up_for(self.window.hwnd)
+        // as large as it may be past its edge, the picker of a time among them: a press on the menu is on the panel's
+        // behalf, and one away from both closes the menu first.)
+        self.pinned || self.floating() || crate::ui::beside::up_for(self.window.hwnd) || crate::ui::look::up_for(self.window.hwnd) || self.menu_up || crate::ui::pick::up_for(self.window.hwnd) || crate::ui::naming::holds(self.window.hwnd) || crate::ui::rename::up_for(self.window.hwnd) || crate::ui::calendar::edit::up_for(self.window.hwnd)
     }
 
     /// What may be looked at larger on it, as it was just drawn (see `ui::look`): each such thing, and where its tile is
