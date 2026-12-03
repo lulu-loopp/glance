@@ -89,7 +89,7 @@ which the settings install in one click.
 
 ## AI usage
 
-How many tokens your AI coding tools spent today, how much of each plan's limits is used and when it resets, and what is left of your balance on each API platform. It reads Claude Code, Codex, Kimi Code, Qwen Code, Zhipu GLM Coding Plan and ZCode, MiniMax and Volcengine Ark Coding Plan, and the balances of DeepSeek, Moonshot AI and OpenRouter. Tokens are read from the records these tools keep on this PC. Limits and balances are asked of each platform. A platform that needs a key takes one pasted in the settings or read from an environment variable, and the key is sent to that platform alone.
+How many tokens your AI coding tools spent today, how much of each plan's limits is used and when it resets, and what is left of your balance on each API platform. It reads Claude Code, Codex, Kimi Code, Qwen Code, Zhipu GLM Coding Plan and ZCode, MiniMax, Volcengine Ark Coding Plan, Google (through Antigravity), Grok (SuperGrok through Grok CLI, and the xAI API's balance) and Cursor, and the balances of DeepSeek, Moonshot AI and OpenRouter. Tokens are read from the records these tools keep on this PC. Limits and balances are asked of each platform. Where a tool is signed in on this PC (Antigravity while it runs, Grok CLI, the Cursor app, Kimi Code), its sign-in is used and nothing needs to be filled in. A platform that needs a key takes one pasted in the settings or read from an environment variable, and the key is sent to that platform alone.
 
 Like any component, it goes on any edge of the screen or onto the desktop as a widget. The larger the widget, the more it shows: each source's limits first, then the tokens by model, then each session.
 

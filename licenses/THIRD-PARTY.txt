@@ -53,8 +53,8 @@ Glass Card (the coloured glass of the notes' cards: its swatches' tints and
   reworked in glance.exe's own code.
 
 LobeHub Icons (the AI providers' marks: Claude, OpenAI, DeepSeek, Kimi,
-  Moonshot, Z.ai, MiniMax, Volcengine, OpenRouter, Qwen), from
-  @lobehub/icons-static-svg 1.95.0
+  Moonshot, Z.ai, MiniMax, Volcengine, OpenRouter, Qwen, and Google, Grok
+  and Cursor from 1.107.0), from @lobehub/icons-static-svg 1.95.0
   Copyright (c) 2023 LobeHub. Licence: MIT (LobeHub-Icons-MIT.txt). Their path
   data is built into glance.exe. Each mark is its owner's trademark.
 

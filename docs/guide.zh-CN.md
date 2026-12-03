@@ -45,7 +45,7 @@
 
 ## AI 用量
 
-显示 AI 编程工具今天用了多少 Token、订阅额度用了多少以及何时重置，和各 API 平台的余额。支持 Claude Code、Codex、Kimi Code、Qwen Code、智谱 GLM Coding Plan 与 ZCode、MiniMax、火山方舟 Coding Plan，以及 DeepSeek、Moonshot AI、OpenRouter 的余额。Token 用量从这些工具留在本机的记录中读取，额度和余额向对应平台查询。需要密钥的平台可以在设置中粘贴密钥，也可以从环境变量读取，密钥只发送给该平台。
+显示 AI 编程工具今天用了多少 Token、订阅额度用了多少以及何时重置，和各 API 平台的余额。支持 Claude Code、Codex、Kimi Code、Qwen Code、智谱 GLM Coding Plan 与 ZCode、MiniMax、火山方舟 Coding Plan、Google（通过 Antigravity）、Grok（通过 Grok CLI 读取 SuperGrok，以及 xAI API 的余额）和 Cursor，以及 DeepSeek、Moonshot AI、OpenRouter 的余额。Token 用量从这些工具留在本机的记录中读取，额度和余额向对应平台查询。工具已在本机登录时（Antigravity 运行时、Grok CLI、Cursor 应用、Kimi Code）直接使用其登录信息，无需填写。需要密钥的平台可以在设置中粘贴密钥，也可以从环境变量读取，密钥只发送给该平台。
 
 它和其他组件一样可以放在任意一条屏幕边缘，也可以拖成小组件。小组件越大，显示的内容越多：先是每个来源的额度，再是按模型的用量，最后是各个会话。
 
