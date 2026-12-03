@@ -396,8 +396,8 @@ pub enum Hit {
     Pictured,
     /// The search box: search opened (see `ui::find`).
     Search,
-    /// This PC's time of day, where it is shown: pressed, the notification area's hidden icons open beside it (see
-    /// `ui::hidden_icons`). The taskbar's are on the main screen alone, and hard to reach on a taskbar hidden.
+    /// The button by this PC's time of day, where it is shown: pressed, the notification area's hidden icons open beside
+    /// it (see `ui::hidden_icons`). The taskbar's are on the main screen alone, and hard to reach on a taskbar hidden.
     Time,
     /// The to-dos' lane (see `todo`).
     Todo(TodoHit),
@@ -5424,9 +5424,6 @@ fn text_on_line(frame: &dyn Canvas, text: &str, font: Font, color: Color, x: f32
     frame.text(text, font, color, x, baseline - ascent, width, Align::Start);
 }
 
-/// How far the lit ground of the time of day (see `Hit::Time`) stands out past its figures (DIPs).
-const TIME_PAD: f32 = 6.0;
-
 /// How tall the room left in the music lane for what plays drawn apart is (DIPs): in full, and compact.
 const MUSIC_ROOM: (f32, f32) = (176.0, 64.0);
 
@@ -5630,7 +5627,12 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 let row = y + (HEAD - theme.title.size) / 2.0 - 1.0;
                 name("label");
                 frame.text(title, theme.title, theme.text, left, row, width, Align::Start);
-                let room = width - title_width - 8.0;
+                // At its end, this PC's hidden icons' button (another PC's are not this one's to open).
+                let tray = lane.id == "time" && !scene.pcs.is_some_and(|pcs| pcs.remote());
+                if tray {
+                    pressed(frame, scene, hits, Hit::Time, Icon::LayoutGrid, left + width - MEDIA_ROW, y + (HEAD - MEDIA_ROW) / 2.0, false);
+                }
+                let room = width - title_width - 8.0 - if tray { MEDIA_ROW + 8.0 } else { 0.0 };
                 name("device");
                 frame.text(roomy(frame, dates, theme.small, room), theme.small, theme.text3, left + title_width + 8.0, row + 1.0, room, Align::Start);
             }
@@ -5641,16 +5643,6 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 let room = if plot.is_some() { LABEL } else { width };
                 let figure_width = frame.measure(figure, theme.figure);
                 let bottom = y + height;
-                // This PC's time of day pressed opens its hidden icons (another PC's is not this one's to open).
-                if lane.id == "time" && !scene.pcs.is_some_and(|pcs| pcs.remote()) {
-                    let line = theme.figure.size * theme.figure_line;
-                    let wide = figure_width + if unit.is_empty() { 0.0 } else { 3.0 + frame.measure(unit, theme.unit) };
-                    let spot = (left - TIME_PAD, bottom - line - 2.0, (wide + 2.0 * TIME_PAD).min(room + 2.0 * TIME_PAD), line + 4.0);
-                    if scene.hover == Some(Hit::Time) {
-                        frame.fill_rounded(theme.hover, spot.0, spot.1, spot.2, spot.3, theme.control_radius);
-                    }
-                    hits.push((spot.0, spot.1, spot.2, spot.3, Hit::Time));
-                }
                 name("value");
                 text_on_line(frame, figure, theme.figure, color, left, bottom, theme.figure.size * theme.figure_line, room);
                 name("unit");
@@ -8901,13 +8893,10 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                     let (hours, minutes) = figure.split_once(':').unwrap_or((figure.as_str(), ""));
                     let big = Font { size: theme.figure.size.min(w * 0.55), ..theme.figure };
                     // (Named as its whole lane names them, that they move between the two: see `morph`.)
-                    let wide = frame.measure(hours, big).max(frame.measure(minutes, big)) + 2.0 * TIME_PAD;
-                    let spot = (x + (w - wide) / 2.0, y + h / 2.0 - big.size * 1.1 - 2.0, wide, big.size * 2.3 + if unit.is_empty() { 0.0 } else { theme.small.size * 1.4 } + 4.0);
-                    if ours {
-                        if lit(Hit::Time) {
-                            frame.fill_rounded(theme.hover, spot.0, spot.1, spot.2, spot.3, theme.control_radius);
-                        }
-                        hits.push((spot.0, spot.1, spot.2, spot.3, Hit::Time));
+                    // The hidden icons' button under it all, where there is room.
+                    let under = y + h / 2.0 + big.size * 1.15 + if unit.is_empty() { 0.0 } else { theme.small.size * 1.4 } + 6.0;
+                    if ours && under + MEDIA_ROW <= y + h && MEDIA_ROW <= w {
+                        pressed(frame, scene, hits, Hit::Time, Icon::LayoutGrid, x + (w - MEDIA_ROW) / 2.0, under, false);
                     }
                     frame.key("time.value");
                     centred(frame, hours, big, theme.text, x, y + h / 2.0 - big.size * 1.1, w);
@@ -8923,14 +8912,14 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                     let fig_w = frame.measure(&shown, big);
                     let date = roomy(frame, dates, theme.small, w - fig_w - 12.0);
                     let date_w = frame.measure(date, theme.small);
-                    let with_date = shape == Shape::Across && fig_w + 12.0 + date_w <= w;
-                    let start = x + (w - fig_w - if with_date { 12.0 + date_w } else { 0.0 }) / 2.0;
-                    let spot = (start - TIME_PAD, y + (h - big.size * 1.2) / 2.0 - 2.0, fig_w + 2.0 * TIME_PAD, big.size * 1.2 + 4.0);
-                    if ours {
-                        if lit(Hit::Time) {
-                            frame.fill_rounded(theme.hover, spot.0, spot.1, spot.2, spot.3, theme.control_radius);
-                        }
-                        hits.push((spot.0, spot.1, spot.2, spot.3, Hit::Time));
+                    // The hidden icons' button after it all, where there is room (before the date: it goes first).
+                    let tray = ours && fig_w + 8.0 + MEDIA_ROW <= w && MEDIA_ROW <= h;
+                    let button = if tray { 8.0 + MEDIA_ROW } else { 0.0 };
+                    let with_date = shape == Shape::Across && fig_w + 12.0 + date_w + button <= w;
+                    let start = x + (w - fig_w - button - if with_date { 12.0 + date_w } else { 0.0 }) / 2.0;
+                    if tray {
+                        let after = start + fig_w + if with_date { 12.0 + date_w } else { 0.0 } + 8.0;
+                        pressed(frame, scene, hits, Hit::Time, Icon::LayoutGrid, after, y + (h - MEDIA_ROW) / 2.0, false);
                     }
                     frame.key("time.value");
                     frame.text(&shown, big, theme.text, start, y + (h - big.size * 1.2) / 2.0, fig_w + 1.0, Align::Start);
@@ -14115,8 +14104,8 @@ seven".into()));
         assert!(!blocks.iter().any(|block| matches!(block, Block::Lyric { .. })));
     }
 
-    /// This PC's time of day is pressed to open its hidden icons, in a panel's lane and a workbench's of every shape,
-    /// in every skin, where the figures are; another PC's is not.
+    /// By this PC's time of day, a button opens its hidden icons, in a panel's lane and a workbench's of every shape, in
+    /// every skin; by another PC's, none.
     #[test]
     fn this_pcs_time_is_pressed_and_another_s_is_not() {
         let _pretending = crate::pretending();
