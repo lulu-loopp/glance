@@ -22,6 +22,8 @@ pub mod keys;
 #[cfg(windows)]
 pub mod providers;
 #[cfg(windows)]
+pub mod signin;
+#[cfg(windows)]
 pub mod statusline;
 mod time;
 #[cfg(windows)]
@@ -74,6 +76,12 @@ pub enum Tool {
     Volcengine,
     /// Qwen Code.
     Qwen,
+    /// Google's AI plan as Antigravity tells it (its Gemini models' and its others' windows), while it runs here.
+    Google,
+    /// Grok: the SuperGrok plan Grok CLI is signed in to here, and the xAI API's prepaid balance by a management key.
+    Grok,
+    /// Cursor: the plan the Cursor app is signed in to here.
+    Cursor,
 }
 
 /// Tokens spent, by kind. `input` is what was read afresh (neither from nor into a cache), `output` what was written
@@ -538,6 +546,15 @@ impl Ledger {
     /// How reading provider `tool`'s account by the key hashed as `key` at `now` went: what it told kept (today's
     /// spending counted, where it does not tell it, from what it told before by that key), or how it failed (what it
     /// told before kept, shown as it was). Whether what is shown changed.
+    /// What reading `tool`'s account told (several limits: Google's for each group of its models), as `read_of`.
+    pub(crate) fn read_all(&mut self, tool: Tool, key: u64, read: Result<Vec<Limit>, Failed>, now: u64) -> bool {
+        match read {
+            Ok(limits) if limits.is_empty() => self.read_of(tool, key, Err(Failed::Unavailable), now),
+            Ok(limits) => limits.into_iter().fold(false, |changed, limit| self.read_of(tool, key, Ok(limit), now) | changed),
+            Err(failed) => self.read_of(tool, key, Err(failed), now),
+        }
+    }
+
     pub(crate) fn read_of(&mut self, tool: Tool, key: u64, read: Result<Limit, Failed>, now: u64) -> bool {
         let keyed = self.unkeyed.remove(&tool);
         keyed | match read {
@@ -565,6 +582,15 @@ impl Ledger {
         self.limits.retain(|limit| limit.tool != tool);
         self.paid.retain(|paid| paid.tool != tool);
         told | self.failed.remove(&tool).is_some() | (before != (self.limits.len(), self.paid.len()))
+    }
+
+    /// Provider `tool`'s account, read by its tool's sign-in here, no longer readable (neither that nor a key now): what
+    /// it last told stands, as it was told (see `Limit::told`), and how it is to be read is said only where it told
+    /// nothing yet. Whether that changed what is told.
+    pub(crate) fn unsigned(&mut self, tool: Tool) -> bool {
+        let failed = self.failed.remove(&tool).is_some();
+        let unread = !self.limits.iter().any(|limit| limit.tool == tool) && self.unkeyed.insert(tool);
+        failed | unread
     }
 
     /// Today's spending of `tool`'s account, where it does not tell it, counted into `balance` at `now`: from what it

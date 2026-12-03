@@ -32,10 +32,16 @@ pub enum Source {
     /// Volcengine Ark's Coding Plan.
     Volcengine,
     OpenRouter,
+    /// Google's AI plan, as Antigravity tells it.
+    Google,
+    /// SuperGrok's plan as Grok CLI is signed in to, and the xAI API's balance.
+    Grok,
+    /// Cursor's plan, as the Cursor app is signed in to.
+    Cursor,
 }
 
 /// Every source, as the AI component lists them.
-pub(super) const SOURCES: [Source; 10] = [
+pub(super) const SOURCES: [Source; 13] = [
     Source::Claude,
     Source::Codex,
     Source::Qwen,
@@ -46,6 +52,9 @@ pub(super) const SOURCES: [Source; 10] = [
     Source::MiniMax,
     Source::Volcengine,
     Source::OpenRouter,
+    Source::Google,
+    Source::Grok,
+    Source::Cursor,
 ];
 
 impl Source {
@@ -66,6 +75,9 @@ impl Source {
             Source::MiniMax => Mark::MiniMax,
             Source::Volcengine => Mark::Volcengine,
             Source::OpenRouter => Mark::OpenRouter,
+            Source::Google => Mark::Google,
+            Source::Grok => Mark::Grok,
+            Source::Cursor => Mark::Cursor,
         }
     }
 
@@ -82,6 +94,9 @@ impl Source {
             Source::MiniMax => "ai:minimax",
             Source::Volcengine => "ai:volcengine",
             Source::OpenRouter => "ai:openrouter",
+            Source::Google => "ai:google",
+            Source::Grok => "ai:grok",
+            Source::Cursor => "ai:cursor",
         }
     }
 
@@ -98,6 +113,9 @@ impl Source {
             Source::MiniMax => "MiniMax",
             Source::Volcengine => lang.pick("火山方舟", "Volcengine Ark"),
             Source::OpenRouter => "OpenRouter",
+            Source::Google => "Google",
+            Source::Grok => "Grok",
+            Source::Cursor => "Cursor",
         }
     }
 
@@ -110,12 +128,15 @@ impl Source {
             Source::Kimi => "Kimi Code",
             Source::Glm | Source::Volcengine => "Coding Plan",
             Source::DeepSeek | Source::Moonshot | Source::MiniMax | Source::OpenRouter => "API",
+            Source::Google => "Antigravity",
+            Source::Grok => "SuperGrok",
+            Source::Cursor => "Cursor",
         }
     }
 
     /// Whether it is read for a plan's windows (an account holding none told by none: see `account_state`).
     fn of_a_plan(self) -> bool {
-        matches!(self, Source::Glm | Source::Volcengine | Source::Kimi)
+        matches!(self, Source::Glm | Source::Volcengine | Source::Kimi | Source::Google | Source::Cursor)
     }
 
     /// Whether its account tells a balance alone, no plan's limits (see `providers`).
@@ -123,7 +144,13 @@ impl Source {
         matches!(self, Source::DeepSeek | Source::Moonshot)
     }
 
-    /// Whether it is a provider whose account is read by the user's key.
+    /// Whether its account is read by its tool's sign-in here alone, never by a key.
+    fn signed_in_alone(self) -> bool {
+        matches!(self, Source::Google | Source::Cursor)
+    }
+
+    /// Whether it is a provider whose account is read by the user's key (or by its tool's sign-in here, see
+    /// `providers`).
     pub fn keyed(self) -> bool {
         !matches!(self, Source::Claude | Source::Codex | Source::Qwen)
     }
@@ -571,6 +598,9 @@ fn tool_of(source: Source) -> crate::ai::Tool {
         Source::MiniMax => Tool::MiniMax,
         Source::Volcengine => Tool::Volcengine,
         Source::OpenRouter => Tool::OpenRouter,
+        Source::Google => Tool::Google,
+        Source::Grok => Tool::Grok,
+        Source::Cursor => Tool::Cursor,
     }
 }
 
@@ -627,12 +657,25 @@ fn account_state(source: Source, usage: &crate::ai::Usage, limit: Option<&crate:
     let tool = tool_of(source);
     let fact = |what: &str, value: &str, hot: bool| Block::Facts { rows: vec![(what.into(), value.into(), hot)], gap: GAP, presses: Vec::new() };
     if usage.unkeyed.contains(&tool) {
-        let shown = if source.of_a_balance() { lang.pick("填写后显示余额", "Add one to see the balance") } else { lang.pick("填写后显示额度", "Add one to see the limits") };
-        let row = (lang.pick("API 密钥", "API key").into(), shown.into(), false);
-        return Some(Block::Facts { rows: vec![row], gap: GAP, presses: vec![(0, Hit::AiKey(source), 0)] });
+        // (Read by its tool's sign-in here alone: what to open, or sign in to. Grok besides by a management key, for
+        // the API's balance.)
+        let state = |shown: &str| (lang.pick("状态", "State").to_string(), shown.to_string(), false);
+        let (rows, presses) = match source {
+            Source::Google => (vec![state(lang.pick("打开 Antigravity 后显示额度", "Open Antigravity to see the limits"))], Vec::new()),
+            Source::Cursor => (vec![state(lang.pick("登录 Cursor 后显示额度", "Sign in to Cursor to see the limits"))], Vec::new()),
+            Source::Grok => (
+                vec![state(lang.pick("登录 Grok CLI 后显示额度", "Sign in to Grok CLI to see the limits")), (lang.pick("管理密钥", "Management key").into(), lang.pick("填写后显示 API 余额", "Add one to see the API balance").into(), false)],
+                vec![(1, Hit::AiKey(source), 0)],
+            ),
+            _ => {
+                let shown = if source.of_a_balance() { lang.pick("填写后显示余额", "Add one to see the balance") } else { lang.pick("填写后显示额度", "Add one to see the limits") };
+                (vec![(lang.pick("API 密钥", "API key").into(), shown.into(), false)], vec![(0, Hit::AiKey(source), 0)])
+            }
+        };
+        return Some(Block::Facts { rows, gap: GAP, presses });
     }
     match usage.failed.iter().find(|(of, _)| *of == tool) {
-        Some((_, failed)) => Some(fact(lang.pick("状态", "State"), failed_words(*failed, true, lang), true)),
+        Some((_, failed)) => Some(fact(lang.pick("状态", "State"), failed_words(*failed, !source.signed_in_alone(), lang), true)),
         None => match limit {
             None => Some(fact(lang.pick("状态", "State"), lang.pick("正在读取", "Reading"), false)),
             Some(limit) if source.of_a_plan() && limit.plan.is_none() && limit.windows.is_empty() => Some(fact(lang.pick("状态", "State"), lang.pick("未订阅", "Not subscribed"), false)),
@@ -641,13 +684,17 @@ fn account_state(source: Source, usage: &crate::ai::Usage, limit: Option<&crate:
     }
 }
 
-/// An account's `balance`, and what it spent today (from when that was first read, where that was after the day,
-/// `today`, began).
+/// An account's `balance` (of the part of it `named`, where it is named: the xAI API's beside SuperGrok's), and what
+/// it spent today (from when that was first read, where that was after the day, `today`, began).
 #[cfg(windows)]
-fn balance_pairs(balance: &crate::ai::Balance, today: u64, lang: Lang) -> Option<Block> {
+fn balance_pairs(balance: &crate::ai::Balance, named: Option<&str>, today: u64, lang: Lang) -> Option<Block> {
     let mut pairs = Vec::new();
     if let Some(amount) = balance.amount {
-        pairs.push((lang.pick("余额", "Balance").to_string(), money(amount, &balance.currency)));
+        let what = match named {
+            Some(name) => format!("{name} {}", lang.pick("余额", "balance")),
+            None => lang.pick("余额", "Balance").to_string(),
+        };
+        pairs.push((what, money(amount, &balance.currency)));
     }
     if let Some(spent) = balance.today {
         let what = match balance.since {
@@ -949,21 +996,27 @@ fn reading(lang: Lang) -> Block {
     Block::Facts { rows: vec![(lang.pick("今日用量", "Today").into(), lang.pick("正在读取", "Reading").into(), false)], gap: GAP, presses: Vec::new() }
 }
 
-/// The limit `tool` last told: its own (Codex's "codex"), else the first told.
+/// The limits `tool` last told, shown together as its account's: Codex's own alone ("codex": its others are some
+/// models' own), else all it told (Google's, one for each group of its models; Grok's plan and its API's balance).
 #[cfg(windows)]
-fn limit_of(usage: &crate::ai::Usage, tool: crate::ai::Tool) -> Option<&crate::ai::Limit> {
+fn limits_of(usage: &crate::ai::Usage, tool: crate::ai::Tool) -> Vec<&crate::ai::Limit> {
     let limits: Vec<&crate::ai::Limit> = usage.limits.iter().filter(|limit| limit.tool == tool).collect();
-    limits.iter().find(|limit| limit.id == "codex").or_else(|| limits.first()).copied()
+    match limits.iter().find(|limit| limit.id == "codex") {
+        Some(own) => vec![*own],
+        None => limits,
+    }
 }
 
-/// The windows of `limit` as they stand at `now`: one started again since it was told, none of it used.
+/// The windows of `limits` as they stand at `now`: one started again since it was told, none of it used. Where more
+/// than one of them tells windows, each is named by its limit's name too (Gemini's week, the others' week).
 #[cfg(windows)]
-fn windows_of(limit: Option<&crate::ai::Limit>, now: u64, lang: Lang, told_left: bool) -> Vec<Window> {
-    limit.map_or(Vec::new(), |limit| {
-        limit
-            .windows
-            .iter()
-            .map(|window| {
+fn windows_of(limits: &[&crate::ai::Limit], now: u64, lang: Lang, told_left: bool) -> Vec<Window> {
+    let several = limits.iter().filter(|limit| !limit.windows.is_empty()).count() > 1;
+    limits
+        .iter()
+        .flat_map(|limit| limit.windows.iter().map(move |window| (limit, window)))
+        .map(|(limit, window)| {
+            {
                 let over = window.resets.is_some_and(|resets| resets <= now);
                 // (How long till it starts again, and so how much of it has gone, as of the minute: as it is told.)
                 let left = window.resets.filter(|_| !over).map(|resets| (resets - now).div_ceil(60_000));
@@ -978,17 +1031,21 @@ fn windows_of(limit: Option<&crate::ai::Limit>, now: u64, lang: Lang, told_left:
                     }
                     None => String::new(),
                 };
+                let name = match limit.name.as_deref().filter(|_| several) {
+                    Some(group) => format!("{group} {}", window_name(window.minutes, lang)),
+                    None => window_name(window.minutes, lang),
+                };
                 Window {
-                    name: window_name(window.minutes, lang),
+                    name,
                     used: if over { 0.0 } else { (window.used / 100.0).clamp(0.0, 1.0) },
                     gone: left.filter(|_| window.minutes > 0).map(|left| (1.0 - left as f32 / window.minutes as f32).clamp(0.0, 1.0)),
                     resets,
                     left: told_left,
                     stale: over,
                 }
-            })
-            .collect()
-    })
+            }
+        })
+        .collect()
 }
 
 /// What `tool` spent today, by model, the most first, and all of it together.
@@ -1023,12 +1080,13 @@ pub(super) fn lane_of(id: &str, prefs: &Prefs, lang: Lang, usage: Option<&crate:
     let tool = tool_of(source);
     let head = |device: String, aside: String, opened: Option<bool>, flag: Option<Flag>| Block::Ai(AiBlock::Head { source, title: source.name(lang).into(), device, aside, opened, flag });
     let Some(usage) = usage else { return Some(vec![head(source.tool_name().into(), String::new(), None, None), reading()]) };
-    let limit = limit_of(usage, tool);
+    let limits = limits_of(usage, tool);
+    let limit = limits.first().copied();
     let sessions: Vec<&crate::ai::Session> = usage.sessions.iter().filter(|session| session.tool == tool && session.spent_between(usage.today, usage.now) > 0).collect();
-    // When it was last heard of: its limit told, else its last session's spending.
-    let heard = limit.map(|limit| limit.told).into_iter().chain(sessions.first().map(|session| session.last)).max();
-    let device = limit.and_then(|limit| limit.plan.as_deref()).map_or(source.tool_name().to_string(), plan_name);
-    let windows = windows_of(limit, now, lang, prefs.ai_left);
+    // When it was last heard of: its limits told, else its last session's spending.
+    let heard = limits.iter().map(|limit| limit.told).chain(sessions.first().map(|session| session.last)).max();
+    let device = limits.iter().find_map(|limit| limit.plan.as_deref()).map_or(source.tool_name().to_string(), plan_name);
+    let windows = windows_of(&limits, now, lang, prefs.ai_left);
     let (spent, total) = spent_by(usage, tool);
     // Its head tells what it spent today, in the component's lane, where it spent anything (beside the dock, what it
     // spent is told below); else when it was last heard of.
@@ -1053,8 +1111,10 @@ pub(super) fn lane_of(id: &str, prefs: &Prefs, lang: Lang, usage: Option<&crate:
     if shown_limit {
         blocks.push(Block::Ai(AiBlock::Windows(windows)));
     }
-    if let Some(balance) = limit.and_then(|limit| limit.balance.as_ref()).and_then(|balance| balance_pairs(balance, usage.today, lang)) {
-        blocks.push(balance);
+    for limit in &limits {
+        // (A balance of a part of the account named, beside another's, by its name.)
+        let named = limit.name.as_deref().filter(|_| limits.len() > 1);
+        blocks.extend(limit.balance.as_ref().and_then(|balance| balance_pairs(balance, named, usage.today, lang)));
     }
     // Opened, or showing all (where it spent today): what it spent, by model and by kind, and its sessions; else, with
     // no limit to show, what it spent today (a provider's, where its records on this PC tell it spent anything), and
@@ -2287,12 +2347,12 @@ pub(super) fn dock_of(prefs: &Prefs, lang: Lang, usage: Option<&crate::ai::Usage
         .iter()
         .map(|&source| {
             let tool = tool_of(source);
-            let limit = limit_of(usage, tool);
+            let limits = limits_of(usage, tool);
             let told_left = prefs.ai_left;
-            let windows = windows_of(limit, now, lang, told_left);
+            let windows = windows_of(&limits, now, lang, told_left);
             let flag = flag_of(usage, tool, &windows);
             let failed = usage.failed.iter().find(|(of, _)| *of == tool).map(|(_, failed)| *failed);
-            let balance = limit.and_then(|limit| limit.balance.as_ref()).and_then(|balance| Some((balance.amount?, balance.currency.as_str())));
+            let balance = limits.iter().find_map(|limit| limit.balance.as_ref()).and_then(|balance| Some((balance.amount?, balance.currency.as_str())));
             let none = |label: &str| Slot { flag, faint: false, left: false, source, used: None, figure: "—".into(), label: label.into(), resets: String::new(), windows: Vec::new() };
             // (A provider whose key is not set shows what its records on this PC tell it spent today: what to do is
             // said in its card.)
@@ -3157,6 +3217,53 @@ pub(super) mod tests {
             let stored = serde_json::json!({ "ai": [{ "id": "ai:kimi", "on": true }] });
             let dock = dock_of(&Prefs::resolve(&stored, &[]).holding(crate::settings::Part::Ai), Lang::Zh, Some(&usage), NOON);
             assert!(dock.slots.iter().any(|slot| slot.source == Source::Kimi && slot.figure == "3.1 万" && slot.label == "今日"));
+        }
+
+        /// One entry for each company: Google's groups of models in one lane, each window named by its group too, its
+        /// plan once; Grok's plan and its API's balance in one, the API's balance by its name; and in the dock, the
+        /// tightest window of all its groups. Sources read by a sign-in alone say what to open or sign in to, with no
+        /// key to go to; Grok, read by either, offers its management key; a sign-in refused is said as expired.
+        #[test]
+        fn a_company_with_several_limits_is_one_entry() {
+            use crate::ai::{Balance, Failed, Limit, Tool, Window as Told};
+            let mut usage = day();
+            let group = |id: &str, name: &str, used: f32| Limit {
+                tool: Tool::Google,
+                id: id.into(),
+                name: Some(name.into()),
+                plan: Some("Google AI Pro".into()),
+                windows: vec![Told { minutes: 300, used, resets: Some(NOON + HOUR) }, Told { minutes: 10080, used: 10.0, resets: Some(NOON + 48 * HOUR) }],
+                balance: None,
+                told: NOON - 60_000,
+            };
+            usage.limits.push(group("google:gemini", "Gemini", 20.0));
+            usage.limits.push(group("google:3p", "Claude and GPT", 80.0));
+            let usd = |amount| Some(Balance { currency: "USD".into(), amount: Some(amount), today: None, since: None, spent: None });
+            usage.limits.push(Limit { tool: Tool::Grok, id: "grok".into(), name: None, plan: Some("SuperGrok".into()), windows: vec![Told { minutes: 10080, used: 30.0, resets: None }], balance: None, told: NOON });
+            usage.limits.push(Limit { tool: Tool::Grok, id: "xai-api".into(), name: Some("API".into()), plan: None, windows: Vec::new(), balance: usd(10.0), told: NOON });
+            let blocks = lane("ai:google", Some(&usage));
+            let [Block::Ai(AiBlock::Head { device, .. }), Block::Ai(AiBlock::Windows(windows)), ..] = blocks.as_slice() else { panic!("{} blocks", blocks.len()) };
+            assert_eq!(device, "Google AI Pro");
+            assert_eq!(windows.iter().map(|window| window.name.as_str()).collect::<Vec<_>>(), ["Gemini 5 小时", "Gemini 每周", "Claude and GPT 5 小时", "Claude and GPT 每周"]);
+            let blocks = lane("ai:grok", Some(&usage));
+            assert!(blocks.iter().any(|block| matches!(block, Block::Ai(AiBlock::Windows(windows)) if windows.len() == 1)));
+            assert!(blocks.iter().any(|block| matches!(block, Block::Ai(AiBlock::Pairs(pairs)) if pairs[0] == ("API 余额".to_string(), "$10.00".to_string()))));
+            let stored = serde_json::json!({ "ai": [{ "id": "ai:google", "on": true }] });
+            let dock = dock_of(&Prefs::resolve(&stored, &[]).holding(crate::settings::Part::Ai), Lang::Zh, Some(&usage), NOON);
+            assert!(dock.slots.iter().any(|slot| slot.source == Source::Google && slot.used == Some(0.8) && slot.label == "Claude and GPT 5 小时"), "{:?}", dock.slots.iter().map(|slot| (&slot.label, slot.used)).collect::<Vec<_>>());
+            // (Not read: what to open, or sign in to.)
+            let mut unread = day();
+            unread.unkeyed.extend([Tool::Google, Tool::Cursor, Tool::Grok]);
+            let blocks = lane("ai:google", Some(&unread));
+            assert!(matches!(blocks.as_slice(), [_, Block::Facts { rows, presses, .. }] if rows[0].1 == "打开 Antigravity 后显示额度" && presses.is_empty()));
+            let blocks = lane("ai:cursor", Some(&unread));
+            assert!(matches!(blocks.as_slice(), [_, Block::Facts { rows, presses, .. }] if rows[0].1 == "登录 Cursor 后显示额度" && presses.is_empty()));
+            let blocks = lane("ai:grok", Some(&unread));
+            assert!(matches!(blocks.as_slice(), [_, Block::Facts { rows, presses, .. }] if rows[1] == ("管理密钥".into(), "填写后显示 API 余额".into(), false) && presses == &vec![(1, Hit::AiKey(Source::Grok), 0)]));
+            unread.failed.push((Tool::Cursor, Failed::Key));
+            unread.unkeyed.retain(|tool| *tool != Tool::Cursor);
+            let blocks = lane("ai:cursor", Some(&unread));
+            assert!(matches!(&blocks[1], Block::Facts { rows, .. } if rows[0] == ("状态".into(), "登录已过期".into(), true)));
         }
 
         /// The dock: a provider by its tightest window, else by its balance; one whose key is not set, by what it spent

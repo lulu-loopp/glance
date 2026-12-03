@@ -159,7 +159,7 @@ pub fn base64url(bytes: &[u8]) -> String {
     crate::diagnostics::base64(bytes).trim_end_matches('=').replace('+', "-").replace('/', "_")
 }
 
-fn base64url_decoded(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64url_decoded(text: &str) -> Option<Vec<u8>> {
     crate::lyrics::base64_decoded(&text.replace('-', "+").replace('_', "/"))
 }
 

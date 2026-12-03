@@ -6265,6 +6265,9 @@ impl Ui {
             "ai:minimax" => return ("MiniMax".into(), Some(p("来自 MiniMax Token Plan、开放平台与 MiniMax Code", "From MiniMax Token Plan, its platform and MiniMax Code"))),
             "ai:volcengine" => return (p("火山方舟", "Volcengine Ark"), Some(p("来自火山方舟 Coding Plan", "From Volcengine Ark Coding Plan"))),
             "ai:openrouter" => return ("OpenRouter".into(), Some(p("来自 OpenRouter", "From OpenRouter"))),
+            "ai:google" => return ("Google".into(), Some(p("来自 Antigravity，运行时读取", "From Antigravity, read while it runs"))),
+            "ai:grok" => return ("Grok".into(), Some(p("来自 Grok CLI 与 xAI API", "From Grok CLI and the xAI API"))),
+            "ai:cursor" => return ("Cursor".into(), Some(p("来自 Cursor", "From Cursor"))),
             _ => {}
         }
         if let Some(group) = id.strip_prefix(OVERLAY) {
@@ -6530,6 +6533,7 @@ impl Ui {
         let name = match key.id {
             "volcengine-access" => "Access Key ID",
             "volcengine-secret" => "Secret Access Key",
+            "xai-management" => pick(lang, "管理密钥", "Management key"),
             _ => pick(lang, "API 密钥", "API key"),
         };
         let provider = super::view::ai::Source::of(id).map_or("", |source| source.name(lang));
@@ -11432,7 +11436,8 @@ mod pictures {
             assert_eq!(before(ui, 0).1, 0);
         })
         .unwrap();
-        for provider in &crate::ai::providers::ALL {
+        // (Each provider read by keys: those read by a sign-in alone have none to make.)
+        for provider in crate::ai::providers::ALL.iter().filter(|provider| !provider.fields.is_empty()) {
             for zh in [true, false] {
                 assert!(crate::ai::providers::key_page(provider.tool, zh).starts_with("https://"), "{:?}", provider.tool);
             }

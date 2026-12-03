@@ -83,7 +83,7 @@ pub fn call(request: &Request) -> Result<Response, Failed> {
     let mut url = request.url.to_string();
     for _ in 0..=HOPS {
         let follow_here = request.redirects == Redirects::Follow;
-        let answer = once(request, &url, follow_here)?;
+        let answer = once(request, &url, follow_here, false)?;
         if request.redirects != Redirects::SameSite || !(300..400).contains(&answer.status) {
             return Ok(answer);
         }
@@ -91,6 +91,20 @@ pub fn call(request: &Request) -> Result<Response, Failed> {
         url = next;
     }
     Err(Failed::Unreached)
+}
+
+/// What `request` was answered by a program on this PC over plain HTTP on the loopback (`http://127.0.0.1:port/`,
+/// what an AI tool serves its own windows: see `ai::signin`), which never leaves the PC. Nothing else is asked so.
+pub fn call_here(request: &Request) -> Result<Response, Failed> {
+    if request.headers.iter().any(|(name, value)| name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n'])) || loopback(request.url).is_none() {
+        return Err(Failed::Address);
+    }
+    once(request, request.url, false, true)
+}
+
+/// What follows `http://` in `url`, where it is the loopback's address with a port.
+fn loopback(url: &str) -> Option<&str> {
+    url.strip_prefix("http://").filter(|rest| rest.strip_prefix("127.0.0.1:").is_some_and(|port| port.starts_with(|c: char| c.is_ascii_digit())))
 }
 
 /// The site of `url`: its scheme, host and port, as written (lower case).
@@ -119,12 +133,13 @@ impl Drop for Handle {
     }
 }
 
-/// What `url` answered `request` (redirects followed by WinHTTP where `follow`).
-fn once(request: &Request, url: &str, follow: bool) -> Result<Response, Failed> {
+/// What `url` answered `request` (redirects followed by WinHTTP where `follow`), over plain HTTP on the loopback too
+/// where `here` (see `call_here`).
+fn once(request: &Request, url: &str, follow: bool, here: bool) -> Result<Response, Failed> {
     // Over HTTPS, or (a debug build only) over plain HTTP to a site run on this PC.
     let (secure, rest) = match url.strip_prefix("https://") {
         Some(rest) => (true, rest),
-        None => (false, on_this_pc(url).ok_or(Failed::Address)?),
+        None => (false, here.then(|| loopback(url)).flatten().or_else(|| on_this_pc(url)).ok_or(Failed::Address)?),
     };
     let split = rest.find(['/', '?']).unwrap_or(rest.len());
     let (host, path) = rest.split_at(split);

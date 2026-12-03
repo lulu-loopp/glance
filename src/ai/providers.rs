@@ -18,41 +18,88 @@ pub struct Field {
     pub env: &'static [&'static str],
 }
 
-/// A provider whose account is read by the user's keys: which tool it is, what it is read by, and how.
+/// A provider whose account is read by the user's keys, or by the sign-in its own tool keeps on this PC (see
+/// `signin`): which tool it is, what keys it is read by, the sign-in, and how it is read.
 pub struct Provider {
     pub tool: Tool,
     pub fields: &'static [Field],
-    read: fn(&[String], u64) -> Result<Limit, Failed>,
+    /// The sign-in its tool keeps here at a moment, as a secret its reading is handed (none: none kept), where its
+    /// tool keeps one.
+    local: Option<fn(u64) -> Option<String>>,
+    read: fn(&Sign, u64) -> Result<Vec<Limit>, Failed>,
+}
+
+/// What an account is read by: the user's keys (one for each of its provider's fields, else none), and the sign-in
+/// its tool keeps here.
+#[derive(Hash, Debug)]
+pub struct Sign {
+    pub keys: Vec<String>,
+    pub local: Option<String>,
 }
 
 impl Provider {
-    /// Its account read with `keys` (one for each of its fields) at `now`.
-    pub fn read(&self, keys: &[String], now: u64) -> Result<Limit, Failed> {
-        (self.read)(keys, now)
+    /// Its account read as `sign` lets it be at `now`: a limit, or more than one (Google's, one for each group of its
+    /// models).
+    pub fn read(&self, sign: &Sign, now: u64) -> Result<Vec<Limit>, Failed> {
+        (self.read)(sign, now)
     }
 
     /// Its keys, where each of its fields has one (from the environment, or as given).
     pub fn keys(&self) -> Option<Vec<String>> {
         self.fields.iter().map(|field| super::keys::key(field.id, field.env)).collect()
     }
+
+    /// What its account is read by now: its keys where they are given, and its tool's sign-in here; none, where
+    /// neither is.
+    pub fn sign(&self) -> Option<Sign> {
+        let keys = if self.fields.is_empty() { Vec::new() } else { self.keys().unwrap_or_default() };
+        let local = self.local.and_then(|local| local(crate::station::now_ms()));
+        (!keys.is_empty() || local.is_some()).then_some(Sign { keys, local })
+    }
+
+    /// Whether its tool is signed in here (its account is read with no key given).
+    pub fn signed_in(&self) -> bool {
+        self.local.is_some_and(|local| local(crate::station::now_ms()).is_some())
+    }
+
+    /// Whether its account may be read by its tool's sign-in here (whether or not it is signed in now).
+    pub fn signs_in(&self) -> bool {
+        self.local.is_some()
+    }
+}
+
+/// A provider read by its keys alone, its reading of them `read`.
+macro_rules! by_keys {
+    ($read:ident) => {
+        |sign: &Sign, now: u64| $read(&sign.keys, now).map(|limit| vec![limit])
+    };
+}
+
+/// Antigravity's sign-in: its server's, while it runs.
+fn antigravity(_: u64) -> Option<String> {
+    super::signin::antigravity()
 }
 
 /// The providers, as the AI component lists them.
-pub const ALL: [Provider; 7] = [
-    Provider { tool: Tool::DeepSeek, fields: &[Field { id: "deepseek", env: &["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"] }], read: deepseek },
-    Provider { tool: Tool::Kimi, fields: &[Field { id: "kimi", env: &["KIMI_CODE_API_KEY"] }], read: kimi },
-    Provider { tool: Tool::Moonshot, fields: &[Field { id: "moonshot", env: &["MOONSHOT_API_KEY"] }], read: moonshot },
-    Provider { tool: Tool::Glm, fields: &[Field { id: "glm", env: &["ZAI_API_KEY", "Z_AI_API_KEY", "GLM_API_KEY", "ZHIPU_API_KEY", "GLM_CODING_KEY"] }], read: glm },
-    Provider { tool: Tool::MiniMax, fields: &[Field { id: "minimax", env: &["MINIMAX_CODING_API_KEY", "MINIMAX_API_KEY"] }], read: minimax },
+pub const ALL: [Provider; 10] = [
+    Provider { tool: Tool::DeepSeek, fields: &[Field { id: "deepseek", env: &["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"] }], local: None, read: by_keys!(deepseek) },
+    Provider { tool: Tool::Kimi, fields: &[Field { id: "kimi", env: &["KIMI_CODE_API_KEY"] }], local: Some(super::signin::kimi), read: kimi_signed },
+    Provider { tool: Tool::Moonshot, fields: &[Field { id: "moonshot", env: &["MOONSHOT_API_KEY"] }], local: None, read: by_keys!(moonshot) },
+    Provider { tool: Tool::Glm, fields: &[Field { id: "glm", env: &["ZAI_API_KEY", "Z_AI_API_KEY", "GLM_API_KEY", "ZHIPU_API_KEY", "GLM_CODING_KEY"] }], local: None, read: by_keys!(glm) },
+    Provider { tool: Tool::MiniMax, fields: &[Field { id: "minimax", env: &["MINIMAX_CODING_API_KEY", "MINIMAX_API_KEY"] }], local: None, read: by_keys!(minimax) },
     Provider {
         tool: Tool::Volcengine,
         fields: &[
             Field { id: "volcengine-access", env: &["VOLCENGINE_ACCESS_KEY_ID", "VOLCENGINE_ACCESS_KEY", "VOLC_ACCESSKEY"] },
             Field { id: "volcengine-secret", env: &["VOLCENGINE_SECRET_ACCESS_KEY", "VOLCENGINE_SECRET_KEY", "VOLC_SECRETKEY"] },
         ],
-        read: volcengine,
+        local: None,
+        read: by_keys!(volcengine),
     },
-    Provider { tool: Tool::OpenRouter, fields: &[Field { id: "openrouter", env: &["OPENROUTER_API_KEY"] }], read: openrouter },
+    Provider { tool: Tool::OpenRouter, fields: &[Field { id: "openrouter", env: &["OPENROUTER_API_KEY"] }], local: None, read: by_keys!(openrouter) },
+    Provider { tool: Tool::Google, fields: &[], local: Some(antigravity), read: google },
+    Provider { tool: Tool::Grok, fields: &[Field { id: "xai-management", env: &["XAI_MANAGEMENT_API_KEY", "XAI_MANAGEMENT_KEY"] }], local: Some(super::signin::grok), read: grok },
+    Provider { tool: Tool::Cursor, fields: &[], local: Some(super::signin::cursor), read: cursor },
 ];
 
 /// The page of provider `tool`'s site its keys are made at, as Glance is read in Chinese (`zh`: its site in China)
@@ -69,6 +116,7 @@ pub fn key_page(tool: Tool, zh: bool) -> &'static str {
         (Tool::MiniMax, false) => "https://platform.minimax.io/console/plan",
         (Tool::Volcengine, _) => "https://console.volcengine.com/iam/keymanage",
         (Tool::OpenRouter, _) => "https://openrouter.ai/settings/keys",
+        (Tool::Grok, _) => "https://console.x.ai",
         _ => "",
     }
 }
@@ -257,10 +305,23 @@ fn codex_limit(body: &Value, now: u64) -> Option<Limit> {
     Some(Limit { tool: Tool::Codex, id: super::codex::ACCOUNT_LIMIT.into(), name: None, plan, windows, balance: None, told: now })
 }
 
-// Kimi Code: its plan's windows.
+// Kimi Code: its plan's windows, by the user's key, else by the sign-in Kimi Code keeps here (with what device it is,
+// as Kimi Code's own requests say).
 
-fn kimi(keys: &[String], now: u64) -> Result<Limit, Failed> {
-    let (status, body) = ask("https://api.kimi.com/coding/v1/usages", &[("Authorization", &bearer(&keys[0]))], None)?;
+fn kimi_signed(sign: &Sign, now: u64) -> Result<Vec<Limit>, Failed> {
+    match (sign.keys.first(), &sign.local) {
+        (Some(key), _) => kimi(key, &[], now),
+        (None, Some(token)) => kimi(token, &super::signin::kimi_device(), now),
+        (None, None) => Err(Failed::Key),
+    }
+    .map(|limit| vec![limit])
+}
+
+fn kimi(token: &str, device: &[(&str, String)], now: u64) -> Result<Limit, Failed> {
+    let authorization = bearer(token);
+    let mut headers = vec![("Authorization", authorization.as_str())];
+    headers.extend(device.iter().map(|(name, value)| (*name, value.as_str())));
+    let (status, body) = ask("https://api.kimi.com/coding/v1/usages", &headers, None)?;
     passed(status, true)?;
     let windows = kimi_windows(&body);
     if windows.is_empty() {
@@ -681,6 +742,189 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+// Google: its plan's windows as Antigravity's own server tells them while it runs here, one limit for each group of
+// models that share them (Gemini's, and the others': Claude's and GPT's), its plan as it names it ("Google AI Pro").
+
+fn google(sign: &Sign, now: u64) -> Result<Vec<Limit>, Failed> {
+    let (port, token) = sign.local.as_deref().and_then(|local| local.split_once(' ')).ok_or(Failed::Unavailable)?;
+    let asked = |method: &str| -> Result<Value, Failed> {
+        let url = format!("http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}");
+        let headers = [("Content-Type", "application/json"), ("Accept", "application/json"), ("Connect-Protocol-Version", "1"), ("X-Codeium-Csrf-Token", token)];
+        let body = br#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}"#;
+        let request = crate::net::Request { method: "POST", url: &url, headers: &headers, body: Some(body), most: 4 << 20, redirects: crate::net::Redirects::Never };
+        let answer = crate::net::call_here(&request).map_err(|_| Failed::Unavailable)?;
+        passed(answer.status, true)?;
+        Ok(serde_json::from_slice(&answer.body).unwrap_or(Value::Null))
+    };
+    let summary = asked("RetrieveUserQuotaSummary")?;
+    let plan = asked("GetUserStatus").ok().and_then(|status| status["userStatus"]["userTier"]["name"].as_str().filter(|name| !name.is_empty()).map(str::to_string));
+    let limits = google_limits(&summary, plan, now);
+    if limits.is_empty() {
+        return Err(unread(Tool::Google, "RetrieveUserQuotaSummary", &summary));
+    }
+    Ok(limits)
+}
+
+/// The limits of Antigravity's quota summary `summary`: each group's, named as it is without "models", its windows
+/// each bucket's (a share left of it, where it says none, none left: what is nothing is left out of its answer).
+fn google_limits(summary: &Value, plan: Option<String>, now: u64) -> Vec<Limit> {
+    let groups = summary["response"]["groups"].as_array().or_else(|| summary["groups"].as_array());
+    groups
+        .into_iter()
+        .flatten()
+        .filter_map(|group| {
+            let shown = group["displayName"].as_str().unwrap_or_default().trim();
+            let name = shown.strip_suffix(" Models").or_else(|| shown.strip_suffix(" models")).unwrap_or(shown).trim().to_string();
+            let buckets = group["buckets"].as_array()?;
+            let windows: Vec<Window> = buckets
+                .iter()
+                .filter_map(|bucket| {
+                    let minutes = match bucket["window"].as_str()? {
+                        "5h" => 300,
+                        "daily" | "1d" => 1440,
+                        "weekly" | "7d" => 10080,
+                        _ => return None,
+                    };
+                    let left = number(&bucket["remainingFraction"]).unwrap_or(0.0).clamp(0.0, 1.0);
+                    Some(Window { minutes, used: share((1.0 - left) * 100.0), resets: moment(&bucket["resetTime"], 1e12) })
+                })
+                .collect();
+            if windows.is_empty() || name.is_empty() {
+                return None;
+            }
+            // (Known by its buckets' kind, "gemini-weekly" being Gemini's, else by its name.)
+            let kind = buckets.iter().find_map(|bucket| bucket["bucketId"].as_str()?.split('-').next().map(str::to_string)).unwrap_or_else(|| name.to_ascii_lowercase());
+            Some(Limit { tool: Tool::Google, id: format!("google:{kind}"), name: Some(name), plan: plan.clone(), windows, balance: None, told: now })
+        })
+        .collect()
+}
+
+// Grok: the SuperGrok plan's credits, as Grok CLI's own service tells them to the token it is signed in with here, and
+// the xAI API's prepaid balance, by a management key the user gives (its team found by the key itself).
+
+fn grok(sign: &Sign, now: u64) -> Result<Vec<Limit>, Failed> {
+    let mut limits = Vec::new();
+    let mut failed = None;
+    if let Some(token) = &sign.local {
+        match grok_plan(token, now) {
+            Ok(limit) => limits.push(limit),
+            Err(why) => failed = Some(why),
+        }
+    }
+    if let Some(key) = sign.keys.first() {
+        match xai_balance(key, now) {
+            Ok(limit) => limits.push(limit),
+            Err(why) => failed = failed.or(Some(why)),
+        }
+    }
+    if limits.is_empty() {
+        return Err(failed.unwrap_or(Failed::Unavailable));
+    }
+    Ok(limits)
+}
+
+fn grok_plan(token: &str, now: u64) -> Result<Limit, Failed> {
+    let authorization = bearer(token);
+    let headers = [("Authorization", authorization.as_str()), ("x-xai-token-auth", "xai-grok-cli")];
+    let (status, body) = ask("https://cli-chat-proxy.grok.com/v1/billing?format=credits", &headers, None)?;
+    passed(status, true)?;
+    // (Its plan's name asked besides: what it is said as, not needed for its credits.)
+    let plan = ask("https://cli-chat-proxy.grok.com/v1/settings", &headers, None).ok().and_then(|(status, settings)| {
+        (status == 200).then(|| settings["subscription_tier_display"].as_str().filter(|name| !name.is_empty()).map(str::to_string)).flatten()
+    });
+    grok_limit(&body, plan, now).ok_or_else(|| unread(Tool::Grok, "/v1/billing", &body))
+}
+
+/// An amount Grok's services tell in cents (`{"val": "1234"}`), in dollars.
+fn cents(value: &Value) -> Option<f64> {
+    number(&value["val"]).or_else(|| number(value)).map(|cents| cents / 100.0)
+}
+
+/// The SuperGrok plan's limit of Grok CLI's billing answer `body`: its credits' share used (as told, else what it
+/// spent on demand of what it may) over its period, and its prepaid balance.
+fn grok_limit(body: &Value, plan: Option<String>, now: u64) -> Option<Limit> {
+    let config = if body["config"].is_object() { &body["config"] } else { body };
+    let used = number(&config["creditUsagePercent"])
+        .or_else(|| Some(cents(&config["onDemandUsed"])? / cents(&config["onDemandCap"]).filter(|cap| *cap > 0.0)? * 100.0));
+    let (start, end) = match &config["currentPeriod"] {
+        period if period.is_object() => (moment(&period["start"], 1e12), moment(&period["end"], 1e12)),
+        _ => (moment(&config["billingPeriodStart"], 1e12), moment(&config["billingPeriodEnd"], 1e12)),
+    };
+    // (Its window as long as its period, in whole days: a week, or a month.)
+    let minutes = match (start, end) {
+        (Some(start), Some(end)) if end > start => (((end - start) as f64 / super::DAY_MS as f64).round() as u32).max(1) * 1440,
+        _ => 10080,
+    };
+    let windows: Vec<Window> = used.into_iter().map(|used| Window { minutes, used: share(used), resets: end }).collect();
+    let balance = cents(&config["prepaidBalance"]).map(|amount| Balance { currency: "USD".into(), amount: Some(amount), today: None, since: None, spent: None });
+    if windows.is_empty() && balance.is_none() && end.is_none() {
+        return None;
+    }
+    Some(Limit { tool: Tool::Grok, id: "grok".into(), name: None, plan: Some(plan.unwrap_or_else(|| "SuperGrok".into())), windows, balance, told: now })
+}
+
+fn xai_balance(key: &str, now: u64) -> Result<Limit, Failed> {
+    let authorization = bearer(key);
+    let headers = [("Authorization", authorization.as_str())];
+    let (status, told) = ask("https://management-api.x.ai/auth/management-keys/validation", &headers, None)?;
+    passed(status, true)?;
+    let team = xai_team(&told).ok_or_else(|| unread(Tool::Grok, "/auth/management-keys/validation", &told))?;
+    let (status, body) = ask(&format!("https://management-api.x.ai/v1/billing/teams/{team}/prepaid/balance"), &headers, None)?;
+    passed(status, true)?;
+    xai_limit(&body, now).ok_or_else(|| unread(Tool::Grok, "/prepaid/balance", &body))
+}
+
+/// The team a management key acts for, as checking it tells (its scope, where that is a team's, else the team it
+/// was told as before).
+fn xai_team(told: &Value) -> Option<String> {
+    let scoped = (told["scope"].as_str() == Some("SCOPE_TEAM")).then(|| told["scopeId"].as_str()).flatten();
+    scoped.or_else(|| told["teamId"].as_str()).filter(|team| !team.is_empty() && team.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).map(str::to_string)
+}
+
+/// The xAI API's prepaid balance of its answer `body`: what is left, its changes' total being what was spent less what
+/// was paid in.
+fn xai_limit(body: &Value, now: u64) -> Option<Limit> {
+    let left = -cents(&body["total"])?;
+    Some(Limit { tool: Tool::Grok, id: "xai-api".into(), name: Some("API".into()), plan: None, windows: Vec::new(), balance: Some(Balance { currency: "USD".into(), amount: Some(left), today: None, since: None, spent: None }), told: now })
+}
+
+// Cursor: its plan's share used this billing cycle, as cursor.com tells the app's sign-in.
+
+fn cursor(sign: &Sign, now: u64) -> Result<Vec<Limit>, Failed> {
+    let cookie = sign.local.as_deref().and_then(super::signin::cursor_cookie).ok_or(Failed::Key)?;
+    let (status, body) = ask("https://cursor.com/api/usage-summary", &[("Cookie", &cookie)], None)?;
+    passed(status, true)?;
+    cursor_limit(&body, now).map(|limit| vec![limit]).ok_or_else(|| unread(Tool::Cursor, "/api/usage-summary", &body))
+}
+
+/// Cursor's plan of its usage summary `body`: the share used as it tells it (in all, else the mean of its Auto's and
+/// its API's, else either), else as what its plan used of its limit, else what its member's or its team's did; over its
+/// billing cycle.
+fn cursor_limit(body: &Value, now: u64) -> Option<Limit> {
+    let individual = &body["individualUsage"];
+    let plan = &individual["plan"];
+    let ratio = |of: &Value| Some(number(&of["used"])? / number(&of["limit"]).filter(|limit| *limit > 0.0)? * 100.0);
+    let used = number(&plan["totalPercentUsed"])
+        .or_else(|| match (number(&plan["autoPercentUsed"]), number(&plan["apiPercentUsed"])) {
+            (Some(auto), Some(api)) => Some((auto + api) / 2.0),
+            (auto, api) => auto.or(api),
+        })
+        .or_else(|| ratio(plan))
+        .or_else(|| ratio(&individual["overall"]))
+        .or_else(|| ratio(&body["teamUsage"]["pooled"]));
+    let (start, end) = (moment(&body["billingCycleStart"], 1e12), moment(&body["billingCycleEnd"], 1e12));
+    let membership = body["membershipType"].as_str().filter(|kind| !kind.is_empty()).map(str::to_string);
+    if used.is_none() && membership.is_none() {
+        return None;
+    }
+    let minutes = match (start, end) {
+        (Some(start), Some(end)) if end > start => (((end - start) as f64 / super::DAY_MS as f64).round() as u32).max(1) * 1440,
+        _ => 43200,
+    };
+    let windows = used.into_iter().map(|used| Window { minutes, used: share(used), resets: end }).collect();
+    Some(Limit { tool: Tool::Cursor, id: "cursor".into(), name: None, plan: membership, windows, balance: None, told: now })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,6 +932,59 @@ mod tests {
 
     /// The ChatGPT account this PC's Codex is signed in with, asked for its limits (by hand: it asks ChatGPT): what it
     /// answers, its windows alone printed.
+    /// Antigravity's quota summary, as its server answered on the owner's PC (2026-12-02): Gemini's group and the
+    /// others', each with its five hours and its week; a bucket that says nothing of what is left has none left.
+    #[test]
+    fn reads_antigravitys_groups_of_models() {
+        let summary = json!({"response": {"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 1, "resetTime": "2026-12-09T23:43:15Z"},
+                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.25, "resetTime": "2026-12-03T04:43:15Z"}]},
+            {"displayName": "Claude and GPT models", "buckets": [
+                {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1},
+                {"bucketId": "3p-5h", "window": "5h"}]}]}});
+        let limits = google_limits(&summary, Some("Google AI Pro".into()), 7);
+        assert_eq!(limits.iter().map(|limit| (limit.id.as_str(), limit.name.as_deref().unwrap())).collect::<Vec<_>>(), [("google:gemini", "Gemini"), ("google:3p", "Claude and GPT")]);
+        assert_eq!(limits[0].windows.iter().map(|window| (window.minutes, window.used)).collect::<Vec<_>>(), [(10080, 0.0), (300, 75.0)]);
+        assert_eq!(limits[0].windows[1].resets, crate::ai::moment("2026-12-03T04:43:15Z"));
+        assert_eq!(limits[1].windows[1].used, 100.0);
+        assert_eq!(limits[1].plan.as_deref(), Some("Google AI Pro"));
+        assert!(google_limits(&json!({"response": {}}), None, 7).is_empty());
+    }
+
+    /// Grok CLI's credits: the share told, else the on-demand spend of its cap, over its period (a week), its prepaid
+    /// balance in dollars; and the xAI API's balance, what was paid in less what was spent.
+    #[test]
+    fn reads_groks_credits_and_the_xai_apis_balance() {
+        let body = json!({"config": {"creditUsagePercent": 42.5, "currentPeriod": {"start": "2026-12-01T00:00:00Z", "end": "2026-12-08T00:00:00Z"}, "prepaidBalance": {"val": "1250"}}});
+        let limit = grok_limit(&body, Some("SuperGrok Heavy".into()), 7).unwrap();
+        assert_eq!((limit.windows[0].minutes, limit.windows[0].used, limit.windows[0].resets), (10080, 42.5, crate::ai::moment("2026-12-08T00:00:00Z")));
+        assert_eq!((limit.plan.as_deref(), limit.balance.as_ref().and_then(|balance| balance.amount)), (Some("SuperGrok Heavy"), Some(12.5)));
+        let on_demand = json!({"config": {"onDemandUsed": {"val": "300"}, "onDemandCap": {"val": "1200"}, "billingPeriodStart": "2026-12-01T00:00:00Z", "billingPeriodEnd": "2026-12-31T00:00:00Z"}});
+        let limit = grok_limit(&on_demand, None, 7).unwrap();
+        assert_eq!((limit.windows[0].minutes, limit.windows[0].used, limit.plan.as_deref()), (30 * 1440, 25.0, Some("SuperGrok")));
+        assert!(grok_limit(&json!({"error": "x"}), None, 7).is_none());
+        assert_eq!(xai_team(&json!({"scope": "SCOPE_TEAM", "scopeId": "65c1e471-205f", "teamId": "old"})).as_deref(), Some("65c1e471-205f"));
+        assert_eq!(xai_team(&json!({"teamId": "65c1"})).as_deref(), Some("65c1"));
+        assert_eq!(xai_team(&json!({"teamId": "../x"})), None);
+        let balance = xai_limit(&json!({"changes": [], "total": {"val": "-1000"}}), 7).unwrap();
+        assert_eq!(balance.balance.unwrap().amount, Some(10.0));
+    }
+
+    /// Cursor's usage summary: the share told in all before its parts, its cycle's length, its membership as its plan.
+    #[test]
+    fn reads_cursors_usage_summary() {
+        let body = json!({"billingCycleStart": "2026-11-15T00:00:00Z", "billingCycleEnd": "2026-12-15T00:00:00Z", "membershipType": "pro",
+            "individualUsage": {"plan": {"used": 1000, "limit": 2000, "autoPercentUsed": 10.0, "apiPercentUsed": 30.0, "totalPercentUsed": 36.5}}});
+        let limit = cursor_limit(&body, 7).unwrap();
+        assert_eq!((limit.windows[0].minutes, limit.windows[0].used, limit.plan.as_deref()), (30 * 1440, 36.5, Some("pro")));
+        let parts = json!({"individualUsage": {"plan": {"autoPercentUsed": 10.0, "apiPercentUsed": 30.0}}});
+        assert_eq!(cursor_limit(&parts, 7).unwrap().windows[0].used, 20.0);
+        let spent = json!({"individualUsage": {"plan": {"used": 500, "limit": 2000}}});
+        assert_eq!(cursor_limit(&spent, 7).unwrap().windows[0].used, 25.0);
+        assert!(cursor_limit(&json!({}), 7).is_none());
+    }
+
     #[test]
     #[ignore]
     fn asks_this_pcs_chatgpt_account_for_its_limits() {
@@ -735,9 +1032,9 @@ mod tests {
     fn asks_the_providers_keyed_here() {
         let now = crate::station::now_ms();
         for provider in &ALL {
-            let Some(keys) = provider.keys() else { continue };
-            let read = provider.read(&keys, now);
-            let told = read.as_ref().map(|limit| (&limit.plan, limit.windows.iter().map(|window| window.minutes).collect::<Vec<_>>(), limit.balance.as_ref().map(|balance| &balance.currency)));
+            let Some(sign) = provider.sign() else { continue };
+            let read = provider.read(&sign, now);
+            let told = read.as_ref().map(|limits| limits.iter().map(|limit| (&limit.id, &limit.plan, limit.windows.iter().map(|window| (window.minutes, window.used)).collect::<Vec<_>>(), limit.balance.as_ref().map(|balance| &balance.currency))).collect::<Vec<_>>());
             println!("{:?}: {told:?}", provider.tool);
         }
     }

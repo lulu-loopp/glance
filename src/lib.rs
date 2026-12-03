@@ -306,7 +306,10 @@ impl App {
     /// its key too (given in Glance, or in a variable: read as Glance starts). Whether the settings changed.
     pub fn follow_ai_found(&self) -> bool {
         let recorded = ai::recorded_here();
-        let keyed = |lane: &str| ui::view::ai::provider_of(lane).is_some_and(|provider| provider.fields.iter().all(|field| ai::keys::kept(field.id, field.env) != ai::keys::Kept::None));
+        // (A provider found by its keys, or by its tool's sign-in here: one read by a sign-in alone has no keys to find.)
+        let keyed = |lane: &str| {
+            ui::view::ai::provider_of(lane).is_some_and(|provider| (!provider.fields.is_empty() && provider.fields.iter().all(|field| ai::keys::kept(field.id, field.env) != ai::keys::Kept::None)) || provider.signed_in())
+        };
         let found: Vec<&str> = ui::prefs::AI.iter().copied().filter(|lane| keyed(lane) || recorded.iter().any(|tool| ui::view::ai::module_of(*tool) == Some(*lane))).collect();
         let found = ui::prefs::ai_found(&found);
         let (mut kept, before) = {

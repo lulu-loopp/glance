@@ -50,9 +50,12 @@ enum Heard {
     /// again.
     Ended(PathBuf),
     /// How reading a provider's account went.
-    Read(Tool, u64, Result<super::Limit, super::Failed>),
+    Read(Tool, u64, Result<Vec<super::Limit>, super::Failed>),
     /// A provider's key was taken away.
     Unkeyed(Tool),
+    /// A provider read by its tool's sign-in here has neither that nor a key now (Antigravity closed, Kimi Code's token
+    /// expired): what it last told stands.
+    Unsigned(Tool),
     /// An account is no longer asked (Codex signed out of ChatGPT, or signed in with a key alone): how its asking last
     /// failed let go of, what else told of it standing.
     Unasked(Tool),
@@ -188,9 +191,10 @@ fn ask_providers(wanted: impl Fn() -> bool, on: impl Fn(Tool) -> bool, ear: Send
         if wanted() {
             for provider in &super::providers::ALL {
                 let tool = provider.tool;
-                let Some(keys) = provider.keys() else {
+                let Some(sign) = provider.sign() else {
                     read.remove(&tool);
-                    if unkeyed.insert(tool) && ear.send(Heard::Unkeyed(tool)).is_err() {
+                    let heard = if provider.signs_in() { Heard::Unsigned(tool) } else { Heard::Unkeyed(tool) };
+                    if unkeyed.insert(tool) && ear.send(heard).is_err() {
                         return;
                     }
                     continue;
@@ -202,12 +206,12 @@ fn ask_providers(wanted: impl Fn() -> bool, on: impl Fn(Tool) -> bool, ear: Send
                 }
                 let turned_on = were_on.insert(tool);
                 let mut hash = std::hash::DefaultHasher::new();
-                keys.hash(&mut hash);
+                sign.hash(&mut hash);
                 let hash = hash.finish();
                 if !due(read.get(&tool).map(|(at, with)| (at.elapsed(), *with)), hash, turned_on, fresh) {
                     continue;
                 }
-                let told = provider.read(&keys, crate::station::now_ms());
+                let told = provider.read(&sign, crate::station::now_ms());
                 read.insert(tool, (Instant::now(), hash));
                 if ear.send(Heard::Read(tool, hash, told)).is_err() {
                     return;
@@ -228,7 +232,7 @@ fn ask_providers(wanted: impl Fn() -> bool, on: impl Fn(Tool) -> bool, ear: Send
                     (&token, &account).hash(&mut hash);
                     let hash = hash.finish();
                     if due(read.get(&Tool::Codex).map(|(at, with)| (at.elapsed(), *with)), hash, turned_on, fresh) {
-                        let told = super::providers::codex(&token, account.as_deref(), crate::station::now_ms());
+                        let told = super::providers::codex(&token, account.as_deref(), crate::station::now_ms()).map(|limit| vec![limit]);
                         read.insert(Tool::Codex, (Instant::now(), hash));
                         if ear.send(Heard::Read(Tool::Codex, hash, told)).is_err() {
                             return;
@@ -298,7 +302,7 @@ fn keep(roots: impl Fn() -> Vec<(Tool, PathBuf)>, wanted: impl Fn() -> bool, tol
             match heard.recv_timeout(TICK.saturating_sub(ticked.elapsed())) {
                 Ok(Heard::Look) => continue,
                 Ok(Heard::Told) => limits = true,
-                Ok(account @ (Heard::Read(..) | Heard::Unkeyed(_) | Heard::Unasked(_))) => accounts.push(account),
+                Ok(account @ (Heard::Read(..) | Heard::Unkeyed(_) | Heard::Unsigned(_) | Heard::Unasked(_))) => accounts.push(account),
                 Ok(Heard::Written(tool, paths)) => written.push((tool, paths)),
                 Ok(Heard::Lost) => lost = true,
                 Ok(Heard::Ended(root)) => watched.retain(|watched| *watched != root),
@@ -315,7 +319,7 @@ fn keep(roots: impl Fn() -> Vec<(Tool, PathBuf)>, wanted: impl Fn() -> bool, tol
                         Ok(Heard::Ended(root)) => watched.retain(|watched| *watched != root),
                         Ok(Heard::Look) => {}
                         Ok(Heard::Told) => limits = true,
-                        Ok(account @ (Heard::Read(..) | Heard::Unkeyed(_) | Heard::Unasked(_))) => accounts.push(account),
+                        Ok(account @ (Heard::Read(..) | Heard::Unkeyed(_) | Heard::Unsigned(_) | Heard::Unasked(_))) => accounts.push(account),
                         Err(_) => break,
                     }
                 }
@@ -327,8 +331,9 @@ fn keep(roots: impl Fn() -> Vec<(Tool, PathBuf)>, wanted: impl Fn() -> bool, tol
             let mut changed = limits && limits_told(ledger, &told_in);
             for account in accounts {
                 changed |= match account {
-                    Heard::Read(tool, key, told) => ledger.read_of(tool, key, told, now),
+                    Heard::Read(tool, key, told) => ledger.read_all(tool, key, told, now),
                     Heard::Unkeyed(tool) => ledger.unkeyed(tool),
+                    Heard::Unsigned(tool) => ledger.unsigned(tool),
                     Heard::Unasked(tool) => ledger.unasked(tool),
                     _ => false,
                 };

@@ -9554,9 +9554,28 @@ otepad.exe", "Notepad"),
         let gfx = crate::ui::gfx::Gfx::new().expect("graphics");
         let out = std::path::PathBuf::from(format!("{}/target/ai", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
-        let usage = ai::tests::lanes::accounts();
+        let mut usage = ai::tests::lanes::accounts();
         let now = ai::tests::lanes::NOON;
-        let providers = ["ai:today", "ai:claude", "ai:codex", "ai:qwen", "ai:deepseek", "ai:glm", "ai:kimi", "ai:minimax"].map(|id| serde_json::json!({ "id": id, "on": true }));
+        // (Google's two groups of models, Grok's plan and its API's balance, Cursor not signed in.)
+        {
+            use crate::ai::{Balance, Limit, Tool, Window as Told};
+            let group = |id: &str, name: &str, used: f32| Limit {
+                tool: Tool::Google,
+                id: id.into(),
+                name: Some(name.into()),
+                plan: Some("Google AI Pro".into()),
+                windows: vec![Told { minutes: 300, used, resets: Some(now + 3_600_000) }, Told { minutes: 10080, used: 12.0, resets: Some(now + 48 * 3_600_000) }],
+                balance: None,
+                told: now - 60_000,
+            };
+            usage.limits.push(group("google:gemini", "Gemini", 25.0));
+            usage.limits.push(group("google:3p", "Claude and GPT", 70.0));
+            usage.limits.push(Limit { tool: Tool::Grok, id: "grok".into(), name: None, plan: Some("SuperGrok".into()), windows: vec![Told { minutes: 10080, used: 30.0, resets: Some(now + 72 * 3_600_000) }], balance: None, told: now });
+            let usd = Balance { currency: "USD".into(), amount: Some(10.0), today: None, since: None, spent: None };
+            usage.limits.push(Limit { tool: Tool::Grok, id: "xai-api".into(), name: Some("API".into()), plan: None, windows: Vec::new(), balance: Some(usd), told: now });
+            usage.unkeyed.push(Tool::Cursor);
+        }
+        let providers = ["ai:today", "ai:claude", "ai:codex", "ai:qwen", "ai:deepseek", "ai:glm", "ai:kimi", "ai:minimax", "ai:google", "ai:grok", "ai:cursor"].map(|id| serde_json::json!({ "id": id, "on": true }));
         let stored = serde_json::json!({ "ai": providers });
         for skin in [Skin::Paper, Skin::Fluent, Skin::Glass] {
             for dark in [false, true] {
@@ -9565,7 +9584,7 @@ otepad.exe", "Notepad"),
                 let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
                 let seen = Seen::of(history);
                 let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
-                let lanes: Vec<Lane> = [("ai:today", false), ("ai:claude", false), ("ai:codex", false), ("ai:codex", true), ("ai:qwen", true), ("ai:deepseek", false), ("ai:glm", false), ("ai:kimi", false), ("ai:minimax", false)]
+                let lanes: Vec<Lane> = [("ai:today", false), ("ai:claude", false), ("ai:codex", false), ("ai:codex", true), ("ai:qwen", true), ("ai:deepseek", false), ("ai:glm", false), ("ai:kimi", false), ("ai:minimax", false), ("ai:google", false), ("ai:grok", false), ("ai:cursor", false)]
                     .into_iter()
                     .map(|(id, open)| Lane { id: id.into(), blocks: ai::lane_of(id, &prefs, Lang::Zh, Some(&usage), now, Some(open)).unwrap(), ink: theme.ink(id) })
                     .collect();
