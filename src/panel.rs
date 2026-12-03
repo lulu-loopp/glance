@@ -1909,6 +1909,18 @@ impl Controller {
                     let notches = (msg.wParam.0 >> 16) as u16 as i16 as f32 / 120.0;
                     std::thread::spawn(move || crate::app().clear_overlay(notches * 0.05));
                 }
+                // The wheel over the card beside a panel or a widget (a day's): its list scrolled, shown again by what
+                // it is beside.
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL if crate::ui::hover_card::owns(msg.hwnd) => {
+                    let (delta, across) = wheel_turned(msg.message, msg.wParam.0);
+                    if !across && crate::ui::hover_card::wheel(delta) {
+                        let beside = crate::ui::hover_card::owner();
+                        match panels.iter_mut().find(|panel| panel.window.hwnd == beside) {
+                            Some(panel) => panel.follow_card(),
+                            None => widgets.card_again(beside),
+                        }
+                    }
+                }
                 // The wheel, or the wheel turned across (a touchpad's, a tilted wheel's, the wheel with Shift held: see
                 // `wheel_turned`).
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL if widgets.owns(msg.hwnd) => {
@@ -5279,7 +5291,7 @@ impl<'a> Panel<'a> {
             self.next_frame = self.next_frame.min(due);
         }
         // The card of what the pointer rests on, due; or due sooner.
-        if !self.carding && self.resting.due().is_some() {
+        if self.resting.due().is_some() {
             self.follow_card();
         }
         // A to-do written on it: its caret blinking, the input method's words put at it.
@@ -5581,6 +5593,7 @@ impl<'a> Panel<'a> {
         let clear = placement.rack.map(|(rack, _)| rack);
         let lane = self.hits.iter().find(|hit| hit.4 == Hit::FoldersArea).and_then(|&(x, y, w, h, _)| self.box_on_screen((x, y, w, h)));
         let by = crate::ui::hover_card::beside(hit, placement.panel, lane, side);
+        self.resting.shown();
         crate::ui::hover_card::show(self.window.hwnd, crate::ui::hover_card::Of { hit, theme: &self.theme, prefs: &self.drawn, lang: self.lang, look, whole: placement.panel }, by, &spots, side, clear);
         self.carding = true;
     }
@@ -5612,7 +5625,8 @@ impl<'a> Panel<'a> {
         let hover = self.hit_at(client).filter(|hit| hit.lights());
         match (hover, self.hover) {
             // (Not on its buttons, which may lie on that way: see `DOCK_RACK`.)
-            (hover, Some(kept)) if kept.carded() && !hover.is_some_and(|hover| hover.carded() || matches!(hover, Hit::Pin | Hit::Settings)) && self.carding && self.placement.as_ref().is_some_and(|placement| crate::ui::hover_card::holds(POINT { x: client.x + placement.window.left, y: client.y + placement.window.top })) => Some(kept),
+            // (What the card shows of, where the pointer passed over other days on its way to a day's.)
+            (hover, Some(kept)) if kept.carded() && !hover.is_some_and(|hover| hover.carded() || matches!(hover, Hit::Pin | Hit::Settings)) && self.carding && self.placement.as_ref().is_some_and(|placement| crate::ui::hover_card::holds(POINT { x: client.x + placement.window.left, y: client.y + placement.window.top })) => Some(crate::ui::hover_card::showing().unwrap_or(kept)),
             // (On the way from the output's name to the sound's page beside it, or on the page: the name still.)
             (hover, Some(Hit::Outputs)) if hover != Some(Hit::Outputs) && crate::ui::beside::sound_up_for(self.window.hwnd) && self.placement.as_ref().is_some_and(|placement| crate::ui::beside::sound_holds(POINT { x: client.x + placement.window.left, y: client.y + placement.window.top })) && !hover.is_some_and(|hover| hover.slider().is_some() || matches!(hover, Hit::Media(crate::playing::Key::Mute, _))) => Some(Hit::Outputs),
             (hover, _) => hover,
@@ -7007,6 +7021,12 @@ LOCATION:https://meeting.tencent.com/dm/AbCdEf
 LOCATION:体育馆 2 号场
 X-GLANCE-COLOR:6
 ");
+        // (More today than its list has room for, its card's either: both scroll.)
+        for (n, (from, to, title, place)) in [("0800", "0900", "晨读", "图书馆"), ("1130", "1200", "午间答疑", "教学楼 204"), ("1300", "1400", "线性代数", "2500 教学楼"), ("1600", "1700", "操作系统", "1060 工学楼"), ("1730", "1800", "取快递", ""), ("2130", "2200", "和家里视频", "")].into_iter().enumerate() {
+            text += &event(&format!("more{n}"), today, from, to, &format!("SUMMARY:{title}
+LOCATION:{place}
+"));
+        }
         text += &event("lab", today.plus(2), "0900", "1130", "SUMMARY:实验课
 X-GLANCE-COLOR:2
 ");
@@ -7061,6 +7081,23 @@ END:VEVENT
                             })
                             .unwrap();
                         crate::studio::save_png(&out.join(format!("{name}-card-{key:x}.png")), size.0, size.1, &pixels).unwrap();
+                    }
+                    // Today's card, as the pointer resting on its cell shows it: at its top, and scrolled.
+                    for (named, at) in [("top", 0.0), ("scrolled", 2.0 * view::calendar::DAY_ITEM)] {
+                        let mut scrolls = view::Scrolls::default();
+                        scrolls.set(view::List::DayCard, at);
+                        let scene = Scene { scrolls, ..scene };
+                        let lanes = vec![view::calendar::day_card(&scene, today.number()).unwrap()];
+                        let layout = Layout::with_columns(lanes.iter().map(|lane| lane.height(&theme)).collect(), 1, &theme);
+                        let size = ((layout.width() * scale).ceil() as u32, (layout.height() * scale).ceil() as u32);
+                        let pixels = gfx
+                            .draw_offscreen(size, scale, |frame| {
+                                let mut layers = PanelLayers::default();
+                                let picture = render::Picture { scene: &scene, lanes: &lanes, layout: &layout, small: None, size: (layout.width(), layout.height()), at: (0.0, 0.0), edge: None, backdrop: None, frost: 0.4, rough: false };
+                                layers.draw(frame, &picture, Matrix3x2::identity(), scale).unwrap();
+                            })
+                            .unwrap();
+                        crate::studio::save_png(&out.join(format!("{name}-day-{named}.png")), size.0, size.1, &pixels).unwrap();
                     }
                     // The form to add, written in: empty, with words, a to-do's, and its thumb sliding to the event.
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;

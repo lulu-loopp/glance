@@ -31,9 +31,11 @@ const BAR: f32 = 3.0;
 const BAR_GAP: f32 = 12.0;
 const BOX: f32 = 16.0;
 /// How many rows the day's list is laid out for, whole, the small lane's one.
-const LIST_ROWS: usize = 5;
+const LIST_ROWS: usize = 4;
 /// The most dots a cell shows.
 const DOTS: usize = 3;
+/// How far in from a cell's edges the box of the day chosen (or lit) is.
+const CELL_INSET: f32 = 3.0;
 /// How long before a meeting begins its join button shows (s).
 const JOIN_BEFORE: i64 = 10 * 60;
 
@@ -921,13 +923,15 @@ pub struct EventCard {
     lines: Vec<(Icon, Option<u32>, String)>,
 }
 
-/// A line of an event's card, and its title's.
-const CARD_LINE: f32 = 26.0;
-const CARD_TITLE: f32 = 30.0;
+/// A line of an event's card, and its title's (its line, and the room under it: as tall as the words are, the card's
+/// room round them all that is round them).
+const CARD_LINE: f32 = 22.0;
+const CARD_TITLE: f32 = 22.0;
+const CARD_TITLE_GAP: f32 = 6.0;
 
 impl EventCard {
     pub fn height(&self) -> f32 {
-        CARD_TITLE + self.lines.len() as f32 * CARD_LINE
+        CARD_TITLE + CARD_TITLE_GAP + self.lines.len() as f32 * CARD_LINE
     }
 
     pub fn paint(&self, frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32)) {
@@ -936,7 +940,7 @@ impl EventCard {
         frame.text(&fitted(frame, &self.title, title, width), title, theme.text, left, frame.line_in(title, y, CARD_TITLE), width + 1.0, Align::Start);
         let small = theme.small;
         for (n, (icon, colour, words)) in self.lines.iter().enumerate() {
-            let top = y + CARD_TITLE + n as f32 * CARD_LINE;
+            let top = y + CARD_TITLE + CARD_TITLE_GAP + n as f32 * CARD_LINE;
             let middle = top + CARD_LINE / 2.0;
             match colour {
                 Some(colour) => frame.fill_rounded(Color::hex(*colour, 1.0), left + 2.0, middle - 5.0, 10.0, 10.0, 3.0),
@@ -947,6 +951,118 @@ impl EventCard {
         }
     }
 }
+
+/// What a day's card tells, the pointer resting on its cell (see `day_card`): the day, what is noted of it (its lunar day,
+/// its holidays) and how many things it holds, and its rows, scrolled in the card where they are more than
+/// `DAY_CARD_ROWS` (see `List::DayCard`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct DayCard {
+    title: String,
+    said: String,
+    rows: Vec<EventRow>,
+}
+
+/// How many of a day's rows its card has room for, how tall each is, and its head with the room under it.
+const DAY_CARD_ROWS: usize = 5;
+pub(crate) const DAY_ITEM: f32 = 40.0;
+const DAY_HEAD_ROOM: f32 = 28.0;
+
+/// The card of the day of `number` (see `Day::number`), the pointer resting on its cell: its events and the to-dos due
+/// then, as its list would show them chosen. None for a day that holds nothing and is no holiday.
+pub fn day_card(scene: &Scene, number: i64) -> Option<Lane> {
+    let (lang, prefs) = (scene.lang, scene.prefs);
+    let day = Day::from_number(number);
+    let today = Day::today();
+    let here = crate::calendar::zone::windows_zones::this_pc();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let snapshot = store::snapshot();
+    let lunar_on = crate::ui::calendar::shows(prefs, "lunar", lang);
+    let holidays = crate::ui::calendar::holidays(prefs, lang);
+    let todos_on = crate::ui::calendar::shows(prefs, "todos", lang);
+    let list = crate::todo::list();
+    let items = list.items();
+    let shown = store::project(&snapshot, day, day.plus(1), here.as_ref()).days.remove(0);
+    let made = Made { snapshot: &snapshot, here: here.as_ref(), now, items: &items, todos_on, lunar_on, holidays, lang, today };
+    let rows = made.rows(&shown, day);
+    let holiday = day_noted(day, false, holidays, lang);
+    if rows.is_empty() && holiday.is_empty() {
+        return None;
+    }
+    let count = match (rows.len(), lang) {
+        (0, _) => String::new(),
+        (n, Lang::Zh) => format!("{n} 项"),
+        (1, Lang::En) => "1 event".to_string(),
+        (n, Lang::En) => format!("{n} events"),
+    };
+    let said = [day_noted(day, lunar_on, holidays, lang), count].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+    let card = DayCard { title: day_said(day, today, lang), said, rows };
+    Some(Lane { id: "calendar".into(), blocks: vec![Block::DayCard(card)], ink: scene.theme.ink("calendar") })
+}
+
+impl DayCard {
+    /// How far its rows scroll.
+    pub fn most(&self) -> f32 {
+        self.rows.len().saturating_sub(DAY_CARD_ROWS) as f32 * DAY_ITEM
+    }
+
+    pub fn height(&self) -> f32 {
+        DAY_HEAD_ROOM + self.rows.len().min(DAY_CARD_ROWS) as f32 * DAY_ITEM
+    }
+
+    /// Its head: the day, bold, what is noted of it after; under it its rows (when, its colour's bar, its title over
+    /// where it is), scrolled as the card's list is (see `List::DayCard`), a bar beside them where they scroll.
+    pub fn paint(&self, frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32)) {
+        let theme = scene.theme;
+        let small = theme.small;
+        let bold = Font { weight: 600.0, ..theme.body };
+        let head = frame.line_in(bold, y, 22.0);
+        frame.text(&self.title, bold, theme.text, left, head, width, Align::Start);
+        let after = left + frame.measure(&self.title, bold) + 8.0;
+        frame.text(&fitted(frame, &self.said, small, (left + width - after).max(0.0)), small, theme.text2, after, frame.line_in(small, y, 22.0), (left + width - after).max(0.0) + 1.0, Align::Start);
+        let top = y + DAY_HEAD_ROOM;
+        let room = self.rows.len().min(DAY_CARD_ROWS) as f32 * DAY_ITEM;
+        let most = self.most();
+        let scroll = scene.scrolls.at(List::DayCard).clamp(0.0, most);
+        let tiny = Font { size: (small.size - 1.0).max(9.0), ..small };
+        let strong = Font { weight: 600.0, ..small };
+        frame.clip(left - 2.0, top, width + 4.0, room);
+        for (n, row) in self.rows.iter().enumerate() {
+            let at = top + n as f32 * DAY_ITEM - scroll;
+            if at + DAY_ITEM <= top || at >= top + room {
+                continue;
+            }
+            let fade = if row.past { 0.5 } else { 1.0 };
+            let middle = at + DAY_ITEM / 2.0;
+            // When: its start over its end (one line where it has one).
+            let (start, end) = &row.time;
+            if end.is_empty() {
+                frame.text(start, strong, theme.text.alpha(fade), left, frame.line_top(strong, middle), DAY_TIME, Align::Start);
+            } else {
+                frame.text(start, strong, theme.text.alpha(fade), left, middle - strong.size - 1.0, DAY_TIME, Align::Start);
+                frame.text(end, tiny, theme.text2.alpha(fade), left, middle + 1.0, DAY_TIME, Align::Start);
+            }
+            let bar = left + DAY_TIME;
+            match row.of {
+                RowOf::Event { .. } => frame.fill_rounded(Color::hex(row.colour, fade), bar, at + 6.0, BAR, DAY_ITEM - 12.0, BAR / 2.0),
+                RowOf::Todo { .. } => frame.icon(Icon::SquareCheck, Point { x: bar + 1.5, y: middle }, 12.0, theme.text2.alpha(fade)),
+            }
+            let words = bar + BAR + 10.0;
+            let wide = (left + width - words).max(0.0);
+            match &row.under {
+                Some((_, under)) => {
+                    frame.text(&fitted(frame, &row.title, small, wide), small, theme.text.alpha(fade), words, middle - small.size - 1.0, wide + 1.0, Align::Start);
+                    frame.text(&fitted(frame, under, tiny, wide), tiny, theme.text2.alpha(fade), words, middle + 1.0, wide + 1.0, Align::Start);
+                }
+                None => frame.text(&fitted(frame, &row.title, small, wide), small, theme.text.alpha(fade), words, frame.line_top(small, middle), wide + 1.0, Align::Start),
+            }
+        }
+        frame.unclip();
+        scroll_bar(frame, theme, List::DayCard, (left, top, width, room), scroll, most, &mut Vec::new());
+    }
+}
+
+/// The time's column on a day's card.
+const DAY_TIME: f32 = 42.0;
 
 /// The row keyed `key` as the lane last made it, for a press on it to be answered (see `ui::calendar`).
 /// The key of the row titled `title` as the lane last made it (a test's).
@@ -1152,12 +1268,15 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f
         let x = at + shift;
         let hit = Hit::Calendar(CalendarHit::Day(cell.day.number()));
         let chosen = cell.day == lane.chosen;
-        let inset = 3.0;
+        // (The box of the day chosen or lit as far in from the cell's top and bottom as from its sides: those of two
+        // days one over the other apart as those side by side are.)
+        let inset = CELL_INSET;
+        let (box_top, box_tall) = (cy + inset, cell_tall - 2.0 * inset);
         if chosen {
-            frame.fill_rounded(mark.alpha((if theme.dark { 0.22 } else { 0.16 }) * shown), x + inset, cy + 1.0, column - 2.0 * inset, cell_tall - 2.0, theme.control_radius.min(10.0));
-            frame.stroke_rounded(Fill::Solid(mark.alpha(0.35 * shown)), x + inset + 0.5, cy + 1.5, column - 2.0 * inset - 1.0, cell_tall - 3.0, theme.control_radius.min(10.0), 1.0);
+            frame.fill_rounded(mark.alpha((if theme.dark { 0.22 } else { 0.16 }) * shown), x + inset, box_top, column - 2.0 * inset, box_tall, theme.control_radius.min(10.0));
+            frame.stroke_rounded(Fill::Solid(mark.alpha(0.35 * shown)), x + inset + 0.5, box_top + 0.5, column - 2.0 * inset - 1.0, box_tall - 1.0, theme.control_radius.min(10.0), 1.0);
         } else if scene.hover == Some(hit) && shift == 0.0 {
-            frame.fill_rounded(theme.hover, x + inset, cy + 1.0, column - 2.0 * inset, cell_tall - 2.0, theme.control_radius.min(10.0));
+            frame.fill_rounded(theme.hover, x + inset, box_top, column - 2.0 * inset, box_tall, theme.control_radius.min(10.0));
         }
         let today = cell.day == lane.today;
         let fade = (if cell.inside { 1.0 } else { 0.4 }) * shown;

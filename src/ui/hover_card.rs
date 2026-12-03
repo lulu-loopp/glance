@@ -105,6 +105,27 @@ thread_local! {
     /// The window the dock it is beside is drawn in: hidden or gone, the card goes with it (see `went`). Kept apart from
     /// the card, which is borrowed as its own window hides.
     static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// What the card shows of, how far its list is scrolled (DIPs) and how far that goes: back at its top for another.
+    static SCROLLED: Cell<(Option<Hit>, f32, f32)> = const { Cell::new((None, 0.0, 0.0)) };
+}
+
+/// Whether `hwnd` is the card's window.
+pub fn owns(hwnd: HWND) -> bool {
+    CARD.with(|kept| kept.borrow().as_ref().is_some_and(|card| card.window.hwnd == hwnd))
+}
+
+/// The window the card shows beside.
+pub fn owner() -> HWND {
+    OWNER.get()
+}
+
+/// The wheel turned `delta` over the card (a notch is 120, toward the reader below 0): its list scrolled,
+/// `panel::WHEEL_ROWS` rows a notch, within its ends. Whether it moved (to be shown again, by what it is beside).
+pub fn wheel(delta: i16) -> bool {
+    let (of, at, most) = SCROLLED.get();
+    let to = (at - delta as f32 / 120.0 * crate::panel::WHEEL_ROWS * view::calendar::DAY_ITEM).clamp(0.0, most);
+    SCROLLED.set((of, to, most));
+    to != at
 }
 
 /// How far from the dock it shows (DIPs).
@@ -263,32 +284,43 @@ fn told(scene: &Scene, hit: Hit) -> Option<view::Lane> {
         Hit::Folder(number) => view::folders::card(scene, number),
         Hit::Calendar(view::calendar::CalendarHit::Event(key)) => view::calendar::card(scene, key),
         Hit::Calendar(view::calendar::CalendarHit::Problem) => view::calendar::problem_card(scene),
+        Hit::Calendar(view::calendar::CalendarHit::Day(number)) => view::calendar::day_card(scene, number),
         _ => None,
     }
 }
 
-/// Whether the pointer may go from `hit` onto its card (a dock's: see `holds`).
+/// Whether the pointer may go from `hit` onto its card (a dock's: see `holds`; a day's, to scroll its events).
 fn reached(hit: Hit) -> bool {
-    matches!(hit, Hit::AiSlot(_))
+    matches!(hit, Hit::AiSlot(_) | Hit::Calendar(view::calendar::CalendarHit::Day(_)))
 }
+
 
 /// How long the pointer rests on a folder before its card shows, with none up.
 const REST: Duration = Duration::from_millis(260);
 
-/// What the pointer rests on that has a card, and since when.
+/// What the pointer rests on that has a card, since when, and whether its card was shown since (or found to have none).
 #[derive(Default)]
-pub struct Resting(Option<(Hit, Instant)>);
+pub struct Resting(Option<(Hit, Instant, bool)>);
 
 impl Resting {
-    /// The pointer is on `hit`, a card `up` already or not: when its card shows (a dock's, and any while one is up, at
-    /// once).
+    /// The pointer is on `hit`, a card `up` already or not: when its card shows (a dock's at once, and any other while
+    /// one is up, but a day's: the pointer passes over other days on its way to the card of one, which stays till it
+    /// rests on another).
     pub fn on(&mut self, hit: Hit, up: bool, now: Instant) -> Instant {
-        let since = match self.0 {
-            Some((on, since)) if on == hit => since,
-            _ => now,
+        let (since, shown) = match self.0 {
+            Some((on, since, shown)) if on == hit => (since, shown),
+            _ => (now, false),
         };
-        self.0 = Some((hit, since));
-        if up || reached(hit) { now } else { since + REST }
+        self.0 = Some((hit, since, shown));
+        let at_once = matches!(hit, Hit::AiSlot(_)) || (up && !matches!(hit, Hit::Calendar(view::calendar::CalendarHit::Day(_))));
+        if at_once { now } else { since + REST }
+    }
+
+    /// Its card shown (or found to have none): not due again while the pointer rests there.
+    pub fn shown(&mut self) {
+        if let Some(resting) = &mut self.0 {
+            resting.2 = true;
+        }
     }
 
     /// The pointer is on nothing that has one.
@@ -296,10 +328,16 @@ impl Resting {
         self.0 = None;
     }
 
-    /// When the card of what it rests on shows.
+    /// When the card of what it rests on shows, till it has.
     pub fn due(&self) -> Option<Instant> {
-        self.0.map(|(_, since)| since + REST)
+        self.0.filter(|(_, _, shown)| !shown).map(|(_, since, _)| since + REST)
     }
+}
+
+/// What the card shows of, while it shows.
+pub fn showing() -> Option<Hit> {
+    let shows = CARD.with(|kept| kept.borrow().as_ref().is_some_and(|card| card.shown.is_some()));
+    SCROLLED.get().0.filter(|_| shows)
 }
 
 /// What the card shows of: `hit`, in `theme`, as `prefs` show the components (their modules held: see
@@ -353,6 +391,15 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         naming: None, pcs: None,
     };
     let Some(lane) = told(&scene, of.hit) else { return hide() };
+    // Its list as far as it was scrolled while it showed this, else at its top.
+    let most = lane.card_scrolls();
+    let scrolled = match SCROLLED.get() {
+        (Some(was), at, _) if was == of.hit => at.min(most),
+        _ => 0.0,
+    };
+    SCROLLED.set((Some(of.hit), scrolled, most));
+    let mut scene = scene;
+    scene.scrolls.set(view::List::DayCard, scrolled);
     let laid = |lane: &view::Lane| Layout::with_columns(vec![lane.height(of.theme)], 1, of.theme);
     let area = laid(&lane).lanes()[0];
     let (plate, shift) = sheet_of(of.theme, area);
@@ -412,7 +459,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
             _ => of.look,
         };
         let mut key = std::hash::DefaultHasher::new();
-        (&lane, of.theme.skin, of.theme.dark, look.frost.to_bits(), look.zoom.to_bits(), left, top, plate_w, plate_h).hash(&mut key);
+        (&lane, scrolled.to_bits(), of.theme.skin, of.theme.dark, look.frost.to_bits(), look.zoom.to_bits(), left, top, plate_w, plate_h).hash(&mut key);
         let key = key.finish();
         if card.drawn_as(key) {
             return;
@@ -488,7 +535,7 @@ pub(super) fn write(frame: &gfx::Frame, scene: &Scene, lane: &view::Lane, area: 
 /// shows as far in from every edge as the sheet's corners are round (their arcs' centres), the same all round, and no
 /// less than a sheet's least (see `look`).
 pub(super) fn sheet_of(theme: &Theme, lane: view::Rect) -> ((f32, f32), (f32, f32)) {
-    let inset = theme.radius.max(super::look::INSET_LEAST);
+    let inset = theme.radius.clamp(super::look::INSET_LEAST, CARD_ROUND);
     let plate = (lane.w - 2.0 * theme.pad_x + 2.0 * inset, lane.h - theme.pad_top - theme.pad_bottom + 2.0 * inset);
     (plate, (inset - theme.pad_x - lane.x, inset - theme.pad_top - lane.y))
 }
@@ -496,8 +543,12 @@ pub(super) fn sheet_of(theme: &Theme, lane: view::Rect) -> ((f32, f32), (f32, f3
 /// How round its sheet `plate` large (DIPs) is in `theme`: as the dock's pieces are, and the panel's, for it shows what
 /// they do (not as a menu's, which are rounder in no skin).
 pub(super) fn round(theme: &Theme, plate: (f32, f32)) -> f32 {
-    theme.radius.min(plate.0.min(plate.1) / 2.0)
+    theme.radius.min(CARD_ROUND).min(plate.0.min(plate.1) / 2.0)
 }
+
+/// How round a card's corners are at the most, in the roundest skins: a card is small beside what it is of, and so
+/// is the room round what it tells, which is as wide as they are round (owner, 2026-12-03).
+const CARD_ROUND: f32 = 16.0;
 
 fn within(at: POINT, area: RECT) -> bool {
     at.x >= area.left && at.x < area.right && at.y >= area.top && at.y < area.bottom
@@ -653,14 +704,18 @@ mod tests {
         }
     }
 
-    /// Its sheet is as round as the dock's pieces in every skin (glass's 24, not a menu's 14), and no rounder than half
-    /// its side.
+    /// Its sheet is as round as the dock's pieces in every skin, but no rounder than 16 (glass's 16, not its 24), and no
+    /// rounder than half its side. What it tells is 16 in from its edges in every skin.
     #[test]
-    fn the_card_is_as_round_as_the_dock() {
+    fn the_card_is_as_round_as_the_dock_up_to_16() {
         use super::super::theme::Skin;
         for skin in [Skin::Glass, Skin::Paper, Skin::Fluent] {
             let theme = Theme::new(skin, true);
-            assert_eq!(round(&theme, (420.0, 460.0)), theme.radius, "{skin:?}");
+            assert_eq!(round(&theme, (420.0, 460.0)), theme.radius.min(16.0), "{skin:?}");
+            let lane = view::Rect { x: theme.pad_x, y: theme.pad_top, w: 300.0, h: 200.0 };
+            let (_, shift) = sheet_of(&theme, lane);
+            // (What the lane shows starts its padding in from its corner: moved by `shift`, 16 in from the sheet's.)
+            assert_eq!((lane.x + theme.pad_x + shift.0, lane.y + theme.pad_top + shift.1), (16.0, 16.0), "{skin:?}");
         }
         assert_eq!(round(&Theme::new(Skin::Glass, true), (420.0, 30.0)), 15.0);
     }
@@ -721,6 +776,36 @@ mod tests {
         resting.off();
         assert_eq!(resting.due(), None);
         assert_eq!(resting.on(Hit::AiSlot(view::ai::Spot::Today), false, now), now);
+    }
+
+    /// A day's card shows once the pointer has rested on the day, and another day's, while one is up, only once it has
+    /// rested on that one: passed over on the way to the card, the card stays. Shown, it is not due again while the
+    /// pointer rests there; rested on anew, it is.
+    #[test]
+    fn a_day_s_card_waits_for_the_pointer_to_rest_on_another_day() {
+        use view::calendar::CalendarHit::Day;
+        let now = Instant::now();
+        let mut resting = Resting::default();
+        assert_eq!(resting.on(Hit::Calendar(Day(1)), false, now), now + REST);
+        resting.shown();
+        assert_eq!(resting.due(), None);
+        assert_eq!(resting.on(Hit::Calendar(Day(1)), true, now + REST), now + REST);
+        assert_eq!(resting.due(), None);
+        let passing = now + Duration::from_millis(400);
+        assert_eq!(resting.on(Hit::Calendar(Day(2)), true, passing), passing + REST);
+        assert_eq!(resting.due(), Some(passing + REST));
+        let on = passing + Duration::from_millis(30);
+        assert_eq!(resting.on(Hit::Calendar(Day(3)), true, on), on + REST);
+        // (Another kind of card, while a day's is up: at once, as before.)
+        assert_eq!(resting.on(Hit::Folder(1), true, on), on);
+        // Its list scrolled by the wheel within its ends, a notch three rows.
+        SCROLLED.set((Some(Hit::Calendar(Day(1))), 0.0, 2.0 * view::calendar::DAY_ITEM));
+        assert!(!wheel(120));
+        assert!(wheel(-120));
+        assert_eq!(SCROLLED.get().1, 2.0 * view::calendar::DAY_ITEM);
+        assert!(wheel(60));
+        assert_eq!(SCROLLED.get().1, 0.5 * view::calendar::DAY_ITEM);
+        SCROLLED.set((None, 0.0, 0.0));
     }
 
     /// A card that would lie over the dock's buttons outside it slides along the dock past them, as near the dock as

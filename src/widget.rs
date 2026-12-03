@@ -2054,6 +2054,14 @@ impl Widgets {
         self.list.iter().any(|w| w.window.hwnd == hwnd)
     }
 
+    /// The card beside the widget drawn in `hwnd` shown again as it is now (its list scrolled): with its next frame,
+    /// drawn now.
+    pub fn card_again(&mut self, hwnd: HWND) {
+        if let Some(widget) = self.list.iter_mut().find(|w| w.window.hwnd == hwnd) {
+            widget.next_frame = Instant::now();
+        }
+    }
+
     /// A widget torn off the panel: showing `form` at `scale` with its
     /// corner at `at` on `contact`'s screen, in hand, the pointer `grab`
     /// from its corner; on the desktop the panel had taken (`lent`: its
@@ -2476,7 +2484,8 @@ impl Widgets {
         // (On its way from a ring of the AI component's dock to the card beside it, over the rest of the dock: that
         // ring stays lit, its card up. Not on one of its buttons, which may lie on that way: the card goes.)
         let hit = match (hit, widget.hit_hover) {
-            (hit, Some(kept)) if kept.carded() && !hit.is_some_and(|hit| hit.carded()) && over.is_none() && widget.carding && cursor_position().is_some_and(crate::ui::hover_card::holds) => Some(kept),
+            // (What the card shows of, where the pointer passed over other days on its way to a day's.)
+            (hit, Some(kept)) if kept.carded() && !hit.is_some_and(|hit| hit.carded()) && over.is_none() && widget.carding && cursor_position().is_some_and(crate::ui::hover_card::holds) => Some(crate::ui::hover_card::showing().unwrap_or(kept)),
             // (On the way from the output's name to the sound's page beside it, or on the page: the name still.)
             (hit, Some(view::Hit::Outputs)) if hit != Some(view::Hit::Outputs) && !hit.is_some_and(|hit| hit.slider().is_some() || matches!(hit, view::Hit::Media(crate::playing::Key::Mute, _))) && crate::ui::beside::sound_up_for(widget.window.hwnd) && cursor_position().is_some_and(crate::ui::beside::sound_holds) => Some(view::Hit::Outputs),
             (hit, _) => hit,
@@ -3266,7 +3275,7 @@ impl Widgets {
                     let rest = if crate::ui::beside::sound_up_for(widget.window.hwnd) || widget.hit_hover == Some(view::Hit::Outputs) { rest.min(HOVERED_FRAME) } else { rest };
                     let rest = widget.sound_rest.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (And the card of what the pointer rests on, due: see `follow_card`.)
-                    let rest = widget.resting.due().filter(|_| !widget.carding).map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
+                    let rest = widget.resting.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (And the preview's shortcut due to be said, or coming in.)
                     let rest = widget.preview_hint.due(now).map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (And an address's row due to stop saying it was copied.)
@@ -4582,6 +4591,7 @@ impl Widget {
         });
         let lane = on_screen.iter().find(|(_, hit)| *hit == view::Hit::FoldersArea).map(|(rect, _)| *rect);
         let (whole, by) = (by, crate::ui::hover_card::beside(hit, by, lane, side));
+        self.resting.shown();
         crate::ui::hover_card::show(self.window.hwnd, crate::ui::hover_card::Of { hit, theme, prefs, lang, look, whole }, by, &spots, side, clear);
         self.carding = true;
     }
