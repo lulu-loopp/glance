@@ -1396,6 +1396,8 @@ enum Field {
     /// The calendar's (see its page): the calendar new events go to, the weekday its weeks start on, and how long before
     /// an event begins it is told of.
     CalendarHome,
+    /// The countries whose holidays the calendar shows (see `ui::calendar::holidays`).
+    Holidays,
     WeekStart,
     EventLead,
     /// What Recent files lists from: the drives, each on or off, or only the folders chosen, whatever drive they are
@@ -3530,7 +3532,9 @@ impl Ui {
             rows.push(Row::Choice(Field::CalendarHome));
         }
         rows.push(Row::Group(pick(lang, "显示", "Display")));
-        rows.extend(["lunar", "holidays", "todos"].map(|name| Row::Element(CALENDAR, name)));
+        rows.push(Row::Element(CALENDAR, "lunar"));
+        rows.push(Row::Choice(Field::Holidays));
+        rows.push(Row::Element(CALENDAR, "todos"));
         rows.push(Row::Choice(Field::WeekStart));
         rows.push(Row::Group(pick(lang, "提醒", "Reminders")));
         rows.extend([Row::Choice(Field::EventLead), Row::Switch(Switch::EventAllDay)]);
@@ -5309,6 +5313,11 @@ impl Ui {
                 let chosen = writable.iter().position(|calendar| Some(&calendar.key) == home.as_ref());
                 (pick(lang, "默认存到", "Save new events to"), writable.iter().map(|calendar| calendar.name.clone()).collect(), chosen)
             }
+            Field::Holidays => {
+                let shown = crate::ui::calendar::holidays(prefs, lang);
+                let options = vec![s("不显示", "None"), s("中国", "China"), s("美国", "US"), s("中国和美国", "Both")];
+                (pick(lang, "节假日", "Holidays"), options, Some(usize::from(shown.china) + 2 * usize::from(shown.us)))
+            }
             Field::WeekStart => (pick(lang, "每周的第一天", "First day of the week"), vec![s("周一", "Monday"), s("周日", "Sunday")], Some(usize::from(prefs.calendar.sunday_first))),
             Field::EventLead => {
                 let mut options = vec![s("不提醒", "Off")];
@@ -5373,6 +5382,7 @@ impl Ui {
                 let snapshot = crate::calendar::store::snapshot();
                 settings.calendar_home = crate::calendar::store::writable(&snapshot).get(index).map(|calendar| calendar.key.clone());
             }
+            Field::Holidays => prefs.calendar.holidays = Some(crate::ui::prefs::Holidays { china: index & 1 == 1, us: index & 2 == 2 }),
             Field::WeekStart => prefs.calendar.sunday_first = index == 1,
             Field::EventLead => settings.event_lead = index.checked_sub(1).map(|at| crate::settings::EVENT_LEADS[at]),
             // (Not kept: the stage shows the pairing code each time the page is opened.)
@@ -5793,6 +5803,11 @@ impl Ui {
                 self.lang,
                 "自动时仅跟随音乐播放器。在网页中听歌时，请选择所用的浏览器",
                 "Automatic follows music players only. For music in a web page, choose the browser",
+            )),
+            Field::Holidays => Some(pick(
+                self.lang,
+                "中国标出法定节假日与调休上班日，美国标出联邦假日",
+                "China marks public holidays and make-up workdays. The US marks federal holidays",
             )),
             Field::RecentScope => Some(pick(
                 self.lang,

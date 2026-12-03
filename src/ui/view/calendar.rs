@@ -556,7 +556,7 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
     let end = start.plus(weeks as i64 * 7);
     let days = store::project(&snapshot, start, end, here.as_ref());
     let lunar_on = crate::ui::calendar::shows(prefs, "lunar", lang);
-    let marks_on = crate::ui::calendar::shows(prefs, "holidays", lang);
+    let holidays = crate::ui::calendar::holidays(prefs, lang);
     let todos_on = crate::ui::calendar::shows(prefs, "todos", lang);
     let list = crate::todo::list();
     let items = list.items();
@@ -571,8 +571,8 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
             MonthCell {
                 day,
                 inside: day.month == month,
-                lunar: lunar_on.then(|| crate::lunar::Lunar::of(day).map(|lunar| lunar.in_cell(lang))).flatten(),
-                mark: if marks_on { crate::calendar::holidays::mark(day) } else { None },
+                lunar: under_number(day, lunar_on, holidays.us, lang),
+                mark: if holidays.china { crate::calendar::holidays::mark(day) } else { None },
                 dots,
             }
         })
@@ -583,13 +583,13 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
     } else {
         store::project(&snapshot, chosen, chosen.plus(1), here.as_ref()).days.remove(0)
     };
-    let made = Made { snapshot: &snapshot, here: here.as_ref(), now, items: &items, todos_on, lunar_on, lang, today };
+    let made = Made { snapshot: &snapshot, here: here.as_ref(), now, items: &items, todos_on, lunar_on, holidays, lang, today };
     let rows = made.rows(&chosen_days, chosen);
     DRAWN.with_borrow_mut(|drawn| drawn.clone_from(&rows));
     PROBLEMS.set(days.problems.len());
     let problem = !days.problems.is_empty() || snapshot.calendars.iter().any(|c| c.shown && matches!(c.state, store::State::Stale(_) | store::State::Problem(_)));
     let said_day = day_said(chosen, today, lang);
-    let lunar_said = if lunar_on { crate::lunar::Lunar::of(chosen).map(|lunar| lunar.told(lang)).unwrap_or_default() } else { String::new() };
+    let lunar_said = day_noted(chosen, lunar_on, holidays, lang);
     let title = if zh { format!("{year}年{month}月") } else { format!("{} {year}", MONTHS_EN[month as usize - 1]) };
     let lists = listed.then(|| (made.days_from(today, false), made.days_from(chosen, true)));
     let lane = CalendarLane {
@@ -607,7 +607,8 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
         },
         problem,
         full,
-        cell: if lunar_on { CELL as u32 } else { CELL_PLAIN as u32 },
+        // (A line under each number where lunar days show, or the United States' holidays named under theirs.)
+        cell: if lunar_on || holidays.us { CELL as u32 } else { CELL_PLAIN as u32 },
         undo: undoable(),
         form: None,
     };
@@ -623,6 +624,7 @@ struct Made<'a> {
     items: &'a [&'a crate::todo::Item],
     todos_on: bool,
     lunar_on: bool,
+    holidays: crate::ui::prefs::Holidays,
     lang: Lang,
     today: Day,
 }
@@ -678,11 +680,48 @@ impl Made<'_> {
                 let first = whole_first && n == 0;
                 let gone = day.number() < self.today.number();
                 let rows: Vec<EventRow> = rows.into_iter().filter(|row| !row.past || (first && gone)).collect();
-                let lunar = if self.lunar_on { crate::lunar::Lunar::of(day).map(|lunar| lunar.told(self.lang)).unwrap_or_default() } else { String::new() };
+                let lunar = day_noted(day, self.lunar_on, self.holidays, self.lang);
                 (first || !rows.is_empty()).then(|| DayRows { day, said: (day_said(day, self.today, self.lang), lunar), rows })
             })
             .collect()
     }
+}
+
+/// What a day's cell says under its number: its lunar festival or solar term, else the United States' holiday it is
+/// (where they show), else its lunar day; none where neither shows.
+fn under_number(day: Day, lunar_on: bool, us: bool, lang: Lang) -> Option<(String, bool)> {
+    let lunar = lunar_on.then(|| crate::lunar::Lunar::of(day)).flatten();
+    if let Some(marked) = lunar.and_then(|lunar| lunar.marked(lang)) {
+        return Some((marked.to_string(), true));
+    }
+    if let Some(holiday) = crate::calendar::federal::on(day).filter(|_| us) {
+        return Some((lang.pick(holiday.short.0, holiday.short.1).to_string(), true));
+    }
+    lunar.map(|lunar| lunar.in_cell(lang))
+}
+
+/// What is said of a day beside its date: its lunar day (where lunar days show), the holiday of China's it is a day
+/// off of, and the United States' it is or is the day off in place of (where they show).
+fn day_noted(day: Day, lunar_on: bool, holidays: crate::ui::prefs::Holidays, lang: Lang) -> String {
+    let mut said: Vec<String> = Vec::new();
+    said.extend(lunar_on.then(|| crate::lunar::Lunar::of(day).map(|lunar| lunar.told(lang))).flatten());
+    if holidays.china && crate::calendar::holidays::mark(day) == Some(crate::calendar::holidays::Holiday::Off) {
+        said.extend(crate::calendar::holidays::name(day, lang == Lang::Zh));
+    }
+    if holidays.us {
+        let name = |holiday: crate::calendar::federal::Federal| lang.pick(holiday.name.0, holiday.name.1).to_string();
+        match (crate::calendar::federal::on(day), crate::calendar::federal::observed(day)) {
+            (Some(holiday), _) => said.push(name(holiday)),
+            (None, Some(holiday)) => said.push(match lang {
+                Lang::Zh => format!("{}补假", name(holiday)),
+                Lang::En => format!("{} observed", name(holiday)),
+            }),
+            (None, None) => {}
+        }
+    }
+    // (A name said twice, as New Year's Day in both countries, once.)
+    said.dedup();
+    said.join(" · ")
 }
 
 /// How many days are listed from a day on (see `Made::days_from`).
@@ -1327,10 +1366,35 @@ mod tests {
         assert!(monday.cells.iter().any(|cell| cell.lunar.is_some()));
         prefs.calendar.sunday_first = true;
         crate::ui::prefs::set_item_in(&mut prefs.modules, "calendar", "lunar", false);
+        // (No country's holidays named under the numbers either: the United States' are by default where this PC's
+        // region is there.)
+        prefs.calendar.holidays = Some(crate::ui::prefs::Holidays::default());
         let sunday = lane(&prefs);
         assert_eq!(sunday.weekdays, ["日", "一", "二", "三", "四", "五", "六"]);
         assert_eq!(sunday.cells[0].day.weekday(), 6);
         assert!(sunday.cells.iter().all(|cell| cell.lunar.is_none()));
+    }
+
+    /// The countries' holidays as chosen: the United States' named under their numbers (before a lunar day, after a
+    /// lunar festival or solar term) and beside the date, with the day off in place of one that fell on a weekend;
+    /// China's day off named beside the date; a name both say once.
+    #[test]
+    fn the_holidays_of_the_countries_chosen_are_named() {
+        use crate::ui::prefs::Holidays;
+        let day = |y, m, d| Day::of(y, m, d).unwrap();
+        let both = Holidays { china: true, us: true };
+        let us = Holidays { china: false, us: true };
+        assert_eq!(under_number(day(2026, 11, 26), true, true, Lang::Zh), Some(("感恩节".into(), true)));
+        assert_eq!(under_number(day(2026, 11, 26), false, true, Lang::En), Some(("Thanksgiving".into(), true)));
+        assert_eq!(under_number(day(2026, 11, 26), false, false, Lang::Zh), None);
+        // 2026-12-22 is the winter solstice: the solar term before none, and no holiday.
+        assert_eq!(under_number(day(2026, 12, 22), true, true, Lang::Zh), Some(("冬至".into(), true)));
+        assert_eq!(day_noted(day(2026, 7, 3), false, us, Lang::Zh), "独立日补假");
+        assert_eq!(day_noted(day(2026, 7, 3), false, us, Lang::En), "Independence Day observed");
+        assert_eq!(day_noted(day(2026, 11, 26), false, Holidays::default(), Lang::Zh), "");
+        assert_eq!(day_noted(day(2026, 1, 1), false, both, Lang::Zh), "元旦");
+        assert_eq!(day_noted(day(2026, 2, 17), false, both, Lang::Zh), "春节");
+        assert!(day_noted(day(2026, 12, 25), true, both, Lang::Zh).ends_with(" · 圣诞节"));
     }
 
     /// The red dot's card says which calendars were not read and why, and that those read before show as they were

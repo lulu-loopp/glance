@@ -78,6 +78,26 @@ pub fn lunar(prefs: &crate::ui::prefs::Prefs, lang: crate::ui::text::Lang) -> bo
     shows(prefs, "lunar", lang)
 }
 
+/// The countries whose holidays the calendar shows, as `prefs` have them in `lang`: as chosen, else China's where the
+/// calendar's switch of them was on (in Chinese unless switched off, as it was before the countries were chosen), and
+/// the United States' where this PC's region is there.
+pub fn holidays(prefs: &crate::ui::prefs::Prefs, lang: crate::ui::text::Lang) -> crate::ui::prefs::Holidays {
+    prefs.calendar.holidays.unwrap_or_else(|| crate::ui::prefs::Holidays { china: shows(prefs, "holidays", lang), us: region().as_deref() == Some("US") })
+}
+
+/// This PC's region (Windows' Settings › Time and language › Region), as its two letters (ISO 3166-1), where it has one.
+#[cfg(windows)]
+pub fn region() -> Option<String> {
+    let mut name = [0u16; 16];
+    let length = unsafe { windows::Win32::Globalization::GetUserDefaultGeoName(&mut name) };
+    (length > 1).then(|| String::from_utf16_lossy(&name[..length as usize - 1])).filter(|region| region.len() == 2)
+}
+
+#[cfg(not(windows))]
+pub fn region() -> Option<String> {
+    None
+}
+
 /// How the calendar's months are laid out: whether their days say their lunar days, and the weekday their weeks start
 /// on (0 Monday to 6 Sunday).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -141,5 +161,13 @@ mod tests {
         let default = crate::ui::prefs::Prefs::resolve(&serde_json::Value::Null, &[]).holding(Part::Workbench);
         assert_eq!(grid(&default, Lang::Zh), Grid { lunar: true, week_start: 0 });
         assert_eq!(grid(&default, Lang::En), Grid { lunar: false, week_start: 0 });
+        // China's holidays by default in Chinese (as its switch was), the United States' where this PC's region is
+        // there, and as chosen once chosen.
+        let us = region().as_deref() == Some("US");
+        assert_eq!(holidays(&default, Lang::Zh), crate::ui::prefs::Holidays { china: true, us });
+        assert_eq!(holidays(&default, Lang::En), crate::ui::prefs::Holidays { china: false, us });
+        let mut chosen = default.clone();
+        chosen.calendar.holidays = Some(crate::ui::prefs::Holidays { china: false, us: true });
+        assert_eq!(holidays(&chosen, Lang::Zh), crate::ui::prefs::Holidays { china: false, us: true });
     }
 }

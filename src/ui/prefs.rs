@@ -283,11 +283,23 @@ pub struct MusicPrefs {
     pub ground: MusicGround,
 }
 
-/// The calendar's: whether its weeks start on Sunday (else on Monday), in its lane, its widgets and the picker of a time.
+/// The calendar's: whether its weeks start on Sunday (else on Monday), in its lane, its widgets and the picker of a time,
+/// and the countries whose holidays it shows, where chosen (see `ui::calendar::holidays`).
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CalendarPrefs {
     pub sunday_first: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holidays: Option<Holidays>,
+}
+
+/// The countries whose holidays the calendar shows: China's arrangement (days off and the work days in their place),
+/// the United States' federal holidays.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Holidays {
+    pub china: bool,
+    pub us: bool,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]

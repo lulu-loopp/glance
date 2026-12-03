@@ -4,6 +4,7 @@
 pub mod account;
 pub mod edit;
 pub mod events;
+pub mod federal;
 pub mod google;
 pub mod holidays;
 pub mod ics;
