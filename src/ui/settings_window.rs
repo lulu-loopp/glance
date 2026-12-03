@@ -6593,9 +6593,10 @@ impl Ui {
             .collect()
     }
 
-    /// Whether module `id` has a card to open: items, or choices of its own.
+    /// Whether module `id` has a card to open: items, or choices of its own, or keys to give (an AI provider read by its
+    /// tool's sign-in alone, as Google's through Antigravity, has none: no chevron that opens nothing).
     fn opens(&self, id: &str) -> bool {
-        id == STORAGE || leads_to(id).is_some() || !module_fields(id.trim_start_matches(WORKBENCH)).is_empty() || !self.items_here(id).is_empty() || super::view::ai::provider_of(id).is_some()
+        id == STORAGE || leads_to(id).is_some() || !module_fields(id.trim_start_matches(WORKBENCH)).is_empty() || !self.items_here(id).is_empty() || super::view::ai::provider_of(id).is_some_and(|provider| !provider.fields.is_empty())
     }
 
     /// The key of the AI provider whose lane is module `id`, its field `field`, and where it is taken from.
@@ -11827,6 +11828,18 @@ mod pictures {
             assert_eq!(ui.turned, Turn::FromRight);
             let turn = &ui.motion[PAGE_TURN_KEY];
             assert!(turn.target() == 1.0 && (crate::panel::reduced_motion() || turn.value(Instant::now()) < 1.0));
+        })
+        .unwrap();
+    }
+
+    /// An AI provider's row opens where it has keys to give (Grok's management key), and has no chevron where it has
+    /// none (Google's and Cursor's, read by their tools' sign-ins alone).
+    #[test]
+    fn an_ai_row_opens_only_where_it_has_keys() {
+        let _gfx = pretended();
+        with_ui(|ui| {
+            assert!(ui.opens("ai:grok") && ui.opens("ai:deepseek"));
+            assert!(!ui.opens("ai:google") && !ui.opens("ai:cursor"));
         })
         .unwrap();
     }
