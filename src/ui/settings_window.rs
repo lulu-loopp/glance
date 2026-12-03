@@ -152,6 +152,14 @@ const MUSIC_PREVIEW_PACE: f32 = 7.5;
 /// How far a wheel notch scrolls the choices, and how quickly they follow.
 const WHEEL: f32 = 100.0;
 const SCROLL_EASE: f32 = 0.06;
+/// How a page comes in as it is turned to, as Windows' Settings bring theirs: from a little below, fading in (a page
+/// of the pages' list), from the right (a page opened from a row of another, as the calendar's from the workbench's),
+/// or from the left (back to the page it was opened from); over this long, slowing to a stop.
+const PAGE_TURN: Duration = Duration::from_millis(333);
+const PAGE_RISE: f32 = 28.0;
+const PAGE_SLIDE: f32 = 40.0;
+const PAGE_EASE: Easing = Easing(0.0, 0.0, 0.0, 1.0);
+const PAGE_TURN_KEY: &str = "page:turn";
 /// How the controls move: a thumb sliding to the chosen option, a switch's
 /// knob, rows making way for a dragged one, and the dragged row settling.
 const SLIDE: (Duration, Easing) = (Duration::from_millis(240), Easing(0.16, 1.0, 0.3, 1.0));
@@ -1136,6 +1144,47 @@ fn module_fields(id: &str) -> &'static [Field] {
 /// The page module `id`'s row leads to, where its settings are too many for its card: the calendar's.
 fn leads_to(id: &str) -> Option<Page> {
     (id == "workbench:calendar").then_some(Page::Calendar)
+}
+
+/// The page `page` is opened from (a row of it, or a link on it), where it is not one of the pages' list.
+fn opened_from(page: Page) -> Option<Page> {
+    match page {
+        Page::Calendar => Some(Page::Workbench),
+        Page::Reports => Some(Page::General),
+        _ => None,
+    }
+}
+
+/// How a page came in (see `PAGE_TURN`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Turn {
+    Rise,
+    FromRight,
+    FromLeft,
+}
+
+impl Turn {
+    /// How a page comes in turned to from `from`.
+    fn to(page: Page, from: Page) -> Turn {
+        if opened_from(page) == Some(from) {
+            Turn::FromRight
+        } else if opened_from(from) == Some(page) {
+            Turn::FromLeft
+        } else {
+            Turn::Rise
+        }
+    }
+
+    /// Where the page is drawn, and how much of it shows, `done` of the way in (0 to 1, eased).
+    fn shown(self, done: f32) -> ((f32, f32), f32) {
+        let left = 1.0 - done;
+        let offset = match self {
+            Turn::Rise => (0.0, PAGE_RISE * left),
+            Turn::FromRight => (PAGE_SLIDE * left, 0.0),
+            Turn::FromLeft => (-PAGE_SLIDE * left, 0.0),
+        };
+        (offset, done)
+    }
 }
 
 /// The calendar's module, as its page's switches name it.
@@ -2505,6 +2554,8 @@ struct Ui {
     hovered_now: Option<Target>,
     /// When the pointer last came onto the AI page's row in the pages' list (Qiuqiu greets it, see `waving`).
     waved: Option<Instant>,
+    /// How the page shown came in (see `PAGE_TURN`), its progress in `motion`.
+    turned: Turn,
     /// Where what is drawn follows the pointer itself, not what it is over (what plays, in its preview), as the last
     /// frame was drawn: a move there, or out of there, is drawn.
     follows_pointer: Vec<Rect>,
@@ -2822,6 +2873,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             pressed: None,
             hovered_now: None,
             waved: None,
+            turned: Turn::Rise,
             follows_pointer: Vec::new(),
             screens: crate::screens::all(),
             shown_edge: None,
@@ -4110,6 +4162,15 @@ impl Ui {
         if page != self.page {
             self.put_words_by();
             self.close_adder();
+            // (Comes in as Windows' Settings bring a page, unless Windows is told to show no animations.)
+            self.turned = Turn::to(page, self.page);
+            let mut turn = Transition::settled(0.0);
+            if crate::panel::reduced_motion() {
+                turn.jump(1.0);
+            } else {
+                turn.retarget(1.0, PAGE_TURN, PAGE_EASE, Instant::now());
+            }
+            self.motion.insert(PAGE_TURN_KEY.into(), turn);
             self.page = page;
             AI_PAGE.store(matches!(page, Page::Ai | Page::Layout), Ordering::Relaxed);
             crate::ai::look_now();
@@ -8181,9 +8242,11 @@ impl Ui {
         self.follows_pointer.clear();
         self.paint_nav(frame, &palette, now, height);
         if self.page == Page::Disk {
+            let turning = self.turning_in(frame, now, (NAV, width - NAV), height);
             if let Some(disk) = self.disk.as_mut() {
                 disk.draw(frame, now);
             }
+            Self::turned_in(frame, turning);
             self.paint_played_pointer(frame);
             return None;
         }
@@ -8199,12 +8262,42 @@ impl Ui {
         unsafe { frame.dc.PushAxisAlignedClip(&rect(NAV, 0.0, self.pane(), height), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
         {
             let _timed = crate::perf::Timed::start("settings list", String::new);
+            let turning = self.turning_in(frame, now, (NAV, self.pane()), height);
             self.paint_list(frame, &palette, now, height);
+            Self::turned_in(frame, turning);
         }
         unsafe { frame.dc.PopAxisAlignedClip() };
         self.paint_pairing(frame, &palette, width, height);
         self.paint_played_pointer(frame);
         creep
+    }
+
+    /// The page coming in as it is turned to (see `PAGE_TURN`): what is drawn of it from here moved and faded as far as
+    /// it has come, over `(left, width)` of the window; till `turned_in`. Whether it is still coming in.
+    fn turning_in(&self, frame: &Frame, now: Instant, (left, width): (f32, f32), height: f32) -> Option<Matrix3x2> {
+        let done = self.motion.get(PAGE_TURN_KEY).map_or(1.0, |turn| turn.value(now));
+        if done >= 1.0 {
+            return None;
+        }
+        let ((dx, dy), shows) = self.turned.shown(done);
+        let mut parent = Matrix3x2::default();
+        unsafe {
+            frame.dc.GetTransform(&mut parent);
+            frame.dc.SetTransform(&(Matrix3x2::translation(dx, dy) * parent));
+            let layer = D2D1_LAYER_PARAMETERS1 { contentBounds: rect(left - PAGE_SLIDE, -PAGE_RISE, width + 2.0 * PAGE_SLIDE, height + 2.0 * PAGE_RISE), maskTransform: Matrix3x2::identity(), opacity: shows, ..Default::default() };
+            frame.dc.PushLayer(&layer, None);
+        }
+        Some(parent)
+    }
+
+    /// The page drawn as it came in (see `turning_in`), as the rest is.
+    fn turned_in(frame: &Frame, turning: Option<Matrix3x2>) {
+        if let Some(parent) = turning {
+            unsafe {
+                frame.dc.PopLayer();
+                frame.dc.SetTransform(&parent);
+            }
+        }
     }
 
     /// The pages' list: the window's name, then each page, the one shown lit and marked in the accent. The components'
@@ -10816,6 +10909,45 @@ mod pictures {
 
     /// The disk organizer turned to a drive on no disk of this PC's (one mounted by a program of its own, one on the
     /// network) not read, and one being read, and one not answering as it is: in both languages and both themes.
+    /// The calendar's page coming in from the workbench's, at a quarter, half and three quarters of its time:
+    /// `target/settings/turn-<share>.png`.
+    #[test]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn draws_a_page_coming_in() {
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        crate::pictured(info, Vec::new());
+        let gfx = gfx::held().unwrap();
+        let hwnd = make(gfx.clone(), None, None).unwrap();
+        let _gone = Made(hwnd);
+        let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        let scale = with_ui(|ui| ui.scale).unwrap();
+        with_ui(|ui| ui.turn_to(Page::Workbench));
+        for share in [25u64, 50, 75] {
+            let at = with_ui(|ui| {
+                ui.page = Page::Workbench;
+                ui.turn_to(Page::Calendar);
+                Instant::now() + PAGE_TURN * share as u32 / 100
+            })
+            .unwrap();
+            let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
+            let size = ((cw * scale).round() as u32, (ch * scale).round() as u32);
+            let pixels = gfx
+                .draw_offscreen(size, scale, |frame| {
+                    with_ui(|ui| {
+                        fill(frame, ui.palette.window, 0.0, 0.0, cw, ch, 0.0);
+                        ui.paint(frame, at)
+                    });
+                })
+                .unwrap();
+            crate::studio::save_png(&out.join(format!("turn-{share}.png")), size.0, size.1, &pixels).unwrap();
+        }
+    }
+
     #[test]
     #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
     fn draws_drives_not_read() {
@@ -11673,6 +11805,29 @@ mod pictures {
         if let Err(failed) = outcome {
             std::panic::resume_unwind(failed);
         }
+    }
+
+    /// A page comes in as Windows' Settings bring theirs: one opened from a row of another from the right, back to that
+    /// one from the left, any of the pages' list from a little below; fading in, moving all the way and no further.
+    #[test]
+    fn a_page_comes_in_as_it_is_turned_to() {
+        assert_eq!(Turn::to(Page::Calendar, Page::Workbench), Turn::FromRight);
+        assert_eq!(Turn::to(Page::Workbench, Page::Calendar), Turn::FromLeft);
+        assert_eq!(Turn::to(Page::Reports, Page::General), Turn::FromRight);
+        assert_eq!(Turn::to(Page::Music, Page::Workbench), Turn::Rise);
+        assert_eq!(Turn::to(Page::Music, Page::Calendar), Turn::Rise);
+        assert_eq!(Turn::FromRight.shown(0.0), ((PAGE_SLIDE, 0.0), 0.0));
+        assert_eq!(Turn::FromLeft.shown(0.5), ((-PAGE_SLIDE / 2.0, 0.0), 0.5));
+        assert_eq!(Turn::Rise.shown(1.0), ((0.0, 0.0), 1.0));
+        let _gfx = pretended();
+        with_ui(|ui| {
+            ui.turn_to(Page::Workbench);
+            ui.activate(Target::Expand(CALENDAR.into()));
+            assert_eq!(ui.turned, Turn::FromRight);
+            let turn = &ui.motion[PAGE_TURN_KEY];
+            assert!(turn.target() == 1.0 && (crate::panel::reduced_motion() || turn.value(Instant::now()) < 1.0));
+        })
+        .unwrap();
     }
 
     /// The calendar's row on the workbench's page leads to its page, where its settings are: its calendars each shown or
