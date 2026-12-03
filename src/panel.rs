@@ -587,8 +587,12 @@ impl Controller {
 
     /// Whether `seen`, as `plays_seen` is now: what plays looked at again at once, as it comes on the screen.
     fn set_seen(&self, flag: &AtomicBool, seen: bool) {
-        if !flag.swap(seen, Ordering::Relaxed) && seen {
+        let was = flag.swap(seen, Ordering::Relaxed);
+        if !was && seen {
             crate::playing::look_now();
+        }
+        if was != seen && std::ptr::eq(flag, &self.widgets_seen) {
+            crate::journal::note(if seen { "widgets: one shown (what plays looked at)" } else { "widgets: none shown" });
         }
     }
 
@@ -2326,10 +2330,15 @@ impl Controller {
     }
 
     /// Whether `edge` of the screen at `monitor` opens its panel now, as the pointer comes to it (see `edge_opens`).
+    /// Whether music plays is asked of its player then: what plays is looked at only while something shows it, so
+    /// what was seen last may be long past.
     fn opens_at(&self, monitor: RECT, edge: Edge) -> bool {
-        let config = self.config.lock().unwrap();
-        let part = crate::screens::id_of(monitor).and_then(|id| config.edges.places.part(&id, edge));
-        edge_opens(part, config.music_when_playing, crate::playing::music().is_some_and(|now| now.playing))
+        let (part, when_playing) = {
+            let config = self.config.lock().unwrap();
+            (crate::screens::id_of(monitor).and_then(|id| config.edges.places.part(&id, edge)), config.music_when_playing)
+        };
+        let waits = part == Some(Part::Music) && when_playing;
+        edge_opens(part, when_playing, waits && crate::media::playing_of(crate::playing::Follow::Music).is_some_and(|now| now.playing))
     }
 
     /// `panel` opened by hand (the shortcut, the tray): where the panel is kept moved away from its edge, or at the

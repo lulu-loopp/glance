@@ -464,8 +464,14 @@ pub fn watch(wanted: impl Fn() -> (bool, bool, bool) + Send + 'static, changed: 
         if music {
             let _ = look(Follow::Music);
         }
+        // (Whether it was looked at last time round: said in the journal as that changes.)
+        let mut looked = true;
         loop {
             let (any, music, seen) = wanted();
+            if seen != looked && (any || music) {
+                crate::journal::note(if seen { "what plays: looked at again (something shows it)" } else { "what plays: no longer looked at (nothing on the screen shows it)" });
+            }
+            looked = seen;
             for (follow, on) in [(Follow::Any, any), (Follow::Music, music)] {
                 let heeded = &mut heeding[follow as usize];
                 if !(on && seen) {
