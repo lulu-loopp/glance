@@ -300,9 +300,8 @@ fn stood(by: RECT, about: RECT, side: Side, plate: (i32, i32), gap: i32, work: R
     RECT { left, top, right: left + plate.0, bottom: top + plate.1 }
 }
 
-/// Where a sheet `plate` large (physical px) of another's stands beside `by` on `side`, along `about` in it, as a card
-/// would (see `stood`): `GAP` from it on the screen `about` is on, all of it in that screen's work area.
-pub fn stand(by: RECT, about: RECT, side: Side, plate: (i32, i32)) -> RECT {
+/// The work area of the screen `about` is on, and the gap a card keeps from what it stands by there (`GAP`, in its px).
+pub fn work_and_gap(about: RECT) -> (RECT, i32) {
     let monitor = unsafe { MonitorFromPoint(middle(about), MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let (mut dpi, mut unused) = (96, 96);
@@ -310,8 +309,7 @@ pub fn stand(by: RECT, about: RECT, side: Side, plate: (i32, i32)) -> RECT {
         let _ = GetMonitorInfoW(monitor, &mut info);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused);
     }
-    let gap = (GAP * dpi as f32 / 96.0).round() as i32;
-    stood(by, about, side, plate, gap, info.rcWork, None)
+    (info.rcWork, (GAP * dpi as f32 / 96.0).round() as i32)
 }
 
 /// Whether `a` and `b` lie nearer than `gap` to each other, or over each other.

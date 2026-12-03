@@ -1,50 +1,132 @@
-//! The notification area's hidden icons (the taskbar's own flyout of them, past its chevron) opened from Glance: the
-//! time of day pressed, where it is shown, opens them beside it. The chevron is on the main screen's taskbar alone, and
-//! a taskbar hidden till the pointer rests on its very edge hides it further (as the owner asked on 2026-12-03).
+//! The notification area's hidden icons (the taskbar's own flyout of them, past its chevron) opened from Glance: a button
+//! by the time of day, where it is shown, opens them under it as a menu would drop. The chevron is on the main screen's
+//! taskbar alone, and a taskbar hidden till the pointer rests on its very edge hides it further (as the owner asked on
+//! 2026-12-03). What only shows more opens as the pointer rests on it (see `outputs::Rest`), and closes as it leaves the
+//! button, the flyout and the way between.
 //!
 //! The chevron is pressed as a reader of the screen presses it (UI Automation's Invoke, no pointer moved, no key sent),
-//! and the flyout, once up, moved beside what was pressed. Windows 11 draws the taskbar in XAML: the chevron is the
-//! first of the tray's plain buttons drawn by a glyph (the icons' are pictures). Windows 10's is a window of its own,
-//! a button in the notification area's.
+//! and the flyout, once up, moved under what was pressed. Windows 11 draws the taskbar in XAML: the chevron is the first
+//! of the tray's plain buttons drawn by a glyph (the icons' are pictures). Windows 10's is a window of its own, a button
+//! in the notification area's.
+//!
+//! The flyout takes the front from the window that had it (what was being typed into), and closed, leaves it with the
+//! taskbar (measured on 2026-12-03, Windows 11 26300): closed from here, the front is given back to that window, where
+//! the taskbar still has it (where a program was opened from the flyout meanwhile, it is that program's).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, BSTR};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, TreeScope_Descendants, UIA_ClassNamePropertyId, UIA_InvokePatternId};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, FindWindowW, GetAncestor, GetForegroundWindow, GetWindowRect, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowPos, GA_ROOTOWNER, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+};
 
-use super::hover_card::Side;
+/// While the chevron is being pressed (to open or to close): a press meanwhile does nothing more.
+static BUSY: AtomicBool = AtomicBool::new(false);
 
-/// While the flyout is being opened (a press meanwhile does nothing more).
-static OPENING: AtomicBool = AtomicBool::new(false);
+/// The flyout opened from here, while it is up: its window, and the window that had the front before (as `isize`s).
+static OPENED: Mutex<Option<(isize, isize)>> = Mutex::new(None);
 
 /// How long the flyout is waited for, once its chevron is pressed.
 const WAIT: Duration = Duration::from_millis(1500);
 
-/// The hidden icons opened beside `by` (a panel's or a widget's window on the screen) on `side` of it, along `about`
-/// (the time pressed): on a thread of its own, the taskbar's answers not waited for where the press was taken.
-pub fn open(by: RECT, about: RECT, side: Side) {
-    if OPENING.swap(true, Ordering::AcqRel) {
+/// The hidden icons opened under `button` (its rect on the screen): on a thread of its own, the taskbar's answers not
+/// waited for where it was asked.
+pub fn open(button: RECT) {
+    if up().is_some() || BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
+    let before = unsafe { GetForegroundWindow() }.0 as isize;
     let spawned = std::thread::Builder::new().name("glance: hidden icons".into()).spawn(move || {
-        if let Some(flyout) = pressed() {
-            moved(flyout, by, about, side);
+        if let Some(flyout) = pressed(true) {
+            *OPENED.lock().unwrap() = Some((flyout.0 as isize, before));
+            moved(flyout, button);
         }
-        OPENING.store(false, Ordering::Release);
+        BUSY.store(false, Ordering::Release);
     });
     if spawned.is_err() {
-        OPENING.store(false, Ordering::Release);
+        BUSY.store(false, Ordering::Release);
     }
 }
 
-/// The chevron pressed: the flyout's window, as it is up (none where there is no chevron, the taskbar holding every icon,
-/// or it did not come up).
-fn pressed() -> Option<HWND> {
+/// The flyout opened from here closed, where it is up: the front given back to the window that had it, where the
+/// taskbar has it still.
+pub fn close() {
+    let Some((flyout, before)) = *OPENED.lock().unwrap() else { return };
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("glance: hidden icons".into()).spawn(move || {
+        if shown(HWND(flyout as _)) {
+            let _ = pressed(false);
+        }
+        *OPENED.lock().unwrap() = None;
+        given_back(HWND(before as _));
+        BUSY.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+/// The flyout opened from here, while it is up: where it is on the screen. (Closed otherwise, by a press away from it
+/// or on one of its icons, it is forgotten.)
+pub fn up() -> Option<RECT> {
+    let mut opened = OPENED.lock().unwrap();
+    let (flyout, _) = (*opened)?;
+    let flyout = HWND(flyout as _);
+    let mut rect = RECT::default();
+    if !shown(flyout) || unsafe { GetWindowRect(flyout, &mut rect) }.is_err() {
+        *opened = None;
+        return None;
+    }
+    Some(rect)
+}
+
+/// Whether the pointer at `at` keeps the flyout opened from here up: on it.
+pub fn holds(at: POINT) -> bool {
+    up().is_some_and(|rect| at.x >= rect.left && at.x < rect.right && at.y >= rect.top && at.y < rect.bottom)
+}
+
+fn shown(window: HWND) -> bool {
+    unsafe { IsWindow(Some(window)).as_bool() && IsWindowVisible(window).as_bool() }
+}
+
+/// The front given back to `before`, where the taskbar (its flyout, or the taskbar itself) has it: one taken by a
+/// program opened from the flyout is that program's.
+fn given_back(before: HWND) {
+    let since = Instant::now();
+    // (The taskbar takes it as the flyout goes, a moment after it was asked to.)
+    while since.elapsed() < Duration::from_millis(300) {
+        if taskbars(unsafe { GetForegroundWindow() }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if taskbars(unsafe { GetForegroundWindow() }) && !before.is_invalid() && unsafe { IsWindow(Some(before)) }.as_bool() && !taskbars(before) {
+        let _ = unsafe { SetForegroundWindow(before) };
+    }
+}
+
+/// Whether `window` is the taskbar's or its flyout's.
+fn taskbars(window: HWND) -> bool {
+    if window.is_invalid() {
+        return false;
+    }
+    let root = unsafe { GetAncestor(window, GA_ROOTOWNER) };
+    [w!("Shell_TrayWnd"), w!("TopLevelWindowForOverflowXamlIsland"), w!("NotifyIconOverflowWindow")]
+        .into_iter()
+        .any(|class| unsafe { FindWindowW(class, None) }.is_ok_and(|found| found == window || found == root))
+}
+
+/// The chevron pressed: where `wanted` (to open), the flyout's window as it is up (none where there is no chevron, the
+/// taskbar holding every icon, or it did not come up).
+fn pressed(wanted: bool) -> Option<HWND> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -60,6 +142,9 @@ fn pressed() -> Option<HWND> {
         };
         let invoke: IUIAutomationInvokePattern = chevron.GetCurrentPatternAs(UIA_InvokePatternId).ok()?;
         invoke.Invoke().ok()?;
+        if !wanted {
+            return None;
+        }
         let since = Instant::now();
         while since.elapsed() < WAIT {
             if let Ok(window) = FindWindowW(flyout, None) {
@@ -101,14 +186,24 @@ fn glyph(name: &str) -> bool {
     matches!((chars.next(), chars.next()), (Some(c), None) if ('\u{E000}'..='\u{F8FF}').contains(&c))
 }
 
-/// The flyout `flyout`, up, moved beside `by` on `side`, along `about` (see `hover_card::stand`).
-fn moved(flyout: HWND, by: RECT, about: RECT, side: Side) {
+/// The flyout `flyout`, up, moved under `button` (see `dropped`).
+fn moved(flyout: HWND, button: RECT) {
     let mut now = RECT::default();
     if unsafe { GetWindowRect(flyout, &mut now) }.is_err() {
         return;
     }
-    let to = super::hover_card::stand(by, about, side, (now.right - now.left, now.bottom - now.top));
+    let (work, gap) = super::hover_card::work_and_gap(button);
+    let to = dropped(button, (now.right - now.left, now.bottom - now.top), gap, work);
     let _ = unsafe { SetWindowPos(flyout, None, to.left, to.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+/// Where a flyout `plate` large drops from `button`, as a menu does: `gap` under it, its right edge at the button's;
+/// over it where there is no room under it, and kept in `work` (the screen's work area) along it.
+fn dropped(button: RECT, plate: (i32, i32), gap: i32, work: RECT) -> RECT {
+    let left = (button.right - plate.0).min(work.right - plate.0).max(work.left);
+    let under = button.bottom + gap;
+    let top = if under + plate.1 <= work.bottom { under } else { (button.top - gap - plate.1).max(work.top) };
+    RECT { left, top, right: left + plate.0, bottom: top + plate.1 }
 }
 
 #[cfg(test)]
@@ -123,5 +218,18 @@ mod tests {
         assert!(!glyph("中"));
         assert!(!glyph("\u{E971}\u{E971}"));
         assert!(!glyph("显示隐藏的图标"));
+    }
+
+    /// The flyout drops under the button, right edges together; over it where there is no room under it; never off
+    /// the work area along it.
+    #[test]
+    fn the_flyout_drops_from_the_button_as_a_menu() {
+        let work = RECT { left: 0, top: 0, right: 1000, bottom: 800 };
+        let button = RECT { left: 600, top: 100, right: 630, bottom: 130 };
+        assert_eq!(dropped(button, (300, 200), 8, work), RECT { left: 330, top: 138, right: 630, bottom: 338 });
+        let low = RECT { left: 600, top: 700, right: 630, bottom: 730 };
+        assert_eq!(dropped(low, (300, 200), 8, work), RECT { left: 330, top: 492, right: 630, bottom: 692 });
+        let near_left = RECT { left: 10, top: 100, right: 40, bottom: 130 };
+        assert_eq!(dropped(near_left, (300, 200), 8, work).left, 0);
     }
 }

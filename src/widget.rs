@@ -878,6 +878,9 @@ struct Widget {
     grid: crate::ui::calendar::Grid,
     /// The pointer on the output's name, resting there and leaving (see `outputs::Rest`).
     sound_rest: crate::ui::outputs::Rest,
+    /// The pointer on the button by this PC's time, resting there and leaving: the hidden icons opened and closed so
+    /// (see `hidden_icons`).
+    tray_rest: crate::ui::outputs::Rest,
     /// Its sliders' knobs' dots, easing (see `thumb::Dots`).
     thumbs: crate::ui::thumb::Dots<view::Hit>,
     /// Letting clicks through: since when the pointer has been over it, and
@@ -3271,8 +3274,13 @@ impl Widgets {
                     let rest = widget.in_place.as_ref().and_then(|in_place| in_place.due(now)).map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (Often while the sound's page is up from it, or the pointer rests on the output's name: opened and
                     // closed as soon as it is due, see `outputs::Rest`.)
-                    let rest = if crate::ui::beside::sound_up_for(widget.window.hwnd) || widget.hit_hover == Some(view::Hit::Outputs) { rest.min(HOVERED_FRAME) } else { rest };
+                    // (So with the hidden icons up from here, or the pointer on the button by the time.)
+                    let looked = crate::ui::beside::sound_up_for(widget.window.hwnd)
+                        || matches!(widget.hit_hover, Some(view::Hit::Outputs | view::Hit::Time))
+                        || crate::ui::hidden_icons::up().is_some();
+                    let rest = if looked { rest.min(HOVERED_FRAME) } else { rest };
                     let rest = widget.sound_rest.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
+                    let rest = widget.tray_rest.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (And the card of what the pointer rests on, due: see `follow_card`.)
                     let rest = widget.resting.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (And the preview's shortcut due to be said, or coming in.)
@@ -3846,6 +3854,13 @@ impl Widget {
         }
     }
 
+    /// The hidden icons opened under the button by this PC's time.
+    fn open_tray(&self) {
+        if let Some(&(button, _)) = self.hits_on_screen().iter().find(|(_, hit)| *hit == view::Hit::Time) {
+            crate::ui::hidden_icons::open(button);
+        }
+    }
+
     /// The sound's page opened beside it on the side with more room, its first line level with the output's name.
     fn open_sound(&self) {
         let Some(row) = self.hits.iter().find(|hit| hit.4 == view::Hit::Outputs) else { return };
@@ -3934,6 +3949,7 @@ impl Widget {
             grid: Default::default(),
             resting: Default::default(),
             sound_rest: Default::default(),
+            tray_rest: Default::default(),
             thumbs: crate::ui::thumb::Dots::new(),
             lingered: None,
             shadowed: false,
@@ -4995,11 +5011,14 @@ impl Widget {
                                     self.write_note(number, true);
                                 }
                                 Some(view::Hit::Search) => crate::ui::find::toggle(),
-                                // The hidden icons beside the widget, along the time pressed, toward the more room.
+                                // The hidden icons under the button by the time (opened as the pointer rests there
+                                // too); up, closed.
                                 Some(view::Hit::Time) => {
-                                    if let Some(&(about, _)) = self.hits_on_screen().iter().find(|(_, hit)| *hit == view::Hit::Time) {
-                                        let by = self.rect();
-                                        crate::ui::hidden_icons::open(by, about, side_of(view::Hit::Time, by, self.contact.monitor));
+                                    self.tray_rest.pressed();
+                                    if crate::ui::hidden_icons::up().is_some() {
+                                        crate::ui::hidden_icons::close();
+                                    } else {
+                                        self.open_tray();
                                     }
                                 }
                                 // The sound's page: beside it on the side with more room, its first line level with the
@@ -5677,9 +5696,16 @@ impl Widget {
             crate::ui::outputs::Act::Close => crate::ui::beside::close(),
             crate::ui::outputs::Act::Wait(_) | crate::ui::outputs::Act::Nothing => {}
         }
+        // So are the hidden icons, as the pointer rests on the button by the time and leaves it.
+        let tray_holds = cursor.is_some_and(crate::ui::hidden_icons::holds);
+        match self.tray_rest.follow(hovered && self.hit_hover == Some(view::Hit::Time), tray_holds, crate::ui::hidden_icons::up().is_some(), now) {
+            crate::ui::outputs::Act::Open => self.open_tray(),
+            crate::ui::outputs::Act::Close => crate::ui::hidden_icons::close(),
+            crate::ui::outputs::Act::Wait(_) | crate::ui::outputs::Act::Nothing => {}
+        }
         // (Not while it is on the card beside the AI component's dock, or on its way there: see `hover_card::holds`. Nor
-        // on the sound's page beside it, or on its way there.)
-        let carded = (self.carding && cursor.is_some_and(crate::ui::hover_card::holds)) || sound_holds;
+        // on the sound's page beside it, or on its way there, nor on the hidden icons.)
+        let carded = (self.carding && cursor.is_some_and(crate::ui::hover_card::holds)) || sound_holds || tray_holds;
         if !hovered && !carded && self.hit_hover.take().is_some() {
             self.next_frame = now;
         }

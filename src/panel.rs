@@ -3024,6 +3024,9 @@ struct Panel<'a> {
     /// The pointer on the output's name, resting there and leaving: the sound's page opened and closed so (see
     /// `outputs::Rest`).
     sound_rest: crate::ui::outputs::Rest,
+    /// The pointer on the button by this PC's time, resting there and leaving: the hidden icons opened and closed so
+    /// (see `hidden_icons`).
+    tray_rest: crate::ui::outputs::Rest,
     /// Pinned open: the pointer leaving, or a press elsewhere, does not
     /// close it; unpinning, the shortcut or the tray's settings do.
     pinned: bool,
@@ -3218,6 +3221,7 @@ impl<'a> Panel<'a> {
             carding: false,
             resting: Default::default(),
             sound_rest: Default::default(),
+            tray_rest: Default::default(),
             pinned: false,
             full_asked: None,
             game: None,
@@ -3779,7 +3783,9 @@ impl<'a> Panel<'a> {
         // (Where it is in the window, physical px.)
         let client = POINT { x: cursor.x - placement.window.left, y: cursor.y - placement.window.top };
         // (The card beside the AI component's dock, and the way to it from its ring, are the panel's while it is up.)
-        let carded = (self.carding && crate::ui::hover_card::holds(cursor)) || (crate::ui::beside::sound_up_for(self.window.hwnd) && crate::ui::beside::sound_holds(cursor));
+        let carded = (self.carding && crate::ui::hover_card::holds(cursor))
+            || (crate::ui::beside::sound_up_for(self.window.hwnd) && crate::ui::beside::sound_holds(cursor))
+            || crate::ui::hidden_icons::holds(cursor);
         let in_reach = contains(&placement.reach, cursor) || carded;
         let close_delay = self.controller.config.lock().unwrap().close_delay;
         // Down now, or pressed (and perhaps let go) since it last looked; and of those presses, any not on it nor its
@@ -3809,6 +3815,7 @@ impl<'a> Panel<'a> {
             self.hover_at(client);
         }
         self.follow_sound(cursor, client, on_panel, now);
+        self.follow_tray(cursor, client, on_panel, now);
         // Around the panel the window is only shadow; clicks there belong
         // to whatever is underneath.
         self.window.set_click_through(!on_panel);
@@ -4091,6 +4098,26 @@ impl<'a> Panel<'a> {
             crate::ui::outputs::Act::Close => crate::ui::beside::close(),
             crate::ui::outputs::Act::Wait(due) => self.next_frame = self.next_frame.min(due),
             crate::ui::outputs::Act::Nothing => {}
+        }
+    }
+
+    /// The pointer at `cursor` (on the screen; at `client` in its window, `on_panel` or not) as it rests on the button by
+    /// this PC's time and leaves: the hidden icons opened under it or closed so (see `outputs::Rest`).
+    fn follow_tray(&mut self, cursor: POINT, client: POINT, on_panel: bool, now: Instant) {
+        let up = crate::ui::hidden_icons::up().is_some();
+        let on_button = on_panel && self.hit_at(client) == Some(Hit::Time);
+        match self.tray_rest.follow(on_button, crate::ui::hidden_icons::holds(cursor), up, now) {
+            crate::ui::outputs::Act::Open => self.open_tray(),
+            crate::ui::outputs::Act::Close => crate::ui::hidden_icons::close(),
+            crate::ui::outputs::Act::Wait(due) => self.next_frame = self.next_frame.min(due),
+            crate::ui::outputs::Act::Nothing => {}
+        }
+    }
+
+    /// The hidden icons opened under the button by this PC's time.
+    fn open_tray(&self) {
+        if let Some(button) = self.on_screen(Hit::Time) {
+            crate::ui::hidden_icons::open(button);
         }
     }
 
@@ -5287,6 +5314,10 @@ impl<'a> Panel<'a> {
         if let Some(due) = self.sound_rest.due() {
             self.next_frame = self.next_frame.min(due);
         }
+        // (So are the hidden icons, by the button by the time.)
+        if let Some(due) = self.tray_rest.due() {
+            self.next_frame = self.next_frame.min(due);
+        }
         // The card of what the pointer rests on, due; or due sooner; or gliding to its place (see `hover_card::gliding`).
         if self.resting.due().is_some() || (self.carding && crate::ui::hover_card::gliding()) {
             self.follow_card();
@@ -5807,16 +5838,13 @@ impl<'a> Panel<'a> {
             }
             Some(Hit::NewNote) => self.open_beside(crate::ui::beside::Page::Note(None)),
             Some(Hit::Search) => crate::ui::find::toggle(),
-            // The hidden icons beside the panel, along the time pressed, as a card of it would be.
+            // The hidden icons under the button by the time (opened as the pointer rests there too); up, closed.
             Some(Hit::Time) => {
-                if let (Some(about), Some(placement)) = (self.on_screen(Hit::Time), self.placement.as_ref()) {
-                    use crate::ui::hover_card::Side;
-                    let side = match self.edge {
-                        Edge::Left => Side::Right,
-                        Edge::Right => Side::Left,
-                        Edge::Top => Side::Below,
-                    };
-                    crate::ui::hidden_icons::open(placement.panel, about, side);
+                self.tray_rest.pressed();
+                if crate::ui::hidden_icons::up().is_some() {
+                    crate::ui::hidden_icons::close();
+                } else {
+                    self.open_tray();
                 }
             }
             Some(Hit::Note(number)) => {
