@@ -449,18 +449,19 @@ pub fn writing(owner: HWND) -> bool {
 }
 
 /// Whether the window `owner` is to stay as it is for the to-dos: its field written in and holding what is not kept yet
-/// (words, a time set, or words the input method is putting together), or the picker opened from it up. A field taking
+/// (words, a time set, or words the input method is putting together), the calendar's form up in it (an event or a
+/// to-do being added, written in yet or not, taking the keys or not: put away by Esc, the plus, another day, or added),
+/// or the picker opened from it up. A field taking
 /// the keys with nothing in it holds nothing: once Enter has added what was written, the panel goes as the pointer
 /// leaves it, as it would have before the field was pressed (going, it gives the keys back: see `went`).
 pub fn holds(owner: HWND) -> bool {
     super::pick::up_for(owner) || WRITING.with_borrow(|writing| writing.as_ref().is_some_and(|writing| writing.owner == owner.0 as isize && unkept(writing)))
 }
 
-/// Whether the field takes the keys and holds what would be lost if it went now (an item written in where it shows
-/// among that).
+/// Whether what is written in holds what would be lost if it went now: the calendar's form up, or the field taking the
+/// keys with something in it (an item written in where it shows among that).
 fn unkept(writing: &Writing) -> bool {
-    let form = writing.on_form() && writing.adding.as_ref().is_some_and(|adding| !adding.typing.text.is_empty());
-    writing.taking && (!writing.typing.text.is_empty() || writing.due.is_some() || writing.composing || writing.edit.is_some() || form)
+    writing.adding.is_some() || (writing.taking && (!writing.typing.text.is_empty() || writing.due.is_some() || writing.composing || writing.edit.is_some()))
 }
 
 /// The input method begins (`true`) or ends putting words together for the field.
@@ -773,7 +774,7 @@ mod tests {
 
     /// The calendar's form takes what is typed while it is written in, the field's words kept meanwhile and the field's
     /// own again as it is pressed (the form's kept then). Its own segments and chips keep the keys, the field's do not.
-    /// Its caret is where the input method's words go. It holds the panel only with words in it. Esc puts it away (but
+    /// Its caret is where the input method's words go. It holds the panel while it is up. Esc puts it away (but
     /// only an item written in where it shows, where one is). Its window going puts it away only where it is empty.
     #[test]
     fn a_window_hidden_puts_its_empty_form_away_and_keeps_one_written_in() {
@@ -783,6 +784,10 @@ mod tests {
         let _ = write_in(owner);
         open_form(day, 0, Some("local".into()));
         aim(Into::Form);
+        assert!(holds(owner), "up, nothing written in it yet: an event being added");
+        stop(owner);
+        assert!(holds(owner), "its keys given back (a press elsewhere on the panel): still being added");
+        assert!(!holds(HWND(0x8383 as *mut _)), "another window's");
         put_away_empty_form(HWND(0x8383 as *mut _));
         assert!(form_up(), "another window's going leaves it");
         put_away_empty_form(owner);
