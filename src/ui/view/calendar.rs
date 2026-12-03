@@ -1018,6 +1018,7 @@ pub struct DayCard {
 /// from day to day, never gone onto), and its head with the room under it.
 const DAY_CARD_ROWS: usize = 8;
 pub(crate) const DAY_ITEM: f32 = 26.0;
+const DAY_CARD_HEAD: f32 = 22.0;
 const DAY_HEAD_ROOM: f32 = 28.0;
 
 /// The card of the day of `number` (see `Day::number`), the pointer resting on its cell: its events and the to-dos due
@@ -1058,8 +1059,10 @@ impl DayCard {
         self.rows.len().saturating_sub(DAY_CARD_ROWS) as f32 * DAY_ITEM
     }
 
+    /// Its head, and its rows with the room over them where it has any (a holiday that holds nothing: its head alone,
+    /// with no more room under it than over it).
     pub fn height(&self) -> f32 {
-        DAY_HEAD_ROOM + self.rows.len().min(DAY_CARD_ROWS) as f32 * DAY_ITEM
+        if self.rows.is_empty() { DAY_CARD_HEAD } else { DAY_HEAD_ROOM + self.rows.len().min(DAY_CARD_ROWS) as f32 * DAY_ITEM }
     }
 
     /// Its head: the day, bold, what is noted of it after; under it its rows, a line each (when it starts, its colour's
@@ -1068,10 +1071,10 @@ impl DayCard {
         let theme = scene.theme;
         let small = theme.small;
         let bold = Font { weight: 600.0, ..theme.body };
-        let head = frame.line_in(bold, y, 22.0);
+        let head = frame.line_in(bold, y, DAY_CARD_HEAD);
         frame.text(&self.title, bold, theme.text, left, head, width, Align::Start);
         let after = left + frame.measure(&self.title, bold) + 8.0;
-        frame.text(&fitted(frame, &self.said, small, (left + width - after).max(0.0)), small, theme.text2, after, frame.line_in(small, y, 22.0), (left + width - after).max(0.0) + 1.0, Align::Start);
+        frame.text(&fitted(frame, &self.said, small, (left + width - after).max(0.0)), small, theme.text2, after, frame.line_in(small, y, DAY_CARD_HEAD), (left + width - after).max(0.0) + 1.0, Align::Start);
         let top = y + DAY_HEAD_ROOM;
         let room = self.rows.len().min(DAY_CARD_ROWS) as f32 * DAY_ITEM;
         let most = self.most();
@@ -1705,6 +1708,15 @@ mod tests {
         back();
         assert!(turning(Instant::now()).is_none());
         assert!(turning(Instant::now() + MONTH_TURN).is_none());
+    }
+
+    /// A day's card of a holiday that holds nothing is its head alone, as much room under its words as over them; one
+    /// that holds something has its rows under the head, the room between.
+    #[test]
+    fn a_holiday_s_card_with_nothing_in_it_is_its_head_alone() {
+        let empty = DayCard { title: "1月2日 周六".into(), said: "元旦".into(), rows: Vec::new() };
+        assert_eq!(empty.height(), DAY_CARD_HEAD);
+        assert_eq!(empty.most(), 0.0);
     }
 
     /// Another day of the month shown chosen: its box glides from the one chosen before, and the day's list comes in
