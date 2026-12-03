@@ -544,10 +544,12 @@ pub enum List {
     /// The AI component's sources, in a widget too small for all of them, turned through a source a page (see
     /// `ai::paint_strip`).
     AiSources,
+    /// The events of the calendar's day chosen, under its month.
+    Events,
 }
 
 /// How many lists there are.
-const LISTS: usize = List::AiSources as usize + 1;
+const LISTS: usize = List::Events as usize + 1;
 
 /// Which of its pages the station's lane shows: what is on it, what was copied lately, or the files come lately, each
 /// those its filter takes.
@@ -799,6 +801,7 @@ pub fn lists_show(tab: Tab) -> [u32; LISTS] {
     shows[List::Recent as usize] = if let Tab::Recent(filter) = tab { filter.number() + 1 } else { 0 };
     shows[List::Choices as usize] = tab.number() as u32;
     shows[List::Notes as usize] = crate::notes::view() as u32;
+    shows[List::Events as usize] = calendar::shown().1.number() as u32;
     shows
 }
 
@@ -15345,7 +15348,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["processes".to_string(), "station".to_string()]));
         let seen = Seen::of(history);
         let mut scrolls = Scrolls::default();
-        for list in [List::Processes, List::Shelf, List::Copies, List::Recent, List::Apps] {
+        for list in [List::Processes, List::Shelf, List::Copies, List::Recent, List::Apps, List::Events] {
             scrolls.set(list, scroll);
         }
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
@@ -15372,6 +15375,11 @@ seven".into()));
         let mut hits = Vec::new();
         paint_apps(&Nothing, &scene, room, &apps, apps_tall(APP_ROWS, true), true, false, &mut hits);
         lists.push(("quick launch".to_string(), List::Apps, hits));
+        // The calendar's day chosen, with more events than its list has room for.
+        let lane = calendar::lane_of_rows(12);
+        let mut hits = Vec::new();
+        calendar::paint(&Nothing, &scene, room, &lane, calendar::height(&lane), &mut hits);
+        lists.push(("the calendar's day".to_string(), List::Events, hits));
         lists
     }
 
@@ -15403,7 +15411,7 @@ seven".into()));
     fn the_wheel_scrolls_a_list_over_it_and_over_its_bar() {
         for (what, list, hits) in lists_with_bars(0.0) {
             let ((x, y, w, h), _) = room_of(&hits, list);
-            let thing = hits.iter().find(|hit| matches!(hit.4, Hit::Shelf(_) | Hit::Copied(_) | Hit::Recent(_) | Hit::App(_))).map(|hit| (hit.0 + 2.0, hit.1 + 2.0));
+            let thing = hits.iter().find(|hit| matches!(hit.4, Hit::Shelf(_) | Hit::Copied(_) | Hit::Recent(_) | Hit::App(_) | Hit::Calendar(calendar::CalendarHit::Todo(..)))).map(|hit| (hit.0 + 2.0, hit.1 + 2.0));
             for (at, point) in [("its room", Some((x + w / 2.0, y + h / 2.0))), ("a thing on it", thing), ("its bar", Some((x + w + 7.0, y + h / 2.0))), ("its bar's edge", Some((x + w + 1.0, y + 1.0)))] {
                 let Some(point) = point else { continue };
                 let under: Vec<Hit> = under(&hits, point).map(|hit| hit.4).collect();

@@ -1009,14 +1009,12 @@ fn widest_title(frame: &dyn Canvas, font: Font, lang: Lang) -> f32 {
 /// the mark of a calendar not read, and the plus.
 pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), title: &str, lane: Option<&CalendarLane>, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
-    let title_width = frame.measure(title, theme.title);
     let row = y + (HEAD - theme.title.size) / 2.0 - 1.0;
     frame.text(title, theme.title, theme.text, left, row, width, Align::Start);
     let button = y + (HEAD - MEDIA_ROW) / 2.0;
-    let mut x = left + title_width + 8.0;
     if lane.is_some_and(|lane| lane.full) {
         // (Where they are whatever month shows: after the widest of its titles.)
-        x = left + widest_title(frame, theme.title, scene.lang) + 8.0;
+        let mut x = left + widest_title(frame, theme.title, scene.lang) + 8.0;
         pressed(frame, scene, hits, Hit::Calendar(CalendarHit::Before), Icon::ChevronLeft, x, button, false);
         x += MEDIA_ROW;
         pressed(frame, scene, hits, Hit::Calendar(CalendarHit::After), Icon::ChevronRight, x, button, false);
@@ -1090,26 +1088,35 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
     }
     let room = (tall - (top - y)).max(0.0);
     // (The last row's room the line that puts back the event just taken away, while it shows.)
-    let fit = ((room / ROW).floor() as usize).saturating_sub(usize::from(lane.undo.is_some()));
+    let list = if lane.undo.is_some() { ((room / ROW).floor() - 1.0).max(1.0) * ROW } else { room };
     frame.clip(left - 4.0, top, width + 8.0, room);
     if lane.rows.is_empty() {
         frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), width, Align::Start);
     }
-    let more = lane.rows.len().saturating_sub(fit);
-    let shown = if more > 0 { fit.saturating_sub(1) } else { lane.rows.len() };
-    for (at, row) in lane.rows.iter().take(shown).enumerate() {
-        paint_row(frame, scene, (left, top + at as f32 * ROW, width), row, hits);
-    }
-    if more > 0 {
-        let n = lane.rows.len() - shown;
-        let says = if scene.lang == Lang::Zh { format!("还有 {n} 项") } else { format!("{n} more") };
-        frame.text(&says, small, theme.text3, left + TIME + BAR + BAR_GAP, frame.line_in(small, top + shown as f32 * ROW, ROW), width, Align::Start);
-    }
-    if let Some(title) = &lane.undo {
-        let at = top + fit.max(1) as f32 * ROW;
-        paint_undo(frame, scene, (left, at.min(y + tall - ROW), width), title, hits);
+    // The rows, scrolled where they are more than their room holds (each taking presses only where it shows).
+    let most = (lane.rows.len() as f32 * ROW - list).max(0.0);
+    let scroll = scene.scrolls.at(List::Events).clamp(0.0, most);
+    let seen = (left - 4.0, top, width + 8.0, list);
+    frame.clip(seen.0, seen.1, seen.2, seen.3);
+    for (at, row) in lane.rows.iter().enumerate() {
+        let row_top = top + at as f32 * ROW - scroll;
+        if row_top + ROW <= top || row_top >= top + list {
+            continue;
+        }
+        let mut own = Vec::new();
+        paint_row(frame, scene, (left, row_top, width), row, &mut own);
+        hits.extend(own.into_iter().filter_map(|hit| shown_in(hit, seen)));
     }
     frame.unclip();
+    // (After its rows: a press finds a row before the list they are on.)
+    if most > 0.0 {
+        hits.push((left, top, width, list, Hit::List(List::Events, most.to_bits())));
+    }
+    if let Some(title) = &lane.undo {
+        paint_undo(frame, scene, (left, (top + list).min(y + tall - ROW), width), title, hits);
+    }
+    frame.unclip();
+    scroll_bar(frame, theme, List::Events, (left, top, width, list), scroll, most, hits);
 }
 
 /// The month's weekdays and cells from `top` down, `width` across: where they end.
@@ -1402,6 +1409,30 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
         frame.text(&fitted(frame, says, tiny, room - 16.0), tiny, theme.text2.alpha(fade), words + 16.0, frame.line_top(tiny, under_middle), room - 16.0, Align::Start);
     }
     hits.push((left, y, width, ROW, row_hit));
+}
+
+/// The whole lane with `rows` to-dos on the day chosen, as a test lays it out.
+#[cfg(test)]
+pub(crate) fn lane_of_rows(rows: u32) -> CalendarLane {
+    let prefs = Prefs::resolve(&serde_json::Value::Null, &[]).holding(crate::settings::Part::Workbench);
+    let Some(Block::Calendar(mut lane)) = calendar_lane(true, &prefs, Lang::En).pop() else { panic!("no calendar") };
+    lane.rows = (0..rows)
+        .map(|n| EventRow {
+            of: RowOf::Todo { n, key: n.into(), done: false },
+            key: n.into(),
+            time: (String::new(), String::new()),
+            title: format!("{n}"),
+            under: None,
+            colour: 0,
+            past: false,
+            meeting: None,
+            join: false,
+            told: None,
+            span: (0, 0),
+            whole: false,
+        })
+        .collect();
+    *lane
 }
 
 #[cfg(test)]
