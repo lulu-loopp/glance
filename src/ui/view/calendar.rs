@@ -1308,7 +1308,8 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f
         let first = x + column / 2.0 - (cell.dots.len().saturating_sub(1)) as f32 * gap / 2.0;
         for (at, colour) in cell.dots.iter().enumerate() {
             let ink = if *colour == 0 { theme.text2 } else { Color::hex(*colour, 1.0) };
-            frame.fill_circle(ink.alpha(fade), Point { x: first + at as f32 * gap, y: cy + cell_tall - 6.0 }, 1.8);
+            // (Inside the box of the day chosen or lit, clear of its edge.)
+            frame.fill_circle(ink.alpha(fade), Point { x: first + at as f32 * gap, y: cy + cell_tall - CELL_INSET - 6.0 }, 1.8);
         }
         hits.push((at, cy, column, cell_tall, hit));
     }

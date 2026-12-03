@@ -289,6 +289,12 @@ fn told(scene: &Scene, hit: Hit) -> Option<view::Lane> {
     }
 }
 
+/// What the card of `hit` at `about` shows beside: a day's beside its cell, over the rest of the month (the pointer
+/// goes onto it to scroll it, and would not reach it beside the panel across the other days), any other's `by`.
+fn by_of(hit: Hit, by: RECT, about: RECT) -> RECT {
+    if matches!(hit, Hit::Calendar(view::calendar::CalendarHit::Day(_))) { about } else { by }
+}
+
 /// Whether the pointer may go from `hit` onto its card (a dock's: see `holds`; a day's, to scroll its events).
 fn reached(hit: Hit) -> bool {
     matches!(hit, Hit::AiSlot(_) | Hit::Calendar(view::calendar::CalendarHit::Day(_)))
@@ -417,7 +423,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
     let px = |dips: f32| (dips * scale).round() as i32;
     let (plate_w, plate_h, gap) = (px(plate.0), px(plate.1), px(GAP));
     // Beside it; along it, its middle by the spot's, all of it in the work area.
-    let sheet = stood(by, about, side, (plate_w, plate_h), gap, work, clear);
+    let sheet = stood(by_of(of.hit, by, about), about, side, (plate_w, plate_h), gap, work, clear);
     let (left, top) = (sheet.left, sheet.top);
     let holds = reached(of.hit).then(|| held_by(about, sheet));
     // (On the device for the screen it shows on: see `gfx::on_screen`.)
@@ -449,7 +455,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
                 if card.reach.is_none_or(|reach| !within_area(sheet, reach)) {
                     let sheets = spots.iter().filter(|(spot, _)| reached(*spot) == reached(of.hit)).filter_map(|&(spot, about)| {
                         let (plate, _) = sheet_of(of.theme, laid(&told(&scene, spot)?).lanes()[0]);
-                        Some(stood(by, about, side, (px(plate.0), px(plate.1)), gap, work, clear))
+                        Some(stood(by_of(spot, by, about), about, side, (px(plate.0), px(plate.1)), gap, work, clear))
                     });
                     card.reach = reach(sheets.chain([sheet]));
                 }
@@ -806,6 +812,15 @@ mod tests {
         assert!(wheel(60));
         assert_eq!(SCROLLED.get().1, 0.5 * view::calendar::DAY_ITEM);
         SCROLLED.set((None, 0.0, 0.0));
+        // Beside the day's cell, its middle by the cell's, over the rest of the month, not beside the panel: an event's
+        // card beside the panel.
+        let (work, gap, plate) = (RECT { left: 0, top: 0, right: 2560, bottom: 1400 }, 16, (500, 400));
+        let (panel, cell) = (RECT { left: 0, top: 100, right: 700, bottom: 1300 }, RECT { left: 100, top: 500, right: 180, bottom: 590 });
+        let day = Hit::Calendar(Day(1));
+        let sheet = stood(by_of(day, panel, cell), cell, Side::Right, plate, gap, work, None);
+        assert_eq!((sheet.left, (sheet.top + sheet.bottom) / 2), (cell.right + gap, 545));
+        let event = Hit::Calendar(view::calendar::CalendarHit::Event(1));
+        assert_eq!(stood(by_of(event, panel, cell), cell, Side::Right, plate, gap, work, None).left, panel.right + gap);
     }
 
     /// A card that would lie over the dock's buttons outside it slides along the dock past them, as near the dock as
