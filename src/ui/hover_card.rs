@@ -107,21 +107,54 @@ thread_local! {
     static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     /// What the card shows of, how far its list is scrolled (DIPs) and how far that goes: back at its top for another.
     static SCROLLED: Cell<(Option<Hit>, f32, f32)> = const { Cell::new((None, 0.0, 0.0)) };
+    /// Where its sheet's top was last put on the screen (px), while it shows; and, moving to another spot's, since when
+    /// it glides from where it was to where that one's is (see `GLIDE`).
+    static PLACED: Cell<Option<i32>> = const { Cell::new(None) };
+    static GLIDING: Cell<Option<(Instant, i32, i32)>> = const { Cell::new(None) };
 }
 
-/// Whether `hwnd` is the card's window.
-pub fn owns(hwnd: HWND) -> bool {
-    CARD.with(|kept| kept.borrow().as_ref().is_some_and(|card| card.window.hwnd == hwnd))
+/// How long it glides from one spot's place to another's, shown of one and then of the other.
+const GLIDE: Duration = Duration::from_millis(140);
+
+/// Whether it is gliding to another spot's place now (what it is beside shows it again every frame till it is there).
+pub fn gliding() -> bool {
+    GLIDING.get().is_some_and(|(since, _, _)| since.elapsed() < GLIDE)
 }
 
-/// The window the card shows beside.
-pub fn owner() -> HWND {
-    OWNER.get()
+/// The top its sheet is put at now, its place's `to` (px), shown before of `before` and now of `hit` (motion not
+/// reduced): gliding there from where it was put, shown of another; there at once, first shown, or shown of the same.
+fn glided(before: Option<Hit>, hit: Hit, to: i32, now: Instant) -> i32 {
+    let placed = PLACED.get();
+    match (before, placed) {
+        (Some(before), Some(from)) if before != hit && from != to && !crate::panel::reduced_motion() => GLIDING.set(Some((now, from, to))),
+        _ => {}
+    }
+    let at = match GLIDING.get() {
+        Some((since, from, end)) if end == to && now.saturating_duration_since(since) < GLIDE => {
+            let t = now.saturating_duration_since(since).as_secs_f32() / GLIDE.as_secs_f32();
+            let eased = 1.0 - (1.0 - t).powi(3);
+            from + ((to - from) as f32 * eased).round() as i32
+        }
+        _ => {
+            GLIDING.set(None);
+            to
+        }
+    };
+    PLACED.set(Some(at));
+    at
 }
 
-/// The wheel turned `delta` over the card (a notch is 120, toward the reader below 0): its list scrolled,
-/// `panel::WHEEL_ROWS` rows a notch, within its ends. Whether it moved (to be shown again, by what it is beside).
-pub fn wheel(delta: i16) -> bool {
+/// The wheel turned `delta` (`across` or not) over `under` (what is under the pointer, the topmost first): where that is
+/// a day whose card shows, its card's list scrolled (see `wheel`), and whether it moved (the card to be shown again, by
+/// what it is beside). None where it is not, for what is under it to take.
+pub fn wheel_over(under: &[Hit], delta: i16, across: bool) -> Option<bool> {
+    let day = under.first().filter(|hit| matches!(hit, Hit::Calendar(view::calendar::CalendarHit::Day(_))))?;
+    (!across && showing() == Some(*day)).then(|| wheel(delta))
+}
+
+/// The wheel turned `delta` over a day whose card shows (a notch is 120, toward the reader below 0): its list scrolled,
+/// `panel::WHEEL_ROWS` rows a notch, within its ends. Whether it moved.
+fn wheel(delta: i16) -> bool {
     let (of, at, most) = SCROLLED.get();
     let to = (at - delta as f32 / 120.0 * crate::panel::WHEEL_ROWS * view::calendar::DAY_ITEM).clamp(0.0, most);
     SCROLLED.set((of, to, most));
@@ -289,20 +322,20 @@ fn told(scene: &Scene, hit: Hit) -> Option<view::Lane> {
     }
 }
 
-/// What the card of `hit` at `about` shows beside: a day's beside its cell, over the rest of the month (the pointer
-/// goes onto it to scroll it, and would not reach it beside the panel across the other days), any other's `by`.
-fn by_of(hit: Hit, by: RECT, about: RECT) -> RECT {
-    if matches!(hit, Hit::Calendar(view::calendar::CalendarHit::Day(_))) { about } else { by }
-}
-
-/// Whether the pointer may go from `hit` onto its card (a dock's: see `holds`; a day's, to scroll its events).
+/// Whether the pointer may go from `hit` onto its card (a dock's: see `holds`). A day's is not: it is glanced at beside
+/// the panel as the pointer goes from day to day, its events scrolled by the wheel over the day.
 fn reached(hit: Hit) -> bool {
-    matches!(hit, Hit::AiSlot(_) | Hit::Calendar(view::calendar::CalendarHit::Day(_)))
+    matches!(hit, Hit::AiSlot(_))
 }
 
-
-/// How long the pointer rests on a folder before its card shows, with none up.
-const REST: Duration = Duration::from_millis(260);
+/// How long the pointer rests on `hit` before its card shows, with none up: on a day less than on a folder or an event
+/// (the pointer goes over the month to look at days, and over a list on its way elsewhere).
+fn rest_of(hit: Hit) -> Duration {
+    match hit {
+        Hit::Calendar(view::calendar::CalendarHit::Day(_)) => Duration::from_millis(120),
+        _ => Duration::from_millis(260),
+    }
+}
 
 /// What the pointer rests on that has a card, since when, and whether its card was shown since (or found to have none).
 #[derive(Default)]
@@ -310,16 +343,14 @@ pub struct Resting(Option<(Hit, Instant, bool)>);
 
 impl Resting {
     /// The pointer is on `hit`, a card `up` already or not: when its card shows (a dock's at once, and any other while
-    /// one is up, but a day's: the pointer passes over other days on its way to the card of one, which stays till it
-    /// rests on another).
+    /// one is up: it follows the pointer from day to day, row to row).
     pub fn on(&mut self, hit: Hit, up: bool, now: Instant) -> Instant {
         let (since, shown) = match self.0 {
             Some((on, since, shown)) if on == hit => (since, shown),
             _ => (now, false),
         };
         self.0 = Some((hit, since, shown));
-        let at_once = matches!(hit, Hit::AiSlot(_)) || (up && !matches!(hit, Hit::Calendar(view::calendar::CalendarHit::Day(_))));
-        if at_once { now } else { since + REST }
+        if matches!(hit, Hit::AiSlot(_)) || up { now } else { since + rest_of(hit) }
     }
 
     /// Its card shown (or found to have none): not due again while the pointer rests there.
@@ -336,7 +367,7 @@ impl Resting {
 
     /// When the card of what it rests on shows, till it has.
     pub fn due(&self) -> Option<Instant> {
-        self.0.filter(|(_, _, shown)| !shown).map(|(_, since, _)| since + REST)
+        self.0.filter(|(_, _, shown)| !shown).map(|(hit, since, _)| since + rest_of(hit))
     }
 }
 
@@ -364,6 +395,7 @@ pub struct Of<'a> {
 /// it is, nothing is drawn. Its spot there no longer (an AI source turned away from by a dot), the card goes.
 pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, clear: Option<RECT>) {
     let Some(&(_, about)) = spots.iter().find(|(spot, _)| *spot == of.hit) else { return hide() };
+    let before = showing();
     let _timed = crate::perf::Timed::start("card", || format!("{:?}", of.hit));
     // (Not sized by hand, whatever the dock it is shown from is: what is written on it is kept, see `gfx::sizing`.)
     let _at_rest = gfx::sizing(false);
@@ -423,8 +455,8 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
     let px = |dips: f32| (dips * scale).round() as i32;
     let (plate_w, plate_h, gap) = (px(plate.0), px(plate.1), px(GAP));
     // Beside it; along it, its middle by the spot's, all of it in the work area.
-    let sheet = stood(by_of(of.hit, by, about), about, side, (plate_w, plate_h), gap, work, clear);
-    let (left, top) = (sheet.left, sheet.top);
+    let sheet = stood(by, about, side, (plate_w, plate_h), gap, work, clear);
+    let (left, top) = (sheet.left, glided(before, of.hit, sheet.top, Instant::now()));
     let holds = reached(of.hit).then(|| held_by(about, sheet));
     // (On the device for the screen it shows on: see `gfx::on_screen`.)
     let Ok(gfx) = gfx::for_area(sheet) else { return };
@@ -455,7 +487,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
                 if card.reach.is_none_or(|reach| !within_area(sheet, reach)) {
                     let sheets = spots.iter().filter(|(spot, _)| reached(*spot) == reached(of.hit)).filter_map(|&(spot, about)| {
                         let (plate, _) = sheet_of(of.theme, laid(&told(&scene, spot)?).lanes()[0]);
-                        Some(stood(by_of(spot, by, about), about, side, (px(plate.0), px(plate.1)), gap, work, clear))
+                        Some(stood(by, about, side, (px(plate.0), px(plate.1)), gap, work, clear))
                     });
                     card.reach = reach(sheets.chain([sheet]));
                 }
@@ -576,6 +608,8 @@ pub fn hide() {
         if let Some(card) = kept.borrow_mut().as_mut().filter(|card| card.shown.is_some()) {
             card.window.hide();
             card.shown = None;
+            PLACED.set(None);
+            GLIDING.set(None);
             card.holds = None;
             // (Where it shows found, and what is behind there seen, again as it next shows, as they are then.)
             card.reach = None;
@@ -771,39 +805,36 @@ mod tests {
     /// A folder's card shows once the pointer has rested on it, at once while another's is up; a dock's at once.
     #[test]
     fn a_folder_s_card_waits_for_the_pointer_to_rest() {
+        let rest = Duration::from_millis(260);
         let now = Instant::now();
         let mut resting = Resting::default();
-        assert_eq!(resting.on(Hit::Folder(1), false, now), now + REST);
-        assert_eq!(resting.due(), Some(now + REST));
+        assert_eq!(resting.on(Hit::Folder(1), false, now), now + rest);
+        assert_eq!(resting.due(), Some(now + rest));
         let later = now + Duration::from_millis(100);
-        assert_eq!(resting.on(Hit::Folder(1), false, later), now + REST);
-        assert_eq!(resting.on(Hit::Folder(2), false, later), later + REST);
+        assert_eq!(resting.on(Hit::Folder(1), false, later), now + rest);
+        assert_eq!(resting.on(Hit::Folder(2), false, later), later + rest);
         assert_eq!(resting.on(Hit::Folder(3), true, later), later);
         resting.off();
         assert_eq!(resting.due(), None);
         assert_eq!(resting.on(Hit::AiSlot(view::ai::Spot::Today), false, now), now);
     }
 
-    /// A day's card shows once the pointer has rested on the day, and another day's, while one is up, only once it has
-    /// rested on that one: passed over on the way to the card, the card stays. Shown, it is not due again while the
-    /// pointer rests there; rested on anew, it is.
+    /// A day's card shows once the pointer has rested on the day a little (less than on a folder), and follows it from
+    /// day to day at once while it is up. Shown, it is not due again while the pointer rests there. It is never gone onto:
+    /// it shows beside the panel, not over the month, its list scrolled by the wheel over the day.
     #[test]
-    fn a_day_s_card_waits_for_the_pointer_to_rest_on_another_day() {
+    fn a_day_s_card_follows_the_pointer_from_day_to_day() {
         use view::calendar::CalendarHit::Day;
+        let rest = Duration::from_millis(120);
         let now = Instant::now();
         let mut resting = Resting::default();
-        assert_eq!(resting.on(Hit::Calendar(Day(1)), false, now), now + REST);
+        assert_eq!(resting.on(Hit::Calendar(Day(1)), false, now), now + rest);
+        assert_eq!(resting.due(), Some(now + rest));
         resting.shown();
         assert_eq!(resting.due(), None);
-        assert_eq!(resting.on(Hit::Calendar(Day(1)), true, now + REST), now + REST);
-        assert_eq!(resting.due(), None);
-        let passing = now + Duration::from_millis(400);
-        assert_eq!(resting.on(Hit::Calendar(Day(2)), true, passing), passing + REST);
-        assert_eq!(resting.due(), Some(passing + REST));
-        let on = passing + Duration::from_millis(30);
-        assert_eq!(resting.on(Hit::Calendar(Day(3)), true, on), on + REST);
-        // (Another kind of card, while a day's is up: at once, as before.)
-        assert_eq!(resting.on(Hit::Folder(1), true, on), on);
+        let on = now + Duration::from_millis(400);
+        assert_eq!(resting.on(Hit::Calendar(Day(2)), true, on), on);
+        assert!(!reached(Hit::Calendar(Day(2))));
         // Its list scrolled by the wheel within its ends, a notch three rows.
         SCROLLED.set((Some(Hit::Calendar(Day(1))), 0.0, 2.0 * view::calendar::DAY_ITEM));
         assert!(!wheel(120));
@@ -812,15 +843,26 @@ mod tests {
         assert!(wheel(60));
         assert_eq!(SCROLLED.get().1, 0.5 * view::calendar::DAY_ITEM);
         SCROLLED.set((None, 0.0, 0.0));
-        // Beside the day's cell, its middle by the cell's, over the rest of the month, not beside the panel: an event's
-        // card beside the panel.
-        let (work, gap, plate) = (RECT { left: 0, top: 0, right: 2560, bottom: 1400 }, 16, (500, 400));
-        let (panel, cell) = (RECT { left: 0, top: 100, right: 700, bottom: 1300 }, RECT { left: 100, top: 500, right: 180, bottom: 590 });
-        let day = Hit::Calendar(Day(1));
-        let sheet = stood(by_of(day, panel, cell), cell, Side::Right, plate, gap, work, None);
-        assert_eq!((sheet.left, (sheet.top + sheet.bottom) / 2), (cell.right + gap, 545));
-        let event = Hit::Calendar(view::calendar::CalendarHit::Event(1));
-        assert_eq!(stood(by_of(event, panel, cell), cell, Side::Right, plate, gap, work, None).left, panel.right + gap);
+    }
+
+    /// Shown of another spot, the card glides from where it was put to that one's place, eased, for `GLIDE`; first shown,
+    /// or shown again of the same, it is there at once.
+    #[test]
+    fn the_card_glides_to_another_spot_s_place() {
+        use view::calendar::CalendarHit::Day;
+        let (one, two) = (Hit::Calendar(Day(1)), Hit::Calendar(Day(2)));
+        let now = Instant::now();
+        PLACED.set(None);
+        GLIDING.set(None);
+        assert_eq!(glided(None, one, 100, now), 100);
+        assert_eq!(glided(Some(one), one, 100, now), 100);
+        assert_eq!(glided(Some(one), two, 200, now), 100);
+        assert!(gliding());
+        let halfway = glided(Some(two), two, 200, now + GLIDE / 2);
+        assert!(halfway > 150 && halfway < 200, "{halfway}");
+        assert_eq!(glided(Some(two), two, 200, now + GLIDE), 200);
+        PLACED.set(None);
+        GLIDING.set(None);
     }
 
     /// A card that would lie over the dock's buttons outside it slides along the dock past them, as near the dock as

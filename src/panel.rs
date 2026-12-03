@@ -1909,18 +1909,6 @@ impl Controller {
                     let notches = (msg.wParam.0 >> 16) as u16 as i16 as f32 / 120.0;
                     std::thread::spawn(move || crate::app().clear_overlay(notches * 0.05));
                 }
-                // The wheel over the card beside a panel or a widget (a day's): its list scrolled, shown again by what
-                // it is beside.
-                WM_MOUSEWHEEL | WM_MOUSEHWHEEL if crate::ui::hover_card::owns(msg.hwnd) => {
-                    let (delta, across) = wheel_turned(msg.message, msg.wParam.0);
-                    if !across && crate::ui::hover_card::wheel(delta) {
-                        let beside = crate::ui::hover_card::owner();
-                        match panels.iter_mut().find(|panel| panel.window.hwnd == beside) {
-                            Some(panel) => panel.follow_card(),
-                            None => widgets.card_again(beside),
-                        }
-                    }
-                }
                 // The wheel, or the wheel turned across (a touchpad's, a tilted wheel's, the wheel with Shift held: see
                 // `wheel_turned`).
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL if widgets.owns(msg.hwnd) => {
@@ -5267,7 +5255,7 @@ impl<'a> Panel<'a> {
         if !sliding {
             self.slide = None;
         }
-        let moving = thumbs_moving || settings_window::bounce(self.settings_from).is_some() || !self.shift.done(now) || !self.opacity.done(now) || lists_moving || choices_moving || crate::ui::view::gliding_drawn() || self.turn.turning(now) || self.restoring.is_some() || sliding || self.pc_lit.as_ref().is_some_and(|fade| fade.at(now) != fade.to);
+        let moving = thumbs_moving || settings_window::bounce(self.settings_from).is_some() || !self.shift.done(now) || !self.opacity.done(now) || lists_moving || choices_moving || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding()) || self.turn.turning(now) || self.restoring.is_some() || sliding || self.pc_lit.as_ref().is_some_and(|fade| fade.at(now) != fade.to);
         self.next_frame = if moving {
             now
         } else {
@@ -5290,8 +5278,8 @@ impl<'a> Panel<'a> {
         if let Some(due) = self.sound_rest.due() {
             self.next_frame = self.next_frame.min(due);
         }
-        // The card of what the pointer rests on, due; or due sooner.
-        if self.resting.due().is_some() {
+        // The card of what the pointer rests on, due; or due sooner; or gliding to its place (see `hover_card::gliding`).
+        if self.resting.due().is_some() || (self.carding && crate::ui::hover_card::gliding()) {
             self.follow_card();
         }
         // A to-do written on it: its caret blinking, the input method's words put at it.
@@ -5850,6 +5838,13 @@ impl<'a> Panel<'a> {
             return;
         }
         let under: Vec<Hit> = self.hits_at(client).collect();
+        // (Over a day whose card shows: its card's list scrolled.)
+        if let Some(moved) = crate::ui::hover_card::wheel_over(&under, delta, across) {
+            if moved {
+                self.follow_card();
+            }
+            return;
+        }
         // (Over another PC's sound: its own turned.)
         if let Some(pc) = self.pc.as_ref().filter(|_| !across && under.first().is_some_and(|hit| hit.of_sound())) {
             crate::pcs::playback::wheel(pc, &mut self.scrolls.sound_wheeled, delta);

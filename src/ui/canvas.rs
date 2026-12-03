@@ -312,6 +312,10 @@ pub trait Canvas {
         self.clip(x, y, width, height);
     }
     fn unclip(&self);
+    /// What is drawn from here till `unfade` seen through as much as `opacity` says (1: as it is), where the canvas can
+    /// (else as it is). Paired with `unfade`, nested with clips as they are.
+    fn fade(&self, _opacity: f32) {}
+    fn unfade(&self) {}
     /// The rectangle as a fill of it comes out on whole pixels (see `Frame::on_pixels`): for a control drawn in parts
     /// (a track and what fills it, a bar standing on a floor) to cut its parts out of one box, not each put on pixels
     /// alone, which left them a pixel apart. As it is, where nothing is put on pixels.

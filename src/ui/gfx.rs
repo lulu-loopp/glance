@@ -1629,6 +1629,16 @@ impl Canvas for Frame<'_> {
         }
     }
 
+    fn fade(&self, opacity: f32) {
+        let everything = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: -f32::MAX, top: -f32::MAX, right: f32::MAX, bottom: f32::MAX };
+        let layer = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 { contentBounds: everything, opacity: opacity.clamp(0.0, 1.0), ..Default::default() };
+        unsafe { self.dc.PushLayer(&layer, None) };
+    }
+
+    fn unfade(&self) {
+        unsafe { self.dc.PopLayer() };
+    }
+
     fn ring(&self, halo: Color) {
         let begun = unsafe {
             (|| -> Result<Ring> {

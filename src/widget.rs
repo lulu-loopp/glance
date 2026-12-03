@@ -2054,14 +2054,6 @@ impl Widgets {
         self.list.iter().any(|w| w.window.hwnd == hwnd)
     }
 
-    /// The card beside the widget drawn in `hwnd` shown again as it is now (its list scrolled): with its next frame,
-    /// drawn now.
-    pub fn card_again(&mut self, hwnd: HWND) {
-        if let Some(widget) = self.list.iter_mut().find(|w| w.window.hwnd == hwnd) {
-            widget.next_frame = Instant::now();
-        }
-    }
-
     /// A widget torn off the panel: showing `form` at `scale` with its
     /// corner at `at` on `contact`'s screen, in hand, the pointer `grab`
     /// from its corner; on the desktop the panel had taken (`lent`: its
@@ -2566,6 +2558,13 @@ impl Widgets {
             let (x, y) = ((client.x - margin) as f32 / px - widget.hits_from.0, (client.y - margin) as f32 / px - widget.hits_from.1);
             view::under(&widget.hits, (x, y)).map(|hit| hit.4).collect()
         };
+        // (Over a day whose card shows: its card's list scrolled, the card shown again as the widget is drawn.)
+        if let Some(moved) = crate::ui::hover_card::wheel_over(&hit, delta, across) {
+            if moved {
+                widget.next_frame = Instant::now();
+            }
+            return;
+        }
         // Its pages turned, or its list scrolled (under what is on it: the wheel over a thing on the station scrolls the
         // station, and over its bar too). Turned across, only pages.
         // (What was said under the pointer goes, what it was said of moving: what is lit there is found again as it is
@@ -5852,7 +5851,7 @@ impl Widget {
             Content::Merged(merged) => merged.busy(),
             _ => false,
         };
-        if moving || choices_moving || easing || turning || crate::ui::view::gliding_drawn() { Frame::Moving } else { Frame::Rest }
+        if moving || choices_moving || easing || turning || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding()) { Frame::Moving } else { Frame::Rest }
     }
 
     /// On the device for the screen it is on, if it is not on it (a driver reset, a device lost, or it was moved to a
