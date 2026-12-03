@@ -3512,10 +3512,13 @@ impl Ui {
         let lang = self.lang;
         let snapshot = crate::calendar::store::snapshot();
         rows.push(Row::Group(pick(lang, "日历", "Calendars")));
-        // This PC's and those subscribed to, then each account with its calendars under it.
+        // Those subscribed to, then each account with its calendars under it. (This PC's own is not listed: it holds
+        // what is added in Glance with no account, always shown, and where more than one calendar may take new events,
+        // it is offered among them.)
         let accounts = &self.settings.calendar_accounts;
         let of_account = |key: &str| key.rsplit_once(':').is_some_and(|(account, _)| accounts.iter().any(|a| a.key == account));
-        rows.extend(snapshot.calendars.iter().filter(|calendar| !of_account(&calendar.key)).map(|calendar| Row::Calendar(calendar.key.clone())));
+        let listed = |calendar: &&crate::calendar::store::Calendar| calendar.kind != crate::calendar::store::Kind::Local && !of_account(&calendar.key);
+        rows.extend(snapshot.calendars.iter().filter(listed).map(|calendar| Row::Calendar(calendar.key.clone())));
         for account in accounts {
             rows.push(Row::Account(account.key.clone()));
             rows.extend(crate::calendar::account::calendars_of(&account.key).into_iter().map(Row::Calendar));
@@ -11814,7 +11817,7 @@ mod pictures {
     }
 
     /// The calendar's row on the workbench's page leads to its page, where its settings are: its calendars each shown or
-    /// not (kept by their keys), where new events go (offered where more than one calendar may take them), the weekday
+    /// not (kept by their keys, this PC's own not among them), where new events go (offered where more than one calendar may take them), the weekday
     /// its weeks start on, and how long before an event begins it is told of (or not at all). Its title turns back.
     #[test]
     fn the_calendar_s_settings_are_on_its_own_page() {
@@ -11830,7 +11833,8 @@ mod pictures {
             assert!(!ui.expanded.contains(CALENDAR));
             let rows = ui.rows();
             let calendars: Vec<&str> = rows.iter().filter_map(|row| if let Row::Calendar(key) = row { Some(key.as_str()) } else { None }).collect();
-            assert_eq!(calendars, [LOCAL, "timetable"]);
+            // (This PC's own is not listed: always shown, offered as where new events go where there is a choice.)
+            assert_eq!(calendars, ["timetable"]);
             // (One calendar alone may take new events: nothing to choose.)
             assert!(!rows.iter().any(|row| matches!(row, Row::Choice(Field::CalendarHome))));
             ui.activate(Target::Calendar("timetable".into()));
@@ -11900,7 +11904,7 @@ mod pictures {
             let calendar_at = |wanted: &str| at(&|row: &Row| matches!(row, Row::Calendar(key) if key == wanted));
             let account = at(&|row: &Row| matches!(row, Row::Account(key) if key == "acc-a"));
             let (connect, subscribe) = (at(&|row: &Row| matches!(row, Row::Connect)), at(&|row: &Row| matches!(row, Row::Subscribe)));
-            assert!(calendar_at(LOCAL) < account);
+            assert!(!rows.iter().any(|row| matches!(row, Row::Calendar(key) if key == LOCAL)));
             assert_eq!(account + 1, calendar_at("acc-a:01"));
             assert!(calendar_at("acc-a:02") < connect && connect < subscribe);
             assert_eq!(ui.calendar_row("acc-a:01").unwrap().1, pick(ui.lang, "主日历", "Primary calendar"));

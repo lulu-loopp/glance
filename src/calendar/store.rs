@@ -106,14 +106,16 @@ struct Chosen {
 static CHOSEN: Mutex<Chosen> = Mutex::new(Chosen { hidden: Vec::new(), home: None });
 
 /// The calendars shown and the one new events go to as `settings` have them: the calendars published again where
-/// which are shown changed.
+/// which are shown changed. This PC's own is always shown (it is not listed to be hidden: where it was hidden before,
+/// what was added in Glance went out of sight).
 pub fn follow_settings(settings: &crate::settings::Settings) {
     let mut chosen = CHOSEN.lock().unwrap();
     chosen.home = settings.calendar_home.clone();
-    if chosen.hidden == settings.calendars_hidden {
+    let hidden: Vec<String> = settings.calendars_hidden.iter().filter(|key| key.as_str() != LOCAL).cloned().collect();
+    if chosen.hidden == hidden {
         return;
     }
-    chosen.hidden = settings.calendars_hidden.clone();
+    chosen.hidden = hidden;
     let mut shown = SNAPSHOT.lock().unwrap();
     let Some(now) = shown.as_mut() else { return };
     let mut next = (**now).clone();
