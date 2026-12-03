@@ -391,7 +391,7 @@ fn a_removal_not_yet_told_leaves_a_pairing_made_since() {
     let b_at = SocketAddr::new(b.device.address, b.device.port);
     let a_at = SocketAddr::new(a.device.address, a.device.port);
     let pc = b.receiver.own.fingerprint.clone();
-    a.kept.lock().unwrap().unpaired.push(Unpaired { fingerprint: pc.clone(), addresses: vec![b_at], at: seconds() });
+    a.kept.lock().unwrap().unpaired.push(Unpaired { fingerprint: pc.clone(), addresses: vec![b_at], at: seconds(), later: Default::default() });
     a.kept.lock().unwrap().pair(&pc, "Lab", &[b_at], None);
     b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", &[a_at], None);
     a.receiver.hello_all();

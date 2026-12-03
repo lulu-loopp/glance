@@ -372,7 +372,7 @@ impl Receiver {
         let known = self.devices_now().iter().any(|device| device.fingerprint.eq_ignore_ascii_case(&fingerprint)) || self.added().iter().any(|added| added.fingerprint.eq_ignore_ascii_case(&fingerprint));
         if !known {
             let alias = super::shown_name(&info.alias);
-            let mut added = Added { fingerprint: fingerprint.clone(), alias, model: info.device_model.clone(), kind: info.device_type.clone(), glance: info.glance, https, addresses: Vec::new(), since: super::seconds() };
+            let mut added = Added { fingerprint: fingerprint.clone(), alias, model: info.device_model.clone(), kind: info.device_type.clone(), glance: info.glance, https, addresses: Vec::new(), since: super::seconds(), later: Default::default() };
             added.reached_at(at, &info.addresses);
             self.change_added(&|kept| {
                 kept.retain(|was| !was.fingerprint.eq_ignore_ascii_case(&added.fingerprint));
@@ -446,7 +446,7 @@ pub fn trust_phone(config: &mut Config, phone: &str, fingerprint: &str, alias: &
     // sent when it did.)
     let (last, since) = trusted.iter().find(|trusted| trusted.phone.as_deref() == Some(phone) && trusted.fingerprint.eq_ignore_ascii_case(&fingerprint)).map_or((0, now), |was| (was.last, was.since));
     trusted.retain(|trusted| trusted.phone.as_deref() != Some(phone) && !trusted.fingerprint.eq_ignore_ascii_case(&fingerprint));
-    trusted.push(super::Trusted { fingerprint, alias, kind: Some("mobile".into()), last, since, phone: Some(phone.to_string()), glance: true });
+    trusted.push(super::Trusted { fingerprint, alias, kind: Some("mobile".into()), last, since, phone: Some(phone.to_string()), glance: true, later: Default::default() });
     true
 }
 

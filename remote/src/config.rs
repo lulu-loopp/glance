@@ -127,6 +127,9 @@ pub struct Config {
     /// A key that puts night on and off and does nothing else (hex, 32 bytes), where one is kept: for a phone's
     /// shortcut, which cannot sign what it asks (see `night_key` in main). Made on this PC by hand, never offered.
     pub night_key: Option<String>,
+    /// What a newer helper kept here that this one does not know of, written back as it was read (see `Kept::later`).
+    #[serde(flatten)]
+    pub later: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Config {
@@ -154,6 +157,7 @@ impl Default for Config {
             gone_when_off: Vec::new(),
             night: None,
             night_key: None,
+            later: Default::default(),
         }
     }
 }
@@ -217,12 +221,15 @@ pub struct Phone {
     /// It is a phone's browser, paired by the remote's page (it sends and is sent files over the phone channel, while
     /// its page is open: see `nearby::page`).
     pub web: bool,
+    /// What a newer helper kept here that this one does not know of, written back as it was read (see `Kept::later`).
+    #[serde(flatten)]
+    pub later: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Phone {
     /// Paired, a phone may do both: control this PC, and send to it without being asked about.
     fn default() -> Self {
-        Phone { id: String::new(), key: String::new(), name: String::new(), device: None, offered_till: None, control: true, files: true, web: false }
+        Phone { id: String::new(), key: String::new(), name: String::new(), device: None, offered_till: None, control: true, files: true, web: false, later: Default::default() }
     }
 }
 
@@ -354,6 +361,23 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a newer helper kept that this one does not know of is written back as it was read, at every depth: an older
+    /// helper run again never loses it (one dropped the PCs paired, on 2026-12-02).
+    #[test]
+    fn what_a_newer_helper_kept_is_written_back() {
+        let newer = r#"{"port":47631,"future":{"a":1},"nearby":{"on":true,"later_list":[1,2],"trusted":[{"fingerprint":"AB","alias":"Fold","since":5,"colour":"red"}],"paired":[{"fingerprint":"CD","alias":"PC","since":7,"shared_screens":true}]},"phones":[{"id":"p","key":"00","name":"Fold","device":"d","badge":3}]}"#;
+        let read: Config = serde_json::from_str(newer).unwrap();
+        let written: serde_json::Value = serde_json::to_value(&read).unwrap();
+        assert_eq!(written["future"], serde_json::json!({"a": 1}));
+        assert_eq!(written["nearby"]["later_list"], serde_json::json!([1, 2]));
+        assert_eq!(written["nearby"]["trusted"][0]["colour"], "red");
+        assert_eq!(written["nearby"]["paired"][0]["shared_screens"], true);
+        assert_eq!(written["nearby"]["paired"][0]["fingerprint"], "CD");
+        assert_eq!(written["phones"][0]["badge"], 3);
+        // (Nor is what this one knows written twice, nor what it is not to write written.)
+        assert!(written.get("later").is_none() && written["nearby"].get("later").is_none() && written["nearby"].get("name").is_none());
+    }
 
     /// Night is kept as it is to be ended (a power mode's GUID whole), and a configuration kept before night was
     /// kept reads as having none.

@@ -310,6 +310,11 @@ pub struct Kept {
     pub paired: Vec<Paired>,
     /// The PCs removed here that are still to be told so (see `pcs`, and `Receiver::unpair`).
     pub unpaired: Vec<Unpaired>,
+    /// What a newer helper kept here that this one does not know of: written back as it was read, so that an older
+    /// helper run again (an older Glance put back) never loses it. (Run on 2026-12-02, an older helper dropped the PCs
+    /// paired, and each of them, told so, dropped this PC.)
+    #[serde(flatten)]
+    pub later: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A PC removed from those paired here, still to be told so: its certificate's fingerprint, where it was reached,
@@ -320,6 +325,9 @@ pub struct Unpaired {
     pub fingerprint: String,
     pub addresses: Vec<SocketAddr>,
     pub at: u64,
+    /// What a newer helper kept here that this one does not know of, written back as it was read (see `Kept::later`).
+    #[serde(flatten)]
+    pub later: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A Glance PC paired with this one, both confirming the same digits (see `pair`): known by the certificate it
@@ -345,11 +353,14 @@ pub struct Paired {
     /// showed one of them (a widget, a panel) shows this one now.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub was: Vec<String>,
+    /// What a newer helper kept here that this one does not know of, written back as it was read (see `Kept::later`).
+    #[serde(flatten)]
+    pub later: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Paired {
     fn default() -> Self {
-        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, control_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new(), machine: None, was: Vec::new() }
+        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, control_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new(), machine: None, was: Vec::new(), later: Default::default() }
     }
 }
 
@@ -377,6 +388,9 @@ pub struct Trusted {
     pub phone: Option<String>,
     /// It said it is Glance's (see `Info::glance`), as it was trusted.
     pub glance: bool,
+    /// What a newer helper kept here that this one does not know of, written back as it was read (see `Kept::later`).
+    #[serde(flatten)]
+    pub later: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A device added by its address, where it is not found nearby (on another network, as across a campus): known by its
@@ -395,6 +409,9 @@ pub struct Added {
     pub addresses: Vec<SocketAddr>,
     /// When it was added (seconds since 1970).
     pub since: u64,
+    /// What a newer helper kept here that this one does not know of, written back as it was read (see `Kept::later`).
+    #[serde(flatten)]
+    pub later: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The most addresses a device added is kept with.
@@ -517,7 +534,7 @@ impl Kept {
                     trusted.last = now;
                 }
             }
-            None => self.trusted.push(Trusted { fingerprint: fingerprint.to_ascii_uppercase(), alias: alias.to_string(), kind, last: if sent { now } else { 0 }, since: now, phone: None, glance }),
+            None => self.trusted.push(Trusted { fingerprint: fingerprint.to_ascii_uppercase(), alias: alias.to_string(), kind, last: if sent { now } else { 0 }, since: now, phone: None, glance, later: Default::default() }),
         }
     }
 }

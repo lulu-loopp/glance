@@ -897,7 +897,7 @@ impl Receiver {
         (self.keep)(&|kept| {
             kept.paired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(fingerprint));
             kept.unpaired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(fingerprint));
-            kept.unpaired.push(super::Unpaired { fingerprint: paired.fingerprint.clone(), addresses: at.clone(), at: super::seconds() });
+            kept.unpaired.push(super::Unpaired { fingerprint: paired.fingerprint.clone(), addresses: at.clone(), at: super::seconds(), later: Default::default() });
         });
         crate::journal::note(format!("nearby: {} removed", paired.alias));
         self.tell_devices();
