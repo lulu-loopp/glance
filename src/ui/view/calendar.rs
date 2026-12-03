@@ -121,6 +121,9 @@ pub struct CalendarLane {
     undo: Option<String>,
     /// The form to add an event or a to-do, where it is up (see `write_in`).
     pub form: Option<Form>,
+    /// Its grid turning in from another month (see `turning`), and when it was made while it does (drawn again).
+    turned: Option<(Instant, i8)>,
+    moving: u64,
 }
 
 /// The form to add an event or a to-do on the day chosen, as it shows (see `ui::calendar::add`): whether it is written
@@ -185,6 +188,9 @@ thread_local! {
     static PROBLEMS: Cell<usize> = const { Cell::new(0) };
     /// The month shown (its year and month) and the day chosen, none, this month and today.
     static SHOWN: Cell<Option<((i32, u32), Day)>> = const { Cell::new(None) };
+    /// When the month shown last turned to another, and from which side the new one came in (1: from the right, a
+    /// later month, -1: from the left).
+    static TURNED: Cell<Option<(Instant, i8)>> = const { Cell::new(None) };
     /// The rows the lane was last made with (see `drawn`).
     static DRAWN: std::cell::RefCell<Vec<EventRow>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The event just taken away: what puts it back, its title, till when it may be.
@@ -231,7 +237,27 @@ pub fn shown() -> ((i32, u32), Day) {
 
 /// The day `day` chosen, its month shown.
 pub fn choose(day: Day) {
-    SHOWN.with(|shown| shown.set(Some(((day.year, day.month), day))));
+    show(Some(((day.year, day.month), day)));
+}
+
+/// `month` (none: this month, today chosen) shown, its grid turned in from the side its month is on where it is another
+/// month than was shown (and motion is not reduced).
+fn show(month: Option<((i32, u32), Day)>) {
+    let was = shown().0;
+    SHOWN.with(|shown| shown.set(month));
+    let now = shown().0;
+    if now != was && !crate::panel::reduced_motion() {
+        TURNED.with(|turned| turned.set(Some((Instant::now(), if now > was { 1 } else { -1 }))));
+    }
+}
+
+/// How long a month's grid takes to turn in, and how far across it comes from.
+const MONTH_TURN: Duration = Duration::from_millis(300);
+const MONTH_SLIDE: f32 = 28.0;
+
+/// The month's grid turning in now: when it began and from which side (see `TURNED`), while it does.
+fn turning(now: Instant) -> Option<(Instant, i8)> {
+    TURNED.with(Cell::get).filter(|(since, _)| now.saturating_duration_since(*since) < MONTH_TURN)
 }
 
 /// The month `by` months after the one shown (before, negative), the day chosen in it the same day of the month (or
@@ -242,12 +268,12 @@ pub fn turn(by: i32) {
     let (year, month) = (at.div_euclid(12), at.rem_euclid(12) as u32 + 1);
     let today = Day::today();
     let day = if (year, month) == (today.year, today.month) { today } else { Day { year, month, day: chosen.day.min(Day::month_days(year, month)) } };
-    SHOWN.with(|shown| shown.set(Some(((year, month), day))));
+    show(Some(((year, month), day)));
 }
 
 /// This month shown again, today chosen.
 pub fn back() {
-    SHOWN.with(|shown| shown.set(None));
+    show(None);
 }
 
 /// What a key of a row is made from.
@@ -590,7 +616,7 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
     let problem = !days.problems.is_empty() || snapshot.calendars.iter().any(|c| c.shown && matches!(c.state, store::State::Stale(_) | store::State::Problem(_)));
     let said_day = day_said(chosen, today, lang);
     let lunar_said = day_noted(chosen, lunar_on, holidays, lang);
-    let title = if zh { format!("{year}年{month}月") } else { format!("{} {year}", MONTHS_EN[month as usize - 1]) };
+    let title = month_title(year, month, lang);
     let lists = listed.then(|| (made.days_from(today, false), made.days_from(chosen, true)));
     let lane = CalendarLane {
         month: (year, month),
@@ -611,6 +637,8 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
         cell: if lunar_on || holidays.us { CELL as u32 } else { CELL_PLAIN as u32 },
         undo: undoable(),
         form: None,
+        turned: turning(Instant::now()),
+        moving: if turning(Instant::now()).is_some() { crate::station::now_ms() } else { 0 },
     };
     (title, lane, lists)
 }
@@ -957,6 +985,26 @@ fn centred(frame: &dyn Canvas, text: &str, font: Font, color: Color, x: f32, y: 
     frame.text(text, font, color, x + (width - wide) / 2.0, y, wide + 1.0, Align::Start);
 }
 
+/// The title of month `month` of `year` in `lang`: "2026年12月", "December 2026".
+fn month_title(year: i32, month: u32, lang: Lang) -> String {
+    match lang {
+        Lang::Zh => format!("{year}年{month}月"),
+        Lang::En => format!("{} {year}", MONTHS_EN[month as usize - 1]),
+    }
+}
+
+/// How wide the widest of the months' titles is in `font` and `lang` (see `made`): the longest month's name, every
+/// figure as wide as the widest.
+fn widest_title(frame: &dyn Canvas, font: Font, lang: Lang) -> f32 {
+    let wide = |text: &str| frame.measure(text, font);
+    let figure = ('0'..='9').map(String::from).max_by(|a, b| wide(a).total_cmp(&wide(b))).unwrap_or_default();
+    let year = figure.repeat(4);
+    match lang {
+        Lang::Zh => wide(&format!("{year}年{}月", figure.repeat(2))),
+        Lang::En => MONTHS_EN.iter().map(|month| wide(&format!("{month} {year}"))).fold(0.0, f32::max),
+    }
+}
+
 /// The calendar's head: the month shown, the buttons that turn it (and back to this month, where another is shown),
 /// the mark of a calendar not read, and the plus.
 pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), title: &str, lane: Option<&CalendarLane>, hits: &mut Vec<HitBox>) {
@@ -967,6 +1015,8 @@ pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f
     let button = y + (HEAD - MEDIA_ROW) / 2.0;
     let mut x = left + title_width + 8.0;
     if lane.is_some_and(|lane| lane.full) {
+        // (Where they are whatever month shows: after the widest of its titles.)
+        x = left + widest_title(frame, theme.title, scene.lang) + 8.0;
         pressed(frame, scene, hits, Hit::Calendar(CalendarHit::Before), Icon::ChevronLeft, x, button, false);
         x += MEDIA_ROW;
         pressed(frame, scene, hits, Hit::Calendar(CalendarHit::After), Icon::ChevronRight, x, button, false);
@@ -1072,23 +1122,38 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f
     }
     top += WEEKDAYS;
     let cell_tall = lane.cell as f32;
+    // (A month turned to comes in from its side, fading in.)
+    let (shift, shown) = match lane.turned {
+        Some((since, side)) => {
+            let t = (Instant::now().saturating_duration_since(since).as_secs_f32() / MONTH_TURN.as_secs_f32()).min(1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            GLIDING.with(|gliding| gliding.set(true));
+            (f32::from(side) * MONTH_SLIDE * (1.0 - eased), eased)
+        }
+        None => (0.0, 1.0),
+    };
+    let grid_tall = (lane.cells.len() / 7) as f32 * cell_tall;
+    if shift != 0.0 {
+        frame.clip(left, top, width, grid_tall);
+    }
     let number = Font { weight: 600.0, ..theme.body };
     let tiny = Font { size: (small.size - 2.0).max(9.0), ..small };
     let tiny_bold = Font { weight: 700.0, ..tiny };
     let (mark, _) = super::todo::mark(theme);
     for (n, cell) in lane.cells.iter().enumerate() {
-        let (x, cy) = (left + (n % 7) as f32 * column, top + (n / 7) as f32 * cell_tall);
+        let (at, cy) = (left + (n % 7) as f32 * column, top + (n / 7) as f32 * cell_tall);
+        let x = at + shift;
         let hit = Hit::Calendar(CalendarHit::Day(cell.day.number()));
         let chosen = cell.day == lane.chosen;
         let inset = 3.0;
         if chosen {
-            frame.fill_rounded(mark.alpha(if theme.dark { 0.22 } else { 0.16 }), x + inset, cy + 1.0, column - 2.0 * inset, cell_tall - 2.0, theme.control_radius.min(10.0));
-            frame.stroke_rounded(Fill::Solid(mark.alpha(0.35)), x + inset + 0.5, cy + 1.5, column - 2.0 * inset - 1.0, cell_tall - 3.0, theme.control_radius.min(10.0), 1.0);
-        } else if scene.hover == Some(hit) {
+            frame.fill_rounded(mark.alpha((if theme.dark { 0.22 } else { 0.16 }) * shown), x + inset, cy + 1.0, column - 2.0 * inset, cell_tall - 2.0, theme.control_radius.min(10.0));
+            frame.stroke_rounded(Fill::Solid(mark.alpha(0.35 * shown)), x + inset + 0.5, cy + 1.5, column - 2.0 * inset - 1.0, cell_tall - 3.0, theme.control_radius.min(10.0), 1.0);
+        } else if scene.hover == Some(hit) && shift == 0.0 {
             frame.fill_rounded(theme.hover, x + inset, cy + 1.0, column - 2.0 * inset, cell_tall - 2.0, theme.control_radius.min(10.0));
         }
         let today = cell.day == lane.today;
-        let fade = if cell.inside { 1.0 } else { 0.4 };
+        let fade = (if cell.inside { 1.0 } else { 0.4 }) * shown;
         let ink = if today && !chosen { accent(theme) } else { theme.text };
         centred(frame, &cell.day.day.to_string(), number, ink.alpha(fade), x, cy + 5.0, column);
         if let Some((lunar, strong)) = &cell.lunar {
@@ -1097,15 +1162,20 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f
             centred(frame, &fitted(frame, lunar, font, column - 4.0), font, ink.alpha(fade), x, cy + 9.0 + number.size, column);
         }
         if let Some(holiday) = cell.mark {
-            let (says, ink) = match holiday {
-                Holiday::Off => (scene.lang.pick("休", "Off"), Color::hex(0xFF6B6B, 1.0)),
-                Holiday::Work => (scene.lang.pick("班", "Work"), theme.text2),
+            // Solid, so that it reads the same on the chosen day's tint as off it, and within the chosen day's box (its
+            // top clear of the box's edge): a round one round one character, else as wide as its word.
+            let (says, ground) = match holiday {
+                Holiday::Off => (scene.lang.pick("休", "Off"), Color::hex(0xE5484D, 1.0)),
+                Holiday::Work => (scene.lang.pick("班", "Work"), Color::hex(0x8A8F98, 1.0)),
             };
             let badge = Font { size: 9.0, weight: 600.0, ..small };
-            let wide = frame.measure(says, badge) + 6.0;
-            let bx = x + column / 2.0 + 7.0;
-            frame.fill_rounded(ink.alpha(0.18 * fade), bx, cy + 2.0, wide, 13.0, 6.5);
-            centred(frame, says, badge, ink.alpha(fade), bx, cy + 2.5, wide);
+            let tall = BADGE;
+            let wide = if says.chars().count() == 1 { tall } else { frame.measure(says, badge) + 8.0 };
+            // (At the box's right, 2 in from its edge, never over the number.)
+            let after_number = x + column / 2.0 + frame.measure(&cell.day.day.to_string(), number) / 2.0 + 1.0;
+            let (bx, by) = ((x + column - inset - 2.0 - wide).max(after_number), cy + 3.0);
+            frame.fill_rounded(ground.alpha(fade), bx, by, wide, tall, tall / 2.0);
+            centred(frame, says, badge, Color::hex(0xFFFFFF, fade), bx, frame.line_in(badge, by, tall), wide);
         }
         // The dots: its first events' colours (a to-do's in the text's), side by side under its words.
         let gap = 6.0;
@@ -1114,10 +1184,16 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f
             let ink = if *colour == 0 { theme.text2 } else { Color::hex(*colour, 1.0) };
             frame.fill_circle(ink.alpha(fade), Point { x: first + at as f32 * gap, y: cy + cell_tall - 6.0 }, 1.8);
         }
-        hits.push((x, cy, column, cell_tall, hit));
+        hits.push((at, cy, column, cell_tall, hit));
     }
-    top + (lane.cells.len() / 7) as f32 * cell_tall
+    if shift != 0.0 {
+        frame.unclip();
+    }
+    top + grid_tall
 }
+
+/// How tall (and, round one character, how wide) a day's holiday mark is.
+const BADGE: f32 = 15.0;
 
 /// The line that puts back the event titled `title`, just taken away: "已删除「…」" and its button.
 fn paint_undo(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), title: &str, hits: &mut Vec<HitBox>) {
@@ -1373,6 +1449,38 @@ mod tests {
         assert_eq!(sunday.weekdays, ["日", "一", "二", "三", "四", "五", "六"]);
         assert_eq!(sunday.cells[0].day.weekday(), 6);
         assert!(sunday.cells.iter().all(|cell| cell.lunar.is_none()));
+    }
+
+    /// The buttons that turn the month stay where they are whatever month shows: after the widest of the titles,
+    /// none of which is wider.
+    #[test]
+    fn the_month_s_buttons_stay_where_they_are() {
+        let frame = crate::ui::view::tests::Nothing;
+        let font = crate::ui::theme::Theme::new(crate::ui::theme::Skin::Fluent, false).title;
+        for lang in [Lang::Zh, Lang::En] {
+            let widest = widest_title(&frame, font, lang);
+            for year in [1999, 2026, 2027, 2100] {
+                for month in 1..=12 {
+                    assert!(frame.measure(&month_title(year, month, lang), font) <= widest, "{year}-{month}");
+                }
+            }
+        }
+    }
+
+    /// A month turned to comes in from its side (a later one from the right), and the month shown again is not turned
+    /// to where it is the one shown.
+    #[test]
+    fn a_month_turned_to_comes_in_from_its_side() {
+        back();
+        TURNED.with(|turned| turned.set(None));
+        turn(1);
+        assert_eq!(turning(Instant::now()).map(|(_, side)| side), Some(1));
+        turn(-1);
+        assert_eq!(turning(Instant::now()).map(|(_, side)| side), Some(-1));
+        TURNED.with(|turned| turned.set(None));
+        back();
+        assert!(turning(Instant::now()).is_none());
+        assert!(turning(Instant::now() + MONTH_TURN).is_none());
     }
 
     /// The countries' holidays as chosen: the United States' named under their numbers (before a lunar day, after a
