@@ -89,8 +89,10 @@ enum EditHit {
     Colours,
     Delete,
     Join,
-    /// On the plate under a row: a calendar (by its place in the snapshot's list), a colour (none: its calendar's).
+    /// On the plate under a row: a calendar (by its place in the snapshot's list), one it cannot go to and why said on
+    /// hover, a colour (none: its calendar's).
     Calendar(usize),
+    Closed(usize),
     Colour(Option<u8>),
 }
 
@@ -310,6 +312,7 @@ pub fn close(_asked: bool) {
     let hwnd = card.plate.window.hwnd;
     let held = unsafe { GetForegroundWindow() } == hwnd;
     crate::ui::window::let_go_of_capture(hwnd);
+    crate::ui::tip::hide();
     if let Some(sub) = card.sub.take() {
         let rect = sub.plate.rect;
         sub.plate.window.destroy();
@@ -537,6 +540,9 @@ impl Card {
                     _ => None,
                 };
                 if hover != self.hover || (pointed.is_some() && pointed != self.pointed) {
+                    if hover != self.hover {
+                        self.tell_closed(hover);
+                    }
                     self.hover = hover;
                     if pointed.is_some() {
                         self.pointed = pointed;
@@ -634,13 +640,19 @@ impl Card {
             }
             EditHit::Calendars => self.toggle_sub(SubOf::Calendars),
             EditHit::Colours => self.toggle_sub(SubOf::Colours),
-            EditHit::Calendar(_) => {
-                // (Only the calendar it is in is offered: an event moves between calendars of one account alone, and
-                // this PC's has one.)
+            EditHit::Calendar(n) => {
+                // Another: the event moved there whole (see `store::move_to`), the card on it there.
+                let key = store::snapshot().calendars.get(n).map(|calendar| calendar.key.clone());
+                let moved = key.filter(|key| *key != self.of.calendar).and_then(|key| Some((store::move_to(&self.of.calendar, &self.of.uid, &key)?, key)));
                 self.close_sub();
+                if let Some((uid, key)) = moved {
+                    self.of.calendar = key;
+                    self.of.uid = uid;
+                }
                 self.redraw();
                 Handled::Taken
             }
+            EditHit::Closed(_) => Handled::Taken,
             EditHit::Colour(colour) => {
                 let changed = self.change(Change::Set(Field::Colour(colour)));
                 self.close_sub();
@@ -741,7 +753,25 @@ impl Card {
         Handled::Taken
     }
 
+    /// Why the event cannot go to the calendar under the pointer (`hover`), said under its row: else nothing said.
+    fn tell_closed(&self, hover: Option<EditHit>) {
+        let (Some(EditHit::Closed(n)), Some(sub)) = (hover, self.sub.as_ref()) else {
+            crate::ui::tip::hide();
+            return;
+        };
+        let snapshot = store::snapshot();
+        let said = snapshot.calendars.get(n).and_then(|calendar| store::movable(&snapshot, &self.of.calendar, &self.of.uid, &calendar.key).err()).and_then(|why| why.said(self.lang));
+        let Some(said) = said else {
+            crate::ui::tip::hide();
+            return;
+        };
+        let px = |dips: f32| (dips * self.scale).round() as i32;
+        let (left, top) = (sub.plate.rect.left + px(sub.plate.room + SUB_PAD), sub.plate.rect.top + px(sub.plate.room + SUB_PAD + n as f32 * SUB_ROW));
+        crate::ui::tip::show(sub.plate.window.hwnd, said, RECT { left, top, right: left + px(SUB_W - 2.0 * SUB_PAD), bottom: top + px(SUB_ROW) }, self.look.dark);
+    }
+
     fn close_sub(&mut self) {
+        crate::ui::tip::hide();
         if let Some(sub) = self.sub.take() {
             let rect = sub.plate.rect;
             sub.plate.window.destroy();
@@ -969,7 +999,7 @@ impl Card {
                     frame.text(label, bold, ink, bx + 30.0, frame.line_in(bold, by, bh), wide - 30.0, Align::Start);
                     hits.push((bx, by, wide, bh, hit));
                 }
-                EditHit::Calendar(_) | EditHit::Colour(_) => {}
+                EditHit::Calendar(_) | EditHit::Closed(_) | EditHit::Colour(_) => {}
             }
         }
         // A card it cannot change: its place, its meeting, its calendar, and why, under its time.
@@ -1062,8 +1092,10 @@ impl Card {
                 for (n, calendar) in snapshot.calendars.iter().enumerate() {
                     let (x, y, w, h) = (SUB_PAD, SUB_PAD + n as f32 * SUB_ROW, SUB_W - 2.0 * SUB_PAD, SUB_ROW);
                     let current = calendar.key == self.of.calendar;
-                    // (An event moves only within its account: of this PC's calendars, the one it is in.)
-                    let open = current;
+                    // (Another, where the event may be moved there: see `store::movable`.)
+                    let movable = store::movable(&snapshot, &self.of.calendar, &self.of.uid, &calendar.key);
+                    let open = current || movable.is_ok();
+                    let why = movable.err().and_then(|why| why.said(self.lang)).filter(|_| !current);
                     let hit = EditHit::Calendar(n);
                     if open && self.hover == Some(hit) {
                         frame.fill_rounded(highlight, x, y, w, h, 8.0);
@@ -1087,6 +1119,8 @@ impl Card {
                     }
                     if open {
                         hits.push((x, y, w, h, hit));
+                    } else if why.is_some() {
+                        hits.push((x, y, w, h, EditHit::Closed(n)));
                     }
                 }
             }
@@ -1382,7 +1416,7 @@ END:VCALENDAR
         let (placed, tall) = card.layout(&shown);
         let mut hits = Vec::new();
         gfx::held().unwrap().draw_offscreen(((WIDTH * 2.0) as u32, (tall * 2.0) as u32), 2.0, |frame| card.paint(frame, &shown, &placed, false, Instant::now(), &mut hits)).unwrap();
-        for (_, hit) in placed.iter().filter(|(_, hit)| !matches!(hit, EditHit::Calendar(_) | EditHit::Colour(_))) {
+        for (_, hit) in placed.iter().filter(|(_, hit)| !matches!(hit, EditHit::Calendar(_) | EditHit::Closed(_) | EditHit::Colour(_))) {
             assert!(hits.iter().any(|one| one.4 == *hit), "{hit:?} drawn, not to be pressed");
         }
         card.plate.window.destroy();

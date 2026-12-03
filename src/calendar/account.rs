@@ -65,7 +65,9 @@ struct KeptCalendar {
 /// A change made in Glance and not sent yet: to the calendar (its id with the provider) and the event `uid`, what the
 /// event was (none: it is new) and what it is to be (none: taken away), each as iCalendar writes it, when it was last
 /// made (seconds since 1970), and whether what it was is a time of its series as the series has it (`series_time`: the
-/// first change made to one time alone, which has no event of its own yet).
+/// first change made to one time alone, which has no event of its own yet). Or the event moved whole to another of the
+/// account's calendars (`to`, its id with the provider): what it was then (its series and its times, as shown) in
+/// `before`, nothing in `after`.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 struct Op {
     calendar: String,
@@ -78,6 +80,8 @@ struct Op {
     at: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     series_time: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<String>,
 }
 
 /// How long a change waits before it is sent: as long as it may be undone (the lane's undo lasts five seconds), and a
@@ -105,6 +109,11 @@ impl Op {
 
     fn after(&self) -> Option<Component> {
         self.after.as_deref().and_then(event_of)
+    }
+
+    /// The events a move carries (its series and its times).
+    fn moved(&self) -> Vec<Component> {
+        self.before.as_deref().and_then(|text| ics::read(text.as_bytes()).ok()).into_iter().flatten().filter(|c| c.name == "VEVENT").collect()
     }
 }
 
@@ -344,7 +353,20 @@ fn shown_of(kept: &Kept, calendar: &KeptCalendar, provider: Provider) -> Compone
         Provider::Google => google::calendar_of(&calendar.events),
         Provider::Microsoft => outlook::calendar_of(&calendar.events, &kept.colours),
     };
-    for op in kept.outbox.iter().filter(|op| op.calendar == calendar.id) {
+    for op in &kept.outbox {
+        // A move: the event gone from the calendar it was in, in the one it went to.
+        if let Some(to) = &op.to {
+            if op.calendar == calendar.id || *to == calendar.id {
+                shown.components.retain(|c| !(c.name == "VEVENT" && c.property("UID").is_some_and(|p| p.value.trim() == op.uid)));
+            }
+            if *to == calendar.id {
+                shown.components.extend(op.moved());
+            }
+            continue;
+        }
+        if op.calendar != calendar.id {
+            continue;
+        }
         let zones = Zones::of(&shown);
         let key = op.before().or_else(|| op.after()).map(|event| event_key(&event, &zones));
         if let Some(key) = key {
@@ -442,7 +464,7 @@ pub fn change(key: &str, edit: impl FnOnce(&mut Component)) -> bool {
             _ => None,
         };
         let text = |event: &Component| ics::written(std::slice::from_ref(event));
-        let op = Op { calendar: calendar.clone(), uid, before: was.as_ref().or(series_time.as_ref()).map(text), after: now.as_ref().map(text), at: now_seconds(), series_time: series_time.is_some() };
+        let op = Op { calendar: calendar.clone(), uid, before: was.as_ref().or(series_time.as_ref()).map(text), after: now.as_ref().map(text), at: now_seconds(), series_time: series_time.is_some(), to: None };
         merge(&mut live, op, &zones);
     }
     live.keep();
@@ -458,7 +480,7 @@ pub fn change(key: &str, edit: impl FnOnce(&mut Component)) -> bool {
 fn merge(live: &mut Live, op: Op, zones: &Zones) {
     let skip = usize::from(live.sending);
     let key = op.key(zones);
-    let waiting = live.kept.outbox.iter().skip(skip).position(|o| o.calendar == op.calendar && o.key(zones) == key).map(|at| at + skip);
+    let waiting = live.kept.outbox.iter().skip(skip).position(|o| o.to.is_none() && o.calendar == op.calendar && o.key(zones) == key).map(|at| at + skip);
     let Some(at) = waiting else {
         if op.before != op.after {
             live.kept.outbox.push(op);
@@ -474,6 +496,61 @@ fn merge(live: &mut Live, op: Op, zones: &Zones) {
         live.kept.outbox.remove(at);
     } else {
         live.kept.outbox[at] = merged;
+    }
+}
+
+/// The event `uid` of the calendar `from` (an account's) moved whole to the calendar `to` of the same account, by the
+/// provider's own move (its id and those invited kept): shown at once, sent after (see `run`). Whether it was (both
+/// calendars may be written, the event is in `from`, and the provider moves events: Google).
+pub fn move_within(from: &str, uid: &str, to: &str) -> bool {
+    let Some(account) = account_of(from) else { return false };
+    let mut live = account.live.lock().unwrap();
+    if live.gone || live.account.provider != Provider::Google {
+        return false;
+    }
+    let id_of = |key: &str| live.kept.calendars.iter().find(|c| c.writable && calendar_key(&live.account.key, &c.id) == key).map(|c| c.id.clone());
+    let (Some(source), Some(destination)) = (id_of(from), id_of(to)) else { return false };
+    if source == destination {
+        return false;
+    }
+    let events: Vec<Component> = live.shown.get(from).into_iter().flat_map(|shown| shown.components.iter()).filter(|c| c.name == "VEVENT" && c.property("UID").is_some_and(|p| p.value.trim() == uid)).cloned().collect();
+    if events.is_empty() {
+        return false;
+    }
+    let op = Op { calendar: source, uid: uid.to_string(), before: Some(ics::written(&events)), after: None, at: now_seconds(), series_time: false, to: Some(destination) };
+    merge_move(&mut live, op);
+    live.keep();
+    publish(&mut live);
+    live.nudged = true;
+    account.wake.notify_one();
+    true
+}
+
+/// The move `op` among the changes waiting of `live`: after them, unless it takes the event back where a move waiting
+/// (not being sent, nothing waiting to the event after it) took it from: then neither is left.
+fn merge_move(live: &mut Live, op: Op) {
+    let skip = usize::from(live.sending);
+    let outbox = &mut live.kept.outbox;
+    let last = outbox.iter().rposition(|o| o.uid == op.uid).filter(|&at| at >= skip);
+    let back = last.filter(|&at| outbox[at].to.as_deref() == Some(op.calendar.as_str()) && outbox[at].calendar == *op.to.as_ref().expect("a move"));
+    match back {
+        Some(at) => {
+            outbox.remove(at);
+        }
+        None => outbox.push(op),
+    }
+}
+
+/// The events of the series `uid` (its own, and its times': `recurringEventId`) moved from the calendar `from` kept to
+/// `to`, as Google moved them (`answered`: the series as it is now).
+fn moved_kept(kept: &mut Kept, from: &str, to: &str, uid: &str, answered: Option<Value>) {
+    let Some(source) = kept.calendars.iter_mut().find(|c| c.id == from) else { return };
+    let ids: Vec<String> = source.events.iter().filter(|(id, event)| *id == uid || super::remote::text(event, "recurringEventId") == Some(uid)).map(|(id, _)| id.clone()).collect();
+    let events: Vec<(String, Value)> = ids.into_iter().filter_map(|id| source.events.remove(&id).map(|event| (id, event))).collect();
+    let Some(destination) = kept.calendars.iter_mut().find(|c| c.id == to) else { return };
+    destination.events.extend(events);
+    if let Some(event) = answered {
+        google::take(&mut destination.events, vec![event]);
     }
 }
 
@@ -564,9 +641,10 @@ fn send_outbox(account: &Account, token: &str) -> Result<Option<Duration>, Failu
             (op, live.account.provider)
         };
         let (before, after) = (op.before(), op.after());
-        let sent = match provider {
-            Provider::Google => google::send(token, &op.calendar, &op.uid, before.as_ref(), after.as_ref()),
-            Provider::Microsoft => outlook::send(token, &op.calendar, &op.uid, before.as_ref(), after.as_ref()),
+        let sent = match (provider, &op.to) {
+            (Provider::Google, Some(to)) => google::move_event(token, &op.calendar, &op.uid, to),
+            (Provider::Google, None) => google::send(token, &op.calendar, &op.uid, before.as_ref(), after.as_ref()),
+            (Provider::Microsoft, _) => outlook::send(token, &op.calendar, &op.uid, before.as_ref(), after.as_ref()),
         };
         let mut live = account.live.lock().unwrap();
         live.sending = false;
@@ -576,6 +654,17 @@ fn send_outbox(account: &Account, token: &str) -> Result<Option<Duration>, Failu
         match sent {
             Ok(answered) => {
                 live.refused = None;
+                if let Some(to) = &op.to {
+                    moved_kept(&mut live.kept, &op.calendar, to, &op.uid, answered);
+                    if live.kept.outbox.first() == Some(&op) {
+                        live.kept.outbox.remove(0);
+                    }
+                    live.keep();
+                    publish(&mut live);
+                    drop(live);
+                    told();
+                    continue;
+                }
                 // (An event Outlook made is known by the id it gave it, not the one Glance made.)
                 let made_as = answered.as_ref().filter(|_| provider == Provider::Microsoft && before.is_none()).and_then(|event| super::remote::text(event, "id")).filter(|id| *id != op.uid).map(str::to_string);
                 if let Some(calendar) = live.kept.calendars.iter_mut().find(|c| c.id == op.calendar) {
@@ -956,15 +1045,15 @@ mod tests {
         let mut after = before.clone();
         crate::calendar::local::set(&mut after, "SUMMARY", Some(ics::Property { name: "SUMMARY".into(), parameters: Vec::new(), value: "新".into() }));
         let text = |event: &Component| ics::written(std::slice::from_ref(event));
-        kept.outbox.push(Op { calendar: "primary".into(), uid: "e1".into(), before: Some(text(&before)), after: Some(text(&after)), at: 0, series_time: false });
-        kept.outbox.push(Op { calendar: "primary".into(), uid: "n1".into(), before: None, after: Some(text(&google::vevent(&serde_json::json!({ "id": "n1", "summary": "加", "start": { "date": "2026-12-08" } })).unwrap())), at: 0, series_time: false });
+        kept.outbox.push(Op { calendar: "primary".into(), uid: "e1".into(), before: Some(text(&before)), after: Some(text(&after)), at: 0, series_time: false, to: None });
+        kept.outbox.push(Op { calendar: "primary".into(), uid: "n1".into(), before: None, after: Some(text(&google::vevent(&serde_json::json!({ "id": "n1", "summary": "加", "start": { "date": "2026-12-08" } })).unwrap())), at: 0, series_time: false, to: None });
         let kept: Kept = serde_json::from_slice(&serde_json::to_vec(&kept).unwrap()).unwrap();
         let shown = shown_of(&kept, &kept.calendars[0], Provider::Google);
         let titles: Vec<String> = shown.components.iter().filter_map(|c| c.text("SUMMARY")).collect();
         assert_eq!(titles, ["新", "加"]);
         // Taken away, it is not shown.
         let mut gone = kept.clone();
-        gone.outbox = vec![Op { calendar: "primary".into(), uid: "e1".into(), before: Some(text(&before)), after: None, at: 0, series_time: false }];
+        gone.outbox = vec![Op { calendar: "primary".into(), uid: "e1".into(), before: Some(text(&before)), after: None, at: 0, series_time: false, to: None }];
         assert!(shown_of(&gone, &gone.calendars[0], Provider::Google).components.is_empty());
     }
 
@@ -1019,6 +1108,50 @@ mod tests {
         forget(&running.live.lock().unwrap().account.key);
     }
 
+    /// An event moved to another calendar of its Google account is shown there at once, whole (its series and its
+    /// times), with a change waiting to it before; moved back before it was sent, nothing is left to send. Sent, what is
+    /// kept of it is the other calendar's.
+    #[test]
+    fn an_event_moved_within_its_account_is_shown_there_and_moved_back_is_not_sent() {
+        let _one = crate::pretending();
+        let series = serde_json::json!({ "id": "s1", "summary": "组会", "start": { "dateTime": "2026-12-07T10:00:00+08:00", "timeZone": "Asia/Shanghai" }, "end": { "dateTime": "2026-12-07T11:00:00+08:00", "timeZone": "Asia/Shanghai" }, "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=4"], "attendees": [{ "email": "a@x", "self": true }, { "email": "b@x" }] });
+        let moved = serde_json::json!({ "id": "s1_20261214T020000Z", "recurringEventId": "s1", "originalStartTime": { "dateTime": "2026-12-14T10:00:00+08:00" }, "summary": "组会（改期）", "start": { "dateTime": "2026-12-15T14:00:00+08:00" }, "end": { "dateTime": "2026-12-15T15:00:00+08:00" } });
+        let other = serde_json::json!({ "id": "o1", "summary": "别的", "start": { "date": "2026-12-08" } });
+        let events: BTreeMap<String, Value> = [series, moved, other].into_iter().map(|e| (e["id"].as_str().unwrap().to_string(), e)).collect();
+        let kept = Kept { calendars: vec![KeptCalendar { id: "primary".into(), writable: true, events, ..KeptCalendar::default() }, KeptCalendar { id: "work".into(), writable: true, ..KeptCalendar::default() }], ..Kept::default() };
+        let account = CalendarAccount { key: format!("acc-m{}", super::super::remote::new_id(6)), provider: Provider::Google, email: String::new(), who: String::new(), open: None };
+        let (from, to) = (calendar_key(&account.key, "primary"), calendar_key(&account.key, "work"));
+        let running = Arc::new(Account { live: Mutex::new(Live { standing: Standing::Ready, nudged: false, ..Live::new(account, kept) }), wake: Condvar::new() });
+        publish(&mut running.live.lock().unwrap());
+        ACCOUNTS.lock().unwrap().push(running.clone());
+        let uids = |key: &str| -> Vec<String> { running.live.lock().unwrap().shown[key].components.iter().filter_map(|c| c.text("UID")).collect() };
+        assert!(uids(&from).iter().filter(|uid| *uid == "s1").count() == 2);
+        assert!(change(&from, |calendar| {
+            for event in calendar.components.iter_mut().filter(|c| c.text("UID").as_deref() == Some("s1") && c.property("RECURRENCE-ID").is_none()) {
+                crate::calendar::local::set(event, "X-GLANCE-COLOR", Some(ics::Property { name: "X-GLANCE-COLOR".into(), parameters: Vec::new(), value: "11".into() }));
+            }
+        }));
+        assert!(move_within(&from, "s1", &to));
+        assert_eq!(uids(&from), ["o1"]);
+        assert_eq!(uids(&to), ["s1", "s1"]);
+        let colour = running.live.lock().unwrap().shown[&to].components.iter().find(|c| c.property("RECURRENCE-ID").is_none()).and_then(|c| c.text("X-GLANCE-COLOR"));
+        assert_eq!(colour.as_deref(), Some("11"));
+        assert!(running.live.lock().unwrap().shown[&to].components.iter().any(|c| c.property("X-GLANCE-INVITED").is_some()));
+        assert_eq!(running.live.lock().unwrap().kept.outbox.iter().map(|op| op.to.is_some()).collect::<Vec<_>>(), [false, true]);
+        // Back where it was, before it was sent: the move undone, the colour's change still to go.
+        assert!(move_within(&to, "s1", &from));
+        assert_eq!(running.live.lock().unwrap().kept.outbox.iter().map(|op| op.to.is_some()).collect::<Vec<_>>(), [false]);
+        assert!(uids(&from).iter().filter(|uid| *uid == "s1").count() == 2 && uids(&to).is_empty());
+        // Sent: kept as the other calendar's, its time with it.
+        let mut live = running.live.lock().unwrap();
+        moved_kept(&mut live.kept, "primary", "work", "s1", None);
+        let ids = |n: usize| live.kept.calendars[n].events.keys().cloned().collect::<Vec<_>>();
+        assert_eq!((ids(0), ids(1)), (vec!["o1".to_string()], vec!["s1".to_string(), "s1_20261214T020000Z".to_string()]));
+        drop(live);
+        let_go(&running, &from);
+        store::unpublish(&to);
+    }
+
     /// The first change made to one time of a series alone sends what was changed of that time alone (where all its
     /// fields were sent, a place changed meanwhile on a phone was put back). Undone, or a time taken out of the series
     /// and put back, nothing is sent.
@@ -1064,7 +1197,7 @@ mod tests {
         let moved = serde_json::json!({ "id": "s1_20261208", "recurringEventId": "s1", "originalStartTime": { "date": "2026-12-08" }, "summary": "b", "start": { "date": "2026-12-09" } });
         let mut calendar = KeptCalendar { id: "primary".into(), events: [("s1".to_string(), series), ("s1_20261208".to_string(), moved.clone())].into(), ..KeptCalendar::default() };
         let exception = google::vevent(&moved).unwrap();
-        let op = Op { calendar: "primary".into(), uid: "s1".into(), before: Some(ics::written(std::slice::from_ref(&exception))), after: None, at: 0, series_time: false };
+        let op = Op { calendar: "primary".into(), uid: "s1".into(), before: Some(ics::written(std::slice::from_ref(&exception))), after: None, at: 0, series_time: false, to: None };
         took(&mut calendar, Provider::Google, &op, Some(&exception), false, None);
         assert_eq!(calendar.events.keys().collect::<Vec<_>>(), ["s1"]);
 
@@ -1072,8 +1205,8 @@ mod tests {
         let mut changed = made.clone();
         crate::calendar::local::set(&mut changed, "SUMMARY", Some(ics::Property { name: "SUMMARY".into(), parameters: Vec::new(), value: "y".into() }));
         let text = |event: &Component| Some(ics::written(std::slice::from_ref(event)));
-        let create = Op { calendar: "primary".into(), uid: "glance-1".into(), before: None, after: text(&made), at: 0, series_time: false };
-        let then = Op { calendar: "primary".into(), uid: "glance-1".into(), before: text(&made), after: text(&changed), at: 0, series_time: false };
+        let create = Op { calendar: "primary".into(), uid: "glance-1".into(), before: None, after: text(&made), at: 0, series_time: false, to: None };
+        let then = Op { calendar: "primary".into(), uid: "glance-1".into(), before: text(&made), after: text(&changed), at: 0, series_time: false, to: None };
         let mut kept = Kept { outbox: vec![create.clone(), then], colours: [("glance-1".to_string(), 3)].into(), ..Kept::default() };
         renamed(&mut kept, &create, "AAMk-1");
         assert_eq!(kept.outbox[0], create);

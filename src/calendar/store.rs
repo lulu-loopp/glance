@@ -10,7 +10,7 @@ use super::edit;
 use super::events::{self, Expanded, Occurrence, Range, Record, When, Zones};
 use super::ics::Component;
 use super::local::{self, Local};
-use super::values;
+use super::values::{self, Moment};
 use super::zone::{self, Zone};
 use crate::notes::store::{Folder, Written};
 use crate::todo::Day;
@@ -296,6 +296,210 @@ pub fn home_of<'a>(snapshot: &'a Snapshot, chosen: Option<&str>) -> Option<&'a C
     // (The first account's own calendar, in the order the accounts were connected: not the one read first.)
     let primary = writable.iter().filter(|c| c.primary).min_by_key(|c| super::account::rank(&c.key).unwrap_or(usize::MAX));
     chosen.or(primary).or(writable.iter().find(|c| c.key == LOCAL)).or(writable.first()).copied()
+}
+
+/// Why an event may not be moved to a calendar (see `movable`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unmovable {
+    /// It is the calendar the event is in, or one that may not be written, or the event is not to be moved (it is not
+    /// in a calendar that may be written, or only times of its series are written there).
+    Closed,
+    /// The calendar is hidden (the event would go out of sight).
+    Hidden,
+    /// Others are invited to it, or a meeting was made for it by its account: kept with them only by its provider's
+    /// own move, within its account (`within`: Google's, which has one).
+    Invited { within: bool },
+    Meeting { within: bool },
+    /// A time of a series of Outlook's (Graph gives each alone).
+    OutlookSeries,
+    /// A repeating event, to Outlook (whose series Glance does not write).
+    SeriesToOutlook,
+    /// A repeating event in a zone the calendar cannot name (its times would move with that zone's changes).
+    Zone,
+}
+
+impl Unmovable {
+    /// Why, said (none where it needs no telling).
+    pub fn said(self, lang: crate::ui::text::Lang) -> Option<&'static str> {
+        Some(match self {
+            Unmovable::Closed => return None,
+            Unmovable::Hidden => lang.pick("该日历已隐藏", "This calendar is hidden"),
+            Unmovable::Invited { within: true } => lang.pick("此日程邀请了其他人，只能移到同一账号的日历", "This event has guests. It can move only to a calendar of the same account"),
+            Unmovable::Invited { within: false } => lang.pick("此日程邀请了其他人，无法移到其他日历", "This event has guests and can't move to another calendar"),
+            Unmovable::Meeting { within: true } => lang.pick("此日程带有在线会议，只能移到同一账号的日历", "This event has an online meeting. It can move only to a calendar of the same account"),
+            Unmovable::Meeting { within: false } => lang.pick("此日程带有在线会议，无法移到其他日历", "This event has an online meeting and can't move to another calendar"),
+            Unmovable::OutlookSeries => lang.pick("Outlook 中的重复日程无法移到其他日历", "A repeating Outlook event can't move to another calendar"),
+            Unmovable::SeriesToOutlook => lang.pick("重复日程无法移到 Outlook 日历", "A repeating event can't move to an Outlook calendar"),
+            Unmovable::Zone => lang.pick("此日程的时区无法写入该日历", "This calendar can't hold this event's time zone"),
+        })
+    }
+}
+
+/// Whether the calendars `a` and `b` are of one account.
+fn same_account(a: &str, b: &str) -> bool {
+    matches!((a.rsplit_once(':'), b.rsplit_once(':')), (Some((a, _)), Some((b, _))) if a == b)
+}
+
+/// Whether the event `uid` of the calendar `from` may be moved whole (its series and its times) to the calendar `to`,
+/// as `snapshot` has them: else why not.
+///
+/// Within a Google account it is moved by Google (kept as it is, those invited with it). Else it is made anew in `to`
+/// and taken away from `from`, as a phone's calendar moves one: what was made for it by its account (others invited, a
+/// meeting) would not go with it, so it does not move.
+pub fn movable(snapshot: &Snapshot, from: &str, uid: &str, to: &str) -> Result<(), Unmovable> {
+    let find = |key: &str| snapshot.calendars.iter().find(|c| c.key == key);
+    let (Some(source), Some(target)) = (find(from), find(to)) else { return Err(Unmovable::Closed) };
+    if from == to || !source.writable || !target.writable {
+        return Err(Unmovable::Closed);
+    }
+    if !target.shown {
+        return Err(Unmovable::Hidden);
+    }
+    let Some(record) = source.records.iter().find(|r| r.uid == uid) else { return Err(Unmovable::Closed) };
+    let Some(master) = &record.master else { return Err(Unmovable::Closed) };
+    let events: Vec<&Component> = std::iter::once(master).chain(&record.exceptions).collect();
+    let marked = |name: &str| events.iter().any(|event| event.property(name).is_some());
+    if marked("X-GLANCE-OTHERS") {
+        return Err(Unmovable::Closed);
+    }
+    let google = source.kind == Kind::Google;
+    if google && same_account(from, to) {
+        return Ok(());
+    }
+    if marked("X-GLANCE-INVITED") {
+        return Err(Unmovable::Invited { within: google });
+    }
+    if marked("X-GLANCE-MEETING") {
+        return Err(Unmovable::Meeting { within: google });
+    }
+    if marked("X-GLANCE-SERIES") {
+        return Err(Unmovable::OutlookSeries);
+    }
+    let repeats = master.properties.iter().any(|p| p.name == "RRULE" || p.name == "RDATE");
+    if repeats && target.kind == Kind::Outlook {
+        return Err(Unmovable::SeriesToOutlook);
+    }
+    if target.kind != Kind::Local {
+        portable(events.into_iter().cloned().collect(), &source.zones, repeats).ok_or(Unmovable::Zone)?;
+    }
+    Ok(())
+}
+
+/// The properties that tell an event's times.
+const TIMES: [&str; 5] = ["DTSTART", "DTEND", "RECURRENCE-ID", "EXDATE", "RDATE"];
+
+/// `events` with their times in zones an account names (by their IANA names): one in a zone of the calendar's own
+/// (`zones`) that has none, as the instant it is. None where that cannot be: a series (`repeats`) in such a zone, or a
+/// zone not known.
+fn portable(mut events: Vec<Component>, zones: &Zones, repeats: bool) -> Option<Vec<Component>> {
+    for event in &mut events {
+        let mut properties = Vec::new();
+        for property in std::mem::take(&mut event.properties) {
+            let zoned = TIMES.contains(&property.name.as_str()) && property.parameter("TZID").is_some();
+            if !zoned {
+                properties.push(property);
+                continue;
+            }
+            for moment in values::moments(&property) {
+                let Moment::Zoned(wall, name) = &moment else {
+                    properties.push(values::written(&property.name, &moment));
+                    continue;
+                };
+                let moment = match iana(name) {
+                    Some(id) => Moment::Zoned(*wall, id),
+                    None if repeats => return None,
+                    None => Moment::Utc(zone::instant(zones.zone(name)?.as_ref(), *wall)),
+                };
+                properties.push(values::written(&property.name, &moment));
+            }
+        }
+        event.properties = properties;
+    }
+    Some(events)
+}
+
+#[cfg(windows)]
+fn iana(name: &str) -> Option<String> {
+    zone::windows_zones::iana(name)
+}
+
+#[cfg(not(windows))]
+fn iana(_: &str) -> Option<String> {
+    None
+}
+
+/// The event `uid` of the calendar `from` moved whole to the calendar `to` (see `movable`): shown at once, written
+/// after. What it is known by there (made anew, a UID of its own), none where it may not be moved.
+pub fn move_to(from: &str, uid: &str, to: &str) -> Option<String> {
+    let snapshot = snapshot();
+    movable(&snapshot, from, uid, to).ok()?;
+    let find = |key: &str| snapshot.calendars.iter().find(|c| c.key == key);
+    let (source, target) = (find(from)?, find(to)?);
+    if source.kind == Kind::Google && same_account(from, to) {
+        return super::account::move_within(from, uid, to).then(|| uid.to_string());
+    }
+    let record = source.records.iter().find(|r| r.uid == uid)?;
+    let new_uid = match target.kind {
+        Kind::Google => super::remote::new_id(16),
+        _ => local::new_uid(),
+    };
+    let mut events = copied(record, &new_uid);
+    if target.kind != Kind::Local {
+        let repeats = events[0].properties.iter().any(|p| p.name == "RRULE" || p.name == "RDATE");
+        events = portable(events, &source.zones, repeats)?;
+    }
+    let added = if to == LOCAL {
+        let mut own = OWN.lock().unwrap();
+        if own.local.as_ref().is_some_and(|l| matches!(l.problem, Some(local::Problem::Unreadable(_)))) {
+            return None;
+        }
+        let add = move |calendar: &mut Component| {
+            for event in &events {
+                edit::add(calendar, event.clone());
+            }
+        };
+        add(&mut own.shown);
+        own.waiting.push(Arc::new(add));
+        publish_own(&own);
+        WRITE.notify_one();
+        true
+    } else {
+        super::account::change(to, |calendar| {
+            for event in events {
+                edit::add(calendar, event);
+            }
+        })
+    };
+    if !added {
+        return None;
+    }
+    let uid_taken = uid.to_string();
+    if from == LOCAL {
+        change_local(Arc::new(move |calendar: &mut Component| local::remove(calendar, &uid_taken)));
+    } else {
+        super::account::change(from, move |calendar| local::remove(calendar, &uid_taken));
+    }
+    Some(new_uid)
+}
+
+/// The events of `record` (its series first, then its times) as they are made anew by `uid`: a time Google gave as
+/// taken out of the series (cancelled) written as one (an EXDATE), what tells them with their provider left behind.
+fn copied(record: &events::Record, uid: &str) -> Vec<Component> {
+    let mut master = record.master.clone().expect("a series to move");
+    let mut times = Vec::new();
+    for exception in &record.exceptions {
+        let cancelled = exception.property("STATUS").is_some_and(|p| p.value.trim().eq_ignore_ascii_case("CANCELLED"));
+        match exception.property("RECURRENCE-ID").and_then(values::moment) {
+            Some(at) if cancelled => master.properties.push(values::written("EXDATE", &at)),
+            _ => times.push(exception.clone()),
+        }
+    }
+    let mut events: Vec<Component> = std::iter::once(master).chain(times).collect();
+    for event in &mut events {
+        event.properties.retain(|p| p.name != "X-GLANCE-ID");
+        local::set(event, "UID", Some(local::property("UID", uid)));
+    }
+    events
 }
 
 /// A time of an event found again as it is now: its calendar, the time, and whether its event repeats.
@@ -587,6 +791,88 @@ mod tests {
         let days = project(&snapshot, day(2026, 12, 1), day(2026, 12, 2), &here);
         assert!(days.days[0].is_empty());
         assert_eq!(days.problems, vec![(1, events::Problem::Zone("Nowhere/Never".into()))]);
+    }
+
+    /// An event moves to any calendar that may be written and is shown, its account's or another's: what its account
+    /// made for it (others invited, a meeting) only within a Google account (Google moves it, they go with it), never
+    /// out of Outlook, a series never into Outlook, nor a time of one out of it.
+    #[test]
+    fn an_event_moves_where_what_it_holds_can_go_with_it() {
+        let events = "BEGIN:VEVENT\r\nUID:plain\r\nSUMMARY:a\r\nDTSTART:20261205T160000Z\r\nDTEND:20261205T170000Z\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:guests\r\nDTSTART:20261205T160000Z\r\nX-GLANCE-INVITED:TRUE\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:meet\r\nDTSTART:20261205T160000Z\r\nX-GLANCE-MEETING:TRUE\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:weekly\r\nDTSTART:20261205T160000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:theirs\r\nDTSTART:20261205T160000Z\r\nX-GLANCE-OTHERS:TRUE\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:alone\r\nRECURRENCE-ID:20261205T160000Z\r\nDTSTART:20261205T170000Z\r\nEND:VEVENT\r\n";
+        let of = |key: &str, kind: Kind, writable: bool, text: &str| {
+            let text = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{text}END:VCALENDAR\r\n");
+            Calendar::of(key, key, 0, kind, writable, &ics::read(text.as_bytes()).unwrap()[0], State::Ready)
+        };
+        let mut hidden = of("acc-c:1", Kind::Google, true, "");
+        hidden.shown = false;
+        let outlook = "BEGIN:VEVENT\r\nUID:o-guests\r\nDTSTART:20261205T160000Z\r\nX-GLANCE-INVITED:TRUE\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:o-time\r\nDTSTART:20261205T160000Z\r\nX-GLANCE-SERIES:TRUE\r\nEND:VEVENT\r\n";
+        let snapshot = Snapshot {
+            calendars: vec![
+                of("acc-a:1", Kind::Google, true, events),
+                of("acc-a:2", Kind::Google, true, ""),
+                of("acc-b:1", Kind::Google, true, ""),
+                of(LOCAL, Kind::Local, true, ""),
+                of("acc-o:1", Kind::Outlook, true, outlook),
+                of("acc-o:2", Kind::Outlook, true, ""),
+                of("subscribed", Kind::Subscription, false, ""),
+                hidden,
+            ],
+            generation: 1,
+        };
+        let to = |uid: &str, key: &str| movable(&snapshot, if uid.starts_with("o-") { "acc-o:1" } else { "acc-a:1" }, uid, key);
+        for key in ["acc-a:2", "acc-b:1", LOCAL, "acc-o:1"] {
+            assert_eq!(to("plain", key), Ok(()), "{key}");
+        }
+        assert_eq!(to("plain", "acc-a:1"), Err(Unmovable::Closed));
+        assert_eq!(to("plain", "subscribed"), Err(Unmovable::Closed));
+        assert_eq!(to("plain", "acc-c:1"), Err(Unmovable::Hidden));
+        assert_eq!(to("theirs", "acc-a:2"), Err(Unmovable::Closed));
+        assert_eq!(to("alone", "acc-b:1"), Err(Unmovable::Closed));
+        assert_eq!(to("guests", "acc-a:2"), Ok(()));
+        assert_eq!(to("meet", "acc-a:2"), Ok(()));
+        assert_eq!(to("guests", "acc-b:1"), Err(Unmovable::Invited { within: true }));
+        assert_eq!(to("guests", LOCAL), Err(Unmovable::Invited { within: true }));
+        assert_eq!(to("meet", "acc-o:1"), Err(Unmovable::Meeting { within: true }));
+        assert_eq!(to("o-guests", "acc-o:2"), Err(Unmovable::Invited { within: false }));
+        assert_eq!(to("o-time", LOCAL), Err(Unmovable::OutlookSeries));
+        assert_eq!(to("weekly", "acc-b:1"), Ok(()));
+        assert_eq!(to("weekly", "acc-o:1"), Err(Unmovable::SeriesToOutlook));
+        assert!(Unmovable::Invited { within: true }.said(crate::ui::text::Lang::Zh).is_some() && Unmovable::Closed.said(crate::ui::text::Lang::Zh).is_none());
+    }
+
+    /// An event made anew in another calendar is its series and its times by a UID of its own, a time its provider
+    /// gave as taken out of the series written as one, its provider's id for a time left behind. Its times are in zones
+    /// an account names: a Windows name by its IANA one, a zone of the calendar's own that has none as the instant it
+    /// is, where it is no series (a series in one does not move to an account).
+    #[test]
+    fn an_event_made_anew_elsewhere_is_its_series_and_its_times_in_zones_named() {
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+            BEGIN:VTIMEZONE\r\nTZID:Own\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0300\r\nTZOFFSETTO:+0300\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n\
+            BEGIN:VEVENT\r\nUID:s1\r\nDTSTART;TZID=China Standard Time:20261207T100000\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID;TZID=China Standard Time:20261214T100000\r\nDTSTART;TZID=China Standard Time:20261215T140000\r\nX-GLANCE-ID:s1_20261214T020000Z\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID;TZID=China Standard Time:20261221T100000\r\nDTSTART;TZID=China Standard Time:20261221T100000\r\nSTATUS:CANCELLED\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:own\r\nDTSTART;TZID=Own:20261207T100000\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:own-weekly\r\nDTSTART;TZID=Own:20261207T100000\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let calendar = Calendar::of(LOCAL, LOCAL, 0, Kind::Local, true, &ics::read(text.as_bytes()).unwrap()[0], State::Ready);
+        let record = |uid: &str| calendar.records.iter().find(|r| r.uid == uid).unwrap();
+        let events = copied(record("s1"), "n1");
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.text("UID").as_deref() == Some("n1") && e.property("X-GLANCE-ID").is_none()));
+        let exdates: Vec<Moment> = events[0].properties.iter().filter(|p| p.name == "EXDATE").filter_map(values::moment).collect();
+        assert_eq!(exdates, [Moment::Zoned(values::wall(day(2026, 12, 21), 10 * 3600), "China Standard Time".into())]);
+        let named = portable(events, &calendar.zones, true).unwrap();
+        let start = named[0].property("DTSTART").and_then(values::moment);
+        assert_eq!(start, Some(Moment::Zoned(values::wall(day(2026, 12, 7), 10 * 3600), "Asia/Shanghai".into())));
+        assert_eq!(named[1].property("RECURRENCE-ID").and_then(values::moment), Some(Moment::Zoned(values::wall(day(2026, 12, 14), 10 * 3600), "Asia/Shanghai".into())));
+        let own = portable(copied(record("own"), "n2"), &calendar.zones, false).unwrap();
+        assert_eq!(own[0].property("DTSTART").and_then(values::moment), Some(Moment::Utc(values::wall(day(2026, 12, 7), 7 * 3600))));
+        assert!(portable(copied(record("own-weekly"), "n3"), &calendar.zones, true).is_none());
     }
 
     #[test]

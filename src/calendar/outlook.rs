@@ -152,7 +152,9 @@ pub fn vevent(event: &Value, colour: Option<u8>) -> Option<Component> {
         properties.push(values::written("DTEND", &end));
     }
     let place = event.pointer("/location/displayName").and_then(Value::as_str);
-    for (name, text) in [("SUMMARY", remote::text(event, "subject")), ("LOCATION", place), ("DESCRIPTION", remote::text(event, "bodyPreview"))] {
+    // (Its notes: the body where it is plain text, else its first words as text.)
+    let plain_body = event.get("body").filter(|body| remote::text(body, "contentType") == Some("text")).and_then(|body| remote::text(body, "content"));
+    for (name, text) in [("SUMMARY", remote::text(event, "subject")), ("LOCATION", place), ("DESCRIPTION", plain_body.or_else(|| remote::text(event, "bodyPreview")))] {
         if let Some(text) = text.filter(|text| !text.is_empty()) {
             properties.push(plain(name, ics::text_written(text)));
         }
@@ -164,8 +166,22 @@ pub fn vevent(event: &Value, colour: Option<u8>) -> Option<Component> {
     if remote::text(event, "showAs") == Some("tentative") {
         properties.push(plain("STATUS", "TENTATIVE".into()));
     }
+    // (Its notes whole, where Graph gave them: in HTML, as Outlook writes them.)
+    if let Some(body) = event.get("body").filter(|body| remote::text(body, "contentType") == Some("html")).and_then(|body| remote::text(body, "content")).filter(|text| !text.is_empty()) {
+        properties.push(Property { name: "X-ALT-DESC".into(), parameters: vec![("FMTTYPE".into(), vec!["text/html".into()])], value: ics::text_written(body) });
+    }
     if event.get("isOrganizer").and_then(Value::as_bool) == Some(false) {
         properties.push(plain("X-GLANCE-OTHERS", "TRUE".into()));
+    }
+    // (Bound to its account: others invited to it, a meeting made for it. A time of a series: Graph gives each alone.)
+    if event.get("attendees").and_then(Value::as_array).is_some_and(|attendees| !attendees.is_empty()) {
+        properties.push(plain("X-GLANCE-INVITED", "TRUE".into()));
+    }
+    if event.get("isOnlineMeeting").and_then(Value::as_bool) == Some(true) || join.is_some_and(|join| !join.is_empty()) {
+        properties.push(plain("X-GLANCE-MEETING", "TRUE".into()));
+    }
+    if remote::text(event, "type").is_some_and(|kind| kind != "singleInstance") {
+        properties.push(plain("X-GLANCE-SERIES", "TRUE".into()));
     }
     if let Some(colour) = colour {
         properties.push(plain("X-GLANCE-COLOR", colour.to_string()));
@@ -199,6 +215,12 @@ fn fields(event: &Component) -> Map<String, Value> {
     let text = |name: &str| event.text(name).unwrap_or_default();
     fields.insert("subject".into(), text("SUMMARY").into());
     fields.insert("location".into(), json!({ "displayName": text("LOCATION") }));
+    // (Its notes: never changed in Glance, sent with an event made anew.)
+    if let Some(html) = event.text("X-ALT-DESC").filter(|html| !html.is_empty()) {
+        fields.insert("body".into(), json!({ "contentType": "html", "content": html }));
+    } else if let Some(note) = event.text("DESCRIPTION").filter(|note| !note.is_empty()) {
+        fields.insert("body".into(), json!({ "contentType": "text", "content": note }));
+    }
     let start = event.property("DTSTART").and_then(values::moment);
     let end = event.property("DTEND").and_then(values::moment);
     if let Some(start) = &start {
@@ -286,6 +308,21 @@ mod tests {
         assert_eq!(kept.keys().collect::<Vec<_>>(), ["AAMk2", "AAMk3"]);
         take(&mut kept, Vec::new(), true);
         assert!(kept.is_empty());
+    }
+
+    /// An event others are invited to, one with an online meeting, one time of a series are marked so. Its notes are
+    /// its body whole, sent with it made anew.
+    #[test]
+    fn an_event_s_guests_meeting_and_series_are_marked_and_its_body_kept_whole() {
+        let start = json!({ "dateTime": "2026-12-07T02:00:00", "timeZone": "UTC" });
+        let plain_event = vevent(&json!({ "id": "a", "start": start, "type": "singleInstance", "attendees": [], "body": { "contentType": "text", "content": "整段备注" }, "bodyPreview": "整段" }), None).unwrap();
+        assert!(["X-GLANCE-INVITED", "X-GLANCE-MEETING", "X-GLANCE-SERIES"].iter().all(|name| plain_event.property(name).is_none()));
+        assert_eq!(plain_event.text("DESCRIPTION").as_deref(), Some("整段备注"));
+        assert_eq!(patch(None, &plain_event)["body"], json!({ "contentType": "text", "content": "整段备注" }));
+        let bound = vevent(&json!({ "id": "b", "start": start, "type": "occurrence", "isOnlineMeeting": true, "attendees": [{ "emailAddress": { "address": "you@x" } }], "body": { "contentType": "html", "content": "<p>议程</p>" }, "bodyPreview": "议程" }), None).unwrap();
+        assert!(["X-GLANCE-INVITED", "X-GLANCE-MEETING", "X-GLANCE-SERIES"].iter().all(|name| bound.property(name).is_some()));
+        assert_eq!(bound.text("DESCRIPTION").as_deref(), Some("议程"));
+        assert_eq!(patch(None, &bound)["body"], json!({ "contentType": "html", "content": "<p>议程</p>" }));
     }
 
     #[test]

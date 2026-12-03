@@ -134,6 +134,11 @@ fn of_another(event: &Value) -> bool {
     !organizer_is_this_calendar || kind != "default"
 }
 
+/// Whether anyone but the user is invited to the event (a person, a room).
+fn invites_others(event: &Value) -> bool {
+    event.get("attendees").and_then(Value::as_array).into_iter().flatten().any(|attendee| attendee.get("self").and_then(Value::as_bool) != Some(true))
+}
+
 /// Whether the user declined the event (not shown, nor told of).
 fn declined(event: &Value) -> bool {
     event.get("attendees").and_then(Value::as_array).into_iter().flatten().any(|attendee| attendee.get("self").and_then(Value::as_bool) == Some(true) && remote::text(attendee, "responseStatus") == Some("declined"))
@@ -190,6 +195,13 @@ pub fn vevent(event: &Value) -> Option<Component> {
     if of_another(event) {
         properties.push(plain("X-GLANCE-OTHERS", "TRUE".into()));
     }
+    // (Bound to its account: others invited to it, a meeting made for it.)
+    if invites_others(event) {
+        properties.push(plain("X-GLANCE-INVITED", "TRUE".into()));
+    }
+    if event.get("conferenceData").is_some() || event.get("hangoutLink").is_some() {
+        properties.push(plain("X-GLANCE-MEETING", "TRUE".into()));
+    }
     if series.is_none() {
         if let Some(lines) = event.get("recurrence").and_then(Value::as_array) {
             properties.extend(lines_read(lines).into_iter().filter(|p| matches!(p.name.as_str(), "RRULE" | "RDATE" | "EXDATE" | "EXRULE")));
@@ -232,6 +244,10 @@ fn fields(event: &Component) -> Map<String, Value> {
     let text = |name: &str| event.text(name).unwrap_or_default();
     fields.insert("summary".into(), text("SUMMARY").into());
     fields.insert("location".into(), text("LOCATION").into());
+    // (Its notes, as written in HTML where they were so: never changed in Glance, sent with an event made anew.)
+    if let Some(note) = event.text("X-ALT-DESC").or_else(|| event.text("DESCRIPTION")).filter(|note| !note.is_empty()) {
+        fields.insert("description".into(), note.into());
+    }
     fields.insert("colorId".into(), event.property("X-GLANCE-COLOR").map_or(Value::Null, |p| p.value.trim().into()));
     if let Some(start) = event.property("DTSTART").and_then(values::moment) {
         fields.insert("start".into(), time_of(&start));
@@ -323,6 +339,18 @@ pub fn send(token: &str, calendar: &str, uid: &str, before: Option<&Component>, 
     }
 }
 
+/// The event `uid` (a series, with its times) moved from the calendar `calendar` to `to`, of the same account: kept as
+/// it is, its id and those invited (who are not told: nothing of the event changed for them). What Google answered:
+/// the event as it is now (none: it was gone).
+pub fn move_event(token: &str, calendar: &str, uid: &str, to: &str) -> Result<Option<Value>, Failure> {
+    let url = format!("{API}/calendars/{}/events/{}/move?destination={}&sendUpdates=none", super::oauth::escaped(calendar), super::oauth::escaped(uid), super::oauth::escaped(to));
+    match remote::call(token, &Call { method: "POST", url: &url, json: None, headers: &[] }) {
+        Ok((_, json)) => Ok(Some(json)),
+        Err(Failure::Gone) | Err(Failure::Refused(404)) => Ok(None),
+        Err(failure) => Err(failure),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +367,21 @@ mod tests {
     }
     use crate::calendar::events::{self, Range, When};
     use crate::calendar::zone::Changes;
+
+    /// An event others are invited to (not the user alone), or one a meeting was made for, is marked so: it is bound to
+    /// its account. Its notes are sent with it made anew.
+    #[test]
+    fn an_event_s_guests_and_meeting_are_marked_and_its_notes_sent_made_anew() {
+        let at = json!({ "dateTime": "2026-12-07T10:00:00+08:00", "timeZone": "Asia/Shanghai" });
+        let alone = vevent(&json!({ "id": "a", "start": at, "attendees": [{ "email": "me@x", "self": true, "organizer": true }] })).unwrap();
+        let guests = vevent(&json!({ "id": "b", "start": at, "attendees": [{ "email": "me@x", "self": true }, { "email": "you@x" }] })).unwrap();
+        let meet = vevent(&json!({ "id": "c", "start": at, "hangoutLink": "https://meet.google.com/abc-defg-hij", "description": "带上\n报告" })).unwrap();
+        assert!(alone.property("X-GLANCE-INVITED").is_none() && alone.property("X-GLANCE-MEETING").is_none());
+        assert!(guests.property("X-GLANCE-INVITED").is_some() && guests.property("X-GLANCE-MEETING").is_none());
+        assert!(meet.property("X-GLANCE-MEETING").is_some());
+        assert_eq!(patch(None, &meet)["description"], json!("带上\n报告"));
+        assert!(patch(Some(&meet), &meet).as_object().unwrap().is_empty());
+    }
 
     fn day(y: i32, m: u32, d: u32) -> Day {
         Day::of(y, m, d).unwrap()

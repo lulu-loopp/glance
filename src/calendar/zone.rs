@@ -261,7 +261,14 @@ pub mod windows_zones {
         status.0 > 0
     }
 
-    fn told_by_icu(name: &str) -> Option<Changes> {
+    /// The IANA name of the zone named `name` (an IANA name, or a Windows one), as ICU tells it.
+    pub fn iana(name: &str) -> Option<String> {
+        let (id, length) = icu_id(name)?;
+        Some(String::from_utf16_lossy(&id[..length as usize]))
+    }
+
+    /// The zone named `name` as ICU knows it: its IANA id, and how long it is.
+    fn icu_id(name: &str) -> Option<([u16; 128], i32)> {
         if !Optional::Icu.present() {
             return None;
         }
@@ -270,16 +277,16 @@ pub mod windows_zones {
         let mut system: i8 = 0;
         let mut status = UErrorCode::default();
         let length = unsafe { ucal_getCanonicalTimeZoneID(wide.as_ptr(), wide.len() as i32, id.as_mut_ptr(), id.len() as i32, &mut system, &mut status) };
-        let length = if !failed(status) && system != 0 && length > 0 {
-            length
-        } else {
-            let mut status = UErrorCode::default();
-            let length = unsafe { ucal_getTimeZoneIDForWindowsID(wide.as_ptr(), wide.len() as i32, PCSTR::null(), id.as_mut_ptr(), id.len() as i32, &mut status) };
-            if failed(status) || length <= 0 {
-                return None;
-            }
-            length
-        };
+        if !failed(status) && system != 0 && length > 0 {
+            return Some((id, length));
+        }
+        let mut status = UErrorCode::default();
+        let length = unsafe { ucal_getTimeZoneIDForWindowsID(wide.as_ptr(), wide.len() as i32, PCSTR::null(), id.as_mut_ptr(), id.len() as i32, &mut status) };
+        (!failed(status) && length > 0).then_some((id, length))
+    }
+
+    fn told_by_icu(name: &str) -> Option<Changes> {
+        let (id, length) = icu_id(name)?;
         let mut status = UErrorCode::default();
         let calendar = unsafe { ucal_open(id.as_ptr(), length, PCSTR(c"en_US".as_ptr().cast()), UCAL_GREGORIAN, &mut status) };
         if failed(status) || calendar.is_null() {
