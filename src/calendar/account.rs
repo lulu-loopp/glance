@@ -401,6 +401,10 @@ fn publish(live: &mut Live) {
         let key = calendar_key(&live.account.key, &calendar.id);
         let mut published = Calendar::of(&key, &calendar.name, calendar.colour, provider_kind(provider), calendar.writable, &component, state.clone());
         published.primary = calendar.primary;
+        published.holidays_of = match provider {
+            Provider::Google => super::google::holidays_of(&calendar.id).map(String::from),
+            Provider::Microsoft => None,
+        };
         store::publish(published);
         shown.insert(key, component);
     }

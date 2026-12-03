@@ -75,12 +75,15 @@ pub struct Calendar {
     pub state: State,
     /// Whether it is its account's own (the one new events go to unless another is chosen).
     pub primary: bool,
+    /// The region whose public holidays it is, where it is one of those its provider offers (see
+    /// `google::holidays_of`).
+    pub holidays_of: Option<String>,
 }
 
 impl Calendar {
     /// A calendar read from its iCalendar text (its VCALENDAR).
     pub fn of(key: &str, name: &str, colour: u32, kind: Kind, writable: bool, calendar: &Component, state: State) -> Calendar {
-        Calendar { key: key.into(), name: name.into(), colour, kind, writable, shown: true, records: Arc::new(events::records(calendar)), zones: Arc::new(Zones::of(calendar)), state, primary: false }
+        Calendar { key: key.into(), name: name.into(), colour, kind, writable, shown: true, records: Arc::new(events::records(calendar)), zones: Arc::new(Zones::of(calendar)), state, primary: false, holidays_of: None }
     }
 }
 

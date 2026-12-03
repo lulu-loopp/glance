@@ -25,6 +25,13 @@ pub struct Listed {
     pub writable: bool,
 }
 
+/// The region whose public holidays a calendar of Google's is (one of those Google offers, as "Holidays in the United
+/// States"), by its id: `en.usa#holiday@group.v.calendar.google.com` (and `en.usa.official#holiday@…`) is `usa`'s.
+pub fn holidays_of(id: &str) -> Option<&str> {
+    let named = id.strip_suffix("#holiday@group.v.calendar.google.com")?;
+    named.split('.').nth(1).filter(|region| !region.is_empty())
+}
+
 /// The account's calendars, as its calendar list has them (hidden ones left out, as Google's own page leaves them).
 pub fn calendars(token: &str) -> Result<Vec<Listed>, Failure> {
     let mut listed = Vec::new();
@@ -319,6 +326,17 @@ pub fn send(token: &str, calendar: &str, uid: &str, before: Option<&Component>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Google's holiday calendars are told by their ids, in whatever language they are named.
+    #[test]
+    fn a_holiday_calendar_is_told_by_its_id() {
+        assert_eq!(holidays_of("en.usa#holiday@group.v.calendar.google.com"), Some("usa"));
+        assert_eq!(holidays_of("zh-cn.usa#holiday@group.v.calendar.google.com"), Some("usa"));
+        assert_eq!(holidays_of("en.usa.official#holiday@group.v.calendar.google.com"), Some("usa"));
+        assert_eq!(holidays_of("zh-cn.china#holiday@group.v.calendar.google.com"), Some("china"));
+        assert_eq!(holidays_of("someone@gmail.com"), None);
+        assert_eq!(holidays_of("addressbook#contacts@group.v.calendar.google.com"), None);
+    }
     use crate::calendar::events::{self, Range, When};
     use crate::calendar::zone::Changes;
 

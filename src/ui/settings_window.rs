@@ -11034,7 +11034,7 @@ mod pictures {
         // The calendars: this PC's, an account's two (one hidden) and an address subscribed to, its last reading failed.
         {
             use crate::calendar::store::{pretend, Calendar, Kind, State, LOCAL};
-            let calendar = |key: &str, name: &str, kind: Kind, writable: bool, shown: bool, state: State| Calendar { key: key.into(), name: name.into(), colour: 0x4ea1ff, kind, writable, shown, records: Default::default(), zones: Default::default(), state, primary: false };
+            let calendar = |key: &str, name: &str, kind: Kind, writable: bool, shown: bool, state: State| Calendar { key: key.into(), name: name.into(), colour: 0x4ea1ff, kind, writable, shown, records: Default::default(), zones: Default::default(), state, primary: false, holidays_of: None };
             pretend(vec![
                 calendar(LOCAL, "本机日历", Kind::Local, true, true, State::Ready),
                 calendar("google:work", "工作", Kind::Google, true, true, State::Ready),
@@ -11851,7 +11851,7 @@ mod pictures {
     fn the_calendar_s_settings_are_on_its_own_page() {
         use crate::calendar::store::{self, Calendar, Kind, State, LOCAL};
         let _gfx = pretended();
-        let calendar = |key: &str, kind: Kind, writable: bool| Calendar { key: key.into(), name: key.into(), colour: 0, kind, writable, shown: true, records: Default::default(), zones: Default::default(), state: State::Ready, primary: false };
+        let calendar = |key: &str, kind: Kind, writable: bool| Calendar { key: key.into(), name: key.into(), colour: 0, kind, writable, shown: true, records: Default::default(), zones: Default::default(), state: State::Ready, primary: false, holidays_of: None };
         store::pretend(vec![calendar(LOCAL, Kind::Local, true), calendar("timetable", Kind::Subscription, false)]);
         with_ui(|ui| {
             ui.turn_to(Page::Workbench);

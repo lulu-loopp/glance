@@ -80,9 +80,13 @@ pub fn lunar(prefs: &crate::ui::prefs::Prefs, lang: crate::ui::text::Lang) -> bo
 
 /// The countries whose holidays the calendar shows, as `prefs` have them in `lang`: as chosen, else China's where the
 /// calendar's switch of them was on (in Chinese unless switched off, as it was before the countries were chosen), and
-/// the United States' where this PC's region is there.
+/// the United States' where this PC's region is there and no calendar of their holidays (Google's) is shown, which
+/// names them already.
 pub fn holidays(prefs: &crate::ui::prefs::Prefs, lang: crate::ui::text::Lang) -> crate::ui::prefs::Holidays {
-    prefs.calendar.holidays.unwrap_or_else(|| crate::ui::prefs::Holidays { china: shows(prefs, "holidays", lang), us: region().as_deref() == Some("US") })
+    prefs.calendar.holidays.unwrap_or_else(|| {
+        let named = crate::calendar::store::snapshot().calendars.iter().any(|calendar| calendar.shown && calendar.holidays_of.as_deref() == Some("usa"));
+        crate::ui::prefs::Holidays { china: shows(prefs, "holidays", lang), us: region().as_deref() == Some("US") && !named }
+    })
 }
 
 /// This PC's region (Windows' Settings › Time and language › Region), as its two letters (ISO 3166-1), where it has one.
@@ -166,6 +170,24 @@ mod tests {
         let us = region().as_deref() == Some("US");
         assert_eq!(holidays(&default, Lang::Zh), crate::ui::prefs::Holidays { china: true, us });
         assert_eq!(holidays(&default, Lang::En), crate::ui::prefs::Holidays { china: false, us });
+        // (Not where Google's calendar of them is shown: it names them already.)
+        let _pretending = crate::pretending();
+        let listed = |shown: bool| {
+            let text = "BEGIN:VCALENDAR
+VERSION:2.0
+END:VCALENDAR
+";
+            let component = crate::calendar::ics::read(text.as_bytes()).unwrap().remove(0);
+            let mut calendar = crate::calendar::store::Calendar::of("acc-a:01", "美国节假日", 0, crate::calendar::store::Kind::Google, false, &component, crate::calendar::store::State::Ready);
+            calendar.holidays_of = Some("usa".into());
+            calendar.shown = shown;
+            calendar
+        };
+        crate::calendar::store::pretend(vec![listed(true)]);
+        assert!(!holidays(&default, Lang::Zh).us);
+        crate::calendar::store::pretend(vec![listed(false)]);
+        assert_eq!(holidays(&default, Lang::Zh).us, us);
+        crate::calendar::store::pretend(Vec::new());
         let mut chosen = default.clone();
         chosen.calendar.holidays = Some(crate::ui::prefs::Holidays { china: false, us: true });
         assert_eq!(holidays(&chosen, Lang::Zh), crate::ui::prefs::Holidays { china: false, us: true });
