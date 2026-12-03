@@ -420,6 +420,13 @@ pub struct Opening {
 }
 
 impl Opening {
+    /// The same, its lanes able to be drawn shorter by `gives`, those with a list at their foot taking what their column
+    /// is made taller by (see `view::gives`, `Layout::giving`).
+    pub fn giving(mut self, gives: Vec<super::view::Give>) -> Self {
+        self.layout = self.layout.giving(gives);
+        self
+    }
+
     /// Its lanes, by module, in the order `layout.lanes()` places them.
     pub fn lane_ids(&self) -> &[String] {
         &self.lanes

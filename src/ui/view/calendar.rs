@@ -906,6 +906,11 @@ pub(super) fn list_tall(lane: &CalendarLane) -> Option<f32> {
     lane.full.then_some(LIST_ROWS as f32 * ROW)
 }
 
+/// Whether its day's list shows more given more room: where it holds more than it was laid out for.
+pub(super) fn list_grows(lane: &CalendarLane) -> bool {
+    lane.full && lane.rows.len() > LIST_ROWS
+}
+
 /// `text` in the middle of the room `width` across from `x`.
 #[allow(clippy::too_many_arguments)]
 fn centred(frame: &dyn Canvas, text: &str, font: Font, color: Color, x: f32, y: f32, width: f32) {

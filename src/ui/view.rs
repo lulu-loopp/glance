@@ -3453,6 +3453,15 @@ impl Block {
         }
     }
 
+    /// Whether a list at a lane's foot shows more given more room: every one but the calendar's, whose day shows as
+    /// many events as it was laid out for (empty, it stretched for nothing), unless it holds more.
+    fn list_grows(&self) -> bool {
+        match self {
+            Block::Calendar(lane) => calendar::list_grows(lane),
+            _ => self.list_tall().is_some(),
+        }
+    }
+
     /// How tall it is drawn given the room to tell more (see `Devices::of`): a devices' block with all of it, its
     /// devices named; any other, as tall as it is.
     pub fn told_height(&self) -> f32 {
@@ -4022,14 +4031,23 @@ pub fn heights(scene: &Scene) -> Vec<(String, [f32; 3])> {
     shown_ids(scene).into_iter().filter_map(|id| Some(([height(&id, Detail::Full)?, height(&id, Detail::Compact)?, told(&id)?], id))).map(|(heights, id)| (id, heights)).collect()
 }
 
-/// How much shorter than designed each lane of `heights` may be drawn (its list at its foot given way to
-/// `LIST_LEAST`; none for a lane with no list at its foot), in the same order (see `Layout::giving`).
-pub fn gives(scene: &Scene) -> Vec<f32> {
+/// How a lane's list at its foot lets it be drawn other than designed: how much shorter (its list given way to
+/// `LIST_LEAST`), and whether it takes what its column is made taller by (its list shows more). A lane with no list at
+/// its foot does neither.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Give {
+    pub shorter: f32,
+    pub grows: bool,
+}
+
+/// How each lane of `heights` may be drawn other than designed, in the same order (see `Give`, `Layout::giving`).
+pub fn gives(scene: &Scene) -> Vec<Give> {
     shown_ids(scene)
         .into_iter()
         .filter_map(|id| {
             let blocks = lane(scene, &id, Detail::Full)?;
-            Some(blocks.last().and_then(Block::list_tall).map_or(0.0, |tall| (tall - LIST_LEAST).max(0.0)))
+            let list = blocks.last();
+            Some(list.and_then(Block::list_tall).map_or(Give::default(), |tall| Give { shorter: (tall - LIST_LEAST).max(0.0), grows: list.is_some_and(Block::list_grows) }))
         })
         .collect()
 }
@@ -4043,7 +4061,7 @@ pub fn gives(scene: &Scene) -> Vec<f32> {
 /// Taller, the lanes that tell more given more room (`tells`: how much more each takes to, see `Block::told_height`)
 /// take that first, in order, as far as it goes; the rest as `shared`. Each lane's whole share, and how much of it is
 /// taken to tell more in (not its charts' to grow into: see `Layout::grows`).
-fn shares(gives: &[f32], tells: &[f32], change: f32) -> Vec<(f32, f32)> {
+fn shares(gives: &[Give], tells: &[f32], change: f32) -> Vec<(f32, f32)> {
     let mut left = change;
     let mut told = vec![0.0; gives.len()];
     for (at, tell) in tells.iter().enumerate().take(gives.len()) {
@@ -4054,10 +4072,15 @@ fn shares(gives: &[f32], tells: &[f32], change: f32) -> Vec<(f32, f32)> {
     shared(gives, left).into_iter().zip(told).map(|(share, told)| (share + told, told)).collect()
 }
 
-/// What each of a column's lanes is drawn taller (or shorter) by, as `shares` says, of what is left to share.
-fn shared(gives: &[f32], change: f32) -> Vec<f32> {
+/// What each of a column's lanes is drawn taller (or shorter) by, as `shares` says, of what is left to share. Taller,
+/// every lane whose list grows takes an even share (its list shows more, however few it holds now: a to-do list of
+/// two, the search's field and the time's readings drawn as they are, not stretched); shorter, those whose lists give
+/// way.
+fn shared(gives: &[Give], change: f32) -> Vec<f32> {
     let count = gives.len();
-    let mut takers: Vec<usize> = (0..count).filter(|&at| gives[at] > 0.0).collect();
+    let given = |at: usize| gives[at].shorter;
+    let takers: Vec<usize> = if change >= 0.0 { (0..count).filter(|&at| gives[at].grows).collect() } else { (0..count).filter(|&at| given(at) > 0.0).collect() };
+    let mut takers = takers;
     let mut shares = vec![0.0; count];
     if takers.is_empty() {
         return vec![change / count.max(1) as f32; count];
@@ -4069,10 +4092,10 @@ fn shared(gives: &[f32], change: f32) -> Vec<f32> {
         return shares;
     }
     // Shorter: the least giving give all they can first, the rest an even share of what is left.
-    takers.sort_by(|a, b| gives[*a].total_cmp(&gives[*b]));
+    takers.sort_by(|a, b| given(*a).total_cmp(&given(*b)));
     let mut left = -change;
     for (done, &at) in takers.iter().enumerate() {
-        let taken = (left / (takers.len() - done) as f32).min(gives[at]);
+        let taken = (left / (takers.len() - done) as f32).min(given(at));
         shares[at] = -taken;
         left -= taken;
     }
@@ -5015,7 +5038,7 @@ pub struct Layout {
     /// what its column is made taller or shorter by.
     /// How much more each lane takes to tell more, given more room (see `telling`).
     tells: Vec<f32>,
-    gives: Vec<f32>,
+    gives: Vec<Give>,
     outer: (f32, f32, f32),
     /// The band naming the PC a widget shows, under its lanes (see `named_band`): none where it names none.
     named: f32,
@@ -5091,7 +5114,11 @@ impl Layout {
         self
     }
 
-    pub fn giving(mut self, gives: Vec<f32>) -> Self {
+    /// (Given for every lane, the rail's among them, where it has one: the rail's left out, as its height is.)
+    pub fn giving(mut self, mut gives: Vec<Give>) -> Self {
+        if let Some((at, _)) = self.rail.filter(|_| gives.len() > self.heights.len()) {
+            gives.remove(at.min(gives.len() - 1));
+        }
         self.gives = gives;
         self
     }
@@ -5102,7 +5129,7 @@ impl Layout {
             .map(|column| {
                 let start = self.cuts[column];
                 let end = self.cuts.get(column + 1).copied().unwrap_or(self.heights.len());
-                (start..end).map(|at| self.heights[at] - self.gives.get(at).copied().unwrap_or(0.0)).sum::<f32>() + (end - start).saturating_sub(1) as f32 * self.lane_gap
+                (start..end).map(|at| self.heights[at] - self.gives.get(at).map_or(0.0, |give| give.shorter)).sum::<f32>() + (end - start).saturating_sub(1) as f32 * self.lane_gap
             })
             .fold(0.0, f32::max);
         self.height() - self.lanes_height + least
@@ -5221,7 +5248,7 @@ impl Layout {
             let end = self.cuts.get(column + 1).copied().unwrap_or(self.heights.len());
             let count = end - start;
             let natural = self.heights[start..end].iter().sum::<f32>() + count.saturating_sub(1) as f32 * self.lane_gap;
-            let gives: Vec<f32> = (start..end).map(|at| self.gives.get(at).copied().unwrap_or(0.0)).collect();
+            let gives: Vec<Give> = (start..end).map(|at| self.gives.get(at).copied().unwrap_or_default()).collect();
             let tells: Vec<f32> = (start..end).map(|at| self.tells.get(at).copied().unwrap_or(0.0)).collect();
             allotted.extend(shares(&gives, &tells, self.lanes_height - natural).into_iter().map(|share| (column, count, share)));
         }
@@ -13765,7 +13792,8 @@ seven".into()));
     fn a_workbench_made_shorter_takes_it_from_its_lists() {
         let theme = Theme::new(Skin::Paper, false);
         let heights = vec![200.0, 300.0, 250.0, 120.0];
-        let gives = vec![0.0, 150.0, 100.0, 0.0];
+        let list = |shorter: f32| Give { shorter, grows: true };
+        let gives = vec![Give::default(), list(150.0), list(100.0), Give::default()];
         let designed = Layout::with_columns(heights.clone(), 1, &theme).giving(gives.clone());
         assert!((designed.height() - designed.least_height() - 250.0).abs() < 0.01, "least {}", designed.least_height());
         for change in [-200.0, -240.0, -250.0, 0.0, 90.0] {
@@ -13774,7 +13802,7 @@ seven".into()));
             assert_eq!(lanes[0].h, 200.0, "{change}: the time's lane");
             assert_eq!(lanes[3].h, 120.0, "{change}: quick launch's lane");
             for at in [1, 2] {
-                assert!(lanes[at].h >= heights[at] - gives[at] - 0.01, "{change}: lane {at} past its least ({})", lanes[at].h);
+                assert!(lanes[at].h >= heights[at] - gives[at].shorter - 0.01, "{change}: lane {at} past its least ({})", lanes[at].h);
             }
             assert!((lanes.iter().map(|lane| lane.h).sum::<f32>() - heights.iter().sum::<f32>() - change).abs() < 0.01, "{change}");
             for pair in lanes.windows(2) {
@@ -13784,10 +13812,29 @@ seven".into()));
         // Made shorter by more than the notes give in an even share: they give all of theirs, the station the rest.
         let lanes = designed.clone().fitted((designed.width(), designed.height() - 240.0)).lanes();
         assert!((lanes[2].h - 150.0).abs() < 0.01 && (lanes[1].h - 160.0).abs() < 0.01, "{} {}", lanes[1].h, lanes[2].h);
-        // Lanes not told what they give (the panel's) take an even share, as before.
+        // Lanes not told what they give take an even share.
         let even = Layout::with_columns(heights.clone(), 1, &theme);
         let lanes = even.clone().fitted((even.width(), even.height() + 40.0)).lanes();
         assert!(lanes.iter().zip(&heights).all(|(lane, h)| (lane.h - h - 10.0).abs() < 0.01));
+    }
+
+    /// A panel's column taller than its lanes need (another column longer, or the panel made larger): its lanes whose
+    /// list grows take it, a short list (a to-do list of two, which gives nothing) among them, and the search's field,
+    /// the time's readings and a calendar whose day holds no more than it shows are drawn as designed, not stretched.
+    #[test]
+    fn a_column_made_taller_gives_it_to_its_lists_alone() {
+        let theme = Theme::new(Skin::Glass, false);
+        // (Search, time, station; calendar, to-dos.)
+        let heights = vec![80.0, 150.0, 400.0, 360.0, 90.0];
+        let gives = vec![Give::default(), Give::default(), Give { shorter: 200.0, grows: true }, Give { shorter: 139.0, grows: false }, Give { shorter: 0.0, grows: true }];
+        let layout = Layout::with_columns(heights.clone(), 2, &theme).stretched((0.0, 120.0)).giving(gives);
+        let lanes = layout.lanes();
+        assert_eq!((lanes[0].h, lanes[1].h), (80.0, 150.0), "search and time as designed");
+        assert_eq!(lanes[3].h, 360.0, "the calendar as designed");
+        assert!(lanes[2].h > 400.0 && lanes[4].h > 90.0, "{} {}", lanes[2].h, lanes[4].h);
+        // Each column ends at the same line.
+        let foot = |at: usize| lanes[at].y + lanes[at].h;
+        assert!((foot(2) - foot(4)).abs() < 0.01, "{} {}", foot(2), foot(4));
     }
 
     /// A grid's pages: as many as go on one, else each but the last a cell short (that cell the way to the next).

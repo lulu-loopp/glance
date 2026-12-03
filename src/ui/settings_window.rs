@@ -10184,7 +10184,8 @@ impl Ui {
             }
             None => {
                 let (layout, zoom) = arrange::arrange(&measure, edge, heights, wide, (sw, sh), columns, size, rail);
-                (layout, zoom, None)
+                // (As the panel is: see `Panel`'s opening.)
+                (layout.giving(view::gives(&probe)), zoom, None)
             }
         };
         // How large it is drawn, its own DIPs: its dock's size, else its lanes'.
