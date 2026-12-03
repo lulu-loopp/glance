@@ -3,6 +3,8 @@
 //! DirectComposition surface of the panel's own window).
 
 pub mod hover_card;
+#[cfg(windows)]
+pub mod hidden_icons;
 pub mod arrange;
 #[cfg(windows)]
 pub mod backdrop;

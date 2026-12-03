@@ -4995,6 +4995,13 @@ impl Widget {
                                     self.write_note(number, true);
                                 }
                                 Some(view::Hit::Search) => crate::ui::find::toggle(),
+                                // The hidden icons beside the widget, along the time pressed, toward the more room.
+                                Some(view::Hit::Time) => {
+                                    if let Some(&(about, _)) = self.hits_on_screen().iter().find(|(_, hit)| *hit == view::Hit::Time) {
+                                        let by = self.rect();
+                                        crate::ui::hidden_icons::open(by, about, side_of(view::Hit::Time, by, self.contact.monitor));
+                                    }
+                                }
                                 // The sound's page: beside it on the side with more room, its first line level with the
                                 // output's name; up, closed.
                                 Some(view::Hit::Outputs) => {

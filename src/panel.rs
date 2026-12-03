@@ -5807,6 +5807,18 @@ impl<'a> Panel<'a> {
             }
             Some(Hit::NewNote) => self.open_beside(crate::ui::beside::Page::Note(None)),
             Some(Hit::Search) => crate::ui::find::toggle(),
+            // The hidden icons beside the panel, along the time pressed, as a card of it would be.
+            Some(Hit::Time) => {
+                if let (Some(about), Some(placement)) = (self.on_screen(Hit::Time), self.placement.as_ref()) {
+                    use crate::ui::hover_card::Side;
+                    let side = match self.edge {
+                        Edge::Left => Side::Right,
+                        Edge::Right => Side::Left,
+                        Edge::Top => Side::Below,
+                    };
+                    crate::ui::hidden_icons::open(placement.panel, about, side);
+                }
+            }
             Some(Hit::Note(number)) => {
                 if let Some(name) = crate::notes::named(number) {
                     self.open_beside(crate::ui::beside::Page::Note(Some(name)));

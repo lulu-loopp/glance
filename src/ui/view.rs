@@ -396,6 +396,9 @@ pub enum Hit {
     Pictured,
     /// The search box: search opened (see `ui::find`).
     Search,
+    /// This PC's time of day, where it is shown: pressed, the notification area's hidden icons open beside it (see
+    /// `ui::hidden_icons`). The taskbar's are on the main screen alone, and hard to reach on a taskbar hidden.
+    Time,
     /// The to-dos' lane (see `todo`).
     Todo(TodoHit),
     /// The calendar's lane (see `calendar`).
@@ -5421,6 +5424,9 @@ fn text_on_line(frame: &dyn Canvas, text: &str, font: Font, color: Color, x: f32
     frame.text(text, font, color, x, baseline - ascent, width, Align::Start);
 }
 
+/// How far the lit ground of the time of day (see `Hit::Time`) stands out past its figures (DIPs).
+const TIME_PAD: f32 = 6.0;
+
 /// How tall the room left in the music lane for what plays drawn apart is (DIPs): in full, and compact.
 const MUSIC_ROOM: (f32, f32) = (176.0, 64.0);
 
@@ -5635,6 +5641,16 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 let room = if plot.is_some() { LABEL } else { width };
                 let figure_width = frame.measure(figure, theme.figure);
                 let bottom = y + height;
+                // This PC's time of day pressed opens its hidden icons (another PC's is not this one's to open).
+                if lane.id == "time" && !scene.pcs.is_some_and(|pcs| pcs.remote()) {
+                    let line = theme.figure.size * theme.figure_line;
+                    let wide = figure_width + if unit.is_empty() { 0.0 } else { 3.0 + frame.measure(unit, theme.unit) };
+                    let spot = (left - TIME_PAD, bottom - line - 2.0, (wide + 2.0 * TIME_PAD).min(room + 2.0 * TIME_PAD), line + 4.0);
+                    if scene.hover == Some(Hit::Time) {
+                        frame.fill_rounded(theme.hover, spot.0, spot.1, spot.2, spot.3, theme.control_radius);
+                    }
+                    hits.push((spot.0, spot.1, spot.2, spot.3, Hit::Time));
+                }
                 name("value");
                 text_on_line(frame, figure, theme.figure, color, left, bottom, theme.figure.size * theme.figure_line, room);
                 name("unit");
@@ -8876,6 +8892,8 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
             hits.push((lane.x, lane.y, lane.w, lane.h, Hit::Pages(List::Notes, (last * PAGE).to_bits())));
         }
         Bench::Time { figure, unit, dates } => {
+            // (Pressed, this PC's hidden icons open: see `Hit::Time`.)
+            let ours = !scene.pcs.is_some_and(|pcs| pcs.remote());
             let big = Font { size: theme.figure.size.min(h * 0.6).min(w / 3.2), ..theme.figure };
             match shape {
                 Shape::Down => {
@@ -8883,6 +8901,14 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                     let (hours, minutes) = figure.split_once(':').unwrap_or((figure.as_str(), ""));
                     let big = Font { size: theme.figure.size.min(w * 0.55), ..theme.figure };
                     // (Named as its whole lane names them, that they move between the two: see `morph`.)
+                    let wide = frame.measure(hours, big).max(frame.measure(minutes, big)) + 2.0 * TIME_PAD;
+                    let spot = (x + (w - wide) / 2.0, y + h / 2.0 - big.size * 1.1 - 2.0, wide, big.size * 2.3 + if unit.is_empty() { 0.0 } else { theme.small.size * 1.4 } + 4.0);
+                    if ours {
+                        if lit(Hit::Time) {
+                            frame.fill_rounded(theme.hover, spot.0, spot.1, spot.2, spot.3, theme.control_radius);
+                        }
+                        hits.push((spot.0, spot.1, spot.2, spot.3, Hit::Time));
+                    }
                     frame.key("time.value");
                     centred(frame, hours, big, theme.text, x, y + h / 2.0 - big.size * 1.1, w);
                     centred(frame, minutes, big, theme.text, x, y + h / 2.0, w);
@@ -8899,6 +8925,13 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                     let date_w = frame.measure(date, theme.small);
                     let with_date = shape == Shape::Across && fig_w + 12.0 + date_w <= w;
                     let start = x + (w - fig_w - if with_date { 12.0 + date_w } else { 0.0 }) / 2.0;
+                    let spot = (start - TIME_PAD, y + (h - big.size * 1.2) / 2.0 - 2.0, fig_w + 2.0 * TIME_PAD, big.size * 1.2 + 4.0);
+                    if ours {
+                        if lit(Hit::Time) {
+                            frame.fill_rounded(theme.hover, spot.0, spot.1, spot.2, spot.3, theme.control_radius);
+                        }
+                        hits.push((spot.0, spot.1, spot.2, spot.3, Hit::Time));
+                    }
                     frame.key("time.value");
                     frame.text(&shown, big, theme.text, start, y + (h - big.size * 1.2) / 2.0, fig_w + 1.0, Align::Start);
                     if with_date {
@@ -14080,6 +14113,35 @@ seven".into()));
         assert!(blocks.iter().any(|block| matches!(block, Block::Playing { title, players: 2, .. } if title == "Song")));
         assert!(blocks.iter().any(|block| matches!(block, Block::Progress { at: 61, length: 200, seekable: true })));
         assert!(!blocks.iter().any(|block| matches!(block, Block::Lyric { .. })));
+    }
+
+    /// This PC's time of day is pressed to open its hidden icons, in a panel's lane and a workbench's of every shape,
+    /// in every skin, where the figures are; another PC's is not.
+    #[test]
+    fn this_pcs_time_is_pressed_and_another_s_is_not() {
+        let _pretending = crate::pretending();
+        let ids = ["time".to_string()];
+        let (info, mut prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &ids));
+        prefs.modules.iter_mut().for_each(|entry| entry.on = true);
+        let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
+        let seen = Seen::of(history);
+        let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
+        let there = PlayedThere { now: Default::default(), clock: 1_796_007_840_000, offset_min: 540, output: None, control: false };
+        let other = Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing: Some(there) };
+        for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
+            let theme = Theme::new(skin, false);
+            for pcs in [None, Some(&other)] {
+                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs };
+                for detail in [Detail::Full, Detail::Shape(Shape::of((420.0, 80.0))), Detail::Shape(Shape::of((80.0, 260.0))), Detail::Shape(Shape::of((130.0, 130.0)))] {
+                    let lanes = vec![Lane { id: "time".into(), blocks: lane(&scene, "time", detail).unwrap(), ink: theme.ink("time") }];
+                    let heights: Vec<f32> = lanes.iter().map(|lane| lane.height(&theme)).collect();
+                    let layout = Layout::with_columns(heights, 1, &theme);
+                    let hits = paint(&Reach::default(), &scene, &lanes, &layout, Pass::Content);
+                    let pressed = hits.iter().filter(|hit| hit.4 == Hit::Time).count();
+                    assert_eq!(pressed, usize::from(pcs.is_none()), "{skin:?} {detail:?} {}", pcs.is_some());
+                }
+            }
+        }
     }
 
     /// The station's head's menu button, on each page, found first by a press on it (a menu opens), in every skin.
