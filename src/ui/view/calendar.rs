@@ -712,8 +712,8 @@ struct Made<'a> {
 }
 
 impl Made<'_> {
-    /// The rows of `day`, whose events are `shown`: its events and the to-dos due that day, timed first, in order, those
-    /// of the whole day after.
+    /// The rows of `day`, whose events are `shown`: its events and the to-dos due that day, those of the whole day first
+    /// (as calendars put them, over the day's hours), then the timed in order.
     fn rows(&self, shown: &[Shown], day: Day) -> Vec<EventRow> {
         let (here, lang) = (self.here, self.lang);
         let mut rows: Vec<(i64, EventRow)> = shown.iter().map(|shown| event_row(self.snapshot, shown, day, here, self.now, lang == Lang::Zh)).collect();
@@ -746,7 +746,7 @@ impl Made<'_> {
                 rows.push((at, row));
             }
         }
-        rows.sort_by_key(|(at, _)| *at);
+        rows.sort_by_key(|(at, row)| (!row.whole, *at));
         rows.into_iter().map(|(_, row)| row).collect()
     }
 
@@ -838,7 +838,7 @@ fn day_said(day: Day, today: Day, lang: Lang) -> String {
 
 /// An event's row on `day`: its time as that day sees it (one begun before it "至 10:00", one going on past it its
 /// beginning and "次日"), what it says under its title (its meeting, else its place), whether it is over, and whether
-/// its meeting may be joined now. With where it sorts (its beginning, those of whole days last).
+/// its meeting may be joined now. With where it sorts among the timed (its beginning: those of whole days go first, see `Made::rows`).
 fn event_row(snapshot: &store::Snapshot, shown: &Shown, day: Day, here: &dyn Zone, now: i64, zh: bool) -> (i64, EventRow) {
     let calendar = &snapshot.calendars[shown.calendar];
     let occurrence = &shown.occurrence;

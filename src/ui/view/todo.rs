@@ -200,7 +200,7 @@ pub fn edit_shift() -> f32 {
 pub fn mark(theme: &Theme) -> (Color, Color) {
     match theme.skin {
         Skin::Glass if theme.dark => (Color::hex(0xFFFFFF, 1.0), Color::hex(0x1B1B22, 1.0)),
-        Skin::Glass => (Color::hex(0x0A7AFF, 1.0), Color::hex(0xFFFFFF, 1.0)),
+        Skin::Glass => (super::super::theme::glass_blue(false), Color::hex(0xFFFFFF, 1.0)),
         Skin::Paper => (theme.signal, if theme.dark { Color::hex(0x14231F, 1.0) } else { Color::hex(0xFFFFFF, 1.0) }),
         Skin::Fluent => (super::super::theme::accent(theme.dark), if theme.dark { Color::hex(0x000000, 1.0) } else { Color::hex(0xFFFFFF, 1.0) }),
     }
@@ -210,6 +210,8 @@ pub fn mark(theme: &Theme) -> (Color, Color) {
 pub fn soon(theme: &Theme) -> Color {
     match theme.skin {
         Skin::Paper => theme.signal,
+        // (Glass's own blue, the day chosen's box's: the system's, a deeper one, showed beside it as another.)
+        Skin::Glass => super::super::theme::glass_blue(theme.dark),
         _ => super::super::theme::accent(theme.dark),
     }
 }

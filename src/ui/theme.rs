@@ -345,12 +345,18 @@ fn fluent(dark: bool) -> Theme {
 /// bending what is behind it at its rim and catching light along its edge.
 /// The theme sets the glass's colour; the busier or less fitting the
 /// backdrop, the more it frosts, so text stays legible over anything.
+/// Glass's blue: its lanes' and what is chosen on it (a day, a to-do's box), and what it says is soon.
+pub fn glass_blue(dark: bool) -> Color {
+    rgba(if dark { GLASS_BLUE.1 } else { GLASS_BLUE.0 }, 1.0)
+}
+const GLASS_BLUE: (u32, u32) = (0x0A7AFF, 0x3D9BFF);
+
 fn glass(dark: bool) -> Theme {
     let inter = |size, weight| Font::new(Family::Inter, size, weight);
     let [blue, green, orange, purple, teal, mint] = if dark {
-        [0x3D9BFF, 0x30D158, 0xFF9F0A, 0xC77DFF, 0x5AC8F5, 0x63E6C8]
+        [GLASS_BLUE.1, 0x30D158, 0xFF9F0A, 0xC77DFF, 0x5AC8F5, 0x63E6C8]
     } else {
-        [0x0A7AFF, 0x24A148, 0xE8890C, 0xA64FD6, 0x1491B8, 0x00A88A]
+        [GLASS_BLUE.0, 0x24A148, 0xE8890C, 0xA64FD6, 0x1491B8, 0x00A88A]
     };
     let lane = |rgb| ink(rgba(rgb, 1.0), 0.55, 0.34, 0.0);
     let (on, a) = if dark { (0xFFFFFF, [0.95, 0.68, 0.46, 0.1, 0.16]) } else { (0x000000, [0.86, 0.58, 0.42, 0.08, 0.1]) };
