@@ -8242,11 +8242,13 @@ impl Ui {
         self.follows_pointer.clear();
         self.paint_nav(frame, &palette, now, height);
         if self.page == Page::Disk {
-            let turning = self.turning_in(frame, now, (NAV, width - NAV), height);
-            if let Some(disk) = self.disk.as_mut() {
-                disk.draw(frame, now);
-            }
-            Self::turned_in(frame, turning);
+            let (moved, shows) = self.coming_in(now);
+            let _moved = frame.moved(moved);
+            frame.faded(shows, || {
+                if let Some(disk) = self.disk.as_mut() {
+                    disk.draw(frame, now);
+                }
+            });
             self.paint_played_pointer(frame);
             return None;
         }
@@ -8262,9 +8264,9 @@ impl Ui {
         unsafe { frame.dc.PushAxisAlignedClip(&rect(NAV, 0.0, self.pane(), height), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
         {
             let _timed = crate::perf::Timed::start("settings list", String::new);
-            let turning = self.turning_in(frame, now, (NAV, self.pane()), height);
-            self.paint_list(frame, &palette, now, height);
-            Self::turned_in(frame, turning);
+            let (moved, shows) = self.coming_in(now);
+            let _moved = frame.moved(moved);
+            frame.faded(shows, || self.paint_list(frame, &palette, now, height));
         }
         unsafe { frame.dc.PopAxisAlignedClip() };
         self.paint_pairing(frame, &palette, width, height);
@@ -8272,32 +8274,12 @@ impl Ui {
         creep
     }
 
-    /// The page coming in as it is turned to (see `PAGE_TURN`): what is drawn of it from here moved and faded as far as
-    /// it has come, over `(left, width)` of the window; till `turned_in`. Whether it is still coming in.
-    fn turning_in(&self, frame: &Frame, now: Instant, (left, width): (f32, f32), height: f32) -> Option<Matrix3x2> {
+    /// How the page shown is drawn at `now` as it comes in (see `PAGE_TURN`): moved by as much, and seen through as
+    /// much (1: as it is, come all the way).
+    fn coming_in(&self, now: Instant) -> (Matrix3x2, f32) {
         let done = self.motion.get(PAGE_TURN_KEY).map_or(1.0, |turn| turn.value(now));
-        if done >= 1.0 {
-            return None;
-        }
         let ((dx, dy), shows) = self.turned.shown(done);
-        let mut parent = Matrix3x2::default();
-        unsafe {
-            frame.dc.GetTransform(&mut parent);
-            frame.dc.SetTransform(&(Matrix3x2::translation(dx, dy) * parent));
-            let layer = D2D1_LAYER_PARAMETERS1 { contentBounds: rect(left - PAGE_SLIDE, -PAGE_RISE, width + 2.0 * PAGE_SLIDE, height + 2.0 * PAGE_RISE), maskTransform: Matrix3x2::identity(), opacity: shows, ..Default::default() };
-            frame.dc.PushLayer(&layer, None);
-        }
-        Some(parent)
-    }
-
-    /// The page drawn as it came in (see `turning_in`), as the rest is.
-    fn turned_in(frame: &Frame, turning: Option<Matrix3x2>) {
-        if let Some(parent) = turning {
-            unsafe {
-                frame.dc.PopLayer();
-                frame.dc.SetTransform(&parent);
-            }
-        }
+        (Matrix3x2::translation(dx, dy), shows)
     }
 
     /// The pages' list: the window's name, then each page, the one shown lit and marked in the accent. The components'
