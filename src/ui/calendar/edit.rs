@@ -992,9 +992,8 @@ impl Card {
                     let bold = Font { weight: 600.0, ..font };
                     let wide = frame.measure(label, bold) + 40.0;
                     let (bx, by, bh) = (x + w - wide, y + 8.0, h - 12.0);
-                    let fill = crate::ui::view::calendar::accent(theme);
-                    frame.fill_rounded(if lit(hit) { fill.alpha(0.85) } else { fill }, bx, by, wide, bh, bh / 2.0);
-                    let ink = crate::ui::view::calendar::ink_on(fill);
+                    let (fill, ink) = crate::ui::view::calendar::tinted(theme, lit(hit));
+                    frame.fill_rounded(fill, bx, by, wide, bh, bh / 2.0);
                     frame.icon(Icon::Video, Point { x: bx + 17.0, y: by + bh / 2.0 }, 14.0, ink);
                     frame.text(label, bold, ink, bx + 30.0, frame.line_in(bold, by, bh), wide - 30.0, Align::Start);
                     hits.push((bx, by, wide, bh, hit));

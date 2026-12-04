@@ -1206,8 +1206,7 @@ fn paint_join(frame: &dyn Canvas, (theme, lang, hover): (&Theme, Lang, Option<Hi
     let hit = Hit::Calendar(CalendarHit::Join(key));
     let lit = hover == Some(hit);
     let (fill, ink) = if soon {
-        let accent = accent(theme);
-        (accent.alpha(if lit { 0.24 } else { 0.14 }), accent)
+        tinted(theme, lit)
     } else {
         (theme.text.alpha(if lit { 0.12 } else { 0.06 }), theme.text2)
     };
@@ -1218,17 +1217,16 @@ fn paint_join(frame: &dyn Canvas, (theme, lang, hover): (&Theme, Lang, Option<Hi
     at
 }
 
+/// A join button's ground and ink in the accent, `lit` under the pointer: the accent's ink on a tint of it, as the
+/// rows and the cards round it are (a solid accent ground stood out of them, its words dark on it).
+pub(crate) fn tinted(theme: &Theme, lit: bool) -> (Color, Color) {
+    let accent = accent(theme);
+    (accent.alpha(if lit { 0.24 } else { 0.14 }), accent)
+}
+
 /// The colour that marks what is chosen and today's number: Glance's accent.
 pub(crate) fn accent(theme: &Theme) -> Color {
     super::todo::soon(theme)
-}
-
-/// The ink of words on `fill`: dark on a light one, white on a deep one (Fluent's deep blue, light).
-pub(crate) fn ink_on(fill: Color) -> Color {
-    // (Relative luminance, as WCAG reckons it.)
-    let linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-    let luminance = 0.2126 * linear(fill.r) + 0.7152 * linear(fill.g) + 0.0722 * linear(fill.b);
-    if luminance > 0.18 { Color::hex(0x0B1A2E, 1.0) } else { Color::hex(0xFFFFFF, 1.0) }
 }
 
 /// The month and the day chosen, from (`left`, `y`), `width` across, in room `tall` high.
