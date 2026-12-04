@@ -36,7 +36,7 @@ const LIST_ROWS: usize = 4;
 const DOTS: usize = 3;
 /// How far in from a cell's edges the box of the day chosen (or lit) is.
 const CELL_INSET: f32 = 3.0;
-/// How long before a meeting begins its join button shows (s).
+/// How long before a meeting begins its join button is lit (s): before, it is there, quiet.
 const JOIN_BEFORE: i64 = 10 * 60;
 
 /// What a press on the lane lands on: the buttons of its head, a day's cell (its day number, see `Day::number`), an
@@ -96,7 +96,9 @@ pub struct EventRow {
     colour: u32,
     past: bool,
     pub meeting: Option<Meeting>,
-    join: bool,
+    /// Its meeting's join button, while the meeting has not ended: whether it begins soon or has begun (`JOIN_BEFORE`),
+    /// the button then lit.
+    join: Option<bool>,
     /// What its card says (see `card`): when it is, in words, and its calendar's colour and name. None for a to-do.
     told: Option<(String, u32, String)>,
     /// When it begins and ends (seconds since 1970: a to-do's due time, both), and whether it takes the whole day.
@@ -512,19 +514,8 @@ fn paint_strip(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, 
             right = left - 12.0;
         }
     }
-    if row.join {
-        let says = scene.lang.pick("加入", "Join");
-        let font = Font { weight: 600.0, ..small };
-        let (wide, tall) = (frame.measure(says, font) + 38.0, 26.0);
-        let at = right - wide;
-        let join = Hit::Calendar(CalendarHit::Join(row.key));
-        let fill = accent(theme);
-        frame.fill_rounded(if scene.hover == Some(join) { fill.alpha(0.85) } else { fill }, at, middle - tall / 2.0, wide, tall, tall / 2.0);
-        let ink = ink_on(fill);
-        frame.icon(Icon::Video, Point { x: at + 16.0, y: middle }, 14.0, ink);
-        frame.text(says, font, ink, at + 28.0, frame.line_top(font, middle), wide - 28.0, Align::Start);
-        hits.push((at, middle - tall / 2.0, wide, tall, join));
-        right = at - 10.0;
+    if let Some(soon) = row.join {
+        right = paint_join(frame, scene, (right, middle), row.key, soon, hits) - 10.0;
     }
     if scene.hover == Some(hit) {
         frame.fill_rounded(theme.hover, x - 4.0, middle - ROW / 2.0 + 2.0, right - x + 8.0, ROW - 4.0, theme.control_radius.min(10.0));
@@ -738,7 +729,7 @@ impl Made<'_> {
                     colour: 0,
                     past: item.done,
                     meeting: None,
-                    join: false,
+                    join: None,
                     told: None,
                     span,
                     whole: due.time.is_none(),
@@ -872,7 +863,7 @@ fn event_row(snapshot: &store::Snapshot, shown: &Shown, day: Day, here: &dyn Zon
         (None, false) => Some((Icon::MapPin, occurrence.place.clone())),
         (None, true) => None,
     };
-    let join = occurrence.meeting.is_some() && now >= begins - JOIN_BEFORE && now < end;
+    let join = (occurrence.meeting.is_some() && now < end).then_some(now >= begins - JOIN_BEFORE);
     let when_said = when_said(&occurrence.when, here, zh);
     let calendar_said = match calendar.kind {
         store::Kind::Google => format!("{} · {}", calendar.name, pick("Google 日历", "Google Calendar")),
@@ -1202,6 +1193,25 @@ pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f
         frame.fill_circle(theme.signal, Point { x: right + MEDIA_ROW / 2.0 + 6.0, y: button + MEDIA_ROW / 2.0 - 6.0 }, 3.5);
         hits.push((right, button, MEDIA_ROW, MEDIA_ROW, hit));
     }
+}
+
+/// The join button of the meeting of the event `key`, its right edge at `right`, centred on `middle`: lit (the accent's
+/// fill) where it begins `soon` or has begun, else quiet (the accent's ink on a tint of it). Where its left edge is.
+fn paint_join(frame: &dyn Canvas, scene: &Scene, (right, middle): (f32, f32), key: u64, soon: bool, hits: &mut Vec<HitBox>) -> f32 {
+    let theme = scene.theme;
+    let says = scene.lang.pick("加入", "Join");
+    let font = Font { weight: 600.0, ..theme.small };
+    let (wide, tall) = (frame.measure(says, font) + 38.0, 26.0);
+    let at = right - wide;
+    let hit = Hit::Calendar(CalendarHit::Join(key));
+    let lit = scene.hover == Some(hit);
+    let accent = accent(theme);
+    let (fill, ink) = if soon { (if lit { accent.alpha(0.85) } else { accent }, ink_on(accent)) } else { (accent.alpha(if lit { 0.22 } else { 0.13 }), accent) };
+    frame.fill_rounded(fill, at, middle - tall / 2.0, wide, tall, tall / 2.0);
+    frame.icon(Icon::Video, Point { x: at + 16.0, y: middle }, 14.0, ink);
+    frame.text(says, font, ink, at + 28.0, frame.line_top(font, middle), wide - 28.0, Align::Start);
+    hits.push((at, middle - tall / 2.0, wide, tall, hit));
+    at
 }
 
 /// The colour that marks what is chosen and today's number: Glance's accent.
@@ -1572,21 +1582,8 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
     }
     let words = mark_x + BAR + BAR_GAP;
     let mut right = left + width;
-    if row.join {
-        let says = scene.lang.pick("加入", "Join");
-        let font = bold;
-        let wide = frame.measure(says, font) + 38.0;
-        let tall = 26.0;
-        let x = right - wide;
-        let hit = Hit::Calendar(CalendarHit::Join(row.key));
-        let lit = scene.hover == Some(hit);
-        let fill = accent(theme);
-        frame.fill_rounded(if lit { fill.alpha(0.85) } else { fill }, x, middle - tall / 2.0, wide, tall, tall / 2.0);
-        let ink = ink_on(fill);
-        frame.icon(Icon::Video, Point { x: x + 16.0, y: middle }, 14.0, ink);
-        frame.text(says, font, ink, x + 28.0, frame.line_top(font, middle), wide - 28.0, Align::Start);
-        hits.push((x, middle - tall / 2.0, wide, tall, hit));
-        right = x - 8.0;
+    if let Some(soon) = row.join {
+        right = paint_join(frame, scene, (right, middle), row.key, soon, hits) - 8.0;
     }
     let room = (right - words).max(0.0);
     let title_font = Font { weight: 600.0, ..theme.body };
@@ -1622,7 +1619,7 @@ pub(crate) fn lane_of_rows(rows: u32) -> CalendarLane {
             colour: 0,
             past: false,
             meeting: None,
-            join: false,
+            join: None,
             told: None,
             span: (0, 0),
             whole: false,
@@ -1634,6 +1631,46 @@ pub(crate) fn lane_of_rows(rows: u32) -> CalendarLane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A meeting's row has its join button till it ends, lit from a while before it begins: one coming later in the day
+    /// is joined from its row too, not only from its card.
+    #[test]
+    fn a_meeting_is_joined_from_its_row_till_it_ends() {
+        let text = "BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:meet
+SUMMARY:Group
+DTSTART:20261204T030000Z
+DTEND:20261204T043000Z
+LOCATION:https://zoom.us/j/123456789
+END:VEVENT
+BEGIN:VEVENT
+UID:talk
+SUMMARY:Talk
+DTSTART:20261204T050000Z
+DTEND:20261204T060000Z
+END:VEVENT
+END:VCALENDAR
+";
+        let component = &crate::calendar::ics::read(text.as_bytes()).unwrap()[0];
+        let calendar = store::Calendar::of("a", "a", 0x123456, store::Kind::Subscription, false, component, store::State::Ready);
+        let snapshot = store::Snapshot { calendars: vec![calendar], generation: 1 };
+        // Here +8: the meeting is 11:00 to 12:30, the talk 13:00 to 14:00.
+        let here = zone::Changes::fixed(8 * 3600);
+        let day = Day::of(2026, 12, 4).unwrap();
+        let days = store::project(&snapshot, day, day.plus(1), &here);
+        let join = |title: &str, at: (u32, u32)| {
+            let shown = days.days[0].iter().find(|shown| shown.occurrence.title == title).unwrap();
+            let now = values::wall(day, at.0 as i64 * 3600 + at.1 as i64 * 60) - 8 * 3600;
+            event_row(&snapshot, shown, day, &here, now, true).1.join
+        };
+        assert_eq!(join("Group", (9, 0)), Some(false), "hours before: there, quiet");
+        assert_eq!(join("Group", (10, 55)), Some(true), "minutes before: lit");
+        assert_eq!(join("Group", (12, 0)), Some(true), "under way");
+        assert_eq!(join("Group", (12, 30)), None, "ended");
+        assert_eq!(join("Talk", (9, 0)), None, "no meeting");
+    }
 
     #[test]
     fn the_day_chosen_is_said_as_near_as_it_is() {
