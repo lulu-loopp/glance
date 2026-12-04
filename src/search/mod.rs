@@ -903,14 +903,20 @@ fn mark_all(volume: &Volume) {
 /// as much again as keeping it once at the end, and a listing cut short loses at most about half of what it had done.
 /// The index is kept between rounds on a drive with a journal (see the module's note: a drive without one is listed
 /// whole again as Glance starts, whatever was kept), then whole, and kept so where it was listed whole (else as it is
-/// due). The journal is read after, not between rounds: a folder changing every second, listed again in each, would
-/// never let it end. Folders whose listing failed are not tried again in it (they are after: see `Pacing`). How many
-/// folders it listed.
+/// due). Folders whose listing failed are not tried again in it (they are after: see `Pacing`). How many folders it
+/// listed.
+///
+/// The journal is read between rounds (see `mark_changed`), so that it need not hold all that changes while the drive
+/// is listed: a listing slower than the journal fills (a full PC paging, its drive busy) lost its changes as it ended,
+/// and was begun again whole, again and again. What changed in a folder listed already is marked to be listed again,
+/// after this listing, not in it: a folder changing every second, listed again in each round, would never let it end.
 fn sweep(volume: &Volume, pool: &Arc<walk::Pool>, keeping: &mut Keeping, whole: bool) -> usize {
     let mut failed: HashSet<u64> = HashSet::new();
+    // (Folders listed in it that changed since: listed after it, see `Pacing::new`.)
+    let mut changed: HashSet<u64> = HashSet::new();
     let (mut spent, mut listed) = (Duration::ZERO, 0);
     loop {
-        let folders = marked(&volume.index.read().unwrap(), &failed);
+        let folders = marked(&volume.index.read().unwrap(), &(&failed | &changed));
         if folders.is_empty() {
             break;
         }
@@ -925,8 +931,21 @@ fn sweep(volume: &Volume, pool: &Arc<walk::Pool>, keeping: &mut Keeping, whole: 
             return listed;
         }
         let journaled = volume.kept.lock().unwrap().is_some_and(|kept| kept.journal.is_some());
-        if journaled && !marked(&volume.index.read().unwrap(), &failed).is_empty() {
-            keeping.keep(volume, true);
+        if journaled {
+            match mark_changed(volume, &mut changed) {
+                Some(true) => keeping.changed = true,
+                Some(false) => {}
+                // Changes missed even so: everything listed again, from where the journal is now.
+                None => {
+                    mark_all(volume);
+                    changed.clear();
+                    failed.clear();
+                    continue;
+                }
+            }
+            if !marked(&volume.index.read().unwrap(), &(&failed | &changed)).is_empty() {
+                keeping.keep(volume, true);
+            }
         }
     }
     if let Some(kept) = volume.kept.lock().unwrap().as_mut() {
@@ -935,6 +954,51 @@ fn sweep(volume: &Volume, pool: &Arc<walk::Pool>, keeping: &mut Keeping, whole: 
     volume.ready.store(true, Ordering::Relaxed);
     keeping.keep(volume, whole);
     listed
+}
+
+/// The drive's journal read on from where it was kept to its end, as it is listed whole (see `sweep`): each folder that
+/// changed and was listed already marked to be listed again (and put in `changed`), the journal read on from its end.
+/// Whether any was marked, or none where the changes asked for are no longer kept (the place to read on from is then
+/// where the journal is now). A folder not yet listed is listed as it is (what changed in it is found then), one the
+/// index does not know is in one not yet listed, or was made in one that changed.
+fn mark_changed(volume: &Volume, changed: &mut HashSet<u64>) -> Option<bool> {
+    let mut marked = false;
+    loop {
+        let Some(cursor) = volume.kept.lock().unwrap().and_then(|kept| kept.journal) else { return Some(marked) };
+        match journal::read(&volume.drive, cursor.journal, cursor.next, JOURNAL_BATCH) {
+            Ok(journal::Read::Changed { folders, next, more }) => {
+                {
+                    let mut index = volume.index.write().unwrap();
+                    for id in folders {
+                        let Some(place) = index.folder(id) else { continue };
+                        if index.entry(place).flags & flag::STALE == 0 {
+                            index.set_flag(place, flag::STALE, true);
+                            changed.insert(id);
+                            marked = true;
+                        }
+                    }
+                }
+                // (Only once what changed is marked in the index: kept now, it holds all before `next`.)
+                if let Some(kept) = volume.kept.lock().unwrap().as_mut() {
+                    kept.journal = Some(store::Cursor { next, ..cursor });
+                }
+                if !more {
+                    return Some(marked);
+                }
+            }
+            Ok(journal::Read::Lost) => {
+                if let Ok(journal) = journal::query(&volume.drive) {
+                    if let Some(kept) = volume.kept.lock().unwrap().as_mut() {
+                        kept.journal = Some(store::Cursor { journal: journal.id, next: journal.next });
+                    }
+                    return None;
+                }
+                return Some(marked);
+            }
+            // (The drive going, or its journal stopped: read on after the listing.)
+            Err(_) => return Some(marked),
+        }
+    }
 }
 
 /// When a drive's index was last kept, whether it changed since, and, where keeping it failed, when it is tried
@@ -1536,6 +1600,39 @@ mod tests {
         assert_eq!(keeping.retry.map(|(_, wait)| wait), Some(KEEP_EVERY));
         keeping.kept(at(200));
         assert!(keeping.due(at(201), false, false, much, false), "kept, as before");
+    }
+
+    /// What changes on a drive as it is listed whole is read from its journal between rounds (see `mark_changed`), not
+    /// left for the journal to hold till the listing ends: a folder listed already that changed is marked to be listed
+    /// again (after the listing), the journal read on to its end; read again with nothing changed, nothing is marked.
+    #[test]
+    fn what_changes_as_a_drive_is_listed_is_read_from_its_journal_between_rounds() {
+        let root = tree("journal", 2, 2, 3);
+        let drive = Arc::new(Drive::open(&format!("{}\\", root.display())).unwrap());
+        let now = journal::query(&drive).expect("the drive of the temporary folders has a journal");
+        let pool = Arc::new(walk::Pool::new(2, 1 << 20));
+        let volume = Volume::new(drive.clone(), Index::new(0, true));
+        volume.put(Index::new(volume.drive.root_id, true));
+        sweep(&volume, &pool, &mut Keeping::new(), false);
+        *volume.kept.lock().unwrap() = Some(store::Kept { serial: drive.serial, journal: Some(store::Cursor { journal: now.id, next: now.next }), whole: false, elevated: Some(false) });
+        let deep = volume.index.read().unwrap().place_of(Path::new("folder 1/folder 0")).unwrap();
+        let id = volume.index.read().unwrap().id(deep).unwrap();
+        assert_eq!(volume.index.read().unwrap().entry(deep).flags & flag::STALE, 0);
+        std::fs::write(root.join("folder 1").join("folder 0").join("new.txt"), [0u8; 10]).unwrap();
+        let mut changed = HashSet::new();
+        assert_eq!(mark_changed(&volume, &mut changed), Some(true));
+        assert!(changed.contains(&id), "the folder written in marked");
+        assert_ne!(volume.index.read().unwrap().entry(deep).flags & flag::STALE, 0);
+        let read_to = volume.kept.lock().unwrap().unwrap().journal.unwrap().next;
+        assert!(read_to > now.next, "read on");
+        // (Left out of the listing it is in, so that it ends: listed after it.)
+        assert!(!marked(&volume.index.read().unwrap(), &changed).contains(&deep));
+        assert!(Pacing::new(&volume).waiting.contains(&id));
+        let mut again = HashSet::new();
+        assert_eq!(mark_changed(&volume, &mut again), Some(false));
+        assert!(again.is_empty());
+        drop(volume);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A drive's index read whole is told to be so till anything on it is listed again as changed (read again, told so,
