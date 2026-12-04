@@ -487,7 +487,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
     let mut scene = scene;
     scene.scrolls.set(view::List::DayCard, scrolled);
     let laid = |lane: &view::Lane| Layout::with_columns(vec![lane.height(of.theme)], 1, of.theme);
-    let area = laid(&lane).lanes()[0];
+    let area = narrowed(of.theme, laid(&lane).lanes()[0], lane.card_width());
     let (plate, shift) = sheet_of(of.theme, area);
     let at = middle(about);
     // Its screen, and how many pixels a DIP is there.
@@ -650,6 +650,14 @@ pub(super) fn sheet_of(theme: &Theme, lane: view::Rect) -> ((f32, f32), (f32, f3
     let inset = theme.radius.clamp(super::look::INSET_LEAST, CARD_ROUND);
     let plate = (lane.w - 2.0 * theme.pad_x + 2.0 * inset, lane.h - theme.pad_top - theme.pad_bottom + 2.0 * inset);
     (plate, (inset - theme.pad_x - lane.x, inset - theme.pad_top - lane.y))
+}
+
+/// A lane laid out at `lane` (as wide as a column) made as narrow as its sheet is to be `width` wide (see
+/// `Lane::card_width`, `sheet_of`), where it is to be.
+fn narrowed(theme: &Theme, lane: view::Rect, width: Option<f32>) -> view::Rect {
+    let Some(width) = width else { return lane };
+    let inset = theme.radius.clamp(super::look::INSET_LEAST, CARD_ROUND);
+    view::Rect { w: width - 2.0 * inset + 2.0 * theme.pad_x, ..lane }
 }
 
 /// How round its sheet `plate` large (DIPs) is in `theme`: as the dock's pieces are, and the panel's, for it shows what

@@ -96,6 +96,8 @@ pub struct EventRow {
     colour: u32,
     past: bool,
     pub meeting: Option<Meeting>,
+    /// Where it is, where that is written (its row shows its meeting in its stead, its card both).
+    place: Option<String>,
     /// Its meeting's join button, while the meeting has not ended: whether it begins soon or has begun (`JOIN_BEFORE`),
     /// the button then lit.
     join: Option<bool>,
@@ -735,6 +737,7 @@ impl Made<'_> {
                     past: item.done,
                     meeting: None,
                     join: None,
+                    place: None,
                     told: None,
                     span,
                     whole: due.time.is_none(),
@@ -877,7 +880,7 @@ fn event_row(snapshot: &store::Snapshot, shown: &Shown, day: Day, here: &dyn Zon
     };
     let title = if occurrence.title.is_empty() { pick("（无标题）", "(No title)").to_string() } else { occurrence.title.clone() };
     let whole = at >= i64::MAX - 1;
-    let row = EventRow { key: key_of(&of), of, time, title, under, colour: shown.colour, past: end <= now, meeting: occurrence.meeting.clone(), join, told: Some((when_said, calendar.colour, calendar_said)), span: (begins, end), whole };
+    let row = EventRow { key: key_of(&of), of, time, title, under, colour: shown.colour, past: end <= now, meeting: occurrence.meeting.clone(), place: (!occurrence.place.is_empty() && !occurrence.meeting.as_ref().is_some_and(|meeting| crate::calendar::meeting::only_link(&occurrence.place, meeting))).then(|| occurrence.place.clone()), join, told: Some((when_said, calendar.colour, calendar_said)), span: (begins, end), whole };
     (at, row)
 }
 
@@ -925,12 +928,13 @@ pub(crate) fn when_said(when: &When, here: &dyn Zone, zh: bool) -> String {
 pub fn card(scene: &Scene, key: u64) -> Option<Lane> {
     let row = drawn(key)?;
     let (when, colour, calendar) = row.told.clone()?;
+    // (Its rows as its card opened pressed has them, in their order: see `CARD_WIDTH`.)
     let mut lines = vec![(Icon::Clock, None, when)];
+    if let Some(place) = &row.place {
+        lines.push((Icon::MapPin, None, place.clone()));
+    }
     if let Some(meeting) = &row.meeting {
         lines.push((Icon::Video, None, meeting.service.name(scene.lang == Lang::Zh).to_string()));
-    }
-    if let Some((Icon::MapPin, place)) = &row.under {
-        lines.push((Icon::MapPin, None, place.clone()));
     }
     lines.push((Icon::Calendar, Some(colour), calendar));
     Some(Lane { id: "calendar".into(), blocks: vec![Block::EventCard(EventCard { title: row.title.clone(), lines })], ink: scene.theme.ink("calendar") })
@@ -971,31 +975,50 @@ pub struct EventCard {
     lines: Vec<(Icon, Option<u32>, String)>,
 }
 
-/// A line of an event's card, and its title's (its line, and the room under it: as tall as the words are, the card's
-/// room round them all that is round them).
-const CARD_LINE: f32 = 22.0;
-const CARD_TITLE: f32 = 22.0;
-const CARD_TITLE_GAP: f32 = 6.0;
+/// An event's card, the pointer resting on its row, and the card it opens pressed (see `ui::calendar::edit`), are one
+/// card, the one grown by what may be changed: as wide, their titles, their rows and what is in each alike (DIPs). Its
+/// sheet's width; its title's line and the room under it; a row's height; how far in its icon is from where the card's
+/// words begin (the pressed card's rows are as far in again, as its title is), how large, and how far its words are past
+/// it.
+pub(crate) const CARD_WIDTH: f32 = 300.0;
+pub(crate) const CARD_TITLE: f32 = 34.0;
+pub(crate) const CARD_TITLE_GAP: f32 = 4.0;
+pub(crate) const CARD_ROW: f32 = 34.0;
+pub(crate) const CARD_ICON: f32 = 15.0;
+pub(crate) const CARD_ICON_GAP: f32 = 10.0;
+/// The fonts of an event's card: its title's, its rows'.
+pub(crate) fn card_title_font(theme: &Theme) -> Font {
+    Font { size: 16.0, weight: 700.0, ..theme.body }
+}
+pub(crate) fn card_font(theme: &Theme) -> Font {
+    Font { size: 13.5, weight: 400.0, ..theme.body }
+}
+/// Where the pressed card's title and rows begin, in from its sheet's edge, and the resting card's, in from its own
+/// (the sheet's corners' room, see `hover_card::sheet_of`): the resting card's begin as far in as the other's.
+const CARD_IN: f32 = 22.0 - 16.0;
 
 impl EventCard {
     pub fn height(&self) -> f32 {
-        CARD_TITLE + CARD_TITLE_GAP + self.lines.len() as f32 * CARD_LINE
+        CARD_TITLE + CARD_TITLE_GAP + self.lines.len() as f32 * CARD_ROW
     }
 
     pub fn paint(&self, frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32)) {
         let theme = scene.theme;
-        let title = Font { weight: 600.0, ..theme.body };
+        let left = left + CARD_IN;
+        let width = width - 2.0 * CARD_IN;
+        let title = card_title_font(theme);
         frame.text(&fitted(frame, &self.title, title, width), title, theme.text, left, frame.line_in(title, y, CARD_TITLE), width + 1.0, Align::Start);
-        let small = theme.small;
-        for (n, (icon, colour, words)) in self.lines.iter().enumerate() {
-            let top = y + CARD_TITLE + CARD_TITLE_GAP + n as f32 * CARD_LINE;
-            let middle = top + CARD_LINE / 2.0;
+        let font = card_font(theme);
+        let words = left + CARD_ICON + CARD_ICON_GAP;
+        for (n, (icon, colour, said)) in self.lines.iter().enumerate() {
+            let top = y + CARD_TITLE + CARD_TITLE_GAP + n as f32 * CARD_ROW;
+            let middle = top + CARD_ROW / 2.0;
             match colour {
-                Some(colour) => frame.fill_rounded(Color::hex(*colour, 1.0), left + 2.0, middle - 5.0, 10.0, 10.0, 3.0),
-                None => frame.icon(*icon, Point { x: left + 7.0, y: middle }, 14.0, theme.text2),
+                Some(colour) => frame.fill_rounded(Color::hex(*colour, 1.0), left + 3.0, middle - 4.5, 9.0, 9.0, 3.0),
+                None => frame.icon(*icon, Point { x: left + CARD_ICON / 2.0, y: middle }, CARD_ICON, theme.text2),
             }
-            let room = width - 22.0;
-            frame.text(&fitted(frame, words, small, room), small, theme.text, left + 22.0, frame.line_top(small, middle), room + 1.0, Align::Start);
+            let room = left + width - words;
+            frame.text(&fitted(frame, said, font, room), font, theme.text, words, frame.line_in(font, top, CARD_ROW), room + 1.0, Align::Start);
         }
     }
 }
@@ -1627,6 +1650,7 @@ pub(crate) fn lane_of_rows(rows: u32) -> CalendarLane {
             past: false,
             meeting: None,
             join: None,
+            place: None,
             told: None,
             span: (0, 0),
             whole: false,

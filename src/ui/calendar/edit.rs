@@ -34,17 +34,19 @@ use crate::ui::typing::Typing;
 use crate::ui::window::{Window, CAPTURE_LOST};
 
 /// Its measures (DIPs), as the agreed design has them.
-const WIDTH: f32 = 300.0;
+/// (As wide as the card resting on the event's row shows, its title and rows as that card's: see
+/// `view::calendar::CARD_WIDTH`.)
+const WIDTH: f32 = crate::ui::view::calendar::CARD_WIDTH;
 const PAD: f32 = 14.0;
-const TITLE: f32 = 34.0;
-const ROW: f32 = 36.0;
+const TITLE: f32 = crate::ui::view::calendar::CARD_TITLE;
+const ROW: f32 = crate::ui::view::calendar::CARD_ROW;
 /// How far each line of a row's words after its first is below the one before.
 const LINE: f32 = 20.0;
 const SCOPE: f32 = 30.0;
 const FOOT: f32 = 40.0;
 /// How far a row's words are in from its icon's edge, and its icon from the row's.
 const INSET: f32 = 8.0;
-const ICON: f32 = 15.0;
+const ICON: f32 = crate::ui::view::calendar::CARD_ICON;
 const WORDS: f32 = INSET + ICON + 10.0;
 /// How far from what it is opened beside, and how far above the row it is level with.
 const APART: f32 = 14.0;
@@ -446,7 +448,9 @@ impl Card {
         };
         Some(Shown {
             title: occurrence.title.clone(),
-            place: occurrence.place.clone(),
+            // (Shown, not changed: a place that is the meeting's link alone, as the meeting's row, not again as a place.
+            // Changed, it is written as it is.)
+            place: if fixed.is_some() && occurrence.meeting.as_ref().is_some_and(|meeting| crate::calendar::meeting::only_link(&occurrence.place, meeting)) { String::new() } else { occurrence.place.clone() },
             when: crate::ui::view::calendar::when_said(self.picking.as_ref().unwrap_or(&occurrence.when), here.as_ref(), self.zh()),
             calendar: source.map_or(calendar.name.clone(), |source| format!("{} · {source}", calendar.name)),
             calendar_colour: calendar.colour,
@@ -458,11 +462,11 @@ impl Card {
     }
 
     fn font(&self) -> Font {
-        Font { size: 13.5, weight: 400.0, ..self.theme.body }
+        crate::ui::view::calendar::card_font(&self.theme)
     }
 
     fn title_font(&self) -> Font {
-        Font { size: 16.0, weight: 700.0, ..self.theme.body }
+        crate::ui::view::calendar::card_title_font(&self.theme)
     }
 
     fn small(&self) -> Font {
@@ -481,7 +485,7 @@ impl Card {
             y += SCOPE + 8.0;
         }
         placed.push(((PAD, y, inner, TITLE), EditHit::Title));
-        y += TITLE + 4.0;
+        y += TITLE + crate::ui::view::calendar::CARD_TITLE_GAP;
         // (Its time, on as many lines as it takes: see `when_lines`.)
         let when = ROW + (self.when_lines(shown).len() as f32 - 1.0) * LINE;
         placed.push(((PAD, y, inner, when), EditHit::When));
@@ -490,10 +494,15 @@ impl Card {
             placed.push(((PAD, *y, inner, ROW), hit));
             *y += ROW;
         };
+        // (Its rows in the order the card resting on its row has them, what may be changed of it after: where, its
+        // meeting, its calendar, its colour.)
         if shown.fixed.is_none() {
+            row(EditHit::Place, &mut y);
+            if shown.meeting.is_some() {
+                y += ROW;
+            }
             row(EditHit::Calendars, &mut y);
             row(EditHit::Colours, &mut y);
-            row(EditHit::Place, &mut y);
         } else {
             // (Shown, not pressed: rows of words alone, the meeting's among them.)
             if !shown.place.is_empty() {
@@ -1010,6 +1019,12 @@ impl Card {
                     hits.push((bx, by, wide, bh, hit));
                 }
                 EditHit::Calendar(_) | EditHit::Closed(_) | EditHit::Colour(_) => {}
+            }
+        }
+        // Its meeting, where it has one, under where it is (shown, not changed here).
+        if !fixed {
+            if let (Some(meeting), Some(&((x, y, w, _), _))) = (&shown.meeting, placed.iter().find(|(_, hit)| *hit == EditHit::Place)) {
+                self.paint_row(frame, (x, y + ROW, w, ROW), Some(Icon::Video), None, meeting.service.name(self.zh()));
             }
         }
         // A card it cannot change: its place, its meeting, its calendar, and why, under its time.

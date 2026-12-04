@@ -3645,6 +3645,12 @@ pub struct Lane {
 }
 
 impl Lane {
+    /// How wide its sheet is where it is a card as wide as another (an event's, as the card it opens pressed: see
+    /// `calendar::CARD_WIDTH`); else as wide as a column.
+    pub fn card_width(&self) -> Option<f32> {
+        self.blocks.iter().any(|block| matches!(block, Block::EventCard(_))).then_some(calendar::CARD_WIDTH)
+    }
+
     /// How far the list on it scrolls, where it is a card whose list does (a day's: see `List::DayCard`).
     pub fn card_scrolls(&self) -> f32 {
         self.blocks.iter().map(|block| if let Block::DayCard(card) = block { card.most() } else { 0.0 }).fold(0.0, f32::max)

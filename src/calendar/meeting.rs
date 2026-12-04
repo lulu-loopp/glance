@@ -90,6 +90,13 @@ pub fn meeting_of(url: &str) -> Option<Meeting> {
     Some(Meeting { service, url: format!("https://{}", rest) })
 }
 
+/// Whether `place` holds nothing but the link `meeting` is joined by (as an invitation writes it where the place goes):
+/// shown as the meeting, not as a place too.
+pub fn only_link(place: &str, meeting: &Meeting) -> bool {
+    let place = place.trim();
+    links(place).next().is_some_and(|link| link == place && meeting_of(&link).as_ref() == Some(meeting))
+}
+
 /// The `https` links in `text`: up to the first character a link cannot hold unescaped, or the quote, bracket or
 /// angle that closes it (HTML attributes, Markdown, prose), its last full stop or comma left out.
 fn links(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -105,6 +112,17 @@ fn links(text: &str) -> impl Iterator<Item = String> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A place that is the meeting's link alone is the meeting's; one that says more, or links elsewhere, is a place.
+    #[test]
+    fn a_place_that_is_the_meeting_s_link_alone_is_the_meeting_s() {
+        let meeting = meeting_of("https://meeting.tencent.com/dm/AbCdEf").unwrap();
+        assert!(only_link("https://meeting.tencent.com/dm/AbCdEf", &meeting));
+        assert!(only_link("  https://meeting.tencent.com/dm/AbCdEf ", &meeting));
+        assert!(!only_link("3 楼会议室 https://meeting.tencent.com/dm/AbCdEf", &meeting));
+        assert!(!only_link("https://zoom.us/j/123456789", &meeting));
+        assert!(!only_link("3 楼会议室", &meeting));
+    }
 
     #[test]
     fn each_service_is_found_where_calendars_put_it() {
