@@ -171,6 +171,11 @@ data class PcState(
      * refused). An older PC that does not say lets every paired phone control it.
      */
     val control: Boolean = true,
+    /**
+     * Whether the PC has its phone remote on: off, it says only what it is called and what it is sent (nothing of how
+     * it is, and nothing is done that is asked of it). An older PC that does not say has it on.
+     */
+    val remote: Boolean = true,
     /** Where else the PC says it may be reached (see [Pc.addresses]). */
     val addresses: List<String> = emptyList(),
 ) {
@@ -183,6 +188,7 @@ data class PcState(
             keepsColours = json.has("colours"),
             laptop = json.optBoolean("laptop"),
             control = json.optBoolean("control", true),
+            remote = json.optBoolean("remote", true),
             colours = json.optJSONArray("colours")?.let { list -> (0 until list.length()).map { list.optString(it).uppercase() }.filter { it.length == 6 } },
             keys = json.optJSONObject("keys")?.let { Keys(it.int("level"), it.optInt("most", 3)) },
             media = json.optJSONObject("media")?.let { Media(it.optString("title"), it.optString("artist"), it.optString("app"), it.optBoolean("playing")) },

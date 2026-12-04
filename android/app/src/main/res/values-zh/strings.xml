@@ -243,6 +243,7 @@
     <string name="hand_failed_to">未能全部发送到 %1$s</string>
     <string name="hand_failed_open">打开 Glance 以重试</string>
     <!-- 接收附近设备的文件，以及发给它们（见 docs/nearby.md 的“Both ways”）。 -->
+    <string name="remote_off">该电脑未开启手机遥控。可在该电脑的 Glance 设置中，于「手机遥控」页面开启。</string>
     <string name="read_only">电脑已将此手机设为仅查看状态。</string>
     <string name="devices">设备</string>
     <string name="device_paired">已配对 · 可控制该电脑、直接接收文件</string>

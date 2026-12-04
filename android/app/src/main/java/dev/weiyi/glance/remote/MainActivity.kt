@@ -569,7 +569,7 @@ private fun Control(pc: Pc, shown: Map<String, Boolean>, colours: List<String>, 
                 (if (fill) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth().aspectRatio(320f / 254f)).graphicsLayer { alpha = 1f - away.value * (1f - breath.value) },
                 laptop = now?.laptop == true,
             ) { part = it }
-            if (!asleep && reads == null) Text(stringResource(R.string.no_reads), color = Faint, fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(horizontal = 8.dp))
+            if (!asleep && reads == null && now?.remote != false) Text(stringResource(R.string.no_reads), color = Faint, fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(horizontal = 8.dp))
             // (Asleep, the places of its figures with none in them: where they will be.)
             if ((reads != null || asleep) && shown["reads"] != false) ReadsRow(reads ?: UNREAD, part.takeUnless { asleep }, Modifier.padding(horizontal = 4.dp).graphicsLayer { alpha = 1f - 0.6f * away.value }) { part = it }
         }
@@ -594,8 +594,10 @@ private fun Control(pc: Pc, shown: Map<String, Boolean>, colours: List<String>, 
         }
         // A PC that lets this phone only look at it: said so, and nothing it may not be asked offered (what is handed
         // to it stays, being taken as from any device trusted).
-        val controls = now.control
-        if (!controls) Panel { Text(stringResource(R.string.read_only), color = Dim, fontSize = 14.sp, lineHeight = 21.sp) }
+        // A PC with its phone remote off: said so, and where it is turned on, with nothing of it offered.
+        val controls = now.control && now.remote
+        if (!now.remote) Panel { Text(stringResource(R.string.remote_off), color = Dim, fontSize = 14.sp, lineHeight = 21.sp) }
+        else if (!controls) Panel { Text(stringResource(R.string.read_only), color = Dim, fontSize = 14.sp, lineHeight = 21.sp) }
         if (controls) Tile(
             Sign.NIGHT, stringResource(R.string.night), if (busy == "night") working else stringResource(if (night) R.string.night_on else R.string.night_how),
             lit = night, enabled = reached, big = true, modifier = Modifier.fillMaxWidth(),

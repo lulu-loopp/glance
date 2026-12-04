@@ -2444,7 +2444,7 @@ struct Ui {
     raise_failed: Option<bool>,
     /// A switch that needs the sensors' rights, being turned (on another thread: their process is asked, and
     /// answers when the system has done it); what it is then.
-    switching: Option<(SwitchAsked, std::thread::JoinHandle<bool>)>,
+    switching: Option<(SwitchAsked, bool, std::thread::JoinHandle<bool>)>,
     /// Whether Glance starts at sign-in and the phone remote is on, being read as the window opens (on another
     /// thread: Task Scheduler is asked); shown meanwhile as last read (see `SWITCHES_READ`).
     reading_switches: Option<std::thread::JoinHandle<(bool, bool, bool)>>,
@@ -4547,6 +4547,13 @@ impl Ui {
     }
 
     /// Whether `row` is one of nearby transfer's that does nothing while it is off: shown dimmed, not to be pressed.
+    /// What `switch` was turned to, while that is done on another thread (see `switching`): shown so at once, as the
+    /// helper and the firewall take a while, and as the system then reports once it is done.
+    fn turning_to(&self, switch: Switch) -> Option<bool> {
+        let (what, on, _) = self.switching.as_ref()?;
+        matches!((what, switch), (SwitchAsked::Startup, Switch::Startup) | (SwitchAsked::Remote, Switch::Remote) | (SwitchAsked::Nearby, Switch::Nearby)).then_some(*on)
+    }
+
     fn dimmed(&self, row: &Row) -> bool {
         !self.nearby_on && matches!(row, Row::Addresses | Row::NearbyFolder | Row::Choice(Field::NearbyOthers) | Row::Switch(Switch::NearbyNotice))
     }
@@ -6059,7 +6066,7 @@ impl Ui {
                 // What the system then reports, not what was asked (see `tick`).
                 if self.remote_there && self.switching.is_none() && self.reading_switches.is_none() {
                     let on = !self.nearby_on;
-                    self.switching = Some((SwitchAsked::Nearby, std::thread::spawn(move || crate::source::switch(crate::link::Switch::Nearby, on))));
+                    self.switching = Some((SwitchAsked::Nearby, on, std::thread::spawn(move || crate::source::switch(crate::link::Switch::Nearby, on))));
                 }
                 self.next_frame = Instant::now();
                 return;
@@ -6107,7 +6114,7 @@ impl Ui {
                 // What the system then reports, not what was asked (see `tick`).
                 if self.remote_there && self.switching.is_none() && self.reading_switches.is_none() {
                     let on = !self.remote;
-                    self.switching = Some((SwitchAsked::Remote, std::thread::spawn(move || crate::source::switch(crate::link::Switch::Remote, on))));
+                    self.switching = Some((SwitchAsked::Remote, on, std::thread::spawn(move || crate::source::switch(crate::link::Switch::Remote, on))));
                 }
                 self.next_frame = Instant::now();
                 return;
@@ -6116,7 +6123,7 @@ impl Ui {
                 // What the system then reports, not what was asked (see `tick`).
                 if self.switching.is_none() && self.reading_switches.is_none() {
                     let on = !self.autostart;
-                    self.switching = Some((SwitchAsked::Startup, std::thread::spawn(move || crate::source::switch(crate::link::Switch::Autostart, on))));
+                    self.switching = Some((SwitchAsked::Startup, on, std::thread::spawn(move || crate::source::switch(crate::link::Switch::Autostart, on))));
                 }
                 self.next_frame = Instant::now();
                 return;
@@ -8122,8 +8129,8 @@ impl Ui {
             self.next_frame = now;
         }
         // A switch turned: as it is now.
-        if self.switching.as_ref().is_some_and(|(_, turning)| turning.is_finished()) {
-            let (what, turning) = self.switching.take().unwrap();
+        if self.switching.as_ref().is_some_and(|(_, _, turning)| turning.is_finished()) {
+            let (what, _, turning) = self.switching.take().unwrap();
             let on = turning.join().unwrap_or(false);
             match what {
                 SwitchAsked::Startup => self.autostart = on,
@@ -8782,6 +8789,7 @@ impl Ui {
                 Row::Switch(switch) => {
                     card(frame, palette, left, y, width, row_height, palette.card);
                     let (name, detail, on) = self.switch(switch);
+                    let on = self.turning_to(switch).unwrap_or(on);
                     let enabled = !self.dimmed(&row);
                     let switch_left = left + width - ROW_SIDE - 40.0;
                     let colors = if enabled { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
