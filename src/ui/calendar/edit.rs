@@ -217,6 +217,12 @@ pub fn is_up() -> bool {
     CARD.with_borrow(Option::is_some)
 }
 
+/// What the row of the event it is of is known by (see `view::calendar::event_key`), where it is up, opened from the
+/// window `owner`: that row lit while the pointer is on nothing else there.
+pub fn shown_for(owner: HWND) -> Option<u64> {
+    CARD.with_borrow(|card| card.as_ref().filter(|card| card.owner == owner.0 as isize).map(|card| crate::ui::view::calendar::event_key(&card.of)))
+}
+
 /// Whether it is up, opened from the window `owner`.
 pub fn up_for(owner: HWND) -> bool {
     CARD.with_borrow(|card| card.as_ref().is_some_and(|card| card.owner == owner.0 as isize))

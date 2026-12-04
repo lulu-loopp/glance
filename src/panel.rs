@@ -3876,6 +3876,12 @@ impl<'a> Panel<'a> {
         if on_panel && self.window.lets_clicks_through() {
             self.hover_at(client);
         }
+        // An event's card opened from it holds the mouse (its moves come to the card): what the pointer is on lit as it
+        // is looked at here, not as it moves, another event's row as the card's own.
+        if on_panel && crate::ui::calendar::edit::up_for(self.window.hwnd) && self.pointer != Some(client) {
+            self.pointer = Some(client);
+            self.hover_again();
+        }
         self.follow_sound(cursor, client, on_panel, now);
         self.follow_tray(cursor, client, on_panel, now);
         self.follow_pc_name(cursor, on_panel, now);
@@ -4125,7 +4131,7 @@ impl<'a> Panel<'a> {
     fn hover_shown(&self) -> Option<Hit> {
         match crate::ui::look::shown_for(self.window.hwnd) {
             Some(key) => self.hits.iter().map(|hit| hit.4).find(|hit| hit.looks() && hit.key() == key),
-            None => self.hover,
+            None => self.hover.or_else(|| crate::ui::calendar::edit::shown_for(self.window.hwnd).map(|key| Hit::Calendar(view::calendar::CalendarHit::Event(key)))),
         }
     }
 

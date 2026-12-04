@@ -3279,7 +3279,10 @@ impl Widgets {
                 torn.push((index, split));
             }
             let frame = widget.frame(now, look, history, seen, controller);
-            if std::mem::take(&mut widget.hits_moved) && widget.hover {
+            // (An event's card opened from it holds the mouse, its moves the card's: what the pointer is on found as it is
+            // looked at, see `carded` below.)
+            let carded = crate::ui::calendar::edit::up_for(widget.window.hwnd);
+            if (std::mem::take(&mut widget.hits_moved) && widget.hover) || carded {
                 moved.push(widget.window.hwnd);
             }
             match frame {
@@ -3293,7 +3296,7 @@ impl Widgets {
                     // (The pointer over it: looked at often, so that what comes with it goes as soon as it leaves.)
                     // (Over its shadow, letting clicks through and so hearing nothing of the pointer: looked at as
                     // often, so that it takes the pointer as soon as that comes onto it.)
-                    let rest = if widget.lingered.is_some() || widget.shadowed { WATCHED } else if widget.hover { HOVERED_FRAME } else { REST_FRAME };
+                    let rest = if widget.lingered.is_some() || widget.shadowed { WATCHED } else if widget.hover || carded { HOVERED_FRAME } else { REST_FRAME };
                     // (Sooner, a note written in where it is due: its caret's blink, its keeping.)
                     let rest = widget.in_place.as_ref().and_then(|in_place| in_place.due(now)).map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (Often while the sound's page is up from it, or the pointer rests on the output's name: opened and
@@ -4211,7 +4214,7 @@ impl Widget {
     fn hover_shown(&self) -> Option<view::Hit> {
         match crate::ui::look::shown_for(self.window.hwnd) {
             Some(key) => self.hits.iter().map(|hit| hit.4).find(|hit| hit.looks() && hit.key() == key),
-            None => self.hit_hover,
+            None => self.hit_hover.or_else(|| crate::ui::calendar::edit::shown_for(self.window.hwnd).map(|key| view::Hit::Calendar(view::calendar::CalendarHit::Event(key)))),
         }
     }
 

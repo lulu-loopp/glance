@@ -332,6 +332,11 @@ pub fn back() {
 }
 
 /// What a key of a row is made from.
+/// What the row of the event `of` (as an event's card is of it: see `calendar::edit::Of`) is known by.
+pub(crate) fn event_key(of: &crate::ui::calendar::edit::Of) -> u64 {
+    key_of(&RowOf::Event { calendar: of.calendar.clone(), uid: of.uid.clone(), slot: of.slot, when: of.when })
+}
+
 fn key_of(of: &RowOf) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     of.hash(&mut hasher);
@@ -1703,6 +1708,10 @@ END:VCALENDAR
         assert_eq!(join("Group", (12, 0)), Some(true), "under way");
         assert_eq!(join("Group", (12, 30)), None, "ended");
         assert_eq!(join("Talk", (9, 0)), None, "no meeting");
+        // (The card of an event lights its row as its own: known by the same key.)
+        let shown = &days.days[0][0];
+        let of = crate::ui::calendar::edit::Of { calendar: "a".into(), uid: shown.occurrence.uid.clone(), slot: shown.occurrence.slot, when: shown.occurrence.when };
+        assert_eq!(event_key(&of), event_row(&snapshot, shown, day, &here, 0, true).1.key);
     }
 
     #[test]
