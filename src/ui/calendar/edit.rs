@@ -1011,14 +1011,16 @@ impl Card {
                         Scope::All => self.pick("所有日程", "All events"),
                     };
                     let chosen = self.scope == scope;
+                    // (The other under the pointer in the shape of the one chosen: glass's a pill, the rest's a plate.)
+                    let radius = if theme.skin == Skin::Glass { h / 2.0 } else { 8.0 };
                     if chosen {
                         if theme.skin == Skin::Glass {
-                            crate::ui::view::glass_pill(frame, theme, (x, y, w, h), h / 2.0, lit(hit));
+                            crate::ui::view::glass_pill(frame, theme, (x, y, w, h), radius, lit(hit));
                         } else {
-                            frame.fill_rounded(theme.track, x, y, w, h, 8.0);
+                            frame.fill_rounded(theme.track, x, y, w, h, radius);
                         }
                     } else if lit(hit) {
-                        frame.fill_rounded(highlight, x, y, w, h, 8.0);
+                        frame.fill_rounded(highlight, x, y, w, h, radius);
                     }
                     let wide = frame.measure(label, font);
                     frame.text(label, font, if chosen { theme.text } else { theme.text2 }, x + (w - wide) / 2.0, frame.line_in(font, y, h), wide + 1.0, Align::Start);
