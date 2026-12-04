@@ -1,5 +1,8 @@
-//! The card an event is changed on, opened by a press on its row in the calendar's lane: a plate in the look of what it
-//! is opened from (the panel's, a widget's), beside it, level with the row. Its title and its place written in where
+//! The card of an event, shown as the pointer rests on its row in the calendar's lane, and changed on: a plate in the
+//! look of what it is opened from (the panel's, a widget's), beside it, level with the row. Shown so it is looked at
+//! alone (see `Card::held`): the keys and the front left where they were, gone as the pointer leaves the row and the
+//! card (see `keeps`). A press on it, or on the row, holds it: in front, the mouse its own, as a menu (owner,
+//! 2026-12-04: one card for looking and changing, a click on what is to be changed the click that changes). Its title and its place written in where
 //! they show, when it is, its calendar, its colour, "删除日程" at its foot. Each change is made at once (see
 //! `store::change`): a word written as the keys are given back (Enter, a press elsewhere, the card put away), the rest
 //! as they are chosen. A repeating event's card asks first which of its times are changed: the one pressed, or all.
@@ -8,7 +11,7 @@
 //! A meeting's card has its "加入会议".
 //!
 //! The calendars and the colours are chosen on a plate of their own under their rows (see `Sub`), drawn by this
-//! module, the card keeps the mouse meanwhile. Run by the loop of the thread that opened it, as a menu is (see
+//! module, the card keeps the mouse meanwhile. Held, run by the loop of the thread that opened it, as a menu is (see
 //! `menu::Menu`): in front, the mouse its own, put away as anything else comes in front, or by a press away from it,
 //! or Esc.
 
@@ -177,9 +180,15 @@ struct Card {
     lang: Lang,
     scale: f32,
     work: RECT,
-    /// Whether it opened above the row it is level with's middle (its bottom kept as it grows), and the window it was
-    /// opened from.
+    /// The window it was opened from, and the event's row there (on the screen).
     owner: isize,
+    row: RECT,
+    /// Whether it is held (pressed, or its row pressed): in front, the mouse and the keys its own. Not, it is looked at
+    /// alone, and goes as the pointer leaves it and its row (see `keeps`).
+    held: bool,
+    /// How far down its title is (DIPs), as last laid out: kept where it is on the screen as what is over it comes and
+    /// goes (see `redraw`).
+    title_y: f32,
     of: Of,
     scope: Scope,
     /// The field written in, what is written there, since when its caret blinks.
@@ -205,13 +214,47 @@ thread_local! {
 }
 
 /// The card of `of` opened from the window `owner`, beside `whole` (what it is drawn in, on the screen) on `side`, level
-/// with `row` (the event's row, on the screen), in `look`: any up before put away first. Whether it is up.
+/// with `row` (the event's row, on the screen), in `look`, held or looked at alone (`held`, see `Card::held`): any other
+/// up before put away first. Up already, looked at, it is held where it is to be. Whether it is up.
 #[allow(clippy::too_many_arguments)]
-pub fn open(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid) -> bool {
+pub fn open(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid, held: bool) -> bool {
+    let key = crate::ui::view::calendar::event_key(&of);
+    let up = CARD.with_borrow_mut(|card| match card.as_mut() {
+        Some(card) if card.owner == owner.0 as isize && crate::ui::view::calendar::event_key(&card.of) == key => Some(!held || card.held || card.hold()),
+        _ => None,
+    });
+    if let Some(up) = up {
+        return up;
+    }
     close(false);
-    let Some(card) = Card::new(owner, of, whole, row, side, look, lang, grid) else { return false };
+    let Some(card) = Card::new(owner, of, whole, row, side, look, lang, grid, held) else { return false };
     CARD.with_borrow_mut(|kept| *kept = Some(card));
     true
+}
+
+/// Whether it is up and held (see `Card::held`).
+pub fn held() -> bool {
+    CARD.with_borrow(|card| card.as_ref().is_some_and(|card| card.held))
+}
+
+/// Whether it is up, opened from the window `owner` and looked at alone (not held), and the pointer at `at` (on the
+/// screen) keeps it: on it, on its event's row or on the way between them (see `outputs::on_way`). Off it, nothing on
+/// it is lit.
+pub fn keeps(owner: HWND, at: POINT) -> bool {
+    CARD.with_borrow_mut(|card| {
+        let Some(card) = card.as_mut().filter(|card| card.owner == owner.0 as isize && !card.held) else { return false };
+        if !card.inside(at) && card.hover.take().is_some() {
+            card.redraw();
+        }
+        crate::ui::outputs::on_way(at, card.sheet(), card.row)
+    })
+}
+
+/// Put away, where it is up opened from the window `owner` and looked at alone: the pointer left it and its row.
+pub fn let_go(owner: HWND) {
+    if CARD.with_borrow(|card| card.as_ref().is_some_and(|card| card.owner == owner.0 as isize && !card.held)) {
+        close(false);
+    }
 }
 
 /// Whether it is up.
@@ -240,9 +283,9 @@ pub fn owns(hwnd: HWND) -> bool {
     CARD.with_borrow(|card| card.as_ref().is_some_and(|card| card.plate.window.hwnd == hwnd || card.sub.as_ref().is_some_and(|sub| sub.plate.window.hwnd == hwnd)))
 }
 
-/// Whether it was left by something else coming in front (the picker of its time not among those).
+/// Whether it was left by something else coming in front, held (the picker of its time not among those).
 pub fn left() -> bool {
-    CARD.with_borrow(|card| card.as_ref().is_some_and(|card| unsafe { GetForegroundWindow() } != card.plate.window.hwnd && !crate::ui::pick::up_for(card.plate.window.hwnd)))
+    CARD.with_borrow(|card| card.as_ref().is_some_and(|card| card.held && unsafe { GetForegroundWindow() } != card.plate.window.hwnd && !crate::ui::pick::up_for(card.plate.window.hwnd)))
 }
 
 /// The time being chosen on the picker of its time, shown on it (none: as it is).
@@ -355,10 +398,11 @@ struct Shown {
 
 impl Card {
     #[allow(clippy::too_many_arguments)]
-    fn new(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid) -> Option<Card> {
+    fn new(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid, held: bool) -> Option<Card> {
         let contact = crate::mouse::monitor_at(POINT { x: (row.left + row.right) / 2, y: (row.top + row.bottom) / 2 })?;
         let look = look.over_what_opened_it();
-        let plate = Plate::new(row, look, true)?;
+        // (Never taking the front as it is shown or clicked: held, it is brought there, see `hold`.)
+        let plate = Plate::new(row, look, false)?;
         let theme = Theme::new(look.skin.unwrap_or(Skin::Fluent), look.dark);
         let mut card = Card {
             plate,
@@ -368,6 +412,9 @@ impl Card {
             scale: look.px(contact.scale),
             work: contact.work,
             owner: owner.0 as isize,
+            row,
+            held: false,
+            title_y: 0.0,
             of,
             scope: Scope::One,
             writing: None,
@@ -384,6 +431,7 @@ impl Card {
         };
         let shown = card.shown()?;
         let tall = card.height(&shown);
+        card.title_y = card.title_at(&shown);
         // Beside what it is opened from, on the side away from the screen's edge (as a card of it is), its top a little
         // above the row's, all of it on the screen.
         let px = |dips: f32| (dips * card.scale).round() as i32;
@@ -410,14 +458,35 @@ impl Card {
         card.plate.window.place(card.plate.rect);
         card.plate.window.show();
         crate::widget::own_window_changed(card.plate.rect);
-        card.before = unsafe { GetForegroundWindow() };
-        if !unsafe { SetForegroundWindow(card.plate.window.hwnd) }.as_bool() {
-            crate::journal::note("calendar card: not let to the front; not shown");
+        if held && !card.hold() {
             card.plate.window.destroy();
             return None;
         }
-        unsafe { SetCapture(card.plate.window.hwnd) };
         Some(card)
+    }
+
+    /// Held (see `held`): in front with the keys, the mouse its own, what had the front given it back as it goes.
+    /// Whether it is (not let to the front, it is not).
+    fn hold(&mut self) -> bool {
+        let hwnd = self.plate.window.hwnd;
+        self.before = unsafe { GetForegroundWindow() };
+        self.plate.window.take_keys(true);
+        if unsafe { GetForegroundWindow() } != hwnd && !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+            crate::journal::note("calendar card: not let to the front; not held");
+            self.plate.window.take_keys(false);
+            return false;
+        }
+        unsafe { SetCapture(hwnd) };
+        self.held = true;
+        self.redraw();
+        true
+    }
+
+    /// Its sheet on the screen (its window less the room round it for its shadows).
+    fn sheet(&self) -> RECT {
+        let room = (self.plate.room * self.scale).round() as i32;
+        let rect = self.plate.rect;
+        RECT { left: rect.left + room, top: rect.top + room, right: rect.right - room, bottom: rect.bottom - room }
     }
 
     fn zh(&self) -> bool {
@@ -478,7 +547,8 @@ impl Card {
         let inner = WIDTH - 2.0 * PAD;
         let mut y = PAD;
         let mut placed = Vec::new();
-        if shown.fixed.is_none() && shown.repeats {
+        // (Which of a repeating event's times are changed, asked as it is held: it is changed from then on.)
+        if shown.fixed.is_none() && shown.repeats && self.held {
             let half = inner / 2.0;
             placed.push(((PAD, y, half, SCOPE), EditHit::Scope(Scope::One)));
             placed.push(((PAD + half, y, half, SCOPE), EditHit::Scope(Scope::All)));
@@ -548,7 +618,16 @@ impl Card {
         self.layout(shown).1
     }
 
+    /// How far down its title is laid out (DIPs), the event shown as `shown`.
+    fn title_at(&self, shown: &Shown) -> f32 {
+        self.layout(shown).0.iter().find(|(_, hit)| *hit == EditHit::Title).map_or(PAD, |((_, y, _, _), _)| *y)
+    }
+
     fn handle(&mut self, msg: &MSG) -> Handled {
+        // Looked at alone, a press on it holds it, and is its as held.
+        if !self.held && matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && !self.hold() {
+            return Handled::Done { asked: false };
+        }
         let (x, y) = ((msg.lParam.0 & 0xFFFF) as i16 as i32, ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32);
         // (On the screen: the plate under a row is a window of its own, the mouse the card's.)
         let at = POINT { x: self.plate.rect.left + x, y: self.plate.rect.top + y };
@@ -586,6 +665,8 @@ impl Card {
                 match self.pressed {
                     Some(EditHit::Title) => self.write(Writes::Title, at),
                     Some(EditHit::Place) => self.write(Writes::Place, at),
+                    // (Which times are changed chosen as a field is written in: what is written kept to be made theirs.)
+                    Some(EditHit::Scope(_)) => {}
                     _ => {
                         if self.stop_writing(true) {
                             self.redraw();
@@ -857,12 +938,15 @@ impl Card {
     /// Drawn again as the event is now: whether it is still there.
     fn redraw(&mut self) -> bool {
         let Some(shown) = self.shown() else { return false };
-        // (As tall as it is now: its top kept.)
+        // (As tall as it is now: its title kept where it was, what is over it come or gone, all of it on the screen.)
         let px = |dips: f32| (dips * self.scale).round() as i32;
         let h = px(self.height(&shown) + 2.0 * self.plate.room);
-        let grew = self.plate.rect.bottom - self.plate.rect.top != h;
+        let title_y = self.title_at(&shown);
+        let top = (self.plate.rect.top - px(title_y - self.title_y)).max(self.work.top - px(self.plate.room));
+        self.title_y = title_y;
+        let grew = self.plate.rect.bottom - self.plate.rect.top != h || self.plate.rect.top != top;
         if grew {
-            self.plate.rect.bottom = self.plate.rect.top + h;
+            self.plate.rect = RECT { top, bottom: top + h, ..self.plate.rect };
         }
         self.draw(&shown);
         if grew {
@@ -995,8 +1079,11 @@ impl Card {
                 }
                 EditHit::Delete => {
                     frame.fill(theme.rule, x, y, w, 1.0);
-                    let saved = self.pick("修改即时保存", "Saved as you edit");
-                    frame.text(&fitted(frame, saved, small, w - 110.0), small, theme.text3, x + 4.0, frame.line_in(small, y + 4.0, h - 4.0), w - 110.0, Align::Start);
+                    // (Said as it is held, what is changed being changed then.)
+                    if self.held {
+                        let saved = self.pick("修改即时保存", "Saved as you edit");
+                        frame.text(&fitted(frame, saved, small, w - 110.0), small, theme.text3, x + 4.0, frame.line_in(small, y + 4.0, h - 4.0), w - 110.0, Align::Start);
+                    }
                     let label = self.pick("删除日程", "Delete event");
                     let wide = frame.measure(label, font) + 16.0;
                     let (bx, by, bh) = (x + w - wide, y + 8.0, h - 12.0);
@@ -1322,6 +1409,9 @@ impl Card {
             scale: 2.0,
             work: at,
             owner: 0,
+            row: at,
+            held: true,
+            title_y: 0.0,
             of,
             scope: Scope::One,
             writing: None,

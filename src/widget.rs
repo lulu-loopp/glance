@@ -874,6 +874,9 @@ struct Widget {
     /// The card beside it shown, of what the pointer rests on (see `follow_card`), and what that is.
     carding: bool,
     resting: crate::ui::hover_card::Resting,
+    /// The event whose card was last up from it as the pointer rested on its row (see `follow_event`): put away while
+    /// the pointer stays there, not shown again till it has left.
+    eventing: Option<u64>,
     /// How the calendar's months are laid out, as it was last drawn (for the picker of a time it opens).
     grid: crate::ui::calendar::Grid,
     /// The pointer on the output's name, resting there and leaving (see `outputs::Rest`).
@@ -2492,6 +2495,8 @@ impl Widgets {
         let hit = match (hit, widget.hit_hover) {
             // (What the card shows of, where the pointer passed over other days on its way to a day's.)
             (hit, Some(kept)) if kept.carded() && !hit.is_some_and(|hit| hit.carded()) && over.is_none() && widget.carding && cursor_position().is_some_and(crate::ui::hover_card::holds) => Some(crate::ui::hover_card::showing().unwrap_or(kept)),
+            // (So on the way from an event's row to its card, looked at: that row still, its card up.)
+            (hit, Some(kept @ view::Hit::Calendar(view::calendar::CalendarHit::Event(_)))) if !hit.is_some_and(|hit| hit.carded()) && over.is_none() && cursor_position().is_some_and(|at| crate::ui::calendar::edit::keeps(widget.window.hwnd, at)) => Some(kept),
             // (On the way from the output's name to the sound's page beside it, or on the page: the name still.)
             (hit, Some(view::Hit::Outputs)) if hit != Some(view::Hit::Outputs) && !hit.is_some_and(|hit| hit.slider().is_some() || matches!(hit, view::Hit::Media(crate::playing::Key::Mute, _))) && crate::ui::beside::sound_up_for(widget.window.hwnd) && cursor_position().is_some_and(crate::ui::beside::sound_holds) => Some(view::Hit::Outputs),
             (hit, _) => hit,
@@ -3981,6 +3986,7 @@ impl Widget {
             saying: false,
             said: None,
             carding: false,
+            eventing: None,
             grid: Default::default(),
             resting: Default::default(),
             sound_rest: Default::default(),
@@ -4614,6 +4620,9 @@ impl Widget {
     /// folder, one of a list down its lane, as on a panel; for the dock's spots, under or over a widget laid across, as
     /// they are laid along it.)
     fn follow_card(&mut self, theme: &Theme, prefs: &crate::ui::prefs::Prefs, lang: crate::ui::text::Lang) {
+        if self.follow_event(lang) {
+            return;
+        }
         // (None while a card or a picker it opened is up over it: that is what the pointer is about.)
         let hit = match self.hit_hover {
             Some(hit) if hit.carded() && !crate::ui::calendar::edit::up_for(self.window.hwnd) && !crate::ui::pick::up_for(self.window.hwnd) => hit,
@@ -4647,6 +4656,55 @@ impl Widget {
         self.resting.shown();
         crate::ui::hover_card::show(self.window.hwnd, crate::ui::hover_card::Of { hit, theme, prefs, lang, look, whole }, by, &spots, side, clear);
         self.carding = true;
+    }
+
+    /// The card of the event whose row the pointer rests on, looked at (see `calendar::edit`): shown after its rest, at
+    /// once where one is up (it goes from row to row with the pointer), put away as the pointer leaves the row and it.
+    /// Held, it stays wherever the pointer goes. Whether that card is what the pointer is about (no other card then).
+    fn follow_event(&mut self, lang: crate::ui::text::Lang) -> bool {
+        use crate::ui::calendar::edit;
+        let hwnd = self.window.hwnd;
+        let key = match self.hit_hover {
+            Some(view::Hit::Calendar(view::calendar::CalendarHit::Event(key))) => Some(key),
+            _ => None,
+        };
+        if edit::held() || crate::ui::pick::up_for(hwnd) {
+            return key.is_some() || edit::up_for(hwnd);
+        }
+        let Some(key) = key else {
+            edit::let_go(hwnd);
+            self.eventing = None;
+            return false;
+        };
+        if std::mem::take(&mut self.carding) {
+            crate::ui::hover_card::hide();
+        }
+        // (Up already, or put away while the pointer stayed on the row: as it is.)
+        let up = edit::shown_for(hwnd);
+        if up == Some(key) || (up.is_none() && self.eventing == Some(key)) {
+            self.resting.shown();
+            return true;
+        }
+        let now = Instant::now();
+        if self.resting.on(view::Hit::Calendar(view::calendar::CalendarHit::Event(key)), up.is_some(), now) > now {
+            return true;
+        }
+        self.resting.shown();
+        self.eventing = Some(key);
+        if !self.open_event(key, lang, false) {
+            edit::let_go(hwnd);
+        }
+        true
+    }
+
+    /// The card of the event of the row keyed `key` opened beside it, level with the row, in `lang`, held or looked at
+    /// alone (`held`, see `calendar::edit`). Whether it is up.
+    fn open_event(&mut self, key: u64, lang: crate::ui::text::Lang, held: bool) -> bool {
+        let hit = view::Hit::Calendar(view::calendar::CalendarHit::Event(key));
+        let Some(row) = self.box_on_screen(hit) else { return false };
+        let whole = self.rect();
+        let side = side_of(hit, whole, self.contact.monitor);
+        crate::ui::calendar::open_card(self.window.hwnd, key, whole, row, side, self.menu_look(), lang, self.grid, held)
     }
 
     /// What is under the pointer changed without it (pages turned): what was said of what was there taken away, and
@@ -4971,13 +5029,11 @@ impl Widget {
                                 }
                                 Some(view::Hit::Calendar(hit)) => match crate::ui::calendar::pressed(hit) {
                                     crate::ui::calendar::Act::Nothing => {}
+                                    // (Its card held: in front, where it is changed.)
                                     crate::ui::calendar::Act::Event(key) => {
-                                        if let Some(row) = self.box_on_screen(view::Hit::Calendar(view::calendar::CalendarHit::Event(key))) {
-                                            let whole = self.rect();
-                                            let side = side_of(view::Hit::Calendar(hit), whole, self.contact.monitor);
-                                            if crate::ui::calendar::open_card(self.window.hwnd, key, whole, row, side, self.menu_look(), crate::update::language(), self.grid) {
-                                                self.carding = false;
-                                            }
+                                        if self.open_event(key, crate::update::language(), true) {
+                                            self.carding = false;
+                                            self.eventing = Some(key);
                                         }
                                     }
                                     crate::ui::calendar::Act::Write => self.write_todo(crate::ui::todo::Into::Form),
@@ -5765,7 +5821,7 @@ impl Widget {
         }
         // (Not while it is on the card beside the AI component's dock, or on its way there: see `hover_card::holds`. Nor
         // on the sound's page beside it, or on its way there, nor on the hidden icons.)
-        let carded = (self.carding && cursor.is_some_and(crate::ui::hover_card::holds)) || sound_holds || tray_holds;
+        let carded = (self.carding && cursor.is_some_and(crate::ui::hover_card::holds)) || cursor.is_some_and(|at| crate::ui::calendar::edit::keeps(self.window.hwnd, at)) || sound_holds || tray_holds;
         if !hovered && !carded && self.hit_hover.take().is_some() {
             self.next_frame = now;
         }
