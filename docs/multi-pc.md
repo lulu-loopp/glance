@@ -125,7 +125,7 @@ every try that could agree shows on B, and one in a million does by chance.
 The helper's configuration keeps, in `nearby.paired`, a list of:
 
 ```json
-{ "fingerprint": "AB12…", "alias": "WEIYI-270KP", "view_me": true, "files": true,
+{ "fingerprint": "AB12…", "alias": "WORKSTATION", "view_me": true, "files": true,
   "since": 1764331200, "viewed": 1764332160, "addresses": ["10.0.0.144:53320", "[2001:da8::1c]:53320"] }
 ```
 

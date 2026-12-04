@@ -1580,7 +1580,7 @@ mod tests {
 
     #[test]
     fn text_goes_through_a_link_and_back() {
-        for text in ["DESKTOP-9950X", "书房 的电脑", "SM-F971U1", "100%"] {
+        for text in ["DESKTOP-7K2QM", "书房 的电脑", "SM-F971U1", "100%"] {
             assert_eq!(super::unescaped(&super::escaped(text)), text);
         }
         assert_eq!(super::escaped("a b"), "a%20b");

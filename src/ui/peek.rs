@@ -1705,7 +1705,7 @@ mod pictures {
         };
         // (A PC asking to pair, its words laid out as `pair_said` lays them out, in the glass skin's small words.)
         let pair_asked = |lang: Lang| {
-            let asked = crate::pcs::PairAsked { id: "p".into(), from: crate::pcs::Asker { fingerprint: "CD".into(), alias: "DESKTOP-9950X".into(), address: "10.0.0.19".parse().unwrap() }, code: "482913".into() };
+            let asked = crate::pcs::PairAsked { id: "p".into(), from: crate::pcs::Asker { fingerprint: "CD".into(), alias: "DESKTOP-7K2QM".into(), address: "10.0.0.19".parse().unwrap() }, code: "482913".into() };
             let (told, tall) = gfx.wrapped_within(pair_told(lang), theme.small, WIDE - 2.0 * PAD, PAIR_LINES);
             Says::Pair { asked, told, tall }
         };
@@ -1716,9 +1716,9 @@ mod pictures {
             ("coming", Says::Coming(Receiving { session: "s".into(), from: sender(true), files: vec![photo.clone()], done: 1_300_000, of: 3_500_000 }), (None, false, false, false)),
             ("came", Says::Came { id: 7, from: "Galaxy Z Fold6".into(), kind: Some("mobile".into()), got: Got::Files { count: 1, pictures: true } }, (Some(Spot::Body), false, false, false)),
             ("came-carried", Says::Came { id: 7, from: "Galaxy Z Fold6".into(), kind: Some("mobile".into()), got: Got::Files { count: 1, pictures: true } }, (Some(Spot::Body), false, true, false)),
-            ("came-long", Says::Came { id: 7, from: "Weiyi 的 Galaxy Z Fold8".into(), kind: Some("mobile".into()), got: Got::Files { count: 2, pictures: true } }, (None, false, false, false)),
+            ("came-long", Says::Came { id: 7, from: "Lin 的 Galaxy Z Fold8".into(), kind: Some("mobile".into()), got: Got::Files { count: 2, pictures: true } }, (None, false, false, false)),
             ("came-link", Says::Came { id: 8, from: "Galaxy Z Fold6".into(), kind: Some("mobile".into()), got: said(true, "glancepc.com/app") }, (None, false, false, false)),
-            ("came-text", Says::Came { id: 9, from: "Weiyi 的 Galaxy Z Fold8".into(), kind: Some("mobile".into()), got: said(false, "明天上午十点的会议改到 3 号会议室，记得带上打印好的报价单和两份样品，以及上次会议的纪要。") }, (Some(Spot::Copy), false, false, false)),
+            ("came-text", Says::Came { id: 9, from: "Lin 的 Galaxy Z Fold8".into(), kind: Some("mobile".into()), got: said(false, "明天上午十点的会议改到 3 号会议室，记得带上打印好的报价单和两份样品，以及上次会议的纪要。") }, (Some(Spot::Copy), false, false, false)),
             ("came-text-copied", Says::Came { id: 9, from: "Galaxy Z Fold6".into(), kind: Some("mobile".into()), got: said(false, "Moved to room 3") }, (None, false, false, true)),
             ("pin", Says::Pin { job: 1, to: "iPhone 15".into(), what: "IMG_2041.jpg · 3.4 MB".into(), tried: 0 }, (Some(Spot::Accept), false, false, false)),
             ("pin-wrong", Says::Pin { job: 1, to: "iPhone 15".into(), what: "IMG_2041.jpg · 3.4 MB".into(), tried: 1 }, (None, false, false, false)),

@@ -10987,7 +10987,7 @@ mod pictures {
         let scale = with_ui(|ui| ui.scale).unwrap();
         // (Paired yesterday evening, viewed this PC an hour ago: as said at the time it is drawn.)
         let now = crate::station::now_ms() / 1000;
-        let paired = crate::pcs::Paired { fingerprint: "KK".into(), alias: "WEIYI-270KP".into(), since: now - 20 * 3600, viewed: now - 3600, addresses: vec!["10.0.0.144:53320".parse().unwrap()], ..Default::default() };
+        let paired = crate::pcs::Paired { fingerprint: "KK".into(), alias: "WORKSTATION".into(), since: now - 20 * 3600, viewed: now - 3600, addresses: vec!["10.0.0.144:53320".parse().unwrap()], ..Default::default() };
         let found = |fingerprint: &str, alias: &str, model: &str, kind: &str, glance: bool, pairs: bool| crate::nearby::Device { fingerprint: fingerprint.into(), alias: alias.into(), model: Some(model.into()), kind: Some(kind.into()), glance, pairs };
         let dialog = |state: Pairing, code: bool, confirmed: bool| PairDialog { job: 1, fingerprint: "LL".into(), alias: "LAB-PC".into(), state, code: code.then(|| "482913".to_string()), confirmed };
         let code = || Pairing::Code { code: "482913".into() };

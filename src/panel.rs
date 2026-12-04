@@ -7054,7 +7054,7 @@ mod tests {
         let history: Vec<Arc<Sample>> = (0..120).map(|at| Arc::new(crate::studio::made_up(&info, 1_760_000_000_000.0 + at as f64 * 1000.0, at as u64, 0.4, None))).collect();
         let seen = Seen::of(&history);
         let pen = history.last().unwrap().t as f64 - 1000.0 - PEN_LAG_MS;
-        let dots = vec![PcDot { pc: None, name: "DESKTOP-9950X".into(), reached: true }, PcDot { pc: Some("AA".into()), name: "WEIYI-270KP".into(), reached: true }, PcDot { pc: Some("BB".into()), name: "LAB-PC".into(), reached: false }];
+        let dots = vec![PcDot { pc: None, name: "DESKTOP-7K2QM".into(), reached: true }, PcDot { pc: Some("AA".into()), name: "WORKSTATION".into(), reached: true }, PcDot { pc: Some("BB".into()), name: "LAB-PC".into(), reached: false }];
         let scale = 2.0;
         for skin in [Skin::Fluent, Skin::Glass] {
             for dark in [false, true] {

@@ -3620,7 +3620,7 @@ mod tests {
             Line::Head(Group::Programs, More::No),
             Line::Row(row(Kind::Program, "微云", vec![(0, 1)], "应用", What::Program("Tencent.Weiyun".into()), None, None), false),
             Line::Head(Group::Folders, More::Others(12)),
-            Line::Row(row(Kind::Folder, "Weiyi", vec![(0, 3)], r"C:\Users", path(r"C:\Users\Weiyi"), None, Some(86_400 * 3)), false),
+            Line::Row(row(Kind::Folder, "Lin", vec![(0, 3)], r"C:\Users", path(r"C:\Users\Lin"), None, Some(86_400 * 3)), false),
             Line::Row(row(Kind::Folder, "WeChat Files", vec![(0, 2)], r"D:\Documents", path(r"D:\Documents\WeChat Files"), None, Some(600)), false),
             Line::Head(Group::Files, More::ShowAll(248)),
             Line::Row(row(Kind::File(FileKind::Document), "weixin_export.csv", vec![(0, 3)], r"D:\Documents\Exports", path(r"D:\Documents\Exports\weixin_export.csv"), Some(48_213), Some(3_600)), false),
@@ -3704,9 +3704,9 @@ mod tests {
         let answers = vec![
             (lab.clone(), seek::Answer::Found { hits: vec![hit(r"E:\Projects\报告 终稿.pdf", false, Some(2_381_004), 600), hit(r"E:\Projects\报告素材", true, Some(1_288_490_188), 86_400), hit(r"E:\Share\报告模板.dotx", false, Some(30_211), 86_400 * 40), hit(r"E:\Share\报告 2025.xlsx", false, Some(91_002), 86_400 * 300)], total: 9, folders: 1 }),
             (rog.clone(), seek::Answer::Unsearched(seek::Unsearched::NotReached)),
-            (study.clone(), seek::Answer::Found { hits: vec![hit(r"C:\Users\Weiyi\Desktop\报告.txt", false, Some(1_024), 120)], total: 1, folders: 0 }),
+            (study.clone(), seek::Answer::Found { hits: vec![hit(r"C:\Users\Lin\Desktop\报告.txt", false, Some(1_024), 120)], total: 1, folders: 0 }),
         ];
-        let paired = vec![(lab.clone(), "WEIYI-270KP".to_string()), (study.clone(), "书房电脑".to_string()), (rog.clone(), "Weiyi's Rog".to_string())];
+        let paired = vec![(lab.clone(), "WORKSTATION".to_string()), (study.clone(), "书房电脑".to_string()), (rog.clone(), "Lin's ROG".to_string())];
         let looks = [(Skin::Fluent, false), (Skin::Glass, false), (Skin::Paper, false), (Skin::Fluent, true), (Skin::Glass, true), (Skin::Paper, true)];
         let room = theme::room(&Theme::new(Skin::Glass, false).shadows).max(SHADOW);
         let mut finders: Vec<Finder> = looks

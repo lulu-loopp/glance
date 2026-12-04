@@ -735,9 +735,9 @@ mod tests {
     /// Nearby transfer as the helper says it (see `run::said` there).
     #[test]
     fn nearby_transfer_is_read_as_the_helper_says_it() {
-        let said = r#"{"on":true,"send":false,"name":"DESKTOP-9950X","fingerprint":"AB","port":53317,"trusted":[{"fingerprint":"CD","alias":"Galaxy Z Fold6","kind":"mobile","last":0,"since":1762905600,"phone":"p1"},{"fingerprint":"EF","alias":"MacBook","kind":"desktop","last":0,"since":0}],"others_refused":true}"#;
+        let said = r#"{"on":true,"send":false,"name":"DESKTOP-7K2QM","fingerprint":"AB","port":53317,"trusted":[{"fingerprint":"CD","alias":"Galaxy Z Fold6","kind":"mobile","last":0,"since":1762905600,"phone":"p1"},{"fingerprint":"EF","alias":"MacBook","kind":"desktop","last":0,"since":0}],"others_refused":true}"#;
         let nearby: Nearby = serde_json::from_str(said).unwrap();
-        assert_eq!(nearby.name, "DESKTOP-9950X");
+        assert_eq!(nearby.name, "DESKTOP-7K2QM");
         assert!(nearby.others_refused);
         assert_eq!(nearby.trusted.len(), 2);
         assert_eq!((nearby.trusted[0].phone.as_deref(), nearby.trusted[0].since), (Some("p1"), 1762905600));

@@ -4263,10 +4263,10 @@ mod tests {
         let gfx = gfx::for_main_screen().unwrap();
         let (reads, _read) = std::sync::mpsc::channel();
         let file = |name: &str| PathBuf::from(format!("{}/{name}", env!("CARGO_MANIFEST_DIR"))).components().collect::<PathBuf>();
-        let words = "40分钟精讲：为什么说宋仁宗时代，是中国文人的黄金时代？ #历史#宋仁宗 #狸猫换太子 #人文创作焕新计划
-@历史摆渡人
+        let words = "20分钟讲透：为什么秋天的天空看起来格外高远？ #科普#天气 #大气光学 #知识分享计划
+@天气观察员
 · 9月19日
-【纯享合集】P9 织造局灯笼高高挂，杨金水暗回查真相 #大明王朝1566 #电视剧解说 #历史";
+【合集】P9 云从哪里来，雨又落到哪里去，一次讲清水的循环 #自然科学1566 #科普解说 #天气";
         let picture = file("icons/128x128@2x.png");
         let (shown, own) = decode(&picture, 7).expect("decoded");
         let item = |key: u64, title: &str, about: &str, shows: Shows, pastes: bool| Item { key, title: title.into(), about: about.into(), shows, from: None, open: Some(Ask::Open(key)), copy: Some(Ask::Copy(key)), pastes, given: None };
@@ -4390,11 +4390,11 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("glance-look-kept-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let kept = folder.join("18e12bb87ce65488-0");
-        std::fs::write(&kept, "40分钟精讲 #历史
-@历史摆渡人").unwrap();
+        std::fs::write(&kept, "20分钟讲透 #科普
+@天气观察员").unwrap();
         let read = read(&Shows::Kept(kept.clone()), Lang::Zh, 1.0, 1);
-        assert!(matches!(&read.body, Body::Words { text, fixed: false, cut: false } if text == "40分钟精讲 #历史
-@历史摆渡人"));
+        assert!(matches!(&read.body, Body::Words { text, fixed: false, cut: false } if text == "20分钟讲透 #科普
+@天气观察员"));
         // (Gone from the folder: said so, not shown as some file.)
         std::fs::remove_file(&kept).unwrap();
         let gone = super::read(&Shows::Kept(kept), Lang::Zh, 1.0, 1);

@@ -1143,10 +1143,10 @@ mod tests {
     fn a_paired_phone_not_found_keeps_the_name_it_goes_by() {
         let phones = [crate::phone::Phone { id: "a".into(), name: "samsung SM-F971U1".into(), control: true, files: true, web: false }];
         let trusted = |alias: &str| [crate::phone::Trusted { fingerprint: "AB".into(), alias: alias.into(), kind: Some("mobile".into()), since: 0, phone: Some("a".into()), glance: true }];
-        let found = [Device { fingerprint: "ab".into(), alias: "Weiyi 的 Z Fold8".into(), model: None, kind: Some("mobile".into()), glance: true, pairs: false }];
+        let found = [Device { fingerprint: "ab".into(), alias: "Lin 的 Z Fold8".into(), model: None, kind: Some("mobile".into()), glance: true, pairs: false }];
         let named = |devices: &[Device], alias: &str| targets(devices, &phones, &trusted(alias), &[])[0].name.clone();
-        assert_eq!(named(&found, "Weiyi 的 Z Fold8"), "Weiyi 的 Z Fold8");
-        assert_eq!(named(&[], "Weiyi 的 Z Fold8"), "Weiyi 的 Z Fold8");
+        assert_eq!(named(&found, "Lin 的 Z Fold8"), "Lin 的 Z Fold8");
+        assert_eq!(named(&[], "Lin 的 Z Fold8"), "Lin 的 Z Fold8");
         assert_eq!(named(&[], ""), "samsung SM-F971U1");
     }
 

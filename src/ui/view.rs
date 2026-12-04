@@ -9332,8 +9332,8 @@ otepad.exe", "Notepad"),
         let gfx = crate::ui::gfx::Gfx::new().expect("graphics");
         let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
-        let dot = |name: &str| PcDot { pc: (name != "DESKTOP-9950X").then(|| name.into()), name: name.into(), reached: true };
-        let pcs = |status: PcStatus| Pcs { dots: vec![dot("DESKTOP-9950X"), dot("WEIYI-270KP")], shown: 1, status, tall: 0, wide: 0, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None };
+        let dot = |name: &str| PcDot { pc: (name != "DESKTOP-7K2QM").then(|| name.into()), name: name.into(), reached: true };
+        let pcs = |status: PcStatus| Pcs { dots: vec![dot("DESKTOP-7K2QM"), dot("WORKSTATION")], shown: 1, status, tall: 0, wide: 0, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None };
         let (current, lost) = (pcs(PcStatus::Current), pcs(PcStatus::Lost));
         for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
             for dark in [false, true] {
@@ -9341,7 +9341,7 @@ otepad.exe", "Notepad"),
                 let (mut plain, mut named) = (Theme::new(skin, dark), Theme::new(skin, dark));
                 (plain.bar_gap, plain.bar_height) = (0.0, 0.0);
                 (named.bar_gap, named.bar_height) = (0.0, 0.0);
-                named.named = strip_named(gfx.measure("WEIYI-270KP", named.small));
+                named.named = strip_named(gfx.measure("WORKSTATION", named.small));
                 // (All the readings' lanes, with the panel's bar, which names the PCs.)
                 let mut barred = Theme::new(skin, dark);
                 barred.named = named.named;
@@ -9405,7 +9405,7 @@ otepad.exe", "Notepad"),
                     frame.origin(0.0, 0.0);
                     let measure = |text: &str| gfx.measure(text, barred.small);
                     let mut y = 660.0f32;
-                    for (name, lost) in [(Some("WEIYI-270KP"), false), (Some("本机"), false), (Some("WEIYI-270KP"), true), (None, false)] {
+                    for (name, lost) in [(Some("WORKSTATION"), false), (Some("本机"), false), (Some("WORKSTATION"), true), (None, false)] {
                         let pill = crate::ui::pill::Pill::new(current.dots.clone(), 1, lost, name, barred.small, measure);
                         pill.paint(frame, (x, y), dark, barred.text3.alpha(0.5), barred.signal);
                         for (at, button) in crate::ui::buttons::ALL.iter().enumerate() {
@@ -14355,11 +14355,11 @@ seven".into()));
         let seen = Seen::of(history);
         let theme = Theme::new(Skin::Fluent, false);
         let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
-        let pcs = Pcs { dots: vec![dot("HERE"), dot("LAPTOP-1239S57R")], shown: 1, status: PcStatus::Unreached, tall: 0, wide: 0, lit: 1.0, playing: None };
+        let pcs = Pcs { dots: vec![dot("HERE"), dot("LAPTOP-5QH8T3N")], shown: 1, status: PcStatus::Unreached, tall: 0, wide: 0, lit: 1.0, playing: None };
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: false, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(&pcs) };
         let buttons = |area: Rect| {
             let mut hits = Vec::new();
-            paint_pc_page(&Nothing, &scene, area, "LAPTOP-1239S57R", PcStatus::Unreached, &mut hits);
+            paint_pc_page(&Nothing, &scene, area, "LAPTOP-5QH8T3N", PcStatus::Unreached, &mut hits);
             hits.iter().filter(|hit| matches!(hit.4, Hit::PcRetry | Hit::PcHome)).map(|&(x, y, w, h, _)| Rect { x, y, w, h }).collect::<Vec<_>>()
         };
         let strip = Rect { x: 0.0, y: 0.0, w: 900.0, h: 44.0 };

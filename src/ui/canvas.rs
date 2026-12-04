@@ -234,8 +234,8 @@ pub fn fitted<'t>(frame: &(impl Canvas + ?Sized), text: &'t str, font: Font, roo
 }
 
 /// `text`, or as much of its start and its end as is no wider than `room` with an ellipsis between them (its start the
-/// longer by a character where they cannot be as long): a name whose end tells it from others (`DESKTOP-9950X`,
-/// `LAPTOP-1239S57R`) keeps it, as `fitted`, which keeps its start alone, would not. None of it, the ellipsis alone,
+/// longer by a character where they cannot be as long): a name whose end tells it from others (`DESKTOP-7K2QM`,
+/// `LAPTOP-5QH8T3N`) keeps it, as `fitted`, which keeps its start alone, would not. None of it, the ellipsis alone,
 /// however wide.
 pub fn fitted_middle<'t>(frame: &(impl Canvas + ?Sized), text: &'t str, font: Font, room: f32) -> std::borrow::Cow<'t, str> {
     fitted_middle_by(text, room, |text| frame.measure(text, font))

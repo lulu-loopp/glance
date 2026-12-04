@@ -1711,7 +1711,7 @@ mod tests {
         };
         let mut manage = Item::new("管理设备", Some(Mark::Icon(Icon::Settings)), false, false);
         manage.rule_before = true;
-        let items = vec![pc("DESKTOP-9950X", "CPU 20% · GPU 86%", true), pc("WEIYI-270KP", "CPU 8% · GPU 85%", false), manage];
+        let items = vec![pc("DESKTOP-7K2QM", "CPU 20% · GPU 86%", true), pc("WORKSTATION", "CPU 8% · GPU 85%", false), manage];
         let looks = [Look { skin: None, dark: false, frost: 1.0, zoom: 1.0 }, Look::of(Skin::Fluent, false), Look::of(Skin::Glass, false), Look::of(Skin::Paper, false), Look { skin: None, dark: true, frost: 1.0, zoom: 1.0 }, Look::of(Skin::Fluent, true), Look::of(Skin::Glass, true), Look::of(Skin::Paper, true)];
         let sheets: Vec<Sheet> = looks.iter().map(|look| {
             let mut sheet = Sheet::new(&gfx, &items, *look);
