@@ -25,6 +25,14 @@ if (-not $WithoutUpdateSignature -and -not [Environment]::GetEnvironmentVariable
     throw 'GLANCE_UPDATE_KEY is not set: every release carries Glance''s own signature (for a build not to be released, -WithoutUpdateSignature)'
 }
 
+# Glance's registration with Google, kept out of the source (see src\calendar\oauth.rs): a release without it would
+# sign in to no Google account, the accounts connected before included.
+foreach ($name in 'GLANCE_GOOGLE_CLIENT', 'GLANCE_GOOGLE_SECRET') {
+    $value = [Environment]::GetEnvironmentVariable($name, 'User')
+    if (-not $value) { throw "$name is not set: a release is built with Glance's registration with Google" }
+    Set-Item -Path "Env:$name" -Value $value
+}
+
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build exited $LASTEXITCODE" }
 # The phone remote: a crate of its own, built into its own folder.

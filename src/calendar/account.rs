@@ -896,6 +896,16 @@ fn run(account: Arc<Account>) {
                 continue;
             }
             Err(Why::Cancelled) => continue,
+            Err(Why::NotBuiltIn) => {
+                // (A build without the provider's registration reads none of its accounts: nothing to try again.)
+                let mut live = account.live.lock().unwrap();
+                live.standing = Standing::Failing(Why::NotBuiltIn);
+                publish(&mut live);
+                drop(live);
+                told();
+                next = Instant::now() + Duration::from_secs(24 * 3600);
+                continue;
+            }
             Err(Why::Answer(status)) => Err(Failure::Server(status)),
             Err(_) => Err(Failure::Unreached),
         };

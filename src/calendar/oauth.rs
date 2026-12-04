@@ -28,11 +28,15 @@ pub enum Provider {
     Microsoft,
 }
 
-/// Glance's own registrations with each provider (an installed app's, which is public: these name the app, they are no
-/// secret of the user's). Google gives an installed app a "secret" too, and says it is not one: it is sent as Google
-/// asks.
-const GOOGLE_CLIENT: &str = env!("GLANCE_GOOGLE_CLIENT");
-const GOOGLE_SECRET: &str = env!("GLANCE_GOOGLE_SECRET");
+/// Glance's own registrations with each provider (an installed app's: these name the app, they are no secret of the
+/// user's). Google gives an installed app a "secret" too, and says it is not one: it is sent as Google asks. Google's
+/// are given when Glance is built (`GLANCE_GOOGLE_CLIENT`, `GLANCE_GOOGLE_SECRET`, which `scripts\release.ps1` asks
+/// for) and kept out of the source, where anyone could use them as Glance: a build without them signs in to no Google
+/// account.
+const GOOGLE: Option<(&str, &str)> = match (option_env!("GLANCE_GOOGLE_CLIENT"), option_env!("GLANCE_GOOGLE_SECRET")) {
+    (Some(client), Some(secret)) => Some((client, secret)),
+    _ => None,
+};
 const MICROSOFT_CLIENT: &str = "66ba30d4-781b-43d3-87b8-3c4bd53cf0e4";
 
 /// What Glance asks to be allowed (besides who the user is): Google, the list of the user's calendars and their events
@@ -43,10 +47,11 @@ const GOOGLE_EVENTS: &str = "https://www.googleapis.com/auth/calendar.events";
 const MICROSOFT_CALENDARS: &str = "https://graph.microsoft.com/Calendars.ReadWrite";
 
 impl Provider {
-    fn client(self) -> &'static str {
+    /// Glance's client with `self`, where this build has one.
+    fn client(self) -> Option<&'static str> {
         match self {
-            Provider::Google => GOOGLE_CLIENT,
-            Provider::Microsoft => MICROSOFT_CLIENT,
+            Provider::Google => GOOGLE.map(|(client, _)| client),
+            Provider::Microsoft => Some(MICROSOFT_CLIENT),
         }
     }
 
@@ -125,6 +130,8 @@ pub enum Why {
     Answer(u32),
     /// What the sign-in gave could not be kept on this PC.
     Unkept,
+    /// This build of Glance was made without its registration with the provider.
+    NotBuiltIn,
 }
 
 impl Why {
@@ -139,6 +146,7 @@ impl Why {
             Why::NoListener => if zh { "无法接收登录结果" } else { "Cannot receive the sign-in result" }.into(),
             Why::Answer(status) => if zh { format!("服务器返回错误 {status}") } else { format!("The server returned error {status}") },
             Why::Unkept => if zh { "无法保存登录信息" } else { "Couldn't save the sign-in" }.into(),
+            Why::NotBuiltIn => if zh { "此版本的 Glance 不支持登录该账号" } else { "This build of Glance cannot sign in to this account" }.into(),
         }
     }
 }
@@ -230,9 +238,9 @@ impl Attempt {
 }
 
 /// The address the browser is sent to, to sign in to `provider` for `attempt`, coming back to `redirect`.
-fn sign_in_address(provider: Provider, attempt: &Attempt, redirect: &str) -> String {
+fn sign_in_address(provider: Provider, client: &str, attempt: &Attempt, redirect: &str) -> String {
     let mut pairs = vec![
-        ("client_id", provider.client().to_string()),
+        ("client_id", client.to_string()),
         ("response_type", "code".into()),
         ("redirect_uri", redirect.into()),
         ("scope", provider.scope()),
@@ -385,9 +393,9 @@ struct Answer {
 
 /// What the token endpoint of `provider` answered `pairs` (the client's own besides).
 fn ask_token(provider: Provider, pairs: &[(&str, &str)]) -> Result<Answer, Why> {
-    let mut all: Vec<(&str, &str)> = vec![("client_id", provider.client())];
-    if provider == Provider::Google {
-        all.push(("client_secret", GOOGLE_SECRET));
+    let mut all: Vec<(&str, &str)> = vec![("client_id", provider.client().ok_or(Why::NotBuiltIn)?)];
+    if let (Provider::Google, Some((_, secret))) = (provider, GOOGLE) {
+        all.push(("client_secret", secret));
     }
     all.extend_from_slice(pairs);
     let body = form(&all);
@@ -409,16 +417,16 @@ fn ask_token(provider: Provider, pairs: &[(&str, &str)]) -> Result<Answer, Why> 
     }
 }
 
-/// Who the ID token `token` names, where it was given to Glance's own client of `provider`. (It came straight from the
+/// Who the ID token `token` names, where it was given to Glance's own client of `provider` (`client`). (It came straight from the
 /// provider's token endpoint over TLS, so its issuer is the provider's: OpenID Connect Core 3.1.3.7 lets TLS stand for
 /// its signature.)
-fn who_of(provider: Provider, token: &str) -> Option<Who> {
+fn who_of(provider: Provider, client: &str, token: &str) -> Option<Who> {
     let payload = token.split('.').nth(1)?;
     let claims: serde_json::Value = serde_json::from_slice(&base64url_decoded(payload)?).ok()?;
     let text = |name: &str| claims.get(name).and_then(|value| value.as_str()).map(str::to_string);
     let audience_ours = match claims.get("aud") {
-        Some(serde_json::Value::String(aud)) => aud == provider.client(),
-        Some(serde_json::Value::Array(auds)) => auds.iter().any(|aud| aud.as_str() == Some(provider.client())),
+        Some(serde_json::Value::String(aud)) => aud == client,
+        Some(serde_json::Value::Array(auds)) => auds.iter().any(|aud| aud.as_str() == Some(client)),
         _ => false,
     };
     if !audience_ours {
@@ -452,10 +460,11 @@ fn all_granted(provider: Provider, granted: Option<&str>) -> bool {
 /// `provider` signed in to in the default browser: its tokens and who signed in. Waits for the browser (`opened`
 /// told once the sign-in page is opened, with its address, to be opened again), till `cancel`.
 pub fn sign_in(provider: Provider, cancel: &AtomicBool, opened: impl FnOnce(String)) -> Result<Tokens, Why> {
+    let client = provider.client().ok_or(Why::NotBuiltIn)?;
     let listener = Listener::bind().ok_or(Why::NoListener)?;
     let attempt = Attempt::new();
     let redirect = provider.redirect(listener.port);
-    let address = sign_in_address(provider, &attempt, &redirect);
+    let address = sign_in_address(provider, client, &attempt, &redirect);
     crate::folders::open(address.clone());
     opened(address);
     let code = listener.wait(&attempt.state, cancel, crate::update::language())?;
@@ -468,7 +477,7 @@ pub fn sign_in(provider: Provider, cancel: &AtomicBool, opened: impl FnOnce(Stri
     if !all_granted(provider, answer.scope.as_deref()) {
         return Err(Why::Refused);
     }
-    let who = answer.id_token.as_deref().and_then(|token| who_of(provider, token)).ok_or(Why::Answer(200))?;
+    let who = answer.id_token.as_deref().and_then(|token| who_of(provider, client, token)).ok_or(Why::Answer(200))?;
     let refresh = answer.refresh_token.ok_or(Why::Answer(200))?;
     Ok(Tokens { access: answer.access_token.unwrap_or_default(), expires: expiry(answer.expires_in), refresh: Some(refresh), who: Some(who) })
 }
@@ -547,12 +556,12 @@ mod tests {
     #[test]
     fn the_sign_in_address_asks_what_glance_needs_with_its_proof() {
         let attempt = Attempt { verifier: "v".repeat(43), state: "st".into() };
-        let google = sign_in_address(Provider::Google, &attempt, "http://127.0.0.1:5000/");
-        assert!(google.starts_with("https://accounts.google.com/o/oauth2/v2/auth?client_id="));
+        let google = sign_in_address(Provider::Google, "test-client", &attempt, "http://127.0.0.1:5000/");
+        assert!(google.starts_with("https://accounts.google.com/o/oauth2/v2/auth?client_id=test-client&"));
         for part in ["redirect_uri=http%3A%2F%2F127.0.0.1%3A5000%2F", "code_challenge_method=S256", "state=st", "access_type=offline", "calendar.events", "calendar.calendarlist.readonly"] {
             assert!(google.contains(part), "{part}");
         }
-        let microsoft = sign_in_address(Provider::Microsoft, &attempt, &Provider::Microsoft.redirect(5000));
+        let microsoft = sign_in_address(Provider::Microsoft, MICROSOFT_CLIENT, &attempt, &Provider::Microsoft.redirect(5000));
         for part in ["client_id=66ba30d4-", "redirect_uri=http%3A%2F%2Flocalhost%3A5000&", "offline_access", "Calendars.ReadWrite"] {
             assert!(microsoft.contains(part), "{part}");
         }
@@ -566,15 +575,15 @@ mod tests {
     /// Microsoft's by its tenant and object id, the address a label beside.
     #[test]
     fn who_signed_in_is_read_from_the_id_token_given_to_glance() {
-        let google = token_of(&format!("{{\"iss\":\"https://accounts.google.com\",\"aud\":\"{GOOGLE_CLIENT}\",\"sub\":\"1077\",\"email\":\"a@gmail.com\"}}"));
-        assert_eq!(who_of(Provider::Google, &google), Some(Who { id: "google:1077".into(), email: "a@gmail.com".into() }));
+        let google = token_of(&format!("{{\"iss\":\"https://accounts.google.com\",\"aud\":\"test-client\",\"sub\":\"1077\",\"email\":\"a@gmail.com\"}}"));
+        assert_eq!(who_of(Provider::Google, "test-client", &google), Some(Who { id: "google:1077".into(), email: "a@gmail.com".into() }));
         let elsewhere = token_of("{\"iss\":\"https://accounts.google.com\",\"aud\":\"another\",\"sub\":\"1077\"}");
-        assert_eq!(who_of(Provider::Google, &elsewhere), None);
-        let forged = token_of(&format!("{{\"iss\":\"https://evil.example\",\"aud\":\"{GOOGLE_CLIENT}\",\"sub\":\"1077\"}}"));
-        assert_eq!(who_of(Provider::Google, &forged), None);
+        assert_eq!(who_of(Provider::Google, "test-client", &elsewhere), None);
+        let forged = token_of(&format!("{{\"iss\":\"https://evil.example\",\"aud\":\"test-client\",\"sub\":\"1077\"}}"));
+        assert_eq!(who_of(Provider::Google, "test-client", &forged), None);
         let microsoft = token_of(&format!("{{\"aud\":\"{MICROSOFT_CLIENT}\",\"tid\":\"9188\",\"oid\":\"00-1\",\"preferred_username\":\"a@outlook.com\"}}"));
-        assert_eq!(who_of(Provider::Microsoft, &microsoft), Some(Who { id: "microsoft:9188:00-1".into(), email: "a@outlook.com".into() }));
-        assert_eq!(who_of(Provider::Microsoft, "not a token"), None);
+        assert_eq!(who_of(Provider::Microsoft, MICROSOFT_CLIENT, &microsoft), Some(Who { id: "microsoft:9188:00-1".into(), email: "a@outlook.com".into() }));
+        assert_eq!(who_of(Provider::Microsoft, MICROSOFT_CLIENT, "not a token"), None);
     }
 
     #[test]
@@ -598,14 +607,15 @@ mod tests {
             Ok("microsoft") => Provider::Microsoft,
             _ => Provider::Google,
         };
+        let client = provider.client().expect("built with the provider's registration");
         let listener = Listener::bind().unwrap();
         let attempt = Attempt::new();
         let redirect = provider.redirect(listener.port);
-        std::fs::write(std::env::var("GLANCE_LIVE_ADDRESS_FILE").unwrap(), sign_in_address(provider, &attempt, &redirect)).unwrap();
+        std::fs::write(std::env::var("GLANCE_LIVE_ADDRESS_FILE").unwrap(), sign_in_address(provider, client, &attempt, &redirect)).unwrap();
         let code = listener.wait(&attempt.state, &AtomicBool::new(false), Lang::Zh).unwrap();
         let answer = ask_token(provider, &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &redirect), ("code_verifier", &attempt.verifier)]).unwrap();
         assert!(all_granted(provider, answer.scope.as_deref()), "scopes granted");
-        let who = who_of(provider, answer.id_token.as_deref().unwrap()).unwrap();
+        let who = who_of(provider, client, answer.id_token.as_deref().unwrap()).unwrap();
         println!("signed in: id kind {}, email given {}", who.id.split(':').next().unwrap(), !who.email.is_empty());
         let token = answer.access_token.unwrap();
         let refresh_token = answer.refresh_token.expect("a refresh token");
