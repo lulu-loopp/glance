@@ -8165,31 +8165,45 @@ pub fn paint_pc_mark(frame: &dyn Canvas, scene: &Scene, centre: Point, hits: &mu
     hits.push((plate.x, plate.y, plate.w, plate.h, Hit::PcNamed));
 }
 
-/// A PC's page, in the lane `area`: its mark, what keeps it from showing its readings (or that it is being reached),
-/// and (but while it is being reached) Retry and View this PC.
-fn paint_pc_page(frame: &dyn Canvas, scene: &Scene, area: Rect, name: &str, status: PcStatus, hits: &mut Vec<HitBox>) {
+/// A PC's page, in `area` (a lane, or a small widget's whole face): its mark, what keeps it from showing its readings (or
+/// that it is being reached), and (but while it is being reached) Retry and View this PC. One over another where `area` is
+/// tall enough, else in a row across its middle (a strip, a rail: they keep their size while it shows, owner 2026-12-04),
+/// what it says shortened to leave its buttons their room.
+pub fn paint_pc_page(frame: &dyn Canvas, scene: &Scene, area: Rect, name: &str, status: PcStatus, hits: &mut Vec<HitBox>) {
     let (theme, lang) = (scene.theme, scene.lang);
     let Some(said) = pc_said(status, name, lang).filter(|_| status.page()) else { return };
     let answers = status != PcStatus::Connecting;
     let (mark, gap) = (32.0, 14.0);
     let line = theme.body.size * 1.5;
     let whole = mark + gap + line + if answers { gap + 4.0 + PC_BUTTON } else { 0.0 };
-    let (inner_x, inner_w) = (area.x + theme.pad_x, area.w - 2.0 * theme.pad_x);
+    let (inner_x, inner_w) = (area.x + theme.pad_x.min(area.w / 8.0), area.w - 2.0 * theme.pad_x.min(area.w / 8.0));
     let centre = inner_x + inner_w / 2.0;
-    let mut y = area.y + (area.h - whole) / 2.0;
-    frame.icon(Icon::Monitor, Point { x: centre, y: y + mark / 2.0 }, mark, theme.text3);
-    y += mark + gap;
-    let said = fitted(frame, &said, theme.body, inner_w);
-    let said_w = frame.measure(&said, theme.body);
-    frame.text(&said, theme.body, theme.text, centre - said_w / 2.0, frame.line_in(theme.body, y, line), said_w + 1.0, Align::Start);
-    y += line + gap + 4.0;
-    if !answers {
-        return;
-    }
     let font = theme.small;
     let buttons = [(Hit::PcRetry, lang.pick("重试", "Retry")), (Hit::PcHome, lang.pick("查看本机", "View this PC"))];
     let widths = buttons.map(|(_, said)| frame.measure(said, font) + PC_BUTTON_PAD);
-    let mut x = centre - (widths[0] + widths[1] + 8.0) / 2.0;
+    let (mut x, y) = if whole <= area.h {
+        let mut y = area.y + (area.h - whole) / 2.0;
+        frame.icon(Icon::Monitor, Point { x: centre, y: y + mark / 2.0 }, mark, theme.text3);
+        y += mark + gap;
+        let said = fitted(frame, &said, theme.body, inner_w);
+        let said_w = frame.measure(&said, theme.body);
+        frame.text(&said, theme.body, theme.text, centre - said_w / 2.0, frame.line_in(theme.body, y, line), said_w + 1.0, Align::Start);
+        (centre - (widths[0] + widths[1] + 8.0) / 2.0, y + line + gap + 4.0)
+    } else {
+        // (In a row: its monitor as a name's, what it says, its buttons.)
+        let (icon, between) = (NAME_ICON + 2.0, 10.0);
+        let buttons_w = if answers { between + widths[0] + 8.0 + widths[1] } else { 0.0 };
+        let said = fitted(frame, &said, theme.body, (inner_w - icon - NAME_GAP - buttons_w).max(0.0));
+        let said_w = frame.measure(&said, theme.body);
+        let row = icon + NAME_GAP + said_w + buttons_w;
+        let (left, middle) = (centre - row / 2.0, area.y + area.h / 2.0);
+        frame.icon(Icon::Monitor, Point { x: left + icon / 2.0, y: middle }, icon, theme.text3);
+        frame.text(&said, theme.body, theme.text, left + icon + NAME_GAP, frame.line_in(theme.body, middle - line / 2.0, line), said_w + 1.0, Align::Start);
+        (left + icon + NAME_GAP + said_w + between, middle - PC_BUTTON / 2.0)
+    };
+    if !answers {
+        return;
+    }
     let accent = super::theme::accent(theme.dark);
     let round = theme.control_radius.max(6.0);
     for ((hit, said), wide) in buttons.into_iter().zip(widths) {
@@ -14329,6 +14343,40 @@ seven".into()));
         assert_eq!(pc_said(PcStatus::Lost, "LAB", Lang::Zh).as_deref(), Some("与 LAB 的连接已断开，正在重试"));
         assert_eq!(pc_said(PcStatus::Refused, "LAB", Lang::Zh).as_deref(), Some("LAB 不允许本机查看"));
         assert_eq!(pc_said(PcStatus::Current, "LAB", Lang::Zh), None);
+    }
+
+    /// A PC's page on a strip's face (it keeps its size while the page shows, owner 2026-12-04): in a row across its
+    /// middle, its buttons within it; in a lane tall enough, one over another as before.
+    #[test]
+    fn a_pcs_page_goes_in_a_row_on_a_strip() {
+        let _pretending = crate::pretending();
+        let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["cpu".to_string()]));
+        let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
+        let seen = Seen::of(history);
+        let theme = Theme::new(Skin::Fluent, false);
+        let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
+        let pcs = Pcs { dots: vec![dot("HERE"), dot("LAPTOP-1239S57R")], shown: 1, status: PcStatus::Unreached, tall: 0, wide: 0, lit: 1.0, playing: None };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: false, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(&pcs) };
+        let buttons = |area: Rect| {
+            let mut hits = Vec::new();
+            paint_pc_page(&Nothing, &scene, area, "LAPTOP-1239S57R", PcStatus::Unreached, &mut hits);
+            hits.iter().filter(|hit| matches!(hit.4, Hit::PcRetry | Hit::PcHome)).map(|&(x, y, w, h, _)| Rect { x, y, w, h }).collect::<Vec<_>>()
+        };
+        let strip = Rect { x: 0.0, y: 0.0, w: 900.0, h: 44.0 };
+        let row = buttons(strip);
+        assert_eq!(row.len(), 2);
+        assert!(row.iter().all(|b| b.x >= 0.0 && b.x + b.w <= strip.w && b.y >= 0.0 && b.y + b.h <= strip.h && (b.y + b.h / 2.0 - 22.0).abs() < 0.5), "{row:?}");
+        let lane = Rect { x: 0.0, y: 0.0, w: 300.0, h: 200.0 };
+        let stacked = buttons(lane);
+        assert!(stacked.iter().all(|b| b.y > 100.0 && b.y + b.h <= lane.h), "{stacked:?}");
+        // (A strip shows it in place of its readings, though dressed with no room to name the PC, as a page leaves
+        // none: it drew this PC's readings there.)
+        assert_eq!(theme.named, 0.0);
+        let said = Said::default();
+        let hits = crate::ui::forms::paint(&said, &scene, crate::ui::forms::Small::Strip { rich: true }, (900.0, 44.0));
+        assert!(hits.iter().any(|hit| hit.4 == Hit::PcRetry), "{hits:?}");
+        let words = said.0.into_inner();
+        assert!(words.iter().any(|word| word.contains("无法连接")) && !words.iter().any(|word| word.contains('%')), "{words:?}");
     }
 
     /// A widget of all the readings' lanes, with the panel's bar under them, names the PCs it may show in that bar as the

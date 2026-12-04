@@ -158,7 +158,7 @@ impl Plate {
         let Some(mut surface) = self.surface.take() else { return false };
         let mut words = std::mem::take(&mut self.words);
         self.drawn += 1;
-        let drawn = surface.draw(&self.gfx.clone(), size, scale, look, self.room, plate, menu::sheet_radius(look, true, plate.1), &mut words, self.drawn, |_, _| {}, |frame, frosted| paint(frame, frosted));
+        let drawn = surface.draw(&self.gfx.clone(), size, scale, look, self.room, plate, menu::sheet_radius(look, true, plate.1), &mut words, self.drawn, crate::ui::appear::Appear::IN, |_, _| {}, |frame, frosted| paint(frame, frosted));
         (self.surface, self.words) = (Some(surface), words);
         if let Err(error) = &drawn {
             gfx::failed("calendar card", &self.gfx, Some(error));
@@ -861,7 +861,7 @@ impl Card {
         let Some(mut surface) = self.plate.surface.take() else { return false };
         let mut words = std::mem::take(&mut self.plate.words);
         self.plate.drawn += 1;
-        let drawn = surface.draw(&self.plate.gfx.clone(), size, self.scale, self.look, self.plate.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.plate.drawn, |_, _| {}, |frame, frosted| {
+        let drawn = surface.draw(&self.plate.gfx.clone(), size, self.scale, self.look, self.plate.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.plate.drawn, crate::ui::appear::Appear::IN, |_, _| {}, |frame, frosted| {
             self.paint(frame, shown, &placed, frosted, now, &mut hits)
         });
         (self.plate.surface, self.plate.words) = (Some(surface), words);

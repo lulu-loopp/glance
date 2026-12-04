@@ -195,48 +195,14 @@ pub fn is_up() -> bool {
     UP.load(Ordering::Acquire)
 }
 
-/// The page coming in from what it opened from (as the sound's plate in its mock-up): clear at first and seen whole
-/// within `FADE`, moved `NEAR` DIPs toward what it opened from and a little smaller (`FROM` as large), about its corner
-/// nearest that, eased into place within `SETTLE`.
-#[derive(Clone, Copy, PartialEq, Debug)]
-struct Appear {
-    opacity: f32,
-    /// How far toward what it opened from (DIPs, across and down), and how large about which point of its page.
-    by: (f32, f32),
-    size: f32,
-    about: (f32, f32),
-}
+use super::appear::{Appear, Toward, SETTLE};
 
-const FADE: std::time::Duration = std::time::Duration::from_millis(160);
-const SETTLE: std::time::Duration = std::time::Duration::from_millis(220);
-const NEAR: f32 = 8.0;
-const FROM: f32 = 0.985;
-
-impl Appear {
-    /// `since` it was shown (none: shown in place at once), what it opened from `toward` (the way from its page), its
-    /// page `area` large (DIPs).
-    fn at(since: Option<std::time::Duration>, toward: Side, area: (f32, f32)) -> Appear {
-        let Some(since) = since else { return Appear { opacity: 1.0, by: (0.0, 0.0), size: 1.0, about: (0.0, 0.0) } };
-        let opacity = (since.as_secs_f32() / FADE.as_secs_f32()).min(1.0);
-        let left = 1.0 - super::morph::ease(since.as_secs_f32() / SETTLE.as_secs_f32());
-        let (way, about) = match toward {
-            Side::Left => ((-1.0, 0.0), (0.0, 0.0)),
-            Side::Right => ((1.0, 0.0), (area.0, 0.0)),
-            Side::Below => ((0.0, -1.0), (0.0, 0.0)),
-        };
-        Appear { opacity, by: (way.0 * NEAR * left, way.1 * NEAR * left), size: 1.0 - (1.0 - FROM) * left, about }
-    }
-
-    /// Whether it is in place, seen whole.
-    fn done(&self) -> bool {
-        self.opacity >= 1.0 && self.by == (0.0, 0.0) && self.size >= 1.0
-    }
-
-    /// How its page is placed (DIPs, from the page's corner): made as large as it is about its point, then moved.
-    fn matrix(&self) -> windows_numerics::Matrix3x2 {
-        use windows_numerics::Matrix3x2;
-        let (x, y) = self.about;
-        Matrix3x2::translation(-x, -y) * Matrix3x2 { M11: self.size, M12: 0.0, M21: 0.0, M22: self.size, M31: 0.0, M32: 0.0 } * Matrix3x2::translation(x + self.by.0, y + self.by.1)
+/// Where what the page opened from is, from it (see `appear`): the panel beside it, or above it.
+fn toward_of(side: Side) -> Toward {
+    match side {
+        Side::Left => Toward::Left,
+        Side::Right => Toward::Right,
+        Side::Below => Toward::Up,
     }
 }
 
@@ -262,15 +228,7 @@ static SOUND_AT: Mutex<Option<(RECT, RECT)>> = Mutex::new(None);
 /// the page under the top edge's panel, as wide).
 pub fn sound_holds(at: POINT) -> bool {
     let Some((page, about)) = *SOUND_AT.lock().unwrap() else { return false };
-    let within = |area: RECT| at.x >= area.left && at.x < area.right && at.y >= area.top && at.y < area.bottom;
-    let way = if page.left >= about.right || page.right <= about.left {
-        let slack = (about.bottom - about.top) / 2;
-        RECT { left: page.left.min(about.left), right: page.right.max(about.right), top: about.top - slack, bottom: about.bottom + slack }
-    } else {
-        let slack = (about.right - about.left) / 4;
-        RECT { left: about.left - slack, right: about.right + slack, top: page.top.min(about.top), bottom: page.bottom.max(about.bottom) }
-    };
-    within(page) || within(about) || within(way)
+    super::outputs::on_way(at, page, about)
 }
 
 /// Whether the sound's page is up, opened from `window`.
@@ -1267,6 +1225,17 @@ impl Beside {
     }
 
     /// Where its page is on the screen (physical px): its window less its shadow's room.
+    /// How far along its edge facing what it opened from the middle of that is (DIPs, see `appear::Appear::at`).
+    fn along(&self) -> f32 {
+        let Some(opening) = &self.opening else { return 0.0 };
+        let page = self.page_on_screen();
+        let along = match self.toward() {
+            Side::Left | Side::Right => (opening.by.top + opening.by.bottom) / 2 - page.top,
+            Side::Below => (opening.by.left + opening.by.right) / 2 - page.left,
+        };
+        along as f32 / self.scale
+    }
+
     fn page_on_screen(&self) -> RECT {
         let mut place = RECT::default();
         let _ = unsafe { GetWindowRect(self.hwnd, &mut place) };
@@ -1729,7 +1698,7 @@ impl Beside {
             None if self.shown => self.came.map(|came| came.elapsed()),
             None => Some(std::time::Duration::ZERO),
         };
-        let appear = Appear::at(since, self.toward(), area);
+        let appear = Appear::at(since, toward_of(self.toward()), area, self.along());
         unsafe {
             if appear.done() {
                 let _ = KillTimer(Some(self.hwnd), APPEARING);
@@ -2499,27 +2468,6 @@ mod tests {
         let hits = vec![(0.0, 10.0, 100.0, 30.0, 'a'), (0.0, 90.0, 100.0, 30.0, 'b'), (0.0, 190.0, 100.0, 30.0, 'c'), (0.0, 290.0, 100.0, 30.0, 'd')];
         assert_eq!(super::scrolled(hits.clone(), 0.0, 1000.0), hits);
         assert_eq!(super::scrolled(hits, 100.0, 200.0), vec![(0.0, 0.0, 100.0, 20.0, 'b'), (0.0, 90.0, 100.0, 30.0, 'c'), (0.0, 190.0, 100.0, 10.0, 'd')]);
-    }
-
-    /// A page comes in from what it opened from: clear, nearer it and a little smaller as it is shown, about its corner
-    /// nearest it; seen whole a while before it settles, then in place. Shown with motion turned off, in place at once.
-    #[test]
-    fn a_page_comes_in_from_what_it_opened_from() {
-        use super::{Appear, Side, FROM, NEAR, SETTLE};
-        use std::time::Duration;
-        let area = (356.0, 400.0);
-        let start = Appear::at(Some(Duration::ZERO), Side::Right, area);
-        assert_eq!((start.opacity, start.by, start.size, start.about), (0.0, (NEAR, 0.0), FROM, (area.0, 0.0)), "the panel on its right");
-        assert_eq!(Appear::at(Some(Duration::ZERO), Side::Left, area).by, (-NEAR, 0.0));
-        assert_eq!(Appear::at(Some(Duration::ZERO), Side::Below, area).by, (0.0, -NEAR));
-        let seen = Appear::at(Some(Duration::from_millis(170)), Side::Right, area);
-        assert!(seen.opacity == 1.0 && seen.by.0 > 0.0 && seen.by.0 < 1.0 && !seen.done(), "{seen:?}");
-        assert!(Appear::at(Some(SETTLE), Side::Right, area).done());
-        assert!(Appear::at(None, Side::Right, area).done());
-        // (Its corner nearest the panel stays where it comes to be, as it grows: only moved.)
-        let m = start.matrix();
-        let corner = (area.0 * m.M11 + m.M31, 0.0 * m.M22 + m.M32);
-        assert!((corner.0 - (area.0 + NEAR)).abs() < 1e-3 && corner.1.abs() < 1e-3, "{corner:?}");
     }
 
     /// The screens changed, the scene kept from page to page on a device no screen would be drawn for any longer (a

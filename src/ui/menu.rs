@@ -115,16 +115,23 @@ impl Drawn {
     /// words kept in `layer` while `key` is what they show and ringed by the glass's faint halo, read over it as
     /// clearly as the lanes' are.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, gfx: &Rc<gfx::Gfx>, size: (u32, u32), px: f32, look: Look, room: f32, (width, height): (f32, f32), radius: f32, layer: &mut gfx::Layer, key: u64, on: impl FnOnce(&gfx::Frame, bool), words: impl FnOnce(&gfx::Frame, bool)) -> windows::core::Result<()> {
+    /// Coming in (see `appear`), as far in as `appear` says: its sheet, its glass under it and what is on it together.
+    pub fn draw(&mut self, gfx: &Rc<gfx::Gfx>, size: (u32, u32), px: f32, look: Look, room: f32, (width, height): (f32, f32), radius: f32, layer: &mut gfx::Layer, key: u64, appear: super::appear::Appear, on: impl FnOnce(&gfx::Frame, bool), words: impl FnOnce(&gfx::Frame, bool)) -> windows::core::Result<()> {
+        use windows_numerics::Matrix3x2;
         match self {
-            Drawn::Plain(surface) => surface.draw(gfx, size, px, |frame| plain(frame, look, room, (width, height), radius, |frame| {
-                on(frame, false);
-                words(frame, false);
-            })),
+            Drawn::Plain(surface) => surface.draw(gfx, size, px, |frame| {
+                let _placed = frame.moved(Matrix3x2::translation(-room, -room) * appear.matrix() * Matrix3x2::translation(room, room));
+                frame.faded(appear.opacity, || {
+                    plain(frame, look, room, (width, height), radius, |frame| {
+                        on(frame, false);
+                        words(frame, false);
+                    })
+                })
+            }),
             Drawn::Frosted(frosted) => {
-                let pane = (room * px, room * px, width * px, height * px, radius * px);
+                let pane = super::glass::Pane::placed(appear.matrix() * Matrix3x2::translation(room, room), (0.0, 0.0, width, height), radius, px, appear.opacity);
                 let halo = (look.skin == Some(super::theme::Skin::Glass)).then(|| super::theme::Theme::new(super::theme::Skin::Glass, look.dark).legibility);
-                frosted.draw(gfx, size, px, pane, |frame| frame.within(windows_numerics::Matrix3x2::translation(room, room), |frame| {
+                frosted.draw_pane(gfx, size, px, pane, |frame| frame.within(appear.matrix() * Matrix3x2::translation(room, room), |frame| frame.faded(appear.opacity, || {
                     if let Err(error) = rounded_sheet(frame, look, (0.0, 0.0, width, height), true, radius) {
                         gfx::failed("menu", gfx, Some(&error));
                     }
@@ -136,7 +143,7 @@ impl Drawn {
                     if let Err(error) = laid {
                         gfx::failed("menu", gfx, Some(&error));
                     }
-                }))
+                })))
             }
         }
     }
@@ -285,6 +292,36 @@ pub const SHADOW: f32 = 2.0 * SHADOW_BLUR + SHADOW_DROP;
 /// Counts menus shown and gone: a capture of the desktop taken while one
 /// was up may hold it (see `Panel::collect_behind`).
 pub static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// Menus of this thread left, going back as they came (see `Menu::close`).
+    static GOING: std::cell::RefCell<Vec<Menu>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The menus of this thread left and going back as they came, a frame on: each gone once it has gone back as far as it
+/// came. When to be asked again, while any is going.
+pub fn going_on() -> Option<std::time::Duration> {
+    let going = GOING.with(|going| std::mem::take(&mut *going.borrow_mut()));
+    let mut left = Vec::new();
+    for mut menu in going {
+        if menu.going.is_some_and(|since| since.elapsed() >= super::appear::SETTLE) {
+            menu.gone();
+        } else {
+            menu.draw();
+            left.push(menu);
+        }
+    }
+    let any = !left.is_empty();
+    GOING.with(|going| going.borrow_mut().extend(left));
+    any.then_some(std::time::Duration::from_millis(8))
+}
+
+/// The window of the menu going last, while one is: what it was opened over keeps under it till it is gone (see
+/// `panel`). (Raised over it again each frame, the panel came over it and went under it by turns: the list flickered as
+/// it went, owner 2026-12-04.)
+pub fn going_window() -> Option<HWND> {
+    GOING.with(|going| going.borrow().last().map(|menu| menu.window.hwnd))
+}
 const FONT: Font = Font::new(Family::Segoe, 14.0, 400.0);
 
 impl Look {
@@ -335,6 +372,21 @@ pub struct Menu {
     before: HWND,
     /// Opened with the panel up (see `over_the_panel`).
     with_the_panel: bool,
+    /// Opened by the pointer resting on what it lists from (see `open_picker_looked`): not in front, without the
+    /// keyboard, gone as the pointer leaves it, not as something else comes to the front.
+    looked: bool,
+    /// Coming in from its button, since when, from where and how far along its edge by that (see `appear`): opened by
+    /// the pointer resting there, as the sound's page comes in. Done, none.
+    coming: Option<(std::time::Instant, super::appear::Toward, f32)>,
+    /// Where it came in from (as `coming` has it), kept once it is in: it goes back that way as it is left, as the
+    /// sound's page does (see `going`). None: shown in place at once.
+    came_from: Option<(super::appear::Toward, f32)>,
+    /// Left, going back as it came, since when (see `going_on`).
+    going: Option<std::time::Instant>,
+    /// Opened by the pointer resting on it (see `looked`): the button it opened from, on the screen, and since when the
+    /// pointer is off both (see `pointer_left`).
+    looked_from: Option<RECT>,
+    away_since: Option<std::time::Instant>,
     /// Its choices as drawn on glass, ringed by the glass's halo as the lanes' words are (see `draw`).
     choices: gfx::Layer,
     /// The choices one of its own opens, up beside it (which, and that menu), and whether the keys go to them (moved
@@ -369,14 +421,40 @@ impl Menu {
     /// the middle. (Ticked at the right of a menu as wide as its words, a list looked unlike the disk view's and
     /// Windows'. Shown all, as tall as its screen, a long one reached far past its button.)
     pub fn open_picker(items: Vec<Item<'static>>, look: Look, button: RECT, words_at: Option<i32>, with_the_panel: bool) -> Option<Menu> {
+        Menu::picker(items, look, button, words_at, with_the_panel, false)
+    }
+
+    /// As `open_picker`, opened by the pointer resting on `button` (what only shows more opens so): not brought to the
+    /// front, which Windows lets only what was pressed take, and so without the keyboard. Its choices are still made by
+    /// a press; it goes as the pointer leaves it and its button (as its opener follows), not as something else comes to
+    /// the front, and gives no front back.
+    pub fn open_picker_looked(items: Vec<Item<'static>>, look: Look, button: RECT, with_the_panel: bool) -> Option<Menu> {
+        Menu::picker(items, look, button, None, with_the_panel, true)
+    }
+
+    fn picker(items: Vec<Item<'static>>, look: Look, button: RECT, words_at: Option<i32>, with_the_panel: bool, looked: bool) -> Option<Menu> {
         let most = (items.len() > LIST_ROWS).then_some(LIST_ROWS);
-        let menu = Menu::made(items, look, POINT { x: button.left, y: button.bottom }, Window::activating(), with_the_panel, most, Some((button, words_at)), |sheet, (_, h), margin, scale, work| {
+        let window = if looked { Window::new() } else { Window::activating() };
+        let mut menu = Menu::made(items, look, POINT { x: button.left, y: button.bottom }, window, with_the_panel, most, Some((button, words_at)), |sheet, (_, h), margin, scale, work| {
             let gap = (PICKER_GAP * scale).round() as i32;
             let (left, top) = sheet.placed(&button, words_at, margin, scale, gap);
             // (Under it, turned above it where it would leave its screen.)
             let top = if words_at.is_none() && top + h - 2 * margin > work.bottom { button.top - gap - h + margin } else { top };
             (left, top)
         })?;
+        if looked {
+            menu.looked = true;
+            menu.looked_from = Some(button);
+            // (Under its button, it comes down from it; over it, up; from the button's middle.)
+            if !crate::panel::reduced_motion() {
+                let toward = if menu.rect.top + (menu.room * menu.scale) as i32 >= button.bottom { super::appear::Toward::Up } else { super::appear::Toward::Down };
+                let along = ((button.left + button.right) / 2 - menu.rect.left) as f32 / menu.scale - menu.room;
+                menu.coming = Some((std::time::Instant::now(), toward, along));
+                menu.came_from = Some((toward, along));
+                menu.draw();
+            }
+            return Some(menu);
+        }
         Menu::brought_forward(menu)
     }
 
@@ -418,6 +496,10 @@ impl Menu {
     /// `at` is on (its top left corner, kept on that screen), and shown, not yet in front. None where it could not be.
     #[allow(clippy::too_many_arguments)]
     fn made(items: Vec<Item<'static>>, look: Look, at: POINT, window: windows::core::Result<Window>, with_the_panel: bool, most: Option<usize>, picker: Option<(RECT, Option<i32>)>, place: impl FnOnce(&Sheet, (i32, i32), i32, f32, RECT) -> (i32, i32)) -> Option<Menu> {
+        // (One left and going, gone at once: another comes.)
+        for gone in GOING.with(|going| std::mem::take(&mut *going.borrow_mut())) {
+            gone.gone();
+        }
         let contact = crate::mouse::monitor_at(at)?;
         // (On the device for its screen: see `gfx::on_screen`.)
         let gfx = gfx::for_area(contact.monitor).ok()?;
@@ -454,7 +536,7 @@ impl Menu {
         let left = left.clamp(work.left - margin, (work.right - w + margin).max(work.left - margin));
         let top = top.clamp(work.top - margin, (work.bottom - h + margin).max(work.top - margin));
         let rect = RECT { left, top, right: left + w, bottom: top + h };
-        let mut menu = Menu { gfx, window, surface, items, sheet, look, scale, room, size: (w, h), rect, lit: None, before: HWND::default(), with_the_panel, choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, _showing: showing };
+        let mut menu = Menu { gfx, window, surface, items, sheet, look, scale, room, size: (w, h), rect, lit: None, before: HWND::default(), with_the_panel, looked: false, coming: None, came_from: None, going: None, looked_from: None, away_since: None, choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, _showing: showing };
         if !menu.draw() {
             menu.window.destroy();
             return None;
@@ -682,6 +764,44 @@ impl Menu {
         self.with_the_panel
     }
 
+    /// Drawn as far in as it has come (see `coming`): when it is to be drawn again, none once it is in.
+    pub fn come_in(&mut self) -> Option<std::time::Duration> {
+        let (came, _, _) = self.coming?;
+        if came.elapsed() >= super::appear::SETTLE {
+            self.coming = None;
+        }
+        self.draw();
+        self.coming.map(|_| std::time::Duration::from_millis(8))
+    }
+
+    /// Opened by the pointer resting on its button (see `open_picker_looked`): whether the pointer has left its sheet,
+    /// its button and the way between (see `outputs::on_way`) for `outputs::LEAVE`, and it is to go (none: not opened so).
+    /// Followed here, as the input loop goes round, not by what it opened from: a panel gone meanwhile left it up, and
+    /// its window's room for its shadow held it where nothing of it shows.
+    pub fn pointer_left(&mut self) -> Option<bool> {
+        let button = self.looked_from?;
+        let mut at = POINT::default();
+        unsafe { GetCursorPos(&mut at) }.ok()?;
+        if super::outputs::on_way(at, self.sheet_on_screen(), button) {
+            self.away_since = None;
+            return Some(false);
+        }
+        let since = *self.away_since.get_or_insert_with(std::time::Instant::now);
+        Some(since.elapsed() >= super::outputs::LEAVE)
+    }
+
+    /// Where its sheet is on the screen (its window less the room round it for its shadow, where nothing of it shows).
+    pub fn sheet_on_screen(&self) -> RECT {
+        // (Every pixel it is drawn on, part of one too: as `row_at` finds it, at any scale.)
+        let px = |dips: f32, up: bool| if up { (dips * self.scale).ceil() as i32 } else { (dips * self.scale).floor() as i32 };
+        RECT {
+            left: self.rect.left + px(self.room, false),
+            top: self.rect.top + px(self.room, false),
+            right: self.rect.left + px(self.room + self.sheet.width, true),
+            bottom: self.rect.top + px(self.room + self.sheet.shown, true),
+        }
+    }
+
     /// Its window.
     pub fn hwnd(&self) -> HWND {
         self.window.hwnd
@@ -694,29 +814,44 @@ impl Menu {
 
     /// Whether it has been left by something else coming to the front.
     pub fn left(&self) -> bool {
-        (unsafe { GetForegroundWindow() }) != self.window.hwnd
+        !self.looked && (unsafe { GetForegroundWindow() }) != self.window.hwnd
     }
 
-    /// Gone: the front given back where it was, unless something else has taken it.
+    /// Gone: the front given back where it was, unless something else has taken it. One that came in from its button
+    /// goes back the same way first, as the sound's page does (see `going_on`).
     pub fn close(mut self) {
         if let Some((_, sub)) = self.sub.take() {
             sub.close();
         }
-        let held = !self.left();
+        let held = !self.looked && !self.left();
         super::window::let_go_of_capture(self.window.hwnd);
-        self.window.destroy();
-        crate::widget::own_window_changed(self.rect);
-        SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.came_from.is_some() && !crate::panel::reduced_motion() {
+            self.coming = None;
+            self.going = Some(std::time::Instant::now());
+            self.draw();
+            GOING.with(|going| going.borrow_mut().push(self));
+            return;
+        }
+        let before = self.before;
+        self.gone();
         // (A game that went down, a fullscreen one stepping out as the menu came, is restored as a click on its
         // taskbar button would.)
-        if held && !self.before.is_invalid() {
+        if held && !before.is_invalid() {
             unsafe {
-                let _ = SetForegroundWindow(self.before);
-                if IsIconic(self.before).as_bool() {
-                    let _ = PostMessageW(Some(self.before), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                let _ = SetForegroundWindow(before);
+                if IsIconic(before).as_bool() {
+                    let _ = PostMessageW(Some(before), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
                 }
             }
         }
+    }
+
+    /// Its window gone.
+    fn gone(self) {
+        let rect = self.rect;
+        self.window.destroy();
+        crate::widget::own_window_changed(rect);
+        SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The choice `row` lit (left, where it could not be drawn so). One dimmed is not lit.
@@ -765,7 +900,12 @@ impl Menu {
         let (sheet, items, look, lit) = (&self.sheet, &self.items, self.look, self.lit);
         let size = (self.size.0 as u32, self.size.1 as u32);
         // (Its choices' words are as they were whichever is lit.)
-        let drawn = self.surface.draw(&self.gfx, size, self.scale, look, self.room, (sheet.width, sheet.shown), sheet_radius(look, true, sheet.shown), &mut self.choices, sheet.scroll.to_bits() as u64, |frame, frosted| sheet.paint_rows(frame, items, look, lit, frosted), |frame, frosted| sheet.paint_choices(frame, items, look, frosted));
+        let appear = match (self.going, self.came_from, self.coming) {
+            (Some(going), Some((toward, along)), _) => super::appear::Appear::at(Some(super::appear::SETTLE.saturating_sub(going.elapsed())), toward, (sheet.width, sheet.shown), along),
+            (_, _, Some((came, toward, along))) => super::appear::Appear::at(Some(came.elapsed()), toward, (sheet.width, sheet.shown), along),
+            _ => super::appear::Appear::IN,
+        };
+        let drawn = self.surface.draw(&self.gfx, size, self.scale, look, self.room, (sheet.width, sheet.shown), sheet_radius(look, true, sheet.shown), &mut self.choices, sheet.scroll.to_bits() as u64, appear, |frame, frosted| sheet.paint_rows(frame, items, look, lit, frosted), |frame, frosted| sheet.paint_choices(frame, items, look, frosted));
         if let Err(error) = &drawn {
             gfx::failed("menu", &self.gfx, Some(error));
         }
@@ -1393,7 +1533,7 @@ mod tests {
         let size = ((sheet.width + 2.0 * room) as i32, (sheet.shown + 2.0 * room) as i32);
         let rect = RECT { left, top: 0, right: left + size.0, bottom: size.1 };
         let showing = super::super::life::Showing::of(&gfx);
-        Menu { gfx, window, surface, items, sheet, look, scale: 1.0, room, size, rect, lit: None, before: HWND::default(), with_the_panel: false, choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, _showing: showing }
+        Menu { gfx, window, surface, items, sheet, look, scale: 1.0, room, size, rect, lit: None, before: HWND::default(), with_the_panel: false, looked: false, coming: None, came_from: None, going: None, looked_from: None, away_since: None, choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, _showing: showing }
     }
 
     /// The choices one opens, more than fit, are turned through as a menu's own are: by the wheel over them (the menu's

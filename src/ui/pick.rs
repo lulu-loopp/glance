@@ -1326,7 +1326,7 @@ impl Picker {
         let mut words = std::mem::take(&mut self.words);
         self.drawn += 1;
         let mut hits = Vec::new();
-        let drawn = surface.draw(&self.gfx.clone(), size, self.scale, self.look, self.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.drawn, |_, _| {}, |frame, frosted| self.paint(frame, frosted, grid, now, &mut hits));
+        let drawn = surface.draw(&self.gfx.clone(), size, self.scale, self.look, self.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.drawn, super::appear::Appear::IN, |_, _| {}, |frame, frosted| self.paint(frame, frosted, grid, now, &mut hits));
         (self.surface, self.words) = (Some(surface), words);
         *self.hits.borrow_mut() = hits;
         if let Err(error) = &drawn {

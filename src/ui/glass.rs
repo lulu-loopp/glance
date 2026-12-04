@@ -183,7 +183,11 @@ impl Frosted {
     /// window `size` physical pixels large, with the glass at `pane` (left,
     /// top, width, height and corner radius, physical pixels).
     pub fn draw(&mut self, gfx: &Rc<Gfx>, size: (u32, u32), scale: f32, (left, top, width, height, radius): (f32, f32, f32, f32, f32), paint: impl FnOnce(&Frame)) -> Result<()> {
-        let pane = Pane { size: (width, height), radius, at: Matrix3x2::translation(left, top), seen: 1.0 };
+        self.draw_pane(gfx, size, scale, Pane { size: (width, height), radius, at: Matrix3x2::translation(left, top), seen: 1.0 }, paint)
+    }
+
+    /// As `draw`, the glass `pane` as it is given (placed and seen as far as it says: coming in, see `appear`).
+    pub fn draw_pane(&mut self, gfx: &Rc<Gfx>, size: (u32, u32), scale: f32, pane: Pane, paint: impl FnOnce(&Frame)) -> Result<()> {
         let mut paint = Some(paint);
         self.draw_sheets(gfx, size, scale, &[Sheet { pane: Some(pane), reach: (0, 0, size.0, size.1) }], |_, frame| {
             if let Some(paint) = paint.take() {

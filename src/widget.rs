@@ -881,6 +881,12 @@ struct Widget {
     /// The pointer on the button by this PC's time, resting there and leaving: the hidden icons opened and closed so
     /// (see `hidden_icons`).
     tray_rest: crate::ui::outputs::Rest,
+    /// The pointer on the name of the PC shown, resting there and leaving: the list of the PCs opened and closed so
+    /// (asked of the input loop, which holds the menu: `pcs_hover`). Where that list is up from it, on the screen
+    /// (`pcs_up`, told by the loop: see `Widgets::set_pcs_up`).
+    pcs_rest: crate::ui::outputs::Rest,
+    pcs_up: Option<RECT>,
+    pcs_hover: Option<bool>,
     /// Its sliders' knobs' dots, easing (see `thumb::Dots`).
     thumbs: crate::ui::thumb::Dots<view::Hit>,
     /// Letting clicks through: since when the pointer has been over it, and
@@ -2750,13 +2756,31 @@ impl Widgets {
     /// The list of the PCs a widget may show, asked for by a press on the name of the one it shows or on its pill's
     /// (see `Released::Pcs`), opened under where that is (`over_the_panel`: as `Menu::open` says): the widget, and the
     /// PC each row shows (none: this PC).
-    pub fn take_pcs_menu(&mut self, lang: Lang, over_the_panel: bool) -> Option<(crate::ui::menu::Menu, HWND, Vec<Option<String>>)> {
+    pub fn take_pcs_menu(&mut self, lang: Lang, over_the_panel: bool, looked: bool) -> Option<(crate::ui::menu::Menu, HWND, Vec<Option<String>>)> {
         let (hwnd, under) = self.pcs_asked.take()?;
         let widget = self.list.iter().find(|w| w.window.hwnd == hwnd)?;
         let (mut rows, choices) = pc_rows(lang, widget.there.as_ref().map(|there| there.pc.as_str()), &crate::pcs::listed());
         rows.push(crate::panel::manage_devices(lang));
-        let open = crate::ui::menu::Menu::open_picker(rows, widget.menu_look(), under, None, over_the_panel)?;
+        let open = if looked { crate::ui::menu::Menu::open_picker_looked(rows, widget.menu_look(), under, over_the_panel)? } else { crate::ui::menu::Menu::open_picker(rows, widget.menu_look(), under, None, over_the_panel)? };
         Some((open, hwnd, choices))
+    }
+
+    /// The list of the PCs asked for by the pointer resting on the name of the one a widget shows (`true`, then asked as
+    /// a press asks: see `take_pcs_menu`), or to go as it left (`false`): the widget, and which.
+    pub fn take_pcs_hover(&mut self) -> Option<(HWND, bool)> {
+        let widget = self.list.iter_mut().find(|w| w.pcs_hover.is_some())?;
+        let (hwnd, open) = (widget.window.hwnd, widget.pcs_hover.take()?);
+        if open {
+            self.pcs_asked = self.list.iter().find(|w| w.window.hwnd == hwnd).and_then(|w| w.box_on_screen(view::Hit::PcName)).map(|under| (hwnd, under));
+        }
+        Some((hwnd, open))
+    }
+
+    /// Where the list of the PCs a widget may show is up, from which widget (see `take_pcs_hover`).
+    pub fn set_pcs_up(&mut self, up: Option<(HWND, RECT)>) {
+        for widget in &mut self.list {
+            widget.pcs_up = up.filter(|(hwnd, _)| *hwnd == widget.window.hwnd).map(|(_, rect)| rect);
+        }
     }
 
     /// The PC `pc` (none: this PC) shown on the widget at `hwnd`, chosen from its list of them (see `take_pcs_menu`).
@@ -3277,10 +3301,13 @@ impl Widgets {
                     // (So with the hidden icons up from here, or the pointer on the button by the time.)
                     let looked = crate::ui::beside::sound_up_for(widget.window.hwnd)
                         || matches!(widget.hit_hover, Some(view::Hit::Outputs | view::Hit::Time))
-                        || crate::ui::hidden_icons::up().is_some();
+                        || crate::ui::hidden_icons::up_from(widget.window.hwnd)
+                        || widget.pcs_up.is_some()
+                        || widget.hit_hover == Some(view::Hit::PcName);
                     let rest = if looked { rest.min(HOVERED_FRAME) } else { rest };
                     let rest = widget.sound_rest.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     let rest = widget.tray_rest.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
+                    let rest = widget.pcs_rest.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (And the card of what the pointer rests on, due: see `follow_card`.)
                     let rest = widget.resting.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (And the preview's shortcut due to be said, or coming in.)
@@ -3857,7 +3884,7 @@ impl Widget {
     /// The hidden icons opened under the button by this PC's time.
     fn open_tray(&self) {
         if let Some(&(button, _)) = self.hits_on_screen().iter().find(|(_, hit)| *hit == view::Hit::Time) {
-            crate::ui::hidden_icons::open(button);
+            crate::ui::hidden_icons::open(button, self.window.hwnd);
         }
     }
 
@@ -3950,6 +3977,9 @@ impl Widget {
             resting: Default::default(),
             sound_rest: Default::default(),
             tray_rest: Default::default(),
+            pcs_rest: Default::default(),
+            pcs_up: None,
+            pcs_hover: None,
             thumbs: crate::ui::thumb::Dots::new(),
             lingered: None,
             shadowed: false,
@@ -4995,7 +5025,10 @@ impl Widget {
                                     self.unsay();
                                 }
                                 // The name of the PC it shows, or its mark: the list of the PCs it may show.
-                                Some(view::Hit::PcName) => return self.box_on_screen(view::Hit::PcName).map_or(Released::Nothing, Released::Pcs),
+                                Some(view::Hit::PcName) => {
+                                    self.pcs_rest.pressed();
+                                    return self.box_on_screen(view::Hit::PcName).map_or(Released::Nothing, Released::Pcs);
+                                }
                                 // A PC's dot on its bar: that PC shown.
                                 Some(view::Hit::Pc(at)) => {
                                     let pc = self.pill.as_ref().and_then(|pill| pill.dots.get(at as usize)).map(|dot| dot.pc.clone());
@@ -5480,8 +5513,10 @@ impl Widget {
                 let shown = match readings.last.clone().filter(|last| only_moved && last.form == showing && heights == readings.laid) {
                     Some(last) => last,
                     // Another PC's page in place of its readings: one column, as tall and as wide as they were (see
-                    // `room_of`), its choice kept as it was (its readings come back as they were).
-                    None if pc_page => {
+                    // `room_of`), its choice kept as it was (its readings come back as they were). Not in a small form,
+                    // laid out as it is below, its page on its face (see `forms::paint`): a strip grew a panel's height
+                    // and bar while the PC was reached, owner 2026-12-04.
+                    None if pc_page && !matches!(readings.choice.form, Form::Small(small) if !matches!(small, forms::Small::Dock { .. })) => {
                         let layout = view::Layout::with_columns(heights.iter().map(|(_, heights)| heights[0]).collect(), 1, &theme).widened(view::wide(&scene));
                         readings.laid = heights;
                         Shown { form: readings.choice.form, zoom: readings.choice.scale, size: (layout.width(), layout.height()), layout, small: None, detail: view::Detail::Full }
@@ -5691,16 +5726,33 @@ impl Widget {
         // their way between (see `outputs::Rest`).
         let sound_up = crate::ui::beside::sound_up_for(self.window.hwnd);
         let sound_holds = sound_up && cursor.is_some_and(crate::ui::beside::sound_holds);
-        match self.sound_rest.follow(hovered && self.hit_hover == Some(view::Hit::Outputs), sound_holds, sound_up, now) {
+        // (On the name where the pointer is now, as the PCs' name is: see below.)
+        let on_outputs = hovered && cursor.is_some_and(|c| self.hits_on_screen().iter().any(|(rect, hit)| *hit == view::Hit::Outputs && c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom));
+        match self.sound_rest.follow(on_outputs, sound_holds, sound_up, now) {
             crate::ui::outputs::Act::Open => self.open_sound(),
             crate::ui::outputs::Act::Close => crate::ui::beside::close(),
             crate::ui::outputs::Act::Wait(_) | crate::ui::outputs::Act::Nothing => {}
         }
         // So are the hidden icons, as the pointer rests on the button by the time and leaves it.
+        // (On the button by where it is on the screen, not by what the pointer's moves last lit: the flyout taking the
+        // front, what they lit was let go of while the pointer stayed on the button, and the flyout closed as it came.)
         let tray_holds = cursor.is_some_and(crate::ui::hidden_icons::holds);
-        match self.tray_rest.follow(hovered && self.hit_hover == Some(view::Hit::Time), tray_holds, crate::ui::hidden_icons::up().is_some(), now) {
+        let on_button = hovered && cursor.is_some_and(|c| self.hits_on_screen().iter().any(|(rect, hit)| *hit == view::Hit::Time && c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom));
+        let tray_up = crate::ui::hidden_icons::up_from(self.window.hwnd);
+        match self.tray_rest.follow(on_button, tray_holds, tray_up, now) {
             crate::ui::outputs::Act::Open => self.open_tray(),
             crate::ui::outputs::Act::Close => crate::ui::hidden_icons::close(),
+            crate::ui::outputs::Act::Wait(_) | crate::ui::outputs::Act::Nothing => {}
+        }
+        // So is the list of the PCs, as the pointer rests on the name of the one shown and leaves it (and the list).
+        let name = self.hits_on_screen().into_iter().find(|(_, hit)| *hit == view::Hit::PcName).map(|(rect, _)| rect);
+        let on_name = hovered && cursor.zip(name).is_some_and(|(c, rect)| c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom);
+        // (On the list, or on the way to it from the name: see `outputs::on_way`.)
+        let pcs_holds = self.pcs_up.zip(cursor).zip(name).is_some_and(|((list, c), name)| crate::ui::outputs::on_way(c, list, name));
+        let act = self.pcs_rest.follow(on_name, pcs_holds, self.pcs_up.is_some(), now);
+        match act {
+            crate::ui::outputs::Act::Open => self.pcs_hover = Some(true),
+            crate::ui::outputs::Act::Close => self.pcs_hover = Some(false),
             crate::ui::outputs::Act::Wait(_) | crate::ui::outputs::Act::Nothing => {}
         }
         // (Not while it is on the card beside the AI component's dock, or on its way there: see `hover_card::holds`. Nor
@@ -6351,11 +6403,13 @@ impl Widget {
     }
 
     /// Which side of it its pill `pill` goes (under it or not: see `pill_box`), and how far past it its buttons reach on
-    /// that side (DIPs as its pill is drawn, unzoomed: none where they are not there).
+    /// that side (DIPs as its pill is drawn, unzoomed: none where they are not there, nor where the pill goes in their row,
+    /// beside them: see `pill_beside_buttons`).
     fn pill_past(&self, pill: &Pill) -> (bool, f32) {
         let rack = self.rack();
         let buttons = BUTTON + BUTTON_INSET;
-        let past = |side: Rack| if rack == side { buttons } else { 0.0 };
+        let beside = self.pill_beside_buttons(pill);
+        let past = |side: Rack| if rack == side && !beside { buttons } else { 0.0 };
         let reach = |past: f32| ((past + pill::GAP + pill.size.1) * self.contact.scale).ceil() as i32;
         let r = self.rect();
         let (room_under, room_over) = (r.bottom + reach(past(Rack::Under)) <= self.contact.work.bottom, r.top - reach(past(Rack::Above)) >= self.contact.work.top);
@@ -6364,6 +6418,21 @@ impl Widget {
             _ => room_under || !room_over,
         };
         (under, past(if under { Rack::Under } else { Rack::Above }))
+    }
+
+    /// Whether its pill `pill`, on the side of its buttons' row (over or under it), goes in that row: its middle, where it
+    /// is, ends the room between buttons short of the row's first (owner, 2026-12-03: a strip's pill went under its
+    /// buttons' row, a row more past the strip, with all the room in their row beside them).
+    fn pill_beside_buttons(&self, pill: &Pill) -> bool {
+        if !matches!(self.rack(), Rack::Above | Rack::Under) {
+            return false;
+        }
+        let k = self.chrome();
+        let (w, h) = self.surface_size;
+        let (x, _) = pill::place((w / k, h / k), pill.size, true, 0.0, self.margin / k);
+        let count = self.row().len() as f32;
+        let first = w - (count * BUTTON + (count - 1.0) * buttons::GAP) * k;
+        (x + pill.size.0 + buttons::GAP) * k <= first
     }
 
     /// Where its pill `pill` is and how large (DIPs from its surface's corner: see `pill::place`): on the side away from
@@ -7030,6 +7099,36 @@ mod tests {
         assert!(pill.y + pill.h <= y - half, "{over:?}");
         let (_, _, pill) = free;
         assert!(pill.y >= 200.0, "{free:?}");
+    }
+
+    /// A strip at the top of its screen, its buttons under it: its pill in their row (the room beside them free), not a
+    /// row past them; narrower, past them again.
+    #[test]
+    fn a_wide_widgets_pill_goes_in_its_buttons_row() {
+        let choice = Choice { form: Form::Lanes { detail: view::Detail::Full, columns: 1 }, scale: 1.0, extra: (0.0, 0.0) };
+        let contact = Contact { monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, work: RECT { left: 0, top: 0, right: 1920, bottom: 1040 }, scale: 1.0 };
+        let mut widget = Widget::new(contact, POINT { x: 400, y: 4 }, Content::Readings(Readings::new(choice))).unwrap();
+        let font = Theme::new(Skin::Fluent, false).small;
+        let dots = vec![view::PcDot { pc: None, name: "HERE".into(), reached: true }, view::PcDot { pc: Some("FP".into()), name: "THERE".into(), reached: true }];
+        widget.pill = Some(Pill::new(dots, 0, false, None, font, |text| text.chars().count() as f32 * 7.0));
+        let at = |widget: &Widget| {
+            let pill = widget.pill_box(widget.pill.as_ref().unwrap());
+            let buttons = widget.buttons();
+            let first = buttons.iter().map(|(centre, _)| centre.x).fold(f32::MAX, f32::min) - BUTTON / 2.0;
+            (widget.rack(), pill, buttons[0].0.y, first)
+        };
+        widget.surface_size = (1200.0, 60.0);
+        let wide = at(&widget);
+        widget.surface_size = (150.0, 60.0);
+        let narrow = at(&widget);
+        drop(widget);
+        gfx::let_go();
+        let (rack, pill, y, first) = wide;
+        assert_eq!(rack, Rack::Under);
+        assert!((pill.y + pill.h / 2.0 - y).abs() < 0.5 && pill.x + pill.w + buttons::GAP <= first, "{wide:?}");
+        let (rack, pill, y, _) = narrow;
+        assert_eq!(rack, Rack::Under);
+        assert!(pill.y >= y + BUTTON / 2.0, "{narrow:?}");
     }
 
     /// A note pulled off the panel is carried while it is in hand and while it goes back, its room outlined there; gone

@@ -23,29 +23,37 @@ use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPRO
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, TreeScope_Descendants, UIA_ClassNamePropertyId, UIA_InvokePatternId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetAncestor, GetForegroundWindow, GetWindowRect, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowPos, GA_ROOTOWNER, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    FindWindowExW, GetCursorPos, FindWindowW, GetAncestor, GetForegroundWindow, GetWindowRect, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowPos, GA_ROOTOWNER, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
 /// While the chevron is being pressed (to open or to close): a press meanwhile does nothing more.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
-/// The flyout opened from here, while it is up: its window, and the window that had the front before (as `isize`s).
-static OPENED: Mutex<Option<(isize, isize)>> = Mutex::new(None);
+/// The flyout opened from here, while it is up: its window, the window that had the front before, and the panel or
+/// widget it was opened from (as `isize`s).
+static OPENED: Mutex<Option<(isize, isize, isize)>> = Mutex::new(None);
+/// The button it was opened from, on the screen, while it is up (see `holds`).
+static BUTTON: Mutex<Option<RECT>> = Mutex::new(None);
 
 /// How long the flyout is waited for, once its chevron is pressed.
 const WAIT: Duration = Duration::from_millis(1500);
 
-/// The hidden icons opened under `button` (its rect on the screen): on a thread of its own, the taskbar's answers not
-/// waited for where it was asked.
-pub fn open(button: RECT) {
+/// The hidden icons opened under `button` (its rect on the screen) from `from` (the panel's or widget's window, which
+/// alone follows the pointer to close them: see `up_from`): on a thread of its own, the taskbar's answers not waited for
+/// where it was asked.
+pub fn open(button: RECT, from: HWND) {
     if up().is_some() || BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
-    let before = unsafe { GetForegroundWindow() }.0 as isize;
+    let (before, from) = (unsafe { GetForegroundWindow() }.0 as isize, from.0 as isize);
     let spawned = std::thread::Builder::new().name("glance: hidden icons".into()).spawn(move || {
         if let Some(flyout) = pressed(true) {
-            *OPENED.lock().unwrap() = Some((flyout.0 as isize, before));
+            *OPENED.lock().unwrap() = Some((flyout.0 as isize, before, from));
+            *BUTTON.lock().unwrap() = Some(button);
             moved(flyout, button);
+            BUSY.store(false, Ordering::Release);
+            followed(flyout, button);
+            return;
         }
         BUSY.store(false, Ordering::Release);
     });
@@ -54,10 +62,40 @@ pub fn open(button: RECT) {
     }
 }
 
+/// The pointer followed while the flyout opened from here under `button` is up: closed as it has left the button, the
+/// flyout and the way between (see `outputs::on_way`) for `outputs::LEAVE`, as the sound's page is. Followed here, not by what
+/// opened it: a panel gone as the pointer left it, or a widget no longer drawn, would leave it up till pressed away.
+fn followed(flyout: HWND, button: RECT) {
+    let mut away_since: Option<Instant> = None;
+    while OPENED.lock().unwrap().is_some_and(|(opened, _, _)| opened == flyout.0 as isize) && shown(flyout) {
+        let mut at = POINT::default();
+        let mut plate = RECT::default();
+        if unsafe { GetCursorPos(&mut at) }.is_ok() && unsafe { GetWindowRect(flyout, &mut plate) }.is_ok() {
+            let inside = super::outputs::on_way(at, plate, button);
+            match (inside, away_since) {
+                (true, _) => away_since = None,
+                (false, None) => away_since = Some(Instant::now()),
+                (false, Some(since)) if since.elapsed() >= super::outputs::LEAVE => {
+                    close();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    // (Gone otherwise, pressed away or by the taskbar: what it was opened from is no longer told of.)
+    let mut opened = OPENED.lock().unwrap();
+    if opened.is_some_and(|(opened, _, _)| opened == flyout.0 as isize) && !shown(flyout) {
+        *opened = None;
+        *BUTTON.lock().unwrap() = None;
+    }
+}
+
 /// The flyout opened from here closed, where it is up: the front given back to the window that had it, where the
 /// taskbar has it still.
 pub fn close() {
-    let Some((flyout, before)) = *OPENED.lock().unwrap() else { return };
+    let Some((flyout, before, _)) = *OPENED.lock().unwrap() else { return };
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -66,6 +104,7 @@ pub fn close() {
             let _ = pressed(false);
         }
         *OPENED.lock().unwrap() = None;
+        *BUTTON.lock().unwrap() = None;
         given_back(HWND(before as _));
         BUSY.store(false, Ordering::Release);
     });
@@ -78,7 +117,7 @@ pub fn close() {
 /// or on one of its icons, it is forgotten.)
 pub fn up() -> Option<RECT> {
     let mut opened = OPENED.lock().unwrap();
-    let (flyout, _) = (*opened)?;
+    let (flyout, _, _) = (*opened)?;
     let flyout = HWND(flyout as _);
     let mut rect = RECT::default();
     if !shown(flyout) || unsafe { GetWindowRect(flyout, &mut rect) }.is_err() {
@@ -88,9 +127,19 @@ pub fn up() -> Option<RECT> {
     Some(rect)
 }
 
-/// Whether the pointer at `at` keeps the flyout opened from here up: on it.
+/// Whether the flyout is up, opened from `from` (a panel's or widget's window): each panel and widget follows the
+/// pointer to close only what it opened (the others, the pointer away from their buttons, closed it as it came).
+pub fn up_from(from: HWND) -> bool {
+    up().is_some() && OPENED.lock().unwrap().is_some_and(|(_, _, opener)| opener == from.0 as isize)
+}
+
+/// Whether the pointer at `at` keeps the flyout opened from here up: on it, on its button, or on the way between (see
+/// `outputs::on_way`).
 pub fn holds(at: POINT) -> bool {
-    up().is_some_and(|rect| at.x >= rect.left && at.x < rect.right && at.y >= rect.top && at.y < rect.bottom)
+    up().is_some_and(|rect| match *BUTTON.lock().unwrap() {
+        Some(button) => super::outputs::on_way(at, rect, button),
+        None => at.x >= rect.left && at.x < rect.right && at.y >= rect.top && at.y < rect.bottom,
+    })
 }
 
 fn shown(window: HWND) -> bool {

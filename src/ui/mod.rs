@@ -8,6 +8,7 @@ pub mod hidden_icons;
 pub mod arrange;
 #[cfg(windows)]
 pub mod backdrop;
+pub mod appear;
 pub mod beside;
 #[cfg(windows)]
 pub mod outputs;

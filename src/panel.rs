@@ -895,7 +895,7 @@ impl Controller {
                 // in front (in use). Not under the page beside: over it, always (its window's room for its shadow lay
                 // over the panel's edge, taking presses meant for the panel's buttons there; placed again above all as
                 // they are drawn, a panel came over it and went under it by turns).
-                let menu_up = menu.as_ref().map(|(open, _)| open.hwnd());
+                let menu_up = menu.as_ref().map(|(open, _)| open.hwnd()).or_else(crate::ui::menu::going_window);
                 for panel in panels.iter_mut() {
                     let give_way = menu_up.or(in_front.0.filter(|_| !panel.forward));
                     if panel.window.gives_way_to() != give_way {
@@ -908,6 +908,7 @@ impl Controller {
                     // not (see `collect_behind`).
                     panel.collect_behind(now);
                     panel.menu_up = menu.is_some() && menu_of == Some(MenuOn::Panel(at));
+                    panel.pcs_up = menu.as_ref().filter(|(_, of)| matches!(of, MenuFor::Pcs(_)) && menu_of == Some(MenuOn::Panel(at))).map(|(open, _)| open.sheet_on_screen());
                     if panel.is_shown() {
                         panel.tick(now);
                         if panel.is_shown() {
@@ -931,6 +932,40 @@ impl Controller {
                             wait = Some(wait.map_or(due, |wait: Duration| wait.min(due)));
                         }
                     }
+                    // The list of the PCs asked for by the pointer resting on the name of the one shown, on a panel or a
+                    // widget, or to go as it left (see `follow_pc_name`).
+                    for at in 0..panels.len() {
+                        match panels[at].pcs_hover.take() {
+                            Some(true) => {
+                                self.end_menu(&mut menu, None, &mut panels, &mut menu_of, &mut widgets, &mut overlay);
+                                menu = panels[at].pcs_menu(true);
+                                menu_of = menu.is_some().then_some(MenuOn::Panel(at));
+                                keep_menu_above(&menu, &mut overlay);
+                            }
+                            Some(false) if menu_of == Some(MenuOn::Panel(at)) && matches!(menu, Some((_, MenuFor::Pcs(_)))) => {
+                                self.end_menu(&mut menu, None, &mut panels, &mut menu_of, &mut widgets, &mut overlay);
+                            }
+                            _ => {}
+                        }
+                    }
+                    match widgets.take_pcs_hover() {
+                        Some((_, true)) => {
+                            if let Some((open, hwnd, choices)) = widgets.take_pcs_menu(panels[0].lang, panels.iter().any(Panel::is_shown), true) {
+                                self.end_menu(&mut menu, None, &mut panels, &mut menu_of, &mut widgets, &mut overlay);
+                                menu = Some((open, MenuFor::WidgetPcs(hwnd, choices)));
+                                menu_of = Some(MenuOn::Widget(hwnd));
+                                keep_menu_above(&menu, &mut overlay);
+                            }
+                        }
+                        Some((hwnd, false)) if matches!(&menu, Some((_, MenuFor::WidgetPcs(of, _))) if *of == hwnd) => {
+                            self.end_menu(&mut menu, None, &mut panels, &mut menu_of, &mut widgets, &mut overlay);
+                        }
+                        _ => {}
+                    }
+                    widgets.set_pcs_up(match &menu {
+                        Some((open, MenuFor::WidgetPcs(hwnd, _))) => Some((*hwnd, open.sheet_on_screen())),
+                        _ => None,
+                    });
                     // A note pressed on a panel to be pulled off it, notes carried off: drawn so on the panels at once.
                     let pressed = panels.iter().find_map(|panel| panel.note_press.as_ref()).map(|(name, ..)| crate::notes::number_of(name));
                     if crate::ui::view::press_note(pressed) | crate::ui::view::carry_notes(widgets.carried()) {
@@ -971,6 +1006,21 @@ impl Controller {
                     // The devices a menu's "发送到" lists, again as they are found (see `station::send::menu_row`).
                     if let Some((open, of)) = menu.as_mut() {
                         of.devices_again(open);
+                    }
+                    // (A list opened by the pointer resting on its button, coming in: see `Menu::come_in`. Gone as the pointer
+                    // has left it and its button, followed till then: see `Menu::pointer_left`.)
+                    if let Some(due) = menu.as_mut().and_then(|(open, _)| open.come_in()) {
+                        wait = Some(wait.map_or(due, |wait: Duration| wait.min(due)));
+                    }
+                    match menu.as_mut().and_then(|(open, _)| open.pointer_left()) {
+                        Some(true) => self.end_menu(&mut menu, None, &mut panels, &mut menu_of, &mut widgets, &mut overlay),
+                        Some(false) => wait = Some(wait.map_or(Duration::from_millis(30), |wait: Duration| wait.min(Duration::from_millis(30)))),
+                        None => {}
+                    }
+                    // (Such a list left, and a card of what the pointer rested on, going back as they came: see
+                    // `menu::going_on`, `hover_card::going_on`.)
+                    for due in [crate::ui::menu::going_on(), crate::ui::hover_card::going_on()].into_iter().flatten() {
+                        wait = Some(wait.map_or(due, |wait: Duration| wait.min(due)));
                     }
                     if let Some(due) = strip_due {
                         wait = Some(wait.map_or(due, |wait: Duration| wait.min(due)));
@@ -1685,7 +1735,7 @@ impl Controller {
                         keep_menu_above(&menu, &mut overlay);
                     }
                     // The name of the PC it shows, or its pill's: the list of the PCs it may show.
-                    if let Some((open, hwnd, choices)) = widgets.take_pcs_menu(panels[0].lang, panels.iter().any(Panel::is_shown)) {
+                    if let Some((open, hwnd, choices)) = widgets.take_pcs_menu(panels[0].lang, panels.iter().any(Panel::is_shown), false) {
                         self.end_menu(&mut menu, None, &mut panels, &mut menu_of, &mut widgets, &mut overlay);
                         menu = Some((open, MenuFor::WidgetPcs(hwnd, choices)));
                         menu_of = Some(MenuOn::Widget(hwnd));
@@ -1858,7 +1908,10 @@ impl Controller {
                     let hit = panels[at].hit_at(lparam_point(msg.lParam)).unwrap();
                     panels[at].click(lparam_point(msg.lParam));
                     self.end_menu(&mut menu, None, &mut panels, &mut menu_of, &mut widgets, &mut overlay);
-                    menu = if hit == Hit::PcName { panels[at].pcs_menu() } else { lane_menu(hit, panels[at].tab, true, panels[at].menu_look(), None) };
+                    if hit == Hit::PcName {
+                        panels[at].pcs_rest.pressed();
+                    }
+                    menu = if hit == Hit::PcName { panels[at].pcs_menu(false) } else { lane_menu(hit, panels[at].tab, true, panels[at].menu_look(), None) };
                     menu_of = Some(MenuOn::Panel(at));
                     keep_menu_above(&menu, &mut overlay);
                 }
@@ -3027,6 +3080,12 @@ struct Panel<'a> {
     /// The pointer on the button by this PC's time, resting there and leaving: the hidden icons opened and closed so
     /// (see `hidden_icons`).
     tray_rest: crate::ui::outputs::Rest,
+    /// The pointer on the name of the PC shown, resting there and leaving: the list of the PCs opened and closed so
+    /// (asked of the input loop, which holds the menu: `pcs_hover`). Where that list is up from it, on the screen
+    /// (`pcs_up`, told by the loop).
+    pcs_rest: crate::ui::outputs::Rest,
+    pcs_up: Option<RECT>,
+    pcs_hover: Option<bool>,
     /// Pinned open: the pointer leaving, or a press elsewhere, does not
     /// close it; unpinning, the shortcut or the tray's settings do.
     pinned: bool,
@@ -3222,6 +3281,9 @@ impl<'a> Panel<'a> {
             resting: Default::default(),
             sound_rest: Default::default(),
             tray_rest: Default::default(),
+            pcs_rest: Default::default(),
+            pcs_up: None,
+            pcs_hover: None,
             pinned: false,
             full_asked: None,
             game: None,
@@ -3816,6 +3878,7 @@ impl<'a> Panel<'a> {
         }
         self.follow_sound(cursor, client, on_panel, now);
         self.follow_tray(cursor, client, on_panel, now);
+        self.follow_pc_name(cursor, on_panel, now);
         // Around the panel the window is only shadow; clicks there belong
         // to whatever is underneath.
         self.window.set_click_through(!on_panel);
@@ -4104,7 +4167,7 @@ impl<'a> Panel<'a> {
     /// The pointer at `cursor` (on the screen; at `client` in its window, `on_panel` or not) as it rests on the button by
     /// this PC's time and leaves: the hidden icons opened under it or closed so (see `outputs::Rest`).
     fn follow_tray(&mut self, cursor: POINT, client: POINT, on_panel: bool, now: Instant) {
-        let up = crate::ui::hidden_icons::up().is_some();
+        let up = crate::ui::hidden_icons::up_from(self.window.hwnd);
         let on_button = on_panel && self.hit_at(client) == Some(Hit::Time);
         match self.tray_rest.follow(on_button, crate::ui::hidden_icons::holds(cursor), up, now) {
             crate::ui::outputs::Act::Open => self.open_tray(),
@@ -4114,10 +4177,27 @@ impl<'a> Panel<'a> {
         }
     }
 
+    /// The pointer as it rests on the name of the PC shown and leaves it (and the list of the PCs, up): that list asked
+    /// to be opened under it or closed so (see `outputs::Rest`). What it lists only shows: a choice in it is pressed.
+    fn follow_pc_name(&mut self, cursor: POINT, on_panel: bool, now: Instant) {
+        // (The name as the list judges it too, on the screen: see `Menu::pointer_left`.)
+        let name = self.hits.iter().find(|hit| hit.4 == Hit::PcName).and_then(|&(x, y, w, h, _)| self.box_on_screen((x, y, w, h)));
+        let on_name = on_panel && name.is_some_and(|name| contains(&name, cursor));
+        // (On the list, or on the way to it from the name: see `outputs::on_way`.)
+        let holds = self.pcs_up.zip(name).is_some_and(|(list, name)| crate::ui::outputs::on_way(cursor, list, name));
+        let act = self.pcs_rest.follow(on_name, holds, self.pcs_up.is_some(), now);
+        match act {
+            crate::ui::outputs::Act::Open => self.pcs_hover = Some(true),
+            crate::ui::outputs::Act::Close => self.pcs_hover = Some(false),
+            crate::ui::outputs::Act::Wait(due) => self.next_frame = self.next_frame.min(due),
+            crate::ui::outputs::Act::Nothing => {}
+        }
+    }
+
     /// The hidden icons opened under the button by this PC's time.
     fn open_tray(&self) {
         if let Some(button) = self.on_screen(Hit::Time) {
-            crate::ui::hidden_icons::open(button);
+            crate::ui::hidden_icons::open(button, self.window.hwnd);
         }
     }
 
@@ -5318,6 +5398,10 @@ impl<'a> Panel<'a> {
         if let Some(due) = self.tray_rest.due() {
             self.next_frame = self.next_frame.min(due);
         }
+        // (And the list of the PCs, by the name of the one shown.)
+        if let Some(due) = self.pcs_rest.due() {
+            self.next_frame = self.next_frame.min(due);
+        }
         // The card of what the pointer rests on, due; or due sooner; or gliding to its place (see `hover_card::gliding`).
         if self.resting.due().is_some() || (self.carding && crate::ui::hover_card::gliding()) {
             self.follow_card();
@@ -6054,11 +6138,12 @@ impl<'a> Panel<'a> {
     /// The list of the PCs its bar shows, opened at the name of the one shown: each with how busy it is (as its hello
     /// told; this PC's as it reads), not reached said so, the one shown marked (a list to pick from, see
     /// `Menu::open_picker`); then the devices' page.
-    fn pcs_menu(&self) -> Option<(crate::ui::menu::Menu, MenuFor)> {
+    fn pcs_menu(&self, looked: bool) -> Option<(crate::ui::menu::Menu, MenuFor)> {
         let pcs = self.pcs_shown.as_ref()?;
         let (mut items, choices) = pc_list(self.lang, own_loads(&self.controller), pcs.dots[pcs.shown].pc.as_deref(), &crate::pcs::listed());
         items.push(manage_devices(self.lang));
-        let open = crate::ui::menu::Menu::open_picker(items, self.menu_look(), self.on_screen(Hit::PcName)?, None, true)?;
+        let under = self.on_screen(Hit::PcName)?;
+        let open = if looked { crate::ui::menu::Menu::open_picker_looked(items, self.menu_look(), under, true)? } else { crate::ui::menu::Menu::open_picker(items, self.menu_look(), under, None, true)? };
         Some((open, MenuFor::Pcs(choices)))
     }
 }

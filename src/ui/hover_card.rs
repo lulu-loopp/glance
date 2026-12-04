@@ -42,8 +42,8 @@ struct Card {
     surface: Option<(Drawn, Look)>,
     /// What is written on it, kept while it shows the same (see `menu::Drawn::draw`).
     words: gfx::Layer,
-    /// Where the pointer keeps it (see `holds`), on the screen, while it shows.
-    holds: Option<RECT>,
+    /// Where the pointer keeps it (see `holds`), while it shows: the spot it is of and its sheet, on the screen.
+    holds: Option<(RECT, RECT)>,
     /// Glass's, while it shows: where the card of each spot on the dock shows (see `reach`), and what is behind there
     /// as last seen with no card over it; the windows behind it put together (see `scene`) to see that again, and when
     /// it last asked for them; how frosted it was last drawn.
@@ -56,6 +56,25 @@ struct Card {
     showing: Option<Showing>,
     /// What it shows where, as last drawn (none: away), not drawn again for the same.
     shown: Option<u64>,
+    /// What is written on it where it is not frosted, kept as `words` is where it is, while it shows the same: drawn
+    /// from there again as it goes (see `going_on`), what it showed being gone by then.
+    plain_words: gfx::Layer,
+    /// How it was last drawn, to be drawn so again as it goes back the way it came (see `going_on`).
+    last: Option<Last>,
+}
+
+/// How a card was last drawn (see `Card::last`): its window's size (px), how many px a DIP is, the room round its sheet
+/// (DIPs), its sheet's size and how round it is (DIPs), what it showed, and where what it is of is from it.
+#[derive(Clone, Copy)]
+struct Last {
+    size: (u32, u32),
+    scale: f32,
+    room: f32,
+    plate: (f32, f32),
+    radius: f32,
+    key: u64,
+    toward: super::appear::Toward,
+    along: f32,
 }
 
 impl Lives for Card {
@@ -74,6 +93,7 @@ impl Lives for Card {
             None => {}
         }
         self.words.release();
+        self.plain_words.release();
     }
 
     fn let_go_of_kept(&mut self) {
@@ -111,14 +131,30 @@ thread_local! {
     /// it glides from where it was to where that one's is (see `GLIDE`).
     static PLACED: Cell<Option<i32>> = const { Cell::new(None) };
     static GLIDING: Cell<Option<(Instant, i32, i32)>> = const { Cell::new(None) };
+    /// Since when it is coming in, first shown (see `appear`), till it is in.
+    static CAME: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Since when it is going back the way it came, hidden (see `going_on`), till it is gone.
+    static GOING: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// How long it glides from one spot's place to another's, shown of one and then of the other.
 const GLIDE: Duration = Duration::from_millis(140);
 
-/// Whether it is gliding to another spot's place now (what it is beside shows it again every frame till it is there).
+/// Whether it is gliding to another spot's place now, or coming in (what it is beside shows it again every frame till it
+/// is there).
 pub fn gliding() -> bool {
-    GLIDING.get().is_some_and(|(since, _, _)| since.elapsed() < GLIDE)
+    GLIDING.get().is_some_and(|(since, _, _)| since.elapsed() < GLIDE) || CAME.get().is_some()
+}
+
+/// Where what it is of is, from the card on `side` of it (see `appear`).
+fn toward_of(side: Side) -> super::appear::Toward {
+    use super::appear::Toward;
+    match side {
+        Side::Right => Toward::Left,
+        Side::Left => Toward::Right,
+        Side::Below => Toward::Up,
+        Side::Above => Toward::Down,
+    }
 }
 
 /// The top its sheet is put at now, its place's `to` (px), shown before of `before` and now of `hit` (motion not
@@ -469,7 +505,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
     // Beside it; along it, its middle by the spot's, all of it in the work area.
     let sheet = stood(by, about, side, (plate_w, plate_h), gap, work, clear);
     let (left, top) = (sheet.left, glided(before, of.hit, sheet.top, Instant::now()));
-    let holds = reached(of.hit).then(|| held_by(about, sheet));
+    let holds = reached(of.hit).then_some((about, sheet));
     // (On the device for the screen it shows on: see `gfx::on_screen`.)
     let Ok(gfx) = gfx::for_area(sheet) else { return };
     CARD.with(|kept| {
@@ -478,12 +514,25 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
             let Ok(window) = Window::new() else { return };
             // (Never part of what is behind a glass of Glance's, as a tip is not: see `tip::show`.)
             crate::ui::scene::leave_out(window.hwnd, true);
-            *kept = Some(Card { window, gfx: gfx.clone(), surface: None, words: gfx::Layer::default(), holds: None, reach: None, seen: None, behind: None, asked: None, frost: 1.0, showing: None, shown: None });
+            *kept = Some(Card { window, gfx: gfx.clone(), surface: None, words: gfx::Layer::default(), holds: None, reach: None, seen: None, behind: None, asked: None, frost: 1.0, showing: None, shown: None, plain_words: gfx::Layer::default(), last: None });
         }
         let card = kept.as_mut().unwrap();
-        // (Opened: the accounts' limits read again now where they were read a while ago, as the card shows them.)
+        // (Going as it is shown again: it comes in again, from where it went.)
+        GOING.set(None);
+        // (Opened: the accounts' limits read again now where they were read a while ago, as the card shows them. It
+        // comes in, as the sound's page does: see `appear`.)
         if card.shown.is_none() {
             crate::ai::refresh();
+            CAME.set((!crate::panel::reduced_motion()).then(Instant::now));
+        }
+        // (From the middle of what it is of: see `appear`.)
+        let along = match side {
+            Side::Left | Side::Right => (at.y - top) as f32 / scale,
+            Side::Above | Side::Below => (at.x - left) as f32 / scale,
+        };
+        let appear = super::appear::Appear::at(CAME.get().map(|came| came.elapsed()), toward_of(side), plate, along);
+        if appear.done() {
+            CAME.set(None);
         }
         OWNER.set(owner);
         card.moved_to(&gfx);
@@ -511,7 +560,11 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         let mut key = std::hash::DefaultHasher::new();
         (&lane, scrolled.to_bits(), of.theme.skin, of.theme.dark, look.frost.to_bits(), look.zoom.to_bits(), left, top, plate_w, plate_h).hash(&mut key);
         let key = key.finish();
-        if card.drawn_as(key) {
+        // (Drawn again as it comes in; what is written on it is kept by what it shows alone.)
+        let mut drawn_key = std::hash::DefaultHasher::new();
+        (key, appear.opacity.to_bits(), appear.size.to_bits(), appear.by.0.to_bits(), appear.by.1.to_bits()).hash(&mut drawn_key);
+        let drawn_key = drawn_key.finish();
+        if card.drawn_as(drawn_key) {
             return;
         }
         // (Made anew for another look: the dock's skin, its light, or how large it is drawn changed. Frosted otherwise
@@ -530,8 +583,20 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         let margin = px(room);
         let rect = RECT { left: left - margin, top: top - margin, right: left + plate_w + margin, bottom: top + plate_h + margin };
         let size = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
-        let drawn = surface.draw(&gfx, size, scale, look, room, plate, round(of.theme, plate), &mut card.words, key, |_, _| {}, |frame, _| {
-            write(frame, &scene, &lane, area, shift);
+        let plain_words = &mut card.plain_words;
+        let drawn = surface.draw(&gfx, size, scale, look, room, plate, round(of.theme, plate), &mut card.words, key, appear, |_, _| {}, |frame, frosted| {
+            if frosted {
+                write(frame, &scene, &lane, area, shift);
+            } else {
+                // (Kept, as a frosted one's are, to be drawn again as it goes.)
+                let laid = plain_words.draw(frame, key, windows_numerics::Matrix3x2::identity(), (0.0, 0.0, plate.0, plate.1), scale, None, |frame| {
+                    write(frame, &scene, &lane, area, shift);
+                    Ok(())
+                });
+                if let Err(error) = laid {
+                    gfx::failed("card", &gfx, Some(&error));
+                }
+            }
         });
         // (The device gone, its surface is made anew on the next.)
         if let Err(error) = &drawn {
@@ -541,9 +606,10 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
             return;
         }
         card.surface = Some((surface, look));
+        card.last = Some(Last { size, scale, room, plate, radius: round(of.theme, plate), key, toward: toward_of(side), along });
         card.window.place(rect);
         card.window.show();
-        card.shown = Some(key);
+        card.shown = Some(drawn_key);
     });
 }
 
@@ -551,6 +617,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
 pub fn went(hwnd: HWND) {
     if OWNER.get() == hwnd {
         hide();
+        gone_now();
     }
 }
 
@@ -570,11 +637,6 @@ pub fn screens_changed() {
     drop(gone);
 }
 
-/// Where the pointer keeps the card at `card` (on the screen) up, beside the spot `about`: on the spot, on the card, and
-/// on its way between them.
-fn held_by(about: RECT, card: RECT) -> RECT {
-    RECT { left: about.left.min(card.left), top: about.top.min(card.top), right: about.right.max(card.right), bottom: about.bottom.max(card.bottom) }
-}
 
 /// Writes on its sheet what `lane` shows, laid out in `area` and moved on the sheet by `shift` (see `sheet_of`).
 pub(super) fn write(frame: &gfx::Frame, scene: &Scene, lane: &view::Lane, area: view::Rect, shift: (f32, f32)) {
@@ -600,28 +662,31 @@ pub(super) fn round(theme: &Theme, plate: (f32, f32)) -> f32 {
 /// is the room round what it tells, which is as wide as they are round (owner, 2026-12-03).
 const CARD_ROUND: f32 = 16.0;
 
-fn within(at: POINT, area: RECT) -> bool {
-    at.x >= area.left && at.x < area.right && at.y >= area.top && at.y < area.bottom
-}
-
 /// Whether it shows, and the pointer at `at` (on the screen) keeps it: on the spot it is of, on the card, or on its
 /// way between them.
 pub fn holds(at: POINT) -> bool {
     CARD.with(|kept| {
         let kept = kept.borrow();
         let holds = kept.as_ref().filter(|card| card.shown.is_some()).and_then(|card| card.holds);
-        holds.is_some_and(|holds| within(at, holds))
+        holds.is_some_and(|(about, sheet)| super::outputs::on_way(at, sheet, about))
     })
 }
 
-/// Shows nothing more.
+/// Shows nothing more: goes back the way it came first, as the sound's page does (see `going_on`), letting the pointer
+/// through meanwhile.
 pub fn hide() {
     CARD.with(|kept| {
         if let Some(card) = kept.borrow_mut().as_mut().filter(|card| card.shown.is_some()) {
-            card.window.hide();
+            if card.last.is_some() && card.surface.is_some() && !crate::panel::reduced_motion() {
+                GOING.set(Some(Instant::now()));
+                card.window.set_click_through(true);
+            } else {
+                card.window.hide();
+            }
             card.shown = None;
             PLACED.set(None);
             GLIDING.set(None);
+            CAME.set(None);
             card.holds = None;
             // (Where it shows found, and what is behind there seen, again as it next shows, as they are then.)
             card.reach = None;
@@ -629,6 +694,51 @@ pub fn hide() {
             if let Some(scene) = &mut card.behind {
                 scene.rest();
             }
+            if GOING.get().is_none() {
+                card.hidden();
+            }
+        }
+    });
+}
+
+/// The card going back the way it came (see `hide`), a frame on: gone once it has gone back as far as it came. When
+/// to be asked again, while it is going.
+pub fn going_on() -> Option<Duration> {
+    let since = GOING.get()?;
+    let left = super::appear::SETTLE.saturating_sub(since.elapsed());
+    let drawn = (!left.is_zero()).then(|| {
+        CARD.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            let card = kept.as_mut()?;
+            let last = card.last?;
+            let (surface, look) = card.surface.as_mut()?;
+            let appear = super::appear::Appear::at(Some(left), last.toward, last.plate, last.along);
+            let plain_words = &mut card.plain_words;
+            // (What is written on it drawn from what was kept: what it showed may be gone.)
+            surface
+                .draw(&card.gfx, last.size, last.scale, *look, last.room, last.plate, last.radius, &mut card.words, last.key, appear, |_, _| {}, |frame, frosted| {
+                    if !frosted {
+                        let _ = plain_words.draw(frame, last.key, windows_numerics::Matrix3x2::identity(), (0.0, 0.0, last.plate.0, last.plate.1), last.scale, None, |_| Ok(()));
+                    }
+                })
+                .ok()
+        })
+    });
+    if drawn.flatten().is_none() {
+        gone_now();
+        return None;
+    }
+    Some(Duration::from_millis(8))
+}
+
+/// The card gone back the way it came (see `going_on`), or at once: not shown, what it draws with let go of.
+fn gone_now() {
+    if GOING.take().is_none() {
+        return;
+    }
+    CARD.with(|kept| {
+        if let Some(card) = kept.borrow_mut().as_mut().filter(|card| card.shown.is_none()) {
+            card.window.hide();
             card.hidden();
         }
     });
@@ -645,7 +755,7 @@ mod tests {
     fn a_card_moved_to_another_device_draws_its_words_again_there() {
         let _device = gfx::held().unwrap();
         let window = Window::new().expect("a window");
-        let mut card = Card { window, gfx: gfx::for_main_screen().expect("graphics"), surface: None, words: gfx::Layer::default(), holds: None, reach: None, seen: None, behind: None, asked: None, frost: 1.0, showing: None, shown: None };
+        let mut card = Card { window, gfx: gfx::for_main_screen().expect("graphics"), surface: None, words: gfx::Layer::default(), holds: None, reach: None, seen: None, behind: None, asked: None, frost: 1.0, showing: None, shown: None, plain_words: gfx::Layer::default(), last: None };
         let painted = Cell::new(0);
         let draw = |card: &mut Card| {
             let device = card.gfx.clone();
@@ -676,7 +786,7 @@ mod tests {
     fn a_card_goes_with_its_spot() {
         let _device = gfx::held().unwrap();
         let window = Window::new().expect("a window");
-        let card = Card { window, gfx: gfx::for_main_screen().expect("graphics"), surface: None, words: gfx::Layer::default(), holds: None, reach: None, seen: None, behind: None, asked: None, frost: 1.0, showing: None, shown: Some(7) };
+        let card = Card { window, gfx: gfx::for_main_screen().expect("graphics"), surface: None, words: gfx::Layer::default(), holds: None, reach: None, seen: None, behind: None, asked: None, frost: 1.0, showing: None, shown: Some(7), plain_words: gfx::Layer::default(), last: None };
         CARD.with(|kept| *kept.borrow_mut() = Some(card));
         let (theme, prefs) = (Theme::new(super::super::theme::Skin::Paper, false), Prefs::default());
         let of = Of { hit: Hit::AiSlot(view::ai::Spot::Today), theme: &theme, prefs: &prefs, lang: Lang::En, look: Look::system(), whole: RECT::default() };
@@ -908,9 +1018,9 @@ mod tests {
     fn the_pointer_keeps_the_card_on_its_way_from_the_ring() {
         let ring = RECT { left: 10, top: 300, right: 74, bottom: 380 };
         let card = RECT { left: 92, top: 100, right: 512, bottom: 560 };
-        let held = held_by(ring, card);
-        for (at, kept) in [((40, 340), true), ((80, 340), true), ((88, 340), true), ((300, 120), true), ((511, 559), true), ((5, 340), false), ((300, 90), false), ((520, 340), false), ((300, 570), false)] {
-            assert_eq!(within(POINT { x: at.0, y: at.1 }, held), kept, "{at:?}");
+        // (Not past the way straight across: over what is above or under the ring, beside the card.)
+        for (at, kept) in [((40, 340), true), ((80, 340), true), ((88, 340), true), ((300, 120), true), ((511, 559), true), ((5, 340), false), ((300, 90), false), ((520, 340), false), ((300, 570), false), ((40, 150), false), ((80, 500), false), ((40, 280), false), ((40, 400), false), ((80, 299), false)] {
+            assert_eq!(super::super::outputs::on_way(POINT { x: at.0, y: at.1 }, card, ring), kept, "{at:?}");
         }
     }
 }

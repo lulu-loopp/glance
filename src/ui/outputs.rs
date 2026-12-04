@@ -92,6 +92,39 @@ pub fn heard(of: Option<&str>) -> crate::pcs::sound::Heard {
 pub const REST: Duration = Duration::from_millis(260);
 pub const LEAVE: Duration = Duration::from_millis(300);
 
+/// Whether the pointer at `at` (on the screen) keeps what opened from `about` up, `page` (both on the screen): on it, on
+/// what it opened from, or on its way between them. That way is the gap between their facing edges alone, as far along
+/// them as both reach (as far as what it opened from reaches, where they do not face each other); where the page is off
+/// both its sides (a card slid along past the dock's buttons), from what it opened from to the page's nearest corner.
+/// Nothing past either of them, beside what it opened from or beside the page (owner, 2026-12-04: a band wider than what
+/// the list of the PCs opened from kept it up with the pointer beside the name, under the list).
+pub fn on_way(at: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT, about: windows::Win32::Foundation::RECT) -> bool {
+    use windows::Win32::Foundation::RECT;
+    let within = |area: RECT| at.x >= area.left && at.x < area.right && at.y >= area.top && at.y < area.bottom;
+    // (As far along both as both reach; where they do not, as far as what it opened from does.)
+    let along = |(from, to): (i32, i32), (start, end): (i32, i32)| if from.max(start) < to.min(end) { (from.max(start), to.min(end)) } else { (from, to) };
+    let across = page.right <= about.left || page.left >= about.right;
+    let down = page.bottom <= about.top || page.top >= about.bottom;
+    let way = if across && down {
+        // (Its nearest corner, just past it: what is between is the way.)
+        let x = if page.right <= about.left { page.right - 1 } else { page.left };
+        let y = if page.bottom <= about.top { page.bottom - 1 } else { page.top };
+        RECT { left: about.left.min(x), top: about.top.min(y), right: about.right.max(x + 1), bottom: about.bottom.max(y + 1) }
+    } else if across {
+        let (left, right) = if page.right <= about.left { (page.right, about.left) } else { (about.right, page.left) };
+        let (top, bottom) = along((about.top, about.bottom), (page.top, page.bottom));
+        RECT { left, top, right, bottom }
+    } else if down {
+        let (top, bottom) = if page.bottom <= about.top { (page.bottom, about.top) } else { (about.bottom, page.top) };
+        let (left, right) = along((about.left, about.right), (page.left, page.right));
+        RECT { left, top, right, bottom }
+    } else {
+        // (Over each other: nothing between.)
+        RECT::default()
+    };
+    within(page) || within(about) || within(way)
+}
+
 /// What the pointer on the output's name asks of the sound's page (see `Rest::follow`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
@@ -441,6 +474,42 @@ pub fn icon_of(form: Form) -> Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page is kept up on itself, on what it opened from and on the gap between their facing edges as far along them
+    /// as both reach, nothing past them: a list over the name it opened from and wider than it (the pointer beside the
+    /// name, under the list, kept it up, owner 2026-12-04), one under it, a page beside it each way, narrower than it.
+    #[test]
+    fn a_page_is_kept_on_the_gap_to_what_it_opened_from_alone() {
+        use windows::Win32::Foundation::{POINT, RECT};
+        let kept = |page: RECT, about: RECT, at: (i32, i32)| on_way(POINT { x: at.0, y: at.1 }, page, about);
+        let name = RECT { left: 100, top: 380, right: 260, bottom: 410 };
+        // (Over it, 4 px apart: the strip beside the name under the list is not the way.)
+        let over = RECT { left: 100, top: 100, right: 400, bottom: 376 };
+        for (at, want) in [((200, 250), true), ((150, 395), true), ((180, 378), true), ((259, 378), true), ((260, 378), false), ((260, 395), false), ((270, 395), false), ((299, 395), false), ((320, 378), false), ((99, 378), false), ((200, 410), false)] {
+            assert_eq!(kept(over, name, at), want, "over {at:?}");
+        }
+        // (Under it, 4 px apart.)
+        let under = RECT { left: 60, top: 414, right: 200, bottom: 600 };
+        for (at, want) in [((150, 412), true), ((100, 412), true), ((90, 412), false), ((210, 412), false), ((70, 500), true), ((250, 500), false)] {
+            assert_eq!(kept(under, name, at), want, "under {at:?}");
+        }
+        // (Beside it, right and left, taller and shorter than it.)
+        let ring = RECT { left: 10, top: 300, right: 74, bottom: 380 };
+        let right = RECT { left: 92, top: 100, right: 512, bottom: 560 };
+        for (at, want) in [((80, 340), true), ((80, 299), false), ((80, 380), false), ((40, 280), false), ((40, 400), false), ((300, 120), true)] {
+            assert_eq!(kept(right, ring, at), want, "right {at:?}");
+        }
+        let left = RECT { left: -200, top: 320, right: 0, bottom: 360 };
+        for (at, want) in [((5, 330), true), ((5, 310), false), ((5, 365), false), ((-100, 340), true)] {
+            assert_eq!(kept(left, ring, at), want, "left {at:?}");
+        }
+        // (Off both its sides, a card slid along past the dock's buttons: the way to its nearest corner, over the rest
+        // of the dock, and nothing past the ring away from it.)
+        let (ring, card) = (RECT { left: 3328, top: 300, right: 3392, bottom: 380 }, RECT { left: 2784, top: 436, right: 3284, bottom: 736 });
+        for (at, want) in [((3310, 400), true), ((3350, 430), true), ((3284, 436), true), ((3283, 436), true), ((3400, 400), false), ((3350, 290), false), ((3310, 740), false)] {
+            assert_eq!(kept(card, ring, at), want, "corner {at:?}");
+        }
+    }
 
     /// The page opens once the pointer has rested on the output's name, and not as it only passes; it stays while the
     /// pointer is on the name, on the page or on its way between, and closes once it has been off them a moment (back

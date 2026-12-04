@@ -537,6 +537,15 @@ pub fn paint(frame: &dyn Canvas, scene: &Scene, small: Small, size: (f32, f32)) 
         frame.key("");
         return hits;
     }
+    // Another PC's page in place of its readings (it is being reached, or cannot be): on its whole face, which keeps its
+    // size and form (a strip grew a panel's height and bar, owner 2026-12-04). It names the PC itself.
+    // (Not by `named_pc`: a page leaves no room to name it, see `view::named_width`.)
+    if let Some(pcs) = scene.pcs.filter(|pcs| pcs.remote() && pcs.status.page()) {
+        let mut hits = Vec::new();
+        view::paint_pc_page(frame, scene, view::Rect { x: 0.0, y: 0.0, w: size.0, h: size.1 }, pcs.name(), pcs.status, &mut hits);
+        frame.key("");
+        return hits;
+    }
     let readings = readings(scene);
     let painter = Painter { frame, scene, readings: &readings };
     // A widget showing another PC: its readings in the room its name leaves them (see `Small::named_apart`), and the PC
