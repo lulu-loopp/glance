@@ -546,13 +546,14 @@ pub fn record_tiles(frame: &dyn Canvas, scene: &Scene, lanes: &[Lane], layout: &
 }
 
 /// What each of `boxes` (each a thing on a station's lane, and its box's corner in what was drawn) drew in `parts`, from
-/// its own box's corner: those that drew anything, in their order.
+/// its own box's corner, whole (not cut to the lane's room it is lifted out of): those that drew anything, in their
+/// order.
 fn tiles_of(parts: &[Part], boxes: &[TileBox]) -> Vec<(view::Hit, Vec<Part>)> {
     boxes
         .iter()
         .map(|&(hit, (x, y))| {
             let key = view::tile_key(hit);
-            (hit, parts.iter().filter(|part| part.key.as_deref() == Some(key.as_str())).map(|part| part.moved((-x, -y))).collect::<Vec<Part>>())
+            (hit, parts.iter().filter(|part| part.key.as_deref() == Some(key.as_str())).map(|part| part.unclipped().moved((-x, -y))).collect::<Vec<Part>>())
         })
         .filter(|(_, parts)| !parts.is_empty())
         .collect()

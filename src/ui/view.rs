@@ -13022,6 +13022,10 @@ seven".into()));
             let tile = parts.iter().find(|part| part.key.as_deref() == Some(&tile_key(Hit::Shelf(2)))).expect("the thing pinned drawn");
             tile.ops.iter().find_map(|op| if let Op::Text { x, y, .. } = op { Some((*x, *y)) } else { None }).unwrap()
         };
+        // (Each thing on the station cut to its room as it moves: they were drawn over the lanes round it.)
+        for part in mid.iter().filter(|part| part.key.as_deref().is_some_and(|key| key.starts_with("tile."))) {
+            assert!(matches!(part.ops.first(), Some(Op::Clip { .. })), "{:?} not cut to the station's room", part.key);
+        }
         let (was, goes, on_its_way) = (first_text(&from), first_text(&to), first_text(&mid));
         assert_ne!(was, goes, "pinned: put elsewhere");
         let between = |a: f32, b: f32, m: f32| (a.min(b)..=a.max(b)).contains(&m);

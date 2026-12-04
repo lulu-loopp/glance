@@ -398,8 +398,19 @@ impl Op {
 }
 
 impl Part {
+    /// Where it draws (what it draws, not the room it is cut to).
     fn bounds(&self) -> Option<Bounds> {
-        self.ops.iter().filter_map(Op::bounds).reduce(Bounds::union)
+        self.ops.iter().filter(|op| !matches!(op, Op::Clip { .. })).filter_map(Op::bounds).reduce(Bounds::union)
+    }
+
+    /// It with no clip: drawn whole, out of the room it was cut to (a thing carried off its lane, see `carry`).
+    pub fn unclipped(&self) -> Part {
+        Part { key: self.key.clone(), ops: self.ops.iter().filter(|op| !matches!(op, Op::Clip { .. } | Op::Unclip)).cloned().collect() }
+    }
+
+    /// It moved by `map`, the rooms it is cut to where they are (what it draws moves, not the room it is drawn in).
+    fn mapped_within(&self, map: &Map) -> Part {
+        Part { key: self.key.clone(), ops: self.ops.iter().map(|op| if matches!(op, Op::Clip { .. }) { op.clone() } else { op.mapped(map) }).collect() }
     }
 
     /// Where it draws: left, top, width, height (for tests of where things are).
@@ -466,8 +477,8 @@ impl Part {
         }
         let (Some(from), Some(into)) = (self.bounds(), to.bounds()) else { return to.faded(t) };
         let midway = from.lerp(into, t);
-        let mut ops = self.mapped(&Map { from, to: midway, sizes: 1.0 }).faded(1.0 - t).ops;
-        ops.extend(to.mapped(&Map { from: into, to: midway, sizes: 1.0 }).faded(t).ops);
+        let mut ops = self.mapped_within(&Map { from, to: midway, sizes: 1.0 }).faded(1.0 - t).ops;
+        ops.extend(to.mapped_within(&Map { from: into, to: midway, sizes: 1.0 }).faded(t).ops);
         Part { key: to.key.clone(), ops }
     }
 }
@@ -522,6 +533,11 @@ pub fn ease(t: f32) -> f32 {
 /// names it is told (see `Canvas::key`), scaled by `scale` and moved by
 /// `at`; it measures with `measure`. What is drawn unnamed is named by the
 /// scope it is drawn in (see `Canvas::scope`).
+///
+/// Each part is whole by itself: what it draws within a clip is drawn within it in the part itself, whatever part the
+/// clip was begun in (a lane's things, each a part of its own, are cut to the lane's room as it is begun in the lane's
+/// part). Parts are drawn one after another, each name's things together, so a clip recorded only where it was begun
+/// cut nothing of another part's (a turning panel drew a station's things over the lanes round it).
 pub struct Recorder<'a> {
     measure: &'a dyn Canvas,
     scale: f32,
@@ -530,28 +546,54 @@ pub struct Recorder<'a> {
     /// The scopes it is drawn in, each named whole (within those it is in).
     scopes: RefCell<Vec<String>>,
     parts: RefCell<Vec<Part>>,
+    /// The clips drawn within now, outermost first.
+    clips: RefCell<Vec<Op>>,
+    /// The clips each part (by its place in `parts`) has begun and not ended.
+    begun: RefCell<Vec<Vec<Op>>>,
 }
 
 impl<'a> Recorder<'a> {
     pub fn new(measure: &'a dyn Canvas, scale: f32, at: (f32, f32)) -> Self {
-        Recorder { measure, scale, at, key: RefCell::new(None), scopes: RefCell::new(Vec::new()), parts: RefCell::new(Vec::new()) }
+        Recorder { measure, scale, at, key: RefCell::new(None), scopes: RefCell::new(Vec::new()), parts: RefCell::new(Vec::new()), clips: RefCell::new(Vec::new()), begun: RefCell::new(Vec::new()) }
     }
 
     /// What was drawn: each name's things together, as one part, where the
-    /// name was first used.
+    /// name was first used, each clip it begun ended in it.
     pub fn parts(self) -> Vec<Part> {
-        self.parts.into_inner()
+        let mut parts = self.parts.into_inner();
+        for (part, begun) in parts.iter_mut().zip(self.begun.into_inner()) {
+            part.ops.extend(begun.iter().map(|_| Op::Unclip));
+        }
+        parts
     }
 
-    fn push(&self, op: Op) {
+    fn mapped(&self, op: Op) -> Op {
         let map = Map { from: Bounds { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, to: Bounds { x: self.at.0, y: self.at.1, w: self.scale, h: self.scale }, sizes: self.scale };
-        let op = op.mapped(&map);
+        op.mapped(&map)
+    }
+
+    /// `op` (drawn, not a clip) recorded in the part of the name drawn under, within the clips drawn within now: those
+    /// that part has begun that are not ended there first, and those it has not begun there.
+    fn push(&self, op: Op) {
+        let op = self.mapped(op);
         let key = self.key.borrow().clone().or_else(|| self.scopes.borrow().last().cloned());
         let mut parts = self.parts.borrow_mut();
-        match key.as_ref().and_then(|key| parts.iter_mut().find(|part| part.key.as_ref() == Some(key))) {
-            Some(part) => part.ops.push(op),
-            None => parts.push(Part { key, ops: vec![op] }),
-        }
+        let mut begun = self.begun.borrow_mut();
+        let at = match key.as_ref().and_then(|key| parts.iter().position(|part| part.key.as_ref() == Some(key))) {
+            Some(at) => at,
+            None => {
+                parts.push(Part { key, ops: Vec::new() });
+                begun.push(Vec::new());
+                parts.len() - 1
+            }
+        };
+        let clips = self.clips.borrow();
+        let kept = begun[at].iter().zip(clips.iter()).take_while(|(a, b)| a == b).count();
+        let part = &mut parts[at];
+        part.ops.extend((kept..begun[at].len()).map(|_| Op::Unclip));
+        part.ops.extend(clips[kept..].iter().cloned());
+        begun[at] = clips.clone();
+        part.ops.push(op);
     }
 }
 
@@ -586,20 +628,24 @@ impl Canvas for Recorder<'_> {
         self.measure.ink(text, font)
     }
 
+    // (A clip is begun in each part as that part draws within it: see `push`.)
     fn clip(&self, x: f32, y: f32, w: f32, h: f32) {
-        self.push(Op::Clip { x, y, w, h, part: None, fades: (0.0, 0.0) });
+        let clip = self.mapped(Op::Clip { x, y, w, h, part: None, fades: (0.0, 0.0) });
+        self.clips.borrow_mut().push(clip);
     }
 
     fn clip_part(&self, x: f32, y: f32, w: f32, h: f32, fraction: f32, up: bool) {
-        self.push(Op::Clip { x, y, w, h, part: Some((fraction, up)), fades: (0.0, 0.0) });
+        let clip = self.mapped(Op::Clip { x, y, w, h, part: Some((fraction, up)), fades: (0.0, 0.0) });
+        self.clips.borrow_mut().push(clip);
     }
 
     fn clip_fading(&self, x: f32, y: f32, w: f32, h: f32, fades: (f32, f32)) {
-        self.push(Op::Clip { x, y, w, h, part: None, fades });
+        let clip = self.mapped(Op::Clip { x, y, w, h, part: None, fades });
+        self.clips.borrow_mut().push(clip);
     }
 
     fn unclip(&self) {
-        self.push(Op::Unclip);
+        self.clips.borrow_mut().pop();
     }
 
     fn fill(&self, color: Color, x: f32, y: f32, w: f32, h: f32) {
@@ -896,5 +942,58 @@ mod tests {
         assert_eq!(parts[0].ops[0], Op::Fill { color: INK, x: 7.0, y: 7.0, w: 20.0, h: 20.0 });
         assert_eq!(parts[0].ops[1], Op::Circle { color: INK, centre: Point { x: 7.0, y: 7.0 }, radius: 6.0 });
         assert_eq!(parts[1].key, None);
+    }
+
+    /// What is drawn within a clip is cut to it in its own part, whatever part the clip was begun in: a lane's things
+    /// (parts of their own) cut to the lane's room, what is drawn after the clip's end not; a part begun and ended in
+    /// another clip ends the one and begins the other. A part that drew nothing within a clip is not cut by it.
+    #[test]
+    fn each_part_is_cut_to_the_clips_it_is_drawn_within() {
+        let recorder = Recorder::new(&Measure, 1.0, (0.0, 0.0));
+        let room = Op::Clip { x: 0.0, y: 10.0, w: 100.0, h: 50.0, part: None, fades: (0.0, 0.0) };
+        let other = Op::Clip { x: 0.0, y: 80.0, w: 100.0, h: 20.0, part: None, fades: (0.0, 0.0) };
+        let fill = |y: f32| Op::Fill { color: INK, x: 0.0, y, w: 10.0, h: 10.0 };
+        recorder.key("lane");
+        recorder.fill(INK, 0.0, 0.0, 10.0, 10.0);
+        recorder.clip(0.0, 10.0, 100.0, 50.0);
+        recorder.key("tile.1");
+        recorder.fill(INK, 0.0, 5.0, 10.0, 10.0);
+        recorder.key("tile.2");
+        recorder.fill(INK, 0.0, 30.0, 10.0, 10.0);
+        recorder.key("lane");
+        recorder.unclip();
+        recorder.fill(INK, 0.0, 70.0, 10.0, 10.0);
+        recorder.key("tile.1");
+        recorder.clip(0.0, 80.0, 100.0, 20.0);
+        recorder.fill(INK, 0.0, 85.0, 10.0, 10.0);
+        recorder.unclip();
+        let parts = recorder.parts();
+        let of = |key: &str| parts.iter().find(|part| part.key.as_deref() == Some(key)).unwrap().ops.clone();
+        assert_eq!(of("lane"), vec![fill(0.0), fill(70.0)]);
+        assert_eq!(of("tile.1"), vec![room.clone(), fill(5.0), Op::Unclip, other, fill(85.0), Op::Unclip]);
+        assert_eq!(of("tile.2"), vec![room, fill(30.0), Op::Unclip]);
+        // (Drawn one part after another, each is cut to its own room: the clips begun are ended.)
+        let mut open = 0i32;
+        for op in parts.iter().flat_map(|part| &part.ops) {
+            open += match op { Op::Clip { .. } => 1, Op::Unclip => -1, _ => 0 };
+            assert!(open >= 0);
+        }
+        assert_eq!(open, 0);
+        // (Carried off its lane: whole.)
+        assert_eq!(parts.iter().find(|part| part.key.as_deref() == Some("tile.2")).unwrap().unclipped().ops, vec![fill(30.0)]);
+    }
+
+    /// A part drawn otherwise at either end moves whole from box to box in the room it is cut to, which does not move
+    /// with it; where it is is where it draws, not its room.
+    #[test]
+    fn a_part_moving_whole_stays_cut_to_its_room() {
+        let room = Op::Clip { x: 0.0, y: 0.0, w: 100.0, h: 100.0, part: None, fades: (0.0, 0.0) };
+        let from = Part { key: Some("t".into()), ops: vec![room.clone(), Op::Fill { color: INK, x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, Op::Unclip] };
+        let to = Part { key: Some("t".into()), ops: vec![room.clone(), Op::Rounded { color: INK, x: 50.0, y: 50.0, w: 10.0, h: 10.0, radius: 2.0 }, Op::Unclip] };
+        let mid = between(&[from], &[to], 0.5);
+        assert_eq!(mid.len(), 1);
+        assert_eq!(mid[0].ops.iter().filter(|op| **op == room).count(), 2, "{:?}", mid[0].ops);
+        let drawn: Vec<Bounds> = mid[0].ops.iter().filter(|op| !matches!(op, Op::Clip { .. } | Op::Unclip)).filter_map(Op::bounds).collect();
+        assert!(drawn.iter().all(|b| (b.x - 25.0).abs() < 1e-3 && (b.y - 25.0).abs() < 1e-3), "{drawn:?}");
     }
 }
