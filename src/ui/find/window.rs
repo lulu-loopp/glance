@@ -1769,6 +1769,16 @@ impl Finder {
             What::Program(target) => crate::station::thumbs::icon(Path::new(target), pixels),
             What::Path(path) => match row.kind {
                 Kind::File(FileKind::Picture | FileKind::Screenshot) => crate::station::thumbs::of(path, pixels),
+                // (A video by a frame of it, marked as one to play, where Windows makes one: else by its icon.)
+                Kind::File(FileKind::Video) => match crate::station::thumbs::thumbnail(path, pixels) {
+                    Some(picture) => {
+                        let (x, y, w, h) = picture.fitted_in(centre.x - side / 2.0, centre.y - side / 2.0, side, side);
+                        frame.picture(&picture, x, y, w, h, 3.0, shown);
+                        crate::ui::view::paint_play_mark(frame, centre, w.min(h), shown);
+                        return;
+                    }
+                    None => crate::station::thumbs::icon(path, pixels),
+                },
                 _ => crate::station::thumbs::icon(path, pixels),
             },
             _ => None,

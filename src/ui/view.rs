@@ -6745,6 +6745,9 @@ fn paint_face(frame: &dyn Canvas, theme: &Theme, ink: super::theme::Ink, tile: &
             // for it.
             let centre = Point { x: x + w / 2.0, y: y + h / 2.0 };
             // (What the count goes with: the picture, its plate's corner; an icon, its own corner.)
+            // A video, by a frame of it as Explorer shows it (marked as one to play), where Windows makes one; till
+            // then, and where it makes none, by its icon as any other file.
+            let frame_of = shows_frame(path).then(|| crate::station::thumbs::thumbnail(path, picture_pixels(frame, w.max(h)))).flatten();
             let corner = if shows_itself(path) {
                 plate();
                 match crate::station::thumbs::of(path, picture_pixels(frame, w.max(h))) {
@@ -6752,6 +6755,11 @@ fn paint_face(frame: &dyn Canvas, theme: &Theme, ink: super::theme::Ink, tile: &
                     Some(picture) => frame.picture_within(&picture, picture.fitted_in(x, y, w, h), (x, y, w, h, radius), shows),
                     None => frame.icon(Icon::Image, centre, small * 0.4, theme.text3),
                 }
+                (x + w - 5.0, y + h - 5.0)
+            } else if let Some(picture) = frame_of {
+                plate();
+                frame.picture_within(&picture, picture.fitted_in(x, y, w, h), (x, y, w, h, radius), shows);
+                paint_play_mark(frame, centre, small, shows);
                 (x + w - 5.0, y + h - 5.0)
             } else {
                 let side = (small * 0.62).min(96.0);
@@ -6915,6 +6923,22 @@ fn kind_colour(kind: &str) -> Color {
         _ => 0x7B8190,
     };
     Color::hex(hex, 1.0)
+}
+
+/// Whether the file at `path` is a video, shown by a frame of it (its thumbnail, where Windows makes one: see
+/// `thumbs::thumbnail`) with a mark to play over it.
+pub(crate) fn shows_frame(path: &std::path::Path) -> bool {
+    let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    crate::station::recent::VIDEOS.contains(&extension.as_str())
+}
+
+/// The mark over a frame of a video (see `shows_frame`) that says it is one: a play arrow on a dark disc round
+/// `centre`, sized by the frame's smaller side (`small`), `shows` of it.
+pub(crate) fn paint_play_mark(frame: &dyn Canvas, centre: Point, small: f32, shows: f32) {
+    let across = (small * 0.34).clamp(12.0, 34.0);
+    frame.fill_rounded(Color::hex(0x000000, 0.45 * shows), centre.x - across / 2.0, centre.y - across / 2.0, across, across, across / 2.0);
+    // (The arrow's weight is left of its box's middle: moved right a little to look centred.)
+    frame.icon(Icon::Play, Point { x: centre.x + across * 0.04, y: centre.y }, across * 0.5, Color::hex(0xFFFFFF, shows));
 }
 
 /// Whether the file at `path` is a picture, shown as itself (its thumbnail filling its plate); any other, or a folder,
@@ -9139,6 +9163,41 @@ pub(crate) mod tests {
         }
         crate::studio::save_png(&std::path::PathBuf::from(format!("{}/target/kept-at-hand-tags.png", env!("CARGO_MANIFEST_DIR"))), (w * 2.0) as u32, (h * 2.0) as u32, &draw()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A video on the station, by a frame of it with its mark to play, at a tile's size and a list's, light and dark:
+    /// `GLANCE_VIDEO=<an mp4> cargo test --features studio --lib -- --ignored video_faces` writes
+    /// `target/video-faces.png`.
+    #[test]
+    #[ignore = "writes a picture to look at"]
+    #[cfg(feature = "studio")]
+    fn video_faces() {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let _device = crate::ui::gfx::held().unwrap();
+        use crate::ui::theme::{Skin, Theme};
+        let video = std::path::PathBuf::from(std::env::var("GLANCE_VIDEO").expect("GLANCE_VIDEO names a video"));
+        crate::station::thumbs::start(|| {});
+        let tile = Tile { id: 1, label: "clip.mp4".into(), about: String::new(), when: None, face: Face::Picture { path: video.clone(), more: 0 }, pinned: false, tags: Vec::new(), badge: None, part: None, group: Grouped::default() };
+        let gfx = crate::ui::gfx::Gfx::new().expect("graphics");
+        let (w, h) = (400.0, 240.0);
+        let draw = || {
+            gfx.draw_offscreen(((w * 2.0) as u32, (h * 2.0) as u32), 2.0, |frame| {
+                for (row, dark) in [false, true].into_iter().enumerate() {
+                    let theme = Theme::new(Skin::Glass, dark);
+                    let y0 = row as f32 * 120.0;
+                    frame.fill(if dark { Color::hex(0x1C2030, 1.0) } else { Color::hex(0xE4E9F2, 1.0) }, 0.0, y0, w, 120.0);
+                    paint_face(frame, &theme, theme.ink("station"), &tile, 20.0, y0 + 16.0, 120.0, 88.0, 1.0);
+                    paint_face(frame, &theme, theme.ink("station"), &tile, 170.0, y0 + 30.0, 60.0, 60.0, 1.0);
+                    paint_face(frame, &theme, theme.ink("station"), &tile, 260.0, y0 + 44.0, 32.0, 32.0, 1.0);
+                }
+            })
+            .expect("drawn")
+        };
+        for _ in 0..30 {
+            let _ = draw();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        crate::studio::save_png(&std::path::PathBuf::from(format!("{}/target/video-faces.png", env!("CARGO_MANIFEST_DIR"))), (w * 2.0) as u32, (h * 2.0) as u32, &draw()).unwrap();
     }
 
     /// The frosted glass's sliders, at rest, under the pointer and held, on a light and a dark ground:
