@@ -36,7 +36,7 @@ const LIST_ROWS: usize = 4;
 const DOTS: usize = 3;
 /// How far in from a cell's edges the box of the day chosen (or lit) is.
 const CELL_INSET: f32 = 3.0;
-/// How long before a meeting begins its join button is lit (s): before, it is there, quiet.
+/// How long before a meeting begins its join button is in the accent (s): before, it is there, grey.
 const JOIN_BEFORE: i64 = 10 * 60;
 
 /// What a press on the lane lands on: the buttons of its head, a day's cell (its day number, see `Day::number`), an
@@ -515,7 +515,7 @@ fn paint_strip(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, 
         }
     }
     if let Some(soon) = row.join {
-        right = paint_join(frame, scene, (right, middle), row.key, soon, hits) - 10.0;
+        right = paint_join(frame, (scene.theme, scene.lang, scene.hover), (right, middle), row.key, soon, hits) - 10.0;
     }
     if scene.hover == Some(hit) {
         frame.fill_rounded(theme.hover, x - 4.0, middle - ROW / 2.0 + 2.0, right - x + 8.0, ROW - 4.0, theme.control_radius.min(10.0));
@@ -1195,18 +1195,22 @@ pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f
     }
 }
 
-/// The join button of the meeting of the event `key`, its right edge at `right`, centred on `middle`: lit (the accent's
-/// fill) where it begins `soon` or has begun, else quiet (the accent's ink on a tint of it). Where its left edge is.
-fn paint_join(frame: &dyn Canvas, scene: &Scene, (right, middle): (f32, f32), key: u64, soon: bool, hits: &mut Vec<HitBox>) -> f32 {
-    let theme = scene.theme;
-    let says = scene.lang.pick("加入", "Join");
+/// The join button of the meeting of the event `key`, its right edge at `right`, centred on `middle`, in the list's own
+/// tones (a solid accent pill stood out of the rows round it): the accent's ink on a tint of it where it begins `soon`
+/// or has begun, else grey on the grey a button under the pointer has. Where its left edge is.
+fn paint_join(frame: &dyn Canvas, (theme, lang, hover): (&Theme, Lang, Option<Hit>), (right, middle): (f32, f32), key: u64, soon: bool, hits: &mut Vec<HitBox>) -> f32 {
+    let says = lang.pick("加入", "Join");
     let font = Font { weight: 600.0, ..theme.small };
     let (wide, tall) = (frame.measure(says, font) + 38.0, 26.0);
     let at = right - wide;
     let hit = Hit::Calendar(CalendarHit::Join(key));
-    let lit = scene.hover == Some(hit);
-    let accent = accent(theme);
-    let (fill, ink) = if soon { (if lit { accent.alpha(0.85) } else { accent }, ink_on(accent)) } else { (accent.alpha(if lit { 0.22 } else { 0.13 }), accent) };
+    let lit = hover == Some(hit);
+    let (fill, ink) = if soon {
+        let accent = accent(theme);
+        (accent.alpha(if lit { 0.24 } else { 0.14 }), accent)
+    } else {
+        (theme.text.alpha(if lit { 0.12 } else { 0.06 }), theme.text2)
+    };
     frame.fill_rounded(fill, at, middle - tall / 2.0, wide, tall, tall / 2.0);
     frame.icon(Icon::Video, Point { x: at + 16.0, y: middle }, 14.0, ink);
     frame.text(says, font, ink, at + 28.0, frame.line_top(font, middle), wide - 28.0, Align::Start);
@@ -1583,7 +1587,7 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
     let words = mark_x + BAR + BAR_GAP;
     let mut right = left + width;
     if let Some(soon) = row.join {
-        right = paint_join(frame, scene, (right, middle), row.key, soon, hits) - 8.0;
+        right = paint_join(frame, (scene.theme, scene.lang, scene.hover), (right, middle), row.key, soon, hits) - 8.0;
     }
     let room = (right - words).max(0.0);
     let title_font = Font { weight: 600.0, ..theme.body };
@@ -1632,7 +1636,38 @@ pub(crate) fn lane_of_rows(rows: u32) -> CalendarLane {
 mod tests {
     use super::*;
 
-    /// A meeting's row has its join button till it ends, lit from a while before it begins: one coming later in the day
+    /// A meeting's join button, grey and in the accent, at rest and under the pointer, in each skin, light and dark:
+    /// `cargo test --features studio --lib -- --ignored join_buttons` writes `target/join-buttons.png`.
+    #[test]
+    #[ignore = "writes a picture to look at"]
+    #[cfg(feature = "studio")]
+    fn join_buttons() {
+        use crate::ui::theme::{Skin, Theme};
+        let _device = crate::ui::gfx::held().unwrap();
+        let gfx = crate::ui::gfx::Gfx::new().expect("graphics");
+        let rows = [(Skin::Glass, false), (Skin::Glass, true), (Skin::Fluent, false), (Skin::Fluent, true), (Skin::Paper, false), (Skin::Paper, true)];
+        let (w, h) = (420.0, 60.0 * rows.len() as f32);
+        let pixels = gfx
+            .draw_offscreen(((w * 2.0) as u32, (h * 2.0) as u32), 2.0, |frame| {
+                for (n, (skin, dark)) in rows.iter().enumerate() {
+                    let theme = Theme::new(*skin, *dark);
+                    let y = n as f32 * 60.0;
+                    let ground = if *skin == Skin::Paper { theme.paper } else if *dark { Color::hex(0x24262A, 1.0) } else { Color::hex(0xF6F7F9, 1.0) };
+                    frame.fill(ground, 0.0, y, w, 60.0);
+                    let title = Font { weight: 600.0, ..theme.body };
+                    frame.text("Group Meeting", title, theme.text, 12.0, frame.line_top(title, y + 30.0), 140.0, Align::Start);
+                    let mut right = w - 12.0;
+                    for (key, soon, hover) in [(1u64, true, true), (2, true, false), (3, false, true), (4, false, false)] {
+                        let hovered = hover.then_some(Hit::Calendar(CalendarHit::Join(key)));
+                        right = paint_join(frame, (&theme, Lang::Zh, hovered), (right, y + 30.0), key, soon, &mut Vec::new()) - 8.0;
+                    }
+                }
+            })
+            .expect("drawn");
+        crate::studio::save_png(&std::path::PathBuf::from(format!("{}/target/join-buttons.png", env!("CARGO_MANIFEST_DIR"))), (w * 2.0) as u32, (h * 2.0) as u32, &pixels).unwrap();
+    }
+
+    /// A meeting's row has its join button till it ends, in the accent from a while before it begins: one coming later in the day
     /// is joined from its row too, not only from its card.
     #[test]
     fn a_meeting_is_joined_from_its_row_till_it_ends() {
@@ -1665,8 +1700,8 @@ END:VCALENDAR
             let now = values::wall(day, at.0 as i64 * 3600 + at.1 as i64 * 60) - 8 * 3600;
             event_row(&snapshot, shown, day, &here, now, true).1.join
         };
-        assert_eq!(join("Group", (9, 0)), Some(false), "hours before: there, quiet");
-        assert_eq!(join("Group", (10, 55)), Some(true), "minutes before: lit");
+        assert_eq!(join("Group", (9, 0)), Some(false), "hours before: there, grey");
+        assert_eq!(join("Group", (10, 55)), Some(true), "minutes before: in the accent");
         assert_eq!(join("Group", (12, 0)), Some(true), "under way");
         assert_eq!(join("Group", (12, 30)), None, "ended");
         assert_eq!(join("Talk", (9, 0)), None, "no meeting");
