@@ -147,6 +147,16 @@ const MSI_NCT6687D: Layout = Layout {
     fans: &[To("cpu_fan"), To("pump_fan"), To("system_fan_1"), To("system_fan_2"), To("system_fan_3"), To("system_fan_4"), To("system_fan_5"), To("system_fan_6")],
 };
 
+/// MSI's MPG Z890I EDGE TI WIFI reads its fans on the inputs MSI's other boards do for its CPU_FAN1 and PUMP_SYS1
+/// headers, its third input on the fan of its VRM's heatsink and its sixteenth on SYS_FAN1, its only system fan
+/// header (read on that board: the third turning from 2200 to 13000 RPM and back as its VRM warmed and cooled, as no
+/// case fan can, the sixteenth with its case fans as its owner told where they were plugged). It has no header for any
+/// other input.
+const MSI_MPG_Z890I_EDGE_TI_WIFI: Layout = Layout {
+    temps: MSI_NCT6687D.temps,
+    fans: &[To("cpu_fan"), To("pump_fan"), To("vrm_fan"), Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, To("system_fan_1")],
+};
+
 /// ASUS's ROG STRIX B850-F GAMING WIFI7 NEO wires its NCT6799D's SYSTIN to the reading Armoury Crate calls its
 /// motherboard's, its CPUTIN to the processor's socket and its AUXTIN4 to its VRM thermistor (read beside Armoury Crate
 /// on that board through a few minutes of load: SYSTIN 20 to 21 °C as its motherboard, AUXTIN4 38 to 40 and back as its
@@ -172,6 +182,9 @@ fn layout(vendor: &str, board: &str, chip: u16) -> Option<&'static Layout> {
     }
     // (The NCT6687D, whatever its revision.)
     if vendor.starts_with("Micro-Star") && chip & 0xFFF0 == 0xD590 {
+        if board.eq_ignore_ascii_case("MPG Z890I EDGE TI WIFI (MS-7E33)") {
+            return Some(&MSI_MPG_Z890I_EDGE_TI_WIFI);
+        }
         return Some(&MSI_NCT6687D);
     }
     // (The NCT6799D, whatever its revision.)
@@ -842,12 +855,31 @@ mod tests {
         assert_eq!(generic, shown(&["AUXTIN0", "AUXTIN1"]));
     }
 
+    /// The MPG Z890I EDGE TI WIFI's fans by its headers and its VRM's fan, the inputs it has no header for not shown;
+    /// MSI's other boards still by the inputs' own numbers.
+    #[test]
+    fn names_the_mpg_z890i_edge_ti_wifis_fans() {
+        let msi = "Micro-Star International Co., Ltd.";
+        let board = super::layout(msi, "MPG Z890I EDGE TI WIFI (MS-7E33)", 0xD592).expect("the MPG Z890I EDGE TI WIFI's wiring");
+        let fans: Vec<Option<String>> = (0..16).map(|fan| super::wired_name(Some(board), fan, |l| l.fans, || (fan + 1).to_string())).collect();
+        let mut shown = vec![None; 16];
+        shown[0] = Some("cpu_fan".to_string());
+        shown[1] = Some("pump_fan".to_string());
+        shown[2] = Some("vrm_fan".to_string());
+        shown[15] = Some("system_fan_1".to_string());
+        assert_eq!(fans, shown);
+        assert_eq!(super::wired_name(Some(board), 1, |l| l.temps, || "1".to_string()).as_deref(), Some("system"));
+        let other = super::layout(msi, "MAG X670E TOMAHAWK WIFI (MS-7E12)", 0xD592).expect("MSI's NCT6687D");
+        assert_eq!(super::wired_name(Some(other), 2, |l| l.fans, || "3".to_string()).as_deref(), Some("system_fan_1"));
+        assert_eq!(super::wired_name(Some(other), 15, |l| l.fans, || "16".to_string()).as_deref(), Some("16"));
+    }
+
     /// Every input a known board's wiring names has a name in both languages (a key with none would be shown as it
     /// is spelled).
     #[test]
     fn every_wired_input_has_a_name() {
         use crate::ui::text::Lang;
-        let layouts = [&super::GIGABYTE_IT8689E, &super::GIGABYTE_IT8696E, &super::GIGABYTE_B760M_GAMING_WIFI6_PLUS_GEN5, &super::MSI_NCT6687D, &super::ASUS_ROG_STRIX_B850_F_GAMING_WIFI7_NEO];
+        let layouts = [&super::GIGABYTE_IT8689E, &super::GIGABYTE_IT8696E, &super::GIGABYTE_B760M_GAMING_WIFI6_PLUS_GEN5, &super::MSI_NCT6687D, &super::MSI_MPG_Z890I_EDGE_TI_WIFI, &super::ASUS_ROG_STRIX_B850_F_GAMING_WIFI7_NEO];
         let keys = layouts.iter().flat_map(|layout| layout.temps.iter().chain(layout.fans.iter())).filter_map(|wired| match wired {
             super::To(key) => Some(*key),
             _ => None,
