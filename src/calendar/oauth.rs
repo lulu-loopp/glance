@@ -15,6 +15,11 @@ use serde::Deserialize;
 
 use crate::ui::text::Lang;
 
+/// Whether a Google account may be connected: Glance's app with Google is in testing till Google has verified it, and
+/// only its test users may sign in (others were turned away by Google's page). Accounts connected before are kept and
+/// read. Till then a Google calendar is subscribed to by its secret address (see `settings_window::subscribe_said`).
+pub const GOOGLE_OPEN: bool = false;
+
 /// Whose account it is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
