@@ -2063,6 +2063,11 @@ impl Widgets {
         self.list.iter().any(|w| w.window.hwnd == hwnd)
     }
 
+    /// What the widget at `hwnd` drew at `at` (on the screen), as it was last drawn.
+    pub fn hit_at_screen(&self, hwnd: HWND, at: POINT) -> Option<view::Hit> {
+        self.list.iter().find(|w| w.window.hwnd == hwnd)?.hit_on_screen(at)
+    }
+
     /// A widget torn off the panel: showing `form` at `scale` with its
     /// corner at `at` on `contact`'s screen, in hand, the pointer `grab`
     /// from its corner; on the desktop the panel had taken (`lent`: its

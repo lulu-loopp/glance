@@ -1183,6 +1183,7 @@ impl Controller {
             if crate::ui::calendar::edit::is_up() {
                 use crate::ui::calendar::edit::{self, Handled as Edited};
                 let esc = msg.hwnd.is_invalid() && msg.message == WM_HOTKEY && msg.wParam.0 == ESCAPE_HOTKEY as usize;
+                let card = edit::shown();
                 let handled = if edit::owns(msg.hwnd) && msg.message == crate::ui::keys::LEFT {
                     if edit::keys_left(msg.wParam) { Edited::Changed } else { Edited::Taken }
                 } else if edit::owns(msg.hwnd) {
@@ -1195,7 +1196,31 @@ impl Controller {
                 };
                 match handled {
                     Edited::Done { .. } => {
-                        closing_press.closed_by(msg.message);
+                        // A press on another event where it was opened from (or on another's join button): that one's,
+                        // as it would be with no card up (its card opened in this one's place), the press given to it.
+                        // Else the press is the card's alone (on its own event's row, pressed again, it only closes).
+                        let other = (msg.message == WM_LBUTTONDOWN).then_some(card).flatten().filter(|&(owner, key)| {
+                            let hit = if widgets.owns(owner) { widgets.hit_at_screen(owner, msg.pt) } else { panels.iter().find(|panel| panel.window.hwnd == owner).and_then(|panel| panel.hit_at_screen(msg.pt)) };
+                            match hit {
+                                Some(Hit::Calendar(view::calendar::CalendarHit::Event(other))) => other != key,
+                                Some(Hit::Calendar(view::calendar::CalendarHit::Join(_))) => true,
+                                _ => false,
+                            }
+                        });
+                        match other {
+                            Some((owner, _)) => {
+                                let mut client = msg.pt;
+                                let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(owner, &mut client) };
+                                // (Counted as the panel's own once, as it came to the card: not again as it comes there.)
+                                OURS.fetch_sub(1, Ordering::Relaxed);
+                                // (Its button's coming up too, given there now: let go quickly, that came to the card as
+                                // it closed. That which comes after goes to the card it opens, which takes the mouse.)
+                                let at = LPARAM(point_param(client.x, client.y));
+                                let _ = unsafe { PostMessageW(Some(owner), WM_LBUTTONDOWN, msg.wParam, at) };
+                                let _ = unsafe { PostMessageW(Some(owner), WM_LBUTTONUP, WPARAM(0), at) };
+                            }
+                            None => closing_press.closed_by(msg.message),
+                        }
                         rename_closed(&mut panels, &mut widgets);
                         if !matches!(msg.message, WM_HOTKEY | TOGGLE | OPEN_FROM_TRAY) || esc {
                             continue;
@@ -5625,6 +5650,12 @@ impl<'a> Panel<'a> {
     /// Which hit region a point in the window's client area (physical px) is in.
     fn hit_at(&self, client: POINT) -> Option<Hit> {
         self.hits_at(client).next()
+    }
+
+    /// Which hit region a point on the screen (physical px) is in, as it was last drawn.
+    fn hit_at_screen(&self, at: POINT) -> Option<Hit> {
+        let window = self.placement.as_ref()?.window;
+        self.hit_at(POINT { x: at.x - window.left, y: at.y - window.top })
     }
 
     /// Where each thing drawn is on the screen (physical px), as it was just drawn.

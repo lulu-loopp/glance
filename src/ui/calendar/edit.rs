@@ -223,6 +223,11 @@ pub fn shown_for(owner: HWND) -> Option<u64> {
     CARD.with_borrow(|card| card.as_ref().filter(|card| card.owner == owner.0 as isize).map(|card| crate::ui::view::calendar::event_key(&card.of)))
 }
 
+/// The window it was opened from and what the row of its event is known by, where it is up.
+pub fn shown() -> Option<(HWND, u64)> {
+    CARD.with_borrow(|card| card.as_ref().map(|card| (HWND(card.owner as *mut _), crate::ui::view::calendar::event_key(&card.of))))
+}
+
 /// Whether it is up, opened from the window `owner`.
 pub fn up_for(owner: HWND) -> bool {
     CARD.with_borrow(|card| card.as_ref().is_some_and(|card| card.owner == owner.0 as isize))
