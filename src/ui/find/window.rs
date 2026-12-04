@@ -374,6 +374,8 @@ enum Hit {
     Scope,
     /// A paired PC's row's fetch button, by the row's place among the names shown.
     Fetch(usize),
+    /// A file's or folder's row's button opening the folder it is in, by the row's place among the names shown.
+    Reveal(usize),
     /// The foot's answer to a fetch asked about: fetched, or not.
     Go,
     Stop,
@@ -1691,6 +1693,24 @@ impl Finder {
                     0.0
                 }
             }
+            // (A file's or folder's: the button opening the folder it is in, at its right as it is picked or under the
+            // pointer.)
+            What::Path(_) => {
+                let under = matches!(self.hovered(), Some(Hit::Row(on) | Hit::Reveal(on)) if on == at);
+                if at == self.pick || under {
+                    let r = Rect { x: WIDTH - INSET - 4.0 - FETCH, y: y + (tall - FETCH) / 2.0, w: FETCH, h: FETCH };
+                    if r.y >= list.y && r.y + r.h <= list.y + list.h {
+                        if self.hovered() == Some(Hit::Reveal(at)) {
+                            frame.fill_rounded(ink.hover, r.x, r.y, r.w, r.h, 7.0);
+                        }
+                        frame.icon(Icon::FolderOpen, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 16.0, ink.text2);
+                        self.hits.push((r, Hit::Reveal(at)));
+                    }
+                    FETCH_ROOM
+                } else {
+                    0.0
+                }
+            }
             _ => 0.0,
         };
         let room = WIDTH - INSET - 12.0 - left - fetch_room - if meta.is_some() { META + 12.0 } else { key.map_or(0.0, |(_, wide)| wide + 12.0) };
@@ -1820,7 +1840,7 @@ impl Finder {
         };
         let left = match &self.told {
             Some((said, at)) if at.elapsed() < TOLD_FOR => said.clone(),
-            _ if self.typing.string().trim().is_empty() => lang.pick("Enter 打开 · Ctrl+Enter 打开所在位置 · Tab 切换类别", "Enter to open · Ctrl+Enter to open file location · Tab to switch category").into(),
+            _ if self.typing.string().trim().is_empty() => lang.pick("Enter 打开 · Ctrl+Enter 打开所在文件夹 · Tab 切换类别", "Enter to open · Ctrl+Enter to open containing folder · Tab to switch category").into(),
             // (What is shown is what was typed itself: see `results::gather`.)
             _ if self.shown.total == 0 && !self.shown.lines.is_empty() => not_searched(lang.pick("本机未找到相符的项目", "No results on this PC").into()),
             // (A paired PC alone that did not answer says so in the list.)
@@ -1943,6 +1963,7 @@ impl Finder {
     fn tip_for(&mut self, hovered: Option<Hit>) {
         let said = match hovered {
             Some(Hit::Fetch(at)) => self.shown.rows().nth(at).and_then(|row| fetch_tip(row, self.lang)),
+            Some(Hit::Reveal(_)) => Some(self.lang.pick("打开所在文件夹", "Open containing folder").to_string()),
             _ => None,
         };
         let (Some(hit), Some(said)) = (hovered, said) else {
@@ -2046,6 +2067,10 @@ impl Finder {
                 self.pick_by_user(row);
                 self.fetch(row, seek::Then::Keep, true);
             }
+            Hit::Reveal(row) => {
+                self.pick_by_user(row);
+                self.act(Act::Show);
+            }
             Hit::Go => {
                 if let Some(job) = self.asking {
                     seek::go(job);
@@ -2119,7 +2144,7 @@ impl Finder {
         }
         match &picked.what {
             What::Path(path) => {
-                choices.push((Act::Show, lang.pick("打开所在位置", "Open file location"), Icon::Folder));
+                choices.push((Act::Show, lang.pick("打开所在文件夹", "Open containing folder"), Icon::Folder));
                 if picked.kind == Kind::Folder && path.to_str().and_then(|path| path.get(..3)).is_some_and(crate::ui::disk::shows) {
                     choices.push((Act::Organize, lang.pick("在磁盘整理中查看", "Show in Disk Organizer"), Icon::Disk));
                 }
@@ -3649,7 +3674,8 @@ mod tests {
                 (finder.skin, finder.dark, finder.lang, finder.room) = (skin, dark, Lang::Zh, room);
                 finder.typing.put(&if typed_itself { "2000+26.11" } else { "wei" }.encode_utf16().collect::<Vec<_>>());
                 finder.shown = if typed_itself { Shown { lines: sum.clone(), total: 1 } } else { Shown { lines: lines.clone(), total: 312 } };
-                finder.pick = 0;
+                // (A file's row picked, with its button opening its folder.)
+                finder.pick = if typed_itself { 0 } else { 4 };
                 finder.height = finder.sheet_height();
                 finder
             })
@@ -3749,6 +3775,38 @@ mod tests {
         let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         crate::studio::save_png(&out.join("search-others.png"), w, h, &pixels).unwrap();
+    }
+
+    /// A file's or folder's row picked has a button opening the folder it is in, at its right: its own row's alone, and
+    /// none on a row that is no file nor folder (a program's).
+    #[test]
+    fn a_picked_files_row_has_a_button_opening_its_folder() {
+        use crate::station::recent::Kind as FileKind;
+        let _device = crate::ui::gfx::held().unwrap();
+        let gfx = gfx::for_main_screen().unwrap();
+        let (asks, _asked) = std::sync::mpsc::channel();
+        let row = |kind: Kind, name: &str, what: What| Row { kind, name: name.into(), marks: vec![], detail: String::new(), what, rank: 0.0, bytes: None, changed: None };
+        let lines = vec![
+            Line::Row(row(Kind::Program, "微信", What::Program("Tencent.WeChat".into())), true),
+            Line::Head(Group::Folders, More::No),
+            Line::Row(row(Kind::Folder, "Exports", What::Path(r"D:\Documents\Exports".into())), false),
+            Line::Head(Group::Files, More::No),
+            Line::Row(row(Kind::File(FileKind::Video), "clip.mp4", What::Path(r"D:\Videos\clip.mp4".into())), false),
+        ];
+        let reveals = |pick: usize| {
+            let mut finder = Finder::new(HWND::default(), asks.clone());
+            (finder.skin, finder.lang, finder.room) = (Skin::Fluent, Lang::Zh, 0.0);
+            finder.typing.put(&"c".encode_utf16().collect::<Vec<_>>());
+            finder.shown = Shown { lines: lines.clone(), total: 3 };
+            finder.pick = pick;
+            finder.height = finder.sheet_height();
+            let height = finder.height;
+            gfx.draw_offscreen((WIDTH as u32, height as u32), 1.0, |frame| finder.paint(frame, false, (0.0, 0.0))).expect("drawn");
+            finder.hits.iter().filter_map(|(_, hit)| match hit { Hit::Reveal(at) => Some(*at), _ => None }).collect::<Vec<_>>()
+        };
+        assert_eq!(reveals(2), [2]);
+        assert_eq!(reveals(1), [1]);
+        assert!(reveals(0).is_empty());
     }
 
     /// The search's window is as tall as its tallest sheet, above all: it takes the pointer only where its sheet (and
