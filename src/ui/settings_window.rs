@@ -3590,9 +3590,7 @@ impl Ui {
         match (&self.subscribing.job, self.subscribing.said) {
             (Some(_), _) => pick(lang, "正在读取", "Reading").to_string(),
             (None, Some(why)) => why.said(lang),
-            (None, None) if crate::calendar::oauth::GOOGLE_OPEN => pick(lang, "粘贴日历提供的 iCal 订阅地址", "Paste the iCal address the calendar provides").to_string(),
-            // (A Google calendar by its own address, while its account cannot be connected.)
-            (None, None) => pick(lang, "粘贴日历提供的 iCal 订阅地址，如 Google 日历设置中的“iCal 格式的私密地址”", "Paste the iCal address the calendar provides, such as the secret address in iCal format in Google Calendar's settings").to_string(),
+            (None, None) => pick(lang, "粘贴日历提供的 iCal 订阅地址", "Paste the iCal address the calendar provides").to_string(),
         }
     }
 
@@ -3652,20 +3650,17 @@ impl Ui {
         match (&self.connecting.job, &self.connecting.said) {
             (Some(_), _) => pick(lang, "已在浏览器中打开登录页。登录并授权后，回到此处。", "The sign-in page is open in your browser. Sign in and allow access, then come back here.").to_string(),
             (None, Some(why)) => why.said(lang),
-            (None, None) if crate::calendar::oauth::GOOGLE_OPEN => pick(lang, "连接 Google 或 Outlook 账号，在 Glance 中查看和修改日程", "Connect a Google or Outlook account to see and change its events in Glance").to_string(),
-            (None, None) => pick(lang, "连接 Outlook 账号，在 Glance 中查看和修改日程", "Connect an Outlook account to see and change its events in Glance").to_string(),
+            (None, None) => pick(lang, "连接 Google 或 Outlook 账号，在 Glance 中查看和修改日程", "Connect a Google or Outlook account to see and change its events in Glance").to_string(),
         }
     }
 
-    /// The buttons of that row, from the right: Outlook's and Google's (Google's once its sign-in is open to all: see
-    /// `oauth::GOOGLE_OPEN`), or while a sign-in waits, cancel and open again.
+    /// The buttons of that row, from the right: Outlook's and Google's, or while a sign-in waits, cancel and open again.
     fn connect_buttons(&self) -> Vec<(&'static str, Target)> {
         use crate::calendar::oauth::Provider;
         let lang = self.lang;
         match self.connecting.job {
             Some(_) => vec![(pick(lang, "取消", "Cancel"), Target::ConnectCancel), (pick(lang, "重新打开登录页", "Open again"), Target::ConnectReopen)],
-            None if crate::calendar::oauth::GOOGLE_OPEN => vec![("Outlook", Target::Connect(Provider::Microsoft)), ("Google", Target::Connect(Provider::Google))],
-            None => vec![("Outlook", Target::Connect(Provider::Microsoft))],
+            None => vec![("Outlook", Target::Connect(Provider::Microsoft)), ("Google", Target::Connect(Provider::Google))],
         }
     }
 
@@ -12147,8 +12142,7 @@ mod pictures {
             for wanted in [Target::Disconnect("acc-a".into()), Target::Connect(Provider::Microsoft)] {
                 assert!(stops.contains(&wanted), "{wanted:?}");
             }
-            // (Google's sign-in offered only once it is open to all; an account connected before is kept.)
-            assert_eq!(stops.contains(&Target::Connect(Provider::Google)), crate::calendar::oauth::GOOGLE_OPEN);
+            assert!(stops.contains(&Target::Connect(Provider::Google)));
             ui.activate(Target::Disconnect("acc-a".into()));
             assert!(ui.settings.calendar_accounts.is_empty() && ui.settings.calendars_hidden.is_empty() && ui.settings.calendar_home.is_none());
         });
