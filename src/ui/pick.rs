@@ -387,7 +387,7 @@ pub fn tick(now: Instant) -> (Option<Duration>, bool) {
         if moving || set {
             picker.redraw();
         }
-        (moving.then(|| Duration::from_millis(8)), set)
+        (moving.then(crate::ui::motion::until_refresh), set)
     })
 }
 

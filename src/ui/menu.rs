@@ -313,7 +313,7 @@ pub fn going_on() -> Option<std::time::Duration> {
     }
     let any = !left.is_empty();
     GOING.with(|going| going.borrow_mut().extend(left));
-    any.then_some(std::time::Duration::from_millis(8))
+    any.then(crate::ui::motion::until_refresh)
 }
 
 /// The window of the menu going last, while one is: what it was opened over keeps under it till it is gone (see
@@ -448,7 +448,7 @@ impl Menu {
             menu.looked = true;
             menu.looked_from = Some(button);
             // (Under its button, it comes down from it; over it, up; from the button's middle.)
-            if !crate::panel::reduced_motion() {
+            if !crate::ui::motion::reduced() {
                 let toward = if menu.rect.top + (menu.room * menu.scale) as i32 >= button.bottom { super::appear::Toward::Up } else { super::appear::Toward::Down };
                 let along = ((button.left + button.right) / 2 - menu.rect.left) as f32 / menu.scale - menu.room;
                 menu.coming = Some((std::time::Instant::now(), toward, along));
@@ -773,7 +773,7 @@ impl Menu {
             self.coming = None;
         }
         self.draw();
-        self.coming.map(|_| std::time::Duration::from_millis(8))
+        self.coming.map(|_| crate::ui::motion::until_refresh())
     }
 
     /// Opened by the pointer resting on its button (see `open_picker_looked`): whether the pointer has left its sheet,
@@ -828,7 +828,7 @@ impl Menu {
         }
         let held = !self.looked && !self.left();
         super::window::let_go_of_capture(self.window.hwnd);
-        if self.came_from.is_some() && !crate::panel::reduced_motion() {
+        if self.came_from.is_some() && !crate::ui::motion::reduced() {
             self.coming = None;
             self.going = Some(std::time::Instant::now());
             self.draw();

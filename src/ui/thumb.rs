@@ -36,6 +36,8 @@ pub fn draw(frame: &dyn Canvas, centre: Point, face: f32, dot: f32, colour: Colo
 pub struct Dots<K> {
     now: Vec<(K, f32)>,
     at: Option<Instant>,
+    /// Whether a dot was on its way as they were last stepped (see `motion::step`).
+    moving: bool,
     slides: Vec<Slide<K>>,
     /// What is kept at hand, as it moves among itself: see `apps`.
     apps: Apps,
@@ -131,7 +133,7 @@ pub struct Slid<K> {
 
 impl<K: Copy + PartialEq> Dots<K> {
     pub const fn new() -> Self {
-        Dots { now: Vec::new(), at: None, slides: Vec::new(), apps: Apps { order: Vec::new(), moves: Vec::new(), held: None }, copied: None, arrived: None, chosen: Vec::new() }
+        Dots { now: Vec::new(), at: None, moving: false, slides: Vec::new(), apps: Apps { order: Vec::new(), moves: Vec::new(), held: None }, copied: None, arrived: None, chosen: Vec::new() }
     }
 
     /// What is chosen together now (see `station::select`), by the keys it shows as: each marked so as it is drawn.
@@ -308,8 +310,9 @@ impl<K: Copy + PartialEq> Dots<K> {
     /// Eased on to `now`, toward each dot's size: `over` the one under the pointer, `held` the one held. Whether any
     /// is still on its way (more frames wanted).
     pub fn step(&mut self, now: Instant, over: Option<K>, held: Option<K>) -> bool {
-        // (A first step, or one after a long rest, no longer than a frame's: not all the way at once.)
-        let step = self.at.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32()).min(1.0 / 30.0);
+        // (A first step, or one after a rest, a frame's: not all the way at once. On its way, as long as the frame
+        // took, however long: not slower than it is timed on a busy PC.)
+        let step = crate::ui::motion::step(self.at, self.moving, now);
         let toward = 1.0 - (-EASE * step).exp();
         self.at = Some(now);
         for key in [over, held].into_iter().flatten() {
@@ -328,6 +331,7 @@ impl<K: Copy + PartialEq> Dots<K> {
             moving |= *dot != to;
         }
         self.now.retain(|(key, dot)| *dot != 1.0 || over == Some(*key) || held == Some(*key));
+        self.moving = moving;
         moving
     }
 }
@@ -548,6 +552,19 @@ mod tests {
         }
         assert_eq!(dots.of(1), 1.0);
         assert!(dots.now.is_empty());
+    }
+
+    /// A dot that starts to grow after a long rest grows a frame's step in its first frame, not the time it rested
+    /// (capped at a thirtieth of a second, it was taken in two frames' steps at once).
+    #[test]
+    fn a_dot_starts_from_rest_by_one_frame() {
+        let mut dots: Dots<u8> = Dots::new();
+        let start = Instant::now();
+        assert!(!dots.step(start, None, None));
+        assert!(dots.step(start + std::time::Duration::from_secs(1), Some(1), None));
+        let frame = crate::ui::motion::frame().as_secs_f32();
+        let one_frame = (OVER - 1.0) * (1.0 - (-EASE * frame).exp());
+        assert!((dots.of(1) - 1.0 - one_frame).abs() < 1e-4, "{} against {one_frame}", dots.of(1) - 1.0);
     }
 
     /// The face and its dot are one about the other wherever the thumb is, a pixel's fraction off the grid or not.

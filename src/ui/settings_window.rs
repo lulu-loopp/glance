@@ -932,7 +932,11 @@ fn tick(now: Instant) -> Option<Duration> {
         ui.read_wanted();
         let next = if held { ui.guide_frame } else { ui.next_frame.min(ui.guide_frame) };
         let next = if ui.send_watching() { next.min(now + send::WATCH_EVERY) } else { next };
-        next.saturating_duration_since(now)
+        // (A frame due at once, as things move: with the screen's next, not as soon as the last is drawn.)
+        match next.saturating_duration_since(now) {
+            due if due.is_zero() => crate::ui::motion::until_refresh(),
+            due => due,
+        }
     })
 }
 
@@ -2614,7 +2618,8 @@ struct Ui {
     relabel_at: Option<Instant>,
     stage: Stage,
     layers: StageLayers,
-    last_frame: Instant,
+    /// The time its scrolling is stepped by each frame (see `motion::Paced`).
+    paced: crate::ui::motion::Paced,
     next_frame: Instant,
     /// When the guide is next drawn, apart from the window (see `guide`).
     guide_frame: Instant,
@@ -2911,7 +2916,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             stage,
             layers: StageLayers::default(),
             showing: None,
-            last_frame: Instant::now(),
+            paced: Default::default(),
             next_frame: Instant::now(),
             guide_frame: Instant::now(),
             drawn_size: None,
@@ -4208,7 +4213,7 @@ impl Ui {
             // (Comes in as Windows' Settings bring a page, unless Windows is told to show no animations.)
             self.turned = Turn::to(page, self.page);
             let mut turn = Transition::settled(0.0);
-            if crate::panel::reduced_motion() {
+            if crate::ui::motion::reduced() {
                 turn.jump(1.0);
             } else {
                 turn.retarget(1.0, PAGE_TURN, PAGE_EASE, Instant::now());
@@ -7934,12 +7939,12 @@ impl Ui {
         if let Some(chosen) = self.settings.music_source.as_ref().filter(|chosen| !self.sources.iter().any(|(id, _)| *id == chosen.id)) {
             self.sources.push((chosen.id.clone(), chosen.name.clone()));
         }
-        let dt = now.duration_since(self.last_frame).as_secs_f32();
-        self.last_frame = now;
+        let dt = self.paced.step(now);
         self.scroll += (self.scroll_target - self.scroll) * (1.0 - E.powf(-dt / SCROLL_EASE));
         if (self.scroll_target - self.scroll).abs() < 0.05 {
             self.scroll = self.scroll_target;
         }
+        self.paced.moved(self.scroll != self.scroll_target);
         let mut rect = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rect);
@@ -8326,7 +8331,7 @@ impl Ui {
         let hovered = self.hovered();
         // The pointer come onto the AI page's row: Qiuqiu greets it there, once (see `icons::ai_waving`), unless
         // Windows is told to show no animations.
-        if hovered == Some(Target::Nav(Page::Ai)) && self.hovered_now != hovered && !crate::panel::reduced_motion() {
+        if hovered == Some(Target::Nav(Page::Ai)) && self.hovered_now != hovered && !crate::ui::motion::reduced() {
             self.waved = Some(now);
         }
         self.hovered_now = hovered;
@@ -10412,7 +10417,7 @@ impl Ui {
         };
         // Laid out in other columns than it was drawn in last, it turns into the new layout as the panel does, what
         // it turns from where it was on the screen.
-        let drawn = match cache.turn.follow(what, &lanes, &layout, zoom, Instant::now(), !crate::panel::reduced_motion()) {
+        let drawn = match cache.turn.follow(what, &lanes, &layout, zoom, Instant::now(), !crate::ui::motion::reduced()) {
             Some(t) => cache.turn.draw(frame, &picture, &mut cache.layers, local, scale, t, |old, old_zoom| {
                 let was = corner(old, old_zoom);
                 ((was.0 - pos.0) / zoom, (was.1 - pos.1) / zoom)
@@ -12008,7 +12013,7 @@ mod pictures {
             ui.activate(Target::Expand(CALENDAR.into()));
             assert_eq!(ui.turned, Turn::FromRight);
             let turn = &ui.motion[PAGE_TURN_KEY];
-            assert!(turn.target() == 1.0 && (crate::panel::reduced_motion() || turn.value(Instant::now()) < 1.0));
+            assert!(turn.target() == 1.0 && (crate::ui::motion::reduced() || turn.value(Instant::now()) < 1.0));
         })
         .unwrap();
     }

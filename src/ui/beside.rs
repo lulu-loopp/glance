@@ -820,10 +820,13 @@ fn let_go(told: bool) {
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(beside.hwnd, false);
                 // (Its own timers stopped: theirs act on the page up, which may soon be another.)
-                for timer in [BLINK, AGAIN, KEEP, FOLLOW, SHOW, SLIDING, SOUND_TICK, APPEARING] {
+                for timer in [BLINK, AGAIN, KEEP, FOLLOW, SHOW, SOUND_TICK] {
                     let _ = KillTimer(Some(beside.hwnd), timer);
                 }
-                let _ = SetTimer(Some(beside.hwnd), GOING, 15, None);
+                for frames in [SLIDING, APPEARING] {
+                    crate::ui::motion::frames::none(beside.hwnd, frames);
+                }
+                crate::ui::motion::frames::every(beside.hwnd, GOING);
             }
             beside.draw();
             gone_now();
@@ -844,6 +847,7 @@ fn let_go(told: bool) {
 
 /// A page's window gone, and what is behind it as it was taken let go of.
 fn window_gone(beside: Beside) {
+    crate::ui::motion::frames::forget(beside.hwnd);
     unsafe {
         let _ = DestroyWindow(beside.hwnd);
     }
@@ -904,6 +908,10 @@ fn ours(window: HWND) -> bool {
 
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let point = || ((lparam.0 & 0xFFFF) as i16 as f32, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32);
+    // (A frame of its motions taken: see `motion::frames`.)
+    if message == WM_TIMER && matches!(wparam.0, SLIDING | APPEARING | GOING) {
+        crate::ui::motion::frames::took(hwnd);
+    }
     // (The page closed, going: a frame on.)
     if message == WM_TIMER && wparam.0 == GOING {
         going_on();
@@ -1189,11 +1197,9 @@ impl Beside {
         self.shown = true;
         crate::perf::mark(|| "beside shown".into());
         // (Come in from what it opened from, as the first frame drawn whole shows: see `Appear`.)
-        if !crate::panel::reduced_motion() {
+        if !crate::ui::motion::reduced() {
             self.came = Some(std::time::Instant::now());
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), APPEARING, 15, None);
-            }
+            crate::ui::motion::frames::every(self.hwnd, APPEARING);
             self.redraw();
         }
         unsafe {
@@ -1690,12 +1696,10 @@ impl Beside {
         }
         // (A mark sliding: drawn again a frame on, till it is where it is to be.)
         let sliding = self.marks.choose(std::time::Instant::now(), &[(0, self.kind)]);
-        unsafe {
-            if sliding {
-                let _ = SetTimer(Some(self.hwnd), SLIDING, 15, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), SLIDING);
-            }
+        if sliding {
+            crate::ui::motion::frames::every(self.hwnd, SLIDING);
+        } else {
+            crate::ui::motion::frames::none(self.hwnd, SLIDING);
         }
         // (Coming in: as far in as it is now, from what it opened from; not shown yet, as it starts.)
         let since = match self.going {
@@ -1704,10 +1708,8 @@ impl Beside {
             None => Some(std::time::Duration::ZERO),
         };
         let appear = Appear::at(since, toward_of(self.toward()), area, self.along());
-        unsafe {
-            if appear.done() {
-                let _ = KillTimer(Some(self.hwnd), APPEARING);
-            }
+        if appear.done() {
+            crate::ui::motion::frames::none(self.hwnd, APPEARING);
         }
         let drawn = surface.draw(&gfx, size, self.scale, |frame| {
             let _placed = frame.moved(appear.matrix() * windows_numerics::Matrix3x2::translation(inset, inset));

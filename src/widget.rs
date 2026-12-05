@@ -941,7 +941,8 @@ struct Widget {
     surface_size: (f32, f32),
     shown: (f32, f32),
     zoom: f32,
-    last_frame: Instant,
+    /// The time its motions are stepped by each frame (see `motion::Paced`).
+    paced: crate::ui::motion::Paced,
     /// A note stuck on the desktop on it written in where it is (see `InPlace`).
     in_place: Option<InPlace>,
     /// The PC it shows, where it shows another than this one (see `show_pc`).
@@ -1562,7 +1563,7 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
     // What is on its station otherwise than it was drawn (something came from a device nearby, or begins to, or was put
     // on it or taken off): turning from how it was drawn.
     let station_now = crate::station::Drawn::now();
-    if let Some((was, old_lanes, old)) = readings.station_was.replace((station_now.clone(), picture.lanes.to_vec(), shown.clone())).filter(|(was, ..)| station_now.moved_from(was) && !crate::panel::reduced_motion()) {
+    if let Some((was, old_lanes, old)) = readings.station_was.replace((station_now.clone(), picture.lanes.to_vec(), shown.clone())).filter(|(was, ..)| station_now.moved_from(was) && !crate::ui::motion::reduced()) {
         if readings.morph.is_none() {
             // (Drawn as it was then: its lanes as they were, laid out as they were.)
             let small = old.small.map(|small| (small, old.size));
@@ -4023,7 +4024,7 @@ impl Widget {
             surface_size: (0.0, 0.0),
             shown: (0.0, 0.0),
             zoom: 1.0,
-            last_frame: Instant::now(),
+            paced: Default::default(),
             in_place: None,
             there: None,
             pc_room: (0, 0),
@@ -5409,8 +5410,7 @@ impl Widget {
         let _sizing = gfx::sizing(sizing);
         // (What another window drew on this thread before forgotten: see `view::gliding_drawn`.)
         crate::ui::view::gliding_drawn();
-        let dt = now.duration_since(self.last_frame).as_secs_f32() * 1000.0;
-        self.last_frame = now;
+        let dt = self.paced.step(now) * 1000.0;
         // Each part of a frame timed, and a slow one noted.
         let started = Instant::now();
         let mut moving = self.drag.is_some() || self.settle.is_some();
@@ -5677,7 +5677,7 @@ impl Widget {
             self.margin = self.margin.max((k * pill::room(self.shown.0 / k, pill.size, self.pill_past(pill).1)).ceil());
         }
         let wanted = if self.pill_wanted(now) { 1.0 } else { 0.0 };
-        crate::panel::LitFade::toward(&mut self.pill_seen, wanted, now, !crate::panel::reduced_motion());
+        crate::panel::LitFade::toward(&mut self.pill_seen, wanted, now, !crate::ui::motion::reduced());
         moving |= self.pill_shows() != wanted || self.switched.is_some_and(|at| now.saturating_duration_since(at) < PILL_STAYS);
         if self.coming.is_some_and(|(since, _)| now.saturating_duration_since(since) >= MORPH) {
             self.coming = None;
@@ -5704,7 +5704,7 @@ impl Widget {
         // What it shows grown or shrunk at rest (turned to another PC, its readings come or gone): eased there from the
         // size it was, as it settles once sized by hand. (Not in hand, sized, carried or flung, nor as it first shows, nor
         // at another zoom, its size in other DIPs then.)
-        if self.shown_once && self.room.is_none() && self.settle.is_none() && self.drag.is_none() && self.fling.is_none() && self.pulled.is_none() && self.zoom == zoom_was && fill != self.surface_size && !crate::panel::reduced_motion() {
+        if self.shown_once && self.room.is_none() && self.settle.is_none() && self.drag.is_none() && self.fling.is_none() && self.pulled.is_none() && self.zoom == zoom_was && fill != self.surface_size && !crate::ui::motion::reduced() {
             self.settle = Some((now, self.surface_size));
         }
         // Its surface: the room the hand gives it, past what it shows only
@@ -6013,7 +6013,9 @@ impl Widget {
             Content::Merged(merged) => merged.busy(),
             _ => false,
         };
-        if moving || choices_moving || easing || turning || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding()) { Frame::Moving } else { Frame::Rest }
+        let moving = moving || choices_moving || easing || turning || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding());
+        self.paced.moved(moving);
+        if moving { Frame::Moving } else { Frame::Rest }
     }
 
     /// On the device for the screen it is on, if it is not on it (a driver reset, a device lost, or it was moved to a
@@ -6423,7 +6425,7 @@ impl Widget {
         self.show_pc(pc);
         let now = Instant::now();
         self.switched = Some(now);
-        self.coming = (!crate::panel::reduced_motion()).then_some((now, ahead));
+        self.coming = (!crate::ui::motion::reduced()).then_some((now, ahead));
         if let Some(readings) = self.content.readings_mut() {
             readings.last = None;
             readings.morph = None;
@@ -6633,7 +6635,7 @@ impl Widget {
         });
         let shown = widget_status(status, readings.is_some());
         let lit_to = if shown.dim() { render::DIMMED } else { 1.0 };
-        crate::panel::LitFade::toward(&mut there.lit, lit_to, now, !crate::panel::reduced_motion());
+        crate::panel::LitFade::toward(&mut there.lit, lit_to, now, !crate::ui::motion::reduced());
         let lit = there.lit.as_ref().map_or(lit_to, |fade| fade.at(now));
         let paired = crate::pcs::listed();
         let name = paired.iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(&there.pc)).map_or_else(|| there.pc.clone(), |paired| paired.alias.clone());

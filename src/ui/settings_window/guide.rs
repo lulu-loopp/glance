@@ -50,8 +50,7 @@ const TIP_PAD: f32 = 16.0;
 const BEAK: f32 = 10.0;
 const SHADOW: f32 = 24.0;
 const TIP_OFF: f32 = 6.0;
-/// How soon it is drawn again while anything in it plays, and how long it is left without it.
-const FRAME: Duration = Duration::from_millis(15);
+/// How long it is left undrawn while nothing in it plays (playing, it is drawn with each of the screen's frames).
 const IDLE: Duration = Duration::from_secs(3600);
 
 const TITLE: Font = Font::new(Family::Segoe, 20.0, 600.0);
@@ -616,7 +615,7 @@ enum Kind {
 
 impl Change {
     fn new(kind: Kind, from: Step, to: Step, from_since: Instant, heights: (f32, f32)) -> Change {
-        Change { kind, from, began: None, back: from.before() == Some(to), from_since, heights, lead: 0.0, window_drawn: false, quick: crate::panel::reduced_motion() }
+        Change { kind, from, began: None, back: from.before() == Some(to), from_since, heights, lead: 0.0, window_drawn: false, quick: crate::ui::motion::reduced() }
     }
 
     /// The change of step from `from` to `to`.
@@ -1518,9 +1517,10 @@ impl Ui {
         // Drawn again as anything of it plays; the window too while its own page plays the layout's step.
         let plays = guide.drag.is_some() && rests;
         self.guide = Some(guide);
-        self.guide_frame = now + FRAME;
+        // (The screen's next frame: see `tick`.)
+        self.guide_frame = now;
         if plays {
-            self.next_frame = self.next_frame.min(now + FRAME);
+            self.next_frame = self.next_frame.min(now);
         }
     }
 

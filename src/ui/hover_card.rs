@@ -164,7 +164,7 @@ fn toward_of(side: Side) -> super::appear::Toward {
 fn glided(before: Option<Hit>, hit: Hit, to: i32, now: Instant) -> i32 {
     let placed = PLACED.get();
     match (before, placed) {
-        (Some(before), Some(from)) if before != hit && from != to && !crate::panel::reduced_motion() => GLIDING.set(Some((now, from, to))),
+        (Some(before), Some(from)) if before != hit && from != to && !crate::ui::motion::reduced() => GLIDING.set(Some((now, from, to))),
         _ => {}
     }
     let at = match GLIDING.get() {
@@ -525,7 +525,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         // comes in, as the sound's page does: see `appear`.)
         if card.shown.is_none() {
             crate::ai::refresh();
-            CAME.set((!crate::panel::reduced_motion()).then(Instant::now));
+            CAME.set((!crate::ui::motion::reduced()).then(Instant::now));
         }
         // (From the middle of what it is of: see `appear`.)
         let along = match side {
@@ -691,7 +691,7 @@ pub fn holds(at: POINT) -> bool {
 pub fn hide() {
     CARD.with(|kept| {
         if let Some(card) = kept.borrow_mut().as_mut().filter(|card| card.shown.is_some()) {
-            if card.last.is_some() && card.surface.is_some() && !crate::panel::reduced_motion() {
+            if card.last.is_some() && card.surface.is_some() && !crate::ui::motion::reduced() {
                 GOING.set(Some(Instant::now()));
                 card.window.set_click_through(true);
             } else {
@@ -742,7 +742,7 @@ pub fn going_on() -> Option<Duration> {
         gone_now();
         return None;
     }
-    Some(Duration::from_millis(8))
+    Some(crate::ui::motion::until_refresh())
 }
 
 /// The card gone back the way it came (see `going_on`), or at once: not shown, what it draws with let go of.

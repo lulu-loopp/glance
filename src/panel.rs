@@ -25,17 +25,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, RegisterClassW, WNDCLASSW};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_LAYER_PARAMETERS1};
-use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_ESCAPE};
 use windows::Win32::UI::Input::{RegisterRawInputDevices, HRAWINPUT, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, KillTimer, WaitMessage, MsgWaitForMultipleObjects,
-    PeekMessageW, PostMessageW, SetTimer, SystemParametersInfoW, HWND_MESSAGE, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, SetTimer, HWND_MESSAGE, MSG, PM_REMOVE,
     QS_ALLINPUT, WM_HOTKEY,
-    SPI_GETCLIENTAREAANIMATION, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_MOUSEMOVE, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_MOUSEMOVE, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT,
     WM_TIMER,
 };
 
@@ -1104,7 +1102,7 @@ impl Controller {
                     Some(wait) if wait.is_zero() => unsafe {
                         // From now, the frame drawn: the deadline and the
                         // timer for the same moment.
-                        let until = until_refresh();
+                        let until = crate::ui::motion::until_refresh();
                         frame_at = Some(Instant::now() + until);
                         let due = -((until.as_nanos() / 100) as i64).max(1);
                         let _ = SetWaitableTimer(refresh, &due, 0, None, None, false);
@@ -3267,7 +3265,8 @@ struct Panel<'a> {
     screens_missed: bool,
     /// A drag ended with the button already up (seen by the timer): the
     /// button's release, still to come, is the drag's, not a click.
-    last_frame: Instant,
+    /// The time its lists' scrolling is stepped by each frame (see `motion::Paced`).
+    paced: crate::ui::motion::Paced,
     /// When the panel is next drawn: at once while anything on it is in
     /// motion beyond the charts' creep.
     next_frame: Instant,
@@ -3386,7 +3385,7 @@ impl<'a> Panel<'a> {
             failed_behind: None,
             backdrop: None,
             screens_missed: false,
-            last_frame: Instant::now(),
+            paced: Default::default(),
             next_frame: Instant::now(),
         };
         panel.restyle();
@@ -3630,7 +3629,7 @@ impl<'a> Panel<'a> {
         self.controller.set_seen(&self.controller.shown, true);
         self.exclude();
         // Away from the edge it has nowhere to slide from: it fades in.
-        if reduced_motion() || self.floating() {
+        if crate::ui::motion::reduced() || self.floating() {
             self.shift.jump(0.0);
             self.opacity.retarget(1.0, PLAIN_FADE, LINEAR, now);
         } else {
@@ -3641,7 +3640,7 @@ impl<'a> Panel<'a> {
         let off = self.placement.as_ref().zip(cursor_position()).is_none_or(|(placement, cursor)| !contains(&placement.panel, cursor));
         self.window.set_click_through(off);
         // The first frame is drawn before the window shows, so it never shows empty.
-        self.last_frame = now;
+        self.paced = Default::default();
         self.frame(now);
         self.window.show();
         crate::perf::mark(|| format!("panel shown {:.3} ms", began.elapsed().as_secs_f64() * 1000.0));
@@ -3672,7 +3671,7 @@ impl<'a> Panel<'a> {
             }
         }
         self.window.set_click_through(true);
-        if reduced_motion() || self.floating() {
+        if crate::ui::motion::reduced() || self.floating() {
             self.opacity.retarget(0.0, PLAIN_FADE, LINEAR, now);
         } else {
             self.shift.retarget(1.0, CLOSE.0, CLOSE.1, now);
@@ -5186,11 +5185,11 @@ impl<'a> Panel<'a> {
         if self.is_shown() {
             self.shown();
         }
-        let dt = now.duration_since(self.last_frame).as_secs_f32();
-        self.last_frame = now;
+        let dt = self.paced.step(now);
         // (Each list scrolled as far as it was for what it shows: another view, or filter, of it starts at its top.)
         self.scrolls.follow(view::lists_show(self.tab));
         let lists_moving = self.scrolls.ease(dt, SCROLL_EASE);
+        self.paced.moved(lists_moving);
 
         if self.part == Part::Music {
             self.frame_music(now);
@@ -5213,7 +5212,7 @@ impl<'a> Panel<'a> {
         let laid_out = began.elapsed();
         let (zoom, small) = self.opening.as_ref().map_or((1.0, None), |opening| (opening.zoom, opening.small().map(|small| (small, opening.size))));
         // Laid out in other columns (sized, or the readings grown): it turns into the new layout (see `render::Turn`).
-        let turn = self.turn.follow(0, &lanes, &layout, zoom, now, !reduced_motion());
+        let turn = self.turn.follow(0, &lanes, &layout, zoom, now, !crate::ui::motion::reduced());
         let placement = self.placement.as_ref().unwrap();
         let px = placement.px;
         // Drawn in what it is painted in (the window, but while it is sized), placed in the window there.
@@ -5299,7 +5298,7 @@ impl<'a> Panel<'a> {
         let mut lifted = None;
         // What its station showed as last drawn, where it shows otherwise now (see `station_was`).
         let station_now = crate::station::Drawn::now();
-        let station_was = self.station_was.replace((station_now.clone(), lanes.clone(), layout.clone())).filter(|(was, ..)| station_now.moved_from(was) && !reduced_motion());
+        let station_was = self.station_was.replace((station_now.clone(), lanes.clone(), layout.clone())).filter(|(was, ..)| station_now.moved_from(was) && !crate::ui::motion::reduced());
         let away = &mut self.away;
         // Turned to another PC since it was last drawn: what showed then, drawn as it slides away (see `render::Slide`).
         let slide_from = self.slide_from.take();
@@ -6182,7 +6181,7 @@ impl<'a> Panel<'a> {
             let (left, right) = layout.lanes().iter().fold((f32::MAX, 0.0f32), |(left, right), lane| (left.min(lane.x), right.max(lane.x + lane.w)));
             self.pc_tall = (bottom - top - self.theme.pad_top - self.theme.pad_bottom).max(0.0).round() as u32;
             self.pc_wide = (right - left).max(0.0).round() as u32;
-            if !reduced_motion() && self.is_open() {
+            if !crate::ui::motion::reduced() && self.is_open() {
                 let readings = self.readings(now);
                 self.slide_from = Some(SlideFrom { readings, layout, seen, ahead });
             }
@@ -6209,7 +6208,7 @@ impl<'a> Panel<'a> {
             Some(pc) => crate::pcs::machine(pc, |machine| crate::pcs::status(Some(machine), self.pc_since, now)).unwrap_or_else(|| crate::pcs::status(None, self.pc_since, now)),
             None => view::PcStatus::Here,
         };
-        LitFade::toward(&mut self.pc_lit, if status.dim() { render::DIMMED } else { 1.0 }, now, !reduced_motion());
+        LitFade::toward(&mut self.pc_lit, if status.dim() { render::DIMMED } else { 1.0 }, now, !crate::ui::motion::reduced());
     }
 
     /// The PC shown reached afresh (its page's Retry): asked for as if it were shown anew.
@@ -6790,16 +6789,6 @@ fn tag(frame: &gfx::Frame, theme: &Theme, text: &str, centre: (f32, f32), heed: 
     Canvas::text(frame, text, font, ink, x + pad_x, y + pad_y, width, Align::Start);
 }
 
-/// Whether Windows has animations turned off ("Animation effects" in its
-/// accessibility settings).
-pub(crate) fn reduced_motion() -> bool {
-    let mut animate = windows::core::BOOL(1);
-    let read = unsafe {
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animate as *mut _ as *mut _), Default::default())
-    };
-    read.is_ok() && !animate.as_bool()
-}
-
 /// A press away from a menu that closed it: all the menu's, its button's coming up too. (Else, let go on the button that
 /// had opened the menu, pressed again where it was, it opened it again: a menu could not be closed by its own button.)
 /// So too a press on a thing that a look shows (see `ui::look`): the look's, not a click on that thing (which, let go,
@@ -6864,21 +6853,6 @@ fn bring_back(game: Option<HWND>) {
             let _ = PostMessageW(Some(game), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
         }
     }
-}
-
-/// The time to the screen's next refresh, as the desktop compositor keeps
-/// it; one tick of the pointer's watch when it cannot tell.
-fn until_refresh() -> Duration {
-    let mut timing = DWM_TIMING_INFO { cbSize: size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
-    let (mut now, mut frequency) = (0i64, 0i64);
-    let known = unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut timing).is_ok() && QueryPerformanceCounter(&mut now).is_ok() && QueryPerformanceFrequency(&mut frequency).is_ok() };
-    let (period, last) = (timing.qpcRefreshPeriod as i64, timing.qpcVBlank as i64);
-    if !known || period <= 0 || frequency <= 0 {
-        return Duration::from_millis(TICK_MS as u64);
-    }
-    // The first refresh after now.
-    let next = last + ((now - last).div_euclid(period) + 1) * period;
-    Duration::from_nanos(((next - now) as i128 * 1_000_000_000 / frequency as i128) as u64)
 }
 
 /// Whether a game holds the screen: in exclusive fullscreen, or in a

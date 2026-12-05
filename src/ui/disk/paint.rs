@@ -302,7 +302,7 @@ impl Organizer {
     /// up from none; whether it is on is as it is where the spot is first drawn.
     fn fade(&mut self, target: &Target, look: Look, on: bool, lasts: f32) -> f32 {
         let to = if on { 1.0 } else { 0.0 };
-        if crate::panel::reduced_motion() {
+        if crate::ui::motion::reduced() {
             return to as f32;
         }
         let now = self.now;
@@ -426,7 +426,7 @@ impl Organizer {
         let pick: u64 = self.gathered.iter().map(|item| item.bytes).sum::<u64>() + self.pending.as_ref().map_or(0, |pending| pending.items.iter().map(|item| item.bytes).sum());
         // The meter's parts: what is used but for the Recycle Bin (what is gathered at its end), the Recycle Bin's.
         let parts = [used.saturating_sub(bin), pick, bin];
-        if self.meter_of != drive.root || crate::panel::reduced_motion() {
+        if self.meter_of != drive.root || crate::ui::motion::reduced() {
             self.meter_of = drive.root.clone();
             self.used_told.set(used as f64);
             for (tween, part) in self.meter.iter_mut().zip(parts) {
@@ -1526,7 +1526,7 @@ impl Organizer {
             self.foot_seen = (seen, now);
         }
         let since = now.saturating_duration_since(self.foot_seen.1).as_secs_f32();
-        let flash = if crate::panel::reduced_motion() { 1.0 } else { 0.3 + 0.7 * EASE_OUT.at(since / 0.18) };
+        let flash = if crate::ui::motion::reduced() { 1.0 } else { 0.3 + 0.7 * EASE_OUT.at(since / 0.18) };
         let moving = flash < 1.0;
         let ready_now = self.drag.as_ref().is_some_and(|drag| drag.why_not.is_none() && self.pending.is_none() && self.over_foot(drag.at.0, drag.at.1));
         let ready = self.fade(&Target::Foot, Look::Hot, ready_now, 0.16);

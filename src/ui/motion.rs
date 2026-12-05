@@ -2,13 +2,103 @@
 //! target over a duration, along a cubic Bézier easing curve. And springs: a
 //! value pulled toward its target, as fast as it is going kept as the target
 //! changes (a thing in hand, followed as the hand changes its mind).
+//!
+//! Glance's motion is one system (agreed with the owner 2026-12-05): three durations, three curves and one that goes a
+//! little past, each motion turned from where it is when asked anew, paced by the screen's frames, and with Windows'
+//! animation effects off, a short fade where things would have moved.
 
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy)]
+/// Hover, press and colour changes.
+pub const QUICK: Duration = Duration::from_millis(120);
+/// A mark chosen, a small move, a list reordered, a switch.
+pub const STANDARD: Duration = Duration::from_millis(160);
+/// Pages turned, layouts changed, panels and windows opened.
+pub const LARGE: Duration = Duration::from_millis(300);
+/// What fades in place of a move, with Windows' animation effects off.
+pub const REDUCED: Duration = QUICK;
+
+/// How long a thing takes to leave that took `came` to come: two thirds of it (leaving, it is on its way out, and
+/// waited on less).
+pub const fn leaving(came: Duration) -> Duration {
+    Duration::from_nanos(came.as_nanos() as u64 * 2 / 3)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Easing(pub f32, pub f32, pub f32, pub f32);
 
 pub const LINEAR: Easing = Easing(0.0, 0.0, 1.0, 1.0);
+/// What comes on the screen or opens: off at once, coming to rest gently.
+pub const ENTER: Easing = Easing(0.1, 0.9, 0.2, 1.0);
+/// What changes or moves where it is: a cubic ease-out (the owner's choice for the calendar's chosen day).
+pub const MOVE: Easing = Easing(0.33, 1.0, 0.68, 1.0);
+/// What leaves, folds away or closes: slow off, quicker as it goes.
+pub const LEAVE: Easing = Easing(0.7, 0.0, 0.84, 0.0);
+/// What a click brings up (a picker, a quick look) and a button let go: a move that goes past by a fiftieth before it
+/// rests. Never a menu, a page opened on rest, content changing or a thing leaving.
+pub const POP: Easing = Easing(0.33, 1.25, 0.68, 1.0);
+
+/// Whether Windows has its animation effects turned off ("Animation effects" in its accessibility settings): things
+/// that move then fade in place over `REDUCED`, and nothing loops.
+#[cfg(windows)]
+pub fn reduced() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+    let mut animate = windows::core::BOOL(1);
+    let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animate as *mut _ as *mut _), Default::default()) };
+    read.is_ok() && !animate.as_bool()
+}
+
+#[cfg(not(windows))]
+pub fn reduced() -> bool {
+    false
+}
+
+/// How long a frame of the screen lasts (the compositor's refresh period).
+#[cfg(windows)]
+pub fn frame() -> Duration {
+    use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+    use windows::Win32::System::Performance::QueryPerformanceFrequency;
+    let mut info = DWM_TIMING_INFO { cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+    let mut frequency = 0i64;
+    let read = unsafe { DwmGetCompositionTimingInfo(windows::Win32::Foundation::HWND::default(), &mut info).is_ok() && QueryPerformanceFrequency(&mut frequency).is_ok() };
+    if read && info.qpcRefreshPeriod > 0 && frequency > 0 {
+        Duration::from_secs_f64(info.qpcRefreshPeriod as f64 / frequency as f64)
+    } else {
+        Duration::from_secs_f64(1.0 / 60.0)
+    }
+}
+
+/// The time from now to the screen's next refresh, as DWM times them (a sixtieth of a second, where it does not).
+#[cfg(windows)]
+pub fn until_refresh() -> Duration {
+    use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let mut timing = DWM_TIMING_INFO { cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+    let (mut now, mut frequency) = (0i64, 0i64);
+    let known = unsafe { DwmGetCompositionTimingInfo(windows::Win32::Foundation::HWND::default(), &mut timing).is_ok() && QueryPerformanceCounter(&mut now).is_ok() && QueryPerformanceFrequency(&mut frequency).is_ok() };
+    let (period, last) = (timing.qpcRefreshPeriod as i64, timing.qpcVBlank as i64);
+    if !known || period <= 0 || frequency <= 0 {
+        return Duration::from_secs_f64(1.0 / 60.0);
+    }
+    // The first refresh after now.
+    let next = last + ((now - last).div_euclid(period) + 1) * period;
+    Duration::from_nanos(((next - now) as i128 * 1_000_000_000 / frequency as i128) as u64)
+}
+
+#[cfg(not(windows))]
+pub fn frame() -> Duration {
+    Duration::from_secs_f64(1.0 / 60.0)
+}
+
+/// How far on a motion stepped at `now` is to be taken, last stepped at `last` and `moving` since: the time since
+/// then, or, coming from rest, one frame (the time since it was last stepped is time it rested, not time it moved:
+/// taken whole, a motion began after a long rest went most of the way in its first frame).
+pub fn step(last: Option<Instant>, moving: bool, now: Instant) -> f32 {
+    match last {
+        Some(last) if moving => now.saturating_duration_since(last).as_secs_f32(),
+        _ => frame().as_secs_f32(),
+    }
+}
 
 impl Easing {
     /// The curve's progress at time fraction `x`: the y of the point whose x is `x`.
@@ -48,6 +138,152 @@ impl Easing {
             t = (low + high) / 2.0;
         }
         bezier(t, y1, y2)
+    }
+}
+
+/// The time each frame of a window's motions is stepped by (see `step`): what it last stepped at and whether it was
+/// moving then.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Paced {
+    last: Option<Instant>,
+    moving: bool,
+}
+
+impl Paced {
+    /// The seconds to step its motions by at `now`. Its motions are taken to rest after it till told they move (see
+    /// `moved`).
+    pub fn step(&mut self, now: Instant) -> f32 {
+        let step = step(self.last, self.moving, now);
+        (self.last, self.moving) = (Some(now), false);
+        step
+    }
+
+    /// Whether its motions, stepped, are moving still (the next frame's step the time since this one).
+    pub fn moved(&mut self, moving: bool) {
+        self.moving = moving;
+    }
+}
+
+/// Frames for windows that move things as they are drawn: each window asked for them is sent a WM_TIMER with its id as
+/// the screen's compositor shows a frame (where Windows tells it: else each refresh period from DWM's last), never a
+/// second before it has taken the first (see `took`), till it asks for no more. (On timers of their own, 10 or 15 ms,
+/// Windows' timers' 15.6 ms steps made them judder, and on a 120 or 144 Hz screen step at half its rate.)
+#[cfg(windows)]
+pub mod frames {
+    use std::sync::{Condvar, Mutex};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_TIMER};
+
+    struct Asked {
+        /// Each window (as a number: windows go between threads only so) and its timer's id.
+        windows: Vec<(isize, usize)>,
+        /// Windows sent a frame they have not taken yet.
+        sent: Vec<isize>,
+        /// Whether the thread sending them is there.
+        running: bool,
+    }
+
+    static ASKED: Mutex<Asked> = Mutex::new(Asked { windows: Vec::new(), sent: Vec::new(), running: false });
+    static WOKEN: Condvar = Condvar::new();
+
+    /// `window` sent WM_TIMER `id` each frame from now on.
+    pub fn every(window: HWND, id: usize) {
+        let mut asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !asked.windows.contains(&(window.0 as isize, id)) {
+            asked.windows.push((window.0 as isize, id));
+        }
+        if !asked.running {
+            asked.running = true;
+            let started = std::thread::Builder::new().name("glance frames".into()).spawn(send);
+            if let Err(error) = started {
+                asked.running = false;
+                crate::journal::note(format!("the frames' thread was not started ({error})"));
+            }
+        }
+        WOKEN.notify_one();
+    }
+
+    /// `window` sent no more WM_TIMER `id`.
+    pub fn none(window: HWND, id: usize) {
+        let mut asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        asked.windows.retain(|&asked| asked != (window.0 as isize, id));
+    }
+
+    /// `window` sent no more frames of any id (as it goes).
+    pub fn forget(window: HWND) {
+        let mut asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        asked.windows.retain(|&(asked, _)| asked != window.0 as isize);
+        asked.sent.retain(|&sent| sent != window.0 as isize);
+    }
+
+    /// `window` took the frame sent it (called as it handles WM_TIMER): it may be sent the next.
+    pub fn took(window: HWND) {
+        let mut asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        asked.sent.retain(|&sent| sent != window.0 as isize);
+    }
+
+    fn send() {
+        let clock = Clock::new();
+        loop {
+            {
+                let mut asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while asked.windows.is_empty() {
+                    asked = WOKEN.wait(asked).unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+            clock.wait();
+            let mut asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Asked { windows, sent, .. } = &mut *asked;
+            let mut gone = Vec::new();
+            let mut now_sent = Vec::new();
+            for &(window, id) in windows.iter() {
+                if sent.contains(&window) {
+                    continue;
+                }
+                // (A window gone, its frames go with it.)
+                if unsafe { PostMessageW(Some(HWND(window as _)), WM_TIMER, WPARAM(id), LPARAM(0)) }.is_err() {
+                    gone.push(window);
+                } else {
+                    now_sent.push(window);
+                }
+            }
+            windows.retain(|(window, _)| !gone.contains(window));
+            for window in now_sent {
+                if !sent.contains(&window) {
+                    sent.push(window);
+                }
+            }
+        }
+    }
+
+    /// The compositor's frames: waited for where Windows has its clock (DCompositionWaitForCompositorClock, Windows 11),
+    /// else timed from DWM's last vertical blank and its refresh period.
+    struct Clock {
+        compositor: Option<unsafe extern "system" fn(u32, *const windows::Win32::Foundation::HANDLE, u32) -> u32>,
+    }
+
+    impl Clock {
+        fn new() -> Clock {
+            use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+            let compositor = unsafe {
+                LoadLibraryExW(windows::core::w!("dcomp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                    .ok()
+                    .and_then(|library| GetProcAddress(library, windows::core::s!("DCompositionWaitForCompositorClock")))
+                    .map(|address| std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(u32, *const windows::Win32::Foundation::HANDLE, u32) -> u32>(address))
+            };
+            Clock { compositor }
+        }
+
+        fn wait(&self) {
+            const WAIT_TIMEOUT: u32 = 0x102;
+            if let Some(wait) = self.compositor {
+                // (It ticks with no handles to wait on but the clock; a second at most, then looked at again.)
+                if unsafe { wait(0, std::ptr::null(), 1000) } != WAIT_TIMEOUT {
+                    return;
+                }
+            }
+            std::thread::sleep(super::until_refresh());
+        }
     }
 }
 
@@ -155,6 +391,65 @@ mod tests {
             assert!(most_under > 1.0 && most_under < 1.1, "{frame}: {most_under}");
             assert!(most_critical <= 1.0 + 1e-4, "{frame}: {most_critical}");
         }
+    }
+
+    /// The curves agreed: moving is a cubic ease-out, what a click brings up goes past by a fiftieth at most and
+    /// rests where it was going, entering and leaving never go past, and a thing leaves in two thirds of its time.
+    #[test]
+    fn the_curves_are_the_agreed_ones() {
+        for step in 0..=100 {
+            let x = step as f32 / 100.0;
+            assert!((MOVE.at(x) - (1.0 - (1.0 - x).powi(3))).abs() < 0.01, "{x}");
+            assert!(ENTER.at(x) <= 1.0 + 1e-4 && LEAVE.at(x) <= 1.0 + 1e-4 && LEAVE.at(x) >= -1e-4);
+        }
+        let most = (0..=1000).map(|step| POP.at(step as f32 / 1000.0)).fold(0.0f32, f32::max);
+        assert!(most > 1.01 && most <= 1.021, "{most}");
+        assert!((POP.at(1.0) - 1.0).abs() < 1e-4);
+        assert_eq!(leaving(LARGE), Duration::from_millis(200));
+    }
+
+    /// A motion begun after a rest is stepped one frame in its first frame, however long it rested (stepped by the
+    /// time since the last frame, a scroll after a quarter second's rest went most of the way at once); moving, by the
+    /// time the frame took, however long (capped, it went in slow motion on a busy PC). Not told it moves, it rests.
+    #[test]
+    fn a_motion_from_rest_steps_one_frame() {
+        let start = Instant::now();
+        let mut paced = Paced::default();
+        let frame = frame().as_secs_f32();
+        assert_eq!(paced.step(start), frame);
+        assert_eq!(paced.step(start + Duration::from_millis(250)), frame, "rested");
+        paced.moved(true);
+        assert!((paced.step(start + Duration::from_millis(330)) - 0.08).abs() < 1e-4, "moving, a slow frame");
+        assert_eq!(paced.step(start + Duration::from_millis(900)), frame, "not told it moved, it rested");
+    }
+
+    /// A window asked for the screen's frames is sent one, and no second till it has taken the first; told none, it
+    /// is sent no more.
+    #[test]
+    fn a_window_is_sent_frames_one_at_a_time() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_TIMER};
+        let window = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.expect("a window");
+        let sent = |wait: u64| {
+            std::thread::sleep(Duration::from_millis(wait));
+            let mut message = MSG::default();
+            let mut count = 0;
+            while unsafe { PeekMessageW(&mut message, Some(window), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() {
+                count += (message.wParam.0 == 7) as usize;
+            }
+            count
+        };
+        frames::every(window, 7);
+        let first = sent(120);
+        let unanswered = sent(120);
+        frames::took(window);
+        let next = sent(120);
+        frames::took(window);
+        frames::none(window, 7);
+        let _ = sent(40);
+        let after = sent(120);
+        frames::forget(window);
+        let _ = unsafe { DestroyWindow(window) };
+        assert_eq!((first, unanswered, next, after), (1, 0, 1, 0));
     }
 
     #[test]

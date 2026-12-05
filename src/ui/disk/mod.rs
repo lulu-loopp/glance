@@ -117,7 +117,7 @@ impl Mark {
     /// Going under the middle `middle` (there at once, with less motion asked for).
     fn go(&mut self, middle: f32, now: Instant) {
         let (left, right) = Mark::ends(middle);
-        if crate::panel::reduced_motion() {
+        if crate::ui::motion::reduced() {
             self.left.set(left);
             self.right.set(right);
             return;
@@ -691,7 +691,8 @@ pub struct Organizer {
     lang: Lang,
     palette: Palette,
     next_frame: Instant,
-    last_frame: Instant,
+    /// The time its motions are stepped by each frame (see `motion::Paced`).
+    paced: crate::ui::motion::Paced,
     /// When the drives were last looked for, none shown.
     drives_at: Instant,
     worker: Worker,
@@ -822,7 +823,7 @@ impl Organizer {
             lang,
             palette: Palette::new(dark),
             next_frame: Instant::now(),
-            last_frame: Instant::now(),
+            paced: Default::default(),
             drives_at: Instant::now(),
             worker: Worker::start(hwnd, SHOWN),
             serial: 0,
@@ -1383,7 +1384,7 @@ impl Organizer {
             change => change,
         };
         match change {
-            Some(change) if !self.laid.is_empty() && !crate::panel::reduced_motion() => {
+            Some(change) if !self.laid.is_empty() && !crate::ui::motion::reduced() => {
                 let now = self.now_rects(Instant::now());
                 self.anim = Some(moving(now, &next, change, width, height));
             }
@@ -1654,9 +1655,9 @@ impl Organizer {
     /// Drawn on `frame` (the window's, from its corner, the settings' pages' list left of it) as it is now: whether
     /// anything moves still. When it is to be drawn next is kept (see `next_frame`).
     pub fn draw(&mut self, frame: &Frame, now: Instant) -> bool {
-        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.064);
-        self.last_frame = now;
+        let dt = self.paced.step(now);
         let moving = self.paint(frame, now, dt);
+        self.paced.moved(moving);
         // Moving: the next frame at once (the screen's next); else when a timer is due, or a while.
         // (No drive shown: this PC's looked for again. A paired PC's are told with its answers.)
         let looking = (self.pc.is_none() && self.root.is_empty()).then(|| self.drives_at + DRIVES_EVERY);
@@ -1664,7 +1665,7 @@ impl Organizer {
         let pcs = self.pc.as_ref().map(|_| self.pcs_at + DRIVES_EVERY);
         let fetch = self.fetching.as_ref().map(|(_, _, ended)| ended.map_or(now + Duration::from_millis(250), |since| since + FETCH_TOLD_FOR));
         let due = [self.pending.as_ref().map(|pending| pending.since + UNDO_FOR), self.said.as_ref().map(|said| said.since + SAID_FOR), self.went.as_ref().map(|went| went.until), looking, pcs, fetch].into_iter().flatten().min();
-        self.next_frame = if moving || self.pending.is_some() { now + Duration::from_millis(8) } else { due.unwrap_or(now + Duration::from_secs(3600)).max(now + Duration::from_millis(8)) };
+        self.next_frame = if moving || self.pending.is_some() { now } else { due.unwrap_or(now + Duration::from_secs(3600)).max(now + Duration::from_millis(8)) };
         moving
     }
 

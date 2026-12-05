@@ -246,7 +246,7 @@ fn lines(way: &Way, size: (u32, u32), p: f32) -> Vec<(D2D_RECT_F, D2D_RECT_U)> {
 
 /// Whether a window asked from `place` pours out of it: there is a place, and Windows' animations are on.
 pub fn wanted(place: Option<RECT>) -> Option<RECT> {
-    place.filter(|place| place.right > place.left && place.bottom > place.top && !crate::panel::reduced_motion())
+    place.filter(|place| place.right > place.left && place.bottom > place.top && !crate::ui::motion::reduced())
 }
 
 /// `place` as it is told in a message (see `of_told`): each side in 16 bits (the screens' corners lie well within

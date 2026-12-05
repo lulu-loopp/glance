@@ -72,10 +72,8 @@ const CARET: usize = 1;
 const WATCH: usize = 2;
 const WATCH_EVERY: u32 = 250;
 const SLIDING: usize = 3;
-const SLIDING_EVERY: u32 = 10;
 /// A frame of a fetch's ring turning (see `Finder::paint_fetch`).
 const TURNING: usize = 4;
-const TURNING_EVERY: u32 = 33;
 
 /// Its measures (DIPs): how wide its sheet is; the field written in, the row of kinds, a heading, a name, the best
 /// name, the line saying how many more there are, the foot; how tall the list grows before it scrolls; the room round
@@ -738,8 +736,7 @@ impl Finder {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), CARET);
             let _ = KillTimer(Some(self.hwnd), WATCH);
-            let _ = KillTimer(Some(self.hwnd), SLIDING);
-            let _ = KillTimer(Some(self.hwnd), TURNING);
+            crate::ui::motion::frames::forget(self.hwnd);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         crate::widget::own_window_changed(self.rect);
@@ -1314,17 +1311,17 @@ impl Finder {
         frame.fill(c.rule, 0.0, y, WIDTH, 1.0);
         self.paint_foot(frame, &ink, y + 1.0);
         // (Its frames drawn as the chosen kind's mark slides, or the names move, till they are there.)
-        unsafe {
-            if chips_slide || self.slide.moving.is_some() {
-                SetTimer(Some(self.hwnd), SLIDING, SLIDING_EVERY, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), SLIDING);
-            }
-            if self.turning {
-                SetTimer(Some(self.hwnd), TURNING, TURNING_EVERY, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), TURNING);
-            }
+        // (Each frame of the screen's: see `motion::frames`.)
+        use crate::ui::motion::frames;
+        if chips_slide || self.slide.moving.is_some() {
+            frames::every(self.hwnd, SLIDING);
+        } else {
+            frames::none(self.hwnd, SLIDING);
+        }
+        if self.turning {
+            frames::every(self.hwnd, TURNING);
+        } else {
+            frames::none(self.hwnd, TURNING);
         }
     }
 
@@ -3241,7 +3238,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     finder.caret_on = !finder.caret_on;
                     finder.draw();
                 }),
-                SLIDING | TURNING => with(Finder::draw),
+                SLIDING | TURNING => {
+                    crate::ui::motion::frames::took(hwnd);
+                    with(Finder::draw)
+                }
                 _ => with(Finder::watch),
             };
             LRESULT(0)

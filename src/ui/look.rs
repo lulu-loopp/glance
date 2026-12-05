@@ -190,9 +190,9 @@ const PLAYED: u32 = WM_APP + 4;
 const SCREENS: u32 = WM_APP + 6;
 /// How the files it shows are carried off it changed (see `carry_cells`).
 const CARRIED: u32 = WM_APP + 7;
-/// Its timers: each frame while it moves; a look at the buttons pressed elsewhere, and at what changed.
+/// Its timers: each frame while it moves (the screen's: see `motion::frames`); a look at the buttons pressed elsewhere,
+/// and at what changed.
 const FRAME: usize = 1;
-const FRAME_MS: u32 = 10;
 const WATCH: usize = 2;
 const WATCH_MS: u32 = 30;
 
@@ -1507,7 +1507,7 @@ impl Looker {
         // (Shown as it is drawn, once it takes clicks only where its sheet is: see `appear`.)
         self.draw();
         unsafe {
-            let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
+            crate::ui::motion::frames::every(self.hwnd, FRAME);
             let _ = SetTimer(Some(self.hwnd), WATCH, WATCH_MS, None);
         }
         crate::widget::own_window_changed(self.monitor);
@@ -1538,15 +1538,13 @@ impl Looker {
             let _ = unsafe { PostMessageW(Some(HWND(self.owner as *mut _)), tell, WPARAM(usize::MAX), LPARAM(0)) };
         }
         crate::app().controller.wake();
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-        }
+        crate::ui::motion::frames::every(self.hwnd, FRAME);
     }
 
     /// Gone: its window hidden, what it draws with and what it read let go of.
     fn gone(&mut self) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), FRAME);
+            crate::ui::motion::frames::none(self.hwnd, FRAME);
             let _ = KillTimer(Some(self.hwnd), WATCH);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -1638,9 +1636,7 @@ impl Looker {
         self.read_around();
         self.motion = Motion::Moving { was, start: now, fade: true };
         self.told_owner(at);
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-        }
+        crate::ui::motion::frames::every(self.hwnd, FRAME);
         crate::app().controller.wake();
         self.draw();
     }
@@ -1934,9 +1930,7 @@ impl Looker {
 
     /// The sheet in motion: drawn every frame until it rests, and what called it up told (the keys it takes change).
     fn moving(&mut self) {
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-        }
+        crate::ui::motion::frames::every(self.hwnd, FRAME);
         crate::app().controller.wake();
         self.draw();
     }
@@ -1995,9 +1989,7 @@ impl Looker {
             let was = self.shape(now).at;
             if was != self.target() {
                 self.motion = Motion::Moving { was, start: now, fade: false };
-                unsafe {
-                    let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-                }
+                crate::ui::motion::frames::every(self.hwnd, FRAME);
             }
         }
     }
@@ -2319,9 +2311,7 @@ impl Looker {
         self.motion = Motion::Resting;
         self.slid = None;
         if !self.frames_wanted(now) {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), FRAME);
-            }
+            crate::ui::motion::frames::none(self.hwnd, FRAME);
         }
     }
 
@@ -2338,9 +2328,7 @@ impl Looker {
         }
         self.draw();
         if cells_landing() {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-            }
+            crate::ui::motion::frames::every(self.hwnd, FRAME);
         }
     }
 
@@ -2514,9 +2502,7 @@ impl Looker {
                         // (Sized anew for what it shows now.)
                         let now = Instant::now();
                         self.motion = Motion::Moving { was: self.shape(now).at, start: now, fade: false };
-                        unsafe {
-                            let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-                        }
+                        crate::ui::motion::frames::every(self.hwnd, FRAME);
                     }
                 }
             }
@@ -3663,9 +3649,7 @@ impl Looker {
 
     /// Its frame timer running: what plays drawn as it goes (see `frame_due`).
     fn keep_drawing(&self) {
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-        }
+        crate::ui::motion::frames::every(self.hwnd, FRAME);
     }
 
     /// Whether it is to be drawn on as time goes, at rest: what plays plays, or has its frame for now to be copied (a
@@ -3680,9 +3664,7 @@ impl Looker {
     /// show (its clock, its track by a pixel), or its controls or slider change. Its timer stopped once nothing does.
     fn frame_due(&mut self) {
         if !self.up() {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), FRAME);
-            }
+            crate::ui::motion::frames::none(self.hwnd, FRAME);
             return;
         }
         if !matches!(self.motion, Motion::Resting) {
@@ -3705,9 +3687,7 @@ impl Looker {
             unsafe { SetCursor(None) };
         }
         if !self.frames_wanted(now) {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), FRAME);
-            }
+            crate::ui::motion::frames::none(self.hwnd, FRAME);
         }
     }
 
@@ -4165,7 +4145,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         WM_TIMER => {
             match wparam.0 {
-                FRAME => with(Looker::frame_due),
+                FRAME => {
+                    crate::ui::motion::frames::took(hwnd);
+                    with(Looker::frame_due)
+                }
                 _ => with(Looker::watch),
             };
             LRESULT(0)
@@ -4724,6 +4707,7 @@ mod tests {
         struct Made(HWND);
         impl Drop for Made {
             fn drop(&mut self) {
+                crate::ui::motion::frames::forget(self.0);
                 let _ = unsafe { DestroyWindow(self.0) };
             }
         }
@@ -4740,6 +4724,7 @@ mod tests {
             while unsafe { PeekMessageW(&mut message, Some(made.0), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() {
                 any |= message.wParam.0 == FRAME;
             }
+            crate::ui::motion::frames::took(made.0);
             any
         };
         let now = Instant::now();
@@ -4747,9 +4732,7 @@ mod tests {
         let springing = looker.frames_wanted(now);
         looker.carried();
         let ticked_carried = ticks();
-        unsafe {
-            let _ = SetTimer(Some(made.0), FRAME, 1, None);
-        }
+        crate::ui::motion::frames::every(made.0, FRAME);
         looker.frame_due();
         let ticked_due = ticks();
         settle_cells(&[(9, 0)]);

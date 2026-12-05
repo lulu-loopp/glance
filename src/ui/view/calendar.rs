@@ -260,7 +260,7 @@ fn show(month: Option<((i32, u32), Day)>) {
     let (was, was_chosen) = shown();
     SHOWN.with(|shown| shown.set(month));
     let (now, chosen) = shown();
-    if crate::panel::reduced_motion() {
+    if crate::ui::motion::reduced() {
         return;
     }
     if now != was {
@@ -292,7 +292,7 @@ fn lit_shown(number: i64, now: Instant) -> f32 {
             now
         }
     };
-    if crate::panel::reduced_motion() {
+    if crate::ui::motion::reduced() {
         return 1.0;
     }
     (now.saturating_duration_since(since).as_secs_f32() / LIT_FADE.as_secs_f32()).min(1.0)
