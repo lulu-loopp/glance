@@ -98,7 +98,134 @@ pub const LEAVE: Duration = Duration::from_millis(300);
 /// both its sides (a card slid along past the dock's buttons), from what it opened from to the page's nearest corner.
 /// Nothing past either of them, beside what it opened from or beside the page (owner, 2026-12-04: a band wider than what
 /// the list of the PCs opened from kept it up with the pointer beside the name, under the list).
-pub fn on_way(at: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT, about: windows::Win32::Foundation::RECT) -> bool {
+///
+/// And, as it heads for the page from there, wherever it goes on its way (see `Way`, `way` the page's own, kept by what
+/// opened it while it is up): a page reached over what is beside what it opened from (an event's card, over the rows
+/// under its own) is kept as the pointer crosses them.
+pub fn on_way(at: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT, about: windows::Win32::Foundation::RECT, way: &mut Way) -> bool {
+    way.keeps(at, page, about, Instant::now())
+}
+
+/// When the pointer, stopped on its way to a page, is no longer on its way (see `Way`), the latest such moment of any
+/// page: what is lit as the pointer stands still is looked at again then, though it has not moved.
+static WAY_DUE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// What lights what the pointer is on, looking again as the pointer's way to a page runs out (see `WAY_DUE`): which of
+/// those moments it has looked again after.
+#[derive(Default)]
+pub struct WayLook(Option<Instant>);
+
+impl WayLook {
+    /// Whether what the pointer lights is to be looked at again now, though it has not moved, and when next: a page
+    /// kept up only as the pointer was on its way to it, till it has been looked at once after that ran out (however
+    /// late that is).
+    pub fn due(&mut self, now: Instant) -> Option<Instant> {
+        let due = (*WAY_DUE.lock().unwrap()).filter(|due| self.0 != Some(*due))?;
+        if now > due {
+            self.0 = Some(due);
+        }
+        Some(due)
+    }
+
+    /// When what the pointer lights is next to be looked at again (see `due`), not marking it looked at.
+    pub fn pending(&self) -> Option<Instant> {
+        (*WAY_DUE.lock().unwrap()).filter(|due| self.0 != Some(*due))
+    }
+}
+
+/// The pointer on its way from what a page opened from to the page, followed: kept up as the pointer goes on from where
+/// it left what it opened from (or the gap between) toward the page, inside the shape spanned by that spot and the page,
+/// as long as it comes nearer to the page; not where it stops on the way, or goes along beside the page, for `STOP`,
+/// nor where it turns back further than a hand wavers. As menus keep a submenu up as the pointer crosses the items under
+/// the one it opened from (owner, 2026-12-04, after a mockup of an event's card). Each page keeps its own, made anew as
+/// it opens.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Way {
+    /// Where the pointer left what the page opened from, or the gap between: none where it is not on its way.
+    from: Option<windows::Win32::Foundation::POINT>,
+    /// How near the page it has come on its way (px), and when it last came nearer.
+    nearest: f64,
+    since: Option<Instant>,
+}
+
+impl Way {
+    /// How long the pointer may come no nearer the page before it is not on its way any more.
+    pub const STOP: Duration = Duration::from_millis(400);
+    /// How far back from the nearest it came the pointer may waver (px).
+    const WAVER: f64 = 3.0;
+
+    /// Whether the pointer at `at` keeps `page`, opened from `about`, up at `now`: on either, on the gap between
+    /// (`between`), or on its way from there to the page.
+    pub fn keeps(&mut self, at: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT, about: windows::Win32::Foundation::RECT, now: Instant) -> bool {
+        let off = distance(at, page);
+        // (On either or the gap straight between, the way begins where it leaves them. Where the page is off both
+        // sides of what it opened from, the box between them, toward the page's nearest corner, is the way itself:
+        // kept as the pointer heads on over it, not where it stops there.)
+        let (on, across) = rests(at, page, about);
+        if on {
+            *self = Way { from: Some(at), nearest: off, since: Some(now) };
+            return true;
+        }
+        let Some((from, since)) = self.from.zip(self.since) else { return false };
+        let since = if off < self.nearest - 0.5 {
+            self.nearest = off;
+            self.since = Some(now);
+            now
+        } else {
+            since
+        };
+        let kept = (toward(at, from, page) || across) && off <= self.nearest + Self::WAVER && now < since + Self::STOP;
+        if kept {
+            let mut due = WAY_DUE.lock().unwrap();
+            *due = Some(due.map_or(since + Self::STOP, |due| due.max(since + Self::STOP)));
+        } else {
+            *self = Way::default();
+        }
+        kept
+    }
+}
+
+/// How far `at` is from `page` (px): none on it.
+fn distance(at: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT) -> f64 {
+    let dx = (page.left - at.x).max(at.x - (page.right - 1)).max(0) as f64;
+    let dy = (page.top - at.y).max(at.y - (page.bottom - 1)).max(0) as f64;
+    dx.hypot(dy)
+}
+
+/// Whether `at` is between `from` and `page`: inside the shape spanned by the point and the page's pixels (the page,
+/// and each triangle from the point to one of its edges: not past its right or bottom pixels).
+fn toward(at: windows::Win32::Foundation::POINT, from: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT) -> bool {
+    let (right, bottom) = (page.right - 1, page.bottom - 1);
+    let corners = [(page.left, page.top), (right, page.top), (right, bottom), (page.left, bottom)];
+    let (x, y, fx, fy) = (at.x as i64, at.y as i64, from.x as i64, from.y as i64);
+    let side = |(ax, ay): (i64, i64), (bx, by): (i64, i64)| (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+    let inside_page = at.x >= page.left && at.x < page.right && at.y >= page.top && at.y < page.bottom;
+    inside_page || (0..4).any(|edge| {
+        let (a, b) = (corners[edge], corners[(edge + 1) % 4]);
+        let (a, b) = ((a.0 as i64, a.1 as i64), (b.0 as i64, b.1 as i64));
+        let (d1, d2, d3) = (side((fx, fy), a), side(a, b), side(b, (fx, fy)));
+        let negative = d1 < 0 || d2 < 0 || d3 < 0;
+        let positive = d1 > 0 || d2 > 0 || d3 > 0;
+        // (A triangle flat as a line, the point on one of the page's own edges' line, holds nothing.)
+        !(negative && positive) && (d1, d2, d3) != (0, 0, 0)
+    })
+}
+
+/// Whether `at` is on `page`, on `about`, or on the gap between their facing edges (see `on_way`).
+pub(super) fn between(at: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT, about: windows::Win32::Foundation::RECT) -> bool {
+    let (on, across) = rests(at, page, about);
+    on || across
+}
+
+/// Whether `at` is on `page`, on `about` or on the gap straight between their facing edges: where the pointer keeps the
+/// page up however long it stays (see `Way` for the rest of the way).
+pub(super) fn resting(at: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT, about: windows::Win32::Foundation::RECT) -> bool {
+    rests(at, page, about).0
+}
+
+/// Whether `at` is on `page`, on `about` or on the gap straight between their facing edges; and, where the page is off
+/// both sides of `about`, whether it is on the box between them (see `on_way`).
+fn rests(at: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT, about: windows::Win32::Foundation::RECT) -> (bool, bool) {
     use windows::Win32::Foundation::RECT;
     let within = |area: RECT| at.x >= area.left && at.x < area.right && at.y >= area.top && at.y < area.bottom;
     // (As far along both as both reach; where they do not, as far as what it opened from does.)
@@ -122,7 +249,12 @@ pub fn on_way(at: windows::Win32::Foundation::POINT, page: windows::Win32::Found
         // (Over each other: nothing between.)
         RECT::default()
     };
-    within(page) || within(about) || within(way)
+    let on = within(page) || within(about);
+    if across && down {
+        (on, !on && within(way))
+    } else {
+        (on || within(way), false)
+    }
 }
 
 /// What the pointer on the output's name asks of the sound's page (see `Rest::follow`).
@@ -481,7 +613,7 @@ mod tests {
     #[test]
     fn a_page_is_kept_on_the_gap_to_what_it_opened_from_alone() {
         use windows::Win32::Foundation::{POINT, RECT};
-        let kept = |page: RECT, about: RECT, at: (i32, i32)| on_way(POINT { x: at.0, y: at.1 }, page, about);
+        let kept = |page: RECT, about: RECT, at: (i32, i32)| between(POINT { x: at.0, y: at.1 }, page, about);
         let name = RECT { left: 100, top: 380, right: 260, bottom: 410 };
         // (Over it, 4 px apart: the strip beside the name under the list is not the way.)
         let over = RECT { left: 100, top: 100, right: 400, bottom: 376 };
@@ -509,6 +641,66 @@ mod tests {
         for (at, want) in [((3310, 400), true), ((3350, 430), true), ((3284, 436), true), ((3283, 436), true), ((3400, 400), false), ((3350, 290), false), ((3310, 740), false)] {
             assert_eq!(kept(card, ring, at), want, "corner {at:?}");
         }
+    }
+
+    /// An event's card beside the row it opened from, the pointer gone from the row toward the card's lower part over
+    /// the rows under it: kept on its way as it comes nearer the card, a hand's wavering aside; not where it stops a
+    /// moment on the way or goes along beside the card, turns back, goes past the card, or came from elsewhere than
+    /// the row.
+    #[test]
+    fn the_pointer_keeps_a_page_as_it_heads_for_it() {
+        use windows::Win32::Foundation::{POINT, RECT};
+        let row = RECT { left: 40, top: 100, right: 360, bottom: 144 };
+        let card = RECT { left: 370, top: 80, right: 670, bottom: 400 };
+        let t0 = Instant::now();
+        let ms = |ms: u64| t0 + Duration::from_millis(ms);
+        let p = |x: i32, y: i32| POINT { x, y };
+        let walk = |steps: &[(i32, i32)]| {
+            let mut way = Way::default();
+            steps.iter().enumerate().map(|(step, at)| way.keeps(p(at.0, at.1), card, row, ms(16 * step as u64))).collect::<Vec<bool>>()
+        };
+        // On its way down across the rows under its own, into the card: kept all the way.
+        assert_eq!(walk(&[(200, 130), (230, 165), (260, 200), (300, 250), (340, 300), (380, 340)]), [true; 6]);
+        // A hand wavering a little off its line (Codex's sample, 2026-12-04): kept still.
+        assert_eq!(walk(&[(200, 130), (220, 160), (230, 177), (240, 190), (250, 205)]), [true; 5]);
+        // Turned back, gone below the card's bottom, or straight down the panel: not on its way.
+        assert_eq!(walk(&[(200, 130), (240, 180), (220, 170)]), [true, true, false]);
+        assert_eq!(walk(&[(300, 140), (330, 420)]), [true, false]);
+        assert_eq!(walk(&[(200, 130), (200, 200)]), [true, false]);
+        // Just past the card's bottom from on it, to and fro along it: not on its way.
+        assert_eq!(walk(&[(500, 399), (500, 400), (510, 400)]), [true, false, false]);
+        // Come from elsewhere than the row, the same spot is not on its way.
+        assert_eq!(walk(&[(260, 240)]), [false]);
+        // Stopped on the way: kept a moment, then not, and not again as it goes on from there.
+        let mut way = Way::default();
+        assert!(way.keeps(p(200, 130), card, row, ms(0)));
+        assert!(way.keeps(p(240, 180), card, row, ms(30)));
+        assert!(way.keeps(p(240, 180), card, row, ms(30) + Way::STOP - Duration::from_millis(1)));
+        assert!(!way.keeps(p(240, 180), card, row, ms(30) + Way::STOP));
+        assert!(!way.keeps(p(280, 230), card, row, ms(60) + Way::STOP));
+        // Going along beside the way, no nearer the card, for as long: the same.
+        let mut way = Way::default();
+        assert!(way.keeps(p(200, 130), card, row, ms(0)));
+        assert!(way.keeps(p(240, 180), card, row, ms(16)));
+        for step in 1..6 {
+            assert!(way.keeps(p(240, 180 - step % 2), card, row, ms(16 + 60 * step as u64)));
+        }
+        assert!(!way.keeps(p(240, 180), card, row, ms(16) + Way::STOP));
+        // A card slid along past the dock's buttons, off both sides of its ring: the box between them is the way, kept
+        // as the pointer heads on over it, not where it stops there (Codex, 2026-12-04: it stayed up for good, and the
+        // next ring under the pointer was never lit).
+        let (ring, slid) = (RECT { left: 3328, top: 300, right: 3392, bottom: 380 }, RECT { left: 2784, top: 436, right: 3284, bottom: 736 });
+        let mut way = Way::default();
+        assert!(way.keeps(p(3360, 340), slid, ring, ms(0)));
+        assert!(way.keeps(p(3350, 430), slid, ring, ms(16)));
+        assert!(way.keeps(p(3350, 430), slid, ring, ms(16) + Way::STOP - Duration::from_millis(1)));
+        assert!(!way.keeps(p(3350, 430), slid, ring, ms(16) + Way::STOP));
+        assert!(!Way::default().keeps(p(3350, 430), slid, ring, ms(0)));
+        // Rested long on the row first, it is still followed from where it leaves it.
+        let mut way = Way::default();
+        assert!(way.keeps(p(200, 130), card, row, ms(0)));
+        assert!(way.keeps(p(200, 130), card, row, ms(5000)));
+        assert!(way.keeps(p(240, 180), card, row, ms(5030)));
     }
 
     /// The page opens once the pointer has rested on the output's name, and not as it only passes; it stays while the

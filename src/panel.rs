@@ -3113,6 +3113,10 @@ struct Panel<'a> {
     /// (`pcs_up`, told by the loop).
     pcs_rest: crate::ui::outputs::Rest,
     pcs_up: Option<RECT>,
+    /// The pointer on its way from the name to the list of the PCs, while that is up (see `outputs::Way`).
+    pcs_way: crate::ui::outputs::Way,
+    /// What it lights looked at again as the pointer's way to a page runs out (see `outputs::WayLook`).
+    way_look: crate::ui::outputs::WayLook,
     pcs_hover: Option<bool>,
     /// Pinned open: the pointer leaving, or a press elsewhere, does not
     /// close it; unpinning, the shortcut or the tray's settings do.
@@ -3312,6 +3316,8 @@ impl<'a> Panel<'a> {
             tray_rest: Default::default(),
             pcs_rest: Default::default(),
             pcs_up: None,
+            pcs_way: Default::default(),
+            way_look: Default::default(),
             pcs_hover: None,
             pinned: false,
             full_asked: None,
@@ -3912,6 +3918,13 @@ impl<'a> Panel<'a> {
             self.pointer = Some(client);
             self.hover_again();
         }
+        // Stopped on its way to a page (see `outputs::Way`), what it lights is looked at again as that runs out, though
+        // it has not moved.
+        if let Some(due) = on_panel.then(|| self.way_look.due(now)).flatten() {
+            self.pointer = Some(client);
+            self.hover_again();
+            self.next_frame = self.next_frame.min(due.max(now + std::time::Duration::from_millis(16)));
+        }
         self.follow_sound(cursor, client, on_panel, now);
         self.follow_tray(cursor, client, on_panel, now);
         self.follow_pc_name(cursor, on_panel, now);
@@ -4220,7 +4233,11 @@ impl<'a> Panel<'a> {
         let name = self.hits.iter().find(|hit| hit.4 == Hit::PcName).and_then(|&(x, y, w, h, _)| self.box_on_screen((x, y, w, h)));
         let on_name = on_panel && name.is_some_and(|name| contains(&name, cursor));
         // (On the list, or on the way to it from the name: see `outputs::on_way`.)
-        let holds = self.pcs_up.zip(name).is_some_and(|(list, name)| crate::ui::outputs::on_way(cursor, list, name));
+        if self.pcs_up.is_none() {
+            self.pcs_way = Default::default();
+        }
+        let way = &mut self.pcs_way;
+        let holds = self.pcs_up.zip(name).is_some_and(|(list, name)| crate::ui::outputs::on_way(cursor, list, name, way));
         let act = self.pcs_rest.follow(on_name, holds, self.pcs_up.is_some(), now);
         match act {
             crate::ui::outputs::Act::Open => self.pcs_hover = Some(true),
@@ -5839,9 +5856,9 @@ impl<'a> Panel<'a> {
         match (hover, self.hover) {
             // (Not on its buttons, which may lie on that way: see `DOCK_RACK`.)
             // (What the card shows of, where the pointer passed over other days on its way to a day's.)
-            (hover, Some(kept)) if kept.carded() && !hover.is_some_and(|hover| hover.carded() || matches!(hover, Hit::Pin | Hit::Settings)) && self.carding && self.placement.as_ref().is_some_and(|placement| crate::ui::hover_card::holds(POINT { x: client.x + placement.window.left, y: client.y + placement.window.top })) => Some(crate::ui::hover_card::showing().unwrap_or(kept)),
+            (hover, Some(kept)) if kept.carded() && !hover.is_some_and(|hover| matches!(hover, Hit::Pin | Hit::Settings)) && self.carding && self.placement.as_ref().is_some_and(|placement| crate::ui::hover_card::holds(POINT { x: client.x + placement.window.left, y: client.y + placement.window.top })) => Some(crate::ui::hover_card::showing().unwrap_or(kept)),
             // (So on the way from an event's row to its card, looked at: that row still, its card up.)
-            (hover, Some(kept @ Hit::Calendar(view::calendar::CalendarHit::Event(_)))) if !hover.is_some_and(|hover| hover.carded() || matches!(hover, Hit::Pin | Hit::Settings)) && self.placement.as_ref().is_some_and(|placement| crate::ui::calendar::edit::keeps(self.window.hwnd, POINT { x: client.x + placement.window.left, y: client.y + placement.window.top })) => Some(kept),
+            (hover, Some(kept @ Hit::Calendar(view::calendar::CalendarHit::Event(_)))) if !hover.is_some_and(|hover| matches!(hover, Hit::Pin | Hit::Settings)) && self.placement.as_ref().is_some_and(|placement| crate::ui::calendar::edit::keeps(self.window.hwnd, POINT { x: client.x + placement.window.left, y: client.y + placement.window.top })) => Some(kept),
             // (On the way from the output's name to the sound's page beside it, or on the page: the name still.)
             (hover, Some(Hit::Outputs)) if hover != Some(Hit::Outputs) && crate::ui::beside::sound_up_for(self.window.hwnd) && self.placement.as_ref().is_some_and(|placement| crate::ui::beside::sound_holds(POINT { x: client.x + placement.window.left, y: client.y + placement.window.top })) && !hover.is_some_and(|hover| hover.slider().is_some() || matches!(hover, Hit::Media(crate::playing::Key::Mute, _))) => Some(Hit::Outputs),
             (hover, _) => hover,

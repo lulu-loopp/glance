@@ -32,8 +32,9 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// The flyout opened from here, while it is up: its window, the window that had the front before, and the panel or
 /// widget it was opened from (as `isize`s).
 static OPENED: Mutex<Option<(isize, isize, isize)>> = Mutex::new(None);
-/// The button it was opened from, on the screen, while it is up (see `holds`).
-static BUTTON: Mutex<Option<RECT>> = Mutex::new(None);
+/// The button it was opened from, on the screen, while it is up (see `holds`), and whether the pointer was on its way
+/// from it to the flyout as last followed (see `followed`: followed there alone, one way, not twice apart).
+static BUTTON: Mutex<Option<(RECT, bool)>> = Mutex::new(None);
 
 /// How long the flyout is waited for, once its chevron is pressed.
 const WAIT: Duration = Duration::from_millis(1500);
@@ -49,7 +50,7 @@ pub fn open(button: RECT, from: HWND) {
     let spawned = std::thread::Builder::new().name("glance: hidden icons".into()).spawn(move || {
         if let Some(flyout) = pressed(true) {
             *OPENED.lock().unwrap() = Some((flyout.0 as isize, before, from));
-            *BUTTON.lock().unwrap() = Some(button);
+            *BUTTON.lock().unwrap() = Some((button, false));
             moved(flyout, button);
             BUSY.store(false, Ordering::Release);
             followed(flyout, button);
@@ -67,11 +68,15 @@ pub fn open(button: RECT, from: HWND) {
 /// opened it: a panel gone as the pointer left it, or a widget no longer drawn, would leave it up till pressed away.
 fn followed(flyout: HWND, button: RECT) {
     let mut away_since: Option<Instant> = None;
+    let mut way = super::outputs::Way::default();
     while OPENED.lock().unwrap().is_some_and(|(opened, _, _)| opened == flyout.0 as isize) && shown(flyout) {
         let mut at = POINT::default();
         let mut plate = RECT::default();
         if unsafe { GetCursorPos(&mut at) }.is_ok() && unsafe { GetWindowRect(flyout, &mut plate) }.is_ok() {
-            let inside = super::outputs::on_way(at, plate, button);
+            let inside = super::outputs::on_way(at, plate, button, &mut way);
+            if let Some((_, on_way)) = BUTTON.lock().unwrap().as_mut() {
+                *on_way = inside;
+            }
             match (inside, away_since) {
                 (true, _) => away_since = None,
                 (false, None) => away_since = Some(Instant::now()),
@@ -82,7 +87,8 @@ fn followed(flyout: HWND, button: RECT) {
                 _ => {}
             }
         }
-        std::thread::sleep(Duration::from_millis(30));
+        // (Often: where the pointer leaves the button is where its way to the flyout is followed from, see `outputs::Way`.)
+        std::thread::sleep(Duration::from_millis(10));
     }
     // (Gone otherwise, pressed away or by the taskbar: what it was opened from is no longer told of.)
     let mut opened = OPENED.lock().unwrap();
@@ -137,7 +143,7 @@ pub fn up_from(from: HWND) -> bool {
 /// `outputs::on_way`).
 pub fn holds(at: POINT) -> bool {
     up().is_some_and(|rect| match *BUTTON.lock().unwrap() {
-        Some(button) => super::outputs::on_way(at, rect, button),
+        Some((button, on_way)) => on_way || super::outputs::resting(at, rect, button),
         None => at.x >= rect.left && at.x < rect.right && at.y >= rect.top && at.y < rect.bottom,
     })
 }

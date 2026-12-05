@@ -889,6 +889,10 @@ struct Widget {
     /// (`pcs_up`, told by the loop: see `Widgets::set_pcs_up`).
     pcs_rest: crate::ui::outputs::Rest,
     pcs_up: Option<RECT>,
+    /// The pointer on its way from the name to the list of the PCs, while that is up (see `outputs::Way`).
+    pcs_way: crate::ui::outputs::Way,
+    /// What it lights looked at again as the pointer's way to a page runs out (see `outputs::WayLook`).
+    way_look: crate::ui::outputs::WayLook,
     pcs_hover: Option<bool>,
     /// Its sliders' knobs' dots, easing (see `thumb::Dots`).
     thumbs: crate::ui::thumb::Dots<view::Hit>,
@@ -2494,9 +2498,9 @@ impl Widgets {
         // ring stays lit, its card up. Not on one of its buttons, which may lie on that way: the card goes.)
         let hit = match (hit, widget.hit_hover) {
             // (What the card shows of, where the pointer passed over other days on its way to a day's.)
-            (hit, Some(kept)) if kept.carded() && !hit.is_some_and(|hit| hit.carded()) && over.is_none() && widget.carding && cursor_position().is_some_and(crate::ui::hover_card::holds) => Some(crate::ui::hover_card::showing().unwrap_or(kept)),
+            (hit, Some(kept)) if kept.carded() && over.is_none() && widget.carding && cursor_position().is_some_and(crate::ui::hover_card::holds) => Some(crate::ui::hover_card::showing().unwrap_or(kept)),
             // (So on the way from an event's row to its card, looked at: that row still, its card up.)
-            (hit, Some(kept @ view::Hit::Calendar(view::calendar::CalendarHit::Event(_)))) if !hit.is_some_and(|hit| hit.carded()) && over.is_none() && cursor_position().is_some_and(|at| crate::ui::calendar::edit::keeps(widget.window.hwnd, at)) => Some(kept),
+            (hit, Some(kept @ view::Hit::Calendar(view::calendar::CalendarHit::Event(_)))) if over.is_none() && cursor_position().is_some_and(|at| crate::ui::calendar::edit::keeps(widget.window.hwnd, at)) => Some(kept),
             // (On the way from the output's name to the sound's page beside it, or on the page: the name still.)
             (hit, Some(view::Hit::Outputs)) if hit != Some(view::Hit::Outputs) && !hit.is_some_and(|hit| hit.slider().is_some() || matches!(hit, view::Hit::Media(crate::playing::Key::Mute, _))) && crate::ui::beside::sound_up_for(widget.window.hwnd) && cursor_position().is_some_and(crate::ui::beside::sound_holds) => Some(view::Hit::Outputs),
             (hit, _) => hit,
@@ -3291,7 +3295,8 @@ impl Widgets {
             let frame = widget.frame(now, look, history, seen, controller);
             // (An event's card opened from it holds the mouse, its moves the card's: what the pointer is on found as it is
             // looked at, see `carded` below.)
-            let carded = crate::ui::calendar::edit::up_for(widget.window.hwnd);
+            // (So does a page the pointer has stopped on its way to: see `outputs::Way`.)
+            let carded = crate::ui::calendar::edit::up_for(widget.window.hwnd) || (widget.hover && widget.way_look.due(now).is_some());
             if (std::mem::take(&mut widget.hits_moved) && widget.hover) || carded {
                 moved.push(widget.window.hwnd);
             }
@@ -3323,6 +3328,8 @@ impl Widgets {
                     let rest = widget.pcs_rest.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (And the card of what the pointer rests on, due: see `follow_card`.)
                     let rest = widget.resting.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
+                    // (And a page the pointer has stopped on its way to, as that runs out: see `outputs::Way`.)
+                    let rest = if widget.hover && widget.way_look.pending().is_some() { rest.min(HOVERED_FRAME) } else { rest };
                     // (And the preview's shortcut due to be said, or coming in.)
                     let rest = widget.preview_hint.due(now).map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (And an address's row due to stop saying it was copied.)
@@ -3993,6 +4000,8 @@ impl Widget {
             tray_rest: Default::default(),
             pcs_rest: Default::default(),
             pcs_up: None,
+            pcs_way: Default::default(),
+            way_look: Default::default(),
             pcs_hover: None,
             thumbs: crate::ui::thumb::Dots::new(),
             lingered: None,
@@ -5812,7 +5821,11 @@ impl Widget {
         let name = self.hits_on_screen().into_iter().find(|(_, hit)| *hit == view::Hit::PcName).map(|(rect, _)| rect);
         let on_name = hovered && cursor.zip(name).is_some_and(|(c, rect)| c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom);
         // (On the list, or on the way to it from the name: see `outputs::on_way`.)
-        let pcs_holds = self.pcs_up.zip(cursor).zip(name).is_some_and(|((list, c), name)| crate::ui::outputs::on_way(c, list, name));
+        if self.pcs_up.is_none() {
+            self.pcs_way = Default::default();
+        }
+        let way = &mut self.pcs_way;
+        let pcs_holds = self.pcs_up.zip(cursor).zip(name).is_some_and(|((list, c), name)| crate::ui::outputs::on_way(c, list, name, way));
         let act = self.pcs_rest.follow(on_name, pcs_holds, self.pcs_up.is_some(), now);
         match act {
             crate::ui::outputs::Act::Open => self.pcs_hover = Some(true),

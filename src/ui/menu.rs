@@ -387,6 +387,8 @@ pub struct Menu {
     /// pointer is off both (see `pointer_left`).
     looked_from: Option<RECT>,
     away_since: Option<std::time::Instant>,
+    /// The pointer's way from that button to its sheet (see `outputs::Way`).
+    way: super::outputs::Way,
     /// Its choices as drawn on glass, ringed by the glass's halo as the lanes' words are (see `draw`).
     choices: gfx::Layer,
     /// The choices one of its own opens, up beside it (which, and that menu), and whether the keys go to them (moved
@@ -536,7 +538,7 @@ impl Menu {
         let left = left.clamp(work.left - margin, (work.right - w + margin).max(work.left - margin));
         let top = top.clamp(work.top - margin, (work.bottom - h + margin).max(work.top - margin));
         let rect = RECT { left, top, right: left + w, bottom: top + h };
-        let mut menu = Menu { gfx, window, surface, items, sheet, look, scale, room, size: (w, h), rect, lit: None, before: HWND::default(), with_the_panel, looked: false, coming: None, came_from: None, going: None, looked_from: None, away_since: None, choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, _showing: showing };
+        let mut menu = Menu { gfx, window, surface, items, sheet, look, scale, room, size: (w, h), rect, lit: None, before: HWND::default(), with_the_panel, looked: false, coming: None, came_from: None, going: None, looked_from: None, away_since: None, way: Default::default(), choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, _showing: showing };
         if !menu.draw() {
             menu.window.destroy();
             return None;
@@ -782,7 +784,8 @@ impl Menu {
         let button = self.looked_from?;
         let mut at = POINT::default();
         unsafe { GetCursorPos(&mut at) }.ok()?;
-        if super::outputs::on_way(at, self.sheet_on_screen(), button) {
+        let sheet = self.sheet_on_screen();
+        if super::outputs::on_way(at, sheet, button, &mut self.way) {
             self.away_since = None;
             return Some(false);
         }
@@ -1533,7 +1536,7 @@ mod tests {
         let size = ((sheet.width + 2.0 * room) as i32, (sheet.shown + 2.0 * room) as i32);
         let rect = RECT { left, top: 0, right: left + size.0, bottom: size.1 };
         let showing = super::super::life::Showing::of(&gfx);
-        Menu { gfx, window, surface, items, sheet, look, scale: 1.0, room, size, rect, lit: None, before: HWND::default(), with_the_panel: false, looked: false, coming: None, came_from: None, going: None, looked_from: None, away_since: None, choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, _showing: showing }
+        Menu { gfx, window, surface, items, sheet, look, scale: 1.0, room, size, rect, lit: None, before: HWND::default(), with_the_panel: false, looked: false, coming: None, came_from: None, going: None, looked_from: None, away_since: None, way: Default::default(), choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, _showing: showing }
     }
 
     /// The choices one opens, more than fit, are turned through as a menu's own are: by the wheel over them (the menu's

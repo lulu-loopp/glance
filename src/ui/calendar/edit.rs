@@ -189,6 +189,8 @@ struct Card {
     /// How far down its title is (DIPs), as last laid out: kept where it is on the screen as what is over it comes and
     /// goes (see `redraw`).
     title_y: f32,
+    /// The pointer's way from its row to it, while it is only looked at (see `outputs::Way`).
+    way: crate::ui::outputs::Way,
     of: Of,
     scope: Scope,
     /// The field written in, what is written there, since when its caret blinks.
@@ -246,7 +248,8 @@ pub fn keeps(owner: HWND, at: POINT) -> bool {
         if !card.inside(at) && card.hover.take().is_some() {
             card.redraw();
         }
-        crate::ui::outputs::on_way(at, card.sheet(), card.row)
+        let sheet = card.sheet();
+        crate::ui::outputs::on_way(at, sheet, card.row, &mut card.way)
     })
 }
 
@@ -415,6 +418,7 @@ impl Card {
             row,
             held: false,
             title_y: 0.0,
+            way: Default::default(),
             of,
             scope: Scope::One,
             writing: None,
@@ -1414,6 +1418,7 @@ impl Card {
             row: at,
             held: true,
             title_y: 0.0,
+            way: Default::default(),
             of,
             scope: Scope::One,
             writing: None,

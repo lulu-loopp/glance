@@ -221,14 +221,16 @@ pub fn sound_owner() -> Option<isize> {
 }
 
 /// The sound's page on the screen and the output's name it opened from (see `Page::Sound`), while it is up.
-static SOUND_AT: Mutex<Option<(RECT, RECT)>> = Mutex::new(None);
+/// With the pointer's way to it from that name (see `outputs::Way`), begun anew as it opens.
+static SOUND_AT: Mutex<Option<(RECT, RECT, super::outputs::Way)>> = Mutex::new(None);
 
 /// Whether the pointer at `at` (on the screen) keeps the sound's page up: on it, on the name it opened from, or on its
 /// way between them (across from the name to the page, as high as the name and a half more each way; down from it to
 /// the page under the top edge's panel, as wide).
 pub fn sound_holds(at: POINT) -> bool {
-    let Some((page, about)) = *SOUND_AT.lock().unwrap() else { return false };
-    super::outputs::on_way(at, page, about)
+    let mut kept = SOUND_AT.lock().unwrap();
+    let Some((page, about, way)) = kept.as_mut() else { return false };
+    super::outputs::on_way(at, *page, *about, way)
 }
 
 /// Whether the sound's page is up, opened from `window`.
@@ -735,7 +737,7 @@ fn show(opening: Opening) {
         }
         SOUND_UP.store(matches!(opening.page, Page::Sound { .. }), Ordering::Release);
         if let Page::Sound { about, .. } = opening.page {
-            *SOUND_AT.lock().unwrap() = Some((placed(&opening).0, about));
+            *SOUND_AT.lock().unwrap() = Some((placed(&opening).0, about, Default::default()));
         }
         let _ = SetTimer(Some(hwnd), BLINK, windows::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime(), None);
         let _ = SetTimer(Some(hwnd), FOLLOW, FOLLOW_MS, None);
@@ -1165,7 +1167,10 @@ impl Beside {
     /// Where its page is told, as the sound's (see `sound_holds`).
     fn sound_at(&self, page: RECT) {
         if let Page::Sound { about, .. } = self.page {
-            *SOUND_AT.lock().unwrap() = Some((page, about));
+            // (Moved or grown, the way to it is followed on.)
+            let mut kept = SOUND_AT.lock().unwrap();
+            let way = kept.as_ref().map(|(_, _, way)| *way).unwrap_or_default();
+            *kept = Some((page, about, way));
         }
     }
 
