@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION};
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
+    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionSurface, IDCompositionSurfaceFactory, IDCompositionTarget, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory6, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
@@ -3212,6 +3212,8 @@ impl Footprint {
 pub struct Surface {
     _target: IDCompositionTarget,
     visual: IDCompositionVisual2,
+    /// What its surfaces are made by: its own, not the device's (see `new`).
+    factory: IDCompositionSurfaceFactory,
     surface: Option<IDCompositionSurface>,
     size: (u32, u32),
     /// Whether the window shows `surface` (one made anew is shown once it is first drawn on: see `draw`).
@@ -3363,7 +3365,11 @@ impl Surface {
         let target = unsafe { gfx.dcomp.CreateTargetForHwnd(hwnd, true)? };
         let visual: IDCompositionVisual2 = unsafe { gfx.dcomp.CreateVisual()? };
         unsafe { target.SetRoot(&visual)? };
-        Ok(Surface { _target: target, visual, surface: None, size: (0, 0), shown: false, at: (0, 0), placed: (0, 0), clipped_to: (0, 0), footprint: None, hwnd, took: Default::default() })
+        // Its surfaces made by a factory of its own: made by the device's, which pools what they are drawn on for all
+        // the windows on it, a window showed another window's frame for a frame now and then (the strip the music
+        // widget's, the panel's cards in the widgets), however that frame was put on its surface.
+        let factory = unsafe { gfx.dcomp.CreateSurfaceFactory(&gfx.device)? };
+        Ok(Surface { _target: target, visual, factory, surface: None, size: (0, 0), shown: false, at: (0, 0), placed: (0, 0), clipped_to: (0, 0), footprint: None, hwnd, took: Default::default() })
     }
 
     /// Shown no further than the size each frame is drawn at, for a window larger than what is drawn in it (the
@@ -3392,7 +3398,7 @@ impl Surface {
         // (A surface made anew is shown only once it is drawn on: shown at once, anything committed meanwhile, by
         // this window or another on the device, showed it empty for a frame, and the window flashed out.)
         if let Some(made) = room(self.surface.as_ref().map(|_| self.size), size) {
-            let surface = unsafe { gfx.dcomp.CreateSurface(made.0, made.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)? };
+            let surface = unsafe { self.factory.CreateSurface(made.0, made.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)? };
             self.surface = Some(surface);
             self.size = made;
             self.shown = false;
