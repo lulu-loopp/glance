@@ -1368,6 +1368,14 @@ impl Merged {
         self.moving.is_some() || self.parts.iter().any(|part| matches!(part, Content::Music(shown) if shown.busy) || matches!(part, Content::Readings(readings) if readings.morph.is_some()))
     }
 
+    /// When what plays in it shows something else next, not moving (see `music::Painted::due`).
+    fn due(&self) -> Option<Instant> {
+        self.parts.iter().filter_map(|part| match part {
+            Content::Music(shown) => shown.due,
+            _ => None,
+        }).min()
+    }
+
     /// The part at `(x, y)` (DIPs, from its corner) to be taken (the readings, everywhere but what plays), and that
     /// point from the part's corner.
     /// How large the part drawn at `at` (from its corner, DIPs as large as it is on the screen) draws what it shows, its
@@ -1413,7 +1421,7 @@ impl Merged {
 /// each with where its room is, from its corner, the one pressed first): what each draws recorded into `lifted` from
 /// its own room's corner (see `carry`), their rooms left to be drawn empty.
 #[allow(clippy::too_many_arguments)]
-fn draw_merged(frame: &gfx::Frame, merged: &mut Merged, scene: &Scene, local: Matrix3x2, px: f32, backdrop: Option<(&ID2D1Bitmap1, Vector2, u64, f32)>, frost: f32, rough: bool, pointer: Option<(f32, f32)>, shows: &Shows, now: Instant, lifting: Option<(&[view::Hit], &[render::TileBox])>, lifted: &mut Option<Vec<render::Recorded>>, field: &view::todo::Field) -> (Vec<view::HitBox>, bool) {
+fn draw_merged(frame: &gfx::Frame, merged: &mut Merged, scene: &Scene, local: Matrix3x2, px: f32, hand: bool, backdrop: Option<(&ID2D1Bitmap1, Vector2, u64, f32)>, frost: f32, rough: bool, pointer: Option<(f32, f32)>, shows: &Shows, now: Instant, lifting: Option<(&[view::Hit], &[render::TileBox])>, lifted: &mut Option<Vec<render::Recorded>>, field: &view::todo::Field) -> (Vec<view::HitBox>, bool) {
     let theme = scene.theme;
     let size = merged.size;
     let host_plays = merged.host_plays();
@@ -1507,7 +1515,7 @@ fn draw_merged(frame: &gfx::Frame, merged: &mut Merged, scene: &Scene, local: Ma
                 }
             }
             Content::Music(shown) => {
-                let MusicShown { music, layer, frames, busy, .. } = shown;
+                let MusicShown { music, layer, frames, busy, due, .. } = shown;
                 *frames += 1;
                 // In the readings' look: their type, their ink, as far in as their lanes' content (a lane's room is
                 // already inside its lane).
@@ -1521,16 +1529,24 @@ fn draw_merged(frame: &gfx::Frame, merged: &mut Merged, scene: &Scene, local: Ma
                 let here = pointer.filter(|(x, y)| *x >= rx && *x < rx + rw && *y >= ry && *y < ry + rh).map(|(x, y)| (x - rx, y - ry));
                 let mut painted = None;
                 frame.origin(0.0, 0.0);
-                let drew = layer.draw(frame, *frames, Matrix3x2::translation(rx, ry) * shift * local, (-4.0, -4.0, rw + 8.0, rh + 8.0), px, None, |frame| {
-                    painted = Some(music.paint(frame, (rw, rh), shows, ground, theme.body.family, px, here, now));
+                let at = Matrix3x2::translation(rx, ry) * shift * local;
+                // (Its record's middle turned by the compositor where it is shown whole, as it is placed: see `music::Spun`.)
+                let in_pixels = frame.pixels_of(at);
+                let hand = hand && fade >= 1.0 && music::Spun::handable(&in_pixels);
+                let drew = layer.draw(frame, *frames, at, (-4.0, -4.0, rw + 8.0, rh + 8.0), px, None, |frame| {
+                    painted = Some(music.paint(frame, (rw, rh), shows, ground, theme.body.family, px, here, now, hand));
                     Ok(())
                 });
+                let drew_whole = drew.is_ok();
                 if let Err(error) = drew {
                     note(format!("widget: what plays not drawn: {error}"));
                     whole = false;
                 }
-                if let Some(painted) = painted {
-                    *busy = painted.busy;
+                if let Some(mut painted) = painted {
+                    if let Some(spun) = painted.spun.take().filter(|_| drew_whole) {
+                        spun.hand(frame, in_pixels);
+                    }
+                    (*busy, *due) = (painted.busy, painted.due);
                     placed((rx, ry), &mut hits, painted.hits, 1.0);
                 }
             }
@@ -1752,15 +1768,16 @@ struct MusicShown {
     layer: Layer,
     /// Frames drawn: each draws its layer anew.
     frames: u64,
-    /// Whether it is to be drawn again soon (see `music::Painted`).
+    /// Whether it is to be drawn again soon, and else when what it shows next changes (see `music::Painted`).
     busy: bool,
+    due: Option<Instant>,
     /// The skin's ground under it, where it is drawn on the skin (alone, or as the one others are merged into).
     skin_ground: render::GroundLayers,
 }
 
 impl MusicShown {
     fn new(size: (f32, f32)) -> Self {
-        MusicShown { music: Music::default(), size: (size.0.max(music::LEAST.0), size.1.max(music::LEAST.1)), layer: Layer::default(), frames: 0, busy: false, skin_ground: render::GroundLayers::default() }
+        MusicShown { music: Music::default(), size: (size.0.max(music::LEAST.0), size.1.max(music::LEAST.1)), layer: Layer::default(), frames: 0, busy: false, due: None, skin_ground: render::GroundLayers::default() }
     }
 }
 
@@ -1968,6 +1985,15 @@ impl Content {
         match self {
             Content::Merged(merged) => merged.parts.len() < PARTS_MOST && !merged.parts.iter().any(same),
             _ => !same(self),
+        }
+    }
+
+    /// When what plays in it shows something else next, at rest (see `music::Painted::due`).
+    fn due(&self) -> Option<Instant> {
+        match self {
+            Content::Readings(_) => None,
+            Content::Music(shown) => shown.due,
+            Content::Merged(merged) => merged.due(),
         }
     }
 
@@ -3335,6 +3361,8 @@ impl Widgets {
                     let rest = widget.preview_hint.due(now).map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (And an address's row due to stop saying it was copied.)
                     let rest = view::copied_due(now).map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
+                    // (And what plays in it, as what it shows next changes: the track's fill, the time left, a word.)
+                    let rest = widget.content.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     widget.next_frame = now + rest;
                     due = due.min(rest);
                     // (What is behind looked at sooner, a frame of it having come: drawn only if it changed.)
@@ -6008,10 +6036,12 @@ impl Widget {
         let easing = self.frost_shown.is_some_and(|(shown, target, _)| shown != target);
         // (And its readings turning from as they were as a thing was carried off its station, begun as they are drawn:
         // see `render::Away`.)
+        // (And what plays, as this frame of it found it: moving from rest in it (sound come after silence, a word begun,
+        // a line coming in) found as it is drawn, drawn on at the next of the screen's frames, not after a rest.)
         let turning = match &self.content {
             Content::Readings(readings) => readings.morph.is_some(),
             Content::Merged(merged) => merged.busy(),
-            _ => false,
+            Content::Music(shown) => shown.busy,
         };
         let moving = moving || choices_moving || easing || turning || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding());
         self.paced.moved(moving);
@@ -6126,6 +6156,8 @@ impl Widget {
         let behind = &mut self.behind;
         let content = &mut self.content;
         let Some(surface) = self.surface.as_mut() else { return };
+        // (What plays may hand its record's middle to the compositor to turn, shown wholly: see `music::Spun`.)
+        let hand = surface.spins() && opacity >= 1.0;
         let pixels = ((window.right - window.left) as u32, (window.bottom - window.top) as u32);
         // Every layer of it drawn (see below).
         let mut whole = true;
@@ -6193,7 +6225,7 @@ impl Widget {
                 }
                 // What plays, drawn anew in its layer (round it, the room for its shadow).
                 Content::Music(shown) => {
-                    let MusicShown { music, layer, frames, busy, skin_ground, .. } = shown;
+                    let MusicShown { music, layer, frames, busy, due, skin_ground, .. } = shown;
                     *frames += 1;
                     let shows = shows.unwrap_or_else(|| Shows::from(&serde_json::Value::Null));
                     let ground = music::Ground::of(&shows, theme.dark);
@@ -6207,17 +6239,25 @@ impl Widget {
                     }
                     let area = (-MUSIC_SHADOW, -MUSIC_SHADOW, size.0 + 2.0 * MUSIC_SHADOW, size.1 + 2.0 * MUSIC_SHADOW);
                     let mut painted = None;
+                    // (Its record's middle turned by the compositor where it is shown whole, as it is placed: see
+                    // `music::Spun`.)
+                    let in_pixels = frame.pixels_of(local);
+                    let hand = hand && music::Spun::handable(&in_pixels);
                     let drew = layer.draw(frame, *frames, local, area, px, None, |frame| {
-                        painted = Some(music.paint(frame, size, &shows, ground, theme.body.family, px, pointer, now));
+                        painted = Some(music.paint(frame, size, &shows, ground, theme.body.family, px, pointer, now, hand));
                         Ok(())
                     });
+                    let drew_whole = drew.is_ok();
                     if let Err(error) = drew {
                         note(format!("widget: what plays not drawn: {error}"));
                         whole = false;
                         frame.fail(error);
                     }
-                    if let Some(painted) = painted {
-                        *busy = painted.busy;
+                    if let Some(mut painted) = painted {
+                        if let Some(spun) = painted.spun.take().filter(|_| drew_whole) {
+                            spun.hand(frame, in_pixels);
+                        }
+                        (*busy, *due) = (painted.busy, painted.due);
                         pressed = Some((painted.hits, (0.0, 0.0)));
                     }
                     button_ground = (!matches!(ground, music::Ground::Skin { .. })).then(|| music.ground_colour(size));
@@ -6225,7 +6265,7 @@ impl Widget {
                 Content::Merged(merged) => {
                     let backdrop = behind.as_mut().and_then(|behind| behind.backdrop(&frame.dc, contact_scale, window, px, margin));
                     let shows = shows.unwrap_or_else(|| Shows::from(&serde_json::Value::Null));
-                    let (hits, drawn_whole) = draw_merged(frame, merged, scene, local, px, backdrop, frost, rough, pointer, &shows, now, lifting.as_ref().map(|(carried, _, _, boxes)| (carried.as_slice(), boxes.as_slice())), &mut lifted, &field);
+                    let (hits, drawn_whole) = draw_merged(frame, merged, scene, local, px, hand, backdrop, frost, rough, pointer, &shows, now, lifting.as_ref().map(|(carried, _, _, boxes)| (carried.as_slice(), boxes.as_slice())), &mut lifted, &field);
                     whole &= drawn_whole;
                     pressed = Some((hits, (0.0, 0.0)));
                 }

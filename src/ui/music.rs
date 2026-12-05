@@ -5,6 +5,7 @@
 //! turns through the lines, and the one turned to is played from where it is pressed. The widget's shell (see
 //! `widget`) moves, sizes and keeps it; this draws it and says where in it a press does something.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -275,6 +276,8 @@ const TURN: Duration = Duration::from_millis(260);
 /// How long the record takes to turn once, and its arm to swing onto it or off (seconds).
 const RECORD_TURN: f32 = 24.0;
 const ARM_SWING: f32 = 0.6;
+/// How fast the record turns (degrees a second).
+const RECORD_RATE: f32 = 360.0 / RECORD_TURN;
 /// The record's arm, from its pivot (degrees, clockwise from the right): its stylus on the record, and off it.
 const ARM_ON: f32 = 100.0;
 const ARM_OFF: f32 = 78.0;
@@ -344,6 +347,8 @@ pub struct Music {
     /// something plays).
     turned_by: f32,
     arm: f32,
+    /// Since when it has turned on from `turned_by`, while something plays (see `record_turn`).
+    spinning: Option<Instant>,
     /// Laid out anew (another layout, or what it shows switched): since when, and where its parts were (they move
     /// from there to where they go, what else it shows coming in, over `TURN`); what it showed last.
     /// (And the layout it was, with whether it showed the lines round the one sung now, whose lines and spectrum fade
@@ -375,6 +380,81 @@ struct Anchor {
 pub struct Painted {
     pub hits: Vec<HitBox>,
     pub busy: bool,
+    /// Not busy: when what it shows next changes with the time (none, nothing does).
+    pub due: Option<Instant>,
+    /// The cover in the record's middle, handed to be turned by the compositor (see `Spun`), not drawn in the frame.
+    pub spun: Option<Spun>,
+}
+
+/// The cover in the record's middle, as it plays: not drawn turned in each frame (the whole widget drawn again at each
+/// of the screen's frames for it), but handed to the compositor to turn (see `gfx::Spin`), by what shows it. Its place
+/// and size counted as what drew it counts (DIPs, from its corner).
+pub struct Spun {
+    pub centre: (f32, f32),
+    pub side: f32,
+    /// Its hole's radius (it is drawn over the cover, in the middle).
+    pub hole: f32,
+    /// How far it is turned now (degrees), and how fast it turns (degrees a second; 0 while nothing plays).
+    pub angle: f32,
+    pub rate: f32,
+    pub face: Face,
+}
+
+/// What the record's middle shows: the cover, or with none, a dark round with a note on it (in its words' colour, so
+/// strong).
+#[derive(Clone)]
+pub enum Face {
+    Cover(Arc<Cover>),
+    Blank { ink: u32, alpha: f32 },
+}
+
+impl Spun {
+    /// What it shows told by a number, `side` (physical pixels) across: drawn again as that changes.
+    pub fn key(&self, side: f32) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        match &self.face {
+            Face::Cover(cover) => (0u8, cover.key).hash(&mut key),
+            Face::Blank { ink, alpha } => (1u8, *ink, alpha.to_bits()).hash(&mut key),
+        }
+        (side.to_bits(), (self.hole / self.side).to_bits()).hash(&mut key);
+        key.finish()
+    }
+
+    /// Handed to the compositor with `frame` (see `Frame::spin`), drawn where `placed` (from what drew it to the frame's
+    /// pixels: see `Frame::pixels_of`) puts it. `placed` neither turns nor stretches it one way more than the other
+    /// (see `handable`).
+    pub fn hand(self, frame: &Frame, placed: windows_numerics::Matrix3x2) {
+        let k = placed.M11;
+        let (x, y) = self.centre;
+        let centre = (x * placed.M11 + y * placed.M21 + placed.M31, x * placed.M12 + y * placed.M22 + placed.M32);
+        let (side, hole) = (self.side * k, self.hole * k);
+        let key = self.key(side);
+        let face = self.face;
+        frame.spin(crate::ui::gfx::Spin { key, centre, side, angle: self.angle, rate: self.rate, paint: Box::new(move |frame| Spun::paint(&face, hole, frame, side)) });
+    }
+
+    /// Whether what `placed` puts in a frame's pixels may be handed to the compositor (see `hand`): as large each way,
+    /// not turned.
+    pub fn handable(placed: &windows_numerics::Matrix3x2) -> bool {
+        placed.M12 == 0.0 && placed.M21 == 0.0 && placed.M11 > 0.0 && (placed.M11 - placed.M22).abs() <= 1e-4 * placed.M11
+    }
+
+    /// Paints it, `side` across from where `frame` is placed, unturned (as `Drawing::disc` draws it, turned).
+    pub fn paint(face: &Face, hole: f32, frame: &Frame, side: f32) {
+        let (centre, round) = (Point { x: side / 2.0, y: side / 2.0 }, side / 2.0);
+        match face {
+            Face::Cover(cover) => {
+                let picture = super::canvas::Picture { key: cover.key, size: (crate::cover::SIDE, crate::cover::SIDE), pixels: cover.pixels.clone() };
+                frame.picture(&picture, 0.0, 0.0, side, side, round, 1.0);
+            }
+            Face::Blank { ink, alpha } => {
+                frame.fill_rounded(Color::hex(0x2A2A30, 1.0), 0.0, 0.0, side, side, round);
+                frame.icon(Icon::Music, centre, side * 0.42, Color::hex(*ink, *alpha));
+            }
+        }
+        frame.fill_circle(Color::hex(0x0E0E10, 1.0), centre, hole);
+    }
 }
 
 /// Its colours with no cover (as it begins, and for a track with none).
@@ -411,6 +491,7 @@ impl Default for Music {
             drawn_lines: Vec::new(),
             turned_by: 0.0,
             arm: 0.0,
+            spinning: None,
             turning: None,
             shown: None,
             turned: 0,
@@ -438,6 +519,8 @@ struct Moment {
     /// Why there are no lines, where there are none.
     said: Option<String>,
     playing: bool,
+    /// How fast `position` goes along the track (track seconds a second): none while it stands.
+    pace: f64,
     cover: Option<Arc<Cover>>,
     /// Known to have no cover (see `cover::has_none`): the last track's goes, and its colours.
     no_cover: bool,
@@ -471,6 +554,7 @@ fn moment() -> Moment {
         artist,
         said: None,
         playing,
+        pace: crate::playing::pace(crate::playing::Follow::Music),
     };
     match heard.as_ref().and_then(|heard| heard.sung.clone()) {
         Some(Sung::Lines { lines, now, since }) => {
@@ -596,6 +680,7 @@ impl Played {
             artist: self.artist,
             said: None,
             playing: true,
+            pace: 1.0,
             cover: Some(self.cover),
             no_cover: false,
             sound: self.sound,
@@ -670,49 +755,58 @@ impl Music {
 
     /// Draws it in `size` (DIPs, from the frame's origin), showing `shows`, on `ground`, its words in the skin's type
     /// (`family`), at `scale` physical pixels a DIP, the pointer at `pointer` (DIPs, from its corner) while it is over
-    /// it.
+    /// it. `hand`: the cover in the record's middle may be handed to the compositor to turn, not drawn (see `Spun`).
     #[allow(clippy::too_many_arguments)]
-    pub fn paint(&mut self, frame: &Frame, size: (f32, f32), shows: &Shows, ground: Ground, family: Family, scale: f32, pointer: Option<(f32, f32)>, now: Instant) -> Painted {
-        self.paint_moment(frame, size, shows, ground, family, scale, pointer, now, moment())
+    pub fn paint(&mut self, frame: &Frame, size: (f32, f32), shows: &Shows, ground: Ground, family: Family, scale: f32, pointer: Option<(f32, f32)>, now: Instant, hand: bool) -> Painted {
+        self.paint_moment(frame, size, shows, ground, family, scale, pointer, now, moment(), hand)
+    }
+
+    /// How far the record has turned at `now` (degrees, 0 to 360).
+    fn record_turn(&self, now: Instant) -> f32 {
+        let since = self.spinning.map_or(0.0, |since| now.saturating_duration_since(since).as_secs_f64());
+        ((self.turned_by as f64 + since * RECORD_RATE as f64) % 360.0) as f32
     }
 
     /// As `paint`, the example the settings show while no music plays, `t` seconds into it (see `EXAMPLE`).
     #[allow(clippy::too_many_arguments)]
     pub fn paint_example(&mut self, frame: &Frame, size: (f32, f32), shows: &Shows, ground: Ground, family: Family, scale: f32, pointer: Option<(f32, f32)>, now: Instant, t: f64) -> Painted {
-        self.paint_moment(frame, size, shows, ground, family, scale, pointer, now, example(t, now))
+        self.paint_moment(frame, size, shows, ground, family, scale, pointer, now, example(t, now), false)
     }
 
     /// As `paint`, a track playing as `played` tells it (see `Played`).
     #[cfg(feature = "studio")]
     #[allow(clippy::too_many_arguments)]
     pub fn paint_played(&mut self, frame: &Frame, size: (f32, f32), shows: &Shows, ground: Ground, family: Family, scale: f32, pointer: Option<(f32, f32)>, now: Instant, played: Played) -> Painted {
-        self.paint_moment(frame, size, shows, ground, family, scale, pointer, now, played.moment(now))
+        self.paint_moment(frame, size, shows, ground, family, scale, pointer, now, played.moment(now), false)
     }
 
     /// As `paint`, what plays as `moment` says.
     #[allow(clippy::too_many_arguments)]
-    fn paint_moment(&mut self, frame: &Frame, size: (f32, f32), shows: &Shows, ground: Ground, family: Family, scale: f32, pointer: Option<(f32, f32)>, now: Instant, moment: Moment) -> Painted {
+    fn paint_moment(&mut self, frame: &Frame, size: (f32, f32), shows: &Shows, ground: Ground, family: Family, scale: f32, pointer: Option<(f32, f32)>, now: Instant, moment: Moment, hand: bool) -> Painted {
         // A player less tall than the least it is (sized toward the strip, not yet nearer it): that least, smaller as
         // a whole (see `player_zoom`).
         let zoom = zoom_at(Layout::for_room(size, shows, self.layout), size, shows);
         if zoom >= 1.0 {
-            return self.paint_laid(frame, size, shows, ground, family, scale, pointer, now, moment, 1.0);
+            return self.paint_laid(frame, size, shows, ground, family, scale, pointer, now, moment, 1.0, hand);
         }
-        let mut painted = Painted { hits: Vec::new(), busy: false };
+        let mut painted = Painted { hits: Vec::new(), busy: false, due: None, spun: None };
         frame.turned(0.0, 0.0, 0.0, (zoom, zoom), |frame| {
             let _moving = frame.moving_while(true);
             let pointer = pointer.map(|(x, y)| (x / zoom, y / zoom));
-            painted = self.paint_laid(frame, (size.0 / zoom, size.1 / zoom), shows, ground, family, scale * zoom, pointer, now, moment, zoom);
+            painted = self.paint_laid(frame, (size.0 / zoom, size.1 / zoom), shows, ground, family, scale * zoom, pointer, now, moment, zoom, hand);
         });
         for (x, y, w, h, _) in &mut painted.hits {
             (*x, *y, *w, *h) = (*x * zoom, *y * zoom, *w * zoom, *h * zoom);
+        }
+        if let Some(spun) = &mut painted.spun {
+            (spun.centre, spun.side, spun.hole) = ((spun.centre.0 * zoom, spun.centre.1 * zoom), spun.side * zoom, spun.hole * zoom);
         }
         painted
     }
 
     /// As `paint_moment`, in `size` as it is laid out there, drawn `zoom` as large (see `zoom_at`).
     #[allow(clippy::too_many_arguments)]
-    fn paint_laid(&mut self, frame: &Frame, size: (f32, f32), shows: &Shows, ground: Ground, family: Family, scale: f32, pointer: Option<(f32, f32)>, now: Instant, mut moment: Moment, zoom: f32) -> Painted {
+    fn paint_laid(&mut self, frame: &Frame, size: (f32, f32), shows: &Shows, ground: Ground, family: Family, scale: f32, pointer: Option<(f32, f32)>, now: Instant, mut moment: Moment, zoom: f32, hand: bool) -> Painted {
         let step = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         self.step = step;
@@ -780,8 +874,16 @@ impl Music {
         }
         moment.sound.bands = self.bands;
         let falling = !moment.playing && self.bands.iter().any(|&band| band > 0.0);
-        if moment.playing {
-            self.turned_by = (self.turned_by + step * 360.0 / RECORD_TURN) % 360.0;
+        // (Sounding: the spectrum moves with it at every frame, where it is drawn. Silent, it stands.)
+        let sounding = moment.playing && self.bands.iter().any(|&band| band > 0.0);
+        // The record turning while something plays, from where it stood (by the time, however often it is drawn).
+        match (moment.playing, self.spinning) {
+            (true, None) => self.spinning = Some(now),
+            (false, Some(_)) => {
+                self.turned_by = self.record_turn(now);
+                self.spinning = None;
+            }
+            _ => {}
         }
         let arm_to = if moment.playing { 1.0 } else { 0.0 };
         // (Each way no further than where it is going: on the record, it rests there.)
@@ -820,7 +922,31 @@ impl Music {
         }, ..*shows };
         let (tint, accent) = if light { (deep(self.tint), deep(self.accent)) } else { (self.tint, self.accent) };
         let ink = if light { 0x1A1A1A } else { 0xFFFFFF };
-        let mut drawing = Drawing { music: self, frame, now, moment: &moment, shows, ground, ink, edged: ground == Ground::Clear, light, tint, accent, fonts: Fonts::in_family(family), scale, pointer, size, turn, hits: Vec::new(), clips: Vec::new() };
+        let mut drawing = Drawing {
+            music: self,
+            frame,
+            now,
+            moment: &moment,
+            shows,
+            ground,
+            ink,
+            edged: ground == Ground::Clear,
+            light,
+            tint,
+            accent,
+            fonts: Fonts::in_family(family),
+            scale,
+            pointer,
+            size,
+            turn,
+            hits: Vec::new(),
+            clips: Vec::new(),
+            hand,
+            spun: None,
+            ticking: Cell::new(false),
+            due: Cell::new(None),
+            spectrum_drawn: Cell::new(false),
+        };
         drawing.ground(layout);
         drawing.disc(layout);
         // Turning from another layout: what that one showed off its ground (its lines, its spectrum) fades out as this
@@ -849,8 +975,16 @@ impl Music {
         if turn.is_some() {
             unsafe { frame.dc.PopLayer() };
         }
-        let hits = drawing.hits;
-        Painted { hits, busy: self.easing || self.anchoring || moment.playing || settling || coming || falling || swinging || self.fading.is_some() || self.turned != 0 || moment.dragged_to.is_some() || turn.is_some() }
+        let (hits, spun, ticking, spectrum_drawn) = (drawing.hits, drawing.spun, drawing.ticking.get(), drawing.spectrum_drawn.get());
+        let mut due = drawing.due.get();
+        // (The sound looked at again before it is no longer listened to, while the spectrum shows it: silent, it is not
+        // drawn, and sound after silence wakes what shows it, see `sound::wake_with`.)
+        if spectrum_drawn && moment.playing {
+            let listened = now + crate::sound::KEPT_ON / 2;
+            due = Some(due.map_or(listened, |due| due.min(listened)));
+        }
+        let busy = self.easing || self.anchoring || ticking || (spectrum_drawn && sounding) || settling || coming || falling || swinging || self.fading.is_some() || self.turned != 0 || moment.dragged_to.is_some() || turn.is_some();
+        Painted { hits, busy, due: due.filter(|_| !busy), spun }
     }
 }
 
@@ -914,6 +1048,16 @@ struct Drawing<'a> {
     hits: Vec<HitBox>,
     /// What is drawn within (see `clip`): each, and how many hits there were as it began.
     clips: Vec<((f32, f32, f32, f32), usize)>,
+    /// Whether the cover in the record's middle may be handed to the compositor to turn (see `Spun`), and whether it
+    /// was.
+    hand: bool,
+    spun: Option<Spun>,
+    /// Whether something drawn moves with the time as it plays, drawn at each frame (a word being sung, the dots of the
+    /// music between lines, the record turning in the frame), and else when what is drawn next changes with it (the
+    /// track's fill, the time left, the next word); and whether the spectrum was drawn.
+    ticking: Cell<bool>,
+    due: Cell<Option<Instant>>,
+    spectrum_drawn: Cell<bool>,
 }
 
 /// How far a turn begun at `since` has come by `now` (0 to 1, eased); none once it is over.
@@ -1285,12 +1429,12 @@ impl Drawing<'_> {
                 return row;
             }
             let top = row - ROW_GAP - SPECTRUM_ROW;
-            spectrum(self.frame, self.moment, (accent, tint), (x, row - ROW_GAP, wide, SPECTRUM_ROW), 0.85);
+            self.spectrum_at((accent, tint), (x, row - ROW_GAP, wide, SPECTRUM_ROW), 0.85);
             return top;
         }
         let shown_in = self.music.controls_shown();
         if shown_in < 1.0 && self.shows.spectrum {
-            spectrum(self.frame, self.moment, (accent, tint), (x, edge - 2.0, wide, CONTROL - 4.0), 1.0 - shown_in);
+            self.spectrum_at((accent, tint), (x, edge - 2.0, wide, CONTROL - 4.0), 1.0 - shown_in);
         }
         if shown_in > 0.0 {
             self.bottom_row(x, x + wide, row, shown_in, beside);
@@ -1459,6 +1603,20 @@ impl Drawing<'_> {
         if seekable && self.music.controls_in >= 0.5 {
             self.hits.push((from, row, track, CONTROL, Hit::Seek(crate::playing::Follow::Music)));
         }
+        // Drawn again as its fill has come a quarter of a pixel further, and as the time left it says changes.
+        let pixels = track * self.scale / length as f32;
+        if pixels > 0.0 {
+            self.due_in(0.25 / pixels as f64);
+        }
+        if time_shown > 0.0 {
+            let left = (length - position).max(0.0);
+            // (Said rounded: it changes as what is left passes the next half second down.)
+            let next = (left - 0.5).ceil() - 0.5;
+            let next = if next >= left { next - 1.0 } else { next };
+            if next >= 0.0 {
+                self.due_in(left - next);
+            }
+        }
     }
 
     /// Whether its player lets what plays be moved along (see `Timeline::seekable`).
@@ -1562,7 +1720,7 @@ impl Drawing<'_> {
         if let Some((x, wide)) = ends.spectrum {
             let alpha = if self.shows.controls { 0.85 } else { 1.0 - shown_in };
             if alpha > 0.0 {
-                spectrum(self.frame, self.moment, (accent, tint), (x, h / 2.0 + 10.0, wide, 20.0), alpha);
+                self.spectrum_at((accent, tint), (x, h / 2.0 + 10.0, wide, 20.0), alpha);
             }
         }
         if let Some(x) = ends.keys {
@@ -1598,7 +1756,7 @@ impl Drawing<'_> {
                 let (dim, bright) = self.line_colours(eased);
                 if text.trim().is_empty() {
                     let y = h / 2.0 - self.fonts.strip.size * 0.7 + (1.0 - eased) * 8.0;
-                    interlude(frame, left, y, self.fonts.strip.size, between(line, next, self.moment.position), dim, bright);
+                    interlude(frame, left, y, self.fonts.strip.size, self.between(line, next), dim, bright);
                 } else {
                     // In one row, as large as it fits (down to the least); too long for that, in two rows where the strip
                     // is tall enough, as large as they fit; else one row cut short with an ellipsis. Never cut through.
@@ -1626,13 +1784,13 @@ impl Drawing<'_> {
                     let rest = frame.baseline_on_pixel((h - tall) / 2.0, frame.gfx.wrapped_baseline(&text, font, wrap) * zoom);
                     let y = rest + (1.0 - eased) * 8.0;
                     let layout = frame.gfx.wrapped(&text, font, wrap);
-                    let sung = sung_to(&parts, self.moment.position);
+                    let sung = self.sung(&parts);
                     frame.scaled(left, y, zoom, |_| self.filled(&layout, &text, font, left, y, wrap, sung, dim, bright, 12.0 / zoom));
                 }
             }
             (Some(lines), None) => {
                 let first = lines.first().map_or(0.0, |line| line.at);
-                let done = if first > 0.0 { (self.moment.position / first).clamp(0.0, 1.0) as f32 } else { 0.0 };
+                let done = self.before_first(first);
                 let (dim, bright) = self.line_colours(1.0);
                 interlude(frame, left, h / 2.0 - self.fonts.strip.size * 0.7, self.fonts.strip.size, done, dim, bright);
             }
@@ -1680,7 +1838,7 @@ impl Drawing<'_> {
                 let under = self.under(lines, now);
                 if text.trim().is_empty() {
                     let size = self.fonts.strip.size.min(width / INTERLUDE_WIDE);
-                    interlude(frame, left + (width - size * INTERLUDE_WIDE) / 2.0, top + (1.0 - eased) * 8.0, size, between(line, next, self.moment.position), dim, bright);
+                    interlude(frame, left + (width - size * INTERLUDE_WIDE) / 2.0, top + (1.0 - eased) * 8.0, size, self.between(line, next), dim, bright);
                     return;
                 }
                 // Down, what is under it beside it where both go in half the width unbroken; else the line alone.
@@ -1700,7 +1858,7 @@ impl Drawing<'_> {
                 // (Cut where a row ends, as many whole rows as there is room for.)
                 self.clip(left - 2.0, top, width + 4.0, tall.min((room / row).floor() * row) + 2.0);
                 let layout = frame.gfx.wrapped(&text, font, wrap);
-                let sung = sung_to(&parts, self.moment.position);
+                let sung = self.sung(&parts);
                 self.filled(&layout, &text, font, x, y, wrap, sung, dim, bright, 6.0);
                 self.unclip();
                 let small = Font { size: (font.size * 0.82).max(STRIP_LEAST.min(font.size)), weight: 500.0, ..font };
@@ -1725,7 +1883,7 @@ impl Drawing<'_> {
             }
             (Some(lines), None) => {
                 let first = lines.first().map_or(0.0, |line| line.at);
-                let done = if first > 0.0 { (self.moment.position / first).clamp(0.0, 1.0) as f32 } else { 0.0 };
+                let done = self.before_first(first);
                 let (dim, bright) = self.line_colours(1.0);
                 let size = self.fonts.strip.size.min(width / INTERLUDE_WIDE);
                 interlude(frame, left + (width - size * INTERLUDE_WIDE) / 2.0, top, size, done, dim, bright);
@@ -1781,7 +1939,7 @@ impl Drawing<'_> {
         let (dim, bright) = (Color::hex(0xFFFFFF, 0.6 * eased), colour(tint, eased));
         if text.trim().is_empty() {
             let x = from + (room - font.size * INTERLUDE_WIDE) / 2.0;
-            let done = between(line, next, self.moment.position);
+            let done = self.between(line, next);
             frame.glow(Color::hex(0x000000, 0.55 * eased), 3.0, |frame| interlude(frame, x, y + 1.0, font.size, 0.0, Color::hex(0xFFFFFF, 1.0), Color::hex(0xFFFFFF, 1.0)));
             frame.glow(colour(accent, 0.75 * eased), 10.0, |frame| interlude(frame, x, y, font.size, done, Color::hex(0, 0.0), Color::hex(0xFFFFFF, 1.0)));
             interlude(frame, x, y, font.size, done, dim, bright);
@@ -1789,7 +1947,7 @@ impl Drawing<'_> {
             let wide = frame.measure(&text, font).min(room);
             let x = from + (room - wide) / 2.0;
             let layout = frame.gfx.wrapped(&text, font, wide + 2.0);
-            let sung = sung_to(&parts, self.moment.position);
+            let sung = self.sung(&parts);
             let width = wide + 2.0;
             // A dark haze for it to be read on anything; a glow in the cover's colour round what is sung.
             frame.glow(Color::hex(0x000000, 0.55 * eased), 3.0, |frame| frame.text_wrapped(&text, font, Color::hex(0xFFFFFF, 1.0), x, y + 1.0, width));
@@ -1915,7 +2073,7 @@ impl Drawing<'_> {
                         words(frame, &text, Font { size, ..self.fonts.under }, Color::hex(self.ink, 0.5 * (1.0 - eased)), left, y, width + 2.0, Align::Start, self.edged);
                         let grown = Font { size, ..font };
                         let layout = frame.gfx.wrapped(&text, grown, width);
-                        let sung = sung_to(&parts, self.moment.position);
+                        let sung = self.sung(&parts);
                         let (dim, bright) = self.line_colours(eased);
                         self.filled(&layout, &text, grown, left, y, width, sung, dim, bright, 12.0);
                         (y, frame.gfx.wrapped_height(&text, grown, width).max(tall * eased))
@@ -1951,7 +2109,7 @@ impl Drawing<'_> {
                         };
                         let y = rest + (1.0 - eased) * step;
                         if text.trim().is_empty() {
-                            interlude(frame, left, y, self.fonts.line.size, between(line, next, self.moment.position), dim, bright);
+                            interlude(frame, left, y, self.fonts.line.size, self.between(line, next), dim, bright);
                             (y, self.fonts.line.size * 1.4)
                         } else {
                             let (font, tall, cut) = fit(&text, !under.is_empty());
@@ -1959,7 +2117,7 @@ impl Drawing<'_> {
                             if tall <= room {
                                 let text = shown(&text, font, cut);
                                 let layout = frame.gfx.wrapped(&text, font, width);
-                                let sung = sung_to(&parts, self.moment.position);
+                                let sung = self.sung(&parts);
                                 self.filled(&layout, &text, font, left, y, width, sung, dim, bright, 12.0);
                             }
                             (y, tall)
@@ -1975,7 +2133,7 @@ impl Drawing<'_> {
             // None sung yet: the dots, lit as the music before the first line goes on.
             (Some(lines), None) => {
                 let first = lines.first().map_or(0.0, |line| line.at);
-                let done = if first > 0.0 { (self.moment.position / first).clamp(0.0, 1.0) as f32 } else { 0.0 };
+                let done = self.before_first(first);
                 let (dim, bright) = self.line_colours(1.0);
                 interlude(frame, left, line_top, self.fonts.line.size, done, dim, bright);
             }
@@ -2008,13 +2166,13 @@ impl Drawing<'_> {
         let floor = if self.shows.controls {
             self.bottom_row(pad, w - pad, row, 1.0, None);
             if self.shows.spectrum {
-                spectrum(self.frame, self.moment, (self.accent, self.tint), (pad, row - ROW_GAP, w - 2.0 * pad, STAGE_SPECTRUM), 0.85);
+                self.spectrum_at((self.accent, self.tint), (pad, row - ROW_GAP, w - 2.0 * pad, STAGE_SPECTRUM), 0.85);
             }
             row - ROW_GAP - if self.shows.spectrum { STAGE_SPECTRUM + 10.0 } else { 0.0 }
         } else {
             let shown_in = self.music.controls_shown();
             if shown_in < 1.0 && self.shows.spectrum {
-                spectrum(self.frame, self.moment, (self.accent, self.tint), (pad, foot - 2.0, w - 2.0 * pad, STAGE_SPECTRUM), 0.85 * (1.0 - shown_in));
+                self.spectrum_at((self.accent, self.tint), (pad, foot - 2.0, w - 2.0 * pad, STAGE_SPECTRUM), 0.85 * (1.0 - shown_in));
             }
             if shown_in > 0.0 {
                 self.bottom_row(pad, w - pad, row, shown_in, None);
@@ -2061,22 +2219,38 @@ impl Drawing<'_> {
             }
         };
         faded(&|| self.record_under(cx, cy, r));
+        let turned = self.music.record_turn(self.now);
+        let face = match &self.moment.cover {
+            Some(cover) => Face::Cover(cover.clone()),
+            None => Face::Blank { ink: self.ink, alpha: if self.edged { 0.6 } else { 0.5 } },
+        };
+        let hole = (r * 0.04).max(3.0);
+        // Whole, round, and at rest in the record (no layout turning into another): the cover and its hole handed to the
+        // compositor to turn, not drawn here (nothing it draws comes over them: the arm stays out past the label).
+        if self.hand && at.record >= 1.0 && at.round >= 1.0 && self.turn.is_none() {
+            let rate = if self.moment.playing { RECORD_RATE } else { 0.0 };
+            self.spun = Some(Spun { centre: (cx, cy), side, hole, angle: turned, rate, face });
+            faded(&|| self.record_over(cx, cy, r, false));
+            return;
+        }
         // The cover over it: its corners from a card's to round, turned as the record is as far as it is round.
         let corner = cover_corner(side) + (label - cover_corner(side)) * at.round;
-        // (`turned_by` in degrees, as the record's turn is kept; turned in radians.)
-        let angle = (self.music.turned_by * at.round).to_radians();
-        let (ink, edged) = (self.ink, self.edged);
-        frame.turned(cx, cy, angle, (1.0, 1.0), |frame| match &self.moment.cover {
-            Some(cover) => {
+        // (Turned in radians; drawn turning at each frame while it plays, as far as it is round.)
+        let angle = (turned * at.round).to_radians();
+        if self.moment.playing && at.round > 0.0 {
+            self.ticking.set(true);
+        }
+        frame.turned(cx, cy, angle, (1.0, 1.0), |frame| match &face {
+            Face::Cover(cover) => {
                 let picture = super::canvas::Picture { key: cover.key, size: (crate::cover::SIDE, crate::cover::SIDE), pixels: cover.pixels.clone() };
                 frame.picture(&picture, x, y, side, side, corner, 1.0);
             }
-            None => {
+            Face::Blank { ink, alpha } => {
                 frame.fill_rounded(Color::hex(0x2A2A30, 1.0), x, y, side, side, corner);
-                frame.icon(Icon::Music, Point { x: cx, y: cy }, side * 0.42, Color::hex(ink, if edged { 0.6 } else { 0.5 }));
+                frame.icon(Icon::Music, Point { x: cx, y: cy }, side * 0.42, Color::hex(*ink, *alpha));
             }
         });
-        faded(&|| self.record_over(cx, cy, r));
+        faded(&|| self.record_over(cx, cy, r, true));
     }
 
     /// The record `r` in radius round `(cx, cy)`, under its label: black, its grooves catching the light.
@@ -2097,8 +2271,8 @@ impl Drawing<'_> {
     }
 
     /// Over the record's label: a ring of the cover's colour round it, a sheen of it catching the light over the
-    /// record, its hole, and its arm.
-    fn record_over(&self, cx: f32, cy: f32, r: f32) {
+    /// record, its hole (`hole`: not where it is handed to the compositor with the cover, see `Spun`), and its arm.
+    fn record_over(&self, cx: f32, cy: f32, r: f32, hole: bool) {
         let frame = self.frame;
         let label = r * RECORD_LABEL;
         frame.stroke_rounded(Fill::Solid(colour(self.accent, 0.9)), cx - label - 3.25, cy - label - 3.25, 2.0 * label + 6.5, 2.0 * label + 6.5, label + 3.25, 2.5);
@@ -2108,7 +2282,9 @@ impl Drawing<'_> {
             sheen -= 11.0;
         }
         // Its hole.
-        frame.fill_circle(Color::hex(0x0E0E10, 1.0), Point { x: cx, y: cy }, (r * 0.04).max(3.0));
+        if hole {
+            frame.fill_circle(Color::hex(0x0E0E10, 1.0), Point { x: cx, y: cy }, (r * 0.04).max(3.0));
+        }
         self.arm_of(cx, cy, r);
     }
 
@@ -2329,7 +2505,7 @@ impl Drawing<'_> {
                 let bright = colour(if self.light { tint } else { toward([1.0; 3], tint, 0.35) }, alpha);
                 let dim = Color::hex(self.ink, if clear { 0.55 } else { 0.34 } * alpha);
                 if text.trim().is_empty() {
-                    let done = between(line, next, self.moment.position);
+                    let done = self.between(line, next);
                     // What has gone glows in the cover's colour.
                     frame.glow(colour(tint, 0.5 * alpha), 6.0, |frame| interlude(frame, x, y, font.size, done, Color::hex(0, 0.0), bright));
                     interlude(frame, x, y, font.size, done, dim, bright);
@@ -2337,7 +2513,7 @@ impl Drawing<'_> {
                     // (At its full size, drawn smaller as a whole: see `full`.)
                     let room = at_rest;
                     let layout = frame.gfx.wrapped(&text, full, room);
-                    let sung = sung_to(&parts, self.moment.position);
+                    let sung = self.sung(&parts);
                     let soft = (font.size * 0.45).clamp(6.0, 16.0) / zoom(scale);
                     frame.scaled(x, y, zoom(scale), |frame| {
                         // What is sung glows in the cover's colour.
@@ -2376,7 +2552,64 @@ impl Drawing<'_> {
     /// How far the line sung now has risen in as it came (0 to 1, eased).
     fn came(&self) -> f32 {
         let came = self.moment.since.map_or(1.0, |since| (self.now.saturating_duration_since(since).as_secs_f32() / 0.28).min(1.0));
+        if came < 1.0 {
+            self.ticking.set(true);
+        }
         1.0 - (1.0 - came).powi(3)
+    }
+
+    /// How far the line is sung now (see `sung_to`), noting when what is drawn of it changes next: at each frame while a
+    /// part of it is being sung (it fills as it is), else as the next part begins.
+    fn sung(&self, parts: &[(usize, usize, f64, f64)]) -> Filling {
+        let t = self.moment.position;
+        if self.moment.pace > 0.0 {
+            if parts.iter().any(|(_, _, at, end)| *at <= t && t < *end) {
+                self.ticking.set(true);
+            } else if let Some((_, _, at, _)) = parts.iter().find(|(_, _, at, _)| *at > t) {
+                self.due_in(at - t);
+            }
+        }
+        sung_to(parts, t)
+    }
+
+    /// How far through the music between lines it is at the line `line` (see `between`), noted as `sung` notes.
+    fn between(&self, line: &Line, next: Option<f64>) -> f32 {
+        let t = self.moment.position;
+        let done = between(line, next, t);
+        if self.moment.pace > 0.0 {
+            if t < line.at {
+                self.due_in(line.at - t);
+            } else if done < 1.0 {
+                self.ticking.set(true);
+            }
+        }
+        done
+    }
+
+    /// How far it is toward the first line, `first` seconds in (the dots before it: see `interlude`), noted as `sung`
+    /// notes.
+    fn before_first(&self, first: f64) -> f32 {
+        let done = if first > 0.0 { (self.moment.position / first).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        if self.moment.pace > 0.0 && first > 0.0 && done < 1.0 {
+            self.ticking.set(true);
+        }
+        done
+    }
+
+    /// What is drawn changing next `track` seconds of the track from now, as fast as it plays (see `Painted::due`).
+    fn due_in(&self, track: f64) {
+        let pace = self.moment.pace;
+        if pace <= 0.0 {
+            return;
+        }
+        let at = self.now + Duration::from_secs_f64((track / pace).max(0.0));
+        self.due.set(Some(self.due.get().map_or(at, |due| due.min(at))));
+    }
+
+    /// The spectrum (see `spectrum`), noted as drawn: it moves with the sound at every frame while there is any.
+    fn spectrum_at(&self, colours: ([f32; 3], [f32; 3]), place: (f32, f32, f32, f32), alpha: f32) {
+        self.spectrum_drawn.set(true);
+        spectrum(self.frame, self.moment, colours, place, alpha);
     }
 
     /// The line sung now's colours: what is not sung yet, and what is (near white, the cover's colour in it; on a light
@@ -3206,6 +3439,17 @@ mod tests {
         // A strip down, where it was let go.
         assert_eq!(rests_at((80.0, 300.0), &all), (80.0, 300.0));
     }
+
+    /// The record turns by the time, however often it is drawn, and stands where it got to as it stops.
+    #[test]
+    fn the_record_turns_by_the_time() {
+        let now = Instant::now();
+        let music = Music { turned_by: 350.0, spinning: Some(now), ..Music::default() };
+        let later = now + Duration::from_secs(2);
+        assert!((music.record_turn(later) - (350.0 + 2.0 * RECORD_RATE) % 360.0).abs() < 1e-3);
+        let stood = Music { turned_by: 40.0, spinning: None, ..Music::default() };
+        assert_eq!(stood.record_turn(later), 40.0);
+    }
 }
 
 #[cfg(test)]
@@ -3267,6 +3511,7 @@ mod pictures {
             artist: "Some Artist".into(),
             said: None,
             playing: true,
+            pace: 1.0,
             cover: Some(Arc::new(Cover::new(pixels, [0.85, 0.5, 0.4], [0.95, 0.6, 0.35]))),
             no_cover: false,
             sound: crate::sound::Heard { level: 0.8, bands, beat: 0.3 },
@@ -3305,7 +3550,7 @@ mod pictures {
                     let area = (-24.0, -24.0, w + 48.0, h + 48.0);
                     layer
                         .draw(frame, 1, local, area, 1.5, None, |frame| {
-                            music.paint_moment(frame, (w, h), &all, Ground::Own, Family::Segoe, 1.5, None, now, moment);
+                            music.paint_moment(frame, (w, h), &all, Ground::Own, Family::Segoe, 1.5, None, now, moment, false);
                             Ok(())
                         })
                         .unwrap();
@@ -3349,7 +3594,7 @@ mod pictures {
                 .draw_offscreen(size, 1.5, |frame| {
                     frame.fill(Color::hex(0x5A6470, 1.0), 0.0, 0.0, w + 2.0 * margin, h + 2.0 * margin);
                     frame.origin(margin, margin);
-                    music.paint_moment(frame, room, &all, Ground::Own, Family::Segoe, 1.5, None, now, moment);
+                    music.paint_moment(frame, room, &all, Ground::Own, Family::Segoe, 1.5, None, now, moment, false);
                 })
                 .unwrap();
             crate::studio::save_png(&std::path::PathBuf::from(format!("{out}/{name}.png")), size.0, size.1, &pixels).unwrap();
@@ -3384,7 +3629,7 @@ mod pictures {
                     music.rail = 1.0;
                     music.lyrics = moment.lines.clone();
                     frame.origin(margin, y);
-                    music.paint_moment(frame, (w, h), &all, Ground::Own, Family::Segoe, 1.5, None, now, moment);
+                    music.paint_moment(frame, (w, h), &all, Ground::Own, Family::Segoe, 1.5, None, now, moment, false);
                     y += h + margin;
                 }
             })
@@ -3423,7 +3668,7 @@ mod pictures {
                         music.bands = moment.sound.bands;
                         music.lyrics = moment.lines.clone();
                         frame.origin(margin + column as f32 * (w + margin), margin + row as f32 * (h + margin));
-                        music.paint_moment(frame, (w, h), &all, Ground::Own, Theme::new(skin, false).body.family, 1.5, None, now, moment);
+                        music.paint_moment(frame, (w, h), &all, Ground::Own, Theme::new(skin, false).body.family, 1.5, None, now, moment, false);
                     }
                 }
             })
@@ -3458,11 +3703,11 @@ mod pictures {
                     music.lyrics = moment.lines.clone();
                     music.rail = target - rail_off;
                     // (Settled already, but for the rail: one frame to place the anchor, then the one looked at.)
-                    music.paint_moment(frame, (w, h), &all, Ground::Clear, Family::Segoe, 1.5, None, now, Moment { lines: moment.lines.clone(), ..playing(false) });
+                    music.paint_moment(frame, (w, h), &all, Ground::Clear, Family::Segoe, 1.5, None, now, Moment { lines: moment.lines.clone(), ..playing(false) }, false);
                     music.rail = target - rail_off;
                     music.rail_speed = 0.0;
                     unsafe { frame.dc.Clear(None) };
-                    music.paint_moment(frame, (w, h), &all, Ground::Clear, Family::Segoe, 1.5, None, now, moment);
+                    music.paint_moment(frame, (w, h), &all, Ground::Clear, Family::Segoe, 1.5, None, now, moment, false);
                 })
                 .unwrap();
             let (mut sum, mut weight) = (0.0f64, 0.0f64);
@@ -3520,7 +3765,7 @@ mod pictures {
                             frame.origin(0.0, 0.0);
                             crate::ui::render::GroundLayers::default().draw_whole(frame, &theme, room, None, 0.0, false, local, 1.5).unwrap();
                             frame.place(local);
-                            music.paint_moment(frame, room, &all, Ground::of(&all, dark), theme.body.family, 1.5, None, now, moment);
+                            music.paint_moment(frame, room, &all, Ground::of(&all, dark), theme.body.family, 1.5, None, now, moment, false);
                         }
                     }
                 }
@@ -3565,7 +3810,7 @@ mod pictures {
                         music.lyrics = moment.lines.clone();
                         frame.origin(x, margin + at as f32 * row);
                         let shows = Shows { ground: if ground == Ground::Clear { MusicGround::Clear } else { MusicGround::Cover }, ..all };
-                        music.paint_moment(frame, (w, h), &shows, ground, Family::Segoe, 1.5, None, now, moment);
+                        music.paint_moment(frame, (w, h), &shows, ground, Family::Segoe, 1.5, None, now, moment, false);
                         x += w + margin;
                     }
                 }
@@ -3589,8 +3834,8 @@ mod pictures {
         let half = strip_under(0.0);
         let (w, before, after) = (470.0, half + 1.0, half - HOLD - 1.0);
         gfx.draw_offscreen((800, 300), 1.5, |frame| {
-            music.paint_moment(frame, (w, before), &all, Ground::Own, Family::Segoe, 1.5, None, now, playing(false));
-            music.paint_moment(frame, (w, after), &all, Ground::Own, Family::Segoe, 1.5, None, now, playing(false));
+            music.paint_moment(frame, (w, before), &all, Ground::Own, Family::Segoe, 1.5, None, now, playing(false), false);
+            music.paint_moment(frame, (w, after), &all, Ground::Own, Family::Segoe, 1.5, None, now, playing(false), false);
         })
         .unwrap();
         // (Where the player is drawn as large as it now is: its layout's parts begin a turn where they are at the size
@@ -3623,7 +3868,7 @@ mod pictures {
         for (from, to) in turns {
             let mut music = Music { last_frame: now, ..Music::default() };
             let mut draw = |size: (f32, f32)| gfx.draw_offscreen((900, 495), 1.5, |frame| {
-                music.paint_moment(frame, size, &all, Ground::Own, Family::Segoe, 1.5, None, now, playing(false));
+                music.paint_moment(frame, size, &all, Ground::Own, Family::Segoe, 1.5, None, now, playing(false), false);
             });
             seen.push((draw(from).unwrap(), draw(to).unwrap()));
         }
@@ -3692,7 +3937,7 @@ mod pictures {
                 .draw_offscreen(one, 1.5, |frame| {
                     frame.fill(Color::hex(0x5A6470, 1.0), 0.0, 0.0, w + 2.0 * margin, h + 2.0 * margin);
                     frame.origin(margin, margin);
-                    music.paint_moment(frame, (w, h), &all, Ground::Own, Family::Segoe, 1.5, None, now, moment);
+                    music.paint_moment(frame, (w, h), &all, Ground::Own, Family::Segoe, 1.5, None, now, moment, false);
                 })
                 .unwrap();
             sheet.extend(pixels);
@@ -3717,7 +3962,7 @@ mod pictures {
         let pixels = gfx
             .draw_offscreen(size, 1.5, |frame| {
                 frame.fill(Color::hex(0xF4F4F6, 1.0), 0.0, 0.0, w, h);
-                music.paint_moment(frame, (w, h), &all, Ground::Host { dark: false, inset: 18.0 }, Family::Inter, 1.5, None, Instant::now(), moment);
+                music.paint_moment(frame, (w, h), &all, Ground::Host { dark: false, inset: 18.0 }, Family::Inter, 1.5, None, Instant::now(), moment, false);
             })
             .unwrap();
         crate::studio::save_png(&std::path::PathBuf::from(format!("{}/target/music/hosted.png", env!("CARGO_MANIFEST_DIR"))), size.0, size.1, &pixels).unwrap();
@@ -3750,7 +3995,7 @@ mod pictures {
                 }
                 moment.since = Some(now - Duration::from_secs(2));
                 gfx.draw_offscreen(((size.0 * 1.5) as u32, (size.1 * 1.5) as u32), 1.5, |frame| {
-                    music.paint_moment(frame, size, &all, Ground::Own, Family::Segoe, 1.5, None, now, moment);
+                    music.paint_moment(frame, size, &all, Ground::Own, Family::Segoe, 1.5, None, now, moment, false);
                 })
                 .unwrap();
                 let at = |index: usize| music.drawn_lines.iter().find(|(i, ..)| *i == index).map(|(_, y, _)| *y);
@@ -3794,7 +4039,7 @@ mod pictures {
                 for frame_index in 0..60u64 {
                     let when = start + Duration::from_millis(16 * frame_index);
                     gfx.draw_offscreen(((size.0 * 1.5) as u32, (size.1 * 1.5) as u32), 1.5, |frame| {
-                        music.paint_moment(frame, size, &all, Ground::Own, Family::Segoe, 1.5, None, when, moment.clone());
+                        music.paint_moment(frame, size, &all, Ground::Own, Family::Segoe, 1.5, None, when, moment.clone(), false);
                     })
                     .unwrap();
                 }
@@ -3861,7 +4106,7 @@ mod pictures {
                     // (On a desktop of a mid grey.)
                     frame.fill(Color::hex(0x5A6470, 1.0), 0.0, 0.0, w + 2.0 * margin, h + 2.0 * margin);
                     frame.origin(margin, margin);
-                    music.paint_moment(frame, (w, h), &shows, Ground::of(&shows, true), Family::Segoe, 1.5, pointer, Instant::now(), moment);
+                    music.paint_moment(frame, (w, h), &shows, Ground::of(&shows, true), Family::Segoe, 1.5, pointer, Instant::now(), moment, false);
                 })
                 .unwrap();
             let path = std::path::PathBuf::from(format!("{out}/{name}.png"));
@@ -3881,7 +4126,7 @@ mod pictures {
                     let began = Instant::now();
                     gfx.draw_offscreen(((w * 1.5) as u32 + 90, (h * 1.5) as u32 + 90), 1.5, |frame| {
                         frame.origin(30.0, 30.0);
-                        music.paint_moment(frame, (w, h), &shows, Ground::of(&shows, true), Family::Segoe, 1.5, None, at, playing(false));
+                        music.paint_moment(frame, (w, h), &shows, Ground::of(&shows, true), Family::Segoe, 1.5, None, at, playing(false), false);
                     })
                     .unwrap();
                     times.push(began.elapsed().as_secs_f64() * 1000.0);
@@ -3907,7 +4152,7 @@ mod pictures {
                 gfx.draw_offscreen(size, 1.5, |frame| {
                     frame.fill(Color::hex(0x5A6470, 1.0), 0.0, 0.0, w + 2.0 * margin, h + 2.0 * margin);
                     frame.origin(margin, margin);
-                    music.paint_moment(frame, room, &shows, Ground::of(&shows, true), Family::Segoe, 1.5, None, at, playing(false));
+                    music.paint_moment(frame, room, &shows, Ground::of(&shows, true), Family::Segoe, 1.5, None, at, playing(false), false);
                 })
                 .unwrap()
             };
@@ -3919,5 +4164,59 @@ mod pictures {
                 println!("{}", path.display());
             }
         }
+    }
+
+    /// A track playing on the stage, as the owner's music widget shows it (no lyrics found, nothing heard, the time
+    /// shown): its record's middle handed to the compositor to turn, it asks for no frame at each of the screen's, only
+    /// as the track's fill or the time left next changes (within a second). Not handed, it is drawn turning at each
+    /// frame. Heard, its spectrum moves at each frame. Paused, the cover handed stands.
+    #[test]
+    #[ignore = "draws on this PC's graphics card"]
+    fn a_record_turned_by_the_compositor_asks_for_no_frames() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let shows = Shows { cover: true, title: true, translation: true, spectrum: true, controls: true, ground: MusicGround::Cover, inset: None };
+        let gfx = crate::ui::gfx::held().unwrap();
+        let quiet = |on: bool| Moment { lines: None, now: None, since: None, said: Some("没有找到这首歌的歌词".into()), sound: crate::sound::Heard::default(), playing: on, pace: if on { 1.0 } else { 0.0 }, position: 50.0, ..playing(false) };
+        // (The arm on the record and the colours come to the cover's, as after a while of playing: only what plays moves.)
+        let drawn = |size: (f32, f32), moment: Moment, hand: bool, heard: bool| {
+            let now = Instant::now();
+            let mut music = Music { last_frame: now, arm: if moment.playing { 1.0 } else { 0.0 }, ..Music::default() };
+            let mut painted = None;
+            gfx.draw_offscreen((1100, 500), 1.5, |frame| {
+                frame.origin(20.0, 20.0);
+                // (Once to come to the cover's colours and settle what is kept, then as it is drawn.)
+                for _ in 0..200 {
+                    music.last_frame = now - Duration::from_millis(100);
+                    let mut moment = moment.clone();
+                    if heard {
+                        moment.sound.bands = [0.5; crate::sound::BANDS];
+                    }
+                    painted = Some(music.paint_moment(frame, size, &shows, Ground::Own, Family::Segoe, 1.5, None, now, moment, hand));
+                }
+            })
+            .unwrap();
+            (music.layout, painted.unwrap(), now)
+        };
+        let stage = (666.0, 330.0);
+        let (layout, handed, now) = drawn(stage, quiet(true), true, false);
+        assert_eq!(layout, Some(Layout::Stage));
+        let spun = handed.spun.as_ref().expect("its middle handed to be turned");
+        assert_eq!(spun.rate, RECORD_RATE);
+        assert!(!handed.busy, "nothing in it moves at each frame");
+        let due = handed.due.expect("drawn again as the track goes on");
+        assert!(due > now && due <= now + Duration::from_secs(1), "the time left changes within a second: {:?}", due - now);
+        let (_, kept, _) = drawn(stage, quiet(true), false, false);
+        assert!(kept.spun.is_none() && kept.busy, "not handed, it is drawn turning at each frame");
+        let (_, heard, _) = drawn(stage, quiet(true), true, true);
+        assert!(heard.busy, "heard, its spectrum moves at each frame");
+        let (_, paused, _) = drawn(stage, quiet(false), true, false);
+        assert_eq!(paused.spun.as_ref().map(|spun| spun.rate), Some(0.0), "paused, the cover stands");
+        assert!(!paused.busy && paused.due.is_none(), "paused, nothing it shows changes with the time");
+        // A player (the owner's music widget's size): its cover square, no record, nothing turning in it.
+        let (layout, player, _) = drawn((666.0, 267.0), quiet(true), true, false);
+        assert_eq!(layout, Some(Layout::Player));
+        assert!(player.spun.is_none() && !player.busy && player.due.is_some(), "a player asks for no frames either");
     }
 }

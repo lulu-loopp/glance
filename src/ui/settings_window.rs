@@ -9779,14 +9779,14 @@ impl Ui {
         let family = theme.body.family;
         let now = Instant::now();
         let painted = if super::music::heard() {
-            self.music.paint(frame, size, &shows, ground, family, self.scale * scale, pointer, now)
+            self.music.paint(frame, size, &shows, ground, family, self.scale * scale, pointer, now, false)
         } else {
             self.music.paint_example(frame, size, &shows, ground, family, self.scale * scale, pointer, now, self.example_from.elapsed().as_secs_f64())
         };
         frame.origin(0.0, 0.0);
         unsafe { frame.dc.PopAxisAlignedClip() };
         stroke_inside(frame, framed, 8.0, palette.card_stroke);
-        (painted.busy || !super::music::heard()).then_some(MUSIC_PREVIEW_PACE)
+        (painted.busy || painted.due.is_some() || !super::music::heard()).then_some(MUSIC_PREVIEW_PACE)
     }
 
     /// The preview: the panel as it will look over the desktop, running live.

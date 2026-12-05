@@ -759,6 +759,8 @@ pub fn run() {
         |tool| ui::view::ai::module_of(tool).is_some_and(|id| ui::prefs::module_on_in(&app().settings.lock().unwrap().view, "ai", id)),
         || app().controller.ai_changed(),
     );
+    // Sound after silence: the spectrum that shows it drawn at once (see `ui::music`), as a line of the lyrics is.
+    sound::wake_with(|| app().controller.lyric_changed());
     thread::Builder::new().name("glance: samples".into()).spawn(move || {
         // What plays and how loud, while the module that shows them is on and something that can show it is on the
         // screen (the panel, a widget, the settings). The lyrics too, while either shows them.

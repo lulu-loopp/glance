@@ -25,6 +25,8 @@ const WINDOW: usize = 2048;
 /// How quiet is silence, and how loud is full, as the bands and the level show them (dB of full scale).
 const FLOOR: f32 = -72.0;
 const CEILING: f32 = -22.0;
+/// The least a band or the level is, as a share from the floor to full, that is told as sound: an eight-bit step.
+const SHOWN_FROM: f32 = 1.0 / 256.0;
 
 /// What is heard now: each 0 to 1.
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +47,14 @@ static HEARD: Mutex<Heard> = Mutex::new(Heard { level: 0.0, bands: [0.0; BANDS],
 static ASKED: AtomicU64 = AtomicU64::new(0);
 static LISTENING: AtomicBool = AtomicBool::new(false);
 /// How long it listens on after it was last asked.
-const KEPT_ON: Duration = Duration::from_secs(2);
+pub const KEPT_ON: Duration = Duration::from_secs(2);
+/// What is told as sound is heard after silence (see `wake_with`).
+static WOKEN: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// `woken` told, from the thread that listens, each time sound is heard after silence.
+pub fn wake_with(woken: impl Fn() + Send + Sync + 'static) {
+    let _ = WOKEN.set(Box::new(woken));
+}
 
 fn epoch() -> &'static Instant {
     static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -263,7 +272,13 @@ impl Analysis {
         let level = decibels(power * 2.0);
         // Rising at once, falling over about a fifth of a second.
         let fall = (step / 0.2).min(1.0);
-        let follow = |was: f32, now: f32| if now > was { was + (now - was) * 0.7 } else { was + (now - was) * fall };
+        // (Falling, it comes to nothing once under what can be shown: a step of eight bits, a fifth of a decibel over the
+        // floor, under a pixel of any bar drawn. Left falling by a share of what is left, it never came to nothing, and
+        // what shows it was drawn at each of the screen's frames long after the sound stopped.)
+        let follow = |was: f32, now: f32| {
+            let next = if now > was { was + (now - was) * 0.7 } else { was + (now - was) * fall };
+            if next < SHOWN_FROM { 0.0 } else { next }
+        };
         for (kept, now) in self.heard.bands.iter_mut().zip(bands) {
             *kept = follow(*kept, now);
         }
@@ -284,7 +299,17 @@ impl Analysis {
             self.last_beat = Instant::now();
             self.heard.beat = 1.0;
         }
-        *HEARD.lock().unwrap() = self.heard;
+        let mut heard = HEARD.lock().unwrap();
+        let came = heard.bands.iter().all(|band| *band <= 0.0) && self.heard.bands.iter().any(|band| *band > 0.0);
+        *heard = self.heard;
+        drop(heard);
+        // Sound after silence: what shows it drawn again at once (while it is silent, nothing it shows moves, and it
+        // is not drawn).
+        if came {
+            if let Some(woken) = WOKEN.get() {
+                woken();
+            }
+        }
     }
 }
 
@@ -343,6 +368,29 @@ mod tests {
         let loudest = power.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
         assert_eq!(loudest, 10);
         assert!((power[10].sqrt() - n as f32 / 2.0).abs() < 0.01 * n as f32);
+    }
+
+    /// A tone heard, then silence: what was heard comes to nothing (not a little left forever) within a second and a
+    /// half, as measured a hundred times a second.
+    #[test]
+    fn silence_comes_to_nothing() {
+        let mut analysis = super::Analysis::new();
+        let listen = |analysis: &mut super::Analysis, tone: bool| {
+            for i in 0..super::WINDOW {
+                let rate = analysis.rate;
+                analysis.push(if tone { 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate).sin() } else { 0.0 });
+            }
+            analysis.measured = std::time::Instant::now() - std::time::Duration::from_millis(10);
+            analysis.measure();
+        };
+        for _ in 0..20 {
+            listen(&mut analysis, true);
+        }
+        assert!(analysis.heard.bands.iter().any(|band| *band > 0.5) && analysis.heard.level > 0.5, "the tone is heard");
+        for _ in 0..150 {
+            listen(&mut analysis, false);
+        }
+        assert!(analysis.heard.bands.iter().all(|band| *band == 0.0) && analysis.heard.level == 0.0, "{:?}", analysis.heard.bands);
     }
 
     /// Listens for three seconds to what this PC plays and prints what it hears: `cargo test -- --ignored hears_the_pc --nocapture`.

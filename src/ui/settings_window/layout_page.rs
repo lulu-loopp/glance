@@ -163,7 +163,7 @@ impl Ui {
                     frame.place(local);
                     let (family, now) = (theme.body.family, Instant::now());
                     let _ = if super::super::music::heard() {
-                        self.library_music.paint(frame, TILE_MUSIC, &shows, ground, family, self.scale * k, None, now)
+                        self.library_music.paint(frame, TILE_MUSIC, &shows, ground, family, self.scale * k, None, now, false)
                     } else {
                         self.library_music.paint_example(frame, TILE_MUSIC, &shows, ground, family, self.scale * k, None, now, self.example_from.elapsed().as_secs_f64())
                     };
@@ -440,13 +440,13 @@ impl Ui {
         frame.place(local);
         let family = theme.body.family;
         let painted = if super::super::music::heard() {
-            self.music.paint(frame, size, &shows, ground, family, scale, None, now)
+            self.music.paint(frame, size, &shows, ground, family, scale, None, now, false)
         } else {
             self.music.paint_example(frame, size, &shows, ground, family, scale, None, now, self.example_from.elapsed().as_secs_f64())
         };
         frame.origin(0.0, 0.0);
         unsafe { frame.dc.PopAxisAlignedClip() };
-        ((painted.busy || !super::super::music::heard()).then_some(MUSIC_PREVIEW_PACE), r)
+        ((painted.busy || painted.due.is_some() || !super::super::music::heard()).then_some(MUSIC_PREVIEW_PACE), r)
     }
 
     /// The edges of the screen `screen` (`monitors[index]`), drawn at `r` (`along` placing a physical pixel along an

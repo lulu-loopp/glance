@@ -5598,6 +5598,8 @@ impl<'a> Panel<'a> {
         let mut buttons = Vec::new();
         let surface = self.surface.as_mut().unwrap();
         surface.offset(offset);
+        // (Its record's middle may be handed to the compositor to turn, shown wholly: see `music::Spun`.)
+        let hand = surface.spins() && opacity >= 1.0;
         let drawn = surface.draw(&self.gfx, surface_size, px, |frame| {
             if opacity < 1.0 {
                 let everything = D2D_RECT_F { left: -f32::MAX, top: -f32::MAX, right: f32::MAX, bottom: f32::MAX };
@@ -5615,12 +5617,17 @@ impl<'a> Panel<'a> {
             frame.origin(x, y);
             // (Round it, the room for its shadow.)
             let area = (-24.0, -24.0, size.0 + 48.0, size.1 + 48.0);
+            let in_pixels = frame.pixels_of(windows_numerics::Matrix3x2::identity());
+            let hand = hand && crate::ui::music::Spun::handable(&in_pixels);
             let drew = layer.draw(frame, key, windows_numerics::Matrix3x2::identity(), area, px, None, |frame| {
-                painted = Some(music.paint(frame, size, &shows, ground, family, px, pointer, now));
+                painted = Some(music.paint(frame, size, &shows, ground, family, px, pointer, now, hand));
                 Ok(())
             });
             if drew.is_err() {
                 painted = None;
+            }
+            if let Some(spun) = painted.as_mut().and_then(|painted: &mut crate::ui::music::Painted| painted.spun.take()) {
+                spun.hand(frame, in_pixels);
             }
             if at_buttons.is_some() || settings_lit.is_some() {
                 // (The pointer away: over none of them.)
@@ -5667,7 +5674,9 @@ impl<'a> Panel<'a> {
         self.bar = view::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
         // (Settling after it was sized, too: see `music_settle`.)
         let moving = !self.shift.done(now) || !self.opacity.done(now) || painted.busy || self.music_settle.is_some() || self.restoring.is_some() || settings_window::bounce(self.settings_from).is_some();
-        self.next_frame = if moving { now } else { now + Duration::from_millis(250) };
+        // (At rest, drawn again as what plays shows something else next: the track's fill, the time left, a word.)
+        let rest = painted.due.map_or(Duration::from_millis(250), |due| due.saturating_duration_since(now).min(Duration::from_millis(250)));
+        self.next_frame = if moving { now } else { now + rest };
     }
 
     /// Whether the settings, open, were asked from its settings' button (it shows so, lit, and they pour back into it).

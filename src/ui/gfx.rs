@@ -28,7 +28,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION};
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionSurface, IDCompositionSurfaceFactory, IDCompositionTarget, IDCompositionVisual2,
+    DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionRotateTransform, IDCompositionSurface, IDCompositionSurfaceFactory, IDCompositionTarget, IDCompositionVisual,
+    IDCompositionVisual2, DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCOMPOSITION_BORDER_MODE_SOFT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory6, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
@@ -1414,7 +1415,7 @@ impl Gfx {
             dc.SetTransform(&Matrix3x2::identity());
             dc.Clear(Some(&D2D1_COLOR_F::default()));
             let brush = dc.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
-            paint(&Frame { gfx: self, dc: dc.clone(), brush, base: Cell::new(Matrix3x2::identity()), on: None, failed: Default::default(), moving: Cell::new(false), clips: Default::default(), rings: Default::default() });
+            paint(&Frame { gfx: self, dc: dc.clone(), brush, base: Cell::new(Matrix3x2::identity()), on: None, failed: Default::default(), moving: Cell::new(false), clips: Default::default(), rings: Default::default(), spun: Default::default() });
             dc.EndDraw(None, None)?;
             let read = dc.CreateBitmap(pixels, None, 0, &properties(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW))?;
             read.CopyFromBitmap(None, &target, None)?;
@@ -1552,6 +1553,8 @@ pub struct Frame<'a> {
     clips: std::cell::RefCell<Vec<bool>>,
     /// The rings begun and not yet ended (see `Canvas::ring`), the latest last.
     rings: std::cell::RefCell<Vec<Ring>>,
+    /// What it hands the compositor to turn over it (see `spin`).
+    spun: RefCell<Option<Spin>>,
 }
 
 /// A ring begun on a frame (see `Canvas::ring`): what is drawn in it recorded, to be drawn over its glow, on the
@@ -2142,7 +2145,7 @@ impl<'a> Frame<'a> {
                 return Err(error);
             }
         };
-        Ok(Frame { gfx, dc, brush, base: Cell::new(base), on: Some((scratch, size)), failed: Default::default(), moving: Cell::new(false), clips: Default::default(), rings: Default::default() })
+        Ok(Frame { gfx, dc, brush, base: Cell::new(base), on: Some((scratch, size)), failed: Default::default(), moving: Cell::new(false), clips: Default::default(), rings: Default::default(), spun: Default::default() })
     }
 
     /// A frame drawn apart by `paint` (see `apart`) and finished, ready to be put where it shows; failed, if anything
@@ -2521,6 +2524,23 @@ impl<'a> Frame<'a> {
         unsafe { self.dc.SetTransform(&(Matrix3x2::translation(-x, -y) * turn * Matrix3x2::translation(x, y) * was)) };
         paint(self);
         unsafe { self.dc.SetTransform(&was) };
+    }
+
+    /// `spin` handed to the compositor with this frame: shown over it, turned as it says, and turned on at every frame
+    /// of the compositor's with nothing drawn again for it (see `Spin`). A frame that hands none shows none.
+    pub fn spin(&self, spin: Spin) {
+        *self.spun.borrow_mut() = Some(spin);
+    }
+
+    /// Where `local`, from where the frame is placed now, puts what it places: in physical pixels from the frame's
+    /// corner.
+    pub fn pixels_of(&self, local: Matrix3x2) -> Matrix3x2 {
+        let (mut here, mut dpi) = (Matrix3x2::default(), (96.0, 96.0));
+        unsafe {
+            self.dc.GetTransform(&mut here);
+            self.dc.GetDpi(&mut dpi.0, &mut dpi.1);
+        }
+        local * here * Matrix3x2 { M11: dpi.0 / 96.0, M12: 0.0, M21: 0.0, M22: dpi.1 / 96.0, M31: 0.0, M32: 0.0 }
     }
 
     pub fn brush(&self, color: Color) -> &ID2D1SolidColorBrush {
@@ -3217,11 +3237,60 @@ impl Footprint {
     }
 }
 
+/// A part of a frame that turns on its own as it is (the record's middle, as it plays), handed to the compositor (see
+/// `Frame::spin`): painted once, into a surface of its own over the window's, and turned there at each of the
+/// compositor's frames, from `angle` at `rate`. Nothing of the window is drawn again for it to turn: drawn turned in
+/// the window's own frames, the whole window was drawn again at each of the screen's frames for it.
+pub struct Spin {
+    /// What it shows, told by a key: painted again only as that changes.
+    pub key: u64,
+    /// Its middle, in physical pixels from the frame's corner, and how wide and tall it is (physical pixels).
+    pub centre: (f32, f32),
+    pub side: f32,
+    /// How far it is turned now (degrees, clockwise), and how fast it turns (degrees a second; 0, it stands).
+    pub angle: f32,
+    pub rate: f32,
+    /// Paints it, unturned, `side` square from the corner it is painted from (physical pixels, as the frame given counts).
+    pub paint: Box<dyn Fn(&Frame)>,
+}
+
+/// What the compositor turns over a surface (see `Spin`), as it was last handed: its own visual over the surface's, the
+/// surface it shows and the turn it is shown through.
+struct Spinning {
+    visual: IDCompositionVisual2,
+    surface: IDCompositionSurface,
+    turn: IDCompositionRotateTransform,
+    /// Its surface's side (pixels), and what it was painted showing: the key, and the fraction of a pixel its corner is
+    /// painted past the surface's (a 64th's).
+    size: u32,
+    painted: (u64, i32, i32),
+    /// Where its surface is placed in the window's (whole pixels), and its middle in it.
+    at: (i32, i32),
+    centre: (f32, f32),
+    /// How it was last set turning: from what angle, how fast, from when.
+    turning: (f32, f32, Instant),
+}
+
+/// The angle (degrees) a turn set going from `from` at `rate` at `since` has come to at `now`.
+fn turned_to(from: f32, rate: f32, since: Instant, now: Instant) -> f32 {
+    from + rate * now.saturating_duration_since(since).as_secs_f32()
+}
+
+/// How far apart two angles are (degrees), the short way round.
+fn apart_by(a: f32, b: f32) -> f32 {
+    let d = (a - b).rem_euclid(360.0);
+    d.min(360.0 - d)
+}
+
 /// A window's content: a composition surface the size of the window, or of
 /// the part of it drawn in (see `offset`).
 pub struct Surface {
     _target: IDCompositionTarget,
     visual: IDCompositionVisual2,
+    /// What the compositor turns over it (see `Spin`), as the last frame handed it; none where it handed none. Not
+    /// handed at all where that failed once (see `spins`).
+    spinning: Option<Spinning>,
+    spin_failed: bool,
     /// What its surfaces are made by: its own, not the device's (see `new`).
     factory: IDCompositionSurfaceFactory,
     surface: Option<IDCompositionSurface>,
@@ -3379,7 +3448,7 @@ impl Surface {
         // the windows on it, a window showed another window's frame for a frame now and then (the strip the music
         // widget's, the panel's cards in the widgets), however that frame was put on its surface.
         let factory = unsafe { gfx.dcomp.CreateSurfaceFactory(&gfx.device)? };
-        Ok(Surface { _target: target, visual, factory, surface: None, size: (0, 0), shown: false, at: (0, 0), placed: (0, 0), clipped_to: (0, 0), footprint: None, hwnd, took: Default::default() })
+        Ok(Surface { _target: target, visual, spinning: None, spin_failed: false, factory, surface: None, size: (0, 0), shown: false, at: (0, 0), placed: (0, 0), clipped_to: (0, 0), footprint: None, hwnd, took: Default::default() })
     }
 
     /// Shown no further than the size each frame is drawn at, for a window larger than what is drawn in it (the
@@ -3456,8 +3525,18 @@ impl Surface {
                 self.visual.SetContent(surface)?;
                 self.shown = true;
             }
-            gfx.dcomp.Commit()?;
         }
+        // What it handed the compositor to turn, shown with it, in the same commit (else none shown).
+        let spun = frame.spun.borrow_mut().take();
+        if let Err(error) = self.spun(gfx, spun) {
+            // (Not handed again: what it would hand is drawn in its frames, turned there, from the next on.)
+            self.spin_failed = true;
+            self.unspun();
+            crate::journal::note(format!("a part handed to the compositor to turn was not shown ({error}); drawn turned in the window's frames"));
+            unsafe { gfx.dcomp.Commit()? };
+            return Err(error);
+        }
+        unsafe { gfx.dcomp.Commit()? };
         if let Some(footprint) = &mut self.footprint {
             footprint.shown(showing);
         }
@@ -3465,8 +3544,99 @@ impl Surface {
         Ok(())
     }
 
+    /// Whether a frame drawn on it may hand the compositor a part to turn (see `Frame::spin`): not where that failed.
+    pub fn spins(&self) -> bool {
+        !self.spin_failed
+    }
+
+    /// Shows `spin` over it, turning (see `Spin`), or what it showed so no longer, with the frame about to be committed.
+    fn spun(&mut self, gfx: &Gfx, spin: Option<Spin>) -> Result<()> {
+        let Some(spin) = spin else {
+            self.unspun();
+            return Ok(());
+        };
+        // Its corner on a whole pixel of the window's surface, a pixel before it; what it shows painted from the
+        // fraction past that (taken to a 64th), so that it is not blurred as it would be placed between pixels.
+        let corner = (spin.centre.0 - spin.side / 2.0, spin.centre.1 - spin.side / 2.0);
+        let at = (corner.0.floor() as i32 - 1, corner.1.floor() as i32 - 1);
+        let fraction = (((corner.0 - at.0 as f32) * 64.0).round() as i32, ((corner.1 - at.1 as f32) * 64.0).round() as i32);
+        let from = (fraction.0 as f32 / 64.0, fraction.1 as f32 / 64.0);
+        let size = (from.0.max(from.1) + spin.side).ceil() as u32 + 1;
+        let centre = (from.0 + spin.side / 2.0, from.1 + spin.side / 2.0);
+        let painted = (spin.key, fraction.0, fraction.1);
+        let now = Instant::now();
+        unsafe {
+            let made = match self.spinning.take() {
+                Some(spinning) if spinning.size == size => spinning,
+                had => {
+                    if let Some(had) = had {
+                        self.visual.RemoveVisual(&had.visual)?;
+                    }
+                    let visual: IDCompositionVisual2 = gfx.dcomp.CreateVisual()?;
+                    let surface = self.factory.CreateSurface(size, size, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+                    let turn = gfx.dcomp.CreateRotateTransform()?;
+                    visual.SetContent(&surface)?;
+                    visual.SetTransform(&turn)?;
+                    // (Turned between pixels as smoothly as Direct2D drew it turned, its edge as soft.)
+                    visual.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
+                    visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
+                    self.visual.AddVisual(&visual, true, None::<&IDCompositionVisual>)?;
+                    // (Never painted, never placed, never set turning: all done below.)
+                    Spinning { visual, surface, turn, size, painted: (spin.key ^ 1, -1, -1), at: (i32::MIN, i32::MIN), centre: (f32::NAN, f32::NAN), turning: (f32::NAN, f32::NAN, now) }
+                }
+            };
+            let spinning = self.spinning.insert(made);
+            if spinning.painted != painted {
+                let picture = Frame::whole(gfx, (size, size), 1.0, |frame| {
+                    frame.place(Matrix3x2::translation(from.0, from.1));
+                    (spin.paint)(frame);
+                })?;
+                let mut offset = POINT::default();
+                let dc: ID2D1DeviceContext = spinning.surface.BeginDraw(None, &mut offset)?;
+                let put = picture.put(&dc, offset);
+                let ended = spinning.surface.EndDraw();
+                put?;
+                ended?;
+                spinning.painted = painted;
+            }
+            if spinning.at != at {
+                spinning.visual.SetOffsetX2(at.0 as f32)?;
+                spinning.visual.SetOffsetY2(at.1 as f32)?;
+                spinning.at = at;
+            }
+            if spinning.centre != centre {
+                spinning.turn.SetCenterX2(centre.0)?;
+                spinning.turn.SetCenterY2(centre.1)?;
+                spinning.centre = centre;
+            }
+            // Set turning anew only where it is not turning so already (each time, the compositor's turn began
+            // again from where it was set, a frame late).
+            let (was, rate, since) = spinning.turning;
+            let on_its_way = rate == spin.rate && apart_by(turned_to(was, rate, since, now), spin.angle) < 0.01;
+            if !on_its_way {
+                if spin.rate == 0.0 {
+                    spinning.turn.SetAngle2(spin.angle)?;
+                } else {
+                    let turning = gfx.dcomp.CreateAnimation()?;
+                    turning.AddCubic(0.0, spin.angle, spin.rate, 0.0, 0.0)?;
+                    spinning.turn.SetAngle(&turning)?;
+                }
+                spinning.turning = (spin.angle, spin.rate, now);
+            }
+        }
+        Ok(())
+    }
+
+    /// What it showed turning (see `spun`), shown no longer.
+    fn unspun(&mut self) {
+        if let Some(spinning) = self.spinning.take() {
+            let _ = unsafe { self.visual.RemoveVisual(&spinning.visual) };
+        }
+    }
+
     /// Lets go of the drawing memory while the window is hidden.
     pub fn release(&mut self, gfx: &Gfx) {
+        self.unspun();
         if self.surface.take().is_some() {
             unsafe {
                 let _ = self.visual.SetContent(None);
