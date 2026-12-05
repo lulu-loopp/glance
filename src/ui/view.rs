@@ -18,6 +18,7 @@ pub mod calendar;
 pub mod folders;
 pub mod naming;
 pub mod todo;
+pub mod weather;
 pub use todo::TodoHit;
 
 /// A column's width (DIPs), whatever the skin.
@@ -396,6 +397,8 @@ pub enum Hit {
     Pictured,
     /// The search box: search opened (see `ui::find`).
     Search,
+    /// The weather's line saying no place is known: the settings opened to choose a city (see `weather`).
+    Weather,
     /// The button by this PC's time of day, where it is shown: pressed, the notification area's hidden icons open beside
     /// it (see `ui::hidden_icons`). The taskbar's are on the main screen alone, and hard to reach on a taskbar hidden.
     Time,
@@ -1367,6 +1370,8 @@ enum Block {
     Todo { lane: todo::TodoLane, tall: f32 },
     /// The calendar's month and the day chosen (see `calendar`).
     Calendar(Box<calendar::CalendarLane>),
+    /// The weather (see `weather`).
+    Weather(Box<weather::WeatherLane>),
     /// What an event's card tells (see `calendar::card`).
     EventCard(calendar::EventCard),
     /// A day's card: its events, as the pointer rests on its cell.
@@ -1497,6 +1502,8 @@ pub enum Bench {
     Search { keys: String },
     /// The calendar alone, drawn by its size (see `calendar::paint_shaped`).
     Calendar(Box<calendar::Shaped>),
+    /// The weather today (see `weather::paint_bench`).
+    Weather(Box<weather::WeatherLane>),
     /// The to-dos not done, the one lit or due soonest first: each one's words, time, whether it is due by today, its
     /// place among the note's, its key (see `todo::key_of`) and how lit it is (an `f32`'s bits); and the one written in
     /// where it shows, where one is (see `todo::write_in`).
@@ -3508,6 +3515,7 @@ impl Block {
             Block::PcPage { tall, .. } => *tall,
             Block::Todo { lane, tall } => todo::height(lane, *tall),
             Block::Calendar(lane) => calendar::height(lane),
+            Block::Weather(lane) => weather::height(lane),
             Block::EventCard(card) => card.height(),
             Block::DayCard(card) => card.height(),
             Block::Ai(block) => block.height(),
@@ -3552,6 +3560,7 @@ impl Hash for Block {
             Block::Notes { notes, view, tall } => (notes, view, tall.to_bits()).hash(state),
             Block::Todo { lane, tall } => (lane, tall.to_bits()).hash(state),
             Block::Calendar(lane) => lane.hash(state),
+            Block::Weather(lane) => lane.hash(state),
             Block::EventCard(card) => card.hash(state),
             Block::DayCard(card) => card.hash(state),
             Block::Ai(block) => block.hash(state),
@@ -4893,6 +4902,7 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
         "notes" => notes_lane(full, lang),
         "todo" => todo::todo_lane(full, lang),
         "calendar" => calendar::calendar_lane(full, prefs, lang),
+        "weather" => weather::weather_lane(full, lang),
         "search" => vec![Block::Search { keys: crate::tray::search_keys() }],
         id if id.starts_with(STUCK_NOTE_LANE) => return stuck_note_lane(&id[STUCK_NOTE_LANE.len()..], lang),
         // What plays, in a widget merged with readings: drawn apart (see `Scene::music_apart`), its lane its head and
@@ -5504,6 +5514,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             Block::PcPage { .. } => "pc",
             Block::Todo { .. } => "todo",
             Block::Calendar(_) => "calendar",
+            Block::Weather(_) => "weather",
             Block::EventCard(_) => "event",
             Block::DayCard(_) => "day",
             Block::Ai(_) => "ai",
@@ -5559,6 +5570,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             (Block::EventCard(card), Pass::Content) => card.paint(frame, scene, (left, y, width)),
             (Block::DayCard(card), Pass::Content) => card.paint(frame, scene, (left, y, width)),
             (Block::Calendar(shown), Pass::Content) => calendar::paint(frame, scene, (left, y, width), shown, height + spare, hits),
+            (Block::Weather(shown), Pass::Content) => weather::paint(frame, scene, (left, y, width), shown, hits),
             (Block::Ai(ai::AiBlock::Shaped { dock, mounted, rich, .. }), Pass::Content) => ai::paint_shaped(frame, scene, ink, (dock, mounted, rich), (area.x, area.y, area.w, area.h), hits),
             (Block::Ai(block), Pass::Content) => ai::paint(frame, scene, ink, block, (left, y, width), &part, hits),
             (Block::Folders { rows, divided, over }, Pass::Content) => folders::paint(frame, scene, (left, y, width), area, rows, (*divided, *over), hits),
@@ -8286,6 +8298,7 @@ fn bench(scene: &Scene, id: &str) -> Option<Bench> {
         "search" => Bench::Search { keys: crate::tray::search_keys() },
         "todo" => todo::bench(lang),
         "calendar" => Bench::Calendar(Box::new(calendar::shaped(scene.prefs, lang))),
+        "weather" => weather::bench(lang),
         _ => return None,
     })
 }
@@ -8947,6 +8960,7 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
         }
         Bench::Todo(rows, edit) => todo::paint_bench(frame, scene, (x, y, w, h), rows, edit.as_ref(), hits),
         Bench::Calendar(shaped) => calendar::paint_shaped(frame, scene, (x, y, w, h), shaped, hits),
+        Bench::Weather(lane) => weather::paint_bench(frame, scene, (x, y, w, h), lane, hits),
         Bench::Search { keys } => {
             // The lane itself what is searched in, where its words fit across it; else its mark alone, a button.
             if h >= SEARCH_BOX * 0.75 && w >= SEARCH_BOX * 4.0 {
@@ -9309,6 +9323,59 @@ otepad.exe", "Notepad"),
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+    }
+
+    /// The weather's lane, all of it and small, and a widget's shapes of it (a strip across, the least), in each skin,
+    /// light and dark (`cargo test --features studio --lib -- --ignored weather_looks` writes
+    /// `target/looks/weather-<skin>-<light|dark>.png`).
+    #[test]
+    #[ignore = "writes pictures to look at"]
+    #[cfg(feature = "studio")]
+    fn weather_looks() {
+        let _device = crate::ui::gfx::held().unwrap();
+        use super::*;
+        let _pretending = crate::pretending();
+        crate::weather::pretend(crate::weather::Shown { forecast: Some(crate::weather::made_up(true)), why: None });
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let (width, height, px) = (1000u32, 640u32, 1.5f32);
+        let desktop = crate::ui::wallpaper::picture(r"C:\Windows\Web\Wallpaper\Windows\img19.jpg", (width as f32 * px) as u32, (height as f32 * px) as u32).expect("wallpaper");
+        let gfx = crate::ui::gfx::Gfx::new().expect("graphics");
+        let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
+            for dark in [false, true] {
+                let theme = Theme::new(skin, dark);
+                let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
+                let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(Some(4200.0), None, None))]));
+                let seen = Seen::of(history);
+                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: history[0].t as f64, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+                let one = |detail: Detail| vec![Lane { id: "weather".into(), blocks: lane(&scene, "weather", detail).unwrap(), ink: theme.ink("weather") }];
+                let (full, small) = (one(Detail::Full), one(Detail::Compact));
+                let full_layout = Layout::with_columns(vec![full[0].height(&theme)], 1, &theme);
+                let small_layout = Layout::with_columns(vec![small[0].height(&theme)], 1, &theme);
+                let across = one(Detail::Shape(Shape::Across));
+                let least = one(Detail::Shape(Shape::Least));
+                let across_layout = Layout::with_columns(vec![90.0], 1, &theme).fitted((300.0, 90.0));
+                let least_layout = Layout::with_columns(vec![110.0], 1, &theme).fitted((130.0, 110.0));
+                let pixels = gfx.draw_offscreen(((width as f32 * px) as u32, (height as f32 * px) as u32), px, |frame| {
+                    if let Ok(bitmap) = desktop.bitmap(&frame.dc, px) {
+                        unsafe { frame.dc.DrawBitmap(&bitmap, None, 1.0, windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
+                    }
+                    let behind = desktop.bitmap(&frame.dc, px).ok();
+                    let x2 = 30.0 + full_layout.width() + 30.0;
+                    for (lanes, layout, at) in [(&full, &full_layout, (30.0f32, 30.0f32)), (&small, &small_layout, (x2, 30.0)), (&across, &across_layout, (x2, 260.0)), (&least, &least_layout, (x2, 400.0))] {
+                        let backdrop = behind.as_ref().map(|bitmap| (bitmap, windows_numerics::Vector2 { X: at.0, Y: at.1 }, desktop.digest, px));
+                        let picture = crate::ui::render::Picture { scene: &scene, lanes, layout, small: None, size: (layout.width(), layout.height()), at: (0.0, 0.0), edge: None, backdrop, frost: 0.4, rough: false };
+                        let mut layers = crate::ui::render::PanelLayers::default();
+                        let _ = layers.draw(frame, &picture, windows_numerics::Matrix3x2::translation(at.0, at.1), px);
+                    }
+                }).expect("drawn");
+                let name = format!("weather-{}-{}.png", match skin { Skin::Glass => "glass", Skin::Fluent => "fluent", Skin::Paper => "paper" }, if dark { "dark" } else { "light" });
+                crate::studio::save_png(&out.join(name), (width as f32 * px) as u32, (height as f32 * px) as u32, &pixels).unwrap();
+            }
         }
     }
 

@@ -1689,6 +1689,8 @@ enum Named {
     Address,
     /// The address of a calendar to subscribe to (see `Subscribing`): on one line, kept as it is left.
     Subscription,
+    /// The city the weather is shown for (see `WeatherSearch`): on one line, searched for as Enter is pressed.
+    WeatherPlace,
 }
 
 /// The calendar being subscribed to (see `Row::Subscribe`): its address as last written, its reading under way, and
@@ -1699,6 +1701,18 @@ struct Subscribing {
     job: Option<std::thread::JoinHandle<Result<crate::settings::CalendarSubscription, crate::calendar::subscribe::Why>>>,
     said: Option<crate::calendar::subscribe::Why>,
 }
+
+/// The city the weather is shown for, being searched for (see `Row::WeatherPlace`): as last written, the search under
+/// way, and why the last found nothing.
+#[derive(Default)]
+struct WeatherSearch {
+    written: String,
+    job: Option<std::thread::JoinHandle<Result<crate::settings::WeatherPlace, crate::weather::SearchWhy>>>,
+    said: Option<crate::weather::SearchWhy>,
+}
+
+/// The most a city's name is written in (UTF-16 units).
+const WEATHER_PLACE_MOST: usize = 120;
 
 /// An account being connected for its calendars (see `Row::Connect`): of which provider, what cancels its sign-in, the
 /// sign-in page's address (to be opened again), the sign-in under way, and why the last came to nothing. The sign-in
@@ -1842,6 +1856,10 @@ enum Target {
     /// The box a calendar's address is written in, and the button that subscribes to it (see `Row::Subscribe`).
     SubscribeField,
     Subscribe,
+    /// The box the weather's city is written in, and the button setting it back to where Windows says this PC is (see
+    /// `Row::WeatherPlace`).
+    WeatherField,
+    WeatherAuto,
     /// Opens or closes the card of the account of that key (see `account_card`): its calendars in it.
     OpenAccount(String),
     /// An account's buttons (see `Row::Account`): signed in to again, disconnected.
@@ -1984,6 +2002,9 @@ enum Row {
     Calendar(String),
     /// The box a calendar's address is written in to subscribe to it, and its button.
     Subscribe,
+    /// In the weather's card: where it is shown for (Windows' location, or a city), the box a city is written in, and
+    /// the button setting it back to Windows' location.
+    WeatherPlace,
     /// An account connected for its calendars, by its key: whose, how it is, signed in to again, disconnected. It heads
     /// a card that opens (see `account_card`) on its calendars.
     Account(String),
@@ -2070,6 +2091,7 @@ impl Row {
             Row::Device(Known::Phone(id)) => Some((phone_card(id), true)),
             Row::Device(Known::Pc(fingerprint)) => Some((pc_card(fingerprint), true)),
             Row::Item(id, _) | Row::ModuleChoice(id, _) | Row::AiKey(id, _) => Some((id.clone(), false)),
+            Row::WeatherPlace => Some((WEATHER_CARD.into(), false)),
             Row::AddFolder | Row::Folder(_) => Some((STORAGE.into(), false)),
             Row::PhoneMay(id, _) | Row::Unpair(id) => Some((phone_card(id), false)),
             Row::PcMay(fingerprint, _) | Row::PcRemove(fingerprint) => Some((pc_card(fingerprint), false)),
@@ -2082,6 +2104,8 @@ impl Row {
 
 /// The storage component, as a module.
 const STORAGE: &str = "storage";
+/// The weather's module, as its card is known.
+const WEATHER_CARD: &str = "workbench:weather";
 /// The buttons at the end of a folder's row in its card (see `Row::Folder`): how large each is, and the room before the
 /// folder's name.
 const FOLDER_BUTTON: f32 = 30.0;
@@ -2554,6 +2578,7 @@ struct Ui {
     /// A board's sensor being named, in its row.
     renaming: Option<Renaming>,
     subscribing: Subscribing,
+    weather_search: WeatherSearch,
     connecting: Connecting,
     pointer: Option<(f32, f32)>,
     pressed: Option<Target>,
@@ -2876,6 +2901,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             needs_modifier: false,
             renaming: None,
             subscribing: Subscribing::default(),
+            weather_search: WeatherSearch::default(),
             connecting: Connecting::default(),
             pointer: None,
             pressed: None,
@@ -3720,6 +3746,30 @@ impl Ui {
         self.settings.calendar_subscriptions.iter().any(|subscription| subscription.key == key)
     }
 
+    /// The city written searched for on a thread of its own, to be the weather's as it is found (see `advance`).
+    fn search_weather(&mut self) {
+        if self.weather_search.job.is_some() {
+            return;
+        }
+        let written = self.weather_search.written.trim().to_string();
+        self.weather_search.said = None;
+        let zh = self.lang == Lang::Zh;
+        self.weather_search.job = Some(std::thread::spawn(move || crate::weather::search(&written, zh)));
+        self.next_frame = Instant::now();
+    }
+
+    /// What the weather's place row says under its name: how the search goes, why the last found nothing, else where the
+    /// weather is shown for.
+    fn weather_said(&self) -> String {
+        let lang = self.lang;
+        match (&self.weather_search.job, self.weather_search.said, &self.settings.weather_place) {
+            (Some(_), _, _) => pick(lang, "正在搜索", "Searching").to_string(),
+            (None, Some(why), _) => why.said(lang == Lang::Zh).to_string(),
+            (None, None, Some(_)) => pick(lang, "已选择城市；也可改回自动定位", "A city chosen; or set back to automatic").to_string(),
+            (None, None, None) => pick(lang, "自动定位（需开启 Windows 定位服务），或输入城市后按回车", "Automatic (Windows' location service), or write a city and press Enter").to_string(),
+        }
+    }
+
     /// The calendar whose address is written read on a thread of its own, to be subscribed to as it is (see
     /// `advance`), unless one is being read (nothing written: written in).
     fn subscribe(&mut self) {
@@ -3786,6 +3836,9 @@ impl Ui {
                     if self.opened(&id) > 0.0 && leads_to(&id).is_none() {
                         rows.extend(self.items_here(&id).into_iter().map(|name| Row::Item(id.clone(), name)));
                         rows.extend(self.fields_here(&entry.id).map(|field| Row::ModuleChoice(id.clone(), field)));
+                        if entry.id == "weather" {
+                            rows.push(Row::WeatherPlace);
+                        }
                     }
                 }
                 if self.settings.station.recent {
@@ -4299,6 +4352,8 @@ impl Ui {
                     let words = self.words_height(&row);
                     (0.0, if words > 0.0 { words.max(ROW) } else { ITEM_ROW })
                 }
+                // (In its module's card, as its items are.)
+                Row::WeatherPlace => (0.0, ROW),
                 // (In its module's card, as its items are.)
                 // (Its box on its name's line, its words across the row under them: see `paint_list`.)
                 Row::AiKey(id, field) => (0.0, self.words_height(&row) + KEY_TALLER + if self.offers_key_page(id, *field) { 2.0 * KEY_PAGE_GAP } else { 0.0 }),
@@ -5558,6 +5613,10 @@ impl Ui {
                 self.subscribing.written = written;
                 return;
             }
+            Named::WeatherPlace => {
+                self.weather_search.written = written;
+                return;
+            }
             Named::Sensor(_, name) => name,
         };
         let Some((group, sensor)) = sensor_of(&name) else { return };
@@ -5580,6 +5639,10 @@ impl Ui {
             VK_RETURN if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Subscription) => {
                 self.end_rename(true);
                 self.subscribe();
+            }
+            VK_RETURN if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) => {
+                self.end_rename(true);
+                self.search_weather();
             }
             VK_RETURN => self.end_rename(true),
             VK_ESCAPE if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Address) => self.close_adder(),
@@ -6452,6 +6515,7 @@ impl Ui {
             ),
             "apps" => (p("快捷启动", "Quick launch"), None),
             "calendar" => (p("日历", "Calendar"), None),
+            "weather" => (p("天气", "Weather"), Some(p("来自 Open-Meteo 的天气与未来 7 天预报", "Weather and the next 7 days from Open-Meteo"))),
             "search" => (p("搜索", "Search"), None),
             _ => (p("系统", "System"), None),
         }
@@ -6778,6 +6842,7 @@ impl Ui {
             ("apps", "names") => (p("始终显示名称", "Always show names"), Some(p("图标下方显示名称，不再显示角标", "Show names under icons instead of tags"))),
             ("todo", "remind") => (p("到时提醒", "Remind when due"), Some(p("通过 Windows 通知提醒设了日期的待办，Glance 运行时有效", "Windows notifications remind you of dated to-dos while Glance runs"))),
             ("time", "lunar") => (p("农历", "Lunar date"), Some(p("日期后显示农历日、节气与传统节日", "Shows the lunar day, solar term and festival after the date"))),
+            ("weather", "fahrenheit") => (p("华氏度", "Fahrenheit"), Some(p("温度以 °F 显示", "Temperatures in °F"))),
             ("calendar", "lunar") => (p("农历", "Lunar calendar"), Some(p("在日期下方显示农历日、节气与传统节日", "Shows the lunar day, solar term and festival under each date"))),
             ("calendar", "holidays") => (p("节假日安排", "Holidays in China"), Some(p("标出法定节假日与调休上班日", "Marks public holidays and make-up workdays in China"))),
             ("calendar", "todos") => (p("待办", "To-dos"), Some(p("有日期的待办显示在对应的日期上", "To-dos with a date show on that day"))),
@@ -7085,6 +7150,16 @@ impl Ui {
             }
             Target::SubscribeField => {}
             Target::Subscribe => self.subscribe(),
+            Target::WeatherField if self.weather_search.job.is_none() => {
+                let written = self.weather_search.written.clone();
+                self.begin_naming(Named::WeatherPlace, &written, WEATHER_PLACE_MOST);
+            }
+            Target::WeatherField => {}
+            Target::WeatherAuto => {
+                self.settings.weather_place = None;
+                self.weather_search = WeatherSearch::default();
+                self.save();
+            }
             Target::Connect(provider) => self.connect(provider),
             Target::SignInAgain(key) => {
                 if let Some(provider) = self.settings.calendar_accounts.iter().find(|account| account.key == key).map(|account| account.provider) {
@@ -7475,6 +7550,9 @@ impl Ui {
                     None => vec![],
                 },
                 Row::AiKey(..) => vec![],
+                Row::WeatherPlace if self.weather_search.job.is_some() || !self.expanded.contains(WEATHER_CARD) => vec![],
+                Row::WeatherPlace if self.settings.weather_place.is_some() => vec![Target::WeatherAuto, Target::WeatherField],
+                Row::WeatherPlace => vec![Target::WeatherField],
                 Row::AddFolder if self.may_add_folder() && self.expanded.contains(STORAGE) => vec![Target::AddFolder],
                 Row::Folder(path) if self.module_on(STORAGE) && self.expanded.contains(STORAGE) => {
                     let first = self.settings.storage_folders.first() == Some(&path);
@@ -7730,6 +7808,7 @@ impl Ui {
             (Row::Element(m, a), Target::Element(n, b)) => m == n && a == b,
             (Row::Calendar(a), Target::Calendar(b) | Target::CalendarRemove(b)) => a == b,
             (Row::Subscribe, Target::SubscribeField | Target::Subscribe) => true,
+            (Row::WeatherPlace, Target::WeatherField | Target::WeatherAuto) => true,
             (Row::Account(a), Target::SignInAgain(b) | Target::Disconnect(b) | Target::OpenAccount(b)) => a == b,
             (Row::AccountCalendar(_, a), Target::Calendar(b)) => a == b,
             (Row::Connect, Target::Connect(_) | Target::ConnectCancel | Target::ConnectReopen) => true,
@@ -8033,6 +8112,20 @@ impl Ui {
             }
         }
         if self.subscribing.job.is_some() {
+            self.next_frame = now + Duration::from_millis(300);
+        }
+        // The weather's city found: kept as its place, or why not said.
+        if self.weather_search.job.as_ref().is_some_and(|job| job.is_finished()) {
+            match self.weather_search.job.take().unwrap().join().unwrap_or(Err(crate::weather::SearchWhy::Unreached)) {
+                Ok(place) => {
+                    self.weather_search.written.clear();
+                    self.settings.weather_place = Some(place);
+                    self.save();
+                }
+                Err(why) => self.weather_search.said = Some(why),
+            }
+        }
+        if self.weather_search.job.is_some() {
             self.next_frame = now + Duration::from_millis(300);
         }
         // An account signed in to: connected (added to the settings, read from then on), or why not said.
@@ -9058,6 +9151,41 @@ impl Ui {
                     }
                     let words_left = left + ITEM_INSET + FOLDER_PICTURE;
                     field_label_in(frame, colors, &crate::folders::called(&path), Some(&path), label, hint, words_left, cy, right - 2.0 * FOLDER_BUTTON - 12.0 - words_left);
+                }
+                // Where the weather is shown for: its words, the box a city is written in (showing the city chosen), and
+                // the button setting it back to automatic.
+                Row::WeatherPlace => {
+                    let y = y + self.motion.get(&format!("row:{WEATHER_CARD}")).map_or(0.0, |t| t.value(now));
+                    fill(frame, palette.rule, left + 1.0, y, width - 2.0, 1.0, 0.0);
+                    let cy = y + row_height / 2.0;
+                    let searching = self.weather_search.job.is_some();
+                    let boxed = Rect { x: left + width - ROW_SIDE - CHEVRON_ROOM - KEY_FIELD, y: cy - 14.0, w: KEY_FIELD, h: 28.0 };
+                    let mut words_right = boxed.x - 12.0;
+                    if self.settings.weather_place.is_some() && !searching {
+                        words_right = self.button(frame, palette, pick(lang, "自动定位", "Automatic"), boxed.x - 8.0, cy, Target::WeatherAuto, Button::Plain, &hovered) - 12.0;
+                    }
+                    let said = self.weather_said();
+                    field_label_in(frame, (palette.text, palette.text2), pick(lang, "位置", "Location"), Some(&said), label, hint, left + ITEM_INSET, cy, words_right - left - ITEM_INSET);
+                    if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) {
+                        self.paint_rename(frame, palette, label, boxed.x + 8.0, cy, boxed.w - 8.0, now);
+                    } else {
+                        let target = Target::WeatherField;
+                        let lit = !searching && hovered.as_ref() == Some(&target);
+                        fill(frame, if lit { palette.hover } else { palette.control }, boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
+                        stroke_inside(frame, boxed, 6.0, palette.rule);
+                        let written = &self.weather_search.written;
+                        let (shown, color) = match (&self.settings.weather_place, written.is_empty()) {
+                            (_, false) => (written.clone(), if searching { palette.text3 } else { palette.text }),
+                            (Some(place), true) => (place.name.clone(), palette.text),
+                            (None, true) => (pick(lang, "输入城市", "Write a city").to_string(), palette.text3),
+                        };
+                        frame.clip(boxed.x + 8.0, boxed.y, boxed.w - 16.0, boxed.h);
+                        text_centred(frame, &shown, label, color, boxed.x + 8.0, cy, boxed.w - 16.0, Align::Start);
+                        frame.unclip();
+                        if !searching && usable {
+                            self.targets.push((boxed, target));
+                        }
+                    }
                 }
                 // One of an AI provider's keys: what it is and where it is taken from, its box (pressed, it is written
                 // there, unseen), and the removal of one given.

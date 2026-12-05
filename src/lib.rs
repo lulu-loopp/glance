@@ -154,6 +154,8 @@ mod notes;
 #[cfg(windows)]
 mod secret;
 mod todo;
+#[cfg(windows)]
+mod weather;
 mod remind;
 #[cfg(windows)]
 mod toast;
@@ -278,6 +280,7 @@ impl App {
             calendar::store::follow_settings(&held);
             calendar::subscribe::follow_settings(&held);
             calendar::account::follow_settings(&held);
+            weather::follow_settings(&held);
         }
         // The tray reads the shortcut's setting from here: told once it is in.
         tray::follow_settings();
@@ -741,6 +744,9 @@ pub fn run() {
     calendar::subscribe::follow_settings(&app().settings.lock().unwrap());
     calendar::subscribe::start(|| app().controller.calendar_changed());
     calendar::account::start(|| app().controller.calendar_changed());
+    // The weather, read on a thread of its own while its module is on (see `weather`).
+    weather::follow_settings(&app().settings.lock().unwrap());
+    weather::start(|| app().controller.calendar_changed());
     // The to-dos told of by Windows' notifications as they come due (see `remind`).
     remind::start();
     // The phone remote, if it is on: running from now, whatever stopped it.

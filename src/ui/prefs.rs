@@ -143,6 +143,7 @@ const AI_ITEMS: [Item; 2] = [item("models", true), item("sessions", true)];
 const STATION: [Item; 0] = [];
 /// The calendar's: the lunar day in each cell, China's holidays marked (休, 班), the to-dos due on a day among its
 /// events.
+const WEATHER: [Item; 1] = [item("fahrenheit", false)];
 const CALENDAR: [Item; 3] = [chinese_item("lunar"), chinese_item("holidays"), item("todos", true)];
 const SYSTEM: [Item; 4] = [item("uptime", true), item("processes", true), item("threads", true), item("handles", true)];
 const GAME: [Item; 9] = [
@@ -188,6 +189,7 @@ pub fn items(module: &str) -> &'static [Item] {
         "system" => &SYSTEM,
         "time" => &TIME,
         "calendar" => &CALENDAR,
+        "weather" => &WEATHER,
         "station" => &STATION,
         "lyrics" => &LYRICS,
         "wsl" => &WSL,
@@ -414,7 +416,7 @@ impl Default for ProcessPrefs {
 }
 
 /// The workbench's modules, in default order (each on until chosen otherwise).
-pub const WORKBENCH: [&str; 7] = ["search", "time", "station", "notes", "calendar", "todo", "apps"];
+pub const WORKBENCH: [&str; 8] = ["search", "time", "weather", "station", "notes", "calendar", "todo", "apps"];
 
 /// The AI component's modules, in default order: what all its sources spent today, then each source's lane (Claude
 /// Code's, Codex's: ChatGPT's, Qwen Code's), then each provider's whose account is read by the user's key.
@@ -776,7 +778,7 @@ mod tests {
         // The readings without what plays, the workbench its search, time, station, notes, calendar, to-dos and quick
         // launch, on, on their own.
         assert_eq!(on(&prefs.clone().holding(Monitor)), ["cpu", "memory"]);
-        assert_eq!(on(&prefs.clone().holding(Workbench)), ["search", "time", "station", "notes", "calendar", "todo", "apps"]);
+        assert_eq!(on(&prefs.clone().holding(Workbench)), ["search", "time", "weather", "station", "notes", "calendar", "todo", "apps"]);
         // Its items its own: the workbench's time switched, the readings' as it was.
         super::set_item_in(&mut prefs.workbench, "time", "lyrics", true);
         assert!(prefs.clone().holding(Workbench).shows("time", "lyrics"));
