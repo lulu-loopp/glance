@@ -115,7 +115,7 @@ internal class Pinned(private val fingerprint: String) : X509TrustManager {
 }
 
 /**
- * New photos (and screenshots, and videos, as chosen) sent to one paired PC by themselves, the app not opened, as
+ * New photos (and screenshots) and new videos, each as chosen, sent to one paired PC by themselves, the app not opened, as
  * LocalSend sends (see `docs/nearby.md`): what is taken is noticed by the system's content triggers ([PhotoWatch]),
  * kept in a queue of this app's, and sent when there is a network to send on ([PhotoSend]), as much of what waits as
  * the PC has room for in one sending. What the PC took leaves the queue, each file as it is taken; what its user
@@ -155,6 +155,9 @@ object AutoSend {
 
     /** The key of the PC sent to, if any is. */
     fun to(context: Context): String? = kept(context).getString("to", null)
+
+    /** Whether photos are sent (where it is on: as it was before videos were a choice of their own, they are). */
+    fun photos(context: Context) = kept(context).getBoolean("photos", true)
 
     fun screenshots(context: Context) = kept(context).getBoolean("screenshots", true)
 
@@ -201,15 +204,16 @@ object AutoSend {
     fun settings(context: Context) = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
 
     /**
-     * Sends to [pc] from now on (what was taken before is not sent): the PC asked where it receives, and told this
-     * phone's certificate. Blocks: not from the main thread. Throws what asking the PC throws, and [Off] where the PC
-     * does not receive.
+     * Sends [photos] and [videos] (one of them at least) to [pc] from now on (what was taken before is not sent): the
+     * PC asked where it receives, and told this phone's certificate. Blocks: not from the main thread. Throws what
+     * asking the PC throws, and [Off] where the PC does not receive.
      */
-    fun turnOn(context: Context, pc: Pc) {
+    fun turnOn(context: Context, pc: Pc, photos: Boolean, videos: Boolean) {
         if (!pc.said("/v1/nearby").optBoolean("on")) throw Off
         pc.said("/v1/nearby/trust", JSONObject().put("fingerprint", Own.fingerprint()).put("alias", Own.alias(context)))
         synchronized(lock) {
-            kept(context).edit().putString("to", pc.key).putLong("since", now()).putLong("looked_i", now()).putLong("looked_v", now()).putLong("videos_since", now()).remove("seen").remove("queue").remove("held").commit()
+            kept(context).edit().putString("to", pc.key).putBoolean("photos", photos).putBoolean("videos", videos).putLong("since", now()).putLong("looked_i", now()).putLong("looked_v", now())
+                .putLong("photos_since", now()).putLong("videos_since", now()).remove("seen").remove("queue").remove("held").commit()
             // (What was being sent to another PC is not.)
             sender?.stop()
             context.getSystemService(JobScheduler::class.java).cancel(SEND)
@@ -240,9 +244,19 @@ object AutoSend {
 
     fun setNotice(context: Context, on: Boolean) = kept(context).edit().putBoolean("notice", on).apply()
 
-    /** Videos sent too (those taken from now on), or not. */
-    fun setVideos(context: Context, on: Boolean) {
-        synchronized(lock) { kept(context).edit().putBoolean("videos", on).putLong("videos_since", now()).commit() }
+    /**
+     * Photos (`i`) or videos (`v`) sent too, those taken from now on, or not, the other kind sent as it was: where it is
+     * on, and the other kind is sent (turned off with nothing else sent, it is [turnOff]). Turned off, what of it waits
+     * is not sent.
+     */
+    fun setKind(context: Context, kind: Char, on: Boolean) {
+        val (sent, since) = if (kind == 'v') "videos" to "videos_since" else "photos" to "photos_since"
+        synchronized(lock) {
+            val edit = kept(context).edit().putBoolean(sent, on).putLong(since, now())
+            // (Turned off, what of it waits is not sent.)
+            if (!on) edit.putString("queue", JSONArray(queue(context).filter { it.kind != kind }.map { it.name }).toString())
+            edit.commit()
+        }
         if (to(context) != null) arm(context)
     }
 
@@ -257,13 +271,13 @@ object AutoSend {
         look(context)
     }
 
-    /** What is taken is noticed (again: as the phone starts, and after each time it was). */
+    /** What is taken of what is sent is noticed (again: as the phone starts, and after each time it was). */
     fun arm(context: Context) {
         val watch = JobInfo.Builder(WATCH, ComponentName(context, PhotoWatch::class.java))
-            .addTriggerContentUri(JobInfo.TriggerContentUri(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, JobInfo.TriggerContentUri.FLAG_NOTIFY_FOR_DESCENDANTS))
             // (A burst of photos is told as one: sent together.)
             .setTriggerContentUpdateDelay(1500)
             .setTriggerContentMaxDelay(8000)
+        if (photos(context)) watch.addTriggerContentUri(JobInfo.TriggerContentUri(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, JobInfo.TriggerContentUri.FLAG_NOTIFY_FOR_DESCENDANTS))
         if (videos(context)) watch.addTriggerContentUri(JobInfo.TriggerContentUri(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, JobInfo.TriggerContentUri.FLAG_NOTIFY_FOR_DESCENDANTS))
         context.getSystemService(JobScheduler::class.java).schedule(watch.build())
     }
@@ -290,17 +304,19 @@ object AutoSend {
      * What was added since it was last looked at (each kind by itself: from a while before its last look, see
      * [BEFORE]), queued where it is to be sent:
      * taken by the camera (in DCIM), or a screen's capture where those are sent. Then sent, unless a run is sending
-     * already (it takes it). Without access to the photos nothing is looked at, so nothing is passed over: it is,
-     * once access is given again.
+     * already (it takes it). A kind is looked at only while it is sent and may be read: without access to it, its last
+     * look stays as it was, so nothing is passed over: it is, once access is given again.
      */
     fun look(context: Context): Unit = synchronized(lock) {
-        if (to(context) == null || !readable(context, 'i')) return
-        val seen = seen(context)
-        val queue = queue(context).map { it.name }.toMutableList()
+        if (to(context) == null) return
         val start = now()
         val since = kept(context).getLong("since", start)
-        // (Videos only while they are sent and may be read: where they may not, their last look stays as it was.)
-        val kinds = listOf('i' to since) + if (videos(context) && readable(context, 'v')) listOf('v' to maxOf(since, kept(context).getLong("videos_since", start))) else listOf()
+        val kinds = listOf('i' to "photos_since", 'v' to "videos_since")
+            .filter { (kind, _) -> (if (kind == 'v') videos(context) else photos(context)) && readable(context, kind) }
+            .map { (kind, sent) -> kind to maxOf(since, kept(context).getLong(sent, since)) }
+        if (kinds.isEmpty()) return
+        val seen = seen(context)
+        val queue = queue(context).map { it.name }.toMutableList()
         val screenshots = screenshots(context)
         val edit = kept(context).edit()
         // Whether a photo the camera took was found long after it was added, and whether one was found in time.

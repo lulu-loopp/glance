@@ -133,17 +133,17 @@
     <string name="newer_failed">The download didn\'t finish. Tap to try again</string>
     <string name="keys_level">Backlight</string>
     <string name="auto_send">Send new photos to this PC automatically</string>
+    <string name="auto_send_videos">Send new videos to this PC automatically</string>
     <string name="auto_send_what">Sent within seconds of being taken, without opening this app. Only on the same network as the PC.</string>
     <string name="auto_send_elsewhere">Currently sent to %1$s. Turning this on sends to this PC instead.</string>
     <string name="auto_screenshots">Include screenshots</string>
-    <string name="auto_videos">Include videos</string>
     <string name="auto_notice">Show a notice after sending</string>
     <string name="auto_sent">Sent to %1$s</string>
     <plurals name="auto_sent_many">
         <item quantity="one">Sent %2$d item to %1$s</item>
         <item quantity="other">Sent %2$d items to %1$s</item>
     </plurals>
-    <string name="auto_channel">Photos sent to a PC</string>
+    <string name="auto_channel">Photos and videos sent to a PC</string>
     <string name="auto_failed">Couldn\'t turn on automatic sending</string>
     <string name="auto_pc_off">Nearby sharing is off on this PC. On the PC, first turn on Glance Settings › Nearby sharing › Receive files from nearby devices.</string>
     <string name="auto_unreachable">Couldn\'t reach this PC. Make sure the phone and the PC are on the same network and the PC is on.</string>
@@ -153,8 +153,10 @@
     <string name="auto_denied">Without access to photos, nothing can be sent. You can allow access for Glance in system settings.</string>
     <string name="auto_no_access">Paused: Glance can no longer access all photos. Allow access to all photos in system settings to continue.</string>
     <string name="auto_videos_denied">Without access to videos, they can\'t be sent. You can allow access for Glance in system settings.</string>
+    <string name="auto_videos_partial">Glance can only access some of your videos, so it can\'t detect new ones. Allow access to all videos in system settings, then turn this on again.</string>
+    <string name="auto_videos_no_access">Paused: Glance can no longer access all videos. Allow access to all videos in system settings to continue.</string>
     <string name="auto_held">Running in the background</string>
-    <string name="auto_held_what">The system limits Glance in the background, so new photos are sent only after you open the app.</string>
+    <string name="auto_held_what">The system limits Glance in the background, so new photos and videos are sent only after you open the app.</string>
     <string name="auto_held_allow">Allow</string>
     <string name="auto_held_late">The last photos were sent only after the app was opened, because the system still limits Glance in the background. Allow it to run in the background in the app\'s system settings (on some phones, under battery usage).</string>
     <string name="auto_held_settings">Settings</string>

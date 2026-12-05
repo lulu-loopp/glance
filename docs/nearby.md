@@ -213,14 +213,16 @@ LocalSend app does that for now).
 ## Android
 
 In the app's settings, under the name of the PC looked at (the mockup's "Glance 安卓应用 › 这台电脑"):
-"新照片自动发到该电脑" (off), with "拍照后几秒内发出，无需打开本应用。只在与电脑处于同一网络时发送。", and, while it
-is on, 包括截图 (on), 包括视频 (off), 发送后显示提示 (on). One PC at a time is sent to: turned on for another, it moves
-there (the PC sent to now is named under the switch). Unpairing that PC turns it off. (`AutoSend.kt`, `AutoSendCard.kt`.)
+"新照片自动发到该电脑" (off), with "拍照后几秒内发出，无需打开本应用。只在与电脑处于同一网络时发送。", 包括截图 (on)
+under it while it is on, then "新视频自动发到该电脑" (off), a switch of its own (owner, 2026-12-04: videos may be large and
+are not always wanted), and, while either is on, 发送后显示提示 (on). One PC at a time is sent to: turned on for another,
+it moves there with only what was turned on (the PC sent to now is named under the photos' switch). Turned off, what of
+that kind waits is not sent. Both off, or that PC unpaired, it is off. (`AutoSend.kt`, `AutoSendCard.kt`.)
 
 - **Turning it on.**
-  - The photos are asked for (and the videos, where they are sent, and the notice): `READ_MEDIA_IMAGES` (Android 13
+  - What is turned on is asked for (and the notice): `READ_MEDIA_IMAGES` or `READ_MEDIA_VIDEO` (Android 13
     on), `READ_EXTERNAL_STORAGE` before. Android 14's partial access is told apart (`READ_MEDIA_VISUAL_USER_SELECTED`
-    granted alone): new photos would not be seen, so it is explained and not turned on. Refused: said so.
+    granted alone): new ones would not be seen, so it is explained and not turned on. Refused: said so.
   - The PC is asked, signed, `GET /v1/nearby`. Off there: "该电脑尚未开启附近传输…" and it stays off. Not reached,
     or no longer paired: said so.
   - The phone's certificate is told it, `POST /v1/nearby/trust {fingerprint, alias}`: the PC trusts it while the
