@@ -216,6 +216,13 @@ pub mod frames {
         asked.sent.retain(|&sent| sent != window.0 as isize);
     }
 
+    /// What is shown can be seen again (see `unseen`): frames sent again, at once.
+    pub fn seen_again() {
+        // (Under its lock: between the sender finding it unseen and its waiting, this cannot come and go unheard.)
+        let _asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        WOKEN.notify_one();
+    }
+
     /// `window` took the frame sent it (called as it handles WM_TIMER): it may be sent the next.
     pub fn took(window: HWND) {
         let mut asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -227,7 +234,8 @@ pub mod frames {
         loop {
             {
                 let mut asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                while asked.windows.is_empty() {
+                // (None sent while nothing shown can be seen: see `seen_again`.)
+                while asked.windows.is_empty() || crate::unseen::unseen() {
                     asked = WOKEN.wait(asked).unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
             }

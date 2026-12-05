@@ -181,6 +181,8 @@ const PUSHED: u32 = WM_APP + 14;
 const HEARING_CHANGED: u32 = WM_APP + 15;
 /// Something this thread looks at changed elsewhere (it takes it up as it wakes: see `Controller::wake`).
 const WAKE: u32 = WM_APP + 16;
+/// What Glance shows came to be seen by no one, or seen again (see `unseen`).
+const SEEN_CHANGED: u32 = WM_APP + 32;
 
 /// The panel thread's own hotkey: Escape, while the panel is open.
 const ESCAPE_HOTKEY: i32 = 1;
@@ -707,6 +709,8 @@ impl Controller {
             )
         }
         .expect("message window");
+        // Told here as nothing shown can be seen, and as it can again (see `unseen`).
+        crate::unseen::listen(sink);
         // The mouse heard here only while there is no sensors' process to watch the edges (see `push`).
         let mut own_input = !crate::source::linked() && hear_mouse(sink);
         // In the process's multithreaded apartment (see lib.rs).
@@ -736,6 +740,10 @@ impl Controller {
         // The notice at the edge for nearby transfer (see `ui::peek`).
         let mut peek = crate::ui::peek::Peek::default();
         let draw_overlay = |overlay: &mut Option<Overlay>, panels: &[Panel]| {
+            // (Seen by no one: drawn as it is seen again, see `SEEN_CHANGED`.)
+            if crate::unseen::unseen() {
+                return;
+            }
             let playing = self.playing();
             let wanted = self.overlay_wanted();
             if overlay.is_none() && wanted {
@@ -910,13 +918,18 @@ impl Controller {
                     }
                 }
                 let mut wait: Option<Duration> = None;
+                // Nothing shown seen by anyone (the session locked, the displays off): no panel nor widget drawn, till
+                // they are seen again (see `SEEN_CHANGED`).
+                let unseen = crate::unseen::unseen();
                 for (at, panel) in panels.iter_mut().enumerate() {
                     // A capture of the desktop behind the panel come back, up or
                     // not (see `collect_behind`).
-                    panel.collect_behind(now);
+                    if !unseen {
+                        panel.collect_behind(now);
+                    }
                     panel.menu_up = menu.is_some() && menu_of == Some(MenuOn::Panel(at));
                     panel.pcs_up = menu.as_ref().filter(|(_, of)| matches!(of, MenuFor::Pcs(_)) && menu_of == Some(MenuOn::Panel(at))).map(|(open, _)| open.sheet_on_screen());
-                    if panel.is_shown() {
+                    if panel.is_shown() && !unseen {
                         panel.tick(now);
                         if panel.is_shown() {
                             // The pointer is followed at least this often.
@@ -933,7 +946,7 @@ impl Controller {
                     let seen = self.seen.lock().unwrap().clone();
                     let samples = self.history.samples();
                     let samples = &samples[..];
-                    if !samples.is_empty() {
+                    if !samples.is_empty() && !unseen {
                         let look = crate::widget::Look { prefs: &panels[0].prefs, skin: panels[0].skin, lang: panels[0].lang, live: panels[0].live };
                         if let Some(due) = widgets.tick(now, &look, &kept, samples, &seen, self) {
                             wait = Some(wait.map_or(due, |wait: Duration| wait.min(due)));
@@ -2010,6 +2023,24 @@ impl Controller {
                     let (edge, cursor) = pushed_from(msg.wParam, msg.lParam);
                     if let Some(contact) = monitor_at(cursor) {
                         open_pushed((cursor, contact, edge), &mut panels, &mut last_place);
+                    }
+                }
+                // Seen again (the session unlocked, the displays on): all drawn at once, as they are now, what is behind
+                // the widgets taken again (windows may have changed there meanwhile, unwatched). Seen by no one: the loop
+                // goes round, drawing nothing.
+                SEEN_CHANGED => {
+                    if crate::unseen::unseen() {
+                        for panel in panels.iter_mut() {
+                            panel.rest_unseen();
+                        }
+                        widgets.rest_unseen();
+                    } else {
+                        for panel in panels.iter_mut() {
+                            panel.next_frame = now;
+                        }
+                        crate::widget::behind_may_have_changed();
+                        widgets.draw_soon();
+                        draw_overlay(&mut overlay, &panels);
                     }
                 }
                 // Their process gone, or come: the edges are watched here while there is none.
@@ -4019,6 +4050,17 @@ impl<'a> Panel<'a> {
         self.tried_behind = now;
         let area = placement.painted;
         self.take_behind(area, false);
+    }
+
+    /// Seen by no one (see `unseen`): what is behind it no longer put together nor taken, till it is seen again; then
+    /// taken again, what is behind having changed meanwhile, unwatched.
+    fn rest_unseen(&mut self) {
+        if let Some(scene) = &mut self.backdrop {
+            scene.rest();
+        }
+        self.capturing = None;
+        self.look_again = None;
+        self.recapture |= self.behind.is_some();
     }
 
     /// Takes the desktop behind the glass again where the panel now is
@@ -6620,6 +6662,16 @@ pub(crate) fn scene_for<'s>(controller: &'s Controller, info: &'s StaticInfo, pr
 
 /// The sink's procedure: the input loop takes its messages before they are dispatched.
 unsafe extern "system" fn sink_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // The session locked or unlocked, the displays turned off or on (see `unseen`): the loop told, if what can be seen
+    // changed.
+    if let Some(changed) = crate::unseen::heard(message, wparam, lparam) {
+        if changed {
+            let _ = unsafe { PostMessageW(Some(hwnd), SEEN_CHANGED, WPARAM(0), LPARAM(0)) };
+        }
+        if message == windows::Win32::UI::WindowsAndMessaging::WM_POWERBROADCAST {
+            return LRESULT(1);
+        }
+    }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 

@@ -139,6 +139,8 @@ mod own_signature;
 #[cfg(windows)]
 mod update;
 #[cfg(windows)]
+mod unseen;
+#[cfg(windows)]
 mod reports;
 #[cfg(windows)]
 mod station;

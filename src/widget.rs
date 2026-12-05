@@ -319,6 +319,11 @@ fn behind_changed() {
     }
 }
 
+/// What is behind the widgets may have changed unseen (see `unseen`): taken again as they are next drawn.
+pub fn behind_may_have_changed() {
+    behind_changed();
+}
+
 /// One of Glance's own windows (the panel) came or went at `rect`: the
 /// system does not say so (see `WindowWatch`), and a widget that took the
 /// desktop with it there shows it still.
@@ -394,8 +399,13 @@ impl WindowWatch {
         let (ends, ended) = std::sync::mpsc::channel::<()>();
         std::thread::Builder::new().name("glance: windows watched".into()).spawn(move || {
             let mut seen = WindowsSeen::look();
-            let every = || if WATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) { LIVE_INTERVAL } else { WINDOWS_LOOKED_AT };
+            // (Seen by no one, not looked at, but as often as without live refraction to see it is seen again: as it is,
+            // what is behind the widgets is taken again, see `behind_may_have_changed`.)
+            let every = || if WATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) && !crate::unseen::unseen() { LIVE_INTERVAL } else { WINDOWS_LOOKED_AT };
             while ended.recv_timeout(every()) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if crate::unseen::unseen() {
+                    continue;
+                }
                 let now = WindowsSeen::look();
                 if now.meeting != seen.meeting {
                     behind_changed();
@@ -3154,6 +3164,19 @@ impl Widgets {
     }
 
     /// Each drawn at its next turn, not after its rest (what it shows has changed).
+    /// Seen by no one (see `unseen`): what is behind each no longer put together nor taken, till they are seen again;
+    /// then taken again, what is behind having changed meanwhile, unwatched.
+    pub fn rest_unseen(&mut self) {
+        for widget in &mut self.list {
+            if let Some(scene) = &mut widget.backdrop {
+                scene.rest();
+            }
+            widget.pending = None;
+            widget.look_again = None;
+            widget.retake |= widget.behind.is_some();
+        }
+    }
+
     pub fn draw_soon(&mut self) {
         let now = Instant::now();
         for widget in &mut self.list {

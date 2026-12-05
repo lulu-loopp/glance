@@ -740,6 +740,11 @@ fn up(asked: Asked) -> Option<Option<Asked>> {
             }
             with_ui(Ui::menu_left);
         }
+        // Seen by no one (see `unseen`): not drawn, till it is seen again or a message comes.
+        if crate::unseen::unseen() {
+            crate::unseen::wait_till_seen();
+            continue;
+        }
         // Gone (closed).
         let Some(due) = tick(Instant::now()) else { return Some(again) };
         if !due.is_zero() {
