@@ -826,7 +826,7 @@ fn film_ai(gfx: &Gfx, script: &Script, shot: &Shot, ai: &AiShot, info: &StaticIn
         // In the middle of the desktop, toned by what is behind it there.
         let at = (((sw - w) / 2.0).round(), ((sh - h) / 2.0).round());
         let behind = RECT { left: (at.0 * px) as i32, top: (at.1 * px) as i32, right: ((at.0 + w) * px) as i32, bottom: ((at.1 + h) * px) as i32 };
-        let tone = desktop.luminance(behind, px);
+        let tone = desktop.luminance(behind, px).expect("a picture in memory, weighed");
         let dark = match shot.theme.as_str() {
             "light" => false,
             "dark" => true,
@@ -1049,7 +1049,7 @@ fn film(gfx: &Gfx, script: &Script, shot: &Shot, info: &StaticInfo, desktop: &cr
         right: ((rest.0 + pw) * px) as i32,
         bottom: ((rest.1 + ph) * px) as i32,
     };
-    let tone = desktop.luminance(behind, px);
+    let tone = desktop.luminance(behind, px).expect("a picture in memory, weighed");
     let dark = match shot.theme.as_str() {
         "light" => false,
         "dark" => true,
@@ -1211,7 +1211,7 @@ fn film(gfx: &Gfx, script: &Script, shot: &Shot, info: &StaticInfo, desktop: &cr
                     let hole = RECT { left: whole(INSET), top: whole(INSET), right: whole(INSET + w), bottom: whole(INSET + h) };
                     let ring = RECT { left: 0, top: 0, right: whole(INSET + w + MARGIN + 16.0), bottom: whole(INSET + h + MARGIN + 16.0) };
                     let presence = 1.0 - shot.overlay_clear.clamp(0.0, 1.0);
-                    let glass = overlay::Glass { presence, ..overlay::glass(&mut desktop.luminances(ring, hole, 1), None, None).0 };
+                    let glass = overlay::Glass { presence, ..overlay::glass(&mut desktop.luminances(ring, hole, 1).expect("a picture in memory, weighed"), None, None).0 };
                     let at = Matrix3x2::translation(INSET, INSET);
                     frame.place(at);
                     frame.crisp_text();
@@ -1741,7 +1741,7 @@ pub fn surface_memory(way: &str) -> Result<(), String> {
                 scene.arrange(area, window);
                 let arranged = arranging.elapsed();
                 let began = Instant::now();
-                scene.want();
+                scene.want(true);
                 while began.elapsed() < Duration::from_millis(600) && scene.ready().is_none() {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -1772,7 +1772,7 @@ pub fn surface_memory(way: &str) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(150));
                 continue;
             }
-            scene.want();
+            scene.want(true);
             while began.elapsed() < Duration::from_millis(600) {
                 if let Some(capture) = scene.ready() {
                     taken += 1;

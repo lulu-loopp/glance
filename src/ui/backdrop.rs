@@ -22,8 +22,10 @@ pub struct Capture {
     pixels: Option<Vec<u8>>,
     /// How light it is, a value (0–255) for each `LUMA_STEP` square of
     /// pixels: what is read of it once its pixels are let go of (or when it
-    /// had none in memory: see `from_texture`).
-    luma: Vec<u8>,
+    /// had none in memory: see `from_texture`). None where it was not
+    /// weighed (a frame behind taken for what it shows alone, see
+    /// `scene::Scene::want`).
+    luma: Option<Vec<u8>>,
     /// Tells one capture's content from another's.
     pub digest: u64,
     /// Where it is on the graphics card, when it was never in memory: a
@@ -119,6 +121,13 @@ fn bitmap_properties(px: f32) -> D2D1_BITMAP_PROPERTIES1 {
     }
 }
 
+/// What how light a capture is is read from (see `Capture::read`).
+#[derive(Clone, Copy)]
+enum Read<'a> {
+    Pixels(&'a [u8]),
+    Squares(&'a [u8]),
+}
+
 impl Capture {
     /// Copies the screen inside `rect`; `None` while it cannot be read (the
     /// lock screen or a UAC prompt has the display), or for an empty `rect`.
@@ -178,13 +187,13 @@ impl Capture {
             luma.extend(line.chunks_exact(4).step_by(LUMA_STEP as usize).map(pixel_luma));
         }
         let digest = digest(&pixels);
-        Capture { rect, pixels: Some(pixels), luma, digest, texture: None }
+        Capture { rect, pixels: Some(pixels), luma: Some(luma), digest, texture: None }
     }
 
     /// A picture on the graphics card (`texture`, of the device Glance draws with), standing for the screen inside
-    /// `rect`: how light it is (`luma`, a value for each `LUMA_STEP` square, as `from_pixels` makes it), and what tells
-    /// it from another (`frame`, a count of the frames it is one of).
-    pub fn from_texture(rect: RECT, texture: Texture, luma: Vec<u8>, frame: u64) -> Self {
+    /// `rect`: how light it is (`luma`, a value for each `LUMA_STEP` square, as `from_pixels` makes it; none, not
+    /// weighed), and what tells it from another (`frame`, a count of the frames it is one of).
+    pub fn from_texture(rect: RECT, texture: Texture, luma: Option<Vec<u8>>, frame: u64) -> Self {
         Capture { rect, pixels: None, luma, digest: frame, texture: Some(std::sync::Arc::new(texture)) }
     }
 
@@ -219,22 +228,35 @@ impl Capture {
         self.pixels = None;
     }
 
-    /// The relative luminance (0–1) at (`x`, `y`) from its corner: of the
-    /// pixel while it has its pixels, else of the square it is in.
-    fn luminance_at(&self, x: i32, y: i32) -> f64 {
-        match &self.pixels {
-            Some(pixels) => pixel_luminance(pixels, ((y * self.width() + x) * 4) as usize),
-            None => self.luma[((y / LUMA_STEP) * squares(self.width()) + x / LUMA_STEP) as usize] as f64 / 255.0,
+    /// Whether how light it is can be read (see `luma`).
+    pub fn weighed(&self) -> bool {
+        self.read().is_some()
+    }
+
+    /// What how light it is is read from: its pixels while it has them, else its squares' values; none, not weighed.
+    fn read(&self) -> Option<Read<'_>> {
+        match (&self.pixels, &self.luma) {
+            (Some(pixels), _) => Some(Read::Pixels(pixels)),
+            (None, Some(luma)) => Some(Read::Squares(luma)),
+            (None, None) => None,
+        }
+    }
+
+    /// The relative luminance (0–1) at (`x`, `y`) from its corner, as `read`: of the pixel, or of the square it is in.
+    fn luminance_at(&self, read: Read, x: i32, y: i32) -> f64 {
+        match read {
+            Read::Pixels(pixels) => pixel_luminance(pixels, ((y * self.width() + x) * 4) as usize),
+            Read::Squares(luma) => luma[((y / LUMA_STEP) * squares(self.width()) + x / LUMA_STEP) as usize] as f64 / 255.0,
         }
     }
 
     /// The mean relative luminance (0–1) of the pixels in `columns` × `rows` from its corner, as `luminance_at` has
     /// each: the channels (or the squares' values) summed as whole numbers, and weighted once.
-    fn mean_luminance(&self, columns: std::ops::Range<i32>, rows: std::ops::Range<i32>) -> f64 {
+    fn mean_luminance(&self, read: Read, columns: std::ops::Range<i32>, rows: std::ops::Range<i32>) -> f64 {
         let count = (columns.len() * rows.len()) as f64;
         let width = self.width();
-        match &self.pixels {
-            Some(pixels) => {
+        match read {
+            Read::Pixels(pixels) => {
                 let (mut red, mut green, mut blue) = (0u32, 0u32, 0u32);
                 for y in rows {
                     let line = &pixels[((y * width + columns.start) * 4) as usize..((y * width + columns.end) * 4) as usize];
@@ -246,11 +268,11 @@ impl Capture {
                 }
                 channels_luminance(red as f64, green as f64, blue as f64) / count
             }
-            None => {
+            Read::Squares(luma) => {
                 let across = squares(width);
                 let mut total = 0u32;
                 for y in rows {
-                    let line = &self.luma[((y / LUMA_STEP) * across) as usize..];
+                    let line = &luma[((y / LUMA_STEP) * across) as usize..];
                     total += columns.clone().map(|x| line[(x / LUMA_STEP) as usize] as u32).sum::<u32>();
                 }
                 total as f64 / 255.0 / count
@@ -294,21 +316,23 @@ impl Capture {
     /// The relative luminance, as WCAG measures it (its channels made
     /// linear first), at (`x`, `y`) from its corner, while it has its
     /// pixels; else its luminance as kept.
-    fn wcag_at(&self, x: i32, y: i32) -> f32 {
+    fn wcag_at(&self, read: Read, x: i32, y: i32) -> f32 {
         let channel = |v: u8| v as f32 / 255.0;
-        match &self.pixels {
-            Some(pixels) => {
+        match read {
+            Read::Pixels(pixels) => {
                 let i = ((y * self.width() + x) * 4) as usize;
                 crate::ui::overlay::luminance(channel(pixels[i + 2]), channel(pixels[i + 1]), channel(pixels[i]))
             }
-            None => self.luminance_at(x, y) as f32,
+            Read::Squares(_) => self.luminance_at(read, x, y) as f32,
         }
     }
 
     /// The relative luminance (0–1, as WCAG measures it) of every `step`th
     /// pixel each way inside `area` but outside `hole` (both in the
-    /// capture's coordinates: physical screen ones for the screen's).
-    pub fn luminances(&self, area: RECT, hole: RECT, step: i32) -> Vec<f32> {
+    /// capture's coordinates: physical screen ones for the screen's). None,
+    /// not weighed.
+    pub fn luminances(&self, area: RECT, hole: RECT, step: i32) -> Option<Vec<f32>> {
+        let read = self.read()?;
         let r = self.rect;
         let (left, right) = (area.left.max(r.left), area.right.min(r.right));
         let (top, bottom) = (area.top.max(r.top), area.bottom.min(r.bottom));
@@ -318,16 +342,18 @@ impl Capture {
                 if x >= hole.left && x < hole.right && y >= hole.top && y < hole.bottom {
                     continue;
                 }
-                luminances.push(self.wcag_at(x - r.left, y - r.top));
+                luminances.push(self.wcag_at(read, x - r.left, y - r.top));
             }
         }
-        luminances
+        Some(luminances)
     }
 
     /// The mean and standard deviation (0–1) of the luminance behind `area`
     /// (physical screen coordinates), sampled once per DIP: fine enough to
-    /// see text strokes, and independent of the display's scale.
-    pub fn luminance(&self, area: RECT, px: f32) -> (f32, f32) {
+    /// see text strokes, and independent of the display's scale. None, not
+    /// weighed.
+    pub fn luminance(&self, area: RECT, px: f32) -> Option<(f32, f32)> {
+        let read = self.read()?;
         let clip = |v: i32, low: i32, high: i32| v.clamp(low, high);
         let left = clip(area.left, self.rect.left, self.rect.right) - self.rect.left;
         let right = clip(area.right, self.rect.left, self.rect.right) - self.rect.left;
@@ -335,7 +361,7 @@ impl Capture {
         let bottom = clip(area.bottom, self.rect.top, self.rect.bottom) - self.rect.top;
         let (columns, rows) = (((right - left) as f32 / px) as i32, ((bottom - top) as f32 / px) as i32);
         if columns <= 0 || rows <= 0 {
-            return (0.5, 0.0);
+            return Some((0.5, 0.0));
         }
         // The pixels each DIP covers across (at least one), the same in every row.
         let spans: Vec<(i32, i32)> = (0..columns)
@@ -350,14 +376,14 @@ impl Capture {
             let y1 = y1.max(y0 + 1);
             for &(x0, x1) in &spans {
                 // The average of the pixels in this DIP.
-                let value = self.mean_luminance(x0..x1, y0..y1);
+                let value = self.mean_luminance(read, x0..x1, y0..y1);
                 sum += value;
                 squares += value * value;
             }
         }
         let count = (columns * rows) as f64;
         let mean = sum / count;
-        (mean as f32, (squares / count - mean * mean).max(0.0).sqrt() as f32)
+        Some((mean as f32, (squares / count - mean * mean).max(0.0).sqrt() as f32))
     }
 }
 
@@ -391,7 +417,7 @@ mod tests {
                 let (mut cell, mut count) = (0.0f64, 0);
                 for y in y0..y1.max(y0 + 1) {
                     for x in x0..x1.max(x0 + 1) {
-                        cell += capture.luminance_at(x, y);
+                        cell += capture.luminance_at(capture.read().unwrap(), x, y);
                         count += 1;
                     }
                 }
@@ -418,7 +444,7 @@ mod tests {
             }
             for area in areas {
                 for px in [1.0, 1.25, 1.5, 2.0, 2.5] {
-                    let (mean, spread) = capture.luminance(area, px);
+                    let (mean, spread) = capture.luminance(area, px).unwrap();
                     let (expected_mean, expected_spread) = luminance_pixel_by_pixel(&capture, area, px);
                     assert!((mean - expected_mean).abs() < 1e-5 && (spread - expected_spread).abs() < 1e-5, "{area:?} at {px} (pixels kept: {kept}): {mean}, {spread}; pixel by pixel {expected_mean}, {expected_spread}");
                 }
@@ -432,12 +458,13 @@ mod tests {
         let (width, height) = (37, 21);
         let pixels = varied(width, height);
         let capture = Capture::from_pixels(RECT { left: 0, top: 0, right: width, bottom: height }, pixels.clone());
-        assert_eq!(capture.luma.len(), (squares(width) * squares(height)) as usize);
+        let luma = capture.luma.as_ref().unwrap();
+        assert_eq!(luma.len(), (squares(width) * squares(height)) as usize);
         for row in 0..squares(height) {
             for column in 0..squares(width) {
                 let i = (((row * LUMA_STEP) * width + column * LUMA_STEP) * 4) as usize;
                 let exact = 0.2126 * pixels[i + 2] as f64 + 0.7152 * pixels[i + 1] as f64 + 0.0722 * pixels[i] as f64;
-                assert_eq!(capture.luma[(row * squares(width) + column) as usize], exact.round() as u8, "({column}, {row})");
+                assert_eq!(luma[(row * squares(width) + column) as usize], exact.round() as u8, "({column}, {row})");
             }
         }
     }

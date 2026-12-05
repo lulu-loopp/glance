@@ -1772,12 +1772,13 @@ impl Beside {
             let Some(scene) = scene.as_mut() else { return };
             let arranged = scene.arrange(page, self.hwnd);
             if arranged || taken.is_none() || asked.is_none_or(|at| at.elapsed() >= LOOK_AGAIN) {
-                scene.want();
+                scene.want(true);
                 *asked = Some(std::time::Instant::now());
             }
             if let Some(capture) = scene.ready() {
-                let (mean, spread) = capture.luminance(page, self.scale);
-                self.frost = super::skins::frost(mean, spread, self.theme.dark);
+                if let Some((mean, spread)) = capture.luminance(page, self.scale) {
+                    self.frost = super::skins::frost(mean, spread, self.theme.dark);
+                }
                 *taken = Some((capture, None));
             }
         });

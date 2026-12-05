@@ -2999,8 +2999,7 @@ struct Behind {
 }
 
 impl Behind {
-    fn new(capture: Capture, placement: &Placement, now: Instant) -> Self {
-        let tone = capture.luminance(placement.panel, placement.px);
+    fn new(capture: Capture, tone: (f32, f32), now: Instant) -> Self {
         Behind { digest: capture.digest, tone, capture, bitmap: None, taken: now }
     }
 
@@ -3635,7 +3634,10 @@ impl<'a> Panel<'a> {
                     (None, Edge::Top) => RECT { left: monitor.left, right: monitor.right, ..painted },
                 };
                 let taken = Instant::now();
-                self.behind = Capture::take(area).map(|capture| Behind::new(capture, placement, now));
+                self.behind = Capture::take(area).and_then(|capture| {
+                    let tone = capture.luminance(placement.panel, placement.px)?;
+                    Some(Behind::new(capture, tone, now))
+                });
                 taking = taken.elapsed();
                 // None readable (the lock screen): taken again once a second
                 // has passed.
@@ -4100,6 +4102,9 @@ impl<'a> Panel<'a> {
     /// be, and only the frost follows); the same desktop as before, the
     /// last stands.
     fn collect_behind(&mut self, now: Instant) {
+        // How light what comes is, read only where it is to be (see `scene::Scene::want`): on glass, frosted as it
+        // needs; where it is taken afresh, the theme following it; with nothing taken yet.
+        let weighed = self.theme.skin == Skin::Glass || self.behind.is_none() || self.capturing.as_ref().is_some_and(|request| request.afresh);
         let Some(scene) = &mut self.backdrop else { return };
         let Some(capture) = scene.ready() else {
             // Looked for again a while, and none came: what was taken stands, and the scene rests.
@@ -4110,7 +4115,7 @@ impl<'a> Panel<'a> {
             }
             // (Live, as often as it is looked at: see `refresh_behind`; each as it comes where they come no oftener.)
             if self.capturing.is_some() || (self.live && self.behind.as_ref().is_none_or(|behind| scene.paced() || now.duration_since(behind.taken) >= LIVE_INTERVAL)) {
-                scene.want();
+                scene.want(weighed);
             }
             return;
         };
@@ -4123,7 +4128,7 @@ impl<'a> Panel<'a> {
                 scene.rest();
             } else {
                 self.look_again = Some(now + crate::widget::LOOK_AGAIN);
-                scene.want();
+                scene.want(weighed);
             }
         }
         let capture = Some(capture);
@@ -4149,12 +4154,26 @@ impl<'a> Panel<'a> {
             }
             return;
         }
-        let behind = Behind::new(capture, placement, now);
+        let tone = match capture.luminance(placement.panel, placement.px) {
+            Some(tone) => Some(tone),
+            // Not weighed (refreshed in place, its theme holding, on a skin with no frost): as it was.
+            None if !request.afresh => self.behind.as_ref().map(|behind| behind.tone),
+            None => None,
+        };
+        // (Wanted not weighed before it was to be: wanted again, weighed.)
+        let Some(tone) = tone else {
+            self.capturing = Some(request);
+            return;
+        };
+        let weighed = capture.weighed();
+        let behind = Behind::new(capture, tone, now);
         if request.afresh {
             self.behind = Some(behind);
             self.dress();
         } else {
-            self.frost = skins::frost(behind.tone.0, behind.tone.1, self.theme.dark);
+            if weighed {
+                self.frost = skins::frost(behind.tone.0, behind.tone.1, self.theme.dark);
+            }
             self.behind = Some(behind);
         }
         self.next_frame = now;

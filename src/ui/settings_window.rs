@@ -2294,11 +2294,13 @@ impl Stage {
 
     /// How light the desktop is behind `area` (mean and spread, one value a pixel); grey till it has been read.
     fn tone(&mut self, area: RECT) -> (f32, f32) {
-        let Some(desktop) = &self.desktop else { return (0.5, 0.0) };
         let tones = &mut self.measured.tones;
         let tone = match tones.iter().position(|(at, _)| *at == area) {
             Some(at) => tones.remove(at).1,
-            None => desktop.luminance(area, 1.0),
+            None => match self.desktop.as_ref().and_then(|desktop| desktop.luminance(area, 1.0)) {
+                Some(tone) => tone,
+                None => return (0.5, 0.0),
+            },
         };
         tones.insert(0, (area, tone));
         tones.truncate(TONES_KEPT);
@@ -2338,7 +2340,7 @@ impl Stage {
         match self.measured.glass {
             Some((at, glass)) if at == (ring, hole, chosen) => glass,
             _ => {
-                let glass = super::overlay::glass(&mut self.desktop.as_ref().map_or(Vec::new(), |desktop| desktop.luminances(ring, hole, 1)), None, chosen).0;
+                let glass = super::overlay::glass(&mut self.desktop.as_ref().and_then(|desktop| desktop.luminances(ring, hole, 1)).unwrap_or_default(), None, chosen).0;
                 self.measured.glass = Some(((ring, hole, chosen), glass));
                 glass
             }
@@ -12862,17 +12864,17 @@ mod tests {
         let desktop = Capture::from_pixels(whole, pixels);
         let mut stage = Stage::new((64.0, 32.0), None, whole, desktop.copied());
         let (left, right) = (RECT { right: 32, ..whole }, RECT { left: 32, ..whole });
-        assert_eq!(stage.tone(left), desktop.luminance(left, 1.0));
+        assert_eq!(Some(stage.tone(left)), desktop.luminance(left, 1.0));
         assert_eq!(stage.tone(left), (0.0, 0.0));
-        assert_eq!(stage.tone(right), desktop.luminance(right, 1.0));
+        assert_eq!(Some(stage.tone(right)), desktop.luminance(right, 1.0));
         assert!(stage.tone(right).0 > 0.99);
         // (Both kept: each frame may ask of several.)
         assert_eq!(stage.measured.tones.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [right, left]);
         let (ring, hole) = (whole, RECT { left: 8, top: 8, right: 56, bottom: 24 });
-        assert_eq!(stage.glass(ring, hole, None), super::super::overlay::glass(&mut desktop.luminances(ring, hole, 1), None, None).0);
+        assert_eq!(stage.glass(ring, hole, None), super::super::overlay::glass(&mut desktop.luminances(ring, hole, 1).unwrap(), None, None).0);
         assert_eq!(stage.glass(ring, hole, None), stage.glass(ring, hole, None));
         let dark = Some(super::super::overlay::Tone::Dark);
-        assert_eq!(stage.glass(ring, hole, dark), super::super::overlay::glass(&mut desktop.luminances(ring, hole, 1), None, dark).0);
+        assert_eq!(stage.glass(ring, hole, dark), super::super::overlay::glass(&mut desktop.luminances(ring, hole, 1).unwrap(), None, dark).0);
         // Not read yet: grey.
         assert_eq!(Stage::new((64.0, 32.0), None, whole, None).tone(left), (0.5, 0.0));
     }

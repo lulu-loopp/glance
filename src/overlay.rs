@@ -458,7 +458,7 @@ impl Overlay {
         // On its screen only: past the screen's edge is nothing.
         let area = RECT { left: (r.left - around).max(s.left), top: (r.top - around).max(s.top), right: (r.right + around).min(s.right), bottom: (r.bottom + around).min(s.bottom) };
         let seen = Capture::take(area);
-        let mut behind = seen.map(|capture| capture.luminances(area, r, self.dpi.round().max(1.0) as i32)).unwrap_or_default();
+        let mut behind = seen.and_then(|capture| capture.luminances(area, r, self.dpi.round().max(1.0) as i32)).unwrap_or_default();
         let (glass, needed) = overlay::glass(&mut behind, self.glass.zip(self.needed), overlay::held_to(self.theme));
         (self.glass, self.needed, self.looked) = (Some(glass), Some(needed), Instant::now());
         self.words = Some(overlay::words_kept(self.drawn_glass(), self.words));

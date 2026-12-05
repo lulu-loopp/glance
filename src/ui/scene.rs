@@ -144,6 +144,8 @@ struct Shared {
     latest: Mutex<Option<Direct3D11CaptureFrame>>,
     /// A frame is wanted: read as it comes.
     wanted: AtomicBool,
+    /// How light frames are is read as they are (see `Scene::want`).
+    weighs: AtomicBool,
     /// It rests (see `Scene::rest`): what comes meanwhile is of nothing.
     resting: AtomicBool,
     /// What was read, to be taken.
@@ -198,7 +200,8 @@ impl Shared {
                 crate::widget::note_sparingly("scene-texture", || format!("scene: a texture of {}x{} passed over, {width}x{height} wanted", made.Width, made.Height));
                 return None;
             }
-            let (kept, luma) = keep(&self.device, &mut self.halves.lock().unwrap(), &self.spare, &texture, width as u32, height as u32, area, &covered)?;
+            let weighs = self.weighs.load(Ordering::Acquire);
+            let (kept, luma) = keep(&self.device, &mut self.halves.lock().unwrap(), &self.spare, &texture, width as u32, height as u32, area, &covered, weighs)?;
             let taken = self.taken.fetch_add(1, Ordering::Relaxed) + 1;
             Some((Capture::from_texture(area, Texture { texture: kept, spare: self.spare.clone() }, luma, taken), arranged))
         })()
@@ -224,7 +227,7 @@ impl Shared {
 /// its own to be drawn from (one let go of before, of that size, from `spare`; else a new one); and how light it is,
 /// a value (0–255) for each square of two by two pixels, as `Capture::from_pixels` makes it: the texture's second
 /// level, which the card makes of the first (each texel the average of such a square; of a frame of odd size, sampled
-/// between its pixels), read back through `halves` (made, or made anew, for that size).
+/// between its pixels), read back through `halves` (made, or made anew, for that size); none, unless it `weighs`.
 ///
 /// None where the frame was put together before the windows behind were (the compositor puts them in a frame or
 /// so after it is asked, and says nothing of it, and a frame from just before holds the scene's own window: nothing,
@@ -233,7 +236,7 @@ impl Shared {
 /// windows over it are; a live wallpaper is drawn in it too). Wholly clear there, it is passed over: what the card
 /// made of each square of two by two pixels is clear only where all four are, wherever its squares fall.
 #[allow(clippy::too_many_arguments)]
-fn keep(device: &Device, halves: &mut Option<Halves>, spare: &Arc<Spare>, texture: &ID3D11Texture2D, width: u32, height: u32, area: RECT, opaque: &[RECT]) -> Option<(ID3D11Texture2D, Vec<u8>)> {
+fn keep(device: &Device, halves: &mut Option<Halves>, spare: &Arc<Spare>, texture: &ID3D11Texture2D, width: u32, height: u32, area: RECT, opaque: &[RECT], weighs: bool) -> Option<(ID3D11Texture2D, Option<Vec<u8>>)> {
     unsafe {
         let make = |description: &D3D11_TEXTURE2D_DESC| -> Option<ID3D11Texture2D> {
             let mut made = None;
@@ -310,16 +313,18 @@ fn keep(device: &Device, halves: &mut Option<Halves>, spare: &Arc<Spare>, textur
         }
         // As `Capture::from_pixels` reads it: a square for each two pixels each way, rounded up.
         let (columns, down) = ((width as usize).div_ceil(2), (height as usize).div_ceil(2));
-        let mut luma = Vec::with_capacity(columns * down);
+        let mut luma = weighs.then(|| Vec::with_capacity(columns * down));
         // (Whether any square there was looked at, and whether any held anything.)
         let (mut looked, mut held) = (false, false);
         for y in 0..down {
             let line = std::slice::from_raw_parts((mapped.pData as *const u8).add(y.min(rows - 1) * mapped.RowPitch as usize), row_width * 4);
             // (Each texel's, weighed as `Capture::from_pixels` weighs a pixel; of a frame of odd width, the last
             // column of squares the last there is.)
-            luma.extend(line.chunks_exact(4).map(super::backdrop::pixel_luma));
-            let last = &line[(row_width - 1) * 4..];
-            luma.extend((row_width..columns).map(|_| super::backdrop::pixel_luma(last)));
+            if let Some(luma) = &mut luma {
+                luma.extend(line.chunks_exact(4).map(super::backdrop::pixel_luma));
+                let last = &line[(row_width - 1) * 4..];
+                luma.extend((row_width..columns).map(|_| super::backdrop::pixel_luma(last)));
+            }
             if !held {
                 // (Each square's middle, on the screen.)
                 let screen_y = area.top + (2 * y.min(rows - 1)) as i32 + 1;
@@ -1019,7 +1024,7 @@ impl Scene {
         let device = Device::of(gfx)?;
         unsafe {
             let (owner, window, item) = windows(area)?;
-            let shared = Arc::new(Shared { of: Mutex::new((area, now_100ns(), Vec::new())), latest: Mutex::new(None), wanted: AtomicBool::new(false), ready: Mutex::new(None), wake, device, halves: Mutex::new(None), spare: Arc::default(), resting: AtomicBool::new(false), taken: std::sync::atomic::AtomicU64::new(0), reading: std::sync::atomic::AtomicU32::new(0) });
+            let shared = Arc::new(Shared { of: Mutex::new((area, now_100ns(), Vec::new())), latest: Mutex::new(None), wanted: AtomicBool::new(false), weighs: AtomicBool::new(true), ready: Mutex::new(None), wake, device, halves: Mutex::new(None), spare: Arc::default(), resting: AtomicBool::new(false), taken: std::sync::atomic::AtomicU64::new(0), reading: std::sync::atomic::AtomicU32::new(0) });
             let made = (|| {
                 let size = item.Size().ok()?;
                 let (pool, session, arrived, paced) = capture(&shared, &item, size)?;
@@ -1318,8 +1323,11 @@ impl Scene {
 
     /// Wants a frame: one come already, read at once (on another thread); else the next, as it comes. Told as it
     /// has been read (see `ready`). One read, or being read, serves: wanted meanwhile, no other is (one that comes
-    /// to nothing wants the next itself).
-    pub fn want(&self) {
+    /// to nothing wants the next itself). How light it is is read (`weighed`) only where it is to be (glass is
+    /// frosted as the desktop behind it needs, a theme follows the desktop where it is taken afresh): reading it is
+    /// most of what reading a frame costs the processor. (One being read already serves as it is read.)
+    pub fn want(&self, weighed: bool) {
+        self.shared.weighs.store(weighed, Ordering::Release);
         if self.reading() || self.shared.ready.lock().unwrap().is_some() {
             return;
         }
@@ -1405,7 +1413,7 @@ mod tests {
         let reader = std::thread::spawn(move || {
             let sent = sent;
             let area = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
-            let kept = keep(&sent.0, &mut None, &Arc::default(), &sent.1, width, height, area, &[]).is_some();
+            let kept = keep(&sent.0, &mut None, &Arc::default(), &sent.1, width, height, area, &[], true).is_some();
             done.send(kept).unwrap();
         });
         let meanwhile = read.recv_timeout(std::time::Duration::from_millis(500));
@@ -1431,7 +1439,7 @@ mod tests {
         let device = Device::of(&gfx).expect("a guarded device");
         let (width, height) = (38u32, 24u32);
         let pixels: Vec<u8> = (0..height)
-            .flat_map(|y| (0..width).map(move |x| ((x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B)).wrapping_mul(0xC2B2_AE35))))
+            .flat_map(|y| (0..width).map(move |x| (x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B)).wrapping_mul(0xC2B2_AE35)))
             .flat_map(|mixed| [(mixed >> 8) as u8, (mixed >> 16) as u8, (mixed >> 24) as u8, 255])
             .collect();
         // A frame as the capture's are: larger than what is kept of it.
@@ -1455,8 +1463,14 @@ mod tests {
         unsafe { device.device.CreateTexture2D(&description, Some(&data), Some(&mut taken)) }.expect("a frame");
         let area = RECT { left: 100, top: 50, right: 100 + width as i32, bottom: 50 + height as i32 };
         let spare = Arc::<Spare>::default();
-        let (kept, luma) = keep(&device, &mut None, &spare, &taken.unwrap(), width, height, area, &[]).expect("kept");
-        let capture = Capture::from_texture(area, Texture { texture: kept, spare: spare.clone() }, luma.clone(), 1);
+        let taken = taken.unwrap();
+        // (Not weighed, none read of how light it is.)
+        let (unweighed, none) = keep(&device, &mut None, &spare, &taken, width, height, area, &[], false).expect("kept");
+        assert!(none.is_none());
+        drop(Texture { texture: unweighed, spare: spare.clone() });
+        let (kept, luma) = keep(&device, &mut None, &spare, &taken, width, height, area, &[], true).expect("kept");
+        let luma = luma.expect("weighed");
+        let capture = Capture::from_texture(area, Texture { texture: kept, spare: spare.clone() }, Some(luma.clone()), 1);
 
         // Drawn, one pixel a pixel, and read back.
         let dc = unsafe { gfx.device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }.unwrap();
@@ -1555,7 +1569,7 @@ mod tests {
             }
             scene.arrange(area, all[0]);
             let began = std::time::Instant::now();
-            scene.want();
+            scene.want(true);
             let mut capture = None;
             while began.elapsed() < std::time::Duration::from_secs(2) && capture.is_none() {
                 pump();
@@ -1567,7 +1581,7 @@ mod tests {
                 continue;
             };
             // The red window's middle, as the frame holds it.
-            let seen = capture.luminances(RECT { left: 1400, top: 750, right: 1500, bottom: 850 }, RECT::default(), 10);
+            let seen = capture.luminances(RECT { left: 1400, top: 750, right: 1500, bottom: 850 }, RECT::default(), 10).expect("weighed");
             let mean = seen.iter().sum::<f32>() / seen.len().max(1) as f32;
             reds.push((mean * 100.0).round() as i32);
         }
@@ -1679,7 +1693,7 @@ mod tests {
             scene.arrange(area, all[0]);
             arranged.push(arranging.elapsed().as_secs_f64() * 1000.0);
             let began = std::time::Instant::now();
-            scene.want();
+            scene.want(true);
             let mut capture = None;
             while began.elapsed() < std::time::Duration::from_secs(2) && capture.is_none() {
                 pump();
@@ -1690,7 +1704,7 @@ mod tests {
                 means.push(-1.0);
                 continue;
             };
-            let seen = capture.luminances(area, RECT::default(), 7);
+            let seen = capture.luminances(area, RECT::default(), 7).expect("weighed");
             means.push(seen.iter().sum::<f32>() / seen.len() as f32);
         }
         let dark = means.iter().filter(|mean| (0.0..0.02).contains(*mean)).count();
@@ -1735,7 +1749,7 @@ mod tests {
             let arranged = std::time::Instant::now();
             for taken in 0..3 {
                 let began = std::time::Instant::now();
-                scene.want();
+                scene.want(true);
                 let mut capture = None;
                 while began.elapsed() < std::time::Duration::from_secs(3) && capture.is_none() {
                     capture = scene.ready();
@@ -1754,7 +1768,7 @@ mod tests {
                     println!("{name} {taken}: no frame in 3 s");
                     continue;
                 };
-                let seen = capture.luminances(capture.rect, RECT::default(), 9);
+                let seen = capture.luminances(capture.rect, RECT::default(), 9).expect("weighed");
                 let mean = seen.iter().sum::<f32>() / seen.len() as f32;
                 let spread = (seen.iter().map(|l| (l - mean).powi(2)).sum::<f32>() / seen.len() as f32).sqrt();
                 println!("{name} {taken}: at {:?} after arranging, mean {mean:.3}, spread {spread:.3}", arranged.elapsed());
@@ -1845,7 +1859,7 @@ mod tests {
         scene.arrange(RECT { left: 150, top: 150, right: 450, bottom: 350 }, over);
         let (began, mut most, mut ready) = (Instant::now(), 0, 0);
         while began.elapsed() < Duration::from_secs(2) {
-            scene.want();
+            scene.want(true);
             most = most.max(scene.shared.reading.load(Ordering::Acquire));
             ready += usize::from(scene.ready().is_some());
             unsafe {
@@ -1902,10 +1916,10 @@ mod tests {
             }
             false
         };
-        scene.want();
+        scene.want(true);
         let first = taken(&scene);
         // Wanted again at once, as the thread that draws does.
-        scene.want();
+        scene.want(true);
         let second = taken(&scene);
         CLOSE_DELAY_MS.store(0, Ordering::Relaxed);
         assert!(first, "no first frame read");
@@ -2016,7 +2030,7 @@ mod tests {
             // while: arranged again, often before a read is done.
             mark(2);
             let t = Instant::now();
-            scene.want();
+            scene.want(true);
             most_want = most_want.max(t.elapsed());
             let polled = Instant::now();
             while polled.elapsed() < Duration::from_millis(15 + (steps % 4) * 20) {

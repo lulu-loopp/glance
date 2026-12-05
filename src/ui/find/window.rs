@@ -612,7 +612,7 @@ impl Finder {
     /// busy, or clashes with the theme. (Glass always as frosted as it could be, it showed nothing of what was behind
     /// it, a sheet of white.) What is behind not to be read, as frosted as it may be.
     fn dress(&mut self, pref: crate::ui::prefs::ThemePref, sheet: RECT) {
-        let behind = crate::ui::backdrop::Capture::take(sheet).map(|capture| capture.luminance(sheet, self.scale));
+        let behind = crate::ui::backdrop::Capture::take(sheet).and_then(|capture| capture.luminance(sheet, self.scale));
         let dark = theme::is_dark(pref, behind.map(|(mean, _)| mean));
         let frost = behind.map_or(1.0, |(mean, spread)| crate::ui::skins::frost(mean, spread, dark));
         if dark != self.dark {

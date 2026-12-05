@@ -228,7 +228,7 @@ impl Card {
             if let Some(scene) = &mut self.behind {
                 let arranged = scene.arrange(reach, self.window.hwnd);
                 if arranged || self.asked.is_none_or(|at| at.elapsed() >= LOOK_AGAIN) {
-                    scene.want();
+                    scene.want(true);
                     self.asked = Some(Instant::now());
                 }
                 if let Some(capture) = scene.ready() {
@@ -236,7 +236,7 @@ impl Card {
                 }
             }
         }
-        let tone = self.seen.as_ref().filter(|_| holds(&self.seen)).map(|seen| seen.luminance(sheet, px));
+        let tone = self.seen.as_ref().filter(|_| holds(&self.seen)).and_then(|seen| seen.luminance(sheet, px));
         self.frost = frost_over(tone, dark, self.frost);
         self.frost
     }

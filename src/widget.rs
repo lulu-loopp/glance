@@ -4315,8 +4315,13 @@ impl Widget {
             // first or a new place's sets it.
             (Some(capture), behind) => {
                 let tone = match behind {
-                    Some(behind) if !moved => behind.tone,
+                    Some(behind) if !moved => Some(behind.tone),
                     _ => capture.luminance(self.rect(), px),
+                };
+                // (Wanted not weighed before it was to be: taken again, weighed.)
+                let Some(tone) = tone else {
+                    self.retake = true;
+                    return;
                 };
                 self.behind = Some(Behind { capture, bitmap: None, tone, taken: now });
             }
@@ -4345,6 +4350,7 @@ impl Widget {
     /// (arranged anew) at once, else as often as it is taken (see
     /// `backdrop_every`).
     fn collect(&mut self, live: bool, px: f32) {
+        let weighed = self.weighs();
         let Some(scene) = &self.backdrop else { return };
         let Some(capture) = scene.ready() else {
             // Looked for again a while, and none came (none being read either, which is waited for): what was taken
@@ -4360,7 +4366,7 @@ impl Widget {
             // they are taken, else as often as they are.)
             let again = live && self.behind.as_ref().is_some_and(|behind| scene.paced() || behind.taken.elapsed() >= Self::backdrop_every(live));
             if self.pending.is_some() || self.behind.is_none() || again {
-                scene.want();
+                scene.want(weighed);
             }
             // Asked for a while ago, and none come (nor being read): arranged anew. A frame comes only as what the
             // scene shows changes, and one passed over (put together before the desktop was in it, as it can be just
@@ -4389,7 +4395,7 @@ impl Widget {
                 }
             } else {
                 self.look_again = Some(now + LOOK_AGAIN);
-                scene.want();
+                scene.want(weighed);
             }
         }
         match self.pending.take() {
@@ -4399,8 +4405,15 @@ impl Widget {
         }
         // Live, its frames paced: the next wanted now, read as it comes.
         if let Some(scene) = self.backdrop.as_ref().filter(|scene| live && scene.paced() && self.behind.is_some()) {
-            scene.want();
+            scene.want(self.weighs());
         }
+    }
+
+    /// Whether how light what is behind it is is to be read as it is taken (see `scene::Scene::want`): on glass,
+    /// frosted as it needs; for its theme, which follows the desktop where it is taken first or anew elsewhere, or as
+    /// it comes to rest.
+    fn weighs(&self) -> bool {
+        self.drawn_look.0 == Skin::Glass || self.behind.is_none() || self.tone_due || self.pending.as_ref().is_some_and(|request| request.moved)
     }
 
     /// What is behind looked at between its frames (see `collect`): a frame of it read, taken; one due, wanted (read
@@ -6014,7 +6027,14 @@ impl Widget {
             self.tone_due = false;
             let rect = self.rect();
             if let Some(behind) = &mut self.behind {
-                behind.tone = behind.capture.luminance(rect, px);
+                match behind.capture.luminance(rect, px) {
+                    Some(tone) => behind.tone = tone,
+                    // Taken not weighed (as it was refreshed in place): taken again, weighed (see `weighs`).
+                    None => {
+                        self.tone_due = true;
+                        self.retake = true;
+                    }
+                }
             }
         }
         // Nothing yet behind a skin that sees it: drawn once it is there
@@ -6426,16 +6446,25 @@ impl Widget {
         let contact_scale = self.contact.scale;
         let here = self.rect();
         let step = (16.0 * contact_scale) as i32;
+        let mut unweighed = false;
         let target = match (&self.behind, self.frost_at) {
             (None, _) => 0.0,
             (Some(_), Some((at, frost))) if (at.left - here.left).abs() < step && (at.top - here.top).abs() < step && (at.right - here.right).abs() < step && (at.bottom - here.bottom).abs() < step => frost,
-            (Some(behind), _) => {
-                let (mean, spread) = behind.capture.luminance(here, contact_scale);
-                let frost = (skins::frost(mean, spread, theme.dark) * 20.0).round() / 20.0;
-                self.frost_at = Some((here, frost));
-                frost
-            }
+            (Some(behind), _) => match behind.capture.luminance(here, contact_scale) {
+                Some((mean, spread)) => {
+                    let frost = (skins::frost(mean, spread, theme.dark) * 20.0).round() / 20.0;
+                    self.frost_at = Some((here, frost));
+                    frost
+                }
+                // Taken not weighed (on a skin with no frost, see `weighs`), as frosted as it was to be meanwhile:
+                // taken again where it is to be weighed now (the skin glass), else what is taken next weighed or not.
+                None => {
+                    unweighed = true;
+                    self.frost_shown.map_or(1.0, |(_, target, _)| target)
+                }
+            },
         };
+        self.retake |= unweighed && self.pending.is_none() && self.weighs();
         let frost = match self.frost_shown {
             Some((shown, _, at)) => {
                 let step = now.saturating_duration_since(at).as_secs_f32() / FROST_EASE.as_secs_f32();
