@@ -3907,6 +3907,13 @@ impl<'a> Panel<'a> {
             }
             self.follow_card();
         }
+        // Off it but on a page opened from it, or on its way there (an event's card, a dock's), where it is is followed
+        // here: its moves go elsewhere, and what it lights, looked at again, is found where it is, not where it left the
+        // panel (over another event's row, on its way to the card of one).
+        if !on_panel && carded && self.pointer.is_some_and(|was| was != client) {
+            self.pointer = Some(client);
+            self.hover_again();
+        }
         // Come onto it while its window let clicks through, the pointer's moves went to what is under it: what it is on
         // is found now, not as it next moves (it may rest where it came).
         if on_panel && self.window.lets_clicks_through() {
