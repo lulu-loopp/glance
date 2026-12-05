@@ -315,17 +315,22 @@ fn keep(device: &Device, halves: &mut Option<Halves>, spare: &Arc<Spare>, textur
         let (mut looked, mut held) = (false, false);
         for y in 0..down {
             let line = std::slice::from_raw_parts((mapped.pData as *const u8).add(y.min(rows - 1) * mapped.RowPitch as usize), row_width * 4);
-            // (Each square's middle, on the screen.)
-            let screen_y = area.top + (2 * y.min(rows - 1)) as i32 + 1;
-            for x in 0..columns {
-                let i = x.min(row_width - 1) * 4;
-                let lightness = (0.2126 * line[i + 2] as f64 + 0.7152 * line[i + 1] as f64 + 0.0722 * line[i] as f64) / 255.0;
-                luma.push((lightness * 255.0).round() as u8);
-                if !held {
+            // (Each texel's, weighed as `Capture::from_pixels` weighs a pixel; of a frame of odd width, the last
+            // column of squares the last there is.)
+            luma.extend(line.chunks_exact(4).map(super::backdrop::pixel_luma));
+            let last = &line[(row_width - 1) * 4..];
+            luma.extend((row_width..columns).map(|_| super::backdrop::pixel_luma(last)));
+            if !held {
+                // (Each square's middle, on the screen.)
+                let screen_y = area.top + (2 * y.min(rows - 1)) as i32 + 1;
+                for x in 0..columns {
                     let screen_x = area.left + (2 * x.min(row_width - 1)) as i32;
                     if opaque.iter().any(|rect| screen_x >= rect.left && screen_x + 2 <= rect.right && screen_y > rect.top && screen_y < rect.bottom) {
                         looked = true;
-                        held = line[i + 3] > 0;
+                        held = line[x.min(row_width - 1) * 4 + 3] > 0;
+                        if held {
+                            break;
+                        }
                     }
                 }
             }

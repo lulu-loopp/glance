@@ -104,7 +104,7 @@ fn channels_luminance(red: f64, green: f64, blue: f64) -> f64 {
 
 /// A BGRA pixel's luminance as kept for its square (see `Capture::luma`): out of 255, the nearest whole one (the
 /// weights in ten-thousandths, whole numbers: no float of a sum of them rounded the wrong way).
-fn pixel_luma(pixel: &[u8]) -> u8 {
+pub(super) fn pixel_luma(pixel: &[u8]) -> u8 {
     ((2126 * pixel[2] as u32 + 7152 * pixel[1] as u32 + 722 * pixel[0] as u32 + 5000) / 10000) as u8
 }
 
