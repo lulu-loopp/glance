@@ -692,8 +692,8 @@ fn carried_reach(size: (f32, f32), about: (f32, f32), scale: f32, lean: f32, sha
 }
 
 /// The desktop the panel had taken, lent to a widget torn off it: its
-/// capture (without its pixels), as a bitmap at the scale it was made for,
-/// and its tone.
+/// capture (without its pixels, holding what its bitmap is drawn from), as
+/// a bitmap at the scale it was made for, and its tone.
 pub struct Lent {
     pub capture: Capture,
     pub bitmap: (ID2D1Bitmap1, f32),
@@ -706,9 +706,6 @@ struct Behind {
     /// The capture as a bitmap, at the scale of the screen (physical px a
     /// DIP) it was made for.
     bitmap: Option<(ID2D1Bitmap1, f32)>,
-    /// The bitmap the capture before was drawn into: its memory written
-    /// again for this one (see `Capture::bitmap_into`).
-    former: Option<ID2D1Bitmap1>,
     tone: (f32, f32),
     taken: Instant,
 }
@@ -719,7 +716,7 @@ impl Behind {
     /// DIP), is where it is on screen; as `render::Picture::backdrop` takes it.
     fn backdrop(&mut self, dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, scale: f32, window: RECT, px: f32, margin: f32) -> Option<(&ID2D1Bitmap1, Vector2, u64, f32)> {
         if self.bitmap.is_none() {
-            if let Ok(bitmap) = self.capture.bitmap_into(dc, scale, self.former.take().as_ref()) {
+            if let Ok(bitmap) = self.capture.bitmap(dc, scale) {
                 self.bitmap = Some((bitmap, scale));
                 self.capture.forget_pixels();
             }
@@ -2149,7 +2146,7 @@ impl Widgets {
         });
         widget.torn_from = Some((side, contact.monitor));
         if let Some(Lent { capture, bitmap, tone }) = lent {
-            widget.behind = Some(Behind { capture, bitmap: Some(bitmap), former: None, tone, taken: Instant::now() });
+            widget.behind = Some(Behind { capture, bitmap: Some(bitmap), tone, taken: Instant::now() });
             widget.replace = Some(false);
         }
         widget.window.yield_to(self.settings);
@@ -4321,9 +4318,7 @@ impl Widget {
                     Some(behind) if !moved => behind.tone,
                     _ => capture.luminance(self.rect(), px),
                 };
-                // (The one before's, or what it had from its own before, if it was not drawn.)
-                let former = self.behind.take().and_then(|behind| behind.bitmap.map(|(bitmap, _)| bitmap).or(behind.former));
-                self.behind = Some(Behind { capture, bitmap: None, former, tone, taken: now });
+                self.behind = Some(Behind { capture, bitmap: None, tone, taken: now });
             }
             (None, _) => {}
         }

@@ -1794,7 +1794,7 @@ impl Beside {
             // (Made once for the frame's device, at its screen's scale.)
             let backdrop = held.1.as_mut().and_then(|(capture, bitmap)| {
                 if bitmap.is_none() {
-                    *bitmap = capture.bitmap_into(&frame.dc, self.scale, None).ok();
+                    *bitmap = capture.bitmap(&frame.dc, self.scale).ok();
                 }
                 let at = windows_numerics::Vector2 { X: (page.left - capture.rect.left) as f32 / self.scale, Y: (page.top - capture.rect.top) as f32 / self.scale };
                 bitmap.as_ref().map(|bitmap| (bitmap, at))

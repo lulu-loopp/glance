@@ -2995,34 +2995,27 @@ struct Behind {
     /// The capture as drawn, and the physical pixels per DIP it was made
     /// for: made again when the zoom changes, or the device was lost.
     bitmap: Option<(ID2D1Bitmap1, f32)>,
-    /// The bitmap the capture before was drawn into: its memory written
-    /// again for this one (see `Capture::bitmap_into`).
-    former: Option<ID2D1Bitmap1>,
     taken: Instant,
 }
 
 impl Behind {
-    fn new(capture: Capture, placement: &Placement, now: Instant, former: Option<ID2D1Bitmap1>) -> Self {
+    fn new(capture: Capture, placement: &Placement, now: Instant) -> Self {
         let tone = capture.luminance(placement.panel, placement.px);
-        Behind { digest: capture.digest, tone, capture, bitmap: None, former, taken: now }
+        Behind { digest: capture.digest, tone, capture, bitmap: None, taken: now }
     }
 
-    /// The capture as drawn at `px` physical pixels a DIP (made again at another zoom, from the same pixels; else made
-    /// into what the capture before was), placed so that the panel's corner, `corner` from the corner of what it is
+    /// The capture as drawn at `px` physical pixels a DIP (made again at another zoom, from the same pixels), placed
+    /// so that the panel's corner, `corner` from the corner of what it is
     /// painted in (`window`), is where the panel rests on screen (the window may have moved or grown since the capture
     /// was taken); as `render::Picture::backdrop` takes it.
     fn backdrop(&mut self, dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, px: f32, window: RECT, corner: (f32, f32)) -> Option<(&ID2D1Bitmap1, Vector2, u64, f32)> {
         if self.bitmap.as_ref().is_none_or(|(_, made_for)| *made_for != px) {
             self.bitmap = match self.bitmap.take() {
                 Some((made, _)) => self.capture.at_scale(dc, &made, px),
-                None => self.capture.bitmap_into(dc, px, self.former.take().as_ref()),
+                None => self.capture.bitmap(dc, px),
             }
             .ok()
             .map(|bitmap| (bitmap, px));
-            // (Copied: what it was taken in is the next capture's to be taken in.)
-            if self.bitmap.is_some() {
-                self.capture.forget_texture();
-            }
         }
         let from = self.capture.rect;
         let at = Vector2 { X: (window.left - from.left) as f32 / px + corner.0, Y: (window.top - from.top) as f32 / px + corner.1 };
@@ -3642,7 +3635,7 @@ impl<'a> Panel<'a> {
                     (None, Edge::Top) => RECT { left: monitor.left, right: monitor.right, ..painted },
                 };
                 let taken = Instant::now();
-                self.behind = Capture::take(area).map(|capture| Behind::new(capture, placement, now, None));
+                self.behind = Capture::take(area).map(|capture| Behind::new(capture, placement, now));
                 taking = taken.elapsed();
                 // None readable (the lock screen): taken again once a second
                 // has passed.
@@ -4156,9 +4149,7 @@ impl<'a> Panel<'a> {
             }
             return;
         }
-        // (The one before's, or what it had from its own before, if it was not drawn.)
-        let former = self.behind.take().and_then(|behind| behind.bitmap.map(|(bitmap, _)| bitmap).or(behind.former));
-        let behind = Behind::new(capture, placement, now, former);
+        let behind = Behind::new(capture, placement, now);
         if request.afresh {
             self.behind = Some(behind);
             self.dress();
@@ -5188,7 +5179,10 @@ impl<'a> Panel<'a> {
         let had_scene = self.backdrop.is_some();
         // (A window has one composition target: the old one goes first.)
         self.gone();
-        self.behind = behind.map(|behind| Behind { bitmap: None, former: None, ..behind });
+        self.behind = behind.map(|mut behind| {
+            behind.capture.forget_texture();
+            Behind { bitmap: None, ..behind }
+        });
         let surface = match Surface::new(&current, self.window.hwnd) {
             Ok(surface) => surface.clipped(),
             Err(error) => {

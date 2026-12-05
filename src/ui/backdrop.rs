@@ -3,10 +3,10 @@
 
 use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Dxgi::IDXGISurface;
+use windows::Win32::Graphics::Dxgi::{IDXGIResource1, IDXGISurface};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_SIZE_U};
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1};
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, SelectObject, BITMAPINFO,
@@ -28,12 +28,15 @@ pub struct Capture {
     pub digest: u64,
     /// Where it is on the graphics card, when it was never in memory: a
     /// frame of what is behind (see `scene`), drawn from there as it is.
-    texture: Option<Texture>,
+    /// Shared with a capture lent along with a bitmap of it (see
+    /// `without_pixels`).
+    texture: Option<std::sync::Arc<Texture>>,
 }
 
-/// A texture of the device Glance draws with, made on another thread (see `scene`) and drawn on the one that draws:
-/// copied from, never drawn from where it is (see `Capture::bitmap`), so that once let go it is no one's, and goes
-/// back to `spare` to be written again.
+/// A texture of the device Glance draws with, made on another thread (see `scene`) and drawn from on the one that
+/// draws, where it is (see `Capture::bitmap`): held by the captures it is of, and once none holds it, no one's (what
+/// was drawn from it is in Direct2D's hands, on the device's one context, before it goes), and back to `spare` to be
+/// written again.
 pub struct Texture {
     pub texture: ID3D11Texture2D,
     pub spare: std::sync::Arc<Spare>,
@@ -43,7 +46,7 @@ pub struct Texture {
 #[derive(Default)]
 pub struct Spare(pub std::sync::Mutex<Vec<ID3D11Texture2D>>);
 
-/// How many textures are kept spare: the one written next (one more is the capture's, till it is drawn).
+/// How many textures are kept spare: the one written next (one more is the capture drawn's).
 const SPARE_MOST: usize = 1;
 
 impl Drop for Texture {
@@ -103,6 +106,17 @@ fn channels_luminance(red: f64, green: f64, blue: f64) -> f64 {
 /// weights in ten-thousandths, whole numbers: no float of a sum of them rounded the wrong way).
 fn pixel_luma(pixel: &[u8]) -> u8 {
     ((2126 * pixel[2] as u32 + 7152 * pixel[1] as u32 + 722 * pixel[0] as u32 + 5000) / 10000) as u8
+}
+
+/// A capture's bitmap's properties, at `px` physical pixels per DIP: opaque whatever its alpha bytes say (see `take`).
+fn bitmap_properties(px: f32) -> D2D1_BITMAP_PROPERTIES1 {
+    D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+        dpiX: 96.0 * px,
+        dpiY: 96.0 * px,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        ..Default::default()
+    }
 }
 
 impl Capture {
@@ -171,11 +185,11 @@ impl Capture {
     /// `rect`: how light it is (`luma`, a value for each `LUMA_STEP` square, as `from_pixels` makes it), and what tells
     /// it from another (`frame`, a count of the frames it is one of).
     pub fn from_texture(rect: RECT, texture: Texture, luma: Vec<u8>, frame: u64) -> Self {
-        Capture { rect, pixels: None, luma, digest: frame, texture: Some(texture) }
+        Capture { rect, pixels: None, luma, digest: frame, texture: Some(std::sync::Arc::new(texture)) }
     }
 
-    /// Lets go of the texture it was taken in, once it is a bitmap (see `bitmap_into`), for the next capture to be
-    /// taken in; what was taken from memory (see `take`) is kept.
+    /// Lets go of the texture it was taken in (that of a device lost, of no use on another); what was taken from
+    /// memory (see `take`) is kept.
     pub fn forget_texture(&mut self) {
         self.texture = None;
     }
@@ -187,9 +201,10 @@ impl Capture {
     }
 
     /// The same capture without its pixels (what is read of it is from its
-    /// luminance): to be lent along with a bitmap already made of it.
+    /// luminance): to be lent along with a bitmap already made of it, and
+    /// holding the texture that bitmap is drawn from, if it was of one.
     pub fn without_pixels(&self) -> Self {
-        Capture { rect: self.rect, pixels: None, luma: self.luma.clone(), digest: self.digest, texture: None }
+        Capture { rect: self.rect, pixels: None, luma: self.luma.clone(), digest: self.digest, texture: self.texture.clone() }
     }
 
     fn width(&self) -> i32 {
@@ -198,10 +213,10 @@ impl Capture {
 
     /// Lets go of its pixels once they are a bitmap: a screen's worth of
     /// memory. What is read of it after is from its luminance (see `luma`);
-    /// a bitmap is not made of it again.
+    /// a bitmap is not made of them again. (A texture it was taken in is
+    /// kept: its bitmap is drawn from it.)
     pub fn forget_pixels(&mut self) {
         self.pixels = None;
-        self.texture = None;
     }
 
     /// The relative luminance (0–1) at (`x`, `y`) from its corner: of the
@@ -244,12 +259,27 @@ impl Capture {
     }
 
     /// The capture as a bitmap at `px` physical pixels per DIP, so that it
-    /// covers its rectangle's size in DIPs.
+    /// covers its rectangle's size in DIPs: made from its pixels in memory;
+    /// a frame on the graphics card, drawn from where it is (nothing copied:
+    /// the capture is kept while the bitmap is drawn, see `Texture`).
     pub fn bitmap(&self, dc: &ID2D1DeviceContext, px: f32) -> Result<ID2D1Bitmap1> {
-        self.bitmap_into(dc, px, None)
+        let _spending = super::gfx::spending(super::gfx::Spend::Behind);
+        let properties = bitmap_properties(px);
+        match (&self.pixels, &self.texture) {
+            (Some(pixels), _) => {
+                let size = D2D_SIZE_U { width: self.width() as u32, height: (self.rect.bottom - self.rect.top) as u32 };
+                unsafe { dc.CreateBitmap(size, Some(pixels.as_ptr().cast()), (self.width() * 4) as u32, &properties) }
+            }
+            // (Its first level: the texture holds the level its lightness is read from too, see `scene`.)
+            (None, Some(texture)) => unsafe {
+                let surface = texture.texture.cast::<IDXGIResource1>()?.CreateSubresourceSurface(0)?;
+                dc.CreateBitmapFromDxgiSurface(&surface.cast::<IDXGISurface>()?, Some(&properties))
+            },
+            (None, None) => Err(windows::Win32::Foundation::E_UNEXPECTED.into()),
+        }
     }
 
-    /// `made`, a bitmap made of this capture (see `bitmap_into`), at `px` physical pixels per DIP: the same pixels,
+    /// `made`, a bitmap made of this capture (see `bitmap`), at `px` physical pixels per DIP: the same pixels,
     /// nothing copied (a panel sized is drawn at another zoom at each step). Made again from the capture if its
     /// pixels cannot be taken at another scale (made from memory, not on the card).
     pub fn at_scale(&self, dc: &ID2D1DeviceContext, made: &ID2D1Bitmap1, px: f32) -> Result<ID2D1Bitmap1> {
@@ -258,64 +288,7 @@ impl Capture {
         if dpi.0 == 96.0 * px {
             return Ok(made.clone());
         }
-        let properties = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-            dpiX: 96.0 * px,
-            dpiY: 96.0 * px,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-            ..Default::default()
-        };
-        unsafe { made.GetSurface().and_then(|surface| dc.CreateBitmapFromDxgiSurface(&surface, Some(&properties))) }.or_else(|_| self.bitmap(dc, px))
-    }
-
-    /// As `bitmap`; a frame on the graphics card copied into `into` if it is
-    /// of the same size (one made before for the same place, at this scale
-    /// or another: its memory written again, not another taken for each
-    /// frame, or for each scale a panel is sized through).
-    pub fn bitmap_into(&self, dc: &ID2D1DeviceContext, px: f32, into: Option<&ID2D1Bitmap1>) -> Result<ID2D1Bitmap1> {
-        let _spending = super::gfx::spending(super::gfx::Spend::Behind);
-        let properties = D2D1_BITMAP_PROPERTIES1 {
-            // Opaque whatever its alpha bytes say (see `take`).
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-            dpiX: 96.0 * px,
-            dpiY: 96.0 * px,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-            ..Default::default()
-        };
-        // (A target's memory is a surface of the card's, which may be taken again at another scale.)
-        let copies = D2D1_BITMAP_PROPERTIES1 { bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..properties.clone() };
-        match (&self.pixels, &self.texture) {
-            (Some(pixels), _) => {
-                let size = D2D_SIZE_U { width: self.width() as u32, height: (self.rect.bottom - self.rect.top) as u32 };
-                unsafe { dc.CreateBitmap(size, Some(pixels.as_ptr().cast()), (self.width() * 4) as u32, &properties) }
-            }
-            // Copied on the card (nothing sent to or from it): the texture is then no one's but the capture's, and
-            // goes back to be written again as the capture goes (see `Texture`).
-            (None, Some(texture)) => unsafe {
-                let frame = dc.CreateBitmapFromDxgiSurface(&texture.texture.cast::<IDXGISurface>()?, Some(&properties))?;
-                let size = frame.GetPixelSize();
-                let bitmap = match into.filter(|bitmap| {
-                    let have = bitmap.GetPixelSize();
-                    have.width == size.width && have.height == size.height
-                }) {
-                    Some(bitmap) => {
-                        let mut dpi = (0.0, 0.0);
-                        bitmap.GetDpi(&mut dpi.0, &mut dpi.1);
-                        if dpi.0 == 96.0 * px {
-                            bitmap.clone()
-                        } else {
-                            dc.CreateBitmapFromDxgiSurface(&bitmap.GetSurface()?, Some(&copies))?
-                        }
-                    }
-                    None => {
-                        dc.CreateBitmap(size, None, 0, &copies)?
-                    }
-                };
-                bitmap.CopyFromBitmap(None, &frame, None)?;
-                Ok(bitmap)
-            },
-            (None, None) => Err(windows::Win32::Foundation::E_UNEXPECTED.into()),
-        }
+        unsafe { made.GetSurface().and_then(|surface| dc.CreateBitmapFromDxgiSurface(&surface, Some(&bitmap_properties(px)))) }.or_else(|_| self.bitmap(dc, px))
     }
 
     /// The relative luminance, as WCAG measures it (its channels made
