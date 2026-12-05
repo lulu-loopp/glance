@@ -3814,6 +3814,11 @@ impl Lane {
     pub fn height(&self, theme: &Theme) -> f32 {
         theme.pad_top + theme.pad_bottom + self.blocks.iter().map(Block::height).sum::<f32>()
     }
+
+    /// The least height it is drawn at (see `lane_least`).
+    pub fn least(&self, theme: &Theme) -> f32 {
+        least(theme, &self.blocks)
+    }
 }
 
 /// The lanes of the modules that are on and have something to show, each
@@ -4054,6 +4059,11 @@ pub fn heights(scene: &Scene) -> Vec<(String, [f32; 3])> {
     shown_ids(scene).into_iter().filter_map(|id| Some(([height(&id, Detail::Full)?, height(&id, Detail::Compact)?, told(&id)?], id))).map(|(heights, id)| (id, heights)).collect()
 }
 
+/// The modules whose lanes `scene` shows: those of `shown_ids` that have something to show.
+pub fn shown_lanes(scene: &Scene) -> Vec<String> {
+    shown_ids(scene).into_iter().filter(|id| lane(scene, id, Detail::Full).is_some()).collect()
+}
+
 /// How a lane's list at its foot lets it be drawn other than designed: how much shorter (its list given way to
 /// `LIST_LEAST`), and whether it takes what its column is made taller by (its list shows more). A lane with no list at
 /// its foot does neither.
@@ -4142,9 +4152,13 @@ pub fn lane_height(scene: &Scene, id: &str, seen: &Seen, detail: Detail) -> Opti
 /// way as far as it gives (see `gives`).
 pub fn lane_least(scene: &Scene, id: &str, seen: &Seen, detail: Detail) -> Option<f32> {
     let scene = Scene { seen, ..*scene };
-    let blocks = lane(&scene, id, detail)?;
+    Some(least(scene.theme, &lane(&scene, id, detail)?))
+}
+
+/// The least height a lane of `blocks` is drawn at (see `lane_least`).
+fn least(theme: &Theme, blocks: &[Block]) -> f32 {
     let gives = blocks.last().and_then(Block::list_tall).map_or(0.0, |tall| (tall - LIST_LEAST).max(0.0));
-    Some(scene.theme.pad_top + scene.theme.pad_bottom + blocks.iter().map(Block::height).sum::<f32>() - gives)
+    theme.pad_top + theme.pad_bottom + blocks.iter().map(Block::height).sum::<f32>() - gives
 }
 
 /// What a board's sensor `name` of `group` ("temps" or "fans") is called, unless the user named it (see
@@ -4181,7 +4195,9 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
     };
     // A workbench lane in a shape of its own (see `Shape`).
     // (A note stuck on the desktop alone is its page whatever its size: it has none.)
-    if let (Detail::Shape(_), Some(what)) = (detail, bench(scene, id)) {
+    // (Made only so: what it holds, a calendar's days listed or every tile of the station, was made for every lane at
+    // every detail and let go.)
+    if let Some(what) = matches!(detail, Detail::Shape(_)).then(|| bench(scene, id)).flatten() {
         return Some(vec![Block::Bench(what)]);
     }
     Some(match id {
@@ -15701,4 +15717,5 @@ seven".into()));
         assert_eq!(shows(640.0, 420.0).0, calendar::Look::Beside);
         crate::calendar::store::pretend(Vec::new());
     }
+
 }

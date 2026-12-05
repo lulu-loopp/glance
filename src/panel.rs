@@ -715,6 +715,15 @@ impl Controller {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
+        // Ahead of the work at normal priority on the machine (a training, a video turned over on every core): the
+        // panel and the widgets are drawn here, and behind such work drew a frame in tens of milliseconds what they
+        // draw in a few, as they move. (Its windows never take the focus, which would have raised it so.)
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+            if let Err(error) = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) {
+                crate::journal::note(format!("the panel's thread kept its priority ({error})"));
+            }
+        }
         // The panels, each up at an edge or hidden to serve the next (see the top): the first made at once.
         let mut panels: Vec<Panel<'s>> = vec![Panel::new(self).expect("panel window")];
         // The edge a panel was last opened at, by where along it (on its screen): what the shortcut and the tray open
@@ -5047,18 +5056,32 @@ impl<'a> Panel<'a> {
             }
         }
         let (prefs, theme, lang, scroll, tab, hover, pinned) = (&self.drawn, &self.theme, self.lang, self.scrolls, self.tab, self.hover, self.pinned);
+        // The lanes as they are drawn, made once a frame and measured as they are made: made again only where it is
+        // laid out anew (each lane's blocks are made from the calendar's events, the station's items and the rest
+        // afresh, and were made five times a frame to be measured).
+        let mut drawn: Option<Vec<view::Lane>> = None;
         if let Some(opening) = &mut self.opening {
             // What the machine has shown since joins its lane where it fits (each lane measured holding what it would
             // hold).
             let probe = scene_from(controller, readings, prefs, theme, lang, scroll, tab, hover, pinned, &now);
             let height = |id: &str, seen: &Seen, detail| view::lane_height(&probe, id, seen, detail);
             opening.grow(&now, &info, height);
+            let lanes = view::lanes(&scene_from(controller, readings, prefs, theme, lang, scroll, tab, hover, pinned, &opening.seen));
             // A lane come or gone since (the devices' as the first joins or the last leaves, Docker's, WSL's, a
             // volume's), or one holding more than its box now (devices it held come back with others): laid out
-            // anew, holding what it held.
-            let lanes: Vec<String> = view::heights(&probe).into_iter().map(|(id, _)| id).collect();
-            if !opening.lays_out(&lanes) || opening.overflows(|id, seen, detail| view::lane_least(&probe, id, seen, detail)) {
+            // anew, holding what it held. (Holding all it has seen, what it draws is what it is measured by; else it
+            // is measured as it would hold all, and at the detail it shows.)
+            let ids: Vec<String> = if opening.seen == now { lanes.iter().map(|lane| lane.id().to_string()).collect() } else { view::shown_lanes(&probe) };
+            let again = !opening.lays_out(&ids)
+                || if opening.detail() == Detail::Full {
+                    opening.overflows(|id, _, _| lanes.iter().find(|lane| lane.id() == id).map(|lane| lane.least(theme)))
+                } else {
+                    opening.overflows(|id, seen, detail| view::lane_least(&probe, id, seen, detail))
+                };
+            if again {
                 self.held = self.opening.take().map(|opening| opening.seen);
+            } else {
+                drawn = Some(lanes);
             }
         }
         let opening = match &mut self.opening {
@@ -5093,7 +5116,7 @@ impl<'a> Panel<'a> {
                 self.opening.insert(arrange::Opening::new(theme, self.edge, &lanes, wide, shows, work, self.columns, self.size, want, now.clone()).giving(view::gives(&scene)))
             }
         };
-        let mut lanes = view::lanes(&scene_from(controller, readings, prefs, theme, lang, scroll, tab, hover, pinned, &opening.seen));
+        let mut lanes = drawn.unwrap_or_else(|| view::lanes(&scene_from(controller, readings, prefs, theme, lang, scroll, tab, hover, pinned, &opening.seen)));
         view::todo::write_in(&mut lanes, &crate::ui::todo::field(self.window.hwnd, Instant::now()).0);
         let (layout, zoom, size) = (opening.layout.clone(), opening.zoom, opening.size);
         // The AI component's dock has no bar: its pin and its settings in a row outside it, as the strip of what plays
@@ -5180,7 +5203,9 @@ impl<'a> Panel<'a> {
         self.step_restore(now, false);
         self.follow_pcs();
         self.follow_lit(now);
+        let followed = began.elapsed();
         let readings = self.readings(now);
+        let read = began.elapsed();
         // (A PC's page due to say it does not answer; readings from before, to be taken for not coming.)
         let pc_due = readings.pcs.as_ref().filter(|pcs| matches!(pcs.status, view::PcStatus::Connecting | view::PcStatus::Stale)).map(|_| self.pc_since + crate::pcs::ANSWER_WITHIN);
         self.pcs_shown = readings.pcs.clone();
@@ -5482,10 +5507,17 @@ impl<'a> Panel<'a> {
                 crate::ui::naming::placed(hwnd, field, px);
             }
         }
-        // A frame slow enough to be seen, noted (as the widgets' and the settings' are).
+        // A frame slow enough to be seen, noted (as the widgets' and the settings' are). Each, part by part, for the
+        // performance pass, while its marks are written.
         let whole = began.elapsed();
+        let ms = |d: Duration| d.as_secs_f32() * 1000.0;
+        crate::perf::mark(|| {
+            format!(
+                "panel parts {:.2} ms: laid out {:.2} (followed {:.2}, read {:.2}, arranged {:.2}), made ready {:.2}, drawn {:.2} (given {:.2}, painted {:.2}, ended {:.2}; {}), handed {:.2}, after {:.2}; {:?}{}",
+                ms(whole), ms(laid_out), ms(followed), ms(read - followed), ms(laid_out - read), ms(drawing - laid_out), ms(drew - drawing), ms(took.given), ms(took.painted), ms(took.ended), took.spent, ms(took.handed), ms(whole - drew), self.part, if moving { ", moving" } else { "" }
+            )
+        });
         if whole > SLOW_FRAME {
-            let ms = |d: Duration| d.as_secs_f32() * 1000.0;
             let what = format!("{:?}, {} lanes, {}x{} px{}{}, {}", self.part, lanes.len(), size.0, size.1, if by_hand { ", sized by hand" } else { "" }, if moving { ", moving" } else { "" }, self.gfx.drawing_on());
             crate::widget::note_sparingly("panel frame", || {
                 format!(

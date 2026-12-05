@@ -650,6 +650,13 @@ impl Gfx {
                 guard.GetMultithreadProtected().as_bool()
             });
         let dxgi: IDXGIDevice = d3d.cast()?;
+        // Its work done on the card ahead of other programs' (a training, videos turned over): behind them, a frame
+        // waited for the card for most of the time it had. (Above normal, as far as Windows lets this process.)
+        if software.is_none() {
+            if let Err(error) = unsafe { dxgi.SetGPUThreadPriority(GPU_PRIORITY) } {
+                crate::journal::note(format!("the graphics device kept its priority on the card ({error})"));
+            }
+        }
         {
             let key = adapter.map(|adapter| adapter.luid);
             let said = described(&dxgi, software.is_some());
@@ -3068,6 +3075,9 @@ unsafe extern "system" fn tended(_: HWND, _: u32, timer: usize, _: u32) {
 /// How much of the graphics card's memory Direct2D keeps for its effects' textures (bytes; see `Gfx::new`): a few
 /// of a large panel's.
 const EFFECTS_KEPT: u64 = 96 << 20;
+
+/// How far ahead of other programs' work its device's is done on the card (-7 to 7, 0 as they are by default).
+const GPU_PRIORITY: i32 = 7;
 
 /// The step a surface's size is made in (physical px; see `room`).
 const SURFACE_STEP: u32 = 128;
