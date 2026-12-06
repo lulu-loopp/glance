@@ -128,6 +128,58 @@ enum SubOf {
 struct Sub {
     of: SubOf,
     plate: Plate,
+    /// When it was opened, and how it comes in from the row it opened from (see `appear`): which way that is, how far
+    /// along its facing edge, how large it is (DIPs).
+    came: Instant,
+    toward: crate::ui::appear::Toward,
+    along: f32,
+    area: (f32, f32),
+}
+
+impl Sub {
+    /// How far in it is at `now`, coming in.
+    fn appear(&self, now: Instant) -> crate::ui::appear::Appear {
+        crate::ui::appear::Appear::at(Some(now.saturating_duration_since(self.came)), self.toward, self.area, self.along)
+    }
+
+    /// Closed: going back toward the row it opened from, from as far in as it came, drawn as it was last (see
+    /// `SUBS_GOING`), taking nothing meanwhile.
+    fn go(mut self, look: Look, scale: f32) {
+        let now = Instant::now();
+        let had = self.appear(now).opacity;
+        self.plate.window.set_click_through(true);
+        SUBS_GOING.with_borrow_mut(|going| going.push((self, look, scale, now, had)));
+    }
+}
+
+thread_local! {
+    /// Plates closed under a card (see `Sub::go`), each going back toward its row: how it was drawn (its look, its
+    /// scale), since when, from as far in as it had come.
+    static SUBS_GOING: RefCell<Vec<(Sub, Look, f32, Instant, f32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The plates closed under a card, a frame on as they go: each gone once it has gone back as far as it came. Whether
+/// any is going still.
+fn subs_going(now: Instant) -> bool {
+    let gone: Vec<Sub> = SUBS_GOING.with_borrow_mut(|going| {
+        let (gone, left): (Vec<_>, Vec<_>) = std::mem::take(going).into_iter().partition(|(_, _, _, since, _)| now.saturating_duration_since(*since) >= crate::ui::appear::takes_out());
+        *going = left;
+        let mut failed = Vec::new();
+        for (at, (sub, look, scale, since, had)) in going.iter_mut().enumerate() {
+            let appear = crate::ui::appear::Appear::shown(crate::ui::appear::going(*had, now.saturating_duration_since(*since)), sub.toward, sub.area, sub.along);
+            if !sub.plate.draw_as_it_was(*scale, *look, sub.area, appear) {
+                failed.push(at);
+            }
+        }
+        let failed: Vec<Sub> = failed.into_iter().rev().map(|at| going.remove(at).0).collect();
+        gone.into_iter().map(|(sub, ..)| sub).chain(failed).collect()
+    });
+    for sub in gone {
+        let rect = sub.plate.rect;
+        sub.plate.window.destroy();
+        crate::widget::own_window_changed(rect);
+    }
+    SUBS_GOING.with_borrow(|going| !going.is_empty())
 }
 
 /// A window drawn as a menu's sheet: its device, its window, what it shows (taken out while it is drawn on), the room
@@ -159,12 +211,22 @@ impl Plate {
     }
 
     /// Drawn `plate` large (DIPs) at `scale` in `look`, by `paint`. Whether it was.
-    fn draw(&mut self, scale: f32, look: Look, plate: (f32, f32), paint: impl FnOnce(&dyn Canvas, bool)) -> bool {
+    fn draw(&mut self, scale: f32, look: Look, plate: (f32, f32), appear: crate::ui::appear::Appear, paint: impl FnOnce(&dyn Canvas, bool)) -> bool {
+        self.drawn += 1;
+        self.drawn_as(scale, look, plate, appear, paint)
+    }
+
+    /// Drawn again as it was drawn last, as far in as `appear` says (going: see `Sub::go`).
+    fn draw_as_it_was(&mut self, scale: f32, look: Look, plate: (f32, f32), appear: crate::ui::appear::Appear) -> bool {
+        self.drawn_as(scale, look, plate, appear, |_, _| {})
+    }
+
+    /// Drawn as `appear` says, what is on it as `paint` draws it where that was not drawn yet (else as it was drawn).
+    fn drawn_as(&mut self, scale: f32, look: Look, plate: (f32, f32), appear: crate::ui::appear::Appear, paint: impl FnOnce(&dyn Canvas, bool)) -> bool {
         let size = ((self.rect.right - self.rect.left).max(1) as u32, (self.rect.bottom - self.rect.top).max(1) as u32);
         let Some(mut surface) = self.surface.take() else { return false };
         let mut words = std::mem::take(&mut self.words);
-        self.drawn += 1;
-        let drawn = surface.draw(&self.gfx.clone(), size, scale, look, self.room, plate, menu::sheet_radius(look, true, plate.1), &mut words, self.drawn, crate::ui::appear::Appear::IN, |_, _| {}, |frame, frosted| paint(frame, frosted));
+        let drawn = surface.draw(&self.gfx.clone(), size, scale, look, self.room, plate, menu::sheet_radius(look, true, plate.1), &mut words, self.drawn, appear, |_, _| {}, |frame, frosted| paint(frame, frosted));
         (self.surface, self.words) = (Some(surface), words);
         if let Err(error) = &drawn {
             gfx::failed("calendar card", &self.gfx, Some(error));
@@ -393,9 +455,10 @@ pub fn tick(now: Instant) -> Option<Duration> {
         }
         !going.is_empty()
     });
+    let subs = subs_going(now);
     let up = CARD.with_borrow_mut(|card| {
         let card = card.as_mut()?;
-        let coming = !card.appear(now).done();
+        let coming = !card.appear(now).done() || card.sub.as_ref().is_some_and(|sub| !sub.appear(now).done());
         let gliding = card.glide(now);
         if card.lighting || coming || gliding || card.due.is_some_and(|due| due <= now) {
             card.redraw();
@@ -407,7 +470,7 @@ pub fn tick(now: Instant) -> Option<Duration> {
             (blink, frame) => blink.or(frame),
         }
     });
-    match (up, going.then(crate::ui::motion::until_refresh)) {
+    match (up, (going || subs).then(crate::ui::motion::until_refresh)) {
         (Some(up), Some(frame)) => Some(up.min(frame)),
         (up, frame) => up.or(frame),
     }
@@ -430,9 +493,7 @@ pub fn close(_asked: bool) {
     crate::ui::window::let_go_of_capture(hwnd);
     crate::ui::tip::hide();
     if let Some(sub) = card.sub.take() {
-        let rect = sub.plate.rect;
-        sub.plate.window.destroy();
-        crate::widget::own_window_changed(rect);
+        sub.go(card.look, card.scale);
     }
     let before = card.before;
     // (Going back toward what it opened from, from as far in as it came: see `tick`.)
@@ -1016,9 +1077,7 @@ impl Card {
     fn close_sub(&mut self) {
         crate::ui::tip::hide();
         if let Some(sub) = self.sub.take() {
-            let rect = sub.plate.rect;
-            sub.plate.window.destroy();
-            crate::widget::own_window_changed(rect);
+            sub.go(self.look, self.scale);
         }
         self.sub_hits.clear();
         self.pointed = None;
@@ -1029,7 +1088,7 @@ impl Card {
         self.end_glide();
         let Some(shown) = self.shown() else { return };
         let row = if of == SubOf::Calendars { EditHit::Calendars } else { EditHit::Colours };
-        let Some(&((x, y, _, h), _)) = self.layout(&shown).0.iter().find(|(_, hit)| *hit == row) else { return };
+        let Some(&((x, y, row_w, h), _)) = self.layout(&shown).0.iter().find(|(_, hit)| *hit == row) else { return };
         let tall = self.sub_height(of);
         let look = self.look;
         let Some(mut plate) = Plate::new(self.plate.rect, look, false) else { return };
@@ -1044,7 +1103,9 @@ impl Card {
         // (Never part of what is behind a glass of Glance's, as a tip is not.)
         crate::ui::scene::leave_out(plate.window.hwnd, true);
         plate.window.set_click_through(true);
-        self.sub = Some(Sub { of, plate });
+        // (Coming in from its row, over it or under it.)
+        let toward = if top == below { crate::ui::appear::Toward::Up } else { crate::ui::appear::Toward::Down };
+        self.sub = Some(Sub { of, plate, came: Instant::now(), toward, along: (row_w / 2.0).min(SUB_W), area: (SUB_W, tall) });
         self.pointed = None;
     }
 
@@ -1201,7 +1262,8 @@ impl Card {
         let tall = self.sub_height(sub.of);
         let mut hits = Vec::new();
         let first = sub.plate.drawn == 0;
-        let drawn = sub.plate.draw(self.scale, self.look, (SUB_W, tall), |frame, frosted| self.paint_sub(frame, sub.of, shown, frosted, &mut hits));
+        let appear = sub.appear(Instant::now());
+        let drawn = sub.plate.draw(self.scale, self.look, (SUB_W, tall), appear, |frame, frosted| self.paint_sub(frame, sub.of, shown, frosted, &mut hits));
         self.sub_hits = hits;
         if drawn && first {
             sub.plate.window.place(sub.plate.rect);

@@ -181,6 +181,8 @@ struct Drawn {
     gfx: Rc<Gfx>,
     surface: Option<(super::menu::Drawn, super::menu::Look)>,
     showing: Option<Showing>,
+    /// Where its window is put: moved only once it is drawn for where it goes (see `Notice::draw`).
+    placed: Option<RECT>,
 }
 
 impl Drawn {
@@ -507,13 +509,14 @@ impl Peek {
         }
     }
 
-    /// Its window made (once), on the device for its screen, placed at `place`: whether it is there to draw on.
+    /// Its window made (once), on the device for its screen, to be placed at `place` as it is drawn there (see `draw`):
+    /// whether it is there to draw on.
     fn make(&mut self, place: Place) -> bool {
         let Ok(gfx) = gfx::for_area(place.window) else { return false };
         if self.drawn.is_none() {
             // (One the compositor draws what is behind into, for the skins that frost it: a layered one it does not.)
             let Ok(window) = Window::see_through() else { return false };
-            self.drawn = Some(Drawn { window, gfx: gfx.clone(), surface: None, showing: None });
+            self.drawn = Some(Drawn { window, gfx: gfx.clone(), surface: None, showing: None, placed: None });
         }
         let drawn = self.drawn.as_mut().unwrap();
         // (What it drew with on another device goes with it: see `life`.)
@@ -521,7 +524,6 @@ impl Peek {
             drawn.gone();
             drawn.gfx = gfx;
         }
-        drawn.window.place(place.window);
         true
     }
 
@@ -891,6 +893,12 @@ impl Peek {
         if !face.is_empty() {
             self.face = face;
         }
+        // (Moved there once drawn for there: moved as what it says changed and drawn on the next frame, it showed what
+        // it said before, in a window as large as what it says now, for a frame.)
+        if drawn.placed != Some(place.window) {
+            drawn.window.place(place.window);
+            drawn.placed = Some(place.window);
+        }
         drawn.window.show();
         // (A PIN asked for: written at once, out, without a press first.)
         if self.written.as_ref().is_some_and(|written| !written.keys) && self.sliding.is_none_or(|(_, out, _)| out) {
@@ -950,6 +958,7 @@ impl Peek {
         if done.is_ok() {
             drawn.surface = Some(surface);
             drawn.window.place(rect);
+            drawn.placed = Some(rect);
             drawn.window.show();
         } else if !gfx::failed("nearby notice", &drawn.gfx, done.as_ref().err()) {
             drawn.surface = Some(surface);

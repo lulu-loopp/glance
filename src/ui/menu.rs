@@ -504,10 +504,9 @@ impl Menu {
     /// `at` is on (its top left corner, kept on that screen), and shown, not yet in front. None where it could not be.
     #[allow(clippy::too_many_arguments)]
     fn made(items: Vec<Item<'static>>, look: Look, at: POINT, window: windows::core::Result<Window>, with_the_panel: bool, most: Option<usize>, picker: Option<(RECT, Option<i32>)>, place: impl FnOnce(&Sheet, (i32, i32), i32, f32, RECT) -> (i32, i32)) -> Option<Menu> {
-        // (One left and going, gone at once: another comes.)
-        for gone in GOING.with(|going| std::mem::take(&mut *going.borrow_mut())) {
-            gone.gone();
-        }
+        // (One left and going goes on going under it: gone at once, it left nothing up for the frames before this one
+        // came in, and the menus blinked as one took another's place, choices up beside a menu as another row opened
+        // others.)
         let contact = crate::mouse::monitor_at(at)?;
         // (On the device for its screen: see `gfx::on_screen`.)
         let gfx = gfx::for_area(contact.monitor).ok()?;
@@ -571,16 +570,44 @@ impl Menu {
         if self.sub.as_ref().is_none_or(|(at, _)| *at != row) {
             return;
         }
-        let (in_sub, lit, scroll) = (self.in_sub, self.sub.as_ref().and_then(|(_, sub)| sub.lit), self.sub.as_ref().map_or(0.0, |(_, sub)| sub.sheet.scroll));
-        if let Some((_, sub)) = self.sub.take() {
-            sub.close();
+        // (The same window drawn with them where it is: closed and opened again, they blinked out and came in anew as
+        // they were read.)
+        let more = self.items[row].more.clone();
+        if let Some((_, sub)) = self.sub.as_mut() {
+            if !sub.refill(more) {
+                if let Some((_, sub)) = self.sub.take() {
+                    sub.close();
+                }
+                self.in_sub = false;
+            }
         }
-        self.follow_sub(Some(row));
-        self.sub_act(|sub| sub.turn(scroll));
-        if in_sub && self.sub.is_some() {
-            self.in_sub = true;
-            self.sub_light(|sub| lit.filter(|at| *at < sub.items.len()));
+    }
+
+    /// Its choices now `items` (what they list changed while it is up): drawn so where it is (its top kept, on its
+    /// screen) at their size, the one lit and how far it was turned kept as far as they still are. Whether it could be.
+    fn refill(&mut self, items: Vec<Item<'static>>) -> bool {
+        let margin = (self.room * self.scale) as i32;
+        let Some(contact) = crate::mouse::monitor_at(POINT { x: self.rect.left + margin, y: self.rect.top + margin }) else { return false };
+        let work = contact.work;
+        let mut sheet = Sheet::new(&self.gfx, &items, self.look);
+        sheet.shown = sheet.height.min(((work.bottom - work.top) as f32 / self.scale).floor());
+        sheet.scroll = sheet.turned(self.sheet.scroll);
+        let (w, h) = (((sheet.width + 2.0 * self.room) * self.scale) as i32, ((sheet.shown + 2.0 * self.room) * self.scale) as i32);
+        let left = self.rect.left.clamp(work.left - margin, (work.right - w + margin).max(work.left - margin));
+        let top = self.rect.top.clamp(work.top - margin, (work.bottom - h + margin).max(work.top - margin));
+        self.lit = self.lit.filter(|lit| *lit < items.len() && items[*lit].open());
+        (self.items, self.sheet, self.size) = (items, sheet, (w, h));
+        let rect = RECT { left, top, right: left + w, bottom: top + h };
+        let moved = rect != self.rect;
+        self.rect = rect;
+        if !self.draw() {
+            return false;
         }
+        if moved {
+            self.window.place(rect);
+            crate::widget::own_window_changed(rect);
+        }
+        true
     }
 
     /// What a choice made in the choices that the choice `row` opens is told as, the `at`th of them: after all the

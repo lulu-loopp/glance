@@ -216,6 +216,11 @@ pub fn screens_changed() {
 pub fn hide() {
     TIP.with(|kept| {
         if let Some(tip) = kept.borrow_mut().as_mut().filter(|tip| !tip.said.0.is_empty()) {
+            // (What it showed let go of first: kept, it showed it where it was next shown, for a frame, before what it
+            // said there came.)
+            if let Some(surface) = &mut tip.surface {
+                surface.release(&tip.gfx);
+            }
             tip.window.hide();
             tip.said.0.clear();
             tip.hidden();

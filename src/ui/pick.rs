@@ -255,8 +255,12 @@ pub struct Picker {
     scale: f32,
     rect: RECT,
     work: RECT,
-    /// Whether it is above the button it was opened by (its bottom kept by it, as tall as it is at once).
+    /// Whether it is above the button it was opened by: its window as tall as it can be, its bottom by the button, its
+    /// sheet at the bottom of it, growing and shrinking up (see `lifted`).
     above: bool,
+    /// How far down its window its sheet was last drawn (DIPs): above its button, the room over it as the month shown
+    /// is shorter than the longest (see `above`).
+    lifted: std::cell::Cell<f32>,
     owner: isize,
     of: For,
     mode: Mode,
@@ -449,10 +453,11 @@ fn value_of(when: When) -> (Value, bool) {
 }
 
 /// Where a picker opened by the button at `anchor` is placed on the screen whose work area is `work` (pixels, `scale` of
-/// them a DIP, with `room` DIPs round it for its shadow), as tall as its month makes it now and at most (`tall`, DIPs),
-/// and whether it is above the button. Below the button where it fits, else beside what holds it (`beside`, where it is
-/// opened beside that), else above where it fits, else as low as the screen lets it be (over the button).
-fn placed(anchor: RECT, beside: Option<RECT>, work: RECT, scale: f32, room: f32, (now, most): (f32, f32)) -> (RECT, bool) {
+/// them a DIP, with `room` DIPs round it for its shadow), as tall as its month can make it (`most`, DIPs), and whether
+/// it is above the button (its window that tall then too: see `Picker::above`). Below the button where it fits, else
+/// beside what holds it (`beside`, where it is opened beside that), else above where it fits, else as low as the screen
+/// lets it be (over the button).
+fn placed(anchor: RECT, beside: Option<RECT>, work: RECT, scale: f32, room: f32, most: f32) -> (RECT, bool) {
     let px = |dips: f32| (dips * scale).round() as i32;
     let (w, h) = (px(WIDTH + 2.0 * room), px(most + 2.0 * room));
     let below = anchor.bottom + px(APART) - px(room);
@@ -470,13 +475,12 @@ fn placed(anchor: RECT, beside: Option<RECT>, work: RECT, scale: f32, room: f32,
         ((across, below), false)
     } else if let Some(left) = beside {
         ((left, (anchor.top - px(90.0) - px(room)).clamp(work.top - px(room), (work.bottom - h + px(room)).max(work.top - px(room)))), false)
-    } else if anchor.top - px(APART) - px(now) >= work.top {
-        ((across, anchor.top - px(APART) + px(room) - px(now + 2.0 * room)), true)
+    } else if anchor.top - px(APART) - px(most) >= work.top {
+        ((across, anchor.top - px(APART) + px(room) - h), true)
     } else {
         ((across, (work.bottom - h + px(room)).max(work.top - px(room))), false)
     };
-    let tall = if above { px(now + 2.0 * room) } else { h };
-    (RECT { left, top, right: left + w, bottom: top + tall }, above)
+    (RECT { left, top, right: left + w, bottom: top + h }, above)
 }
 
 impl Picker {
@@ -500,7 +504,7 @@ impl Picker {
         picker.kept = kept_times();
         picker.scale = look.px(contact.scale);
         picker.work = contact.work;
-        let (rect, above) = placed(anchor, beside, contact.work, picker.scale, picker.room, (picker.height(), picker.height_of(6)));
+        let (rect, above) = placed(anchor, beside, contact.work, picker.scale, picker.room, picker.height_of(6));
         picker.rect = rect;
         picker.above = above;
         if !picker.draw() {
@@ -546,6 +550,7 @@ impl Picker {
             rect: RECT::default(),
             work: RECT::default(),
             above: false,
+            lifted: std::cell::Cell::new(0.0),
             owner: 0,
             of,
             mode,
@@ -812,9 +817,6 @@ impl Picker {
         self.month = month;
         self.month_dir = dir;
         self.jump_disc.set(true);
-        if self.above {
-            self.fit();
-        }
     }
 
     fn shift_month(&mut self, by: i32) {
@@ -935,7 +937,7 @@ impl Picker {
 
     fn handle(&mut self, msg: &MSG) -> Handled {
         let (px, py) = ((msg.lParam.0 & 0xFFFF) as i16 as i32, ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32);
-        let at = (px as f32 / self.scale - self.room, py as f32 / self.scale - self.room);
+        let at = (px as f32 / self.scale - self.room, py as f32 / self.scale - self.room - self.lifted.get());
         match msg.message {
             WM_MOUSEMOVE => {
                 self.pointer = at;
@@ -982,7 +984,7 @@ impl Picker {
             }
             WM_MOUSEWHEEL => {
                 // (On the screen.)
-                let at = ((px - self.rect.left) as f32 / self.scale - self.room, (py - self.rect.top) as f32 / self.scale - self.room);
+                let at = ((px - self.rect.left) as f32 / self.scale - self.room, (py - self.rect.top) as f32 / self.scale - self.room - self.lifted.get());
                 let down = ((msg.wParam.0 >> 16) as u16 as i16) < 0;
                 let set = self.wheel(at, down);
                 self.redraw();
@@ -1305,18 +1307,6 @@ impl Picker {
 
     // Where it is.
 
-    /// As tall as the month shown makes it, where it is above its button (its bottom kept by that).
-    fn fit(&mut self) {
-        let px = |dips: f32| (dips * self.scale).round() as i32;
-        let h = px(self.height() + 2.0 * self.room);
-        if self.rect.bottom - self.rect.top != h {
-            self.rect.top = self.rect.bottom - h;
-            let _ = self.draw();
-            self.window.place(self.rect);
-            crate::widget::own_window_changed(self.rect);
-        }
-    }
-
     fn redraw(&mut self) {
         let _ = self.draw();
     }
@@ -1344,14 +1334,19 @@ impl Picker {
         let held = self.pressed.filter(|&pressed| self.hover == Some(pressed));
         self.lighting = self.lights.light(now, self.hover.as_ref(), held.as_ref());
         let weeks = self.weeks(self.month);
-        let grid = self.animate("grid", weeks as f32 * CELL, GROW, now, self.above || reduced());
+        let grid = self.animate("grid", weeks as f32 * CELL, GROW, now, reduced());
         let tall = self.ruler_y(grid) + RULER + FOOT;
+        // (Above its button, its sheet at the bottom of its window: its top moving up as it grows, down as it shrinks,
+        // its window where it is, both in one frame of the compositor's.)
+        let lifted = if self.above { self.height_of(6) - tall } else { 0.0 };
+        self.lifted.set(lifted);
+        let appear = super::appear::Appear { by: (0.0, lifted), ..super::appear::Appear::IN };
         let size = ((self.rect.right - self.rect.left).max(1) as u32, (self.rect.bottom - self.rect.top).max(1) as u32);
         let Some(mut surface) = self.surface.take() else { return false };
         let mut words = std::mem::take(&mut self.words);
         self.drawn += 1;
         let mut hits = Vec::new();
-        let drawn = surface.draw(&self.gfx.clone(), size, self.scale, self.look, self.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.drawn, super::appear::Appear::IN, |_, _| {}, |frame, frosted| self.paint(frame, frosted, grid, now, &mut hits));
+        let drawn = surface.draw(&self.gfx.clone(), size, self.scale, self.look, self.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.drawn, appear, |_, _| {}, |frame, frosted| self.paint(frame, frosted, grid, now, &mut hits));
         (self.surface, self.words) = (Some(surface), words);
         *self.hits.borrow_mut() = hits;
         if let Err(error) = &drawn {
@@ -2159,7 +2154,7 @@ mod placing {
     use super::*;
 
     const WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
-    const TALL: (f32, f32) = (520.0, 560.0);
+    const TALL: f32 = 560.0;
 
     fn on_screen(rect: RECT, room: i32) -> bool {
         rect.left + room >= WORK.left && rect.top + room >= WORK.top && rect.right - room <= WORK.right && rect.bottom - room <= WORK.bottom

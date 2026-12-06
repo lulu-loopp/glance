@@ -557,6 +557,8 @@ struct Hint {
     /// `hide_hint`), as a small thing comes and goes. What it was last drawn as, to draw it going.
     seen: crate::ui::motion::Transition,
     last: (RECT, bool, f32, Option<Ground>),
+    /// Where its window is: over its widget's whole screen, the hint drawn where it is to be in it (see `draw_hint`).
+    area: Option<RECT>,
     theme: Theme,
 }
 
@@ -5465,8 +5467,8 @@ impl Widget {
             // Never in what a widget sees behind it: it is where the widget
             // would go, not part of the desktop.
             crate::ui::scene::leave_out(window.hwnd, true);
-            let surface = Surface::new(&self.gfx, window.hwnd).ok();
-            self.hint = Some(Hint { window, surface, gfx: self.gfx.clone(), drawn: None, seen: crate::ui::motion::Transition::settled(0.0), last: (rect, firm, strength, ground), theme: theme.clone() });
+            let surface = Surface::new(&self.gfx, window.hwnd).ok().map(Surface::clipped);
+            self.hint = Some(Hint { window, surface, gfx: self.gfx.clone(), drawn: None, seen: crate::ui::motion::Transition::settled(0.0), last: (rect, firm, strength, ground), theme: theme.clone(), area: None });
         }
         let Some(hint) = self.hint.as_mut() else { return };
         let now = Instant::now();
@@ -5501,18 +5503,26 @@ impl Widget {
         }
         let strength = strength * seen;
         hint.drawn = Some(this);
-        // Just under the widget in hand, as Windows' own snap preview is under the window moved: over it, the hint's
-        // pane lay on the widget where the two met, which came out dimmed, lighter or darker, as it was picked up.
-        hint.window.place_under(rect, Some(self.window.hwnd));
-        hint.window.show_in_place();
         let Some(surface) = hint.surface.as_mut() else { return on_way };
+        // Its window over the whole screen, the hint moved in it with what it shows, in the same frame of the
+        // compositor's (as the panel's sheet is: see `Surface::offset`). Its window moved to each place and drawn
+        // there, the two came a frame apart, and it showed there for a frame as it was drawn for where it was.
+        let area = self.contact.monitor;
         let scale = self.contact.scale;
         let pixels = ((rect.right - rect.left).max(1) as u32, (rect.bottom - rect.top).max(1) as u32);
         let (w, h) = (pixels.0 as f32 / scale, pixels.1 as f32 / scale);
+        surface.offset((rect.left - area.left, rect.top - area.top));
         let _ = surface.draw(&self.gfx, pixels, scale, |frame| {
             frame.origin(0.0, 0.0);
             paint_hint(frame, &hint.theme, (w, h), firm, strength, ground);
         });
+        // Just under the widget in hand, as Windows' own snap preview is under the window moved: over it, the hint's
+        // pane lay on the widget where the two met, which came out dimmed, lighter or darker, as it was picked up.
+        hint.window.place_under(area, Some(self.window.hwnd));
+        if hint.area != Some(area) {
+            hint.area = Some(area);
+            hint.window.show_in_place();
+        }
         on_way
     }
 
