@@ -27,6 +27,7 @@ use crate::calendar::edit::{Change, Field, Scope};
 use crate::calendar::events::{Slot, When};
 use crate::calendar::store::{self, Kind, COLOURS};
 use crate::ui::canvas::{fitted, Align, Canvas, Color, Fill, Font, Point};
+use crate::ui::appear::{Appear, Toward};
 use crate::ui::gfx;
 use crate::ui::hover_card::Side;
 use crate::ui::icons::Icon;
@@ -213,10 +214,19 @@ struct Card {
     /// the picker is put away: see `pick`).
     grid: crate::ui::calendar::Grid,
     picking: Option<When>,
+    /// Since when it is up, the side of it what it opened from is on, and how far along that edge the middle of the
+    /// event's row is (DIPs): it comes in from there as a page the pointer rests on does (see `appear`). Put away: since
+    /// when it goes, from as far in as it was.
+    came: Instant,
+    toward: Toward,
+    along: f32,
+    going: Option<(Instant, f32)>,
 }
 
 thread_local! {
     static CARD: RefCell<Option<Card>> = const { RefCell::new(None) };
+    /// Cards put away, going back toward what they opened from (see `close`).
+    static GOING: RefCell<Vec<Card>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The card of `of` opened from the window `owner`, beside `whole` (what it is drawn in, on the screen) on `side`, level
@@ -351,18 +361,37 @@ pub fn keys_left(wparam: WPARAM) -> bool {
 /// Its caret blinked as it is due by `now`, and what the pointer is over or left lit on as it lights up or goes out:
 /// when it is due next (the screen's next frame, while they light; none where it is not up, or nothing changes).
 pub fn tick(now: Instant) -> Option<Duration> {
-    CARD.with_borrow_mut(|card| {
+    // Those put away drawn going, each gone once it is.
+    let going = GOING.with_borrow_mut(|going| {
+        for mut card in std::mem::take(going) {
+            let gone = card.going.is_some_and(|(since, _)| now.saturating_duration_since(since) >= crate::ui::appear::takes_out()) || !card.shown().is_some_and(|shown| card.draw(&shown));
+            if gone {
+                let rect = card.plate.rect;
+                card.plate.window.destroy();
+                crate::widget::own_window_changed(rect);
+            } else {
+                going.push(card);
+            }
+        }
+        !going.is_empty()
+    });
+    let up = CARD.with_borrow_mut(|card| {
         let card = card.as_mut()?;
-        if card.lighting || card.due.is_some_and(|due| due <= now) {
+        let coming = !card.appear(now).done();
+        if card.lighting || coming || card.due.is_some_and(|due| due <= now) {
             card.redraw();
         }
         let blink = card.due.map(|due| due.saturating_duration_since(now));
-        let frame = card.lighting.then(crate::ui::motion::until_refresh);
+        let frame = (card.lighting || coming).then(crate::ui::motion::until_refresh);
         match (blink, frame) {
             (Some(blink), Some(frame)) => Some(blink.min(frame)),
             (blink, frame) => blink.or(frame),
         }
-    })
+    });
+    match (up, going.then(crate::ui::motion::until_refresh)) {
+        (Some(up), Some(frame)) => Some(up.min(frame)),
+        (up, frame) => up.or(frame),
+    }
 }
 
 /// Drawn again as the event is now (it changed: a calendar read again), or put away where it is no more.
@@ -386,9 +415,13 @@ pub fn close(_asked: bool) {
         sub.plate.window.destroy();
         crate::widget::own_window_changed(rect);
     }
-    let (rect, before) = (card.plate.rect, card.before);
-    card.plate.window.destroy();
-    crate::widget::own_window_changed(rect);
+    let before = card.before;
+    // (Going back toward what it opened from, from as far in as it came: see `tick`.)
+    let now = Instant::now();
+    card.going = Some((now, card.appear(now).opacity));
+    card.hover = None;
+    card.pressed = None;
+    GOING.with_borrow_mut(|going| going.push(card));
     if held && !before.is_invalid() {
         let _ = unsafe { SetForegroundWindow(before) };
     }
@@ -443,6 +476,10 @@ impl Card {
             before: HWND::default(),
             grid,
             picking: None,
+            came: Instant::now(),
+            toward: Toward::Left,
+            along: 0.0,
+            going: None,
         };
         let shown = card.shown()?;
         let tall = card.height(&shown);
@@ -466,6 +503,18 @@ impl Card {
         let left = left.clamp(work.left - px(room), (work.right - w + px(room)).max(work.left - px(room)));
         let top = top.clamp(work.top - px(room), (work.bottom - h + px(room)).max(work.top - px(room)));
         card.plate.rect = RECT { left, top, right: left + w, bottom: top + h };
+        // (Coming in from the side of what it opened from, about the point of that edge by the event's row.)
+        card.toward = match side {
+            Side::Right => Toward::Left,
+            Side::Left => Toward::Right,
+            Side::Below => Toward::Up,
+            Side::Above => Toward::Down,
+        };
+        card.along = match side {
+            Side::Right | Side::Left => ((row.top + row.bottom) / 2 - top - px(room)) as f32 / card.scale,
+            Side::Below | Side::Above => ((row.left + row.right) / 2 - left - px(room)) as f32 / card.scale,
+        };
+        card.came = Instant::now();
         if !card.draw(&shown) {
             card.plate.window.destroy();
             return None;
@@ -984,15 +1033,30 @@ impl Card {
         true
     }
 
+    /// How far in it is at `now`, coming in or going (see `came`, `going`), its page `tall` high.
+    fn appear(&self, now: Instant) -> Appear {
+        let area = (WIDTH, self.plate_tall());
+        match self.going {
+            Some((since, had)) => Appear::shown(crate::ui::appear::going(had, now.saturating_duration_since(since)), self.toward, area, self.along),
+            None => Appear::at(Some(now.saturating_duration_since(self.came)), self.toward, area, self.along),
+        }
+    }
+
+    /// How tall its page is now (DIPs).
+    fn plate_tall(&self) -> f32 {
+        (self.plate.rect.bottom - self.plate.rect.top) as f32 / self.scale - 2.0 * self.plate.room
+    }
+
     fn draw(&mut self, shown: &Shown) -> bool {
         let (placed, tall) = self.layout(shown);
         let mut hits = Vec::new();
         let now = Instant::now();
+        let appear = self.appear(now);
         let size = ((self.plate.rect.right - self.plate.rect.left).max(1) as u32, (self.plate.rect.bottom - self.plate.rect.top).max(1) as u32);
         let Some(mut surface) = self.plate.surface.take() else { return false };
         let mut words = std::mem::take(&mut self.plate.words);
         self.plate.drawn += 1;
-        let drawn = surface.draw(&self.plate.gfx.clone(), size, self.scale, self.look, self.plate.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.plate.drawn, crate::ui::appear::Appear::IN, |_, _| {}, |frame, frosted| {
+        let drawn = surface.draw(&self.plate.gfx.clone(), size, self.scale, self.look, self.plate.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.plate.drawn, appear, |_, _| {}, |frame, frosted| {
             self.paint(frame, shown, &placed, frosted, now, &mut hits)
         });
         (self.plate.surface, self.plate.words) = (Some(surface), words);
@@ -1469,6 +1533,11 @@ impl Card {
             before: HWND::default(),
             grid: Default::default(),
             picking: None,
+            // (In place, shown whole.)
+            came: Instant::now().checked_sub(crate::ui::appear::IN).unwrap_or_else(Instant::now),
+            toward: Toward::Left,
+            along: 0.0,
+            going: None,
         }
     }
 }

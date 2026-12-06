@@ -26,11 +26,39 @@ impl Color {
         Color { a: self.a * a, ..self }
     }
 
-    /// This colour going to `to`, as far as `t` says (0 to 1: a colour goes no further than either).
+    /// This colour going to `to`, as far as `t` says (0 to 1: a colour goes no further than either). Mixed as they are
+    /// laid over what is under them (each colour weighed by how clear it is): one of two as clear as each other goes
+    /// straight to the other, and one nearly clear (a faint grey) going to one nearly solid (white) never passes a
+    /// darker grey between, as it did mixed as if each were solid.
     pub fn mix(self, to: Color, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
         let at = |a: f32, b: f32| a + (b - a) * t;
-        Color { r: at(self.r, to.r), g: at(self.g, to.g), b: at(self.b, to.b), a: at(self.a, to.a) }
+        let a = at(self.a, to.a);
+        if a <= 0.0 {
+            return Color { r: at(self.r, to.r), g: at(self.g, to.g), b: at(self.b, to.b), a: 0.0 };
+        }
+        let over = |x: f32, y: f32| at(x * self.a, y * to.a) / a;
+        Color { r: over(self.r, to.r), g: over(self.g, to.g), b: over(self.b, to.b), a }
+    }
+}
+
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+
+    /// A faint black going to a nearly solid white lays over white as nothing darker than the faint black at any step:
+    /// mixed as if each were solid, half way it was a grey half as clear, a quarter darker than white.
+    #[test]
+    fn a_colour_mixed_into_a_clearer_one_never_passes_a_darker_one() {
+        let (rest, lit) = (Color::hex(0x000000, 0.05), Color::hex(0xFFFFFF, 0.95));
+        let on_white = |c: Color| c.r * c.a + (1.0 - c.a);
+        for step in 0..=20 {
+            let shown = on_white(rest.mix(lit, step as f32 / 20.0));
+            assert!(shown >= on_white(rest) - 1e-5 && shown <= 1.0 + 1e-5, "{step}: {shown}");
+        }
+        // (Two as clear as each other: as before.)
+        let half = Color::hex(0xFF0000, 0.5).mix(Color::hex(0x0000FF, 0.5), 0.5);
+        assert!((half.r - 0.5).abs() < 1e-6 && (half.b - 0.5).abs() < 1e-6 && (half.a - 0.5).abs() < 1e-6);
     }
 }
 
