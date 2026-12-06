@@ -156,6 +156,9 @@ const APPEARING: usize = 8;
 const GOING: usize = 9;
 /// Drawn again each frame while a hover's ground comes or goes, or what was held down springs back (see `lights`).
 const LIGHTING: usize = 10;
+/// Drawn again each frame while anything on the sound's page moves, or the page grows or shrinks to what it lists (see
+/// `sound_tick`).
+const SOUNDING: usize = 11;
 
 /// The page's window while one is up (0 while none is): what a page's going asked for later is for (see `go_soon`).
 static PAGE: AtomicIsize = AtomicIsize::new(0);
@@ -379,6 +382,13 @@ struct Beside {
     going: Option<std::time::Instant>,
     /// Given way to a page not shown yet: how far it had gone then, held there till that page shows (see `going_on`).
     held_at: Option<std::time::Duration>,
+    /// The sound's page growing or shrinking to what it lists: from where, to where (physical px, its shadow's room left
+    /// out) and since when, its window as large as both meanwhile, the page drawn in it as far as it has come (see
+    /// `page_on_screen`).
+    glide: Option<(RECT, RECT, std::time::Instant)>,
+    /// Where its window is to be put once it is drawn for there (physical px): put there first, it showed what it had
+    /// drawn for where it was, for a frame, stretched or cut.
+    placing: Option<RECT>,
     /// The kind listed's mark, sliding to it as another is chosen (glass's: see `view::glass_choice`).
     marks: super::thumb::Dots<Kinds>,
     /// The sound's page's own (see `outputs`).
@@ -721,7 +731,7 @@ fn show(opening: Opening) {
             marks: super::thumb::Dots::new(),
             sound: super::outputs::Sound::of(if let Page::Sound { pc, .. } = &opening.page { pc.clone() } else { None }),
             behind_kept: RefCell::new(None),
-            handed: std::cell::Cell::new(false), held_at: None,
+            handed: std::cell::Cell::new(false), held_at: None, glide: None, placing: None,
         };
         let page = beside.page.clone();
         let theme = beside.theme.clone();
@@ -862,7 +872,7 @@ fn let_go(told: bool) {
                 for timer in [BLINK, AGAIN, KEEP, FOLLOW, SHOW, SOUND_TICK] {
                     let _ = KillTimer(Some(beside.hwnd), timer);
                 }
-                for frames in [SLIDING, APPEARING] {
+                for frames in [SLIDING, APPEARING, SOUNDING] {
                     crate::ui::motion::frames::none(beside.hwnd, frames);
                 }
                 crate::ui::motion::frames::every(beside.hwnd, GOING);
@@ -940,7 +950,7 @@ fn going_on() {
 /// (none: not its, the page's own, its own timers among them, or the system's to answer as well). The page's own part is
 /// done then too, or as soon as the page is free.
 fn write(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Option<LRESULT>> {
-    if message == WM_TIMER && matches!(wparam.0, BLINK | AGAIN | KEEP | FOLLOW | SHOW | SLIDING | SOUND_TICK | APPEARING | GOING | LIGHTING) {
+    if message == WM_TIMER && matches!(wparam.0, BLINK | AGAIN | KEEP | FOLLOW | SHOW | SLIDING | SOUND_TICK | APPEARING | GOING | LIGHTING | SOUNDING) {
         return None;
     }
     let answer = ANSWER.with(|held| held.borrow().clone())?;
@@ -1117,7 +1127,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                         beside.keep_soon();
                     }
                     FOLLOW => beside.read_outside(),
-                    SOUND_TICK => {
+                    SOUND_TICK | SOUNDING => {
                         beside.sound_tick();
                         return;
                     }
@@ -1217,6 +1227,7 @@ impl Beside {
     /// Its page put at `page` (physical px, its shadow's room left out), as large as that is; a note's words' box
     /// with it.
     fn move_to(&mut self, page: RECT) {
+        (self.glide, self.placing) = (None, None);
         let room = (self.inset * self.scale).round() as i32;
         let (wide, tall) = (page.right - page.left, page.bottom - page.top);
         unsafe {
@@ -1297,7 +1308,15 @@ impl Beside {
 
     /// The point (`x`, `y`) physical px in its window, on its page (DIPs from the page's corner, past its shadow's room).
     fn on_page(&self, x: f32, y: f32) -> (f32, f32) {
-        (x / self.scale - self.inset, y / self.scale - self.inset)
+        let (dx, dy) = self.page_in_window();
+        (x / self.scale - self.inset - dx, y / self.scale - self.inset - dy)
+    }
+
+    /// How far its page is in from where its window's page is (DIPs): as far as the sound's page has grown or shrunk
+    /// from one side (see `glide`), none otherwise.
+    fn page_in_window(&self) -> (f32, f32) {
+        let (page, window) = (self.page_on_screen(), self.window_page());
+        ((page.left - window.left) as f32 / self.scale, (page.top - window.top) as f32 / self.scale)
     }
 
     /// How large its page `page` (as `page_on_screen` finds it) is, in DIPs.
@@ -1317,11 +1336,34 @@ impl Beside {
         along as f32 / self.scale
     }
 
+    /// Where its page is drawn on the screen (physical px): its window's page, or as far as the sound's page has come
+    /// growing or shrinking in it (see `glide`).
     fn page_on_screen(&self) -> RECT {
-        let mut place = RECT::default();
-        let _ = unsafe { GetWindowRect(self.hwnd, &mut place) };
+        let Some((from, to, since)) = self.glide else { return self.window_page() };
+        let t = (since.elapsed().as_secs_f32() / crate::ui::motion::STANDARD.as_secs_f32()).min(1.0);
+        let along = crate::ui::motion::MOVE.at(t);
+        let at = |a: i32, b: i32| a + ((b - a) as f32 * along).round() as i32;
+        RECT { left: at(from.left, to.left), top: at(from.top, to.top), right: at(from.right, to.right), bottom: at(from.bottom, to.bottom) }
+    }
+
+    /// Where its window's page is on the screen (physical px, its shadow's room left out): where its window is, or is
+    /// to be put once drawn (see `placing`).
+    fn window_page(&self) -> RECT {
+        let place = self.placing.unwrap_or_else(|| {
+            let mut place = RECT::default();
+            let _ = unsafe { GetWindowRect(self.hwnd, &mut place) };
+            place
+        });
         let room = (self.inset * self.scale).round() as i32;
         RECT { left: place.left + room, top: place.top + room, right: place.right - room, bottom: place.bottom - room }
+    }
+
+    /// Its window to be put where its page is to be `page` (physical px, its shadow's room left out), once drawn for
+    /// there (see `placing`), the way to the sound's page followed there.
+    fn place_window(&mut self, page: RECT, sound: RECT) {
+        let room = (self.inset * self.scale).round() as i32;
+        self.placing = Some(RECT { left: page.left - room, top: page.top - room, right: page.right + room, bottom: page.bottom + room });
+        self.sound_at(sound);
     }
 
     /// The page's own part of what was written in a note's words' box (see `note::Writing::written`): kept a moment after
@@ -1738,7 +1780,17 @@ impl Beside {
         super::typing::place_ime(self.hwnd, POINT { x: px(x + self.inset), y: px(y + self.inset) }, px(y + self.inset + h) - px(y + self.inset), "Microsoft YaHei UI", px(self.theme.body.size));
     }
 
+    /// Drawn (see `draw_now`), then put where it is to be, where that changes (see `placing`).
     fn draw(&mut self) {
+        self.draw_now();
+        if let Some(place) = self.placing.take() {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, None, place.left, place.top, place.right - place.left, place.bottom - place.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    fn draw_now(&mut self) {
         // (Lit as the pointer is now, on what was drawn last: drawn again each frame while that moves.)
         let over = self.over();
         let held = self.pressed.clone().filter(|held| over.first() == Some(held));
@@ -1748,10 +1800,17 @@ impl Beside {
         } else {
             crate::ui::motion::frames::none(self.hwnd, LIGHTING);
         }
-        let mut inside = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut inside);
-        }
+        // (As large as it is to be, where it is to be put once drawn.)
+        let inside = match self.placing {
+            Some(place) => RECT { left: 0, top: 0, right: place.right - place.left, bottom: place.bottom - place.top },
+            None => {
+                let mut inside = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(self.hwnd, &mut inside);
+                }
+                inside
+            }
+        };
         let size = (inside.right.max(0) as u32, inside.bottom.max(0) as u32);
         if size.0 == 0 || size.1 == 0 {
             return;
@@ -1770,7 +1829,15 @@ impl Beside {
         let Some(mut surface) = self.surface.take() else { return };
         let gfx = self.gfx.clone();
         let inset = self.inset;
-        let area = page_area(size, inset, self.scale);
+        // (The sound's page growing or shrinking: as large as it has come, as far in from its window's page.)
+        let (dx, dy) = self.page_in_window();
+        let area = match self.glide {
+            Some(_) => {
+                let page = self.page_on_screen();
+                ((page.right - page.left) as f32 / self.scale, (page.bottom - page.top) as f32 / self.scale)
+            }
+            None => page_area(size, inset, self.scale),
+        };
         if self.going.is_none() {
             self.look_behind();
         }
@@ -1794,7 +1861,7 @@ impl Beside {
             crate::ui::motion::frames::none(self.hwnd, APPEARING);
         }
         let drawn = surface.draw(&gfx, size, self.scale, |frame| {
-            let _placed = frame.moved(appear.matrix() * windows_numerics::Matrix3x2::translation(inset, inset));
+            let _placed = frame.moved(appear.matrix() * windows_numerics::Matrix3x2::translation(inset + dx, inset + dy));
             frame.faded(appear.opacity, || self.paint(frame, area));
         });
         if drawn.is_ok() {
@@ -1828,7 +1895,8 @@ impl Beside {
             BEHIND.with(|held| held.borrow_mut().0 = None);
             return;
         }
-        let page = self.page_on_screen();
+        // (Behind all its window may draw on: the sound's page growing or shrinking in it, behind all it comes over.)
+        let page = self.window_page();
         BEHIND.with(|held| {
             let mut held = held.borrow_mut();
             let (scene, taken, asked) = &mut *held;
@@ -1923,14 +1991,17 @@ impl Beside {
         let accent = self.accent();
         // What it lists past its height (on a screen too short for all of it: see `placed_in`) scrolled to by the
         // wheel (see `WM_MOUSEWHEEL`), a thin thumb where the view is, as the list's; what is pressed where it is drawn.
-        self.scroll_most = listed_past(super::outputs::height_of(&self.sound.heard().mixer), height, self.scale);
+        // (Growing or shrinking to what it lists: scrolled as it will be, as tall as it is to be.)
+        let full = self.glide.map_or(height, |(_, to, _)| (to.bottom - to.top) as f32 / self.scale);
+        self.scroll_most = listed_past(super::outputs::height_of(&self.sound.heard().mixer), full, self.scale);
         self.scroll = self.scroll.clamp(0.0, self.scroll_most);
         let scroll = self.scroll;
         let pointer = self.pointer.map(|(x, y)| (x, y + scroll));
-        let (sound, lang) = (&mut self.sound, self.lang);
+        let (sound, lights, lang) = (&mut self.sound, &self.lights, self.lang);
+        let lit = |hit: super::outputs::Hit, over: bool| lights.lit(&Hit::Sound(hit), over);
         let (mut hits, mut waiting) = (Vec::new(), false);
         frame.clip(0.0, 0.0, width, height);
-        frame.within(windows_numerics::Matrix3x2::translation(0.0, -scroll), |frame| waiting = sound.paint(frame, &theme, lang, width, pointer, accent, &mut hits));
+        frame.within(windows_numerics::Matrix3x2::translation(0.0, -scroll), |frame| waiting = sound.paint(frame, &theme, lang, width, pointer, &lit, accent, &mut hits));
         frame.unclip();
         if self.scroll_most > 0.0 {
             let thumb = (height * height / (height + self.scroll_most)).max(16.0);
@@ -1970,24 +2041,47 @@ impl Beside {
 
     /// The sound's page each frame (see `SOUND_TICK`): as tall as what it lists now (moved so), drawn again where what
     /// it shows changed or a knob eases.
+    ///
+    /// Grown or shrunk to what it lists, it glides there (see `glide`): its window made as large as where it is and
+    /// where it goes first, the page drawn in it as far as it has come, the window made as small as where it went
+    /// after. Each time drawn for where the window is to be before it is put there (see `placing`).
     fn sound_tick(&mut self) {
+        let now = std::time::Instant::now();
         if let Some(opening) = self.opening.clone() {
             let (page, _) = placed(&opening);
-            let now = self.page_on_screen();
-            if page.bottom - page.top != now.bottom - now.top || page.top != now.top {
-                self.move_to(page);
+            let goal = self.glide.map_or_else(|| self.window_page(), |(_, to, _)| to);
+            if page != goal {
+                if self.shown && !crate::ui::motion::reduced() {
+                    let from = self.page_on_screen();
+                    self.glide = Some((from, page, now));
+                    let both = RECT { left: from.left.min(page.left), top: from.top.min(page.top), right: from.right.max(page.right), bottom: from.bottom.max(page.bottom) };
+                    self.place_window(both, page);
+                } else {
+                    self.glide = None;
+                    self.place_window(page, page);
+                }
+            } else if self.glide.is_some_and(|(.., since)| now.saturating_duration_since(since) >= crate::ui::motion::STANDARD) {
+                self.glide = None;
+                if self.window_page() != page {
+                    self.place_window(page, page);
+                }
             }
         }
         let over = self.pointer.and_then(|(x, y)| self.hit_at(x, y)).and_then(|hit| match hit {
             Hit::Sound(hit) => Some(hit),
             _ => None,
         });
-        if self.sound.changed(std::time::Instant::now(), over) {
-            if self.shown {
-                self.redraw();
-            } else {
-                self.draw();
-            }
+        let changed = self.sound.changed(now, over);
+        // (A frame of the screen's each while anything on it moves, not only each tick.)
+        if self.glide.is_some() || self.sound.moving() {
+            crate::ui::motion::frames::every(self.hwnd, SOUNDING);
+        } else {
+            crate::ui::motion::frames::none(self.hwnd, SOUNDING);
+        }
+        if self.placing.is_some() || (changed && !self.shown) {
+            self.draw();
+        } else if self.shown && (changed || self.glide.is_some()) {
+            self.redraw();
         }
     }
 
@@ -2476,7 +2570,7 @@ otepad.exe"),
                             marks: super::super::thumb::Dots::new(),
                             sound: super::super::outputs::Sound::default(),
                             behind_kept: RefCell::new(None),
-                            handed: std::cell::Cell::new(false), held_at: None,
+                            handed: std::cell::Cell::new(false), held_at: None, glide: None, placing: None,
                         };
                         beside.search.put(&search.encode_utf16().collect::<Vec<_>>());
                         let pixels = gfx.draw_offscreen(((w * 1.5) as u32, (h * 1.5) as u32), 1.5, |frame| beside.paint(frame, (w, h))).unwrap();
@@ -2555,7 +2649,7 @@ otepad.exe"),
                             marks: super::super::thumb::Dots::new(),
                             sound: super::super::outputs::Sound::default(),
                             behind_kept: RefCell::new(None),
-                            handed: std::cell::Cell::new(false), held_at: None,
+                            handed: std::cell::Cell::new(false), held_at: None, glide: None, placing: None,
                         };
                         // (Drawn once for where things are, the knob under the pointer eased to its size, then again.)
                         gfx.draw_offscreen(((w * 1.5) as u32, (h * 1.5) as u32), 1.5, |frame| beside.paint(frame, (w, h))).unwrap();

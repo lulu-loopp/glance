@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::canvas::{Align, Canvas, Point};
 use super::icons::Icon;
+use super::motion::Transition;
 use super::text::Lang;
 use super::theme::{Skin, Theme};
 use super::view::{knob_reach, slider, LABEL, LABEL_GAP, MEDIA_GAP, MEDIA_ROW};
@@ -40,6 +41,10 @@ const FACE: f32 = 16.0;
 const FACE_GAP: f32 = 8.0;
 /// How far a program's level moves for each notch of the wheel over its track.
 const WHEEL_STEP: f32 = 2.0;
+/// How quickly the line under a program's track follows how loud it sounds (the time it takes to come about two thirds
+/// of the way): up at once, as a meter's needle jumps, down slower, as it falls back.
+const METER_UP: f32 = 0.03;
+const METER_DOWN: f32 = 0.25;
 
 /// What is pressed on it: an output (by its place among them), a program's track or its mute (by its place as shown).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -64,9 +69,27 @@ pub struct Sound {
     outputs_shown: Vec<String>,
     held: Option<String>,
     pub dots: super::thumb::Dots<Hit>,
+    /// The programs' rows as they are drawn (see `Row`), each output's mark as far as it is chosen (by its id), how
+    /// loud each program's line under its track is drawn (by its key) and when that was last stepped.
+    rows: Vec<Row>,
+    chosen: Vec<(String, Transition)>,
+    meters: HashMap<String, f32>,
+    metered: Option<Instant>,
+    /// Whether anything on it was on its way still as it was drawn (drawn again a frame on).
+    moving: bool,
     /// What was drawn last (what is read, and how loud each program sounded, to the hundredth): drawn again only as
     /// that changes, or a knob eases.
     drawn: Option<Drawn>,
+}
+
+/// A program's row as it is drawn: the program as last read (drawn so as it goes), where it is among the rows (from
+/// the first, gliding there as rows before it come and go: see `motion::opening`), how much of it shows (coming in
+/// as it is listed, going as it is no longer), how muted it is drawn.
+struct Row {
+    app: crate::audio::App,
+    at: Transition,
+    seen: Transition,
+    muted: Transition,
 }
 
 /// How tall it is with `outputs` outputs and `apps` programs listed (DIPs): none listed, a line saying so in their room.
@@ -363,7 +386,13 @@ impl Sound {
         let heard = self.heard();
         let now = (heard.mixer, sounded(&heard.peaks), heard.devices, heard.control, heard.unread);
         let changed = self.drawn.as_ref() != Some(&now);
-        easing || changed
+        easing || changed || self.moving
+    }
+
+    /// Whether anything on it was on its way still as it was last drawn (a row coming, going or gliding, a mark being
+    /// chosen, a program muted or not, the line under a track following its sound): drawn again each frame till none is.
+    pub fn moving(&self) -> bool {
+        self.moving
     }
 
     /// The page of the sound of this PC (`of` none), or of the paired PC `of`.
@@ -393,10 +422,11 @@ impl Sound {
         }
     }
 
-    /// Drawn in `frame`, `width` wide, in `theme` and `lang`, the pointer at `pointer` (DIPs on it): what it shows, as
-    /// now read; where each part is pressed. Whether a program's picture is not ready yet (drawn again soon).
+    /// Drawn in `frame`, `width` wide, in `theme` and `lang`, the pointer at `pointer` (DIPs on it), each part as lit as
+    /// `lit` says (by what it is, and whether the pointer is on it: see `motion::Lights`): what it shows, as now read;
+    /// where each part is pressed. Whether a program's picture is not ready yet (drawn again soon).
     #[allow(clippy::too_many_arguments)]
-    pub fn paint(&mut self, frame: &dyn Canvas, theme: &Theme, lang: Lang, width: f32, pointer: Option<(f32, f32)>, accent: super::canvas::Color, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) -> bool {
+    pub fn paint(&mut self, frame: &dyn Canvas, theme: &Theme, lang: Lang, width: f32, pointer: Option<(f32, f32)>, lit: &dyn Fn(Hit, bool) -> f32, accent: super::canvas::Color, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) -> bool {
         // (A wireless output's charge, where its device's is read: see `devices`.)
         let crate::pcs::sound::Heard { mixer, peaks, devices, control, unread } = self.heard();
         let inner = width - 2.0 * SIDE;
@@ -412,24 +442,41 @@ impl Sound {
         let round = |tall: f32| if theme.skin == Skin::Glass { tall / 2.0 } else { theme.control_radius.max(4.0).min(tall / 2.0) };
         let mut y = TOP;
         let heading = |text: &str, y: f32| frame.text(text, theme.small, theme.text3, SIDE, frame.line_in(theme.small, y + 4.0, HEADING - 4.0), inner, Align::Start);
+        // (What moves on it stepped on to now: as the first drawn, each in place at once, as it comes in whole.)
+        let now = Instant::now();
+        let first = self.drawn.is_none();
+        let mut moving = false;
 
-        // The outputs, the one played on ticked, on its round mark in the accent.
+        // The outputs, the one played on ticked, on its round mark in the accent (the mark and the tick coming over as
+        // another is chosen, as a hover's ground does).
         heading(lang.pick("输出设备", "Output devices"), y);
         y += HEADING;
+        self.chosen.retain(|(id, _)| mixer.outputs.iter().any(|output| output.id == *id));
         for (at, output) in mixer.outputs.iter().enumerate() {
             let place = (SIDE - ROW_OUT, y, inner + 2.0 * ROW_OUT, OUTPUT_ROW);
-            let current = mixer.current.as_deref() == Some(output.id.as_str());
-            if over(place) {
-                frame.fill_rounded(theme.hover, place.0, place.1, place.2, place.3, round(OUTPUT_ROW));
+            let is_current = mixer.current.as_deref() == Some(output.id.as_str());
+            let chosen = match self.chosen.iter_mut().find(|(id, _)| *id == output.id) {
+                Some((_, way)) => {
+                    moving |= way.toward(if is_current { 1.0 } else { 0.0 }, now, super::motion::HOVER_IN, super::motion::HOVER_OUT);
+                    way.value(now)
+                }
+                None => {
+                    self.chosen.push((output.id.clone(), Transition::settled(if is_current { 1.0 } else { 0.0 })));
+                    if is_current { 1.0 } else { 0.0 }
+                }
+            };
+            let hover = lit(Hit::Output(at as u16), over(place));
+            if hover > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(hover), place.0, place.1, place.2, place.3, round(OUTPUT_ROW));
             }
             let centre = Point { x: SIDE + MARK / 2.0, y: y + OUTPUT_ROW / 2.0 };
-            frame.fill_circle(if current { accent } else { theme.hover }, centre, MARK / 2.0);
+            frame.fill_circle(theme.hover.mix(accent, chosen), centre, MARK / 2.0);
             let charged = crate::devices::in_container(&devices, output.container.as_deref());
             if let Some(device) = charged {
                 super::view::device_charge(frame, theme, theme.ink("devices"), device, centre, CHARGE_RING);
             }
-            let on_mark = if current { if theme.skin == Skin::Paper { theme.paper } else { super::canvas::Color::hex(0xFFFFFF, 1.0) } } else { theme.text2 };
-            frame.icon(icon_of(output.form), centre, 15.0, on_mark);
+            let on_accent = if theme.skin == Skin::Paper { theme.paper } else { super::canvas::Color::hex(0xFFFFFF, 1.0) };
+            frame.icon(icon_of(output.form), centre, 15.0, theme.text2.mix(on_accent, chosen));
             let words_x = SIDE + MARK + 10.0;
             let tick = 15.0;
             let words_w = SIDE + inner - tick - 8.0 - words_x;
@@ -446,8 +493,8 @@ impl Sound {
                 let after = words_x + frame.measure(&via, theme.small) + 8.0;
                 frame.text(&format!("{level}%"), theme.small, theme.text2, after, small_y, (words_x + words_w - after).max(0.0), Align::Start);
             }
-            if current {
-                frame.icon(Icon::Check, Point { x: SIDE + inner - tick / 2.0, y: centre.y }, tick, accent);
+            if chosen > 0.0 {
+                frame.icon(Icon::Check, Point { x: SIDE + inner - tick / 2.0, y: centre.y }, tick, accent.alpha(chosen));
             }
             pressed((place.0, place.1, place.2, place.3, Hit::Output(at as u16)));
             y += OUTPUT_ROW;
@@ -458,7 +505,38 @@ impl Sound {
         heading(lang.pick("应用音量", "App volume"), y);
         y += HEADING;
         let apps = self.ordered(&mixer);
-        if apps.is_empty() {
+        // Each program's row: one listed since coming in, its place taken, one no longer listed going from where it
+        // was, the rest gliding to where they are now (as an output is chosen, its programs' rows in place of the
+        // last's).
+        let (rise, fall) = super::motion::opening();
+        let reduced = super::motion::reduced();
+        for row in &mut self.rows {
+            if !apps.iter().any(|app| app.key == row.app.key) {
+                moving |= row.seen.toward(0.0, now, rise, fall);
+            }
+        }
+        for (at, app) in apps.iter().enumerate() {
+            let place = at as f32;
+            match self.rows.iter_mut().find(|row| row.app.key == app.key) {
+                Some(row) => {
+                    row.app = (*app).clone();
+                    if reduced {
+                        row.at.jump(place);
+                    } else {
+                        moving |= row.at.toward(place, now, rise, rise);
+                    }
+                    moving |= row.seen.toward(1.0, now, rise, fall);
+                    moving |= row.muted.toward(if app.muted { 1.0 } else { 0.0 }, now, super::motion::HOVER_IN, super::motion::HOVER_OUT);
+                }
+                None => {
+                    let mut seen = Transition::settled(if first { 1.0 } else { 0.0 });
+                    moving |= seen.toward(1.0, now, rise, fall);
+                    self.rows.push(Row { app: (*app).clone(), at: Transition::settled(place), seen, muted: Transition::settled(if app.muted { 1.0 } else { 0.0 }) });
+                }
+            }
+        }
+        self.rows.retain(|row| apps.iter().any(|app| app.key == row.app.key) || row.seen.value(now) > 0.0);
+        if self.rows.is_empty() {
             let said = match (mixer.read, unread) {
                 (true, _) => lang.pick("暂无应用播放声音", "No apps are playing sound"),
                 (false, false) => lang.pick("正在读取", "Reading"),
@@ -472,7 +550,37 @@ impl Sound {
         let plot_left = SIDE + LABEL + LABEL_GAP;
         let track = (mute_x - 6.0 - said_width - LABEL_GAP - knob_reach(theme) - plot_left).max(0.0);
         let mut waiting = false;
-        for (at, app) in apps.iter().enumerate() {
+        // (How loud each sounds, followed: up at once, down slower. Stepped by the time since it was last drawn.)
+        let since = self.metered.map_or(0.0, |was| now.saturating_duration_since(was).as_secs_f32());
+        self.metered = Some(now);
+        self.meters.retain(|key, _| peaks.contains_key(key));
+        for (key, peak) in &peaks {
+            let to = peak.clamp(0.0, 1.0);
+            let shown = self.meters.entry(key.clone()).or_insert(to);
+            let tau = if to > *shown { METER_UP } else { METER_DOWN };
+            *shown += (to - *shown) * (1.0 - (-since / tau).exp());
+            if (to - *shown).abs() * track >= 0.25 {
+                moving = true;
+            } else {
+                *shown = to;
+            }
+        }
+        let top = y;
+        for row in &self.rows {
+            let app = &row.app;
+            let listed = apps.iter().position(|shown| shown.key == app.key);
+            let (seen, muted) = (row.seen.value(now), row.muted.value(now));
+            let y = top + row.at.value(now) * APP_ROW;
+            if seen < 1.0 {
+                frame.fade(seen);
+            }
+            // (One going is pressed nowhere.)
+            let mut pressed = |hit: (f32, f32, f32, f32, Hit)| {
+                if listed.is_some() {
+                    pressed(hit);
+                }
+            };
+            let at = listed.unwrap_or_default();
             let (row, middle) = (y + MEDIA_GAP, y + MEDIA_GAP + MEDIA_ROW / 2.0);
             let quiet = !app.sounding && !app.system;
             // Its picture (Windows' own sounds: the volume's mark), greyed where it does not sound now; its name.
@@ -492,27 +600,39 @@ impl Sound {
             frame.text(name, theme.small, if quiet { theme.text3 } else { theme.text2 }, SIDE + FACE + FACE_GAP, frame.line_top(theme.small, middle), LABEL - FACE - FACE_GAP, Align::Start);
             // Its track (in the panel's ink for the volume, grey where it is muted or does not sound), and under it how
             // loud it sounds this moment.
-            // (Every program's track as it can be moved, as Windows' own mixer draws it: grey only where it is muted.)
-            let colour = if app.muted { theme.text3 } else { ink };
+            // (Every program's track as it can be moved, as Windows' own mixer draws it: grey only where it is muted, going
+            // grey as it is muted.)
+            let colour = ink.mix(theme.text3, muted);
             let level_hit = Hit::Level(at as u16);
-            slider(frame, theme, colour, plot_left, middle, track, app.level as f32 / 100.0, Some(self.dots.of(level_hit)));
-            if let Some(peak) = peaks.get(&app.key).filter(|_| app.sounding && !app.muted) {
+            let dot = if listed.is_some() { self.dots.of(level_hit) } else { 0.0 };
+            slider(frame, theme, colour, plot_left, middle, track, app.level as f32 / 100.0, Some(dot));
+            if let Some(peak) = self.meters.get(&app.key).filter(|_| app.sounding && !app.muted) {
                 let under = middle + theme.meter_height / 2.0 + 3.0;
-                frame.fill_rounded(colour.alpha(0.5), plot_left, under, track * peak.clamp(0.0, 1.0), 2.0, 1.0);
+                frame.fill_rounded(colour.alpha(0.5), plot_left, under, track * peak, 2.0, 1.0);
             }
             pressed((plot_left, row, track, MEDIA_ROW, level_hit));
             let said = format!("{}%", app.level);
-            frame.text(&said, theme.small, if app.muted { theme.text3 } else { theme.text2 }, mute_x - 6.0 - said_width, frame.line_top(theme.small, middle), said_width, Align::End);
-            // Its mute, as the panel's: on a plate under the pointer, or while it is muted.
+            frame.text(&said, theme.small, theme.text2.mix(theme.text3, muted), mute_x - 6.0 - said_width, frame.line_top(theme.small, middle), said_width, Align::End);
+            // Its mute, as the panel's: on a plate under the pointer, or while it is muted (the plate and the mark
+            // coming over as it is muted or not).
             let mute = (mute_x, row, MEDIA_ROW, MEDIA_ROW);
-            let lit = app.muted || over(mute);
-            if lit {
-                frame.fill_rounded(theme.hover, mute.0, mute.1, mute.2, mute.3, round(MEDIA_ROW));
+            let plate = muted.max(if listed.is_some() { lit(Hit::Mute(at as u16), over(mute)) } else { 0.0 });
+            if plate > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(plate), mute.0, mute.1, mute.2, mute.3, round(MEDIA_ROW));
             }
-            frame.icon(if app.muted { Icon::Muted } else { Icon::Volume }, Point { x: mute_x + MEDIA_ROW / 2.0, y: middle }, 15.0, if lit { theme.text } else { theme.text2 });
+            let mark = Point { x: mute_x + MEDIA_ROW / 2.0, y: middle };
+            let ink = theme.text2.mix(theme.text, plate);
+            for (icon, shown) in [(Icon::Volume, 1.0 - muted), (Icon::Muted, muted)] {
+                if shown > 0.0 {
+                    frame.icon(icon, mark, 15.0, ink.alpha(ink.a * shown));
+                }
+            }
             pressed((mute.0, mute.1, mute.2, mute.3, Hit::Mute(at as u16)));
-            y += APP_ROW;
+            if seen < 1.0 {
+                frame.unfade();
+            }
         }
+        self.moving = moving;
         self.drawn = Some((mixer, sounded(&peaks), devices, control, unread));
         waiting
     }
@@ -787,7 +907,7 @@ mod tests {
             let mut sound = Sound::of(Some(pc));
             let mut hits = Vec::new();
             gfx.draw_offscreen((WIDTH as u32, height_of(&mixer) as u32), 1.0, |frame| {
-                sound.paint(frame, &theme, Lang::Zh, WIDTH, Some((40.0, 40.0)), theme.text, &mut hits);
+                sound.paint(frame, &theme, Lang::Zh, WIDTH, Some((40.0, 40.0)), &|_, over| if over { 1.0 } else { 0.0 }, theme.text, &mut hits);
             })
             .unwrap();
             let pressed: Vec<Hit> = hits.iter().map(|hit| hit.4).collect();
@@ -795,6 +915,37 @@ mod tests {
             assert_eq!(pressed, if control { all.to_vec() } else { Vec::new() }, "control {control}");
             assert_eq!(sound.heard().mixer, mixer);
         }
+    }
+
+    /// A program no longer listed goes from where it was, pressed nowhere meanwhile, the rows after it gliding up: the
+    /// rows' places pressed are those listed now.
+    #[test]
+    fn a_program_gone_fades_from_its_row_as_the_rest_glide_up() {
+        let _device = super::super::gfx::held().unwrap();
+        let gfx = super::super::gfx::Gfx::new().expect("graphics");
+        let output = crate::audio::Output { id: "A".into(), name: "A".into(), via: crate::audio::Via::Usb, form: crate::audio::Form::Speakers, container: None };
+        let listing = |keys: &[&str]| Mixer { outputs: vec![output.clone()], current: Some("A".into()), apps: keys.iter().map(|key| app(key, true, false)).collect(), read: true };
+        let theme = Theme::new(Skin::Glass, false);
+        let pc = format!("{:064X}", 0x7Au8);
+        let mut sound = Sound::of(Some(pc.clone()));
+        let mut drawn = |sound: &mut Sound, mixer: &Mixer| {
+            crate::pcs::sound::pretend(&pc, crate::pcs::sound::Heard { mixer: mixer.clone(), control: true, ..Default::default() });
+            let mut hits = Vec::new();
+            gfx.draw_offscreen((WIDTH as u32, height(1, 3) as u32), 1.0, |frame| {
+                sound.paint(frame, &theme, Lang::Zh, WIDTH, None, &|_, over| if over { 1.0 } else { 0.0 }, theme.text, &mut hits);
+            })
+            .unwrap();
+            hits
+        };
+        drawn(&mut sound, &listing(&["a", "b", "c"]));
+        assert!(!sound.moving(), "the first drawn is in place at once");
+        let hits = drawn(&mut sound, &listing(&["a", "c"]));
+        assert_eq!(sound.rows.len(), 3, "the one gone still drawn as it goes");
+        assert!(sound.moving());
+        let levels: Vec<Hit> = hits.iter().map(|hit| hit.4).filter(|hit| matches!(hit, Hit::Level(_))).collect();
+        assert_eq!(levels, [Hit::Level(0), Hit::Level(1)]);
+        let c = sound.rows.iter().find(|row| row.app.key == "c").unwrap();
+        assert_eq!(c.at.target(), 1.0);
     }
 
     #[test]
