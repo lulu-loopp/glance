@@ -1239,7 +1239,9 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, ink: Ink, block: &AiBlock
                 frame.text(&value, theme.small, faint(if hot { theme.signal } else { theme.text }), x, top, wide, Align::End);
                 let bar_y = top + LINE + (BAR_BAND - theme.meter_height) / 2.0;
                 part(&format!("{at}.bar"));
-                meter(frame, theme, (x, bar_y, wide), window.shown(), faint(if hot { theme.signal } else { ink.trace }));
+                // (Going to each read: see `eased`. Told from the others by its source's ink and its name.)
+                let shown = super::eased(("ai window", ink.trace.r.to_bits(), ink.trace.g.to_bits(), ink.trace.b.to_bits(), &window.name), window.shown());
+                meter(frame, theme, (x, bar_y, wide), shown, faint(if hot { theme.signal } else { ink.trace }));
                 // How much of the window has gone by (or is to come, told by what is left), a mark across the bar:
                 // used ahead of it (left short of it), the limit is spent faster than the window goes.
                 if let Some(gone) = window.mark() {
@@ -2426,7 +2428,8 @@ fn ring(frame: &dyn Canvas, theme: &Theme, slot: &Slot, centre: Point, radius: f
     let color = if hot { theme.signal } else { theme.ink(slot.source.id()).trace };
     frame.key(&format!("{}.ring", slot.source.id()));
     frame.arc(centre, radius, 0.0, std::f32::consts::TAU, theme.track, width);
-    match slot.used.map(|used| if slot.left { 1.0 - used } else { used }) {
+    // (Going to each read: see `eased`.)
+    match slot.used.map(|used| super::eased(("ai ring", slot.source.id()), if slot.left { 1.0 - used } else { used })) {
         Some(shown) if shown > 0.0 => frame.arc(centre, radius, 0.0, std::f32::consts::TAU * shown.min(1.0), color, width),
         Some(_) => {}
         None => frame.arc(centre, radius, 0.0, std::f32::consts::TAU, color.alpha(0.55), width),

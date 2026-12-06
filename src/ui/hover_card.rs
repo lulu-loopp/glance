@@ -595,7 +595,9 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         let key = key.finish();
         // (Drawn again as it comes in; what is written on it is kept by what it shows alone.)
         let mut drawn_key = std::hash::DefaultHasher::new();
-        (key, appear.opacity.to_bits(), appear.size.to_bits(), appear.by.0.to_bits(), appear.by.1.to_bits(), appear.content.to_bits()).hash(&mut drawn_key);
+        // (And while a reading on it goes to what was read last: see `view::eased`.)
+        let easing = super::view::easing().then(Instant::now);
+        (key, appear.opacity.to_bits(), appear.size.to_bits(), appear.by.0.to_bits(), appear.by.1.to_bits(), appear.content.to_bits(), easing).hash(&mut drawn_key);
         let drawn_key = drawn_key.finish();
         if card.drawn_as(drawn_key) {
             return;

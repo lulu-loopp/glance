@@ -300,6 +300,8 @@ fn content_key(picture: &Picture, scale: f32) -> u64 {
     crate::ai::stamp().hash(&mut key);
     // (A thing on a station's lane pressed, carried off it, springing back as it is put back.)
     view::tiles_drawn().hash(&mut key);
+    // (A reading going to what was read last: see `view::eased`.)
+    view::easing().then(Instant::now).hash(&mut key);
     if let Some((small, drawn)) = picture.small {
         (small, drawn.0.to_bits(), drawn.1.to_bits()).hash(&mut key);
     }

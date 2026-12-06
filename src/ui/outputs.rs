@@ -423,8 +423,8 @@ impl Sound {
     }
 
     /// Drawn in `frame`, `width` wide, in `theme` and `lang`, the pointer at `pointer` (DIPs on it), each part as lit as
-    /// `lit` says (by what it is, and whether the pointer is on it: see `motion::Lights`): what it shows, as now read;
-    /// where each part is pressed. Whether a program's picture is not ready yet (drawn again soon).
+    /// `lit` says (by what it is, and whether the pointer is on it: see `motion::Lights`): what it shows, as now read.
+    /// Where each part is pressed. Whether a program's picture is not ready yet (drawn again soon).
     #[allow(clippy::too_many_arguments)]
     pub fn paint(&mut self, frame: &dyn Canvas, theme: &Theme, lang: Lang, width: f32, pointer: Option<(f32, f32)>, lit: &dyn Fn(Hit, bool) -> f32, accent: super::canvas::Color, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) -> bool {
         // (A wireless output's charge, where its device's is read: see `devices`.)
@@ -632,7 +632,8 @@ impl Sound {
                 frame.unfade();
             }
         }
-        self.moving = moving;
+        // (An output's charge going to what was read last too: see `view::eased`.)
+        self.moving = moving || super::view::gliding_drawn();
         self.drawn = Some((mixer, sounded(&peaks), devices, control, unread));
         waiting
     }

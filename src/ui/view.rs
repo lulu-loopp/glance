@@ -60,6 +60,11 @@ impl Hash for Glide {
 thread_local! {
     /// Whether a line sung was drawn on this thread still gliding into its place (see `gliding_drawn`).
     static GLIDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Each reading drawn lately as a share (see `eased`), by what it is: from how far, to how far, since when, and
+    /// when it was last drawn.
+    static EASED: std::cell::RefCell<std::collections::HashMap<u64, (f32, f32, std::time::Instant, std::time::Instant)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Whether a reading was drawn on its way on this thread since this was last asked (see `easing`).
+    static EASING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The notes stuck on the desktop written in where they are now, by their names (see `written_in_place`).
     static IN_PLACE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Where each thing on a station drawn on this thread lately has its face, by what it is pressed as (see `faces`).
@@ -98,6 +103,57 @@ pub fn written_in_place(name: &str, written: bool) {
 /// shows the line is drawn as often as it glides.
 pub fn gliding_drawn() -> bool {
     GLIDING.with(|gliding| gliding.replace(false))
+}
+
+/// How far a reading drawn as a share of something (a bar's fill, a thread's cell, a charge's ring, a limit used) is
+/// drawn at the moment, going to `to` as it is read anew: from as far as it was drawn, over `motion::STANDARD` on the
+/// move curve (owner, 2026-12-05: readings' bars glide 160 ms, as they stepped once a second beside charts that
+/// creep), there at once where it is first drawn or with motion reduced. `key` tells it from the others drawn on the
+/// thread. One on its way has its window drawn again a frame on (see `gliding_drawn`), and what it is drawn in drawn
+/// anew though nothing read changed (see `easing`).
+pub(crate) fn eased(key: impl std::hash::Hash, to: f32) -> f32 {
+    use std::hash::Hasher;
+    const LONG: std::time::Duration = crate::ui::motion::STANDARD;
+    let key = {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        hasher.finish()
+    };
+    let now = std::time::Instant::now();
+    let at = |(from, to, since, _): &(f32, f32, std::time::Instant, std::time::Instant)| from + (to - from) * crate::ui::motion::MOVE.at(now.saturating_duration_since(*since).as_secs_f32() / LONG.as_secs_f32());
+    let shown = EASED.with_borrow_mut(|eased| {
+        // (Those not drawn for a while let go of: a lane hidden, a device gone.)
+        if eased.len() > 512 {
+            eased.retain(|_, (.., drawn)| now.saturating_duration_since(*drawn) < std::time::Duration::from_secs(10));
+        }
+        let kept = eased.entry(key).or_insert((to, to, now, now));
+        if kept.1 != to {
+            *kept = (if crate::ui::motion::reduced() { to } else { at(kept) }, to, now, now);
+        }
+        kept.3 = now;
+        if now.saturating_duration_since(kept.2) >= LONG {
+            kept.0 = to;
+        }
+        at(kept)
+    });
+    if shown != to {
+        GLIDING.with(|gliding| gliding.set(true));
+        EASING.with(|easing| easing.set(true));
+    }
+    shown
+}
+
+/// How far each reading was drawn on this thread forgotten: each drawn next where it is, as first drawn (a test's
+/// pictures each of a moment of their own).
+#[cfg(test)]
+pub(crate) fn eased_forgotten() {
+    EASED.with_borrow_mut(std::collections::HashMap::clear);
+}
+
+/// Whether a reading was drawn on its way on this thread since this was last asked (see `eased`): what it is drawn in
+/// is to be drawn anew, though nothing read changed, as long as one is.
+pub(crate) fn easing() -> bool {
+    EASING.with(|easing| easing.replace(false))
 }
 
 
@@ -666,8 +722,10 @@ pub struct Scrolls {
     to: [f32; LISTS],
     /// Where each list turned by pages is turned to, before it comes to a page (see `turn_pages`).
     turning: [f32; LISTS],
-    /// What each shows (see `lists_show`), as it was scrolled for it.
+    /// What each shows (see `lists_show`), as it was scrolled for it, and how far it was scrolled for what it showed
+    /// before (drawn so as that goes: see `before`).
     shows: [u32; LISTS],
+    was: [f32; LISTS],
     /// The part of a notch the wheel turned the sound by, kept toward the next (see `playing::wheel_sound`).
     pub sound_wheeled: i32,
 }
@@ -780,10 +838,17 @@ impl Scrolls {
     pub fn follow(&mut self, shows: [u32; LISTS]) {
         for list in 0..shows.len() {
             if self.shows[list] != shows[list] {
+                self.was[list] = self.at[list];
                 (self.at[list], self.to[list], self.turning[list]) = (0.0, 0.0, 0.0);
             }
         }
         self.shows = shows;
+    }
+
+    /// As each was scrolled for what it showed before (see `follow`): what it showed then drawn so as it goes, not
+    /// back at its top for the moment it takes.
+    pub fn before(&self) -> Scrolls {
+        Scrolls { at: self.was, to: self.was, ..*self }
     }
 
     /// As each is scrolled, for what is drawn to tell one drawing from another.
@@ -4035,7 +4100,8 @@ pub(crate) fn device_charge(frame: &dyn Canvas, theme: &Theme, ink: Ink, device:
         frame.arc(centre, radius, 0.0, TAU, theme.track, line);
         return;
     };
-    let lit = (level as f32 / 100.0).clamp(0.001, 1.0) * run;
+    // (Going to each read: see `eased`.)
+    let lit = eased(("charge", &device.key), level as f32 / 100.0).clamp(0.001, 1.0) * run;
     let from = gap / 2.0 / radius;
     if gap > 0.0 {
         // (Its ends round, drawn as far in again as they reach past them: the gap as wide as it is meant.)
@@ -5725,8 +5791,9 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 let cell = (width - gap * (count - 1.0)) / count;
                 let radius = theme.thread_radius;
                 for (i, (load, hot, _)) in cells.iter().enumerate() {
-                    // A thread not read leaves its cell empty.
+                    // A thread not read leaves its cell empty. (Its load going to each read: see `eased`.)
                     let Some(load) = load else { continue };
+                    let load = &eased(("thread", id, i), *load);
                     let cx = left + i as f32 * (cell + gap);
                     let cy = y + 10.0;
                     // Its clock and load, in the CPU's facts, while the pointer is on it.
@@ -5889,8 +5956,10 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 let whole = frame.on_pixels(plot_left, bar_y, bar_width, theme.meter_height);
                 let (bx, by, bw, bh) = whole;
                 frame.fill_rounded(theme.track, bx, by, bw, bh, radius);
-                if filled_part(frame, whole, *fraction, false).2 > 0.0 {
-                    frame.clip_part(plot_left, bar_y, bar_width, theme.meter_height, *fraction, false);
+                // (Going to each read: see `eased`.)
+                let fraction = eased(("meter", id, &kind, nth), *fraction);
+                if filled_part(frame, whole, fraction, false).2 > 0.0 {
+                    frame.clip_part(plot_left, bar_y, bar_width, theme.meter_height, fraction, false);
                     frame.fill_rounded(if *hot { theme.signal } else { ink.trace }, bx, by, bw, bh, radius);
                     frame.unclip();
                 }
@@ -7097,7 +7166,7 @@ fn paint_swapped(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, bloc
         }
         _ => None,
     };
-    let page = |frame: &dyn Canvas, block: &Block, left: f32, hits: &mut Vec<HitBox>| match block {
+    let page = |frame: &dyn Canvas, scene: &Scene, block: &Block, left: f32, hits: &mut Vec<HitBox>| match block {
         Block::Notes { notes, view, tall } => paint_notes(frame, scene, (left, top, width), notes, *view, *tall + spare, hits),
         Block::Recent { rows, page, tall, nowhere } => paint_recent(frame, scene, ink, (left, top, width), rows, page, *tall + spare, *nowhere, hits),
         Block::Shelf { tiles, page, shows, tall, said, over } => paint_shelf(frame, scene, ink, (left, top, width), tiles, page, *shows, *tall + spare, said.as_deref(), *over, hits),
@@ -7106,16 +7175,17 @@ fn paint_swapped(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, bloc
     };
     match swapping {
         Some((Swapping::Out { opacity, .. }, _, Some(before))) => {
+            // (Scrolled as it was: back at its top, it jumped there as it went.)
             frame.fade(opacity);
-            page(frame, &before, left, &mut Vec::new());
+            page(frame, &Scene { scrolls: scene.scrolls.before(), ..*scene }, &before, left, &mut Vec::new());
             frame.unfade();
         }
         Some((Swapping::In { opacity, shift, .. }, ahead, _)) => {
             frame.fade(opacity);
-            page(frame, block, left + if ahead { 1.0 } else { -1.0 } * SWAP_SHIFT * shift, hits);
+            page(frame, scene, block, left + if ahead { 1.0 } else { -1.0 } * SWAP_SHIFT * shift, hits);
             frame.unfade();
         }
-        _ => page(frame, block, left, hits),
+        _ => page(frame, scene, block, left, hits),
     }
 }
 
@@ -11289,6 +11359,7 @@ otepad.exe", "Notepad"),
         assert!(texts.iter().any(|text| text == "62%") && !texts.iter().any(|text| text.contains("剩余")), "{texts:?}");
         // The dock: Codex's ring and figure, its week the tightest.
         let codex = |scene: &Scene| {
+            eased_forgotten();
             let dock = ai::dock_of(scene.prefs, Lang::Zh, Some(&usage), now);
             let slot = dock.slots.iter().find(|slot| slot.source == ai::Source::Codex).unwrap().clone();
             let said = Said::default();
@@ -13417,6 +13488,7 @@ seven".into()));
         let theme = Theme::new(Skin::Glass, true);
         let ink = theme.ink("devices");
         let drawn = |device: &DeviceSample| {
+            eased_forgotten();
             let recorder = Recorder::new(&Nothing, 1.0, (0.0, 0.0));
             device_ring(&recorder, &theme, ink, device, Point { x: 50.0, y: 50.0 }, DEVICE_RING);
             let ops: Vec<Op> = recorder.parts().into_iter().flat_map(|part| part.ops).collect();
@@ -13452,6 +13524,26 @@ seven".into()));
         assert!(!bolt && unread.len() == 1 && unread[0].2 == theme.track && unread[0].1 >= TAU);
         assert_eq!(icon, Some(theme.text3));
         assert!(!DeviceSample { level: None, ..device("a", DeviceKind::Headphones, 50, false) }.low());
+    }
+
+    /// A reading drawn as a share is drawn first where it is, then, read anew, goes there from as far as it was drawn,
+    /// keeping its window drawing and its picture drawn anew till it is there (with motion reduced, there at once).
+    #[test]
+    fn a_reading_read_anew_goes_there_from_where_it_was_drawn() {
+        eased_forgotten();
+        let _ = (gliding_drawn(), easing());
+        assert_eq!(eased("a share", 0.2), 0.2);
+        assert!(!gliding_drawn() && !easing(), "first drawn where it is");
+        let shown = eased("a share", 0.8);
+        if crate::ui::motion::reduced() {
+            assert_eq!(shown, 0.8);
+        } else {
+            assert!((0.2..0.8).contains(&shown), "{shown}");
+            assert!(gliding_drawn() && easing());
+            std::thread::sleep(crate::ui::motion::STANDARD);
+            assert_eq!(eased("a share", 0.8), 0.8);
+        }
+        assert!(!gliding_drawn() && !easing(), "there, nothing more to draw");
     }
 
     pub(crate) fn device(key: &str, kind: DeviceKind, level: u8, charging: bool) -> DeviceSample {

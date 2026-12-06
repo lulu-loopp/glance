@@ -139,6 +139,10 @@ pub struct CalendarLane {
     /// Where the day chosen is as the days chosen slide (see `DAYS`), and the other days in view.
     day_at: Option<(u32, u32)>,
     days: Vec<DayPage>,
+    /// Where each of its rows is drawn as rows come and go (see `ROWS_PLACED`), by its place among them: how far down,
+    /// in rows, and how clear, as bits. The rows taken away, each fading where it was.
+    rows_at: Vec<(u32, u32)>,
+    rows_going: Vec<(EventRow, u32, u32)>,
     /// When it was made while any of these move (drawn again).
     moving: u64,
 }
@@ -261,8 +265,60 @@ thread_local! {
     static BOX_GLIDE: Cell<Option<(Instant, (f32, f32))>> = const { Cell::new(None) };
     /// The rows the lane was last made with (see `drawn`).
     static DRAWN: std::cell::RefCell<Vec<EventRow>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The day chosen's rows as drawn, for that day (see `rows_placed`): each row with its place (in rows, gliding as
+    /// rows before it come and go) and how much of it shows (coming in as it is added, going as it is taken away).
+    static ROWS_PLACED: std::cell::RefCell<Option<(Day, Vec<(EventRow, crate::ui::motion::Transition, crate::ui::motion::Transition)>)>> = const { std::cell::RefCell::new(None) };
     /// The event just taken away: what puts it back, its title, till when it may be.
     static DELETED: std::cell::RefCell<Option<(store::Before, String, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where the rows `rows` of the day `day` are drawn at `now` (see `ROWS_PLACED`): each listed's place and how clear (in
+/// its order), the rows no longer listed fading where they were, and whether any is on its way. Another day chosen,
+/// each in its place at once (the days slide as pages: see `DAYS`).
+fn rows_placed(day: Day, rows: &[EventRow], now: Instant) -> (Vec<(u32, u32)>, Vec<(EventRow, u32, u32)>, bool) {
+    use crate::ui::motion::Transition;
+    let (rise, fall) = crate::ui::motion::opening();
+    let reduced = crate::ui::motion::reduced();
+    ROWS_PLACED.with_borrow_mut(|placed| {
+        let kept = placed.get_or_insert_with(|| (day, Vec::new()));
+        if kept.0 != day {
+            *kept = (day, Vec::new());
+        }
+        let first = kept.1.is_empty();
+        let mut moving = false;
+        for (row, _, seen) in &mut kept.1 {
+            if !rows.iter().any(|now| now.key == row.key) {
+                moving |= seen.toward(0.0, now, rise, fall);
+            }
+        }
+        for (at, row) in rows.iter().enumerate() {
+            let place = at as f32;
+            match kept.1.iter_mut().find(|(each, ..)| each.key == row.key) {
+                Some((each, way, seen)) => {
+                    each.clone_from(row);
+                    if reduced {
+                        way.jump(place);
+                    } else {
+                        moving |= way.toward(place, now, rise, rise);
+                    }
+                    moving |= seen.toward(1.0, now, rise, fall);
+                }
+                None => {
+                    let mut seen = Transition::settled(if first { 1.0 } else { 0.0 });
+                    moving |= seen.toward(1.0, now, rise, fall);
+                    kept.1.push((row.clone(), Transition::settled(place), seen));
+                }
+            }
+        }
+        kept.1.retain(|(row, _, seen)| rows.iter().any(|now| now.key == row.key) || seen.value(now) > 0.0);
+        let bits = |way: &Transition, seen: &Transition| (way.value(now).to_bits(), seen.value(now).to_bits());
+        let listed = rows.iter().map(|row| kept.1.iter().find(|(each, ..)| each.key == row.key).map_or((0, 0), |(_, way, seen)| bits(way, seen))).collect();
+        let going = kept.1.iter().filter(|(row, ..)| !rows.iter().any(|now| now.key == row.key)).map(|(row, way, seen)| {
+            let (at, clear) = bits(way, seen);
+            (row.clone(), at, clear)
+        });
+        (listed, going.collect(), moving)
+    })
 }
 
 /// How long an event taken away may be put back.
@@ -771,6 +827,14 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
         }
     }
     DRAWN.with_borrow_mut(|drawn| drawn.clone_from(&rows));
+    // (The day's rows as they come and go: whole, its rows' list shows.)
+    let (rows_at, rows_going) = if full {
+        let (at, going, rows_moving) = rows_placed(chosen, &rows, at);
+        moving |= rows_moving;
+        (at, going)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     PROBLEMS.set(days.problems.len());
     let problem = !days.problems.is_empty() || snapshot.calendars.iter().any(|c| c.shown && matches!(c.state, store::State::Stale(_) | store::State::Problem(_)));
     let said_day = day_said(chosen, today, lang);
@@ -801,6 +865,8 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
         months,
         day_at,
         days: other_days,
+        rows_at,
+        rows_going,
         moving: if moving { crate::station::now_ms() } else { 0 },
     };
     (title, lane, lists)
@@ -1478,14 +1544,20 @@ fn paint_day(frame: &dyn Canvas, scene: &Scene, (left, y, width, tall): (f32, f3
     let scroll = if own.is_some() { scene.scrolls.at(List::Events).clamp(0.0, most) } else { 0.0 };
     let seen = (left - 4.0, top, width + 8.0, list);
     frame.clip(seen.0, seen.1, seen.2, seen.3);
-    for (at, row) in rows.iter().enumerate() {
-        let row_top = top + at as f32 * ROW - scroll;
-        if row_top + ROW <= top || row_top >= top + list {
+    // (The day chosen's rows where they are drawn as rows come and go, those taken away fading where they were and
+    // pressed nowhere: see `rows_placed`. Another day's in their places.)
+    let placed = |at: usize| own.and_then(|lane| lane.rows_at.get(at)).map_or((at as f32, 1.0), |(place, clear)| (f32::from_bits(*place), f32::from_bits(*clear)));
+    let going = own.map_or(&[][..], |lane| &lane.rows_going[..]).iter().map(|(row, place, clear)| (row, f32::from_bits(*place), f32::from_bits(*clear), false));
+    for (row, place, clear, listed) in rows.iter().enumerate().map(|(at, row)| (row, placed(at).0, placed(at).1, true)).chain(going) {
+        let row_top = top + place * ROW - scroll;
+        if row_top + ROW <= top || row_top >= top + list || clear <= 0.0 {
             continue;
         }
         let mut drawn = Vec::new();
-        paint_row(frame, scene, (left, row_top, width), row, &mut drawn);
-        hits.extend(drawn.into_iter().filter_map(|hit| shown_in(hit, seen)));
+        faded(frame, clear, || paint_row(frame, scene, (left, row_top, width), row, &mut drawn));
+        if listed {
+            hits.extend(drawn.into_iter().filter_map(|hit| shown_in(hit, seen)));
+        }
     }
     frame.unclip();
     // (After its rows: a press finds a row before the list they are on.)

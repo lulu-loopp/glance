@@ -135,13 +135,13 @@ fn own_size(largest: f32) -> f32 {
     1.0f32.clamp(SIZES.0, largest.max(SIZES.0))
 }
 
-/// How large a panel going back from `from` to its own size `to` is `t` along the way (0 to 1): eased, in hundredths as
-/// a hand sizes it, and there at the end.
+/// How large a panel going back from `from` to its own size `to` is `t` along the way (0 to 1): eased, and there at the
+/// end. (Not in hundredths, as a hand sizes it: the curve's slow end then stood still for frames at a time and stepped.)
 pub(crate) fn restored(from: f32, to: f32, t: f32) -> f32 {
     if t >= 1.0 {
         to
     } else {
-        ((from + (to - from) * crate::ui::motion::MOVE.at(t.max(0.0))) * 100.0).round() / 100.0
+        from + (to - from) * crate::ui::motion::MOVE.at(t.max(0.0))
     }
 }
 
@@ -4817,8 +4817,8 @@ impl<'a> Panel<'a> {
         self.next_frame = now;
     }
 
-    /// Going back to its own size (see `restoring`): as large as it has come at `now`, laid out afresh as each
-    /// hundredth is passed, as it is sized by hand; there at once where `done` (the panel going), and kept once there.
+    /// Going back to its own size (see `restoring`): as large as it has come at `now`, laid out afresh each frame; there
+    /// at once where `done` (the panel going), and kept once there.
     fn step_restore(&mut self, now: Instant, done: bool) {
         let Some((since, from, to, edges, rect)) = self.restoring else { return };
         // (With motion reduced, there at once.)
