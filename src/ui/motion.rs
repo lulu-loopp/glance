@@ -204,16 +204,17 @@ impl<K: Copy> Pages<K> {
 }
 
 /// How a row of a list comes and goes (see `Roster`): its room made, those after it moving down as a list reordered
-/// does (`ROOM_MADE`), then the row fading in as a small thing appears (`ROW_IN`). Taken away, it fades out where it is,
-/// going as a thing leaves (`ROW_OUT`), then its room is taken back, those after it moving up (`ROOM_TAKEN`).
+/// does (`ROOM_MADE`), as the row fades in as a small thing appears (`ROW_IN`). Taken away, it fades out where it is,
+/// going as a thing leaves (`ROW_OUT`), as its room is taken back, those after it moving up (`ROOM_TAKEN`). Both at
+/// once, as a to-do, an event, a program on the sound's page and a device come and go.
 pub const ROOM_MADE: (Duration, Easing) = (STANDARD, MOVE);
 pub const ROOM_TAKEN: (Duration, Easing) = (leaving(STANDARD), MOVE);
 pub const ROW_IN: (Duration, Easing) = (STANDARD, ENTER);
 pub const ROW_OUT: (Duration, Easing) = (leaving(STANDARD), LEAVE);
 
-/// The rows of a list, each by its key, as they come and go: a row added makes its room first, then fades in. A row
-/// taken away fades out where it was, then gives its room back, kept in the list after the row it came after till it
-/// has (shown as it was last drawn: it is no longer there to be drawn). Each turned from where it is, asked anew (a row
+/// The rows of a list, each by its key, as they come and go: a row added makes its room as it fades in. A row taken
+/// away fades out where it was as it gives its room back, kept in the list after the row it came after till it has
+/// (shown as it was last drawn: it is no longer there to be drawn). Each turned from where it is, asked anew (a row
 /// listed again as it goes comes back from as far as it went). With Windows' animation effects off a row's room is
 /// made and taken back at once, the row fading in place over `REDUCED`. A row `quiet` comes and goes at once (one in
 /// a card opening or closing, which the card's fold shows), as do all the rows of a list first listed.
@@ -284,20 +285,18 @@ impl<K: Clone + PartialEq> Roster<K> {
                     moving |= row.shows.toward(1.0, now, faded, faded);
                 } else {
                     moving |= row.room.toward(1.0, now, ROOM_MADE, ROOM_TAKEN);
-                    if row.room.done(now) {
-                        moving |= row.shows.toward(1.0, now, ROW_IN, ROW_OUT);
-                    }
+                    moving |= row.shows.toward(1.0, now, ROW_IN, ROW_OUT);
                 }
             } else {
                 moving = true;
                 let out = if reduced { faded } else { ROW_OUT };
                 row.shows.toward(0.0, now, out, out);
-                if row.shows.done(now) {
-                    if reduced {
+                if reduced {
+                    if row.shows.done(now) {
                         row.room.jump(0.0);
-                    } else {
-                        row.room.toward(0.0, now, ROOM_MADE, ROOM_TAKEN);
                     }
+                } else {
+                    row.room.toward(0.0, now, ROOM_MADE, ROOM_TAKEN);
                 }
             }
             (row.room_at, row.shows_at) = (row.room.value(now).clamp(0.0, 1.0), row.shows.value(now).clamp(0.0, 1.0));
@@ -866,8 +865,8 @@ mod tests {
         assert!((mid[0].opacity + mid[1].opacity - 1.0).abs() < 1e-5);
     }
 
-    /// A row added to a list makes its room first, then fades in. One taken away fades out where it was, kept after
-    /// the row it came after, then gives its room back and is gone. Listed again as it goes, it comes back from as far
+    /// A row added to a list makes its room as it fades in. One taken away fades out where it was, kept after the row
+    /// it came after, as it gives its room back, and is gone. Listed again as it goes, it comes back from as far
     /// as it went. The rows first listed, and those quiet, come and go at once.
     #[test]
     fn rows_come_and_go_in_their_places() {
@@ -877,13 +876,14 @@ mod tests {
         let keys = |keys: &[&str]| keys.iter().map(|key| (key.to_string(), false)).collect::<Vec<_>>();
         assert!(!roster.list(start, keys(&["a", "b", "c"])));
         assert_eq!((roster.room(&"b".into()), roster.shows(&"b".into())), (1.0, 1.0));
-        // Added: its room made, then it comes.
+        // Added: its room made as it comes.
         roster.list(start, keys(&["a", "b", "x", "c"]));
         assert_eq!((roster.room(&"x".into()), roster.shows(&"x".into())), (if reduced { 1.0 } else { 0.0 }, 0.0));
-        let mut t = start;
+        let mut t = start + STANDARD / 2;
+        roster.list(t, keys(&["a", "b", "x", "c"]));
+        let (room, shows) = (roster.room(&"x".into()), roster.shows(&"x".into()));
+        assert!(shows > 0.0 && shows < 1.0 && (reduced || (room > 0.0 && room < 1.0)), "both on their way: {room} {shows}");
         while roster.list(t, keys(&["a", "b", "x", "c"])) {
-            let (room, shows) = (roster.room(&"x".into()), roster.shows(&"x".into()));
-            assert!(shows == 0.0 || room == 1.0, "fading in before its room is made: {room} {shows}");
             t += Duration::from_millis(8);
         }
         assert_eq!((roster.room(&"x".into()), roster.shows(&"x".into())), (1.0, 1.0));
@@ -893,7 +893,7 @@ mod tests {
         t += ROW_OUT.0 / 2;
         roster.list(t, keys(&["a", "x", "c"]));
         let half = roster.shows(&"b".into());
-        assert!(half > 0.0 && half < 1.0 && roster.room(&"b".into()) == 1.0, "{half}");
+        assert!(half > 0.0 && half < 1.0 && (reduced || roster.room(&"b".into()) < 1.0), "{half}");
         // Listed again half way: back from as far as it went.
         roster.list(t, keys(&["a", "b", "x", "c"]));
         assert_eq!(roster.shows(&"b".into()), half);
