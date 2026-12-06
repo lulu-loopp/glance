@@ -283,13 +283,18 @@ struct Card {
     toward: Toward,
     along: f32,
     going: Option<(Instant, f32)>,
-    /// Opened in place of the card of another row, looked at alone: where that one was (on the screen), where this one
-    /// goes, and since when, as it glides from the one to the other, what it shows coming in over it (see `GLIDE`).
-    glide: Option<(RECT, RECT, Instant)>,
+    /// Where it glides (on the screen, its window): from where it was, to where it goes, since when, and whether what
+    /// it shows stays where it is laid out there meanwhile (it grew or shrank where it is, its title kept in its place,
+    /// see `redraw`) or comes in over it as it glides (opened in place of the card of another row, looked at alone,
+    /// see `become_of`). Its window is where it is drawn (see `put`).
+    glide: Option<(RECT, RECT, Instant, bool)>,
+    /// Where its window is put: moved there once drawn for there (see `redraw`).
+    put: RECT,
 }
 
 /// How long a card glides from the row it was of to the one the pointer moved on to (as a thing moves where it stays),
-/// and what it shows of the new row comes in (as content chosen in place of other).
+/// and what it shows of the new row comes in (as content chosen in place of other), and how long it grows or shrinks
+/// to its height as what it shows changes.
 const GLIDE: Duration = crate::ui::motion::STANDARD;
 
 thread_local! {
@@ -563,6 +568,7 @@ impl Card {
             along: 0.0,
             going: None,
             glide: None,
+            put: RECT::default(),
         };
         let shown = card.shown()?;
         card.plate.rect = card.placed(&shown, whole, row, side);
@@ -572,6 +578,7 @@ impl Card {
             return None;
         }
         card.plate.window.place(card.plate.rect);
+        card.put = card.plate.rect;
         card.plate.window.show();
         crate::widget::own_window_changed(card.plate.rect);
         if held && !card.hold() {
@@ -582,7 +589,7 @@ impl Card {
     }
 
     /// Made the card of `of` (see `new`), where it can be in this window (its screen's device, scale and look the same):
-    /// gliding from where it is to where that one is put, as large as that one is at once, come in as far as it was,
+    /// gliding from where it is to where that one is put, as large as that one is on the way, come in as far as it was,
     /// what it shows of `of` coming in over it (see `glide`, `content_shown`). Whether it was (not: as it was).
     #[allow(clippy::too_many_arguments)]
     fn become_of(&mut self, of: &Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid) -> bool {
@@ -606,12 +613,8 @@ impl Card {
         self.way = Default::default();
         let from = self.plate.rect;
         let to = self.placed(&shown, whole, row, side);
-        self.glide = Some((from, to, Instant::now()));
-        self.plate.rect = RECT { left: from.left, top: from.top, right: from.left + (to.right - to.left), bottom: from.top + (to.bottom - to.top) };
+        self.glide = Some((from, to, Instant::now(), false));
         self.draw(&shown);
-        self.plate.window.place(self.plate.rect);
-        crate::widget::own_window_changed(from);
-        crate::widget::own_window_changed(self.plate.rect);
         true
     }
 
@@ -675,10 +678,7 @@ impl Card {
     fn sheet(&self) -> RECT {
         let room = (self.plate.room * self.scale).round() as i32;
         // (Gliding: where it goes, the pointer's way to it kept toward that.)
-        let rect = match self.glide {
-            Some((_, to, _)) => RECT { left: to.left, top: to.top, right: to.left + (self.plate.rect.right - self.plate.rect.left), bottom: to.top + (self.plate.rect.bottom - self.plate.rect.top) },
-            None => self.plate.rect,
-        };
+        let rect = self.glide.map_or(self.plate.rect, |(_, to, ..)| to);
         RECT { left: rect.left + room, top: rect.top + room, right: rect.right - room, bottom: rect.bottom - room }
     }
 
@@ -823,7 +823,7 @@ impl Card {
         }
         let (x, y) = ((msg.lParam.0 & 0xFFFF) as i16 as i32, ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32);
         // (On the screen: the plate under a row is a window of its own, the mouse the card's.)
-        let at = POINT { x: self.plate.rect.left + x, y: self.plate.rect.top + y };
+        let at = POINT { x: self.put.left + x, y: self.put.top + y };
         match msg.message {
             WM_MOUSEMOVE => {
                 let hover = self.hit_at(at);
@@ -933,10 +933,11 @@ impl Card {
                 self.close_sub();
                 let Some(((x, y, w, h), _)) = self.shown().and_then(|shown| self.layout(&shown).0.into_iter().find(|(_, hit)| *hit == EditHit::When)) else { return Handled::Taken };
                 let px = |dips: f32| (dips * self.scale).round() as i32;
-                let (left, top) = (self.plate.rect.left + px(self.plate.room + x), self.plate.rect.top + px(self.plate.room + y));
+                let laid = self.laid();
+                let (left, top) = (laid.left + px(self.plate.room + x), laid.top + px(self.plate.room + y));
                 let anchor = RECT { left, top, right: left + px(w), bottom: top + px(h) };
                 let room = px(self.plate.room);
-                let card = RECT { left: self.plate.rect.left + room, top: self.plate.rect.top + room, right: self.plate.rect.right - room, bottom: self.plate.rect.bottom - room };
+                let card = RECT { left: laid.left + room, top: laid.top + room, right: laid.right - room, bottom: laid.bottom - room };
                 let when = self.picking.unwrap_or(self.of.when);
                 crate::ui::pick::open_event(self.plate.window.hwnd, when, anchor, card, self.look, self.lang, self.grid);
                 self.redraw();
@@ -1129,16 +1130,18 @@ impl Card {
     fn hit_at(&self, at: POINT) -> Option<EditHit> {
         // (Each where it is drawn as it comes in: moved and made smaller as far as it is still to come.)
         let now = Instant::now();
-        let find = |plate: &Plate, appear: Appear, hits: &[(f32, f32, f32, f32, EditHit)]| {
+        // (What it shows, where it is laid out: see `laid`.)
+        let find = |plate: &Plate, appear: Appear, hits: &[(f32, f32, f32, f32, EditHit)], shift: f32| {
             let (x, y) = appear.back(((at.x - plate.rect.left) as f32 / self.scale - plate.room, (at.y - plate.rect.top) as f32 / self.scale - plate.room));
+            let y = y - shift;
             hits.iter().find(|(hx, hy, w, h, _)| x >= *hx && x < hx + w && y >= *hy && y < hy + h).map(|hit| hit.4)
         };
         if let Some(sub) = self.sub.as_ref() {
-            if let Some(hit) = find(&sub.plate, sub.appear(now), &self.sub_hits) {
+            if let Some(hit) = find(&sub.plate, sub.appear(now), &self.sub_hits, 0.0) {
                 return Some(hit);
             }
         }
-        find(&self.plate, self.appear(now), &self.hits)
+        find(&self.plate, self.appear(now), &self.hits, self.shift())
     }
 
     /// Drawn again as the event is now: whether it is still there.
@@ -1148,27 +1151,53 @@ impl Card {
         self.lighting = self.lights.light(Instant::now(), self.hover.as_ref(), held.as_ref());
         // (As tall as it is now: its title kept where it was, what is over it come or gone, all of it on the screen.)
         let px = |dips: f32| (dips * self.scale).round() as i32;
+        // (Growing or shrinking to it from where it is, as far as it is on its way to where it goes, gliding: at once
+        // with Windows' animation effects off.)
         let h = px(self.height(&shown) + 2.0 * self.plate.room);
         let title_y = self.title_at(&shown);
-        let top = (self.plate.rect.top - px(title_y - self.title_y)).max(self.work.top - px(self.plate.room));
+        let goal = self.glide.map_or(self.plate.rect, |(_, to, ..)| to);
+        let top = (goal.top - px(title_y - self.title_y)).max(self.work.top - px(self.plate.room));
         self.title_y = title_y;
-        let grew = self.plate.rect.bottom - self.plate.rect.top != h || self.plate.rect.top != top;
-        if grew {
-            // (Gliding: its way moved with it, its title kept where it is along the way.)
-            if let Some((from, to, _)) = &mut self.glide {
-                let by = top - self.plate.rect.top;
-                from.top += by;
-                to.top += by;
+        let grown = RECT { top, bottom: top + h, ..goal };
+        if grown != goal {
+            let now = Instant::now();
+            match &mut self.glide {
+                Some((_, to, ..)) => *to = grown,
+                None if crate::ui::motion::reduced() => self.plate.rect = grown,
+                None => self.glide = Some((self.plate.rect, grown, now, true)),
             }
-            self.plate.rect = RECT { top, bottom: top + h, ..self.plate.rect };
         }
         self.draw(&shown);
-        if grew {
-            self.plate.window.place(self.plate.rect);
-            crate::widget::own_window_changed(self.plate.rect);
-        }
+        self.put_drawn();
         self.draw_sub(&shown);
         true
+    }
+
+    /// Its window put where it was drawn last, where it is not there yet. (Moved first and drawn on the next frame, it
+    /// showed what it drew for where it was, as large as that, for a frame.)
+    fn put_drawn(&mut self) {
+        if self.put != self.plate.rect {
+            let was = self.put;
+            self.plate.window.place(self.plate.rect);
+            self.put = self.plate.rect;
+            crate::widget::own_window_changed(was);
+            crate::widget::own_window_changed(self.plate.rect);
+        }
+    }
+
+    /// Where what it shows is laid out on the screen (its window, as it is there): where it goes, while it grows or
+    /// shrinks to its height there, what it shows kept in its place meanwhile (see `glide`). Else where it is.
+    fn laid(&self) -> RECT {
+        match self.glide {
+            Some((_, to, _, true)) => to,
+            _ => self.plate.rect,
+        }
+    }
+
+    /// How far down from its page's top what it shows is drawn (DIPs): as far as where it is laid out is from where
+    /// the page is now (see `laid`).
+    fn shift(&self) -> f32 {
+        (self.laid().top - self.plate.rect.top) as f32 / self.scale
     }
 
     /// How far in it is at `now`, coming in or going (see `came`, `going`), its page `tall` high.
@@ -1180,22 +1209,14 @@ impl Card {
         }
     }
 
-    /// Glided on to `now` from the place of the card it took the place of (see `glide`), the window moved there: whether
-    /// it is on its way still. (With Windows' animation effects off, there at once.)
+    /// Glided on to `now` (see `glide`), to be drawn there and its window put there after (see `redraw`): whether it is
+    /// on its way still. (With Windows' animation effects off, there at once.)
     fn glide(&mut self, now: Instant) -> bool {
-        let Some((from, to, since)) = self.glide else { return false };
+        let Some((from, to, since, _)) = self.glide else { return false };
         let t = now.saturating_duration_since(since).as_secs_f32() / GLIDE.as_secs_f32();
         let along = if crate::ui::motion::reduced() || t >= 1.0 { 1.0 } else { crate::ui::motion::MOVE.at(t) };
         let between = |a: i32, b: i32| a + ((b - a) as f32 * along).round() as i32;
-        let (w, h) = (self.plate.rect.right - self.plate.rect.left, self.plate.rect.bottom - self.plate.rect.top);
-        // (Its size kept as it is now: grown or shrunk as it was drawn again, it keeps to that.)
-        let (left, top) = (between(from.left, to.left), between(from.top, to.top));
-        let rect = RECT { left, top, right: left + w, bottom: top + h };
-        if rect != self.plate.rect {
-            self.plate.rect = rect;
-            self.plate.window.place(rect);
-            crate::widget::own_window_changed(rect);
-        }
+        self.plate.rect = RECT { left: between(from.left, to.left), top: between(from.top, to.top), right: between(from.right, to.right), bottom: between(from.bottom, to.bottom) };
         // (Its last step too: drawn there, what it shows whole.)
         if t >= 1.0 {
             self.glide = None;
@@ -1203,13 +1224,12 @@ impl Card {
         true
     }
 
-    /// Where it glides at once, held or a plate opened from it (both placed by where it is: see `hold`, `open_sub`).
+    /// Where it glides at once, drawn there, held or a plate opened from it (both placed by where it is: see `hold`,
+    /// `open_sub`).
     fn end_glide(&mut self) {
-        if let Some((_, to, _)) = self.glide.take() {
-            let (w, h) = (self.plate.rect.right - self.plate.rect.left, self.plate.rect.bottom - self.plate.rect.top);
-            self.plate.rect = RECT { left: to.left, top: to.top, right: to.left + w, bottom: to.top + h };
-            self.plate.window.place(self.plate.rect);
-            crate::widget::own_window_changed(self.plate.rect);
+        if let Some((_, to, ..)) = self.glide.take() {
+            self.plate.rect = to;
+            self.redraw();
         }
     }
 
@@ -1217,8 +1237,8 @@ impl Card {
     /// place of other does (see `motion::SWAP_IN`), the card itself staying.
     fn content_shown(&self, now: Instant) -> f32 {
         let since = match self.glide {
-            Some((.., since)) => now.saturating_duration_since(since),
-            None => return 1.0,
+            Some((.., since, false)) => now.saturating_duration_since(since),
+            _ => return 1.0,
         };
         let long = if crate::ui::motion::reduced() { crate::ui::motion::REDUCED } else { crate::ui::motion::SWAP_IN };
         crate::ui::motion::ENTER.at((since.as_secs_f32() / long.as_secs_f32()).min(1.0))
@@ -1230,11 +1250,14 @@ impl Card {
     }
 
     fn draw(&mut self, shown: &Shown) -> bool {
-        let (placed, tall) = self.layout(shown);
+        let (placed, _) = self.layout(shown);
         let mut hits = Vec::new();
         let now = Instant::now();
         let appear = self.appear(now);
         let content = self.content_shown(now);
+        // (Its page as tall as it is now, on its way to its height or there, what it shows laid out where it goes: cut
+        // at its page.)
+        let (tall, shift) = (self.plate_tall(), self.shift());
         let size = ((self.plate.rect.right - self.plate.rect.left).max(1) as u32, (self.plate.rect.bottom - self.plate.rect.top).max(1) as u32);
         let Some(mut surface) = self.plate.surface.take() else { return false };
         let mut words = std::mem::take(&mut self.plate.words);
@@ -1243,7 +1266,9 @@ impl Card {
             if content < 1.0 {
                 frame.fade(content);
             }
+            let moved = frame.moved(windows_numerics::Matrix3x2::translation(0.0, shift));
             self.paint(frame, shown, &placed, frosted, now, &mut hits);
+            drop(moved);
             if content < 1.0 {
                 frame.unfade();
             }
@@ -1729,6 +1754,7 @@ impl Card {
             along: 0.0,
             going: None,
             glide: None,
+            put: RECT::default(),
         }
     }
 }
