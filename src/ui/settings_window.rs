@@ -10867,8 +10867,8 @@ impl Ui {
             Shown::Guide => &mut self.guide_layers,
             Shown::Torn(at) => &mut self.torn_layers[at],
         };
-        // Laid out in other columns than it was drawn in last, it turns into the new layout as the panel does, what
-        // it turns from where it was on the screen.
+        // Laid out otherwise than it was drawn last, it turns into the new layout as the panel does, what it turns from
+        // where it was on the screen.
         let drawn = match cache.turn.follow(what, &lanes, &layout, zoom, Instant::now(), !crate::ui::motion::reduced()) {
             Some(t) => cache.turn.draw(frame, &picture, &mut cache.layers, local, scale, t, |old, old_zoom| {
                 let was = corner(old, old_zoom);
@@ -10889,7 +10889,9 @@ impl Ui {
             // (Not shown, the frame: see `Frame::fail`.)
             Err(error) => frame.fail(error),
         }
-        staged(layout.plot_width(&theme, &lanes).filter(|_| small.is_none()).map(|width| width * self.scale * zoom * k / prefs.chart_seconds as f32))
+        let staged_speed = layout.plot_width(&theme, &lanes).filter(|_| small.is_none()).map(|width| width * self.scale * zoom * k / prefs.chart_seconds as f32);
+        cache.turn.keep(lanes);
+        staged(staged_speed)
     }
 
     /// The stage's desktop made a bitmap for a panel's `zoom` (a zoomed panel's units shrink it), where it is not yet.

@@ -427,21 +427,25 @@ pub fn record(frame: &dyn Canvas, scene: &Scene, lanes: &[Lane], layout: &Layout
     recorder.parts()
 }
 
-/// What a turn between layouts starts from: a layout drawn (at its zoom), or what a turn under way drew last.
+/// What a turn between layouts starts from: a layout drawn (at its zoom), with the lanes drawn in it where they are
+/// other than those drawn now (none: the same). Or what a turn under way drew last.
 pub enum Before {
-    Shown(Layout, f32),
+    Shown(Layout, f32, Option<Vec<Lane>>),
     Drawn(Vec<Part>),
 }
 
-/// A panel's lanes laid out anew in other columns (it is sized, or what it shows grows) turning into the new layout,
-/// each reading moved from where it was to where it goes over `widget::MORPH` (a layout changed), as a widget turns
-/// between its forms (see `morph`); or what is on a station moved (see `begin`), over `motion::STANDARD`, as a list
-/// reordered. One turning already turns on from where it got to. The panel on the screen and the one the settings and
-/// the guide show on their stage turn alike.
+/// A panel's lanes laid out anew (it is sized, what it shows grows or shrinks, a lane comes or goes) turning into the
+/// new layout, each reading moved from where it was to where it goes, those of a lane come coming in and those of one
+/// gone going: over `widget::MORPH` into other columns, as a widget turns between its forms (see `morph`), else over
+/// `motion::STANDARD`, as room is made in a list. Or what is on a station moved (see `begin`), over
+/// `motion::STANDARD`, as a list reordered. One turning already turns on from where it got to. The panel on the
+/// screen and the one the settings and the guide show on their stage turn alike.
 #[derive(Default)]
 pub struct Turn {
-    /// What it drew last (see `follow`), laid out how, at what zoom.
-    last: Option<(u64, Layout, f32)>,
+    /// What it drew last (see `follow`), its lanes', laid out how, at what zoom.
+    last: Option<(u64, Vec<String>, Layout, f32)>,
+    /// The lanes it drew last, as they were (see `keep`).
+    kept: Vec<Lane>,
     /// Since when, for how long, from what.
     turning: Option<(Instant, Duration, Before)>,
     /// What the turn under way drew last.
@@ -450,34 +454,38 @@ pub struct Turn {
 }
 
 impl Turn {
-    /// Follows what is drawn now: `what` with its `lanes` (another thing drawn in its place, or other lanes, is not
-    /// turned into), laid out as `layout` at `zoom`. Laid out in other columns than it was, it turns, unless `moves`
-    /// is false (motion reduced): how far it has turned (eased), while it does. (What it turns from is drawn with the
-    /// lanes drawn now: lanes taken away, added or moved, each would start from where another was, so a turn is had
-    /// only by the same lanes, in the same order.)
+    /// Follows what is drawn now: `what` (another thing drawn in its place is not turned into) with its `lanes`, laid
+    /// out as `layout` at `zoom`. Laid out otherwise than it was (in other columns, its lanes other or as tall as they
+    /// are no longer), it turns, unless `moves` is false (motion reduced): how far it has turned (eased), while it
+    /// does. What it turns from is its last layout drawn with the lanes drawn in it (as they were, where they were
+    /// others: see `keep`, none kept, no turn), each lane's parts moving from where they were to where they go.
     pub fn follow(&mut self, what: u64, lanes: &[Lane], layout: &Layout, zoom: f32, now: Instant, moves: bool) -> Option<f32> {
-        let what = {
-            let mut hasher = DefaultHasher::new();
-            what.hash(&mut hasher);
-            for lane in lanes {
-                lane.id().hash(&mut hasher);
-            }
-            hasher.finish()
-        };
+        let kept = std::mem::take(&mut self.kept);
+        let ids: Vec<String> = lanes.iter().map(|lane| lane.id().to_string()).collect();
         match self.last.take() {
-            Some((was, last, last_zoom)) if was == what => {
-                if last.columns != layout.columns && moves {
-                    let before = match self.turning.take() {
-                        Some(_) => Before::Drawn(std::mem::take(&mut self.turned)),
-                        None => Before::Shown(last, last_zoom),
-                    };
-                    self.turning = Some((now, crate::widget::MORPH, before));
+            Some((was, was_ids, last, last_zoom)) if was == what => {
+                let same = was_ids == ids;
+                let anew = !same || last.columns != layout.columns || last.cuts != layout.cuts || last.heights != layout.heights;
+                // (The lanes it drew in its last layout, where they were others: as they were, kept.)
+                let drawn = if same { Some(None) } else { kept.iter().map(Lane::id).eq(was_ids.iter().map(String::as_str)).then_some(Some(kept)) };
+                match (anew && moves, drawn) {
+                    (true, Some(drawn)) => {
+                        let lasts = if last.columns != layout.columns { crate::widget::MORPH } else { super::motion::STANDARD };
+                        let before = match self.turning.take() {
+                            Some(_) => Before::Drawn(std::mem::take(&mut self.turned)),
+                            None => Before::Shown(last, last_zoom, drawn),
+                        };
+                        self.turning = Some((now, lasts, before));
+                    }
+                    (true, None) => self.end(),
+                    (false, _) if !same => self.end(),
+                    (false, _) => {}
                 }
             }
             Some(_) => self.end(),
             None => {}
         }
-        self.last = Some((what, layout.clone(), zoom));
+        self.last = Some((what, ids, layout.clone(), zoom));
         if !self.turning(now) {
             self.end();
         }
@@ -505,7 +513,14 @@ impl Turn {
     /// What it drew let go of: drawn again, it starts afresh.
     pub fn release(&mut self) {
         self.last = None;
+        self.kept.clear();
         self.end();
+    }
+
+    /// The lanes it drew as it followed them last (see `follow`), kept as they were to be drawn where they were, as it
+    /// turns into lanes other than those.
+    pub fn keep(&mut self, lanes: Vec<Lane>) {
+        self.kept = lanes;
     }
 
     /// Draws `picture` turned `t` of the way from what it turns from: the skin's ground as it is now (in `layers`), and
@@ -514,10 +529,10 @@ impl Turn {
     /// arguments as `PanelLayers::draw`'s. (Nothing to press mid-turn: where each thing is comes as it ends.)
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, frame: &Frame, picture: &Picture, layers: &mut PanelLayers, local: Matrix3x2, scale: f32, t: f32, old_at: impl FnOnce(&Layout, f32) -> (f32, f32)) -> Result<Drawn> {
-        let (Some((_, _, before)), Some(&(_, _, zoom))) = (self.turning.as_mut(), self.last.as_ref()) else { unreachable!("drawn turning only after `follow` says it turns") };
+        let (Some((_, _, before)), Some(&(_, _, _, zoom))) = (self.turning.as_mut(), self.last.as_ref()) else { unreachable!("drawn turning only after `follow` says it turns") };
         let grounded = layers.draw_ground(frame, picture, local, scale)?;
-        if let Before::Shown(old, old_zoom) = before {
-            *before = Before::Drawn(record(frame, picture.scene, picture.lanes, old, None, *old_zoom / zoom, old_at(old, *old_zoom)));
+        if let Before::Shown(old, old_zoom, drawn) = before {
+            *before = Before::Drawn(record(frame, picture.scene, drawn.as_deref().unwrap_or(picture.lanes), old, None, *old_zoom / zoom, old_at(old, *old_zoom)));
         }
         let Before::Drawn(from) = before else { unreachable!() };
         let now_drawn = record(frame, picture.scene, picture.lanes, picture.layout, None, 1.0, (0.0, 0.0));
@@ -687,13 +702,24 @@ mod tests {
         turn.release();
         assert_eq!(turn.follow(2, &lanes, &two, 1.0, at(420), true), None, "let go of");
         assert!(!turn.turning(at(420)));
-        // Other lanes laid out in other columns (a module taken away, another put first): no turn, each would start
-        // from where another lane was.
+        // Other lanes (a module taken away, another put first), the lanes drawn before not kept: no turn, each would
+        // start from where another lane was.
         let fewer = [super::view::Lane::empty("gpu", &theme)];
         assert_eq!(turn.follow(3, &lanes, &two, 1.0, at(430), true), None);
         assert_eq!(turn.follow(3, &fewer, &three, 1.0, at(440), true), None, "another lane where the first was");
         let swapped = [super::view::Lane::empty("gpu", &theme), super::view::Lane::empty("cpu", &theme)];
         assert_eq!(turn.follow(3, &swapped, &two, 1.0, at(450), true), None, "the lanes in another order");
+        // Kept as they were drawn: it turns, as room is made in a list, each from where it was.
+        turn.keep(swapped.to_vec());
+        assert_eq!(turn.follow(3, &fewer, &two, 1.0, at(460), true), Some(0.0), "a lane taken away");
+        assert!(matches!(turn.turning, Some((_, lasts, super::Before::Shown(_, _, Some(ref drawn)))) if lasts == crate::ui::motion::STANDARD && drawn.len() == 2));
+        turn.release();
+        // The same lanes, one of them taller: it turns, the lanes drawn now drawn in the layout before.
+        let laid_tall = |tall: f32| super::super::arrange::arrange(&theme, crate::settings::Edge::Right, vec![300.0, tall], 0.0, (2560.0, 1440.0), Some(1), 1.0, None).0;
+        assert_eq!(turn.follow(4, &lanes, &laid_tall(300.0), 1.0, at(470), true), None);
+        assert_eq!(turn.follow(4, &lanes, &laid_tall(340.0), 1.0, at(480), true), Some(0.0), "a lane grown");
+        assert!(matches!(turn.turning, Some((_, _, super::Before::Shown(_, _, None)))));
+        assert_eq!(turn.follow(4, &lanes, &laid_tall(340.0), 1.0, at(480 + crate::ui::motion::STANDARD.as_millis() as u64), true), None, "grown");
         // One begun (what is on a station moved), and what it drew then no longer drawn (no `follow` to end it):
         // turning till `motion::STANDARD` has passed, and no longer.
         turn.begin(at(500), Vec::new());

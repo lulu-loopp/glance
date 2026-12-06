@@ -5323,7 +5323,8 @@ impl<'a> Panel<'a> {
         let (lanes, layout) = self.arrange_lanes(&readings);
         let laid_out = began.elapsed();
         let (zoom, small) = self.opening.as_ref().map_or((1.0, None), |opening| (opening.zoom, opening.small().map(|small| (small, opening.size))));
-        // Laid out in other columns (sized, or the readings grown): it turns into the new layout (see `render::Turn`).
+        // Laid out anew (sized, the readings grown or shrunk, a lane come or gone): it turns into the new layout (see
+        // `render::Turn`).
         let turn = self.turn.follow(0, &lanes, &layout, zoom, now, !crate::ui::motion::reduced());
         let placement = self.placement.as_ref().unwrap();
         let px = placement.px;
@@ -5660,6 +5661,8 @@ impl<'a> Panel<'a> {
                 )
             });
         }
+        // (Its lanes as drawn, to be drawn where they were as it turns into others: see `render::Turn::keep`.)
+        self.turn.keep(lanes);
     }
 
     /// Draws what plays as it is at `now`, slid out by as much of the way as it has come (its frame's start is
