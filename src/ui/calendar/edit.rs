@@ -678,12 +678,14 @@ impl Card {
     /// Its sheet on the screen (its window less the room round it for its shadows).
     fn sheet(&self) -> RECT {
         let room = (self.plate.room * self.scale).round() as i32;
-        // (Gliding: where it is drawn and where it goes, both, the pointer's way to it kept toward either: on what shows
-        // of it on its way, it is on it, as it is on where it goes.)
+        // (Gliding: where it is drawn and where it goes, both, where the two meet (it grows, shrinks or moves a little),
+        // the pointer's way to it kept toward either: on what shows of it on its way, it is on it, as it is on where it
+        // goes. Apart, where it goes: the room between them is not of it.)
         let rect = match self.glide {
             Some((_, to, ..)) => {
                 let now = self.plate.rect;
-                RECT { left: now.left.min(to.left), top: now.top.min(to.top), right: now.right.max(to.right), bottom: now.bottom.max(to.bottom) }
+                let meet = now.left < to.right && to.left < now.right && now.top < to.bottom && to.top < now.bottom;
+                if meet { RECT { left: now.left.min(to.left), top: now.top.min(to.top), right: now.right.max(to.right), bottom: now.bottom.max(to.bottom) } } else { to }
             }
             None => self.plate.rect,
         };

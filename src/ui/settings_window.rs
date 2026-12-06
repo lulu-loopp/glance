@@ -956,6 +956,8 @@ fn tick(now: Instant) -> Option<Duration> {
         if now >= ui.next_frame && !held {
             ui.draw(now);
         } else if now >= ui.guide_frame {
+            // (As drawn for its window, as `draw` draws it: see `view::drawing_for`.)
+            let _drawing = crate::ui::view::drawing_for(ui.hwnd.0 as isize);
             ui.draw_guide(now);
         }
         // (Drawn or not, the desktops wanted read: see `draw`.)

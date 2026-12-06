@@ -271,6 +271,11 @@ impl PanelLayers {
         self.went = None;
     }
 
+    /// What it drew of the readings let go of: drawn next, they are drawn anew (and where each is pressed told again).
+    pub fn draw_anew(&mut self) {
+        self.content.release();
+    }
+
     /// Turning to another PC: what shows kept to go as the other's readings come (see `going`), where it is kept.
     pub fn turn(&mut self) {
         let content = std::mem::take(&mut self.content);

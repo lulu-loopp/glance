@@ -1536,10 +1536,10 @@ fn paint_day(frame: &dyn Canvas, scene: &Scene, (left, y, width, tall): (f32, f3
     let undo = if undo_on > 0.0 { undo_said(own.and_then(|lane| lane.undo.as_ref())) } else { None };
     let list = if undo.is_some() { ((room / ROW).floor() - 1.0).max(1.0) * ROW } else { room };
     frame.clip(left - 4.0, top, width + 8.0, room);
-    // (That there are none, as clear as no row is: coming in as the last goes, going as the first comes.)
-    let rows_shown = (0..rows.len()).map(|at| own.and_then(|lane| lane.rows_at.get(at)).map_or(1.0, |(_, clear)| f32::from_bits(*clear))).chain(own.map_or(&[][..], |lane| &lane.rows_going[..]).iter().map(|(.., clear)| f32::from_bits(*clear))).fold(0.0, f32::max);
-    if rows_shown < 1.0 {
-        faded(frame, 1.0 - rows_shown, || frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), width, Align::Start));
+    // (That there are none, coming in as the last goes.)
+    if rows.is_empty() {
+        let going = own.map_or(&[][..], |lane| &lane.rows_going[..]).iter().map(|(.., clear)| f32::from_bits(*clear)).fold(0.0, f32::max);
+        faded(frame, 1.0 - going, || frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), width, Align::Start));
     }
     // The rows, scrolled where they are more than their room holds (each taking presses only where it shows).
     let most = (rows.len() as f32 * ROW - list).max(0.0);

@@ -63,8 +63,8 @@ thread_local! {
     /// Each reading drawn lately as a share (see `eased`), by what it is: from how far, to how far, since when, and
     /// when it was last drawn.
     static EASED: std::cell::RefCell<std::collections::HashMap<u64, (f32, f32, std::time::Instant, std::time::Instant)>> = std::cell::RefCell::new(std::collections::HashMap::new());
-    /// Whether a reading was drawn on its way on this thread since this was last asked (see `easing`).
-    static EASING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The windows a reading was drawn on its way in on this thread since each last asked (see `easing`).
+    static EASING: std::cell::RefCell<std::collections::HashSet<isize>> = std::cell::RefCell::new(std::collections::HashSet::new());
     /// The window being drawn on this thread, while one is (see `drawing_for`).
     static DRAWER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     /// Whether what is drawn now is drawn as it was (see `as_was`).
@@ -146,9 +146,6 @@ pub fn as_was<T>(paint: impl FnOnce() -> T) -> T {
 pub(crate) fn eased(key: impl std::hash::Hash, to: f32) -> f32 {
     use std::hash::Hasher;
     const LONG: std::time::Duration = crate::ui::motion::STANDARD;
-    if AS_WAS.get() {
-        return to;
-    }
     // (By the window it is drawn in too: see `drawing_for`.)
     let key = {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -157,6 +154,10 @@ pub(crate) fn eased(key: impl std::hash::Hash, to: f32) -> f32 {
     };
     let now = std::time::Instant::now();
     let at = |(from, to, since, _): &(f32, f32, std::time::Instant, std::time::Instant)| from + (to - from) * crate::ui::motion::MOVE.at(now.saturating_duration_since(*since).as_secs_f32() / LONG.as_secs_f32());
+    // (Drawn as it was: where it is drawn now, on its way or not, nothing set going: see `as_was`.)
+    if AS_WAS.get() {
+        return EASED.with_borrow(|eased| eased.get(&key).map_or(to, |kept| if now.saturating_duration_since(kept.2) >= LONG { kept.1 } else { at(kept) }));
+    }
     let shown = EASED.with_borrow_mut(|eased| {
         // (Those not drawn for a while let go of: a lane hidden, a device gone.)
         if eased.len() > 512 {
@@ -174,7 +175,7 @@ pub(crate) fn eased(key: impl std::hash::Hash, to: f32) -> f32 {
     });
     if shown != to {
         GLIDING.with(|gliding| gliding.set(true));
-        EASING.with(|easing| easing.set(true));
+        EASING.with_borrow_mut(|easing| easing.insert(DRAWER.get()));
     }
     shown
 }
@@ -186,10 +187,10 @@ pub(crate) fn eased_forgotten() {
     EASED.with_borrow_mut(std::collections::HashMap::clear);
 }
 
-/// Whether a reading was drawn on its way on this thread since this was last asked (see `eased`): what it is drawn in
-/// is to be drawn anew, though nothing read changed, as long as one is.
+/// Whether a reading was drawn on its way in the window being drawn (see `drawing_for`) since this was last asked for
+/// it (see `eased`): what it is drawn in is to be drawn anew, though nothing read changed, as long as one is.
 pub(crate) fn easing() -> bool {
-    EASING.with(|easing| easing.replace(false))
+    EASING.with_borrow_mut(|easing| easing.remove(&DRAWER.get()))
 }
 
 
@@ -4145,8 +4146,12 @@ fn paint_devices(frame: &dyn Canvas, scene: &Scene, ink: Ink, devices: &[DeviceS
     // (By the window it is drawn in too: see `drawing_for`.)
     let drawer = DRAWER.get();
     let drawn: Vec<(DeviceSample, DevicePlace, f32, bool)> = DEVICES_DRAWN.with_borrow_mut(|lists| {
+        // (Those not drawn a while forgotten, in every window's lists: one closed, its lists go with them.)
+        for kept in lists.values_mut() {
+            kept.retain(|(.., last)| now.saturating_duration_since(*last) < std::time::Duration::from_secs(10));
+        }
+        lists.retain(|_, kept| !kept.is_empty());
         let kept = lists.entry(format!("{drawer} {list}")).or_default();
-        kept.retain(|(.., last)| now.saturating_duration_since(*last) < std::time::Duration::from_secs(10));
         let known = !kept.is_empty();
         for (device, _, seen, _) in kept.iter_mut() {
             if !devices.iter().any(|now| now.key == device.key) {
@@ -4191,7 +4196,7 @@ fn paint_devices(frame: &dyn Canvas, scene: &Scene, ink: Ink, devices: &[DeviceS
     }
     if moving {
         GLIDING.with(|gliding| gliding.set(true));
-        EASING.with(|easing| easing.set(true));
+        EASING.with_borrow_mut(|easing| easing.insert(DRAWER.get()));
     }
 }
 

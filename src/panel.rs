@@ -4539,7 +4539,8 @@ impl<'a> Panel<'a> {
         let room = self.music_room();
         // (Settling after a drag before: taken in hand where it is.)
         self.music_settle = None;
-        let lane = (!edges.any()).then(|| self.head_at(client)).flatten();
+        // (Not while it turns into a new layout: the lanes are where they go only once it has.)
+        let lane = (!edges.any() && !self.turn.turning(Instant::now())).then(|| self.head_at(client)).flatten();
         self.drag = Some(PanelDrag { from, rect, size: self.size, room, edges, sized: false, lane });
         unsafe {
             windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(self.window.hwnd);
@@ -5476,7 +5477,7 @@ impl<'a> Panel<'a> {
                 })
             };
             // (With motion reduced, at once.)
-            let turn = match gone_from.or_else(changed_from).filter(|_| !crate::ui::motion::reduced()) {
+            let turn = match gone_from.or_else(changed_from).filter(|_| !crate::ui::motion::reduced() && small.is_none()) {
                 Some(from) => {
                     turning.begin(now, from);
                     Some(0.0)
@@ -5582,10 +5583,12 @@ impl<'a> Panel<'a> {
             choices_moving = view::show_choice(&mut self.scrolls, &mut self.choice_shown, &self.hits, self.tab.there(&crate::station::run::shown()));
             self.follow_settings();
             self.hover_again();
-        } else if turn.is_some() {
+        } else if self.turn.turning(now) {
             // Turning into its new layout: nothing on it is pressed where it was laid out before, nor anywhere till it
-            // is where it goes (see `render::Turn::draw`), but its buttons outside it.
+            // is where it goes (see `render::Turn::draw`), but its buttons outside it. Turned, its readings are drawn
+            // anew, to be pressed where they are (laid out back as they were, they were otherwise drawn as kept).
             self.hits = rack_hits;
+            self.layers.draw_anew();
             self.hover_again();
         }
         // (In the window: where it is painted in it, and where in that.)
