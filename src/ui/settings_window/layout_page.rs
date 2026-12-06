@@ -44,6 +44,8 @@ const GLOW: (f32, f32) = (0.25, 0.75);
 const EDGE_LINE_OVER: f32 = 5.0;
 /// How far the pointer moves before a press on a component carries it.
 const CARRY_FROM: f32 = 4.0;
+/// The motion of what the editor slides out from an edge (see `Ui::slid_out`).
+const STAGE_OUT: &str = "stage:out";
 
 /// A component carried in the editor: from the library, or off an edge (its screen and edge); where it was taken
 /// (window DIPs), and whether it has gone far enough from there to be carried.
@@ -388,11 +390,12 @@ impl Ui {
             Some((edge, carry.part))
         });
         let held = carried.or_else(|| self.shown_edge.and_then(|edge| Some((edge, places.part(screen, edge)?))));
-        let (creep, r) = match held {
-            Some((edge, Part::Music)) => self.music_on_stage(frame, canvas, edge, 1.0),
-            Some((edge, part)) => {
+        let (creep, r) = match self.slid_out(screen, held) {
+            Some((edge, Part::Music, out, opacity)) => self.music_on_stage(frame, canvas, edge, out, opacity),
+            Some((edge, part, out, opacity)) => {
                 let prefs = self.prefs.clone().holding(part);
-                self.panel_on_stage(frame, canvas, Some((edge, &prefs, part)), true, 1.0)
+                let staged = self.stage_panel(frame, canvas, Some((edge, &prefs, part)), Staging { whole: true, out, opacity, ..Staging::default() });
+                (staged.plot, staged.screen)
             }
             None => self.panel_on_stage(frame, canvas, None, true, 1.0),
         };
@@ -406,10 +409,39 @@ impl Ui {
         creep
     }
 
+    /// What the editor's screen `screen`, large, shows slid out from an edge, `held` (an edge and what it opens) asked
+    /// for: it slides out as a panel opens, and back in as it closes, before another comes out of its edge. Each turned
+    /// from where it is, asked anew. With Windows' animation effects off, it is out all the way, fading in and out.
+    /// Which edge and what, how far out (1 all the way, 0 just past the edge), and how clear.
+    fn slid_out(&mut self, screen: &str, held: Option<(Edge, Part)>) -> Option<(Edge, Part, f32, f32)> {
+        use crate::ui::motion::{leaving, ENTER, LARGE, LEAVE, LINEAR, REDUCED};
+        let now = Instant::now();
+        let reduced = crate::ui::motion::reduced();
+        let (rising, falling) = if reduced { ((REDUCED, LINEAR), (REDUCED, LINEAR)) } else { ((LARGE, ENTER), (leaving(LARGE), LEAVE)) };
+        let asked = held.map(|(edge, part)| (screen.to_string(), edge, part));
+        let way = self.motion.entry(STAGE_OUT.into()).or_insert_with(|| Transition::settled(0.0));
+        if self.stage_slid.is_some() && self.stage_slid != asked {
+            // (Another asked for, or none: the one out goes back in first.)
+            way.toward(0.0, now, rising, falling);
+            if way.done(now) {
+                self.stage_slid = None;
+            }
+        }
+        if self.stage_slid.is_none() {
+            self.stage_slid = asked.clone();
+        }
+        if self.stage_slid.is_some() && self.stage_slid == asked {
+            way.toward(1.0, now, rising, falling);
+        }
+        let out = way.value(now).clamp(0.0, 1.0);
+        let (_, edge, part) = self.stage_slid.clone()?;
+        Some(if reduced { (edge, part, 1.0, out) } else { (edge, part, out, 1.0) })
+    }
+
     /// The stage's whole screen in `area`, and what plays slid out from its `edge` as the panel shows it there (as
-    /// large as on the screen, the screen made smaller with it), as far as `out` (1 all the way, 0 just past the edge).
-    /// Returns how soon to draw again, and where the screen was drawn.
-    pub(super) fn music_on_stage(&mut self, frame: &Frame, area: Rect, edge: Edge, out: f32) -> (Option<f32>, Rect) {
+    /// large as on the screen, the screen made smaller with it), as far as `out` (1 all the way, 0 just past the edge),
+    /// as clear as `opacity`. Returns how soon to draw again, and where the screen was drawn.
+    pub(super) fn music_on_stage(&mut self, frame: &Frame, area: Rect, edge: Edge, out: f32, opacity: f32) -> (Option<f32>, Rect) {
         let (_, r) = self.panel_on_stage(frame, area, None, true, 1.0);
         let k = r.w / self.stage.size.0;
         let shows = super::super::music::Shows::from(&self.settings.view);
@@ -433,17 +465,19 @@ impl Ui {
         let behind = RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
         let (theme, frost) = self.stage.look(Skin::named(&self.settings.skin), self.prefs.theme, behind);
         let ground = super::super::music::Ground::of(&shows, theme.dark);
-        if let super::super::music::Ground::Skin { .. } = ground {
-            frame.origin(0.0, 0.0);
-            self.stage.music_ground(frame, &mut self.music_ground, &theme, frost, size, Some(((x, y), 1.0)), local, scale);
-        }
-        frame.place(local);
-        let family = theme.body.family;
-        let painted = if super::super::music::heard() {
-            self.music.paint(frame, size, &shows, ground, family, scale, None, now, false)
-        } else {
-            self.music.paint_example(frame, size, &shows, ground, family, scale, None, now, self.example_from.elapsed().as_secs_f64())
-        };
+        let painted = frame.faded(opacity, || {
+            if let super::super::music::Ground::Skin { .. } = ground {
+                frame.origin(0.0, 0.0);
+                self.stage.music_ground(frame, &mut self.music_ground, &theme, frost, size, Some(((x, y), 1.0)), local, scale);
+            }
+            frame.place(local);
+            let family = theme.body.family;
+            if super::super::music::heard() {
+                self.music.paint(frame, size, &shows, ground, family, scale, None, now, false)
+            } else {
+                self.music.paint_example(frame, size, &shows, ground, family, scale, None, now, self.example_from.elapsed().as_secs_f64())
+            }
+        });
         frame.origin(0.0, 0.0);
         unsafe { frame.dc.PopAxisAlignedClip() };
         ((painted.busy || painted.due.is_some() || !super::super::music::heard()).then_some(MUSIC_PREVIEW_PACE), r)
@@ -511,11 +545,17 @@ impl Ui {
             let showing = large && !carrying && self.shown_edge == Some(edge);
             let carried = self.carry.as_ref().filter(|carry| carry.moved).map(|carry| carry.part);
             let held = if over { carried.filter(|_| !large) } else { part.filter(|_| !showing) };
-            if let Some(part) = held {
+            // (Each pill as it comes, grown into its place, and as it goes, fading: see `pills_of`.)
+            for (part, shown, there) in self.pills_of(&pill_key(screen, edge, large), held, now) {
                 let rect = if large { pill_at(r, zone, edge, (self.chip_width(frame, part), CHIP), PILL_IN) } else { small_pill_at(r, zone, edge, marks_size(r)) };
                 let lifted = self.carry.as_ref().is_some_and(|carry| carry.moved && carry.from.as_ref().is_some_and(|(s, e)| s == screen && *e == edge));
-                let pointed = if carrying { 0.0 } else { self.lit(&Target::Chip(screen.to_string(), edge, part)).max(self.lit(&Target::Unplace(screen.to_string(), edge))) };
-                self.chip(frame, palette, part, rect, large, if lifted && !over { 0.35 } else { 1.0 }, large.then_some(pointed));
+                let pointed = if carrying || !there { 0.0 } else { self.lit(&Target::Chip(screen.to_string(), edge, part)).max(self.lit(&Target::Unplace(screen.to_string(), edge))) };
+                let grown = if there && !crate::ui::motion::reduced() { PILL_FROM + (1.0 - PILL_FROM) * shown } else { 1.0 };
+                let opacity = (if lifted && !over { 0.35 } else { 1.0 }) * shown.clamp(0.0, 1.0);
+                frame.scaled(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, grown, |frame| self.chip(frame, palette, part, rect, large, opacity, large.then_some(pointed)));
+                if !there {
+                    continue;
+                }
                 // What takes a press: the pill's button first, then the pill.
                 if large && !over {
                     self.targets.push((Rect { x: rect.x + rect.w - CHIP, y: rect.y, w: CHIP, h: rect.h }, Target::Unplace(screen.to_string(), edge)));
@@ -527,6 +567,29 @@ impl Ui {
             }
             self.zones.push(Zone { screen: screen.to_string(), edge, rect: zone });
         }
+    }
+
+    /// The pills on the edge `key` (see `pill_key`), `held` the component it shows now, if any, at `now`: each, how far
+    /// it has come (0 to 1), and whether it is the one held. One put there comes as a small thing appears (see
+    /// `PILL_FROM`), one taken off goes as a thing leaves, fading where it is. Turned from where it is, asked anew. On
+    /// an edge not drawn the frame before (just come into view), as it is at once.
+    fn pills_of(&mut self, key: &str, held: Option<Part>, now: Instant) -> Vec<(Part, f32, bool)> {
+        use crate::ui::motion::{leaving, ENTER, LEAVE, LINEAR, REDUCED, STANDARD};
+        let seen = self.pills_seen.contains(key);
+        self.pills_drawn.insert(key.to_string());
+        let (came, went) = if crate::ui::motion::reduced() { ((REDUCED, LINEAR), (REDUCED, LINEAR)) } else { ((STANDARD, ENTER), (leaving(STANDARD), LEAVE)) };
+        let pills = self.pills.entry(key.to_string()).or_default();
+        if !seen {
+            pills.clear();
+        }
+        if let Some(part) = held.filter(|part| !pills.iter().any(|(was, _)| was == part)) {
+            pills.push((part, Transition::settled(if seen { 0.0 } else { 1.0 })));
+        }
+        for (part, way) in pills.iter_mut() {
+            way.toward(if Some(*part) == held { 1.0 } else { 0.0 }, now, came, went);
+        }
+        pills.retain(|(part, way)| Some(*part) == held || !way.done(now));
+        pills.iter().map(|(part, way)| (*part, way.value(now), Some(*part) == held)).collect()
     }
 
     /// How wide a component's pill is drawn large: its icon and name, and the button that takes it off.
@@ -671,6 +734,15 @@ impl Ui {
         stops
     }
 }
+
+/// What the editor knows the pills of the edge `edge` of the screen `screen` by, drawn large or not (see
+/// `Ui::pills_of`).
+fn pill_key(screen: &str, edge: Edge, large: bool) -> String {
+    format!("{screen}:{edge:?}:{large}")
+}
+
+/// How large a pill put on an edge is as it begins to come, of its size: it grows into its place as it fades in.
+const PILL_FROM: f32 = 0.9;
 
 /// How far in from its edge a pill is drawn on a screen, and how large a small screen's number is.
 const PILL_IN: f32 = 10.0;

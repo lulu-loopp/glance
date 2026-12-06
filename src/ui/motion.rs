@@ -203,6 +203,142 @@ impl<K: Copy> Pages<K> {
     }
 }
 
+/// How a row of a list comes and goes (see `Roster`): its room made, those after it moving down as a list reordered
+/// does (`ROOM_MADE`), then the row fading in as a small thing appears (`ROW_IN`). Taken away, it fades out where it is,
+/// going as a thing leaves (`ROW_OUT`), then its room is taken back, those after it moving up (`ROOM_TAKEN`).
+pub const ROOM_MADE: (Duration, Easing) = (STANDARD, MOVE);
+pub const ROOM_TAKEN: (Duration, Easing) = (leaving(STANDARD), MOVE);
+pub const ROW_IN: (Duration, Easing) = (STANDARD, ENTER);
+pub const ROW_OUT: (Duration, Easing) = (leaving(STANDARD), LEAVE);
+
+/// The rows of a list, each by its key, as they come and go: a row added makes its room first, then fades in. A row
+/// taken away fades out where it was, then gives its room back, kept in the list after the row it came after till it
+/// has (shown as it was last drawn: it is no longer there to be drawn). Each turned from where it is, asked anew (a row
+/// listed again as it goes comes back from as far as it went). With Windows' animation effects off a row's room is
+/// made and taken back at once, the row fading in place over `REDUCED`. A row `quiet` comes and goes at once (one in
+/// a card opening or closing, which the card's fold shows), as do all the rows of a list first listed.
+#[derive(Clone, Debug)]
+pub struct Roster<K> {
+    rows: Vec<Listed<K>>,
+    known: bool,
+}
+
+/// A row of a `Roster`: whether it is listed still (not going), whether it comes and goes at once, its room's way and
+/// its own, and how far along each was as the list was last listed.
+#[derive(Clone, Debug)]
+struct Listed<K> {
+    key: K,
+    there: bool,
+    quiet: bool,
+    room: Transition,
+    shows: Transition,
+    room_at: f32,
+    shows_at: f32,
+}
+
+impl<K: Clone + PartialEq> Roster<K> {
+    pub const fn new() -> Self {
+        Roster { rows: Vec::new(), known: false }
+    }
+
+    /// The list taken as listed anew (its next listing all at once: another page of rows, another view of it).
+    pub fn forget(&mut self) {
+        self.rows.clear();
+        self.known = false;
+    }
+
+    /// The rows listed now (in order, each with whether it is quiet), at `now`: those new coming, those no longer listed
+    /// going, each after the row it came after. Whether any is on its way still (more frames wanted).
+    pub fn list(&mut self, now: Instant, listed: impl IntoIterator<Item = (K, bool)>) -> bool {
+        let first = !self.known;
+        self.known = true;
+        let old = std::mem::take(&mut self.rows);
+        let mut rows: Vec<Listed<K>> = listed
+            .into_iter()
+            .map(|(key, quiet)| match old.iter().find(|row| row.key == key) {
+                Some(row) => Listed { there: true, quiet, ..row.clone() },
+                None => {
+                    let at = if quiet || first { 1.0 } else { 0.0 };
+                    Listed { key, there: true, quiet, room: Transition::settled(at), shows: Transition::settled(at), room_at: at, shows_at: at }
+                }
+            })
+            .collect();
+        // (Each row going put back after the row before it as they were listed, those before it going too.)
+        for (n, row) in old.iter().enumerate() {
+            if row.quiet || rows.iter().any(|listed| listed.key == row.key) {
+                continue;
+            }
+            let at = old[..n].iter().rev().find_map(|before| rows.iter().position(|listed| listed.key == before.key)).map_or(0, |at| at + 1);
+            rows.insert(at, Listed { there: false, ..row.clone() });
+        }
+        let reduced = reduced();
+        let faded = (REDUCED, LINEAR);
+        let mut moving = false;
+        for row in &mut rows {
+            if row.quiet {
+                row.room.jump(1.0);
+                row.shows.jump(1.0);
+            } else if row.there {
+                if reduced {
+                    row.room.jump(1.0);
+                    moving |= row.shows.toward(1.0, now, faded, faded);
+                } else {
+                    moving |= row.room.toward(1.0, now, ROOM_MADE, ROOM_TAKEN);
+                    if row.room.done(now) {
+                        moving |= row.shows.toward(1.0, now, ROW_IN, ROW_OUT);
+                    }
+                }
+            } else {
+                moving = true;
+                let out = if reduced { faded } else { ROW_OUT };
+                row.shows.toward(0.0, now, out, out);
+                if row.shows.done(now) {
+                    if reduced {
+                        row.room.jump(0.0);
+                    } else {
+                        row.room.toward(0.0, now, ROOM_MADE, ROOM_TAKEN);
+                    }
+                }
+            }
+            (row.room_at, row.shows_at) = (row.room.value(now).clamp(0.0, 1.0), row.shows.value(now).clamp(0.0, 1.0));
+        }
+        rows.retain(|row| row.there || !(row.room.target() == 0.0 && row.room.done(now)));
+        self.rows = rows;
+        moving
+    }
+
+    /// How much of its room `key`'s row takes (0 to 1), as the list was last listed: all where it is not in it.
+    pub fn room(&self, key: &K) -> f32 {
+        self.rows.iter().find(|row| row.key == *key).map_or(1.0, |row| row.room_at)
+    }
+
+    /// How clear `key`'s row is (0 to 1), as the list was last listed: whole where it is not in it.
+    pub fn shows(&self, key: &K) -> f32 {
+        self.rows.iter().find(|row| row.key == *key).map_or(1.0, |row| row.shows_at)
+    }
+
+    /// The rows in the list, in order, each with whether it is listed still (not going).
+    pub fn rows(&self) -> impl Iterator<Item = (&K, bool)> {
+        self.rows.iter().map(|row| (&row.key, row.there))
+    }
+
+    /// Whether a row is going (see `rows`).
+    pub fn going(&self) -> bool {
+        self.rows.iter().any(|row| !row.there)
+    }
+
+    /// Whether every row is listed and takes all its room (none coming or going), as the list was last listed.
+    pub fn whole(&self) -> bool {
+        self.rows.iter().all(|row| row.there && row.room_at >= 1.0)
+    }
+}
+
+impl<K: Clone + PartialEq> Default for Roster<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// How large a button pressed is drawn, of its size: it goes down so as it is pressed, over `PRESS_IN`, and springs
 /// back over `PRESS_OUT` as it is let go (or the pointer leaves it held), going past its size by under a fiftieth.
 pub const PRESSED: f32 = 0.94;
@@ -728,6 +864,48 @@ mod tests {
         let mid = faded.shown(start + REDUCED / 2);
         assert!(mid.iter().all(|page| page.off == 0.0) && mid.len() == 2);
         assert!((mid[0].opacity + mid[1].opacity - 1.0).abs() < 1e-5);
+    }
+
+    /// A row added to a list makes its room first, then fades in. One taken away fades out where it was, kept after
+    /// the row it came after, then gives its room back and is gone. Listed again as it goes, it comes back from as far
+    /// as it went. The rows first listed, and those quiet, come and go at once.
+    #[test]
+    fn rows_come_and_go_in_their_places() {
+        let reduced = reduced();
+        let start = Instant::now();
+        let mut roster = Roster::new();
+        let keys = |keys: &[&str]| keys.iter().map(|key| (key.to_string(), false)).collect::<Vec<_>>();
+        assert!(!roster.list(start, keys(&["a", "b", "c"])));
+        assert_eq!((roster.room(&"b".into()), roster.shows(&"b".into())), (1.0, 1.0));
+        // Added: its room made, then it comes.
+        roster.list(start, keys(&["a", "b", "x", "c"]));
+        assert_eq!((roster.room(&"x".into()), roster.shows(&"x".into())), (if reduced { 1.0 } else { 0.0 }, 0.0));
+        let mut t = start;
+        while roster.list(t, keys(&["a", "b", "x", "c"])) {
+            let (room, shows) = (roster.room(&"x".into()), roster.shows(&"x".into()));
+            assert!(shows == 0.0 || room == 1.0, "fading in before its room is made: {room} {shows}");
+            t += Duration::from_millis(8);
+        }
+        assert_eq!((roster.room(&"x".into()), roster.shows(&"x".into())), (1.0, 1.0));
+        // Taken away: kept in its place, going, then gone.
+        roster.list(t, keys(&["a", "x", "c"]));
+        assert_eq!(roster.rows().map(|(key, there)| (key.as_str(), there)).collect::<Vec<_>>(), [("a", true), ("b", false), ("x", true), ("c", true)]);
+        t += ROW_OUT.0 / 2;
+        roster.list(t, keys(&["a", "x", "c"]));
+        let half = roster.shows(&"b".into());
+        assert!(half > 0.0 && half < 1.0 && roster.room(&"b".into()) == 1.0, "{half}");
+        // Listed again half way: back from as far as it went.
+        roster.list(t, keys(&["a", "b", "x", "c"]));
+        assert_eq!(roster.shows(&"b".into()), half);
+        while roster.list(t, keys(&["a", "x", "c"])) {
+            t += Duration::from_millis(8);
+        }
+        assert_eq!(roster.rows().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["a", "x", "c"]);
+        // Quiet: at once.
+        roster.list(t, vec![("a".to_string(), false), ("q".to_string(), true)]);
+        assert_eq!(roster.shows(&"q".into()), 1.0);
+        roster.list(t, keys(&["a"]));
+        assert!(!roster.rows().any(|(key, _)| key == "q"));
     }
 
     /// A spring let go reaches its target and rests there, going past it first by under a fiftieth of the way (as the

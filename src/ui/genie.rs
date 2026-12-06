@@ -510,6 +510,27 @@ impl Genie {
         going
     }
 
+    /// Pouring out of its place still, poured back into it from as far out as it has come at `now`, never from whole:
+    /// `window`, the one it pictures (hidden still, waiting to be shown), hidden for good, and `told` the window it pours
+    /// on, as `closing` tells it.
+    pub fn turn_back(&mut self, now: Instant, window: HWND, told: impl FnOnce(HWND)) {
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        if !self.opening {
+            return;
+        }
+        // (As far into its place as it is, `p`, it pours back from there, at the pace it pours back whole.)
+        let p = 1.0 - (now.saturating_duration_since(self.began).as_secs_f32() / LASTS.as_secs_f32()).min(1.0);
+        self.opening = false;
+        self.began = now.checked_sub(BACK.mul_f32(p)).unwrap_or(now);
+        told(self.window.hwnd);
+        let off = windows::core::BOOL::from(true);
+        unsafe {
+            let _ = DwmSetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, 4);
+            let _ = ShowWindow(window, SW_HIDE);
+        }
+    }
+
     /// Whether it is pouring out of its place (not into it).
     pub fn opening(&self) -> bool {
         self.opening
