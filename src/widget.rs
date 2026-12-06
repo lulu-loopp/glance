@@ -266,6 +266,8 @@ fn made_size(choice: Choice, designed: (f32, f32), shows: forms::Shows, radius: 
 }
 
 const STICK: f32 = 36.0;
+/// How long a widget let go where it does not rest takes to glide to where it does (as a thing moves where it stays).
+const HOMING: Duration = crate::ui::motion::STANDARD;
 const UNSTICK: f32 = 52.0;
 /// A frame that takes longer than this is noted in the journal, its parts'
 /// times with it.
@@ -805,6 +807,13 @@ struct Widget {
     /// Flung: its speed (DIPs a millisecond), and how far it shows.
     fling: Option<(f32, f32)>,
     opacity: f32,
+    /// Let go where it does not rest (near an edge it sticks to, or partly off its screen): where it was let go, and
+    /// since when, as it glides to where it rests (see `HOMING`).
+    homing: Option<(POINT, Instant)>,
+    /// Shown for the first time (not in hand): since when, as it comes in (see `seen`). Closed: since when, and how
+    /// clear it was then, as it goes, put away once it has.
+    came: Option<Instant>,
+    closing: Option<(Instant, f32)>,
     stuck: Option<Side>,
     /// Where along it its middle is (physical px; none: where it was,
     /// restored from the settings): where the middle of what was stuck was.
@@ -2787,7 +2796,7 @@ impl Widgets {
         let widget = &mut self.list[index];
         widget.next_frame = now;
         match widget.release(now, cancelled) {
-            Released::Closed => self.put_away_at(index),
+            Released::Closed => self.close_at(index),
             Released::Changed => {}
             Released::Settings(place) => {
                 // (What its button said goes with the settings coming.)
@@ -3194,7 +3203,7 @@ impl Widgets {
             }
             // (Its list opened: nothing chosen yet.)
             WidgetChoice::Pcs => return None,
-            WidgetChoice::Close => self.put_away_at(index),
+            WidgetChoice::Close => self.close_at(index),
             WidgetChoice::Settings => return Some(choice),
         }
         self.save();
@@ -3571,6 +3580,18 @@ impl Widgets {
         unsafe { SetCapture(torn.window.hwnd) };
         self.list.push(torn);
         self.save();
+    }
+
+    /// Closes the widget at `index`: it fades from as clear as it is (as a thing goes: see `appear::takes_out`), then is
+    /// put away (see `put_away_at`).
+    fn close_at(&mut self, index: usize) {
+        let now = Instant::now();
+        let widget = &mut self.list[index];
+        if widget.closing.is_none() {
+            widget.closing = Some((now, widget.seen(now)));
+            widget.came = None;
+            widget.next_frame = now;
+        }
     }
 
     /// Puts the widget at `index` away: kept to be brought back, its window gone, and what one of its buttons said
@@ -4056,6 +4077,9 @@ impl Widget {
             drag: None,
             fling: None,
             opacity: 1.0,
+            homing: None,
+            came: None,
+            closing: None,
             stuck: None,
             also: None,
             along: None,
@@ -5309,6 +5333,8 @@ impl Widget {
     /// what it shows or how large); already stuck, flush with its edge again. Near the edge across it too, stuck in
     /// their corner.
     fn stick(&mut self) {
+        // (Where it rests from here, glided to: see `homing`.)
+        self.homing = Some((self.at, Instant::now()));
         let near = self.nearest_side().filter(|(_, away)| *away < STICK).map(|(side, _)| side);
         let was = self.stuck.map(|side| (side, self.along.unwrap_or_else(|| self.middle_along(side))));
         let Some((side, along)) = stuck_after(near, was, self.rect()) else { return };
@@ -5534,6 +5560,17 @@ impl Widget {
         // Each part of a frame timed, and a slow one noted.
         let started = Instant::now();
         let mut moving = self.drag.is_some() || self.settle.is_some();
+        // Closed: put away once it has faded (see `close_at`). Shown for the first time: coming in.
+        if let Some((since, _)) = self.closing {
+            if now.saturating_duration_since(since) >= crate::ui::appear::takes_out() {
+                return Frame::Gone;
+            }
+            moving = true;
+        }
+        if self.came.is_some_and(|since| now.saturating_duration_since(since) >= crate::ui::appear::takes_in()) {
+            self.came = None;
+        }
+        moving |= self.came.is_some();
         self.follow_settings();
         // (Frames while its settings' button bounces.)
         moving |= self.settings_lit().is_some_and(|grown| grown != 1.0);
@@ -5554,7 +5591,7 @@ impl Widget {
         // (What it shows of them alone: what is chosen, its mark sliding as it changes; what is kept at hand, going to its
         // places as its order changes. A widget showing none of them asks no frames for them.)
         let shows = |kind: fn(&view::Hit) -> bool| self.hits.iter().any(|hit| kind(&hit.4));
-        if shows(|hit| matches!(hit, view::Hit::Tab(_) | view::Hit::NotesShow(_))) {
+        if shows(|hit| matches!(hit, view::Hit::Tab(_) | view::Hit::NotesShow(_) | view::Hit::StationPages)) {
             moving |= self.thumbs.choose(now, &view::choices(self.content.tab()));
         }
         // What was just copied from what it shows of the station, marked so a moment.
@@ -5629,8 +5666,12 @@ impl Widget {
             // Slowed to a stop: put away if it is mostly gone, else at rest,
             // all of it back on its screen.
             if vx.hypot(vy) < 0.15 {
+                // (Mostly gone: fading on from as clear as it is, then put away.)
                 if self.opacity <= 0.5 {
-                    return Frame::Gone;
+                    self.closing = Some((now, self.opacity));
+                    self.fling = None;
+                    self.opacity = 1.0;
+                    return Frame::Moving;
                 }
                 self.fling = None;
                 self.unsaved = true;
@@ -5889,13 +5930,33 @@ impl Widget {
             }
         }
         // Stuck to an edge: flush with it, at its stop along it. Else, at
-        // rest, all of it on its screen.
-        if let (Some(side), None) = (self.stuck, &self.drag) {
-            self.at = self.stuck_at(side, self.along, self.also, size);
+        // rest, all of it on its screen. Just let go elsewhere, gliding
+        // there from where it was let go (as a thing moves where it stays:
+        // with Windows' animation effects off, there at once).
+        let rest = if let (Some(side), None) = (self.stuck, &self.drag) {
+            Some(self.stuck_at(side, self.along, self.also, size))
         } else if self.drag.is_none() && self.fling.is_none() {
             let work = self.contact.work;
-            self.at.x = self.at.x.clamp(work.left, (work.right - size.0).max(work.left));
-            self.at.y = self.at.y.clamp(work.top, (work.bottom - size.1).max(work.top));
+            Some(POINT { x: self.at.x.clamp(work.left, (work.right - size.0).max(work.left)), y: self.at.y.clamp(work.top, (work.bottom - size.1).max(work.top)) })
+        } else {
+            None
+        };
+        if let Some(rest) = rest {
+            let along = self.homing.filter(|_| self.drag.is_none() && !crate::ui::motion::reduced()).map(|(from, since)| (from, now.saturating_duration_since(since).as_secs_f32() / HOMING.as_secs_f32())).filter(|(_, t)| *t < 1.0);
+            match along {
+                Some((from, t)) => {
+                    let eased = crate::ui::motion::MOVE.at(t);
+                    let between = |a: i32, b: i32| a + ((b - a) as f32 * eased).round() as i32;
+                    self.at = POINT { x: between(from.x, rest.x), y: between(from.y, rest.y) };
+                    moving = true;
+                }
+                None => {
+                    if self.homing.take().is_some() {
+                        self.unsaved = true;
+                    }
+                    self.at = rest;
+                }
+            }
         }
         // The pointer over it, or (its buttons showing) over them.
         let (above, under, left, right) = self.reach();
@@ -6222,7 +6283,11 @@ impl Widget {
             (k, (if keeps_to.0 { size.0 - shown.size.0 * k } else { 0.0 }, if keeps_to.1 { size.1 - shown.size.1 * k } else { 0.0 }))
         };
         let halo = (theme.skin == Skin::Glass).then_some(theme.legibility);
-        let (opacity, pinned, through, gfx) = (self.opacity, self.pinned, self.click_through, self.gfx.clone());
+        // (Shown for the first time not in hand, it comes in from clear: see `seen`.)
+        if !self.shown_once && self.came.is_none() && self.drag.is_none() && self.pulled.is_none() {
+            self.came = Some(now);
+        }
+        let (opacity, pinned, through, gfx) = (self.opacity * self.seen(now), self.pinned, self.click_through, self.gfx.clone());
         let drop_target = self.drop_target;
         let rough = matches!(self.drag, Some(Drag::Move { moved: true, .. })) || self.fling.is_some();
         let contact_scale = self.contact.scale;
@@ -6507,6 +6572,13 @@ impl Widget {
             }
         }
         self.shown_once |= whole;
+    }
+
+    /// How clear it is at `now` as it comes in, shown for the first time, or goes, closed (as a page does: see `appear`).
+    fn seen(&self, now: Instant) -> f32 {
+        let came = self.came.map_or(1.0, |since| crate::ui::appear::coming(0.0, now.saturating_duration_since(since)));
+        let going = self.closing.map_or(1.0, |(since, from)| crate::ui::appear::going(from, now.saturating_duration_since(since)));
+        came * going
     }
 
     /// How frosted its glass is drawn: as the desktop where it is now asks (its theme holds, as the panel's does),

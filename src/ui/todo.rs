@@ -104,12 +104,15 @@ pub fn pressed(hit: TodoHit) -> Act {
         }
         TodoHit::Remove(n, key) => {
             if let Some(item) = item_at(&list, n as usize, key) {
+                lane::removed(&[key]);
                 crate::todo::change_item(n as usize, &item, |list, n| list.remove(n));
             }
             Act::Nothing
         }
         TodoHit::Due(n, key) => item_at(&list, n as usize, key).map_or(Act::Nothing, |item| Act::Pick(PickFor::Item(n as usize, item))),
         TodoHit::Clear => {
+            let items = list.items();
+            lane::removed(&(0..items.len()).filter(|n| items[*n].done).map(|n| key_of(&items, n)).collect::<Vec<_>>());
             crate::todo::change(List::clear_done);
             Act::Nothing
         }

@@ -40,6 +40,9 @@ pub struct Dots<K> {
     /// Whether a dot was on its way as they were last stepped (see `motion::step`).
     moving: bool,
     slides: Vec<Slide<K>>,
+    /// What each choice shows giving way to what is chosen anew (see `motion::Swap`): of which choice, the swap, and
+    /// how the two show as they were last chosen (none once it is over).
+    swaps: Vec<(usize, motion::Swap<K>, Option<motion::Swapping<K>>)>,
     /// What is kept at hand, as it moves among itself: see `apps`.
     apps: Apps,
     /// What was just copied, marked so (see `copied`): by the keys it shows as, and how clear the mark is.
@@ -141,6 +144,7 @@ impl<K: Copy + PartialEq> Dots<K> {
             at: None,
             moving: false,
             slides: Vec::new(),
+            swaps: Vec::new(),
             apps: Apps { order: Vec::new(), moves: Vec::new(), held: None },
             copied: None,
             arrived: None,
@@ -223,6 +227,13 @@ impl<K: Copy + PartialEq> Dots<K> {
                         Some(was) => Slid { from: was.from, mid: Some((slide.to, slide.done)) },
                         None => Slid { from: slide.to, mid: None },
                     };
+                    // (What it shows giving way, from where that was on its way.)
+                    let at = self.swaps.iter().position(|(one, ..)| *one == of);
+                    let swap = motion::Swap::after(at.map(|at| &self.swaps[at].1), slide.to, to, now);
+                    match at {
+                        Some(at) => self.swaps[at] = (of, swap, None),
+                        None => self.swaps.push((of, swap, None)),
+                    }
                     *slide = Slide { of, from: Some(from), to, start: now, done: 0.0 };
                 }
                 Some(_) => {}
@@ -237,7 +248,17 @@ impl<K: Copy + PartialEq> Dots<K> {
             slide.done = if slide.from.is_none() || reduced { 1.0 } else { motion::MOVE.at(t) };
             moving |= slide.done < 1.0;
         }
-        moving
+        for (_, swap, shows) in &mut self.swaps {
+            *shows = swap.at(now);
+        }
+        self.swaps.retain(|(.., shows)| shows.is_some());
+        moving || !self.swaps.is_empty()
+    }
+
+    /// How what the choice `of` shows, `to` chosen, gives way to it (see `motion::Swap`), as they were last chosen:
+    /// none where it is whole in its place.
+    pub fn swapping(&self, of: usize, to: K) -> Option<motion::Swapping<K>> {
+        self.swaps.iter().find(|(one, swap, _)| *one == of && swap.to() == to).and_then(|(.., shows)| *shows)
     }
 
     /// What is kept at hand now (`order`: each by what opens it), one held and dragged (`held`: its place in `order`, the
@@ -379,6 +400,14 @@ impl<K: std::hash::Hash> std::hash::Hash for Dots<K> {
             slide.to.hash(state);
             slide.done.to_bits().hash(state);
         }
+        for (of, _, shows) in &self.swaps {
+            of.hash(state);
+            match shows {
+                Some(motion::Swapping::Out { from, opacity }) => (0u8, from, opacity.to_bits()).hash(state),
+                Some(motion::Swapping::In { from, opacity, shift }) => (1u8, from, opacity.to_bits(), shift.to_bits()).hash(state),
+                None => 2u8.hash(state),
+            }
+        }
         for one in &self.apps.moves {
             one.target.hash(state);
             one.done.to_bits().hash(state);
@@ -463,8 +492,10 @@ mod tests {
         let most = marks.slid(0, 2).unwrap().1;
         // (Eased: more than a quarter of the way at a quarter of the time, the last quarter the least of it.)
         assert!(quarter.1 > 0.25 && most > 0.9 && most < 1.0, "{quarter:?} {most}");
-        assert!(!marks.choose(at(4), &[(0, 2)]));
+        // (There, the content chosen still coming in after it: see `motion::Swap`.)
+        assert!(marks.choose(at(4), &[(0, 2)]));
         assert_eq!(marks.slid(0, 2), None);
+        assert!(!marks.choose(start + motion::SWAP_OUT + motion::SWAP_IN.max(motion::REDUCED), &[(0, 2)]));
     }
 
     /// One kept at hand dragged along the others: those between where it was and where it would go make room for it

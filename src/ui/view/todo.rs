@@ -4,7 +4,8 @@
 //! An item ticked is ticked where it is, its box filled and its tick drawn, its words struck through; a moment after,
 //! it sinks to the top of those done. Each item moves from where it was drawn to where it now goes (a new one drops
 //! from the field to the top), as what it says changes: they move at the frame they are drawn in, in the lane of every
-//! window that shows them alike (see `PLACES`).
+//! window that shows them alike (see `PLACES`). An item taken out fades where it was as those after it close up (see
+//! `LEAVING`).
 //!
 //! An item written in where it shows (see `ui::todo::edit`) is drawn as it was, its words those written, the caret in
 //! them in the accent, what is chosen marked, its buttons put away (its time shown as it was).
@@ -148,12 +149,19 @@ impl Hash for TodoLane {
 thread_local! {
     /// Items ticked here, each drawn where it was among those not done (its place there) till `SINK` after it was ticked.
     static TICKED: RefCell<Vec<(u64, usize, Instant)>> = const { RefCell::new(Vec::new()) };
-    /// Where each item was last drawn going (its key's): from where, to where (DIPs down the list), since when.
-    static PLACES: RefCell<HashMap<u64, (f32, f32, Instant)>> = RefCell::new(HashMap::new());
+    /// Where each item was last drawn going (its key's, in the lane or in a shape: see `Where`): from where, to where
+    /// (DIPs down the list), since when.
+    static PLACES: RefCell<HashMap<(Where, u64), Place>> = RefCell::new(HashMap::new());
+    /// The rows last drawn (their keys', in the lane or in a shape), each where (DIPs down the list), for one taken out
+    /// to fade where it was (see `removed`).
+    static DRAWN: RefCell<HashMap<(Where, u64), (Row, f32)>> = RefCell::new(HashMap::new());
+    /// Rows taken out, each fading where it was drawn last (in the lane or in a shape), since when.
+    static LEAVING: RefCell<Vec<(Where, Row, f32, Instant)>> = const { RefCell::new(Vec::new()) };
     /// An item added here just now (its key): it drops from the field, not from nowhere.
     static ADDED: RefCell<Option<u64>> = const { RefCell::new(None) };
-    /// Whether the last drawing of the lane had anything moving.
+    /// Whether the last drawing of the lane had anything moving, and of the to-dos in a shape.
     static MOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BENCH_MOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether those done are shown, not folded into their line.
     static OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// Where the caret was drawn in the field (or the words of the item written in where it shows), from their corner
@@ -170,6 +178,77 @@ pub fn ticked(key: u64, slot: usize) {
         ticked.retain(|(each, ..)| *each != key);
         ticked.push((key, slot, Instant::now()));
     });
+}
+
+/// Where the items are drawn: the lane's list, or a shape's (see `paint_bench`), each its places.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Where {
+    Lane,
+    Bench,
+}
+
+/// Where an item is drawn going: from where, to where (DIPs down the list), since when.
+type Place = (f32, f32, Instant);
+
+/// How long a row taken out takes to fade (as a thing goes: see `motion::leaving`).
+const LEAVE: Duration = crate::ui::motion::leaving(MOVE);
+
+/// The items `keys` taken out here: each fades where it was drawn, as those after it close up.
+pub fn removed(keys: &[u64]) {
+    let now = Instant::now();
+    let drawn: Vec<(Where, Row, f32)> = DRAWN.with_borrow(|drawn| drawn.iter().filter(|((_, key), _)| keys.contains(key)).map(|((at, _), (row, y))| (*at, row.clone(), *y)).collect());
+    LEAVING.with_borrow_mut(|leaving| leaving.extend(drawn.into_iter().map(|(at, row, y)| (at, row, y, now))));
+}
+
+/// The rows taken out from the list `at` still fading at `now`, each drawn at its place from `top` down, as clear as it
+/// still is: whether any is.
+fn paint_leaving(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32, f32), at: Where, now: Instant) -> bool {
+    let long = if crate::ui::motion::reduced() { crate::ui::motion::REDUCED } else { LEAVE };
+    LEAVING.with_borrow_mut(|leaving| {
+        leaving.retain(|(_, _, _, since)| now.saturating_duration_since(*since) < long);
+        let mut any = false;
+        for (_, row, y, since) in leaving.iter().filter(|(each, ..)| *each == at) {
+            let t = now.saturating_duration_since(*since).as_secs_f32() / long.as_secs_f32();
+            frame.fade(1.0 - crate::ui::motion::LEAVE.at(t));
+            paint_row(frame, scene, (left, top + y, width), row, 1.0, None, &mut Vec::new());
+            frame.unfade();
+            any = true;
+        }
+        any
+    })
+}
+
+/// Each of `targets` (a row and where it goes down the list `at`) where it is drawn at `now`, moved from where it was
+/// drawn going (`added`, the one just added, dropping from over the list, fading in as it comes), and how clear: and
+/// whether any is still on its way. Each kept as drawn (see `DRAWN`).
+fn placed<'a>(at: Where, targets: &[(&'a Row, f32)], added: Option<u64>, now: Instant) -> (Vec<(&'a Row, f32, f32)>, bool) {
+    let mut moving = false;
+    // (With motion reduced, each where it goes at once.)
+    let reduced = crate::ui::motion::reduced();
+    let drawn: Vec<(&Row, f32, f32)> = PLACES.with_borrow_mut(|places| {
+        targets
+            .iter()
+            .map(|(row, to)| {
+                let place = places.entry((at, row.key)).or_insert_with(|| if added == Some(row.key) { (-(FIELD + FIELD_GAP), *to, now) } else { (*to, *to, now) });
+                let along = |place: &(f32, f32, Instant)| {
+                    let t = if reduced { 1.0 } else { now.duration_since(place.2).as_secs_f32() / MOVE.as_secs_f32() };
+                    place.0 + (place.1 - place.0) * crate::ui::motion::MOVE.at(t)
+                };
+                if place.1 != *to {
+                    *place = (along(place), *to, now);
+                }
+                let y = along(place);
+                let fade = if place.0 < 0.0 { ((y - place.0) / (place.1 - place.0).max(1.0)).clamp(0.0, 1.0) } else { 1.0 };
+                moving |= (y - to).abs() > 0.01;
+                (*row, y, fade)
+            })
+            .collect()
+    });
+    DRAWN.with_borrow_mut(|kept| {
+        kept.retain(|(each, _), _| *each != at);
+        kept.extend(drawn.iter().map(|(row, y, _)| ((at, row.key), ((*row).clone(), *y))));
+    });
+    (drawn, moving)
 }
 
 /// The item `key` added here: it drops from the field.
@@ -241,7 +320,7 @@ pub(super) fn todo_lane(full: bool, lang: Lang) -> Vec<Block> {
     // Those just ticked here stay where they were (and those unticked since are no longer).
     let keys: Vec<u64> = (0..items.len()).map(|n| key_of(&items, n)).collect();
     // (Where those gone were drawn forgotten.)
-    PLACES.with_borrow_mut(|places| places.retain(|key, _| keys.contains(key)));
+    PLACES.with_borrow_mut(|places| places.retain(|(_, key), _| keys.contains(key)));
     let ticked: Vec<(usize, usize, f32)> = TICKED.with_borrow_mut(|ticked| {
         ticked.retain(|(key, _, since)| now.duration_since(*since) < SINK && keys.iter().position(|each| each == key).is_some_and(|n| items[n].done));
         // (With motion reduced, drawn at once.)
@@ -295,7 +374,7 @@ pub fn write_in(lanes: &mut [Lane], field: &Field) {
                     }
                     lane.edit = field.edit.clone();
                 }
-                Block::Bench(Bench::Todo(_, edit)) => *edit = field.edit.clone(),
+                Block::Bench(Bench::Todo(_, edit, _)) => *edit = field.edit.clone(),
                 Block::Calendar(lane) if lane.full => lane.form = field.form.clone(),
                 Block::Bench(Bench::Calendar(shaped)) => *shaped.form_mut() = field.form.clone(),
                 _ => {}
@@ -355,37 +434,17 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
         done_more = done - fit.min(done);
         targets.extend(lane.done.iter().take(fit).enumerate().map(|(at, row)| (row, done_head + DONE_HEAD + at as f32 * ROW)));
     }
-    // Each moved from where it was drawn going.
+    // Each moved from where it was drawn going, those taken out fading where they were.
     let now = Instant::now();
     let added = ADDED.with_borrow_mut(Option::take);
-    let mut moving = false;
-    // (With motion reduced, each where it goes at once.)
-    let reduced = crate::ui::motion::reduced();
-    let drawn: Vec<(&Row, f32, f32)> = PLACES.with_borrow_mut(|places| {
-        targets
-            .iter()
-            .map(|(row, to)| {
-                let place = places.entry(row.key).or_insert_with(|| if added == Some(row.key) { (-(FIELD + FIELD_GAP), *to, now) } else { (*to, *to, now) });
-                let at = |place: &(f32, f32, Instant)| {
-                    let t = if reduced { 1.0 } else { now.duration_since(place.2).as_secs_f32() / MOVE.as_secs_f32() };
-                    place.0 + (place.1 - place.0) * crate::ui::motion::MOVE.at(t)
-                };
-                if place.1 != *to {
-                    *place = (at(place), *to, now);
-                }
-                let y = at(place);
-                let fade = if place.0 < 0.0 { ((y - place.0) / (place.1 - place.0).max(1.0)).clamp(0.0, 1.0) } else { 1.0 };
-                moving |= (y - to).abs() > 0.01;
-                (*row, y, fade)
-            })
-            .collect()
-    });
+    let (drawn, mut moving) = placed(Where::Lane, &targets, added, now);
     moving |= lane.undone.iter().any(|row| row.tick > 0.0);
+    frame.clip(left - 4.0, top, width + 8.0, tall);
+    moving |= paint_leaving(frame, scene, (left, top, width), Where::Lane, now);
     MOVING.with(|was| was.set(moving));
     if moving {
         GLIDING.with(|gliding| gliding.set(true));
     }
-    frame.clip(left - 4.0, top, width + 8.0, tall);
     for (row, at, fade) in drawn {
         paint_row(frame, scene, (left, top + at, width), row, fade, lane.edit.as_ref(), hits);
     }
@@ -635,7 +694,8 @@ pub(super) fn bench(lang: Lang) -> Bench {
     let items = list.items();
     let now = Instant::now();
     let lits: Vec<f32> = items.iter().map(|item| crate::ui::todo::lit(item, now)).collect();
-    Bench::Todo(bench_rows(&items, &lits, Day::today(), lang == Lang::Zh), None)
+    let moving = if BENCH_MOVING.with(std::cell::Cell::get) || LEAVING.with_borrow(|leaving| leaving.iter().any(|(at, ..)| *at == Where::Bench)) { crate::station::now_ms() } else { 0 };
+    Bench::Todo(bench_rows(&items, &lits, Day::today(), lang == Lang::Zh), None, moving)
 }
 
 /// The rows of `items` (each as lit as `lits` has it) in a shape on `today` (see `bench`).
@@ -648,23 +708,45 @@ fn bench_rows(items: &[&Item], lits: &[f32], today: Day, zh: bool) -> Vec<BenchR
 /// A to-do's row in a shape (see `Bench::Todo`).
 pub type BenchRow = (String, Option<String>, bool, u32, u64, u32);
 
+/// How many rows a shape's room `h` high from `y` holds, and where the first is: in its middle where it holds one.
+fn bench_top(y: f32, h: f32) -> (usize, f32) {
+    let fit = ((h / ROW).floor() as usize).max(1);
+    let tall = fit as f32 * ROW;
+    (fit, y + ((h - tall) / 2.0).max(0.0).min(if fit > 1 { 0.0 } else { h }))
+}
+
 /// The to-dos in a shape (`x`, `y`, `w`, `h`: within its lane's padding): as many of those not done as fit, a row each,
 /// the one due soonest first (the one written in where it shows, `edit`, as it is); nothing to do, said.
 pub(super) fn paint_bench(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f32), rows: &[BenchRow], edit: Option<&Editing>, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     if rows.is_empty() {
+        // (The last taken out still fading where it was.)
+        frame.clip(x - 4.0, y, w + 8.0, h);
+        let fading = paint_leaving(frame, scene, (x, bench_top(y, h).1, w), Where::Bench, Instant::now());
+        frame.unclip();
+        BENCH_MOVING.with(|was| was.set(fading));
+        if fading {
+            GLIDING.with(|gliding| gliding.set(true));
+        }
         let says = scene.lang.pick("没有待办事项", "No to-dos");
         let font = theme.small;
         frame.text(&fitted(frame, says, font, w), font, theme.text3, x, frame.line_in(font, y, h), w + 1.0, Align::Start);
         return;
     }
-    let fit = ((h / ROW).floor() as usize).max(1);
-    let tall = fit as f32 * ROW;
-    let top = y + ((h - tall) / 2.0).max(0.0).min(if fit > 1 { 0.0 } else { h });
+    let (fit, top) = bench_top(y, h);
     frame.clip(x - 4.0, y, w + 8.0, h);
-    for (at, (text, label, soon, n, key, lit)) in rows.iter().take(fit).enumerate() {
-        let row = Row { n: *n, key: *key, text: text.clone(), done: false, label: label.clone(), soon: *soon, tick: 0.0, lit: f32::from_bits(*lit) };
-        paint_row(frame, scene, (x, top + at as f32 * ROW, w), &row, 1.0, edit, hits);
+    // (Each moved from where it was drawn going, those taken out fading where they were, as in the lane.)
+    let rows: Vec<Row> = rows.iter().take(fit).map(|(text, label, soon, n, key, lit)| Row { n: *n, key: *key, text: text.clone(), done: false, label: label.clone(), soon: *soon, tick: 0.0, lit: f32::from_bits(*lit) }).collect();
+    let targets: Vec<(&Row, f32)> = rows.iter().enumerate().map(|(at, row)| (row, at as f32 * ROW)).collect();
+    let now = Instant::now();
+    let (drawn, mut moving) = placed(Where::Bench, &targets, None, now);
+    moving |= paint_leaving(frame, scene, (x, top, w), Where::Bench, now);
+    BENCH_MOVING.with(|was| was.set(moving));
+    if moving {
+        GLIDING.with(|gliding| gliding.set(true));
+    }
+    for (row, at, _) in drawn {
+        paint_row(frame, scene, (x, top + at, w), row, 1.0, edit, hits);
     }
     frame.unclip();
 }

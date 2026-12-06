@@ -42,6 +42,155 @@ pub const fn leaving(came: Duration) -> Duration {
 pub const HOVER_IN: (Duration, Easing) = (QUICK, ENTER);
 pub const HOVER_OUT: (Duration, Easing) = (leaving(QUICK), LEAVE);
 
+/// Content giving way to content of its kind beside it (a page, a filter or a view chosen in place of another): what
+/// was shown goes first, over `SWAP_OUT`, quicker as it goes, then what is chosen comes over `SWAP_IN`, `SWAP_SHIFT`
+/// toward where it lies of the other, the two never shown over each other (see `Swap`).
+pub const SWAP_OUT: Duration = Duration::from_millis(90);
+pub const SWAP_IN: Duration = STANDARD;
+pub const SWAP_SHIFT: f32 = 16.0;
+
+/// How content chosen in place of other content of its kind shows as one gives way to the other (see `SWAP_OUT`):
+/// what was shown (`from`) going, as clear as `opacity`; or what is chosen coming in after it, as clear as `opacity`,
+/// still `shift` of `SWAP_SHIFT` from its place (none with Windows' animation effects off: it fades in where it is).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Swapping<K> {
+    Out { from: K, opacity: f32 },
+    In { from: K, opacity: f32, shift: f32 },
+}
+
+/// Content `to` chosen in place of `from` at `start`, `from` as clear as `out_from` then (less than whole where it was
+/// already on its way: chosen again before it was there).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Swap<K> {
+    from: K,
+    to: K,
+    start: Instant,
+    out_from: f32,
+}
+
+impl<K: Copy + PartialEq> Swap<K> {
+    /// `to` chosen at `now` in place of `shown`, where `was` (the swap before, if any) had it: what shows of the two
+    /// that were swapping goes from as clear as it is, never shown again from whole.
+    pub fn after(was: Option<&Swap<K>>, shown: K, to: K, now: Instant) -> Swap<K> {
+        match was.and_then(|was| was.at(now)) {
+            Some(Swapping::Out { from, opacity }) => Swap { from, to, start: now, out_from: opacity },
+            Some(Swapping::In { opacity, .. }) => Swap { from: shown, to, start: now, out_from: opacity },
+            None => Swap { from: shown, to, start: now, out_from: 1.0 },
+        }
+    }
+
+    /// What is chosen.
+    pub fn to(&self) -> K {
+        self.to
+    }
+
+    /// How the two show at `now`: none once what is chosen is in its place, whole.
+    pub fn at(&self, now: Instant) -> Option<Swapping<K>> {
+        let t = now.saturating_duration_since(self.start).as_secs_f32();
+        // (What was shown goes as far as it has left to go, at the pace it would whole.)
+        let out = SWAP_OUT.as_secs_f32() * self.out_from;
+        if t < out {
+            return Some(Swapping::Out { from: self.from, opacity: self.out_from * (1.0 - LEAVE.at(t / out)) });
+        }
+        let reduced = reduced();
+        let came = (t - out) / if reduced { REDUCED } else { SWAP_IN }.as_secs_f32();
+        if came >= 1.0 {
+            return None;
+        }
+        let opacity = ENTER.at(came);
+        Some(Swapping::In { from: self.from, opacity, shift: if reduced { 0.0 } else { 1.0 - opacity } })
+    }
+}
+
+/// Pages of a kind one after another, side by side as cards in a row (the months, the days chosen): turned to another,
+/// the row slides till it is in place, the page it leaves going out at its other side, joined to it. One turned to as
+/// they slide is put in the row beyond those in view on its side, and the row slides on from where it is to it, never
+/// jumping. With Windows' animation effects off the pages do not move: the one turned to comes in over the one it
+/// leaves where it is, over `REDUCED`.
+#[derive(Clone, Debug)]
+pub struct Pages<K> {
+    /// The pages in the row, in order, where the row was when it began to slide (in pages from the first's place), the
+    /// page it slides to, since when, how long it takes, and whether it fades in place of sliding.
+    row: Vec<K>,
+    from: f32,
+    to: usize,
+    start: Instant,
+    long: Duration,
+    faded: bool,
+}
+
+/// A page of `Pages` in view: how far it is from its place (in pages, later to the right) and how clear it is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Page<K> {
+    pub key: K,
+    pub off: f32,
+    pub opacity: f32,
+}
+
+impl<K: Copy> Pages<K> {
+    /// `to` turned to at `now`, over `long`, from `shown`, where `was` (the row before, if any) had the pages: `later`,
+    /// whether it lies after the page turned to before, and `same`, whether two pages are the one page (as one month is,
+    /// whatever day it has chosen: the one in the row then takes `to`'s place).
+    pub fn after(was: Option<&Pages<K>>, shown: K, to: K, later: bool, now: Instant, long: Duration, same: impl Fn(&K, &K) -> bool) -> Pages<K> {
+        let (mut row, mut from) = match was.filter(|was| !was.settled(now)) {
+            Some(was) => {
+                let at = was.at(now);
+                let first = at.floor().max(0.0);
+                let row = was.row.iter().enumerate().filter(|(n, _)| (*n as f32 - at).abs() < 1.0).map(|(_, key)| *key).collect();
+                (row, at - first)
+            }
+            None => (vec![shown], 0.0),
+        };
+        let to_at = match row.iter().position(|key| same(key, &to)) {
+            Some(n) => {
+                row[n] = to;
+                n
+            }
+            None if later => {
+                row.push(to);
+                row.len() - 1
+            }
+            None => {
+                row.insert(0, to);
+                from += 1.0;
+                0
+            }
+        };
+        let faded = reduced();
+        Pages { row, from, to: to_at, start: now, long: if faded { REDUCED } else { long }, faded }
+    }
+
+    /// The pages in the row, in order.
+    #[cfg(test)]
+    pub fn row(&self) -> &[K] {
+        &self.row
+    }
+
+    /// Where the row is at `now`, in pages from the first's place.
+    fn at(&self, now: Instant) -> f32 {
+        let t = now.saturating_duration_since(self.start).as_secs_f32() / self.long.as_secs_f32();
+        self.from + (self.to as f32 - self.from) * MOVE.at(t.min(1.0))
+    }
+
+    /// Whether the row is in place at `now`.
+    pub fn settled(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) >= self.long
+    }
+
+    /// The pages in view at `now`: the one turned to alone, in place, once the row is.
+    pub fn shown(&self, now: Instant) -> Vec<Page<K>> {
+        let at = self.at(now);
+        self.row
+            .iter()
+            .enumerate()
+            .filter_map(|(n, key)| {
+                let off = n as f32 - at;
+                (off.abs() < 1.0).then_some(if self.faded { Page { key: *key, off: 0.0, opacity: 1.0 - off.abs() } } else { Page { key: *key, off, opacity: 1.0 } })
+            })
+            .collect()
+    }
+}
+
 /// How large a button pressed is drawn, of its size: it goes down so as it is pressed, over `PRESS_IN`, and springs
 /// back over `PRESS_OUT` as it is let go (or the pointer leaves it held), going past its size by under a fiftieth.
 pub const PRESSED: f32 = 0.94;
@@ -520,6 +669,54 @@ impl Spring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pages turned slide joined, one page apart, the one turned to in place at the end alone. One turned to as they
+    /// slide is put beyond those in view on its side, and the row goes on from where it was, not jumping; one turned
+    /// back to is the page in view, not another. With the animation effects off they do not move: the one turned to
+    /// comes in over the other in place.
+    #[test]
+    fn pages_slide_joined_and_turn_on_from_where_they_are() {
+        let same = |a: &u32, b: &u32| a == b;
+        let slide = |mut pages: Pages<u32>| {
+            pages.faded = false;
+            pages.long = LARGE;
+            pages
+        };
+        let start = Instant::now();
+        let pages = slide(Pages::after(None, 1, 2, true, start, LARGE, same));
+        let at = |pages: &Pages<u32>, t: f32| pages.shown(start + LARGE.mul_f32(t)).iter().map(|page| (page.key, page.off)).collect::<Vec<_>>();
+        // (The one turned to just off its side at first.)
+        assert_eq!(at(&pages, 0.0), [(1, 0.0)]);
+        let half = at(&pages, 0.5);
+        assert_eq!(half.len(), 2);
+        assert!((half[1].1 - half[0].1 - 1.0).abs() < 1e-5 && half[0].1 < 0.0);
+        assert_eq!(at(&pages, 1.0), [(2, 0.0)]);
+        // (Turned on to 3 half way: 3 beyond 2, from where the row is.)
+        let now = start + LARGE / 2;
+        let on = slide(Pages::after(Some(&pages), 2, 3, true, now, LARGE, same));
+        let before = pages.shown(now);
+        let after = on.shown(now);
+        assert_eq!(after.iter().map(|page| page.key).collect::<Vec<_>>(), [1, 2]);
+        for (a, b) in before.iter().zip(&after) {
+            assert!((a.off - b.off).abs() < 1e-5, "{before:?} {after:?}");
+        }
+        assert_eq!(on.shown(now + LARGE).iter().map(|page| (page.key, page.off)).collect::<Vec<_>>(), [(3, 0.0)]);
+        // (Turned back to 1 half way: the 1 in view slides back.)
+        let back = slide(Pages::after(Some(&pages), 2, 1, false, now, LARGE, same));
+        assert_eq!(back.row, [1, 2]);
+        assert_eq!(back.to, 0);
+        // (Turned to 0 half way: before both.)
+        let before_both = slide(Pages::after(Some(&pages), 2, 0, false, now, LARGE, same));
+        assert_eq!(before_both.row, [0, 1, 2]);
+        assert!((before_both.shown(now)[0].off - before[0].off).abs() < 1e-5);
+        // Faded: in place, the one turned to coming in over the other.
+        let mut faded = Pages::after(None, 1, 2, true, start, LARGE, same);
+        faded.faded = true;
+        faded.long = REDUCED;
+        let mid = faded.shown(start + REDUCED / 2);
+        assert!(mid.iter().all(|page| page.off == 0.0) && mid.len() == 2);
+        assert!((mid[0].opacity + mid[1].opacity - 1.0).abs() < 1e-5);
+    }
 
     /// A spring let go reaches its target and rests there, going past it first by under a fiftieth of the way (as the
     /// owner agreed), however stiff, and however finely or coarsely it is stepped.

@@ -1003,6 +1003,7 @@ pub static RESTING: super::thumb::Dots<Hit> = super::thumb::Dots::new();
 pub type HitBox = (f32, f32, f32, f32, Hit);
 
 /// What the readings are drawn with: the moment, the data, and the choices.
+#[derive(Clone, Copy)]
 pub struct Scene<'a> {
     pub info: &'a StaticInfo,
     pub prefs: &'a Prefs,
@@ -1511,8 +1512,8 @@ pub enum Bench {
     Calendar(Box<calendar::Shaped>),
     /// The to-dos not done, the one lit or due soonest first: each one's words, time, whether it is due by today, its
     /// place among the note's, its key (see `todo::key_of`) and how lit it is (an `f32`'s bits); and the one written in
-    /// where it shows, where one is (see `todo::write_in`).
-    Todo(Vec<todo::BenchRow>, Option<todo::Editing>),
+    /// where it shows, where one is (see `todo::write_in`); while any moves, when they were made (drawn again).
+    Todo(Vec<todo::BenchRow>, Option<todo::Editing>, u64),
 }
 
 /// The most of a note's lines under its title a workbench lane in a shape shows (as many as its room takes).
@@ -6000,9 +6001,6 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             }
             (Block::Search { keys }, Pass::Content) => paint_search(frame, scene, area, keys, hits),
             (Block::PcPage { name, status, .. }, Pass::Content) => paint_pc_page(frame, scene, area, name, *status, hits),
-            (Block::Notes { notes, view, tall }, Pass::Content) => {
-                paint_notes(frame, scene, (left, y + SHELF_GAP, width), notes, *view, *tall + spare, hits);
-            }
             // (All the room it is given, whatever its size. Written in where it is, drawn by what writes it. Not written
             // in, its words scrolled by the wheel as far as they reach past their box.)
             (Block::StuckNote(note), Pass::Content) => {
@@ -6022,14 +6020,8 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             (Block::Apps { apps, rows, named, over }, Pass::Content) => {
                 paint_apps(frame, scene, (left, y + SHELF_GAP, width), apps, apps_tall(*rows, *named) + spare, *named, *over, hits);
             }
-            (Block::Recent { rows, page, tall, nowhere }, Pass::Content) => {
-                paint_recent(frame, scene, ink, (left, y + SHELF_GAP, width), rows, page, *tall + spare, *nowhere, hits);
-            }
-            (Block::Shelf { tiles, page, shows, tall, said, over }, Pass::Content) => {
-                paint_shelf(frame, scene, ink, (left, y + SHELF_GAP, width), tiles, page, *shows, *tall + spare, said.as_deref(), *over, hits);
-            }
-            (Block::Copies { tiles, page, tall }, Pass::Content) => {
-                paint_copies(frame, scene, ink, (left, y + SHELF_GAP, width), tiles, page, *tall + spare, hits);
+            (Block::Recent { .. } | Block::Shelf { .. } | Block::Copies { .. } | Block::Notes { .. }, Pass::Content) => {
+                paint_swapped(frame, scene, ink, block, (left, y + SHELF_GAP, width), spare, hits);
             }
         }
         frame.key("");
@@ -7029,6 +7021,60 @@ fn paint_none(frame: &dyn Canvas, theme: &Theme, (left, top, width): (f32, f32, 
     let middle = top + tall / 2.0;
     frame.icon(icon, Point { x: left + width / 2.0, y: middle - 12.0 }, 22.0, theme.text3);
     centred(frame, said, theme.small, theme.text2, left, middle + 4.0, width);
+}
+
+/// A page of the station's or the notes' (`block`) from (`left`, `top`), `width` across, `spare` past its height, as
+/// it gives way to another of its kind just chosen (see `motion::Swap`): the page shown before going first, drawn as it
+/// is now and pressed nowhere, then this one coming in from the side the one chosen lies on (its page further along,
+/// its choice further right, its view's button further right), pressed as it is drawn.
+#[allow(clippy::too_many_arguments)]
+fn paint_swapped(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, block: &Block, (left, top, width): (f32, f32, f32), spare: f32, hits: &mut Vec<HitBox>) {
+    use super::motion::{Swapping, SWAP_SHIFT};
+    let views = [crate::settings::NotesView::Deck, crate::settings::NotesView::Cards, crate::settings::NotesView::List];
+    // (Which choice gives way, on which side the one chosen lies, and while the page shown before goes, that page: made
+    // again as it is now, as it was chosen then.)
+    let swapping = match block {
+        Block::Notes { notes, view, tall } => scene.thumbs.swapping(CHOICE_NOTES, Hit::NotesShow(*view)).and_then(|swapping| {
+            let (Swapping::Out { from: Hit::NotesShow(from), .. } | Swapping::In { from: Hit::NotesShow(from), .. }) = swapping else { return None };
+            let at = |view| views.iter().position(|one| *one == view);
+            let before = matches!(swapping, Swapping::Out { .. }).then(|| Block::Notes { notes: notes.clone(), view: from, tall: *tall });
+            Some((swapping, at(*view) > at(from), before))
+        }),
+        Block::Recent { page, .. } | Block::Shelf { page, .. } | Block::Copies { page, .. } => {
+            let tab = page.tab;
+            scene.thumbs.swapping(CHOICE_FILTER, Hit::Tab(tab)).and_then(|swapping| {
+                let (Swapping::Out { from: Hit::Tab(from), .. } | Swapping::In { from: Hit::Tab(from), .. }) = swapping else { return None };
+                let chosen = |tab: Tab| page.choices.iter().position(|choice| choice.tab == tab);
+                let ahead = if tab.page() != from.page() { tab.number() > from.number() } else { chosen(tab) > chosen(from) };
+                let before = match swapping {
+                    Swapping::Out { .. } => Some(station_lane(true, from, scene.lang).into_iter().find(|block| matches!(block, Block::Recent { .. } | Block::Shelf { .. } | Block::Copies { .. }))?),
+                    Swapping::In { .. } => None,
+                };
+                Some((swapping, ahead, before))
+            })
+        }
+        _ => None,
+    };
+    let page = |frame: &dyn Canvas, block: &Block, left: f32, hits: &mut Vec<HitBox>| match block {
+        Block::Notes { notes, view, tall } => paint_notes(frame, scene, (left, top, width), notes, *view, *tall + spare, hits),
+        Block::Recent { rows, page, tall, nowhere } => paint_recent(frame, scene, ink, (left, top, width), rows, page, *tall + spare, *nowhere, hits),
+        Block::Shelf { tiles, page, shows, tall, said, over } => paint_shelf(frame, scene, ink, (left, top, width), tiles, page, *shows, *tall + spare, said.as_deref(), *over, hits),
+        Block::Copies { tiles, page, tall } => paint_copies(frame, scene, ink, (left, top, width), tiles, page, *tall + spare, hits),
+        _ => {}
+    };
+    match swapping {
+        Some((Swapping::Out { opacity, .. }, _, Some(before))) => {
+            frame.fade(opacity);
+            page(frame, &before, left, &mut Vec::new());
+            frame.unfade();
+        }
+        Some((Swapping::In { opacity, shift, .. }, ahead, _)) => {
+            frame.fade(opacity);
+            page(frame, block, left + if ahead { 1.0 } else { -1.0 } * SWAP_SHIFT * shift, hits);
+            frame.unfade();
+        }
+        _ => page(frame, block, left, hits),
+    }
 }
 
 /// What is on the station (see `Block::Shelf`) from (`left`, `top`), `width` across, in room `tall` high and scrolled
@@ -8357,6 +8403,103 @@ fn panel_button(frame: &dyn Canvas, scene: &Scene, hit: Hit, left: f32, top: f32
     (left, top, BUTTON, BUTTON, hit)
 }
 
+/// The station's page in a workbench lane (`tiles`, of page `tab`) in `room`, as it gives way to another page just
+/// chosen (see `motion::Swap`): the page shown before going first, drawn as it is now and pressed nowhere, then this one
+/// coming in from the side the one chosen lies on (its page further along).
+fn paint_bench_station(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, room: (f32, f32, f32, f32), tiles: &[(Tile, Hit)], tab: Tab, hits: &mut Vec<HitBox>) {
+    use super::motion::{Swapping, SWAP_SHIFT};
+    match scene.thumbs.swapping(CHOICE_FILTER, Hit::Tab(tab)) {
+        Some(Swapping::Out { from: Hit::Tab(from), opacity }) => {
+            if let Some(Bench::Station { tiles, tab }) = bench(&Scene { tab: from, ..*scene }, "station") {
+                frame.fade(opacity);
+                paint_bench_station_page(frame, scene, ink, room, &tiles, tab, &mut Vec::new());
+                frame.unfade();
+            }
+        }
+        Some(Swapping::In { from: Hit::Tab(from), opacity, shift }) => {
+            let ahead = tab.page() == from.page() || tab.number() > from.number();
+            frame.fade(opacity);
+            let shifted = (room.0 + if ahead { 1.0 } else { -1.0 } * SWAP_SHIFT * shift, room.1, room.2, room.3);
+            paint_bench_station_page(frame, scene, ink, shifted, tiles, tab, hits);
+            frame.unfade();
+        }
+        _ => paint_bench_station_page(frame, scene, ink, room, tiles, tab, hits),
+    }
+}
+
+/// The station's page in a workbench lane: `tiles` (each with what a press on it finds) of page `tab`, in a grid in
+/// `room`, named under their pictures or at its foot as there is room.
+fn paint_bench_station_page(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, room: (f32, f32, f32, f32), tiles: &[(Tile, Hit)], tab: Tab, hits: &mut Vec<HitBox>) {
+    let theme = scene.theme;
+    let lit = |hit: Hit| scene.hover == Some(hit);
+    let grid = Grid::in_room(room, 60.0, true);
+    let list = match tab {
+        Tab::Shelf(_) => List::Shelf,
+        Tab::Copies(_) => List::Copies,
+        Tab::Recent(_) => List::Recent,
+    };
+    let (named, footed) = (grid.named, grid.foot > 0.0);
+    let draw = |hits: &mut Vec<HitBox>, at: usize, (cx, cy): (f32, f32), side: f32, current: bool| {
+        let (tile, hit) = &tiles[at];
+        // (Its name written in where it shows, under it: drawn so, not lit.)
+        let written = scene.naming.filter(|written| named && current && written.of.names(*hit));
+        if current {
+            frame.key(&tile_key(*hit));
+        }
+        let lit = if current && written.is_none() { scene.lit(*hit) } else { 0.0 };
+        let arriving = arriving(scene.thumbs.arrived(*hit));
+        frame.zoomed(cx + side / 2.0, cy + side / 2.0, if current { scene.pressed(*hit) } else { 1.0 }, &mut || {
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), cx - 3.0, cy - 3.0, side + 6.0, side + 6.0 + if named { GRID_NAME } else { 0.0 }, face_round(theme, side) + 3.0);
+            }
+            paint_face(frame, theme, ink, tile, cx, cy, side, side, arriving.0);
+        });
+        arrival_glow(frame, theme, ink, arriving.1, (cx, cy, side, side));
+        // (Copied by a press: marked so on its picture, as on the station's pages.)
+        if current {
+            copied_mark(frame, theme, scene.lang, ink.trace, scene.thumbs.copied(*hit), Mark::Centre(cx + side / 2.0, cy + side / 2.0, side));
+        }
+        // (Why its name written in, under it or at the foot, was refused: on its picture, no line under it.
+        // Drawn by its picture alone, its name is written in a box beside it, which says why itself.)
+        if let Some(said) = scene.naming.filter(|written| current && (named || footed) && written.of.names(*hit)).and_then(|written| written.said.as_deref()) {
+            naming::paint_said_on(frame, theme, said, (cx, cy, side, side));
+        }
+        let shown = if named { fitted(frame, &tile.label, theme.small, side + GRID_GAP - 2.0).to_string() } else { String::new() };
+        match written {
+            Some(written) => {
+                let field = naming::field_round_words(frame, theme.small, cx - GRID_GAP / 2.0 + naming::FIELD_OUT, cy + side + 2.0, side + GRID_GAP - 2.0 * naming::FIELD_OUT);
+                naming::paint_written(frame, theme, written, theme.small, field, naming::FIELD_OUT, true, true, room, hits);
+            }
+            None if named => centred(frame, &shown, theme.small, theme.text2, cx - GRID_GAP / 2.0, cy + side + 2.0, side + GRID_GAP),
+            None => {}
+        }
+        if current {
+            // (The count on what it holds together on its picture, pressed apart from it.)
+            if let (Grouped::Holds { count, unfolded }, Some(unfold)) = (tile.group, crate::station::Thing::of(*hit).map(Hit::Unfold)) {
+                if let Some(at) = count_on_face(frame, scene, count, unfolded, unfold, (cx, cy, side, side)) {
+                    hits.push((at.0, at.1, at.2, at.3, unfold));
+                }
+            }
+            frame.key("");
+            hits.push((cx, cy, side, side + if named { GRID_NAME } else { 0.0 }, *hit));
+            face_drawn(*hit, Rect { x: cx, y: cy, w: side, h: side });
+            // (Its whole name told as the pointer rests on it, where the foot does not say it.)
+            if named || !footed {
+                name_shown(hits, *hit, &tile.label, &shown);
+            }
+            // (Its name shown nowhere by it, under it nor at the foot: by its picture alone.)
+            if !named && !footed {
+                hits.push((cx, cy, side, side, Hit::Pictured));
+            }
+        }
+    };
+    let small = |at: usize, (cx, cy): (f32, f32), side: f32| paint_face(frame, theme, ink, &tiles[at].0, cx, cy, side, side, 1.0);
+    let hovered = tiles.iter().find(|(_, hit)| lit(*hit)).map(|(tile, _)| tile.label.as_str()).filter(|_| !named);
+    // (Its name written in where the foot says it, of one of them not named under it.)
+    let foot = scene.naming.filter(|written| !named && tiles.iter().any(|(_, hit)| written.of.names(*hit)));
+    paint_grid(frame, scene, hits, room, &grid, tiles.len(), list, &draw, &small, Foot { hovered, written: foot });
+}
+
 /// What workbench lane `id` holds, for a shape of it (see `Bench`): none for another.
 fn bench(scene: &Scene, id: &str) -> Option<Bench> {
     let lang = scene.lang;
@@ -8732,72 +8875,7 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                 hits.push((chip.0, chip.1, chip.2, chip.3, Hit::StationPages));
                 room = (x, y + TAB_H + 6.0, w, h - TAB_H - 6.0);
             }
-            let grid = Grid::in_room(room, 60.0, true);
-            let list = match tab {
-                Tab::Shelf(_) => List::Shelf,
-                Tab::Copies(_) => List::Copies,
-                Tab::Recent(_) => List::Recent,
-            };
-            let (named, footed) = (grid.named, grid.foot > 0.0);
-            let draw = |hits: &mut Vec<HitBox>, at: usize, (cx, cy): (f32, f32), side: f32, current: bool| {
-                let (tile, hit) = &tiles[at];
-                // (Its name written in where it shows, under it: drawn so, not lit.)
-                let written = scene.naming.filter(|written| named && current && written.of.names(*hit));
-                if current {
-                    frame.key(&tile_key(*hit));
-                }
-                let lit = if current && written.is_none() { scene.lit(*hit) } else { 0.0 };
-                let arriving = arriving(scene.thumbs.arrived(*hit));
-                frame.zoomed(cx + side / 2.0, cy + side / 2.0, if current { scene.pressed(*hit) } else { 1.0 }, &mut || {
-                    if lit > 0.0 {
-                        frame.fill_rounded(theme.hover.alpha(lit), cx - 3.0, cy - 3.0, side + 6.0, side + 6.0 + if named { GRID_NAME } else { 0.0 }, face_round(theme, side) + 3.0);
-                    }
-                    paint_face(frame, theme, ink, tile, cx, cy, side, side, arriving.0);
-                });
-                arrival_glow(frame, theme, ink, arriving.1, (cx, cy, side, side));
-                // (Copied by a press: marked so on its picture, as on the station's pages.)
-                if current {
-                    copied_mark(frame, theme, scene.lang, ink.trace, scene.thumbs.copied(*hit), Mark::Centre(cx + side / 2.0, cy + side / 2.0, side));
-                }
-                // (Why its name written in, under it or at the foot, was refused: on its picture, no line under it.
-                // Drawn by its picture alone, its name is written in a box beside it, which says why itself.)
-                if let Some(said) = scene.naming.filter(|written| current && (named || footed) && written.of.names(*hit)).and_then(|written| written.said.as_deref()) {
-                    naming::paint_said_on(frame, theme, said, (cx, cy, side, side));
-                }
-                let shown = if named { fitted(frame, &tile.label, theme.small, side + GRID_GAP - 2.0).to_string() } else { String::new() };
-                match written {
-                    Some(written) => {
-                        let field = naming::field_round_words(frame, theme.small, cx - GRID_GAP / 2.0 + naming::FIELD_OUT, cy + side + 2.0, side + GRID_GAP - 2.0 * naming::FIELD_OUT);
-                        naming::paint_written(frame, theme, written, theme.small, field, naming::FIELD_OUT, true, true, room, hits);
-                    }
-                    None if named => centred(frame, &shown, theme.small, theme.text2, cx - GRID_GAP / 2.0, cy + side + 2.0, side + GRID_GAP),
-                    None => {}
-                }
-                if current {
-                    // (The count on what it holds together on its picture, pressed apart from it.)
-                    if let (Grouped::Holds { count, unfolded }, Some(unfold)) = (tile.group, crate::station::Thing::of(*hit).map(Hit::Unfold)) {
-                        if let Some(at) = count_on_face(frame, scene, count, unfolded, unfold, (cx, cy, side, side)) {
-                            hits.push((at.0, at.1, at.2, at.3, unfold));
-                        }
-                    }
-                    frame.key("");
-                    hits.push((cx, cy, side, side + if named { GRID_NAME } else { 0.0 }, *hit));
-                    face_drawn(*hit, Rect { x: cx, y: cy, w: side, h: side });
-                    // (Its whole name told as the pointer rests on it, where the foot does not say it.)
-                    if named || !footed {
-                        name_shown(hits, *hit, &tile.label, &shown);
-                    }
-                    // (Its name shown nowhere by it, under it nor at the foot: by its picture alone.)
-                    if !named && !footed {
-                        hits.push((cx, cy, side, side, Hit::Pictured));
-                    }
-                }
-            };
-            let small = |at: usize, (cx, cy): (f32, f32), side: f32| paint_face(frame, theme, ink, &tiles[at].0, cx, cy, side, side, 1.0);
-            let hovered = tiles.iter().find(|(_, hit)| lit(*hit)).map(|(tile, _)| tile.label.as_str()).filter(|_| !named);
-            // (Its name written in where the foot says it, of one of them not named under it.)
-            let foot = scene.naming.filter(|written| !named && tiles.iter().any(|(_, hit)| written.of.names(*hit)));
-            paint_grid(frame, scene, hits, room, &grid, tiles.len(), list, &draw, &small, Foot { hovered, written: foot });
+            paint_bench_station(frame, scene, ink, room, tiles, *tab, hits);
         }
         Bench::Apps(apps) => {
             // (Named under their pictures where they always are, as the station's tiles are named: see `apps::always_named`.)
@@ -9054,7 +9132,7 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                 }
             }
         }
-        Bench::Todo(rows, edit) => todo::paint_bench(frame, scene, (x, y, w, h), rows, edit.as_ref(), hits),
+        Bench::Todo(rows, edit, _) => todo::paint_bench(frame, scene, (x, y, w, h), rows, edit.as_ref(), hits),
         Bench::Calendar(shaped) => calendar::paint_shaped(frame, scene, (x, y, w, h), shaped, hits),
         Bench::Search { keys } => {
             // The lane itself what is searched in, where its words fit across it; else its mark alone, a button.

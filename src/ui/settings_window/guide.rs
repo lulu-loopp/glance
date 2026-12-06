@@ -85,15 +85,15 @@ const fn ms_of(lasts: Duration) -> f32 {
 /// effects off.
 const DIALOG_IN: f32 = ms_of(crate::ui::motion::LARGE);
 const DIALOG_END: f32 = ms_of(crate::ui::motion::leaving(crate::ui::motion::LARGE));
-const CONTENT_OUT: f32 = 90.0;
-const CONTENT_IN: f32 = ms_of(crate::ui::motion::STANDARD);
+const CONTENT_OUT: f32 = ms_of(crate::ui::motion::SWAP_OUT);
+const CONTENT_IN: f32 = ms_of(crate::ui::motion::SWAP_IN);
 const GROWS: f32 = ms_of(crate::ui::motion::LARGE);
 const CARRIED: f32 = ms_of(crate::ui::motion::LARGE);
 const WINDOW_LEAD: f32 = 200.0;
 /// How dark the cover over the window is at its darkest (black's opacity), as Windows 11's smoke under a dialog.
 const COVER: f32 = 0.3;
 /// How far the content slides (DIPs).
-const SLIDE: f32 = 16.0;
+const SLIDE: f32 = crate::ui::motion::SWAP_SHIFT;
 
 /// How long each part of a change takes (ms), and how far the content slides and the dialog grows as it comes and
 /// goes: as above, or with Windows' animation effects off (`quick`), each fading where it is over `motion::REDUCED`
