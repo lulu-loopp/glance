@@ -249,30 +249,19 @@ pub fn open(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look,
     if let Some(up) = up {
         return up;
     }
-    // Another row's card up from the same window, looked at alone: this one glides from where that one is, in its place
-    // (not that one going and this one coming, as the pointer goes down the rows).
-    let from = CARD.with_borrow(|card| card.as_ref().filter(|card| card.owner == owner.0 as isize && !card.held && card.going.is_none() && card.sub.is_none() && card.writing.is_none()).map(|card| card.plate.rect));
-    // (That one put away once this one shows: no frame with neither.)
-    let replaced = match from {
-        Some(_) => CARD.with_borrow_mut(Option::take),
-        None => {
-            close(false);
-            None
-        }
-    };
-    let card = Card::new(owner, of, whole, row, side, look, lang, grid, held, from);
-    if let Some(replaced) = replaced {
-        if card.is_some() {
-            let rect = replaced.plate.rect;
-            replaced.plate.window.destroy();
-            crate::widget::own_window_changed(rect);
-        } else {
-            // (None in its place: it goes as one closed does.)
-            CARD.with_borrow_mut(|kept| *kept = Some(replaced));
-            close(false);
-        }
+    // Another row's card up from the same window, looked at alone: it becomes this one's, gliding from where it is (not
+    // that one going and this one coming, as the pointer goes down the rows). The same window: never a frame with
+    // neither, as a window shown and another taken away are not on the screen in the same frame.
+    let became = CARD.with_borrow_mut(|card| {
+        card.as_mut()
+            .filter(|card| card.owner == owner.0 as isize && !card.held && card.going.is_none() && card.sub.is_none() && card.writing.is_none())
+            .and_then(|card| card.become_of(&of, whole, row, side, look, lang, grid).then(|| !held || card.hold()))
+    });
+    if let Some(up) = became {
+        return up;
     }
-    let Some(card) = card else { return false };
+    close(false);
+    let Some(card) = Card::new(owner, of, whole, row, side, look, lang, grid, held) else { return false };
     CARD.with_borrow_mut(|kept| *kept = Some(card));
     true
 }
@@ -475,7 +464,7 @@ struct Shown {
 
 impl Card {
     #[allow(clippy::too_many_arguments)]
-    fn new(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid, held: bool, from: Option<RECT>) -> Option<Card> {
+    fn new(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid, held: bool) -> Option<Card> {
         let contact = crate::mouse::monitor_at(POINT { x: (row.left + row.right) / 2, y: (row.top + row.bottom) / 2 })?;
         let look = look.over_what_opened_it();
         // (Never taking the front as it is shown or clicked: held, it is brought there, see `hold`.)
@@ -515,8 +504,62 @@ impl Card {
             glide: None,
         };
         let shown = card.shown()?;
-        let tall = card.height(&shown);
-        card.title_y = card.title_at(&shown);
+        card.plate.rect = card.placed(&shown, whole, row, side);
+        card.came = Instant::now();
+        if !card.draw(&shown) {
+            card.plate.window.destroy();
+            return None;
+        }
+        card.plate.window.place(card.plate.rect);
+        card.plate.window.show();
+        crate::widget::own_window_changed(card.plate.rect);
+        if held && !card.hold() {
+            card.plate.window.destroy();
+            return None;
+        }
+        Some(card)
+    }
+
+    /// Made the card of `of` (see `new`), where it can be in this window (its screen's device, scale and look the same):
+    /// gliding from where it is to where that one is put, as large as that one is at once, come in as far as it was,
+    /// what it shows of `of` coming in over it (see `glide`, `content_shown`). Whether it was (not: as it was).
+    #[allow(clippy::too_many_arguments)]
+    fn become_of(&mut self, of: &Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid) -> bool {
+        let Some(contact) = crate::mouse::monitor_at(POINT { x: (row.left + row.right) / 2, y: (row.top + row.bottom) / 2 }) else { return false };
+        let look = look.over_what_opened_it();
+        let same = look == self.look && look.px(contact.scale) == self.scale && gfx::for_area(row).is_ok_and(|gfx| Rc::ptr_eq(&gfx, &self.plate.gfx));
+        if !same {
+            return false;
+        }
+        let was = std::mem::replace(&mut self.of, of.clone());
+        let Some(shown) = self.shown() else {
+            self.of = was;
+            return false;
+        };
+        (self.lang, self.grid, self.work, self.row) = (lang, grid, contact.work, row);
+        self.scope = Scope::One;
+        (self.pointed, self.hover, self.pressed, self.picking) = (None, None, None, None);
+        self.lights = Default::default();
+        self.lighting = false;
+        self.hits.clear();
+        self.way = Default::default();
+        let from = self.plate.rect;
+        let to = self.placed(&shown, whole, row, side);
+        self.glide = Some((from, to, Instant::now()));
+        self.plate.rect = RECT { left: from.left, top: from.top, right: from.left + (to.right - to.left), bottom: from.top + (to.bottom - to.top) };
+        self.draw(&shown);
+        self.plate.window.place(self.plate.rect);
+        crate::widget::own_window_changed(from);
+        crate::widget::own_window_changed(self.plate.rect);
+        true
+    }
+
+    /// Where it is put for `shown`, beside `whole` (what it is opened from) on `side`, level with `row`: its title's
+    /// place, the side it comes in from and where along it kept.
+    fn placed(&mut self, shown: &Shown, whole: RECT, row: RECT, side: Side) -> RECT {
+        let card = self;
+        let tall = card.height(shown);
+        card.title_y = card.title_at(shown);
         // Beside what it is opened from, on the side away from the screen's edge (as a card of it is), its top a little
         // above the row's, all of it on the screen.
         let px = |dips: f32| (dips * card.scale).round() as i32;
@@ -535,7 +578,6 @@ impl Card {
         };
         let left = left.clamp(work.left - px(room), (work.right - w + px(room)).max(work.left - px(room)));
         let top = top.clamp(work.top - px(room), (work.bottom - h + px(room)).max(work.top - px(room)));
-        card.plate.rect = RECT { left, top, right: left + w, bottom: top + h };
         // (Coming in from the side of what it opened from, about the point of that edge by the event's row.)
         card.toward = match side {
             Side::Right => Toward::Left,
@@ -547,26 +589,7 @@ impl Card {
             Side::Right | Side::Left => ((row.top + row.bottom) / 2 - top - px(room)) as f32 / card.scale,
             Side::Below | Side::Above => ((row.left + row.right) / 2 - left - px(room)) as f32 / card.scale,
         };
-        card.came = Instant::now();
-        // (Gliding from another's place: there at first, as large as it is to be, come in already.)
-        if let Some(from) = from {
-            let to = card.plate.rect;
-            card.came = card.came.checked_sub(crate::ui::appear::IN).unwrap_or(card.came);
-            card.glide = Some((from, to, Instant::now()));
-            card.plate.rect = RECT { left: from.left, top: from.top, right: from.left + (to.right - to.left), bottom: from.top + (to.bottom - to.top) };
-        }
-        if !card.draw(&shown) {
-            card.plate.window.destroy();
-            return None;
-        }
-        card.plate.window.place(card.plate.rect);
-        card.plate.window.show();
-        crate::widget::own_window_changed(card.plate.rect);
-        if held && !card.hold() {
-            card.plate.window.destroy();
-            return None;
-        }
-        Some(card)
+        RECT { left, top, right: left + w, bottom: top + h }
     }
 
     /// Held (see `held`): in front with the keys, the mouse its own, what had the front given it back as it goes.
