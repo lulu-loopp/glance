@@ -188,6 +188,24 @@ impl Drop for Gfx {
 thread_local! {
     /// This thread's devices: one an adapter its windows draw on (see `on_screen`), its windows there sharing it.
     static DEVICES: RefCell<Vec<Rc<Gfx>>> = const { RefCell::new(Vec::new()) };
+    /// Whether this thread's devices' work is done on the card ahead of other programs' (see `ahead`).
+    static AHEAD: Cell<bool> = const { Cell::new(true) };
+}
+
+/// This thread's devices' work done on the card ahead of other programs' (`on`: a training, videos turned over, a
+/// frame waiting for the card for most of the time it had behind them), or as theirs is. The panel's thread is ahead
+/// only while a panel is open: what it draws else (widgets, the overlay over a game) would take the card from a game.
+pub fn ahead(on: bool) {
+    if AHEAD.replace(on) == on {
+        return;
+    }
+    DEVICES.with_borrow(|devices| {
+        for gfx in devices.iter().filter(|gfx| gfx.software.is_none()) {
+            if let Err(error) = unsafe { gfx.dxgi.SetGPUThreadPriority(if on { GPU_PRIORITY } else { 0 }) } {
+                crate::journal::note(format!("the graphics device kept its priority on the card ({error})"));
+            }
+        }
+    });
 }
 
 /// What the devices made (on any thread) draw on, each adapter's as its last device made says it: for a report (see
@@ -652,8 +670,9 @@ impl Gfx {
             });
         let dxgi: IDXGIDevice = d3d.cast()?;
         // Its work done on the card ahead of other programs' (a training, videos turned over): behind them, a frame
-        // waited for the card for most of the time it had. (Above normal, as far as Windows lets this process.)
-        if software.is_none() {
+        // waited for the card for most of the time it had. (Above normal, as far as Windows lets this process. Where
+        // its thread is ahead: see `ahead`.)
+        if software.is_none() && AHEAD.get() {
             if let Err(error) = unsafe { dxgi.SetGPUThreadPriority(GPU_PRIORITY) } {
                 crate::journal::note(format!("the graphics device kept its priority on the card ({error})"));
             }

@@ -893,6 +893,8 @@ impl Controller {
                     continue;
                 }
                 frame_at = None;
+                // (Its drawing ahead of other programs' on the card while a panel is open alone: see `gfx::ahead`.)
+                crate::ui::gfx::ahead(panels.iter().any(Panel::is_shown));
                 // A menu left for another window come to the front, or for the panel come since it opened (by its
                 // shortcut, an edge).
                 if menu.as_ref().is_some_and(|(open, _)| open.left() || (panels.iter().any(Panel::is_shown) && !open.over_the_panel())) {
@@ -7068,6 +7070,33 @@ fn bring_back(game: Option<HWND>) {
 /// `OverFullscreen`): a push into the edge may be an accident mid-game.
 fn fullscreen_game() -> bool {
     exclusive_fullscreen() || crate::presents::presenting().iter().any(|game| game.in_front && game.fills_screen)
+}
+
+/// The screens a game in front holds (physical px): its screen in exclusive fullscreen, or a borderless window's in
+/// front covering it as it presents frames. What would show over it steps out of its way there, but for what is meant
+/// to show over a game (a game's widget, the overlay): a window over it, the system composes the game with it, which
+/// holds the game to the screen's refresh rate (a 60 Hz screen's 60 frames a second), its frames going to the screen
+/// no longer as they are made. Looked at again a few times a second.
+pub(crate) fn game_screens() -> Vec<RECT> {
+    static SEEN: Mutex<Option<(Instant, Vec<RECT>)>> = Mutex::new(None);
+    const AGAIN: Duration = Duration::from_millis(250);
+    let mut seen = SEEN.lock().unwrap();
+    if let Some((_, screens)) = seen.as_ref().filter(|(at, _)| at.elapsed() < AGAIN) {
+        return screens.clone();
+    }
+    let mut screens: Vec<RECT> = crate::presents::presenting().iter().filter(|game| game.in_front && game.fills_screen).filter_map(|game| game.screen).map(|[left, top, right, bottom]| RECT { left, top, right, bottom }).collect();
+    if exclusive_fullscreen() {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        unsafe {
+            let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() && !screens.contains(&info.rcMonitor) {
+                screens.push(info.rcMonitor);
+            }
+        }
+    }
+    *seen = Some((Instant::now(), screens.clone()));
+    screens
 }
 
 /// Whether a program holds the screen in exclusive fullscreen (Direct3D's

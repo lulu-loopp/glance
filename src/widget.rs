@@ -3312,8 +3312,15 @@ impl Widgets {
             }
         }
         let playing = crate::ui::view::game_shown(history);
+        // A game's widget shown while a game is, the others but over a game in front holding their screen (see
+        // `panel::game_screens`): out of its way, as they are not meant to show over it (in hand, kept).
+        let held = crate::panel::game_screens();
+        let shows = |w: &Widget| match w.game_only {
+            true => playing,
+            false => w.drag.is_some() || !held.iter().any(|screen| meets(w.rect(), *screen)),
+        };
         // Each shown (the other programs' windows looked at only while one is: see `WindowWatch`).
-        let shown: Vec<&Widget> = self.list.iter().filter(|w| !w.game_only || playing).collect();
+        let shown: Vec<&Widget> = self.list.iter().filter(|w| shows(w)).collect();
         let any_shown = !shown.is_empty();
         if !any_shown {
             self.watching = None;
@@ -3369,7 +3376,7 @@ impl Widgets {
             let through = clicks_through(widget.click_through, widget.reached, cursor_position(), widget.window_rect(), widget.taking(), widget.drag.is_some());
             widget.shadowed = through && !(widget.click_through && !widget.reached);
             widget.window.set_click_through(through);
-            let hidden = widget.game_only && !playing;
+            let hidden = !shows(widget);
             // A skin that does not see the desktop (or what it shows is not in the skin): nothing of it kept, shown or
             // hidden.
             if !(look.skin.sees_backdrop() && widget.content.skinned(look.prefs.music.ground)) {
@@ -8048,4 +8055,9 @@ mod tests {
         assert_eq!(edges_at(w + EDGE + 1.0, h + EDGE + 1.0, w, h), (false, false, false, false));
         assert_eq!(edges_at(-EDGE + 1.0, 100.0, w, h), (true, false, false, false));
     }
+}
+
+/// Whether two rects (physical px) share some area.
+fn meets(a: RECT, b: RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
