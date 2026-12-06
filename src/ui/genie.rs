@@ -20,8 +20,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use super::gfx::{Frame, Gfx, Surface};
 use super::window::Window;
 
-/// How long the window takes to pour out of its place, or back into it.
-pub const LASTS: Duration = Duration::from_millis(320);
+/// How long the window takes to pour out of its place (as a window opens), or back into it (as it leaves).
+pub const LASTS: Duration = crate::ui::motion::LARGE;
+const BACK: Duration = crate::ui::motion::leaving(LASTS);
 
 /// Of the way from the whole window (0) into its place (1): how far its sides have bent into the funnel by then
 /// (over the first half of the way), and how far it has slid along it (from the start, together with the bending).
@@ -497,7 +498,7 @@ impl Genie {
     /// it for each of the screen's): whether it is still going (done, its last frame drawn, the window whole where it
     /// is, or gone into its place).
     pub fn draw(&mut self, now: Instant) -> bool {
-        let t = (now.duration_since(self.began).as_secs_f32() / LASTS.as_secs_f32()).min(1.0);
+        let t = (now.duration_since(self.began).as_secs_f32() / if self.opening { LASTS } else { BACK }.as_secs_f32()).min(1.0);
         let p = if self.opening { 1.0 - t } else { t };
         let began = Instant::now();
         let going = self.draw_at(p) && t < 1.0;

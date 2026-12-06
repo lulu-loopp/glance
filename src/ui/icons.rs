@@ -480,9 +480,9 @@ pub fn ai_waving(ms: f32) -> (Vec<Figure>, Vec<Figure>) {
         _ => EYES_OPEN,
     };
     let spark = if ms <= 300.0 {
-        1.0 - 0.7 * eased((0.4, 0.0, 0.6, 1.0), (ms / 300.0).max(0.0))
+        1.0 - 0.7 * super::motion::Easing(0.4, 0.0, 0.6, 1.0).at(ms / 300.0)
     } else {
-        0.3 + 0.7 * eased((0.3, 0.0, 0.2, 1.6), ((ms - 300.0) / 460.0).min(1.0))
+        0.3 + 0.7 * super::motion::Easing(0.3, 0.0, 0.2, 1.6).at((ms - 300.0) / 460.0)
     };
     let mut lines = parse(AI_FACE);
     for [x0, y0, x1, y1] in eyes {
@@ -504,22 +504,6 @@ fn scaled(figure: &Figure, about: (f32, f32), k: f32) -> Figure {
         })
         .collect();
     Figure { start: point(figure.start), segments, closed: figure.closed }
-}
-
-/// How far along a CSS cubic-bezier ease with control points (`x1`, `y1`) and (`x2`, `y2`) is at `x` (0 to 1) of its
-/// time: found by halving on the curve's parameter (its time rises with it where `x1` and `x2` are within 0 to 1).
-fn eased((x1, y1, x2, y2): (f32, f32, f32, f32), x: f32) -> f32 {
-    let at = |a: f32, b: f32, t: f32| 3.0 * a * t * (1.0 - t) * (1.0 - t) + 3.0 * b * t * t * (1.0 - t) + t * t * t;
-    let (mut low, mut high) = (0.0f32, 1.0f32);
-    for _ in 0..24 {
-        let t = (low + high) / 2.0;
-        if at(x1, x2, t) < x {
-            low = t;
-        } else {
-            high = t;
-        }
-    }
-    at(y1, y2, (low + high) / 2.0)
 }
 
 /// How wide the edge of what of an icon is filled is drawn (see `Icon::spots`), round as its strokes are.
