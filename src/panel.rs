@@ -94,9 +94,11 @@ pub(crate) const WHEEL_ROWS: f32 = 3.0;
 pub(crate) const SCROLL_EASE: f32 = 0.06;
 
 /// The panel slides in from past the edge and fades up on the same curve, as a window opens (see `motion`), and goes
-/// the same way, in two thirds of the time.
-pub(crate) const OPEN: (Duration, Easing) = (crate::ui::motion::LARGE, crate::ui::motion::ENTER);
-pub(crate) const CLOSE: (Duration, Easing) = (crate::ui::motion::leaving(crate::ui::motion::LARGE), crate::ui::motion::LEAVE);
+/// the same way, quicker: off at once as it is let go, slowing as it is gone (an ease-in held still for its first
+/// frames, which read as the panel staying after the pointer had left). Quicker than other windows: it comes and goes
+/// many times a day, at a push on an edge (the owner's choice, 2026-12-06).
+pub(crate) const OPEN: (Duration, Easing) = (Duration::from_millis(200), crate::ui::motion::ENTER);
+pub(crate) const CLOSE: (Duration, Easing) = (Duration::from_millis(140), crate::ui::motion::MOVE);
 /// The sizes the panel and the overlay may be drawn at, as designed's share. How small is the user's to say, as far as
 /// what is drawn can still be used: its buttons, at half, are as large as a small icon, and its edges are taken as
 /// widely at any size (see `EDGE`).
