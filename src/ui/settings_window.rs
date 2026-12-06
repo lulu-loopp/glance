@@ -8655,7 +8655,7 @@ impl Ui {
                     field_label(frame, palette, &title, word.as_deref(), label, hint, left + ROW_SIDE, y + row_height / 2.0, switch_left - 16.0 - left - ROW_SIDE);
                     let target = Target::Element(id, name);
                     let pressed = self.pressed == Some(target.clone());
-                    self.toggle(frame, palette, format!("element:{id}:{name}"), on, true, switch_left, y + row_height / 2.0, now, pressed);
+                    self.toggle(frame, palette, format!("element:{id}:{name}"), on, true, switch_left, y + row_height / 2.0, now, (pressed, self.lit(&target)));
                     self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                 }
                 // Its name and what it says, the box the address is written in, and the button that subscribes to it
@@ -8735,7 +8735,7 @@ impl Ui {
                     field_label(frame, palette, &name, Some(&word), label, hint, left + ITEM_INSET, cy, switch_left - 16.0 - left - ITEM_INSET);
                     let target = Target::Calendar(key.clone());
                     let pressed = self.pressed == Some(target.clone());
-                    self.toggle(frame, palette, format!("calendar:{key}"), on, true, switch_left, cy, now, pressed);
+                    self.toggle(frame, palette, format!("calendar:{key}"), on, true, switch_left, cy, now, (pressed, self.lit(&target)));
                     if usable {
                         self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                     }
@@ -8767,7 +8767,7 @@ impl Ui {
                     field_label(frame, palette, &name, Some(&word), label, hint, left + ITEM_INSET, cy, right - left - ITEM_INSET);
                     let target = Target::Calendar(key.clone());
                     let pressed = self.pressed == Some(target.clone());
-                    self.toggle(frame, palette, format!("calendar:{key}"), on, true, switch_left, cy, now, pressed);
+                    self.toggle(frame, palette, format!("calendar:{key}"), on, true, switch_left, cy, now, (pressed, self.lit(&target)));
                     self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                 }
                 Row::Drive(volume) => {
@@ -8777,7 +8777,7 @@ impl Ui {
                     field_label(frame, palette, &name, word, label, hint, left + ROW_SIDE, y + row_height / 2.0, switch_left - 16.0 - left - ROW_SIDE);
                     let target = Target::Drive(volume.clone());
                     let pressed = self.pressed == Some(target.clone());
-                    self.toggle(frame, palette, format!("drive:{volume}"), listed, true, switch_left, y + row_height / 2.0, now, pressed);
+                    self.toggle(frame, palette, format!("drive:{volume}"), listed, true, switch_left, y + row_height / 2.0, now, (pressed, self.lit(&target)));
                     self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                 }
                 Row::Note(words) => frame.text_wrapped(words, hint, palette.text2, left + 4.0, y + 4.0, width - 8.0),
@@ -8883,7 +8883,7 @@ impl Ui {
                     field_label_in(frame, colors, name, detail.as_deref(), label, hint, left + ROW_SIDE, y + row_height / 2.0, switch_left - 16.0 - left - ROW_SIDE);
                     let key = format!("switch:{switch:?}");
                     let pressed = self.pressed == Some(Target::Switch(switch));
-                    self.toggle(frame, palette, key, on, enabled, left + width - ROW_SIDE - 40.0, y + row_height / 2.0, now, pressed);
+                    self.toggle(frame, palette, key, on, enabled, left + width - ROW_SIDE - 40.0, y + row_height / 2.0, now, (pressed, self.lit(&Target::Switch(switch))));
                     if enabled {
                         self.targets.push((Rect { x: left, y, w: width, h: row_height }, Target::Switch(switch)));
                     }
@@ -8994,7 +8994,7 @@ impl Ui {
                     field_label(frame, palette, name, Some(word), label, hint, left + ITEM_INSET, cy, switch_left - 16.0 - left - ITEM_INSET);
                     let target = Target::PhoneMay(id.clone(), may);
                     let pressed = self.pressed == Some(target.clone());
-                    self.toggle(frame, palette, format!("phone:{id}:{may:?}"), on, true, switch_left, cy, now, pressed);
+                    self.toggle(frame, palette, format!("phone:{id}:{may:?}"), on, true, switch_left, cy, now, (pressed, self.lit(&target)));
                     if usable {
                         self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                     }
@@ -9015,7 +9015,7 @@ impl Ui {
                     field_label_in(frame, colors, name, Some(word), label, hint, left + ITEM_INSET, cy, switch_left - 16.0 - left - ITEM_INSET);
                     let target = Target::PcMay(fingerprint.clone(), may);
                     let pressed = self.pressed == Some(target.clone());
-                    self.toggle(frame, palette, format!("pc:{fingerprint}:{may:?}"), on, enabled, switch_left, cy, now, pressed);
+                    self.toggle(frame, palette, format!("pc:{fingerprint}:{may:?}"), on, enabled, switch_left, cy, now, (pressed, self.lit(&target)));
                     if usable && enabled {
                         self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                     }
@@ -9109,7 +9109,7 @@ impl Ui {
                     }
                     let pressed = self.pressed == Some(target.clone());
                     let on = self.item_on(&id, &name);
-                    self.toggle(frame, palette, format!("item:{id}:{name}"), on, active, switch_left, y + row_height / 2.0, now, pressed);
+                    self.toggle(frame, palette, format!("item:{id}:{name}"), on, active, switch_left, y + row_height / 2.0, now, (pressed, self.lit(&target)));
                     if active && usable {
                         self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                     }
@@ -9375,7 +9375,7 @@ impl Ui {
         }
         field_label(frame, palette, &title, detail.as_deref(), label, hint, text_left, cy, switch_left - 12.0 - text_left);
         let pressed = self.pressed == Some(Target::Module(id.to_string()));
-        self.toggle(frame, palette, format!("module:{id}"), on, true, switch_left, cy, now, pressed);
+        self.toggle(frame, palette, format!("module:{id}"), on, true, switch_left, cy, now, (pressed, self.lit(&Target::Module(id.to_string()))));
         if !held {
             // The grip drags, the switch switches, and the rest of the row
             // opens and closes the card (or, with none, switches too).
@@ -9474,8 +9474,11 @@ impl Ui {
 
     /// A switch, 40 × 22, with its left edge at `x` and centred on `cy`;
     /// unless `enabled`, in the greys of one that does nothing for now.
+    /// Under the pointer (`lit` as far as it has come), as Windows 11's:
+    /// off, its track a shade darker and its knob grown; on, its track a
+    /// shade clearer and its knob a little larger.
     #[allow(clippy::too_many_arguments)]
-    fn toggle(&mut self, frame: &Frame, palette: &Palette, key: String, on: bool, enabled: bool, x: f32, cy: f32, now: Instant, pressed: bool) {
+    fn toggle(&mut self, frame: &Frame, palette: &Palette, key: String, on: bool, enabled: bool, x: f32, cy: f32, now: Instant, (pressed, lit): (bool, f32)) {
         let dim = 1.0 - self.animate(format!("{key}:enabled"), if enabled { 1.0 } else { 0.0 }, FLIP, now, false).clamp(0.0, 1.0);
         let t = self.animate(key.clone(), if on { 1.0 } else { 0.0 }, FLIP, now, false).clamp(0.0, 1.0);
         let track = Rect { x, y: cy - 11.0, w: 40.0, h: 22.0 };
@@ -9486,11 +9489,16 @@ impl Ui {
             fill(frame, palette.switch_off.alpha((1.0 - t) * (1.0 - dim)), track.x, track.y, track.w, track.h, 11.0);
             stroke_inside(frame, track, 11.0, palette.switch_stroke.mix(palette.disabled, dim).alpha(1.0 - t));
         }
-        if t > 0.0 {
-            fill(frame, palette.switch_on.mix(palette.disabled, dim).alpha(t), track.x, track.y, track.w, track.h, 11.0);
+        let lit = if enabled { lit } else { 0.0 };
+        if t < 1.0 && lit > 0.0 {
+            fill(frame, palette.hover.alpha(lit * (1.0 - t)), track.x, track.y, track.w, track.h, 11.0);
         }
-        // The knob grows as it crosses, and stretches while pressed (and back as it is let go: see `motion::PRESS_IN`).
-        let size = 12.0 + 2.0 * t;
+        if t > 0.0 {
+            fill(frame, palette.switch_on.mix(palette.disabled, dim).alpha(t * (1.0 - 0.1 * lit)), track.x, track.y, track.w, track.h, 11.0);
+        }
+        // The knob grows as it crosses and under the pointer, and stretches while pressed (and back as it is let go: see
+        // `motion::PRESS_IN`).
+        let size = 12.0 + 2.0 * t.max(lit) + t * lit;
         let held = pressed && enabled;
         let how = if held { crate::ui::motion::PRESS_IN } else { (crate::ui::motion::QUICK, crate::ui::motion::MOVE) };
         let stretch = (16.0 - size) * self.animate(format!("{key}:held"), if held { 1.0 } else { 0.0 }, how, now, false);

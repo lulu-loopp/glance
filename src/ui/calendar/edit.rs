@@ -221,7 +221,14 @@ struct Card {
     toward: Toward,
     along: f32,
     going: Option<(Instant, f32)>,
+    /// Opened in place of the card of another row, looked at alone: where that one was (on the screen), where this one
+    /// goes, and since when, as it glides from the one to the other, what it shows coming in over it (see `GLIDE`).
+    glide: Option<(RECT, RECT, Instant)>,
 }
+
+/// How long a card glides from the row it was of to the one the pointer moved on to (as a thing moves where it stays),
+/// and what it shows of the new row comes in (as content chosen in place of other).
+const GLIDE: Duration = crate::ui::motion::STANDARD;
 
 thread_local! {
     static CARD: RefCell<Option<Card>> = const { RefCell::new(None) };
@@ -242,8 +249,24 @@ pub fn open(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look,
     if let Some(up) = up {
         return up;
     }
-    close(false);
-    let Some(card) = Card::new(owner, of, whole, row, side, look, lang, grid, held) else { return false };
+    // Another row's card up from the same window, looked at alone: this one glides from where that one is, in its place
+    // (not that one going and this one coming, as the pointer goes down the rows).
+    let from = CARD.with_borrow(|card| card.as_ref().filter(|card| card.owner == owner.0 as isize && !card.held && card.going.is_none() && card.sub.is_none() && card.writing.is_none()).map(|card| card.plate.rect));
+    // (That one put away once this one shows: no frame with neither.)
+    let replaced = match from {
+        Some(_) => CARD.with_borrow_mut(Option::take),
+        None => {
+            close(false);
+            None
+        }
+    };
+    let card = Card::new(owner, of, whole, row, side, look, lang, grid, held, from);
+    if let Some(replaced) = replaced {
+        let rect = replaced.plate.rect;
+        replaced.plate.window.destroy();
+        crate::widget::own_window_changed(rect);
+    }
+    let Some(card) = card else { return false };
     CARD.with_borrow_mut(|kept| *kept = Some(card));
     true
 }
@@ -378,11 +401,12 @@ pub fn tick(now: Instant) -> Option<Duration> {
     let up = CARD.with_borrow_mut(|card| {
         let card = card.as_mut()?;
         let coming = !card.appear(now).done();
-        if card.lighting || coming || card.due.is_some_and(|due| due <= now) {
+        let gliding = card.glide(now);
+        if card.lighting || coming || gliding || card.due.is_some_and(|due| due <= now) {
             card.redraw();
         }
         let blink = card.due.map(|due| due.saturating_duration_since(now));
-        let frame = (card.lighting || coming).then(crate::ui::motion::until_refresh);
+        let frame = (card.lighting || coming || gliding).then(crate::ui::motion::until_refresh);
         match (blink, frame) {
             (Some(blink), Some(frame)) => Some(blink.min(frame)),
             (blink, frame) => blink.or(frame),
@@ -443,7 +467,7 @@ struct Shown {
 
 impl Card {
     #[allow(clippy::too_many_arguments)]
-    fn new(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid, held: bool) -> Option<Card> {
+    fn new(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid, held: bool, from: Option<RECT>) -> Option<Card> {
         let contact = crate::mouse::monitor_at(POINT { x: (row.left + row.right) / 2, y: (row.top + row.bottom) / 2 })?;
         let look = look.over_what_opened_it();
         // (Never taking the front as it is shown or clicked: held, it is brought there, see `hold`.)
@@ -480,6 +504,7 @@ impl Card {
             toward: Toward::Left,
             along: 0.0,
             going: None,
+            glide: None,
         };
         let shown = card.shown()?;
         let tall = card.height(&shown);
@@ -515,6 +540,13 @@ impl Card {
             Side::Below | Side::Above => ((row.left + row.right) / 2 - left - px(room)) as f32 / card.scale,
         };
         card.came = Instant::now();
+        // (Gliding from another's place: there at first, as large as it is to be, come in already.)
+        if let Some(from) = from {
+            let to = card.plate.rect;
+            card.came = card.came.checked_sub(crate::ui::appear::IN).unwrap_or(card.came);
+            card.glide = Some((from, to, Instant::now()));
+            card.plate.rect = RECT { left: from.left, top: from.top, right: from.left + (to.right - to.left), bottom: from.top + (to.bottom - to.top) };
+        }
         if !card.draw(&shown) {
             card.plate.window.destroy();
             return None;
@@ -1042,6 +1074,39 @@ impl Card {
         }
     }
 
+    /// Glided on to `now` from the place of the card it took the place of (see `glide`), the window moved there: whether
+    /// it is on its way still. (With Windows' animation effects off, there at once.)
+    fn glide(&mut self, now: Instant) -> bool {
+        let Some((from, to, since)) = self.glide else { return false };
+        let t = now.saturating_duration_since(since).as_secs_f32() / GLIDE.as_secs_f32();
+        let along = if crate::ui::motion::reduced() || t >= 1.0 { 1.0 } else { crate::ui::motion::MOVE.at(t) };
+        let between = |a: i32, b: i32| a + ((b - a) as f32 * along).round() as i32;
+        let (w, h) = (self.plate.rect.right - self.plate.rect.left, self.plate.rect.bottom - self.plate.rect.top);
+        // (Its size kept as it is now: grown or shrunk as it was drawn again, it keeps to that.)
+        let (left, top) = (between(from.left, to.left), between(from.top, to.top));
+        let rect = RECT { left, top, right: left + w, bottom: top + h };
+        if rect != self.plate.rect {
+            self.plate.rect = rect;
+            self.plate.window.place(rect);
+            crate::widget::own_window_changed(rect);
+        }
+        if t >= 1.0 {
+            self.glide = None;
+        }
+        self.glide.is_some()
+    }
+
+    /// How clear what it shows is at `now`: what it shows of the row it glides to comes in over it as content chosen in
+    /// place of other does (see `motion::SWAP_IN`), the card itself staying.
+    fn content_shown(&self, now: Instant) -> f32 {
+        let since = match self.glide {
+            Some((.., since)) => now.saturating_duration_since(since),
+            None => return 1.0,
+        };
+        let long = if crate::ui::motion::reduced() { crate::ui::motion::REDUCED } else { crate::ui::motion::SWAP_IN };
+        crate::ui::motion::ENTER.at((since.as_secs_f32() / long.as_secs_f32()).min(1.0))
+    }
+
     /// How tall its page is now (DIPs).
     fn plate_tall(&self) -> f32 {
         (self.plate.rect.bottom - self.plate.rect.top) as f32 / self.scale - 2.0 * self.plate.room
@@ -1052,12 +1117,19 @@ impl Card {
         let mut hits = Vec::new();
         let now = Instant::now();
         let appear = self.appear(now);
+        let content = self.content_shown(now);
         let size = ((self.plate.rect.right - self.plate.rect.left).max(1) as u32, (self.plate.rect.bottom - self.plate.rect.top).max(1) as u32);
         let Some(mut surface) = self.plate.surface.take() else { return false };
         let mut words = std::mem::take(&mut self.plate.words);
         self.plate.drawn += 1;
         let drawn = surface.draw(&self.plate.gfx.clone(), size, self.scale, self.look, self.plate.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.plate.drawn, appear, |_, _| {}, |frame, frosted| {
-            self.paint(frame, shown, &placed, frosted, now, &mut hits)
+            if content < 1.0 {
+                frame.fade(content);
+            }
+            self.paint(frame, shown, &placed, frosted, now, &mut hits);
+            if content < 1.0 {
+                frame.unfade();
+            }
         });
         (self.plate.surface, self.plate.words) = (Some(surface), words);
         if let Err(error) = &drawn {
@@ -1538,6 +1610,7 @@ impl Card {
             toward: Toward::Left,
             along: 0.0,
             going: None,
+            glide: None,
         }
     }
 }

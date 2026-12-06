@@ -39,8 +39,10 @@ pub const fn leaving(came: Duration) -> Duration {
 
 /// How a hover's ground comes up under the pointer (as a small thing appears), and how it goes as the pointer leaves
 /// (two thirds of that, quicker as it goes): the same with Windows' animation effects off, being a fade in place.
-pub const HOVER_IN: (Duration, Easing) = (STANDARD, ENTER);
-pub const HOVER_OUT: (Duration, Easing) = (leaving(STANDARD), LEAVE);
+/// (The owner's, 2026-12-05: 120 ms felt quick, 160 a little slow.)
+pub const HOVER: Duration = Duration::from_millis(140);
+pub const HOVER_IN: (Duration, Easing) = (HOVER, ENTER);
+pub const HOVER_OUT: (Duration, Easing) = (leaving(HOVER), LEAVE);
 
 /// Content giving way to content of its kind beside it (a page, a filter or a view chosen in place of another): what
 /// was shown goes first, over `SWAP_OUT`, quicker as it goes, then what is chosen comes over `SWAP_IN`, `SWAP_SHIFT`

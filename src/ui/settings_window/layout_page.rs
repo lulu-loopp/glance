@@ -271,7 +271,7 @@ impl Ui {
             let toggle_x = area.x + area.w - EDITOR_ROOM - 40.0;
             text_centred(frame, label, font, palette.text, toggle_x - 12.0 - label_w, cy, label_w + 4.0, Align::Start);
             let pressed = self.pressed == Some(Target::Same);
-            self.toggle(frame, palette, "layout:same".into(), places.same, true, toggle_x, cy, now, pressed);
+            self.toggle(frame, palette, "layout:same".into(), places.same, true, toggle_x, cy, now, (pressed, self.lit(&Target::Same)));
             self.targets.push((Rect { x: toggle_x - 12.0 - label_w, y: cy - 16.0, w: label_w + 52.0, h: 32.0 }, Target::Same));
             head = cy + EDITOR_ROW / 2.0 - area.y;
         }
