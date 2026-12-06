@@ -5356,6 +5356,8 @@ impl<'a> Panel<'a> {
         // (Its own buttons lit as what they do is on.)
         let on = self.buttons_on(Some(&readings.samples));
         let thumbs_moving = switch_buttons(&mut self.thumbs, now, &on) | thumbs_moving;
+        // (What it shows of what is written on its lanes, switched on and off: see `todo::switched`.)
+        let thumbs_moving = crate::ui::todo::switched(self.window.hwnd).into_iter().fold(thumbs_moving, |moving, (hit, on, ways)| self.thumbs.switch_by(now, hit, on, ways) | moving);
         // (What is chosen of several, its mark sliding to it as it changes: the station's page, the notes' view.)
         let thumbs_moving = self.thumbs.choose(now, &view::choices(self.tab)) | thumbs_moving;
         // (What was just copied from it, marked so a moment.)
@@ -5664,8 +5666,6 @@ impl<'a> Panel<'a> {
     /// the overlay's and the game's.
     fn buttons_on(&self, history: Option<&[Arc<Sample>]>) -> Vec<(Hit, bool)> {
         let mut on = vec![(Hit::Pin, self.pinned), (Hit::Settings, self.settings_lit().is_some())];
-        // (Its to-do field and calendar form ringed as they are written in.)
-        on.extend(crate::ui::todo::ringed(self.window.hwnd));
         if let Some(history) = history {
             on.push((Hit::Overlay, self.controller.overlay_wanted()));
             on.push((Hit::Game, view::game_shown(history.last().map(std::slice::from_ref).unwrap_or_default())));

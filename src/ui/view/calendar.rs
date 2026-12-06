@@ -288,6 +288,24 @@ pub fn undo() {
 }
 
 /// The title of the event just taken away, while it may be put back.
+/// Whether the line that puts back an event just taken away shows (see `undoable`).
+pub fn undo_shown() -> bool {
+    undoable().is_some()
+}
+
+/// What the line that puts back an event just taken away said last, for it to fade with it as it goes.
+fn undo_said(now: Option<&String>) -> Option<String> {
+    thread_local! {
+        static SAID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+    SAID.with_borrow_mut(|said| {
+        if let Some(now) = now {
+            *said = Some(now.clone());
+        }
+        said.clone()
+    })
+}
+
 fn undoable() -> Option<String> {
     DELETED.with_borrow_mut(|deleted| {
         if deleted.as_ref().is_some_and(|(_, _, until)| std::time::Instant::now() >= *until) {
@@ -594,7 +612,9 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f
     let bold = Font { weight: 600.0, ..small };
     let own = lane.filter(|(_, own)| *own).map(|(lane, _)| lane);
     let lane = lane.map(|(lane, _)| lane);
-    let undo = own.and_then(|lane| lane.undo.as_ref());
+    // (The line coming and going: see `undo_said`.)
+    let undo_on = if own.is_some() { scene.on(Hit::Calendar(CalendarHit::Undo), own.is_some_and(|lane| lane.undo.is_some())) } else { 0.0 };
+    let undo = if undo_on > 0.0 { undo_said(own.and_then(|lane| lane.undo.as_ref())) } else { None };
     let foot = y + h - if undo.is_some() { ROW } else { 0.0 };
     let mut top = y;
     if days.is_empty() {
@@ -602,6 +622,7 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f
     }
     // (Today chosen with nothing left on it, the days after it alone, unless it is being added to.)
     let form = own.and_then(|lane| lane.form.as_ref());
+    let (opened, form_room) = form_opened(scene, form);
     let skipped = usize::from(days.first().is_some_and(|day| day.rows.is_empty() && lane.is_some_and(|lane| day.day == lane.today) && form.is_none()));
     let days = &days[skipped..];
     if days.is_empty() && skipped == 1 {
@@ -621,7 +642,7 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f
     };
     'days: for (n, day) in days.iter().enumerate() {
         // (A day's line only with room for a row after it.)
-        let first = if n == 0 { form.map_or(0.0, |_| FORM) } else { 0.0 };
+        let first = if n == 0 { form_room } else { 0.0 };
         while top + DAY_HEAD + first + ROW > foot {
             column += 1.0;
             top = y;
@@ -632,9 +653,9 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f
         let left = x + column * (wide + LIST_GAP);
         line(frame, day, left, top);
         top += DAY_HEAD;
-        if let Some(form) = form.filter(|_| n == 0) {
-            paint_form(frame, scene, (left - 4.0, top + FORM_TOP, wide + 8.0), form, hits);
-            top += FORM;
+        if n == 0 {
+            paint_form_opening(frame, scene, (left - 4.0, top, wide + 8.0), form, opened, hits);
+            top += form_room;
         }
         if day.rows.is_empty() {
             frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), wide, Align::Start);
@@ -654,9 +675,32 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f
             top += ROW;
         }
     }
-    if let Some(title) = undo {
+    if let Some(title) = &undo {
+        frame.fade(undo_on);
         paint_undo(frame, scene, (x, foot, w.min(LIST_COLUMN.max(w / 2.0))), title, hits);
+        frame.unfade();
     }
+}
+
+/// How open the add form is drawn (0 to 1: the room made for it as it opens, taken back as it closes, see
+/// `todo::switched`), and how tall that room is.
+fn form_opened(scene: &Scene, form: Option<&Form>) -> (f32, f32) {
+    let opened = scene.on(Hit::Calendar(CalendarHit::Add), form.is_some());
+    (opened, FORM * opened)
+}
+
+/// The add form at (`x`, `y`), `width` across, in the room made for it as it opens (see `form_opened`): clipped to it,
+/// fading in with it. (Closed, it is no longer there to draw: its room closes up.)
+fn paint_form_opening(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32), form: Option<&Form>, opened: f32, hits: &mut Vec<HitBox>) {
+    let Some(form) = form else { return };
+    if opened >= 1.0 {
+        return paint_form(frame, scene, (x, y + FORM_TOP, width), form, hits);
+    }
+    frame.clip(x - 4.0, y, width + 8.0, FORM * opened);
+    frame.fade(opened);
+    paint_form(frame, scene, (x, y + FORM_TOP, width), form, hits);
+    frame.unfade();
+    frame.unclip();
 }
 
 /// The calendar's lane: whole (`full`), the head, the month and the day chosen, small, the head and what comes next.
@@ -1413,13 +1457,17 @@ fn paint_day(frame: &dyn Canvas, scene: &Scene, (left, y, width, tall): (f32, f3
     }
     top += DAY_HEAD;
     // The form to add, under the day's line: what of the list there is room for after it.
-    if let Some(form) = own.and_then(|lane| lane.form.as_ref()) {
-        paint_form(frame, scene, (left - 4.0, top + FORM_TOP, width + 8.0), form, hits);
-        top += FORM;
+    if own.is_some() {
+        let form = own.and_then(|lane| lane.form.as_ref());
+        let (opened, form_room) = form_opened(scene, form);
+        paint_form_opening(frame, scene, (left - 4.0, top, width + 8.0), form, opened, hits);
+        top += form_room;
     }
     let room = (tall - (top - y)).max(0.0);
-    // (The last row's room the line that puts back the event just taken away, while it shows.)
-    let undo = own.and_then(|lane| lane.undo.as_ref());
+    // (The last row's room the line that puts back the event just taken away, while it shows, coming and going: see
+    // `undo_said`.)
+    let undo_on = if own.is_some() { scene.on(Hit::Calendar(CalendarHit::Undo), own.is_some_and(|lane| lane.undo.is_some())) } else { 0.0 };
+    let undo = if undo_on > 0.0 { undo_said(own.and_then(|lane| lane.undo.as_ref())) } else { None };
     let list = if undo.is_some() { ((room / ROW).floor() - 1.0).max(1.0) * ROW } else { room };
     frame.clip(left - 4.0, top, width + 8.0, room);
     if rows.is_empty() {
@@ -1444,8 +1492,10 @@ fn paint_day(frame: &dyn Canvas, scene: &Scene, (left, y, width, tall): (f32, f3
     if most > 0.0 && own.is_some() {
         hits.push((left, top, width, list, Hit::List(List::Events, most.to_bits())));
     }
-    if let Some(title) = undo {
+    if let Some(title) = &undo {
+        frame.fade(undo_on);
         paint_undo(frame, scene, (left, (top + list).min(y + tall - ROW), width), title, hits);
+        frame.unfade();
     }
     frame.unclip();
     if own.is_some() {

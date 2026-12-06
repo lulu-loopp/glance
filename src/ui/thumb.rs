@@ -163,6 +163,11 @@ impl<K: Copy + PartialEq> Dots<K> {
     /// `key` switched `on` or off at `now`, going there (as it is, the first time it is told). Whether it is on its
     /// way still (more frames wanted).
     pub fn switch(&mut self, now: Instant, key: K, on: bool) -> bool {
+        self.switch_by(now, key, on, motion::HOVERING)
+    }
+
+    /// Switched as `switch` does, going on and off the `ways` given.
+    pub fn switch_by(&mut self, now: Instant, key: K, on: bool, (rising, falling): motion::Ways) -> bool {
         let to = if on { 1.0 } else { 0.0 };
         let at = match self.switches.iter().position(|(one, ..)| *one == key) {
             Some(at) => at,
@@ -172,7 +177,7 @@ impl<K: Copy + PartialEq> Dots<K> {
             }
         };
         let (_, way, shown) = &mut self.switches[at];
-        let moving = way.toward(to, now, motion::HOVER_IN, motion::HOVER_OUT);
+        let moving = way.toward(to, now, rising, falling);
         *shown = way.value(now);
         moving
     }

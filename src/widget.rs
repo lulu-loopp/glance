@@ -5708,9 +5708,9 @@ impl Widget {
         }
         // What is chosen together on what it shows of the station, marked so.
         moving |= self.thumbs.choose_together(now, crate::station::select::marked(self.window.hwnd.0 as isize));
-        // (Its to-do field and calendar form ringed as they are written in.)
-        for (hit, on) in crate::ui::todo::ringed(self.window.hwnd) {
-            moving |= self.thumbs.switch(now, hit, on);
+        // (What it shows of what is written on its lanes, switched on and off: see `todo::switched`.)
+        for (hit, on, ways) in crate::ui::todo::switched(self.window.hwnd) {
+            moving |= self.thumbs.switch_by(now, hit, on, ways);
         }
         if shows(|hit| matches!(hit, view::Hit::App(_) | view::Hit::AppsArea)) {
             let order: Vec<String> = crate::station::apps::shown().iter().map(|app| app.target.clone()).collect();

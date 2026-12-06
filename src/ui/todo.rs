@@ -474,16 +474,26 @@ fn composing(now: bool) {
     });
 }
 
-/// Whether the window `owner`'s field is written in, and whether its calendar form is (each ringed so: see
-/// `view::paint_ground`), for the windows to switch their rings on and off (see `thumb::Dots::switch`).
-pub fn ringed(owner: HWND) -> [(super::view::Hit, bool); 2] {
-    let (field, form) = WRITING.with_borrow(|writing| {
-        writing.as_ref().filter(|writing| writing.owner == owner.0 as isize && writing.taking).map_or((false, false), |writing| {
+/// What the window `owner` shows of what is written on its lanes, each switched on and off its way (see
+/// `thumb::Dots::switch_by`): its to-do field and the calendar's form ringed as they are written in (see
+/// `view::paint_ground`), the form up (the room for it made, the plus held), the line that puts back an event just taken
+/// away.
+pub fn switched(owner: HWND) -> [(super::view::Hit, bool, crate::ui::motion::Ways); 4] {
+    use super::view::calendar::CalendarHit;
+    use super::view::Hit;
+    let (field, form, up) = WRITING.with_borrow(|writing| {
+        writing.as_ref().filter(|writing| writing.owner == owner.0 as isize).map_or((false, false, false), |writing| {
             let on_form = writing.on_form();
-            (writing.edit.is_none() && !on_form, on_form)
+            (writing.taking && writing.edit.is_none() && !on_form, writing.taking && on_form, writing.adding.is_some())
         })
     });
-    [(super::view::Hit::Todo(super::view::TodoHit::Field), field), (super::view::Hit::Calendar(super::view::calendar::CalendarHit::Field), form)]
+    let hovering = crate::ui::motion::HOVERING;
+    [
+        (Hit::Todo(super::view::TodoHit::Field), field, hovering),
+        (Hit::Calendar(CalendarHit::Field), form, hovering),
+        (Hit::Calendar(CalendarHit::Add), up, crate::ui::motion::opening()),
+        (Hit::Calendar(CalendarHit::Undo), super::view::calendar::undo_shown(), hovering),
+    ]
 }
 
 /// The field as the window `owner` shows it at `now`, and when it is next to be drawn for its caret: what is written

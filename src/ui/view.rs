@@ -8063,10 +8063,11 @@ pub(crate) fn filled_part(frame: &dyn Canvas, whole: (f32, f32, f32, f32), fract
 #[allow(clippy::too_many_arguments)]
 fn pressed(frame: &dyn Canvas, scene: &Scene, hits: &mut Vec<HitBox>, hit: Hit, icon: Icon, left: f32, top: f32, lit: bool) {
     let theme = scene.theme;
-    let held = if lit { 1.0 } else { 0.0 };
+    // (Held going on and off as it is switched: see `Scene::on`.)
+    let held = scene.on(hit, lit);
     lit_button(frame, scene, hit, (left, top, MEDIA_ROW, MEDIA_ROW), theme.control_radius.min(MEDIA_ROW / 2.0), theme.hover.alpha(1.0 - held), &mut |on| {
         if held > 0.0 {
-            frame.fill_rounded(theme.hover, left, top, MEDIA_ROW, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
+            frame.fill_rounded(theme.hover.alpha(held), left, top, MEDIA_ROW, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
         }
         frame.icon(icon, Point { x: left + MEDIA_ROW / 2.0, y: top + MEDIA_ROW / 2.0 }, 15.0, theme.text2.mix(theme.text, on.max(held)));
     });

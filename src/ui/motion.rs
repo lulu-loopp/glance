@@ -43,6 +43,16 @@ pub const fn leaving(came: Duration) -> Duration {
 pub const HOVER: Duration = Duration::from_millis(140);
 pub const HOVER_IN: (Duration, Easing) = (HOVER, ENTER);
 pub const HOVER_OUT: (Duration, Easing) = (leaving(HOVER), LEAVE);
+/// The way something goes on and the way it goes off (each how long, on what curve).
+pub type Ways = ((Duration, Easing), (Duration, Easing));
+/// As a hover's ground comes and goes.
+pub const HOVERING: Ways = (HOVER_IN, HOVER_OUT);
+
+/// As room is made for something and taken back (a form opening in a list, those after it moving down and back): a
+/// move, both ways (with motion reduced, a fade).
+pub fn opening() -> Ways {
+    if reduced() { ((REDUCED, LINEAR), (REDUCED, LINEAR)) } else { ((STANDARD, MOVE), (leaving(STANDARD), MOVE)) }
+}
 
 /// Content giving way to content of its kind beside it (a page, a filter or a view chosen in place of another): what
 /// was shown goes first, over `SWAP_OUT`, quicker as it goes, then what is chosen comes over `SWAP_IN`, `SWAP_SHIFT`
