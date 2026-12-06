@@ -141,9 +141,9 @@ fn weekday_name(day: &Day, today: bool, zh: bool) -> &'static str {
 fn paint_said(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f32), why: Option<Why>, zh: bool, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let said = match why {
-        Some(Why::NoPlace) => if zh { "无法获取位置，点此选择城市" } else { "Location unknown. Choose a city" },
+        Some(Why::NoPlace) => if zh { "未获取到位置，单击选择城市" } else { "Location unknown. Choose a city" },
         Some(Why::Unread) => if zh { "无法连接天气服务" } else { "The weather could not be read" },
-        _ => if zh { "正在获取天气…" } else { "Reading the weather…" },
+        _ => if zh { "正在读取" } else { "Reading" },
     };
     let pressed = why == Some(Why::NoPlace);
     if pressed {

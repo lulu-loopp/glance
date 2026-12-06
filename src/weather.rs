@@ -297,7 +297,7 @@ impl SearchWhy {
         let (z, e) = match self {
             SearchWhy::Nothing => ("请输入城市名", "Write a city's name"),
             SearchWhy::Unreached => ("无法连接 Open-Meteo", "Open-Meteo could not be reached"),
-            SearchWhy::NotFound => ("没有找到这个城市", "No such city was found"),
+            SearchWhy::NotFound => ("未找到该城市", "No such city was found"),
         };
         if zh { z } else { e }
     }

@@ -3760,8 +3760,8 @@ impl Ui {
         match (&self.weather_search.job, self.weather_search.said, &self.settings.weather_place) {
             (Some(_), _, _) => pick(lang, "正在搜索", "Searching").to_string(),
             (None, Some(why), _) => why.said(lang == Lang::Zh).to_string(),
-            (None, None, Some(_)) => pick(lang, "已选择城市；也可改回自动定位", "A city chosen; or set back to automatic").to_string(),
-            (None, None, None) => pick(lang, "自动定位（需开启 Windows 定位服务），或输入城市后按回车", "Automatic (Windows' location service), or write a city and press Enter").to_string(),
+            (None, None, Some(_)) => pick(lang, "已选择城市", "A city is chosen").to_string(),
+            (None, None, None) => pick(lang, "自动定位", "Automatic").to_string(),
         }
     }
 
@@ -6517,7 +6517,7 @@ impl Ui {
             ),
             "apps" => (p("快捷启动", "Quick launch"), None),
             "calendar" => (p("日历", "Calendar"), None),
-            "weather" => (p("天气", "Weather"), Some(p("来自 Open-Meteo 的天气与未来 7 天预报", "Weather and the next 7 days from Open-Meteo"))),
+            "weather" => (p("天气", "Weather"), Some(p("数据来自 Open-Meteo，开启后会发送本机的大致位置", "From Open-Meteo. When on, this PC's approximate location is sent"))),
             "search" => (p("搜索", "Search"), None),
             _ => (p("系统", "System"), None),
         }
@@ -9180,7 +9180,7 @@ impl Ui {
                         let (shown, color) = match (&self.settings.weather_place, written.is_empty()) {
                             (_, false) => (written.clone(), if searching { palette.text3 } else { palette.text }),
                             (Some(place), true) => (place.name.clone(), palette.text),
-                            (None, true) => (pick(lang, "输入城市", "Write a city").to_string(), palette.text3),
+                            (None, true) => (pick(lang, "输入城市后按 Enter", "City, then Enter").to_string(), palette.text3),
                         };
                         frame.clip(boxed.x + 8.0, boxed.y, boxed.w - 16.0, boxed.h);
                         text_centred(frame, &shown, label, color, boxed.x + 8.0, cy, boxed.w - 16.0, Align::Start);
