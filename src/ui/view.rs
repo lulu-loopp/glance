@@ -1624,15 +1624,15 @@ static PRESSED_TILE: std::sync::Mutex<Option<Hit>> = std::sync::Mutex::new(None)
 static AWAY_TILES: std::sync::Mutex<Vec<Hit>> = std::sync::Mutex::new(Vec::new());
 static LANDED_TILES: std::sync::Mutex<Vec<(Hit, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
-/// How a thing put back in its room springs back to its size (stiffness, damping: see `Spring`; a little past it as
-/// it comes, about a third of a second), from how large, and how long it is drawn on for.
-const LANDING: (f32, f32) = (400.0, 16.0);
+/// How a thing put back in its room springs back to its size (stiffness: see `Spring`; about a third of a second), from
+/// how large, and how long it is drawn on for.
+const LANDING: f32 = 400.0;
 const LANDED_FROM: f32 = 0.94;
 pub(crate) const LANDED_FOR: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// How large a thing put back in its room `since` then is drawn, of its size, as it springs back to it.
 pub(crate) fn landed_size(since: std::time::Instant) -> f32 {
-    let mut spring = crate::ui::motion::Spring::at(LANDED_FROM, LANDING.0, LANDING.1);
+    let mut spring = crate::ui::motion::Spring::of(LANDED_FROM, LANDING);
     spring.target = 1.0;
     spring.step(since.elapsed().as_secs_f32());
     spring.value
@@ -6124,7 +6124,8 @@ fn paint_strip(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, area: 
     if up <= 0.0 {
         return Vec::new();
     }
-    let drop = (1.0 - up) * STRIP_RISES;
+    // (With Windows' animation effects off, faded in where it is.)
+    let drop = if crate::ui::motion::reduced() { 0.0 } else { (1.0 - up) * STRIP_RISES };
     let seen = |color: Color, much: f32| color.alpha(up * much);
     let plate = super::menu::plate_seen(frame, super::menu::Look::of(theme.skin, theme.dark), (x, y + drop, w, h), up);
     // (A sending going on is cancelled from its device, nothing being dragged.)

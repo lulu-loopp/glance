@@ -141,13 +141,14 @@ const LANDS_LIFTED: f32 = 0.005;
 /// the first the last sets off at most (closer together where there are many).
 const STAGGER: f32 = 0.03;
 const STAGGER_ALL: f32 = 0.15;
-/// How it fades as the program under it changes, and what a drop does comes and goes (stiffness, damping: see `Spring`).
-const FADING: (f32, f32) = (400.0, 36.0);
-/// Given over where it is let go: how long it takes, and how large it is by its end; and so let go on a device nearby,
-/// gone into its mark.
-const GIVEN: Duration = Duration::from_millis(180);
+/// How it fades as the program under it changes, and what a drop does comes and goes (stiffness: see `Spring`).
+const FADING: f32 = 400.0;
+/// Given over where it is let go: how long it takes (as a thing leaves, quicker as it goes: `LEAVE`), and how large it
+/// is by its end; and so let go on a device nearby, gone into its mark (moved there as it leaves, over the time a large
+/// thing takes). With Windows' animation effects off, faded where it is, as a thing leaves then.
+const GIVEN: Duration = crate::ui::motion::leaving(crate::ui::motion::LARGE);
 const GIVEN_TO: f32 = 0.6;
-const SENT: Duration = Duration::from_millis(240);
+const SENT: Duration = crate::ui::motion::LARGE;
 const SENT_TO: f32 = 0.18;
 
 thread_local! {
@@ -200,7 +201,7 @@ pub fn begin(gfx: &Rc<Gfx>, lifted: Lifted) {
         crate::ui::view::press_tile(None);
         carry_rooms(&lifted.carried);
         let corner = (lifted.tiles[0].at.x as f32, lifted.tiles[0].at.y as f32);
-        let mut lift = Spring::at(0.0, LIFTING.0, LIFTING.1);
+        let mut lift = Spring::of(0.0, LIFTING);
         lift.target = 1.0;
         let flight = Flight::lifted(lifted.tiles.len());
         // (How far each is from its room is known as it is drawn: till then, none lands.)
@@ -211,9 +212,9 @@ pub fn begin(gfx: &Rc<Gfx>, lifted: Lifted) {
             gfx: gfx.clone(),
             shown,
             lift,
-            lean: Spring::at(0.0, LEANING.0, LEANING.1),
-            seen: Spring::at(1.0, FADING.0, FADING.1),
-            saying: Spring::at(0.0, FADING.0, FADING.1),
+            lean: Spring::of(0.0, LEANING),
+            seen: Spring::of(1.0, FADING),
+            saying: Spring::of(0.0, FADING),
             says: String::new(),
             trail: Vec::new(),
             corner,
@@ -287,7 +288,7 @@ impl Flight {
     /// `tiles` of them lifted out of their rooms.
     fn lifted(tiles: usize) -> Flight {
         let way = || {
-            let mut way = Spring::at(0.0, LIFTING.0, LIFTING.1);
+            let mut way = Spring::of(0.0, LIFTING);
             way.target = 1.0;
             way
         };
@@ -308,7 +309,7 @@ impl Flight {
         for (at, way) in self.ways.iter_mut().enumerate() {
             if !self.turned[at] && since >= stagger(at, tiles) {
                 let speed = way.speed;
-                *way = Spring::at(way.value, GOING_BACK.0, GOING_BACK.1);
+                *way = Spring::of(way.value, GOING_BACK);
                 (way.speed, way.target) = (speed, 0.0);
                 self.turned[at] = true;
             }
@@ -567,7 +568,13 @@ impl Carry {
             land_rooms(&self.lifted.carried.iter().copied().filter(|room| !flown.contains(room)).collect::<Vec<_>>(), now);
             return false;
         }
-        let takes = if self.into.is_some() { SENT } else { GIVEN };
+        let takes = if crate::ui::motion::reduced() {
+            crate::ui::motion::leaving(crate::ui::motion::REDUCED)
+        } else if self.into.is_some() {
+            SENT
+        } else {
+            GIVEN
+        };
         let given = self.given.map(|since| (now.saturating_duration_since(since).as_secs_f32() / takes.as_secs_f32()).min(1.0));
         if given == Some(1.0) {
             return false;
@@ -576,7 +583,7 @@ impl Carry {
         true
     }
 
-    /// Draws it where it is, given over by `given` of the way.
+    /// Draws it where it is, given over by `given` of the way (of its time).
     fn draw(&mut self, given: f32) {
         let (px, look) = (self.lifted.px, self.lifted.look);
         let theme = look_theme(look);
@@ -586,7 +593,8 @@ impl Carry {
         // Held where it was pressed: lifted larger and leaning about there, all of it made smaller together as it is
         // given over (on the screen, DIPs).
         let about = (PAD + (self.lifted.from.x - tiles[0].at.x) as f32 / px, PAD + (self.lifted.from.y - tiles[0].at.y) as f32 / px);
-        let eased = given * given;
+        use crate::ui::motion::LEAVE;
+        let (eased, clear) = if crate::ui::motion::reduced() { (0.0, 1.0 - LEAVE.at(given)) } else { (LEAVE.at(given), 1.0) };
         let given_to = if self.into.is_some() { SENT_TO } else { GIVEN_TO };
         let grown = (1.0 + LIFTED_BY * self.lift.value.max(0.0)) * (1.0 - (1.0 - given_to) * eased);
         let at = match self.into {
@@ -597,7 +605,7 @@ impl Carry {
         let held = Matrix3x2::translation(-about.0, -about.1) * Matrix3x2::scale(grown, grown) * Matrix3x2::rotation(self.lean.value) * Matrix3x2::translation(about.0 + corner.0, about.1 + corner.1);
         let rooms: Vec<Room> = tiles.iter().zip(&plates).map(|(tile, plate)| (*plate, (tile.at.x as f32 / px - PAD, tile.at.y as f32 / px - PAD))).collect();
         let ways = self.flight.ways();
-        let drawn = placements(&rooms, held, &ways, self.seen.value);
+        let drawn = placements(&rooms, held, &ways, self.seen.value * clear);
         self.apart = drawn.iter().map(|drawn| drawn.apart).collect();
         // (Those landed are drawn by their rooms.)
         let shows = |at: usize| drawn[at].seen > 0.0 && !self.flight.landed[at];

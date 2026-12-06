@@ -280,8 +280,8 @@ const HOVERED_FRAME: Duration = Duration::from_millis(33);
 pub const LOOK_AGAIN: Duration = Duration::from_millis(250);
 /// How long a frame of what is behind is awaited before its scene is arranged anew (see `collect`).
 const ASK_AGAIN: Duration = Duration::from_secs(1);
-/// How long the glass takes to frost fully from clear, or to clear (see `draw`).
-const FROST_EASE: Duration = Duration::from_millis(400);
+/// How the glass frosts or clears toward how frosted it should be (see `frost`), as a colour changes.
+const FROST_EASE: (Duration, crate::ui::motion::Easing) = (crate::ui::motion::QUICK, crate::ui::motion::MOVE);
 /// How often, the time up, a frame being read meanwhile is waited for.
 const LOOK_AGAIN_STEP: Duration = Duration::from_millis(16);
 /// With live refraction, how often the desktop behind is taken again as it
@@ -591,14 +591,14 @@ struct Pulled {
     landed: bool,
 }
 
-/// How a note pulled off the panel turns between its card and a note, and how it goes back to the panel (stiffness,
-/// damping: see `Spring`; the first a little past, as it comes, about a quarter of a second).
-const CARD_TO_NOTE: (f32, f32) = (260.0, 26.0);
-pub(crate) const GOING_BACK: (f32, f32) = (220.0, 28.0);
-/// How a note is lifted in hand and put down, and how it leans as it is moved across (degrees, the most; and per
-/// DIP a millisecond across), pulled off the panel or moved on the desktop.
-pub(crate) const LIFTING: (f32, f32) = (500.0, 40.0);
-pub(crate) const LEANING: (f32, f32) = (300.0, 22.0);
+/// How a note pulled off the panel turns between its card and a note, and how it goes back to the panel (stiffness:
+/// see `Spring`; about a quarter of a second).
+const CARD_TO_NOTE: f32 = 260.0;
+pub(crate) const GOING_BACK: f32 = 220.0;
+/// How a note is lifted in hand and put down, and how it leans as it is moved across (stiffness: see `Spring`; and how
+/// far it leans, degrees, the most, and per DIP a millisecond across), pulled off the panel or moved on the desktop.
+pub(crate) const LIFTING: f32 = 500.0;
+pub(crate) const LEANING: f32 = 300.0;
 pub(crate) const LEAN_PULLED: (f32, f32) = (4.0, 6.0);
 const LEAN_MOVED: (f32, f32) = (2.0, 3.0);
 /// How much larger a note lifted in hand is drawn.
@@ -860,8 +860,8 @@ struct Widget {
     shown_once: bool,
     /// How frosted it was, measured where it was (see `draw`).
     frost_at: Option<(RECT, f32)>,
-    /// How frosted it is drawn, easing toward how frosted it should be (the second), and when it was last drawn so.
-    frost_shown: Option<(f32, f32, Instant)>,
+    /// How frosted it is drawn, easing toward how frosted it should be (from where it is, as that changes on the way).
+    frost_shown: Option<crate::ui::motion::Transition>,
     /// Light or dark is to be measured again where it comes to rest (see
     /// `retone`).
     tone_due: bool,
@@ -1257,7 +1257,8 @@ impl Merged {
         let choice = opening.choice.unwrap();
         readings.choice = choice;
         let shown = Shown { form: choice.form, zoom: opening.zoom, size: opening.size, layout: opening.layout.clone(), small: opening.small(), detail: opening.detail() };
-        if let Some(last) = readings.last.take().filter(|last| last.form != shown.form || last.layout.heights.len() != shown.layout.heights.len()) {
+        // (Not with Windows' animation effects off: shown as they are laid out at once.)
+        if let Some(last) = readings.last.take().filter(|last| (last.form != shown.form || last.layout.heights.len() != shown.layout.heights.len()) && !crate::ui::motion::reduced()) {
             let before = if readings.morph.is_some() { Before::Drawn(std::mem::take(&mut readings.drawn)) } else { Before::Shown(last) };
             readings.morph = Some((now, before));
         }
@@ -1371,6 +1372,23 @@ impl Merged {
     }
 
     /// Whether it is to be drawn again soon: what plays in it, its readings turning, its parts moving.
+    /// Where each part is drawn `now` (DIPs, as `rects`): on its way to its place while they move (one coming in where
+    /// it is, at its place), else at it. A merge or a tear meanwhile moves them on from there.
+    fn drawn_rects(&self, now: Instant) -> Vec<Option<(f32, f32, f32, f32)>> {
+        let t = self.moving.as_ref().map(|(since, _)| crate::ui::motion::MOVE.at((now.duration_since(*since).as_secs_f32() / MORPH.as_secs_f32()).min(1.0)));
+        self.rects
+            .iter()
+            .enumerate()
+            .map(|(index, &(rx, ry, rw, rh))| {
+                let from = self.moving.as_ref().and_then(|(_, from)| from.get(index).copied().flatten());
+                Some(match (t, from) {
+                    (Some(t), Some((fx, fy, fw, fh))) => (fx + (rx - fx) * t, fy + (ry - fy) * t, fw + (rw - fw) * t, fh + (rh - fh) * t),
+                    _ => (rx, ry, rw, rh),
+                })
+            })
+            .collect()
+    }
+
     fn busy(&self) -> bool {
         self.moving.is_some() || self.parts.iter().any(|part| matches!(part, Content::Music(shown) if shown.busy) || matches!(part, Content::Readings(readings) if readings.morph.is_some()))
     }
@@ -1579,7 +1597,7 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
     // A thing carried off its station put down and taken off it: turning from how they were drawn as it was carried
     // (its room outlined) into how they are drawn now.
     if let Some(from) = readings.away.follow(|| render::record(frame, scene, picture.lanes, &shown.layout, picture.small, 1.0, picture.at)) {
-        if readings.morph.is_none() {
+        if readings.morph.is_none() && !crate::ui::motion::reduced() {
             readings.morph = Some((now, Before::Drawn(from)));
         }
     }
@@ -1598,7 +1616,7 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
     // form, while it is sized by hand too (laid out otherwise, its parts leapt as the hand sized it), from where they
     // are now if they were still turning (a turn begun this frame begun from how they were drawn already).
     let arranged = view::arranged(frame, scene, picture.lanes, &shown.layout);
-    if let Some((_, old)) = readings.arranged.replace((arranged.clone(), shown.clone())).filter(|(was, _)| *was != arranged) {
+    if let Some((_, old)) = readings.arranged.replace((arranged.clone(), shown.clone())).filter(|(was, _)| *was != arranged && !crate::ui::motion::reduced()) {
         match &readings.morph {
             None => readings.morph = Some((now, Before::Shown(old))),
             Some((since, _)) if *since != now => readings.morph = Some((now, Before::Drawn(std::mem::take(&mut readings.drawn)))),
@@ -1664,7 +1682,7 @@ impl Readings {
             self.drawn.clear();
             self.morph_layer.release();
         }
-        if let Some(last) = self.last.take().filter(|last| turns_into(last, &shown, self.lanes != crate::settings::Part::Monitor, by_hand, theme)) {
+        if let Some(last) = self.last.take().filter(|last| turns_into(last, &shown, self.lanes != crate::settings::Part::Monitor, by_hand, theme) && !crate::ui::motion::reduced()) {
             note(format!("widget: {} -> {}", last.form.key(), shown.form.key()));
             let before = if self.morph.is_some() { Before::Drawn(std::mem::take(&mut self.drawn)) } else { Before::Shown(last) };
             self.morph = Some((now, before));
@@ -2242,7 +2260,7 @@ impl Widgets {
         // Lifted off its card, as large and where it was (see `Pulled`).
         widget.surface_size = ((card.right - card.left) as f32 / contact.scale, (card.bottom - card.top) as f32 / contact.scale);
         let held = ((from.x - card.left) as f32 / (card.right - card.left).max(1) as f32, (from.y - card.top) as f32 / contact.scale);
-        widget.pulled = Some(Pulled { number: crate::notes::number_of(&name), over, card, card_px: px, grab: held, morph: Spring::at(0.0, CARD_TO_NOTE.0, CARD_TO_NOTE.1), back: None, landed: false });
+        widget.pulled = Some(Pulled { number: crate::notes::number_of(&name), over, card, card_px: px, grab: held, morph: Spring::of(0.0, CARD_TO_NOTE), back: None, landed: false });
         widget.about = (grab.x as f32 / contact.scale, grab.y as f32 / contact.scale);
         widget.window.yield_to(self.settings);
         widget.window.lift(true);
@@ -3483,10 +3501,11 @@ impl Widgets {
             Content::Merged(merged) => merged,
             host => Box::new(Merged::new(vec![host], drop.beside, size)),
         };
-        let mut from: Vec<Option<(f32, f32, f32, f32)>> = if merged.rects.is_empty() { vec![Some((0.0, 0.0, size.0, size.1))] } else { merged.rects.iter().copied().map(Some).collect() };
+        let now = Instant::now();
+        let mut from: Vec<Option<(f32, f32, f32, f32)>> = if merged.rects.is_empty() { vec![Some((0.0, 0.0, size.0, size.1))] } else { merged.drawn_rects(now) };
         merged.parts.push(content);
         from.push(Some(came_from));
-        merged.moving = Some((Instant::now(), from));
+        merged.moving = (!crate::ui::motion::reduced()).then_some((now, from));
         target.content = Content::Merged(merged);
         target.settle = Some((Instant::now(), target.surface_size));
         note(format!("widget: merged into another, {}", if drop.beside { "beside it" } else { "below it" }));
@@ -3694,9 +3713,12 @@ impl Widget {
             return None;
         }
         let (_, _, pw, ph) = merged.rects.get(part).copied().unwrap_or((0.0, 0.0, music::LEAST.0, music::LEAST.1));
+        let now = Instant::now();
+        let mut drawn = merged.drawn_rects(now);
+        drawn.remove(part);
         let mut content = merged.parts.remove(part);
         let removed = merged.rects.remove(part);
-        merged.moving = Some((Instant::now(), merged.rects.iter().copied().map(Some).collect()));
+        merged.moving = (!crate::ui::motion::reduced()).then_some((now, drawn));
         if let Content::Music(shown) = &mut content {
             shown.size = (pw.max(music::LEAST.0), ph.max(music::LEAST.1));
         }
@@ -3998,8 +4020,8 @@ impl Widget {
             room: None,
             settle: None,
             pulled: None,
-            lift: Spring::at(0.0, LIFTING.0, LIFTING.1),
-            lean: Spring::at(0.0, LEANING.0, LEANING.1),
+            lift: Spring::of(0.0, LIFTING),
+            lean: Spring::of(0.0, LEANING),
             about: (0.0, 0.0),
             keeps_to: (false, false),
             drag: None,
@@ -5000,7 +5022,12 @@ impl Widget {
                         shown.size = music::rests_at(shown.size, &Shows::from(&crate::app().settings.lock().unwrap().view));
                         self.shown = shown.size;
                     }
-                    self.settle = Some((now, self.surface_size));
+                    // (With Windows' animation effects off, at what it shows at once.)
+                    if crate::ui::motion::reduced() {
+                        self.unsaved = true;
+                    } else {
+                        self.settle = Some((now, self.surface_size));
+                    }
                     let r = self.rect();
                     self.anchor = Some(POINT { x: r.right, y: r.bottom });
                 }
@@ -5017,7 +5044,7 @@ impl Widget {
                     if pulled.wants(cursor_position()) == 0.0 {
                         note("widget: a note pulled off the panel let go over it, going back");
                         let to = |at: i32, card: i32| {
-                            let mut spring = Spring::at(at as f32, GOING_BACK.0, GOING_BACK.1);
+                            let mut spring = Spring::of(at as f32, GOING_BACK);
                             spring.target = card as f32;
                             spring
                         };
@@ -6071,7 +6098,7 @@ impl Widget {
             });
         }
         // (The lyrics gliding to the next line are drawn every frame too, and the glass easing to how frosted it is.)
-        let easing = self.frost_shown.is_some_and(|(shown, target, _)| shown != target);
+        let easing = self.frost_shown.as_ref().is_some_and(|shown| !shown.done(now));
         // (And its readings turning from as they were as a thing was carried off its station, begun as they are drawn:
         // see `render::Away`.)
         // (And what plays, as this frame of it found it: moving from rest in it (sound come after silence, a word begun,
@@ -6460,20 +6487,16 @@ impl Widget {
                 // taken again where it is to be weighed now (the skin glass), else what is taken next weighed or not.
                 None => {
                     unweighed = true;
-                    self.frost_shown.map_or(1.0, |(_, target, _)| target)
+                    self.frost_shown.as_ref().map_or(1.0, crate::ui::motion::Transition::target)
                 }
             },
         };
         self.retake |= unweighed && self.pending.is_none() && self.weighs();
-        let frost = match self.frost_shown {
-            Some((shown, _, at)) => {
-                let step = now.saturating_duration_since(at).as_secs_f32() / FROST_EASE.as_secs_f32();
-                if target > shown { (shown + step).min(target) } else { (shown - step).max(target) }
-            }
-            None => target,
-        };
-        self.frost_shown = Some((frost, target, now));
-        frost
+        let shown = self.frost_shown.get_or_insert_with(|| crate::ui::motion::Transition::settled(target));
+        if shown.target() != target {
+            shown.retarget(target, FROST_EASE.0, FROST_EASE.1, now);
+        }
+        shown.value(now)
     }
 
     /// Its menu, up (see `menu_look`).
@@ -6767,7 +6790,7 @@ impl Widget {
 
     /// How a menu opened on it looks: in its skin, light or dark, as frosted as it was last drawn and as large.
     fn menu_look(&self) -> crate::ui::menu::Look {
-        let frost = self.frost_shown.map_or(1.0, |(shown, _, _)| shown);
+        let frost = self.frost_shown.as_ref().map_or(1.0, |shown| shown.value(Instant::now()));
         crate::ui::menu::Look::of(self.drawn_look.0, self.drawn_look.1).frosted(frost, self.behind.is_some()).zoomed(self.zoom)
     }
 
@@ -6984,7 +7007,7 @@ mod tests {
     #[test]
     fn a_note_pulled_off_the_panel_is_a_note_only_off_it_held_by_its_head() {
         let card = RECT { left: 120, top: 400, right: 290, bottom: 504 };
-        let mut pulled = Pulled { number: 1, over: RECT { left: 100, top: 100, right: 500, bottom: 900 }, card, card_px: 1.5, grab: (0.25, 80.0), morph: Spring::at(0.0, CARD_TO_NOTE.0, CARD_TO_NOTE.1), back: None, landed: false };
+        let mut pulled = Pulled { number: 1, over: RECT { left: 100, top: 100, right: 500, bottom: 900 }, card, card_px: 1.5, grab: (0.25, 80.0), morph: Spring::of(0.0, CARD_TO_NOTE), back: None, landed: false };
         let at = |x| Some(POINT { x, y: 450 });
         assert_eq!(pulled.wants(at(300)), 0.0);
         assert_eq!(pulled.wants(at(499)), 0.0);
@@ -7302,9 +7325,9 @@ mod tests {
     #[test]
     fn a_note_gone_back_lands_before_it_goes() {
         let card = RECT { left: 120, top: 400, right: 290, bottom: 504 };
-        let mut pulled = Pulled { number: 1, over: RECT { left: 100, top: 100, right: 500, bottom: 900 }, card, card_px: 1.5, grab: (0.25, 80.0), morph: Spring::at(0.0, CARD_TO_NOTE.0, CARD_TO_NOTE.1), back: None, landed: false };
+        let mut pulled = Pulled { number: 1, over: RECT { left: 100, top: 100, right: 500, bottom: 900 }, card, card_px: 1.5, grab: (0.25, 80.0), morph: Spring::of(0.0, CARD_TO_NOTE), back: None, landed: false };
         assert!(pulled.carried(true) && !pulled.carried(false));
-        pulled.back = Some((Spring::at(0.0, GOING_BACK.0, GOING_BACK.1), Spring::at(0.0, GOING_BACK.0, GOING_BACK.1)));
+        pulled.back = Some((Spring::of(0.0, GOING_BACK), Spring::of(0.0, GOING_BACK)));
         assert!(pulled.carried(false));
         assert!(!pulled.land());
         assert!(!pulled.carried(false));
@@ -7324,7 +7347,7 @@ mod tests {
         // (The panel over everywhere the pointer may be: let go, it is over the panel.)
         let everywhere = RECT { left: -100_000, top: -100_000, right: 100_000, bottom: 100_000 };
         let card = RECT { left: 120, top: 400, right: 290, bottom: 504 };
-        widget.pulled = Some(Pulled { number: 1, over: everywhere, card, card_px: 1.5, grab: (0.25, 80.0), morph: Spring::at(0.0, CARD_TO_NOTE.0, CARD_TO_NOTE.1), back: None, landed: false });
+        widget.pulled = Some(Pulled { number: 1, over: everywhere, card, card_px: 1.5, grab: (0.25, 80.0), morph: Spring::of(0.0, CARD_TO_NOTE), back: None, landed: false });
         widget.drag = Some(Drag::Move { grab: POINT::default(), trail: Vec::new(), torn: false, moved: true });
         widget.window.lift(true);
         let panel = Window::new().unwrap();

@@ -219,8 +219,12 @@ pub fn asked_from_moved(from: RECT, to: Option<RECT>) {
 
 /// The place the settings last poured into as they closed, and when they were in (see `bounce`).
 static LANDED: std::sync::Mutex<Option<(RECT, Instant)>> = std::sync::Mutex::new(None);
-/// How long the button the settings poured into bounces as they land in it.
-pub const BOUNCE: Duration = Duration::from_millis(450);
+/// How the button the settings poured into answers as they land in it: pressed by them (grown by `LANDED_GROWS`) as a
+/// hover comes on, and let go as a button is (`POP`), past its size by a fiftieth of that at most.
+const PRESSED: Duration = crate::ui::motion::QUICK;
+const LET_GO: Duration = crate::ui::motion::STANDARD;
+const BOUNCE: Duration = Duration::from_nanos((PRESSED.as_nanos() + LET_GO.as_nanos()) as u64);
+const LANDED_GROWS: f32 = 0.15;
 
 /// How long till charts creeping at `speed` (physical pixels a second) have crept a quarter of a pixel, when what they
 /// are on is drawn again at rest: with no chart, a quarter of a second.
@@ -229,17 +233,23 @@ pub fn creeping(speed: Option<f32>) -> Duration {
 }
 
 /// The button at `button` (physical px) as the settings pour into it: how large it is drawn now (1: as it is), while it
-/// bounces (see `BOUNCE`), they having landed in it. Up at once, a little under, settling: a spring let go.
+/// answers (see `PRESSED`), they having landed in it. Not with Windows' animation effects off: a button growing is a
+/// move.
 pub fn bounce(button: Option<RECT>) -> Option<f32> {
     let (place, at) = (*LANDED.lock().unwrap())?;
-    let t = at.elapsed().as_secs_f32() / BOUNCE.as_secs_f32();
-    (Some(place) == button && t < 1.0).then(|| grown(t))
+    let since = at.elapsed();
+    (Some(place) == button && since < BOUNCE && !crate::ui::motion::reduced()).then(|| grown(since))
 }
 
-/// How large a button bouncing is drawn `t` of the way through (0 to 1): from 1, quickly up to about a fifth larger,
-/// a little under, and back to 1.
-fn grown(t: f32) -> f32 {
-    1.0 + 0.3 * (-6.0 * t).exp() * (2.5 * std::f32::consts::PI * t).sin()
+/// How large a button the settings landed in is drawn `since` they did: up to `LANDED_GROWS` larger as it is pressed,
+/// and back as it is let go.
+fn grown(since: Duration) -> f32 {
+    use crate::ui::motion::{ENTER, POP};
+    if since < PRESSED {
+        1.0 + LANDED_GROWS * ENTER.at(since.as_secs_f32() / PRESSED.as_secs_f32())
+    } else {
+        1.0 + LANDED_GROWS * (1.0 - POP.at((since - PRESSED).as_secs_f32() / LET_GO.as_secs_f32()))
+    }
 }
 
 #[cfg(test)]
@@ -294,16 +304,18 @@ mod placed_tests {
 
 #[cfg(test)]
 mod bounce_tests {
-    /// A button the settings land in grows at once (over a tenth larger within the first fifth), dips a little under
-    /// its size, and settles back to it by the end, never twice as large nor half as small.
+    use std::time::Duration;
+
+    /// A button the settings land in grows as it is pressed (by `LANDED_GROWS` as the press ends), is let go, dips
+    /// under its size by no more than a fiftieth of what it grew, and is at its size by the end.
     #[test]
-    fn a_button_landed_in_bounces_and_settles() {
-        let at = |t: f32| super::grown(t);
-        assert!((at(0.0) - 1.0).abs() < 1e-6);
-        assert!((0..=20).map(|step| at(step as f32 / 100.0)).fold(0.0f32, f32::max) > 1.1);
-        assert!((40..=80).map(|step| at(step as f32 / 100.0)).fold(2.0f32, f32::min) < 1.0);
-        assert!((at(1.0) - 1.0).abs() < 0.01);
-        assert!((0..=100).map(|step| at(step as f32 / 100.0)).all(|grown| grown > 0.5 && grown < 2.0));
+    fn a_button_landed_in_is_pressed_and_let_go() {
+        let at = |ms: u64| super::grown(Duration::from_millis(ms));
+        assert!((at(0) - 1.0).abs() < 1e-6);
+        assert!((at(super::PRESSED.as_millis() as u64) - 1.0 - super::LANDED_GROWS).abs() < 1e-3);
+        let least = (0..=super::BOUNCE.as_millis() as u64).map(at).fold(2.0f32, f32::min);
+        assert!(least < 1.0 && least >= 1.0 - super::LANDED_GROWS * 0.02 - 1e-4, "{least}");
+        assert!((at(super::BOUNCE.as_millis() as u64) - 1.0).abs() < 1e-3);
     }
 }
 
