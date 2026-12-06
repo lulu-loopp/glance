@@ -265,6 +265,15 @@ fn keep(roots: impl Fn() -> Vec<(Tool, PathBuf)>, wanted: impl Fn() -> bool, tol
                 return;
             }
         }
+        // What was read before, as it was kept, shown at once (Glance started again, an update installed): shown
+        // being read till the records were read on from where they were left, it showed nothing for seconds each time,
+        // waiting for the machine to settle or for the panel to ask for it. Read on as below, told again.
+        if NOW.lock().unwrap().is_none() {
+            let kept = ledger.get_or_insert_with(|| Ledger::load(&dir));
+            if kept.holds_any() {
+                tell(kept, crate::station::now_ms(), &told);
+            }
+        }
         crate::settle::wait(crate::settle::Work::AiUsage);
         // (Nothing of it shown yet: what the user is waiting for, read as their programs read, and in the background
         // again once it is told. The first time, it is a month of records.)
