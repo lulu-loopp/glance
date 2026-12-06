@@ -116,11 +116,26 @@ pub(super) struct Pane {
     pub adder: Option<Adder>,
     ring: Option<(String, Instant)>,
     tip: Option<(Target, Instant)>,
+    /// The box an address is written in as it was last drawn, where, and how tall: shown as it was as it closes.
+    adder_picture: Option<(gfx::Kept, f32, f32)>,
+    /// The devices listed, as they come and go (see `motion::Roster`), by their fingerprints, each as it was last drawn
+    /// and where (shown so as it goes), and whether one was coming or going as they were last drawn.
+    pub listed: crate::ui::motion::Roster<String>,
+    pictures: HashMap<String, (gfx::Kept, f32)>,
+    pub moving: bool,
 }
 
 impl Default for Pane {
     fn default() -> Self {
-        Pane { chosen: Vec::new(), over: false, jobs: Vec::new(), said: None, choosing: None, draft: String::new(), seen: None, next: 1, sizes: std::sync::mpsc::channel(), area: None, scroll: 0.0, most: 0.0, adder: None, ring: None, tip: None }
+        Pane { chosen: Vec::new(), over: false, jobs: Vec::new(), said: None, choosing: None, draft: String::new(), seen: None, next: 1, sizes: std::sync::mpsc::channel(), area: None, scroll: 0.0, most: 0.0, adder: None, ring: None, tip: None, adder_picture: None, listed: crate::ui::motion::Roster::new(), pictures: HashMap::new(), moving: false }
+    }
+}
+
+impl Pane {
+    /// What it kept as it was drawn (see `adder_picture`, `pictures`) let go of, with the device it was drawn on.
+    pub fn let_go_of_pictures(&mut self) {
+        self.adder_picture = None;
+        self.pictures.clear();
     }
 }
 
@@ -363,8 +378,7 @@ impl Ui {
         adder.said = match outcome {
             crate::nearby::Adding::Added { fingerprint, known: false } => {
                 self.send.adder = None;
-                self.send.ring = Some((fingerprint.clone(), now));
-                self.animate(format!("send-card:{}", fingerprint.to_ascii_lowercase()), 0.0, SLIDE, now, true);
+                self.send.ring = Some((fingerprint, now));
                 return true;
             }
             crate::nearby::Adding::Added { fingerprint, known: true } => {
@@ -649,12 +663,22 @@ impl Ui {
             self.targets.push((rect, target));
         }
         y += GROUP + 8.0;
-        // The box an address is written in, opening under the group's name.
+        // The box an address is written in, opening under the group's name. Closed, closing as it was last drawn (what
+        // it showed is no longer there to be drawn).
         let open = self.animate("send-adder".into(), if self.send.adder.is_some() { 1.0 } else { 0.0 }, folding(self.send.adder.is_some()), now, false);
-        if open > 0.0 && self.send.adder.is_some() {
+        if open <= 0.0 {
+            self.send.adder_picture = None;
+        } else if self.send.adder.is_some() {
             let tall = self.adder_height(frame, width);
             frame.clip(left, y, width, tall * open);
+            let recording = frame.record();
             self.paint_adder(frame, palette, left, y, width, now);
+            self.send.adder_picture = recording.and_then(gfx::Recording::end).map(|kept| (kept, y, tall));
+            frame.unclip();
+            y += (tall + ROW_GAP) * open;
+        } else if let Some((kept, at, tall)) = &self.send.adder_picture {
+            frame.clip(left, y, width, tall * open);
+            frame.again(kept, Matrix3x2::translation(0.0, y - at), 1.0);
             frame.unclip();
             y += (tall + ROW_GAP) * open;
         }
@@ -664,20 +688,34 @@ impl Ui {
             text_centred(frame, pick(lang, "正在查找附近的设备", "Looking for nearby devices"), hint, palette.text2, left + 4.0, y + 10.0, width - 8.0, Align::Start);
             y += 20.0;
         }
-        for device in &devices {
-            // (A card added just now opening, the rest moving down as it does.)
-            let key = format!("send-card:{}", device.fingerprint.to_ascii_lowercase());
-            let opened = if self.motion.contains_key(&key) { self.animate(key.clone(), 1.0, folding(true), now, false) } else { 1.0 };
-            if opened < 1.0 {
-                frame.clip(left - 4.0, y - 4.0, width + 8.0, (ROW + 4.0) * opened);
-                self.paint_send_device(frame, palette, device, &shown, left, y, width);
-                frame.unclip();
-                y += (ROW + ROW_GAP) * opened;
-            } else {
-                self.motion.remove(&key);
-                y = self.paint_send_device(frame, palette, device, &shown, left, y, width) + ROW_GAP;
+        // Each device as the list has it: one found or added since making its room, then fading in, the rest moving
+        // down as it does. One gone fading out as it was last drawn, then giving its room back (see `motion::Roster`).
+        let key = |device: &SendDevice| device.fingerprint.to_ascii_lowercase();
+        self.send.moving = self.send.listed.list(now, devices.iter().map(|device| (key(device), false)));
+        let rows: Vec<(String, bool)> = self.send.listed.rows().map(|(key, there)| (key.clone(), there)).collect();
+        for (listed, there) in rows {
+            let (room, seen) = (self.send.listed.room(&listed), self.send.listed.shows(&listed));
+            match devices.iter().find(|device| key(device) == listed).filter(|_| there) {
+                Some(device) => {
+                    let recording = frame.record().map(|mut recording| {
+                        recording.seen_through(seen);
+                        recording
+                    });
+                    self.paint_send_device(frame, palette, device, &shown, left, y, width);
+                    if let Some(kept) = recording.and_then(gfx::Recording::end) {
+                        self.send.pictures.insert(listed, (kept, y));
+                    }
+                }
+                None => {
+                    if let Some((kept, at)) = self.send.pictures.get(&listed) {
+                        frame.again(kept, Matrix3x2::translation(0.0, y - at), seen);
+                    }
+                }
             }
+            y += (ROW + ROW_GAP) * room;
         }
+        let listed: HashSet<String> = self.send.listed.rows().map(|(key, _)| key.clone()).collect();
+        self.send.pictures.retain(|key, _| listed.contains(key));
         // What the icon the pointer rests on does, over it, once it has rested a while.
         match tip {
             Some((rect, said, target)) => {
@@ -980,7 +1018,6 @@ impl Ui {
             Target::SendAddress if self.send.adder.is_some() => self.close_adder(),
             Target::SendAddress => {
                 self.send.adder = Some(Adder::default());
-                self.animate("send-adder".into(), 0.0, SLIDE, Instant::now(), true);
                 self.write_address();
             }
             Target::SendAddressField => self.write_address(),

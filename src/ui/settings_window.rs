@@ -152,16 +152,15 @@ const MUSIC_PREVIEW_PACE: f32 = 7.5;
 /// How far a wheel notch scrolls the choices, and how quickly they follow.
 const WHEEL: f32 = 100.0;
 const SCROLL_EASE: f32 = 0.06;
-/// How a page comes in as it is turned to, as Windows' Settings bring theirs: from a little below, fading in (a page
-/// of the pages' list), from the right (a page opened from a row of another, as the calendar's from the workbench's),
-/// or from the left (back to the page it was opened from); as a page turns, coming in as what comes on the screen.
-const PAGE_TURN: Duration = super::motion::LARGE;
-const PAGE_RISE: f32 = 28.0;
-const PAGE_SLIDE: f32 = 40.0;
-const PAGE_EASE: Easing = super::motion::ENTER;
-const PAGE_TURN_KEY: &str = "page:turn";
-/// The motion of the mark on the page shown in the pages' list: where its middle is, sliding to the page turned to.
-const NAV_MARK_KEY: &str = "nav:mark";
+/// How a page comes in as it is turned to, as Windows' Settings bring theirs (see `Turn`): from a little below, fading
+/// in (a page of the pages' list), from the right (a page opened from a row of another, as the calendar's from the
+/// workbench's), or from the left (back to the page it was opened from), the page left going first, as content chosen
+/// in place of other content of its kind (see `motion::Swap`).
+/// The mark on the page shown in the pages' list: how tall it is, and the motions of its ends, going to the page turned
+/// to (see `Ui::paint_nav`).
+const NAV_MARK: f32 = 16.0;
+const NAV_MARK_TOP: &str = "nav:mark:top";
+const NAV_MARK_BOTTOM: &str = "nav:mark:bottom";
 /// How the controls move (see `motion`): a thumb sliding to the chosen option, a switch's knob, rows making way for a
 /// dragged one, and the dragged row settling, as a mark chosen or a list reordered; a glow coming and going, as a
 /// colour changes.
@@ -1190,7 +1189,7 @@ fn opened_from(page: Page) -> Option<Page> {
     }
 }
 
-/// How a page came in (see `PAGE_TURN`).
+/// How a page comes in (see `PageSwap`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Turn {
     Rise,
@@ -1210,15 +1209,57 @@ impl Turn {
         }
     }
 
-    /// Where the page is drawn, and how much of it shows, `done` of the way in (0 to 1, eased).
-    fn shown(self, done: f32) -> ((f32, f32), f32) {
-        let left = 1.0 - done;
-        let offset = match self {
-            Turn::Rise => (0.0, PAGE_RISE * left),
-            Turn::FromRight => (PAGE_SLIDE * left, 0.0),
-            Turn::FromLeft => (-PAGE_SLIDE * left, 0.0),
-        };
-        (offset, done)
+    /// Where the page is drawn as it comes in, still `shift` of `motion::SWAP_SHIFT` from its place (see
+    /// `motion::Swapping::In`).
+    fn shown(self, shift: f32) -> (f32, f32) {
+        let off = crate::ui::motion::SWAP_SHIFT * shift;
+        match self {
+            Turn::Rise => (0.0, off),
+            Turn::FromRight => (off, 0.0),
+            Turn::FromLeft => (-off, 0.0),
+        }
+    }
+}
+
+/// A page turned to in place of another, as content of its kind is (see `motion::Swap`): the page left going first,
+/// as it was left (`left`: drawn once as it was, then kept as it was drawn, `kept`), then the page turned to coming in.
+struct PageSwap {
+    swap: crate::ui::motion::Swap<Page>,
+    left: Left,
+    kept: Option<gfx::Kept>,
+}
+
+/// A page as it was left: which, which tab of it, how far it was scrolled, and which of `MORE` were listed with the
+/// rest and whether their fold was open.
+#[derive(Clone)]
+struct Left {
+    page: Page,
+    tab: Tab,
+    scroll: f32,
+    raised: HashSet<String>,
+    more_open: bool,
+}
+
+/// A row as it was last laid out whole (see `Ui::row_sizes`): the room above it and its own, and the card it was in.
+struct RowSize {
+    before: f32,
+    height: f32,
+    card: Option<String>,
+}
+
+/// What a button says (see `Ui::labels`): its words now, and the words they took the place of, giving way to them
+/// (see `motion::Swap`), while they do.
+struct Label {
+    words: String,
+    before: Option<(String, crate::ui::motion::Swap<u8>)>,
+}
+
+/// What `row` is known by as it comes and goes (see `Ui::listed`): what it is, and of what (a row going, what it was
+/// known by).
+fn row_key(row: &Row) -> String {
+    match row {
+        Row::Gone(key) => key.clone(),
+        row => format!("{row:?}"),
     }
 }
 
@@ -2007,6 +2048,7 @@ enum NetEaseWork {
 /// Modules for developers: listed under "More" while off, out of the way.
 const MORE: [&str; 2] = ["wsl", "docker"];
 
+#[derive(Clone, Debug)]
 enum Row {
     /// The page's name.
     Title,
@@ -2094,6 +2136,9 @@ enum Row {
     /// for each, by its path.
     AddFolder,
     Folder(String),
+    /// A row taken off its list, going (by what it was known by: see `Ui::row_key`): drawn as it was last drawn,
+    /// fading, then giving its room back (see `motion::Roster`).
+    Gone(String),
 }
 
 impl Row {
@@ -2124,9 +2169,12 @@ const FOLDER_PICTURE: f32 = 28.0;
 
 /// How tall a group's name is, above its rows.
 const GROUP: f32 = 28.0;
-/// The pairing dialog: how wide it is, and the room round what is in it.
+/// The pairing dialog: how wide it is, and the room round what is in it, how much larger it is as it comes from where
+/// it is and goes (as the guide's dialog), and its motion.
 const PAIR_DIALOG: f32 = 440.0;
 const PAIR_PAD: f32 = 24.0;
+const PAIR_LARGER: f32 = 0.05;
+const PAIR_SHOWN: &str = "pairing:shown";
 /// The room the site's notice's icon takes left of its words: the icon, and as far again as a row's controls are
 /// apart.
 const NOTICE_ICON_ROOM: f32 = 28.0;
@@ -2145,6 +2193,23 @@ const STEPS: f32 = 420.0;
 const CODE_LEAST: f32 = 150.0;
 /// How tall the iPhone's step's name is with the choice of where the pairing code opens the page beside it.
 const PAIR_BY_TALL: f32 = 36.0;
+
+/// A row of the list being drawn, recorded (see `Ui::row_pictures`): kept with where it was drawn, into `into`, as its
+/// drawing ends (whichever way it does).
+struct KeptRow<'f, 'a, 'k> {
+    recording: Option<gfx::Recording<'f, 'a>>,
+    key: String,
+    at: f32,
+    into: &'k RefCell<Vec<(String, gfx::Kept, f32)>>,
+}
+
+impl Drop for KeptRow<'_, '_, '_> {
+    fn drop(&mut self) {
+        if let Some(kept) = self.recording.take().and_then(gfx::Recording::end) {
+            self.into.borrow_mut().push((std::mem::take(&mut self.key), kept, self.at));
+        }
+    }
+}
 
 /// A module row being dragged: by how far below the row's top it was
 /// taken, and where the pointer is (document DIPs).
@@ -2603,8 +2668,31 @@ struct Ui {
     hovered_now: Option<Target>,
     /// When the pointer last came onto the AI page's row in the pages' list (Qiuqiu greets it, see `waving`).
     waved: Option<Instant>,
-    /// How the page shown came in (see `PAGE_TURN`), its progress in `motion`.
+    /// How the page shown comes in (see `Turn`), and the page left giving way to it, while it does.
     turned: Turn,
+    page_swap: Option<PageSwap>,
+    /// Whether a row of the page was coming or going as it was last drawn.
+    rows_moving: bool,
+    /// The page's rows as they come and go (see `motion::Roster`), by what each is known by (see `row_key`): how much
+    /// room each took and above it as last laid out, all of it (to lay one out that is going), and each as it was last
+    /// drawn, where it was drawn (to show one going as it was).
+    listed: crate::ui::motion::Roster<String>,
+    row_sizes: HashMap<String, RowSize>,
+    row_pictures: HashMap<String, (gfx::Kept, f32)>,
+    /// What each button says, as it was last drawn, and the words it said before giving way to what it says now (see
+    /// `motion::Swap`), while they do.
+    labels: Vec<(Target, Label)>,
+    /// The pairing dialog as it was last drawn, to be shown going once it is closed.
+    pairing_picture: Option<gfx::Kept>,
+    /// What the layout's editor slides out from an edge of the screen it shows large (which screen, which edge, what),
+    /// sliding out or back in (see `layout_page::slid_out`).
+    stage_slid: Option<(String, Edge, crate::settings::Part)>,
+    /// The components on the edges of the layout's editor's screens, by edge (see `layout_page::pill_key`), each coming
+    /// or going (see `layout_page::pills_of`), and the edges drawn in the frame before and in the frame being drawn
+    /// (a component on an edge just come into view shows at once).
+    pills: HashMap<String, Vec<(crate::settings::Part, Transition)>>,
+    pills_seen: HashSet<String>,
+    pills_drawn: HashSet<String>,
     /// Where what is drawn follows the pointer itself, not what it is over (what plays, in its preview), as the last
     /// frame was drawn: a move there, or out of there, is drawn.
     follows_pointer: Vec<Rect>,
@@ -2689,6 +2777,13 @@ impl Lives for Ui {
         }
         self.layers.release();
         self.guide_layers.release();
+        // (What was kept as it was drawn was the device's: what goes is shown going no more, the page left drawn again.)
+        self.row_pictures.clear();
+        self.send.let_go_of_pictures();
+        self.pairing_picture = None;
+        if let Some(swap) = self.page_swap.as_mut() {
+            swap.kept = None;
+        }
         self.stage.bitmap = None;
         for stage in &mut self.kept_stages {
             stage.bitmap = None;
@@ -2926,6 +3021,17 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             hovered_now: None,
             waved: None,
             turned: Turn::Rise,
+            page_swap: None,
+            rows_moving: false,
+            listed: crate::ui::motion::Roster::new(),
+            row_sizes: HashMap::new(),
+            row_pictures: HashMap::new(),
+            labels: Vec::new(),
+            pairing_picture: None,
+            stage_slid: None,
+            pills: HashMap::new(),
+            pills_seen: HashSet::new(),
+            pills_drawn: HashSet::new(),
             follows_pointer: Vec::new(),
             screens: crate::screens::all(),
             shown_edge: None,
@@ -3490,13 +3596,21 @@ impl Ui {
     /// Asked to close: poured into the place it was asked from where that is still seen, else into Glance's icon in the
     /// tray (see `genie::back_into`), hidden meanwhile, and closed once it has.
     /// Whether it is (pouring already, it goes on). No longer the settings window open: asked for meanwhile, another
-    /// is made once it is gone. Pouring out of its place still, that is done with first.
+    /// is made once it is gone. Pouring out of its place still, it pours back into it from as far out as it has come.
     fn pour_away(&mut self) -> bool {
         if self.genie.as_ref().is_some_and(|genie| !genie.opening()) {
             return true;
         }
-        if self.genie.take().is_some() {
-            super::genie::reveal(self.hwnd);
+        // Pouring out of its place still: poured back into it from as far out as it has come (shown whole first, it
+        // showed whole for a frame and poured back from there).
+        let hwnd = self.hwnd;
+        if let Some(genie) = self.genie.as_mut() {
+            genie.turn_back(Instant::now(), hwnd, |pouring| {
+                POURING.store(pouring.0 as isize, Ordering::Release);
+                crate::app().controller.settings_front(Some(pouring));
+            });
+            WINDOW.store(0, Ordering::Release);
+            return true;
         }
         // (Where what it was asked from is now: see `asked_from_moved`.)
         let Some(place) = super::genie::wanted(asked_from()).and_then(|place| super::genie::back_into(self.hwnd, place)) else { return false };
@@ -3517,6 +3631,7 @@ impl Ui {
 
     /// Follows the theme and the language now chosen.
     fn restyle(&mut self) {
+        self.hold_look();
         // Following the backdrop is the panel's; the window follows the system then.
         self.dark = match self.prefs.theme {
             ThemePref::Light => false,
@@ -3535,10 +3650,24 @@ impl Ui {
         self.next_frame = Instant::now();
     }
 
+    /// The window as it looks now held over it as it is drawn in another look from the next frame on (a theme, a skin,
+    /// a language chosen), fading out as a colour changes (with Windows' animation effects off, over
+    /// `motion::REDUCED`): the one giving way to the other, not changed in a frame.
+    fn hold_look(&mut self) {
+        let Some(surface) = self.surface.as_mut() else { return };
+        let (lasts, easing) = if crate::ui::motion::reduced() { (crate::ui::motion::REDUCED, crate::ui::motion::LINEAR) } else { (crate::ui::motion::STANDARD, crate::ui::motion::MOVE) };
+        if let Err(error) = surface.hold(&self.gfx, lasts, easing) {
+            gfx::failed("settings", &self.gfx, Some(&error));
+        }
+        self.next_frame = Instant::now();
+    }
+
     /// Takes the language now chosen, once its thumb has slid there.
     fn relabel(&mut self) {
         self.relabel_at = None;
         self.lang = Lang::resolve(self.prefs.language);
+        // (Its rows' words in the other language: rows of their own, not taken as rows come and gone.)
+        self.listed.forget();
         self.settle_thumbs = true;
         self.restyle();
     }
@@ -4184,6 +4313,7 @@ impl Ui {
     /// Shows the monitor's tab `tab`, from its top.
     fn turn_tab(&mut self, tab: Tab) {
         if tab != self.tab {
+            self.listed.forget();
             self.tab = tab;
             self.scroll = 0.0;
             self.scroll_target = 0.0;
@@ -4249,15 +4379,21 @@ impl Ui {
         if page != self.page {
             self.put_words_by();
             self.close_adder();
-            // (Comes in as Windows' Settings bring a page, unless Windows is told to show no animations.)
+            // (The page left goes, then the page turned to comes in, as Windows' Settings bring a page: see `PageSwap`.
+            // Turned again before the one left has gone, that one goes on going. Before the one turned to has come, it
+            // goes from as clear as it came.)
+            let now = Instant::now();
+            let was = self.page_swap.take();
+            let going_still = was.as_ref().is_some_and(|was| matches!(was.swap.at(now), Some(crate::ui::motion::Swapping::Out { .. })));
+            let swap = crate::ui::motion::Swap::after(was.as_ref().map(|was| &was.swap), self.page, page, now);
+            self.page_swap = Some(match was.filter(|_| going_still) {
+                Some(was) => PageSwap { swap, ..was },
+                None => PageSwap { swap, left: Left { page: self.page, tab: self.tab, scroll: self.scroll, raised: self.raised.clone(), more_open: self.more_open }, kept: None },
+            });
             self.turned = Turn::to(page, self.page);
-            let mut turn = Transition::settled(0.0);
-            if crate::ui::motion::reduced() {
-                turn.jump(1.0);
-            } else {
-                turn.retarget(1.0, PAGE_TURN, PAGE_EASE, Instant::now());
-            }
-            self.motion.insert(PAGE_TURN_KEY.into(), turn);
+            self.listed.forget();
+            self.send.listed.forget();
+            self.labels.clear();
             self.page = page;
             if page == Page::Calendar {
                 self.open_accounts();
@@ -4297,6 +4433,46 @@ impl Ui {
 
     /// Each row with its top and height, from the top of the list (DIPs).
     fn layout(&self) -> Vec<(Row, f32, f32)> {
+        self.laid_out().into_iter().map(|(row, top, height, _)| (row, top, height)).collect()
+    }
+
+    /// The page's rows as they are listed (see `rows`), with those going (see `listed`) after the row each came after.
+    fn listed_rows(&self) -> Vec<Row> {
+        let mut rows = self.rows();
+        if !self.listed.going() {
+            return rows;
+        }
+        let mut keys: Vec<String> = rows.iter().map(row_key).collect();
+        let roster: Vec<(&String, bool)> = self.listed.rows().collect();
+        for (n, (key, there)) in roster.iter().enumerate() {
+            if *there {
+                continue;
+            }
+            let at = roster[..n].iter().rev().find_map(|(before, _)| keys.iter().position(|listed| listed == *before)).map_or(0, |at| at + 1);
+            keys.insert(at, (*key).clone());
+            rows.insert(at, Row::Gone((*key).clone()));
+        }
+        rows
+    }
+
+    /// What `row` takes as it is listed: whether it comes and goes at once (see `motion::Roster`). Those of a list come
+    /// and go as rows do (the folders, drives, devices, calendars and reports listed, the words said where a list is
+    /// empty, the names of groups that come with their rows), and so do those in a card while it is open (a card taken
+    /// away with them). One in a card opening or closing comes and goes with it, and the rest of the page's rows are as
+    /// they are (another page's, another choice's).
+    fn row_quiet(&self, row: &Row) -> bool {
+        if let Some((card, false)) = row.card() {
+            return self.opened(&card) < 1.0;
+        }
+        !matches!(
+            row,
+            Row::Calendar(_) | Row::Account(_) | Row::Drive(_) | Row::RecentFolder(_) | Row::Note(_) | Row::Group(_) | Row::Device(_) | Row::Found(_) | Row::Report(_) | Row::Module(_) | Row::NetEase
+        )
+    }
+
+    /// Each row with its top and height, from the top of the list (DIPs), and the room it would take whole (above it,
+    /// and its own): a row coming or going takes as much of it as it has made (see `listed`).
+    fn laid_out(&self) -> Vec<(Row, f32, f32, (f32, f32))> {
         let mut y = PAD_TOP;
         let mut after_heading = false;
         let mut placed = Vec::new();
@@ -4304,7 +4480,8 @@ impl Ui {
         // start, and how open it is. Its rows keep their places inside it;
         // what follows it moves up by the part of them still hidden.
         let mut card: Option<(String, f32, f32)> = None;
-        for row in self.rows() {
+        let moving = !self.listed.whole();
+        for row in self.listed_rows() {
             let inside = row.card().filter(|(_, head)| !head).map(|(id, _)| id);
             if card.as_ref().is_some_and(|(id, ..)| Some(id) != inside.as_ref()) {
                 let (_, start, open) = card.take().unwrap();
@@ -4316,6 +4493,7 @@ impl Ui {
             // A heading's space above it takes in the title's below; the
             // first row of a group sits 8 under its heading, the rest 4 apart.
             let (before, height) = match &row {
+                Row::Gone(key) => self.row_sizes.get(key).map_or((0.0, 0.0), |size| (size.before, size.height)),
                 Row::Title => (0.0, TITLE),
                 Row::Tabs => (0.0, TABS_ROW),
                 Row::Note(words) => (12.0, self.gfx.wrapped_height(words, Font::new(Family::Segoe, HINT, 400.0), self.cards() - 8.0) + 8.0),
@@ -4372,10 +4550,11 @@ impl Ui {
                 Row::PhoneMay(..) | Row::Unpair(_) | Row::PcMay(..) | Row::PcRemove(_) | Row::AddFolder | Row::Folder(_) => (0.0, self.words_height(&row).max(ROW)),
                 _ => (if after_heading { 8.0 } else { ROW_GAP }, self.words_height(&row).max(ROW)),
             };
-            y += before;
+            let room = if moving { self.listed.room(&row_key(&row)) } else { 1.0 };
+            y += before * room;
             after_heading = matches!(row, Row::Title);
-            placed.push((row, y, height));
-            y += height;
+            placed.push((row, y, height * room, (before, height)));
+            y += height * room;
         }
         if let Some((_, start, open)) = card {
             y -= (1.0 - open) * (y - start);
@@ -7105,6 +7284,9 @@ impl Ui {
     fn activate(&mut self, target: Target) {
         match target {
             Target::Skin(skin) => {
+                if skin != Skin::named(&self.settings.skin) {
+                    self.hold_look();
+                }
                 self.settings.skin = match skin {
                     Skin::Paper => "paper",
                     Skin::Glass => "glass",
@@ -7532,7 +7714,7 @@ impl Ui {
                     let first = self.settings.storage_folders.first() == Some(&path);
                     (!first).then(|| Target::RaiseFolder(path.clone())).into_iter().chain([Target::DropFolder(path)]).collect()
                 }
-                Row::AddFolder | Row::Folder(_) => vec![],
+                Row::AddFolder | Row::Folder(_) | Row::Gone(_) => vec![],
                 Row::Update if update::available().is_some_and(|(_, state)| state == update::State::Downloading) => vec![],
                 Row::Update => update::available().map_or(Vec::new(), |(_, state)| update_offer(state, self.lang).1.into_iter().map(|(_, target, _)| target).collect()),
                 Row::Notice => self.button_row(&Row::Notice, Instant::now()).map_or(Vec::new(), |(_, _, buttons)| buttons.into_iter().map(|(_, target, _)| target).collect()),
@@ -7859,6 +8041,26 @@ impl Ui {
         self.glide_rows(before, &id);
     }
 
+    /// The page's rows listed anew (see `listed`): those come since coming, those taken away going, and how much room each
+    /// takes whole kept (to lay one out as it goes), and its picture while it is listed. Whether any is on its way.
+    fn list_rows(&mut self, now: Instant) -> bool {
+        let mut listed = Vec::new();
+        for (row, _, _, (before, height)) in self.laid_out() {
+            if matches!(row, Row::Gone(_)) {
+                continue;
+            }
+            let key = row_key(&row);
+            let card = row.card().filter(|(_, head)| !head).map(|(card, _)| card);
+            listed.push((key.clone(), self.row_quiet(&row)));
+            self.row_sizes.insert(key, RowSize { before, height, card });
+        }
+        let moving = self.listed.list(now, listed);
+        let kept: HashSet<&String> = self.listed.rows().map(|(key, _)| key).collect();
+        self.row_sizes.retain(|key, _| kept.contains(key));
+        self.row_pictures.retain(|key, _| kept.contains(key));
+        moving
+    }
+
     /// Where each module's row is laid out (document DIPs).
     fn row_tops(&self) -> HashMap<String, f32> {
         self.layout().into_iter().filter_map(|(row, y, _)| if let Row::Module(id) = row { Some((id, y)) } else { None }).collect()
@@ -8043,7 +8245,9 @@ impl Ui {
             self.gfx.settle();
         }
         // (A row held still moves only as the pointer does, which asks for a frame itself.)
-        let moving = self.dots_moving || self.lights_moving || self.motion.values().any(|t| !t.done(now)) || self.scroll != self.scroll_target || self.layers.turn.turning(now) || self.waving(now).is_some();
+        let swapping = self.page_swap.is_some() || self.labels.iter().any(|(_, label)| label.before.as_ref().is_some_and(|(_, swap)| swap.at(now).is_some())) || self.surface.as_ref().is_some_and(|surface| surface.holding());
+        let pills = self.pills.values().flatten().any(|(_, way)| !way.done(now));
+        let moving = self.dots_moving || self.lights_moving || self.rows_moving || self.send.moving || swapping || pills || self.motion.values().any(|t| !t.done(now)) || self.scroll != self.scroll_target || self.layers.turn.turning(now) || self.waving(now).is_some();
         self.settle_thumbs = false;
         self.next_frame = if moving {
             now
@@ -8385,14 +8589,31 @@ impl Ui {
         self.targets.clear();
         self.follows_pointer.clear();
         self.paint_nav(frame, &palette, now, height);
+        self.rows_moving = self.list_rows(now);
+        self.pills_seen = std::mem::take(&mut self.pills_drawn);
+        self.pills.retain(|key, _| self.pills_seen.contains(key));
+        // The page left going, as it was left, or the page turned to coming in after it (see `PageSwap`).
+        let swapping = self.page_swap.as_ref().and_then(|swap| swap.swap.at(now));
+        if swapping.is_none() {
+            self.page_swap = None;
+        }
+        let ((dx, dy), shows) = match swapping {
+            Some(crate::ui::motion::Swapping::Out { opacity, .. }) => {
+                self.paint_left(frame, &palette, now, height, opacity);
+                ((0.0, 0.0), 0.0)
+            }
+            Some(crate::ui::motion::Swapping::In { opacity, shift, .. }) => (self.turned.shown(shift), opacity),
+            None => ((0.0, 0.0), 1.0),
+        };
         if self.page == Page::Disk {
-            let (moved, shows) = self.coming_in(now);
-            let _moved = frame.moved(moved);
-            frame.faded(shows, || {
-                if let Some(disk) = self.disk.as_mut() {
-                    disk.draw(frame, now);
-                }
-            });
+            if shows > 0.0 {
+                let _moved = frame.moved(Matrix3x2::translation(dx, dy));
+                frame.faded(shows, || {
+                    if let Some(disk) = self.disk.as_mut() {
+                        disk.draw(frame, now);
+                    }
+                });
+            }
             self.paint_played_pointer(frame);
             return None;
         }
@@ -8405,25 +8626,50 @@ impl Ui {
             self.paint_preview(frame, &palette, width, height)
         };
         self.tell_send_area();
-        unsafe { frame.dc.PushAxisAlignedClip(&rect(NAV, 0.0, self.pane(), height), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
-        {
-            let _timed = crate::perf::Timed::start("settings list", String::new);
-            let (moved, shows) = self.coming_in(now);
-            let _moved = frame.moved(moved);
-            frame.faded(shows, || self.paint_list(frame, &palette, now, height));
+        if shows > 0.0 {
+            unsafe { frame.dc.PushAxisAlignedClip(&rect(NAV, 0.0, self.pane(), height), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+            {
+                let _timed = crate::perf::Timed::start("settings list", String::new);
+                let _moved = frame.moved(Matrix3x2::translation(dx, dy));
+                frame.faded(shows, || self.paint_list(frame, &palette, now, height));
+            }
+            unsafe { frame.dc.PopAxisAlignedClip() };
         }
-        unsafe { frame.dc.PopAxisAlignedClip() };
         self.paint_pairing(frame, &palette, width, height);
         self.paint_played_pointer(frame);
         creep
     }
 
-    /// How the page shown is drawn at `now` as it comes in (see `PAGE_TURN`): moved by as much, and seen through as
-    /// much (1: as it is, come all the way).
-    fn coming_in(&self, now: Instant) -> (Matrix3x2, f32) {
-        let done = self.motion.get(PAGE_TURN_KEY).map_or(1.0, |turn| turn.value(now));
-        let ((dx, dy), shows) = self.turned.shown(done);
-        (Matrix3x2::translation(dx, dy), shows)
+    /// The page left (see `PageSwap`) as it was left, as clear as `opacity`: drawn as it was the first time (its state
+    /// as it was left taken back for that, then put back), and kept so, drawn again as it was after.
+    fn paint_left(&mut self, frame: &Frame, palette: &Palette, now: Instant, height: f32, opacity: f32) {
+        let Some(swap) = self.page_swap.as_ref() else { return };
+        if swap.kept.is_none() {
+            let left = swap.left.clone();
+            let shown = Left { page: self.page, tab: self.tab, scroll: self.scroll, raised: std::mem::take(&mut self.raised), more_open: self.more_open };
+            let (scroll_target, drag, targets) = (self.scroll_target, self.drag.take(), self.targets.len());
+            (self.page, self.tab, self.scroll, self.scroll_target, self.raised, self.more_open) = (left.page, left.tab, left.scroll, left.scroll, left.raised, left.more_open);
+            let kept = frame.record().and_then(|recording| {
+                if self.page == Page::Disk {
+                    if let Some(disk) = self.disk.as_mut() {
+                        disk.draw(frame, now);
+                    }
+                } else {
+                    let _clipped = frame.clipped(NAV, 0.0, self.pane(), height);
+                    self.paint_list(frame, palette, now, height);
+                }
+                recording.keep()
+            });
+            (self.page, self.tab, self.scroll, self.scroll_target, self.raised, self.more_open, self.drag) = (shown.page, shown.tab, shown.scroll, scroll_target, shown.raised, shown.more_open, drag);
+            // (Nothing of it takes a press: it is going.)
+            self.targets.truncate(targets);
+            if let Some(swap) = self.page_swap.as_mut() {
+                swap.kept = kept;
+            }
+        }
+        if let Some(kept) = self.page_swap.as_ref().and_then(|swap| swap.kept.as_ref()) {
+            frame.again(kept, Matrix3x2::identity(), opacity);
+        }
     }
 
     /// The pages' list: the window's name, then each page, the one shown lit and marked in the accent. The components'
@@ -8469,12 +8715,18 @@ impl Ui {
             // (The reports' page is General's own, the calendar's the workbench's.)
             let own = (page == Page::General && self.page == Page::Reports) || (page == Page::Workbench && self.page == Page::Calendar);
             let shown = page == self.page || own;
-            let lit = self.lit(&target);
-            if shown {
-                fill(frame, palette.control, r.x, r.y, r.w, r.h, 6.0);
-                marked = Some(r.y + r.h / 2.0);
-            } else if lit > 0.0 {
+            // (The ground of the page shown coming on as a colour changes, the one left going: a hover's under it as
+            // far as it is not there.)
+            let ground = self.animate(format!("nav:ground:{page:?}"), if shown { 1.0 } else { 0.0 }, (crate::ui::motion::QUICK, crate::ui::motion::MOVE), now, false);
+            let lit = self.lit(&target) * (1.0 - ground);
+            if lit > 0.0 {
                 fill(frame, palette.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
+            }
+            if ground > 0.0 {
+                fill(frame, palette.control.alpha(ground), r.x, r.y, r.w, r.h, 6.0);
+            }
+            if shown {
+                marked = Some(r.y + r.h / 2.0);
             }
             let cy = r.y + r.h / 2.0;
             let at = Point { x: r.x + 22.0, y: cy };
@@ -8490,17 +8742,16 @@ impl Ui {
             }
             self.targets.push((r, target));
         }
-        // The mark on the page shown, sliding from the one shown before to it (see `NAV_MARK_KEY`; at once with
-        // Windows' animation effects off, a thing moving while it shows).
-        if let Some(to) = marked {
-            let mark = self.motion.entry(NAV_MARK_KEY.to_string()).or_insert_with(|| Transition::settled(to));
-            if crate::ui::motion::reduced() {
-                mark.jump(to);
-            } else if mark.target() != to {
-                mark.retarget(to, crate::ui::motion::STANDARD, crate::ui::motion::MOVE, now);
-            }
-            let middle = mark.value(now);
-            fill(frame, palette.selection, left, middle - 8.0, 3.0, 16.0, 1.5);
+        // The mark on the page shown going to it from the one shown before as Windows' own does (as the monitor's tabs'
+        // bar goes: see `TAB_MARK`): its end toward it first, stretching it, its other end after, drawing it in again
+        // (at once with Windows' animation effects off, a thing moving while it shows).
+        if let Some(middle) = marked {
+            let (to_top, to_bottom) = (middle - NAV_MARK / 2.0, middle + NAV_MARK / 2.0);
+            let down = self.motion.get(NAV_MARK_TOP).is_some_and(|top| to_top > top.target());
+            let (top_how, bottom_how) = if down { (TAB_MARK_TRAILS, TAB_MARK_LEADS) } else { (TAB_MARK_LEADS, TAB_MARK_TRAILS) };
+            let top = self.animate(NAV_MARK_TOP.into(), to_top, top_how, now, false);
+            let bottom = self.animate(NAV_MARK_BOTTOM.into(), to_bottom, bottom_how, now, false);
+            fill(frame, palette.selection, left, top, 3.0, bottom - top, 1.5);
         }
     }
 
@@ -8549,13 +8800,20 @@ impl Ui {
         let hint = Font::new(Family::Segoe, HINT, 400.0);
         let mut dragged = None;
         let placed = self.layout();
+        let pictures = RefCell::new(Vec::new());
         // How far each card that opens reaches down (a module's, a phone's): its row, and as it opens, that share of
         // the rows inside it; and where the card's top is. A card's rows follow its head's.
         let mut reach: HashMap<String, f32> = HashMap::new();
         let mut card_top: HashMap<String, f32> = HashMap::new();
         let mut own: HashMap<String, f32> = HashMap::new();
         for (row, top, row_height) in &placed {
-            match row.card() {
+            // (A row going that was in a card still there reaches it down as far as its room still takes: its card's
+            // ground under it as it goes.)
+            let card = match row {
+                Row::Gone(key) => self.row_sizes.get(key).and_then(|size| size.card.clone()).filter(|card| card_top.contains_key(card)).map(|card| (card, false)),
+                row => row.card(),
+            };
+            match card {
                 Some((id, true)) => {
                     card_top.insert(id.clone(), *top);
                     reach.insert(id.clone(), *row_height);
@@ -8594,6 +8852,20 @@ impl Ui {
                 _ => (None, None),
             };
             let usable = inside.unwrap_or(true);
+            // A row of a list, as it comes (as clear as it has come) and as it is drawn, kept to be shown going (see
+            // `listed`). One going, as it was last drawn, fading where it is.
+            let key = row_key(&row);
+            let shows = self.listed.shows(&key);
+            if let Row::Gone(key) = &row {
+                if let Some((kept, at)) = self.row_pictures.get(key) {
+                    frame.again(kept, Matrix3x2::translation(0.0, y - at), shows);
+                }
+                continue;
+            }
+            let _kept = (!self.row_quiet(&row)).then(|| frame.record()).flatten().map(|mut recording| {
+                recording.seen_through(shows);
+                KeptRow { recording: Some(recording), key, at: y, into: &pictures }
+            });
             match row {
                 Row::More(count) => self.more_row(frame, palette, count, left, y, width, row_height, now),
                 // (A page of another's: that one's name before its own, pressed to turn back to it.)
@@ -9271,7 +9543,12 @@ impl Ui {
                     let colors = if self.dimmed(&row) { (palette.text3, palette.text3) } else { (palette.text, palette.text2) };
                     field_label_in(frame, colors, &name, Some(&detail), label, hint, left + ROW_SIDE, y + row_height / 2.0, right - 8.0 - left - ROW_SIDE);
                 }
+                // (Drawn as it was, above.)
+                Row::Gone(_) => {}
             }
+        }
+        for (key, kept, at) in pictures.into_inner() {
+            self.row_pictures.insert(key, (kept, at));
         }
         // The dragged row passes over the others.
         if let Some((id, row_height)) = dragged {
@@ -9396,7 +9673,17 @@ impl Ui {
     fn button(&mut self, frame: &Frame, palette: &Palette, text: &str, right: f32, cy: f32, target: Target, kind: Button) -> f32 {
         let font = Font::new(Family::Segoe, 14.0, 400.0);
         let chevron = if kind.menu() { MENU_CHEVRON } else { 0.0 };
-        let w = frame.gfx.measure(text, font) + 2.0 * BUTTON_PAD + chevron;
+        // Its words changed (copied, a choice made), the words it said go, then those it says come, as content chosen
+        // in place of other content does, the button growing or shrinking to them as a small thing moves.
+        let now = Instant::now();
+        let relabelled = self.label_says(&target, text, now);
+        let w = self.animate(format!("button-w:{target:?}"), frame.gfx.measure(text, font) + 2.0 * BUTTON_PAD + chevron, SLIDE, now, false);
+        let (said, seen) = match &relabelled {
+            Some((before, crate::ui::motion::Swapping::Out { opacity, .. })) => (before.as_str(), *opacity),
+            Some((_, crate::ui::motion::Swapping::In { opacity, .. })) => (text, *opacity),
+            None => (text, 1.0),
+        };
+        let said_w = frame.gfx.measure(said, font);
         let rect = Rect { x: right - w, y: cy - 16.0, w, h: 32.0 };
         let (lit, size) = if kind.quiet() { (0.0, 1.0) } else { (self.lit(&target), self.held_size(&target)) };
         frame.scaled(rect.x + rect.w / 2.0, cy, size, |frame| {
@@ -9414,7 +9701,7 @@ impl Ui {
                     if kind.quiet() { palette.text2 } else { palette.text }
                 }
             };
-            text_centred(frame, text, font, ink, rect.x + BUTTON_PAD, cy, w - 2.0 * BUTTON_PAD - chevron + 1.0, Align::Start);
+            text_centred(frame, said, font, ink.alpha(seen), rect.x + (w - chevron - said_w) / 2.0, cy, said_w + 1.0, Align::Start);
             if kind.menu() {
                 frame.icon(Icon::ChevronDown, Point { x: rect.x + rect.w - 16.0 - 6.0, y: cy }, 14.0, if kind.quiet() { palette.text2.alpha(0.5) } else { palette.text2 });
             }
@@ -9423,6 +9710,36 @@ impl Ui {
             self.targets.push((rect, target));
         }
         rect.x
+    }
+
+    /// What the button pressed as `target` says now, `words`, taken (see `labels`): where they changed since it was last
+    /// drawn, the words they take the place of, and how the two show as one gives way to the other, while they do.
+    fn label_says(&mut self, target: &Target, words: &str, now: Instant) -> Option<(String, crate::ui::motion::Swapping<u8>)> {
+        use crate::ui::motion::{Swap, Swapping};
+        let Some(at) = self.labels.iter().position(|(was, _)| was == target) else {
+            self.labels.push((target.clone(), Label { words: words.to_string(), before: None }));
+            return None;
+        };
+        let label = &mut self.labels[at].1;
+        if label.words != words {
+            // (Changed again while the words before went on going: those go on going.)
+            let was = label.before.take();
+            let swap = Swap::after(was.as_ref().map(|(_, swap)| swap), 0, 1, now);
+            let before = match was {
+                Some((before, going)) if matches!(going.at(now), Some(Swapping::Out { .. })) => before,
+                _ => label.words.clone(),
+            };
+            label.words = words.to_string();
+            label.before = Some((before, swap));
+        }
+        let (before, swap) = label.before.as_ref()?;
+        match swap.at(now) {
+            Some(swapping) => Some((before.clone(), swapping)),
+            None => {
+                label.before = None;
+                None
+            }
+        }
     }
 
     /// A row of options with one thumb that slides under the chosen one,
@@ -10157,6 +10474,38 @@ impl Ui {
     /// The pairing dialog over the whole window, all under it shaded and out of reach: with which PC, how the pairing
     /// goes, the digits to compare (large, from when they come till it is over), and its buttons.
     fn paint_pairing(&mut self, frame: &Frame, palette: &Palette, width: f32, height: f32) {
+        // Opened, it comes as what a press brings up does, fading in from a little larger, the shade under it darkening
+        // with it. Closed, it goes as it was last drawn, fading as it grows a little, the shade with it. (With Windows'
+        // animation effects off, both fading in place.)
+        let (now, open) = (Instant::now(), self.pairing.is_some());
+        let reduced = crate::ui::motion::reduced();
+        let ways = if reduced { ((crate::ui::motion::REDUCED, crate::ui::motion::LINEAR), (crate::ui::motion::REDUCED, crate::ui::motion::LINEAR)) } else { ((crate::ui::motion::LARGE, crate::ui::motion::POP), (crate::ui::motion::leaving(crate::ui::motion::LARGE), crate::ui::motion::LEAVE)) };
+        let way = self.motion.entry(PAIR_SHOWN.into()).or_insert_with(|| Transition::settled(0.0));
+        way.toward(if open { 1.0 } else { 0.0 }, now, ways.0, ways.1);
+        let shown = way.value(now);
+        let seen = shown.clamp(0.0, 1.0);
+        let grown = if reduced { 1.0 } else { 1.0 + PAIR_LARGER * (1.0 - shown) };
+        let about = |(w, h): (f32, f32)| Matrix3x2::translation(-w / 2.0, -h / 2.0) * Matrix3x2::scale(grown, grown) * Matrix3x2::translation(w / 2.0, h / 2.0);
+        if seen > 0.0 {
+            fill(frame, Color::hex(0x000000, (if self.dark { 0.45 } else { 0.3 }) * seen), 0.0, 0.0, width, height, 0.0);
+        }
+        if !open {
+            match self.pairing_picture.as_ref().filter(|_| seen > 0.0) {
+                Some(kept) => frame.again(kept, about((width, height)), seen),
+                None => self.pairing_picture = None,
+            }
+            return;
+        }
+        let recording = frame.record();
+        self.paint_pairing_dialog(frame, palette, width, height);
+        self.pairing_picture = recording.and_then(gfx::Recording::keep);
+        if let Some(kept) = &self.pairing_picture {
+            frame.again(kept, about((width, height)), seen);
+        }
+    }
+
+    /// The pairing dialog itself, over the shade (see `paint_pairing`).
+    fn paint_pairing_dialog(&mut self, frame: &Frame, palette: &Palette, width: f32, height: f32) {
         let Some(pairing) = self.pairing.as_ref() else { return };
         let lang = self.lang;
         let alias = &pairing.alias;
@@ -10180,7 +10529,6 @@ impl Ui {
         });
         let buttons = self.pairing_buttons(pairing);
         self.targets.clear();
-        fill(frame, Color::hex(0x000000, if self.dark { 0.45 } else { 0.3 }), 0.0, 0.0, width, height, 0.0);
         let (title_font, hint, digits_font) = (Font::new(Family::SegoeDisplay, 18.0, 600.0), Font::new(Family::Segoe, HINT, 400.0), Font::new(Family::SegoeDisplay, 34.0, 600.0));
         let w = PAIR_DIALOG.min(width - 32.0);
         let inner = w - 2.0 * PAIR_PAD;
@@ -10869,6 +11217,16 @@ fn skin_miniature(frame: &Frame, skin: Skin, r: Rect) {
 mod pictures {
     use super::*;
 
+    impl Ui {
+        /// Page `page` turned to and shown as it is once it has come in (see `PageSwap`), the pages' list marking it as
+        /// it does once its mark has gone to it, for its pictures.
+        fn turned_to(&mut self, page: Page) {
+            self.turn_to(page);
+            self.page_swap = None;
+            self.motion.retain(|key, _| !key.starts_with("nav:"));
+        }
+    }
+
     /// Nearby transfer as if its helper were there and said it so (`on`, or off): this PC named as its computer is, a
     /// paired phone's device trusted and a computer trusted since 10 November; devices found nearby.
     fn pretend_nearby(ui: &mut Ui, on: bool) {
@@ -10964,8 +11322,8 @@ mod pictures {
                     ui.settings.calendars_hidden = vec!["acc-a:03".into()];
                     ui.lang = lang;
                     ui.palette = Palette::new(dark);
-                    ui.turn_to(Page::Workbench);
-                    ui.turn_to(Page::Calendar);
+                    ui.turned_to(Page::Workbench);
+                    ui.turned_to(Page::Calendar);
                 });
                 for _ in 0..6 {
                     with_ui(|ui| ui.draw(Instant::now()));
@@ -11032,7 +11390,7 @@ mod pictures {
                     let _ = SetWindowPos(hwnd, None, 0, 0, (w * scale) as i32, (h * scale) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
                 with_ui(|ui| {
-                    ui.turn_to(page);
+                    ui.turned_to(page);
                     pretend_nearby(ui, true);
                     ui.palette = Palette::new(dark);
                     if let Some(nearby) = ui.nearby.as_mut() {
@@ -11115,7 +11473,7 @@ mod pictures {
                     let _ = SetWindowPos(hwnd, None, 0, 0, (SIZE.0 * scale) as i32, (SIZE.1 * scale) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
                 with_ui(|ui| {
-                    ui.turn_to(Page::Devices);
+                    ui.turned_to(Page::Devices);
                     pretend_nearby(ui, true);
                     ui.palette = Palette::new(dark);
                     ui.dark = dark;
@@ -11174,7 +11532,7 @@ mod pictures {
             let mut drawn = None;
             gfx.draw_offscreen((700, 900), 1.0, |frame| {
                 drawn = with_ui(|ui| {
-                    ui.turn_to(Page::Ai);
+                    ui.turned_to(Page::Ai);
                     ui.settings.ai_form = form;
                     let prefs = ui.prefs.clone().holding(Part::Ai);
                     let edge = ui.preview_edge();
@@ -11218,8 +11576,9 @@ mod pictures {
         for share in [25u64, 50, 75] {
             let at = with_ui(|ui| {
                 ui.page = Page::Workbench;
+                ui.page_swap = None;
                 ui.turn_to(Page::Calendar);
-                Instant::now() + PAGE_TURN * share as u32 / 100
+                Instant::now() + (crate::ui::motion::SWAP_OUT + crate::ui::motion::SWAP_IN) * share as u32 / 100
             })
             .unwrap();
             let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
@@ -11270,7 +11629,7 @@ mod pictures {
                         ui.lang = lang;
                         ui.dark = dark;
                         ui.palette = Palette::new(dark);
-                        ui.turn_to(Page::Disk);
+                        ui.turned_to(Page::Disk);
                         let drives = vec![
                             drive("C:\\", "Windows", Backing::Disk, Read::Whole),
                             drive("D:\\", if backing == Backing::Network { "lab-share" } else { "ECNU09" }, backing, read),
@@ -11379,7 +11738,7 @@ mod pictures {
             for (page, tab, name) in shown {
                 with_ui(|ui| {
                     ui.tab = tab;
-                    ui.turn_to(page);
+                    ui.turned_to(page);
                     if matches!(page, Page::Nearby | Page::Devices | Page::Phone) {
                         pretend_nearby(ui, true);
                     }
@@ -11450,7 +11809,7 @@ mod pictures {
             // download page beside trying again.
             for (state, name) in [(update::State::Rejected, "general-update-rejected"), (update::State::Failed, "general-update-failed")] {
                 update::pretend(Some(("0.4.4", state)));
-                with_ui(|ui| ui.turn_to(Page::General));
+                with_ui(|ui| ui.turned_to(Page::General));
                 for _ in 0..12 {
                     with_ui(|ui| ui.draw(Instant::now()));
                     std::thread::sleep(Duration::from_millis(80));
@@ -11470,7 +11829,7 @@ mod pictures {
             // Nearby transfer off: its rows dimmed, this PC not among the devices the phone lists. Its name being written.
             for (name, on, naming) in [("nearby-off", false, false), ("nearby-naming", true, true)] {
                 with_ui(|ui| {
-                    ui.turn_to(Page::Nearby);
+                    ui.turned_to(Page::Nearby);
                     pretend_nearby(ui, on);
                     if naming {
                         ui.begin_name_pc();
@@ -11503,7 +11862,7 @@ mod pictures {
             // going, one waited on, one sent); the words being written; something dragged over it.
             for name in ["nearby-send", "nearby-writing", "nearby-drop"] {
                 with_ui(|ui| {
-                    ui.turn_to(Page::Nearby);
+                    ui.turned_to(Page::Nearby);
                     pretend_nearby(ui, true);
                     let file = |name: &str| std::path::PathBuf::from(format!("{}/{name}", env!("CARGO_MANIFEST_DIR")));
                     let sendings = vec![
@@ -11548,7 +11907,7 @@ mod pictures {
                     ("A change to updating", "Glance 0.5.0 is signed with a new certificate, which this version cannot check. Download it once from the website. Later updates will be automatic again."),
                     link,
                 )));
-                with_ui(|ui| ui.turn_to(Page::General));
+                with_ui(|ui| ui.turned_to(Page::General));
                 for _ in 0..12 {
                     with_ui(|ui| ui.draw(Instant::now()));
                     std::thread::sleep(Duration::from_millis(80));
@@ -11568,7 +11927,7 @@ mod pictures {
             // Recent files' group, scrolled to: only some folders (one chosen), a drive left out and away, a folder
             // not listed (the window's own settings, not kept).
             with_ui(|ui| {
-                ui.turn_to(Page::Workbench);
+                ui.turned_to(Page::Workbench);
                 ui.settings.recent_only = true;
                 ui.settings.recent_folders = vec![std::path::PathBuf::from(r"D:\Photos")];
                 ui.settings.recent_hidden = vec![std::path::PathBuf::from(r"D:\Photos\Private")];
@@ -11603,7 +11962,7 @@ mod pictures {
             let board = crate::app().info().board.clone();
             with_ui(|ui| {
                 ui.tab = Tab::Shown;
-                ui.turn_to(Page::Monitor);
+                ui.turned_to(Page::Monitor);
                 ui.prefs.name_sensor(&board, "temps", "vrm", "供电模块");
                 ui.set_open("board", true, true);
             });
@@ -11657,7 +12016,7 @@ mod pictures {
                     .unwrap();
                 };
                 with_ui(|ui| {
-                    ui.turn_to(Page::Layout);
+                    ui.turned_to(Page::Layout);
                     ui.view = None;
                     if sized {
                         ui.settings.set_columns(crate::settings::Part::Monitor, Some(3));
@@ -11777,7 +12136,7 @@ mod pictures {
             // No other news on the page: the dot the notice's alone.
             with_ui(|ui| {
                 ui.followed.clear();
-                ui.turn_to(Page::General);
+                ui.turned_to(Page::General);
             });
             crate::notice::pretend(None);
             assert!(!with_ui(|ui| ui.rows().iter().any(|row| matches!(row, Row::Notice)) || ui.general_has_news()).unwrap());
@@ -11798,7 +12157,7 @@ mod pictures {
             assert!(!crate::notice::tell(Lang::Zh));
             // Opened at from it: the general page, the notice marked.
             with_ui(|ui| {
-                ui.turn_to(Page::Look);
+                ui.turned_to(Page::Look);
                 ui.turn_as_asked(To::Updates);
                 assert_eq!(ui.page, Page::General);
                 assert!(ui.motion.get("flash:notice").is_some_and(|flash| flash.value(Instant::now()) > 0.5));
@@ -11833,7 +12192,7 @@ mod pictures {
             for open in ui.expanded.clone() {
                 ui.set_open(&open, false, true);
             }
-            ui.turn_to(Page::Look);
+            ui.turned_to(Page::Look);
             *AI_KEY_ASKED.lock().unwrap() = Some(id.into());
             ui.turn_as_asked(To::AiKey);
             assert_eq!(ui.page, Page::Ai);
@@ -11876,7 +12235,7 @@ mod pictures {
             let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
             for on in [true, false] {
                 with_ui(|ui| {
-                    ui.turn_to(Page::Workbench);
+                    ui.turned_to(Page::Workbench);
                     for entry in ui.prefs.workbench.iter_mut().filter(|entry| entry.id == "search") {
                         entry.on = on;
                     }
@@ -11907,7 +12266,7 @@ mod pictures {
                     let row = ui.layout().into_iter().find(|(row, ..)| matches!(row, Row::ModuleChoice(_, Field::WebSearch))).unwrap();
                     assert!(row.2 >= ui.words_height(&row.0));
                     for page in [Page::Layout, Page::General] {
-                        ui.turn_to(page);
+                        ui.turned_to(page);
                         assert!(!ui.rows().iter().any(|row| matches!(row, Row::Choice(Field::WebSearch))));
                     }
                     let zh = ui.lang == Lang::Zh;
@@ -11940,7 +12299,7 @@ mod pictures {
             .unwrap()
         };
         with_ui(|ui| {
-            ui.turn_to(Page::Devices);
+            ui.turned_to(Page::Devices);
             ui.remote = true;
             ui.stage_shows = CodeFor::Pairing;
             // (As `keep_offer` takes a code come.)
@@ -12002,7 +12361,7 @@ mod pictures {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
             with_ui(|ui| {
-                ui.turn_to(Page::Music);
+                ui.turned_to(Page::Music);
                 ui.sources = vec![("MSEdge".into(), "Microsoft Edge".into()), ("cloudmusic.exe".into(), "网易云音乐".into())];
                 ui.settings.music_source = None;
             });
@@ -12038,7 +12397,7 @@ mod pictures {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let todo = format!("{WORKBENCH}todo");
             with_ui(|ui| {
-                ui.turn_to(Page::Workbench);
+                ui.turned_to(Page::Workbench);
                 ui.settings.todo_day_at = "09:00".into();
                 for entry in ui.prefs.workbench.iter_mut().filter(|entry| entry.id == "todo") {
                     entry.on = true;
@@ -12096,24 +12455,33 @@ mod pictures {
     }
 
     /// A page comes in as Windows' Settings bring theirs: one opened from a row of another from the right, back to that
-    /// one from the left, any of the pages' list from a little below; fading in, moving all the way and no further.
+    /// one from the left, any of the pages' list from a little below, moving all the way and no further. The page left
+    /// going first. Turned again before the page left has gone, that one goes on going (never shown again whole), and
+    /// the page turned to last comes in after it.
     #[test]
     fn a_page_comes_in_as_it_is_turned_to() {
+        use crate::ui::motion::{Swapping, SWAP_SHIFT};
         assert_eq!(Turn::to(Page::Calendar, Page::Workbench), Turn::FromRight);
         assert_eq!(Turn::to(Page::Workbench, Page::Calendar), Turn::FromLeft);
         assert_eq!(Turn::to(Page::Reports, Page::General), Turn::FromRight);
         assert_eq!(Turn::to(Page::Music, Page::Workbench), Turn::Rise);
         assert_eq!(Turn::to(Page::Music, Page::Calendar), Turn::Rise);
-        assert_eq!(Turn::FromRight.shown(0.0), ((PAGE_SLIDE, 0.0), 0.0));
-        assert_eq!(Turn::FromLeft.shown(0.5), ((-PAGE_SLIDE / 2.0, 0.0), 0.5));
-        assert_eq!(Turn::Rise.shown(1.0), ((0.0, 0.0), 1.0));
+        assert_eq!(Turn::FromRight.shown(1.0), (SWAP_SHIFT, 0.0));
+        assert_eq!(Turn::FromLeft.shown(0.5), (-SWAP_SHIFT / 2.0, 0.0));
+        assert_eq!(Turn::Rise.shown(0.0), (0.0, 0.0));
         let _gfx = pretended();
         with_ui(|ui| {
             ui.turn_to(Page::Workbench);
+            ui.page_swap = None;
             ui.activate(Target::Expand(CALENDAR.into()));
             assert_eq!(ui.turned, Turn::FromRight);
-            let turn = &ui.motion[PAGE_TURN_KEY];
-            assert!(turn.target() == 1.0 && (crate::ui::motion::reduced() || turn.value(Instant::now()) < 1.0));
+            let swap = ui.page_swap.as_ref().expect("the workbench's page going");
+            assert_eq!((swap.left.page, swap.swap.to()), (Page::Workbench, Page::Calendar));
+            let now = Instant::now();
+            assert!(matches!(swap.swap.at(now), Some(Swapping::Out { from: Page::Workbench, .. })));
+            ui.turn_to(Page::Music);
+            let swap = ui.page_swap.as_ref().unwrap();
+            assert_eq!((swap.left.page, swap.swap.to()), (Page::Workbench, Page::Music));
         })
         .unwrap();
     }
@@ -12140,7 +12508,7 @@ mod pictures {
         let calendar = |key: &str, kind: Kind, writable: bool| Calendar { key: key.into(), name: key.into(), colour: 0, kind, writable, shown: true, records: Default::default(), zones: Default::default(), state: State::Ready, primary: false, holidays_of: None };
         store::pretend(vec![calendar(LOCAL, Kind::Local, true), calendar("timetable", Kind::Subscription, false)]);
         with_ui(|ui| {
-            ui.turn_to(Page::Workbench);
+            ui.turned_to(Page::Workbench);
             assert!(ui.opens(CALENDAR));
             ui.activate(Target::Expand(CALENDAR.into()));
             assert_eq!(ui.page, Page::Calendar);
@@ -12195,7 +12563,7 @@ mod pictures {
         // Two that may take new events: chosen, the one chosen kept by its key.
         store::pretend(vec![calendar(LOCAL, Kind::Local, true), calendar("google:work", Kind::Google, true)]);
         with_ui(|ui| {
-            ui.turn_to(Page::Calendar);
+            ui.turned_to(Page::Calendar);
             assert!(ui.rows().iter().any(|row| matches!(row, Row::Choice(Field::CalendarHome))));
             assert_eq!(ui.choices(Field::CalendarHome).2, Some(0));
             ui.choose(Field::CalendarHome, 1);
@@ -12212,8 +12580,8 @@ mod pictures {
         let account_of = |key: &str, email: &str| crate::settings::CalendarAccount { key: key.into(), provider: Provider::Google, email: email.into(), who: key.into(), open: None };
         with_ui(|ui| {
             ui.settings.calendar_accounts = vec![account_of("acc-a", "a@gmail.com")];
-            ui.turn_to(Page::Workbench);
-            ui.turn_to(Page::Calendar);
+            ui.turned_to(Page::Workbench);
+            ui.turned_to(Page::Calendar);
             ui.settings.calendars_hidden = vec!["acc-a:02".into()];
             ui.settings.calendar_home = Some("acc-a:02".into());
             let rows = ui.rows();
@@ -12236,8 +12604,8 @@ mod pictures {
             assert!(!ui.rows().iter().any(|row| matches!(row, Row::AccountCalendar(..))));
             assert!(!ui.stops().contains(&Target::Calendar("acc-a:01".into())));
             assert_eq!(ui.settings.calendar_accounts[0].open, Some(false));
-            ui.turn_to(Page::Workbench);
-            ui.turn_to(Page::Calendar);
+            ui.turned_to(Page::Workbench);
+            ui.turned_to(Page::Calendar);
             assert!(!ui.expanded.contains(&account_card("acc-a")));
             ui.activate(Target::OpenAccount("acc-a".into()));
             ui.set_open(&account_card("acc-a"), true, true);
@@ -12254,8 +12622,8 @@ mod pictures {
         // Two accounts: their cards closed as the page is turned to, but the one left open.
         with_ui(|ui| {
             ui.settings.calendar_accounts = vec![account_of("acc-a", "a@gmail.com"), crate::settings::CalendarAccount { open: Some(true), ..account_of("acc-b", "b@gmail.com") }];
-            ui.turn_to(Page::Workbench);
-            ui.turn_to(Page::Calendar);
+            ui.turned_to(Page::Workbench);
+            ui.turned_to(Page::Calendar);
             assert!(!ui.expanded.contains(&account_card("acc-a")) && ui.expanded.contains(&account_card("acc-b")));
             assert!(ui.stops().contains(&Target::OpenAccount("acc-a".into())));
         });
@@ -12277,7 +12645,7 @@ mod pictures {
     fn a_workbench_without_charts_sets_no_pace() {
         let gfx = pretended();
         let creep = |page: Page| {
-            with_ui(|ui| ui.turn_to(page));
+            with_ui(|ui| ui.turned_to(page));
             with_ui(|ui| {
                 let (cw, ch) = ui.client();
                 let mut creep = None;
@@ -12362,7 +12730,7 @@ mod pictures {
         let scale = with_ui(|ui| ui.scale).unwrap();
         let mut taken = Vec::new();
         for (at, page) in [Page::Monitor, Page::General, Page::Look].into_iter().enumerate() {
-            with_ui(|ui| ui.turn_to(page));
+            with_ui(|ui| ui.turned_to(page));
             for _ in 0..6 {
                 with_ui(|ui| ui.draw(Instant::now()));
                 std::thread::sleep(Duration::from_millis(80));
@@ -12384,7 +12752,7 @@ mod pictures {
         }
         crate::reports::pretend(now_ms, &taken);
         with_ui(|ui| {
-            ui.turn_to(Page::Reports);
+            ui.turned_to(Page::Reports);
             ui.followed = crate::reports::list();
         });
         gfx
@@ -12834,7 +13202,7 @@ mod pictures {
                 ui.prefs.language = if matches!(lang, Lang::Zh) { LanguagePref::Zh } else { LanguagePref::En };
                 ui.lang = lang;
                 ui.restyle();
-                ui.turn_to(Page::Disk);
+                ui.turned_to(Page::Disk);
             });
             settle();
             for (step, act) in &stage {

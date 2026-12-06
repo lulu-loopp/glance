@@ -1860,7 +1860,7 @@ impl Ui {
         let (along, out) = pushing(now.saturating_duration_since(since));
         let (edge, part) = guide.edge;
         let screen = match part {
-            Some(Part::Music) => self.music_on_stage(frame, area, edge, out).1,
+            Some(Part::Music) => self.music_on_stage(frame, area, edge, out, 1.0).1,
             Some(part) => {
                 let prefs = self.prefs.clone().holding(part);
                 self.stage_panel(frame, area, Some((edge, &prefs, part)), Staging { out, shown: Shown::Guide, ..Staging::default() }).screen

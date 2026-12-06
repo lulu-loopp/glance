@@ -2093,6 +2093,69 @@ impl Drop for Pushed<'_> {
     }
 }
 
+/// What a frame drew, kept as it was drawn (see `Frame::record`): to be drawn again in a later frame on the same
+/// device as it was then (see `Frame::again`), as a thing no longer there to be drawn is shown going (a row taken off a
+/// list, a dialog closed, a page left).
+#[derive(Clone)]
+pub struct Kept(windows::Win32::Graphics::Direct2D::ID2D1CommandList);
+
+/// What a frame draws from `Frame::record` on, recorded, till it is ended (see `end`, `keep`): drawn as it ends
+/// (whichever way it does: a `continue` past it as well), at the place it was drawn at.
+#[must_use]
+pub struct Recording<'f, 'a> {
+    frame: &'f Frame<'a>,
+    list: Option<windows::Win32::Graphics::Direct2D::ID2D1CommandList>,
+    target: ID2D1Image,
+    dpi: (f32, f32),
+    opacity: f32,
+}
+
+impl Recording<'_, '_> {
+    /// Drawn as clear as `opacity` says as it ends (1: as it is).
+    pub fn seen_through(&mut self, opacity: f32) {
+        self.opacity = opacity;
+    }
+
+    /// Ended, drawn (see `seen_through`), and kept as it was drawn. None where it could not be recorded whole.
+    pub fn end(mut self) -> Option<Kept> {
+        self.ended(true)
+    }
+
+    /// Ended and kept as it was drawn, not drawn now. None where it could not be recorded whole.
+    pub fn keep(mut self) -> Option<Kept> {
+        self.ended(false)
+    }
+
+    fn ended(&mut self, draw: bool) -> Option<Kept> {
+        let list = self.list.take()?;
+        let dc = &self.frame.dc;
+        let mut here = Matrix3x2::default();
+        let closed = unsafe {
+            dc.GetTransform(&mut here);
+            // (On its target again first, whatever failed.)
+            dc.SetTarget(&self.target);
+            dc.SetDpi(self.dpi.0, self.dpi.1);
+            list.Close()
+        };
+        if let Err(error) = closed {
+            self.frame.fail(error);
+            return None;
+        }
+        let kept = Kept(list);
+        if draw {
+            self.frame.again(&kept, Matrix3x2::identity(), self.opacity);
+        }
+        unsafe { dc.SetTransform(&here) };
+        Some(kept)
+    }
+}
+
+impl Drop for Recording<'_, '_> {
+    fn drop(&mut self) {
+        self.ended(true);
+    }
+}
+
 impl<'a> Frame<'a> {
     /// A frame `size` physical pixels large, cleared, at `scale` physical pixels per DIP, drawn apart: on the device's
     /// own bitmap (see `Gfx::scratch`), from its corner, through Glance's own context. Drawn whole (see `finish`), it
@@ -2516,6 +2579,37 @@ impl<'a> Frame<'a> {
         let drawn = draw();
         unsafe { self.dc.PopLayer() };
         drawn
+    }
+
+    /// What is drawn from here on recorded, till what this gives ends (see `Recording`), and drawn then: to be kept as
+    /// it was drawn (see `Kept`). None where it cannot be recorded (drawn straight then).
+    pub fn record(&self) -> Option<Recording<'_, 'a>> {
+        unsafe {
+            let list = self.dc.CreateCommandList().ok()?;
+            let target = self.dc.GetTarget().ok()?;
+            let mut dpi = (0.0, 0.0);
+            self.dc.GetDpi(&mut dpi.0, &mut dpi.1);
+            // (Recorded where it is drawn, so on the pixels it lands on, as what is drawn straight is. Setting a target
+            // can change the context's DPI: it is put back.)
+            self.dc.SetTarget(&list);
+            self.dc.SetDpi(dpi.0, dpi.1);
+            Some(Recording { frame: self, list: Some(list), target, dpi, opacity: 1.0 })
+        }
+    }
+
+    /// `kept` drawn again as it was drawn (see `record`), through `transform` from where it was drawn (DIPs: moved,
+    /// grown), seen through as much as `opacity` says.
+    pub fn again(&self, kept: &Kept, transform: Matrix3x2, opacity: f32) {
+        if opacity <= 0.0 {
+            return;
+        }
+        let mut here = Matrix3x2::default();
+        unsafe {
+            self.dc.GetTransform(&mut here);
+            self.dc.SetTransform(&transform);
+        }
+        self.faded(opacity, || unsafe { self.dc.DrawImage(&kept.0, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER) });
+        unsafe { self.dc.SetTransform(&here) };
     }
 
     /// Draws what `paint` draws `scale` times as large about `(x, y)` (DIPs), placed as it is now otherwise.
@@ -3319,8 +3413,19 @@ pub struct Surface {
     clipped_to: (u32, u32),
     footprint: Option<Footprint>,
     hwnd: HWND,
+    /// Frames it showed, held over what it draws since, fading (see `hold`).
+    held: Vec<HeldFrame>,
     /// How long the last frame drawn on it took, part by part.
     pub took: Took,
+}
+
+/// A frame a surface showed, held over what it draws since (see `Surface::hold`): on a visual of its own, fading out
+/// from `start` over `lasts`, along `easing`.
+struct HeldFrame {
+    visual: IDCompositionVisual2,
+    start: Instant,
+    lasts: Duration,
+    easing: super::motion::Easing,
 }
 
 /// A frame's time on a surface: till the compositor gave the surface to
@@ -3462,7 +3567,7 @@ impl Surface {
         // the windows on it, a window showed another window's frame for a frame now and then (the strip the music
         // widget's, the panel's cards in the widgets), however that frame was put on its surface.
         let factory = unsafe { gfx.dcomp.CreateSurfaceFactory(&gfx.device)? };
-        Ok(Surface { _target: target, visual, spinning: None, spin_failed: false, factory, surface: None, size: (0, 0), shown: false, at: (0, 0), placed: (0, 0), clipped_to: (0, 0), footprint: None, hwnd, took: Default::default() })
+        Ok(Surface { _target: target, visual, spinning: None, spin_failed: false, factory, surface: None, size: (0, 0), shown: false, at: (0, 0), placed: (0, 0), clipped_to: (0, 0), footprint: None, hwnd, held: Vec::new(), took: Default::default() })
     }
 
     /// Shown no further than the size each frame is drawn at, for a window larger than what is drawn in it (the
@@ -3550,11 +3655,54 @@ impl Surface {
             unsafe { gfx.dcomp.Commit()? };
             return Err(error);
         }
+        self.fade_held()?;
         unsafe { gfx.dcomp.Commit()? };
         if let Some(footprint) = &mut self.footprint {
             footprint.shown(showing);
         }
         self.took = Took { given, painted: painted - given, ended: painted - drawn, handed: began.elapsed() - painted, spent };
+        Ok(())
+    }
+
+    /// The frame it shows now held over what it draws from now on, fading out over `lasts`, along `easing` (one look
+    /// giving way to another: a theme chosen). Nothing where it shows none yet.
+    pub fn hold(&mut self, gfx: &Gfx, lasts: Duration, easing: super::motion::Easing) -> Result<()> {
+        if !self.shown {
+            return Ok(());
+        }
+        let Some(surface) = self.surface.take() else { return Ok(()) };
+        unsafe {
+            let visual: IDCompositionVisual2 = gfx.dcomp.CreateVisual()?;
+            visual.SetContent(&surface)?;
+            self.visual.AddVisual(&visual, true, None::<&IDCompositionVisual>)?;
+            self.held.push(HeldFrame { visual, start: Instant::now(), lasts, easing });
+            gfx.dcomp.Commit()?;
+        }
+        // (What it draws next drawn on a surface of its own, under the one held.)
+        self.shown = false;
+        Ok(())
+    }
+
+    /// Whether it holds a frame it showed over what it draws, fading (see `hold`).
+    pub fn holding(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// The frames held (see `hold`) as faded as they are now, with the frame about to be committed: those faded out
+    /// taken away.
+    fn fade_held(&mut self) -> Result<()> {
+        let now = Instant::now();
+        for held in std::mem::take(&mut self.held) {
+            let t = now.saturating_duration_since(held.start).as_secs_f32() / held.lasts.as_secs_f32().max(1e-6);
+            unsafe {
+                if t >= 1.0 {
+                    self.visual.RemoveVisual(&held.visual)?;
+                    continue;
+                }
+                held.visual.cast::<windows::Win32::Graphics::DirectComposition::IDCompositionVisual3>()?.SetOpacity2(1.0 - held.easing.at(t))?;
+            }
+            self.held.push(held);
+        }
         Ok(())
     }
 
@@ -3651,6 +3799,9 @@ impl Surface {
     /// Lets go of the drawing memory while the window is hidden.
     pub fn release(&mut self, gfx: &Gfx) {
         self.unspun();
+        for held in std::mem::take(&mut self.held) {
+            let _ = unsafe { self.visual.RemoveVisual(&held.visual) };
+        }
         if self.surface.take().is_some() {
             unsafe {
                 let _ = self.visual.SetContent(None);
