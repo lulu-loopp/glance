@@ -566,6 +566,9 @@ impl Sound {
             }
         }
         let top = y;
+        // (Each row's parts pressed as they are drawn over each other, the last drawn first, as rows glide past each
+        // other: put in after them all, so.)
+        let mut rows_pressed = Vec::new();
         for row in &self.rows {
             let app = &row.app;
             let listed = apps.iter().position(|shown| shown.key == app.key);
@@ -575,9 +578,10 @@ impl Sound {
                 frame.fade(seen);
             }
             // (One going is pressed nowhere.)
+            let mut own = Vec::new();
             let mut pressed = |hit: (f32, f32, f32, f32, Hit)| {
                 if listed.is_some() {
-                    pressed(hit);
+                    own.push(hit);
                 }
             };
             let at = listed.unwrap_or_default();
@@ -628,9 +632,13 @@ impl Sound {
                 }
             }
             pressed((mute.0, mute.1, mute.2, mute.3, Hit::Mute(at as u16)));
+            rows_pressed.push(own);
             if seen < 1.0 {
                 frame.unfade();
             }
+        }
+        for hit in rows_pressed.into_iter().rev().flatten() {
+            pressed(hit);
         }
         // (An output's charge going to what was read last too: see `view::eased`.)
         self.moving = moving || super::view::gliding_drawn();
@@ -912,7 +920,8 @@ mod tests {
             })
             .unwrap();
             let pressed: Vec<Hit> = hits.iter().map(|hit| hit.4).collect();
-            let all = [Hit::Output(0), Hit::Output(1), Hit::Level(0), Hit::Mute(0), Hit::Level(1), Hit::Mute(1)];
+            // (The programs' rows the last drawn first: see `Sound::paint`.)
+            let all = [Hit::Output(0), Hit::Output(1), Hit::Level(1), Hit::Mute(1), Hit::Level(0), Hit::Mute(0)];
             assert_eq!(pressed, if control { all.to_vec() } else { Vec::new() }, "control {control}");
             assert_eq!(sound.heard().mixer, mixer);
         }
@@ -944,7 +953,7 @@ mod tests {
         assert_eq!(sound.rows.len(), 3, "the one gone still drawn as it goes");
         assert!(sound.moving());
         let levels: Vec<Hit> = hits.iter().map(|hit| hit.4).filter(|hit| matches!(hit, Hit::Level(_))).collect();
-        assert_eq!(levels, [Hit::Level(0), Hit::Level(1)]);
+        assert_eq!(levels, [Hit::Level(1), Hit::Level(0)]);
         let c = sound.rows.iter().find(|row| row.app.key == "c").unwrap();
         assert_eq!(c.at.target(), 1.0);
     }

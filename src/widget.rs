@@ -1640,7 +1640,7 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
         if readings.morph.is_none() {
             // (Drawn as it was then: its lanes as they were, laid out as they were.)
             let small = old.small.map(|small| (small, old.size));
-            readings.morph = Some((now, Before::Drawn(was.as_was(|| render::record(frame, scene, &old_lanes, &old.layout, small, 1.0, picture.at)))));
+            readings.morph = Some((now, Before::Drawn(was.as_was(|| crate::ui::view::as_was(|| render::record(frame, scene, &old_lanes, &old.layout, small, 1.0, picture.at))))));
         }
     }
     // Its lanes that lay themselves out in the room they are given (the AI component's) laid out otherwise than they
@@ -1673,7 +1673,7 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
             }
             if let Some((old_lanes, (k, old_at), old)) = &old {
                 let small = old.small.map(|small| (small, old.size));
-                *before = Before::Drawn(render::record(frame, scene, old_lanes, &old.layout, small, *k, *old_at));
+                *before = Before::Drawn(crate::ui::view::as_was(|| render::record(frame, scene, old_lanes, &old.layout, small, *k, *old_at)));
             }
             let now_drawn = render::record(frame, scene, picture.lanes, &shown.layout, picture.small, 1.0, picture.at);
             let Before::Drawn(from) = before else { return (None, whole) };
@@ -6378,6 +6378,8 @@ impl Widget {
     }
 
     fn draw(&mut self, theme: &Theme, scene: &Scene, music_ground: MusicGround, now: Instant) {
+        // (Its readings going to what was read last as they go in it alone: see `view::drawing_for`.)
+        let _drawing = crate::ui::view::drawing_for(self.window.hwnd.0 as isize);
         // (A to-do written on it, as it is written.)
         let (field, _) = crate::ui::todo::field(self.window.hwnd, now);
         let _timed = crate::perf::Timed::start("widget frame", || format!("{:?}", self.surface_size));

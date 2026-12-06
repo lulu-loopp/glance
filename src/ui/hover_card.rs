@@ -565,6 +565,8 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         }
         OWNER.set(owner);
         card.moved_to(&gfx);
+        // (Its readings going to what was read last as they go on it alone: see `view::drawing_for`.)
+        let _drawing = super::view::drawing_for(card.window.hwnd.0 as isize);
         // (Of another spot, or shown anew, the way to it begins again; its spot drawn a little elsewhere, it goes on.)
         if before != Some(of.hit) || card.shown.is_none() {
             card.way = Default::default();
@@ -590,14 +592,15 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
             }
             _ => of.look,
         };
+        // (What is written on it drawn anew while a reading on it goes to what was read last, as it is: see
+        // `view::eased`.)
+        let easing = super::view::easing().then(Instant::now);
         let mut key = std::hash::DefaultHasher::new();
-        (&lane, scrolled.to_bits(), of.theme.skin, of.theme.dark, look.frost.to_bits(), look.zoom.to_bits(), left, top, plate_w, plate_h).hash(&mut key);
+        (&lane, scrolled.to_bits(), of.theme.skin, of.theme.dark, look.frost.to_bits(), look.zoom.to_bits(), left, top, plate_w, plate_h, easing).hash(&mut key);
         let key = key.finish();
         // (Drawn again as it comes in; what is written on it is kept by what it shows alone.)
         let mut drawn_key = std::hash::DefaultHasher::new();
-        // (And while a reading on it goes to what was read last: see `view::eased`.)
-        let easing = super::view::easing().then(Instant::now);
-        (key, appear.opacity.to_bits(), appear.size.to_bits(), appear.by.0.to_bits(), appear.by.1.to_bits(), appear.content.to_bits(), easing).hash(&mut drawn_key);
+        (key, appear.opacity.to_bits(), appear.size.to_bits(), appear.by.0.to_bits(), appear.by.1.to_bits(), appear.content.to_bits()).hash(&mut drawn_key);
         let drawn_key = drawn_key.finish();
         if card.drawn_as(drawn_key) {
             return;

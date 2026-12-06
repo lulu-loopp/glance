@@ -8178,6 +8178,10 @@ impl Ui {
     }
 
     fn draw(&mut self, now: Instant) {
+        // (The readings its pictures show going to what was read last as they go in it alone: see `view::drawing_for`.)
+        let _drawing = crate::ui::view::drawing_for(self.hwnd.0 as isize);
+        // (The devices nearby moving only while they are drawn: another page shown, they are not, see `paint_send`.)
+        self.send.moving = false;
         let _timed = crate::perf::Timed::start("settings frame", || format!("{:?} {:?}", self.page, self.tab));
         self.take_in();
         self.taken_unseen = false;
@@ -10491,7 +10495,12 @@ impl Ui {
         }
         if !open {
             match self.pairing_picture.as_ref().filter(|_| seen > 0.0) {
-                Some(kept) => frame.again(kept, about((width, height)), seen),
+                Some(kept) => {
+                    frame.again(kept, about((width, height)), seen);
+                    // (Going, it is pressed nowhere, nor is what is under it till it is gone.)
+                    self.targets.clear();
+                    self.targets.push((Rect { x: 0.0, y: 0.0, w: width, h: height }, Target::Shade));
+                }
                 None => self.pairing_picture = None,
             }
             return;
@@ -10501,6 +10510,16 @@ impl Ui {
         self.pairing_picture = recording.and_then(gfx::Recording::keep);
         if let Some(kept) = &self.pairing_picture {
             frame.again(kept, about((width, height)), seen);
+        }
+        // (Its buttons pressed where they are drawn, as large as they are drawn as it comes: the shade under them all
+        // of the window still.)
+        if grown != 1.0 {
+            let (cx, cy) = (width / 2.0, height / 2.0);
+            for (rect, target) in &mut self.targets {
+                if *target != Target::Shade {
+                    *rect = Rect { x: cx + (rect.x - cx) * grown, y: cy + (rect.y - cy) * grown, w: rect.w * grown, h: rect.h * grown };
+                }
+            }
         }
     }
 
@@ -10869,7 +10888,7 @@ impl Ui {
         };
         // Laid out otherwise than it was drawn last, it turns into the new layout as the panel does, what it turns from
         // where it was on the screen.
-        let drawn = match cache.turn.follow(what, &lanes, &layout, zoom, Instant::now(), !crate::ui::motion::reduced()) {
+        let drawn = match cache.turn.follow(what, &lanes, &layout, zoom, Instant::now(), !crate::ui::motion::reduced() && small.is_none()) {
             Some(t) => cache.turn.draw(frame, &picture, &mut cache.layers, local, scale, t, |old, old_zoom| {
                 let was = corner(old, old_zoom);
                 ((was.0 - pos.0) / zoom, (was.1 - pos.1) / zoom)

@@ -1782,7 +1782,10 @@ impl Beside {
 
     /// Drawn (see `draw_now`), then put where it is to be, where that changes (see `placing`).
     fn draw(&mut self) {
-        self.draw_now();
+        // (Put where it is to be once drawn for there: not drawn, it stays where it is, to be put there as it is.)
+        if !self.draw_now() {
+            return;
+        }
         if let Some(place) = self.placing.take() {
             unsafe {
                 let _ = SetWindowPos(self.hwnd, None, place.left, place.top, place.right - place.left, place.bottom - place.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1790,7 +1793,9 @@ impl Beside {
         }
     }
 
-    fn draw_now(&mut self) {
+    fn draw_now(&mut self) -> bool {
+        // (Its readings going to what was read last as they go on it alone: see `view::drawing_for`.)
+        let _drawing = super::view::drawing_for(self.hwnd.0 as isize);
         // (Lit as the pointer is now, on what was drawn last: drawn again each frame while that moves.)
         let over = self.over();
         let held = self.pressed.clone().filter(|held| over.first() == Some(held));
@@ -1813,7 +1818,7 @@ impl Beside {
         };
         let size = (inside.right.max(0) as u32, inside.bottom.max(0) as u32);
         if size.0 == 0 || size.1 == 0 {
-            return;
+            return false;
         }
         // On the device for its screen (see `gfx::on_screen`): its surface made anew on it as it comes onto a screen
         // another adapter drives, or its device was lost.
@@ -1826,7 +1831,7 @@ impl Beside {
         if self.surface.is_none() {
             self.surface = Surface::new(&self.gfx, self.hwnd).ok();
         }
-        let Some(mut surface) = self.surface.take() else { return };
+        let Some(mut surface) = self.surface.take() else { return false };
         let gfx = self.gfx.clone();
         let inset = self.inset;
         // (The sound's page growing or shrinking: as large as it has come, as far in from its window's page.)
@@ -1884,6 +1889,7 @@ impl Beside {
                 let _ = KillTimer(Some(self.hwnd), AGAIN);
             }
         }
+        drawn.is_ok()
     }
 
     /// What is behind its page taken, as a widget takes what is behind it (see `ui::scene`): asked for as it opens,
@@ -2047,6 +2053,8 @@ impl Beside {
     /// after. Each time drawn for where the window is to be before it is put there (see `placing`).
     fn sound_tick(&mut self) {
         let now = std::time::Instant::now();
+        // (Its glide over: drawn where it went, whole, though nothing else changed.)
+        let mut glided = false;
         if let Some(opening) = self.opening.clone() {
             let (page, _) = placed(&opening);
             let goal = self.glide.map_or_else(|| self.window_page(), |(_, to, _)| to);
@@ -2062,6 +2070,7 @@ impl Beside {
                 }
             } else if self.glide.is_some_and(|(.., since)| now.saturating_duration_since(since) >= crate::ui::motion::STANDARD) {
                 self.glide = None;
+                glided = true;
                 if self.window_page() != page {
                     self.place_window(page, page);
                 }
@@ -2080,7 +2089,7 @@ impl Beside {
         }
         if self.placing.is_some() || (changed && !self.shown) {
             self.draw();
-        } else if self.shown && (changed || self.glide.is_some()) {
+        } else if self.shown && (changed || glided || self.glide.is_some()) {
             self.redraw();
         }
     }

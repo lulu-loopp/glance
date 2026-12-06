@@ -5273,6 +5273,8 @@ impl<'a> Panel<'a> {
     /// Draws the panel as it is at `now` where it is laid out in its window, and finishes a closing that is done.
     fn frame(&mut self, now: Instant) {
         let began = Instant::now();
+        // (Its readings going to what was read last as they go in it alone: see `view::drawing_for`.)
+        let _drawing = view::drawing_for(self.window.hwnd.0 as isize);
         let _timed = crate::perf::Timed::start("panel frame", || format!("{} moving={}", match self.phase { Phase::Hidden => "hidden", Phase::Closing => "closing", _ => "open" }, !(self.shift.done(now) && self.opacity.done(now))));
         let by_hand = self.drag.is_some_and(|drag| drag.edges.any());
         let _sizing = gfx::sizing(by_hand);
@@ -5325,7 +5327,8 @@ impl<'a> Panel<'a> {
         let (zoom, small) = self.opening.as_ref().map_or((1.0, None), |opening| (opening.zoom, opening.small().map(|small| (small, opening.size))));
         // Laid out anew (sized, the readings grown or shrunk, a lane come or gone): it turns into the new layout (see
         // `render::Turn`).
-        let turn = self.turn.follow(0, &lanes, &layout, zoom, now, !crate::ui::motion::reduced());
+        // (Not drawn as lanes, a small form of it in their place, there is none: see `render::Turn::draw`.)
+        let turn = self.turn.follow(0, &lanes, &layout, zoom, now, !crate::ui::motion::reduced() && small.is_none());
         let placement = self.placement.as_ref().unwrap();
         let px = placement.px;
         // Drawn in what it is painted in (the window, but while it is sized), placed in the window there.
@@ -5469,7 +5472,7 @@ impl<'a> Panel<'a> {
                 station_was.filter(|_| turn.is_none()).map(|(was, old_lanes, old)| {
                     let (old_w, old_h) = (old.width(), old.height());
                     let at = (if keeps_right { width - old_w } else if centred { (width - old_w) / 2.0 } else { 0.0 }, if keeps_bottom { height - old_h } else { 0.0 });
-                    was.as_was(|| render::record(frame, &scene, &old_lanes, &old, None, 1.0, at))
+                    was.as_was(|| view::as_was(|| render::record(frame, &scene, &old_lanes, &old, None, 1.0, at)))
                 })
             };
             // (With motion reduced, at once.)
@@ -5487,7 +5490,7 @@ impl<'a> Panel<'a> {
                 let lit = render::lit_of(old_scene);
                 // (Turned again mid-slide: on from where that one got to.)
                 let parts = render::Slide::under_way(slide.take(), now).unwrap_or_else(|| {
-                    render::record(frame, old_scene, old_lanes, &from.layout, None, 1.0, at).into_iter().map(|part| if lit < 1.0 && !part.of_bar() { part.faded(lit) } else { part }).collect()
+                    view::as_was(|| render::record(frame, old_scene, old_lanes, &from.layout, None, 1.0, at)).into_iter().map(|part| if lit < 1.0 && !part.of_bar() { part.faded(lit) } else { part }).collect()
                 });
                 *slide = Some(render::Slide::new(now, from.ahead, parts));
             }
@@ -5578,6 +5581,11 @@ impl<'a> Panel<'a> {
             self.faces = faces;
             choices_moving = view::show_choice(&mut self.scrolls, &mut self.choice_shown, &self.hits, self.tab.there(&crate::station::run::shown()));
             self.follow_settings();
+            self.hover_again();
+        } else if turn.is_some() {
+            // Turning into its new layout: nothing on it is pressed where it was laid out before, nor anywhere till it
+            // is where it goes (see `render::Turn::draw`), but its buttons outside it.
+            self.hits = rack_hits;
             self.hover_again();
         }
         // (In the window: where it is painted in it, and where in that.)

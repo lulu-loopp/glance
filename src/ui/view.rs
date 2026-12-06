@@ -65,6 +65,10 @@ thread_local! {
     static EASED: std::cell::RefCell<std::collections::HashMap<u64, (f32, f32, std::time::Instant, std::time::Instant)>> = std::cell::RefCell::new(std::collections::HashMap::new());
     /// Whether a reading was drawn on its way on this thread since this was last asked (see `easing`).
     static EASING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The window being drawn on this thread, while one is (see `drawing_for`).
+    static DRAWER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// Whether what is drawn now is drawn as it was (see `as_was`).
+    static AS_WAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The devices each devices' list drawn on this thread lately drew (by the list, see `paint_devices`): each as it
     /// was drawn last, where (see `DevicePlace`), how much of it shows (coming as it is joined, going as it is gone),
     /// and when it was last drawn.
@@ -109,6 +113,30 @@ pub fn gliding_drawn() -> bool {
     GLIDING.with(|gliding| gliding.replace(false))
 }
 
+/// What is drawn till this is dropped drawn for the window `window` (its handle): the readings going to what was read
+/// last and the devices coming and going in it go so in it alone, as it draws them, whatever another window of the
+/// thread draws of the same (a widget showing another PC, a list laid out otherwise). Then as before.
+pub struct Drawing(isize);
+
+pub fn drawing_for(window: isize) -> Drawing {
+    Drawing(DRAWER.replace(window))
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        DRAWER.set(self.0);
+    }
+}
+
+/// What `paint` draws drawn as it was (what a turn or a slide goes from: what was drawn before, laid out as it was):
+/// each reading where it was read, each device in its place, none of them going anywhere or followed as drawn.
+pub fn as_was<T>(paint: impl FnOnce() -> T) -> T {
+    let was = AS_WAS.replace(true);
+    let drawn = paint();
+    AS_WAS.set(was);
+    drawn
+}
+
 /// How far a reading drawn as a share of something (a bar's fill, a thread's cell, a charge's ring, a limit used) is
 /// drawn at the moment, going to `to` as it is read anew: from as far as it was drawn, over `motion::STANDARD` on the
 /// move curve (owner, 2026-12-05: readings' bars glide 160 ms, as they stepped once a second beside charts that
@@ -118,9 +146,13 @@ pub fn gliding_drawn() -> bool {
 pub(crate) fn eased(key: impl std::hash::Hash, to: f32) -> f32 {
     use std::hash::Hasher;
     const LONG: std::time::Duration = crate::ui::motion::STANDARD;
+    if AS_WAS.get() {
+        return to;
+    }
+    // (By the window it is drawn in too: see `drawing_for`.)
     let key = {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut hasher);
+        (DRAWER.get(), key).hash(&mut hasher);
         hasher.finish()
     };
     let now = std::time::Instant::now();
@@ -4097,13 +4129,23 @@ fn paint_devices(frame: &dyn Canvas, scene: &Scene, ink: Ink, devices: &[DeviceS
     // Each where it is drawn: moving to its place from where it was in the same form, coming in where the list was
     // drawn before without it, those gone fading where they were. (Forgotten once not drawn a while: hidden, the lane's
     // devices are drawn in place as it shows again.)
+    // (Drawn as it was: each in its place, none of them followed as drawn, see `as_was`.)
+    if AS_WAS.get() {
+        for (device, place) in devices.iter().zip(&places) {
+            part(&device.key);
+            draw(device, *place);
+        }
+        return;
+    }
     let now = std::time::Instant::now();
     let (rise, fall) = crate::ui::motion::opening();
     let reduced = crate::ui::motion::reduced();
     let form = |place: &DevicePlace| std::mem::discriminant(place);
     let mut moving = false;
+    // (By the window it is drawn in too: see `drawing_for`.)
+    let drawer = DRAWER.get();
     let drawn: Vec<(DeviceSample, DevicePlace, f32, bool)> = DEVICES_DRAWN.with_borrow_mut(|lists| {
-        let kept = lists.entry(list.to_string()).or_default();
+        let kept = lists.entry(format!("{drawer} {list}")).or_default();
         kept.retain(|(.., last)| now.saturating_duration_since(*last) < std::time::Duration::from_secs(10));
         let known = !kept.is_empty();
         for (device, _, seen, _) in kept.iter_mut() {

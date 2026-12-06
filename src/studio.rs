@@ -655,7 +655,7 @@ impl Filming {
                 if let Before::Shown(old) = before {
                     let old_lanes = view::lanes_at(scene, |_| old.detail);
                     let scale = old.zoom / zoom;
-                    *before = Before::Drawn(render::record(frame, scene, &old_lanes, &old.layout, old.small.map(|small| (small, old.size)), scale, (0.0, 0.0)));
+                    *before = Before::Drawn(crate::ui::view::as_was(|| render::record(frame, scene, &old_lanes, &old.layout, old.small.map(|small| (small, old.size)), scale, (0.0, 0.0))));
                 }
                 let now_drawn = render::record(frame, scene, &lanes, &shown.layout, small, 1.0, (0.0, 0.0));
                 let Before::Drawn(from) = before else { return };

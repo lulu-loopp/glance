@@ -472,6 +472,10 @@ impl Peek {
     /// `panels`), sized and placed again for it, or back in.
     fn change(&mut self, wanted: Option<Says>, now: Instant, panels: &[(RECT, Edge, RECT)]) {
         let was = std::mem::replace(&mut self.says, wanted.clone());
+        // (What was pressed to be dragged off, let go of as another thing is told: dragged on, it would carry that.)
+        if !self.plate.as_ref().zip(wanted.as_ref()).is_some_and(|(shown, wanted)| same_telling(shown, wanted)) {
+            self.let_go_of_press();
+        }
         self.pressed = None;
         self.copied = false;
         self.stale = true;

@@ -283,11 +283,11 @@ struct Card {
     toward: Toward,
     along: f32,
     going: Option<(Instant, f32)>,
-    /// Where it glides (on the screen, its window): from where it was, to where it goes, since when, and whether what
-    /// it shows stays where it is laid out there meanwhile (it grew or shrank where it is, its title kept in its place,
-    /// see `redraw`) or comes in over it as it glides (opened in place of the card of another row, looked at alone,
-    /// see `become_of`). Its window is where it is drawn (see `put`).
-    glide: Option<(RECT, RECT, Instant, bool)>,
+    /// Where it glides (on the screen, its window): from where it was, to where it goes, since when, and what it shows
+    /// staying where it is laid out there meanwhile (none: it grew or shrank where it is, its title kept in its place,
+    /// see `redraw`) or coming in over it as it glides, since when (opened in place of the card of another row, looked
+    /// at alone, see `become_of`). Its window is where it is drawn (see `put`).
+    glide: Option<(RECT, RECT, Instant, Option<Instant>)>,
     /// Where its window is put: moved there once drawn for there (see `redraw`).
     put: RECT,
 }
@@ -613,7 +613,8 @@ impl Card {
         self.way = Default::default();
         let from = self.plate.rect;
         let to = self.placed(&shown, whole, row, side);
-        self.glide = Some((from, to, Instant::now(), false));
+        let now = Instant::now();
+        self.glide = Some((from, to, now, Some(now)));
         self.draw(&shown);
         true
     }
@@ -677,8 +678,15 @@ impl Card {
     /// Its sheet on the screen (its window less the room round it for its shadows).
     fn sheet(&self) -> RECT {
         let room = (self.plate.room * self.scale).round() as i32;
-        // (Gliding: where it goes, the pointer's way to it kept toward that.)
-        let rect = self.glide.map_or(self.plate.rect, |(_, to, ..)| to);
+        // (Gliding: where it is drawn and where it goes, both, the pointer's way to it kept toward either: on what shows
+        // of it on its way, it is on it, as it is on where it goes.)
+        let rect = match self.glide {
+            Some((_, to, ..)) => {
+                let now = self.plate.rect;
+                RECT { left: now.left.min(to.left), top: now.top.min(to.top), right: now.right.max(to.right), bottom: now.bottom.max(to.bottom) }
+            }
+            None => self.plate.rect,
+        };
         RECT { left: rect.left + room, top: rect.top + room, right: rect.right - room, bottom: rect.bottom - room }
     }
 
@@ -1162,13 +1170,16 @@ impl Card {
         if grown != goal {
             let now = Instant::now();
             match &mut self.glide {
-                Some((_, to, ..)) => *to = grown,
+                // (On its way already: on from where it is, not from where it set out, so as not to jump.)
+                Some(glide) => *glide = (self.plate.rect, grown, now, glide.3),
                 None if crate::ui::motion::reduced() => self.plate.rect = grown,
-                None => self.glide = Some((self.plate.rect, grown, now, true)),
+                None => self.glide = Some((self.plate.rect, grown, now, None)),
             }
         }
-        self.draw(&shown);
-        self.put_drawn();
+        // (Put where it was drawn for once it was: not drawn, it stays where it is.)
+        if self.draw(&shown) {
+            self.put_drawn();
+        }
         self.draw_sub(&shown);
         true
     }
@@ -1189,7 +1200,7 @@ impl Card {
     /// shrinks to its height there, what it shows kept in its place meanwhile (see `glide`). Else where it is.
     fn laid(&self) -> RECT {
         match self.glide {
-            Some((_, to, _, true)) => to,
+            Some((_, to, _, None)) => to,
             _ => self.plate.rect,
         }
     }
@@ -1237,7 +1248,7 @@ impl Card {
     /// place of other does (see `motion::SWAP_IN`), the card itself staying.
     fn content_shown(&self, now: Instant) -> f32 {
         let since = match self.glide {
-            Some((.., since, false)) => now.saturating_duration_since(since),
+            Some((.., Some(came))) => now.saturating_duration_since(came),
             _ => return 1.0,
         };
         let long = if crate::ui::motion::reduced() { crate::ui::motion::REDUCED } else { crate::ui::motion::SWAP_IN };

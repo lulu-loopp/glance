@@ -427,8 +427,8 @@ pub fn record(frame: &dyn Canvas, scene: &Scene, lanes: &[Lane], layout: &Layout
     recorder.parts()
 }
 
-/// What a turn between layouts starts from: a layout drawn (at its zoom), with the lanes drawn in it where they are
-/// other than those drawn now (none: the same). Or what a turn under way drew last.
+/// What a turn between layouts starts from: a layout drawn (at its zoom), with the lanes drawn in it as they were
+/// (none: those drawn now). Or what a turn under way drew last.
 pub enum Before {
     Shown(Layout, f32, Option<Vec<Lane>>),
     Drawn(Vec<Part>),
@@ -457,8 +457,9 @@ impl Turn {
     /// Follows what is drawn now: `what` (another thing drawn in its place is not turned into) with its `lanes`, laid
     /// out as `layout` at `zoom`. Laid out otherwise than it was (in other columns, its lanes other or as tall as they
     /// are no longer), it turns, unless `moves` is false (motion reduced): how far it has turned (eased), while it
-    /// does. What it turns from is its last layout drawn with the lanes drawn in it (as they were, where they were
-    /// others: see `keep`, none kept, no turn), each lane's parts moving from where they were to where they go.
+    /// does. What it turns from is its last layout drawn with the lanes drawn in it as they were (see `keep`: none
+    /// kept, with those drawn now where they are the same, else no turn), each lane's parts moving from where they
+    /// were to where they go.
     pub fn follow(&mut self, what: u64, lanes: &[Lane], layout: &Layout, zoom: f32, now: Instant, moves: bool) -> Option<f32> {
         let kept = std::mem::take(&mut self.kept);
         let ids: Vec<String> = lanes.iter().map(|lane| lane.id().to_string()).collect();
@@ -466,8 +467,9 @@ impl Turn {
             Some((was, was_ids, last, last_zoom)) if was == what => {
                 let same = was_ids == ids;
                 let anew = !same || last.columns != layout.columns || last.cuts != layout.cuts || last.heights != layout.heights;
-                // (The lanes it drew in its last layout, where they were others: as they were, kept.)
-                let drawn = if same { Some(None) } else { kept.iter().map(Lane::id).eq(was_ids.iter().map(String::as_str)).then_some(Some(kept)) };
+                // (The lanes it drew in its last layout as they were, kept: what one grown or shrunk holds now was not
+                // in it. None kept, the lanes drawn now where they are the same.)
+                let drawn = if kept.iter().map(Lane::id).eq(was_ids.iter().map(String::as_str)) { Some(Some(kept)) } else { same.then_some(None) };
                 match (anew && moves, drawn) {
                     (true, Some(drawn)) => {
                         let lasts = if last.columns != layout.columns { crate::widget::MORPH } else { super::motion::STANDARD };
@@ -532,7 +534,7 @@ impl Turn {
         let (Some((_, _, before)), Some(&(_, _, _, zoom))) = (self.turning.as_mut(), self.last.as_ref()) else { unreachable!("drawn turning only after `follow` says it turns") };
         let grounded = layers.draw_ground(frame, picture, local, scale)?;
         if let Before::Shown(old, old_zoom, drawn) = before {
-            *before = Before::Drawn(record(frame, picture.scene, drawn.as_deref().unwrap_or(picture.lanes), old, None, *old_zoom / zoom, old_at(old, *old_zoom)));
+            *before = Before::Drawn(view::as_was(|| record(frame, picture.scene, drawn.as_deref().unwrap_or(picture.lanes), old, None, *old_zoom / zoom, old_at(old, *old_zoom))));
         }
         let Before::Drawn(from) = before else { unreachable!() };
         let now_drawn = record(frame, picture.scene, picture.lanes, picture.layout, None, 1.0, (0.0, 0.0));
