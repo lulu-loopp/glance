@@ -53,6 +53,9 @@ pub struct Dots<K> {
     chosen: Vec<K>,
     /// How lit each thing under the pointer, or just left by it, is, and how large the one held down is drawn.
     lights: motion::Lights<K>,
+    /// What is switched on or off (a button lit while what it does is on): how far on each is, going there as a
+    /// hover's ground comes and goes, and how far it was as they were last switched (see `switch`).
+    switches: Vec<(K, motion::Transition, f32)>,
 }
 
 /// What is kept at hand moving among itself (one dragged along the others, or their order changed): the order they
@@ -150,7 +153,30 @@ impl<K: Copy + PartialEq> Dots<K> {
             arrived: None,
             chosen: Vec::new(),
             lights: motion::Lights::new(),
+            switches: Vec::new(),
         }
+    }
+
+    /// `key` switched `on` or off at `now`, going there (as it is, the first time it is told). Whether it is on its
+    /// way still (more frames wanted).
+    pub fn switch(&mut self, now: Instant, key: K, on: bool) -> bool {
+        let to = if on { 1.0 } else { 0.0 };
+        let at = match self.switches.iter().position(|(one, ..)| *one == key) {
+            Some(at) => at,
+            None => {
+                self.switches.push((key, motion::Transition::settled(to), to));
+                self.switches.len() - 1
+            }
+        };
+        let (_, way, shown) = &mut self.switches[at];
+        let moving = way.toward(to, now, motion::HOVER_IN, motion::HOVER_OUT);
+        *shown = way.value(now);
+        moving
+    }
+
+    /// How far on `key` is (0 to 1), as they were last switched: none where it was never told (see `switch`).
+    pub fn on(&self, key: K) -> Option<f32> {
+        self.switches.iter().find(|(one, ..)| *one == key).map(|(.., shown)| *shown)
     }
 
     /// Lit on to `now` (see `motion::Lights::light`). Whether any is on its way still (more frames wanted).
@@ -420,6 +446,9 @@ impl<K: std::hash::Hash> std::hash::Hash for Dots<K> {
             (keys, clear.to_bits()).hash(state);
         }
         self.lights.hash(state);
+        for (key, _, shown) in &self.switches {
+            (key, shown.to_bits()).hash(state);
+        }
     }
 }
 

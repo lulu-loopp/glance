@@ -33,6 +33,14 @@ const AWAKE: Duration = Duration::from_millis(1200);
 const CONTROLS_IN: (Duration, crate::ui::motion::Easing) = (crate::ui::motion::STANDARD, crate::ui::motion::ENTER);
 const CONTROLS_OUT: (Duration, crate::ui::motion::Easing) = (crate::ui::motion::leaving(crate::ui::motion::STANDARD), crate::ui::motion::LEAVE);
 const CONTROLS_RISE: f32 = 6.0;
+/// How it comes over the screen and goes: faded in and out as a large thing comes and goes (see `motion::LARGE`), over
+/// `motion::REDUCED` with Windows' animation effects off.
+fn seen_in() -> (Duration, crate::ui::motion::Easing) {
+    if crate::ui::motion::reduced() { (crate::ui::motion::REDUCED, crate::ui::motion::LINEAR) } else { (crate::ui::motion::LARGE, crate::ui::motion::ENTER) }
+}
+fn seen_out() -> (Duration, crate::ui::motion::Easing) {
+    if crate::ui::motion::reduced() { (crate::ui::motion::REDUCED, crate::ui::motion::LINEAR) } else { (crate::ui::motion::leaving(crate::ui::motion::LARGE), crate::ui::motion::LEAVE) }
+}
 /// Two presses no further apart than this are a double click.
 const DOUBLE: Duration = Duration::from_millis(400);
 /// How long the line before takes to leave as the next comes (seconds).
@@ -83,6 +91,8 @@ pub struct FullMusic {
     pointer: Option<(f32, f32)>,
     moved: Option<Instant>,
     controls: crate::ui::motion::Transition,
+    /// How much of it shows: coming in as it opens, going as it is left (see `leave`, `gone`).
+    seen: crate::ui::motion::Transition,
     /// Whether the volume's bar is open (the pointer over its icon, or over the bar since), and when the sound was
     /// last turned by the wheel or a key (the bar then open a moment, saying how loud).
     volume_open: bool,
@@ -123,6 +133,11 @@ impl FullMusic {
             pointer: None,
             moved: Some(now),
             controls: crate::ui::motion::Transition::settled(1.0),
+            seen: {
+                let mut seen = crate::ui::motion::Transition::settled(0.0);
+                seen.toward(1.0, now, seen_in(), seen_out());
+                seen
+            },
             pointer_hidden: None,
             volume_open: false,
             volume_turned: None,
@@ -135,6 +150,34 @@ impl FullMusic {
 
     pub fn owns(&self, hwnd: HWND) -> bool {
         self.window.hwnd == hwnd
+    }
+
+    /// Left: going from as much of it as shows, the pointer shown again, the keys given up (what is under it takes
+    /// the mouse once it is gone: see `gone`).
+    pub fn leave(&mut self) {
+        self.lost();
+        self.seen.toward(0.0, Instant::now(), seen_in(), seen_out());
+        self.pointer_hidden = Some(false);
+        let over = crate::mouse::cursor_position().is_some_and(|at| at.x >= self.screen.left && at.x < self.screen.right && at.y >= self.screen.top && at.y < self.screen.bottom);
+        self.window.point_none(false, over);
+        self.window.set_click_through(true);
+    }
+
+    /// Asked for again as it goes: coming back from as much of it as shows, in front with the keys.
+    pub fn back(&mut self) {
+        self.seen.toward(1.0, Instant::now(), seen_in(), seen_out());
+        self.window.set_click_through(false);
+        self.window.focus();
+    }
+
+    /// Whether it covers the screen `screen` (physical px).
+    pub fn covers(&self, screen: RECT) -> bool {
+        self.screen == screen
+    }
+
+    /// Whether it went whole (left, and none of it shows).
+    pub fn gone(&self, now: Instant) -> bool {
+        self.seen.target() == 0.0 && self.seen.done(now)
     }
 
     /// The screens changed (a resolution, a scale, a screen gone or moved): over the whole of its own screen as it is
@@ -161,15 +204,17 @@ impl FullMusic {
     /// Draws a frame; when the next is due (at once: it moves all the time).
     pub fn tick(&mut self, now: Instant) -> Duration {
         // The controls: in while the pointer moved lately (or something is dragged), out after.
-        let awake = self.dragging.is_some() || self.moved.is_some_and(|moved| now.duration_since(moved) < AWAKE);
+        let leaving = self.seen.target() == 0.0;
+        let awake = !leaving && (self.dragging.is_some() || self.moved.is_some_and(|moved| now.duration_since(moved) < AWAKE));
         let to = if awake { 1.0 } else { 0.0 };
         self.controls.toward(to, now, CONTROLS_IN, CONTROLS_OUT);
-        // The pointer hidden with them, and back with them: told as that changes, not at every frame (where the
-        // pointer was over another screen, it came and went there).
-        if self.pointer_hidden != Some(!awake) {
-            self.pointer_hidden = Some(!awake);
+        // The pointer back with them, and hidden once they are gone (not as they start going): told as that changes,
+        // not at every frame (where the pointer was over another screen, it came and went there). Left, it shows.
+        let hidden = !leaving && !awake && self.controls.done(now);
+        if self.pointer_hidden != Some(hidden) {
+            self.pointer_hidden = Some(hidden);
             let over = crate::mouse::cursor_position().is_some_and(|at| at.x >= self.screen.left && at.x < self.screen.right && at.y >= self.screen.top && at.y < self.screen.bottom);
-            self.window.point_none(!awake, over);
+            self.window.point_none(hidden, over);
         }
         // What plays, and its cover (a track with none: back toward its own colours, one not yet read: as they are).
         let heard_now = crate::playing::music();
@@ -219,7 +264,7 @@ impl FullMusic {
             }
         }
         let (smoke, shown) = (&self.smoke, &self.shown);
-        let (pointer, controls, dragging) = (self.pointer, self.controls.value(now), self.dragging);
+        let (pointer, controls, dragging, seen) = (self.pointer, self.controls.value(now), self.dragging, self.seen.value(now));
         let rise = if crate::ui::motion::reduced() { 0.0 } else { (1.0 - controls) * CONTROLS_RISE };
         let mut volume_open = self.volume_open;
         let flash = self.volume_turned.is_some_and(|turned| now.duration_since(turned) < AWAKE);
@@ -228,6 +273,9 @@ impl FullMusic {
         let Some(surface) = self.surface.as_mut() else { return Duration::ZERO };
         let drawn = surface.draw(&gfx, pixels, self.scale, |frame| {
             frame.origin(0.0, 0.0);
+            if seen < 1.0 {
+                frame.fade(seen);
+            }
             shown.paint(frame, (w, h), smoke.as_ref(), position, now);
             if let Some((title, artist, why)) = &said {
                 draw_said(frame, (w, h), title, artist, why);
@@ -237,6 +285,9 @@ impl FullMusic {
                 frame.origin(0.0, rise);
                 draw_controls(frame, (w, h), controls, pointer, dragging, &mut volume_open, flash, playing, position, length, &mut hits);
                 frame.origin(0.0, 0.0);
+            }
+            if seen < 1.0 {
+                frame.unfade();
             }
         });
         // Not drawn: drawn again as it next draws; the device gone, on the one made in its place (above).

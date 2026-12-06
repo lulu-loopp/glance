@@ -3929,6 +3929,11 @@ impl Layer {
         self.bitmap = None;
         self.unkept = None;
     }
+
+    /// What it shows, as its key (see `draw`), where it keeps it.
+    pub fn kept(&self) -> Option<u64> {
+        self.bitmap.as_ref().map(|(key, _)| *key)
+    }
 }
 
 /// A bitmap as an effect's input, at its own DPI: effects read their input

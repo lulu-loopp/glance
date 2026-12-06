@@ -62,6 +62,11 @@ pub struct PanelLayers {
     /// are still from where they come to (DIPs), and how far they show yet (0 to 1); kept within what it is drawn in.
     /// None at rest.
     pub coming: Option<(f32, f32)>,
+    /// What it showed before it turned, kept as it was drawn (and what that is kept by: see `Layer::draw`), going the
+    /// way the readings come, as far across as it went (DIPs) and as much of it as shows still (0 to 1): see `going`.
+    /// None at rest.
+    went: Option<(Layer, u64)>,
+    pub going: Option<(f32, f32)>,
 }
 
 /// What the skin puts behind something, in the parts it has (see `skins::Part`), each drawn again only as what it
@@ -204,6 +209,19 @@ impl PanelLayers {
             Some((small, drawn)) => forms::paint(frame, scene, small, drawn),
             None => view::paint(frame, scene, picture.lanes, layout, Pass::Content),
         };
+        // What showed before it turned, going: as it was drawn, ahead of what comes in its place, within what it is drawn
+        // in. (Gone once it went: let go.)
+        match (&mut self.went, self.going) {
+            (Some((went, key)), Some((across, seen))) if seen > 0.0 => {
+                let _within = {
+                    let _at = frame.moved(Matrix3x2::translation(ax, ay) * local);
+                    frame.clipped(0.0, 0.0, drawn.0, drawn.1)
+                };
+                let key = *key;
+                frame.faded(seen, || went.draw(frame, key, Matrix3x2::translation(ax + across, ay) * local, (0.0, 0.0, drawn.0, drawn.1), scale, halo, |_| Ok(())))?;
+            }
+            _ => self.went = None,
+        }
         let content_layer = &mut self.content;
         let mut hits = None;
         frame.faded(seen, || -> Result<()> {
@@ -250,6 +268,13 @@ impl PanelLayers {
     pub fn release(&mut self) {
         self.ground.release();
         self.content.release();
+        self.went = None;
+    }
+
+    /// Turning to another PC: what shows kept to go as the other's readings come (see `going`), where it is kept.
+    pub fn turn(&mut self) {
+        let content = std::mem::take(&mut self.content);
+        self.went = content.kept().map(|key| (content, key));
     }
 }
 

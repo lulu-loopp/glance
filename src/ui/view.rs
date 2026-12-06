@@ -100,6 +100,7 @@ pub fn gliding_drawn() -> bool {
     GLIDING.with(|gliding| gliding.replace(false))
 }
 
+
 /// The glide to the line sung now, as far as it has gone (eased: quick, then settling).
 fn glide_of(heard: Option<&crate::playing::Now>) -> Glide {
     use crate::playing::Sung;
@@ -1073,6 +1074,12 @@ impl Scene<'_> {
     /// `thumb::Dots::light`); where nothing lights it as the pointer moves (a picture of it), lit where its hover is.
     pub fn lit(&self, hit: Hit) -> f32 {
         self.thumbs.lit(hit).unwrap_or(if self.hover == Some(hit) { 1.0 } else { 0.0 })
+    }
+
+    /// How far on `hit` is drawn (0 to 1), `on` or not: going there as it is switched, where the window drawing it
+    /// switches it (see `thumb::Dots::switch`), else as it is.
+    pub fn on(&self, hit: Hit, on: bool) -> f32 {
+        self.thumbs.on(hit).unwrap_or(if on { 1.0 } else { 0.0 })
     }
 
     /// How large `hit` is drawn as it is pressed, of its size (see `thumb::Dots::light`).
@@ -8386,15 +8393,14 @@ fn panel_button(frame: &dyn Canvas, scene: &Scene, hit: Hit, left: f32, top: f32
     };
     // Under the pointer, on a plate; on (pinned, the overlay up, the game shown), in the accent (chart paper's, its
     // ink and a line under it): on a plate both ways, which was which could not be told under the pointer.
+    // (Switched on or off as a hover's ground comes and goes.)
+    let on = scene.on(hit, on);
     lit_button(frame, scene, hit, (left, top, BUTTON, BUTTON), theme.control_radius.min(BUTTON / 2.0), theme.hover, &mut |lit| {
-        let colour = match (on, theme.skin) {
-            (true, Skin::Paper) => theme.text,
-            (true, _) => super::theme::accent(theme.dark),
-            (false, _) => theme.text2.mix(theme.text, lit),
-        };
+        let lit_ink = if theme.skin == Skin::Paper { theme.text } else { super::theme::accent(theme.dark) };
+        let colour = theme.text2.mix(theme.text, lit).mix(lit_ink, on);
         frame.icon(icon, Point { x: left + BUTTON / 2.0, y: top + BUTTON / 2.0 }, 16.0 * grown, colour);
-        if on && theme.skin == Skin::Paper {
-            frame.fill(theme.text, left + BUTTON / 2.0 - 5.0, top + BUTTON - 3.0, 10.0, 1.5);
+        if on > 0.0 && theme.skin == Skin::Paper {
+            frame.fill(theme.text.alpha(on), left + BUTTON / 2.0 - 5.0, top + BUTTON - 3.0, 10.0, 1.5);
         }
     });
     if hit == Hit::Settings && scene.newer {
@@ -9633,7 +9639,7 @@ otepad.exe", "Notepad"),
                         let pill = crate::ui::pill::Pill::new(current.dots.clone(), 1, lost, name, barred.small, measure);
                         pill.paint(frame, (x, y), dark, barred.text3.alpha(0.5), barred.signal);
                         for (at, button) in crate::ui::buttons::ALL.iter().enumerate() {
-                            crate::ui::buttons::paint(frame, Point { x: x + 200.0 + at as f32 * 26.0, y: y + 11.0 }, *button, false, 0.0, dark, barred.text3.alpha(0.5), 1.0);
+                            crate::ui::buttons::paint(frame, Point { x: x + 200.0 + at as f32 * 26.0, y: y + 11.0 }, *button, 0.0, 0.0, dark, barred.text3.alpha(0.5), 1.0);
                         }
                         y += 40.0;
                     }

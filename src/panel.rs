@@ -5331,6 +5331,9 @@ impl<'a> Panel<'a> {
         let thumbs_moving = self.thumbs.step(now, self.hover.filter(|hit| hit.eases()), held);
         // (Its hovers' grounds coming and going, and what is held down, held while the pointer is on it.)
         let thumbs_moving = self.thumbs.light(now, self.hover, self.held_down.filter(|held| self.hover == Some(*held))) | thumbs_moving;
+        // (Its own buttons lit as what they do is on.)
+        let on = self.buttons_on(Some(&readings.samples));
+        let thumbs_moving = switch_buttons(&mut self.thumbs, now, &on) | thumbs_moving;
         // (What is chosen of several, its mark sliding to it as it changes: the station's page, the notes' view.)
         let thumbs_moving = self.thumbs.choose(now, &view::choices(self.tab)) | thumbs_moving;
         // (What was just copied from it, marked so a moment.)
@@ -5468,7 +5471,7 @@ impl<'a> Panel<'a> {
             }
             if let Some((rx, ry, rw, _)) = racked {
                 frame.origin(x, y);
-                paint_rack(frame, theme, (rx, ry, rw), scene.pinned, settings_lit, (&|hit| scene.lit(hit), &|hit| scene.pressed(hit)), &mut rack_hits);
+                paint_rack(frame, theme, (rx, ry, rw), &|hit, on| scene.on(hit, on), scene.pinned, settings_lit, (&|hit| scene.lit(hit), &|hit| scene.pressed(hit)), &mut rack_hits);
                 frame.origin(0.0, 0.0);
             }
             if let Some((size, limit)) = sizing {
@@ -5623,7 +5626,20 @@ impl<'a> Panel<'a> {
 
     /// Draws what plays as it is at `now`, slid out by as much of the way as it has come (its frame's start is
     /// `frame`'s: a closing done is finished there, and the device followed).
+    /// Whether what its own buttons do is on: the pin, the settings, and (as `history` says, where it shows readings)
+    /// the overlay's and the game's.
+    fn buttons_on(&self, history: Option<&[Arc<Sample>]>) -> Vec<(Hit, bool)> {
+        let mut on = vec![(Hit::Pin, self.pinned), (Hit::Settings, self.settings_lit().is_some())];
+        if let Some(history) = history {
+            on.push((Hit::Overlay, self.controller.overlay_wanted()));
+            on.push((Hit::Game, view::game_shown(history.last().map(std::slice::from_ref).unwrap_or_default())));
+        }
+        on
+    }
+
     fn frame_music(&mut self, now: Instant) {
+        let on = self.buttons_on(None);
+        let switching = switch_buttons(&mut self.thumbs, now, &on);
         // Settling after it was sized (see `music_settle`): as a widget settles, from the hand's room to its layout's.
         if let Some((since, drag, from, to)) = self.music_settle {
             let t = (now.saturating_duration_since(since).as_secs_f32() / crate::widget::SETTLE.as_secs_f32()).min(1.0);
@@ -5738,7 +5754,7 @@ impl<'a> Panel<'a> {
                     let (bx, by) = (right - side - index as f32 * (side + gap), top);
                     let over = px_x >= bx && px_x < bx + side && px_y >= by && px_y < by + side;
                     let settings = button == crate::ui::buttons::Button::Settings;
-                    let lit = (button == crate::ui::buttons::Button::Pin && pinned) || (settings && settings_lit.is_some());
+                    let lit = thumbs.on(hit).unwrap_or(if (button == crate::ui::buttons::Button::Pin && pinned) || (settings && settings_lit.is_some()) { 1.0 } else { 0.0 });
                     let grown = if settings { settings_lit.unwrap_or(1.0) } else { 1.0 };
                     let centre = crate::ui::canvas::Point { x: bx + side / 2.0, y: by + side / 2.0 };
                     let over = thumbs.lit(hit).unwrap_or(if over { 1.0 } else { 0.0 });
@@ -5769,7 +5785,7 @@ impl<'a> Panel<'a> {
         self.show_stations();
         self.bar = view::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
         // (Settling after it was sized, too: see `music_settle`.)
-        let moving = !self.shift.done(now) || !self.opacity.done(now) || painted.busy || self.music_settle.is_some() || self.restoring.is_some() || settings_window::bounce(self.settings_from).is_some();
+        let moving = switching || !self.shift.done(now) || !self.opacity.done(now) || painted.busy || self.music_settle.is_some() || self.restoring.is_some() || settings_window::bounce(self.settings_from).is_some();
         // (At rest, drawn again as what plays shows something else next: the track's fill, the time left, a word.)
         let rest = painted.due.map_or(Duration::from_millis(250), |due| due.saturating_duration_since(now).min(Duration::from_millis(250)));
         self.next_frame = if moving { now } else { now + rest };
@@ -6729,6 +6745,12 @@ unsafe extern "system" fn sink_procedure(hwnd: HWND, message: u32, wparam: WPARA
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// Its own buttons switched as `on` says (see `Panel::buttons_on`, `thumb::Dots::switch`): whether any is on its way
+/// still.
+fn switch_buttons(thumbs: &mut crate::ui::thumb::Dots<Hit>, now: Instant, on: &[(Hit, bool)]) -> bool {
+    on.iter().fold(false, |moving, &(hit, on)| thumbs.switch(now, hit, on) | moving)
+}
+
 /// A row of buttons outside the panel (see `Placement::rack`): its width and height (DIPs), at its right end.
 const RACK: (f32, f32) = (3.0 * crate::ui::buttons::SIZE + 2.0 * crate::ui::buttons::GAP, crate::ui::buttons::SIZE + 2.0 * RACK_INSET);
 /// The room between such a row and the panel, and round it.
@@ -6739,12 +6761,12 @@ const RACK_INSET: f32 = 6.0;
 /// `hover` names (the pointer over it) tinted, not lit: lit then too, the pin unpinned by a press stayed lit, as if
 /// pinned still, while the pointer was on it. Where each is pressed, into `hits`.
 #[allow(clippy::too_many_arguments)]
-fn paint_rack(frame: &dyn crate::ui::canvas::Canvas, theme: &Theme, (rx, ry, rw): (f32, f32, f32), pinned: bool, settings_lit: Option<f32>, (hover, pressed): (&dyn Fn(Hit) -> f32, &dyn Fn(Hit) -> f32), hits: &mut Vec<view::HitBox>) {
+fn paint_rack(frame: &dyn crate::ui::canvas::Canvas, theme: &Theme, (rx, ry, rw): (f32, f32, f32), switched: &dyn Fn(Hit, bool) -> f32, pinned: bool, settings_lit: Option<f32>, (hover, pressed): (&dyn Fn(Hit) -> f32, &dyn Fn(Hit) -> f32), hits: &mut Vec<view::HitBox>) {
     let side = crate::ui::buttons::SIZE;
     for (index, hit) in [Hit::Pin, Hit::Settings].into_iter().enumerate() {
         let (bx, by) = (rx + rw - side - index as f32 * (side + crate::ui::buttons::GAP), ry + RACK_INSET);
         let (button, settings) = if hit == Hit::Pin { (crate::ui::buttons::Button::Pin, false) } else { (crate::ui::buttons::Button::Settings, true) };
-        let lit = (hit == Hit::Pin && pinned) || (settings && settings_lit.is_some());
+        let lit = switched(hit, (hit == Hit::Pin && pinned) || (settings && settings_lit.is_some()));
         let grown = if settings { settings_lit.unwrap_or(1.0) } else { 1.0 };
         let centre = crate::ui::canvas::Point { x: bx + side / 2.0, y: by + side / 2.0 };
         frame.zoomed(centre.x, centre.y, pressed(hit), &mut || crate::ui::buttons::paint(frame, centre, button, lit, hover(hit), theme.dark, theme.text3.alpha(0.5), grown));
@@ -7250,7 +7272,7 @@ mod tests {
             // (The plate's colour by the button's edge, clear of its mark.)
             let plate = |hit: Hit, pinned: bool, settings: Option<f32>, hover: Option<Hit>| {
                 let mut hits = Vec::new();
-                let pixels = gfx.draw_offscreen((w.ceil() as u32, h.ceil() as u32), 1.0, |frame| paint_rack(frame, &theme, (0.0, 0.0, w), pinned, settings, (&|hit| if hover == Some(hit) { 1.0 } else { 0.0 }, &|_| 1.0), &mut hits)).unwrap();
+                let pixels = gfx.draw_offscreen((w.ceil() as u32, h.ceil() as u32), 1.0, |frame| paint_rack(frame, &theme, (0.0, 0.0, w), &|_, on| if on { 1.0 } else { 0.0 }, pinned, settings, (&|hit| if hover == Some(hit) { 1.0 } else { 0.0 }, &|_| 1.0), &mut hits)).unwrap();
                 let &(bx, by, bw, bh, _) = hits.iter().find(|box_| box_.4 == hit).unwrap();
                 let (x, y) = ((bx + bw / 2.0) as usize, (by + bh * 0.85) as usize);
                 let at = (y * w.ceil() as usize + x) * 4;

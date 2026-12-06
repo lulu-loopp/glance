@@ -9,7 +9,7 @@ use super::icons::Icon;
 use super::text::Lang;
 
 /// What one does.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Button {
     /// The window in front taken for a game, or no longer.
     Game,
@@ -81,13 +81,14 @@ pub fn toward(plate: Color, mark: Color, hovered: f32) -> Color {
 }
 
 /// Draws `button` round `centre` beside a widget whose ground is `ground` (straight RGB): a plate of that colour,
-/// a little lighter, the mark white; lit (on), inverted; `hovered` and not lit, tinted (see `toward`).
+/// a little lighter, the mark white; lit (on, 0 to 1 as it is switched), inverted; `hovered` and not lit, tinted (see
+/// `toward`).
 #[allow(clippy::too_many_arguments)]
-pub fn paint_on(frame: &dyn Canvas, centre: Point, button: Button, lit: bool, hovered: f32, [r, g, b]: [f32; 3], grown: f32) {
+pub fn paint_on(frame: &dyn Canvas, centre: Point, button: Button, lit: f32, hovered: f32, [r, g, b]: [f32; 3], grown: f32) {
     let lighter = |c: f32| c + (1.0 - c) * 0.12;
     let plate = Color { r: lighter(r), g: lighter(g), b: lighter(b), a: 0.94 };
     let mark = Color::hex(0xFFFFFF, 1.0);
-    let (ground, ink) = if lit { (mark, plate.alpha(1.0)) } else { (toward(plate, mark, hovered), mark) };
+    let (ground, ink) = (toward(plate, mark, hovered).mix(mark, lit), mark.mix(plate.alpha(1.0), lit));
     let size = SIZE * grown;
     frame.fill_circle(ground, centre, size / 2.0);
     frame.stroke_rounded(Fill::Solid(Color::hex(0xFFFFFF, 0.22)), centre.x - size / 2.0, centre.y - size / 2.0, size, size, size / 2.0, 1.0);
@@ -95,12 +96,12 @@ pub fn paint_on(frame: &dyn Canvas, centre: Point, button: Button, lit: bool, ho
 }
 
 /// Draws `button` round `centre`: a plate of its own over whatever is under
-/// it, light on a light ground and dark on a dark one; lit (on), inverted; `hovered` and not lit, tinted (see
-/// `toward`).
+/// it, light on a light ground and dark on a dark one; lit (on, 0 to 1 as it is switched), inverted; `hovered` and not
+/// lit, tinted (see `toward`).
 #[allow(clippy::too_many_arguments)]
-pub fn paint(frame: &dyn Canvas, centre: Point, button: Button, lit: bool, hovered: f32, dark: bool, rim: Color, grown: f32) {
+pub fn paint(frame: &dyn Canvas, centre: Point, button: Button, lit: f32, hovered: f32, dark: bool, rim: Color, grown: f32) {
     let (plate, mark) = plate(dark);
-    let (ground, ink) = if lit { (mark, plate) } else { (toward(plate, mark, hovered), mark) };
+    let (ground, ink) = (toward(plate, mark, hovered).mix(mark, lit), mark.mix(plate, lit));
     let size = SIZE * grown;
     frame.fill_circle(ground, centre, size / 2.0);
     frame.stroke_rounded(Fill::Solid(rim), centre.x - size / 2.0, centre.y - size / 2.0, size, size, size / 2.0, 1.0);
