@@ -39,7 +39,7 @@ static BUTTON: Mutex<Option<(RECT, bool)>> = Mutex::new(None);
 
 /// The windows up as the flyout came up (as `isize`s): one come up since, a menu, was opened from one of its icons
 /// (see `menu_up`).
-static BEFORE: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static BEFORE: Mutex<Option<std::collections::HashSet<isize>>> = Mutex::new(None);
 
 /// How long the flyout is waited for, once its chevron is pressed.
 const WAIT: Duration = Duration::from_millis(1500);
@@ -54,7 +54,7 @@ pub fn open(button: RECT, from: HWND) {
     let (before, from) = (unsafe { GetForegroundWindow() }.0 as isize, from.0 as isize);
     let spawned = std::thread::Builder::new().name("glance: hidden icons".into()).spawn(move || {
         if let Some(flyout) = pressed(true) {
-            *BEFORE.lock().unwrap() = windows_up();
+            *BEFORE.lock().unwrap() = Some(windows_up().into_iter().collect());
             *OPENED.lock().unwrap() = Some((flyout.0 as isize, before, from));
             *BUTTON.lock().unwrap() = Some((button, false));
             moved(flyout, button);
@@ -156,24 +156,27 @@ pub fn holds(at: POINT) -> bool {
     } || menu_up(at))
 }
 
-/// Whether a menu opened from one of the flyout's icons (its right-click menu) is up, the pointer at `at`: a menu of
-/// Windows' own (a program's `TrackPopupMenu`, the shell's) come up since the flyout did, wherever the pointer is (it
-/// stays up till chosen from or pressed away, the flyout under it), or a popup window of another program's come up
-/// since, under the pointer (a menu a program draws itself: Qt's, Electron's, WPF's).
+/// Whether a menu opened from one of the flyout's icons (its right-click menu) is up, the pointer at `at`: Glance's own
+/// icon's (its icon among the hidden ones), a popup window of another program's come up since the flyout did, under
+/// the pointer (a menu a program draws itself: Qt's, Electron's, WPF's), or a menu of Windows' own (a program's
+/// `TrackPopupMenu`, the shell's) come up since, wherever the pointer is (it stays up till chosen from or pressed away,
+/// the flyout under it).
 fn menu_up(at: POINT) -> bool {
-    let before = BEFORE.lock().unwrap().clone();
-    let since = |window: HWND| !before.contains(&(window.0 as isize));
-    if windows_up().into_iter().map(|window| HWND(window as _)).any(|window| since(window) && class_of(window) == "#32768") {
+    if crate::tray::menu_up() {
         return true;
     }
+    let guard = BEFORE.lock().unwrap();
+    let Some(before) = guard.as_ref() else { return false };
+    let since = |window: HWND| !before.contains(&(window.0 as isize));
     let under = unsafe { GetAncestor(WindowFromPoint(at), GA_ROOT) };
-    if under.is_invalid() || !since(under) || !shown(under) || taskbars(under) {
-        return false;
+    if !under.is_invalid() && since(under) && shown(under) && !taskbars(under) {
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(under, Some(&mut process)) };
+        if unsafe { GetWindowLongW(under, GWL_STYLE) } as u32 & WS_POPUP.0 != 0 && process != std::process::id() {
+            return true;
+        }
     }
-    let mut process = 0;
-    unsafe { GetWindowThreadProcessId(under, Some(&mut process)) };
-    let popup = unsafe { GetWindowLongW(under, GWL_STYLE) } as u32 & WS_POPUP.0 != 0;
-    popup && process != std::process::id()
+    windows_up().into_iter().map(|window| HWND(window as _)).any(|window| since(window) && class_of(window) == "#32768")
 }
 
 /// The visible top-level windows, as `isize`s.
