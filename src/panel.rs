@@ -147,6 +147,9 @@ pub(crate) fn restored(from: f32, to: f32, t: f32) -> f32 {
 
 /// How long a panel takes back to its own size, its edge double-clicked (see `restoring`): as a layout changes.
 pub(crate) const RESTORE: Duration = crate::ui::motion::LARGE;
+/// How long it glides from where it is let go to its place (against an edge, or wholly on its screen), as a widget let
+/// go glides to its own (see `widget::HOMING`).
+const HOMING: Duration = crate::ui::motion::STANDARD;
 /// While the pinned panel is dragged, the pointer is followed this often (ms).
 pub(crate) const FOLLOW_MS: u32 = 8;
 
@@ -2896,6 +2899,9 @@ struct Placement {
     /// Where the pointer opened it (a push into the edge, a rest on the seam): within its reach till it is moved
     /// away from the edge (see `place`); none, opened by hand (the shortcut, the tray), from anywhere.
     came_from: Option<POINT>,
+    /// Let go off where it is to be (against an edge, or partly off its screen): where its corner was let go (physical
+    /// px), and when, as it glides from there to its place (see `HOMING`, `place`).
+    homing: Option<(POINT, Instant)>,
 }
 
 /// A corner of the panel held where it is (physical px): its left or
@@ -3246,6 +3252,11 @@ struct Panel<'a> {
     /// While it is sized by its edges: the size it is at, and the limit
     /// the pointer is past, if it is (shown on it as it is dragged).
     sizing: Option<(f32, Option<Limit>)>,
+    /// How much its buttons' row outside it shows, and its size said as it is sized (with what it said last, to say it
+    /// as it goes): each coming and going as a hover's ground does.
+    rack_seen: crate::ui::motion::Transition,
+    badge_seen: crate::ui::motion::Transition,
+    badge_last: Option<(f32, Option<Limit>)>,
     /// The presses on its edges, to tell a double click on them: the panel back to its own size (see `restore`).
     edge_clicks: crate::ui::keys::Clicks,
     /// Going back to its own size, an edge double-clicked: since when, from what size to what, the edges pressed (the
@@ -3403,6 +3414,9 @@ impl<'a> Panel<'a> {
             sizing: None,
             edge_clicks: crate::ui::keys::Clicks::default(),
             restoring: None,
+            rack_seen: crate::ui::motion::Transition::settled(0.0),
+            badge_seen: crate::ui::motion::Transition::settled(0.0),
+            badge_last: None,
             sized_room: None,
             music_settle: None,
             shelf_press: None,
@@ -3625,6 +3639,7 @@ impl<'a> Panel<'a> {
                 floating,
                 held: None,
                 came_from: pushed.then_some(cursor),
+                homing: None,
             });
             self.window.place(window);
             self.scrolls.reset();
@@ -4970,6 +4985,8 @@ impl<'a> Panel<'a> {
             crate::screens::lit(&config.edges.places, contact.monitor)
         };
         let sized = drag.sized;
+        // (Gliding from where it was let go to its place, wherever that is: see `place`.)
+        placement.homing = (!crate::ui::motion::reduced()).then_some((POINT { x: panel.left, y: panel.top }, now));
         if let Some(edge) = lit.each().find(|edge| docks(*edge, contact, panel)) {
             self.edge = edge;
             let other = contact != placement.contact;
@@ -5288,6 +5305,11 @@ impl<'a> Panel<'a> {
             return;
         }
         self.step_restore(now, false);
+        // Gliding to its place, placed on along its way.
+        let homing = self.placement.as_ref().is_some_and(|placement| placement.homing.is_some());
+        if homing {
+            self.arrange();
+        }
         self.follow_pcs();
         self.follow_lit(now);
         let followed = began.elapsed();
@@ -5377,9 +5399,19 @@ impl<'a> Panel<'a> {
         });
         let settings_lit = self.settings_lit();
         let racked = rack.filter(|_| self.pointer.is_some_and(|pointer| self.on_panel(pointer)) || settings_lit.is_some());
+        // (Coming and going: pressed only while it is there.)
+        let rack_moving = self.rack_seen.toward(if racked.is_some() { 1.0 } else { 0.0 }, now, crate::ui::motion::HOVER_IN, crate::ui::motion::HOVER_OUT);
+        let rack_seen = self.rack_seen.value(now);
+        let rack_shown = rack.filter(|_| rack_seen > 0.0).map(|rack| (rack, racked.is_some()));
+        if self.sizing.is_some() {
+            self.badge_last = self.sizing;
+        }
+        let badge_moving = self.badge_seen.toward(if self.sizing.is_some() { 1.0 } else { 0.0 }, now, crate::ui::motion::HOVER_IN, crate::ui::motion::HOVER_OUT);
+        let badge_seen = self.badge_seen.value(now);
+        let badge = self.badge_last.filter(|_| badge_seen > 0.0);
         let turning = &mut self.turn;
         let (layers, behind, frost) = (&mut self.layers, &mut self.behind, self.frost);
-        let (sizing, lang, theme) = (self.sizing, self.lang, &self.theme);
+        let (lang, theme) = (self.lang, &self.theme);
         let mut rack_hits: Vec<view::HitBox> = Vec::new();
         let mut drawn = None;
         // A thing on its station dragged off it: lifted off its room, as it was drawn there (see `carry`).
@@ -5469,14 +5501,16 @@ impl<'a> Panel<'a> {
             if let Some(Err(error)) = &drawn {
                 frame.fail(error.clone());
             }
-            if let Some((rx, ry, rw, _)) = racked {
+            if let Some(((rx, ry, rw, _), there)) = rack_shown {
                 frame.origin(x, y);
-                paint_rack(frame, theme, (rx, ry, rw), &|hit, on| scene.on(hit, on), scene.pinned, settings_lit, (&|hit| scene.lit(hit), &|hit| scene.pressed(hit)), &mut rack_hits);
+                let mut going_hits = Vec::new();
+                let hits = if there { &mut rack_hits } else { &mut going_hits };
+                frame.faded(rack_seen, || paint_rack(frame, theme, (rx, ry, rw), &|hit, on| scene.on(hit, on), scene.pinned, settings_lit, (&|hit| scene.lit(hit), &|hit| scene.pressed(hit)), hits));
                 frame.origin(0.0, 0.0);
             }
-            if let Some((size, limit)) = sizing {
+            if let Some((size, limit)) = badge {
                 frame.place(Matrix3x2::translation(x, y));
-                size_badge(frame, theme, size, limit, lang, (width, height));
+                frame.faded(badge_seen, || size_badge(frame, theme, size, limit, lang, (width, height)));
                 frame.origin(0.0, 0.0);
             }
             if opacity < 1.0 {
@@ -5552,7 +5586,7 @@ impl<'a> Panel<'a> {
         if !sliding {
             self.slide = None;
         }
-        let moving = thumbs_moving || settings_window::bounce(self.settings_from).is_some() || !self.shift.done(now) || !self.opacity.done(now) || lists_moving || choices_moving || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding()) || self.turn.turning(now) || self.restoring.is_some() || sliding || self.pc_lit.as_ref().is_some_and(|fade| fade.at(now) != fade.to);
+        let moving = thumbs_moving || settings_window::bounce(self.settings_from).is_some() || !self.shift.done(now) || !self.opacity.done(now) || lists_moving || choices_moving || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding()) || self.turn.turning(now) || self.restoring.is_some() || homing || rack_moving || badge_moving || sliding || self.pc_lit.as_ref().is_some_and(|fade| fade.at(now) != fade.to);
         self.next_frame = if moving {
             now
         } else {
@@ -6807,6 +6841,21 @@ fn place(placement: &mut Placement, edge: Edge, theme: &Theme, size: (f32, f32),
         (None, None, Edge::Left) => (monitor.left + inset, centred(placement.anchor.y, height, work.top, work.bottom)),
         (None, None, Edge::Right) => (monitor.right - inset - width, centred(placement.anchor.y, height, work.top, work.bottom)),
         (None, None, Edge::Top) => (centred(placement.anchor.x, width, work.left, work.right), monitor.top + inset),
+    };
+    // Let go off its place: on its way there from where it was let go (see `Placement::homing`).
+    let (left, top) = match placement.homing.filter(|_| placement.held.is_none()) {
+        Some((from, since)) => {
+            let t = since.elapsed().as_secs_f32() / HOMING.as_secs_f32();
+            if t >= 1.0 {
+                placement.homing = None;
+                (left, top)
+            } else {
+                let along = crate::ui::motion::MOVE.at(t);
+                let between = |a: i32, b: i32| a + ((b - a) as f32 * along).round() as i32;
+                (between(from.x, left), between(from.y, top))
+            }
+        }
+        None => (left, top),
     };
     let panel = RECT { left, top, right: left + width, bottom: top + height };
     let rack = rack.map(|(w, h)| {

@@ -5602,9 +5602,8 @@ impl Widget {
     /// the panel or not, going back to the panel on its way, and once put down a note at rest, an ordinary one. Whether
     /// it is still moving.
     fn carry(&mut self, seconds: f32) -> bool {
-        if self.content.stuck_note().is_none() {
-            return false;
-        }
+        // (A note leans as it is moved, as paper in hand does; any other widget is lifted only.)
+        let note = self.content.stuck_note().is_some();
         let in_hand = !self.pinned && matches!(self.drag, Some(Drag::Move { moved: true, .. }));
         let scale = self.contact.scale;
         // How fast it goes across (DIPs a millisecond), as the hand moved it lately.
@@ -5620,7 +5619,7 @@ impl Widget {
         };
         let (most, per) = if self.pulled.is_some() { LEAN_PULLED } else { LEAN_MOVED };
         self.lift.target = if in_hand { 1.0 } else { 0.0 };
-        self.lean.target = if in_hand { (across * per).clamp(-most, most) } else { 0.0 };
+        self.lean.target = if in_hand && note { (across * per).clamp(-most, most) } else { 0.0 };
         // Lifted and leaning about where it is held; at rest, about its middle (asked for, it is lifted there: see
         // `Widgets::raise_note`). Pulled off the panel, held as `Pulled::grab_at` says (see `frame`).
         if self.pulled.is_none() {
@@ -5784,6 +5783,8 @@ impl Widget {
                 self.fling = None;
                 self.unsaved = true;
                 self.opacity = 1.0;
+                // (Back onto its screen, glided there as one let go is: see `homing`.)
+                self.homing = Some((self.at, now));
                 if let Some(contact) = monitor_at(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }) {
                     self.moved_to(contact);
                 }
@@ -6404,12 +6405,18 @@ impl Widget {
         let carrying = self.pulled.is_some() || self.lift.value > 0.01;
         let offered = self.buttons_seen(now);
         let button_looks: Vec<(f32, f32)> = offered.iter().map(|(_, button, ..)| (self.button_lights.lit(button, self.tip == Some(*button)), self.button_lights.pressed(button))).collect();
-        // A note lifted and leaning (see `carry`): drawn larger about where it is held and turned there, its shadow
-        // under it; pulled off the panel, its card under it as much as it is still its card.
-        let carried = self.content.stuck_note().is_some().then(|| {
+        // Lifted, a note leaning too (see `carry`): drawn larger about where it is held and turned there, its shadow under
+        // it, its corners as its ground's; a note pulled off the panel, its card under it as much as it is still its card.
+        let carried = {
             let card = self.pulled.as_ref().map(|pulled| (pulled.morph.value.clamp(0.0, 1.0), pulled.number, pulled.card_px / px));
-            (card, self.lift.value, self.lean.value, self.about)
-        });
+            Some((card, self.lift.value, self.lean.value, self.about))
+        };
+        let (is_note, skinned) = (self.content.stuck_note().is_some(), self.content.skinned(music_ground));
+        let shadow_radius = move |theme: &Theme, turned: f32| match () {
+            _ if is_note => view::note_radius(theme, true) + (theme.radius - view::note_radius(theme, true)) * turned,
+            _ if skinned => theme.radius,
+            _ => crate::ui::music::RADIUS,
+        };
         let settings_lit = self.settings_lit();
         // Its pill, as far as it shows (see `ui::pill`); its readings coming in from the side of the PC it turned to.
         let pill = self.pill.as_ref().filter(|_| !carrying).map(|pill| (pill.clone(), self.pill_box(pill)));
@@ -6465,6 +6472,14 @@ impl Widget {
                 _ => Matrix3x2::identity(),
             };
             let local = held * Matrix3x2::translation(margin, margin);
+            // Lifted: its shadow lifted with it.
+            if let Some((card, lift, ..)) = carried {
+                let shadow = lifted_shadow(lift);
+                if shadow.dark > 0.0 {
+                    let radius = shadow_radius(scene.theme, card.map_or(1.0, |(m, ..)| m));
+                    drawn_in(frame, local, || frame.shadow(Color::hex(0, shadow.dark), 0.0, 0.0, size.0, size.1, radius, shadow.blur, shadow.drop));
+                }
+            }
             // A music widget's own ground's colour along its edges: its buttons in it.
             let mut button_ground = None;
             match content {
@@ -6484,17 +6499,11 @@ impl Widget {
                             view::carry_tiles(carried.clone());
                         }
                     }
-                    // Carried: its shadow lifted with it, and pulled off the panel, its card turning into the note over it
-                    // (its card seen till it is half a note, the note from nothing to whole by then).
+                    // Pulled off the panel, its card turning into the note over it (its card seen till it is half a note,
+                    // the note from nothing to whole by then).
                     let mut page = 1.0;
-                    if let Some((card, lift, ..)) = carried {
+                    if let Some((card, ..)) = carried {
                         drawn_in(frame, local, || {
-                            let turned = card.map_or(1.0, |(m, ..)| m);
-                            let shadow = lifted_shadow(lift);
-                            if shadow.dark > 0.0 {
-                                let radius = view::note_radius(scene.theme, true) + (scene.theme.radius - view::note_radius(scene.theme, true)) * turned;
-                                frame.shadow(Color::hex(0, shadow.dark), 0.0, 0.0, size.0, size.1, radius, shadow.blur, shadow.drop);
-                            }
                             if let Some((m, number, k)) = card {
                                 let seen = (2.0 * (1.0 - m)).min(1.0);
                                 if seen > 0.0 {

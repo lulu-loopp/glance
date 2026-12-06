@@ -1751,14 +1751,17 @@ fn tile_held(hit: Hit) -> Held {
     }
 }
 
-/// The box a thing on a station's lane (pressed as `hit`) draws its picture in, of `face`: pressed, drawn in a little;
-/// put back lately, as large as it has sprung back to by now, about its middle.
-fn tile_face(hit: Hit, face: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+/// The box a thing on a station's lane (pressed as `hit`) draws its picture in, of `face`: pressed (`pressed`, as the
+/// window's lights have it: see `Scene::pressed`), drawn in a little, going in and springing back as a button pressed
+/// does, as far in as `PRESSED_IN`; put back lately, as large as it has sprung back to by now, about its middle.
+fn tile_face(hit: Hit, pressed: f32, face: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
     let (x, y, w, h) = face;
+    let pressed_in = 1.0 - (1.0 - pressed) / (1.0 - super::motion::PRESSED) * (1.0 - PRESSED_IN);
     let k = match (tile_held(hit), tile_landed(hit)) {
-        (Held::Pressed, _) => PRESSED_IN,
+        (Held::Pressed, _) => pressed_in,
         (_, Some(at)) => landed_size(at),
-        _ => 1.0,
+        (Held::Away, None) => 1.0,
+        (Held::Not, None) => pressed_in,
     };
     let (dx, dy) = (w * (1.0 - k) / 2.0, h * (1.0 - k) / 2.0);
     (x + dx, y + dy, w - 2.0 * dx, h - 2.0 * dy)
@@ -7256,7 +7259,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                 let plate = if view == ShelfView::Large { large_plate(place.w, tall) } else { place.w * PLATE };
                 let card = (x - CARD_PAD, y - CARD_PAD, place.w + 2.0 * CARD_PAD, place.h + 2.0 * CARD_PAD);
                 tile_plate(frame, theme, card, plate_round(theme, face_round(theme, place.w.min(plate)), CARD_PAD), lit, chosen);
-                let (fx, fy, fw, fh) = tile_face(pressed, (x, y, place.w, plate));
+                let (fx, fy, fw, fh) = tile_face(pressed, scene.pressed(pressed), (x, y, place.w, plate));
                 face_drawn(pressed, Rect { x: fx, y: fy, w: fw, h: fh });
                 paint_face(frame, theme, ink, tile, fx, fy, fw, fh, arriving.0);
                 arrival_glow(frame, theme, ink, arriving.1, (fx, fy, fw, fh));
@@ -7280,7 +7283,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
             }
             Shows::Row => {
                 tile_plate(frame, theme, (x - 2.0, y - 2.0, place.w + 4.0, place.h + 4.0), 8.0, lit, chosen);
-                let (fx, fy, fw, fh) = tile_face(pressed, (x + (TILE_W - TILE_PICTURE) / 2.0, y, TILE_PICTURE, TILE_PICTURE));
+                let (fx, fy, fw, fh) = tile_face(pressed, scene.pressed(pressed), (x + (TILE_W - TILE_PICTURE) / 2.0, y, TILE_PICTURE, TILE_PICTURE));
                 face_drawn(pressed, Rect { x: fx, y: fy, w: fw, h: fh });
                 paint_face(frame, theme, ink, tile, fx, fy, fw, fh, arriving.0);
                 arrival_glow(frame, theme, ink, arriving.1, (fx, fy, fw, fh));
@@ -7308,7 +7311,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                 tile_plate(frame, theme, (x - 4.0 + indent, y + 1.0, place.w + 8.0 - indent, place.h - 2.0), plate_round(theme, face_round(theme, LIST_PICTURE), 4.0), lit, chosen);
                 let x = x + indent;
                 let width = width - indent;
-                let (fx, fy, fw, fh) = tile_face(pressed, (x, y + (LIST_ROW - LIST_PICTURE) / 2.0, LIST_PICTURE, LIST_PICTURE));
+                let (fx, fy, fw, fh) = tile_face(pressed, scene.pressed(pressed), (x, y + (LIST_ROW - LIST_PICTURE) / 2.0, LIST_PICTURE, LIST_PICTURE));
                 face_drawn(pressed, Rect { x: fx, y: fy, w: fw, h: fh });
                 paint_face(frame, theme, ink, tile, fx, fy, fw, fh, arriving.0);
                 arrival_glow(frame, theme, ink, arriving.1, (fx, fy, fw, fh));
@@ -7540,29 +7543,52 @@ enum Mark {
 /// how long that takes to come in.
 const HINT_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
 const HINT_IN: std::time::Duration = super::motion::QUICK;
+const HINT_OUT: std::time::Duration = super::motion::leaving(super::motion::QUICK);
 
 /// The preview's shortcut said on a thing that may be looked at larger (see `ui::look`), once the pointer has rested on
-/// it a moment: what it rests on, and since when.
+/// it a moment: what it rests on, and since when; and the one said before, going from as far in as it was, since when
+/// (as a small thing goes).
 #[derive(Clone, Copy, Default)]
 pub struct Hint {
     on: Option<(Hit, std::time::Instant)>,
+    going: Option<(Hit, f32, std::time::Instant)>,
 }
 
 impl Hint {
     /// Followed to `now`, the pointer on `over` (none where nothing it is on may be looked at, or the shortcut is not
-    /// to be said there): what it is said on, and how shown (0–1).
+    /// to be said there): what it is said on, and how shown (0–1), coming in or going.
     pub fn step(&mut self, over: Option<Hit>, now: std::time::Instant) -> Option<(Hit, f32)> {
         let over = over.filter(|hit| hit.looks());
         if self.on.map(|(hit, _)| hit) != over {
+            if let Some((hit, shown)) = self.on.and_then(|on| Self::coming(on, now)) {
+                self.going = Some((hit, shown, now));
+            }
             self.on = over.map(|hit| (hit, now));
         }
-        let (hit, since) = self.on?;
+        if let Some(coming) = self.on.and_then(|on| Self::coming(on, now)) {
+            self.going = None;
+            return Some(coming);
+        }
+        let (hit, from, since) = self.going?;
+        let t = now.saturating_duration_since(since).as_secs_f32() / HINT_OUT.as_secs_f32();
+        if t >= 1.0 {
+            self.going = None;
+            return None;
+        }
+        Some((hit, from * (1.0 - super::motion::LEAVE.at(t))))
+    }
+
+    /// How far in what it rests on (`on`, since when) is said at `now`, once it is.
+    fn coming((hit, since): (Hit, std::time::Instant), now: std::time::Instant) -> Option<(Hit, f32)> {
         let shown = now.saturating_duration_since(since).saturating_sub(HINT_AFTER).as_secs_f32() / HINT_IN.as_secs_f32();
         (shown > 0.0).then_some((hit, super::motion::ENTER.at(shown)))
     }
 
-    /// When it is to be drawn again, as it comes in (none once it is in, or with nothing to say).
+    /// When it is to be drawn again, as it comes in or goes (none once it is in, or with nothing to say).
     pub fn due(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        if self.going.is_some() {
+            return Some(now);
+        }
         let (_, since) = self.on?;
         (now < since + HINT_AFTER + HINT_IN).then(|| (since + HINT_AFTER).max(now))
     }
@@ -9413,12 +9439,17 @@ pub(crate) mod tests {
         assert_eq!(hint.due(start + HINT_AFTER + HINT_IN / 2), Some(start + HINT_AFTER + HINT_IN / 2));
         assert_eq!(hint.step(Some(Hit::Shelf(1)), start + ms(2000)), Some((Hit::Shelf(1), 1.0)));
         assert_eq!(hint.due(start + ms(2000)), None);
-        // (Onto another: from the start again.)
-        assert_eq!(hint.step(Some(Hit::Copied(3)), start + ms(2010)), None);
-        assert_eq!(hint.due(start + ms(2010)), Some(start + ms(2010) + HINT_AFTER));
-        // (Onto what may not be looked at, or nothing: none, nothing due.)
-        assert_eq!(hint.step(Some(Hit::Settings), start + ms(3000)), None);
-        assert_eq!(hint.due(start + ms(3000)), None);
+        // (Onto another: the one said going, from as far in as it was, then from the start again.)
+        assert_eq!(hint.step(Some(Hit::Copied(3)), start + ms(2010)), Some((Hit::Shelf(1), 1.0)));
+        let (went, going) = hint.step(Some(Hit::Copied(3)), start + ms(2010) + HINT_OUT / 2).unwrap();
+        assert!(went == Hit::Shelf(1) && going < 1.0 && going > 0.0, "{going}");
+        assert_eq!(hint.due(start + ms(2010) + HINT_OUT / 2), Some(start + ms(2010) + HINT_OUT / 2));
+        assert_eq!(hint.step(Some(Hit::Copied(3)), start + ms(2010) + HINT_OUT), None);
+        assert_eq!(hint.due(start + ms(2010) + HINT_OUT), Some(start + ms(2010) + HINT_AFTER));
+        // (Onto what may not be looked at, or nothing: the one said going, then none, nothing due.)
+        assert_eq!(hint.step(Some(Hit::Settings), start + ms(3000)), Some((Hit::Copied(3), 1.0)));
+        assert_eq!(hint.step(Some(Hit::Settings), start + ms(3000) + HINT_OUT), None);
+        assert_eq!(hint.due(start + ms(3000) + HINT_OUT), None);
         assert_eq!(hint.step(None, start + ms(4000)), None);
     }
 
@@ -15059,11 +15090,18 @@ seven".into()));
         let id = 0x5EED_0001;
         let hit = Hit::Shelf(id);
         let tiles = [Tile { id, label: "Held".into(), about: String::new(), face: Face::Link, pinned: false, when: None, tags: Vec::new(), badge: None, part: None, group: Grouped::Alone }];
-        let drawn = || {
+        // (Pressed: as the window's lights have it, held down a while.)
+        let mut held = crate::ui::thumb::Dots::new();
+        let since = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        held.light(since, None, Some(hit));
+        held.light(std::time::Instant::now(), None, Some(hit));
+        let held_scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &held, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+        let drawn_in = |scene: &Scene| {
             let (reach, mut hits) = (Reach::default(), Vec::new());
-            paint_shelf(&reach, &scene, ink, (0.0, 0.0, 324.0), &tiles, &LanePage::default(), Shows::View(ShelfView::Cards), STATION_TALL, None, false, &mut hits);
+            paint_shelf(&reach, scene, ink, (0.0, 0.0, 324.0), &tiles, &LanePage::default(), Shows::View(ShelfView::Cards), STATION_TALL, None, false, &mut hits);
             (reach.reach.get().unwrap(), reach.said.take(), hits.iter().any(|one| one.4 == hit))
         };
+        let drawn = || drawn_in(&scene);
         let (whole, said, pressed_there) = drawn();
         assert!(said.contains(&"Held".to_string()) && pressed_there, "{said:?}");
         carry_tiles(vec![hit]);
@@ -15072,7 +15110,7 @@ seven".into()));
         assert!(!said.contains(&"Held".to_string()) && pressed_there, "{said:?}");
         assert!((away.0 - whole.0).abs() < 1.0 && (away.1 - whole.1).abs() < 1.0, "{away:?} of {whole:?}");
         press_tile(Some(hit));
-        let (pressed, ..) = drawn();
+        let (pressed, ..) = drawn_in(&held_scene);
         press_tile(None);
         let plate = (324.0 - SHELF_GAP * 2.0) / 3.0 * PLATE;
         assert!(pressed.1 > whole.1 + plate * (1.0 - PRESSED_IN) / 2.0 * 0.5 && pressed.0 > whole.0, "{pressed:?} of {whole:?}");
@@ -15359,13 +15397,13 @@ seven".into()));
         carry_tiles(vec![one, two]);
         settle_tiles(&[one]);
         assert!(matches!(tile_held(one), Held::Not) && tile_landed(one).is_none());
-        assert_eq!(tile_face(one, face), face);
+        assert_eq!(tile_face(one, 1.0, face), face);
         assert!(matches!(tile_held(two), Held::Away));
         // (Put back otherwise, it springs back from smaller.)
         land_tiles(vec![two], std::time::Instant::now());
-        assert_ne!(tile_face(two, face), face);
+        assert_ne!(tile_face(two, 1.0, face), face);
         settle_tiles(&[two]);
-        assert_eq!(tile_face(two, face), face);
+        assert_eq!(tile_face(two, 1.0, face), face);
     }
 
     /// A slider's knob, its filling all the way and the pointer on it, reaches past its track's end no further than
