@@ -65,6 +65,10 @@ thread_local! {
     static EASED: std::cell::RefCell<std::collections::HashMap<u64, (f32, f32, std::time::Instant, std::time::Instant)>> = std::cell::RefCell::new(std::collections::HashMap::new());
     /// Whether a reading was drawn on its way on this thread since this was last asked (see `easing`).
     static EASING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The devices each devices' list drawn on this thread lately drew (by the list, see `paint_devices`): each as it
+    /// was drawn last, where (see `DevicePlace`), how much of it shows (coming as it is joined, going as it is gone),
+    /// and when it was last drawn.
+    static DEVICES_DRAWN: std::cell::RefCell<std::collections::HashMap<String, Vec<(DeviceSample, DevicePlace, crate::ui::motion::Transition, std::time::Instant)>>> = std::cell::RefCell::new(std::collections::HashMap::new());
     /// The notes stuck on the desktop written in where they are now, by their names (see `written_in_place`).
     static IN_PLACE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Where each thing on a station drawn on this thread lately has its face, by what it is pressed as (see `faces`).
@@ -4026,53 +4030,126 @@ fn device_via(via: DeviceVia, lang: Lang) -> &'static str {
     }
 }
 
-/// The wireless devices from (`left`, `top`), `width` across, as `how` draws them (see `Devices`).
-fn paint_devices(frame: &dyn Canvas, scene: &Scene, ink: Ink, devices: &[DeviceSample], how: Devices, (left, top, width): (f32, f32, f32), part: &dyn Fn(&str)) {
+/// Where a device is drawn in its list, as `Devices` draws it: a ring across a share (its middle, its row's top, the
+/// share's width), or a row (its left, its top, its width).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DevicePlace {
+    Ring(f32, f32, f32),
+    Row(f32, f32, f32),
+}
+
+/// The wireless devices from (`left`, `top`), `width` across, as `how` draws them (see `Devices`), in the list `list`
+/// (what tells it from the others drawn on the thread). Each joined since comes in where it goes, each gone fades where
+/// it was, and the rest move to where they go now, as rows come and go (see `motion::opening`). The list drawn in
+/// another form, each is drawn in its place in it at once.
+fn paint_devices(frame: &dyn Canvas, scene: &Scene, ink: Ink, devices: &[DeviceSample], how: Devices, (left, top, width): (f32, f32, f32), list: &str, part: &dyn Fn(&str)) {
+    use crate::ui::motion::Transition;
     let theme = scene.theme;
     let percent = |device: &DeviceSample| device.level.map_or(UNREAD.to_string(), |level| format!("{level}%"));
-    match how {
-        Devices::Rings => {
-            let (size, ..) = DEVICE_RING;
-            for (row, devices) in devices.chunks(DEVICE_RINGS_ACROSS).enumerate() {
+    let (named, columns) = match how {
+        Devices::Named(columns) => (true, columns.max(1)),
+        _ => (false, 1),
+    };
+    let (tall, gap, ring) = if named { (DEVICE_NAMED, DEVICE_NAMED_GAP, DEVICE_NAMED_RING) } else { (DEVICE_ROW, DEVICE_ROW_GAP, DEVICE_ROW_RING) };
+    let figure = frame.measure("100%", theme.small);
+    let across = (width - DEVICE_NAMED_APART * (columns - 1) as f32) / columns as f32;
+    // Where each goes now.
+    let (size, ..) = DEVICE_RING;
+    let places: Vec<DevicePlace> = match how {
+        Devices::Rings => devices
+            .chunks(DEVICE_RINGS_ACROSS)
+            .enumerate()
+            .flat_map(|(row, those)| {
                 let row_top = top + DEVICE_RINGS_TOP + row as f32 * (size + DEVICE_RING_UNDER + LINE + DEVICE_RINGS_GAP);
                 // (Spread across as evenly as they go, each in the middle of its share.)
-                let share = width / devices.len() as f32;
-                for (i, device) in devices.iter().enumerate() {
-                    part(&device.key);
-                    let cx = left + share * (i as f32 + 0.5);
-                    device_ring(frame, theme, ink, device, Point { x: cx, y: row_top + size / 2.0 }, DEVICE_RING);
-                    let (said, font) = (percent(device), Font { weight: 600.0, ..theme.value });
-                    let wide = frame.measure(&said, font).min(share);
-                    frame.text(&said, font, theme.text, cx - wide / 2.0, row_top + size + DEVICE_RING_UNDER, wide + 1.0, Align::Start);
-                }
-            }
-        }
-        Devices::Rows | Devices::Named(_) => {
-            let (named, columns) = match how {
-                Devices::Named(columns) => (true, columns.max(1)),
-                _ => (false, 1),
-            };
-            let (tall, gap, ring) = if named { (DEVICE_NAMED, DEVICE_NAMED_GAP, DEVICE_NAMED_RING) } else { (DEVICE_ROW, DEVICE_ROW_GAP, DEVICE_ROW_RING) };
-            let figure = frame.measure("100%", theme.small);
-            let across = (width - DEVICE_NAMED_APART * (columns - 1) as f32) / columns as f32;
-            for (i, device) in devices.iter().enumerate() {
-                part(&device.key);
+                let share = width / those.len() as f32;
+                (0..those.len()).map(move |i| DevicePlace::Ring(left + share * (i as f32 + 0.5), row_top, share))
+            })
+            .collect(),
+        Devices::Rows | Devices::Named(_) => (0..devices.len())
+            .map(|i| {
                 let (row, column) = (i / columns, i % columns);
-                let row_top = top + gap + row as f32 * (gap + tall);
-                let (left, width) = (left + column as f32 * (across + DEVICE_NAMED_APART), across);
-                device_ring(frame, theme, ink, device, Point { x: left + ring.0 / 2.0, y: row_top + tall / 2.0 }, ring);
-                let words = left + ring.0 + if named { 12.0 } else { 10.0 };
-                let room = (left + width - figure - 8.0 - words).max(0.0);
-                if named {
-                    let lines = row_top + (tall - 2.0 * LINE) / 2.0;
-                    frame.text(&device.called(scene.lang == Lang::Zh), theme.body, theme.text, words, lines, room, Align::Start);
-                    frame.text(device_via(device.via, scene.lang), theme.small, theme.text3, words, lines + LINE, room, Align::Start);
-                } else {
-                    frame.text(&device.called(scene.lang == Lang::Zh), theme.small, theme.text, words, row_top + (tall - LINE) / 2.0, room, Align::Start);
-                }
-                frame.text(&percent(device), theme.small, theme.text2, left + width - figure, row_top + (tall - LINE) / 2.0, figure, Align::End);
+                DevicePlace::Row(left + column as f32 * (across + DEVICE_NAMED_APART), top + gap + row as f32 * (gap + tall), across)
+            })
+            .collect(),
+    };
+    let draw = |device: &DeviceSample, place: DevicePlace| match place {
+        DevicePlace::Ring(cx, row_top, share) => {
+            device_ring(frame, theme, ink, device, Point { x: cx, y: row_top + size / 2.0 }, DEVICE_RING);
+            let (said, font) = (percent(device), Font { weight: 600.0, ..theme.value });
+            let wide = frame.measure(&said, font).min(share);
+            frame.text(&said, font, theme.text, cx - wide / 2.0, row_top + size + DEVICE_RING_UNDER, wide + 1.0, Align::Start);
+        }
+        DevicePlace::Row(left, row_top, width) => {
+            device_ring(frame, theme, ink, device, Point { x: left + ring.0 / 2.0, y: row_top + tall / 2.0 }, ring);
+            let words = left + ring.0 + if named { 12.0 } else { 10.0 };
+            let room = (left + width - figure - 8.0 - words).max(0.0);
+            if named {
+                let lines = row_top + (tall - 2.0 * LINE) / 2.0;
+                frame.text(&device.called(scene.lang == Lang::Zh), theme.body, theme.text, words, lines, room, Align::Start);
+                frame.text(device_via(device.via, scene.lang), theme.small, theme.text3, words, lines + LINE, room, Align::Start);
+            } else {
+                frame.text(&device.called(scene.lang == Lang::Zh), theme.small, theme.text, words, row_top + (tall - LINE) / 2.0, room, Align::Start);
+            }
+            frame.text(&percent(device), theme.small, theme.text2, left + width - figure, row_top + (tall - LINE) / 2.0, figure, Align::End);
+        }
+    };
+    // Each where it is drawn: moving to its place from where it was in the same form, coming in where the list was
+    // drawn before without it, those gone fading where they were. (Forgotten once not drawn a while: hidden, the lane's
+    // devices are drawn in place as it shows again.)
+    let now = std::time::Instant::now();
+    let (rise, fall) = crate::ui::motion::opening();
+    let reduced = crate::ui::motion::reduced();
+    let form = |place: &DevicePlace| std::mem::discriminant(place);
+    let mut moving = false;
+    let drawn: Vec<(DeviceSample, DevicePlace, f32, bool)> = DEVICES_DRAWN.with_borrow_mut(|lists| {
+        let kept = lists.entry(list.to_string()).or_default();
+        kept.retain(|(.., last)| now.saturating_duration_since(*last) < std::time::Duration::from_secs(10));
+        let known = !kept.is_empty();
+        for (device, _, seen, _) in kept.iter_mut() {
+            if !devices.iter().any(|now| now.key == device.key) {
+                moving |= seen.toward(0.0, now, rise, fall);
             }
         }
+        for (device, place) in devices.iter().zip(&places) {
+            match kept.iter_mut().find(|(each, ..)| each.key == device.key) {
+                Some((each, at, seen, last)) => {
+                    each.clone_from(device);
+                    *at = *place;
+                    *last = now;
+                    moving |= seen.toward(1.0, now, rise, fall);
+                }
+                None => {
+                    let mut seen = Transition::settled(if known { 0.0 } else { 1.0 });
+                    moving |= seen.toward(1.0, now, rise, fall);
+                    kept.push((device.clone(), *place, seen, now));
+                }
+            }
+        }
+        kept.retain(|(device, _, seen, _)| devices.iter().any(|now| now.key == device.key) || seen.value(now) > 0.0);
+        kept.iter().map(|(device, place, seen, _)| (device.clone(), *place, seen.value(now), devices.iter().any(|now| now.key == device.key))).collect()
+    });
+    for (device, place, seen, listed) in drawn {
+        // (Moving to where it goes, from where it was drawn: see `eased`. In another form, there at once.)
+        let moved = |what: &str, to: f32| if reduced { to } else { eased(("device", list, &device.key, what, form(&place)), to) };
+        let place = match place {
+            DevicePlace::Ring(x, y, w) => DevicePlace::Ring(moved("x", x), moved("y", y), w),
+            DevicePlace::Row(x, y, w) => DevicePlace::Row(moved("x", x), moved("y", y), w),
+        };
+        if listed {
+            part(&device.key);
+        }
+        if seen < 1.0 {
+            frame.fade(seen);
+        }
+        draw(&device, place);
+        if seen < 1.0 {
+            frame.unfade();
+        }
+    }
+    if moving {
+        GLIDING.with(|gliding| gliding.set(true));
+        EASING.with(|easing| easing.set(true));
     }
 }
 
@@ -5969,7 +6046,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 let room = height + (area.h - natural).max(0.0);
                 // (As wide as it was laid out, past what it is drawn wider: a widget made wider holds more across.)
                 let how = Devices::of(*rings, *full, devices.len(), height, room, width, width - wider);
-                paint_devices(frame, scene, ink, devices, how, (left, y, width), &part);
+                paint_devices(frame, scene, ink, devices, how, (left, y, width), id, &part);
             }
             (Block::Facts { rows, gap, presses }, Pass::Content) => {
                 for (i, (label, value, hot)) in rows.iter().enumerate() {
@@ -11572,7 +11649,7 @@ otepad.exe", "Notepad"),
             let rows = Lane { id: "devices".into(), blocks: vec![head("设备", "", "", false), Block::Devices { devices: devices.to_vec(), rings: false, full: true }], ink };
             save(&rows, &|_, _| {}, 0.0, format!("rows-{count}"));
             let bare = Lane { id: "devices".into(), blocks: vec![head("设备", "", "", false)], ink };
-            let named = |frame: &dyn Canvas, top: f32| paint_devices(frame, &scene, ink, devices, Devices::Named(1), (theme.pad_x, top, width), &|_| {});
+            let named = |frame: &dyn Canvas, top: f32| paint_devices(frame, &scene, ink, devices, Devices::Named(1), (theme.pad_x, top, width), "devices", &|_| {});
             save(&bare, &named, count as f32 * (DEVICE_NAMED_GAP + DEVICE_NAMED), format!("named-{count}"));
             // (The rows of small rings drawn as close as the bars' rows: a smaller ring, its name up to its figure.)
             let close = |frame: &dyn Canvas, top: f32| {
@@ -13466,7 +13543,7 @@ seven".into()));
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let devices = [device("a", DeviceKind::Headphones, 100, false), device("b", DeviceKind::Keyboard, 42, false), device("c", DeviceKind::Mouse, 40, false), device("d", DeviceKind::Gamepad, 70, false)];
         let recorder = Recorder::new(&Nothing, 1.0, (0.0, 0.0));
-        paint_devices(&recorder, &scene, theme.ink("devices"), &devices, Devices::Named(3), (10.0, 0.0, 648.0), &|_| {});
+        paint_devices(&recorder, &scene, theme.ink("devices"), &devices, Devices::Named(3), (10.0, 0.0, 648.0), "devices", &|_| {});
         let centres: Vec<Point> = recorder.parts().into_iter().flat_map(|part| part.ops).filter_map(|op| if let Op::Icon { centre, .. } = op { Some(centre) } else { None }).collect();
         let across = (648.0 - 2.0 * DEVICE_NAMED_APART) / 3.0;
         let (first, rows) = (10.0 + DEVICE_NAMED_RING.0 / 2.0, DEVICE_NAMED_GAP + DEVICE_NAMED);

@@ -4817,7 +4817,7 @@ impl<'a> Panel<'a> {
         self.next_frame = now;
     }
 
-    /// Going back to its own size (see `restoring`): as large as it has come at `now`, laid out afresh each frame; there
+    /// Going back to its own size (see `restoring`): as large as it has come at `now`, laid out afresh each frame. There
     /// at once where `done` (the panel going), and kept once there.
     fn step_restore(&mut self, now: Instant, done: bool) {
         let Some((since, from, to, edges, rect)) = self.restoring else { return };
