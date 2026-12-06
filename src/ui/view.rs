@@ -1684,27 +1684,40 @@ pub struct NoteCard {
 }
 
 /// A note's card as it is held from the panel: pressed there (pulled off as the pointer goes far enough), drawn pressed
-/// in a little; or carried away, the room it left outlined till it is put down elsewhere or comes back to it.
+/// in a little, or carried away, the room it left outlined till it is put down elsewhere or comes back to it, as much
+/// of that outline showing as `room_shown` says (all of it, `ROOM_ALL`, while it is away, going as it comes back).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Held {
     #[default]
     Not,
     Pressed,
-    Away,
+    Away(u8),
+}
+
+/// All of a room left outlined (see `Held::Away`).
+pub const ROOM_ALL: u8 = u8::MAX;
+
+/// How much of the outline of a room left shows, what was carried off it `left` DIPs from it on its way back: all of
+/// it till it is near, going over the last of its way, none as it is about to land (it covers its room by then, and
+/// the outline does not go at once as it lands).
+pub fn room_shown(left: f32) -> u8 {
+    const FADES_OVER: (f32, f32) = (1.0, 32.0);
+    (((left - FADES_OVER.0) / (FADES_OVER.1 - FADES_OVER.0)).clamp(0.0, 1.0) * f32::from(ROOM_ALL)).round() as u8
 }
 
 /// The note pressed on the panel to be pulled off it, by its number (see `press_note`).
 static PRESSED_NOTE: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-/// The notes carried off the panel now, by their numbers (see `carry_notes`).
-static AWAY_NOTES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+/// The notes carried off the panel now, by their numbers, and how much of the rooms they left shows (see `carry_notes`).
+static AWAY_NOTES: std::sync::Mutex<Vec<(u64, u8)>> = std::sync::Mutex::new(Vec::new());
 
 /// The note pressed on the panel to be pulled off it (its number), or none; whether that changed.
 pub fn press_note(number: Option<u64>) -> bool {
     std::mem::replace(&mut *PRESSED_NOTE.lock().unwrap(), number) != number
 }
 
-/// The notes carried off the panel now (their numbers: in hand, or going back to it); whether they changed.
-pub fn carry_notes(numbers: Vec<u64>) -> bool {
+/// The notes carried off the panel now (their numbers: in hand, or going back to it), and how much of the rooms they
+/// left shows (see `room_shown`): whether they changed.
+pub fn carry_notes(numbers: Vec<(u64, u8)>) -> bool {
     let mut away = AWAY_NOTES.lock().unwrap();
     let changed = *away != numbers;
     *away = numbers;
@@ -1713,8 +1726,8 @@ pub fn carry_notes(numbers: Vec<u64>) -> bool {
 
 /// How the note numbered `number` is held from the panel.
 fn held(number: u64) -> Held {
-    if AWAY_NOTES.lock().unwrap().contains(&number) {
-        Held::Away
+    if let Some(&(_, shown)) = AWAY_NOTES.lock().unwrap().iter().find(|(away, _)| *away == number) {
+        Held::Away(shown)
     } else if *PRESSED_NOTE.lock().unwrap() == Some(number) {
         Held::Pressed
     } else {
@@ -1732,9 +1745,12 @@ pub(crate) fn held_room(frame: &dyn Canvas, theme: &Theme, held: Held, (x, y, w,
             let (dx, dy) = (w * (1.0 - PRESSED_IN) / 2.0, h * (1.0 - PRESSED_IN) / 2.0);
             Some((x + dx, y + dy, w - 2.0 * dx, h - 2.0 * dy))
         }
-        Held::Away => {
-            frame.fill_rounded(theme.text.alpha(0.03), x, y, w, h, radius);
-            frame.stroke_rounded_dashed(theme.text.alpha(0.22), x, y, w, h, radius, 1.5);
+        Held::Away(shown) => {
+            let shown = f32::from(shown) / f32::from(ROOM_ALL);
+            if shown > 0.0 {
+                frame.fill_rounded(theme.text.alpha(0.03 * shown), x, y, w, h, radius);
+                frame.stroke_rounded_dashed(theme.text.alpha(0.22 * shown), x, y, w, h, radius, 1.5);
+            }
             None
         }
     }
@@ -1748,7 +1764,7 @@ pub(crate) const PRESSED_IN: f32 = 0.97;
 /// pressed, one at a time, as the pointer holds one. Carried off it by Glance (see `carry`), with what is chosen with
 /// it: their rooms outlined. Put back in them: springing back to their size from a little smaller (since when).
 static PRESSED_TILE: std::sync::Mutex<Option<Hit>> = std::sync::Mutex::new(None);
-static AWAY_TILES: std::sync::Mutex<Vec<Hit>> = std::sync::Mutex::new(Vec::new());
+static AWAY_TILES: std::sync::Mutex<Vec<(Hit, u8)>> = std::sync::Mutex::new(Vec::new());
 static LANDED_TILES: std::sync::Mutex<Vec<(Hit, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
 /// How a thing put back in its room springs back to its size (stiffness: see `Spring`; about a third of a second), from
@@ -1794,25 +1810,92 @@ pub fn press_tile(hit: Option<Hit>) -> bool {
 /// that changed.
 pub fn carry_tiles(hits: Vec<Hit>) -> bool {
     let mut away = AWAY_TILES.lock().unwrap();
+    let hits: Vec<(Hit, u8)> = hits.into_iter().map(|hit| (hit, ROOM_ALL)).collect();
     let changed = *away != hits;
     *away = hits;
     tile_changed(changed)
 }
 
+/// How much of the rooms things carried off a station's lane left shows (see `room_shown`), as they come back to them:
+/// drawn so.
+pub fn tiles_back(shown: &[(Hit, u8)]) {
+    let mut away = AWAY_TILES.lock().unwrap();
+    let mut changed = false;
+    for (hit, was) in away.iter_mut() {
+        if let Some(&(_, now)) = shown.iter().find(|(one, _)| one == hit) {
+            changed |= std::mem::replace(was, now) != now;
+        }
+    }
+    tile_changed(changed);
+}
+
+/// Whether what `hit` presses is carried off its room (a thing on a station's lane, a note's card): not lit there, as
+/// nothing of it is drawn there (lit once it is back, from unlit).
+pub fn carried_off(hit: Hit) -> bool {
+    match hit {
+        Hit::Note(number) => matches!(held(number), Held::Away(_)),
+        hit => matches!(tile_held(hit), Held::Away(_)),
+    }
+}
+
 /// Things carried off a station's lane put back in their rooms at `at` (each as it comes back, or all at once): no
 /// longer carried, springing back to their size, the others carried still.
 pub fn land_tiles(hits: Vec<Hit>, at: std::time::Instant) {
-    AWAY_TILES.lock().unwrap().retain(|away| !hits.contains(away));
+    AWAY_TILES.lock().unwrap().retain(|(away, _)| !hits.contains(away));
     let mut landed = LANDED_TILES.lock().unwrap();
     landed.retain(|(hit, when)| !hits.contains(hit) && when.elapsed() < LANDED_FOR);
     landed.extend(hits.into_iter().map(|hit| (hit, at)));
     tile_changed(true);
 }
 
+/// How many times things carried off have been put back in their rooms as they were drawn coming there (see
+/// `settle_tiles`), and the most of them each window that draws such rooms had seen as it last drew (by its window):
+/// what carried one draws it on till what it was lifted off has drawn it there (see `carry`), else neither drew it for
+/// a frame, and it flashed.
+static ROOMS_SETTLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ROOMS_DRAWN: std::sync::Mutex<Vec<(isize, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// A thing carried off put back in its room as it was drawn coming there (see `ROOMS_SETTLED`).
+pub fn room_settled() {
+    ROOMS_SETTLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many times things carried off have been put back in their rooms so (see `ROOMS_SETTLED`).
+pub fn rooms_settled() -> u64 {
+    ROOMS_SETTLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many times things carried off were put back in their rooms, as the window `window` last drew (see
+/// `drawing_rooms`).
+pub fn rooms_drawn_in(window: isize) -> u64 {
+    ROOMS_DRAWN.lock().unwrap().iter().find(|(one, _)| *one == window).map_or(0, |(_, drawn)| *drawn)
+}
+
+/// Held while the window `window` draws what is carried off it (the panel, a widget, the look, the notice at the edge):
+/// as it is let go, that window drew what things put back in their rooms till then.
+pub struct DrawingRooms(isize, u64);
+
+pub fn drawing_rooms(window: isize) -> DrawingRooms {
+    DrawingRooms(window, ROOMS_SETTLED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+impl Drop for DrawingRooms {
+    fn drop(&mut self) {
+        let mut drawn = ROOMS_DRAWN.lock().unwrap();
+        match drawn.iter_mut().find(|(one, _)| *one == self.0) {
+            Some((_, was)) => *was = (*was).max(self.1),
+            None => drawn.push((self.0, self.1)),
+        }
+    }
+}
+
 /// Things carried off a station's lane put back in their rooms as they were drawn coming there (each flown back, drawn
 /// as its room draws it): no longer carried, drawn full at once, the others carried still.
 pub fn settle_tiles(hits: &[Hit]) {
-    AWAY_TILES.lock().unwrap().retain(|away| !hits.contains(away));
+    if !hits.is_empty() {
+        room_settled();
+    }
+    AWAY_TILES.lock().unwrap().retain(|(away, _)| !hits.contains(away));
     LANDED_TILES.lock().unwrap().retain(|(hit, _)| !hits.contains(hit));
     tile_changed(true);
 }
@@ -1841,13 +1924,13 @@ pub static HOLDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The things carried off a station's lane, if any are.
 pub fn away_tiles() -> Vec<Hit> {
-    AWAY_TILES.lock().unwrap().clone()
+    AWAY_TILES.lock().unwrap().iter().map(|(hit, _)| *hit).collect()
 }
 
 /// How the thing on a station's lane pressed as `hit` is held to be dragged off it.
 fn tile_held(hit: Hit) -> Held {
-    if AWAY_TILES.lock().unwrap().contains(&hit) {
-        Held::Away
+    if let Some(&(_, shown)) = AWAY_TILES.lock().unwrap().iter().find(|(away, _)| *away == hit) {
+        Held::Away(shown)
     } else if *PRESSED_TILE.lock().unwrap() == Some(hit) {
         Held::Pressed
     } else {
@@ -1864,7 +1947,7 @@ fn tile_face(hit: Hit, pressed: f32, face: (f32, f32, f32, f32)) -> (f32, f32, f
     let k = match (tile_held(hit), tile_landed(hit)) {
         (Held::Pressed, _) => pressed_in,
         (_, Some(at)) => landed_size(at),
-        (Held::Away, None) => 1.0,
+        (Held::Away(_), None) => 1.0,
         (Held::Not, None) => pressed_in,
     };
     let (dx, dy) = (w * (1.0 - k) / 2.0, h * (1.0 - k) / 2.0);
@@ -2709,16 +2792,16 @@ fn paint_notes(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32,
                 // What it lies over: the strips before it, as they show.
                 let under = |frame: &dyn Canvas| {
                     frame.clip(left - side, top - 2.0, width + 2.0 * side, under_room);
-                    for below in (1..at).filter(|below| shows(*below) && notes[*below].held != Held::Away) {
+                    for below in (1..at).filter(|below| shows(*below) && !matches!(notes[*below].held, Held::Away(_))) {
                         let (x, w) = across(below);
                         note_card_ground(frame, theme, notes[below].colour, (x, strip_y(below), w, NOTE_STRIP + foot), radius, 0.0, true, None);
                     }
                     frame.unclip();
                 };
                 let (x, w) = across(at);
-                if note.held == Held::Away {
+                if let held @ Held::Away(_) = note.held {
                     if !plain {
-                        held_room(frame, theme, Held::Away, (x, y, w, NOTE_STRIP), radius);
+                        held_room(frame, theme, held, (x, y, w, NOTE_STRIP), radius);
                     }
                     return;
                 }
@@ -7425,7 +7508,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
         let held = tile_held(pressed);
         // (Its name written in where it shows: drawn so, not lit, its buttons and the preview's shortcut put away.)
         let written = scene.naming.filter(|written| written.of.names(pressed));
-        let shown = held != Held::Away && written.is_none();
+        let shown = !matches!(held, Held::Away(_)) && written.is_none();
         let on = (scene.hover == Some(pressed) || on_button) && shown;
         // (How lit it is, coming and going: as it is, or as its buttons are, the pointer on one of them.)
         let lit = if shown { buttons.iter().flatten().map(|(button, _)| scene.lit(*button)).chain(unfold.map(|unfold| scene.lit(unfold))).fold(scene.lit(pressed), f32::max) } else { 0.0 };
@@ -7434,7 +7517,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
         let copied = scene.thumbs.copied(pressed);
         let arriving = arriving(scene.thumbs.arrived(pressed));
         // Carried off it: the room it left, outlined (its picture's, or as a row, the row's), nothing of it there.
-        if held == Held::Away {
+        if let Held::Away(_) = held {
             let left_room = match shows {
                 Shows::View(view @ (ShelfView::Cards | ShelfView::Large)) => {
                     let plate = if view == ShelfView::Large { large_plate(place.w, tall) } else { place.w * PLATE };
@@ -7443,7 +7526,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                 Shows::Row => (x + (TILE_W - TILE_PICTURE) / 2.0, y, TILE_PICTURE, TILE_PICTURE, face_round(theme, TILE_PICTURE)),
                 Shows::View(ShelfView::List) => (x - 4.0, y + 1.0, place.w + 8.0, place.h - 2.0, plate_round(theme, face_round(theme, LIST_PICTURE), 4.0)),
             };
-            held_room(frame, theme, Held::Away, (left_room.0, left_room.1, left_room.2, left_room.3), left_room.4);
+            held_room(frame, theme, held, (left_room.0, left_room.1, left_room.2, left_room.3), left_room.4);
             hits.extend(shown_in((x, y, place.w, place.h, pressed), room));
             continue;
         }
@@ -15311,7 +15394,7 @@ seven".into()));
                 paint(&reach, &scene, &card(held), room, 0.0);
                 (reach.reach.get().unwrap(), reach.said.take())
             };
-            let (away, said) = drawn(Held::Away);
+            let (away, said) = drawn(Held::Away(ROOM_ALL));
             assert!(said.is_empty(), "{what}: {said:?}");
             assert!((away.0 - 10.0).abs() < 1.0 && (away.1 - 20.0).abs() < 1.0 && (away.2 - 180.0).abs() < 1.0 && (away.3 - 124.0).abs() < 1.0, "{what}: {away:?}");
             let ((pressed, said), (whole, _)) = (drawn(Held::Pressed), drawn(Held::Not));
@@ -15626,7 +15709,7 @@ seven".into()));
         carry_tiles(vec![one, two, three]);
         land_tiles(vec![two], std::time::Instant::now());
         assert!(matches!(tile_held(two), Held::Not) && tile_landed(two).is_some());
-        assert!(matches!(tile_held(one), Held::Away) && matches!(tile_held(three), Held::Away) && tile_landed(one).is_none());
+        assert!(matches!(tile_held(one), Held::Away(_)) && matches!(tile_held(three), Held::Away(_)) && tile_landed(one).is_none());
         assert_eq!(away_tiles(), [one, three]);
         land_tiles(vec![one, three], std::time::Instant::now());
         assert!(away_tiles().is_empty());
@@ -15647,7 +15730,7 @@ seven".into()));
         settle_tiles(&[one]);
         assert!(matches!(tile_held(one), Held::Not) && tile_landed(one).is_none());
         assert_eq!(tile_face(one, 1.0, face), face);
-        assert!(matches!(tile_held(two), Held::Away));
+        assert!(matches!(tile_held(two), Held::Away(_)));
         // (Put back otherwise, it springs back from smaller.)
         land_tiles(vec![two], std::time::Instant::now());
         assert_ne!(tile_face(two, 1.0, face), face);
@@ -16153,6 +16236,36 @@ seven".into()));
         assert_eq!(shows(320.0, 600.0).0, calendar::Look::Month);
         assert_eq!(shows(640.0, 420.0).0, calendar::Look::Beside);
         crate::calendar::store::pretend(Vec::new());
+    }
+
+    /// The outline of a room left shows whole while what was carried off it is far, and goes as it comes near: none as
+    /// it is about to land, never more as it comes nearer.
+    #[test]
+    fn a_room_left_shows_less_as_what_left_it_comes_back() {
+        assert_eq!(room_shown(400.0), ROOM_ALL);
+        assert_eq!(room_shown(0.5), 0);
+        let mut was = ROOM_ALL;
+        for left in (0..=400).rev().map(|tenth| tenth as f32 / 10.0) {
+            let now = room_shown(left);
+            assert!(now <= was, "at {left}: {now} after {was}");
+            was = now;
+        }
+    }
+
+    /// A window that draws what is carried off it is known to have drawn the things put back in their rooms before it
+    /// began to draw: not those put back as it drew, nor after.
+    #[test]
+    fn a_window_has_drawn_what_was_put_back_before_it_drew() {
+        let window = 0x5eed;
+        room_settled();
+        let before = rooms_settled();
+        let drawing = drawing_rooms(window);
+        room_settled();
+        drop(drawing);
+        assert!(rooms_drawn_in(window) >= before);
+        assert!(rooms_drawn_in(window) < rooms_settled(), "put back as it drew: not drawn yet");
+        drop(drawing_rooms(window));
+        assert!(rooms_drawn_in(window) >= rooms_settled());
     }
 
 }

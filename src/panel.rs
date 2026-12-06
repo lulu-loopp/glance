@@ -5276,6 +5276,7 @@ impl<'a> Panel<'a> {
         let began = Instant::now();
         // (Its readings going to what was read last as they go in it alone: see `view::drawing_for`.)
         let _drawing = view::drawing_for(self.window.hwnd.0 as isize);
+        let _rooms = view::drawing_rooms(self.window.hwnd.0 as isize);
         let _timed = crate::perf::Timed::start("panel frame", || format!("{} moving={}", match self.phase { Phase::Hidden => "hidden", Phase::Closing => "closing", _ => "open" }, !(self.shift.done(now) && self.opacity.done(now))));
         let by_hand = self.drag.is_some_and(|drag| drag.edges.any());
         let _sizing = gfx::sizing(by_hand);
@@ -5358,8 +5359,10 @@ impl<'a> Panel<'a> {
         // The knob under the pointer, and the one held (the slider in hand's).
         let held = self.sliding.and_then(|sliding| self.hits.iter().map(|hit| hit.4).find(|hit| hit.slider() == Some(sliding)));
         let thumbs_moving = self.thumbs.step(now, self.hover.filter(|hit| hit.eases()), held);
-        // (Its hovers' grounds coming and going, and what is held down, held while the pointer is on it.)
-        let thumbs_moving = self.thumbs.light(now, self.hover, self.held_down.filter(|held| self.hover == Some(*held))) | thumbs_moving;
+        // (Its hovers' grounds coming and going, and what is held down, held while the pointer is on it. Not what is
+        // carried off its room, nothing of it drawn there: lit once it is back, from unlit.)
+        let lit = self.hover.filter(|hit| !view::carried_off(*hit));
+        let thumbs_moving = self.thumbs.light(now, lit, self.held_down.filter(|held| self.hover == Some(*held))) | thumbs_moving;
         // (Its own buttons lit as what they do is on.)
         let on = self.buttons_on(Some(&readings.samples));
         let thumbs_moving = switch_buttons(&mut self.thumbs, now, &on) | thumbs_moving;

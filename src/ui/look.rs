@@ -173,7 +173,7 @@ pub type Cell = (u64, usize);
 
 /// Files it shows carried off it by Glance (see `carry`): their places drawn as left; put back in them, springing back
 /// to their size (since when). (Gone into another folder meanwhile, the same place there is another file's.)
-static AWAY_CELLS: Mutex<Vec<Cell>> = Mutex::new(Vec::new());
+static AWAY_CELLS: Mutex<Vec<(Cell, u8)>> = Mutex::new(Vec::new());
 static LANDED_CELLS: Mutex<Vec<(Cell, Instant)>> = Mutex::new(Vec::new());
 
 /// The longer side at most of the file it shows by itself as it is carried off it (DIPs): its picture made as small.
@@ -319,7 +319,22 @@ pub fn tiles(owner: HWND, tiles: Vec<(u64, RECT)>) {
 
 /// The files it shows carried off it now (see `carry`), or none.
 pub fn carry_cells(cells: Vec<Cell>) {
+    let cells: Vec<(Cell, u8)> = cells.into_iter().map(|cell| (cell, super::view::ROOM_ALL)).collect();
     let changed = std::mem::replace(&mut *AWAY_CELLS.lock().unwrap(), cells.clone()) != cells;
+    if changed {
+        carried_changed();
+    }
+}
+
+/// How much of the places files carried off it left shows (see `view::room_shown`), as they come back to them: drawn
+/// so.
+pub fn cells_back(shown: &[(Cell, u8)]) {
+    let mut changed = false;
+    for (cell, was) in AWAY_CELLS.lock().unwrap().iter_mut() {
+        if let Some(&(_, now)) = shown.iter().find(|(one, _)| one == cell) {
+            changed |= std::mem::replace(was, now) != now;
+        }
+    }
     if changed {
         carried_changed();
     }
@@ -330,7 +345,7 @@ pub fn land_cells(cells: Vec<Cell>, at: Instant) {
     if cells.is_empty() {
         return;
     }
-    AWAY_CELLS.lock().unwrap().retain(|away| !cells.contains(away));
+    AWAY_CELLS.lock().unwrap().retain(|(away, _)| !cells.contains(away));
     let mut landed = LANDED_CELLS.lock().unwrap();
     landed.retain(|(cell, when)| !cells.contains(cell) && when.elapsed() < super::view::LANDED_FOR);
     landed.extend(cells.into_iter().map(|cell| (cell, at)));
@@ -343,7 +358,8 @@ pub fn settle_cells(cells: &[Cell]) {
     if cells.is_empty() {
         return;
     }
-    AWAY_CELLS.lock().unwrap().retain(|away| !cells.contains(away));
+    super::view::room_settled();
+    AWAY_CELLS.lock().unwrap().retain(|(away, _)| !cells.contains(away));
     LANDED_CELLS.lock().unwrap().retain(|(cell, _)| !cells.contains(cell));
     carried_changed();
 }
@@ -351,8 +367,8 @@ pub fn settle_cells(cells: &[Cell]) {
 /// How the file `cell` is held (carried off; else `pressed`, as it is to be dragged out; else not), and when it was
 /// put back in its place, while it springs back to its size.
 fn cell_held(cell: Cell, pressed: bool) -> (Held, Option<Instant>) {
-    let held = if AWAY_CELLS.lock().unwrap().contains(&cell) {
-        Held::Away
+    let held = if let Some(&(_, shown)) = AWAY_CELLS.lock().unwrap().iter().find(|(away, _)| *away == cell) {
+        Held::Away(shown)
     } else if pressed {
         Held::Pressed
     } else {
@@ -365,7 +381,7 @@ fn cell_held(cell: Cell, pressed: bool) -> (Held, Option<Instant>) {
 /// Whether the file `cell` is carried off it now.
 #[cfg(test)]
 pub fn carried_off(cell: Cell) -> bool {
-    matches!(cell_held(cell, false).0, Held::Away)
+    matches!(cell_held(cell, false).0, Held::Away(_))
 }
 
 /// Whether the file `cell` springs back into its place now, put back.
@@ -2387,6 +2403,8 @@ impl Looker {
         if !self.up() {
             return;
         }
+        // (What is carried off it drawn back in its place as it draws: see `view::drawing_rooms`.)
+        let _rooms = super::view::drawing_rooms(self.hwnd.0 as isize);
         let now = Instant::now();
         self.settle(now);
         if !self.up() {
@@ -2593,8 +2611,10 @@ impl Looker {
         let placed = Matrix3x2::scale(sx, sy) * Matrix3x2::translation(shape.at.x, shape.at.y);
         frame.place(placed);
         let _moving = frame.moving_while(!matches!(self.motion, Motion::Resting));
-        // (What the pointer is over lit, by where things were drawn last: none other while one is held down.)
-        let over = self.pointer.and_then(|on| self.hit_at(on)).filter(|&hit| self.pressed.is_none_or(|pressed| pressed == hit));
+        // (What the pointer is over lit, by where things were drawn last: none other while one is held down, nor a file
+        // carried off its place, nothing of it drawn there: lit once it is back, from unlit.)
+        let away = |hit: Hit| matches!(hit, Hit::Cell(at) if self.listing().is_some_and(|listing| matches!(cell_held((listing.key, at), false).0, Held::Away(_))));
+        let over = self.pointer.and_then(|on| self.hit_at(on)).filter(|&hit| self.pressed.is_none_or(|pressed| pressed == hit) && !away(hit));
         let held = self.pressed.filter(|&pressed| over == Some(pressed));
         self.lighting = self.lights.light(Instant::now(), over.as_ref(), held.as_ref());
         if self.lighting {
@@ -2910,7 +2930,7 @@ impl Looker {
     #[allow(clippy::too_many_arguments)]
     fn paint_row(&self, frame: &dyn Canvas, theme: &Theme, at: Rect, member: &Member, lit: f32, picked: bool, held: Held, landed: Option<Instant>) {
         let radius = self.body_radius().min(8.0);
-        if matches!(held, Held::Away) {
+        if matches!(held, Held::Away(_)) {
             super::view::held_room(frame, theme, held, (at.x, at.y, at.w, at.h), radius);
             return;
         }
@@ -4750,7 +4770,7 @@ mod tests {
         looker.within[0] = Within { member: 1, picked: None, scroll: 0.0, member_read: vec![None, inner(), None], member_asked: vec![true; 3] };
         let second = looker.listing().unwrap().key;
         carry_cells(Vec::new());
-        assert_eq!(carried_there, Held::Away);
+        assert_eq!(carried_there, Held::Away(crate::ui::view::ROOM_ALL));
         assert_eq!(inside_first, Held::Not, "the first file in the folder gone into drawn as carried off");
         assert!(outside != first && first != second, "two folders' files known alike");
     }

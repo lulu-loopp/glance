@@ -626,6 +626,15 @@ impl Pulled {
         !self.landed && (self.back.is_some() || in_hand)
     }
 
+    /// How much of the room it left on the panel shows (see `view::room_shown`): all of it in hand, going as it comes
+    /// back to it.
+    fn room_shown(&self) -> u8 {
+        match &self.back {
+            Some((x, y)) => view::room_shown((x.target - x.value).hypot(y.target - y.value) / self.card_px),
+            None => view::ROOM_ALL,
+        }
+    }
+
     /// Gone back all the way: whether it may go now. First it lands, carried no more, and stays a frame of the panel's
     /// more, that panel drawing its card again as the panels are drawn next (before the widgets): gone at once, the room
     /// it left showed empty till then, and it flashed.
@@ -2322,9 +2331,9 @@ impl Widgets {
     }
 
     /// The notes carried off the panel now, by their numbers: in hand, or going back to it (see `Pulled`).
-    pub fn carried(&self) -> Vec<u64> {
+    pub fn carried(&self) -> Vec<(u64, u8)> {
         let in_hand = |widget: &Widget| matches!(widget.drag, Some(Drag::Move { .. }));
-        self.list.iter().filter_map(|widget| widget.pulled.as_ref().filter(|pulled| pulled.carried(in_hand(widget))).map(|pulled| pulled.number)).collect()
+        self.list.iter().filter_map(|widget| widget.pulled.as_ref().filter(|pulled| pulled.carried(in_hand(widget))).map(|pulled| (pulled.number, pulled.room_shown()))).collect()
     }
 
     /// Whether the widget `hwnd` is in hand (moved, sized, or its sound's track slid).
@@ -5699,8 +5708,10 @@ impl Widget {
         };
         let held = sliding.and_then(|sliding| self.hits.iter().map(|hit| hit.4).find(|hit| hit.slider() == Some(sliding)));
         moving |= self.thumbs.step(now, self.hit_hover.filter(|hit| hit.eases()), held);
-        // (Its hovers' grounds coming and going, and what is held down, held while the pointer is on it.)
-        moving |= self.thumbs.light(now, self.hit_hover, self.held_down.filter(|held| self.hit_hover == Some(*held)));
+        // (Its hovers' grounds coming and going, and what is held down, held while the pointer is on it. Not what is
+        // carried off its room, nothing of it drawn there: lit once it is back, from unlit.)
+        let lit = self.hit_hover.filter(|hit| !view::carried_off(*hit));
+        moving |= self.thumbs.light(now, lit, self.held_down.filter(|held| self.hit_hover == Some(*held)));
         // (Its buttons' alike: the one pressed held down while the pointer is on it, and it is not being moved.)
         let button_held = self.button_down.filter(|down| self.tip == Some(*down) && !matches!(self.drag, Some(Drag::Move { moved: true, .. })));
         moving |= self.button_lights.light(now, self.tip.as_ref(), button_held.as_ref());
@@ -6380,6 +6391,7 @@ impl Widget {
     fn draw(&mut self, theme: &Theme, scene: &Scene, music_ground: MusicGround, now: Instant) {
         // (Its readings going to what was read last as they go in it alone: see `view::drawing_for`.)
         let _drawing = crate::ui::view::drawing_for(self.window.hwnd.0 as isize);
+        let _rooms = crate::ui::view::drawing_rooms(self.window.hwnd.0 as isize);
         // (A to-do written on it, as it is written.)
         let (field, _) = crate::ui::todo::field(self.window.hwnd, now);
         let _timed = crate::perf::Timed::start("widget frame", || format!("{:?}", self.surface_size));

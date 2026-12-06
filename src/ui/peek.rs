@@ -884,6 +884,8 @@ impl Peek {
     fn draw(&mut self) -> bool {
         let (Some(says), Some(place)) = (self.plate.clone(), self.place) else { return true };
         let Some(drawn) = self.drawn.as_mut() else { return true };
+        // (What is carried off it drawn back in its place as it draws: see `view::drawing_rooms`.)
+        let _rooms = super::view::drawing_rooms(drawn.window.hwnd.0 as isize);
         let (skin, dark, lang) = look();
         let theme = Theme::new(skin, dark);
         let scale = place.contact.scale;

@@ -71,6 +71,14 @@ fn land_rooms(rooms: &[Off], at: Instant) {
     crate::ui::look::land_cells(cells, at);
 }
 
+/// How much of the rooms things carried left shows (`shown`, see `view::room_shown`), as they come back to them.
+fn rooms_back(shown: &[(Off, u8)]) {
+    let tiles: Vec<(Hit, u8)> = shown.iter().filter_map(|&(room, shown)| if let Off::Tile(hit) = room { Some((hit, shown)) } else { None }).collect();
+    let cells: Vec<(crate::ui::look::Cell, u8)> = shown.iter().filter_map(|&(room, shown)| if let Off::Look(Some(cell)) = room { Some((cell, shown)) } else { None }).collect();
+    crate::ui::view::tiles_back(&tiles);
+    crate::ui::look::cells_back(&cells);
+}
+
 /// Things carried put back in their rooms as they were drawn coming there: drawn full at once (see
 /// `view::settle_tiles`).
 fn settle_rooms(rooms: &[Off]) {
@@ -182,6 +190,9 @@ struct Carry {
     given: Option<Instant>,
     into: Option<((f32, f32), (f32, f32))>,
     last: Instant,
+    /// Each landed in its room, drawn here still till what it was lifted off has drawn it there (as many times put
+    /// back as it was put back: see `view::room_settled`), else neither draws it for a frame.
+    held_till: Vec<Option<u64>>,
 }
 
 /// What `lifted` is carried off its lane from here (one carried still, put back first), drawn on `gfx`'s device (that
@@ -206,6 +217,7 @@ pub fn begin(gfx: &Rc<Gfx>, lifted: Lifted) {
         let flight = Flight::lifted(lifted.tiles.len());
         // (How far each is from its room is known as it is drawn: till then, none lands.)
         let apart = vec![f32::INFINITY; lifted.tiles.len()];
+        let held_till = vec![None; lifted.tiles.len()];
         *carried = Some(Carry {
             lifted,
             window,
@@ -223,6 +235,7 @@ pub fn begin(gfx: &Rc<Gfx>, lifted: Lifted) {
             given: None,
             into: None,
             last: Instant::now(),
+            held_till,
         });
     });
 }
@@ -561,9 +574,31 @@ impl Carry {
         // here).
         for at in self.flight.step(seconds, &self.apart) {
             settle_rooms(&[self.lifted.tiles[at].hit]);
+            self.held_till[at] = Some(crate::ui::view::rooms_settled());
         }
-        // All back: the rooms of those that did not fly drawn full again.
-        if self.flight.home() {
+        // (Those landed let go here once what they were lifted off has drawn them in their rooms, or is gone.)
+        let gone = !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.lifted.window) }.as_bool();
+        let drawn = crate::ui::view::rooms_drawn_in(self.lifted.window.0 as isize);
+        for till in &mut self.held_till {
+            if till.is_some_and(|till| gone || drawn >= till) {
+                *till = None;
+            }
+        }
+        // On their way back: the outlines of the rooms they left going as each comes near its own (those that do not
+        // fly, as the nearest of those that do).
+        if self.flight.going_back() {
+            let shown: Vec<u8> = (0..self.lifted.tiles.len())
+                .map(|at| match self.flight.turned[at] && self.apart[at].is_finite() {
+                    true => crate::ui::view::room_shown(self.flight.ways[at].value.max(0.0) * self.apart[at]),
+                    false => crate::ui::view::ROOM_ALL,
+                })
+                .collect();
+            let rest = shown.iter().copied().max().unwrap_or(crate::ui::view::ROOM_ALL);
+            let rooms: Vec<(Off, u8)> = self.lifted.carried.iter().map(|&room| (room, self.lifted.tiles.iter().position(|tile| tile.hit == room).map_or(rest, |at| shown[at]))).collect();
+            rooms_back(&rooms);
+        }
+        // All back, and drawn there: the rooms of those that did not fly drawn full again.
+        if self.flight.home() && self.held_till.iter().all(Option::is_none) {
             let flown: Vec<Off> = self.lifted.tiles.iter().map(|tile| tile.hit).collect();
             land_rooms(&self.lifted.carried.iter().copied().filter(|room| !flown.contains(room)).collect::<Vec<_>>(), now);
             return false;
@@ -608,7 +643,7 @@ impl Carry {
         let drawn = placements(&rooms, held, &ways, self.seen.value * clear);
         self.apart = drawn.iter().map(|drawn| drawn.apart).collect();
         // (Those landed are drawn by their rooms.)
-        let shows = |at: usize| drawn[at].seen > 0.0 && !self.flight.landed[at];
+        let shows = |at: usize| drawn[at].seen > 0.0 && (!self.flight.landed[at] || self.held_till[at].is_some());
         // The count on the stack's corner, there as they all are in their places.
         let count = (self.lifted.carried.len() > 1).then(|| {
             let figure = self.lifted.count.to_string();
