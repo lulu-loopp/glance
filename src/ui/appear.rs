@@ -1,18 +1,31 @@
 //! What opens as the pointer rests on what it opens from comes in the same way, from that (as the sound's plate in its
-//! mock-up, which the owner asked on 2026-12-03 every such page to share): clear at first and seen whole within `FADE`,
-//! moved `NEAR` DIPs toward what it opened from and a little smaller (`FROM` as large), about the point of its edge
-//! nearest that (by the middle of what it opened from: else it grew from a corner, away from it), eased into place
-//! within `SETTLE`. The sound's page beside (see `beside`), the list of the PCs opened from a name, and
-//! the card of what the pointer rests on (see `hover_card`).
+//! mock-up, which the owner asked on 2026-12-03 every such page to share): clear at first, moved `NEAR` DIPs toward
+//! what it opened from and a little smaller (`FROM` as large), about the point of its edge nearest that (by the middle
+//! of what it opened from: else it grew from a corner, away from it), seen whole and in place within `IN`, all on the
+//! one curve, as a small thing comes on the screen (see `motion`). It goes back the same way from as far as it had come,
+//! in two thirds of the time (`OUT`), as a thing leaves. The sound's page beside (see `beside`), the list of the PCs
+//! opened from a name, and the card of what the pointer rests on (see `hover_card`).
 
 use std::time::Duration;
 
 use windows_numerics::Matrix3x2;
 
-pub const FADE: Duration = Duration::from_millis(160);
-pub const SETTLE: Duration = Duration::from_millis(220);
+use super::motion;
+
+pub const IN: Duration = motion::STANDARD;
+pub const OUT: Duration = motion::leaving(IN);
 pub const NEAR: f32 = 8.0;
 pub const FROM: f32 = 0.985;
+
+/// How far in a page is (0 to 1), `came` after it was shown: from `from` (as far as it was, shown again as it went).
+pub fn coming(from: f32, came: Duration) -> f32 {
+    from + (1.0 - from) * motion::ENTER.at(came.as_secs_f32() / IN.as_secs_f32())
+}
+
+/// How far in a page is (0 to 1), `went` after it began to go from as far in as `had`.
+pub fn going(had: f32, went: Duration) -> f32 {
+    had * (1.0 - motion::LEAVE.at(went.as_secs_f32() / OUT.as_secs_f32()))
+}
 
 /// Where what a page opened from is, from the page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,9 +54,16 @@ impl Appear {
     /// `along` its edge facing that how far the middle of what it opened from is (DIPs from that edge's start: its top,
     /// facing across; its left, facing up or down; kept on the edge).
     pub fn at(since: Option<Duration>, toward: Toward, area: (f32, f32), along: f32) -> Appear {
-        let Some(since) = since else { return Appear::IN };
-        let opacity = (since.as_secs_f32() / FADE.as_secs_f32()).min(1.0);
-        let left = 1.0 - super::morph::ease(since.as_secs_f32() / SETTLE.as_secs_f32());
+        match since {
+            Some(since) => Appear::shown(coming(0.0, since), toward, area, along),
+            None => Appear::IN,
+        }
+    }
+
+    /// `shown` of the way in (0 to 1: see `coming` and `going`), as `at` says of the rest.
+    pub fn shown(shown: f32, toward: Toward, area: (f32, f32), along: f32) -> Appear {
+        let opacity = shown.clamp(0.0, 1.0);
+        let left = 1.0 - opacity;
         let (way, about) = match toward {
             Toward::Left => ((-1.0, 0.0), (0.0, along.clamp(0.0, area.1))),
             Toward::Right => ((1.0, 0.0), (area.0, along.clamp(0.0, area.1))),
@@ -75,7 +95,8 @@ mod tests {
     use super::*;
 
     /// It starts clear, `NEAR` toward what it opened from and `FROM` as large, about its corner nearest that; seen whole
-    /// within `FADE`, still settling after; in place by `SETTLE`, or at once with motion off.
+    /// and in place by `IN`, both on the one curve, or at once with motion off. Going, it goes from as far as it had
+    /// come, gone by `OUT`.
     #[test]
     fn a_page_comes_in_from_what_it_opened_from() {
         let area = (300.0, 200.0);
@@ -88,9 +109,16 @@ mod tests {
         // (About the point of its edge by the middle of what it opened from, kept on the edge.)
         assert_eq!(Appear::at(Some(Duration::ZERO), Toward::Left, area, 90.0).about, (0.0, 90.0));
         assert_eq!(Appear::at(Some(Duration::ZERO), Toward::Right, area, 900.0).about, (area.0, area.1));
-        let seen = Appear::at(Some(Duration::from_millis(170)), Toward::Right, area, 0.0);
-        assert!(seen.opacity == 1.0 && seen.by.0 > 0.0 && seen.by.0 < 1.0 && !seen.done(), "{seen:?}");
-        assert!(Appear::at(Some(SETTLE), Toward::Right, area, 0.0).done());
+        let half = Appear::at(Some(IN / 2), Toward::Right, area, 0.0);
+        assert!(half.opacity > 0.5 && half.opacity < 1.0 && (half.by.0 - NEAR * (1.0 - half.opacity)).abs() < 1e-4, "{half:?}");
+        assert!(Appear::at(Some(IN), Toward::Right, area, 0.0).done());
+        // (Going: from as far as it had come, less and less in, gone by `OUT`.)
+        let had = coming(0.0, IN / 2);
+        assert!((going(had, Duration::ZERO) - had).abs() < 1e-6);
+        assert!(going(had, OUT / 2) < had && going(had, OUT / 2) > 0.0);
+        assert_eq!(going(had, OUT), 0.0);
+        // (Shown again as it went: from as far as it was.)
+        assert!((coming(0.3, Duration::ZERO) - 0.3).abs() < 1e-6 && coming(0.3, IN) == 1.0);
         assert!(Appear::at(None, Toward::Right, area, 0.0).done());
         // (Its corner by what it opened from stays there as it grows, but for how far it is moved.)
         let m = start.matrix();

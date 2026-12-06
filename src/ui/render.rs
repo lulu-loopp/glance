@@ -2,7 +2,7 @@
 //! whatever size it is wanted, on screen or in the settings' preview.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -319,26 +319,36 @@ pub fn lit_of(scene: &Scene) -> f32 {
 
 /// A panel turned to another PC: what it showed sliding out to one side as what it shows now comes in from the other,
 /// over `widget::MORPH`; the bar, which stays, turning from how it was into how it is (its long dot moving to the PC
-/// shown). Readings not current are drawn as dimmed as they are at rest. (Nothing to press mid-slide.)
+/// shown). Readings not current are drawn as dimmed as they are at rest. (Nothing to press mid-slide.) Turned again
+/// mid-slide, the next slides on from where this one got to (see `under_way`).
 pub struct Slide {
     began: Instant,
     /// Turned to the next PC: what showed goes out to the left, the next comes in from the right; else the other way.
     ahead: bool,
     /// What showed, as it was drawn.
     from: Vec<Part>,
+    /// What it drew last.
+    drawn: Vec<Part>,
     layer: Layer,
 }
 
 impl Slide {
-    /// Slides from `from` (what showed, recorded), to the next PC (`ahead`) or the one before, from `now`.
+    /// Slides from `from` (what showed, recorded, or drawn last by a slide under way: see `under_way`), to the next PC
+    /// (`ahead`) or the one before, from `now`.
     pub fn new(now: Instant, ahead: bool, from: Vec<Part>) -> Slide {
-        Slide { began: now, ahead, from, layer: Layer::default() }
+        Slide { began: now, ahead, from, drawn: Vec::new(), layer: Layer::default() }
+    }
+
+    /// What `slide` drew last, where it is under way as of `now` (drawn at least once): what the next slide slides on
+    /// from, each thing from where it got to.
+    pub fn under_way(slide: Option<Slide>, now: Instant) -> Option<Vec<Part>> {
+        slide.filter(|slide| slide.at(now).is_some() && !slide.drawn.is_empty()).map(|slide| slide.drawn)
     }
 
     /// How far it has slid as of `now` (eased); none once it is done.
     pub fn at(&self, now: Instant) -> Option<f32> {
         let t = now.saturating_duration_since(self.began).as_secs_f32() / crate::widget::MORPH.as_secs_f32();
-        (t < 1.0).then(|| super::morph::ease(t))
+        (t < 1.0).then(|| super::motion::MOVE.at(t))
     }
 
     /// Draws `picture` slid `t` of the way in: the skin's ground as it is now (in `layers`), over it what showed and what
@@ -368,6 +378,7 @@ impl Slide {
             super::morph::draw(frame, &parts);
             Ok(())
         })?;
+        self.drawn = parts;
         Ok(Drawn { hits: None, grounded })
     }
 }
@@ -396,14 +407,16 @@ pub enum Before {
 }
 
 /// A panel's lanes laid out anew in other columns (it is sized, or what it shows grows) turning into the new layout,
-/// each reading moved from where it was to where it goes over `widget::MORPH`, as a widget turns between its forms (see
-/// `morph`). One turning already turns on from where it got to. The panel on the screen and the one the settings and
+/// each reading moved from where it was to where it goes over `widget::MORPH` (a layout changed), as a widget turns
+/// between its forms (see `morph`); or what is on a station moved (see `begin`), over `motion::STANDARD`, as a list
+/// reordered. One turning already turns on from where it got to. The panel on the screen and the one the settings and
 /// the guide show on their stage turn alike.
 #[derive(Default)]
 pub struct Turn {
     /// What it drew last (see `follow`), laid out how, at what zoom.
     last: Option<(u64, Layout, f32)>,
-    turning: Option<(Instant, Before)>,
+    /// Since when, for how long, from what.
+    turning: Option<(Instant, Duration, Before)>,
     /// What the turn under way drew last.
     turned: Vec<Part>,
     layer: Layer,
@@ -431,28 +444,29 @@ impl Turn {
                         Some(_) => Before::Drawn(std::mem::take(&mut self.turned)),
                         None => Before::Shown(last, last_zoom),
                     };
-                    self.turning = Some((now, before));
+                    self.turning = Some((now, crate::widget::MORPH, before));
                 }
             }
             Some(_) => self.end(),
             None => {}
         }
         self.last = Some((what, layout.clone(), zoom));
-        if self.turning.as_ref().is_some_and(|(since, _)| now.duration_since(*since) >= crate::widget::MORPH) {
+        if !self.turning(now) {
             self.end();
         }
-        self.turning.as_ref().map(|(since, _)| super::morph::ease(now.duration_since(*since).as_secs_f32() / crate::widget::MORPH.as_secs_f32()))
+        self.turning.as_ref().map(|(since, lasts, _)| super::motion::MOVE.at(now.duration_since(*since).as_secs_f32() / lasts.as_secs_f32()))
     }
 
-    /// Turns from `drawn` (what was drawn otherwise: a lane as a thing was carried off it), from now.
+    /// Turns from `drawn` (what was drawn otherwise: a lane as a thing was carried off it, a station as it was), from
+    /// now, over `motion::STANDARD` (what is on it moved, as a list is reordered).
     pub fn begin(&mut self, now: Instant, drawn: Vec<Part>) {
-        self.turning = Some((now, Before::Drawn(drawn)));
+        self.turning = Some((now, super::motion::STANDARD, Before::Drawn(drawn)));
     }
 
-    /// Whether it turns as of `now`: one begun no longer ago than `widget::MORPH`. (Ended by `follow` alone, one left
-    /// as what it drew is no longer drawn has ended all the same, and nothing is to be drawn again for it.)
+    /// Whether it turns as of `now`: one begun no longer ago than it lasts. (Ended by `follow` alone, one left as what
+    /// it drew is no longer drawn has ended all the same, and nothing is to be drawn again for it.)
     pub fn turning(&self, now: Instant) -> bool {
-        self.turning.as_ref().is_some_and(|(since, _)| now.duration_since(*since) < crate::widget::MORPH)
+        self.turning.as_ref().is_some_and(|(since, lasts, _)| now.duration_since(*since) < *lasts)
     }
 
     fn end(&mut self) {
@@ -473,7 +487,7 @@ impl Turn {
     /// arguments as `PanelLayers::draw`'s. (Nothing to press mid-turn: where each thing is comes as it ends.)
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, frame: &Frame, picture: &Picture, layers: &mut PanelLayers, local: Matrix3x2, scale: f32, t: f32, old_at: impl FnOnce(&Layout, f32) -> (f32, f32)) -> Result<Drawn> {
-        let (Some((_, before)), Some(&(_, _, zoom))) = (self.turning.as_mut(), self.last.as_ref()) else { unreachable!("drawn turning only after `follow` says it turns") };
+        let (Some((_, _, before)), Some(&(_, _, zoom))) = (self.turning.as_mut(), self.last.as_ref()) else { unreachable!("drawn turning only after `follow` says it turns") };
         let grounded = layers.draw_ground(frame, picture, local, scale)?;
         if let Before::Shown(old, old_zoom) = before {
             *before = Before::Drawn(record(frame, picture.scene, picture.lanes, old, None, *old_zoom / zoom, old_at(old, *old_zoom)));
@@ -653,11 +667,11 @@ mod tests {
         assert_eq!(turn.follow(3, &fewer, &three, 1.0, at(440), true), None, "another lane where the first was");
         let swapped = [super::view::Lane::empty("gpu", &theme), super::view::Lane::empty("cpu", &theme)];
         assert_eq!(turn.follow(3, &swapped, &two, 1.0, at(450), true), None, "the lanes in another order");
-        // One begun, and what it drew then no longer drawn (no `follow` to end it): turning till `widget::MORPH` has
-        // passed, and no longer.
+        // One begun (what is on a station moved), and what it drew then no longer drawn (no `follow` to end it):
+        // turning till `motion::STANDARD` has passed, and no longer.
         turn.begin(at(500), Vec::new());
-        assert!(turn.turning(at(500 + crate::widget::MORPH.as_millis() as u64 - 1)));
-        assert!(!turn.turning(at(500 + crate::widget::MORPH.as_millis() as u64)));
+        assert!(turn.turning(at(500 + crate::ui::motion::STANDARD.as_millis() as u64 - 1)));
+        assert!(!turn.turning(at(500 + crate::ui::motion::STANDARD.as_millis() as u64)));
     }
 
     /// What each thing carried together drew is taken from what was drawn by its name, from its own box's corner: each

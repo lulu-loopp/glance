@@ -18,6 +18,19 @@ pub const LARGE: Duration = Duration::from_millis(300);
 /// What fades in place of a move, with Windows' animation effects off.
 pub const REDUCED: Duration = QUICK;
 
+/// How long a thing says it was copied (a station's, an address's row, a button's): its mark coming on as a small
+/// thing appears (`STANDARD`), and going in two thirds of that at its end (see `shown`).
+pub const COPIED_FOR: Duration = Duration::from_millis(1500);
+
+/// How long a thing reached from a notification (a to-do, the settings' notice, an AI key) is lit where it shows: up
+/// as a small thing appears, then held, and going slowly, quicker as it goes (`LEAVE`), over the whole time.
+pub const LIT_FOR: Duration = Duration::from_millis(2000);
+
+/// How lit a thing lit for `LIT_FOR` is `since` it was (see there): 0 not at all, 1 most.
+pub fn lit(since: Duration) -> f32 {
+    ENTER.at(since.as_secs_f32() / STANDARD.as_secs_f32()) * (1.0 - LEAVE.at(since.as_secs_f32() / LIT_FOR.as_secs_f32()))
+}
+
 /// How long a thing takes to leave that took `came` to come: two thirds of it (leaving, it is on its way out, and
 /// waited on less).
 pub const fn leaving(came: Duration) -> Duration {
@@ -37,6 +50,17 @@ pub const LEAVE: Easing = Easing(0.7, 0.0, 0.84, 0.0);
 /// What a click brings up (a picker, a quick look) and a button let go: a move that goes past by a fiftieth before it
 /// rests. Never a menu, a page opened on rest, content changing or a thing leaving.
 pub const POP: Easing = Easing(0.33, 1.25, 0.68, 1.0);
+
+/// How clear a thing shown for `lasts` is, `since` it was asked for: coming on over `came` (`ENTER`), held, and gone
+/// over its last `goes` (`LEAVE`), the two shortened alike where it is shown for less than both take.
+pub fn shown(since: Duration, lasts: Duration, came: Duration, goes: Duration) -> f32 {
+    let both = came + goes;
+    let (came, goes) = if both > lasts { (came.mul_f32(lasts.as_secs_f32() / both.as_secs_f32()), goes.mul_f32(lasts.as_secs_f32() / both.as_secs_f32())) } else { (came, goes) };
+    let coming = if came.is_zero() { 1.0 } else { ENTER.at(since.as_secs_f32() / came.as_secs_f32()) };
+    let left = lasts.saturating_sub(since);
+    let going = if goes.is_zero() { 1.0 } else { 1.0 - LEAVE.at(1.0 - left.as_secs_f32() / goes.as_secs_f32()) };
+    if since >= lasts { 0.0 } else { coming.min(going).clamp(0.0, 1.0) }
+}
 
 /// Whether Windows has its animation effects turned off ("Animation effects" in its accessibility settings): things
 /// that move then fade in place over `REDUCED`, and nothing loops.

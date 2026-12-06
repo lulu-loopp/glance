@@ -213,15 +213,14 @@ pub enum Address {
 }
 
 /// How long a row says its address was copied, a press on it having copied it.
-pub const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
+pub const COPIED_FOR: std::time::Duration = super::motion::COPIED_FOR;
 
 /// The address copied last, and when (see `Address::copied`).
 static COPIED: std::sync::Mutex<Option<(Address, std::time::Instant)>> = std::sync::Mutex::new(None);
 
-/// How long a row's name gives way to its saying it was copied, and gives it back.
-pub const COPIED_FADE: std::time::Duration = std::time::Duration::from_millis(240);
-/// How often a row is drawn while it does.
-const COPIED_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+/// How long a row's name gives way to its saying it was copied (as a small thing appears), and gives it back.
+pub const COPIED_FADE: std::time::Duration = super::motion::STANDARD;
+const COPIED_BACK: std::time::Duration = super::motion::leaving(COPIED_FADE);
 /// How far (DIPs) a row's name and the word saying it was copied rise as one gives way to the other.
 const COPIED_RISE: f32 = 5.0;
 
@@ -229,11 +228,11 @@ const COPIED_RISE: f32 = 5.0;
 /// says so): each frame while its name gives way or comes back, else as it begins to come back.
 pub fn copied_due(now: std::time::Instant) -> Option<std::time::Instant> {
     let (_, at) = (*COPIED.lock().unwrap())?;
-    let (end, back) = (at + COPIED_FOR, at + COPIED_FOR - COPIED_FADE);
+    let (end, back) = (at + COPIED_FOR, at + COPIED_FOR - COPIED_BACK);
     if now >= end {
         return None;
     }
-    Some(if now < at + COPIED_FADE || now >= back { (now + COPIED_FRAME).min(end) } else { back })
+    Some(if now < at + COPIED_FADE || now >= back { (now + super::motion::frame()).min(end) } else { back })
 }
 
 impl Address {
@@ -243,16 +242,14 @@ impl Address {
     }
 
     /// How far its rows say it was copied at `now`, over their name (0 none, 255 whole): coming over it for
-    /// `COPIED_FADE`, then held, then giving it back as `COPIED_FOR` ends (eased as it is drawn, see `Block::Facts`).
+    /// `COPIED_FADE`, then held, then giving it back as `COPIED_FOR` ends, eased (see `motion::shown`).
     pub fn said(self, now: std::time::Instant) -> u8 {
         let Some((copied, at)) = *COPIED.lock().unwrap() else { return 0 };
         let since = now.saturating_duration_since(at);
         if copied != self || since >= COPIED_FOR {
             return 0;
         }
-        let fade = COPIED_FADE.as_secs_f32();
-        let shown = (since.as_secs_f32() / fade).min((COPIED_FOR - since).as_secs_f32() / fade).min(1.0);
-        (shown * 255.0).round() as u8
+        (super::motion::shown(since, COPIED_FOR, COPIED_FADE, COPIED_BACK) * 255.0).round() as u8
     }
 
     /// It, of the interface `network` (none where it has none).
@@ -5897,13 +5894,10 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                     if let Some(hit) = pressed.filter(|_| hovered) {
                         pressed_marked(frame, theme, label, left, row_y, if matches!(hit, Hit::Address(_)) { Icon::Copy } else { Icon::ChevronRight });
                     }
-                    // (Copied: its name rises and fades over the first half, the word saying so rises into its place
-                    // over the second, each eased in and out, neither over the other; back the same way as it goes.)
-                    let smooth = |t: f32| {
-                        let t = t.clamp(0.0, 1.0);
-                        t * t * (3.0 - 2.0 * t)
-                    };
-                    let (gone, come) = (smooth(said * 2.0), smooth(said * 2.0 - 1.0));
+                    // (Copied: its name rises and fades over the first half of the way, the word saying so rises into
+                    // its place over the second, neither over the other; back the same way as it goes. The way eased
+                    // as it is said, see `Address::said`.)
+                    let (gone, come) = ((said * 2.0).min(1.0), (said * 2.0 - 1.0).max(0.0));
                     if gone < 1.0 {
                         frame.text(label, theme.small, name.alpha(1.0 - gone), left, row_y - COPIED_RISE * gone, LABEL, Align::Start);
                     }
@@ -6848,12 +6842,20 @@ fn paint_face(frame: &dyn Canvas, theme: &Theme, ink: super::theme::Ink, tile: &
 /// What came from a device nearby just now (see `station::run::Shown::arrived`), `t` of the way through coming in (none:
 /// not coming in): how much of its face shows (it fades in first), and how clear the glow round it is (after).
 fn arriving(t: Option<f32>) -> (f32, f32) {
-    /// The part of its coming in its face takes to fade in.
-    const FADES_IN: f32 = 0.3;
+    use super::motion;
+    /// How long its face takes to fade in (as what comes onto the screen), and its glow to come on after.
+    const FADES_IN: std::time::Duration = motion::LARGE;
+    const GLOWS: std::time::Duration = motion::STANDARD;
     let Some(t) = t else { return (1.0, 0.0) };
-    let shows = super::morph::ease((t / FADES_IN).min(1.0));
-    let after = ((t - FADES_IN) / (1.0 - FADES_IN)).clamp(0.0, 1.0);
-    let glow = if t < FADES_IN { 0.0 } else if after < 0.3 { after / 0.3 } else { (1.0 - after) / 0.7 };
+    let lasts = crate::station::run::ARRIVED_FOR;
+    let since = lasts.mul_f32(t.clamp(0.0, 1.0));
+    let shows = motion::ENTER.at(since.as_secs_f32() / FADES_IN.as_secs_f32());
+    // (The glow up as soon as the face is in, and going over the rest of the time.)
+    let glowing = lasts.saturating_sub(FADES_IN);
+    let glow = match since.checked_sub(FADES_IN) {
+        Some(after) => motion::shown(after, glowing, GLOWS, glowing.saturating_sub(GLOWS)),
+        None => 0.0,
+    };
     (shows, glow * 0.9)
 }
 
@@ -7427,7 +7429,7 @@ enum Mark {
 /// How long the pointer rests on a thing that may be looked at larger before the preview's shortcut is said on it, and
 /// how long that takes to come in.
 const HINT_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
-const HINT_IN: std::time::Duration = std::time::Duration::from_millis(120);
+const HINT_IN: std::time::Duration = super::motion::QUICK;
 
 /// The preview's shortcut said on a thing that may be looked at larger (see `ui::look`), once the pointer has rested on
 /// it a moment: what it rests on, and since when.
@@ -7446,7 +7448,7 @@ impl Hint {
         }
         let (hit, since) = self.on?;
         let shown = now.saturating_duration_since(since).saturating_sub(HINT_AFTER).as_secs_f32() / HINT_IN.as_secs_f32();
-        (shown > 0.0).then_some((hit, shown.min(1.0)))
+        (shown > 0.0).then_some((hit, super::motion::ENTER.at(shown)))
     }
 
     /// When it is to be drawn again, as it comes in (none once it is in, or with nothing to say).
@@ -9260,7 +9262,8 @@ pub(crate) mod tests {
         assert_eq!(hint.step(Some(Hit::Shelf(1)), start + ms(200)), None);
         let (on, shown) = hint.step(Some(Hit::Shelf(1)), start + HINT_AFTER + HINT_IN / 2).unwrap();
         assert_eq!(on, Hit::Shelf(1));
-        assert!((shown - 0.5).abs() < 0.01, "{shown}");
+        // (Eased in, as what comes: more than half at half the time.)
+        assert!(shown > 0.5 && shown < 1.0, "{shown}");
         assert_eq!(hint.due(start + HINT_AFTER + HINT_IN / 2), Some(start + HINT_AFTER + HINT_IN / 2));
         assert_eq!(hint.step(Some(Hit::Shelf(1)), start + ms(2000)), Some((Hit::Shelf(1), 1.0)));
         assert_eq!(hint.due(start + ms(2000)), None);
@@ -11683,12 +11686,13 @@ otepad.exe", "Notepad"),
         Address::Gateway.noted_copied(now);
         let said = |at: std::time::Duration| Address::Gateway.said(now + at);
         assert_eq!((said(std::time::Duration::ZERO), said(COPIED_FADE), said(COPIED_FOR / 2), said(COPIED_FOR)), (0, 255, 255, 0));
-        assert!((1..255).contains(&said(COPIED_FADE / 2)) && (1..255).contains(&said(COPIED_FOR - COPIED_FADE / 2)));
-        assert!(said(COPIED_FADE / 4) < said(COPIED_FADE / 2) && said(COPIED_FOR - COPIED_FADE / 4) < said(COPIED_FOR - COPIED_FADE / 2));
+        assert!((1..255).contains(&said(COPIED_FADE / 2)) && (1..255).contains(&said(COPIED_FOR - COPIED_BACK / 2)));
+        assert!(said(COPIED_FADE / 4) < said(COPIED_FADE / 2) && said(COPIED_FOR - COPIED_BACK / 4) < said(COPIED_FOR - COPIED_BACK / 2));
         assert_eq!(Address::V4.said(now + COPIED_FADE), 0);
-        assert_eq!(copied_due(now), Some(now + COPIED_FRAME));
-        assert_eq!(copied_due(now + COPIED_FADE), Some(now + COPIED_FOR - COPIED_FADE));
-        assert_eq!(copied_due(now + COPIED_FOR - COPIED_FADE), Some(now + COPIED_FOR - COPIED_FADE + COPIED_FRAME));
+        let frame = super::super::motion::frame();
+        assert_eq!(copied_due(now), Some(now + frame));
+        assert_eq!(copied_due(now + COPIED_FADE), Some(now + COPIED_FOR - COPIED_BACK));
+        assert_eq!(copied_due(now + COPIED_FOR - COPIED_BACK), Some(now + COPIED_FOR - COPIED_BACK + frame));
         assert_eq!(copied_due(now + COPIED_FOR), None);
     }
 

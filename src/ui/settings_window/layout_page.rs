@@ -468,7 +468,7 @@ impl Ui {
             let over = carrying && self.hand().is_some_and(|(x, y)| x >= zone.x && x < zone.x + zone.w && y >= zone.y && y < zone.y + zone.h);
             // While a component is carried, every edge glows where it takes it, the one under the pointer more, each
             // easing to how it is; and the screen pointed at, large, shows what its edge would open lighter.
-            let glow = self.animate(format!("glow:{screen}:{edge:?}:{large}"), if over { GLOW.1 } else if carrying { GLOW.0 } else { 0.0 }, SLIDE, now, false);
+            let glow = self.animate(format!("glow:{screen}:{edge:?}:{large}"), if over { GLOW.1 } else if carrying { GLOW.0 } else { 0.0 }, GLOW_FADE, now, false);
             if glow > 0.0 {
                 edge_glow(frame, r, edge, if large { GLOW_LARGE } else { GLOW_SMALL }.min(if upright { r.w } else { r.h } / 3.0), palette.selection, glow);
             } else if large && hovered.as_ref() == Some(&Target::Zone(screen.to_string(), edge)) {

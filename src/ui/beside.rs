@@ -195,7 +195,7 @@ pub fn is_up() -> bool {
     UP.load(Ordering::Acquire)
 }
 
-use super::appear::{Appear, Toward, SETTLE};
+use super::appear::{Appear, Toward, OUT};
 
 /// Where what the page opened from is, from it (see `appear`): the panel beside it, or above it.
 fn toward_of(side: Side) -> Toward {
@@ -873,7 +873,7 @@ fn going_on() {
     let over = GONE.with(|gone| {
         let mut gone = gone.borrow_mut();
         let Some(beside) = gone.as_mut() else { return false };
-        if beside.going.is_some_and(|going| going.elapsed() >= SETTLE) {
+        if beside.going.is_some_and(|going| going.elapsed() >= OUT) {
             return true;
         }
         beside.draw();
@@ -1701,13 +1701,15 @@ impl Beside {
         } else {
             crate::ui::motion::frames::none(self.hwnd, SLIDING);
         }
-        // (Coming in: as far in as it is now, from what it opened from; not shown yet, as it starts.)
-        let since = match self.going {
-            Some(going) => Some(SETTLE.saturating_sub(going.elapsed())),
-            None if self.shown => self.came.map(|came| came.elapsed()),
-            None => Some(std::time::Duration::ZERO),
+        // (Coming in: as far in as it is now, from what it opened from; not shown yet, as it starts. Going: back from as
+        // far as it had come.)
+        let (toward, along) = (toward_of(self.toward()), self.along());
+        let appear = match (self.going, self.came) {
+            (Some(going), Some(came)) => Appear::shown(super::appear::going(super::appear::coming(0.0, going.saturating_duration_since(came)), going.elapsed()), toward, area, along),
+            (Some(_), None) => Appear::shown(0.0, toward, area, along),
+            (None, came) if self.shown => Appear::at(came.map(|came| came.elapsed()), toward, area, along),
+            (None, _) => Appear::at(Some(std::time::Duration::ZERO), toward, area, along),
         };
-        let appear = Appear::at(since, toward_of(self.toward()), area, self.along());
         if appear.done() {
             crate::ui::motion::frames::none(self.hwnd, APPEARING);
         }

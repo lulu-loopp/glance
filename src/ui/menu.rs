@@ -304,7 +304,7 @@ pub fn going_on() -> Option<std::time::Duration> {
     let going = GOING.with(|going| std::mem::take(&mut *going.borrow_mut()));
     let mut left = Vec::new();
     for mut menu in going {
-        if menu.going.is_some_and(|since| since.elapsed() >= super::appear::SETTLE) {
+        if menu.going.is_some_and(|(since, _)| since.elapsed() >= super::appear::OUT) {
             menu.gone();
         } else {
             menu.draw();
@@ -381,8 +381,8 @@ pub struct Menu {
     /// Where it came in from (as `coming` has it), kept once it is in: it goes back that way as it is left, as the
     /// sound's page does (see `going`). None: shown in place at once.
     came_from: Option<(super::appear::Toward, f32)>,
-    /// Left, going back as it came, since when (see `going_on`).
-    going: Option<std::time::Instant>,
+    /// Left, going back as it came, since when, and from how far in (see `going_on`).
+    going: Option<(std::time::Instant, f32)>,
     /// Opened by the pointer resting on it (see `looked`): the button it opened from, on the screen, and since when the
     /// pointer is off both (see `pointer_left`).
     looked_from: Option<RECT>,
@@ -769,7 +769,7 @@ impl Menu {
     /// Drawn as far in as it has come (see `coming`): when it is to be drawn again, none once it is in.
     pub fn come_in(&mut self) -> Option<std::time::Duration> {
         let (came, _, _) = self.coming?;
-        if came.elapsed() >= super::appear::SETTLE {
+        if came.elapsed() >= super::appear::IN {
             self.coming = None;
         }
         self.draw();
@@ -829,8 +829,9 @@ impl Menu {
         let held = !self.looked && !self.left();
         super::window::let_go_of_capture(self.window.hwnd);
         if self.came_from.is_some() && !crate::ui::motion::reduced() {
-            self.coming = None;
-            self.going = Some(std::time::Instant::now());
+            // (From as far in as it had come.)
+            let had = self.coming.take().map_or(1.0, |(came, _, _)| super::appear::coming(0.0, came.elapsed()));
+            self.going = Some((std::time::Instant::now(), had));
             self.draw();
             GOING.with(|going| going.borrow_mut().push(self));
             return;
@@ -904,7 +905,7 @@ impl Menu {
         let size = (self.size.0 as u32, self.size.1 as u32);
         // (Its choices' words are as they were whichever is lit.)
         let appear = match (self.going, self.came_from, self.coming) {
-            (Some(going), Some((toward, along)), _) => super::appear::Appear::at(Some(super::appear::SETTLE.saturating_sub(going.elapsed())), toward, (sheet.width, sheet.shown), along),
+            (Some((going, had)), Some((toward, along)), _) => super::appear::Appear::shown(super::appear::going(had, going.elapsed()), toward, (sheet.width, sheet.shown), along),
             (_, _, Some((came, toward, along))) => super::appear::Appear::at(Some(came.elapsed()), toward, (sheet.width, sheet.shown), along),
             _ => super::appear::Appear::IN,
         };

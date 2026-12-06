@@ -41,18 +41,21 @@ const SAID_FOR: Duration = Duration::from_millis(2600);
 const DRIVES_EVERY: Duration = Duration::from_millis(500);
 /// How long a fetch's end is told in the foot.
 const FETCH_TOLD_FOR: Duration = Duration::from_secs(3);
-/// How long the map takes to move from one layout to the next: going in or out of a folder, the drive changing under
-/// it, another drive.
-const ZOOM: Duration = Duration::from_millis(380);
-const FOLD: Duration = Duration::from_millis(420);
-const FADE: Duration = Duration::from_millis(260);
+/// How long the map takes to move from one layout to the next (as a layout changes): going in or out of a folder, the
+/// drive changing under it, another drive.
+const ZOOM: Duration = crate::ui::motion::LARGE;
+const FOLD: Duration = crate::ui::motion::LARGE;
+const FADE: Duration = crate::ui::motion::LARGE;
 
-/// The curves things move on, as the mockup's: CSS's own ease (a hover's fade), Windows 11's for what comes into
-/// place, the one things slide and pop on, and what eases out alone.
-const EASE: Easing = Easing(0.25, 0.1, 0.25, 1.0);
-const SETTLE: Easing = Easing(0.1, 0.9, 0.2, 1.0);
-const SLIDE: Easing = Easing(0.2, 0.8, 0.3, 1.0);
-const EASE_OUT: Easing = Easing(0.0, 0.0, 0.58, 1.0);
+/// How long things take, in seconds (see `motion`): a hover's or a colour's change; a small thing coming or moving; a
+/// layout changing.
+const QUICK: f32 = crate::ui::motion::QUICK.as_secs_f32();
+const STANDARD: f32 = crate::ui::motion::STANDARD.as_secs_f32();
+const LARGE: f32 = crate::ui::motion::LARGE.as_secs_f32();
+
+/// The curves things move on (see `motion`): what changes or moves where it is, and what comes into place.
+const MOVE: Easing = crate::ui::motion::MOVE;
+const ENTER: Easing = crate::ui::motion::ENTER;
 
 /// A value going to another over `lasts` seconds on `curve`, from where it was when told where to go.
 #[derive(Clone, Copy)]
@@ -106,7 +109,7 @@ impl Mark {
     /// Under the middle `middle`.
     fn new(middle: f32) -> Mark {
         let (left, right) = Mark::ends(middle);
-        Mark { left: Tween::new(left, 1.0, EASE), right: Tween::new(right, 1.0, EASE) }
+        Mark { left: Tween::new(left, 1.0, MOVE), right: Tween::new(right, 1.0, MOVE) }
     }
 
     fn ends(middle: f32) -> (f64, f64) {
@@ -161,22 +164,30 @@ impl<T> Coming<T> {
         Coming { what, came: now, went: None }
     }
 
-    /// How far it has come over `lasts` seconds (0 to 1, on `curve`), and gone again since it went.
+    /// How far it has come over `lasts` seconds (0 to 1, on `curve`), and gone again since it went: from as far as it had
+    /// come, in two thirds of the time, as a thing leaves (`motion::LEAVE`).
     fn shown(&self, now: Instant, lasts: f32, curve: Easing) -> f32 {
-        let part = |from: Instant, to: Instant| (to.saturating_duration_since(from).as_secs_f32() / lasts).clamp(0.0, 1.0);
+        let part = |from: Instant, to: Instant, lasts: f32| (to.saturating_duration_since(from).as_secs_f32() / lasts).clamp(0.0, 1.0);
         match self.went {
-            None => curve.at(part(self.came, now)),
+            None => curve.at(part(self.came, now, lasts)),
             Some(went) => {
-                let had = part(self.came, went);
-                curve.at((had - part(went, now)).max(0.0))
+                let had = curve.at(part(self.came, went, lasts));
+                had * (1.0 - crate::ui::motion::LEAVE.at(part(went, now, Self::leaving(lasts))))
             }
         }
     }
 
-    /// Whether it is done going (or coming) over `lasts` seconds.
+    /// How long it takes to go that took `lasts` seconds to come.
+    fn leaving(lasts: f32) -> f32 {
+        lasts * 2.0 / 3.0
+    }
+
+    /// Whether it is done going (or coming) over `lasts` seconds (going, in two thirds of them).
     fn settled(&self, now: Instant, lasts: f32) -> bool {
-        let since = self.went.unwrap_or(self.came);
-        now.saturating_duration_since(since).as_secs_f32() >= lasts
+        match self.went {
+            Some(went) => now.saturating_duration_since(went).as_secs_f32() >= Self::leaving(lasts),
+            None => now.saturating_duration_since(self.came).as_secs_f32() >= lasts,
+        }
     }
 }
 
@@ -867,8 +878,8 @@ impl Organizer {
             drag: None,
             pointer: None,
             targets: Vec::new(),
-            used_told: Tween::new(0.0, 0.6, SETTLE),
-            meter: [Tween::new(0.0, 0.5, SLIDE); 3],
+            used_told: Tween::new(0.0, LARGE, ENTER),
+            meter: [Tween::new(0.0, LARGE, MOVE); 3],
             meter_of: String::new(),
             now: Instant::now(),
             fades: Vec::new(),
@@ -1728,10 +1739,10 @@ fn drawn_as(blocks: &[Placed], key: Key) -> Option<Rect> {
     None
 }
 
-/// How far `anim` has gone at `now`, eased (Windows 11's curve for what moves into place).
+/// How far `anim` has gone at `now`, eased (as a thing moves where it is: `motion::MOVE`).
 fn anim_t(anim: &Anim, now: Instant) -> f32 {
     let t = (now.duration_since(anim.began).as_secs_f32() / anim.lasts.as_secs_f32()).clamp(0.0, 1.0);
-    crate::ui::motion::Easing(0.1, 0.9, 0.2, 1.0).at(t)
+    MOVE.at(t)
 }
 
 /// Whether `above` asks for what is above what `asked` asks for (on the way up to the drive's root), as it is asked: a

@@ -39,8 +39,6 @@ const MOST: usize = 500;
 /// since when: lit a moment where it shows (see `lit`).
 static LIT: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
 
-/// How long a to-do opened from its notification is lit.
-const LIGHT: Duration = Duration::from_millis(2400);
 
 /// The to-do `key` (see `remind::key`) lit where it shows, from now (none: none).
 pub fn light(key: Option<String>) {
@@ -54,12 +52,11 @@ pub fn lit(item: &Item, now: Instant) -> f32 {
     if crate::remind::key(item).as_ref() != Some(key) {
         return 0.0;
     }
-    let t = now.saturating_duration_since(*since).as_secs_f32() / LIGHT.as_secs_f32();
-    if t >= 1.0 {
+    let since = now.saturating_duration_since(*since);
+    if since >= super::motion::LIT_FOR {
         return 0.0;
     }
-    // (Up over the first part of it, held, and gone over the last two fifths.)
-    (t / 0.08).min(1.0) * ((1.0 - t) / 0.4).min(1.0)
+    super::motion::lit(since)
 }
 
 /// What a press on the lane asks of the window it is in, besides what it did itself.

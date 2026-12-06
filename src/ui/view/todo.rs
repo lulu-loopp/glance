@@ -31,10 +31,12 @@ const ACT: f32 = 24.0;
 pub(super) const TODO_TALL: f32 = 6.0 * ROW;
 
 /// How long an item ticked stays where it was (its tick drawn) before it sinks among those done; how long its tick
-/// takes to draw; how long an item takes to move to its new place.
+/// takes to draw (as a mark chosen), its box's colour coming before (as colours change); how long an item takes to move
+/// to its new place (as a list is reordered).
 const SINK: Duration = Duration::from_millis(600);
-const TICK: Duration = Duration::from_millis(260);
-const MOVE: Duration = Duration::from_millis(340);
+const TICK: Duration = crate::ui::motion::STANDARD;
+const FILL: Duration = crate::ui::motion::QUICK;
+const MOVE: Duration = crate::ui::motion::STANDARD;
 
 /// What a press on the lane lands on: an item (by its place among the note's and what it is: see `key_of`), its box,
 /// its words (written in where they show, one not done), its time (or the button that sets one), the button that takes
@@ -242,7 +244,9 @@ pub(super) fn todo_lane(full: bool, lang: Lang) -> Vec<Block> {
     PLACES.with_borrow_mut(|places| places.retain(|key, _| keys.contains(key)));
     let ticked: Vec<(usize, usize, f32)> = TICKED.with_borrow_mut(|ticked| {
         ticked.retain(|(key, _, since)| now.duration_since(*since) < SINK && keys.iter().position(|each| each == key).is_some_and(|n| items[n].done));
-        ticked.iter().map(|(key, slot, since)| (keys.iter().position(|each| each == key).unwrap(), *slot, (now.duration_since(*since).as_secs_f32() / TICK.as_secs_f32()).min(1.0))).collect()
+        // (With motion reduced, drawn at once.)
+        let reduced = crate::ui::motion::reduced();
+        ticked.iter().map(|(key, slot, since)| (keys.iter().position(|each| each == key).unwrap(), *slot, if reduced { 1.0 } else { (now.duration_since(*since).as_secs_f32() / TICK.as_secs_f32()).min(1.0) })).collect()
     });
     let mut undone: Vec<Row> = (0..items.len()).filter(|n| !items[*n].done).map(|n| row(n, 0.0)).collect();
     let mut placed: Vec<(usize, usize, f32)> = ticked.clone();
@@ -355,14 +359,16 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
     let now = Instant::now();
     let added = ADDED.with_borrow_mut(Option::take);
     let mut moving = false;
+    // (With motion reduced, each where it goes at once.)
+    let reduced = crate::ui::motion::reduced();
     let drawn: Vec<(&Row, f32, f32)> = PLACES.with_borrow_mut(|places| {
         targets
             .iter()
             .map(|(row, to)| {
                 let place = places.entry(row.key).or_insert_with(|| if added == Some(row.key) { (-(FIELD + FIELD_GAP), *to, now) } else { (*to, *to, now) });
                 let at = |place: &(f32, f32, Instant)| {
-                    let t = (now.duration_since(place.2).as_secs_f32() / MOVE.as_secs_f32()).min(1.0);
-                    place.0 + (place.1 - place.0) * ease_out(t)
+                    let t = if reduced { 1.0 } else { now.duration_since(place.2).as_secs_f32() / MOVE.as_secs_f32() };
+                    place.0 + (place.1 - place.0) * crate::ui::motion::MOVE.at(t)
                 };
                 if place.1 != *to {
                     *place = (at(place), *to, now);
@@ -403,10 +409,6 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
         let says = lang.pick("没有待办事项", "No to-dos");
         frame.text(says, small, theme.text3, left, frame.line_in(small, top, ROW), width, Align::Start);
     }
-}
-
-fn ease_out(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(3)
 }
 
 /// The field at (`left`, `y`), `width` across: a plus, the words written (or what to write), the time set for them, and
@@ -492,14 +494,14 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
         Skin::Fluent => 4.0,
     };
     let tick_lit = scene.hover == Some(Hit::Todo(TodoHit::Tick(n, key)));
-    let filled = (row.tick * 2.0).min(1.0);
+    let filled = crate::ui::motion::ENTER.at(row.tick * TICK.as_secs_f32() / FILL.as_secs_f32());
     if filled < 1.0 {
         let edge = if tick_lit { mark } else { theme.text3 };
         frame.stroke_rounded(Fill::Solid(alpha(edge)), bx + 0.8, by + 0.8, BOX - 1.6, BOX - 1.6, radius, 1.6);
     }
     if row.tick > 0.0 {
         frame.fill_rounded(alpha(mark.alpha(filled)), bx, by, BOX, BOX, radius);
-        frame.clip_part(bx, by, BOX, BOX, ease_out(row.tick), false);
+        frame.clip_part(bx, by, BOX, BOX, crate::ui::motion::MOVE.at(row.tick), false);
         frame.icon(Icon::Check, Point { x: bx + BOX / 2.0, y: by + BOX / 2.0 }, BOX * 0.72, alpha(on_mark));
         frame.unclip();
     }
@@ -558,7 +560,7 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
     let ink = if row.done || row.tick > 0.0 { theme.text3 } else { theme.text };
     let text_y = frame.line_in(font, y, ROW);
     frame.text(&shown, font, alpha(ink), words_left, text_y, room + 1.0, Align::Start);
-    let struck = if row.done { 1.0 } else { ease_out(row.tick) };
+    let struck = if row.done { 1.0 } else { crate::ui::motion::MOVE.at(row.tick) };
     if struck > 0.0 {
         let wide = frame.measure(&shown, font).min(room);
         frame.fill(alpha(ink), words_left, y + ROW / 2.0 + 0.5, wide * struck, 1.2);

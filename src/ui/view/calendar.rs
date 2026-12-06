@@ -137,7 +137,8 @@ pub struct CalendarLane {
 /// The form to add an event or a to-do on the day chosen, as it shows (see `ui::calendar::add`): whether it is written
 /// in, what it adds (an event, else a to-do), its words (UTF-16), the caret and where the selection began, whether the
 /// caret shows now, its time as its chip says it, an event's calendar (its colour and name), since when what it adds
-/// was switched and its time changed, and, while either moves, when it was made (its motion drawn again).
+/// was switched and where its thumb is (0 on an event, 1 on a to-do, as bits), when its time changed, and, while either
+/// moves, when it was made (its motion drawn again).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Form {
     writing: bool,
@@ -148,14 +149,15 @@ pub struct Form {
     caret_on: bool,
     when: String,
     calendar: Option<(u32, String)>,
-    switched: Option<Instant>,
+    thumb: u32,
     timed: Option<Instant>,
     moving: u64,
 }
 
-/// How long the form's thumb slides to what it adds, and its time's chip pops as the time changes.
-const SWITCH: Duration = Duration::from_millis(260);
-const POP: Duration = Duration::from_millis(380);
+/// How long the form's thumb slides to what it adds (see `add::SWITCH`), and its time's chip swells and settles as the
+/// time changes (as a layout changes).
+const SWITCH: Duration = crate::ui::calendar::add::SWITCH;
+const POP: Duration = crate::ui::motion::LARGE;
 
 impl Form {
     /// The form `adding` as it shows on `today` at `now` in `lang`: written in where `writing`, its caret shown where
@@ -164,7 +166,7 @@ impl Form {
         let snapshot = store::snapshot();
         let calendar = adding.calendar.as_deref().and_then(|key| snapshot.calendars.iter().find(|c| c.key == key)).map(|c| (c.colour, c.name.clone()));
         let within = |since: Option<Instant>, long: Duration| since.is_some_and(|since| now.saturating_duration_since(since) < long);
-        let moving = if within(adding.switched, SWITCH) || within(adding.timed, POP) { crate::station::now_ms() } else { 0 };
+        let moving = if within(adding.switched.map(|(since, _)| since), SWITCH) || within(adding.timed, POP) { crate::station::now_ms() } else { 0 };
         Form {
             writing,
             event: adding.event,
@@ -174,7 +176,7 @@ impl Form {
             caret_on,
             when: adding.when_said(today, lang),
             calendar,
-            switched: adding.switched,
+            thumb: adding.thumb(now).to_bits(),
             timed: adding.timed,
             moving,
         }
@@ -202,6 +204,10 @@ thread_local! {
     /// When another day of the month shown was last chosen, the one chosen before, and on which side of it the new one
     /// is (1: later): the box glides from the one to the other, the day's list comes in from that side (see `choosing`).
     static CHOSE: Cell<Option<(Instant, Day, i8)>> = const { Cell::new(None) };
+    /// Where the box of the day chosen was drawn last, in cells from the grid's corner (see `paint_month`), and, as it
+    /// glides, where it glides from (by when it began: see `CHOSE`).
+    static BOX_DRAWN: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+    static BOX_GLIDE: Cell<Option<(Instant, (f32, f32))>> = const { Cell::new(None) };
     /// The day last lit by the pointer over the month (its number) and since when: its box fades in (see `LIT_FADE`).
     /// (Not put back as the pointer leaves: a window drawn with none lit is not the one the pointer is over.)
     static LIT: Cell<Option<(i64, Instant)>> = const { Cell::new(None) };
@@ -270,13 +276,13 @@ fn show(month: Option<((i32, u32), Day)>) {
     }
 }
 
-/// How long the box of the day chosen glides from the one chosen before, and the day's list comes in; how far across
-/// that comes from.
-const DAY_SWITCH: Duration = Duration::from_millis(220);
+/// How long the box of the day chosen glides from where it was (as a mark chosen), and the day's list comes in; how far
+/// across that comes from.
+const DAY_SWITCH: Duration = crate::ui::motion::STANDARD;
 const DAY_SLIDE: f32 = 16.0;
 
-/// How long a day's box takes to fade in as the pointer comes onto the day.
-const LIT_FADE: Duration = Duration::from_millis(120);
+/// How long a day's box takes to fade in as the pointer comes onto the day (as hover changes).
+const LIT_FADE: Duration = crate::ui::motion::QUICK;
 
 /// Another day of the month just chosen: when, the one chosen before, the side it is on (see `CHOSE`), while it glides.
 fn choosing(now: Instant) -> Option<(Instant, Day, i8)> {
@@ -295,7 +301,7 @@ fn lit_shown(number: i64, now: Instant) -> f32 {
     if crate::ui::motion::reduced() {
         return 1.0;
     }
-    (now.saturating_duration_since(since).as_secs_f32() / LIT_FADE.as_secs_f32()).min(1.0)
+    crate::ui::motion::ENTER.at(now.saturating_duration_since(since).as_secs_f32() / LIT_FADE.as_secs_f32())
 }
 
 /// Whether the box of a day lit is still fading in.
@@ -303,13 +309,13 @@ fn lit_fading(now: Instant) -> bool {
     LIT.get().is_some_and(|(_, since)| now.saturating_duration_since(since) < LIT_FADE)
 }
 
-/// Eased out: quick at first, slowing to its end (`t` 0 to 1).
+/// How a thing moves where it is (see `motion::MOVE`), `t` of the way (0 to 1).
 fn eased(t: f32) -> f32 {
-    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+    crate::ui::motion::MOVE.at(t)
 }
 
-/// How long a month's grid takes to turn in, and how far across it comes from.
-const MONTH_TURN: Duration = Duration::from_millis(300);
+/// How long a month's grid takes to turn in (as a page turns), and how far across it comes from.
+const MONTH_TURN: Duration = crate::ui::motion::LARGE;
 const MONTH_SLIDE: f32 = 28.0;
 
 /// The month's grid turning in now: when it began and from which side (see `TURNED`), while it does.
@@ -1341,8 +1347,7 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f
     // (A month turned to comes in from its side, fading in.)
     let (shift, shown) = match lane.turned {
         Some((since, side)) => {
-            let t = (Instant::now().saturating_duration_since(since).as_secs_f32() / MONTH_TURN.as_secs_f32()).min(1.0);
-            let eased = 1.0 - (1.0 - t).powi(3);
+            let eased = eased(Instant::now().saturating_duration_since(since).as_secs_f32() / MONTH_TURN.as_secs_f32());
             GLIDING.with(|gliding| gliding.set(true));
             (f32::from(side) * MONTH_SLIDE * (1.0 - eased), eased)
         }
@@ -1360,24 +1365,39 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f
     let round = theme.control_radius.min(10.0);
     let inset = CELL_INSET;
     let box_of = |n: usize| (left + (n % 7) as f32 * column + shift + inset, top + (n / 7) as f32 * cell_tall + inset);
-    // The box of the day chosen: gliding from the one chosen before, just after another was.
+    // The box of the day chosen: gliding from where it was drawn (on its way still from one chosen before: from there),
+    // just after another was. (Where, in cells, as any size of the lane draws it.)
     let to = lane.cells.iter().position(|cell| cell.day == lane.chosen);
     let gliding = lane.chose.and_then(|(since, from, _)| Some((since, lane.cells.iter().position(|cell| cell.day == from)?)));
+    let in_cells = |(x, y): (f32, f32)| ((x - left - shift - inset) / column, (y - top - inset) / cell_tall);
+    let of_cells = |(across, down): (f32, f32)| (left + shift + inset + across * column, top + inset + down * cell_tall);
     if let Some(to) = to {
         let ((bx, by), along) = match gliding {
             Some((since, from)) => {
+                let start = match BOX_GLIDE.get() {
+                    Some((began, start)) if began == since => start,
+                    _ => {
+                        let start = BOX_DRAWN.get().unwrap_or_else(|| in_cells(box_of(from)));
+                        BOX_GLIDE.set(Some((since, start)));
+                        start
+                    }
+                };
                 let along = eased(now.saturating_duration_since(since).as_secs_f32() / DAY_SWITCH.as_secs_f32());
-                let ((fx, fy), (tx, ty)) = (box_of(from), box_of(to));
+                let ((fx, fy), (tx, ty)) = (of_cells(start), box_of(to));
                 ((fx + (tx - fx) * along, fy + (ty - fy) * along), along)
             }
             None => (box_of(to), 1.0),
         };
+        BOX_DRAWN.set(Some(in_cells((bx, by))));
         if along < 1.0 {
             GLIDING.with(|gliding| gliding.set(true));
         }
         let (bw, bh) = (column - 2.0 * inset, cell_tall - 2.0 * inset);
         frame.fill_rounded(mark.alpha((if theme.dark { 0.22 } else { 0.16 }) * shown), bx, by, bw, bh, round);
         frame.stroke_rounded(Fill::Solid(mark.alpha(0.35 * shown)), bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, round, 1.0);
+    } else {
+        // (None drawn: a glide after starts from the day it leaves.)
+        BOX_DRAWN.set(None);
     }
     for (n, cell) in lane.cells.iter().enumerate() {
         let (at, cy) = (left + (n % 7) as f32 * column, top + (n / 7) as f32 * cell_tall);
@@ -1487,11 +1507,11 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     frame.fill_rounded(theme.track, inner, row, track, FORM_ROW, 10.0);
     let span = |i: usize| (inner + pad + wide[..i].iter().sum::<f32>(), wide[i]);
     let chosen = usize::from(!form.event);
-    let (to_x, to_w) = span(chosen);
-    let (from_x, from_w) = span(1 - chosen);
-    let t = form.switched.map_or(1.0, |since| (now.saturating_duration_since(since).as_secs_f32() / SWITCH.as_secs_f32()).min(1.0));
-    let eased = 1.0 - (1.0 - t).powi(3);
-    let (thumb_x, thumb_w) = (from_x + (to_x - from_x) * eased, from_w + (to_w - from_w) * eased);
+    // (Where its thumb is, 0 on what adds an event, 1 on what adds a to-do: see `add::Adding::thumb`.)
+    let (event_x, event_w) = span(0);
+    let (todo_x, todo_w) = span(1);
+    let at = f32::from_bits(form.thumb);
+    let (thumb_x, thumb_w) = (event_x + (todo_x - event_x) * at, event_w + (todo_w - event_w) * at);
     crate::ui::pick::thumb(frame, theme, (thumb_x, row + pad, thumb_w, FORM_ROW - 2.0 * pad), 8.0, false);
     for (i, (event, words)) in says.iter().enumerate() {
         let (bx, bw) = span(i);
@@ -1848,7 +1868,9 @@ END:VCALENDAR
         let now = Instant::now();
         assert_eq!(lit_shown(1, now), 0.0);
         assert!(lit_fading(now));
-        assert_eq!(lit_shown(1, now + LIT_FADE / 2), 0.5);
+        // (Eased in, as what comes: more than half at half the time.)
+        let half = lit_shown(1, now + LIT_FADE / 2);
+        assert!(half > 0.5 && half < 1.0, "{half}");
         assert_eq!(lit_shown(1, now + LIT_FADE), 1.0);
         assert!(!lit_fading(now + LIT_FADE));
         assert_eq!(lit_shown(2, now + LIT_FADE), 0.0);

@@ -650,7 +650,7 @@ impl Ui {
         }
         y += GROUP + 8.0;
         // The box an address is written in, opening under the group's name.
-        let open = self.animate("send-adder".into(), if self.send.adder.is_some() { 1.0 } else { 0.0 }, SLIDE, now, false);
+        let open = self.animate("send-adder".into(), if self.send.adder.is_some() { 1.0 } else { 0.0 }, folding(self.send.adder.is_some()), now, false);
         if open > 0.0 && self.send.adder.is_some() {
             let tall = self.adder_height(frame, width);
             frame.clip(left, y, width, tall * open);
@@ -667,7 +667,7 @@ impl Ui {
         for device in &devices {
             // (A card added just now opening, the rest moving down as it does.)
             let key = format!("send-card:{}", device.fingerprint.to_ascii_lowercase());
-            let opened = if self.motion.contains_key(&key) { self.animate(key.clone(), 1.0, SLIDE, now, false) } else { 1.0 };
+            let opened = if self.motion.contains_key(&key) { self.animate(key.clone(), 1.0, folding(true), now, false) } else { 1.0 };
             if opened < 1.0 {
                 frame.clip(left - 4.0, y - 4.0, width + 8.0, (ROW + 4.0) * opened);
                 self.paint_send_device(frame, palette, device, &shown, left, y, width, &hovered);
@@ -795,12 +795,12 @@ impl Ui {
                 }
             }
         }
-        // (Rung as it is added, or asked for again: fading over its last part.)
+        // (Rung as it is added, or asked for again: fading over its last part, as a thing leaves.)
         if let Some((fingerprint, at)) = &self.send.ring {
             let since = Instant::now().duration_since(*at);
             if fingerprint.eq_ignore_ascii_case(&device.fingerprint) && since < RING_FOR {
-                let fades = (RING_FOR - since).as_secs_f32() / 0.2;
-                Canvas::stroke_rounded(frame, crate::ui::canvas::Fill::Solid(palette.selection.alpha(0.35 * fades.min(1.0))), left - 2.0, y - 2.0, width + 4.0, ROW + 4.0, CARD_RADIUS + 2.0, 2.0);
+                let fades = crate::ui::motion::shown(since, RING_FOR, Duration::ZERO, crate::ui::motion::leaving(crate::ui::motion::LARGE));
+                Canvas::stroke_rounded(frame, crate::ui::canvas::Fill::Solid(palette.selection.alpha(0.35 * fades)), left - 2.0, y - 2.0, width + 4.0, ROW + 4.0, CARD_RADIUS + 2.0, 2.0);
                 self.next_frame = Instant::now();
             }
         }

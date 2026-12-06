@@ -317,7 +317,7 @@ impl Peek {
         if let Some((from, out, since)) = self.sliding {
             let lasts = if out { SLIDE_OUT } else { SLIDE_IN };
             let t = (now.saturating_duration_since(since).as_secs_f32() / lasts.as_secs_f32()).min(1.0);
-            let eased = if out { super::morph::ease(t) } else { t * t };
+            let eased = if out { super::motion::MOVE.at(t) } else { t * t };
             self.out = from + (if out { 1.0 } else { 0.0 } - from) * eased;
             self.stale = true;
             if t >= 1.0 {
@@ -897,7 +897,7 @@ impl Peek {
             self.hide();
             return None;
         }
-        let eased = super::morph::ease(t);
+        let eased = super::motion::MOVE.at(t);
         let rect = match to {
             Some(to) => {
                 let mix = |a: i32, b: i32| a + ((b - a) as f32 * eased).round() as i32;

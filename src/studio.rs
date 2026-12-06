@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::panel::{CLOSE, OPEN, OPEN_FADE, PEN_LAG_MS};
+use crate::panel::{CLOSE, OPEN, PEN_LAG_MS};
 use crate::reading::{
     BatterySample, BoardSensors, CpuSensors, DriveTemperature, GameSample, GpuLimit, GpuSample, MemorySample, NetworkInfo, ProcessSample,
     Sample, StaticInfo, SystemSample, VolumeSample,
@@ -628,7 +628,7 @@ impl Filming {
                 if k >= 1.0 {
                     self.settle = None;
                 }
-                let eased = morph::ease(k);
+                let eased = crate::ui::motion::MOVE.at(k);
                 (from.0 + (shown.size.0 - from.0) * eased, from.1 + (shown.size.1 - from.1) * eased)
             }
             _ => shown.size,
@@ -648,7 +648,7 @@ impl Filming {
         let small = shown.small.map(|small| (small, shown.size));
         let picture = render::Picture { scene, lanes: &lanes, layout: &shown.layout, small, size, at: (0.0, 0.0), edge: None, backdrop, frost, rough };
         let local = Matrix3x2::scale(zoom, zoom) * Matrix3x2::translation(at.0, at.1);
-        let turning = self.morph.as_ref().map(|(since, _)| morph::ease((t - since) / MORPH.as_secs_f32()));
+        let turning = self.morph.as_ref().map(|(since, _)| crate::ui::motion::MOVE.at((t - since) / MORPH.as_secs_f32()));
         match (turning, self.morph.as_mut().map(|(_, before)| before)) {
             (Some(k), Some(before)) => {
                 let _ = self.layers.draw_ground(frame, &picture, local, px * zoom);
@@ -1311,14 +1311,15 @@ fn motion(shot: &Shot, t: f32) -> (f32, f32) {
         Some(at) if t < at => (1.0, 0.0),
         Some(at) => {
             let into = (t - at) / slow;
-            (1.0 - OPEN.1.at((into / OPEN.0.as_secs_f32()).min(1.0)), (into / OPEN_FADE.as_secs_f32()).min(1.0))
+            let opened = OPEN.1.at((into / OPEN.0.as_secs_f32()).min(1.0));
+            (1.0 - opened, opened)
         }
         None => (0.0, 1.0),
     };
     if let Some(at) = shot.slide_out.or(shot.torn.as_ref().map(|torn| torn.at)).filter(|at| t >= *at) {
         let out = ((t - at) / slow / CLOSE.0.as_secs_f32()).min(1.0);
         shift = shift.max(CLOSE.1.at(out));
-        opacity = opacity.min(1.0 - out);
+        opacity = opacity.min(1.0 - CLOSE.1.at(out));
     }
     (shift, opacity)
 }

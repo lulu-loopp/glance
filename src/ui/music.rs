@@ -1063,7 +1063,7 @@ struct Drawing<'a> {
 /// How far a turn begun at `since` has come by `now` (0 to 1, eased); none once it is over.
 fn turned(now: Instant, since: Instant) -> Option<f32> {
     let t = now.saturating_duration_since(since).as_secs_f32() / TURN.as_secs_f32();
-    (t < 1.0).then(|| super::morph::ease(t))
+    (t < 1.0).then(|| super::motion::MOVE.at(t))
 }
 
 /// Its parts `t` of the way from where they were (`from`) to where they go (`to`): each there is in both moved, the

@@ -3,9 +3,10 @@
 //! pointer and smaller while it is held, easing between (the settings', and
 //! the panel's and the widgets' in the Windows 11 look).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::canvas::{Canvas, Color, Point};
+use super::motion;
 
 /// The face's radius with its edge, and its dot's at rest (DIPs): Windows 11's own, measured pixel by pixel on a
 /// 150% screen (its face 28.5 pixels across, its dot 13.5).
@@ -15,7 +16,7 @@ const DOT: f32 = 4.5 / FACE;
 pub const OVER: f32 = 1.4;
 pub const HELD: f32 = 0.85;
 /// How quickly the dot goes toward its size: each moment, this much of the way left a second, as an exponent (fast
-/// at first, slowing as it comes; most of the way in about a tenth of a second, all of it in about a sixth).
+/// at first, slowing as it comes; nineteen parts in twenty of the way in `motion::QUICK`, as hover changes).
 const EASE: f32 = 25.0;
 /// Close enough to its size to be there.
 const THERE: f32 = 0.004;
@@ -89,12 +90,12 @@ struct Move {
     done: f32,
 }
 
-/// Of the time a copied thing is marked so: the share its mark takes to come on, and to fade out at the end.
-const COPIED_IN: f32 = 0.1;
-const COPIED_OUT: f32 = 0.25;
+/// How long a copied thing's mark takes to come on (as a small thing appears), and to fade out at its end.
+const COPIED_IN: Duration = motion::STANDARD;
+const COPIED_OUT: Duration = motion::leaving(COPIED_IN);
 
-/// How long a thing kept at hand takes to its new place.
-const SHIFT: f32 = 0.2;
+/// How long a thing kept at hand takes to its new place: as a list is reordered.
+const SHIFT: Duration = motion::STANDARD;
 
 impl Move {
     /// Where it is now.
@@ -119,9 +120,9 @@ struct Slide<K> {
     done: f32,
 }
 
-/// How long a choice's mark takes to slide from one to another, slowing as it comes (macOS's: it stops where it is
-/// to be, at the time it is to, with no spring past it).
-const SLIDE: f32 = 0.22;
+/// How long a choice's mark takes to slide from one to another, slowing as it comes (`motion::MOVE`: it stops where it
+/// is to be, at the time it is to, with no spring past it).
+const SLIDE: Duration = motion::STANDARD;
 
 /// Where a choice's mark slides from: the one chosen before, or (`mid`) where it was on its way from that to another,
 /// so far.
@@ -154,12 +155,11 @@ impl<K: Copy + PartialEq> Dots<K> {
     }
 
     /// What was just copied as of `now` (`copied`: when, and the keys it shows as), marked so for `lasts`: the mark
-    /// coming on at once, held, and fading out over its last part. Whether it is still marked (more frames wanted).
-    pub fn mark_copied(&mut self, now: Instant, copied: Option<(Instant, Vec<K>)>, lasts: std::time::Duration) -> bool {
+    /// coming on (see `motion::shown`), held, and fading out at its end. Whether it is still marked (more frames wanted).
+    pub fn mark_copied(&mut self, now: Instant, copied: Option<(Instant, Vec<K>)>, lasts: Duration) -> bool {
         self.copied = copied.and_then(|(at, keys)| {
-            let since = now.saturating_duration_since(at).as_secs_f32() / lasts.as_secs_f32();
-            let clear = (since / COPIED_IN).min(1.0).min((1.0 - since) / COPIED_OUT);
-            (since < 1.0).then_some((keys, clear.max(0.0)))
+            let since = now.saturating_duration_since(at);
+            (since < lasts).then(|| (keys, motion::shown(since, lasts, COPIED_IN, COPIED_OUT)))
         });
         self.copied.is_some()
     }
@@ -203,9 +203,11 @@ impl<K: Copy + PartialEq> Dots<K> {
             }
         }
         let mut moving = false;
+        // (With motion reduced, there at once.)
+        let reduced = motion::reduced();
         for slide in &mut self.slides {
-            let t = (now.saturating_duration_since(slide.start).as_secs_f32() / SLIDE).min(1.0);
-            slide.done = if slide.from.is_none() { 1.0 } else { 1.0 - (1.0 - t).powi(3) };
+            let t = now.saturating_duration_since(slide.start).as_secs_f32() / SLIDE.as_secs_f32();
+            slide.done = if slide.from.is_none() || reduced { 1.0 } else { motion::MOVE.at(t) };
             moving |= slide.done < 1.0;
         }
         moving
@@ -269,9 +271,11 @@ impl<K: Copy + PartialEq> Dots<K> {
         // (Held still, nothing moves: frames are asked for as the pointer moves it.)
         let mut moving = false;
         self.apps.held = held_now;
+        // (With motion reduced, there at once.)
+        let reduced = motion::reduced();
         for one in &mut self.apps.moves {
-            let t = (now.saturating_duration_since(one.start).as_secs_f32() / SHIFT).min(1.0);
-            one.done = 1.0 - (1.0 - t).powi(3);
+            let t = now.saturating_duration_since(one.start).as_secs_f32() / SHIFT.as_secs_f32();
+            one.done = if reduced { 1.0 } else { motion::MOVE.at(t) };
             moving |= one.done < 1.0;
         }
         self.apps.moves.retain(|one| one.done < 1.0);
@@ -312,8 +316,9 @@ impl<K: Copy + PartialEq> Dots<K> {
     pub fn step(&mut self, now: Instant, over: Option<K>, held: Option<K>) -> bool {
         // (A first step, or one after a rest, a frame's: not all the way at once. On its way, as long as the frame
         // took, however long: not slower than it is timed on a busy PC.)
-        let step = crate::ui::motion::step(self.at, self.moving, now);
-        let toward = 1.0 - (-EASE * step).exp();
+        let step = motion::step(self.at, self.moving, now);
+        // (With motion reduced, there at once.)
+        let toward = if motion::reduced() { 1.0 } else { 1.0 - (-EASE * step).exp() };
         self.at = Some(now);
         for key in [over, held].into_iter().flatten() {
             if !self.now.iter().any(|(k, _)| *k == key) {
@@ -422,15 +427,15 @@ mod tests {
         assert!(!marks.choose(start, &[(0, 1)]));
         assert_eq!(marks.slid(0, 1), None);
         assert!(marks.choose(start, &[(0, 2)]));
-        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
-        assert!(marks.choose(at(55), &[(0, 2)]));
+        let at = |share: u32| start + SLIDE * share / 4;
+        assert!(marks.choose(at(1), &[(0, 2)]));
         let quarter = marks.slid(0, 2).unwrap();
         assert_eq!(quarter.0, Slid { from: 1, mid: None });
-        assert!(marks.choose(at(165), &[(0, 2)]));
+        assert!(marks.choose(at(3), &[(0, 2)]));
         let most = marks.slid(0, 2).unwrap().1;
         // (Eased: more than a quarter of the way at a quarter of the time, the last quarter the least of it.)
         assert!(quarter.1 > 0.25 && most > 0.9 && most < 1.0, "{quarter:?} {most}");
-        assert!(!marks.choose(at(230), &[(0, 2)]));
+        assert!(!marks.choose(at(4), &[(0, 2)]));
         assert_eq!(marks.slid(0, 2), None);
     }
 

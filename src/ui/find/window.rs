@@ -1019,8 +1019,8 @@ impl Finder {
             self.slide.moving = None;
             return None;
         }
-        let left = 1.0 - crate::ui::morph::ease(gone.as_secs_f32() / SLIDE_FOR.as_secs_f32());
-        let up = crate::ui::morph::ease(gone.as_secs_f32() / COME_UP_FOR.as_secs_f32());
+        let left = 1.0 - crate::ui::motion::MOVE.at(gone.as_secs_f32() / SLIDE_FOR.as_secs_f32());
+        let up = crate::ui::motion::MOVE.at(gone.as_secs_f32() / COME_UP_FOR.as_secs_f32());
         Some((moved.iter().map(|by| by.map(|by| by * left)).collect(), up))
     }
 

@@ -154,21 +154,33 @@ const WHEEL: f32 = 100.0;
 const SCROLL_EASE: f32 = 0.06;
 /// How a page comes in as it is turned to, as Windows' Settings bring theirs: from a little below, fading in (a page
 /// of the pages' list), from the right (a page opened from a row of another, as the calendar's from the workbench's),
-/// or from the left (back to the page it was opened from); over this long, slowing to a stop.
-const PAGE_TURN: Duration = Duration::from_millis(333);
+/// or from the left (back to the page it was opened from); as a page turns, coming in as what comes on the screen.
+const PAGE_TURN: Duration = super::motion::LARGE;
 const PAGE_RISE: f32 = 28.0;
 const PAGE_SLIDE: f32 = 40.0;
-const PAGE_EASE: Easing = Easing(0.0, 0.0, 0.0, 1.0);
+const PAGE_EASE: Easing = super::motion::ENTER;
 const PAGE_TURN_KEY: &str = "page:turn";
-/// How the controls move: a thumb sliding to the chosen option, a switch's
-/// knob, rows making way for a dragged one, and the dragged row settling.
-const SLIDE: (Duration, Easing) = (Duration::from_millis(240), Easing(0.16, 1.0, 0.3, 1.0));
-const FLIP: (Duration, Easing) = (Duration::from_millis(160), Easing(0.16, 1.0, 0.3, 1.0));
-const GLIDE: (Duration, Easing) = (Duration::from_millis(200), Easing(0.16, 1.0, 0.3, 1.0));
-const SETTLE: (Duration, Easing) = (Duration::from_millis(180), Easing(0.16, 1.0, 0.3, 1.0));
+/// How the controls move (see `motion`): a thumb sliding to the chosen option, a switch's knob, rows making way for a
+/// dragged one, and the dragged row settling, as a mark chosen or a list reordered; a glow coming and going, as a
+/// colour changes.
+const SLIDE: (Duration, Easing) = (super::motion::STANDARD, super::motion::MOVE);
+const FLIP: (Duration, Easing) = SLIDE;
+const GLIDE: (Duration, Easing) = SLIDE;
+const SETTLE: (Duration, Easing) = SLIDE;
+const GLOW_FADE: (Duration, Easing) = (super::motion::QUICK, super::motion::MOVE);
+
+/// How a card (or a box in one) opens, as a layout changes, coming in as what opens; and closes, in two thirds of the
+/// time, going as what folds away. Its chevron turns alike.
+fn folding(open: bool) -> (Duration, Easing) {
+    if open {
+        (super::motion::LARGE, super::motion::ENTER)
+    } else {
+        (super::motion::leaving(super::motion::LARGE), super::motion::LEAVE)
+    }
+}
 /// How the site's notice, opened at from its notification, is marked: tinted in the accent, the tint held a moment and
 /// let go.
-const FLASH: (Duration, Easing) = (Duration::from_millis(1300), Easing(0.7, 0.0, 0.9, 0.6));
+const FLASH: (Duration, Easing) = (super::motion::LIT_FOR, super::motion::LEAVE);
 /// How soon to try again when drawing failed for want of a device.
 /// A frame that takes longer than this shows as a stutter: noted.
 const SLOW_FRAME: Duration = Duration::from_millis(33);
@@ -180,7 +192,7 @@ const HIDDEN_LOOKED_AT: Duration = Duration::from_millis(250);
 const PEN_LAG_MS: f64 = 100.0;
 
 /// How long a button that copies says it copied (the diagnostics', an address's).
-const COPIED_FOR: Duration = Duration::from_secs(2);
+const COPIED_FOR: Duration = super::motion::COPIED_FOR;
 
 /// The window, while it is open.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -2109,8 +2121,8 @@ const TABS_ROW: f32 = 48.0;
 /// How wide the bar under the tab shown is (as Windows' own), and how its ends move to another chosen: the end toward
 /// it, then the other.
 pub(crate) const TAB_MARK: f32 = 16.0;
-pub(crate) const TAB_MARK_LEADS: (Duration, Easing) = (Duration::from_millis(200), Easing(0.55, 0.55, 0.0, 1.0));
-pub(crate) const TAB_MARK_TRAILS: (Duration, Easing) = (Duration::from_millis(360), Easing(0.55, 0.55, 0.0, 1.0));
+pub(crate) const TAB_MARK_LEADS: (Duration, Easing) = (super::motion::STANDARD, super::motion::MOVE);
+pub(crate) const TAB_MARK_TRAILS: (Duration, Easing) = (super::motion::LARGE, super::motion::MOVE);
 /// How large a QR code's white square is on the devices' page's stage (see `Ui::paint_adding`) where it has room,
 /// and how wide the steps under it are at most.
 const CODE: f32 = 248.0;
@@ -5224,7 +5236,7 @@ impl Ui {
         } else {
             self.expanded.remove(id);
         }
-        self.animate(format!("open:{id}"), if open { 1.0 } else { 0.0 }, SLIDE, Instant::now(), at_once);
+        self.animate(format!("open:{id}"), if open { 1.0 } else { 0.0 }, folding(open), Instant::now(), at_once);
         self.next_frame = Instant::now();
     }
 
@@ -7172,7 +7184,7 @@ impl Ui {
             },
             Target::More => {
                 self.more_open ^= true;
-                self.animate("chevron:more".into(), if self.more_open { 180.0 } else { 0.0 }, SLIDE, Instant::now(), false);
+                self.animate("chevron:more".into(), if self.more_open { 180.0 } else { 0.0 }, folding(self.more_open), Instant::now(), false);
             }
             // An item is changed only while its module is on.
             Target::Item(id, name) if self.module_on(&id) => {
@@ -7854,10 +7866,10 @@ impl Ui {
     }
 
     /// A transition's value, made at `start` if it is new, and sent toward
-    /// `to` if that changed.
+    /// `to` if that changed (from where it is; with motion reduced, there at once).
     fn animate(&mut self, key: String, to: f32, how: (Duration, Easing), now: Instant, jump: bool) -> f32 {
         let transition = self.motion.entry(key).or_insert_with(|| Transition::settled(to));
-        if jump {
+        if jump || super::motion::reduced() {
             transition.jump(to);
         } else if transition.target() != to {
             transition.retarget(to, how.0, how.1, now);
@@ -8621,7 +8633,8 @@ impl Ui {
                     let cy = y + row_height / 2.0;
                     let mut right = left + width - ROW_SIDE;
                     let opens = account_card(&key);
-                    let turn = self.animate(format!("chevron:{opens}"), if self.expanded.contains(&opens) { 180.0 } else { 0.0 }, SLIDE, now, false);
+                    let open = self.expanded.contains(&opens);
+                    let turn = self.animate(format!("chevron:{opens}"), if open { 180.0 } else { 0.0 }, folding(open), now, false);
                     let cx = right - 6.0;
                     frame.place(Matrix3x2::rotation_around(turn, Vector2 { X: cx, Y: cy }));
                     frame.icon(Icon::ChevronDown, Point { x: cx, y: cy }, CHEVRON, palette.text2);
@@ -8880,7 +8893,8 @@ impl Ui {
                         Known::Trusted(_) | Known::Added(_) => None,
                     };
                     if let Some(key) = opens {
-                        let turn = self.animate(format!("chevron:{key}"), if self.expanded.contains(&key) { 180.0 } else { 0.0 }, SLIDE, now, false);
+                        let open = self.expanded.contains(&key);
+                        let turn = self.animate(format!("chevron:{key}"), if open { 180.0 } else { 0.0 }, folding(open), now, false);
                         let cx = right - 6.0;
                         frame.place(Matrix3x2::rotation_around(turn, Vector2 { X: cx, Y: cy }));
                         frame.icon(Icon::ChevronDown, Point { x: cx, y: cy }, CHEVRON, palette.text2);
@@ -9228,7 +9242,7 @@ impl Ui {
         let hint = Font::new(Family::Segoe, HINT, 400.0);
         card(frame, palette, left, y, width, height, palette.card);
         let cy = y + height / 2.0;
-        let turn = self.animate("chevron:more".into(), if self.more_open { 180.0 } else { 0.0 }, SLIDE, now, false);
+        let turn = self.animate("chevron:more".into(), if self.more_open { 180.0 } else { 0.0 }, folding(self.more_open), now, false);
         let cx = left + width - ROW_SIDE - 6.0;
         frame.place(Matrix3x2::rotation_around(turn, Vector2 { X: cx, Y: cy }));
         frame.icon(Icon::ChevronDown, Point { x: cx, y: cy }, CHEVRON, palette.text2);
@@ -9278,7 +9292,7 @@ impl Ui {
         if leads_to(id).is_some() {
             frame.icon(Icon::ChevronRight, Point { x: left + width - ROW_SIDE - 6.0, y: cy }, CHEVRON, palette.text2);
         } else if opens {
-            let turn = self.animate(format!("chevron:{id}"), if open { 180.0 } else { 0.0 }, SLIDE, now, false);
+            let turn = self.animate(format!("chevron:{id}"), if open { 180.0 } else { 0.0 }, folding(open), now, false);
             let cx = left + width - ROW_SIDE - 6.0;
             frame.place(Matrix3x2::rotation_around(turn, Vector2 { X: cx, Y: cy }));
             frame.icon(Icon::ChevronDown, Point { x: cx, y: cy }, CHEVRON, palette.text2);

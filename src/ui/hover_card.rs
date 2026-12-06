@@ -133,14 +133,24 @@ thread_local! {
     /// it glides from where it was to where that one's is (see `GLIDE`).
     static PLACED: Cell<Option<i32>> = const { Cell::new(None) };
     static GLIDING: Cell<Option<(Instant, i32, i32)>> = const { Cell::new(None) };
-    /// Since when it is coming in, first shown (see `appear`), till it is in.
-    static CAME: Cell<Option<Instant>> = const { Cell::new(None) };
-    /// Since when it is going back the way it came, hidden (see `going_on`), till it is gone.
-    static GOING: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Since when it is coming in, first shown (see `appear`), and from how far in (shown again as it went), till it is
+    /// in.
+    static CAME: Cell<Option<(Instant, f32)>> = const { Cell::new(None) };
+    /// Since when it is going back the way it came, hidden (see `going_on`), and from how far in, till it is gone.
+    static GOING: Cell<Option<(Instant, f32)>> = const { Cell::new(None) };
 }
 
-/// How long it glides from one spot's place to another's, shown of one and then of the other.
-const GLIDE: Duration = Duration::from_millis(140);
+/// How far in it is now (0 to 1: see `appear`): coming, going, or in.
+fn how_far_in(now: Instant) -> f32 {
+    match (GOING.get(), CAME.get()) {
+        (Some((went, had)), _) => super::appear::going(had, now.saturating_duration_since(went)),
+        (None, Some((came, from))) => super::appear::coming(from, now.saturating_duration_since(came)),
+        (None, None) => 1.0,
+    }
+}
+
+/// How long it glides from one spot's place to another's, shown of one and then of the other (as a small move).
+const GLIDE: Duration = crate::ui::motion::STANDARD;
 
 /// Whether it is gliding to another spot's place now, or coming in (what it is beside shows it again every frame till it
 /// is there).
@@ -169,8 +179,7 @@ fn glided(before: Option<Hit>, hit: Hit, to: i32, now: Instant) -> i32 {
     }
     let at = match GLIDING.get() {
         Some((since, from, end)) if end == to && now.saturating_duration_since(since) < GLIDE => {
-            let t = now.saturating_duration_since(since).as_secs_f32() / GLIDE.as_secs_f32();
-            let eased = 1.0 - (1.0 - t).powi(3);
+            let eased = crate::ui::motion::MOVE.at(now.saturating_duration_since(since).as_secs_f32() / GLIDE.as_secs_f32());
             from + ((to - from) as f32 * eased).round() as i32
         }
         _ => {
@@ -519,20 +528,21 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
             *kept = Some(Card { window, gfx: gfx.clone(), surface: None, words: gfx::Layer::default(), holds: None, way: Default::default(), reach: None, seen: None, behind: None, asked: None, frost: 1.0, showing: None, shown: None, plain_words: gfx::Layer::default(), last: None });
         }
         let card = kept.as_mut().unwrap();
-        // (Going as it is shown again: it comes in again, from where it went.)
-        GOING.set(None);
+        // (Going as it is shown again: it comes in again, from as far as it had gone.)
+        let now = Instant::now();
+        let going = GOING.take().map(|(went, had)| super::appear::going(had, now.saturating_duration_since(went)));
         // (Opened: the accounts' limits read again now where they were read a while ago, as the card shows them. It
         // comes in, as the sound's page does: see `appear`.)
         if card.shown.is_none() {
             crate::ai::refresh();
-            CAME.set((!crate::ui::motion::reduced()).then(Instant::now));
+            CAME.set((!crate::ui::motion::reduced()).then(|| (now, going.unwrap_or(0.0))));
         }
         // (From the middle of what it is of: see `appear`.)
         let along = match side {
             Side::Left | Side::Right => (at.y - top) as f32 / scale,
             Side::Above | Side::Below => (at.x - left) as f32 / scale,
         };
-        let appear = super::appear::Appear::at(CAME.get().map(|came| came.elapsed()), toward_of(side), plate, along);
+        let appear = super::appear::Appear::shown(how_far_in(now), toward_of(side), plate, along);
         if appear.done() {
             CAME.set(None);
         }
@@ -692,7 +702,8 @@ pub fn hide() {
     CARD.with(|kept| {
         if let Some(card) = kept.borrow_mut().as_mut().filter(|card| card.shown.is_some()) {
             if card.last.is_some() && card.surface.is_some() && !crate::ui::motion::reduced() {
-                GOING.set(Some(Instant::now()));
+                let now = Instant::now();
+                GOING.set(Some((now, how_far_in(now))));
                 card.window.set_click_through(true);
             } else {
                 card.window.hide();
@@ -718,15 +729,16 @@ pub fn hide() {
 /// The card going back the way it came (see `hide`), a frame on: gone once it has gone back as far as it came. When
 /// to be asked again, while it is going.
 pub fn going_on() -> Option<Duration> {
-    let since = GOING.get()?;
-    let left = super::appear::SETTLE.saturating_sub(since.elapsed());
+    let (since, _) = GOING.get()?;
+    let left = super::appear::OUT.saturating_sub(since.elapsed());
+    let shown = how_far_in(Instant::now());
     let drawn = (!left.is_zero()).then(|| {
         CARD.with(|kept| {
             let mut kept = kept.borrow_mut();
             let card = kept.as_mut()?;
             let last = card.last?;
             let (surface, look) = card.surface.as_mut()?;
-            let appear = super::appear::Appear::at(Some(left), last.toward, last.plate, last.along);
+            let appear = super::appear::Appear::shown(shown, last.toward, last.plate, last.along);
             let plain_words = &mut card.plain_words;
             // (What is written on it drawn from what was kept: what it showed may be gone.)
             surface

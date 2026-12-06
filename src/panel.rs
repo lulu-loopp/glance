@@ -47,7 +47,7 @@ use crate::ui::arrange::{self, Form, GAP};
 use crate::ui::seen::Seen;
 use crate::ui::life::Lives;
 use crate::ui::render::{self, PanelLayers};
-use crate::ui::motion::{Easing, Transition, LINEAR};
+use crate::ui::motion::{Easing, Transition};
 use crate::ui::prefs::Prefs;
 use crate::ui::skins;
 use crate::ui::text::Lang;
@@ -93,10 +93,10 @@ pub(crate) const WHEEL_ROWS: f32 = 3.0;
 /// How quickly the process list catches up with the wheel.
 pub(crate) const SCROLL_EASE: f32 = 0.06;
 
-/// The panel slides in from past the edge and fades up, and goes the same way.
-pub(crate) const OPEN: (Duration, Easing) = (Duration::from_millis(260), Easing(0.16, 1.0, 0.3, 1.0));
-pub(crate) const OPEN_FADE: Duration = Duration::from_millis(140);
-pub(crate) const CLOSE: (Duration, Easing) = (Duration::from_millis(180), Easing(0.4, 0.0, 1.0, 1.0));
+/// The panel slides in from past the edge and fades up on the same curve, as a window opens (see `motion`), and goes
+/// the same way, in two thirds of the time.
+pub(crate) const OPEN: (Duration, Easing) = (crate::ui::motion::LARGE, crate::ui::motion::ENTER);
+pub(crate) const CLOSE: (Duration, Easing) = (crate::ui::motion::leaving(crate::ui::motion::LARGE), crate::ui::motion::LEAVE);
 /// The sizes the panel and the overlay may be drawn at, as designed's share. How small is the user's to say, as far as
 /// what is drawn can still be used: its buttons, at half, are as large as a small icon, and its edges are taken as
 /// widely at any size (see `EDGE`).
@@ -141,14 +141,12 @@ pub(crate) fn restored(from: f32, to: f32, t: f32) -> f32 {
     if t >= 1.0 {
         to
     } else {
-        ((from + (to - from) * crate::ui::morph::ease(t.max(0.0))) * 100.0).round() / 100.0
+        ((from + (to - from) * crate::ui::motion::MOVE.at(t.max(0.0))) * 100.0).round() / 100.0
     }
 }
 
-/// How long a panel takes back to its own size, its edge double-clicked (see `restoring`).
-pub(crate) const RESTORE: Duration = Duration::from_millis(260);
-/// With animations turned off in Windows the panel only fades.
-const PLAIN_FADE: Duration = Duration::from_millis(120);
+/// How long a panel takes back to its own size, its edge double-clicked (see `restoring`): as a layout changes.
+pub(crate) const RESTORE: Duration = crate::ui::motion::LARGE;
 /// While the pinned panel is dragged, the pointer is followed this often (ms).
 pub(crate) const FOLLOW_MS: u32 = 8;
 
@@ -3654,13 +3652,16 @@ impl<'a> Panel<'a> {
         self.forget_presses();
         self.controller.set_seen(&self.controller.shown, true);
         self.exclude();
-        // Away from the edge it has nowhere to slide from: it fades in.
-        if crate::ui::motion::reduced() || self.floating() {
+        // Away from the edge it has nowhere to slide from: it fades in. (With motion reduced, quickly.)
+        if crate::ui::motion::reduced() {
             self.shift.jump(0.0);
-            self.opacity.retarget(1.0, PLAIN_FADE, LINEAR, now);
+            self.opacity.retarget(1.0, crate::ui::motion::REDUCED, OPEN.1, now);
+        } else if self.floating() {
+            self.shift.jump(0.0);
+            self.opacity.retarget(1.0, OPEN.0, OPEN.1, now);
         } else {
             self.shift.retarget(0.0, OPEN.0, OPEN.1, now);
-            self.opacity.retarget(1.0, OPEN_FADE, LINEAR, now);
+            self.opacity.retarget(1.0, OPEN.0, OPEN.1, now);
         }
         // (Its window holds its screen: a click off the panel, as it shows, is for what is under it.)
         let off = self.placement.as_ref().zip(cursor_position()).is_none_or(|(placement, cursor)| !contains(&placement.panel, cursor));
@@ -3697,11 +3698,13 @@ impl<'a> Panel<'a> {
             }
         }
         self.window.set_click_through(true);
-        if crate::ui::motion::reduced() || self.floating() {
-            self.opacity.retarget(0.0, PLAIN_FADE, LINEAR, now);
+        if crate::ui::motion::reduced() {
+            self.opacity.retarget(0.0, crate::ui::motion::leaving(crate::ui::motion::REDUCED), CLOSE.1, now);
+        } else if self.floating() {
+            self.opacity.retarget(0.0, CLOSE.0, CLOSE.1, now);
         } else {
             self.shift.retarget(1.0, CLOSE.0, CLOSE.1, now);
-            self.opacity.retarget(0.0, CLOSE.0, LINEAR, now);
+            self.opacity.retarget(0.0, CLOSE.0, CLOSE.1, now);
         }
     }
 
@@ -4774,7 +4777,8 @@ impl<'a> Panel<'a> {
     /// hundredth is passed, as it is sized by hand; there at once where `done` (the panel going), and kept once there.
     fn step_restore(&mut self, now: Instant, done: bool) {
         let Some((since, from, to, edges, rect)) = self.restoring else { return };
-        let t = if done { 1.0 } else { (now.saturating_duration_since(since).as_secs_f32() / RESTORE.as_secs_f32()).min(1.0) };
+        // (With motion reduced, there at once.)
+        let t = if done || crate::ui::motion::reduced() { 1.0 } else { (now.saturating_duration_since(since).as_secs_f32() / RESTORE.as_secs_f32()).min(1.0) };
         let size = restored(from, to, t);
         if size != self.size {
             self.sized_to(size, edges, rect, now);
@@ -5397,7 +5401,8 @@ impl<'a> Panel<'a> {
                     was.as_was(|| render::record(frame, &scene, &old_lanes, &old, None, 1.0, at))
                 })
             };
-            let turn = match gone_from.or_else(changed_from) {
+            // (With motion reduced, at once.)
+            let turn = match gone_from.or_else(changed_from).filter(|_| !crate::ui::motion::reduced()) {
                 Some(from) => {
                     turning.begin(now, from);
                     Some(0.0)
@@ -5409,7 +5414,10 @@ impl<'a> Panel<'a> {
                 let (old_w, old_h) = (from.layout.width(), from.layout.height());
                 let at = (if keeps_right { width - old_w } else if centred { (width - old_w) / 2.0 } else { 0.0 }, if keeps_bottom { height - old_h } else { 0.0 });
                 let lit = render::lit_of(old_scene);
-                let parts = render::record(frame, old_scene, old_lanes, &from.layout, None, 1.0, at).into_iter().map(|part| if lit < 1.0 && !part.of_bar() { part.faded(lit) } else { part }).collect();
+                // (Turned again mid-slide: on from where that one got to.)
+                let parts = render::Slide::under_way(slide.take(), now).unwrap_or_else(|| {
+                    render::record(frame, old_scene, old_lanes, &from.layout, None, 1.0, at).into_iter().map(|part| if lit < 1.0 && !part.of_bar() { part.faded(lit) } else { part }).collect()
+                });
                 *slide = Some(render::Slide::new(now, from.ahead, parts));
             }
             let sliding = slide.as_ref().and_then(|slide| slide.at(now));
@@ -5588,7 +5596,7 @@ impl<'a> Panel<'a> {
         // Settling after it was sized (see `music_settle`): as a widget settles, from the hand's room to its layout's.
         if let Some((since, drag, from, to)) = self.music_settle {
             let t = (now.saturating_duration_since(since).as_secs_f32() / crate::widget::SETTLE.as_secs_f32()).min(1.0);
-            let eased = crate::ui::morph::ease(t);
+            let eased = crate::ui::motion::MOVE.at(t);
             let room = (from.0 + (to.0 - from.0) * eased, from.1 + (to.1 - from.1) * eased);
             self.music_sized_to(drag, room, now);
             if t >= 1.0 {
@@ -6572,8 +6580,8 @@ fn pen_by(controller: &Controller, drawn: &mut Scene, interval: Option<Duration>
     }
 }
 
-/// How long another PC's readings take to fade between dimmed and lit (see `Pcs::lit`).
-pub(crate) const LIT_FADE: Duration = Duration::from_millis(250);
+/// How long another PC's readings take to fade between dimmed and lit (see `Pcs::lit`): as a colour changes.
+pub(crate) const LIT_FADE: Duration = crate::ui::motion::QUICK;
 
 /// The PC shown's readings fading from as lit as `from` to `to` (see `Pcs::lit`), since `since`.
 pub(crate) struct LitFade {
@@ -6589,7 +6597,7 @@ impl LitFade {
         if t >= 1.0 {
             return self.to;
         }
-        self.from + (self.to - self.from) * crate::ui::morph::ease(t)
+        self.from + (self.to - self.from) * crate::ui::motion::MOVE.at(t)
     }
 
     /// `fade` to end at `to` from `now`: faded there from as lit as it is (`motion`; else at once), where it was to end
@@ -7435,7 +7443,7 @@ END:VEVENT
                         if sliding {
                             adding.switch(false);
                             adding.switch(true);
-                            adding.switched = Some(Instant::now() - Duration::from_millis(90));
+                            adding.switched = Some((Instant::now() - Duration::from_millis(90), 1.0));
                         } else {
                             adding.switched = None;
                         }

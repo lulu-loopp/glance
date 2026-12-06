@@ -523,12 +523,6 @@ pub fn draw(canvas: &dyn Canvas, parts: &[Part]) {
     }
 }
 
-/// An ease that starts at once and settles gently, as what is let go
-/// settles: what a widget shows moves with its frame.
-pub fn ease(t: f32) -> f32 {
-    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4)
-}
-
 /// A canvas that draws nothing but records what is drawn on it, by the
 /// names it is told (see `Canvas::key`), scaled by `scale` and moved by
 /// `at`; it measures with `measure`. What is drawn unnamed is named by the

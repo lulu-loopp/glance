@@ -180,8 +180,8 @@ const MOVE_FROM: f32 = 4.0;
 /// layout showing much more is not a long pull.
 pub(crate) const GIVE: f32 = 0.5;
 /// How long a widget let go after it was sized, or stuck to an edge, takes
-/// to settle onto what it shows.
-pub(crate) const SETTLE: Duration = Duration::from_millis(260);
+/// to settle onto what it shows: as a layout changes (see `motion::LARGE`).
+pub(crate) const SETTLE: Duration = crate::ui::motion::LARGE;
 /// How fast a widget let go (DIPs a millisecond, over the last moments of
 /// the hand) is flung rather than put down.
 const FLING: f32 = 1.1;
@@ -1437,7 +1437,7 @@ fn draw_merged(frame: &gfx::Frame, merged: &mut Merged, scene: &Scene, local: Ma
     let on_skin = host_plays && shows.ground == MusicGround::Skin;
     let apart = merged.music_apart() && merged.in_lane;
     let rects = merged.rects.clone();
-    let moving = merged.moving.as_ref().map(|(since, from)| (morph::ease((now.duration_since(*since).as_secs_f32() / MORPH.as_secs_f32()).min(1.0)), from.clone()));
+    let moving = merged.moving.as_ref().map(|(since, from)| (crate::ui::motion::MOVE.at((now.duration_since(*since).as_secs_f32() / MORPH.as_secs_f32()).min(1.0)), from.clone()));
     let mut hits = Vec::new();
     let mut whole = true;
     let mut backdrop = backdrop;
@@ -1605,7 +1605,7 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
             Some(_) => {}
         }
     }
-    let turning = readings.morph.as_ref().map(|(since, _)| morph::ease(now.duration_since(*since).as_secs_f32() / MORPH.as_secs_f32()));
+    let turning = readings.morph.as_ref().map(|(since, _)| crate::ui::motion::MOVE.at(now.duration_since(*since).as_secs_f32() / MORPH.as_secs_f32()));
     let old = match &readings.morph {
         Some((_, Before::Shown(old))) => Some((view::lanes_at(scene, |_| old.detail), placed(old), old.clone())),
         _ => None,
@@ -5773,7 +5773,7 @@ impl Widget {
             (Some(room), _) => (give(room.0 / self.zoom, self.shown.0), give(room.1 / self.zoom, self.shown.1)),
             (None, Some((since, from))) => {
                 let t = (now.saturating_duration_since(since).as_secs_f32() / SETTLE.as_secs_f32()).min(1.0);
-                let eased = morph::ease(t);
+                let eased = crate::ui::motion::MOVE.at(t);
                 if t >= 1.0 {
                     self.settle = None;
                     self.unsaved = true;
@@ -6173,7 +6173,7 @@ impl Widget {
         let chrome = self.chrome();
         let pill_seen = self.pill_shows();
         let coming = self.coming.map(|(since, ahead)| {
-            let t = morph::ease((now.saturating_duration_since(since).as_secs_f32() / MORPH.as_secs_f32()).min(1.0));
+            let t = crate::ui::motion::MOVE.at((now.saturating_duration_since(since).as_secs_f32() / MORPH.as_secs_f32()).min(1.0));
             ((if ahead { COMING } else { -COMING }) * (1.0 - t), t)
         });
         let frost = if self.content.skinned(music_ground) { self.frost(now, theme) } else { 0.0 };
