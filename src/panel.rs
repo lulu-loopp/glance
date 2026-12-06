@@ -93,12 +93,12 @@ pub(crate) const WHEEL_ROWS: f32 = 3.0;
 /// How quickly the process list catches up with the wheel.
 pub(crate) const SCROLL_EASE: f32 = 0.06;
 
-/// The panel slides in from past the edge and fades up on the same curve, as a window opens (see `motion`), and goes
-/// the same way, quicker: off at once as it is let go, slowing as it is gone (an ease-in held still for its first
-/// frames, which read as the panel staying after the pointer had left). Quicker than other windows: it comes and goes
-/// many times a day, at a push on an edge (the owner's choice, 2026-12-06).
-pub(crate) const OPEN: (Duration, Easing) = (Duration::from_millis(200), crate::ui::motion::ENTER);
-pub(crate) const CLOSE: (Duration, Easing) = (Duration::from_millis(140), crate::ui::motion::MOVE);
+/// The panel slides in from past the edge, fading up over the first half of its way, and slides back out as it fades
+/// away, quicker as it goes. Not on the window tiers of `motion`: it comes and goes many times a day, at a push on an
+/// edge, and the owner found these, as 0.5.2 had them, easier on the eye than the tiers' (2026-12-06).
+pub(crate) const OPEN: (Duration, Easing) = (Duration::from_millis(260), Easing(0.16, 1.0, 0.3, 1.0));
+pub(crate) const OPEN_FADE: Duration = Duration::from_millis(140);
+pub(crate) const CLOSE: (Duration, Easing) = (Duration::from_millis(180), Easing(0.4, 0.0, 1.0, 1.0));
 /// The sizes the panel and the overlay may be drawn at, as designed's share. How small is the user's to say, as far as
 /// what is drawn can still be used: its buttons, at half, are as large as a small icon, and its edges are taken as
 /// widely at any size (see `EDGE`).
@@ -3689,13 +3689,13 @@ impl<'a> Panel<'a> {
         // Away from the edge it has nowhere to slide from: it fades in. (With motion reduced, quickly.)
         if crate::ui::motion::reduced() {
             self.shift.jump(0.0);
-            self.opacity.retarget(1.0, crate::ui::motion::REDUCED, OPEN.1, now);
+            self.opacity.retarget(1.0, crate::ui::motion::REDUCED, crate::ui::motion::LINEAR, now);
         } else if self.floating() {
             self.shift.jump(0.0);
-            self.opacity.retarget(1.0, OPEN.0, OPEN.1, now);
+            self.opacity.retarget(1.0, OPEN_FADE, crate::ui::motion::LINEAR, now);
         } else {
             self.shift.retarget(0.0, OPEN.0, OPEN.1, now);
-            self.opacity.retarget(1.0, OPEN.0, OPEN.1, now);
+            self.opacity.retarget(1.0, OPEN_FADE, crate::ui::motion::LINEAR, now);
         }
         // (Its window holds its screen: a click off the panel, as it shows, is for what is under it.)
         let off = self.placement.as_ref().zip(cursor_position()).is_none_or(|(placement, cursor)| !contains(&placement.panel, cursor));
@@ -3733,12 +3733,12 @@ impl<'a> Panel<'a> {
         }
         self.window.set_click_through(true);
         if crate::ui::motion::reduced() {
-            self.opacity.retarget(0.0, crate::ui::motion::leaving(crate::ui::motion::REDUCED), CLOSE.1, now);
+            self.opacity.retarget(0.0, crate::ui::motion::leaving(crate::ui::motion::REDUCED), crate::ui::motion::LINEAR, now);
         } else if self.floating() {
-            self.opacity.retarget(0.0, CLOSE.0, CLOSE.1, now);
+            self.opacity.retarget(0.0, CLOSE.0, crate::ui::motion::LINEAR, now);
         } else {
             self.shift.retarget(1.0, CLOSE.0, CLOSE.1, now);
-            self.opacity.retarget(0.0, CLOSE.0, CLOSE.1, now);
+            self.opacity.retarget(0.0, CLOSE.0, crate::ui::motion::LINEAR, now);
         }
     }
 

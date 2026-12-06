@@ -1311,15 +1311,14 @@ fn motion(shot: &Shot, t: f32) -> (f32, f32) {
         Some(at) if t < at => (1.0, 0.0),
         Some(at) => {
             let into = (t - at) / slow;
-            let opened = OPEN.1.at((into / OPEN.0.as_secs_f32()).min(1.0));
-            (1.0 - opened, opened)
+            (1.0 - OPEN.1.at((into / OPEN.0.as_secs_f32()).min(1.0)), (into / crate::panel::OPEN_FADE.as_secs_f32()).min(1.0))
         }
         None => (0.0, 1.0),
     };
     if let Some(at) = shot.slide_out.or(shot.torn.as_ref().map(|torn| torn.at)).filter(|at| t >= *at) {
         let out = ((t - at) / slow / CLOSE.0.as_secs_f32()).min(1.0);
         shift = shift.max(CLOSE.1.at(out));
-        opacity = opacity.min(1.0 - CLOSE.1.at(out));
+        opacity = opacity.min(1.0 - out);
     }
     (shift, opacity)
 }
