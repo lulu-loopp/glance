@@ -9475,8 +9475,9 @@ impl Ui {
     /// A switch, 40 × 22, with its left edge at `x` and centred on `cy`;
     /// unless `enabled`, in the greys of one that does nothing for now.
     /// Under the pointer (`lit` as far as it has come), as Windows 11's:
-    /// off, its track a shade darker and its knob grown; on, its track a
-    /// shade clearer and its knob a little larger.
+    /// off, its track under the hover's ground (deeper on light, lighter
+    /// on dark) and its knob grown; on, its track a shade clearer and its
+    /// knob a little larger.
     #[allow(clippy::too_many_arguments)]
     fn toggle(&mut self, frame: &Frame, palette: &Palette, key: String, on: bool, enabled: bool, x: f32, cy: f32, now: Instant, (pressed, lit): (bool, f32)) {
         let dim = 1.0 - self.animate(format!("{key}:enabled"), if enabled { 1.0 } else { 0.0 }, FLIP, now, false).clamp(0.0, 1.0);

@@ -262,9 +262,15 @@ pub fn open(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look,
     };
     let card = Card::new(owner, of, whole, row, side, look, lang, grid, held, from);
     if let Some(replaced) = replaced {
-        let rect = replaced.plate.rect;
-        replaced.plate.window.destroy();
-        crate::widget::own_window_changed(rect);
+        if card.is_some() {
+            let rect = replaced.plate.rect;
+            replaced.plate.window.destroy();
+            crate::widget::own_window_changed(rect);
+        } else {
+            // (None in its place: it goes as one closed does.)
+            CARD.with_borrow_mut(|kept| *kept = Some(replaced));
+            close(false);
+        }
     }
     let Some(card) = card else { return false };
     CARD.with_borrow_mut(|kept| *kept = Some(card));
@@ -443,6 +449,8 @@ pub fn close(_asked: bool) {
     // (Going back toward what it opened from, from as far in as it came: see `tick`.)
     let now = Instant::now();
     card.going = Some((now, card.appear(now).opacity));
+    // (Going where it is, what it shows as it is: not still coming in.)
+    card.glide = None;
     card.hover = None;
     card.pressed = None;
     GOING.with_borrow_mut(|going| going.push(card));
@@ -564,6 +572,7 @@ impl Card {
     /// Held (see `held`): in front with the keys, the mouse its own, what had the front given it back as it goes.
     /// Whether it is (not let to the front, it is not).
     fn hold(&mut self) -> bool {
+        self.end_glide();
         let hwnd = self.plate.window.hwnd;
         self.before = unsafe { GetForegroundWindow() };
         self.plate.window.take_keys(true);
@@ -581,7 +590,11 @@ impl Card {
     /// Its sheet on the screen (its window less the room round it for its shadows).
     fn sheet(&self) -> RECT {
         let room = (self.plate.room * self.scale).round() as i32;
-        let rect = self.plate.rect;
+        // (Gliding: where it goes, the pointer's way to it kept toward that.)
+        let rect = match self.glide {
+            Some((_, to, _)) => RECT { left: to.left, top: to.top, right: to.left + (self.plate.rect.right - self.plate.rect.left), bottom: to.top + (self.plate.rect.bottom - self.plate.rect.top) },
+            None => self.plate.rect,
+        };
         RECT { left: rect.left + room, top: rect.top + room, right: rect.right - room, bottom: rect.bottom - room }
     }
 
@@ -990,6 +1003,7 @@ impl Card {
 
     /// The plate under the row of `of` opened, its left edge with the row's, under it where it fits, else over it.
     fn open_sub(&mut self, of: SubOf) {
+        self.end_glide();
         let Some(shown) = self.shown() else { return };
         let row = if of == SubOf::Calendars { EditHit::Calendars } else { EditHit::Colours };
         let Some(&((x, y, _, h), _)) = self.layout(&shown).0.iter().find(|(_, hit)| *hit == row) else { return };
@@ -1054,6 +1068,12 @@ impl Card {
         self.title_y = title_y;
         let grew = self.plate.rect.bottom - self.plate.rect.top != h || self.plate.rect.top != top;
         if grew {
+            // (Gliding: its way moved with it, its title kept where it is along the way.)
+            if let Some((from, to, _)) = &mut self.glide {
+                let by = top - self.plate.rect.top;
+                from.top += by;
+                to.top += by;
+            }
             self.plate.rect = RECT { top, bottom: top + h, ..self.plate.rect };
         }
         self.draw(&shown);
@@ -1090,10 +1110,21 @@ impl Card {
             self.plate.window.place(rect);
             crate::widget::own_window_changed(rect);
         }
+        // (Its last step too: drawn there, what it shows whole.)
         if t >= 1.0 {
             self.glide = None;
         }
-        self.glide.is_some()
+        true
+    }
+
+    /// Where it glides at once, held or a plate opened from it (both placed by where it is: see `hold`, `open_sub`).
+    fn end_glide(&mut self) {
+        if let Some((_, to, _)) = self.glide.take() {
+            let (w, h) = (self.plate.rect.right - self.plate.rect.left, self.plate.rect.bottom - self.plate.rect.top);
+            self.plate.rect = RECT { left: to.left, top: to.top, right: to.left + w, bottom: to.top + h };
+            self.plate.window.place(self.plate.rect);
+            crate::widget::own_window_changed(self.plate.rect);
+        }
     }
 
     /// How clear what it shows is at `now`: what it shows of the row it glides to comes in over it as content chosen in
