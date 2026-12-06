@@ -231,7 +231,7 @@ private fun App(opened: String?, toSettings: Boolean, taken: () -> Unit, shownSe
                         }.padding(horizontal = 14.dp, vertical = 9.dp),
                 )
             }
-            Computers(pcs, chosen, choose = { at -> Pcs.choose(context, at); chosen = at }, add = { wrong = false; page = Page.Pairing }, settings = { page = Page.Settings })
+            Computers(pcs, chosen, choose = { at -> Pcs.choose(context, at); chosen = at }, reorder = { from, to -> Pcs.reorder(context, from, to); pcs = Pcs.all(context); chosen = Pcs.chosen(context) }, add = { wrong = false; page = Page.Pairing }, settings = { page = Page.Settings })
             val pc = pcs.getOrNull(chosen)
             if (pc == null) {
                 Empty(scan) { wrong = false; page = Page.Pairing }
@@ -276,18 +276,6 @@ private fun App(opened: String?, toSettings: Boolean, taken: () -> Unit, shownSe
             if (still >= 0) Pcs.choose(context, still)
             chosen = Pcs.chosen(context)
         }
-    }
-}
-
-/** The PCs paired with, in a row: the one looked at lit; one more to add; and the settings. */
-@Composable
-private fun Computers(pcs: List<Pc>, chosen: Int, choose: (Int) -> Unit, add: () -> Unit, settings: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, top = 8.dp).heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            pcs.forEachIndexed { at, pc -> Chip(pc.name, at == chosen, ground = Card, lit = Accent) { choose(at) } }
-            Chip(stringResource(R.string.add), false, ground = Card, press = add)
-        }
-        SignButton(Sign.GEAR, stringResource(R.string.settings), press = settings)
     }
 }
 

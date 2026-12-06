@@ -60,6 +60,14 @@ object Pcs {
 
     fun choose(context: Context, at: Int) = keep(context, all(context), at)
 
+    /** The PC at [from] put at [to] among them (the others moving up or down for it), the one looked at kept. */
+    fun reorder(context: Context, from: Int, to: Int) {
+        val list = all(context)
+        val looked = list.getOrNull(chosen(context))?.key
+        val ordered = reordered(list, from, to)
+        keep(context, ordered, ordered.indexOfFirst { it.key == looked }.coerceAtLeast(0))
+    }
+
     /** Pairs with [pc] (a PC paired before, by its key, is paired anew in its place) and looks at it. */
     fun add(context: Context, pc: Pc) {
         val list = all(context).toMutableList()

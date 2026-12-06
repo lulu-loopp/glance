@@ -10,7 +10,9 @@
     <string name="pair">配对</string>
     <string name="not_a_code">此二维码不是 Glance 的配对码</string>
     <string name="back">返回</string>
-    <string name="add">+ 添加</string>
+    <string name="add">添加</string>
+    <string name="move_earlier">前移</string>
+    <string name="move_later">后移</string>
     <string name="add_pc">+ 添加电脑</string>
     <string name="settings">设置</string>
     <string name="looking_at">当前查看</string>

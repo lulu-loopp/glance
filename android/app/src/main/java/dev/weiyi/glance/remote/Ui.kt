@@ -158,9 +158,12 @@ fun Tile(sign: String, title: String, detail: String, lit: Boolean, enabled: Boo
 
 /** A word to choose among others, in a pill. */
 @Composable
-fun Chip(text: String, chosen: Boolean, ground: Color = Card2, lit: Color = Ink, press: () -> Unit) {
-    Box(Modifier.height(36.dp).clip(RoundedCornerShape(50)).background(if (chosen) lit else ground).clickable(role = Role.Tab, onClick = press).padding(horizontal = 14.dp), contentAlignment = Alignment.Center) {
-        Text(text, fontSize = 13.5.sp, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal, color = if (chosen) Color.Black else Dim, maxLines = 1)
+fun Chip(text: String, chosen: Boolean, ground: Color = Card2, lit: Color = Ink, sign: String? = null, press: () -> Unit) {
+    Box(Modifier.height(36.dp).clip(RoundedCornerShape(50)).background(if (chosen) lit else ground).clickable(role = Role.Tab, onClick = press).padding(start = if (sign != null) 10.dp else 14.dp, end = 14.dp), contentAlignment = Alignment.Center) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (sign != null) Sign(sign, if (chosen) Color.Black else Dim, size = 18.dp)
+            Text(text, fontSize = 13.5.sp, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal, color = if (chosen) Color.Black else Dim, maxLines = 1)
+        }
     }
 }
 

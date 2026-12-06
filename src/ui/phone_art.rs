@@ -583,11 +583,29 @@ pub fn kept_colours(state: &Value) -> Vec<String> {
 }
 /// How much taller the lights' card is with the ring open: the ring, how much colour, and the two buttons.
 const RING: f32 = 4.0 + 196.0 + 16.0 + 28.0 + 16.0 + 44.0 + 16.0;
+/// How tall the row of the PCs paired with is, atop the page (the screen's measure).
+const PCS_ROW: f32 = 52.0;
 /// Where the page under its head begins (the screen's measure).
-pub const HEAD: f32 = 60.0;
+pub const HEAD: f32 = PCS_ROW + 60.0;
 
 fn colour(hex: &str) -> Color {
     Color::hex(u32::from_str_radix(hex, 16).unwrap_or(0xFFFFFF), 1.0)
+}
+
+/// The row atop the app's page (see the app's `Computers`): a chip for each PC paired with, the one looked at (this
+/// one, called `name`) lit, one more to add one, and the settings' gear; from `side` on.
+fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, side: f32) {
+    let (middle, tall) = (8.0 + 22.0, 36.0);
+    let (lit, plain) = (Font::new(Family::Segoe, 13.5, 600.0), Font::new(Family::Segoe, 13.5, 400.0));
+    let wide = frame.gfx.measure(name, lit) + 28.0;
+    picture.plate(Rect { x: side, y: middle - tall / 2.0, w: wide, h: tall }, tall / 2.0, ACCENT);
+    picture.words(name, lit, Color::hex(0x000000, 1.0), side + 14.0, middle + 4.5, false);
+    let add = lang.pick("添加", "Add");
+    let x = side + wide + 8.0;
+    picture.plate(Rect { x, y: middle - tall / 2.0, w: 10.0 + 18.0 + 4.0 + frame.gfx.measure(add, plain) + 14.0, h: tall }, tall / 2.0, CARD);
+    frame.icon(super::icons::Icon::Add, super::canvas::Point { x: x + 10.0 + 9.0, y: middle }, 18.0, DIM);
+    picture.words(add, plain, DIM, x + 10.0 + 18.0 + 4.0, middle + 4.5, false);
+    frame.icon(super::icons::Icon::Settings, super::canvas::Point { x: SCREEN.0 - 6.0 - 22.0, y: middle }, 22.0, DIM);
 }
 
 /// Draws the app's page in `at` (a phone's screen: `SCREEN`, to whatever
@@ -623,16 +641,18 @@ pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, reads: &Value, sta
     picture.plate(Rect { x: 0.0, y: 0.0, w: SCREEN.0, h: at.h / k }, 0.0, PAGE);
 
     let (side, wide) = (16.0, SCREEN.0 - 32.0);
+    // The PCs the phone is paired with, as the app has them in a row (this one, and one more to add), and its settings.
+    pcs_row(frame, &picture, lang, name, side);
     // Whose it is, and whether it answers.
-    picture.words(name, Font::new(Family::Segoe, 21.0, 600.0), INK, side, 50.0, false);
+    picture.words(name, Font::new(Family::Segoe, 21.0, 600.0), INK, side, PCS_ROW + 50.0, false);
     let answering = match (state.is_some(), off) {
         (true, _) => lang.pick("已连接", "Connected"),
         (false, true) => lang.pick("遥控未开启", "The remote is off"),
         (false, false) => lang.pick("正在连接…", "Connecting…"),
     };
     let small = Font::new(Family::Segoe, 12.5, 400.0);
-    picture.words(answering, small, DIM, SCREEN.0 - side, 48.0, true);
-    unsafe { frame.dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: SCREEN.0 - side - frame.gfx.measure(answering, small) - 11.0, Y: 43.5 }, radiusX: 4.0, radiusY: 4.0 }, frame.brush(if state.is_some() { GOOD } else { FAINT })) };
+    picture.words(answering, small, DIM, SCREEN.0 - side, PCS_ROW + 48.0, true);
+    unsafe { frame.dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: SCREEN.0 - side - frame.gfx.measure(answering, small) - 11.0, Y: PCS_ROW + 43.5 }, radiusX: 4.0, radiusY: 4.0 }, frame.brush(if state.is_some() { GOOD } else { FAINT })) };
 
     // Under its head the page moves: what is there is in the page's own measure from here on.
     unsafe { frame.dc.PushAxisAlignedClip(&rect(0.0, HEAD, SCREEN.0, at.h / k - HEAD), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
@@ -652,7 +672,7 @@ pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, reads: &Value, sta
     };
 
     // The PC drawn, and its four parts under it.
-    let top = 68.0;
+    let top = HEAD + 8.0;
     let drawing = (wide - 16.0) * ROOM.3 / ROOM.2;
     picture.plate(Rect { x: side, y: top, w: wide, h: 8.0 + drawing + 8.0 + 52.0 + 12.0 }, 20.0, CARD);
     // (Lit as the lights are: in their colour while they are on; in the one being made, while one is.)
