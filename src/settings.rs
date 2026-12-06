@@ -1355,10 +1355,13 @@ pub struct CalendarSubscription {
     pub site: String,
 }
 
-/// A city the weather is shown for (see `weather::search`): its name as shown, and where it is.
+/// A city the weather is shown for (see `weather::search`): its name as shown, where it lies (its city or province: see
+/// `weather::Found`), and where it is.
 #[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
 pub struct WeatherPlace {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub within: String,
     pub latitude: f64,
     pub longitude: f64,
 }

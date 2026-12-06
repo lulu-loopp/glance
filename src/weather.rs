@@ -1,10 +1,12 @@
-//! The weather (the workbench's "weather" module): where this PC is (Windows' location service, else the city the user
-//! chose in the module's settings), and Open-Meteo's forecast there (open-meteo.com: free, no key), read on a thread of
-//! its own every half hour, at once as the place or the unit changes, and five minutes after a reading failed. The last
+//! The weather (the time module's "weather" item, beside the clock): where this PC is (Windows' location service, else
+//! the city the user chose in the settings), and Open-Meteo's forecast there (open-meteo.com: free, no key), read on a
+//! thread of its own every half hour, at once as the place changes, and five minutes after a reading failed. The last
 //! forecast read is kept on disk, shown at once as Glance starts (and while the PC is offline, with when it was read).
+//! Its temperatures are kept in tenths of a degree Celsius, each shown in the unit where it is shown (see `degrees`).
 //!
-//! Nothing is located nor read while the module is off. Only Open-Meteo is asked anything (and Windows' own location
-//! and maps services); the place is sent to it rounded to two decimals (about a kilometre).
+//! Nothing is located nor read while no time module shows it. Open-Meteo is asked for the forecast (and Windows' own
+//! location and maps services where this PC is), the place sent rounded to two decimals (about a kilometre); Photon is
+//! asked for the cities whose names match what is written in the settings' search (see `search`).
 
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -83,7 +85,8 @@ pub enum HourKind {
     Sunset,
 }
 
-/// A cell of the hours' row: what it is, its time (hour, minute), the temperature then and the sky (by day or not).
+/// A cell of the hours' row: what it is, its time (hour, minute), the temperature then (tenths of a °C) and the sky (by
+/// day or not).
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub struct Hour {
     pub kind: HourKind,
@@ -93,8 +96,8 @@ pub struct Hour {
     pub day: bool,
 }
 
-/// A day of the week's rows: its weekday (Monday 0 to Sunday 6), its sky, its lowest and highest, and its chance of
-/// rain or snow (percent).
+/// A day of the week's rows: its weekday (Monday 0 to Sunday 6), its sky, its lowest and highest (tenths of a °C), and
+/// its chance of rain or snow (percent).
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub struct Day {
     pub weekday: u8,
@@ -105,7 +108,7 @@ pub struct Day {
 }
 
 /// The forecast as it is shown: where, whether that place was found by Windows (else chosen), when it was read (Unix
-/// seconds), the temperature and the sky now, the hours from now, the days from today, and in which unit.
+/// seconds), the temperature (tenths of a °C) and the sky now, the hours from now, the days from today.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub struct Forecast {
     pub place: String,
@@ -116,7 +119,12 @@ pub struct Forecast {
     pub day: bool,
     pub hours: Vec<Hour>,
     pub days: Vec<Day>,
-    pub fahrenheit: bool,
+}
+
+/// A temperature kept (tenths of a °C) as it is shown, whole degrees, in °F or °C.
+pub fn degrees(tenths: i32, fahrenheit: bool) -> i32 {
+    let celsius = tenths as f64 / 10.0;
+    (if fahrenheit { celsius * 9.0 / 5.0 + 32.0 } else { celsius }).round() as i32
 }
 
 /// Why there is no forecast to show, or none newer than the one shown.
@@ -155,8 +163,8 @@ fn date_of(time: &str) -> Option<Date> {
 
 /// Open-Meteo's answer `json` as it is shown, for `place`: the hours from the one now, the sun's rising and setting
 /// put among them at their minute (those within the hours shown), the days from today.
-pub fn parse(json: &serde_json::Value, place: &str, automatic: bool, fahrenheit: bool, read_at: i64) -> Option<Forecast> {
-    let round = |value: &serde_json::Value| value.as_f64().map(|v| v.round() as i32);
+pub fn parse(json: &serde_json::Value, place: &str, automatic: bool, read_at: i64) -> Option<Forecast> {
+    let round = |value: &serde_json::Value| value.as_f64().map(|v| (v * 10.0).round() as i32);
     let current = &json["current"];
     let now_time = current["time"].as_str()?;
     let temp = round(&current["temperature_2m"])?;
@@ -220,18 +228,17 @@ pub fn parse(json: &serde_json::Value, place: &str, automatic: bool, fahrenheit:
         hours.insert(after + 1, (time, Hour { kind, at, temp: hour_at.temp, sky: hour_at.sky, day: kind == HourKind::Sunrise }));
     }
 
-    Some(Forecast { place: place.to_string(), automatic, read_at, temp, sky, day, hours: hours.into_iter().map(|(_, hour)| hour).collect(), days, fahrenheit })
+    Some(Forecast { place: place.to_string(), automatic, read_at, temp, sky, day, hours: hours.into_iter().map(|(_, hour)| hour).collect(), days })
 }
 
-/// Open-Meteo's forecast's address for (`latitude`, `longitude`).
-fn forecast_url(latitude: f64, longitude: f64, fahrenheit: bool) -> String {
+/// Open-Meteo's forecast's address for (`latitude`, `longitude`), its temperatures in °C.
+fn forecast_url(latitude: f64, longitude: f64) -> String {
     format!(
         "https://api.open-meteo.com/v1/forecast?latitude={latitude:.2}&longitude={longitude:.2}\
          &current=temperature_2m,weather_code,is_day\
          &hourly=temperature_2m,weather_code,is_day\
          &daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset\
-         &timezone=auto&forecast_days=7{}",
-        if fahrenheit { "&temperature_unit=fahrenheit" } else { "" }
+         &timezone=auto&forecast_days=7"
     )
 }
 
@@ -252,39 +259,198 @@ fn quoted(words: &str) -> String {
     })
 }
 
-/// A place a search found: its name as shown ("City, Region, Country"), and where it is.
-pub fn search(written: &str, zh: bool) -> Result<WeatherPlace, SearchWhy> {
-    // "City, X": the city, among those whose region or country holds X.
-    let (name, within) = match written.split_once([',', '，']) {
-        Some((name, within)) => (name.trim(), within.trim().to_lowercase()),
-        None => (written.trim(), String::new()),
-    };
-    if name.is_empty() {
-        return Err(SearchWhy::Nothing);
-    }
-    let url = format!(
-        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=10&language={}&format=json",
-        quoted(name),
-        if zh { "zh" } else { "en" }
-    );
-    let json = get_json(&url).ok_or(SearchWhy::Unreached)?;
-    let found = json["results"].as_array().cloned().unwrap_or_default();
-    let text = |one: &serde_json::Value, key: &str| one[key].as_str().unwrap_or("").to_string();
-    let one = found
-        .iter()
-        .find(|one| within.is_empty() || ["admin1", "country", "country_code"].iter().any(|key| text(one, key).to_lowercase().contains(&within)))
-        .ok_or(SearchWhy::NotFound)?;
-    let mut shown = vec![text(one, "name")];
-    for key in ["admin1", "country"] {
-        let part = text(one, key);
-        if !part.is_empty() && !shown.contains(&part) {
-            shown.push(part);
-        }
-    }
-    Ok(WeatherPlace { name: shown.join(if zh { "，" } else { ", " }), latitude: one["latitude"].as_f64().ok_or(SearchWhy::NotFound)?, longitude: one["longitude"].as_f64().ok_or(SearchWhy::NotFound)? })
+/// A place a search found: its name, where it lies (its city or county, its province or state, and its country where
+/// that is not this PC's region), and where it is.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Found {
+    pub name: String,
+    pub within: String,
+    pub latitude: f64,
+    pub longitude: f64,
 }
 
-/// Why a city written was not found.
+/// A place one of the two gazetteers found, and how much of a place it is (see `rank`): 0 a city, a county or a
+/// region, 1 a town, 2 less (a village, a hamlet, a place no one counted).
+struct Candidate {
+    found: Found,
+    rank: u8,
+}
+
+/// The places whose names match `written`, in the language of the interface (Chinese or not): Open-Meteo's (GeoNames:
+/// cities the world over by their names in many languages, "多伦多" Toronto) and Photon's (OpenStreetMap: China's
+/// cities, counties and districts by their full names, "长沙县", "苏州市", which GeoNames does not know) asked together,
+/// put together, a place both found once. The places named as written first among those as much of a place, the larger
+/// places first; at most `FOUND_MOST`. Each found by one of them while the other could not be reached.
+pub fn search(written: &str, zh: bool) -> Result<Vec<Found>, SearchWhy> {
+    let written = written.trim();
+    if written.is_empty() {
+        return Err(SearchWhy::Nothing);
+    }
+    let home = crate::ui::calendar::region();
+    let (geonames, osm) = std::thread::scope(|scope| {
+        let osm = scope.spawn(|| photon(written, zh, home.as_deref()));
+        (open_meteo(written, zh, home.as_deref()), osm.join().ok().flatten())
+    });
+    // (Nothing found while one of them was not reached: it may have had it.)
+    let missed = geonames.is_none() || osm.is_none();
+    let found = merged(geonames.unwrap_or_default().into_iter().chain(osm.unwrap_or_default()).collect(), written);
+    match (found.is_empty(), missed) {
+        (false, _) => Ok(found),
+        (true, true) => Err(SearchWhy::Unreached),
+        (true, false) => Err(SearchWhy::NotFound),
+    }
+}
+
+/// The most places a search lists.
+const FOUND_MOST: usize = 8;
+
+/// `candidates` (Open-Meteo's first, then Photon's, each in its own order) as they are listed for `written`: by how
+/// much of a place each is, those named as written first among those as much, then in the order they came; a place
+/// found twice (the same name but for its suffix, within `SAME_PLACE` of the other) listed once, where it came first.
+fn merged(mut candidates: Vec<Candidate>, written: &str) -> Vec<Found> {
+    let asked = bare(written);
+    candidates.sort_by_key(|candidate| (candidate.rank, bare(&candidate.found.name) != asked, candidate.found.name.trim() != written.trim()));
+    // (Each listed with the kind it is known to be: its own, or, its name saying none, that of the first found twice
+    // with it.)
+    let mut listed: Vec<(Found, Option<&str>)> = Vec::new();
+    for Candidate { found, .. } in candidates {
+        // (One place: one name, near, of one kind, or of a kind one gazetteer leaves unsaid: 苏州 and 苏州市, not 长沙市
+        // and 长沙县 beside it, nor both of those as one 长沙.)
+        let room = listed.len() < FOUND_MOST;
+        let twice = listed.iter_mut().find(|(kept, known)| {
+            let one_kind = match (*known, kind(&found.name)) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            bare(&kept.name) == bare(&found.name) && one_kind && apart((kept.latitude, kept.longitude), (found.latitude, found.longitude)) < SAME_PLACE
+        });
+        match twice {
+            Some((_, known)) => *known = known.or(kind(&found.name)),
+            None if room => {
+                let known = kind(&found.name);
+                listed.push((found, known));
+            }
+            None => {}
+        }
+    }
+    listed.into_iter().map(|(found, _)| found).collect()
+}
+
+/// How near two places of one name are to be one (km): a city's middle as each gazetteer has it.
+const SAME_PLACE: f64 = 30.0;
+
+/// How far apart two points are on the Earth (km).
+fn apart((lat_a, lon_a): (f64, f64), (lat_b, lon_b): (f64, f64)) -> f64 {
+    let (a, b) = (lat_a.to_radians(), lat_b.to_radians());
+    let (d_lat, d_lon) = (b - a, (lon_b - lon_a).to_radians());
+    let h = (d_lat / 2.0).sin().powi(2) + a.cos() * b.cos() * (d_lon / 2.0).sin().powi(2);
+    2.0 * 6371.0 * h.sqrt().asin()
+}
+
+/// A place's name without the word naming what kind of place it is in Chinese (苏州市 苏州, 长沙县 长沙, 浦东新区 浦东), and
+/// in lower case: what two gazetteers' names of one place have in common, and what is written for it.
+fn bare(name: &str) -> String {
+    let name = name.trim();
+    kind(name).map_or(name, |kind| &name[..name.len() - kind.len()]).to_lowercase()
+}
+
+/// The word naming what kind of place `name` is in Chinese, where it ends in one (and is more than that).
+fn kind(name: &str) -> Option<&'static str> {
+    const KINDS: [&str; 12] = ["特别行政区", "自治州", "自治县", "自治区", "地区", "新区", "市", "县", "区", "镇", "乡", "省"];
+    let name = name.trim();
+    KINDS.into_iter().find(|kind| name.len() > kind.len() && name.ends_with(kind))
+}
+
+/// Where a place lies, as its gazetteer has it: the first two of `parts` (smaller to larger) that are not its own name
+/// nor said already, and its country where that is not this PC's region `home` (by `code`, two letters).
+fn within(name: &str, parts: &[&str], country: &str, code: &str, home: Option<&str>) -> String {
+    let mut said: Vec<&str> = Vec::new();
+    for part in parts.iter().map(|part| part.trim()).filter(|part| !part.is_empty() && *part != name.trim()) {
+        if !said.contains(&part) && said.len() < 2 {
+            said.push(part);
+        }
+    }
+    if !country.trim().is_empty() && !home.is_some_and(|home| home.eq_ignore_ascii_case(code)) {
+        said.push(country.trim());
+    }
+    said.join(" · ")
+}
+
+/// Open-Meteo's places for `written` (none: it could not be reached, or answered what is not an answer). Asked for by
+/// the name before a comma alone ("Toronto, Ont"), what follows each the start of its province, its state, its
+/// country or that country's code: Open-Meteo takes names whole.
+fn open_meteo(written: &str, zh: bool, home: Option<&str>) -> Option<Vec<Candidate>> {
+    let mut parts = written.split([',', '，']).map(str::trim).filter(|part| !part.is_empty());
+    let name = parts.next().unwrap_or(written);
+    let qualifiers: Vec<String> = parts.map(str::to_lowercase).collect();
+    let url = format!("https://geocoding-api.open-meteo.com/v1/search?name={}&count=10&language={}&format=json", quoted(name), if zh { "zh" } else { "en" });
+    let json = get_json(&url)?;
+    let text = |one: &serde_json::Value, key: &str| one[key].as_str().unwrap_or("").to_string();
+    // (No places at all: none listed.)
+    let none = Vec::new();
+    let results = match &json["results"] {
+        serde_json::Value::Null => &none,
+        results => results.as_array()?,
+    };
+    let qualified = |one: &serde_json::Value| qualifiers.iter().all(|qualifier| ["admin1", "admin2", "country", "country_code"].iter().any(|key| text(one, key).to_lowercase().starts_with(qualifier.as_str())));
+    Some(
+        results
+            .iter()
+            .filter(|one| qualified(one))
+            .filter_map(|one| {
+                let name = text(one, "name");
+                let (latitude, longitude) = (one["latitude"].as_f64()?, one["longitude"].as_f64()?);
+                let people = one["population"].as_u64().unwrap_or(0);
+                // (GeoNames' kinds of place: a capital and the seats of provinces and prefectures; the seats of counties
+                // and townships; the rest.)
+                let rank = match one["feature_code"].as_str().unwrap_or("") {
+                    "PPLC" | "PPLA" | "PPLA2" | "ADM1" | "ADM2" | "ADM3" => 0,
+                    _ if people >= 100_000 => 0,
+                    "PPLA3" | "PPLA4" => 1,
+                    _ if people >= 10_000 => 1,
+                    _ => 2,
+                };
+                let within = within(&name, &[&text(one, "admin2"), &text(one, "admin1")], &text(one, "country"), &text(one, "country_code"), home);
+                (!name.is_empty()).then_some(Candidate { found: Found { name, within, latitude, longitude }, rank })
+            })
+            .collect(),
+    )
+}
+
+/// The kinds of place Photon is asked for (OpenStreetMap's `place` tags): cities, towns, counties, municipalities and
+/// regions (a Chinese prefecture as 大理白族自治州), not its stations, schools, roads or villages of the same name.
+const PLACES: [&str; 5] = ["city", "town", "county", "municipality", "region"];
+
+/// Photon's places for `written` (none: it could not be reached), named as they are where they are (in English for an
+/// interface that is not in Chinese).
+fn photon(written: &str, zh: bool, home: Option<&str>) -> Option<Vec<Candidate>> {
+    let tags: String = PLACES.iter().map(|place| format!("&osm_tag=place:{place}")).collect();
+    let url = format!("https://photon.komoot.io/api/?q={}&limit=10{tags}{}", quoted(written), if zh { "" } else { "&lang=en" });
+    let json = get_json(&url)?;
+    Some(
+        json["features"]
+            .as_array()?
+            .iter()
+            .filter_map(|one| {
+                let about = &one["properties"];
+                let text = |key: &str| about[key].as_str().unwrap_or("").to_string();
+                let name = text("name");
+                let at = one["geometry"]["coordinates"].as_array()?;
+                let (longitude, latitude) = (at.first()?.as_f64()?, at.get(1)?.as_f64()?);
+                let town = text("osm_value") == "town";
+                let rank = if town { 1 } else { 0 };
+                // (A town lies in its city or county, and its province; a city, a county or a region in its province
+                // alone, not in the district its middle falls in, which OpenStreetMap gives as its city.)
+                let city = Some(text("city")).filter(|city| !city.is_empty()).unwrap_or_else(|| text("county"));
+                let parts = if town { vec![city, text("state")] } else { vec![text("state")] };
+                let within = within(&name, &parts.iter().map(String::as_str).collect::<Vec<_>>(), &text("country"), &text("countrycode"), home);
+                (!name.is_empty()).then_some(Candidate { found: Found { name, within, latitude, longitude }, rank })
+            })
+            .collect(),
+    )
+}
+
+/// Why nothing was found for what was written.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SearchWhy {
     Nothing,
@@ -295,8 +461,8 @@ pub enum SearchWhy {
 impl SearchWhy {
     pub fn said(self, zh: bool) -> &'static str {
         let (z, e) = match self {
-            SearchWhy::Nothing => ("请输入城市名", "Write a city's name"),
-            SearchWhy::Unreached => ("无法连接 Open-Meteo", "Open-Meteo could not be reached"),
+            SearchWhy::Nothing => ("请输入城市名", "Type a city's name"),
+            SearchWhy::Unreached => ("无法连接城市搜索服务", "City search could not be reached"),
             SearchWhy::NotFound => ("未找到该城市", "No such city was found"),
         };
         if zh { z } else { e }
@@ -352,13 +518,12 @@ fn completed<T: windows::core::RuntimeType + 'static>(operation: windows_future:
     }
 }
 
-/// What the thread follows of the settings: whether the module is on, the city chosen (none: Windows' location), and
-/// whether temperatures are in °F.
+/// What the thread follows of the settings: whether a time module shows the weather, and the city chosen (none:
+/// Windows' location).
 #[derive(Clone, PartialEq, Debug, Default)]
 struct Wanted {
     on: bool,
     place: Option<WeatherPlace>,
-    fahrenheit: bool,
 }
 
 struct Followed {
@@ -367,7 +532,7 @@ struct Followed {
     changed: bool,
 }
 
-static FOLLOWED: Mutex<Followed> = Mutex::new(Followed { wanted: Wanted { on: false, place: None, fahrenheit: false }, changed: false });
+static FOLLOWED: Mutex<Followed> = Mutex::new(Followed { wanted: Wanted { on: false, place: None }, changed: false });
 static TOLD: Condvar = Condvar::new();
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
@@ -381,13 +546,13 @@ pub fn pretend(shown: Shown) {
 #[cfg(any(test, feature = "studio"))]
 pub fn made_up(zh: bool) -> Forecast {
     let sky = [Sky::Overcast, Sky::Rain, Sky::Rain, Sky::Overcast, Sky::Clear, Sky::Snow, Sky::Partly];
-    let lows = [2, 2, 1, 0, 1, -1, 1];
-    let highs = [11, 12, 12, 6, 6, 6, 9];
+    let lows = [20, 22, 10, 4, 10, -12, 8];
+    let highs = [112, 118, 121, 60, 63, 57, 90];
     let rains = [0, 90, 95, 0, 0, 30, 10];
     let days = (0..7).map(|at| Day { weekday: ((5 + at) % 7) as u8, sky: sky[at], low: lows[at], high: highs[at], rain: rains[at] }).collect();
-    let mut hours: Vec<Hour> = (0..24).map(|at| Hour { kind: if at == 0 { HourKind::Now } else { HourKind::Hour }, at: (((13 + at) % 24) as u8, 0), temp: 8 - (at as i32 / 3), sky: if at < 8 { Sky::Overcast } else { Sky::Partly }, day: (13 + at) % 24 < 17 }).collect();
-    hours.insert(4, Hour { kind: HourKind::Sunset, at: (16, 40), temp: 7, sky: Sky::Overcast, day: false });
-    Forecast { place: if zh { "北约克".into() } else { "North York".into() }, automatic: true, read_at: 0, temp: 8, sky: Sky::Overcast, day: true, hours, days, fahrenheit: false }
+    let mut hours: Vec<Hour> = (0..24).map(|at| Hour { kind: if at == 0 { HourKind::Now } else { HourKind::Hour }, at: (((13 + at) % 24) as u8, 0), temp: 82 - (at as i32 * 4), sky: if at < 8 { Sky::Overcast } else { Sky::Partly }, day: (13 + at) % 24 < 17 }).collect();
+    hours.insert(4, Hour { kind: HourKind::Sunset, at: (16, 40), temp: 70, sky: Sky::Overcast, day: false });
+    Forecast { place: if zh { "北约克".into() } else { "North York".into() }, automatic: true, read_at: 0, temp: 82, sky: Sky::Overcast, day: true, hours, days }
 }
 
 /// What the module shows now.
@@ -395,11 +560,12 @@ pub fn shown() -> Shown {
     SHOWN.lock().unwrap().clone().unwrap_or_else(|| Shown { forecast: kept(), why: Some(Why::Reading) })
 }
 
-/// Whether module "weather" of the workbench is on, and its °F item, in the stored preferences `view`.
+/// Whether a time module shows the weather in the stored preferences `view` (the workbench's, the readings'), and the
+/// city chosen.
 fn wanted_of(settings: &Settings) -> Wanted {
-    let on = crate::ui::prefs::module_on_in(&settings.view, "workbench", "weather");
-    let fahrenheit = crate::ui::prefs::item_on_in(&settings.view, "workbench", "weather", "fahrenheit");
-    Wanted { on, place: settings.weather_place.clone(), fahrenheit }
+    use crate::ui::prefs::{item_on_in, module_on_in};
+    let on = ["workbench", "modules"].iter().any(|list| module_on_in(&settings.view, list, "time") && item_on_in(&settings.view, list, "time", "weather"));
+    Wanted { on, place: settings.weather_place.clone() }
 }
 
 /// Follows `settings`: the thread told where what it follows changed.
@@ -466,8 +632,8 @@ pub fn start(told: impl Fn() + Send + 'static) {
             if !wanted.on {
                 continue;
             }
-            // (Changed place or unit: what is kept is not for it.)
-            let same = |forecast: &Forecast| forecast.fahrenheit == wanted.fahrenheit && (forecast.automatic == wanted.place.is_none()) && wanted.place.as_ref().is_none_or(|place| place.name == forecast.place);
+            // (Changed place: what is kept is not for it.)
+            let same = |forecast: &Forecast| (forecast.automatic == wanted.place.is_none()) && wanted.place.as_ref().is_none_or(|place| place.name == forecast.place);
             if read_for.as_ref().is_some_and(|read| *read != wanted) || last.as_ref().is_some_and(|forecast| !same(forecast)) {
                 last = None;
             }
@@ -489,7 +655,7 @@ pub fn start(told: impl Fn() + Send + 'static) {
                 next = now + RETRY;
                 continue;
             };
-            let read = get_json(&forecast_url(latitude, longitude, wanted.fahrenheit)).and_then(|json| parse(&json, &name, automatic, wanted.fahrenheit, unix(SystemTime::now())));
+            let read = get_json(&forecast_url(latitude, longitude)).and_then(|json| parse(&json, &name, automatic, unix(SystemTime::now())));
             match read {
                 Some(forecast) => {
                     keep(&forecast);
@@ -542,8 +708,8 @@ mod tests {
 
     #[test]
     fn an_answer_reads_as_shown() {
-        let forecast = parse(&answer(), "North York", true, false, 1).unwrap();
-        assert_eq!((forecast.temp, forecast.sky, forecast.day), (8, Sky::Overcast, true));
+        let forecast = parse(&answer(), "North York", true, 1).unwrap();
+        assert_eq!((forecast.temp, forecast.sky, forecast.day), (76, Sky::Overcast, true));
         // From the hour now, the sunset put after 16:00, the morning's sunrise after 07:00; today's rising passed.
         assert_eq!(forecast.hours[0].kind, HourKind::Now);
         assert_eq!(forecast.hours[0].at, (13, 0));
@@ -554,23 +720,71 @@ mod tests {
         assert_eq!(forecast.hours.len(), HOURS + 2);
         // The days: Saturday first (2026-12-05), today's span taking in the temperature now.
         assert_eq!(forecast.days.len(), 2);
-        assert_eq!(forecast.days[0], Day { weekday: 5, sky: Sky::Overcast, low: 2, high: 8, rain: 10 });
-        assert_eq!(forecast.days[1], Day { weekday: 6, sky: Sky::Rain, low: -1, high: 12, rain: 90 });
+        assert_eq!(forecast.days[0], Day { weekday: 5, sky: Sky::Overcast, low: 22, high: 76, rain: 10 });
+        assert_eq!(forecast.days[1], Day { weekday: 6, sky: Sky::Rain, low: -14, high: 120, rain: 90 });
     }
 
     #[test]
     fn no_answer_no_forecast() {
-        assert!(parse(&serde_json::json!({}), "x", true, false, 0).is_none());
+        assert!(parse(&serde_json::json!({}), "x", true, 0).is_none());
         let mut cut = answer();
         cut["daily"]["time"] = serde_json::json!([]);
-        assert!(parse(&cut, "x", true, false, 0).is_none());
+        assert!(parse(&cut, "x", true, 0).is_none());
     }
 
     #[test]
     fn the_address_rounds_the_place() {
-        let url = forecast_url(43.761_234, -79.411_987, true);
+        let url = forecast_url(43.761_234, -79.411_987);
         assert!(url.contains("latitude=43.76&longitude=-79.41"), "{url}");
-        assert!(url.ends_with("&temperature_unit=fahrenheit"));
-        assert!(!forecast_url(1.0, 2.0, false).contains("fahrenheit"));
+        assert!(!url.contains("fahrenheit"));
+    }
+
+    #[test]
+    fn names_compare_bare() {
+        assert_eq!(bare("苏州市"), bare("苏州"));
+        assert_eq!(bare("长沙县"), "长沙");
+        assert_eq!(bare("浦东新区"), "浦东");
+        assert_eq!(bare("大理白族自治州"), "大理白族");
+        assert_eq!(bare("Toronto"), "toronto");
+        // (A name that is all suffix kept whole.)
+        assert_eq!(bare("市"), "市");
+    }
+
+    #[test]
+    fn found_places_listed_larger_first_once() {
+        let place = |name: &str, within: &str, (latitude, longitude): (f64, f64), rank| Candidate { found: Found { name: name.into(), within: within.into(), latitude, longitude }, rank };
+        // 大理: GeoNames' village in Sichuan, OpenStreetMap's prefecture, city and town in Yunnan.
+        let listed = merged(vec![place("大理", "泸州市 · 四川", (28.9, 105.4), 2), place("大理白族自治州", "云南省", (25.6, 100.2), 0), place("大理市", "大理白族自治州 · 云南省", (25.6, 100.3), 0), place("大理镇", "大理市 · 云南省", (25.7, 100.1), 1)], "大理");
+        let names: Vec<&str> = listed.iter().map(|found| found.name.as_str()).collect();
+        assert_eq!(names, ["大理市", "大理白族自治州", "大理镇", "大理"]);
+        // 苏州: found by both, listed once (GeoNames' first), another 苏州 far off kept.
+        let listed = merged(vec![place("苏州", "苏州市 · 江苏", (31.30, 120.62), 0), place("苏州市", "江苏省", (31.32, 120.58), 0), place("苏州", "南平市 · 福建省", (27.0, 118.1), 1)], "苏州");
+        let names: Vec<(&str, &str)> = listed.iter().map(|found| (found.name.as_str(), found.within.as_str())).collect();
+        assert_eq!(names, [("苏州", "苏州市 · 江苏"), ("苏州", "南平市 · 福建省")]);
+        // 长沙: the county beside the city listed too, first where it is what was written.
+        let both = || vec![place("长沙市", "湖南省", (28.2, 112.9), 0), place("长沙县", "长沙市 · 湖南省", (28.25, 113.08), 0)];
+        let names = |listed: Vec<Found>| listed.into_iter().map(|found| found.name).collect::<Vec<_>>();
+        assert_eq!(names(merged(both(), "长沙")), ["长沙市", "长沙县"]);
+        assert_eq!(names(merged(both(), "长沙县")), ["长沙县", "长沙市"]);
+        // (A 长沙 saying no kind is one of them, not both.)
+        let mut three = both();
+        three.insert(0, place("长沙", "湖南", (28.2, 112.95), 0));
+        assert_eq!(names(merged(three, "长沙")), ["长沙", "长沙县"]);
+        assert!(merged((0..20).map(|at| place(&format!("P{at}"), "", (at as f64, 0.0), 0)).collect(), "P").len() == FOUND_MOST);
+    }
+
+    #[test]
+    fn where_a_place_lies() {
+        assert_eq!(within("昆山市", &["苏州市", "江苏省"], "中国", "CN", Some("CN")), "苏州市 · 江苏省");
+        assert_eq!(within("长沙县", &["长沙县", "湖南省"], "中国", "CN", Some("CA")), "湖南省 · 中国");
+        assert_eq!(within("Toronto", &["", "Ontario"], "Canada", "ca", Some("CA")), "Ontario");
+    }
+
+    #[test]
+    fn degrees_shown_in_either_unit() {
+        // (Rounded from the tenths kept, not from a whole °C: 12.4 °C is 54.3 °F.)
+        assert_eq!((degrees(124, false), degrees(124, true)), (12, 54));
+        assert_eq!((degrees(-14, false), degrees(-14, true)), (-1, 29));
+        assert_eq!((degrees(-15, false), degrees(0, true)), (-2, 32));
     }
 }

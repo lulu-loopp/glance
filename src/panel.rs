@@ -895,6 +895,10 @@ impl Controller {
                 if crate::ui::pick::left() {
                     end_pick(false, &mut panels, &mut widgets);
                 }
+                // The card held beside a panel or a widget as well (see `hover_card::hold`).
+                if crate::ui::hover_card::left() {
+                    crate::ui::hover_card::let_go(false);
+                }
                 // An event's card as well.
                 if crate::ui::calendar::edit::left() {
                     crate::ui::calendar::edit::close(false);
@@ -1144,6 +1148,11 @@ impl Controller {
             // it): one of its own, not one elsewhere (see `Panel::track`).
             // The panel whose window the message is for, where it is one's.
             let owner = panels.iter().position(|panel| panel.window.hwnd == msg.hwnd);
+            // A card held beside a panel or a widget (see `hover_card::hold`): let go by a press on any other window of
+            // this thread, which takes no front as it is pressed.
+            if matches!(msg.message, windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN | windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONDOWN | windows::Win32::UI::WindowsAndMessaging::WM_MBUTTONDOWN) {
+                crate::ui::hover_card::pressed(msg.hwnd);
+            }
             if matches!(msg.message, windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN | windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONDOWN | windows::Win32::UI::WindowsAndMessaging::WM_MBUTTONDOWN)
                 && (owner.is_some() || menu.as_ref().is_some_and(|(open, _)| open.owns(msg.hwnd)) || crate::ui::pick::owns(msg.hwnd) || crate::ui::rename::owns(msg.hwnd) || crate::ui::calendar::edit::owns(msg.hwnd))
             {
@@ -1186,6 +1195,11 @@ impl Controller {
                     Picked::Taken => continue,
                     Picked::Not => {}
                 }
+            }
+            // The card held (see `hover_card::hold`): Esc lets it go, giving the front back.
+            if crate::ui::hover_card::owns(msg.hwnd) && msg.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN && msg.wParam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 as usize {
+                crate::ui::hover_card::let_go(true);
+                continue;
             }
             // An event's card, as the picker: its own messages (its field's keys given back told as `keys::LEFT`), a
             // shortcut leaving it.
@@ -1458,7 +1472,10 @@ impl Controller {
                 // back where it was (and nothing more); else the panels that go, gone.
                 // (A look up from here: back into its tile, and nothing more.)
                 WM_HOTKEY if msg.hwnd.is_invalid() && msg.wParam.0 == ESCAPE_HOTKEY as usize => {
-                    if looking_here(&panels, &widgets) {
+                    // (A card held: let go, the front given back, and nothing more.)
+                    if crate::ui::hover_card::held().is_some() {
+                        crate::ui::hover_card::let_go(true);
+                    } else if looking_here(&panels, &widgets) {
                         crate::ui::look::key(crate::ui::look::Key::Close);
                     } else if panels.iter().any(|panel| crate::ui::todo::writing(panel.window.hwnd) || crate::ui::naming::holds(panel.window.hwnd)) {
                         // A to-do or a name being written on it: the keys given back, and nothing more.
@@ -3108,6 +3125,8 @@ struct Panel<'a> {
     /// The card beside it shown, of what the pointer rests on (see `follow_card`), and what that is.
     carding: bool,
     resting: crate::ui::hover_card::Resting,
+    /// What the card to be held as it shows is of (see `hover_card::hold`): the weather's, its spot pressed.
+    holding: Option<Hit>,
     /// The event whose card was last up from it as the pointer rested on its row (see `follow_event`): put away while
     /// the pointer stays there, not shown again till it has left.
     eventing: Option<u64>,
@@ -3319,6 +3338,7 @@ impl<'a> Panel<'a> {
             hint: view::Hint::default(),
             saying: false,
             carding: false,
+            holding: None,
             eventing: None,
             resting: Default::default(),
             sound_rest: Default::default(),
@@ -4176,7 +4196,7 @@ impl<'a> Panel<'a> {
         // (With the page beside it up: the two are one place, left by the page's own going. With a menu of its own up,
         // as large as it may be past its edge, the picker of a time among them: a press on the menu is on the panel's
         // behalf, and one away from both closes the menu first.)
-        self.pinned || self.floating() || crate::ui::beside::up_for(self.window.hwnd) || crate::ui::look::up_for(self.window.hwnd) || self.menu_up || crate::ui::pick::up_for(self.window.hwnd) || crate::ui::naming::holds(self.window.hwnd) || crate::ui::rename::up_for(self.window.hwnd) || crate::ui::calendar::edit::up_for(self.window.hwnd)
+        self.pinned || self.floating() || crate::ui::beside::up_for(self.window.hwnd) || crate::ui::look::up_for(self.window.hwnd) || self.menu_up || crate::ui::pick::up_for(self.window.hwnd) || crate::ui::naming::holds(self.window.hwnd) || crate::ui::rename::up_for(self.window.hwnd) || crate::ui::calendar::edit::up_for(self.window.hwnd) || crate::ui::hover_card::held_for(self.window.hwnd)
     }
 
     /// What may be looked at larger on it, as it was just drawn (see `ui::look`): each such thing, and where its tile is
@@ -5772,12 +5792,31 @@ impl<'a> Panel<'a> {
     /// source's ring, the sessions at work), or of the folder in the storage lane it rests on, beside the panel away
     /// from its edge (kept as what it tells changes); else none.
     fn follow_card(&mut self) {
-        if self.follow_event() {
-            return;
+        // Held (see `hover_card::hold`): up wherever the pointer goes, of what it was held for, shown on only as it
+        // comes; beside another window, none of this one's meanwhile.
+        let held = match crate::ui::hover_card::held() {
+            Some(owner) if owner != self.window.hwnd => return,
+            Some(_) if !crate::ui::hover_card::gliding() => return,
+            Some(_) => crate::ui::hover_card::showing(),
+            None => None,
+        };
+        if held.is_none() {
+            // (Let go, it stays away while the pointer stays where it was: see `hover_card::kept_away`.)
+            if crate::ui::hover_card::kept_away(self.window.hwnd, self.hover) {
+                self.resting.off();
+                self.carding = false;
+                return;
+            }
+            if self.follow_event() {
+                return;
+            }
         }
-        // (None while a card or a picker it opened is up over it: that is what the pointer is about.)
-        let hit = match self.hover {
-            Some(hit) if hit.carded() && !crate::ui::calendar::edit::up_for(self.window.hwnd) && !crate::ui::pick::up_for(self.window.hwnd) => hit,
+        // (None while a card or a picker it opened is up over it: that is what the pointer is about. One to be held, of
+        // what was pressed, at once, wherever the pointer went since.)
+        let forced = held.or(self.holding);
+        let hit = match (forced, self.hover) {
+            (Some(hit), _) => hit,
+            (None, Some(hit)) if hit.carded() && !crate::ui::calendar::edit::up_for(self.window.hwnd) && !crate::ui::pick::up_for(self.window.hwnd) => hit,
             _ => {
                 self.resting.off();
                 if std::mem::take(&mut self.carding) {
@@ -5787,7 +5826,7 @@ impl<'a> Panel<'a> {
             }
         };
         let now = Instant::now();
-        let shows = self.resting.on(hit, self.carding, now);
+        let shows = if forced.is_some() { now } else { self.resting.on(hit, self.carding, now) };
         if shows > now {
             self.next_frame = self.next_frame.min(shows);
             return;
@@ -5809,6 +5848,9 @@ impl<'a> Panel<'a> {
         self.resting.shown();
         crate::ui::hover_card::show(self.window.hwnd, crate::ui::hover_card::Of { hit, theme: &self.theme, prefs: &self.drawn, lang: self.lang, look, whole: placement.panel }, by, &spots, side, clear);
         self.carding = true;
+        if self.holding.take().is_some() {
+            crate::ui::hover_card::hold();
+        }
     }
 
     /// The card of the event whose row the pointer rests on, looked at (see `calendar::edit`): shown after its rest, at
@@ -6016,7 +6058,15 @@ impl<'a> Panel<'a> {
             }
             Some(Hit::PcRetry) => self.retry_pc(),
             Some(Hit::PcHome) => self.turn_to(None, false),
-            Some(Hit::Weather) => crate::show_workbench_settings(self.on_screen(Hit::Weather)),
+            // (No place known and nothing read: a city chosen. Else its card, up at once, held.)
+            // (Unless the press let its card go: put away so.)
+            Some(Hit::Weather) if crate::ui::hover_card::press_let_go() => {}
+            Some(Hit::Weather) if view::weather::wants_place() => crate::show_workbench_settings(self.on_screen(Hit::Weather)),
+            Some(Hit::Weather) => {
+                crate::ui::hover_card::ask_again();
+                self.holding = Some(Hit::Weather);
+                self.follow_card();
+            }
             Some(Hit::Settings) => {
                 self.settings_from = self.on_screen(Hit::Settings);
                 crate::show_settings(self.settings_from);

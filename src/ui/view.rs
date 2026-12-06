@@ -397,7 +397,9 @@ pub enum Hit {
     Pictured,
     /// The search box: search opened (see `ui::find`).
     Search,
-    /// The weather's line saying no place is known: the settings opened to choose a city (see `weather`).
+    /// The weather beside the clock (see `weather::Chip`): its card shown as the pointer rests on it, held as it is
+    /// pressed (see `ui::hover_card::hold`); where no place is known and nothing was read, pressed, the settings opened to
+    /// choose a city.
     Weather,
     /// The button by this PC's time of day, where it is shown: pressed, the notification area's hidden icons open beside
     /// it (see `ui::hidden_icons`). The taskbar's are on the main screen alone, and hard to reach on a taskbar hidden.
@@ -428,7 +430,7 @@ impl Hit {
 
     /// Whether a card tells of it beside the window it is drawn in as the pointer rests on it (see `ui::hover_card`).
     pub fn carded(self) -> bool {
-        matches!(self, Hit::AiSlot(_) | Hit::Folder(_) | Hit::Calendar(calendar::CalendarHit::Event(_) | calendar::CalendarHit::Problem | calendar::CalendarHit::Day(_)))
+        matches!(self, Hit::AiSlot(_) | Hit::Folder(_) | Hit::Weather | Hit::Calendar(calendar::CalendarHit::Event(_) | calendar::CalendarHit::Problem | calendar::CalendarHit::Day(_)))
     }
 
     /// The track it is, where it is one dragged along.
@@ -1298,6 +1300,9 @@ enum Block {
     Dated { title: String, dates: Vec<String> },
     /// A figure, and its chart unless the module's chart is switched off.
     Readout { figure: String, unit: &'static str, hot: bool, plot: Option<Plot> },
+    /// The time module's clock: the time of day and its unit, drawn as a readout is, and the weather at its right
+    /// where the module shows it (see `weather::Chip`).
+    Clock { figure: String, unit: &'static str, weather: Option<weather::Chip> },
     /// Two rates by name, and their chart unless the module's chart is switched off, with what its top stands for.
     Rates { rows: Vec<(String, String)>, plot: Option<Plot>, scale: String },
     /// A second chart below a readout's, aligned with it, `gap` below it:
@@ -1370,8 +1375,11 @@ enum Block {
     Todo { lane: todo::TodoLane, tall: f32 },
     /// The calendar's month and the day chosen (see `calendar`).
     Calendar(Box<calendar::CalendarLane>),
-    /// The weather (see `weather`).
+    /// The weather's card (see `weather::card`).
     Weather(Box<weather::WeatherLane>),
+    /// The forecast at the foot of the time module's lane, drawn only in the room a widget made taller gives it to tell
+    /// more in (see `Block::told_height`, `weather::paint_told`): none in the panel.
+    Forecast(Box<weather::WeatherLane>),
     /// What an event's card tells (see `calendar::card`).
     EventCard(calendar::EventCard),
     /// A day's card: its events, as the pointer rests on its cell.
@@ -1497,13 +1505,11 @@ pub enum Bench {
     /// What is kept at hand.
     Apps(Vec<(String, String)>),
     /// The time, and the day.
-    Time { figure: String, unit: String, dates: Vec<String> },
+    Time { figure: String, unit: String, dates: Vec<String>, weather: Option<weather::Chip> },
     /// The search box (see `Block::Search`).
     Search { keys: String },
     /// The calendar alone, drawn by its size (see `calendar::paint_shaped`).
     Calendar(Box<calendar::Shaped>),
-    /// The weather today (see `weather::paint_bench`).
-    Weather(Box<weather::WeatherLane>),
     /// The to-dos not done, the one lit or due soonest first: each one's words, time, whether it is due by today, its
     /// place among the note's, its key (see `todo::key_of`) and how lit it is (an `f32`'s bits); and the one written in
     /// where it shows, where one is (see `todo::write_in`).
@@ -3484,6 +3490,7 @@ impl Block {
     pub fn told_height(&self) -> f32 {
         match self {
             Block::Devices { devices, full, .. } => devices_told(*full, devices.len(), self.height()),
+            Block::Forecast(lane) => weather::told(lane),
             _ => self.height(),
         }
     }
@@ -3491,7 +3498,7 @@ impl Block {
     fn height(&self) -> f32 {
         match self {
             Block::Head { .. } | Block::Dated { .. } => HEAD + HEAD_GAP,
-            Block::Readout { .. } => PLOT,
+            Block::Readout { .. } | Block::Clock { .. } => PLOT,
             Block::Rates { .. } => RATE_PLOT,
             Block::Trace { gap, .. } => gap + RATE_PLOT,
             Block::Threads(_) => 10.0 + 14.0,
@@ -3516,6 +3523,7 @@ impl Block {
             Block::Todo { lane, tall } => todo::height(lane, *tall),
             Block::Calendar(lane) => calendar::height(lane),
             Block::Weather(lane) => weather::height(lane),
+            Block::Forecast(_) => 0.0,
             Block::EventCard(card) => card.height(),
             Block::DayCard(card) => card.height(),
             Block::Ai(block) => block.height(),
@@ -3538,6 +3546,7 @@ impl Hash for Block {
             Block::Dated { title, dates } => (title, dates).hash(state),
             Block::Room(tall) => tall.to_bits().hash(state),
             Block::Readout { figure, unit, hot, .. } => (figure, unit, hot).hash(state),
+            Block::Clock { figure, unit, weather } => (figure, unit, weather).hash(state),
             Block::Rates { rows, plot, scale } => (rows, plot.as_ref().map(|plot| plot.max.to_bits()), scale).hash(state),
             Block::Trace { label, value, hot, plot, gap } => (label, value, hot, plot.max.to_bits(), gap.to_bits()).hash(state),
             Block::Threads(cells) => cells.iter().for_each(|(load, hot, tag)| (load.map(f32::to_bits), hot, tag).hash(state)),
@@ -3560,7 +3569,7 @@ impl Hash for Block {
             Block::Notes { notes, view, tall } => (notes, view, tall.to_bits()).hash(state),
             Block::Todo { lane, tall } => (lane, tall.to_bits()).hash(state),
             Block::Calendar(lane) => lane.hash(state),
-            Block::Weather(lane) => lane.hash(state),
+            Block::Weather(lane) | Block::Forecast(lane) => lane.hash(state),
             Block::EventCard(card) => card.hash(state),
             Block::DayCard(card) => card.hash(state),
             Block::Ai(block) => block.hash(state),
@@ -3718,7 +3727,7 @@ fn paint_across(frame: &dyn Canvas, scene: &Scene, rows: &[Vec<Lane>], (left, y,
         for (at, lane) in row.iter().enumerate() {
             let x = left + at as f32 * (column + ACROSS_GAP);
             let area = Rect { x: x - theme.pad_x, y: top - theme.pad_top, w: column + 2.0 * theme.pad_x, h: tall + theme.pad_top + theme.pad_bottom };
-            paint_lane(frame, scene, lane, area, (0.0, 0.0), pass, hits);
+            paint_lane(frame, scene, lane, area, (0.0, 0.0, 0.0), pass, hits);
         }
         top += tall + ACROSS_ROW_GAP;
     }
@@ -4872,7 +4881,9 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
             let there = scene.pcs.filter(|pcs| pcs.remote()).and_then(|pcs| pcs.playing.as_ref());
             let now = there.map_or_else(|| text::Local::at(s.t), |there| text::Local::at_offset(there.clock, there.offset_min));
             let (figure, unit) = now.time(text::twelve_hours(), lang);
-            let mut blocks = vec![Block::Dated { title: lang.pick("时间", "Time").into(), dates: now.dates(lang, super::prefs::lunar(&scene.prefs.modules, lang)) }, Block::Readout { figure, unit, hot: false, plot: None }];
+            // (The weather where this PC is, beside this PC's clock alone.)
+            let weather = there.is_none().then(|| weather::chip(prefs)).flatten();
+            let mut blocks = vec![Block::Dated { title: lang.pick("时间", "Time").into(), dates: now.dates(lang, super::prefs::lunar(&scene.prefs.modules, lang)) }, Block::Clock { figure, unit, weather }];
             // Each of what plays as the panel was laid out for it (see `Seen::note_playing`): not there yet, nothing
             // (drawn as it came, it was drawn over the lane under, the panel laid out before it was known); there and
             // gone a while, its room kept, as a reading's is.
@@ -4917,6 +4928,10 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
                     None => Block::Room(Block::Lyric { line: String::new(), under: String::new(), said: false, glide: Glide::default() }.height()),
                 });
             }
+            // (Drawn in a widget made taller alone: see `Block::Forecast`.)
+            if let Some(forecast) = there.is_none().then(|| weather::forecast(prefs, lang)).flatten().filter(|_| full) {
+                blocks.push(Block::Forecast(Box::new(forecast)));
+            }
             blocks
         }
         "station" => station_lane(full, scene.tab, lang),
@@ -4924,7 +4939,6 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
         "notes" => notes_lane(full, lang),
         "todo" => todo::todo_lane(full, lang),
         "calendar" => calendar::calendar_lane(full, prefs, lang),
-        "weather" => weather::weather_lane(full, lang),
         "search" => vec![Block::Search { keys: crate::tray::search_keys() }],
         id if id.starts_with(STUCK_NOTE_LANE) => return stuck_note_lane(&id[STUCK_NOTE_LANE.len()..], lang),
         // What plays, in a widget merged with readings: drawn apart (see `Scene::music_apart`), its lane its head and
@@ -5275,6 +5289,16 @@ impl Layout {
     /// How much each lane's charts may grow, in order of the lanes: its even share of what the layout was stretched
     /// by, as far as the room it is given takes it, past what it takes to tell more in (see `shares`: where the lanes
     /// that tell more took the stretch, the others' charts grew past their lanes, over the lane under).
+    /// How much of each lane's share is to tell more in (see `shares`): none but in a widget made taller (see
+    /// `telling`). Its rail's none, where it has one.
+    pub fn told(&self) -> Vec<f32> {
+        let mut told: Vec<f32> = self.allotted().into_iter().map(|(_, _, (_, told))| told).collect();
+        if let Some((at, _)) = self.rail {
+            told.insert(at.min(told.len()), 0.0);
+        }
+        told
+    }
+
     pub fn grows(&self) -> Vec<f32> {
         let mut grows: Vec<f32> = self
             .allotted()
@@ -5392,6 +5416,7 @@ pub fn paint(frame: &dyn Canvas, scene: &Scene, lanes: &[Lane], layout: &Layout,
     let mut hits = Vec::new();
     let boxes = layout.lanes();
     let rail = layout.rail();
+    let told = layout.told();
     for (at, ((lane, area), grow)) in lanes.iter().zip(&boxes).zip(layout.grows()).enumerate() {
         // The rail's lane (quick launch's) along the edge, its own way.
         if let Some((_, side)) = rail.filter(|(rail, _)| *rail == at) {
@@ -5402,7 +5427,7 @@ pub fn paint(frame: &dyn Canvas, scene: &Scene, lanes: &[Lane], layout: &Layout,
             }
             continue;
         }
-        paint_lane(frame, scene, lane, *area, (grow, layout.wider()), pass, &mut hits);
+        paint_lane(frame, scene, lane, *area, (grow, layout.wider(), told.get(at).copied().unwrap_or(0.0)), pass, &mut hits);
         // Chart paper rules each lane off below; the last rule in a column
         // also sets off the bar.
         if pass == Pass::Content && theme.ruled {
@@ -5442,7 +5467,7 @@ pub fn paint(frame: &dyn Canvas, scene: &Scene, lanes: &[Lane], layout: &Layout,
 /// Draws what `lane` shows alone in `area`: none of what the panel draws round its lanes (its bar, chart paper's rules).
 pub fn paint_alone(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect) {
     for pass in [Pass::Content, Pass::Plots] {
-        paint_lane(frame, scene, lane, area, (0.0, 0.0), pass, &mut Vec::new());
+        paint_lane(frame, scene, lane, area, (0.0, 0.0, 0.0), pass, &mut Vec::new());
     }
 }
 
@@ -5470,7 +5495,7 @@ pub fn music_room(layout: &Layout, ids: &[String], theme: &Theme) -> Option<Rect
 
 /// Draws `lane` in `area`, its charts `grow` DIPs taller between them (each
 /// at most twice as tall as designed).
-fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow, wider): (f32, f32), pass: Pass, hits: &mut Vec<HitBox>) {
+fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow, wider, told): (f32, f32, f32), pass: Pass, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let first = hits.len();
     let ink = lane.ink;
@@ -5511,7 +5536,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
         let kind = match block {
             Block::Head { .. } | Block::Dated { .. } => "head",
             Block::Room(_) => "room",
-            Block::Readout { .. } => "readout",
+            Block::Readout { .. } | Block::Clock { .. } => "readout",
             Block::Rates { .. } => "rates",
             Block::Trace { .. } => "trace",
             Block::Threads(_) => "threads",
@@ -5537,6 +5562,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             Block::Todo { .. } => "todo",
             Block::Calendar(_) => "calendar",
             Block::Weather(_) => "weather",
+            Block::Forecast(_) => "forecast",
             Block::EventCard(_) => "event",
             Block::DayCard(_) => "day",
             Block::Ai(_) => "ai",
@@ -5593,6 +5619,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             (Block::DayCard(card), Pass::Content) => card.paint(frame, scene, (left, y, width)),
             (Block::Calendar(shown), Pass::Content) => calendar::paint(frame, scene, (left, y, width), shown, height + spare, hits),
             (Block::Weather(shown), Pass::Content) => weather::paint(frame, scene, (left, y, width), shown, hits),
+            (Block::Forecast(shown), Pass::Content) => weather::paint_told(frame, scene, (left, y, width), told, shown),
             (Block::Ai(ai::AiBlock::Shaped { dock, mounted, rich, .. }), Pass::Content) => ai::paint_shaped(frame, scene, ink, (dock, mounted, rich), (area.x, area.y, area.w, area.h), hits),
             (Block::Ai(block), Pass::Content) => ai::paint(frame, scene, ink, block, (left, y, width), &part, hits),
             (Block::Folders { rows, divided, over }, Pass::Content) => folders::paint(frame, scene, (left, y, width), area, rows, (*divided, *over), hits),
@@ -5679,6 +5706,21 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 let bottom = y + height;
                 name("value");
                 text_on_line(frame, figure, theme.figure, color, left, bottom, theme.figure.size * theme.figure_line, room);
+                name("unit");
+                text_on_line(frame, unit, theme.unit, theme.text2, left + figure_width + 3.0, bottom, theme.unit.size, (room - figure_width - 3.0).max(30.0));
+            }
+            (Block::Clock { figure, unit, weather }, Pass::Content) => {
+                // As a readout with no chart, the weather at its right, its middle at the figure's.
+                let bottom = y + height;
+                let tall = theme.figure.size * theme.figure_line;
+                let right = match weather {
+                    Some(chip) => weather::paint_chip(frame, scene, (left + width, bottom - tall / 2.0), chip, theme.figure, hits) - 8.0,
+                    None => left + width,
+                };
+                let room = right - left;
+                let figure_width = frame.measure(figure, theme.figure);
+                name("value");
+                text_on_line(frame, figure, theme.figure, theme.text, left, bottom, tall, room);
                 name("unit");
                 text_on_line(frame, unit, theme.unit, theme.text2, left + figure_width + 3.0, bottom, theme.unit.size, (room - figure_width - 3.0).max(30.0));
             }
@@ -8339,12 +8381,12 @@ fn bench(scene: &Scene, id: &str) -> Option<Bench> {
         "time" => {
             let now = text::Local::at(scene.latest().t);
             let (figure, unit) = now.time(text::twelve_hours(), lang);
-            Bench::Time { figure, unit: unit.to_string(), dates: now.dates(lang, super::prefs::lunar(&scene.prefs.modules, lang)) }
+            let weather = scene.pcs.is_none_or(|pcs| !pcs.remote()).then(|| weather::chip(scene.prefs)).flatten();
+            Bench::Time { figure, unit: unit.to_string(), dates: now.dates(lang, super::prefs::lunar(&scene.prefs.modules, lang)), weather }
         }
         "search" => Bench::Search { keys: crate::tray::search_keys() },
         "todo" => todo::bench(lang),
         "calendar" => Bench::Calendar(Box::new(calendar::shaped(scene.prefs, lang))),
-        "weather" => weather::bench(lang),
         _ => return None,
     })
 }
@@ -8956,7 +8998,7 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
             hits.push((lane.x, lane.y, lane.w, lane.h, Hit::Note(note.number)));
             hits.push((lane.x, lane.y, lane.w, lane.h, Hit::Pages(List::Notes, (last * PAGE).to_bits())));
         }
-        Bench::Time { figure, unit, dates } => {
+        Bench::Time { figure, unit, dates, weather } => {
             // (Pressed, this PC's hidden icons open: see `Hit::Time`.)
             let ours = !scene.pcs.is_some_and(|pcs| pcs.remote());
             let big = Font { size: theme.figure.size.min(h * 0.6).min(w / 3.2), ..theme.figure };
@@ -8966,10 +9008,20 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                     let (hours, minutes) = figure.split_once(':').unwrap_or((figure.as_str(), ""));
                     let big = Font { size: theme.figure.size.min(w * 0.55), ..theme.figure };
                     // (Named as its whole lane names them, that they move between the two: see `morph`.)
-                    // The hidden icons' button under it all, where there is room.
+                    // The hidden icons' button under it all, where there is room, and the weather beside it (else in its
+                    // place, the button left out first).
                     let under = y + h / 2.0 + big.size * 1.15 + if unit.is_empty() { 0.0 } else { theme.small.size * 1.4 } + 6.0;
-                    if ours && under + MEDIA_ROW <= y + h && MEDIA_ROW <= w {
-                        pressed(frame, scene, hits, Hit::Time, Icon::LayoutGrid, x + (w - MEDIA_ROW) / 2.0, under, false);
+                    let fits = under + MEDIA_ROW <= y + h;
+                    let chip = weather.as_ref().filter(|_| fits).map(|chip| (chip, weather::chip_width(frame, theme, chip, theme.figure)));
+                    let tray = ours && fits && MEDIA_ROW + chip.map_or(0.0, |(_, wide)| wide + 4.0) <= w;
+                    let chip = chip.filter(|(_, wide)| *wide <= w);
+                    let across = if tray { MEDIA_ROW } else { 0.0 } + chip.map_or(0.0, |(_, wide)| wide + if tray { 4.0 } else { 0.0 });
+                    let start = x + (w - across) / 2.0;
+                    if let Some((chip, wide)) = chip {
+                        weather::paint_chip(frame, scene, (start + wide, under + MEDIA_ROW / 2.0), chip, theme.figure, hits);
+                    }
+                    if tray {
+                        pressed(frame, scene, hits, Hit::Time, Icon::LayoutGrid, start + across - MEDIA_ROW, under, false);
                     }
                     frame.key("time.value");
                     centred(frame, hours, big, theme.text, x, y + h / 2.0 - big.size * 1.1, w);
@@ -8983,22 +9035,29 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                 _ => {
                     let shown = if unit.is_empty() { figure.clone() } else { format!("{figure} {unit}") };
                     let fig_w = frame.measure(&shown, big);
-                    let date = roomy(frame, dates, theme.small, w - fig_w - 12.0);
+                    // The weather after the clock, where there is room (before the date and the button: it goes first),
+                    // as large as the clock is drawn.
+                    let chip = weather.as_ref().map(|chip| (chip, weather::chip_width(frame, theme, chip, big))).filter(|(_, wide)| fig_w + 8.0 + wide <= w);
+                    let weather_w = chip.map_or(0.0, |(_, wide)| 8.0 + wide);
+                    let date = roomy(frame, dates, theme.small, w - fig_w - weather_w - 12.0);
                     let date_w = frame.measure(date, theme.small);
                     // The hidden icons' button after it all, where there is room (before the date: it goes first).
-                    let tray = ours && fig_w + 8.0 + MEDIA_ROW <= w && MEDIA_ROW <= h;
+                    let tray = ours && fig_w + weather_w + 8.0 + MEDIA_ROW <= w && MEDIA_ROW <= h;
                     let button = if tray { 8.0 + MEDIA_ROW } else { 0.0 };
-                    let with_date = shape == Shape::Across && fig_w + 12.0 + date_w + button <= w;
-                    let start = x + (w - fig_w - button - if with_date { 12.0 + date_w } else { 0.0 }) / 2.0;
+                    let with_date = shape == Shape::Across && fig_w + weather_w + 12.0 + date_w + button <= w;
+                    let start = x + (w - fig_w - weather_w - button - if with_date { 12.0 + date_w } else { 0.0 }) / 2.0;
+                    if let Some((chip, wide)) = chip {
+                        weather::paint_chip(frame, scene, (start + fig_w + 8.0 + wide, y + h / 2.0), chip, big, hits);
+                    }
                     if tray {
-                        let after = start + fig_w + if with_date { 12.0 + date_w } else { 0.0 } + 8.0;
+                        let after = start + fig_w + weather_w + if with_date { 12.0 + date_w } else { 0.0 } + 8.0;
                         pressed(frame, scene, hits, Hit::Time, Icon::LayoutGrid, after, y + (h - MEDIA_ROW) / 2.0, false);
                     }
                     frame.key("time.value");
                     frame.text(&shown, big, theme.text, start, y + (h - big.size * 1.2) / 2.0, fig_w + 1.0, Align::Start);
                     if with_date {
                         frame.key("time.detail");
-                        frame.text(date, theme.small, theme.text3, start + fig_w + 12.0, frame.line_in(theme.small, y, h), date_w + 1.0, Align::Start);
+                        frame.text(date, theme.small, theme.text3, start + fig_w + weather_w + 12.0, frame.line_in(theme.small, y, h), date_w + 1.0, Align::Start);
                     }
                     frame.key("");
                 }
@@ -9006,7 +9065,6 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
         }
         Bench::Todo(rows, edit) => todo::paint_bench(frame, scene, (x, y, w, h), rows, edit.as_ref(), hits),
         Bench::Calendar(shaped) => calendar::paint_shaped(frame, scene, (x, y, w, h), shaped, hits),
-        Bench::Weather(lane) => weather::paint_bench(frame, scene, (x, y, w, h), lane, hits),
         Bench::Search { keys } => {
             // The lane itself what is searched in, where its words fit across it; else its mark alone, a button.
             if h >= SEARCH_BOX * 0.75 && w >= SEARCH_BOX * 4.0 {
@@ -9407,8 +9465,9 @@ otepad.exe", "Notepad"),
         }
     }
 
-    /// The weather's lane, all of it and small, and a widget's shapes of it (a strip across, the least), in each skin,
-    /// light and dark (`cargo test --features studio --lib -- --ignored weather_looks` writes
+    /// The weather beside the clock: the time lane of a panel with it (and with no place known, a red dot), the card its
+    /// spot shows, a time widget as tall as its lane, taller by the hours, and by the days too, and the same in °F, in
+    /// each skin, light and dark (`cargo test --features studio --lib -- --ignored weather_looks` writes
     /// `target/looks/weather-<skin>-<light|dark>.png`).
     #[test]
     #[ignore = "writes pictures to look at"]
@@ -9417,39 +9476,62 @@ otepad.exe", "Notepad"),
         let _device = crate::ui::gfx::held().unwrap();
         use super::*;
         let _pretending = crate::pretending();
-        crate::weather::pretend(crate::weather::Shown { forecast: Some(crate::weather::made_up(true)), why: None });
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
-        let (width, height, px) = (1000u32, 640u32, 1.5f32);
+        let (width, height, px) = (1440u32, 960u32, 1.5f32);
         let desktop = crate::ui::wallpaper::picture(r"C:\Windows\Web\Wallpaper\Windows\img19.jpg", (width as f32 * px) as u32, (height as f32 * px) as u32).expect("wallpaper");
         let gfx = crate::ui::gfx::Gfx::new().expect("graphics");
         let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
+        let read = crate::weather::Shown { forecast: Some(crate::weather::made_up(true)), why: None };
+        let unplaced = crate::weather::Shown { forecast: None, why: Some(crate::weather::Why::NoPlace) };
         for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
             for dark in [false, true] {
                 let theme = Theme::new(skin, dark);
-                let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]));
+                let info = info();
+                let celsius = Prefs::resolve(&serde_json::Value::Null, &["station".to_string()]);
+                let fahrenheit = Prefs::resolve(&serde_json::json!({ "modules": [{ "id": "time", "on": true, "items": { "fahrenheit": true } }] }), &["time".to_string()]);
                 let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(Some(4200.0), None, None))]));
                 let seen = Seen::of(history);
-                let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: history[0].t as f64, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
-                let one = |detail: Detail| vec![Lane { id: "weather".into(), blocks: lane(&scene, "weather", detail).unwrap(), ink: theme.ink("weather") }];
-                let (full, small) = (one(Detail::Full), one(Detail::Compact));
-                let full_layout = Layout::with_columns(vec![full[0].height(&theme)], 1, &theme);
-                let small_layout = Layout::with_columns(vec![small[0].height(&theme)], 1, &theme);
-                let across = one(Detail::Shape(Shape::Across));
-                let least = one(Detail::Shape(Shape::Least));
-                let across_layout = Layout::with_columns(vec![90.0], 1, &theme).fitted((300.0, 90.0));
-                let least_layout = Layout::with_columns(vec![110.0], 1, &theme).fitted((130.0, 110.0));
+                let scene_of = |prefs| Scene { music_apart: false, hint: None, info: &info, prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: history[0].t as f64, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+                let (scene, scene_f) = (scene_of(&celsius), scene_of(&fahrenheit));
+                // (Each as its own picture: the lanes, laid out, where it is put. A widget taller by `more`. What the weather
+                // is comes with the lanes, as they are made: the first with no place known, its forecast unread.)
+                type Drawn = (Vec<Lane>, Layout, (f32, f32));
+                let time = |scene: &Scene| vec![Lane { id: "time".into(), blocks: lane(scene, "time", Detail::Full).unwrap(), ink: theme.ink("time") }];
+                let laid = |lanes: &[Lane], more: f32| {
+                    let natural = lanes[0].height(&theme);
+                    let told = natural + lanes[0].blocks.iter().map(Block::told_height).sum::<f32>() - lanes[0].blocks.iter().map(Block::height).sum::<f32>();
+                    let layout = Layout::with_columns(vec![natural], 1, &theme);
+                    if more > 0.0 { layout.stretched((0.0, more)).telling(vec![(told - natural).max(0.0)]) } else { layout }
+                };
+                let mut pictures: Vec<(Drawn, &Scene)> = Vec::new();
+                crate::weather::pretend(unplaced.clone());
+                let lone = time(&scene);
+                let lone_layout = laid(&lone, 0.0);
+                crate::weather::pretend(read.clone());
+                let panel = time(&scene);
+                let card = vec![super::weather::card(&scene).unwrap()];
+                let card_layout = Layout::with_columns(vec![card[0].height(&theme)], 1, &theme);
+                let (hours, days) = (super::weather::hours_tall(), super::weather::told(&super::weather::forecast(&celsius, Lang::Zh).unwrap()));
+                let x2 = 30.0 + laid(&panel, 0.0).width() + 30.0;
+                let x3 = x2 + card_layout.width() + 30.0;
+                pictures.push(((lone.clone(), lone_layout, (30.0, 30.0)), &scene));
+                pictures.push(((panel.clone(), laid(&panel, 0.0), (30.0, 260.0)), &scene));
+                pictures.push(((card.clone(), card_layout, (x2, 30.0)), &scene));
+                pictures.push(((panel.clone(), laid(&panel, hours), (x3, 30.0)), &scene));
+                pictures.push(((panel.clone(), laid(&panel, days), (x3, 300.0)), &scene));
+                let panel_f = time(&scene_f);
+                pictures.push(((panel_f.clone(), laid(&panel_f, days), (30.0, 490.0)), &scene_f));
                 let pixels = gfx.draw_offscreen(((width as f32 * px) as u32, (height as f32 * px) as u32), px, |frame| {
                     if let Ok(bitmap) = desktop.bitmap(&frame.dc, px) {
                         unsafe { frame.dc.DrawBitmap(&bitmap, None, 1.0, windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
                     }
                     let behind = desktop.bitmap(&frame.dc, px).ok();
-                    let x2 = 30.0 + full_layout.width() + 30.0;
-                    for (lanes, layout, at) in [(&full, &full_layout, (30.0f32, 30.0f32)), (&small, &small_layout, (x2, 30.0)), (&across, &across_layout, (x2, 260.0)), (&least, &least_layout, (x2, 400.0))] {
+                    for ((lanes, layout, at), scene) in &pictures {
                         let backdrop = behind.as_ref().map(|bitmap| (bitmap, windows_numerics::Vector2 { X: at.0, Y: at.1 }, desktop.digest, px));
-                        let picture = crate::ui::render::Picture { scene: &scene, lanes, layout, small: None, size: (layout.width(), layout.height()), at: (0.0, 0.0), edge: None, backdrop, frost: 0.4, rough: false };
+                        let picture = crate::ui::render::Picture { scene, lanes, layout, small: None, size: (layout.width(), layout.height()), at: (0.0, 0.0), edge: None, backdrop, frost: 0.4, rough: false };
                         let mut layers = crate::ui::render::PanelLayers::default();
                         let _ = layers.draw(frame, &picture, windows_numerics::Matrix3x2::translation(at.0, at.1), px);
                     }
@@ -9824,7 +9906,7 @@ otepad.exe", "Notepad"),
                         frame.fill(ground, 0.0, 0.0, w, h);
                         let mut y = 0.0;
                         for (lane, height) in lanes.iter().zip(&heights) {
-                            paint_lane(frame, &scene, lane, Rect { x: 0.0, y, w, h: *height }, (0.0, 0.0), Pass::Content, &mut Vec::new());
+                            paint_lane(frame, &scene, lane, Rect { x: 0.0, y, w, h: *height }, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
                             y += height + 8.0;
                             frame.fill(theme.rule, 0.0, y - 4.0, w, 1.0);
                         }
@@ -9845,7 +9927,7 @@ otepad.exe", "Notepad"),
                         frame.fill(ground, 0.0, 0.0, w, h);
                         frame.fill_rounded(theme.track, 0.0, 0.0, down.0, down.1, 12.0);
                         ai::draw_dock(frame, &scene, &dock, false, (0.0, 0.0, down.0, down.1));
-                        paint_lane(frame, &scene, &card, Rect { x: down.0 + 16.0, y: 0.0, w: COLUMN_WIDTH, h: card_h }, (0.0, 0.0), Pass::Content, &mut Vec::new());
+                        paint_lane(frame, &scene, &card, Rect { x: down.0 + 16.0, y: 0.0, w: COLUMN_WIDTH, h: card_h }, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
                         let top = down.1.max(card_h) + 16.0;
                         frame.place(windows_numerics::Matrix3x2::translation(0.0, top));
                         frame.fill_rounded(theme.track, 0.0, 0.0, across.0, across.1, 12.0);
@@ -11213,7 +11295,7 @@ otepad.exe", "Notepad"),
             let (w, h) = (COLUMN_WIDTH, lane.height(&theme) + 16.0);
             let pixels = gfx.draw_offscreen(((w * 2.0) as u32, (h * 2.0) as u32), 2.0, |frame| {
                 frame.fill(Color::hex(0x202124, 1.0), 0.0, 0.0, w, h);
-                paint_lane(frame, &scene, &lane, Rect { x: 0.0, y: 0.0, w, h }, (0.0, 0.0), Pass::Content, &mut Vec::new());
+                paint_lane(frame, &scene, &lane, Rect { x: 0.0, y: 0.0, w, h }, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
             }).expect("drawn");
             crate::studio::save_png(&out.join(format!("{skin:?}.png")), (w * 2.0) as u32, (h * 2.0) as u32, &pixels).unwrap();
         }
@@ -11256,7 +11338,7 @@ otepad.exe", "Notepad"),
                 let pixels = gfx.draw_offscreen(((w * 2.0) as u32, (h * 2.0) as u32), 2.0, |frame| {
                     frame.fill(Color::hex(0x202124, 1.0), 0.0, 0.0, w, h);
                     for pass in [Pass::Plots, Pass::Content] {
-                        paint_lane(frame, &scene, &lane, Rect { x: 0.0, y: 0.0, w, h }, (0.0, 0.0), pass, &mut Vec::new());
+                        paint_lane(frame, &scene, &lane, Rect { x: 0.0, y: 0.0, w, h }, (0.0, 0.0, 0.0), pass, &mut Vec::new());
                     }
                 }).expect("drawn");
                 crate::studio::save_png(&out.join(format!("{skin:?}-{w}.png")), (w * 2.0) as u32, (h * 2.0) as u32, &pixels).unwrap();
@@ -11339,7 +11421,7 @@ otepad.exe", "Notepad"),
             let (w, h) = (COLUMN_WIDTH, lane.height(&theme) + tall);
             let pixels = gfx.draw_offscreen(((w * 2.0) as u32, (h * 2.0) as u32), 2.0, |frame| {
                 frame.fill(Color::hex(0xFBFBFB, 1.0), 0.0, 0.0, w, h);
-                paint_lane(frame, &scene, lane, Rect { x: 0.0, y: 0.0, w, h }, (0.0, 0.0), Pass::Content, &mut Vec::new());
+                paint_lane(frame, &scene, lane, Rect { x: 0.0, y: 0.0, w, h }, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
                 rows(frame, theme.pad_top + lane.blocks.iter().map(Block::height).sum::<f32>());
             }).expect("drawn");
             crate::studio::save_png(&out.join(format!("{name}.png")), (w * 2.0) as u32, (h * 2.0) as u32, &pixels).unwrap();
@@ -11427,7 +11509,7 @@ otepad.exe", "Notepad"),
             let (w, h) = (COLUMN_WIDTH, lane.height(&theme) + 8.0);
             let pixels = gfx.draw_offscreen(((w * 2.0) as u32, (h * 2.0) as u32), 2.0, |frame| {
                 frame.fill(Color::hex(0x202124, 1.0), 0.0, 0.0, w, h);
-                paint_lane(frame, &scene, &lane, Rect { x: 0.0, y: 0.0, w, h }, (0.0, 0.0), Pass::Content, &mut Vec::new());
+                paint_lane(frame, &scene, &lane, Rect { x: 0.0, y: 0.0, w, h }, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
             }).expect("drawn");
             crate::studio::save_png(&out.join(format!("{ms:04}.png")), (w * 2.0) as u32, (h * 2.0) as u32, &pixels).unwrap();
         }
@@ -11488,7 +11570,7 @@ otepad.exe", "Notepad"),
                 };
                 let pixels = gfx.draw_offscreen(((w * 1.5) as u32, (h * 1.5) as u32), 1.5, |frame| {
                     frame.fill(ground, 0.0, 0.0, w, h);
-                    paint_lane(frame, &scene, &lane, Rect { x: 0.0, y: 0.0, w, h }, (0.0, 0.0), Pass::Content, &mut Vec::new());
+                    paint_lane(frame, &scene, &lane, Rect { x: 0.0, y: 0.0, w, h }, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
                 }).expect("drawn");
                 crate::studio::save_png(&out.join(format!("{row}-{column}.png")), (w * 1.5) as u32, (h * 1.5) as u32, &pixels).unwrap();
             }
@@ -11589,7 +11671,7 @@ otepad.exe", "Notepad"),
                     let scene = Scene { music_apart: false, hint, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab, hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                     let lane = Lane { id: "station".into(), blocks: station_lane(true, tab, Lang::Zh), ink: theme.ink("station") };
                     let area = Rect { x, y, w: lane_w, h: lane.height(&theme) };
-                    paint_lane(frame, &scene, &lane, area, (0.0, 0.0), Pass::Content, &mut Vec::new());
+                    paint_lane(frame, &scene, &lane, area, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
                 }
             }
         }).expect("drawn");
@@ -11670,7 +11752,7 @@ otepad.exe", "Notepad"),
                     let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: hovered(column), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                     let lane = Lane { id: "station".into(), blocks: station_lane(true, Tab::default(), Lang::Zh), ink: theme.ink("station") };
                     let area = Rect { x, y, w: lane_w, h: lane.height(&theme) };
-                    paint_lane(frame, &scene, &lane, area, (0.0, 0.0), Pass::Content, &mut Vec::new());
+                    paint_lane(frame, &scene, &lane, area, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
                 }
             }
         }).expect("drawn");
@@ -11847,7 +11929,7 @@ otepad.exe", "Notepad"),
             let lane = Lane { id: "storage".into(), blocks: lane(&scene, "storage", Detail::Full)?, ink: theme.ink("storage") };
             let (width, tall) = (COLUMN_WIDTH, lane.height(&theme));
             let mut hits = Vec::new();
-            gfx.draw_offscreen((width as u32, tall.ceil() as u32), 1.0, |frame| paint_lane(frame, &scene, &lane, Rect { x: 0.0, y: 0.0, w: width, h: tall }, (0.0, 0.0), Pass::Content, &mut hits)).expect("drawn");
+            gfx.draw_offscreen((width as u32, tall.ceil() as u32), 1.0, |frame| paint_lane(frame, &scene, &lane, Rect { x: 0.0, y: 0.0, w: width, h: tall }, (0.0, 0.0, 0.0), Pass::Content, &mut hits)).expect("drawn");
             let rows = lane.blocks.iter().find_map(|block| if let Block::Folders { rows, .. } = block { Some(format!("{rows:?}")) } else { None }).unwrap();
             Some((rows, hits, (width, tall)))
         };
@@ -11934,7 +12016,7 @@ otepad.exe", "Notepad"),
                         let lane = Lane { id: "storage".into(), blocks, ink: theme.ink("storage") };
                         let tall = lane.height(&theme);
                         frame.fill_rounded(ground, x, y, lane_w, tall, theme.radius);
-                        paint_lane(frame, &scene, &lane, Rect { x, y, w: lane_w, h: tall }, (0.0, 0.0), Pass::Content, &mut Vec::new());
+                        paint_lane(frame, &scene, &lane, Rect { x, y, w: lane_w, h: tall }, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
                     }
                     // Its cards: over a week, and since less; not there.
                     crate::folders::pretend(folders());
@@ -12067,7 +12149,7 @@ otepad.exe", "Notepad"),
                         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls, tab: *tab, hover: *hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                         let lane = Lane { id: "station".into(), blocks: station_lane(true, *tab, Lang::Zh), ink: theme.ink("station") };
                         frame.clip(x, y, lane_w, lane_h);
-                        paint_lane(frame, &scene, &lane, Rect { x, y, w: lane_w, h: lane.height(&theme) }, (0.0, 0.0), Pass::Content, &mut Vec::new());
+                        paint_lane(frame, &scene, &lane, Rect { x, y, w: lane_w, h: lane.height(&theme) }, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
                         frame.unclip();
                     }
                 }
@@ -12582,7 +12664,7 @@ otepad.exe", "Notepad"),
                         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: *tab, hover: *hover, thumbs: &dots, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
                         let lane = Lane { id: "station".into(), blocks: station_lane(true, *tab, Lang::Zh), ink: theme.ink("station") };
                         frame.clip(x, y, lane_w, lane_h);
-                        paint_lane(frame, &scene, &lane, Rect { x, y, w: lane_w, h: lane.height(&theme) }, (0.0, 0.0), Pass::Content, &mut Vec::new());
+                        paint_lane(frame, &scene, &lane, Rect { x, y, w: lane_w, h: lane.height(&theme) }, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
                         frame.unclip();
                     }
                     // Carried together: what is drawn of the one pressed, on its plate, the others behind it, each what it is.
@@ -12594,9 +12676,9 @@ otepad.exe", "Notepad"),
                         let lane = Lane { id: "station".into(), blocks: station_lane(true, tab, Lang::Zh), ink: theme.ink("station") };
                         let mut hits = Vec::new();
                         let area = Rect { x: 0.0, y: 0.0, w: lane_w, h: lane.height(&theme) };
-                        paint_lane(&super::super::morph::Recorder::new(frame, 1.0, (0.0, 0.0)), &scene, &lane, area, (0.0, 0.0), Pass::Content, &mut hits);
+                        paint_lane(&super::super::morph::Recorder::new(frame, 1.0, (0.0, 0.0)), &scene, &lane, area, (0.0, 0.0, 0.0), Pass::Content, &mut hits);
                         let recorder = super::super::morph::Recorder::new(frame, 1.0, (0.0, 0.0));
-                        paint_lane(&recorder, &scene, &lane, area, (0.0, 0.0), Pass::Content, &mut Vec::new());
+                        paint_lane(&recorder, &scene, &lane, area, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
                         let recorded = recorder.parts();
                         let pad = crate::carry::PAD;
                         let tiles: Vec<(Vec<super::super::morph::Part>, (f32, f32))> = together
@@ -13183,7 +13265,7 @@ seven".into()));
         let scene = scene(history);
         let lane = Lane { id: "devices".into(), blocks: lane(&scene, "devices", Detail::Full).unwrap(), ink: theme.ink("devices") };
         let mut hits = Vec::new();
-        paint_lane(&Nothing, &scene, &lane, Rect { x: 0.0, y: 0.0, w: 300.0, h: 400.0 }, (0.0, 0.0), Pass::Content, &mut hits);
+        paint_lane(&Nothing, &scene, &lane, Rect { x: 0.0, y: 0.0, w: 300.0, h: 400.0 }, (0.0, 0.0, 0.0), Pass::Content, &mut hits);
         assert!(hits.is_empty(), "{hits:?}");
     }
 
@@ -13595,7 +13677,7 @@ seven".into()));
             let glide = Glide { done, was: "the line before".into() };
             let lane = Lane { id: "time".into(), blocks: vec![Block::Lyric { line: "the line sung".into(), under: String::new(), said: false, glide }], ink: theme.ink("time") };
             gliding_drawn();
-            paint_lane(&Nothing, &scene, &lane, Rect { x: 0.0, y: 0.0, w: 300.0, h: 100.0 }, (0.0, 0.0), Pass::Content, &mut Vec::new());
+            paint_lane(&Nothing, &scene, &lane, Rect { x: 0.0, y: 0.0, w: 300.0, h: 100.0 }, (0.0, 0.0, 0.0), Pass::Content, &mut Vec::new());
             gliding_drawn()
         };
         assert!(drawn(0.4), "gliding");
@@ -13743,7 +13825,7 @@ seven".into()));
             let lane = Lane { id: "station".into(), blocks: station_lane(true, tab, Lang::En), ink };
             let recorder = Recorder::new(&Nothing, 1.0, (0.0, 0.0));
             let mut hits = Vec::new();
-            paint_lane(&recorder, &scene, &lane, Rect { x: 0.0, y: 0.0, w: COLUMN_WIDTH, h: lane.height(&theme) }, (0.0, 0.0), Pass::Content, &mut hits);
+            paint_lane(&recorder, &scene, &lane, Rect { x: 0.0, y: 0.0, w: COLUMN_WIDTH, h: lane.height(&theme) }, (0.0, 0.0, 0.0), Pass::Content, &mut hits);
             (hits, recorder.parts())
         };
         // What is drawn of `hit`: where its name is written from, and whether anything is laid in the lane's ink under it.
@@ -14263,7 +14345,7 @@ seven".into()));
         assert_eq!(shown(&pcs(None)).0, ["cpu", "system"]);
         let (ids, blocks) = shown(&pcs(Some(there(true))));
         assert_eq!(ids, ["cpu", "time", "system"]);
-        assert!(blocks.iter().any(|block| matches!(block, Block::Readout { figure, .. } if figure == "12:04")));
+        assert!(blocks.iter().any(|block| matches!(block, Block::Clock { figure, weather: None, .. } if figure == "12:04")));
         assert!(blocks.iter().any(|block| matches!(block, Block::Sound { level: 30, output: Some(output), .. } if output == "Headphones")));
         assert!(blocks.iter().any(|block| matches!(block, Block::Playing { title, players: 2, .. } if title == "Song")));
         assert!(blocks.iter().any(|block| matches!(block, Block::Progress { at: 61, length: 200, seekable: true })));
@@ -14898,7 +14980,7 @@ seven".into()));
                 let lane = Lane { id: format!("{STUCK_NOTE_LANE}a.md"), blocks: vec![stuck_note(&note, Lang::Zh, 60_000)], ink: theme.ink("notes") };
                 let recorder = Recorder::new(&Nothing, 1.0, (0.0, 0.0));
                 let mut hits = Vec::new();
-                paint_lane(&recorder, &scene, &lane, Rect { x: 0.0, y: 0.0, w, h }, (0.0, 0.0), Pass::Content, &mut hits);
+                paint_lane(&recorder, &scene, &lane, Rect { x: 0.0, y: 0.0, w, h }, (0.0, 0.0, 0.0), Pass::Content, &mut hits);
                 let ops: Vec<Op> = recorder.parts().into_iter().flat_map(|part| part.ops).collect();
                 // Its words where the page's box writes them (at twice the pixels, its box's edges on whole ones).
                 let scale = 2.0;
@@ -14923,7 +15005,7 @@ seven".into()));
                 let lane = Lane { id: format!("{STUCK_NOTE_LANE}a.md"), blocks: vec![stuck_note(&note, Lang::Zh, 60_000)], ink: theme.ink("notes") };
                 let recorder = Recorder::new(&Nothing, 1.0, (0.0, 0.0));
                 let mut hits = Vec::new();
-                paint_lane(&recorder, &scene, &lane, Rect { x: 0.0, y: 0.0, w: STUCK_NOTE.0, h: STUCK_NOTE.1 }, (0.0, 0.0), Pass::Content, &mut hits);
+                paint_lane(&recorder, &scene, &lane, Rect { x: 0.0, y: 0.0, w: STUCK_NOTE.0, h: STUCK_NOTE.1 }, (0.0, 0.0, 0.0), Pass::Content, &mut hits);
                 let drew = recorder.parts().into_iter().flat_map(|part| part.ops).any(|op| matches!(op, Op::Markdown { .. }));
                 assert_eq!((drew, hits.len()), (!written, 2), "{skin:?} written {written}");
             }
@@ -15302,7 +15384,7 @@ seven".into()));
             let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
             let lane = Lane { id: "time".into(), blocks: vec![Block::Sound { level: 100, muted: false, output: None, open: false }, Block::Progress { at: 3725, length: 3725, seekable: true }], ink: theme.ink("time") };
             let (reach, mut hits) = (Reach::default(), Vec::new());
-            paint_lane(&reach, &scene, &lane, Rect { x: 0.0, y: 0.0, w: COLUMN_WIDTH, h: 200.0 }, (0.0, 0.0), Pass::Content, &mut hits);
+            paint_lane(&reach, &scene, &lane, Rect { x: 0.0, y: 0.0, w: COLUMN_WIDTH, h: 200.0 }, (0.0, 0.0, 0.0), Pass::Content, &mut hits);
             let said_at = reach.said_at.take();
             let written = |text: &str| said_at.iter().filter(|(said, _)| said == text).map(|(_, at)| *at).fold(f32::MIN, f32::max);
             for (hit, figure) in [(Hit::Volume, "100%"), (Hit::Seek(crate::playing::Follow::Any), "1:02:05")] {
@@ -15326,7 +15408,7 @@ seven".into()));
         let lane = Lane { id: "notes".into(), blocks: vec![head("Notes", String::from("15"), "", false), Block::Notes { notes, view: crate::settings::NotesView::List, tall: NOTES_TALL }], ink: theme.ink("notes") };
         let area = Rect { x: 0.0, y: 0.0, w: COLUMN_WIDTH, h: 700.0 };
         let mut hits = Vec::new();
-        paint_lane(&Nothing, &scene, &lane, area, (0.0, 0.0), Pass::Content, &mut hits);
+        paint_lane(&Nothing, &scene, &lane, area, (0.0, 0.0, 0.0), Pass::Content, &mut hits);
         let lowest = hits.iter().filter(|hit| matches!(hit.4, Hit::Note(_))).map(|hit| hit.1 + hit.3).fold(0.0, f32::max);
         assert!(lowest > area.h - theme.pad_bottom - NOTE_ROW, "the notes end at {lowest} in a lane {} tall", area.h);
     }
@@ -15546,7 +15628,7 @@ seven".into()));
         let natural = theme.pad_top + theme.pad_bottom + lane.blocks.iter().map(Block::height).sum::<f32>();
         let shown = |tall: f32| {
             let mut hits = Vec::new();
-            paint_lane(&Nothing, &scene, &lane, Rect { x: 0.0, y: 0.0, w: COLUMN_WIDTH, h: tall }, (0.0, 0.0), Pass::Content, &mut hits);
+            paint_lane(&Nothing, &scene, &lane, Rect { x: 0.0, y: 0.0, w: COLUMN_WIDTH, h: tall }, (0.0, 0.0, 0.0), Pass::Content, &mut hits);
             hits.iter().filter(|hit| matches!(hit.4, Hit::App(_))).count()
         };
         let across = (((COLUMN_WIDTH - 2.0 * theme.pad_x) / APP_CELL_W) as usize).max(1);

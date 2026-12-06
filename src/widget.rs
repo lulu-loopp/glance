@@ -874,6 +874,8 @@ struct Widget {
     /// The card beside it shown, of what the pointer rests on (see `follow_card`), and what that is.
     carding: bool,
     resting: crate::ui::hover_card::Resting,
+    /// What the card to be held as it shows is of (see `hover_card::hold`): the weather's, its spot pressed.
+    holding: Option<view::Hit>,
     /// The event whose card was last up from it as the pointer rested on its row (see `follow_event`): put away while
     /// the pointer stays there, not shown again till it has left.
     eventing: Option<u64>,
@@ -3993,6 +3995,7 @@ impl Widget {
             saying: false,
             said: None,
             carding: false,
+            holding: None,
             eventing: None,
             grid: Default::default(),
             resting: Default::default(),
@@ -4629,12 +4632,31 @@ impl Widget {
     /// folder, one of a list down its lane, as on a panel; for the dock's spots, under or over a widget laid across, as
     /// they are laid along it.)
     fn follow_card(&mut self, theme: &Theme, prefs: &crate::ui::prefs::Prefs, lang: crate::ui::text::Lang) {
-        if self.follow_event(lang) {
-            return;
+        // Held (see `hover_card::hold`): up wherever the pointer goes, of what it was held for, shown on only as it
+        // comes; beside another window, none of this one's meanwhile.
+        let held = match crate::ui::hover_card::held() {
+            Some(owner) if owner != self.window.hwnd => return,
+            Some(_) if !crate::ui::hover_card::gliding() => return,
+            Some(_) => crate::ui::hover_card::showing(),
+            None => None,
+        };
+        if held.is_none() {
+            // (Let go, it stays away while the pointer stays where it was: see `hover_card::kept_away`.)
+            if crate::ui::hover_card::kept_away(self.window.hwnd, self.hit_hover) {
+                self.resting.off();
+                self.carding = false;
+                return;
+            }
+            if self.follow_event(lang) {
+                return;
+            }
         }
-        // (None while a card or a picker it opened is up over it: that is what the pointer is about.)
-        let hit = match self.hit_hover {
-            Some(hit) if hit.carded() && !crate::ui::calendar::edit::up_for(self.window.hwnd) && !crate::ui::pick::up_for(self.window.hwnd) => hit,
+        // (None while a card or a picker it opened is up over it: that is what the pointer is about. One to be held, of
+        // what was pressed, at once, wherever the pointer went since.)
+        let forced = held.or(self.holding);
+        let hit = match (forced, self.hit_hover) {
+            (Some(hit), _) => hit,
+            (None, Some(hit)) if hit.carded() && !crate::ui::calendar::edit::up_for(self.window.hwnd) && !crate::ui::pick::up_for(self.window.hwnd) => hit,
             _ => {
                 self.resting.off();
                 if std::mem::take(&mut self.carding) {
@@ -4644,7 +4666,7 @@ impl Widget {
             }
         };
         let now = Instant::now();
-        if self.resting.on(hit, self.carding, now) > now {
+        if forced.is_none() && self.resting.on(hit, self.carding, now) > now {
             return;
         }
         // (Every spot that has one: what is behind each one's card is taken with this one's, see `hover_card::show`.)
@@ -4665,6 +4687,9 @@ impl Widget {
         self.resting.shown();
         crate::ui::hover_card::show(self.window.hwnd, crate::ui::hover_card::Of { hit, theme, prefs, lang, look, whole }, by, &spots, side, clear);
         self.carding = true;
+        if self.holding.take().is_some() {
+            crate::ui::hover_card::hold();
+        }
     }
 
     /// The card of the event whose row the pointer rests on, looked at (see `calendar::edit`): shown after its rest, at
@@ -5036,7 +5061,16 @@ impl Widget {
                                         crate::ui::naming::press(&self.window, &self.gfx, into);
                                     }
                                 }
-                                Some(view::Hit::Weather) => crate::show_workbench_settings(self.box_on_screen(view::Hit::Weather)),
+                                // (No place known and nothing read: a city chosen. Else its card, up at once as it is
+                                // drawn next, held.)
+                                // (Unless the press let its card go: put away so.)
+                                Some(view::Hit::Weather) if crate::ui::hover_card::press_let_go() => {}
+                                Some(view::Hit::Weather) if view::weather::wants_place() => crate::show_workbench_settings(self.box_on_screen(view::Hit::Weather)),
+                                Some(view::Hit::Weather) => {
+                                    crate::ui::hover_card::ask_again();
+                                    self.holding = Some(view::Hit::Weather);
+                                    self.next_frame = Instant::now();
+                                }
                                 Some(view::Hit::Calendar(hit)) => match crate::ui::calendar::pressed(hit) {
                                     crate::ui::calendar::Act::Nothing => {}
                                     // (Its card held: in front, where it is changed.)

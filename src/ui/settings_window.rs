@@ -133,6 +133,8 @@ const AI: &str = "ai:";
 /// A row inside a module's open card (its name alone: as tall as Windows' own settings make such a row), and how far
 /// in from the card's edge its label starts: under the module's name, past the grip.
 const ITEM_ROW: f32 = 52.0;
+/// The line saying whose the weather's places found are.
+const WEATHER_CREDIT: f32 = 30.0;
 const ITEM_INSET: f32 = 12.0 + 20.0 + 12.0;
 /// Room at the right of a module's row for its chevron, after its switch.
 const CHEVRON_ROOM: f32 = 28.0;
@@ -1689,7 +1691,8 @@ enum Named {
     Address,
     /// The address of a calendar to subscribe to (see `Subscribing`): on one line, kept as it is left.
     Subscription,
-    /// The city the weather is shown for (see `WeatherSearch`): on one line, searched for as Enter is pressed.
+    /// The city the weather is shown for (see `WeatherSearch`): on one line, searched for as the keys pause, the places
+    /// found listed under it to be chosen.
     WeatherPlace,
 }
 
@@ -1702,14 +1705,28 @@ struct Subscribing {
     said: Option<crate::calendar::subscribe::Why>,
 }
 
-/// The city the weather is shown for, being searched for (see `Row::WeatherPlace`): as last written, the search under
-/// way, and why the last found nothing.
+/// The city the weather is shown for, being searched for (see `Row::WeatherPlace`): in the card of which time module
+/// (the workbench's, the readings'), as last written; what is written as last seen, and when that is to be asked for
+/// (the keys paused: see `advance`); the places found for what was asked (`asked`), and the one lit among them; the
+/// search under way, and for what; and why the last found nothing.
 #[derive(Default)]
 struct WeatherSearch {
+    card: String,
     written: String,
-    job: Option<std::thread::JoinHandle<Result<crate::settings::WeatherPlace, crate::weather::SearchWhy>>>,
+    typed: String,
+    due: Option<Instant>,
+    asked: String,
+    found: Vec<crate::weather::Found>,
+    lit: usize,
+    /// The place found the pointer was last on (see `Row::WeatherFound`): lit as it came onto it, the arrows lighting
+    /// others meanwhile.
+    pointed: Option<usize>,
+    job: Option<(String, std::thread::JoinHandle<Result<Vec<crate::weather::Found>, crate::weather::SearchWhy>>)>,
     said: Option<crate::weather::SearchWhy>,
 }
+
+/// How long the keys pause before what is written is searched for.
+const WEATHER_ASK_AFTER: Duration = Duration::from_millis(350);
 
 /// The most a city's name is written in (UTF-16 units).
 const WEATHER_PLACE_MOST: usize = 120;
@@ -1856,10 +1873,12 @@ enum Target {
     /// The box a calendar's address is written in, and the button that subscribes to it (see `Row::Subscribe`).
     SubscribeField,
     Subscribe,
-    /// The box the weather's city is written in, and the button setting it back to where Windows says this PC is (see
-    /// `Row::WeatherPlace`).
-    WeatherField,
+    /// The box the weather's city is written in (in the card of that time module), and the button setting it back to
+    /// where Windows says this PC is (see `Row::WeatherPlace`); one of the places found, by its place in the list (see
+    /// `Row::WeatherFound`).
+    WeatherField(String),
     WeatherAuto,
+    WeatherFound(usize),
     /// Opens or closes the card of the account of that key (see `account_card`): its calendars in it.
     OpenAccount(String),
     /// An account's buttons (see `Row::Account`): signed in to again, disconnected.
@@ -2002,9 +2021,12 @@ enum Row {
     Calendar(String),
     /// The box a calendar's address is written in to subscribe to it, and its button.
     Subscribe,
-    /// In the weather's card: where it is shown for (Windows' location, or a city), the box a city is written in, and
-    /// the button setting it back to Windows' location.
-    WeatherPlace,
+    /// In a time module's card (by its id), where it shows the weather: where that is shown for (Windows' location, or a
+    /// city), the box a city is written in, and the button setting it back to Windows' location; while a city is
+    /// written there, each place found for it (by its place in the list), and whose those places are.
+    WeatherPlace(String),
+    WeatherFound(String, usize),
+    WeatherCredit(String),
     /// An account connected for its calendars, by its key: whose, how it is, signed in to again, disconnected. It heads
     /// a card that opens (see `account_card`) on its calendars.
     Account(String),
@@ -2091,7 +2113,7 @@ impl Row {
             Row::Device(Known::Phone(id)) => Some((phone_card(id), true)),
             Row::Device(Known::Pc(fingerprint)) => Some((pc_card(fingerprint), true)),
             Row::Item(id, _) | Row::ModuleChoice(id, _) | Row::AiKey(id, _) => Some((id.clone(), false)),
-            Row::WeatherPlace => Some((WEATHER_CARD.into(), false)),
+            Row::WeatherPlace(id) | Row::WeatherFound(id, _) | Row::WeatherCredit(id) => Some((id.clone(), false)),
             Row::AddFolder | Row::Folder(_) => Some((STORAGE.into(), false)),
             Row::PhoneMay(id, _) | Row::Unpair(id) => Some((phone_card(id), false)),
             Row::PcMay(fingerprint, _) | Row::PcRemove(fingerprint) => Some((pc_card(fingerprint), false)),
@@ -2104,8 +2126,6 @@ impl Row {
 
 /// The storage component, as a module.
 const STORAGE: &str = "storage";
-/// The weather's module, as its card is known.
-const WEATHER_CARD: &str = "workbench:weather";
 /// The buttons at the end of a folder's row in its card (see `Row::Folder`): how large each is, and the room before the
 /// folder's name.
 const FOLDER_BUTTON: f32 = 30.0;
@@ -3741,27 +3761,67 @@ impl Ui {
         self.settings.calendar_subscriptions.iter().any(|subscription| subscription.key == key)
     }
 
-    /// The city written searched for on a thread of its own, to be the weather's as it is found (see `advance`).
-    fn search_weather(&mut self) {
-        if self.weather_search.job.is_some() {
-            return;
-        }
-        let written = self.weather_search.written.trim().to_string();
-        self.weather_search.said = None;
-        let zh = self.lang == Lang::Zh;
-        self.weather_search.job = Some(std::thread::spawn(move || crate::weather::search(&written, zh)));
-        self.next_frame = Instant::now();
-    }
-
     /// What the weather's place row says under its name: how the search goes, why the last found nothing, else where the
-    /// weather is shown for.
+    /// city chosen lies, or that the place is Windows' (none chosen).
     fn weather_said(&self) -> String {
         let lang = self.lang;
-        match (&self.weather_search.job, self.weather_search.said, &self.settings.weather_place) {
-            (Some(_), _, _) => pick(lang, "正在搜索", "Searching").to_string(),
-            (None, Some(why), _) => why.said(lang == Lang::Zh).to_string(),
-            (None, None, Some(_)) => pick(lang, "已选择城市", "A city is chosen").to_string(),
-            (None, None, None) => pick(lang, "自动定位", "Automatic").to_string(),
+        let search = &self.weather_search;
+        let typing = self.weather_typed_in(&search.card);
+        match (&search.job, search.said, &self.settings.weather_place) {
+            (Some(_), _, _) if typing && search.found.is_empty() => pick(lang, "正在搜索", "Searching").to_string(),
+            (_, Some(why), _) if typing => why.said(lang == Lang::Zh).to_string(),
+            // (Its name in the box beside: where it lies.)
+            (_, _, Some(place)) => place.within.split(" · ").next().unwrap_or_default().to_string(),
+            (_, _, None) => pick(lang, "自动定位", "Automatic").to_string(),
+        }
+    }
+
+    /// Whether the weather's city is being written in the card of time module `id`.
+    fn weather_typed_in(&self, id: &str) -> bool {
+        self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) && self.weather_search.card == id
+    }
+
+    /// The place found at `at` kept as the weather's (its city written no more), where there is one.
+    fn choose_place(&mut self, at: usize) {
+        let Some(found) = self.weather_search.found.get(at).cloned() else { return };
+        if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) {
+            self.end_rename(false);
+        }
+        self.forget_search();
+        self.settings.weather_place = Some(crate::settings::WeatherPlace { name: found.name, within: found.within, latitude: found.latitude, longitude: found.longitude });
+        self.save();
+        // (The focus, on the place chosen, back on the box it was written in, which is there still.)
+        if matches!(self.focus, Some(Target::WeatherFound(_))) {
+            self.focus = Some(Target::WeatherField(self.weather_search.card.clone()));
+        }
+    }
+
+    /// What was written for the city and found for it let go: in the card it was written in still, and a search under
+    /// way kept as one (its answer, for what is no longer written, not taken: see `advance`), not to be overlapped.
+    fn forget_search(&mut self) {
+        let search = std::mem::take(&mut self.weather_search);
+        self.weather_search = WeatherSearch { card: search.card, job: search.job, ..Default::default() };
+    }
+
+    /// Whether the places found are for what is written for the city now (not for what it was a moment ago).
+    fn found_fresh(&self) -> bool {
+        self.renaming.as_ref().filter(|renaming| renaming.of == Named::WeatherPlace).is_some_and(|renaming| renaming.typing.string().trim() == self.weather_search.asked)
+    }
+
+    /// The weather's rows in the card of time module `id` (the workbench's or the readings'), where it shows the
+    /// weather: where it is shown for, and, while a city is written there, the places found for it and whose they are.
+    fn weather_rows(&self, id: &str, rows: &mut Vec<Row>) {
+        let (list, bare) = match id.strip_prefix(WORKBENCH) {
+            Some(bare) => (&self.prefs.workbench, bare),
+            None => (&self.prefs.modules, id),
+        };
+        if bare != "time" || !prefs::shows_in(list, "time", "weather") {
+            return;
+        }
+        rows.push(Row::WeatherPlace(id.to_string()));
+        if self.weather_typed_in(id) && !self.weather_search.found.is_empty() {
+            rows.extend((0..self.weather_search.found.len()).map(|at| Row::WeatherFound(id.to_string(), at)));
+            rows.push(Row::WeatherCredit(id.to_string()));
         }
     }
 
@@ -3831,9 +3891,7 @@ impl Ui {
                     if self.opened(&id) > 0.0 && leads_to(&id).is_none() {
                         rows.extend(self.items_here(&id).into_iter().map(|name| Row::Item(id.clone(), name)));
                         rows.extend(self.fields_here(&entry.id).map(|field| Row::ModuleChoice(id.clone(), field)));
-                        if entry.id == "weather" {
-                            rows.push(Row::WeatherPlace);
-                        }
+                        self.weather_rows(&id, &mut rows);
                     }
                 }
                 if self.settings.station.recent {
@@ -3934,6 +3992,7 @@ impl Ui {
                     if self.opened(id) > 0.0 {
                         rows.extend(self.items_here(id).into_iter().map(|name| Row::Item(id.to_string(), name)));
                         rows.extend(self.fields_here(id).map(|field| Row::ModuleChoice(id.to_string(), field)));
+                        self.weather_rows(id, rows);
                         if id == STORAGE {
                             rows.push(Row::AddFolder);
                             rows.extend(self.settings.storage_folders.iter().cloned().map(Row::Folder));
@@ -4348,7 +4407,9 @@ impl Ui {
                     (0.0, if words > 0.0 { words.max(ROW) } else { ITEM_ROW })
                 }
                 // (In its module's card, as its items are.)
-                Row::WeatherPlace => (0.0, ROW),
+                Row::WeatherPlace(_) => (0.0, ROW),
+                Row::WeatherFound(..) => (0.0, ITEM_ROW),
+                Row::WeatherCredit(_) => (0.0, WEATHER_CREDIT),
                 // (In its module's card, as its items are.)
                 // (Its box on its name's line, its words across the row under them: see `paint_list`.)
                 Row::AiKey(id, field) => (0.0, self.words_height(&row) + KEY_TALLER + if self.offers_key_page(id, *field) { 2.0 * KEY_PAGE_GAP } else { 0.0 }),
@@ -5642,9 +5703,23 @@ impl Ui {
                 self.end_rename(true);
                 self.subscribe();
             }
+            // (A city: the place lit among those found chosen, none taken while none is found; the arrows go from place to
+            // place; Esc leaves it as it was, the places found let go.)
             VK_RETURN if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) => {
-                self.end_rename(true);
-                self.search_weather();
+                if self.found_fresh() {
+                    self.choose_place(self.weather_search.lit);
+                }
+            }
+            VK_UP | VK_DOWN if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) && !self.weather_search.found.is_empty() => {
+                let count = self.weather_search.found.len();
+                let lit = self.weather_search.lit;
+                self.weather_search.lit = if key == VK_DOWN { (lit + 1) % count } else { (lit + count - 1) % count };
+                self.reveal(&Target::WeatherFound(self.weather_search.lit));
+                self.next_frame = Instant::now();
+            }
+            VK_ESCAPE if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) => {
+                self.end_rename(false);
+                self.forget_search();
             }
             VK_RETURN => self.end_rename(true),
             VK_ESCAPE if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Address) => self.close_adder(),
@@ -6517,7 +6592,6 @@ impl Ui {
             ),
             "apps" => (p("快捷启动", "Quick launch"), None),
             "calendar" => (p("日历", "Calendar"), None),
-            "weather" => (p("天气", "Weather"), Some(p("数据来自 Open-Meteo，开启后会发送本机的大致位置", "From Open-Meteo. When on, this PC's approximate location is sent"))),
             "search" => (p("搜索", "Search"), None),
             _ => (p("系统", "System"), None),
         }
@@ -6619,8 +6693,21 @@ impl Ui {
     /// The items of module `id` this machine has shown it can read: only
     /// those are listed.
     fn items_here(&self, id: &str) -> Vec<String> {
+        // (The time module's °F with its weather alone, as that module of the workbench, or of the readings, has it.)
+        let (list, bare) = match id.strip_prefix(WORKBENCH) {
+            Some(bare) => (&self.prefs.workbench, bare),
+            None => (&self.prefs.modules, id),
+        };
+        if bare == "time" && !prefs::shows_in(list, "time", "weather") {
+            return self.items_of(id).into_iter().filter(|name| name != "fahrenheit").collect();
+        }
+        self.items_of(id)
+    }
+
+    /// As `items_here`, whatever the others are switched to.
+    fn items_of(&self, id: &str) -> Vec<String> {
         if let Some(bare) = id.strip_prefix(WORKBENCH) {
-            return self.items_here(bare);
+            return self.items_of(bare);
         }
         if id.starts_with(AI) {
             return prefs::items(id).iter().map(|item| item.name.to_string()).collect();
@@ -6844,7 +6931,8 @@ impl Ui {
             ("apps", "names") => (p("始终显示名称", "Always show names"), Some(p("图标下方显示名称，不再显示角标", "Show names under icons instead of tags"))),
             ("todo", "remind") => (p("到时提醒", "Remind when due"), Some(p("通过 Windows 通知提醒设了日期的待办，Glance 运行时有效", "Windows notifications remind you of dated to-dos while Glance runs"))),
             ("time", "lunar") => (p("农历", "Lunar date"), Some(p("日期后显示农历日、节气与传统节日", "Shows the lunar day, solar term and festival after the date"))),
-            ("weather", "fahrenheit") => (p("华氏度", "Fahrenheit"), Some(p("温度以 °F 显示", "Temperatures in °F"))),
+            ("time", "weather") => (p("天气", "Weather"), Some(p("天气来自 Open-Meteo，城市搜索使用 Photon，开启后会发送本机的大致位置", "Weather from Open-Meteo, city search by Photon. When on, this PC's approximate location is sent"))),
+            ("time", "fahrenheit") => (p("华氏度", "Fahrenheit"), Some(p("温度以 °F 显示", "Temperatures in °F"))),
             ("calendar", "lunar") => (p("农历", "Lunar calendar"), Some(p("在日期下方显示农历日、节气与传统节日", "Shows the lunar day, solar term and festival under each date"))),
             ("calendar", "holidays") => (p("节假日安排", "Holidays in China"), Some(p("标出法定节假日与调休上班日", "Marks public holidays and make-up workdays in China"))),
             ("calendar", "todos") => (p("待办", "To-dos"), Some(p("有日期的待办显示在对应的日期上", "To-dos with a date show on that day"))),
@@ -6987,7 +7075,8 @@ impl Ui {
                 self.next_frame = Instant::now();
                 return;
             }
-            if !self.naming_held() {
+            // (A place found for the city written pressed: chosen as it is let go, the list there till then.)
+            if !self.naming_held() && !matches!(self.hovered(), Some(Target::WeatherFound(_))) {
                 self.end_rename(true);
             }
         }
@@ -7152,16 +7241,17 @@ impl Ui {
             }
             Target::SubscribeField => {}
             Target::Subscribe => self.subscribe(),
-            Target::WeatherField if self.weather_search.job.is_none() => {
+            Target::WeatherField(card) => {
                 let written = self.weather_search.written.clone();
+                self.weather_search.card = card;
                 self.begin_naming(Named::WeatherPlace, &written, WEATHER_PLACE_MOST);
             }
-            Target::WeatherField => {}
             Target::WeatherAuto => {
                 self.settings.weather_place = None;
-                self.weather_search = WeatherSearch::default();
+                self.forget_search();
                 self.save();
             }
+            Target::WeatherFound(at) => self.choose_place(at),
             Target::Connect(provider) => self.connect(provider),
             Target::SignInAgain(key) => {
                 if let Some(provider) = self.settings.calendar_accounts.iter().find(|account| account.key == key).map(|account| account.provider) {
@@ -7552,9 +7642,11 @@ impl Ui {
                     None => vec![],
                 },
                 Row::AiKey(..) => vec![],
-                Row::WeatherPlace if self.weather_search.job.is_some() || !self.expanded.contains(WEATHER_CARD) => vec![],
-                Row::WeatherPlace if self.settings.weather_place.is_some() => vec![Target::WeatherAuto, Target::WeatherField],
-                Row::WeatherPlace => vec![Target::WeatherField],
+                Row::WeatherPlace(id) if !self.expanded.contains(&id) || !self.module_on(&id) => vec![],
+                Row::WeatherPlace(id) if self.settings.weather_place.is_some() => vec![Target::WeatherAuto, Target::WeatherField(id)],
+                Row::WeatherPlace(id) => vec![Target::WeatherField(id)],
+                Row::WeatherFound(id, at) if self.expanded.contains(&id) && self.found_fresh() => vec![Target::WeatherFound(at)],
+                Row::WeatherFound(..) | Row::WeatherCredit(_) => vec![],
                 Row::AddFolder if self.may_add_folder() && self.expanded.contains(STORAGE) => vec![Target::AddFolder],
                 Row::Folder(path) if self.module_on(STORAGE) && self.expanded.contains(STORAGE) => {
                     let first = self.settings.storage_folders.first() == Some(&path);
@@ -7784,8 +7876,14 @@ impl Ui {
 
     /// Scrolls the list so the focused control is in view.
     fn reveal_focus(&mut self) {
-        let Some(focus) = self.focus.clone() else { return };
-        let row = self.layout().into_iter().find(|(row, ..)| match (row, &focus) {
+        if let Some(focus) = self.focus.clone() {
+            self.reveal(&focus);
+        }
+    }
+
+    /// Scrolls the list so control `focus` is in view.
+    fn reveal(&mut self, focus: &Target) {
+        let row = self.layout().into_iter().find(|(row, ..)| match (row, focus) {
             (Row::Skins, Target::Skin(_)) | (Row::Update, Target::Update | Target::Download) | (Row::Notice, Target::NoticeRead | Target::NoticeLink) | (Row::Diagnostics, Target::Diagnostics | Target::SendReport) | (Row::Uninstall, Target::Uninstall) | (Row::Quit, Target::Quit) | (Row::Guide, Target::Guide) | (Row::AgentConfig, Target::AgentConfig) => true,
             (Row::Version, Target::CheckNow) => true,
             (Row::Shortcut(a), Target::Shortcut(b) | Target::ClearShortcut(b)) => a == b,
@@ -7810,7 +7908,9 @@ impl Ui {
             (Row::Element(m, a), Target::Element(n, b)) => m == n && a == b,
             (Row::Calendar(a), Target::Calendar(b) | Target::CalendarRemove(b)) => a == b,
             (Row::Subscribe, Target::SubscribeField | Target::Subscribe) => true,
-            (Row::WeatherPlace, Target::WeatherField | Target::WeatherAuto) => true,
+            (Row::WeatherPlace(a), Target::WeatherField(b)) => a == b,
+            (Row::WeatherPlace(_), Target::WeatherAuto) => true,
+            (Row::WeatherFound(_, a), Target::WeatherFound(b)) => a == b,
             (Row::Account(a), Target::SignInAgain(b) | Target::Disconnect(b) | Target::OpenAccount(b)) => a == b,
             (Row::AccountCalendar(_, a), Target::Calendar(b)) => a == b,
             (Row::Connect, Target::Connect(_) | Target::ConnectCancel | Target::ConnectReopen) => true,
@@ -8089,6 +8189,13 @@ impl Ui {
             let blinks = (now.duration_since(renaming.blink_from).as_millis() / BLINK.as_millis()) as u32;
             self.next_frame = self.next_frame.min(renaming.blink_from + BLINK * (blinks + 1));
         }
+        // (And as the city being written is due to be asked for, or its search answered: see `advance`.)
+        if let Some(due) = self.weather_search.due {
+            self.next_frame = self.next_frame.min(due);
+        }
+        if self.weather_search.job.is_some() {
+            self.next_frame = self.next_frame.min(now + Duration::from_millis(100));
+        }
         // (The desktops wanted as it was drawn read together, those taken in before it was too: see `take_in`.)
         self.read_wanted();
         self.draw_guide(now);
@@ -8116,20 +8223,47 @@ impl Ui {
         if self.subscribing.job.is_some() {
             self.next_frame = now + Duration::from_millis(300);
         }
-        // The weather's city found: kept as its place, or why not said.
-        if self.weather_search.job.as_ref().is_some_and(|job| job.is_finished()) {
-            match self.weather_search.job.take().unwrap().join().unwrap_or(Err(crate::weather::SearchWhy::Unreached)) {
-                Ok(place) => {
-                    self.weather_search.written.clear();
-                    self.settings.weather_place = Some(place);
-                    self.save();
+        // The weather's city being written: asked for as the keys pause (nothing written, nothing found), on a thread
+        // of its own, one search at a time; the places found kept where they are for what is written now (else asked
+        // again, as written now).
+        let search = &mut self.weather_search;
+        if let Some(renaming) = self.renaming.as_ref().filter(|renaming| renaming.of == Named::WeatherPlace) {
+            let typed = renaming.typing.string().trim().to_string();
+            if typed != search.typed {
+                search.due = (!typed.is_empty()).then_some(now + WEATHER_ASK_AFTER);
+                if typed.is_empty() {
+                    (search.asked, search.found, search.said) = (String::new(), Vec::new(), None);
                 }
-                Err(why) => self.weather_search.said = Some(why),
+                search.typed = typed;
             }
         }
-        if self.weather_search.job.is_some() {
-            self.next_frame = now + Duration::from_millis(300);
+        let mut came = false;
+        if search.job.as_ref().is_some_and(|(_, job)| job.is_finished()) {
+            let (asked, job) = search.job.take().unwrap();
+            if asked == search.typed {
+                came = true;
+                let answer = job.join().unwrap_or(Err(crate::weather::SearchWhy::Unreached));
+                search.said = answer.as_ref().err().copied();
+                // (Not reached, it is asked again as it is written next, though as it was.)
+                let reached = search.said != Some(crate::weather::SearchWhy::Unreached);
+                (search.asked, search.found, search.lit, search.pointed) = (if reached { asked } else { String::new() }, answer.unwrap_or_default(), 0, None);
+            }
         }
+        if search.job.is_none() && search.due.is_some_and(|due| now >= due) {
+            search.due = None;
+            if search.typed != search.asked {
+                let (written, zh) = (search.typed.clone(), self.lang == Lang::Zh);
+                search.job = Some((written.clone(), std::thread::spawn(move || crate::weather::search(&written, zh))));
+            }
+        }
+        // (The places found brought into sight under the box, as many as fit.)
+        if let Some(last) = self.weather_search.found.len().checked_sub(1).filter(|_| came) {
+            self.reveal(&Target::WeatherFound(last));
+            if let Some(field) = self.renaming.as_ref().map(|_| Target::WeatherField(self.weather_search.card.clone())) {
+                self.reveal(&field);
+            }
+        }
+
         // An account signed in to: connected (added to the settings, read from then on), or why not said.
         if self.connecting.job.as_ref().is_some_and(|job| job.is_finished()) {
             use crate::calendar::oauth::Why;
@@ -9157,38 +9291,76 @@ impl Ui {
                 }
                 // Where the weather is shown for: its words, the box a city is written in (showing the city chosen), and
                 // the button setting it back to automatic.
-                Row::WeatherPlace => {
-                    let y = y + self.motion.get(&format!("row:{WEATHER_CARD}")).map_or(0.0, |t| t.value(now));
+                Row::WeatherPlace(id) => {
+                    let y = y + self.motion.get(&format!("row:{id}")).map_or(0.0, |t| t.value(now));
                     fill(frame, palette.rule, left + 1.0, y, width - 2.0, 1.0, 0.0);
                     let cy = y + row_height / 2.0;
-                    let searching = self.weather_search.job.is_some();
+                    let active = self.module_on(&id);
+                    let typing = self.weather_typed_in(&id);
                     let boxed = Rect { x: left + width - ROW_SIDE - CHEVRON_ROOM - KEY_FIELD, y: cy - 14.0, w: KEY_FIELD, h: 28.0 };
                     let mut words_right = boxed.x - 12.0;
-                    if self.settings.weather_place.is_some() && !searching {
+                    if self.settings.weather_place.is_some() && active {
                         words_right = self.button(frame, palette, pick(lang, "自动定位", "Automatic"), boxed.x - 8.0, cy, Target::WeatherAuto, Button::Plain, &hovered) - 12.0;
                     }
+                    // (The pointer off the places found: the next it comes onto lit.)
+                    if !matches!(hovered, Some(Target::WeatherFound(_))) {
+                        self.weather_search.pointed = None;
+                    }
                     let said = self.weather_said();
-                    field_label_in(frame, (palette.text, palette.text2), pick(lang, "位置", "Location"), Some(&said), label, hint, left + ITEM_INSET, cy, words_right - left - ITEM_INSET);
-                    if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) {
+                    let colors = if active { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
+                    field_label_in(frame, colors, pick(lang, "位置", "Location"), Some(&said), label, hint, left + ITEM_INSET, cy, words_right - left - ITEM_INSET);
+                    let placeholder = pick(lang, "搜索城市", "Search for a city");
+                    if typing {
                         self.paint_rename(frame, palette, label, boxed.x + 8.0, cy, boxed.w - 8.0, now);
+                        if self.renaming.as_ref().is_some_and(|renaming| renaming.typing.text.is_empty() && !renaming.composing) {
+                            text_centred(frame, placeholder, label, palette.text3, boxed.x + 10.0, cy, boxed.w - 18.0, Align::Start);
+                        }
                     } else {
-                        let target = Target::WeatherField;
-                        let lit = !searching && hovered.as_ref() == Some(&target);
+                        let target = Target::WeatherField(id.clone());
+                        let lit = active && hovered.as_ref() == Some(&target);
                         fill(frame, if lit { palette.hover } else { palette.control }, boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
                         stroke_inside(frame, boxed, 6.0, palette.rule);
-                        let written = &self.weather_search.written;
-                        let (shown, color) = match (&self.settings.weather_place, written.is_empty()) {
-                            (_, false) => (written.clone(), if searching { palette.text3 } else { palette.text }),
-                            (Some(place), true) => (place.name.clone(), palette.text),
-                            (None, true) => (pick(lang, "输入城市后按 Enter", "City, then Enter").to_string(), palette.text3),
+                        let (shown, color) = match &self.settings.weather_place {
+                            Some(place) => (place.name.as_str(), if active { palette.text } else { palette.text3 }),
+                            None => (placeholder, palette.text3),
                         };
                         frame.clip(boxed.x + 8.0, boxed.y, boxed.w - 16.0, boxed.h);
-                        text_centred(frame, &shown, label, color, boxed.x + 8.0, cy, boxed.w - 16.0, Align::Start);
+                        text_centred(frame, shown, label, color, boxed.x + 8.0, cy, boxed.w - 16.0, Align::Start);
                         frame.unclip();
-                        if !searching && usable {
+                        if active && usable {
                             self.targets.push((boxed, target));
                         }
                     }
+                }
+                // One of the places found for the city written: its name and the regions it lies in, lit as the arrows
+                // or the pointer are on it.
+                Row::WeatherFound(id, at) => {
+                    let y = y + self.motion.get(&format!("row:{id}")).map_or(0.0, |t| t.value(now));
+                    let Some(found) = self.weather_search.found.get(at) else { continue };
+                    let (name, within) = (found.name.clone(), found.within.clone());
+                    let target = Target::WeatherFound(at);
+                    let row = Rect { x: left + ITEM_INSET - 8.0, y: y + 4.0, w: width - ITEM_INSET - ROW_SIDE - CHEVRON_ROOM + 8.0, h: row_height - 8.0 };
+                    // (The one the pointer is on is the one lit, Enter taking it, as in a menu. Found for what was
+                    // written a moment ago, dimmed, not to be chosen.)
+                    let fresh = self.found_fresh();
+                    if fresh && hovered.as_ref() == Some(&target) && self.weather_search.pointed != Some(at) {
+                        (self.weather_search.lit, self.weather_search.pointed) = (at, Some(at));
+                    }
+                    if fresh && self.weather_search.lit == at {
+                        fill(frame, palette.hover, row.x, row.y, row.w, row.h, 6.0);
+                    }
+                    let within = (!within.is_empty()).then_some(within);
+                    let colors = if fresh { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
+                    field_label_in(frame, colors, &name, within.as_deref(), label, hint, left + ITEM_INSET, y + row_height / 2.0, row.x + row.w - 8.0 - left - ITEM_INSET);
+                    if usable && fresh {
+                        self.targets.push((row, target));
+                    }
+                }
+                // Whose the places found are.
+                Row::WeatherCredit(id) => {
+                    let y = y + self.motion.get(&format!("row:{id}")).map_or(0.0, |t| t.value(now));
+                    let words = pick(lang, "地点数据来自 OpenStreetMap 与 GeoNames", "Places from OpenStreetMap and GeoNames");
+                    text_centred(frame, words, hint, palette.text3, left + ITEM_INSET, y + row_height / 2.0, width - ITEM_INSET - ROW_SIDE, Align::Start);
                 }
                 // One of an AI provider's keys: what it is and where it is taken from, its box (pressed, it is written
                 // there, unseen), and the removal of one given.
