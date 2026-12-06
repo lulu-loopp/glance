@@ -6935,7 +6935,7 @@ impl Ui {
             ("apps", "names") => (p("始终显示名称", "Always show names"), Some(p("图标下方显示名称，不再显示角标", "Show names under icons instead of tags"))),
             ("todo", "remind") => (p("到时提醒", "Remind when due"), Some(p("通过 Windows 通知提醒设了日期的待办，Glance 运行时有效", "Windows notifications remind you of dated to-dos while Glance runs"))),
             ("time", "lunar") => (p("农历", "Lunar date"), Some(p("日期后显示农历日、节气与传统节日", "Shows the lunar day, solar term and festival after the date"))),
-            ("time", "weather") => (p("天气", "Weather"), Some(p("天气来自 Open-Meteo，城市搜索使用 Photon，开启后会发送本机的大致位置", "Weather from Open-Meteo, city search by Photon. When on, this PC's approximate location is sent"))),
+            ("time", "weather") => (p("天气", "Weather"), Some(p("天气来自 Open-Meteo，城市与地名来自 OpenStreetMap，开启后会发送本机的大致位置", "Weather from Open-Meteo, cities and place names from OpenStreetMap. When on, this PC's approximate location is sent"))),
             ("time", "fahrenheit") => (p("华氏度", "Fahrenheit"), Some(p("温度以 °F 显示", "Temperatures in °F"))),
             ("calendar", "lunar") => (p("农历", "Lunar calendar"), Some(p("在日期下方显示农历日、节气与传统节日", "Shows the lunar day, solar term and festival under each date"))),
             ("calendar", "holidays") => (p("节假日安排", "Holidays in China"), Some(p("标出法定节假日与调休上班日", "Marks public holidays and make-up workdays in China"))),
@@ -9849,6 +9849,11 @@ impl Ui {
             return true;
         }
         let (path, body) = match &part {
+            // (The phone's PCs are this PC's devices: a PC added, or its settings, there.)
+            Part::Add | Part::Settings => {
+                self.turn_to(Page::Devices);
+                return true;
+            }
             Part::Night => ("/v1/night", json!({ "on": flag("night") != Some(true) })),
             Part::Screen => ("/v1/screen", json!({ "on": flag("screen") == Some(false) })),
             Part::Lights => ("/v1/lights", json!({ "on": flag("lights") == Some(false) })),

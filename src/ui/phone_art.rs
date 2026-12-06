@@ -462,6 +462,9 @@ pub enum Part {
     /// What is playing: "previous", "toggle" or "next".
     Media(&'static str),
     Sleep,
+    /// The row atop it: one more PC to add, and the settings (both this PC's devices, as the phone's are the PCs').
+    Add,
+    Settings,
 }
 
 impl Part {
@@ -593,8 +596,9 @@ fn colour(hex: &str) -> Color {
 }
 
 /// The row atop the app's page (see the app's `Computers`): a chip for each PC paired with, the one looked at (this
-/// one, called `name`) lit, one more to add one, and the settings' gear; from `side` on.
-fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, side: f32) {
+/// one, called `name`) lit, one more to add one, and the settings' gear; from `side` on, the screen at `at`, `k` window
+/// pixels to its measure. Where the chip to add and the gear are in the window.
+fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, side: f32, at: Rect, k: f32) -> [(Rect, Part); 2] {
     let (middle, tall) = (8.0 + 22.0, 36.0);
     let (lit, plain) = (Font::new(Family::Segoe, 13.5, 600.0), Font::new(Family::Segoe, 13.5, 400.0));
     let wide = frame.gfx.measure(name, lit) + 28.0;
@@ -602,10 +606,13 @@ fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, side: f32) 
     picture.words(name, lit, Color::hex(0x000000, 1.0), side + 14.0, middle + 4.5, false);
     let add = lang.pick("添加", "Add");
     let x = side + wide + 8.0;
-    picture.plate(Rect { x, y: middle - tall / 2.0, w: 10.0 + 18.0 + 4.0 + frame.gfx.measure(add, plain) + 14.0, h: tall }, tall / 2.0, CARD);
+    let add_w = 10.0 + 18.0 + 4.0 + frame.gfx.measure(add, plain) + 14.0;
+    picture.plate(Rect { x, y: middle - tall / 2.0, w: add_w, h: tall }, tall / 2.0, CARD);
     frame.icon(super::icons::Icon::Add, super::canvas::Point { x: x + 10.0 + 9.0, y: middle }, 18.0, DIM);
     picture.words(add, plain, DIM, x + 10.0 + 18.0 + 4.0, middle + 4.5, false);
     frame.icon(super::icons::Icon::Settings, super::canvas::Point { x: SCREEN.0 - 6.0 - 22.0, y: middle }, 22.0, DIM);
+    let window = |r: Rect| Rect { x: at.x + r.x * k, y: at.y + r.y * k, w: r.w * k, h: r.h * k };
+    [(window(Rect { x, y: middle - tall / 2.0, w: add_w, h: tall }), Part::Add), (window(Rect { x: SCREEN.0 - 6.0 - 44.0, y: middle - 22.0, w: 44.0, h: 44.0 }), Part::Settings)]
 }
 
 /// Draws the app's page in `at` (a phone's screen: `SCREEN`, to whatever
@@ -642,7 +649,7 @@ pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, reads: &Value, sta
 
     let (side, wide) = (16.0, SCREEN.0 - 32.0);
     // The PCs the phone is paired with, as the app has them in a row (this one, and one more to add), and its settings.
-    pcs_row(frame, &picture, lang, name, side);
+    let row = pcs_row(frame, &picture, lang, name, side, at, k);
     // Whose it is, and whether it answers.
     picture.words(name, Font::new(Family::Segoe, 21.0, 600.0), INK, side, PCS_ROW + 50.0, false);
     let answering = match (state.is_some(), off) {
@@ -658,7 +665,7 @@ pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, reads: &Value, sta
     unsafe { frame.dc.PushAxisAlignedClip(&rect(0.0, HEAD, SCREEN.0, at.h / k - HEAD), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
     picture.screen = Matrix3x2::translation(0.0, -scroll) * screen;
     frame.place(picture.screen);
-    let mut parts: Vec<(Rect, Part)> = Vec::new();
+    let mut parts: Vec<(Rect, Part)> = row.into();
     // Where a part of the page is in the window, as much of it as shows under the head.
     let shown = |r: Rect| {
         let (top, bottom) = ((r.y - scroll).max(HEAD), (r.y + r.h - scroll).min(at.h / k));

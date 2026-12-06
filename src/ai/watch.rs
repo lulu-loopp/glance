@@ -265,11 +265,18 @@ fn keep(roots: impl Fn() -> Vec<(Tool, PathBuf)>, wanted: impl Fn() -> bool, tol
                 return;
             }
         }
-        crate::settle::wait(crate::settle::Work::AiUsage);
+        let ledger = ledger.get_or_insert_with(|| Ledger::load(&dir));
+        // What was kept of it shown at once (read as Glance last ran), as the records wait for the machine to settle
+        // (read since, they may be many: see `settle`), and what the providers' accounts answer meanwhile with it.
+        // Never read before, nothing is shown till they are.
+        match ready_in(ledger, || crate::settle::ready(crate::settle::Work::AiUsage), &wanted, &told, &heard) {
+            Gated::Ready => {}
+            Gated::Unwanted => continue,
+            Gated::Ended => return,
+        }
         // (Nothing of it shown yet: what the user is waiting for, read as their programs read, and in the background
         // again once it is told. The first time, it is a month of records.)
         let waited = NOW.lock().unwrap().is_none().then(|| crate::settle::Waited::begin("AI usage"));
-        let ledger = ledger.get_or_insert_with(|| Ledger::load(&dir));
         let roots = roots();
         for (tool, root) in &roots {
             if !watched.contains(root) && root.is_dir() {
@@ -330,13 +337,7 @@ fn keep(roots: impl Fn() -> Vec<(Tool, PathBuf)>, wanted: impl Fn() -> bool, tol
             let now = crate::station::now_ms();
             let mut changed = limits && limits_told(ledger, &told_in);
             for account in accounts {
-                changed |= match account {
-                    Heard::Read(tool, key, told) => ledger.read_all(tool, key, told, now),
-                    Heard::Unkeyed(tool) => ledger.unkeyed(tool),
-                    Heard::Unsigned(tool) => ledger.unsigned(tool),
-                    Heard::Unasked(tool) => ledger.unasked(tool),
-                    _ => false,
-                };
+                changed |= taken(ledger, account, now);
             }
             for (tool, mut paths) in written {
                 paths.sort();
@@ -362,6 +363,52 @@ fn keep(roots: impl Fn() -> Vec<(Tool, PathBuf)>, wanted: impl Fn() -> bool, tol
         if dirty {
             keep_in(ledger, &dir);
         }
+    }
+}
+
+/// How often it is looked at whether the records may be read, while they wait (see `ready_in`).
+const SETTLE_LOOK: Duration = Duration::from_secs(1);
+
+/// How waiting for the records to be read ended (see `ready_in`).
+enum Gated {
+    Ready,
+    /// Nothing shows what was spent any more.
+    Unwanted,
+    /// What tells it things is gone (Glance ending).
+    Ended,
+}
+
+/// Waits till the records may be read (`ready`: the machine settled, or the user asked for them), showing what `ledger` kept
+/// till then, and taking what `heard` tells of the providers' accounts meanwhile (what it tells of the records is read
+/// with all of them as they are), unless it is no longer `wanted` or `heard` ends first.
+fn ready_in(ledger: &mut Ledger, ready: impl Fn() -> bool, wanted: &impl Fn() -> bool, told: &impl Fn(), heard: &Receiver<Heard>) -> Gated {
+    if ledger.read_before() {
+        tell(ledger, crate::station::now_ms(), told);
+    }
+    while !ready() {
+        if !wanted() {
+            return Gated::Unwanted;
+        }
+        let changed = match heard.recv_timeout(SETTLE_LOOK) {
+            Ok(account @ (Heard::Read(..) | Heard::Unkeyed(_) | Heard::Unsigned(_) | Heard::Unasked(_))) => taken(ledger, account, crate::station::now_ms()),
+            Ok(_) | Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => return Gated::Ended,
+        };
+        if changed && ledger.read_before() {
+            tell(ledger, crate::station::now_ms(), told);
+        }
+    }
+    Gated::Ready
+}
+
+/// What the providers' thread told of an account taken into `ledger` at `now`. Whether it changed.
+fn taken(ledger: &mut Ledger, account: Heard, now: u64) -> bool {
+    match account {
+        Heard::Read(tool, key, told) => ledger.read_all(tool, key, told, now),
+        Heard::Unkeyed(tool) => ledger.unkeyed(tool),
+        Heard::Unsigned(tool) => ledger.unsigned(tool),
+        Heard::Unasked(tool) => ledger.unasked(tool),
+        _ => false,
     }
 }
 
@@ -485,6 +532,29 @@ mod tests {
     fn what_was_spent_asked_for_is_read_at_once() {
         let _ = usage();
         assert!(crate::settle::ready(crate::settle::Work::AiUsage));
+    }
+
+    /// While the records wait for the machine to settle, what the providers' accounts answer is taken (a PC kept busy
+    /// showed none of it till the AI component was looked at), and a ledger never read shows nothing till they are read;
+    /// no longer wanted, or nothing told any more, it stops waiting.
+    #[test]
+    fn accounts_are_taken_while_the_records_wait() {
+        let (ear, heard) = channel();
+        let mut ledger = Ledger::default();
+        let looks = std::cell::Cell::new(0);
+        let told = std::cell::Cell::new(0);
+        ear.send(Heard::Unkeyed(Tool::DeepSeek)).unwrap();
+        // (Ready at the third look: the account told before it taken meanwhile.)
+        let ready = || {
+            looks.set(looks.get() + 1);
+            looks.get() >= 3
+        };
+        assert!(matches!(ready_in(&mut ledger, ready, &|| true, &|| told.set(told.get() + 1), &heard), Gated::Ready));
+        assert!(ledger.unkeyed.contains(&Tool::DeepSeek));
+        assert_eq!(told.get(), 0, "never read: nothing shown");
+        assert!(matches!(ready_in(&mut ledger, || false, &|| false, &|| {}, &heard), Gated::Unwanted));
+        drop(ear);
+        assert!(matches!(ready_in(&mut ledger, || false, &|| true, &|| {}, &heard), Gated::Ended));
     }
 
     /// What was spent told anew changes the stamp what shows it is drawn again by (the dock reads it as it is drawn,

@@ -5,8 +5,9 @@
 //! Its temperatures are kept in tenths of a degree Celsius, each shown in the unit where it is shown (see `degrees`).
 //!
 //! Nothing is located nor read while no time module shows it. Open-Meteo is asked for the forecast (and Windows' own
-//! location and maps services where this PC is), the place sent rounded to two decimals (about a kilometre); Photon is
-//! asked for the cities whose names match what is written in the settings' search (see `search`).
+//! location service where this PC is, OpenStreetMap's Nominatim what that place is called), the place sent rounded to
+//! two decimals (about a kilometre); Photon is asked for the cities whose names match what is written in the settings'
+//! search (see `search`).
 
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -469,35 +470,49 @@ impl SearchWhy {
     }
 }
 
-/// Where Windows' location service says this PC is, and what that place is called, where it says (none where the
-/// service is off or finds nothing within a while).
+/// Where Windows' location service says this PC is (none where the service is off or finds nothing within a while).
 #[cfg(windows)]
-fn located() -> Option<(f64, f64, Option<String>)> {
+fn located() -> Option<(f64, f64)> {
     use windows::Devices::Geolocation::{Geolocator, PositionAccuracy};
     let locator = Geolocator::new().ok()?;
     let _ = locator.SetDesiredAccuracy(PositionAccuracy::Default);
     let position = completed(locator.GetGeopositionAsync().ok()?, Duration::from_secs(20))?;
     let point = position.Coordinate().ok()?.Point().ok()?.Position().ok()?;
-    Some((point.Latitude, point.Longitude, named_at(point)))
+    Some((point.Latitude, point.Longitude))
 }
 
 #[cfg(not(windows))]
-fn located() -> Option<(f64, f64, Option<String>)> {
+fn located() -> Option<(f64, f64)> {
     None
 }
 
-/// What the place at `point` is called (its town, else its district), as Windows' maps service says, where it does.
-#[cfg(windows)]
-fn named_at(point: windows::Devices::Geolocation::BasicGeoposition) -> Option<String> {
-    use windows::Devices::Geolocation::Geopoint;
-    use windows::Services::Maps::{MapLocationFinder, MapLocationFinderStatus};
-    let at = Geopoint::Create(point).ok()?;
-    let found = completed(MapLocationFinder::FindLocationsAtAsync(&at).ok()?, Duration::from_secs(8))?;
-    if found.Status().ok()? != MapLocationFinderStatus::Success {
-        return None;
-    }
-    let address = found.Locations().ok()?.GetAt(0).ok()?.Address().ok()?;
-    [address.Town().ok(), address.District().ok(), address.Region().ok()].into_iter().flatten().map(|name| name.to_string()).find(|name| !name.trim().is_empty())
+/// What the place at (`latitude`, `longitude`) is called, as an address names it (see `address_named`), in Chinese or
+/// not (`zh`), as OpenStreetMap's Nominatim says (Windows' own maps service names nothing for a program without a key
+/// of Microsoft's). Asked as Windows finds the PC anew (an hour apart at least, as Nominatim asks of its users).
+fn named_at(latitude: f64, longitude: f64, zh: bool) -> Option<String> {
+    let url = format!("https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14&lat={latitude:.2}&lon={longitude:.2}&accept-language={}", if zh { "zh" } else { "en" });
+    address_named(&get_json(&url)?["address"])
+}
+
+/// A place named as an address names it, from Nominatim's `address`: its city and the part of the city it is in
+/// ("长沙市岳麓区", "North York, Toronto"), the city alone where it is in none, none where it is in no city, town or
+/// county. (In China the districts of a prefecture's city are given as cities, the prefecture as their region.)
+fn address_named(address: &serde_json::Value) -> Option<String> {
+    let part = |keys: &[&str]| keys.iter().filter_map(|key| address[*key].as_str()).map(str::trim).find(|name| !name.is_empty()).map(str::to_string);
+    let china = address["country_code"].as_str() == Some("cn");
+    let city = if china { part(&["region", "city", "town", "county"]) } else { part(&["city", "town", "village", "municipality", "county"]) }?;
+    let within = part(&["city_district", "district", "borough", "suburb", "city"]).filter(|within| *within != city);
+    Some(match within {
+        // (Written as one in Chinese, the larger first, as Chinese addresses are; else the smaller first.)
+        Some(within) if is_han(&city) && is_han(&within) => format!("{city}{within}"),
+        Some(within) => format!("{within}, {city}"),
+        None => city,
+    })
+}
+
+/// Whether `name` is written in Chinese characters.
+fn is_han(name: &str) -> bool {
+    name.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
 }
 
 /// What `operation` gives, where it completes within `within`: else it is cancelled, and none.
@@ -524,6 +539,8 @@ fn completed<T: windows::core::RuntimeType + 'static>(operation: windows_future:
 struct Wanted {
     on: bool,
     place: Option<WeatherPlace>,
+    /// Whether the place found is named in Chinese (as the interface is).
+    zh: bool,
 }
 
 struct Followed {
@@ -532,7 +549,7 @@ struct Followed {
     changed: bool,
 }
 
-static FOLLOWED: Mutex<Followed> = Mutex::new(Followed { wanted: Wanted { on: false, place: None }, changed: false });
+static FOLLOWED: Mutex<Followed> = Mutex::new(Followed { wanted: Wanted { on: false, place: None, zh: false }, changed: false });
 static TOLD: Condvar = Condvar::new();
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
@@ -565,7 +582,8 @@ pub fn shown() -> Shown {
 fn wanted_of(settings: &Settings) -> Wanted {
     use crate::ui::prefs::{item_on_in, module_on_in};
     let on = ["workbench", "modules"].iter().any(|list| module_on_in(&settings.view, list, "time") && item_on_in(&settings.view, list, "time", "weather"));
-    Wanted { on, place: settings.weather_place.clone() }
+    let zh = crate::ui::text::Lang::resolve(crate::ui::prefs::Prefs::resolve(&settings.view, &[]).language) == crate::ui::text::Lang::Zh;
+    Wanted { on, place: settings.weather_place.clone(), zh }
 }
 
 /// Follows `settings`: the thread told where what it follows changed.
@@ -616,7 +634,10 @@ pub fn start(told: impl Fn() + Send + 'static) {
         };
         let mut last = kept();
         let mut next = last.as_ref().map_or(SystemTime::now(), |forecast| UNIX_EPOCH + Duration::from_secs(forecast.read_at.max(0) as u64) + EVERY);
-        let mut located_at: Option<(SystemTime, (f64, f64, Option<String>))> = None;
+        let mut located_at: Option<(SystemTime, (f64, f64))> = None;
+        // What the place last found is called, and where and in which language it was asked (none where it could not
+        // be named: asked again as the PC is found anew).
+        let mut named: Option<((f64, f64, bool), Option<String>)> = None;
         let mut read_for: Option<Wanted> = None;
         loop {
             let wanted = {
@@ -632,9 +653,9 @@ pub fn start(told: impl Fn() + Send + 'static) {
             if !wanted.on {
                 continue;
             }
-            // (Changed place: what is kept is not for it.)
+            // (Changed place: what is kept is not for it. Its name in another language, it is.)
             let same = |forecast: &Forecast| (forecast.automatic == wanted.place.is_none()) && wanted.place.as_ref().is_none_or(|place| place.name == forecast.place);
-            if read_for.as_ref().is_some_and(|read| *read != wanted) || last.as_ref().is_some_and(|forecast| !same(forecast)) {
+            if read_for.as_ref().is_some_and(|read| read.place != wanted.place) || last.as_ref().is_some_and(|forecast| !same(forecast)) {
                 last = None;
             }
             read_for = Some(wanted.clone());
@@ -646,8 +667,18 @@ pub fn start(told: impl Fn() + Send + 'static) {
                 None => {
                     if located_at.as_ref().is_none_or(|(at, _)| now.duration_since(*at).unwrap_or_default() > LOCATED_FOR) {
                         located_at = located().map(|found| (now, found));
+                        // (Found anew: a place that could not be named is asked again.)
+                        if named.as_ref().is_some_and(|(_, name)| name.is_none()) {
+                            named = None;
+                        }
                     }
-                    located_at.as_ref().map(|(_, (latitude, longitude, name))| (*latitude, *longitude, name.clone().unwrap_or_default(), true))
+                    located_at.map(|(_, (latitude, longitude))| {
+                        let asked = (latitude, longitude, wanted.zh);
+                        if named.as_ref().is_none_or(|(was, _)| *was != asked) {
+                            named = Some((asked, named_at(latitude, longitude, wanted.zh)));
+                        }
+                        (latitude, longitude, named.as_ref().and_then(|(_, name)| name.clone()).unwrap_or_default(), true)
+                    })
                 }
             };
             let Some((latitude, longitude, name, automatic)) = place else {
@@ -675,6 +706,21 @@ pub fn start(told: impl Fn() + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A place found named as its address names it: its city and the part of it, in Chinese as one, else the smaller
+    /// first; a Chinese prefecture's city by its region (its districts are given as cities); a city in no part of one alone.
+    #[test]
+    fn a_place_found_is_named_as_its_address() {
+        use serde_json::json;
+        let changsha = json!({ "suburb": "银盆岭街道", "city": "岳麓区", "municipality": "湘江新区", "district": "岳麓区", "region": "长沙市", "state": "湖南省", "country": "中国", "country_code": "cn" });
+        assert_eq!(address_named(&changsha).as_deref(), Some("长沙市岳麓区"));
+        let toronto = json!({ "neighbourhood": "Avondale", "suburb": "North York", "ward": "Willowdale", "city_district": "North York", "city": "Toronto", "state": "Ontario", "country": "Canada", "country_code": "ca" });
+        assert_eq!(address_named(&toronto).as_deref(), Some("North York, Toronto"));
+        let shanghai = json!({ "quarter": "江阴社区", "suburb": "南京东路街道", "city": "上海市", "state": "上海市", "country": "中国", "country_code": "cn" });
+        assert_eq!(address_named(&shanghai).as_deref(), Some("上海市南京东路街道"));
+        assert_eq!(address_named(&json!({ "town": "Banff", "state": "Alberta", "country_code": "ca" })).as_deref(), Some("Banff"));
+        assert_eq!(address_named(&json!({ "state": "Nunavut", "country_code": "ca" })), None);
+    }
 
     /// An answer as Open-Meteo gives one (cut to two days, the hours from 13:00 of the first).
     fn answer() -> serde_json::Value {

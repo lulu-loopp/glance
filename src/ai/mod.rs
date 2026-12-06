@@ -404,6 +404,11 @@ impl Ledger {
         std::fs::read(dir.join(FILE)).ok().and_then(|bytes| Ledger::from_bytes(&bytes)).unwrap_or_default()
     }
 
+    /// Whether anything was ever read into it: records, or a provider's account.
+    pub fn read_before(&self) -> bool {
+        !self.files.is_empty() || !self.paid.is_empty() || !self.limits.is_empty()
+    }
+
     /// Kept in `dir`, whole or not at all.
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;

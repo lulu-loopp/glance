@@ -246,8 +246,14 @@ fn weekday_name(day: &Day, today: bool, zh: bool) -> &'static str {
 /// The place, the temperature now and the line under it, in the middle of `x`..`x + w` from `y` down.
 fn paint_top(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), forecast: &Forecast, lane: &WeatherLane) {
     let (theme, zh, fahrenheit) = (scene.theme, lane.zh, lane.fahrenheit);
-    let place = if forecast.place.is_empty() { if zh { "我的位置" } else { "My Location" } } else { forecast.place.as_str() };
-    let place = fitted(frame, place, theme.title, w - 20.0);
+    // (Found by Windows: called so, and where that is, where it was named.)
+    let mine = if zh { "我的位置" } else { "My Location" };
+    let place = match (forecast.automatic, forecast.place.is_empty()) {
+        (true, true) => mine.to_string(),
+        (true, false) => format!("{mine} · {}", forecast.place),
+        (false, _) => forecast.place.clone(),
+    };
+    let place = fitted(frame, &place, theme.title, w - 20.0);
     // (Found by Windows: a pin before it, as iPhone's arrow.)
     let pin = if forecast.automatic { 16.0 } else { 0.0 };
     let wide = frame.measure(&place, theme.title) + pin;
