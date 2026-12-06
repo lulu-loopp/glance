@@ -76,10 +76,22 @@ const SHAKEN: [(f32, f32); 6] = [(0.0, 0.0), (0.2, -6.0), (0.4, 5.0), (0.6, -3.0
 /// The most files an asking lists, each on its row (the rest counted under them).
 const LISTED: usize = 3;
 
-/// How long it takes to slide out and back, and to carry the picture onto the station.
-const SLIDE_OUT: Duration = Duration::from_millis(340);
-const SLIDE_IN: Duration = Duration::from_millis(260);
-const FLIGHT: Duration = Duration::from_millis(520);
+/// How long it takes to slide out (as a page opens: `ENTER`) and back (as it leaves: `LEAVE`), and to carry the
+/// picture onto the station (as a large thing moves, the panel coming out meanwhile). With Windows' animation effects
+/// off, each fades where it is (see `lasting`).
+const SLIDE_OUT: Duration = super::motion::LARGE;
+const SLIDE_IN: Duration = super::motion::leaving(SLIDE_OUT);
+const FLIGHT: Duration = super::motion::LARGE;
+
+/// How long `lasts` takes (sliding out, back, or the picture carried off), faded where it is with Windows' animation
+/// effects off (as a thing comes, or as it leaves: `going`).
+fn lasting(lasts: Duration, going: bool) -> Duration {
+    match (super::motion::reduced(), going) {
+        (false, _) => lasts,
+        (true, false) => super::motion::REDUCED,
+        (true, true) => super::motion::leaving(super::motion::REDUCED),
+    }
+}
 /// How long what came is told before it goes back (held while the pointer is on it), and how long after it came it may
 /// still be told (it came while a panel was up, or a game was in front: no longer news after that).
 const STAYS: Duration = Duration::from_secs(4);
@@ -315,9 +327,9 @@ impl Peek {
         // Sliding out or back in.
         let mut due = None;
         if let Some((from, out, since)) = self.sliding {
-            let lasts = if out { SLIDE_OUT } else { SLIDE_IN };
+            let lasts = lasting(if out { SLIDE_OUT } else { SLIDE_IN }, !out);
             let t = (now.saturating_duration_since(since).as_secs_f32() / lasts.as_secs_f32()).min(1.0);
-            let eased = if out { super::motion::MOVE.at(t) } else { t * t };
+            let eased = if out { super::motion::ENTER.at(t) } else { super::motion::LEAVE.at(t) };
             self.out = from + (if out { 1.0 } else { 0.0 } - from) * eased;
             self.stale = true;
             if t >= 1.0 {
@@ -816,8 +828,11 @@ impl Peek {
         let scale = place.contact.scale;
         let size = ((place.window.right - place.window.left) as u32, (place.window.bottom - place.window.top) as u32);
         let corner = ((place.plate.left - place.window.left) as f32 / scale, (place.plate.top - place.window.top) as f32 / scale);
-        // (Slid back by as much as it is not out, toward its edge, past which it is cut off.)
-        let back = (1.0 - self.out) * match place.edge {
+        // (Slid back by as much as it is not out, toward its edge, past which it is cut off; with Windows' animation
+        // effects off, as clear as it is out, where it is.)
+        let still = super::motion::reduced();
+        let seen = if still { self.out.clamp(0.0, 1.0) } else { 1.0 };
+        let back = if still { 0.0 } else { 1.0 - self.out } * match place.edge {
             Edge::Left => -((place.plate.right - place.window.left) as f32 / scale + ROOM),
             Edge::Right => (place.window.right - place.plate.left) as f32 / scale + ROOM,
             Edge::Top => -((place.plate.bottom - place.window.top) as f32 / scale + ROOM),
@@ -844,11 +859,19 @@ impl Peek {
         });
         let middle = (plate.0 / 2.0, plate.1 / 2.0);
         let placed = Matrix3x2::translation(-middle.0, -middle.1) * Matrix3x2::scale(held, held) * Matrix3x2::translation(corner.0 + dx + middle.0, corner.1 + dy + middle.1);
-        let pane = Pane::placed(placed, (0.0, 0.0, plate.0, plate.1), super::menu::sheet_radius(look, true, plate.1), scale, 1.0);
+        let pane = Pane::placed(placed, (0.0, 0.0, plate.0, plate.1), super::menu::sheet_radius(look, true, plate.1), scale, seen);
         let done = draw_on(&mut surface.0, &drawn.gfx, size, scale, Some(pane), |frame, frosted| {
+            let faded = seen < 1.0;
+            if faded {
+                let everything = D2D_RECT_F { left: -f32::MAX, top: -f32::MAX, right: f32::MAX, bottom: f32::MAX };
+                unsafe { frame.dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: everything, opacity: seen, ..Default::default() }, None) };
+            }
             frame.place(placed);
             whole = paint(frame, &theme, lang, &says, (over, trust, away, copied), frosted, field.as_ref(), &mut spots, &mut places);
             frame.origin(0.0, 0.0);
+            if faded {
+                unsafe { frame.dc.PopLayer() };
+            }
             // What its picture draws, kept to be carried as it is dragged off.
             if let (Says::Came { id, got, .. }, false) = (&says, away) {
                 let recorder = super::morph::Recorder::new(frame, 1.0, (0.0, 0.0));
@@ -881,11 +904,13 @@ impl Peek {
     /// it, it fades where it is.
     fn fly(&mut self, now: Instant, seen: &Seen) -> Option<Duration> {
         let flight = self.flight.as_mut()?;
-        let t = (now.saturating_duration_since(flight.began).as_secs_f32() / FLIGHT.as_secs_f32()).min(1.0);
+        let still = super::motion::reduced();
+        let lasts = lasting(FLIGHT, true);
+        let t = (now.saturating_duration_since(flight.began).as_secs_f32() / lasts.as_secs_f32()).min(1.0);
         if let Some(to) = (seen.face)(flight.id) {
             // (Found: its face kept from showing till the picture is nearly there, then coming in under it.)
             if flight.to.is_none() {
-                let lands = flight.began + FLIGHT;
+                let lands = flight.began + lasts;
                 let comes = Duration::from_secs_f32(crate::station::run::ARRIVED_FOR.as_secs_f32() * 0.3);
                 crate::station::run::ask(crate::station::run::Ask::Landing(vec![flight.id], lands.checked_sub(comes).unwrap_or(now).max(now)));
             }
@@ -898,15 +923,15 @@ impl Peek {
             return None;
         }
         let eased = super::motion::MOVE.at(t);
-        let rect = match to {
+        let rect = match to.filter(|_| !still) {
             Some(to) => {
                 let mix = |a: i32, b: i32| a + ((b - a) as f32 * eased).round() as i32;
                 RECT { left: mix(from.left, to.left), top: mix(from.top, to.top), right: mix(from.right, to.right), bottom: mix(from.bottom, to.bottom) }
             }
             None => from,
         };
-        // (Nowhere to land: fading where it was.)
-        let opacity = if to.is_some() { 1.0 } else { 1.0 - t };
+        // (Nowhere to land, or not moving with Windows' animation effects off: fading where it was, as a thing leaves.)
+        let opacity = if to.is_some() && !still { 1.0 } else { 1.0 - super::motion::LEAVE.at(t) };
         let drawn = self.drawn.as_mut()?;
         let scale = self.place.map_or(1.0, |place| place.contact.scale);
         let size = ((rect.right - rect.left).max(1) as u32, (rect.bottom - rect.top).max(1) as u32);
@@ -1163,6 +1188,10 @@ fn tall(says: &Says) -> f32 {
 
 /// How far a box shaken `since` ago is aside (DIPs): as `SHAKEN` goes, between its steps evenly.
 fn shaken_by(since: Duration) -> f32 {
+    // (Not with Windows' animation effects off: the ring and what it says tell it was turned down.)
+    if super::motion::reduced() {
+        return 0.0;
+    }
     let t = (since.as_secs_f32() / SHAKE.as_secs_f32()).clamp(0.0, 1.0);
     let after = SHAKEN.iter().position(|(at, _)| *at >= t).unwrap_or(SHAKEN.len() - 1).max(1);
     let ((t0, x0), (t1, x1)) = (SHAKEN[after - 1], SHAKEN[after]);

@@ -106,9 +106,10 @@ fn glide_of(heard: Option<&crate::playing::Now>) -> Glide {
     let Some(Sung::Lines { lines, now: Some(now), since }) = heard.and_then(|heard| heard.sung.as_ref()) else {
         return Glide { done: 1.0, ..Default::default() };
     };
-    let t = (since.elapsed().as_secs_f32() / crate::playing::GLIDE.as_secs_f32()).min(1.0);
+    // (At once with Windows' animation effects off.)
+    let t = if crate::ui::motion::reduced() { 1.0 } else { (since.elapsed().as_secs_f32() / crate::playing::GLIDE.as_secs_f32()).min(1.0) };
     let text = |at: Option<usize>| at.and_then(|at| lines.get(at)).map_or(String::new(), |line| line.text.clone());
-    Glide { done: 1.0 - (1.0 - t).powi(3), was: text(now.checked_sub(1)) }
+    Glide { done: crate::ui::motion::MOVE.at(t), was: text(now.checked_sub(1)) }
 }
 
 /// What is said of what plays (`heard`): its title (else its player's name, else that nothing plays), and under it

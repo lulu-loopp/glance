@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use super::canvas::{Align, Canvas, Color, Family, Fill, Font, Point};
 use super::gfx::{rect, Frame, Layer};
+use super::motion::Transition;
 use super::icons::Icon;
 use super::prefs::MusicGround;
 use super::view::{Hit, HitBox};
@@ -252,8 +253,8 @@ const KEY_GAP: f32 = 2.0;
 const KEY_LEAD: f32 = (CONTROL - KEY_ICON) / 2.0 + KEY_ICON * 4.0 / 24.0;
 /// The sound's drawing reaches nearer its box's right side (to 23 of the 24).
 const SOUND_TRAIL: f32 = (CONTROL - KEY_ICON) / 2.0 + KEY_ICON * 1.0 / 24.0;
-/// How long a track takes to grow thicker under the pointer, or thinner after it (seconds).
-const LIGHT_UP: f32 = 0.12;
+/// How a track grows thicker under the pointer, or thinner after it, and the sound's slider lights: as a hover does.
+const LIGHT_UP: (Duration, super::motion::Easing) = (super::motion::QUICK, super::motion::MOVE);
 /// How long the pointer is off the sound's key and slider before they close (a frame that saw it elsewhere for a
 /// moment does not start them closing).
 const SOUND_LINGER: Duration = Duration::from_millis(150);
@@ -261,21 +262,27 @@ const SOUND_LINGER: Duration = Duration::from_millis(150);
 const STAGE_FOOT: f32 = 22.0;
 /// How far in from its top and right the buttons set in its corner are (DIPs).
 const CORNER: f32 = 12.0;
-/// How wide the sound's slider opens beside its key (DIPs), and how long it takes to open (seconds).
+/// How wide the sound's slider opens beside its key (DIPs), and how it opens and closes: as a small thing comes and
+/// goes, the key moved aside (at once with Windows' animation effects off).
 const SOUND_WIDE: f32 = 72.0;
-const SOUND_OPEN: f32 = 0.18;
+const SOUND_OPEN: (Duration, super::motion::Easing) = (super::motion::STANDARD, super::motion::ENTER);
+const SOUND_CLOSE: (Duration, super::motion::Easing) = (super::motion::leaving(super::motion::STANDARD), super::motion::LEAVE);
 /// The spectrum's row of its own, under kept controls, and the room between rows (DIPs).
 const SPECTRUM_ROW: f32 = 24.0;
 const ROW_GAP: f32 = 12.0;
 /// How fast a band of the spectrum falls, at most (of its whole height, a second): from full, in about 0.6 s.
 const SPECTRUM_FALL: f32 = 1.7;
-/// How long the controls take to come in over the spectrum (or go), seconds.
-const CONTROLS_FADE: f32 = 0.18;
+/// How the controls come in over the spectrum, and go: as a small thing comes and goes.
+const CONTROLS_IN: (Duration, super::motion::Easing) = (super::motion::STANDARD, super::motion::ENTER);
+const CONTROLS_OUT: (Duration, super::motion::Easing) = (super::motion::leaving(super::motion::STANDARD), super::motion::LEAVE);
 /// How long it takes to turn from one layout into the next (as long as a widget of readings takes).
-const TURN: Duration = Duration::from_millis(260);
-/// How long the record takes to turn once, and its arm to swing onto it or off (seconds).
+const TURN: Duration = super::motion::LARGE;
+/// How stiff the spring is that carries the rail of lines to the line aimed at (see `motion::Spring`).
+const RAIL: f32 = 173.0;
+/// How long the record takes to turn once (seconds), and how its arm swings onto it or off (as a tonearm does, slower
+/// than anything else moves; at once with Windows' animation effects off, the record standing then).
 const RECORD_TURN: f32 = 24.0;
-const ARM_SWING: f32 = 0.6;
+const ARM_SWING: (Duration, super::motion::Easing) = (Duration::from_millis(600), super::motion::MOVE);
 /// How fast the record turns (degrees a second).
 const RECORD_RATE: f32 = 360.0 / RECORD_TURN;
 /// The record's arm, from its pivot (degrees, clockwise from the right): its stylus on the record, and off it.
@@ -306,24 +313,26 @@ pub struct Music {
     /// The cover behind it, blurred, and the one it is fading from (with when that began).
     backdrop: Option<(u64, ID2D1Bitmap1)>,
     fading: Option<(ID2D1Bitmap1, Instant)>,
-    /// The colours the lyrics are drawn in, easing toward the cover's.
+    /// The colours the lyrics are drawn in, easing toward the cover's (from as they were, since when, toward which).
     tint: [f32; 3],
     accent: [f32; 3],
+    tinting: Option<(Instant, [f32; 3], [f32; 3])>,
+    accenting: Option<(Instant, [f32; 3], [f32; 3])>,
     /// The cover blurred behind it, as its pixels (BGRA, `cover::SIDE` square; see `ground_colour`).
     ground_pixels: Option<Arc<Vec<u8>>>,
     /// Its ground (its shadow, the cover blurred and washed, the cover, what plays), kept and drawn again only as it
     /// changes: what moves at every frame is drawn over it.
     ground: Layer,
     /// How far the controls have come in over the spectrum (0 to 1: in while the pointer is over it).
-    controls_in: f32,
+    controls_in: Transition,
     /// Whether the sound's slider is open beside its key (the pointer came onto the key, and has stayed on it or the
-    /// slider since), and how far it has opened (0 to 1, eased).
+    /// slider since), and how far it has opened (0 to 1).
     sound_open: bool,
-    sound_in: f32,
+    sound_in: Transition,
     /// How lit the track and the sound's slider are (0 to 1, eased: thicker, their knobs larger, without a jump as
     /// they move under a pointer that stands still).
-    track_lit: f32,
-    sound_lit: f32,
+    track_lit: Transition,
+    sound_lit: Transition,
     /// Whether one of those was drawn short of where it is going, this frame (more frames wanted). Not where they
     /// stand: one not drawn (the controls gone, another layout) is not eased on, and stands short of it for good.
     easing: bool,
@@ -346,7 +355,7 @@ pub struct Music {
     /// How far the record has turned (degrees), and how far its arm has swung onto it (0 off it, 1 on it: on as
     /// something plays).
     turned_by: f32,
-    arm: f32,
+    arm: Transition,
     /// Since when it has turned on from `turned_by`, while something plays (see `record_turn`).
     spinning: Option<Instant>,
     /// Laid out anew (another layout, or what it shows switched): since when, and where its parts were (they move
@@ -473,13 +482,15 @@ impl Default for Music {
             fading: None,
             tint: TINT,
             accent: ACCENT,
+            tinting: None,
+            accenting: None,
             ground_pixels: None,
             ground: Layer::default(),
-            controls_in: 0.0,
+            controls_in: Transition::settled(0.0),
             sound_open: false,
-            sound_in: 0.0,
-            track_lit: 0.0,
-            sound_lit: 0.0,
+            sound_in: Transition::settled(0.0),
+            track_lit: Transition::settled(0.0),
+            sound_lit: Transition::settled(0.0),
             easing: false,
             sound_left: None,
             sound_seen: None,
@@ -490,7 +501,7 @@ impl Default for Music {
             #[cfg(test)]
             drawn_lines: Vec::new(),
             turned_by: 0.0,
-            arm: 0.0,
+            arm: Transition::settled(0.0),
             spinning: None,
             turning: None,
             shown: None,
@@ -727,15 +738,13 @@ impl Music {
         let heard = crate::playing::music();
         let now = Instant::now();
         if let Some(cover) = heard.as_ref().filter(|heard| !heard.title.is_empty()).and_then(crate::cover::of) {
-            self.tint = toward(self.tint, readable(cover.base, 0.72), 0.2);
-            self.accent = toward(self.accent, readable(cover.accent, 0.62), 0.2);
+            self.colours_toward(readable(cover.base, 0.72), readable(cover.accent, 0.62), now);
             self.backdrop(frame, &cover, now);
         } else if heard.as_ref().filter(|heard| !heard.title.is_empty()).is_some_and(crate::cover::has_none) {
-            self.tint = toward(self.tint, TINT, 0.2);
-            self.accent = toward(self.accent, ACCENT, 0.2);
+            self.colours_toward(TINT, ACCENT, now);
             self.no_backdrop(now);
         }
-        let shown = self.fading.as_ref().map_or(1.0, |(_, since)| (now.saturating_duration_since(*since).as_secs_f32() / 1.2).min(1.0));
+        let shown = backdrop_shown(self.fading.as_ref(), now);
         let before = self.fading.as_ref().map(|(before, _)| before.clone());
         let backdrop = Backdrop { size, radius: RADIUS, backdrop: self.backdrop.as_ref().map(|(_, bitmap)| bitmap.clone()), before, shown, accent: self.accent, tint: self.tint, own: true };
         let _ = backdrop.paint(frame, |_| {});
@@ -811,14 +820,11 @@ impl Music {
         self.last_frame = now;
         self.step = step;
         self.easing = false;
-        // The colours, toward the cover's (a little each frame); with none, toward its own.
-        let ease = (step * 3.0).min(1.0);
+        // The colours, toward the cover's as it comes in behind; with none, toward its own.
         if let Some(cover) = &moment.cover {
-            self.tint = toward(self.tint, readable(cover.base, 0.72), ease);
-            self.accent = toward(self.accent, readable(cover.accent, 0.62), ease);
+            self.easing |= self.colours_toward(readable(cover.base, 0.72), readable(cover.accent, 0.62), now);
         } else if moment.no_cover {
-            self.tint = toward(self.tint, TINT, ease);
-            self.accent = toward(self.accent, ACCENT, ease);
+            self.easing |= self.colours_toward(TINT, ACCENT, now);
         }
         // Turned to a line a while ago and left there: back to the one sung now.
         if self.turned != 0 && now.saturating_duration_since(self.turned_at) >= TURNED_HOLD {
@@ -837,7 +843,8 @@ impl Music {
             let at = moment.now.map_or(-1, |now| now as i32);
             self.turned = self.turned.clamp(-at.max(0), lines.len() as i32 - 1 - at);
         }
-        // The rail, sprung toward the line aimed at (as Apple Music's lyrics move: quick, then settling).
+        // The rail, sprung toward the line aimed at (as Apple Music's lyrics move: quick, then settling), on Glance's one
+        // spring (see `motion::Spring`); at once with Windows' animation effects off.
         // (The line turned to, as every part that shows it finds it: see `turned_to`.)
         let count = moment.lines.as_ref().map_or(0, |lines| lines.len());
         let target = turned_to(moment.now, self.turned, count).map_or(moment.now.map_or(-1.0, |now| now as f32), |index| index as f32);
@@ -846,15 +853,13 @@ impl Music {
             self.rail = target;
             self.rail_speed = 0.0;
         }
-        let (stiffness, damping, mass) = (142.0, 28.0, 0.82);
-        let mut left = step;
-        while left > 0.0 {
-            let dt = left.min(1.0 / 240.0);
-            let force = -stiffness * (self.rail - target) - damping * self.rail_speed;
-            self.rail_speed += force / mass * dt;
-            self.rail += self.rail_speed * dt;
-            left -= dt;
+        if super::motion::reduced() {
+            (self.rail, self.rail_speed) = (target, 0.0);
         }
+        let mut rail = super::motion::Spring::of(self.rail, RAIL);
+        (rail.speed, rail.target) = (self.rail_speed, target);
+        rail.step(step);
+        (self.rail, self.rail_speed) = (rail.value, rail.speed);
         let settling = (self.rail - target).abs() > 0.002 || self.rail_speed.abs() > 0.002;
         // Near enough and slow enough, it is there (a spring only nears its rest, by less and less, never reaching it).
         if !settling {
@@ -863,11 +868,7 @@ impl Music {
         }
         // The controls, in toward the pointer over it and out after it (kept showing, always in).
         let controls_to = if pointer.is_some() || shows.controls { 1.0 } else { 0.0 };
-        // (A frame long after the last, as the first after a rest is, moves them no further than a short one would:
-        // they come and go smoothly, not half way at once.)
-        let fade_step = step.min(1.0 / 30.0);
-        self.controls_in = if controls_to > self.controls_in { (self.controls_in + fade_step / CONTROLS_FADE).min(controls_to) } else { (self.controls_in - fade_step / CONTROLS_FADE).max(controls_to) };
-        let coming = self.controls_in != controls_to;
+        let coming = self.controls_in.toward(controls_to, now, CONTROLS_IN, CONTROLS_OUT);
         // The spectrum, falling where the sound has fallen (drawn from what it shows, not what is heard).
         for (shown, heard) in self.bands.iter_mut().zip(moment.sound.bands) {
             *shown = if heard >= *shown { heard } else { (*shown - step * SPECTRUM_FALL).max(heard) };
@@ -877,7 +878,8 @@ impl Music {
         // (Sounding: the spectrum moves with it at every frame, where it is drawn. Silent, it stands.)
         let sounding = moment.playing && self.bands.iter().any(|&band| band > 0.0);
         // The record turning while something plays, from where it stood (by the time, however often it is drawn).
-        match (moment.playing, self.spinning) {
+        // (Standing, with Windows' animation effects off: nothing loops then.)
+        match (moment.playing && !super::motion::reduced(), self.spinning) {
             (true, None) => self.spinning = Some(now),
             (false, Some(_)) => {
                 self.turned_by = self.record_turn(now);
@@ -886,9 +888,8 @@ impl Music {
             _ => {}
         }
         let arm_to = if moment.playing { 1.0 } else { 0.0 };
-        // (Each way no further than where it is going: on the record, it rests there.)
-        self.arm = if arm_to > self.arm { (self.arm + step / ARM_SWING).min(arm_to) } else { (self.arm - step / ARM_SWING).max(arm_to) };
-        let swinging = self.arm != arm_to;
+        let swing = if super::motion::reduced() { (Duration::ZERO, super::motion::MOVE) } else { ARM_SWING };
+        let swinging = self.arm.toward(arm_to, now, swing, swing);
         let layout = Layout::for_room(size, shows, self.layout);
         if self.layout != Some(layout) {
             crate::journal::note(format!("music widget: {}", layout.key()));
@@ -993,8 +994,8 @@ struct Kept {
     anchor: Option<Anchor>,
     anchoring: bool,
     easing: bool,
-    sound: (bool, f32, f32, Option<Instant>, Option<(u8, bool)>),
-    track_lit: f32,
+    sound: (bool, Transition, Transition, Option<Instant>, Option<(u8, bool)>),
+    track_lit: Transition,
     #[cfg(test)]
     drawn_lines: Vec<(usize, f32, f32)>,
 }
@@ -1360,7 +1361,7 @@ impl Drawing<'_> {
         } else if self.moment.no_cover {
             self.music.no_backdrop(self.now);
         }
-        let shown = self.music.fading.as_ref().map_or(1.0, |(_, since)| (self.now.saturating_duration_since(*since).as_secs_f32() / 1.2).min(1.0));
+        let shown = backdrop_shown(self.music.fading.as_ref(), self.now);
         let before = self.music.fading.as_ref().map(|(before, _)| before.clone());
         if shown >= 1.0 {
             self.music.fading = None;
@@ -1432,7 +1433,7 @@ impl Drawing<'_> {
             self.spectrum_at((accent, tint), (x, row - ROW_GAP, wide, SPECTRUM_ROW), 0.85);
             return top;
         }
-        let shown_in = self.music.controls_shown();
+        let shown_in = self.music.controls_shown(self.now);
         if shown_in < 1.0 && self.shows.spectrum {
             self.spectrum_at((accent, tint), (x, edge - 2.0, wide, CONTROL - 4.0), 1.0 - shown_in);
         }
@@ -1471,7 +1472,7 @@ impl Drawing<'_> {
         let (level, muted) = sound.unwrap_or((0, false));
         let inside = |(px, py): (f32, f32), x: f32, y: f32, w: f32, h: f32| px >= x && px < x + w && py >= y && py < y + h;
         let room = SOUND_WIDE + 8.0;
-        let x = home - room * self.music.sound_in;
+        let x = home - room * self.music.sound_in.value(self.now);
         let over = self.pointer.is_some_and(|p| inside(p, x, row - 6.0, home + CONTROL - x, CONTROL + 12.0));
         let on_home = self.pointer.is_some_and(|p| inside(p, home, row, CONTROL, CONTROL));
         let wants = on_home || crate::playing::volume_held() || (self.music.sound_open && over);
@@ -1479,11 +1480,9 @@ impl Drawing<'_> {
         let lingering = self.music.sound_open && self.music.sound_left.is_some_and(|left| self.now.saturating_duration_since(left) < SOUND_LINGER);
         self.music.sound_open = sound.is_some() && fade > 0.0 && (wants || lingering);
         let to = if self.music.sound_open { 1.0 } else { 0.0 };
-        let fade_step = self.music.step.min(1.0 / 30.0) / SOUND_OPEN;
-        // (Each way no further than where it is going: once open, it stays open, not a step short of it every other
-        // frame, the key and the track's end shaking by a pixel.)
-        self.music.sound_in = if to > self.music.sound_in { (self.music.sound_in + fade_step).min(to) } else { (self.music.sound_in - fade_step).max(to) };
-        let opened = self.music.sound_in * self.music.sound_in * (3.0 - 2.0 * self.music.sound_in);
+        let (open, close) = if super::motion::reduced() { ((Duration::ZERO, super::motion::MOVE), (Duration::ZERO, super::motion::MOVE)) } else { (SOUND_OPEN, SOUND_CLOSE) };
+        let opening = self.music.sound_in.toward(to, self.now, open, close);
+        let opened = self.music.sound_in.value(self.now);
         let x = whole(home - room * opened);
         // The track, ending before the key wherever the key is.
         self.progress(from, x - 4.0, row, fade, 1.0);
@@ -1498,7 +1497,7 @@ impl Drawing<'_> {
             frame.icon(icon, Point { x: centre.x + 0.6, y: centre.y + 1.0 }, KEY_ICON, Color::hex(0x000000, 0.45 * ink.a));
         }
         frame.icon(icon, centre, KEY_ICON, ink);
-        if self.music.controls_in >= 0.5 {
+        if self.music.controls_in.value(self.now) >= 0.5 {
             self.hits.push((x, row, CONTROL, CONTROL, Hit::Media(Key::Mute, crate::playing::Follow::Any)));
         }
         // The slider where it lies once open (from past the key's open place to the row's end), shown right of the
@@ -1506,14 +1505,14 @@ impl Drawing<'_> {
         let slider = whole(home - room + CONTROL + 4.0);
         let over_slider = self.pointer.is_some_and(|p| inside(p, slider - 4.0, row, SOUND_WIDE + 8.0, CONTROL));
         let lit_to = if opened >= 1.0 && (over_slider || crate::playing::volume_held()) { 1.0 } else { 0.0 };
-        self.music.sound_lit = eased_toward(self.music.sound_lit, lit_to, self.music.step);
+        let lighting = self.music.sound_lit.toward(lit_to, self.now, LIGHT_UP, LIGHT_UP);
         // (Lingering, it closes once the time is up: a frame wanted then.)
-        self.music.easing |= lingering || self.music.sound_in != to || self.music.sound_lit != lit_to;
+        self.music.easing |= lingering || opening || lighting;
         if opened <= 0.0 {
             return;
         }
         let fraction = if muted { 0.0 } else { level as f32 / 100.0 };
-        let lit = self.music.sound_lit;
+        let lit = self.music.sound_lit.value(self.now);
         let thick = 3.0 + 2.0 * lit;
         let alpha = fade * opened;
         frame.clip(x + CONTROL, row, home + CONTROL - (x + CONTROL), CONTROL);
@@ -1521,7 +1520,7 @@ impl Drawing<'_> {
         frame.fill_rounded(colour(self.accent, 0.95 * alpha), slider, centre.y - thick / 2.0, SOUND_WIDE * fraction, thick, thick / 2.0);
         frame.fill_circle(Color::hex(self.ink, alpha), Point { x: slider + SOUND_WIDE * fraction, y: centre.y }, 4.5 + 1.5 * lit);
         frame.unclip();
-        if self.music.controls_in >= 0.5 && opened >= 1.0 {
+        if self.music.controls_in.value(self.now) >= 0.5 && opened >= 1.0 {
             // (Its box as wide as its track, as every slider's: where it is pressed along the box is where along the
             // track it is set to, and a wider box set it off by as much.)
             self.hits.push((slider, row, SOUND_WIDE, CONTROL, Hit::Volume));
@@ -1559,7 +1558,7 @@ impl Drawing<'_> {
             frame.icon(icon, Point { x: centre.x + 0.6, y: centre.y + 1.0 }, side, Color::hex(0x000000, 0.45 * colour.a));
         }
         frame.icon(icon, centre, side, colour);
-        if self.music.controls_in >= 0.5 {
+        if self.music.controls_in.value(self.now) >= 0.5 {
             self.hits.push((x, row, CONTROL, CONTROL, Hit::Media(key, crate::playing::Follow::Music)));
         }
     }
@@ -1587,9 +1586,8 @@ impl Drawing<'_> {
         // (Eased, not at once: the track moving under a pointer that stands still, as the sound's slider opens,
         // made it jump between thin and thick.)
         let lit_to = if seekable && (lit || dragged) { 1.0 } else { 0.0 };
-        self.music.track_lit = eased_toward(self.music.track_lit, lit_to, self.music.step);
-        self.music.easing |= self.music.track_lit != lit_to;
-        let shine = self.music.track_lit;
+        self.music.easing |= self.music.track_lit.toward(lit_to, self.now, LIGHT_UP, LIGHT_UP);
+        let shine = self.music.track_lit.value(self.now);
         let thick = 3.0 + 2.0 * shine;
         frame.fill_rounded(Color::hex(self.ink, 0.2 * fade), from, middle - thick / 2.0, track, thick, thick / 2.0);
         frame.fill_rounded(colour(self.accent, 0.95 * fade), from, middle - thick / 2.0, track * fraction, thick, thick / 2.0);
@@ -1600,7 +1598,7 @@ impl Drawing<'_> {
             let at = ((to - time_wide) * self.scale).round() / self.scale;
             words(frame, &left_over, self.fonts.time, Color::hex(self.ink, 0.6 * fade * time_shown), at, middle - self.fonts.time.size * 0.7, time_wide, Align::End, self.edged);
         }
-        if seekable && self.music.controls_in >= 0.5 {
+        if seekable && self.music.controls_in.value(self.now) >= 0.5 {
             self.hits.push((from, row, track, CONTROL, Hit::Seek(crate::playing::Follow::Music)));
         }
         // Drawn again as its fill has come a quarter of a pixel further, and as the time left it says changes.
@@ -1715,7 +1713,7 @@ impl Drawing<'_> {
         let (accent, tint) = (self.accent, self.tint);
         let row = (h - CONTROL) / 2.0;
         let centred = self.edged && !self.shows.cover;
-        let shown_in = self.music.controls_shown();
+        let shown_in = self.music.controls_shown(self.now);
         let ends = strip_ends(w, at.left, pad, self.shows, centred);
         if let Some((x, wide)) = ends.spectrum {
             let alpha = if self.shows.controls { 0.85 } else { 1.0 - shown_in };
@@ -1810,7 +1808,7 @@ impl Drawing<'_> {
         let (w, h) = self.size;
         let pad = pad_of(Layout::Column, self.shows);
         let at = self.placed(Layout::Column);
-        let fade = if self.shows.controls { 1.0 } else { self.music.controls_shown() };
+        let fade = if self.shows.controls { 1.0 } else { self.music.controls_shown(self.now) };
         // (The key under the words, where they keep a little room; else none.)
         let keyed = h - pad - at.below >= CONTROL + 8.0 + 2.0 * STRIP_LEAST;
         let foot = if keyed { h - pad - CONTROL } else { h - pad };
@@ -2170,7 +2168,7 @@ impl Drawing<'_> {
             }
             row - ROW_GAP - if self.shows.spectrum { STAGE_SPECTRUM + 10.0 } else { 0.0 }
         } else {
-            let shown_in = self.music.controls_shown();
+            let shown_in = self.music.controls_shown(self.now);
             if shown_in < 1.0 && self.shows.spectrum {
                 self.spectrum_at((self.accent, self.tint), (pad, foot - 2.0, w - 2.0 * pad, STAGE_SPECTRUM), 0.85 * (1.0 - shown_in));
             }
@@ -2228,7 +2226,7 @@ impl Drawing<'_> {
         // Whole, round, and at rest in the record (no layout turning into another): the cover and its hole handed to the
         // compositor to turn, not drawn here (nothing it draws comes over them: the arm stays out past the label).
         if self.hand && at.record >= 1.0 && at.round >= 1.0 && self.turn.is_none() {
-            let rate = if self.moment.playing { RECORD_RATE } else { 0.0 };
+            let rate = if self.music.spinning.is_some() { RECORD_RATE } else { 0.0 };
             self.spun = Some(Spun { centre: (cx, cy), side, hole, angle: turned, rate, face });
             faded(&|| self.record_over(cx, cy, r, false));
             return;
@@ -2237,7 +2235,7 @@ impl Drawing<'_> {
         let corner = cover_corner(side) + (label - cover_corner(side)) * at.round;
         // (Turned in radians; drawn turning at each frame while it plays, as far as it is round.)
         let angle = (turned * at.round).to_radians();
-        if self.moment.playing && at.round > 0.0 {
+        if self.music.spinning.is_some() && at.round > 0.0 {
             self.ticking.set(true);
         }
         frame.turned(cx, cy, angle, (1.0, 1.0), |frame| match &face {
@@ -2295,7 +2293,7 @@ impl Drawing<'_> {
         let frame = self.frame;
         let pivot = Point { x: cx + r * 0.98, y: cy - r * 0.98 };
         let reach = r * 1.35;
-        let swung = self.music.arm * self.music.arm * (3.0 - 2.0 * self.music.arm);
+        let swung = self.music.arm.value(self.now);
         let angle = (ARM_OFF + (ARM_ON - ARM_OFF) * swung).to_radians();
         let head = Point { x: pivot.x + reach * angle.cos(), y: pivot.y + reach * angle.sin() };
         // Bent outward (away from the record) at its middle: a quadratic curve through a point off the straight line.
@@ -2551,11 +2549,12 @@ impl Drawing<'_> {
 
     /// How far the line sung now has risen in as it came (0 to 1, eased).
     fn came(&self) -> f32 {
-        let came = self.moment.since.map_or(1.0, |since| (self.now.saturating_duration_since(since).as_secs_f32() / 0.28).min(1.0));
+        // (Moving into its place as the line before moves out of it: as a large thing moves.)
+        let came = self.moment.since.map_or(1.0, |since| (self.now.saturating_duration_since(since).as_secs_f32() / super::motion::LARGE.as_secs_f32()).min(1.0));
         if came < 1.0 {
             self.ticking.set(true);
         }
-        1.0 - (1.0 - came).powi(3)
+        super::motion::MOVE.at(came)
     }
 
     /// How far the line is sung now (see `sung_to`), noting when what is drawn of it changes next: at each frame while a
@@ -2677,9 +2676,30 @@ impl Music {
         std::array::from_fn(|i| mean[i] * (1.0 - BACKDROP_DARKENED) + self.accent[i] * 0.06)
     }
 
+    /// Its colours heading for `tint` and `accent` (from as they are, should they be heading elsewhere), as the cover
+    /// behind comes in (see `BACKDROP_FADE`), and where they are at `now`. Whether they are on their way still.
+    fn colours_toward(&mut self, tint: [f32; 3], accent: [f32; 3], now: Instant) -> bool {
+        let mut going = false;
+        for (value, way, to) in [(&mut self.tint, &mut self.tinting, tint), (&mut self.accent, &mut self.accenting, accent)] {
+            if way.map_or(*value != to, |(_, _, goal)| goal != to) {
+                *way = Some((now, *value, to));
+            }
+            if let Some((since, from, goal)) = *way {
+                let t = now.saturating_duration_since(since).as_secs_f32() / BACKDROP_FADE.as_secs_f32();
+                *value = toward(from, goal, super::motion::MOVE.at(t));
+                if t >= 1.0 {
+                    *way = None;
+                } else {
+                    going = true;
+                }
+            }
+        }
+        going
+    }
+
     /// How far the controls have come in over the spectrum (0 to 1), eased.
-    fn controls_shown(&self) -> f32 {
-        self.controls_in * self.controls_in * (3.0 - 2.0 * self.controls_in)
+    fn controls_shown(&self, now: Instant) -> f32 {
+        self.controls_in.value(now)
     }
 
     /// The cover behind it, blurred: made once for each cover (the one before fading out over a moment).
@@ -3097,6 +3117,15 @@ fn colour([r, g, b]: [f32; 3], alpha: f32) -> Color {
     Color { r, g, b, a: alpha }
 }
 
+/// How long the cover blurred behind takes to come in over the one before (slower than anything moved: it is the
+/// ground, changing as a track does), and the colours with it.
+const BACKDROP_FADE: Duration = Duration::from_millis(1200);
+
+/// How far the cover behind is in over the one before (`fading`, since when), at `now`: 1 with none.
+fn backdrop_shown(fading: Option<&(ID2D1Bitmap1, Instant)>, now: Instant) -> f32 {
+    fading.map_or(1.0, |(_, since)| super::motion::MOVE.at(now.saturating_duration_since(*since).as_secs_f32() / BACKDROP_FADE.as_secs_f32()))
+}
+
 /// `a` eased toward `b` by `t`.
 fn toward(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
@@ -3149,13 +3178,6 @@ fn fitted(frame: &Frame, text: &str, font: Font, room: f32) -> String {
 
 /// Words, edged where there is no ground (`clear`) to be read on whatever is behind.
 #[allow(clippy::too_many_arguments)]
-/// `now` moved toward `to` (0 or 1) by as much of the way as `LIGHT_UP` takes in a frame `step` long (no more than a
-/// thirtieth of a second's worth: smooth after a rest too).
-fn eased_toward(now: f32, to: f32, step: f32) -> f32 {
-    let by = step.min(1.0 / 30.0) / LIGHT_UP;
-    if to > now { (now + by).min(to) } else { (now - by).max(to) }
-}
-
 fn words(frame: &Frame, text: &str, font: Font, colour: Color, x: f32, y: f32, width: f32, align: Align, clear: bool) {
     if clear {
         edge(frame, colour.a, |frame| frame.text(text, font, Color::hex(0xFFFFFF, 1.0), x, y, width, align));
@@ -4091,7 +4113,7 @@ mod pictures {
         std::fs::create_dir_all(&out).unwrap();
         let gfx = crate::ui::gfx::held().unwrap();
         for (name, (w, h), shows, over, turned, dragged, between) in cases {
-            let mut music = Music { controls_in: if over || shows.controls { 1.0 } else { 0.0 }, turned, turned_at: Instant::now(), arm: if name.ends_with("off") { 0.0 } else { 1.0 }, turned_by: 30.0, ..Music::default() };
+            let mut music = Music { controls_in: Transition::settled(if over || shows.controls { 1.0 } else { 0.0 }), turned, turned_at: Instant::now(), arm: Transition::settled(if name.ends_with("off") { 0.0 } else { 1.0 }), turned_by: 30.0, ..Music::default() };
             let mut moment = playing(between);
             moment.dragged_to = dragged.then_some(150.0);
             music.bands = moment.sound.bands;
@@ -4116,7 +4138,7 @@ mod pictures {
         // How long a frame takes as it is sized a little each frame (as a hand drags it), and at one size.
         {
             let shows = all;
-            let mut music = Music { turned_by: 30.0, arm: 1.0, ..Music::default() };
+            let mut music = Music { turned_by: 30.0, arm: Transition::settled(1.0), ..Music::default() };
             let start = Instant::now();
             for (label, sizing) in [("one size", false), ("sized each frame", true)] {
                 let mut times = Vec::new();
@@ -4139,7 +4161,7 @@ mod pictures {
         // middle, rounding, the record growing in round it (`turn-…-<ms>.png`).
         let shows = all;
         for (name, from, to) in [("card-stage", (480.0, 420.0), (900.0, 470.0)), ("stage-card", (900.0, 470.0), (480.0, 420.0))] {
-            let mut music = Music { controls_in: 0.0, turned_by: 30.0, arm: 1.0, ..Music::default() };
+            let mut music = Music { controls_in: Transition::settled(0.0), turned_by: 30.0, arm: Transition::settled(1.0), ..Music::default() };
             let moment = playing(false);
             music.bands = moment.sound.bands;
             music.rail = moment.now.map_or(-1.0, |now| now as f32);
@@ -4182,7 +4204,7 @@ mod pictures {
         // (The arm on the record and the colours come to the cover's, as after a while of playing: only what plays moves.)
         let drawn = |size: (f32, f32), moment: Moment, hand: bool, heard: bool| {
             let now = Instant::now();
-            let mut music = Music { last_frame: now, arm: if moment.playing { 1.0 } else { 0.0 }, ..Music::default() };
+            let mut music = Music { last_frame: now, arm: Transition::settled(if moment.playing { 1.0 } else { 0.0 }), ..Music::default() };
             let mut painted = None;
             gfx.draw_offscreen((1100, 500), 1.5, |frame| {
                 frame.origin(20.0, 20.0);

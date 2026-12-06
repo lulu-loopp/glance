@@ -30,7 +30,7 @@ use crate::ui::canvas::{fitted, Align, Canvas, Color, Fill, Font, Point};
 use crate::ui::gfx::{self, Frame};
 use crate::ui::icons::Icon;
 use crate::ui::menu::{self, Look};
-use crate::ui::motion::{Easing, Transition};
+use crate::ui::motion::{reduced, Easing, Transition, ENTER, LARGE, MOVE, QUICK, REDUCED, STANDARD};
 use crate::ui::text::Lang;
 use crate::ui::theme::{Skin, Theme};
 use crate::ui::todo::PickFor;
@@ -77,22 +77,33 @@ const LENGTHS: [u32; 4] = [30, 60, 90, 120];
 /// How often the month changes as the wheel turns over the days, at most.
 const WHEEL_MONTHS: Duration = Duration::from_millis(280);
 
-/// The curves its parts move along, and for how long (as the agreed design times them).
-const SPRING_DISC: (u64, Easing) = (440, Easing(0.3, 1.4, 0.5, 1.0));
-const SPRING_THUMB: (u64, Easing) = (400, Easing(0.3, 1.35, 0.5, 1.0));
-const SLIDE: (u64, Easing) = (420, Easing(0.2, 0.85, 0.25, 1.0));
-const GROW: (u64, Easing) = (300, Easing(0.2, 0.8, 0.2, 1.0));
-const GLIDE: (u64, Easing) = (460, Easing(0.2, 0.9, 0.25, 1.0));
-const ROLL: (u64, Easing) = (300, Easing(0.2, 0.9, 0.3, 1.0));
-const TICK: (u64, Easing) = (140, Easing(0.0, 0.0, 0.58, 1.0));
-const RANGE_IN: (u64, Easing) = (320, Easing(0.2, 1.1, 0.35, 1.0));
-const FADE: (u64, Easing) = (200, Easing(0.25, 0.1, 0.25, 1.0));
-const CHIP_IN: (u64, Easing) = (420, Easing(0.3, 1.5, 0.5, 1.0));
+/// The curves its parts move along, and for how long (milliseconds), on Glance's three times and curves (see
+/// `ui::motion`): the chosen day's disc and a choice's thumb moving to another (a mark chosen), a month sliding in, the
+/// grid growing to its weeks, the ruler gliding (a page's move), a figure rolling in as it changes, a minute ticking
+/// over, an event's days washed in, a mark coming or going, a time kept growing in, a lit time growing wider, the way
+/// back to the chosen month coming.
+const fn ms(lasts: Duration) -> u64 {
+    lasts.as_millis() as u64
+}
+const SPRING_DISC: (u64, Easing) = (ms(STANDARD), MOVE);
+const SPRING_THUMB: (u64, Easing) = (ms(STANDARD), MOVE);
+const SLIDE: (u64, Easing) = (ms(LARGE), MOVE);
+const GROW: (u64, Easing) = (ms(LARGE), MOVE);
+const GLIDE: (u64, Easing) = (ms(LARGE), MOVE);
+const ROLL: (u64, Easing) = (ms(STANDARD), MOVE);
+const TICK: (u64, Easing) = (ms(QUICK), MOVE);
+const RANGE_IN: (u64, Easing) = (ms(STANDARD), ENTER);
+const FADE: (u64, Easing) = (ms(STANDARD), MOVE);
+const CHIP_IN: (u64, Easing) = (ms(STANDARD), ENTER);
+const LIT_WIDER: (u64, Easing) = (ms(QUICK), MOVE);
+const BACK_IN: (u64, Easing) = (ms(STANDARD), MOVE);
+/// How long a to-do's needle stretches as an hour is reached (not with Windows' animation effects off).
 const NUDGE: Duration = Duration::from_millis(240);
-/// The rows coming in as it opens: each a little after the one above, rising as it shows.
+/// The rows coming in as it opens: each a little after the one above, rising as it shows (as a page opens; faded in
+/// where they are with Windows' animation effects off).
 const ROW_IN: Duration = Duration::from_millis(25);
-const ROW_FADE: (u64, Easing) = (220, Easing(0.25, 0.1, 0.25, 1.0));
-const ROW_RISE: (u64, Easing) = (340, Easing(0.2, 0.9, 0.3, 1.0));
+const ROW_FADE: (u64, Easing) = (ms(LARGE), ENTER);
+const ROW_RISE: (u64, Easing) = ROW_FADE;
 
 /// A box on it: across, down, wide, tall (DIPs from its plate's corner).
 type Area = (f32, f32, f32, f32);
@@ -644,7 +655,7 @@ impl Picker {
         self.raw = raw;
         let now = Instant::now();
         let mut shown = self.glide.borrow_mut();
-        if glide {
+        if glide && !reduced() {
             shown.retarget(raw, Duration::from_millis(GLIDE.0), GLIDE.1, now);
         } else {
             shown.jump(raw);
@@ -1319,7 +1330,7 @@ impl Picker {
     fn draw(&mut self) -> bool {
         let now = Instant::now();
         let weeks = self.weeks(self.month);
-        let grid = self.animate("grid", weeks as f32 * CELL, GROW, now, self.above);
+        let grid = self.animate("grid", weeks as f32 * CELL, GROW, now, self.above || reduced());
         let tall = self.ruler_y(grid) + RULER + FOOT;
         let size = ((self.rect.right - self.rect.left).max(1) as u32, (self.rect.bottom - self.rect.top).max(1) as u32);
         let Some(mut surface) = self.surface.take() else { return false };
@@ -1354,8 +1365,9 @@ impl Picker {
     /// Row `row` of it (from its top, the summary 0, the ruler 5) drawn by `paint` as it comes in as it opens.
     fn coming(&self, frame: &Frame, row: u32, now: Instant, paint: impl FnOnce(&Frame)) {
         let since = now.saturating_duration_since(self.opened).saturating_sub(ROW_IN * row).as_secs_f32() * 1000.0;
-        let seen = ROW_FADE.1.at(since / ROW_FADE.0 as f32);
-        let rise = 8.0 * (1.0 - ROW_RISE.1.at(since / ROW_RISE.0 as f32));
+        let still = reduced();
+        let seen = ROW_FADE.1.at(since / if still { ms(REDUCED) } else { ROW_FADE.0 } as f32);
+        let rise = if still { 0.0 } else { 8.0 * (1.0 - ROW_RISE.1.at(since / ROW_RISE.0 as f32)) };
         let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
         frame.within(Matrix3x2::translation(0.0, rise), paint);
     }
@@ -1383,18 +1395,20 @@ impl Picker {
             (rolled.1, rolled.2)
         };
         let since = from.map_or(f32::MAX, |from| now.saturating_duration_since(from).as_secs_f32() * 1000.0);
+        // (Faded in where it is, with Windows' animation effects off.)
+        let moves = if reduced() { 0.0 } else { 1.0 };
         let (seen, dx, dy) = match how {
             Roll::Up => {
                 let t = ROLL.1.at(since / ROLL.0 as f32);
-                (t, 0.0, 0.45 * tall * (1.0 - t))
+                (t, 0.0, moves * 0.45 * tall * (1.0 - t))
             }
             Roll::Tick => {
                 let t = TICK.1.at(since / TICK.0 as f32);
-                (0.4 + 0.6 * t, 0.0, 0.2 * tall * (1.0 - t))
+                (0.4 + 0.6 * t, 0.0, moves * 0.2 * tall * (1.0 - t))
             }
             Roll::Across(dir) => {
                 let t = ROLL.1.at(since / ROLL.0 as f32);
-                (t, dir as f32 * 0.3 * frame.measure(text, font) * (1.0 - t), 0.0)
+                (t, moves * dir as f32 * 0.3 * frame.measure(text, font) * (1.0 - t), 0.0)
             }
         };
         let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
@@ -1478,7 +1492,7 @@ impl Picker {
         let was_seen = self.moving.borrow().get(&o).map_or(0.0, |seen| seen.value(now));
         let seen = self.animate(&o, if chosen.is_some() { 1.0 } else { 0.0 }, FADE, now, false);
         let at = match chosen.map(|i| spans[i]) {
-            Some((tx, _, tw, _)) => Some((self.animate(&ox, tx, SPRING_THUMB, now, was_seen < 0.01), self.animate(&ow, tw, SPRING_THUMB, now, was_seen < 0.01))),
+            Some((tx, _, tw, _)) => Some((self.animate(&ox, tx, SPRING_THUMB, now, was_seen < 0.01 || reduced()), self.animate(&ow, tw, SPRING_THUMB, now, was_seen < 0.01 || reduced()))),
             None => {
                 let moving = self.moving.borrow();
                 moving.get(&ox).zip(moving.get(&ow)).map(|(x, w)| (x.value(now), w.value(now)))
@@ -1514,8 +1528,10 @@ impl Picker {
             if let Some((time, from)) = self.entered.filter(|(time, _)| *hit == Hit::Kept(*time)) {
                 let _ = time;
                 let t = CHIP_IN.1.at(now.saturating_duration_since(from).as_secs_f32() * 1000.0 / CHIP_IN.0 as f32);
-                shrink *= 0.4 + 0.6 * t;
-                fade = (now.saturating_duration_since(from).as_secs_f32() * 1000.0 / 200.0).min(1.0);
+                if !reduced() {
+                    shrink *= 0.4 + 0.6 * t;
+                }
+                fade = t;
             }
             let _fade = frame.seen_through(fade);
             frame.within(scaled_about(shrink, bx + bw / 2.0, by + bh / 2.0), |frame| {
@@ -1570,7 +1586,7 @@ impl Picker {
         // Back to the month of the day chosen (this month, with none), growing in as another is shown.
         let home = self.home();
         let away = self.month != home;
-        let seen = self.animate("back", if away { 1.0 } else { 0.0 }, (300, Easing(0.3, 1.4, 0.5, 1.0)), now, false);
+        let seen = self.animate("back", if away { 1.0 } else { 0.0 }, BACK_IN, now, false);
         if seen > 0.01 {
             let font = Font { size: 12.5, weight: 400.0, ..theme.body };
             let said = match (self.value.day, zh) {
@@ -1628,18 +1644,19 @@ impl Picker {
     /// The month's days (`grid` tall as it grows to its weeks), the one before sliding out as it slides in.
     fn paint_month(&self, frame: &Frame, highlight: Color, grid: f32, now: Instant, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) {
         frame.clip(PAD - 4.0, GRID_Y, INNER + 8.0, grid);
-        let sliding = self.page.filter(|(from, ..)| now.saturating_duration_since(*from) < Duration::from_millis(SLIDE.0));
+        // (With Windows' animation effects off, the months fade where they are.)
+        let (slide, moves) = if reduced() { (ms(REDUCED), 0.0) } else { (SLIDE.0, 1.0) };
+        let sliding = self.page.filter(|(from, ..)| now.saturating_duration_since(*from) < Duration::from_millis(slide));
         match sliding {
             Some((from, dir, before)) => {
                 let since = now.saturating_duration_since(from).as_secs_f32() * 1000.0;
-                let t = SLIDE.1.at(since / SLIDE.0 as f32);
-                let seen = (since / 320.0).min(1.0);
+                let t = SLIDE.1.at(since / slide as f32);
                 {
-                    let _seen = frame.seen_through(1.0 - seen);
-                    frame.within(Matrix3x2::translation(-(dir as f32) * 0.55 * INNER * t, 0.0), |frame| self.paint_page(frame, before, highlight, now, false, &mut Vec::new()));
+                    let _seen = frame.seen_through(1.0 - t);
+                    frame.within(Matrix3x2::translation(-(dir as f32) * 0.55 * INNER * t * moves, 0.0), |frame| self.paint_page(frame, before, highlight, now, false, &mut Vec::new()));
                 }
-                let _seen = frame.seen_through(seen);
-                frame.within(Matrix3x2::translation(dir as f32 * INNER * (1.0 - t), 0.0), |frame| self.paint_page(frame, self.month, highlight, now, true, hits));
+                let _seen = frame.seen_through(t);
+                frame.within(Matrix3x2::translation(dir as f32 * INNER * (1.0 - t) * moves, 0.0), |frame| self.paint_page(frame, self.month, highlight, now, true, hits));
             }
             None => self.paint_page(frame, self.month, highlight, now, true, hits),
         }
@@ -1691,7 +1708,9 @@ impl Picker {
                 let t = grown.map_or(1.0, |grown| RANGE_IN.1.at(now.saturating_duration_since(grown).as_secs_f32() * 1000.0 / RANGE_IN.0 as f32));
                 let (left, right) = (if from != first { 5.0 } else { 12.0 }, if to != v.eday { 5.0 } else { 12.0 });
                 let _seen = frame.seen_through(t.clamp(0.0, 1.0));
-                frame.within(Matrix3x2 { M11: 0.6 + 0.4 * t, M12: 0.0, M21: 0.0, M22: 1.0, M31: x * (1.0 - (0.6 + 0.4 * t)), M32: 0.0 }, |frame| {
+                // (Growing across as it is washed in, not with Windows' animation effects off.)
+                let across = if reduced() { 1.0 } else { 0.6 + 0.4 * t };
+                frame.within(Matrix3x2 { M11: across, M12: 0.0, M21: 0.0, M22: 1.0, M31: x * (1.0 - across), M32: 0.0 }, |frame| {
                     let points = rounded(x, y, w, h, [left, right, right, left]);
                     frame.fill_shape(&points, Fill::Solid(wash));
                     let inner = rounded(x + 0.5, y + 0.5, w - 1.0, h - 1.0, [left - 0.5, right - 0.5, right - 0.5, left - 0.5]);
@@ -1714,7 +1733,7 @@ impl Picker {
             if let Some(n) = chosen {
                 let (cx, cy) = cell_at(n as usize);
                 let (tx, ty) = (cx + (COLUMN - 42.0) / 2.0, cy + (CELL - 36.0) / 2.0);
-                let jump = self.jump_disc.replace(false) || seen < 0.05;
+                let jump = self.jump_disc.replace(false) || seen < 0.05 || reduced();
                 let x = self.animate("disc-x", tx, SPRING_DISC, now, jump);
                 let y = self.animate("disc-y", ty, SPRING_DISC, now, jump);
                 let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
@@ -1781,7 +1800,7 @@ impl Picker {
                     let said = written_time(*time);
                     // (Wider under the pointer, by the mark that takes it out.)
                     let lit = self.hover == Some(Hit::Kept(*time)) || self.hover == Some(Hit::Remove(*time));
-                    let grown = self.animate(&format!("kept-{time}"), if lit { 16.0 } else { 0.0 }, (180, Easing(0.25, 0.1, 0.25, 1.0)), now, false);
+                    let grown = self.animate(&format!("kept-{time}"), if lit { 16.0 } else { 0.0 }, LIT_WIDER, now, reduced());
                     widths.push(frame.measure(&said, font) + 22.0 + grown);
                     items.push((Hit::Kept(*time), said, String::new()));
                 }
@@ -1898,7 +1917,7 @@ impl Picker {
         // A to-do's needle, nudged as an hour is reached.
         if self.mode == Mode::Todo {
             let accent = self.accent();
-            let stretch = self.nudged.map_or(1.0, |from| {
+            let stretch = self.nudged.filter(|_| !reduced()).map_or(1.0, |from| {
                 let t = now.saturating_duration_since(from).as_secs_f32() / NUDGE.as_secs_f32();
                 if t >= 1.0 { 1.0 } else { 1.0 + 0.18 * (std::f32::consts::PI * t).sin() }
             });

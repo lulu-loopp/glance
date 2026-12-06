@@ -28,8 +28,11 @@ const TINT: [f32; 3] = [0.40, 0.95, 0.88];
 const TINT2: [f32; 3] = [0.84, 0.97, 0.92];
 /// How long the controls stay after the pointer rests.
 const AWAKE: Duration = Duration::from_millis(1200);
-/// How long they take to come or go.
-const CONTROLS_FADE: f32 = 0.35;
+/// How they come, rising a little, and go: as a small thing comes and goes (fading where they are with Windows'
+/// animation effects off).
+const CONTROLS_IN: (Duration, crate::ui::motion::Easing) = (crate::ui::motion::STANDARD, crate::ui::motion::ENTER);
+const CONTROLS_OUT: (Duration, crate::ui::motion::Easing) = (crate::ui::motion::leaving(crate::ui::motion::STANDARD), crate::ui::motion::LEAVE);
+const CONTROLS_RISE: f32 = 6.0;
 /// Two presses no further apart than this are a double click.
 const DOUBLE: Duration = Duration::from_millis(400);
 /// How long the line before takes to leave as the next comes (seconds).
@@ -79,7 +82,7 @@ pub struct FullMusic {
     /// The pointer: where it is, when it last moved; the controls, how far come.
     pointer: Option<(f32, f32)>,
     moved: Option<Instant>,
-    controls: f32,
+    controls: crate::ui::motion::Transition,
     /// Whether the volume's bar is open (the pointer over its icon, or over the bar since), and when the sound was
     /// last turned by the wheel or a key (the bar then open a moment, saying how loud).
     volume_open: bool,
@@ -119,7 +122,7 @@ impl FullMusic {
             shown: Shown::new(now),
             pointer: None,
             moved: Some(now),
-            controls: 1.0,
+            controls: crate::ui::motion::Transition::settled(1.0),
             pointer_hidden: None,
             volume_open: false,
             volume_turned: None,
@@ -157,11 +160,10 @@ impl FullMusic {
 
     /// Draws a frame; when the next is due (at once: it moves all the time).
     pub fn tick(&mut self, now: Instant) -> Duration {
-        let dt = self.shown.last.map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
         // The controls: in while the pointer moved lately (or something is dragged), out after.
         let awake = self.dragging.is_some() || self.moved.is_some_and(|moved| now.duration_since(moved) < AWAKE);
         let to = if awake { 1.0 } else { 0.0 };
-        self.controls += (to - self.controls).signum() * (dt / CONTROLS_FADE).min((to - self.controls).abs());
+        self.controls.toward(to, now, CONTROLS_IN, CONTROLS_OUT);
         // The pointer hidden with them, and back with them: told as that changes, not at every frame (where the
         // pointer was over another screen, it came and went there).
         if self.pointer_hidden != Some(!awake) {
@@ -217,7 +219,8 @@ impl FullMusic {
             }
         }
         let (smoke, shown) = (&self.smoke, &self.shown);
-        let (pointer, controls, dragging) = (self.pointer, self.controls, self.dragging);
+        let (pointer, controls, dragging) = (self.pointer, self.controls.value(now), self.dragging);
+        let rise = if crate::ui::motion::reduced() { 0.0 } else { (1.0 - controls) * CONTROLS_RISE };
         let mut volume_open = self.volume_open;
         let flash = self.volume_turned.is_some_and(|turned| now.duration_since(turned) < AWAKE);
         let mut hits = Vec::new();
@@ -231,7 +234,7 @@ impl FullMusic {
             }
             if controls > 0.0 {
                 // (Coming up a little as they come in.)
-                frame.origin(0.0, (1.0 - controls) * 6.0);
+                frame.origin(0.0, rise);
                 draw_controls(frame, (w, h), controls, pointer, dragging, &mut volume_open, flash, playing, position, length, &mut hits);
                 frame.origin(0.0, 0.0);
             }
@@ -462,8 +465,9 @@ struct Music {
     bass: f32,
 }
 
+/// `x` (0 to 1) of the way, eased as a thing moves (see `motion::MOVE`).
 fn ease(x: f32) -> f32 {
-    1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3)
+    crate::ui::motion::MOVE.at(x)
 }
 
 /// Each character of `line` with when it is sung and for how long: by its words' times where it has them (each
@@ -589,6 +593,10 @@ fn draw_line(frame: &Frame, (w, _h): (f32, f32), line: &Line, next: Option<f64>,
     if chars.iter().all(|(said, ..)| said.trim().is_empty()) {
         return;
     }
+    // With Windows' animation effects off, each character stands where it is set, faded in and lit as it is sung: not
+    // swaying, breathing nor rising with the time and the beat.
+    let still = crate::ui::motion::reduced();
+    let t = if still { 0.0 } else { t };
     // Each character's size and room, in as few rows as keep them large enough (see `rows_of`), the whole made smaller
     // where it would not fit; the last row on the baseline, those before it above it.
     let mut sizes: Vec<f32> = (0..chars.len()).map(|k| base * SIZES[(k + which * 3) % 8]).collect();
@@ -638,7 +646,7 @@ fn draw_line(frame: &Frame, (w, _h): (f32, f32), line: &Line, next: Option<f64>,
         // How lit it is: up as it is sung, down after.
         let lit = ease((age + 0.08) / 0.18) * (1.0 - ease((age - *each as f32 - 0.1) / 0.5)) * (1.0 - out);
         let breathe = 1.0 + 0.02 * (t * 1.7 + k as f32 * 1.3).sin() * (0.5 + music.swell);
-        let rise = (1.0 - came) * 26.0 - out * 60.0 - music.beat * 3.0;
+        let rise = if still { 0.0 } else { (1.0 - came) * 26.0 - out * 60.0 - music.beat * 3.0 };
         let (ascent, _) = frame.gfx.baseline(font);
         glyphs.push(Glyph {
             said: said.clone(),
@@ -647,7 +655,7 @@ fn draw_line(frame: &Frame, (w, _h): (f32, f32), line: &Line, next: Option<f64>,
             top: y - ascent + rise,
             pivot: y - size * 0.35 + rise,
             tilt: (TILTS[(k + which) % 8] + (t * 0.6 + k as f32).sin() * 0.025) * (0.4 + 0.6 * came),
-            swell: breathe * (1.0 + lit * (0.14 * music.bass + 0.04 * music.beat)),
+            swell: if still { 1.0 } else { breathe * (1.0 + lit * (0.14 * music.bass + 0.04 * music.beat)) },
             came,
             lit,
             alpha: (came * 1.4).min(1.0) * (1.0 - out),

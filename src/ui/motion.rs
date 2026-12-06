@@ -320,6 +320,7 @@ pub mod frames {
 }
 
 /// A value under transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transition {
     from: f32,
     to: f32,
@@ -357,6 +358,16 @@ impl Transition {
         self.start = now;
         self.duration = duration;
         self.easing = easing;
+    }
+
+    /// Heading for `to` from where it is at `now`, should it be heading elsewhere: over `rising` where `to` is above
+    /// where it is, else over `falling`. Whether it is on its way still.
+    pub fn toward(&mut self, to: f32, now: Instant, rising: (Duration, Easing), falling: (Duration, Easing)) -> bool {
+        if self.to != to {
+            let (duration, easing) = if to > self.value(now) { rising } else { falling };
+            self.retarget(to, duration, easing, now);
+        }
+        !self.done(now)
     }
 
     pub fn jump(&mut self, value: f32) {

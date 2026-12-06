@@ -44,7 +44,7 @@ use super::canvas::{Align, Canvas, Color, Family, Fill, Font, Picture, Point};
 use super::gfx::{self, Frame, Gfx, Surface};
 use super::icons::Icon;
 use super::menu::{Colours, Look};
-use super::motion::Easing;
+use super::motion::{ENTER, LEAVE, MOVE, POP};
 use super::text::Lang;
 use super::theme::{self, Skin, Theme};
 use super::morph::{Part, Recorder};
@@ -196,23 +196,18 @@ const FRAME: usize = 1;
 const WATCH: usize = 2;
 const WATCH_MS: u32 = 30;
 
-/// How it moves: out of its tile (and how long, and how clear it is as it begins, and when it is whole), from one
-/// thing to another (and the new thing's fading in), back into its tile (and how clear it is when, as it goes).
-const OPEN_FOR: Duration = Duration::from_millis(280);
-const OPEN_EASE: Easing = Easing(0.2, 0.9, 0.25, 1.06);
+/// How it moves: out of its tile (as a thing a press brings up: `POP`, and how clear it is as it begins, clearing on
+/// the same curve), from one thing to another (the new thing fading in as the sheet moves), back into its tile (as a
+/// thing leaves: `LEAVE`, fading on that curve). See `Motion::lasts`.
+const OPEN_FOR: Duration = super::motion::LARGE;
 const OPEN_CLEAR: f32 = 0.3;
-const OPEN_WHOLE_AT: f32 = 0.55;
-const MOVE_FOR: Duration = Duration::from_millis(180);
+const MOVE_FOR: Duration = super::motion::STANDARD;
 /// A file of a group grown out of its place to be looked at by itself, or shrunk back into it.
-const INTO_FOR: Duration = Duration::from_millis(300);
+const INTO_FOR: Duration = super::motion::LARGE;
 /// A folder gone into or left, and how far what it holds and what holds it slide as they come in and go out (DIPs).
-const SLIDE_FOR: Duration = Duration::from_millis(260);
+const SLIDE_FOR: Duration = super::motion::LARGE;
 const SLIDE_BY: f32 = 60.0;
-const MOVE_EASE: Easing = Easing(0.2, 0.8, 0.2, 1.0);
-const FADE_IN: Duration = Duration::from_millis(150);
-const CLOSE_FOR: Duration = Duration::from_millis(200);
-const CLOSE_EASE: Easing = Easing(0.4, 0.0, 0.7, 1.0);
-const CLOSE_STILL: (f32, f32) = (0.7, 0.85);
+const CLOSE_FOR: Duration = super::motion::leaving(OPEN_FOR);
 
 /// Its parts (DIPs): its buttons (the bar, and the room round its parts: see `bar`, `inset`); its least width for a picture; its sizes for
 /// words, and for what has no picture; how much of the screen it takes at most, and how far from the screen's edges and
@@ -254,11 +249,11 @@ const LOUDNESS_PARTS: usize = 400;
 const STRIP: f32 = 38.0;
 const STRIP_IN: f32 = 10.0;
 const CONTROLS_FOR: Duration = Duration::from_millis(2000);
-const CONTROLS_FADE: Duration = Duration::from_millis(250);
+const CONTROLS_FADE: Duration = super::motion::leaving(super::motion::STANDARD);
 const SLIDER: f32 = 64.0;
 /// How large the knob on a track or the volume's slider is.
 const KNOB: f32 = 10.0;
-const SLIDER_FOR: Duration = Duration::from_millis(180);
+const SLIDER_FOR: Duration = super::motion::STANDARD;
 const OTHER: (f32, f32) = (400.0, 290.0);
 /// What is said of what cannot be played here.
 const UNPLAYABLE: (&str, &str) = ("无法在此播放该文件，按 Enter 用默认程序打开", "Can't play this file here. Press Enter to open it in its default app");
@@ -1214,8 +1209,40 @@ enum Motion {
     /// A folder of the files shown gone into (`deeper`), or left: what it holds coming in from the side it goes
     /// towards as what was shown (see `Looker::slid`) goes out the other way, the sheet from where it was.
     Sliding { deeper: bool, was: Rect, start: Instant },
-    Closing { was: Rect, to: Rect, start: Instant },
+    /// Going back into its tile (`to`) from where it was (`was`), and as clear as it was then (`seen`).
+    Closing { was: Rect, to: Rect, start: Instant, seen: f32 },
     Resting,
+}
+
+impl Motion {
+    /// How long it takes. With Windows' animation effects off: opening and closing fade where it is (as a thing comes
+    /// and leaves then), a move to another thing fades it in where it goes, a folder's contents fade without sliding,
+    /// and a file of a group is shown by itself or back in it at once.
+    fn lasts(&self) -> Duration {
+        let reduced = super::motion::reduced();
+        match self {
+            Motion::Opening { .. } if reduced => super::motion::REDUCED,
+            Motion::Opening { .. } => OPEN_FOR,
+            Motion::Moving { .. } if reduced => super::motion::REDUCED,
+            Motion::Moving { .. } => MOVE_FOR,
+            Motion::Into { .. } | Motion::OutOf { .. } if reduced => Duration::ZERO,
+            Motion::Into { .. } | Motion::OutOf { .. } => INTO_FOR,
+            Motion::Sliding { .. } if reduced => super::motion::REDUCED,
+            Motion::Sliding { .. } => SLIDE_FOR,
+            Motion::Closing { .. } if reduced => super::motion::leaving(super::motion::REDUCED),
+            Motion::Closing { .. } => CLOSE_FOR,
+            Motion::Resting => Duration::ZERO,
+        }
+    }
+
+    /// How far it has gone at `now`, since `start` (0 to 1, not eased).
+    fn part(&self, start: Instant, now: Instant) -> f32 {
+        let lasts = self.lasts();
+        if lasts.is_zero() {
+            return 1.0;
+        }
+        (now.duration_since(start).as_secs_f32() / lasts.as_secs_f32()).clamp(0.0, 1.0)
+    }
 }
 
 /// How it is drawn at a moment: where (DIPs on its window), laid out how large, how clear, its body how clear.
@@ -1521,9 +1548,10 @@ impl Looker {
             return;
         }
         let now = Instant::now();
-        let was = self.shape(now).at;
+        let shape = self.shape(now);
+        let was = shape.at;
         let to = self.tile_of(self.at).unwrap_or_else(|| shrunk(was, 0.92));
-        self.motion = Motion::Closing { was, to, start: now };
+        self.motion = Motion::Closing { was, to, start: now, seen: shape.opacity };
         self.dragging = None;
         // (Still as it goes back: its frame then shrinks with it.)
         if let Some(player) = &self.player {
@@ -2262,30 +2290,34 @@ impl Looker {
     fn shape(&self, now: Instant) -> Shape {
         let target = self.target();
         let size = |r: Rect| (r.w, r.h);
-        let part = |start: Instant, of: Duration| (now.duration_since(start).as_secs_f32() / of.as_secs_f32()).clamp(0.0, 1.0);
+        // (With Windows' animation effects off, nothing moves: see `Motion::lasts`.)
+        let still = super::motion::reduced();
+        let motion = self.motion;
+        let part = |start: Instant| motion.part(start, now);
+        let moved = |was: Rect, p: f32| if still { target } else { between(was, target, p) };
         match self.motion {
             Motion::Opening { from, start } => {
-                let p = OPEN_EASE.at(part(start, OPEN_FOR));
-                let opacity = if p < OPEN_WHOLE_AT { OPEN_CLEAR + (1.0 - OPEN_CLEAR) * p / OPEN_WHOLE_AT } else { 1.0 };
-                Shape { at: between(from, target, p), size: size(target), opacity, body: 1.0 }
+                let p = if still { ENTER.at(part(start)) } else { POP.at(part(start)) };
+                let opacity = if still { p } else { OPEN_CLEAR + (1.0 - OPEN_CLEAR) * p.min(1.0) };
+                Shape { at: moved(from, p), size: size(target), opacity, body: 1.0 }
             }
             Motion::Moving { was, start, fade } => {
-                let at = between(was, target, MOVE_EASE.at(part(start, MOVE_FOR)));
-                Shape { at, size: size(at), opacity: 1.0, body: if fade { part(start, FADE_IN) } else { 1.0 } }
+                let p = MOVE.at(part(start));
+                let at = moved(was, p);
+                Shape { at, size: size(at), opacity: 1.0, body: if fade { p } else { 1.0 } }
             }
             Motion::Into { was, start, .. } | Motion::OutOf { was, start, .. } => {
-                let at = between(was, target, MOVE_EASE.at(part(start, INTO_FOR)));
+                let at = between(was, target, MOVE.at(part(start)));
                 Shape { at, size: size(at), opacity: 1.0, body: 1.0 }
             }
             Motion::Sliding { was, start, .. } => {
-                let at = between(was, target, MOVE_EASE.at(part(start, SLIDE_FOR)));
+                let at = moved(was, MOVE.at(part(start)));
                 Shape { at, size: size(at), opacity: 1.0, body: 1.0 }
             }
-            Motion::Closing { was, to, start } => {
-                let p = CLOSE_EASE.at(part(start, CLOSE_FOR));
-                let (still_at, still) = CLOSE_STILL;
-                let opacity = if p < still_at { 1.0 - (1.0 - still) * p / still_at } else { still * (1.0 - (p - still_at) / (1.0 - still_at)) };
-                Shape { at: between(was, to, p), size: size(was), opacity: opacity.max(0.0), body: 1.0 }
+            Motion::Closing { was, to, start, seen } => {
+                let p = LEAVE.at(part(start));
+                let at = if still { was } else { between(was, to, p) };
+                Shape { at, size: size(was), opacity: seen * (1.0 - p), body: 1.0 }
             }
             Motion::Resting => Shape { at: target, size: size(target), opacity: 1.0, body: 1.0 },
         }
@@ -2294,11 +2326,9 @@ impl Looker {
     /// Whether it has done moving by `now`: rests (gone, where it was closing).
     fn settle(&mut self, now: Instant) {
         let done = match self.motion {
-            Motion::Opening { start, .. } => now.duration_since(start) >= OPEN_FOR,
-            Motion::Moving { start, fade, .. } => now.duration_since(start) >= MOVE_FOR.max(if fade { FADE_IN } else { Duration::ZERO }),
-            Motion::Into { start, .. } | Motion::OutOf { start, .. } => now.duration_since(start) >= INTO_FOR,
-            Motion::Sliding { start, .. } => now.duration_since(start) >= SLIDE_FOR,
-            Motion::Closing { start, .. } => now.duration_since(start) >= CLOSE_FOR,
+            Motion::Opening { start, .. } | Motion::Moving { start, .. } | Motion::Into { start, .. } | Motion::OutOf { start, .. } | Motion::Sliding { start, .. } | Motion::Closing { start, .. } => {
+                now.duration_since(start) >= self.motion.lasts()
+            }
             Motion::Resting => true,
         };
         if !done {
@@ -2928,8 +2958,9 @@ impl Looker {
     /// in, as what was shown goes out the other way, fading out.
     fn paint_slide(&mut self, frame: &Frame, theme: &Theme, body: Rect) {
         let Motion::Sliding { deeper, start, .. } = self.motion else { return };
-        let p = MOVE_EASE.at((start.elapsed().as_secs_f32() / SLIDE_FOR.as_secs_f32()).clamp(0.0, 1.0));
-        let way = if deeper { 1.0 } else { -1.0 };
+        let p = MOVE.at(self.motion.part(start, Instant::now()));
+        // (Faded where they are with Windows' animation effects off.)
+        let way = if super::motion::reduced() { 0.0 } else if deeper { 1.0 } else { -1.0 };
         let moved = |by: f32| Rect { x: body.x + by, ..body };
         frame.clip(body.x - 4.0, body.y, body.w + 8.0, body.h);
         if let Some(slid) = self.slid.clone() {
@@ -2946,7 +2977,8 @@ impl Looker {
     /// One without a picture shows as it is read, faded in or out over them.
     fn paint_morph(&mut self, frame: &Frame, theme: &Theme, body: Rect) {
         let now = Instant::now();
-        let part = |start: Instant| MOVE_EASE.at((now.duration_since(start).as_secs_f32() / INTO_FOR.as_secs_f32()).clamp(0.0, 1.0));
+        let motion = self.motion;
+        let part = |start: Instant| MOVE.at(motion.part(start, now));
         let (member, into, p, from, cell) = match self.motion {
             Motion::Into { member, cell, start, .. } => (member, true, part(start), None, cell),
             Motion::OutOf { member, from, cell, start, .. } => (member, false, part(start), Some(from), cell),
@@ -3708,19 +3740,20 @@ impl Looker {
         }
         match now.checked_duration_since(self.stirred + CONTROLS_FOR) {
             None => 1.0,
-            Some(past) => (1.0 - past.as_secs_f32() / CONTROLS_FADE.as_secs_f32()).max(0.0),
+            Some(past) => 1.0 - LEAVE.at(past.as_secs_f32() / CONTROLS_FADE.as_secs_f32()),
         }
     }
 
     /// How open the volume's slider is at `now` (0 shut, 1 open), and whether it is still opening or shutting.
     fn slider_open_now(&self, now: Instant) -> f32 {
         let (open, from, start) = self.slider_open;
-        let p = MOVE_EASE.at((now.duration_since(start).as_secs_f32() / SLIDER_FOR.as_secs_f32()).clamp(0.0, 1.0));
+        // (At once with Windows' animation effects off: it moves the strip's parts aside.)
+        let p = if super::motion::reduced() { 1.0 } else { MOVE.at((now.duration_since(start).as_secs_f32() / SLIDER_FOR.as_secs_f32()).clamp(0.0, 1.0)) };
         from + (f32::from(u8::from(open)) - from) * p
     }
 
     fn slider_moving(&self, now: Instant) -> bool {
-        now.duration_since(self.slider_open.2) < SLIDER_FOR
+        now.duration_since(self.slider_open.2) < SLIDER_FOR && !super::motion::reduced()
     }
 
     /// Whether the pointer is hidden: over a video playing with its controls gone, the pointer on its window.

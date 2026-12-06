@@ -70,8 +70,8 @@ pub enum Sung {
     Lines { lines: Lyrics, now: Option<usize>, since: std::time::Instant },
 }
 
-/// How long the lyrics take to glide from one line to the next.
-pub const GLIDE: std::time::Duration = std::time::Duration::from_millis(420);
+/// How long the lyrics take to glide from one line to the next (as a large thing moves: see `ui::motion`).
+pub const GLIDE: std::time::Duration = crate::ui::motion::LARGE;
 
 
 /// What is told that how it is has changed, the line sung too (the windows that show it are drawn at once then).

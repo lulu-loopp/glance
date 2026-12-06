@@ -105,10 +105,11 @@ const WEB_KEY: &str = "Alt+Enter";
 const DOWN: f32 = 0.16;
 /// The most that may be typed (UTF-16 units).
 const TYPED_MOST: usize = 260;
-/// How long a name moves from where it was to where it is as the order changes, and how long one not shown before takes
-/// to come up.
-const SLIDE_FOR: Duration = Duration::from_millis(260);
-const COME_UP_FOR: Duration = Duration::from_millis(180);
+/// How long a name moves from where it was to where it is as the order changes (as a list reorders), and how long one
+/// not shown before takes to come up (as a small thing comes). With Windows' animation effects off, the names are in
+/// their places at once, one not shown before fading in there.
+const SLIDE_FOR: Duration = crate::ui::motion::STANDARD;
+const COME_UP_FOR: Duration = crate::ui::motion::STANDARD;
 
 /// The orders the files and folders can be put in, as the menu offers them.
 const SORTS: [Sort; 4] = [Sort::Match, Sort::Written, Sort::Name, Sort::Size];
@@ -986,7 +987,9 @@ impl Finder {
         }
         self.order = order;
         crate::app().change(|settings| settings.search_order = order);
-        let from = self.row_places().into_iter().collect();
+        // (From where each is drawn: on its way still, should the order have changed a moment ago.)
+        let offsets = self.offsets().map(|(offsets, _)| offsets);
+        let from = self.row_places().into_iter().enumerate().map(|(at, (what, y))| (what, y + offsets.as_ref().and_then(|offsets| offsets.get(at).copied().flatten()).unwrap_or(0.0))).collect();
         self.ask(true);
         self.slide.owed = Some((self.asked, from));
     }
@@ -1013,14 +1016,24 @@ impl Finder {
     /// How far each name still is from its place (DIPs), and how far one not shown before has come up (0 to 1), as
     /// they move (see `Slide`); none, once all are there.
     fn sliding(&mut self) -> Option<(Vec<Option<f32>>, f32)> {
+        let offsets = self.offsets();
+        if offsets.is_none() {
+            self.slide.moving = None;
+        }
+        offsets
+    }
+
+    /// As `sliding` says, now, without letting go of the move once it is over.
+    fn offsets(&self) -> Option<(Vec<Option<f32>>, f32)> {
+        use crate::ui::motion::{reduced, ENTER, MOVE, REDUCED};
         let (began, moved) = self.slide.moving.as_ref()?;
         let gone = began.elapsed();
-        if gone >= SLIDE_FOR.max(COME_UP_FOR) {
-            self.slide.moving = None;
+        let (slide, come) = if reduced() { (Duration::ZERO, REDUCED) } else { (SLIDE_FOR, COME_UP_FOR) };
+        if gone >= slide.max(come) {
             return None;
         }
-        let left = 1.0 - crate::ui::motion::MOVE.at(gone.as_secs_f32() / SLIDE_FOR.as_secs_f32());
-        let up = crate::ui::motion::MOVE.at(gone.as_secs_f32() / COME_UP_FOR.as_secs_f32());
+        let left = if slide.is_zero() { 0.0 } else { 1.0 - MOVE.at(gone.as_secs_f32() / slide.as_secs_f32()) };
+        let up = ENTER.at(gone.as_secs_f32() / come.as_secs_f32());
         Some((moved.iter().map(|by| by.map(|by| by * left)).collect(), up))
     }
 
@@ -1868,7 +1881,8 @@ impl Finder {
         let x = WIDTH - 16.0 - wide;
         frame.text(&said, font, ink.text3, x, y, wide + 1.0, Align::Start);
         if building {
-            let phase = (crate::station::now_ms() % 1600) as f32 / 1600.0;
+            // (Not breathing with Windows' animation effects off: nothing loops then.)
+            let phase = if crate::ui::motion::reduced() { 0.5 } else { (crate::station::now_ms() % 1600) as f32 / 1600.0 };
             let alpha = 0.35 + 0.65 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos());
             frame.fill_circle(ink.accent.alpha(alpha), Point { x: x - 9.0, y: top + FOOT / 2.0 }, 3.0);
         }
