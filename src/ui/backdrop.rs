@@ -351,9 +351,12 @@ impl Capture {
         luminances
     }
 
-    /// The mean and standard deviation (0–1) of the luminance behind `area`
-    /// (physical screen coordinates), sampled once per DIP: fine enough to
-    /// see text strokes, and independent of the display's scale.
+    /// The mean (0–1) of the luminance behind `area` (physical screen
+    /// coordinates), and its standard deviation where that is the most among
+    /// parts of about `PART` DIPs square (see `parts`): sampled once per DIP,
+    /// fine enough to see text strokes, and independent of the display's
+    /// scale. A line of words on an empty page is as busy behind glass where
+    /// it lies as a page of them, though over all the page it hardly spreads.
     pub fn luminance(&self, area: RECT, px: f32) -> (f32, f32) {
         let clip = |v: i32, low: i32, high: i32| v.clamp(low, high);
         let left = clip(area.left, self.rect.left, self.rect.right) - self.rect.left;
@@ -371,20 +374,65 @@ impl Capture {
                 (x0, x1.max(x0 + 1))
             })
             .collect();
-        let (mut sum, mut squares) = (0.0f64, 0.0f64);
+        let (across, down) = (parts(columns), parts(rows));
+        // Each part's sum and sum of squares.
+        let mut sums = vec![(0.0f64, 0.0f64); (across.len() * down.len()) as usize];
         for row in 0..rows {
             let (y0, y1) = (top + (row as f32 * px) as i32, top + ((row + 1) as f32 * px) as i32);
             let y1 = y1.max(y0 + 1);
-            for &(x0, x1) in &spans {
+            let line = &mut sums[(down.of(row) * across.len()) as usize..][..across.len() as usize];
+            for (column, &(x0, x1)) in spans.iter().enumerate() {
                 // The average of the pixels in this DIP.
                 let value = self.mean_luminance(x0..x1, y0..y1);
-                sum += value;
-                squares += value * value;
+                let part = &mut line[across.of(column as i32) as usize];
+                part.0 += value;
+                part.1 += value * value;
             }
         }
-        let count = (columns * rows) as f64;
-        let mean = sum / count;
-        (mean as f32, (squares / count - mean * mean).max(0.0).sqrt() as f32)
+        let spread = |sum: f64, squares: f64, count: f64| (squares / count - (sum / count).powi(2)).max(0.0).sqrt();
+        let mut busiest = 0.0f64;
+        for (i, &(sum, squares)) in sums.iter().enumerate() {
+            let count = (across.size(i as i32 % across.len()) * down.size(i as i32 / across.len())) as f64;
+            busiest = busiest.max(spread(sum, squares, count));
+        }
+        let mean = sums.iter().map(|part| part.0).sum::<f64>() / (columns * rows) as f64;
+        (mean as f32, busiest as f32)
+    }
+}
+
+/// About how many DIPs square each part of an area is whose luminance's spread is told apart (see
+/// `Capture::luminance`): about a line of words with the room between it and the next.
+const PART: i32 = 24;
+
+/// `length` DIPs cut into parts of about `PART` each, as even as whole DIPs let them be (at least one).
+#[derive(Clone, Copy)]
+struct Parts {
+    length: i32,
+    count: i32,
+}
+
+fn parts(length: i32) -> Parts {
+    Parts { length, count: ((length + PART / 2) / PART).max(1) }
+}
+
+impl Parts {
+    fn len(self) -> i32 {
+        self.count
+    }
+
+    /// Where part `i` begins.
+    fn start(self, i: i32) -> i32 {
+        (i as i64 * self.length as i64 / self.count as i64) as i32
+    }
+
+    /// The part DIP `at` is in.
+    /// The part DIP `at` is in: the last to begin at it or before.
+    fn of(self, at: i32) -> i32 {
+        (((at as i64 + 1) * self.count as i64 - 1) / self.length as i64) as i32
+    }
+
+    fn size(self, i: i32) -> i32 {
+        self.start(i + 1) - self.start(i)
     }
 }
 
@@ -410,7 +458,7 @@ mod tests {
         let (left, right) = (area.left.clamp(r.left, r.right) - r.left, area.right.clamp(r.left, r.right) - r.left);
         let (top, bottom) = (area.top.clamp(r.top, r.bottom) - r.top, area.bottom.clamp(r.top, r.bottom) - r.top);
         let (columns, rows) = (((right - left) as f32 / px) as i32, ((bottom - top) as f32 / px) as i32);
-        let (mut sum, mut squares) = (0.0f64, 0.0f64);
+        let mut values = vec![vec![0.0f64; columns as usize]; rows as usize];
         for row in 0..rows {
             let (y0, y1) = (top + (row as f32 * px) as i32, top + ((row + 1) as f32 * px) as i32);
             for column in 0..columns {
@@ -422,14 +470,46 @@ mod tests {
                         count += 1;
                     }
                 }
-                let value = cell / count as f64;
-                sum += value;
-                squares += value * value;
+                values[row as usize][column as usize] = cell / count as f64;
             }
         }
-        let count = (columns * rows) as f64;
-        let mean = sum / count;
-        (mean as f32, (squares / count - mean * mean).max(0.0).sqrt() as f32)
+        let all: Vec<f64> = values.iter().flatten().copied().collect();
+        let mean = all.iter().sum::<f64>() / all.len() as f64;
+        // Each part's DIPs, its bounds found from where each begins.
+        let bounds = |length: i32| {
+            let count = parts(length).len();
+            (0..=count).map(|i| (i as i64 * length as i64 / count as i64) as usize).collect::<Vec<_>>()
+        };
+        let (across, down) = (bounds(columns), bounds(rows));
+        let mut busiest = 0.0f64;
+        for rows in down.windows(2) {
+            for columns in across.windows(2) {
+                let part: Vec<f64> = values[rows[0]..rows[1]].iter().flat_map(|line| line[columns[0]..columns[1]].iter().copied()).collect();
+                let mean = part.iter().sum::<f64>() / part.len() as f64;
+                busiest = busiest.max((part.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / part.len() as f64).sqrt());
+            }
+        }
+        (mean as f32, busiest as f32)
+    }
+
+    /// A line of dark words in a corner of an empty light page is as busy behind glass as a page of them, though
+    /// over all of it the page hardly spreads.
+    #[test]
+    fn a_line_of_words_on_an_empty_page_is_busy() {
+        let (width, height) = (320, 420);
+        let mut pixels = vec![255u8; (width * height * 4) as usize];
+        // Strokes 2 px wide every 5 px, 20 px tall, along 140 px near the top left.
+        for y in 30..50 {
+            for x in (20..160).filter(|x| x % 5 < 2) {
+                let i = ((y * width + x) * 4) as usize;
+                pixels[i..i + 3].fill(30);
+            }
+        }
+        let rect = RECT { left: 0, top: 0, right: width, bottom: height };
+        let capture = Capture::from_pixels(rect, pixels);
+        let (mean, spread) = capture.luminance(rect, 1.0);
+        assert!(mean > 0.95, "{mean}");
+        assert!(crate::ui::skins::frost(mean, spread, false) == 1.0, "{spread}");
     }
 
     /// How light the desktop behind is, summed a DIP at a time, is what it is pixel by pixel: at every scale, over

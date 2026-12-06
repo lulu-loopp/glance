@@ -241,7 +241,9 @@ pub(crate) fn laid_out(scene: &view::Scene, theme: &Theme, lanes: crate::setting
     // The calendar alone likewise: laid out as it fits, all of it (see `view::calendar::paint_shaped`).
     let by_size = lanes == crate::settings::Part::Ai || alone;
     let (detail, layout) = if !by_size && size.0 >= least.0 && size.1 >= least.1 {
-        (view::Detail::Full, designed.fitted(size))
+        // (Made taller, its lanes that tell more given the room to first: see `view::Layout::telling`.)
+        let tells = heights.iter().map(|(_, heights)| (heights[2] - heights[0]).max(0.0)).collect();
+        (view::Detail::Full, designed.fitted(size).telling(tells))
     } else {
         let shape = view::Shape::of(size);
         let detail = view::Detail::Shape(shape);
@@ -7506,6 +7508,36 @@ mod tests {
                 assert_eq!(page(&shown.drawn_at(size, false)), page(&shown.layout), "{skin:?} {size:?}");
             }
         }
+    }
+
+    /// A time widget sized by hand taller than its lane tells the forecast in the room (the next hours, then the days
+    /// too), as one laid out so when it is made does: laid out again for the hand's size, it was given none, and its
+    /// lane stood over an empty widget (the owner saw it so).
+    #[test]
+    fn a_time_widget_made_taller_by_hand_tells_the_forecast() {
+        let _pretending = crate::pretending();
+        crate::weather::pretend(crate::weather::Shown { forecast: Some(crate::weather::made_up(true)), why: None });
+        let theme = Theme::new(Skin::Glass, false);
+        let info = view::tests::info();
+        let workbench: Vec<_> = crate::ui::prefs::WORKBENCH.iter().map(|id| serde_json::json!({ "id": id, "on": *id == "time" })).collect();
+        let prefs = Prefs::resolve(&serde_json::json!({ "workbench": workbench }), &[]).holding(crate::settings::Part::Workbench);
+        let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(view::tests::sample(None, None, None))]));
+        let seen = Seen::of(history);
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: view::Scrolls::default(), tab: view::Tab::default(), hover: None, thumbs: &view::RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+        let [(_, heights)] = view::heights(&scene).try_into().expect("the time lane alone");
+        assert!(heights[2] > heights[0], "{heights:?}");
+        let choice = Choice { form: Form::Lanes { detail: view::Detail::Full, columns: 1 }, scale: 1.0, extra: (0.0, 0.0) };
+        let told_at = |tall: f32| {
+            let (_, layout, detail) = laid_out(&scene, &theme, crate::settings::Part::Workbench, choice, false, Some((340.0, tall)), (1920.0, 1080.0));
+            assert_eq!(detail, view::Detail::Full);
+            layout.told()[0]
+        };
+        let natural = view::Layout::with_columns(vec![heights[0]], 1, &theme).height();
+        assert_eq!(told_at(natural), 0.0);
+        let more = heights[2] - heights[0];
+        assert!((told_at(natural + more + 40.0) - more).abs() < 0.5, "all of it told, the rest left over");
+        let some = told_at(natural + more / 2.0);
+        assert!(some > 0.0 && some < more, "{some}");
     }
 
     /// The AI component's widget sized by hand across where it is laid out otherwise (low and wide, its rings in a strip,

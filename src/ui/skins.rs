@@ -41,9 +41,11 @@ const BEND: f32 = 16.0;
 /// glass carries dark text and wants a light backdrop, dark glass the reverse.
 const READS_WELL: (f32, f32) = (0.6, 0.4);
 const CONTRAST_SPAN: f32 = 0.35;
-/// Spread of backdrop luminance (standard deviation) at which glass is fully
-/// frosted, and below which it stays clear. Text, icons and photos behind
-/// the glass spread wide; an empty page or a plain wallpaper hardly.
+/// Spread of backdrop luminance (standard deviation, where it is the most
+/// among the parts of the backdrop: see `backdrop::Capture::luminance`) at
+/// which glass is fully frosted, and below which it stays clear. Text, icons
+/// and photos behind the glass spread wide; an empty page or a plain
+/// wallpaper hardly.
 const BUSY: f32 = 0.14;
 const CALM: f32 = 0.03;
 /// Blur of fully frosted glass (DIPs).

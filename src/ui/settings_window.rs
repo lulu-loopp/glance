@@ -3762,7 +3762,7 @@ impl Ui {
     }
 
     /// What the weather's place row says under its name: how the search goes, why the last found nothing, else where the
-    /// city chosen lies, or that the place is Windows' (none chosen).
+    /// city chosen lies, or that the place is Windows' (none chosen), and what it found.
     fn weather_said(&self) -> String {
         let lang = self.lang;
         let search = &self.weather_search;
@@ -3772,7 +3772,11 @@ impl Ui {
             (_, Some(why), _) if typing => why.said(lang == Lang::Zh).to_string(),
             // (Its name in the box beside: where it lies.)
             (_, _, Some(place)) => place.within.split(" · ").next().unwrap_or_default().to_string(),
-            (_, _, None) => pick(lang, "自动定位", "Automatic").to_string(),
+            // (Where Windows says this PC is, named, where it is.)
+            (_, _, None) => match crate::weather::shown().forecast.filter(|forecast| forecast.automatic && !forecast.place.is_empty()) {
+                Some(forecast) => format!("{} · {}", pick(lang, "自动定位", "Automatic"), forecast.place),
+                None => pick(lang, "自动定位", "Automatic").to_string(),
+            },
         }
     }
 
