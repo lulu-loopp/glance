@@ -49,8 +49,10 @@ pub struct Dots<K> {
     copied: Option<(Vec<K>, f32)>,
     /// What just came from a device nearby, coming in (see `arrived`): by the keys it shows as, and how far through.
     arrived: Option<(Vec<K>, f32)>,
-    /// What is chosen together, marked so (see `chosen`), by the keys it shows as.
+    /// What is chosen together, marked so (see `chosen`), by the keys it shows as; and how far each chosen, or no longer
+    /// chosen, is marked, its mark coming and going as a hover's ground does (see `choose_together`).
     chosen: Vec<K>,
+    together: Vec<(K, motion::Transition, f32)>,
     /// How lit each thing under the pointer, or just left by it, is, and how large the one held down is drawn.
     lights: motion::Lights<K>,
     /// What is switched on or off (a button lit while what it does is on): how far on each is, going there as a
@@ -152,6 +154,7 @@ impl<K: Copy + PartialEq> Dots<K> {
             copied: None,
             arrived: None,
             chosen: Vec::new(),
+            together: Vec::new(),
             lights: motion::Lights::new(),
             switches: Vec::new(),
         }
@@ -198,6 +201,25 @@ impl<K: Copy + PartialEq> Dots<K> {
     /// (What is drawn at rest, as `view::RESTING` has it, nothing.)
     pub fn mark_chosen(&mut self, chosen: Vec<K>) {
         self.chosen = chosen;
+        self.together.clear();
+    }
+
+    /// What is chosen together as of `now`, each marked as it is chosen and unmarked as it is no longer, the mark coming
+    /// and going as a hover's ground does. Whether any is on its way still (more frames wanted).
+    pub fn choose_together(&mut self, now: Instant, chosen: Vec<K>) -> bool {
+        for key in &chosen {
+            if !self.together.iter().any(|(one, ..)| one == key) {
+                self.together.push((*key, motion::Transition::settled(0.0), 0.0));
+            }
+        }
+        let mut moving = false;
+        for (key, way, shown) in &mut self.together {
+            moving |= way.toward(if chosen.contains(key) { 1.0 } else { 0.0 }, now, motion::HOVER_IN, motion::HOVER_OUT);
+            *shown = way.value(now);
+        }
+        self.together.retain(|(_, way, shown)| *shown > 0.0 || way.target() > 0.0);
+        self.chosen = chosen;
+        moving
     }
 
     /// These at rest (as `view::RESTING` is), only what is chosen together marked: how what is chosen is drawn with
@@ -206,9 +228,9 @@ impl<K: Copy + PartialEq> Dots<K> {
         Dots { chosen: self.chosen.clone(), ..Dots::new() }
     }
 
-    /// Whether `key` is chosen together with others (see `mark_chosen`).
-    pub fn chosen(&self, key: K) -> bool {
-        self.chosen.contains(&key)
+    /// How far `key` is marked chosen together with others (0 to 1: see `choose_together`, `mark_chosen`).
+    pub fn chosen(&self, key: K) -> f32 {
+        self.together.iter().find(|(one, ..)| *one == key).map_or(if self.chosen.contains(&key) { 1.0 } else { 0.0 }, |(.., shown)| *shown)
     }
 
     /// What was just copied as of `now` (`copied`: when, and the keys it shows as), marked so for `lasts`: the mark
@@ -447,6 +469,9 @@ impl<K: std::hash::Hash> std::hash::Hash for Dots<K> {
         }
         self.lights.hash(state);
         for (key, _, shown) in &self.switches {
+            (key, shown.to_bits()).hash(state);
+        }
+        for (key, _, shown) in &self.together {
             (key, shown.to_bits()).hash(state);
         }
     }

@@ -382,6 +382,8 @@ pub enum Hit {
     /// The station's pages as one, where their names do not fit side by side: its menu of them.
     StationPages,
     StationView,
+    /// What the station's page shows its things as (never pressed: what a change of it is swapped by, see `choices`).
+    StationShows(ShelfView),
     /// Where a station is: what is dragged there may be dropped on it (see `station::run::shows_at`).
     Station,
     /// A device nearby on a station's strip (by its key, see `station::send::key_of`), what is dragged off the station
@@ -3328,11 +3330,7 @@ fn station_lane(full: bool, tab: Tab, lang: Lang) -> Vec<Block> {
         return vec![head(lang.pick("中转站", "Station"), count, "", false), Block::Shelf { tiles, page: LanePage::default(), shows: Shows::Row, tall: TILE_H, said, over: shown.over }];
     }
     let tab = tab.there(&shown);
-    let view = match tab {
-        Tab::Shelf(_) => shown.view,
-        Tab::Copies(_) => shown.copies_view,
-        Tab::Recent(_) => shown.recent_view,
-    };
+    let view = shelf_view(tab, &shown);
     let folded = shown.folded.on(tab.station_page());
     let files = crate::station::recent::shown();
     let page = |groups: Groups| LanePage::of(tab, groups, view, &shown, &files, lang);
@@ -6462,12 +6460,15 @@ pub(crate) fn chosen_plate(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32
 }
 
 /// Under a thing on a station's lane in the box `room`, rounded by `radius`: its mark chosen (see `chosen_plate`), else
-/// the plate under the pointer as `lit` as it is, else nothing.
-fn tile_plate(frame: &dyn Canvas, theme: &Theme, room: (f32, f32, f32, f32), radius: f32, lit: f32, chosen: bool) {
-    if chosen {
+/// the plate under the pointer as `lit` as it is, each as far as it is (`chosen` 0 to 1, the one giving way to the other).
+fn tile_plate(frame: &dyn Canvas, theme: &Theme, room: (f32, f32, f32, f32), radius: f32, lit: f32, chosen: f32) {
+    if chosen < 1.0 && lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit * (1.0 - chosen)), room.0, room.1, room.2, room.3, radius);
+    }
+    if chosen > 0.0 {
+        frame.fade(chosen);
         chosen_plate(frame, theme, room, radius, lit);
-    } else if lit > 0.0 {
-        frame.fill_rounded(theme.hover.alpha(lit), room.0, room.1, room.2, room.3, radius);
+        frame.unfade();
     }
 }
 
@@ -6499,6 +6500,7 @@ pub(crate) fn glass_pill(frame: &dyn Canvas, theme: &Theme, (x, py, w, ph): (f32
 pub const CHOICE_PAGE: usize = 0;
 pub const CHOICE_NOTES: usize = 1;
 pub const CHOICE_FILTER: usize = 2;
+pub const CHOICE_VIEW: usize = 3;
 
 /// What is chosen of the station's pages, of the notes' views and of the choices over the page shown, for their marks to
 /// slide (see `thumb::Dots::choose`).
@@ -6506,7 +6508,17 @@ pub fn choices(tab: Tab) -> Vec<(usize, Hit)> {
     let tab = tab.there(&crate::station::run::shown());
     let mut chosen = vec![(CHOICE_PAGE, Hit::Tab(tab.page())), (CHOICE_NOTES, Hit::NotesShow(crate::notes::view()))];
     chosen.push((CHOICE_FILTER, Hit::Tab(tab)));
+    chosen.push((CHOICE_VIEW, Hit::StationShows(shelf_view(tab, &crate::station::run::shown()))));
     chosen
+}
+
+/// What the station's page `tab` shows its things as, as `shown` has it.
+fn shelf_view(tab: Tab, shown: &crate::station::run::Shown) -> ShelfView {
+    match tab {
+        Tab::Shelf(_) => shown.view,
+        Tab::Copies(_) => shown.copies_view,
+        Tab::Recent(_) => shown.recent_view,
+    }
 }
 
 /// A count's mark: a pill `BADGE` tall, as wide as its figures and the room either side of them (see `badge_width`).
@@ -7052,7 +7064,7 @@ fn paint_swapped(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, bloc
         }),
         Block::Recent { page, .. } | Block::Shelf { page, .. } | Block::Copies { page, .. } => {
             let tab = page.tab;
-            scene.thumbs.swapping(CHOICE_FILTER, Hit::Tab(tab)).and_then(|swapping| {
+            let filtered = scene.thumbs.swapping(CHOICE_FILTER, Hit::Tab(tab)).and_then(|swapping| {
                 let (Swapping::Out { from: Hit::Tab(from), .. } | Swapping::In { from: Hit::Tab(from), .. }) = swapping else { return None };
                 let chosen = |tab: Tab| page.choices.iter().position(|choice| choice.tab == tab);
                 let ahead = if tab.page() != from.page() { tab.number() > from.number() } else { chosen(tab) > chosen(from) };
@@ -7061,7 +7073,27 @@ fn paint_swapped(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, bloc
                     Swapping::In { .. } => None,
                 };
                 Some((swapping, ahead, before))
-            })
+            });
+            // Its things shown otherwise (cards, larger, a list): the page as it showed them giving way, the one
+            // chosen further along its button's turn coming in from the right.
+            let viewed = || {
+                scene.thumbs.swapping(CHOICE_VIEW, Hit::StationShows(page.view)).and_then(|swapping| {
+                    let (Swapping::Out { from: Hit::StationShows(from), .. } | Swapping::In { from: Hit::StationShows(from), .. }) = swapping else { return None };
+                    let at = |view| [ShelfView::Cards, ShelfView::Large, ShelfView::List].iter().position(|one| *one == view);
+                    let before = matches!(swapping, Swapping::Out { .. }).then(|| {
+                        let page = LanePage { view: from, ..page.clone() };
+                        match block.clone() {
+                            Block::Shelf { tiles, shows: Shows::View(_), tall, said, over, .. } => Block::Shelf { tiles, page, shows: Shows::View(from), tall, said, over },
+                            Block::Shelf { tiles, shows, tall, said, over, .. } => Block::Shelf { tiles, page, shows, tall, said, over },
+                            Block::Copies { tiles, tall, .. } => Block::Copies { tiles, page, tall },
+                            Block::Recent { rows, tall, nowhere, .. } => Block::Recent { rows, page, tall, nowhere },
+                            other => other,
+                        }
+                    });
+                    Some((swapping, at(page.view) > at(from), before))
+                })
+            };
+            filtered.or_else(viewed)
         }
         _ => None,
     };
@@ -7204,7 +7236,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
         // (How lit it is, coming and going: as it is, or as its buttons are, the pointer on one of them.)
         let lit = if shown { buttons.iter().flatten().map(|(button, _)| scene.lit(*button)).chain(unfold.map(|unfold| scene.lit(unfold))).fold(scene.lit(pressed), f32::max) } else { 0.0 };
         let chosen = scene.thumbs.chosen(pressed);
-        let words = if chosen { theme.text } else { theme.text2.mix(theme.text, lit) };
+        let words = theme.text2.mix(theme.text, lit.max(chosen));
         let copied = scene.thumbs.copied(pressed);
         let arriving = arriving(scene.thumbs.arrived(pressed));
         // Carried off it: the room it left, outlined (its picture's, or as a row, the row's), nothing of it there.
@@ -9237,16 +9269,16 @@ pub(crate) fn field_fit(theme: &Theme, corner: f32, pad: f32) -> (f32, f32) {
 /// A field to write in, `(x, y, w)` (`FIELD_TALL` high), `round`: its ground (lit under the pointer), and, written in,
 /// what marks it so (Windows 11's look its accent along its foot, the others a ring of it). Its icon, at
 /// `FIELD_ICON_AT`, and its words, from `FIELD_WORDS`, are the caller's.
-pub(crate) fn paint_field_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w): (f32, f32, f32), round: f32, lit: f32, writing: bool) {
-    paint_ground(frame, theme, (x, y, w, FIELD_TALL), round, lit, writing);
+pub(crate) fn paint_field_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w): (f32, f32, f32), round: f32, lit: f32, ring: f32) {
+    paint_ground(frame, theme, (x, y, w, FIELD_TALL), round, lit, ring);
 }
 
 /// The ground of what is written in, `(x, y, w, h)`, as a field's is (see `paint_field_ground`): a form of more than
-/// one line's.
-pub(crate) fn paint_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), round: f32, lit: f32, writing: bool) {
+/// one line's. Ringed as far as `ring` says (0 to 1: fading in as it is written in, out as it no longer is).
+pub(crate) fn paint_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), round: f32, lit: f32, ring: f32) {
     frame.fill_rounded(theme.track.mix(theme.hover, lit), x, y, w, h, round);
-    if writing {
-        let (mark, _) = todo::mark(theme);
+    if ring > 0.0 {
+        let mark = todo::mark(theme).0.alpha(ring);
         match theme.skin {
             Skin::Fluent => {
                 frame.clip(x, y + h - 2.0, w, 2.0);
@@ -15325,9 +15357,9 @@ seven".into()));
                     Skin::Fluent => Some(super::super::theme::accent(dark)),
                     Skin::Paper => None,
                 };
-                let hovered = drawn(&|frame| tile_plate(frame, &theme, room, 8.0, 1.0, false));
+                let hovered = drawn(&|frame| tile_plate(frame, &theme, room, 8.0, 1.0, 0.0));
                 for lit in [false, true] {
-                    let chosen = drawn(&|frame| tile_plate(frame, &theme, room, 8.0, if lit { 1.0 } else { 0.0 }, true));
+                    let chosen = drawn(&|frame| tile_plate(frame, &theme, room, 8.0, if lit { 1.0 } else { 0.0 }, 1.0));
                     assert!(chosen.iter().all(|op| !hovered.contains(op)), "{skin:?} {dark} {lit}: drawn as under the pointer");
                     match mark {
                         Some(mark) => {

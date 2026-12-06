@@ -1629,8 +1629,9 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     let now = Instant::now();
     let tall = FORM - FORM_TOP - FORM_BOTTOM;
     let round = theme.control_radius.min(14.0);
-    let lit = if form.writing { 0.0 } else { scene.lit(Hit::Calendar(CalendarHit::Field)) };
-    crate::ui::view::paint_ground(frame, theme, (x, y, width, tall), round, lit, form.writing);
+    let ring = scene.on(Hit::Calendar(CalendarHit::Field), form.writing);
+    let lit = scene.lit(Hit::Calendar(CalendarHit::Field)) * (1.0 - ring);
+    crate::ui::view::paint_ground(frame, theme, (x, y, width, tall), round, lit, ring);
     let small = theme.small;
     // The segments, on their track: as wide as their words, the thumb under the one chosen.
     let row = y + FORM_PAD;

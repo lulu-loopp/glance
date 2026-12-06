@@ -93,6 +93,7 @@ pub fn pressed(hit: TodoHit) -> Act {
             if let Some(item) = item_at(&list, n, key) {
                 if item.done {
                     crate::todo::tick(n, &item, false);
+                    lane::unticked(key);
                 } else {
                     // Ticked where it is, among those not done: drawn there a moment before it sinks.
                     let slot = list.items()[..n].iter().filter(|each| !each.done).count();
@@ -471,6 +472,18 @@ fn composing(now: bool) {
             writing.composing = now;
         }
     });
+}
+
+/// Whether the window `owner`'s field is written in, and whether its calendar form is (each ringed so: see
+/// `view::paint_ground`), for the windows to switch their rings on and off (see `thumb::Dots::switch`).
+pub fn ringed(owner: HWND) -> [(super::view::Hit, bool); 2] {
+    let (field, form) = WRITING.with_borrow(|writing| {
+        writing.as_ref().filter(|writing| writing.owner == owner.0 as isize && writing.taking).map_or((false, false), |writing| {
+            let on_form = writing.on_form();
+            (writing.edit.is_none() && !on_form, on_form)
+        })
+    });
+    [(super::view::Hit::Todo(super::view::TodoHit::Field), field), (super::view::Hit::Calendar(super::view::calendar::CalendarHit::Field), form)]
 }
 
 /// The field as the window `owner` shows it at `now`, and when it is next to be drawn for its caret: what is written

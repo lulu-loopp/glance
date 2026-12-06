@@ -149,6 +149,8 @@ impl Hash for TodoLane {
 thread_local! {
     /// Items ticked here, each drawn where it was among those not done (its place there) till `SINK` after it was ticked.
     static TICKED: RefCell<Vec<(u64, usize, Instant)>> = const { RefCell::new(Vec::new()) };
+    /// Items unticked here, each drawn unticking (its tick going back the way it came) till `TICK` after.
+    static UNTICKED: RefCell<Vec<(u64, Instant)>> = const { RefCell::new(Vec::new()) };
     /// Where each item was last drawn going (its key's, in the lane or in a shape: see `Where`): from where, to where
     /// (DIPs down the list), since when.
     static PLACES: RefCell<HashMap<(Where, u64), Place>> = RefCell::new(HashMap::new());
@@ -164,6 +166,8 @@ thread_local! {
     static BENCH_MOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether those done are shown, not folded into their line.
     static OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// How open those done are drawn, going toward `OPEN` (the chevron turning, those done fading in as they open).
+    static OPENING: RefCell<crate::ui::motion::Transition> = RefCell::new(crate::ui::motion::Transition::settled(1.0));
     /// Where the caret was drawn in the field (or the words of the item written in where it shows), from their corner
     /// (DIPs: across, down, how tall), and how large its words are, for the input method's words to be put there as
     /// they are.
@@ -187,6 +191,15 @@ enum Where {
     Bench,
 }
 
+/// The item `key` unticked here: its tick drawn going back the way it came (see `UNTICKED`).
+pub fn unticked(key: u64) {
+    TICKED.with_borrow_mut(|ticked| ticked.retain(|(each, ..)| *each != key));
+    UNTICKED.with_borrow_mut(|unticked| {
+        unticked.retain(|(each, _)| *each != key);
+        unticked.push((key, Instant::now()));
+    });
+}
+
 /// Where an item is drawn going: from where, to where (DIPs down the list), since when.
 type Place = (f32, f32, Instant);
 
@@ -197,6 +210,13 @@ const LEAVE: Duration = crate::ui::motion::leaving(MOVE);
 pub fn removed(keys: &[u64]) {
     let now = Instant::now();
     let drawn: Vec<(Where, Row, f32)> = DRAWN.with_borrow(|drawn| drawn.iter().filter(|((_, key), _)| keys.contains(key)).map(|((at, _), (row, y))| (*at, row.clone(), *y)).collect());
+    LEAVING.with_borrow_mut(|leaving| leaving.extend(drawn.into_iter().map(|(at, row, y)| (at, row, y, now))));
+}
+
+/// The rows `keys` taken from the list `at` only (folded away there): each fades where it was drawn.
+fn removed_from(at: Where, keys: &[u64]) {
+    let now = Instant::now();
+    let drawn: Vec<(Where, Row, f32)> = DRAWN.with_borrow(|drawn| drawn.iter().filter(|((each, key), _)| *each == at && keys.contains(key)).map(|((at, _), (row, y))| (*at, row.clone(), *y)).collect());
     LEAVING.with_borrow_mut(|leaving| leaving.extend(drawn.into_iter().map(|(at, row, y)| (at, row, y, now))));
 }
 
@@ -258,7 +278,26 @@ pub fn added(key: u64) {
 
 /// Those done shown, or folded into their line.
 pub fn toggle_open() {
-    OPEN.with(|open| open.set(!open.get()));
+    let open = !OPEN.with(std::cell::Cell::get);
+    OPEN.with(|kept| kept.set(open));
+    let now = Instant::now();
+    let reduced = crate::ui::motion::reduced();
+    OPENING.with_borrow_mut(|opening| {
+        let (long, curve) = if reduced { (crate::ui::motion::REDUCED, crate::ui::motion::LINEAR) } else if open { (MOVE, crate::ui::motion::ENTER) } else { (LEAVE, crate::ui::motion::LEAVE) };
+        opening.toward(if open { 1.0 } else { 0.0 }, now, (long, curve), (long, curve));
+    });
+    // Folded: those done drawn fade where they were, as the list closes up. Opened: those still fading so are not.
+    if open {
+        LEAVING.with_borrow_mut(|leaving| leaving.retain(|(at, row, ..)| !(*at == Where::Lane && row.done)));
+    } else {
+        let keys: Vec<u64> = DRAWN.with_borrow(|drawn| drawn.iter().filter(|((at, _), (row, _))| *at == Where::Lane && row.done).map(|((_, key), _)| *key).collect());
+        removed_from(Where::Lane, &keys);
+    }
+}
+
+/// How open those done are drawn at `now` (see `OPENING`), and whether it is still on its way.
+fn opening(now: Instant) -> (f32, bool) {
+    OPENING.with_borrow(|opening| (opening.value(now), !opening.done(now)))
 }
 
 /// Where the caret was last drawn in the field (see `CARET`).
@@ -327,7 +366,14 @@ pub(super) fn todo_lane(full: bool, lang: Lang) -> Vec<Block> {
         let reduced = crate::ui::motion::reduced();
         ticked.iter().map(|(key, slot, since)| (keys.iter().position(|each| each == key).unwrap(), *slot, if reduced { 1.0 } else { (now.duration_since(*since).as_secs_f32() / TICK.as_secs_f32()).min(1.0) })).collect()
     });
-    let mut undone: Vec<Row> = (0..items.len()).filter(|n| !items[*n].done).map(|n| row(n, 0.0)).collect();
+    // Those just unticked here, unticking (with motion reduced, at once).
+    let unticked: Vec<(u64, f32)> = UNTICKED.with_borrow_mut(|unticked| {
+        unticked.retain(|(key, since)| now.duration_since(*since) < TICK && keys.iter().position(|each| each == key).is_some_and(|n| !items[n].done));
+        let reduced = crate::ui::motion::reduced();
+        unticked.iter().map(|(key, since)| (*key, if reduced { 0.0 } else { 1.0 - (now.duration_since(*since).as_secs_f32() / TICK.as_secs_f32()).min(1.0) })).collect()
+    });
+    let untick = |n: usize| unticked.iter().find(|(key, _)| *key == keys[n]).map_or(0.0, |(_, tick)| *tick);
+    let mut undone: Vec<Row> = (0..items.len()).filter(|n| !items[*n].done).map(|n| row(n, untick(n))).collect();
     let mut placed: Vec<(usize, usize, f32)> = ticked.clone();
     placed.sort_by_key(|(_, slot, _)| *slot);
     for (n, slot, tick) in placed {
@@ -335,7 +381,7 @@ pub(super) fn todo_lane(full: bool, lang: Lang) -> Vec<Block> {
     }
     let done: Vec<Row> = (0..items.len()).filter(|n| items[*n].done && !ticked.iter().any(|(t, ..)| t == n)).map(|n| row(n, 1.0)).collect();
     let lit = undone.iter().any(|row| row.lit > 0.0);
-    let moving = if MOVING.with(std::cell::Cell::get) || !ticked.is_empty() || lit { crate::station::now_ms() } else { 0 };
+    let moving = if MOVING.with(std::cell::Cell::get) || !ticked.is_empty() || !unticked.is_empty() || lit { crate::station::now_ms() } else { 0 };
     let count = match undone.iter().filter(|row| !row.done).count() {
         0 => String::new(),
         n => n.to_string(),
@@ -439,6 +485,9 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
     let added = ADDED.with_borrow_mut(Option::take);
     let (drawn, mut moving) = placed(Where::Lane, &targets, added, now);
     moving |= lane.undone.iter().any(|row| row.tick > 0.0);
+    // (Those done fading in as they open.)
+    let (opened, opening) = opening(now);
+    moving |= opening;
     frame.clip(left - 4.0, top, width + 8.0, tall);
     moving |= paint_leaving(frame, scene, (left, top, width), Where::Lane, now);
     MOVING.with(|was| was.set(moving));
@@ -446,6 +495,7 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
         GLIDING.with(|gliding| gliding.set(true));
     }
     for (row, at, fade) in drawn {
+        let fade = if row.done && lane.done.iter().any(|done| done.key == row.key) { fade * opened } else { fade };
         paint_row(frame, scene, (left, top + at, width), row, fade, lane.edit.as_ref(), hits);
     }
     let small = theme.small;
@@ -457,7 +507,7 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
         said_more(frame, more, top + fit_undone as f32 * ROW);
     }
     if done > 0 {
-        paint_done_head(frame, scene, (left, top + done_head, width), done, lane.open, hits);
+        paint_done_head(frame, scene, (left, top + done_head, width), done, opened, hits);
         if done_more > 0 {
             said_more(frame, done_more, top + tall - MORE);
         }
@@ -476,8 +526,9 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
 fn paint_field(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), round: f32, field: &Field, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let (mark, _) = mark(theme);
-    let lit = if field.writing { 0.0 } else { scene.lit(Hit::Todo(TodoHit::Field)) };
-    paint_field_ground(frame, theme, (left, y, width), round, lit, field.writing);
+    let ring = scene.on(Hit::Todo(TodoHit::Field), field.writing);
+    let lit = scene.lit(Hit::Todo(TodoHit::Field)) * (1.0 - ring);
+    paint_field_ground(frame, theme, (left, y, width), round, lit, ring);
     let middle = y + FIELD / 2.0;
     frame.icon(Icon::Add, Point { x: left + FIELD_ICON_AT, y: middle }, FIELD_ICON, theme.text3);
     // The time's button, and the time set before it.
@@ -628,7 +679,7 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
         return;
     }
     let shown = fitted(frame, &row.text, font, room);
-    let ink = if row.done || row.tick > 0.0 { theme.text3 } else { theme.text };
+    let ink = theme.text.mix(theme.text3, if row.done { 1.0 } else { crate::ui::motion::MOVE.at(row.tick) });
     let text_y = frame.line_in(font, y, ROW);
     frame.text(&shown, font, alpha(ink), words_left, text_y, room + 1.0, Align::Start);
     let struck = if row.done { 1.0 } else { crate::ui::motion::MOVE.at(row.tick) };
@@ -666,7 +717,7 @@ fn paint_edit(frame: &dyn Canvas, scene: &Scene, (left, y, room): (f32, f32, f32
 
 /// The line of those done at (`left`, `y`), `width` across: how many, folded or open (a press on it turns it), and what
 /// clears them.
-fn paint_done_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), done: usize, open: bool, hits: &mut Vec<HitBox>) {
+fn paint_done_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), done: usize, open: f32, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     frame.fill(theme.rule, left, y + 2.0, width, 1.0);
     let small = theme.small;
@@ -676,7 +727,9 @@ fn paint_done_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f3
     let text_y = frame.line_top(font, y + 2.0 + (DONE_HEAD - 2.0) / 2.0);
     frame.text(&says, font, theme.text2.mix(theme.text, lit), left, text_y, width, Align::Start);
     let wide = frame.measure(&says, font);
-    frame.icon(if open { Icon::ChevronUp } else { Icon::ChevronDown }, Point { x: left + wide + 12.0, y: y + 2.0 + (DONE_HEAD - 2.0) / 2.0 }, 12.0, theme.text2);
+    // (Turned up as they open, down as they fold.)
+    let chevron = Point { x: left + wide + 12.0, y: y + 2.0 + (DONE_HEAD - 2.0) / 2.0 };
+    frame.turning(chevron.x, chevron.y, std::f32::consts::PI * open, &mut || frame.icon(Icon::ChevronDown, chevron, 12.0, theme.text2));
     let clear = scene.lang.pick("清除", "Clear");
     let clear_w = frame.measure(clear, small) + 16.0;
     let x = left + width - clear_w;
@@ -917,7 +970,7 @@ mod tests {
                         if words {
                             paint_field(frame, &scene, (0.0, 0.0, wide), 8.0, &field, &mut hits);
                         } else {
-                            paint_field_ground(frame, &theme, (0.0, 0.0, wide), 8.0, 0.0, false);
+                            paint_field_ground(frame, &theme, (0.0, 0.0, wide), 8.0, 0.0, 0.0);
                         }
                     })
                     .expect("drawn")

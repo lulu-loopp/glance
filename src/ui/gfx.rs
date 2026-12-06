@@ -1656,6 +1656,13 @@ impl Canvas for Frame<'_> {
         self.scaled(x, y, scale, |_| paint());
     }
 
+    fn turning(&self, x: f32, y: f32, angle: f32, paint: &mut dyn FnMut()) {
+        if angle == 0.0 {
+            return paint();
+        }
+        self.turned(x, y, angle, (1.0, 1.0), |_| paint());
+    }
+
     fn ring(&self, halo: Color) {
         let begun = unsafe {
             (|| -> Result<Ring> {

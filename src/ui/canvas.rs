@@ -355,6 +355,11 @@ pub trait Canvas {
     fn zoomed(&self, _x: f32, _y: f32, _scale: f32, paint: &mut dyn FnMut()) {
         paint();
     }
+    /// What `paint` draws turned by `angle` (radians, clockwise) about `(x, y)` (DIPs), where the canvas can (else as
+    /// it is): a chevron as what it folds opens.
+    fn turning(&self, _x: f32, _y: f32, _angle: f32, paint: &mut dyn FnMut()) {
+        paint();
+    }
     /// The rectangle as a fill of it comes out on whole pixels (see `Frame::on_pixels`): for a control drawn in parts
     /// (a track and what fills it, a bar standing on a floor) to cut its parts out of one box, not each put on pixels
     /// alone, which left them a pixel apart. As it is, where nothing is put on pixels.

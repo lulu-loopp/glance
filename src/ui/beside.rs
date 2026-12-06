@@ -2080,7 +2080,7 @@ impl Beside {
         // all the while the page is up.
         let field = (PAD, SEARCH_TOP, inner, SEARCH);
         let (_, field_round) = super::view::field_fit(&theme, theme.radius, PAD);
-        super::view::paint_field_ground(frame, &theme, (field.0, field.1, field.2), field_round, 0.0, true);
+        super::view::paint_field_ground(frame, &theme, (field.0, field.1, field.2), field_round, 0.0, 1.0);
         let middle = field.1 + SEARCH / 2.0;
         frame.icon(Icon::Search, Point { x: field.0 + super::view::FIELD_ICON_AT, y: middle }, super::view::FIELD_ICON, theme.text3);
         let text_x = field.0 + super::view::FIELD_WORDS;

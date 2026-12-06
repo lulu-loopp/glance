@@ -5363,7 +5363,7 @@ impl<'a> Panel<'a> {
         // (What just came from a device nearby, coming in.)
         let thumbs_moving = self.thumbs.mark_arrived(now, view::arrived(), crate::station::run::ARRIVED_FOR) | thumbs_moving;
         // (What is chosen together on it, marked so.)
-        self.thumbs.mark_chosen(crate::station::select::marked(self.window.hwnd.0 as isize));
+        let thumbs_moving = self.thumbs.choose_together(now, crate::station::select::marked(self.window.hwnd.0 as isize)) | thumbs_moving;
         // What is kept at hand: the one held where it would go, the others making room; one let go, kept where it went
         // till the order comes so.
         let order: Vec<String> = crate::station::apps::shown().iter().map(|app| app.target.clone()).collect();
@@ -5664,6 +5664,8 @@ impl<'a> Panel<'a> {
     /// the overlay's and the game's.
     fn buttons_on(&self, history: Option<&[Arc<Sample>]>) -> Vec<(Hit, bool)> {
         let mut on = vec![(Hit::Pin, self.pinned), (Hit::Settings, self.settings_lit().is_some())];
+        // (Its to-do field and calendar form ringed as they are written in.)
+        on.extend(crate::ui::todo::ringed(self.window.hwnd));
         if let Some(history) = history {
             on.push((Hit::Overlay, self.controller.overlay_wanted()));
             on.push((Hit::Game, view::game_shown(history.last().map(std::slice::from_ref).unwrap_or_default())));
