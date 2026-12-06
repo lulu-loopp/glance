@@ -37,6 +37,17 @@ pub const fn leaving(came: Duration) -> Duration {
     Duration::from_nanos(came.as_nanos() as u64 * 2 / 3)
 }
 
+/// How a hover's ground comes up under the pointer (as a small thing appears), and how it goes as the pointer leaves
+/// (two thirds of that, quicker as it goes): the same with Windows' animation effects off, being a fade in place.
+pub const HOVER_IN: (Duration, Easing) = (QUICK, ENTER);
+pub const HOVER_OUT: (Duration, Easing) = (leaving(QUICK), LEAVE);
+
+/// How large a button pressed is drawn, of its size: it goes down so as it is pressed, over `PRESS_IN`, and springs
+/// back over `PRESS_OUT` as it is let go (or the pointer leaves it held), going past its size by under a fiftieth.
+pub const PRESSED: f32 = 0.94;
+pub const PRESS_IN: (Duration, Easing) = (Duration::from_millis(80), MOVE);
+pub const PRESS_OUT: (Duration, Easing) = (STANDARD, POP);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Easing(pub f32, pub f32, pub f32, pub f32);
 
@@ -372,6 +383,97 @@ impl Transition {
 
     pub fn jump(&mut self, value: f32) {
         *self = Transition::settled(value);
+    }
+}
+
+/// How lit what the pointer is over, or just left, is in a window (0 to 1), as its hover's ground comes and goes, and
+/// how large what it holds down is drawn: by what each is (`K`, as the window's hits are told apart).
+#[derive(Clone, Debug)]
+pub struct Lights<K> {
+    /// Each lit, or going out: its way, and how far along it was as they were last lit (see `light`).
+    lit: Vec<(K, Transition, f32)>,
+    /// The one held down, or just let go: its way, and how large it is drawn (of its size).
+    press: Option<(K, Transition, f32)>,
+}
+
+impl<K: Clone + PartialEq> Lights<K> {
+    pub const fn new() -> Self {
+        Lights { lit: Vec::new(), press: None }
+    }
+
+    /// Lit on to `now`: the hover's ground of `over` (what the pointer is over) coming up, the others' going (see
+    /// `HOVER_IN`); `pressed` (held down by the pointer, the pointer on it) going down to its size pressed, one let go
+    /// springing back to its size (see `PRESSED`; not with Windows' animation effects off: a button moving, drawn as
+    /// it is). Whether any is on its way still (more frames wanted).
+    pub fn light(&mut self, now: Instant, over: Option<&K>, pressed: Option<&K>) -> bool {
+        self.light_all(now, over.as_slice(), pressed)
+    }
+
+    /// As `light`, the pointer over each of `over` at once (a thing and what is on it: a row and its button).
+    pub fn light_all(&mut self, now: Instant, over: &[&K], pressed: Option<&K>) -> bool {
+        for one in over {
+            if !self.lit.iter().any(|(key, ..)| key == *one) {
+                self.lit.push(((*one).clone(), Transition::settled(0.0), 0.0));
+            }
+        }
+        let mut moving = false;
+        for (key, way, lit) in &mut self.lit {
+            moving |= way.toward(if over.contains(&&*key) { 1.0 } else { 0.0 }, now, HOVER_IN, HOVER_OUT);
+            *lit = way.value(now);
+        }
+        self.lit.retain(|(key, way, lit)| over.contains(&key) || way.target() != 0.0 || *lit > 0.0);
+        let pressed = pressed.filter(|_| !reduced());
+        match (pressed, &mut self.press) {
+            (Some(key), Some((held, way, _))) if held == key => moving |= way.toward(PRESSED, now, PRESS_OUT, PRESS_IN),
+            (Some(key), press) => {
+                let mut way = Transition::settled(1.0);
+                way.retarget(PRESSED, PRESS_IN.0, PRESS_IN.1, now);
+                *press = Some((key.clone(), way, 1.0));
+                moving = true;
+            }
+            (None, Some((_, way, _))) => moving |= way.toward(1.0, now, PRESS_OUT, PRESS_IN),
+            (None, None) => {}
+        }
+        if let Some((_, way, size)) = &mut self.press {
+            *size = way.value(now);
+        }
+        if self.press.as_ref().is_some_and(|(_, way, _)| way.target() == 1.0 && way.done(now)) {
+            self.press = None;
+        }
+        moving
+    }
+
+    /// How lit `key`'s hover's ground is (0 to 1), as they were last lit: none where they have not lit it (where
+    /// nothing is lit as the pointer moves: a picture of it, its hover as it says).
+    pub fn of(&self, key: &K) -> Option<f32> {
+        self.lit.iter().find(|(k, ..)| k == key).map(|(.., lit)| *lit)
+    }
+
+    /// How lit `key` is (0 to 1), as they were last lit, else lit as `over` (the pointer on it or not) says.
+    pub fn lit(&self, key: &K, over: bool) -> f32 {
+        self.of(key).unwrap_or(if over { 1.0 } else { 0.0 })
+    }
+
+    /// How large `key` is drawn as it is pressed, of its size (1, not pressed).
+    pub fn pressed(&self, key: &K) -> f32 {
+        self.press.as_ref().filter(|(k, ..)| k == key).map_or(1.0, |(.., size)| *size)
+    }
+}
+
+impl<K: Clone + PartialEq> Default for Lights<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: std::hash::Hash> std::hash::Hash for Lights<K> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for (key, _, lit) in &self.lit {
+            (key, lit.to_bits()).hash(state);
+        }
+        if let Some((key, _, size)) = &self.press {
+            (key, size.to_bits()).hash(state);
+        }
     }
 }
 

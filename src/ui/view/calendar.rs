@@ -208,9 +208,6 @@ thread_local! {
     /// glides, where it glides from (by when it began: see `CHOSE`).
     static BOX_DRAWN: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
     static BOX_GLIDE: Cell<Option<(Instant, (f32, f32))>> = const { Cell::new(None) };
-    /// The day last lit by the pointer over the month (its number) and since when: its box fades in (see `LIT_FADE`).
-    /// (Not put back as the pointer leaves: a window drawn with none lit is not the one the pointer is over.)
-    static LIT: Cell<Option<(i64, Instant)>> = const { Cell::new(None) };
     /// The rows the lane was last made with (see `drawn`).
     static DRAWN: std::cell::RefCell<Vec<EventRow>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The event just taken away: what puts it back, its title, till when it may be.
@@ -281,32 +278,9 @@ fn show(month: Option<((i32, u32), Day)>) {
 const DAY_SWITCH: Duration = crate::ui::motion::STANDARD;
 const DAY_SLIDE: f32 = 16.0;
 
-/// How long a day's box takes to fade in as the pointer comes onto the day (as hover changes).
-const LIT_FADE: Duration = crate::ui::motion::QUICK;
-
 /// Another day of the month just chosen: when, the one chosen before, the side it is on (see `CHOSE`), while it glides.
 fn choosing(now: Instant) -> Option<(Instant, Day, i8)> {
     CHOSE.get().filter(|(since, _, _)| now.saturating_duration_since(*since) < DAY_SWITCH)
-}
-
-/// How far the box of the day of `number`, lit, has faded in (0 to 1), lit now: since it was first lit (see `LIT`).
-fn lit_shown(number: i64, now: Instant) -> f32 {
-    let since = match LIT.get() {
-        Some((lit, since)) if lit == number => since,
-        _ => {
-            LIT.set(Some((number, now)));
-            now
-        }
-    };
-    if crate::ui::motion::reduced() {
-        return 1.0;
-    }
-    crate::ui::motion::ENTER.at(now.saturating_duration_since(since).as_secs_f32() / LIT_FADE.as_secs_f32())
-}
-
-/// Whether the box of a day lit is still fading in.
-fn lit_fading(now: Instant) -> bool {
-    LIT.get().is_some_and(|(_, since)| now.saturating_duration_since(since) < LIT_FADE)
 }
 
 /// How a thing moves where it is (see `motion::MOVE`), `t` of the way (0 to 1).
@@ -528,10 +502,11 @@ fn paint_strip(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, 
         }
     }
     if let Some(soon) = row.join {
-        right = paint_join(frame, (scene.theme, scene.lang, scene.hover), (right, middle), row.key, soon, hits) - 10.0;
+        right = paint_join(frame, (scene.theme, scene.lang, &|hit| scene.lit(hit), &|hit| scene.pressed(hit)), (right, middle), row.key, soon, hits) - 10.0;
     }
-    if scene.hover == Some(hit) {
-        frame.fill_rounded(theme.hover, x - 4.0, middle - ROW / 2.0 + 2.0, right - x + 8.0, ROW - 4.0, theme.control_radius.min(10.0));
+    let lit = scene.lit(hit);
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), x - 4.0, middle - ROW / 2.0 + 2.0, right - x + 8.0, ROW - 4.0, theme.control_radius.min(10.0));
     }
     let bar = if row.colour == 0 { theme.text2 } else { Color::hex(row.colour, 1.0) };
     frame.fill_rounded(bar, x, middle - 17.0, BAR, 34.0, BAR / 2.0);
@@ -696,7 +671,7 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
         form: None,
         turned: turning(Instant::now()),
         chose: choosing(Instant::now()),
-        moving: if turning(Instant::now()).is_some() || choosing(Instant::now()).is_some() || lit_fading(Instant::now()) { crate::station::now_ms() } else { 0 },
+        moving: if turning(Instant::now()).is_some() || choosing(Instant::now()).is_some() { crate::station::now_ms() } else { 0 },
     };
     (title, lane, lists)
 }
@@ -1209,9 +1184,11 @@ pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f
             let small = theme.small;
             let wide = frame.measure(&says, small) + 16.0;
             let hit = Hit::Calendar(CalendarHit::Back);
-            let lit = scene.hover == Some(hit);
-            frame.fill_rounded(if lit { theme.hover } else { theme.track }, x, button + 2.0, wide, MEDIA_ROW - 4.0, (MEDIA_ROW - 4.0) / 2.0);
-            frame.text(&says, small, theme.text, x + 8.0, frame.line_in(small, button, MEDIA_ROW), wide, Align::Start);
+            let lit = scene.lit(hit);
+            frame.zoomed(x + wide / 2.0, button + MEDIA_ROW / 2.0, scene.pressed(hit), &mut || {
+                frame.fill_rounded(theme.track.mix(theme.hover, lit), x, button + 2.0, wide, MEDIA_ROW - 4.0, (MEDIA_ROW - 4.0) / 2.0);
+                frame.text(&says, small, theme.text, x + 8.0, frame.line_in(small, button, MEDIA_ROW), wide, Align::Start);
+            });
             hits.push((x, button, wide, MEDIA_ROW, hit));
         }
     }
@@ -1232,30 +1209,32 @@ pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f
 /// The join button of the meeting of the event `key`, its right edge at `right`, centred on `middle`, in the list's own
 /// tones (a solid accent pill stood out of the rows round it): the accent's ink on a tint of it where it begins `soon`
 /// or has begun, else grey on the grey a button under the pointer has. Where its left edge is.
-fn paint_join(frame: &dyn Canvas, (theme, lang, hover): (&Theme, Lang, Option<Hit>), (right, middle): (f32, f32), key: u64, soon: bool, hits: &mut Vec<HitBox>) -> f32 {
+fn paint_join(frame: &dyn Canvas, (theme, lang, lit, pressed): (&Theme, Lang, &dyn Fn(Hit) -> f32, &dyn Fn(Hit) -> f32), (right, middle): (f32, f32), key: u64, soon: bool, hits: &mut Vec<HitBox>) -> f32 {
     let says = lang.pick("加入", "Join");
     let font = Font { weight: 600.0, ..theme.small };
     let (wide, tall) = (frame.measure(says, font) + 38.0, 26.0);
     let at = right - wide;
     let hit = Hit::Calendar(CalendarHit::Join(key));
-    let lit = hover == Some(hit);
+    let lit = lit(hit);
     let (fill, ink) = if soon {
         tinted(theme, lit)
     } else {
-        (theme.text.alpha(if lit { 0.12 } else { 0.06 }), theme.text2)
+        (theme.text.alpha(0.06 + 0.06 * lit), theme.text2)
     };
-    frame.fill_rounded(fill, at, middle - tall / 2.0, wide, tall, tall / 2.0);
-    frame.icon(Icon::Video, Point { x: at + 16.0, y: middle }, 14.0, ink);
-    frame.text(says, font, ink, at + 28.0, frame.line_top(font, middle), wide - 28.0, Align::Start);
+    frame.zoomed(at + wide / 2.0, middle, pressed(hit), &mut || {
+        frame.fill_rounded(fill, at, middle - tall / 2.0, wide, tall, tall / 2.0);
+        frame.icon(Icon::Video, Point { x: at + 16.0, y: middle }, 14.0, ink);
+        frame.text(says, font, ink, at + 28.0, frame.line_top(font, middle), wide - 28.0, Align::Start);
+    });
     hits.push((at, middle - tall / 2.0, wide, tall, hit));
     at
 }
 
 /// A join button's ground and ink in the accent, `lit` under the pointer: the accent's ink on a tint of it, as the
 /// rows and the cards round it are (a solid accent ground stood out of them, its words dark on it).
-pub(crate) fn tinted(theme: &Theme, lit: bool) -> (Color, Color) {
+pub(crate) fn tinted(theme: &Theme, lit: f32) -> (Color, Color) {
     let accent = accent(theme);
-    (accent.alpha(if lit { 0.24 } else { 0.14 }), accent)
+    (accent.alpha(0.14 + 0.10 * lit), accent)
 }
 
 /// The colour that marks what is chosen and today's number: Glance's accent.
@@ -1405,12 +1384,9 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f
         let hit = Hit::Calendar(CalendarHit::Day(cell.day.number()));
         let chosen = cell.day == lane.chosen;
         // (The box of the day lit as far in from the cell's top and bottom as from its sides: those of two days one over
-        // the other apart as those side by side are. Fading in as the pointer comes onto it.)
-        if !chosen && scene.hover == Some(hit) && shift == 0.0 {
-            let lit = lit_shown(cell.day.number(), now);
-            if lit < 1.0 {
-                GLIDING.with(|gliding| gliding.set(true));
-            }
+        // the other apart as those side by side are. Fading in as the pointer comes onto it, and out as it leaves.)
+        let lit = if !chosen && shift == 0.0 { scene.lit(hit) } else { 0.0 };
+        if lit > 0.0 {
             frame.fill_rounded(theme.hover.alpha(lit), x + inset, cy + inset, column - 2.0 * inset, cell_tall - 2.0 * inset, round);
         }
         let today = cell.day == lane.today;
@@ -1468,8 +1444,10 @@ fn paint_undo(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f3
     let button_w = frame.measure(label, small) + 24.0;
     let (bx, by, bh) = (x + w - button_w - 5.0, top + 5.0, h - 10.0);
     let hit = Hit::Calendar(CalendarHit::Undo);
-    frame.fill_rounded(if scene.hover == Some(hit) { theme.hover } else { theme.track }, bx, by, button_w, bh, theme.control_radius.min(8.0));
-    centred(frame, label, small, theme.text, bx, frame.line_in(small, by, bh), button_w);
+    frame.zoomed(bx + button_w / 2.0, by + bh / 2.0, scene.pressed(hit), &mut || {
+        frame.fill_rounded(theme.track.mix(theme.hover, scene.lit(hit)), bx, by, button_w, bh, theme.control_radius.min(8.0));
+        centred(frame, label, small, theme.text, bx, frame.line_in(small, by, bh), button_w);
+    });
     hits.push((bx, by, button_w, bh, hit));
     let room = bx - x - 22.0;
     let quoted = |title: &str| if scene.lang == Lang::Zh { format!("已删除「{title}」") } else { format!("Deleted “{title}”") };
@@ -1494,7 +1472,7 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     let now = Instant::now();
     let tall = FORM - FORM_TOP - FORM_BOTTOM;
     let round = theme.control_radius.min(14.0);
-    let lit = scene.hover == Some(Hit::Calendar(CalendarHit::Field)) && !form.writing;
+    let lit = if form.writing { 0.0 } else { scene.lit(Hit::Calendar(CalendarHit::Field)) };
     crate::ui::view::paint_ground(frame, theme, (x, y, width, tall), round, lit, form.writing);
     let small = theme.small;
     // The segments, on their track: as wide as their words, the thumb under the one chosen.
@@ -1512,14 +1490,15 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     let (todo_x, todo_w) = span(1);
     let at = f32::from_bits(form.thumb);
     let (thumb_x, thumb_w) = (event_x + (todo_x - event_x) * at, event_w + (todo_w - event_w) * at);
-    crate::ui::pick::thumb(frame, theme, (thumb_x, row + pad, thumb_w, FORM_ROW - 2.0 * pad), 8.0, false);
+    crate::ui::pick::thumb(frame, theme, (thumb_x, row + pad, thumb_w, FORM_ROW - 2.0 * pad), 8.0, 0.0);
     for (i, (event, words)) in says.iter().enumerate() {
         let (bx, bw) = span(i);
         let hit = Hit::Calendar(CalendarHit::Kind(*event));
-        if scene.hover == Some(hit) && i != chosen {
-            frame.fill_rounded(theme.hover, bx, row + pad, bw, FORM_ROW - 2.0 * pad, 8.0);
+        let lit = if i != chosen { scene.lit(hit) } else { 0.0 };
+        if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), bx, row + pad, bw, FORM_ROW - 2.0 * pad, 8.0);
         }
-        let ink = if i == chosen { theme.text } else { theme.text2 };
+        let ink = if i == chosen { theme.text } else { theme.text2.mix(theme.text, lit) };
         centred(frame, words, small, ink, bx, frame.line_in(small, row, FORM_ROW), bw);
         hits.push((bx, row, bw, FORM_ROW, hit));
     }
@@ -1555,11 +1534,13 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     // The chips: its time (popping as it changes: larger a moment, and back), and an event's calendar.
     let chips = row + FORM_ROW + FORM_GAP;
     let mut chip = |at: f32, wide: f32, hit: Hit, scale: f32, inside: &dyn Fn(f32, f32)| {
-        let lit = scene.hover == Some(hit);
+        let lit = scene.lit(hit);
         let (cx, cy) = (at + wide / 2.0, chips + CHIP / 2.0);
         let (w, h) = (wide * scale, CHIP * scale);
-        frame.fill_rounded(if lit { theme.hover } else { theme.track }, cx - w / 2.0, cy - h / 2.0, w, h, 8.0 * scale);
-        inside(cx - w / 2.0, scale);
+        frame.zoomed(cx, cy, scene.pressed(hit), &mut || {
+            frame.fill_rounded(theme.track.mix(theme.hover, lit), cx - w / 2.0, cy - h / 2.0, w, h, 8.0 * scale);
+            inside(cx - w / 2.0, scale);
+        });
         hits.push((at, chips, wide, CHIP, hit));
     };
     let pop = form.timed.map_or(0.0, |since| (now.saturating_duration_since(since).as_secs_f32() / POP.as_secs_f32()).min(1.0));
@@ -1600,8 +1581,9 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
         RowOf::Event { .. } => Hit::Calendar(CalendarHit::Event(row.key)),
         RowOf::Todo { n, key, .. } => Hit::Calendar(CalendarHit::Todo(n, key)),
     };
-    if scene.hover == Some(row_hit) {
-        frame.fill_rounded(theme.hover, left - 4.0, y + 2.0, width + 8.0, ROW - 4.0, theme.control_radius.min(10.0));
+    let lit = scene.lit(row_hit);
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), left - 4.0, y + 2.0, width + 8.0, ROW - 4.0, theme.control_radius.min(10.0));
     }
     let bold = Font { weight: 600.0, ..small };
     let tiny = Font { size: (small.size - 1.0).max(9.0), ..small };
@@ -1624,8 +1606,8 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
                 frame.fill_rounded(mark.alpha(fade), bx, by, BOX, BOX, BOX / 2.0);
                 frame.icon(Icon::Check, Point { x: bx + BOX / 2.0, y: middle }, BOX * 0.72, on_mark);
             } else {
-                let edge = if scene.hover == Some(hit) { mark } else { theme.text2 };
-                frame.stroke_rounded(Fill::Solid(edge), bx + 0.8, by + 0.8, BOX - 1.6, BOX - 1.6, BOX / 2.0, 1.6);
+                let edge = theme.text2.mix(mark, scene.lit(hit));
+                frame.zoomed(bx + BOX / 2.0, middle, scene.pressed(hit), &mut || frame.stroke_rounded(Fill::Solid(edge), bx + 0.8, by + 0.8, BOX - 1.6, BOX - 1.6, BOX / 2.0, 1.6));
             }
             hits.push((bx - 6.0, y, BOX + 12.0, ROW, hit));
         }
@@ -1633,7 +1615,7 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
     let words = mark_x + BAR + BAR_GAP;
     let mut right = left + width;
     if let Some(soon) = row.join {
-        right = paint_join(frame, (scene.theme, scene.lang, scene.hover), (right, middle), row.key, soon, hits) - 8.0;
+        right = paint_join(frame, (scene.theme, scene.lang, &|hit| scene.lit(hit), &|hit| scene.pressed(hit)), (right, middle), row.key, soon, hits) - 8.0;
     }
     let room = (right - words).max(0.0);
     let title_font = Font { weight: 600.0, ..theme.body };
@@ -1705,8 +1687,8 @@ mod tests {
                     frame.text("Group Meeting", title, theme.text, 12.0, frame.line_top(title, y + 30.0), 140.0, Align::Start);
                     let mut right = w - 12.0;
                     for (key, soon, hover) in [(1u64, true, true), (2, true, false), (3, false, true), (4, false, false)] {
-                        let hovered = hover.then_some(Hit::Calendar(CalendarHit::Join(key)));
-                        right = paint_join(frame, (&theme, Lang::Zh, hovered), (right, y + 30.0), key, soon, &mut Vec::new()) - 8.0;
+                        let lit = move |_: Hit| if hover { 1.0 } else { 0.0 };
+                        right = paint_join(frame, (&theme, Lang::Zh, &lit, &|_| 1.0), (right, y + 30.0), key, soon, &mut Vec::new()) - 8.0;
                     }
                 }
             })
@@ -1865,16 +1847,6 @@ END:VCALENDAR
         assert!(turning(Instant::now()).is_some());
         TURNED.with(|turned| turned.set(None));
         back();
-        let now = Instant::now();
-        assert_eq!(lit_shown(1, now), 0.0);
-        assert!(lit_fading(now));
-        // (Eased in, as what comes: more than half at half the time.)
-        let half = lit_shown(1, now + LIT_FADE / 2);
-        assert!(half > 0.5 && half < 1.0, "{half}");
-        assert_eq!(lit_shown(1, now + LIT_FADE), 1.0);
-        assert!(!lit_fading(now + LIT_FADE));
-        assert_eq!(lit_shown(2, now + LIT_FADE), 0.0);
-        LIT.set(None);
     }
 
     /// The countries' holidays as chosen: the United States' named under their numbers (before a lunar day, after a

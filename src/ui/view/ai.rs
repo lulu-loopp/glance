@@ -1182,10 +1182,9 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, ink: Ink, block: &AiBlock
             // The whole head opens or closes the lane, where it opens.
             if let Some(opened) = opened {
                 let hit = Hit::Ai(*source);
-                let lit = scene.hover == Some(hit);
                 let icon = if *opened { Icon::ChevronUp } else { Icon::ChevronDown };
                 part("chevron");
-                frame.icon(icon, Point { x: left + width - 8.0, y: y + HEAD / 2.0 }, 14.0, if lit { theme.text } else { theme.text3 });
+                frame.icon(icon, Point { x: left + width - 8.0, y: y + HEAD / 2.0 }, 14.0, theme.text3.mix(theme.text, scene.lit(hit)));
                 hits.push((left, y, width, HEAD, hit));
             }
         }
@@ -1507,11 +1506,12 @@ pub(super) fn paint_strip(frame: &dyn Canvas, scene: &Scene, dock: &Dock, (x, y,
     let middle = y + h / 2.0;
     let k = (band / 50.0).min(1.0);
     let radius = STRIP_RING * k;
-    let lit = |spot: Spot| scene.hover == Some(Hit::AiSlot(spot));
+    let lit = |spot: Spot| scene.lit(Hit::AiSlot(spot));
     let at = |x: f32, wide: f32| ((x, middle - band / 2.0, wide, band), (x, middle - pill / 2.0, wide, pill, pill / 2.0));
     let spot = |hits: &mut Vec<HitBox>, spot: Spot, ((hx, hy, hw, hh), (px, py, pw, ph, round)): ((f32, f32, f32, f32), (f32, f32, f32, f32, f32))| {
-        if lit(spot) {
-            frame.fill_rounded(theme.hover, px, py, pw, ph, round);
+        let lit = lit(spot);
+        if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), px, py, pw, ph, round);
         }
         hits.push((hx, hy, hw, hh, Hit::AiSlot(spot)));
     };
@@ -2007,10 +2007,10 @@ pub(super) fn paint_least(frame: &dyn Canvas, scene: &Scene, ink: Ink, (dock, mo
         return None;
     }
     // Each spot the pointer rests on to show its card, as on the dock.
-    let lit = |spot: Spot| scene.hover == Some(Hit::AiSlot(spot));
     let mut spot = |spot: Spot, (sx, sy, sw, sh): (f32, f32, f32, f32)| {
-        if lit(spot) {
-            frame.fill_rounded(theme.hover, sx - 4.0, sy - 4.0, sw + 8.0, sh + 8.0, 12.0);
+        let lit = scene.lit(Hit::AiSlot(spot));
+        if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), sx - 4.0, sy - 4.0, sw + 8.0, sh + 8.0, 12.0);
         }
         hits.push((sx, sy, sw, sh, Hit::AiSlot(spot)));
     };
@@ -2182,8 +2182,9 @@ fn paint_one(frame: &dyn Canvas, scene: &Scene, dock: &Dock, (x, y, w, h): (f32,
         }
         _ => return arranged,
     };
-    if scene.hover == Some(Hit::AiSlot(spot)) {
-        frame.fill_rounded(theme.hover, left - 4.0, middle - tall / 2.0 - 4.0, width + 8.0, tall + 8.0, 12.0);
+    let lit = scene.lit(Hit::AiSlot(spot));
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), left - 4.0, middle - tall / 2.0 - 4.0, width + 8.0, tall + 8.0, 12.0);
     }
     hits.push((left, middle - tall / 2.0, width, tall, Hit::AiSlot(spot)));
     let key = match spot {
@@ -2232,8 +2233,8 @@ fn pager_dots(frame: &dyn Canvas, scene: &Scene, (x, top, tall): (f32, f32, f32)
         let on = (n + count - first) % count < per;
         let length = if on { long } else { dot };
         let hit = Hit::AiPage(n as u32);
-        let lit = on || scene.hover == Some(hit);
-        frame.fill_rounded(if lit { theme.text } else { theme.text3 }, x - dot / 2.0, dot_y, dot, length, dot / 2.0);
+        let lit = if on { 1.0 } else { scene.lit(hit) };
+        frame.fill_rounded(theme.text3.mix(theme.text, lit), x - dot / 2.0, dot_y, dot, length, dot / 2.0);
         hits.push((x - PAGER / 2.0, dot_y - gap / 2.0, PAGER, length + gap, hit));
         dot_y += length + gap;
     }
@@ -2453,11 +2454,11 @@ pub(super) fn draw_dock(frame: &dyn Canvas, scene: &Scene, dock: &Dock, across: 
     let parts = count as f32 + if dock.today.is_some() { 2.0 } else { 1.0 };
     let natural = dock_size(across, count, dock.today.is_some());
     let figure_of = |slot: &Slot| figure_ink(theme, slot);
-    let lit = |spot: Spot| scene.hover == Some(Hit::AiSlot(spot));
     // Each spot the pointer rests on to show its card beside the dock: where it is, and its plate lit under the pointer.
     let spot = |frame: &dyn Canvas, spot: Spot, (x, y, w, h): (f32, f32, f32, f32), (px, py, pw, ph, round): (f32, f32, f32, f32, f32)| {
-        if lit(spot) {
-            frame.fill_rounded(theme.hover, px, py, pw, ph, round);
+        let lit = scene.lit(Hit::AiSlot(spot));
+        if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), px, py, pw, ph, round);
         }
         hits.borrow_mut().push((x, y, w, h, Hit::AiSlot(spot)));
     };

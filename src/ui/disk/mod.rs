@@ -734,6 +734,8 @@ pub struct Organizer {
     anim: Option<Anim>,
     change: Option<Change>,
     dims: HashMap<Key, f32>,
+    /// How lit each block is as the pointer comes onto it and leaves it (0 to 1, eased as `dims` are).
+    hots: HashMap<Key, f32>,
     /// The block under the pointer (its place in the layout); the file chosen (by its path).
     hover: Option<usize>,
     chosen: Option<PathBuf>,
@@ -854,6 +856,7 @@ impl Organizer {
             anim: None,
             change: None,
             dims: HashMap::new(),
+            hots: HashMap::new(),
             hover: None,
             chosen: None,
             filter: Filter::default(),

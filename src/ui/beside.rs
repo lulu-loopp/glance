@@ -154,6 +154,8 @@ const SOUND_TICK_MS: u32 = 33;
 /// (see `Beside::going`), drawn each frame till it is gone.
 const APPEARING: usize = 8;
 const GOING: usize = 9;
+/// Drawn again each frame while a hover's ground comes or goes, or what was held down springs back (see `lights`).
+const LIGHTING: usize = 10;
 
 /// The page's window while one is up (0 while none is): what a page's going asked for later is for (see `go_soon`).
 static PAGE: AtomicIsize = AtomicIsize::new(0);
@@ -195,7 +197,7 @@ pub fn is_up() -> bool {
     UP.load(Ordering::Acquire)
 }
 
-use super::appear::{Appear, Toward, OUT};
+use super::appear::{Appear, Toward};
 
 /// Where what the page opened from is, from it (see `appear`): the panel beside it, or above it.
 fn toward_of(side: Side) -> Toward {
@@ -338,6 +340,9 @@ struct Beside {
     /// What a press began on (a press acts only let go on the same), and Windows' chooser asked for by one (opened
     /// once the page is free: see `WM_LBUTTONUP`).
     pressed: Option<Hit>,
+    /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn (see
+    /// `motion::Lights`): lit as it is drawn (see `LIGHTING`).
+    lights: super::motion::Lights<Hit>,
     choosing: bool,
     /// Quick launch's adding: the kind listed; something dragged over it to be added; a kept thing held (what opens
     /// it, where it was pressed, whether it is being dragged); how far what is kept is scrolled along, and the most.
@@ -416,8 +421,10 @@ enum Hit {
     Choose,
     /// A note's menu.
     NoteMenu,
-    /// A thing listed, by what opens it and its name: added, or taken off where it is kept already.
+    /// A thing listed, by what opens it and its name: added, or taken off where it is kept already. The plus at its
+    /// end, lit apart from it (pressed, the row is).
     Pick(String, String),
+    PickMark(String),
     /// Something of the sound's page (see `outputs`).
     Sound(super::outputs::Hit),
 }
@@ -666,6 +673,7 @@ fn show(opening: Opening) {
             inset,
             frost: 0.0,
             pressed: None,
+            lights: super::motion::Lights::new(),
             choosing: false,
             kind: Kinds::Programs,
             dropping: false,
@@ -873,7 +881,7 @@ fn going_on() {
     let over = GONE.with(|gone| {
         let mut gone = gone.borrow_mut();
         let Some(beside) = gone.as_mut() else { return false };
-        if beside.going.is_some_and(|going| going.elapsed() >= OUT) {
+        if beside.going.is_some_and(|going| going.elapsed() >= super::appear::takes_out()) {
             return true;
         }
         beside.draw();
@@ -888,7 +896,7 @@ fn going_on() {
 /// (none: not its, the page's own, its own timers among them, or the system's to answer as well). The page's own part is
 /// done then too, or as soon as the page is free.
 fn write(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Option<LRESULT>> {
-    if message == WM_TIMER && matches!(wparam.0, BLINK | AGAIN | KEEP | FOLLOW | SHOW | SLIDING | SOUND_TICK | APPEARING | GOING) {
+    if message == WM_TIMER && matches!(wparam.0, BLINK | AGAIN | KEEP | FOLLOW | SHOW | SLIDING | SOUND_TICK | APPEARING | GOING | LIGHTING) {
         return None;
     }
     let answer = ANSWER.with(|held| held.borrow().clone())?;
@@ -909,7 +917,7 @@ fn ours(window: HWND) -> bool {
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let point = || ((lparam.0 & 0xFFFF) as i16 as f32, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32);
     // (A frame of its motions taken: see `motion::frames`.)
-    if message == WM_TIMER && matches!(wparam.0, SLIDING | APPEARING | GOING) {
+    if message == WM_TIMER && matches!(wparam.0, SLIDING | APPEARING | GOING | LIGHTING) {
         crate::ui::motion::frames::took(hwnd);
     }
     // (The page closed, going: a frame on.)
@@ -938,6 +946,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             with(|beside| {
                 let (x, y) = beside.on_page(x, y);
                 beside.hold(x, y);
+                // (Held down, drawn smaller: see `lights`.)
+                beside.redraw();
             });
         }
         WM_PAINT => {
@@ -991,6 +1001,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             .unwrap_or(false);
             if close {
                 gone();
+            } else {
+                // (Let go, springing back: see `lights`.)
+                with(|beside| beside.redraw());
             }
             // Windows' chooser, asked for: opened with the page free (its own loop hands the page its messages
             // meanwhile), what is chosen added after.
@@ -1064,7 +1077,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                         beside.sound_tick();
                         return;
                     }
-                    APPEARING => {
+                    APPEARING | LIGHTING => {
                         beside.redraw();
                         return;
                     }
@@ -1197,11 +1210,9 @@ impl Beside {
         self.shown = true;
         crate::perf::mark(|| "beside shown".into());
         // (Come in from what it opened from, as the first frame drawn whole shows: see `Appear`.)
-        if !crate::ui::motion::reduced() {
-            self.came = Some(std::time::Instant::now());
-            crate::ui::motion::frames::every(self.hwnd, APPEARING);
-            self.redraw();
-        }
+        self.came = Some(std::time::Instant::now());
+        crate::ui::motion::frames::every(self.hwnd, APPEARING);
+        self.redraw();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), SHOW);
             let _ = ShowWindow(self.hwnd, SW_SHOW);
@@ -1565,7 +1576,8 @@ impl Beside {
         match hit {
             Hit::Close => return true,
             Hit::Sound(hit) => self.sound.pressed(hit),
-            Hit::Search | Hit::Kept(_) => {}
+            // (A row's plus is pressed as its row: found after it.)
+            Hit::Search | Hit::Kept(_) | Hit::PickMark(_) => {}
             Hit::Kind(kind) => {
                 self.kind = kind;
                 self.search = Typing::most(SEARCH_MOST);
@@ -1668,6 +1680,15 @@ impl Beside {
     }
 
     fn draw(&mut self) {
+        // (Lit as the pointer is now, on what was drawn last: drawn again each frame while that moves.)
+        let over = self.over();
+        let held = self.pressed.clone().filter(|held| over.first() == Some(held));
+        let over: Vec<&Hit> = over.iter().collect();
+        if self.lights.light_all(std::time::Instant::now(), &over, held.as_ref()) {
+            crate::ui::motion::frames::every(self.hwnd, LIGHTING);
+        } else {
+            crate::ui::motion::frames::none(self.hwnd, LIGHTING);
+        }
         let mut inside = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut inside);
@@ -1868,6 +1889,18 @@ impl Beside {
             .collect()
     }
 
+    /// Each thing the pointer is on, as the page was last drawn (a row and the mark on it).
+    fn over(&self) -> Vec<Hit> {
+        let Some((x, y)) = self.pointer else { return Vec::new() };
+        self.hits.iter().filter(|(hx, hy, w, h, _)| x >= *hx && x < hx + w && y >= *hy && y < hy + h).map(|hit| hit.4.clone()).collect()
+    }
+
+    /// How lit `hit` is (0 to 1): its hover's ground coming as the pointer comes onto it, going as it leaves (see
+    /// `lights`).
+    fn lit(&self, hit: &Hit) -> f32 {
+        self.lights.lit(hit, self.over().contains(hit))
+    }
+
     /// What is at (`x`, `y`) DIPs on the page, as it was last drawn.
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         self.hits.iter().find(|(hx, hy, w, h, _)| x >= *hx && x < hx + w && y >= *hy && y < hy + h).map(|hit| hit.4.clone())
@@ -1912,8 +1945,8 @@ impl Beside {
         writing.paint(frame, &theme, lang, (0.0, 0.0, width, height), (-self.inset, -self.inset), self.scale, self.caret_on);
         for (nth, hit, icon) in [(0, Hit::Close, Icon::Close), (1, Hit::NoteMenu, Icon::Ellipsis)] {
             let place = super::note::button_at(nth, (0.0, 0.0, width));
-            let lit = self.pointer.is_some_and(|(x, y)| x >= place.0 && x < place.0 + place.2 && y >= place.1 && y < place.1 + place.3);
-            super::note::paint_button(frame, &theme, place, icon, lit);
+            let (lit, size) = (self.lit(&hit), self.lights.pressed(&hit));
+            frame.zoomed(place.0 + place.2 / 2.0, place.1 + place.3 / 2.0, size, &mut || super::note::paint_button(frame, &theme, place, icon, lit));
             hits.push((place.0, place.1, place.2, place.3, hit));
         }
         self.hits = hits;
@@ -1927,8 +1960,8 @@ impl Beside {
         let theme = self.theme.clone();
         let lang = self.lang;
         let mut hits = Vec::new();
-        let pointer = self.pointer;
-        let lit = |at: (f32, f32, f32, f32)| pointer.is_some_and(|(x, y)| x >= at.0 && x < at.0 + at.2 && y >= at.1 && y < at.1 + at.3);
+        let (over_now, lights) = (self.over(), &self.lights);
+        let lit = |hit: &Hit| lights.lit(hit, over_now.contains(hit));
         let round = |tall: f32| if theme.skin == Skin::Glass { tall / 2.0 } else { theme.control_radius.max(4.0).min(tall / 2.0) };
         self.paint_ground(frame, (width, height));
         // Its head.
@@ -1943,10 +1976,13 @@ impl Beside {
         };
         frame.text(&said, theme.small, theme.text3, PAD + title_w + 10.0, 19.0, inner - title_w - 40.0, Align::Start);
         let close = (width - PAD - 28.0, 12.0, 28.0, 28.0);
-        if lit(close) {
-            frame.fill_rounded(theme.hover, close.0, close.1, close.2, close.3, round(28.0));
-        }
-        frame.icon(Icon::Close, Point { x: close.0 + 14.0, y: close.1 + 14.0 }, 16.0, theme.text2);
+        frame.zoomed(close.0 + 14.0, close.1 + 14.0, lights.pressed(&Hit::Close), &mut || {
+            let lit = lit(&Hit::Close);
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), close.0, close.1, close.2, close.3, round(28.0));
+            }
+            frame.icon(Icon::Close, Point { x: close.0 + 14.0, y: close.1 + 14.0 }, 16.0, theme.text2);
+        });
         hits.push((close.0, close.1, close.2, close.3, Hit::Close));
         // What is kept, along a strip scrolled by the wheel where it is more than fits.
         let strip = (PAD - 4.0, STRIP_TOP, inner + 8.0, STRIP_CELL);
@@ -1964,22 +2000,36 @@ impl Beside {
                 continue;
             }
             let cell = (x, STRIP_TOP, STRIP_CELL, STRIP_CELL);
-            let over = lit(cell) && held.is_none();
-            if over || held.as_ref().is_some_and(|(moving, ..)| *moving == app.target) {
+            let (kept_hit, unkeep) = (Hit::Kept(app.target.clone()), Hit::Unkeep(app.target.clone()));
+            // (Lit while the pointer is on it or its cross, coming and going; nothing lit while one is dragged.)
+            let over = if held.is_none() { lit(&kept_hit).max(lit(&unkeep)) } else { 0.0 };
+            let carried = held.as_ref().is_some_and(|(moving, ..)| *moving == app.target);
+            if over > 0.0 || carried {
+                let faded = !carried && over < 1.0;
+                if faded {
+                    frame.fade(over);
+                }
                 super::view::app_plate(frame, &theme, (cell.0, cell.1, cell.2), 6.0);
+                if faded {
+                    frame.unfade();
+                }
             }
             super::view::paint_app(frame, &theme, &app.name, &app.target, x + 6.0, STRIP_TOP + 6.0, STRIP_CELL - 12.0, false);
-            // Its cross, over the one under the pointer.
-            if over {
+            // Its cross, over the one under the pointer, coming and going with it.
+            if over > 0.0 {
                 let centre = Point { x: x + STRIP_CELL - 8.0, y: STRIP_TOP + 8.0 };
-                frame.fill_circle(theme.text2, centre, 7.5);
-                frame.icon(Icon::Close, centre, 9.0, self.ground_colour());
-                placed.push((centre.x - 8.0, centre.y - 8.0, 16.0, 16.0, Hit::Unkeep(app.target.clone())));
+                frame.zoomed(centre.x, centre.y, lights.pressed(&unkeep), &mut || {
+                    frame.fill_circle(theme.text2.alpha(over), centre, 7.5);
+                    frame.icon(Icon::Close, centre, 9.0, self.ground_colour().alpha(over));
+                });
+                if over_now.iter().any(|on| *on == kept_hit || *on == unkeep) {
+                    placed.push((centre.x - 8.0, centre.y - 8.0, 16.0, 16.0, unkeep));
+                }
             }
             placed.push((cell.0, cell.1, cell.2, cell.3, Hit::Kept(app.target.clone())));
         }
         // One dragged: the gap it goes to.
-        if let (Some(_), Some((px, _))) = (held.as_ref(), pointer) {
+        if let (Some(_), Some((px, _))) = (held.as_ref(), self.pointer) {
             let gap = self.gap_at(px, kept.len());
             frame.fill_rounded(self.accent(), PAD + gap as f32 * STRIP_CELL - self.strip_scroll - 1.0, STRIP_TOP + 6.0, 2.0, STRIP_CELL - 12.0, 1.0);
         }
@@ -1998,8 +2048,7 @@ impl Beside {
             let chosen = at(self.kind).unwrap_or(0);
             if glass {
                 let boxes: Vec<(f32, f32)> = (0..kinds.len()).map(|at| (cell_at(at).0, cell_w)).collect();
-                let hovered = (0..kinds.len()).find(|at| lit(cell_at(*at)));
-                super::view::glass_choice(frame, &theme, (KINDS_TOP + 3.0, KINDS_H - 6.0), &boxes, chosen, slid, hovered);
+                super::view::glass_choice(frame, &theme, (KINDS_TOP + 3.0, KINDS_H - 6.0), &boxes, chosen, slid, &|at| kinds.get(at).map_or(0.0, |(kind, _, _)| lit(&Hit::Kind(*kind))));
             } else {
                 // (Chart paper's line under its icon and name, Windows 11's bar under its middle.)
                 let boxes: Vec<(f32, f32)> = kinds.iter().enumerate().map(|(at, (_, _, name))| {
@@ -2014,19 +2063,15 @@ impl Beside {
         for (at, (kind, icon, name)) in kinds.into_iter().enumerate() {
             let cell = cell_at(at);
             let chosen = kind == self.kind;
-            let hovered = lit(cell);
+            let hovered = if chosen { 0.0 } else { lit(&Hit::Kind(kind)) };
             let name_w = frame.measure(name, theme.body);
             let content = 15.0 + 6.0 + name_w;
             let start = cell.0 + (cell.2 - content) / 2.0;
-            match theme.skin {
-                Skin::Fluent if hovered && !chosen => frame.fill_rounded(theme.hover, cell.0, cell.1, cell.2, cell.3, round(cell.3)),
-                _ => {}
+            if theme.skin == Skin::Fluent && hovered > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(hovered), cell.0, cell.1, cell.2, cell.3, round(cell.3));
             }
-            let ink = match (chosen || hovered, glass) {
-                (true, _) => theme.text,
-                (false, true) => theme.text2,
-                (false, false) => theme.text3,
-            };
+            let rest = if glass { theme.text2 } else { theme.text3 };
+            let ink = if chosen { theme.text } else { rest.mix(theme.text, hovered) };
             frame.icon(icon, Point { x: start + 7.5, y: cell.1 + cell.3 / 2.0 }, 15.0, ink);
             frame.text(name, theme.body, ink, start + 21.0, frame.line_in(theme.body, cell.1, cell.3), name_w + 2.0, Align::Start);
             hits.push((cell.0, cell.1, cell.2, cell.3, Hit::Kind(kind)));
@@ -2035,7 +2080,7 @@ impl Beside {
         // all the while the page is up.
         let field = (PAD, SEARCH_TOP, inner, SEARCH);
         let (_, field_round) = super::view::field_fit(&theme, theme.radius, PAD);
-        super::view::paint_field_ground(frame, &theme, (field.0, field.1, field.2), field_round, false, true);
+        super::view::paint_field_ground(frame, &theme, (field.0, field.1, field.2), field_round, 0.0, true);
         let middle = field.1 + SEARCH / 2.0;
         frame.icon(Icon::Search, Point { x: field.0 + super::view::FIELD_ICON_AT, y: middle }, super::view::FIELD_ICON, theme.text3);
         let text_x = field.0 + super::view::FIELD_WORDS;
@@ -2113,9 +2158,10 @@ impl Beside {
             // (As wide as the search over it, what is in it a little in from its edges; its corners concentric with
             // its picture's, as round as that and the room round it.)
             let place = (PAD, ry, inner, tall);
-            let hovered = lit(place) && pointer.is_some_and(|(_, py)| py >= top && py < bottom);
-            if hovered {
-                frame.fill_rounded(theme.hover, place.0, place.1 + 1.0, place.2, place.3 - 2.0, round(tall).min(5.0 + ROW_IN));
+            let pick = Hit::Pick(row.target.clone(), row.name.clone());
+            let hovered = lit(&pick);
+            if hovered > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(hovered), place.0, place.1 + 1.0, place.2, place.3 - 2.0, round(tall).min(5.0 + ROW_IN));
             }
             let face = 28.0;
             let face_x = PAD + ROW_IN;
@@ -2156,12 +2202,17 @@ impl Beside {
                 frame.icon(Icon::Check, centre, 15.0, self.accent());
             } else {
                 // (Its plate only with the pointer on it: on the row's, a plate in a plate.)
-                if lit(mark) {
-                    frame.fill_rounded(theme.hover, mark.0, mark.1, mark.2, mark.3, round(28.0));
+                let on_mark = lit(&Hit::PickMark(row.target.clone()));
+                if on_mark > 0.0 {
+                    frame.fill_rounded(theme.hover.alpha(on_mark), mark.0, mark.1, mark.2, mark.3, round(28.0));
                 }
-                frame.icon(Icon::Add, centre, 15.0, if hovered { theme.text } else { theme.text2 });
+                frame.icon(Icon::Add, centre, 15.0, theme.text2.mix(theme.text, hovered));
             }
-            hits.push((place.0, place.1.max(top), place.2, (place.1 + place.3).min(bottom) - place.1.max(top), Hit::Pick(row.target.clone(), row.name.clone())));
+            hits.push((place.0, place.1.max(top), place.2, (place.1 + place.3).min(bottom) - place.1.max(top), pick));
+            // (Lit apart from the row, the row found first wherever a press is.)
+            if mark.1 >= top && mark.1 + mark.3 <= bottom {
+                hits.push((mark.0, mark.1, mark.2, mark.3, Hit::PickMark(row.target.clone())));
+            }
         }
         frame.unclip();
         // A thin thumb where in the list the view is.
@@ -2175,15 +2226,16 @@ impl Beside {
         let button = (PAD, bottom + 10.0, inner, 32.0);
         // (Glass's a pill of its glass, as what is chosen is; the others' their plate, ruled round.)
         if theme.skin == Skin::Glass {
-            super::view::glass_pill(frame, &theme, button, round(32.0), lit(button));
+            super::view::glass_pill(frame, &theme, button, round(32.0), lit(&Hit::Choose));
         } else {
             // (Chart paper's its paper ruled round in ink, a wash of it under the pointer: a filled bar, it was the search
             // field over again.)
             if theme.skin != Skin::Paper {
                 frame.fill_rounded(theme.track, button.0, button.1, button.2, button.3, round(32.0));
             }
-            if lit(button) {
-                frame.fill_rounded(theme.hover, button.0, button.1, button.2, button.3, round(32.0));
+            let lit = lit(&Hit::Choose);
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), button.0, button.1, button.2, button.3, round(32.0));
             }
             let edge = if theme.skin == Skin::Paper { theme.text.alpha(0.25) } else { theme.rule };
             frame.stroke_rounded(super::canvas::Fill::Solid(edge), button.0, button.1, button.2, button.3, round(32.0), 1.0);
@@ -2338,6 +2390,7 @@ otepad.exe"),
                             inset: 0.0,
                             frost: 0.0,
                             pressed: None,
+                            lights: super::super::motion::Lights::new(),
                             choosing: false,
                             kind,
                             dropping,
@@ -2414,6 +2467,7 @@ otepad.exe"),
                             inset: 0.0,
                             frost: 0.0,
                             pressed: None,
+                            lights: super::super::motion::Lights::new(),
                             choosing: false,
                             kind: Kinds::Programs,
                             dropping: false,

@@ -283,6 +283,10 @@ pub struct Picker {
     hover: Option<Hit>,
     ruler_hover: Option<OnRuler>,
     pressed: Option<Hit>,
+    /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn; whether any is on
+    /// its way still (drawn each frame till they are there: see `tick`).
+    lights: crate::ui::motion::Lights<Hit>,
+    lighting: bool,
     hits: RefCell<Vec<(f32, f32, f32, f32, Hit)>>,
     before: HWND,
     /// How its parts move: each value moving to where it is drawn (see `animate`), the words that rolled in as they
@@ -560,6 +564,8 @@ impl Picker {
             wheeled: None,
             hover: None,
             ruler_hover: None,
+            lights: Default::default(),
+            lighting: false,
             pressed: None,
             hits: RefCell::new(Vec::new()),
             before: HWND::default(),
@@ -1250,6 +1256,11 @@ impl Picker {
     }
 
     /// Whether anything on it is moving at `now`.
+    /// How lit `hit` is (0 to 1): its hover's ground coming up as the pointer is on it, going as it leaves.
+    fn lit(&self, hit: Hit) -> f32 {
+        self.lights.lit(&hit, self.hover == Some(hit))
+    }
+
     fn is_moving(&self, now: Instant) -> bool {
         let edge = matches!(self.drag, Some(Drag::Whole { .. } | Drag::Grip(_))) && {
             let (rx, _, rw, _) = self.ruler_area();
@@ -1258,6 +1269,7 @@ impl Picker {
         let rolling = self.rolls.borrow().values().any(|(_, from, _)| from.is_some_and(|from| now.saturating_duration_since(from) < Duration::from_millis(ROLL.0)));
         let ranges = self.ranges.borrow().iter().any(|(.., from)| from.is_some_and(|from| now.saturating_duration_since(from) < Duration::from_millis(RANGE_IN.0)));
         self.fling.is_some()
+            || self.lighting
             || edge
             || rolling
             || ranges
@@ -1329,6 +1341,8 @@ impl Picker {
 
     fn draw(&mut self) -> bool {
         let now = Instant::now();
+        let held = self.pressed.filter(|&pressed| self.hover == Some(pressed));
+        self.lighting = self.lights.light(now, self.hover.as_ref(), held.as_ref());
         let weeks = self.weeks(self.month);
         let grid = self.animate("grid", weeks as f32 * CELL, GROW, now, self.above || reduced());
         let tall = self.ruler_y(grid) + RULER + FOOT;
@@ -1500,15 +1514,16 @@ impl Picker {
         };
         if let Some((ax, aw)) = at.filter(|_| seen > 0.0) {
             let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
-            thumb(frame, theme, (ax, y + SEG_PAD, aw, h - 2.0 * SEG_PAD), 9.0, false);
+            thumb(frame, theme, (ax, y + SEG_PAD, aw, h - 2.0 * SEG_PAD), 9.0, 0.0);
         }
         for (i, (hit, words, strong)) in items.iter().enumerate() {
             let (bx, by, bw, bh) = spans[i];
             if bw <= 0.0 {
                 continue;
             }
-            if self.hover == Some(*hit) && chosen != Some(i) {
-                frame.fill_rounded(highlight, bx, by, bw, bh, 9.0);
+            let lit = self.lit(*hit);
+            if lit > 0.0 && chosen != Some(i) {
+                frame.fill_rounded(highlight.alpha(lit), bx, by, bw, bh, 9.0);
             }
             let measured = |font: Font, bold: Font| (frame.measure(words, font), if strong.is_empty() { 0.0 } else { frame.measure(strong, bold) + if words.is_empty() { 0.0 } else { 4.0 } });
             // (Smaller where it is wider than its button, as an end on another day with its time is, down to 11 px.)
@@ -1575,10 +1590,10 @@ impl Picker {
         let mut x = PAD + INNER - 2.0 * HEAD - 2.0;
         for (by, icon) in [(-1, Icon::ChevronLeft), (1, Icon::ChevronRight)] {
             let hit = Hit::Month(by);
-            if self.hover == Some(hit) {
-                frame.fill_rounded(highlight, x, HEAD_Y, HEAD, HEAD, 9.0);
+            if self.lit(hit) > 0.0 {
+                frame.fill_rounded(highlight.alpha(self.lit(hit)), x, HEAD_Y, HEAD, HEAD, 9.0);
             }
-            let shrink = if self.pressed == Some(hit) { 0.88 } else { 1.0 };
+            let shrink = self.lights.pressed(&hit);
             frame.within(scaled_about(shrink, x + HEAD / 2.0, HEAD_Y + HEAD / 2.0), |frame| frame.icon(icon, Point { x: x + HEAD / 2.0, y: HEAD_Y + HEAD / 2.0 }, 16.0, theme.text));
             hits.push((x, HEAD_Y, HEAD, HEAD, hit));
             x += HEAD + 2.0;
@@ -1599,7 +1614,7 @@ impl Picker {
             let (bx, by) = (PAD + INNER - 2.0 * HEAD - 2.0 - 6.0 - bw, HEAD_Y + (HEAD - bh) / 2.0);
             let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
             frame.within(scaled_about(0.7 + 0.3 * seen, bx + bw / 2.0, by + bh / 2.0), |frame| {
-                frame.fill_rounded(if self.hover == Some(Hit::Back) { highlight } else { theme.track }, bx, by, bw, bh, 8.0);
+                frame.fill_rounded(theme.track.mix(highlight, self.lit(Hit::Back)), bx, by, bw, bh, 8.0);
                 frame.text(&said, font, self.accent(), bx + 10.0, frame.line_in(font, by, bh), bw, Align::Start);
             });
             if away {
@@ -1737,7 +1752,7 @@ impl Picker {
                 let x = self.animate("disc-x", tx, SPRING_DISC, now, jump);
                 let y = self.animate("disc-y", ty, SPRING_DISC, now, jump);
                 let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
-                thumb(frame, theme, (x, y, 42.0, 36.0), 12.0, false);
+                thumb(frame, theme, (x, y, 42.0, 36.0), 12.0, 0.0);
             }
         }
         let font = Font { size: 14.0, weight: 500.0, ..theme.body };
@@ -1748,8 +1763,8 @@ impl Picker {
             let inside = day.month == month.1;
             let ranged = multi && day >= first && day <= v.eday;
             let chosen = !multi && v.day == Some(day);
-            if current && self.hover == Some(hit) && !chosen && !ranged {
-                frame.fill_rounded(highlight, x + 3.0, y + 2.0, COLUMN - 6.0, CELL - 4.0, 12.0);
+            if current && self.lit(hit) > 0.0 && !chosen && !ranged {
+                frame.fill_rounded(highlight.alpha(self.lit(hit)), x + 3.0, y + 2.0, COLUMN - 6.0, CELL - 4.0, 12.0);
             }
             let ink = if day == today {
                 self.accent()
@@ -1823,11 +1838,11 @@ impl Picker {
                     if grown > 0.5 {
                         let remove = Hit::Remove(*time);
                         let centre = Point { x: bx + bw - 11.0 - 8.0 + 8.0 * (grown / 16.0), y: by + bh / 2.0 };
-                        let over = self.hover == Some(remove);
-                        if over {
-                            frame.fill_circle(highlight, centre, 8.0);
+                        let lit = self.lit(remove);
+                        if lit > 0.0 {
+                            frame.fill_circle(highlight.alpha(lit), centre, 8.0);
                         }
-                        frame.icon(Icon::Close, centre, 11.0, theme.text.alpha(if over { 1.0 } else { 0.55 } * grown / 16.0));
+                        frame.icon(Icon::Close, centre, 11.0, theme.text.alpha((0.55 + 0.45 * lit) * grown / 16.0));
                         hits.push((centre.x - 8.0, by, 16.0, bh, remove));
                     }
                 }
@@ -1937,20 +1952,20 @@ fn kept_times() -> Vec<u32> {
 }
 
 /// The plate a thing chosen sits on among others on a track (a day, a button of a row): glass's pill on glass, else
-/// a raised plate as Windows' own rows of buttons have it, `lit` under the pointer.
-pub(crate) fn thumb(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): Area, radius: f32, lit: bool) {
+/// a raised plate as Windows' own rows of buttons have it, as `lit` (0 to 1) as it is under the pointer.
+pub(crate) fn thumb(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): Area, radius: f32, lit: f32) {
     match theme.skin {
         Skin::Glass => crate::ui::view::glass_pill(frame, theme, (x, y, w, h), radius, lit),
         _ if theme.dark => {
-            frame.fill_rounded(Color::hex(0xFFFFFF, if lit { 0.16 } else { 0.12 }), x, y, w, h, radius);
+            frame.fill_rounded(Color::hex(0xFFFFFF, 0.12 + 0.04 * lit), x, y, w, h, radius);
             frame.stroke_rounded(Fill::Solid(Color::hex(0xFFFFFF, 0.14)), x, y, w, h, radius, 1.0);
         }
         _ => {
             frame.shadow(Color::hex(0, 0.1), x, y, w, h, radius, 2.0, 1.0);
             frame.fill_rounded(Color::hex(0xFFFFFF, 1.0), x, y, w, h, radius);
             frame.stroke_rounded(Fill::Solid(Color::hex(0, 0.06)), x, y, w, h, radius, 1.0);
-            if lit {
-                frame.fill_rounded(theme.hover, x, y, w, h, radius);
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), x, y, w, h, radius);
             }
         }
     }

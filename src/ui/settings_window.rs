@@ -160,6 +160,8 @@ const PAGE_RISE: f32 = 28.0;
 const PAGE_SLIDE: f32 = 40.0;
 const PAGE_EASE: Easing = super::motion::ENTER;
 const PAGE_TURN_KEY: &str = "page:turn";
+/// The motion of the mark on the page shown in the pages' list: where its middle is, sliding to the page turned to.
+const NAV_MARK_KEY: &str = "nav:mark";
 /// How the controls move (see `motion`): a thumb sliding to the chosen option, a switch's knob, rows making way for a
 /// dragged one, and the dragged row settling, as a mark chosen or a list reordered; a glow coming and going, as a
 /// colour changes.
@@ -2592,6 +2594,10 @@ struct Ui {
     connecting: Connecting,
     pointer: Option<(f32, f32)>,
     pressed: Option<Target>,
+    /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn (see
+    /// `motion::Lights`), and whether any of them was on its way as they were last lit.
+    lights: crate::ui::motion::Lights<Target>,
+    lights_moving: bool,
     /// What the pointer is over as the frame being drawn is drawn: found among the last frame's targets before they
     /// are made anew (found among those being made, it was none, and nothing lit under the pointer).
     hovered_now: Option<Target>,
@@ -2915,6 +2921,8 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             connecting: Connecting::default(),
             pointer: None,
             pressed: None,
+            lights: crate::ui::motion::Lights::new(),
+            lights_moving: false,
             hovered_now: None,
             waved: None,
             turned: Turn::Rise,
@@ -6966,6 +6974,8 @@ impl Ui {
             return;
         }
         self.pressed = self.hovered();
+        // (Held down, drawn smaller: see `lights`.)
+        self.next_frame = Instant::now();
         // A press anywhere else gives up taking a new shortcut.
         if self.recording.is_some() && !matches!(self.pressed, Some(Target::Shortcut(_) | Target::ClearShortcut(_))) {
             self.record(None);
@@ -7028,6 +7038,8 @@ impl Ui {
     }
 
     fn let_go(&mut self) {
+        // (What was held down springing back: see `lights`.)
+        self.next_frame = Instant::now();
         // A component in hand is put down nowhere: where it came from, it stays. (Taken up and not yet moved too:
         // left, it went on following the pointer with no button held, and the next press put it down.)
         if self.carry.take().is_some() {
@@ -7077,6 +7089,8 @@ impl Ui {
             return;
         }
         let pressed = self.pressed.take();
+        // (Let go, springing back: see `lights`.)
+        self.next_frame = Instant::now();
         if pressed.is_none() || pressed != self.hovered() {
             self.next_frame = Instant::now();
             return;
@@ -8029,7 +8043,7 @@ impl Ui {
             self.gfx.settle();
         }
         // (A row held still moves only as the pointer does, which asks for a frame itself.)
-        let moving = self.dots_moving || self.motion.values().any(|t| !t.done(now)) || self.scroll != self.scroll_target || self.layers.turn.turning(now) || self.waving(now).is_some();
+        let moving = self.dots_moving || self.lights_moving || self.motion.values().any(|t| !t.done(now)) || self.scroll != self.scroll_target || self.layers.turn.turning(now) || self.waving(now).is_some();
         self.settle_thumbs = false;
         self.next_frame = if moving {
             now
@@ -8366,6 +8380,8 @@ impl Ui {
             self.waved = Some(now);
         }
         self.hovered_now = hovered;
+        let held = self.pressed.as_ref().filter(|held| self.hovered_now.as_ref() == Some(*held));
+        self.lights_moving = self.lights.light(now, self.hovered_now.as_ref(), held);
         self.targets.clear();
         self.follows_pointer.clear();
         self.paint_nav(frame, &palette, now, height);
@@ -8415,7 +8431,6 @@ impl Ui {
     /// Glance's own after them.
     fn paint_nav(&mut self, frame: &Frame, palette: &Palette, now: Instant, height: f32) {
         let lang = self.lang;
-        let hovered = self.hovered_now.clone();
         let left = 16.0;
         let width = NAV - 2.0 * left + 8.0;
         let title = Font::new(Family::SegoeDisplay, 20.0, 600.0);
@@ -8431,6 +8446,7 @@ impl Ui {
             NavItem::Page(_) => 0.0,
         }).sum::<f32>();
         let item_h = ((height - y - between - 12.0) / pages - 4.0).clamp(NAV_ITEM_LEAST, NAV_ITEM);
+        let mut marked = None;
         for item in NAV_ITEMS {
             let page = match item {
                 NavItem::Components => {
@@ -8452,12 +8468,13 @@ impl Ui {
             let target = Target::Nav(page);
             // (The reports' page is General's own, the calendar's the workbench's.)
             let own = (page == Page::General && self.page == Page::Reports) || (page == Page::Workbench && self.page == Page::Calendar);
-            let (shown, hover) = (page == self.page || own, hovered.as_ref() == Some(&target));
-            if shown || hover {
-                fill(frame, if shown { palette.control } else { palette.hover }, r.x, r.y, r.w, r.h, 6.0);
-            }
+            let shown = page == self.page || own;
+            let lit = self.lit(&target);
             if shown {
-                fill(frame, palette.selection, r.x, r.y + r.h / 2.0 - 8.0, 3.0, 16.0, 1.5);
+                fill(frame, palette.control, r.x, r.y, r.w, r.h, 6.0);
+                marked = Some(r.y + r.h / 2.0);
+            } else if lit > 0.0 {
+                fill(frame, palette.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
             }
             let cy = r.y + r.h / 2.0;
             let at = Point { x: r.x + 22.0, y: cy };
@@ -8473,6 +8490,42 @@ impl Ui {
             }
             self.targets.push((r, target));
         }
+        // The mark on the page shown, sliding from the one shown before to it (see `NAV_MARK_KEY`; at once with
+        // Windows' animation effects off, a thing moving while it shows).
+        if let Some(to) = marked {
+            let mark = self.motion.entry(NAV_MARK_KEY.to_string()).or_insert_with(|| Transition::settled(to));
+            if crate::ui::motion::reduced() {
+                mark.jump(to);
+            } else if mark.target() != to {
+                mark.retarget(to, crate::ui::motion::STANDARD, crate::ui::motion::MOVE, now);
+            }
+            let middle = mark.value(now);
+            fill(frame, palette.selection, left, middle - 8.0, 3.0, 16.0, 1.5);
+        }
+    }
+
+    /// How lit `target` is (0 to 1): its hover's ground coming as the pointer comes onto it, going as it leaves (see
+    /// `lights`).
+    fn lit(&self, target: &Target) -> f32 {
+        self.lights.lit(target, self.hovered_now.as_ref() == Some(target))
+    }
+
+    /// How large `target` is drawn as it is held down, of its size (see `lights`).
+    fn held_size(&self, target: &Target) -> f32 {
+        self.lights.pressed(target)
+    }
+
+    /// A button of an icon alone (`icon`, `size` across, in `ink`) in `rect`, pressed as `target`: on a plate as lit as it
+    /// is, drawn as large as it is held down.
+    #[allow(clippy::too_many_arguments)]
+    fn lit_icon(&self, frame: &Frame, palette: &Palette, rect: Rect, target: &Target, icon: Icon, size: f32, ink: Color) {
+        let lit = self.lit(target);
+        frame.scaled(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, self.held_size(target), |frame| {
+            if lit > 0.0 {
+                fill(frame, palette.hover.alpha(lit), rect.x, rect.y, rect.w, rect.h, 6.0);
+            }
+            frame.icon(icon, Point { x: rect.x + rect.w / 2.0, y: rect.y + rect.h / 2.0 }, size, ink);
+        });
     }
 
     /// How far Qiuqiu, the AI page's icon in the pages' list, is into greeting the pointer (ms), while it is.
@@ -8549,8 +8602,7 @@ impl Ui {
                     let back = Target::Nav(Page::Workbench);
                     let up = NavItem::Page(Page::Workbench).name(lang);
                     let up_w = frame.gfx.measure(up, title);
-                    let hover = hovered.as_ref() == Some(&back);
-                    text_centred(frame, up, title, if hover { palette.text } else { palette.text2 }, left, y + 22.0, up_w + 1.0, Align::Start);
+                    text_centred(frame, up, title, palette.text2.mix(palette.text, self.lit(&back)), left, y + 22.0, up_w + 1.0, Align::Start);
                     self.targets.push((Rect { x: left, y: y + 2.0, w: up_w, h: 40.0 }, back));
                     frame.icon(Icon::ChevronRight, Point { x: left + up_w + 18.0, y: y + 24.0 }, 20.0, palette.text2);
                     text_centred(frame, self.page.name(lang), title, palette.text, left + up_w + 36.0, y + 22.0, width - up_w - 36.0, Align::Start);
@@ -8572,12 +8624,12 @@ impl Ui {
                         let shown = tab == self.tab;
                         let w = frame.gfx.measure(name, font(true));
                         let target = Target::Tab(tab);
-                        let hover = hovered.as_ref() == Some(&target);
+                        let lit = if shown { 0.0 } else { self.lit(&target) };
                         let r = Rect { x: x - 12.0, y, w: w + 24.0, h: row_height - 8.0 };
-                        if hover && !shown {
-                            fill(frame, palette.hover, r.x, r.y + 4.0, r.w, r.h - 8.0, 6.0);
+                        if lit > 0.0 {
+                            fill(frame, palette.hover.alpha(lit), r.x, r.y + 4.0, r.w, r.h - 8.0, 6.0);
                         }
-                        text_centred(frame, name, font(shown), if shown { palette.text } else { palette.text2 }, x, y + (row_height - 8.0) / 2.0, w + 12.0, Align::Start);
+                        text_centred(frame, name, font(shown), if shown { palette.text } else { palette.text2.mix(palette.text, lit) }, x, y + (row_height - 8.0) / 2.0, w + 12.0, Align::Start);
                         if shown {
                             middle = Some(x + w / 2.0);
                         }
@@ -8613,7 +8665,7 @@ impl Ui {
                     let cy = y + row_height / 2.0;
                     let reading = self.subscribing.job.is_some();
                     let add = pick(lang, "添加", "Add");
-                    let right = self.button(frame, palette, add, left + width - ROW_SIDE, cy, Target::Subscribe, if reading { Button::Quiet } else { Button::Plain }, &hovered);
+                    let right = self.button(frame, palette, add, left + width - ROW_SIDE, cy, Target::Subscribe, if reading { Button::Quiet } else { Button::Plain });
                     let boxed = Rect { x: right - 8.0 - KEY_FIELD, y: cy - 14.0, w: KEY_FIELD, h: 28.0 };
                     frame.icon(Icon::Globe, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
                     let said = self.subscribe_said();
@@ -8622,8 +8674,8 @@ impl Ui {
                         self.paint_rename(frame, palette, label, boxed.x + 8.0, cy, boxed.w - 8.0, now);
                     } else {
                         let target = Target::SubscribeField;
-                        let lit = !reading && hovered.as_ref() == Some(&target);
-                        fill(frame, if lit { palette.hover } else { palette.control }, boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
+                        let lit = if reading { 0.0 } else { self.lit(&target) };
+                        fill(frame, palette.control.mix(palette.hover, lit), boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
                         stroke_inside(frame, boxed, 6.0, palette.rule);
                         let written = &self.subscribing.written;
                         let (shown, color) = if written.is_empty() { ("https:// 或 webcal://", palette.text3) } else { (written.as_str(), if reading { palette.text3 } else { palette.text }) };
@@ -8653,7 +8705,7 @@ impl Ui {
                     frame.origin(0.0, 0.0);
                     right -= CHEVRON_ROOM + 4.0;
                     for (text, target) in self.account_buttons(&key) {
-                        right = self.button(frame, palette, text, right, cy, target, Button::Plain, &hovered) - 8.0;
+                        right = self.button(frame, palette, text, right, cy, target, Button::Plain) - 8.0;
                     }
                     let mark = match self.settings.calendar_accounts.iter().find(|account| account.key == key).map(|account| account.provider) {
                         Some(crate::calendar::oauth::Provider::Microsoft) => super::marks::Mark::Microsoft,
@@ -8694,7 +8746,7 @@ impl Ui {
                     let cy = y + row_height / 2.0;
                     let mut right = left + width - ROW_SIDE;
                     for (text, target) in self.connect_buttons() {
-                        right = self.button(frame, palette, text, right, cy, target, Button::Plain, &hovered) - 8.0;
+                        right = self.button(frame, palette, text, right, cy, target, Button::Plain) - 8.0;
                     }
                     frame.icon(Icon::UserPlus, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
                     let said = self.connect_said();
@@ -8709,7 +8761,7 @@ impl Ui {
                     // (One subscribed to: taken away by a button before its switch.)
                     let mut right = switch_left - 16.0;
                     if self.subscribed(&key) {
-                        right = self.button(frame, palette, pick(lang, "移除", "Remove"), switch_left - 16.0, cy, Target::CalendarRemove(key.clone()), Button::Plain, &hovered) - 8.0;
+                        right = self.button(frame, palette, pick(lang, "移除", "Remove"), switch_left - 16.0, cy, Target::CalendarRemove(key.clone()), Button::Plain) - 8.0;
                     }
                     frame.icon(icon, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
                     field_label(frame, palette, &name, Some(&word), label, hint, left + ITEM_INSET, cy, right - left - ITEM_INSET);
@@ -8764,19 +8816,22 @@ impl Ui {
                         let x = left + ROW_SIDE + i as f32 * (cell + gap);
                         let box_ = Rect { x, y: y + 16.0, w: cell, h: 72.0 };
                         let chosen = skin == current;
-                        let hover = hovered == Some(Target::Skin(skin));
-                        skin_miniature(frame, skin, box_);
-                        let ring = if chosen { (palette.selection, 2.0) } else { (palette.card_stroke, 1.0) };
-                        if hover && !chosen {
-                            let _ = skins::shadows(frame, &[(box_, 6.0)], &[Shadow { y: 2.0, blur: 8.0, spread: 0.0, color: Color::hex(0, 0.08) }]);
-                        }
-                        stroke_outside(frame, box_, 6.0, ring.0, ring.1);
+                        let target = Target::Skin(skin);
+                        let lit = if chosen { 0.0 } else { self.lit(&target) };
+                        frame.scaled(box_.x + box_.w / 2.0, box_.y + box_.h / 2.0, self.held_size(&target), |frame| {
+                            skin_miniature(frame, skin, box_);
+                            let ring = if chosen { (palette.selection, 2.0) } else { (palette.card_stroke, 1.0) };
+                            if lit > 0.0 {
+                                let _ = skins::shadows(frame, &[(box_, 6.0)], &[Shadow { y: 2.0, blur: 8.0, spread: 0.0, color: Color::hex(0, 0.08 * lit) }]);
+                            }
+                            stroke_outside(frame, box_, 6.0, ring.0, ring.1);
+                        });
                         let font = if chosen { Font::new(Family::Segoe, 13.0, 600.0) } else { Font::new(Family::Segoe, 13.0, 400.0) };
                         text_centred(frame, name, font, if chosen { palette.text } else { palette.text2 }, x, y + 16.0 + 72.0 + 10.0 + 9.0, cell, Align::Start);
                         self.targets.push((Rect { x, y: y + 16.0, w: cell, h: 72.0 + 10.0 + 18.0 }, Target::Skin(skin)));
                     }
                 }
-                Row::Library => self.paint_library(frame, palette, left, y, width, row_height, &hovered),
+                Row::Library => self.paint_library(frame, palette, left, y, width, row_height),
                 Row::Choice(field) => {
                     card(frame, palette, left, y, width, row_height, palette.card);
                     let (name, options, chosen) = self.choices(field);
@@ -8790,31 +8845,31 @@ impl Ui {
                             field_label_in(frame, colors, name, hint_word, label, hint, left + ROW_SIDE, y + row_height / 2.0, room);
                             let shown = self.choice_shown(field);
                             let kind = if enabled { Button::Menu } else { Button::QuietMenu };
-                            self.button(frame, palette, &shown, right, y + row_height / 2.0, Target::ChoiceMenu(field), kind, &hovered);
+                            self.button(frame, palette, &shown, right, y + row_height / 2.0, Target::ChoiceMenu(field), kind);
                         }
                         Some(word) if self.stacked(&options) => {
                             let lines = self.choice_lines(&options, self.choices_room()).len() as f32;
                             let words = row_height - CHOICE_LINE * lines;
                             field_label(frame, palette, name, Some(word), label, hint, left + ROW_SIDE, y + words / 2.0, width - 2.0 * ROW_SIDE);
-                            self.segmented(frame, palette, field, &options, chosen, true, right, y + words + CHOICE_LINE / 2.0 - 8.0, self.choices_room(), now, &hovered);
+                            self.segmented(frame, palette, field, &options, chosen, true, right, y + words + CHOICE_LINE / 2.0 - 8.0, self.choices_room(), now);
                         }
                         Some(word) => {
                             let enabled = !self.dimmed(&row);
                             let room = width - 2.0 * ROW_SIDE - self.segmented_width(&options) - 16.0;
                             let colors = if enabled { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
                             field_label_in(frame, colors, name, Some(word), label, hint, left + ROW_SIDE, y + row_height / 2.0, room);
-                            self.segmented(frame, palette, field, &options, chosen, enabled, right, y + row_height / 2.0, f32::INFINITY, now, &hovered);
+                            self.segmented(frame, palette, field, &options, chosen, enabled, right, y + row_height / 2.0, f32::INFINITY, now);
                         }
                         None if self.beside_name(name, &options, self.choices_room()) => {
                             text_centred(frame, name, label, palette.text, left + ROW_SIDE, y + row_height / 2.0, width / 2.0, Align::Start);
-                            self.segmented(frame, palette, field, &options, chosen, true, right, y + row_height / 2.0, f32::INFINITY, now, &hovered);
+                            self.segmented(frame, palette, field, &options, chosen, true, right, y + row_height / 2.0, f32::INFINITY, now);
                         }
                         // (Not beside its name: on lines of their own under it.)
                         None => {
                             let lines = self.choice_lines(&options, self.choices_room()).len() as f32;
                             let words = row_height - CHOICE_LINE * lines;
                             text_centred(frame, name, label, palette.text, left + ROW_SIDE, y + words / 2.0, width - 2.0 * ROW_SIDE, Align::Start);
-                            self.segmented(frame, palette, field, &options, chosen, true, right, y + words + CHOICE_LINE / 2.0 - 8.0, self.choices_room(), now, &hovered);
+                            self.segmented(frame, palette, field, &options, chosen, true, right, y + words + CHOICE_LINE / 2.0 - 8.0, self.choices_room(), now);
                         }
                     }
                 }
@@ -8843,8 +8898,8 @@ impl Ui {
                     if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::ThisPc) {
                         self.paint_rename(frame, palette, label, field.x + 8.0, cy, field.w - 8.0, now);
                     } else {
-                        let lit = hovered.as_ref() == Some(&Target::PcName);
-                        fill(frame, if lit { palette.hover } else { palette.control }, field.x, field.y, field.w, field.h, 6.0);
+                        let lit = self.lit(&Target::PcName);
+                        fill(frame, palette.control.mix(palette.hover, lit), field.x, field.y, field.w, field.h, 6.0);
                         stroke_inside(frame, field, 6.0, palette.rule);
                         frame.clip(field.x + 8.0, field.y, field.w - 16.0, field.h);
                         text_centred(frame, &self.pc_called(), label, palette.text, field.x + 8.0, cy, field.w - 16.0, Align::Start);
@@ -8871,7 +8926,7 @@ impl Ui {
                                 let copied = self.address_copied.as_ref().is_some_and(|(was, at)| *was == given && now.duration_since(*at) < COPIED_FOR);
                                 let words = if copied { pick(lang, "已复制", "Copied") } else { pick(lang, "复制", "Copy") };
                                 let kind = if dimmed { Button::Quiet } else { Button::Plain };
-                                let button_left = self.button(frame, palette, words, left + width - ROW_SIDE, cy, Target::CopyAddress(given.clone()), kind, &hovered);
+                                let button_left = self.button(frame, palette, words, left + width - ROW_SIDE, cy, Target::CopyAddress(given.clone()), kind);
                                 field_label_in(frame, colors, &given, Some(&network), label, hint, left + ROW_SIDE, cy, button_left - 12.0 - left - ROW_SIDE);
                                 line += ADDRESS_LINE;
                             }
@@ -8914,7 +8969,7 @@ impl Ui {
                         right -= CHEVRON_ROOM + 4.0;
                     }
                     for (text, target, kind) in buttons {
-                        right = self.button(frame, palette, &text, right, cy, target, kind, &hovered) - 8.0;
+                        right = self.button(frame, palette, &text, right, cy, target, kind) - 8.0;
                     }
                     frame.icon(self.device_icon(&known), Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
                     field_label(frame, palette, &name, Some(&detail), label, hint, left + ITEM_INSET, cy, right - 8.0 - left - ITEM_INSET);
@@ -8973,7 +9028,7 @@ impl Ui {
                     let mut right = left + width - ROW_SIDE;
                     let targets = self.targets.len();
                     for (text, target, kind) in buttons {
-                        right = self.button(frame, palette, &text, right, cy, target, kind, &hovered) - 8.0;
+                        right = self.button(frame, palette, &text, right, cy, target, kind) - 8.0;
                     }
                     if !usable {
                         self.targets.truncate(targets);
@@ -8987,7 +9042,7 @@ impl Ui {
                     let mut right = left + width - ROW_SIDE;
                     let targets = self.targets.len();
                     for (text, target, kind) in buttons {
-                        right = self.button(frame, palette, &text, right, cy, target, kind, &hovered) - 8.0;
+                        right = self.button(frame, palette, &text, right, cy, target, kind) - 8.0;
                     }
                     if !usable {
                         self.targets.truncate(targets);
@@ -9002,7 +9057,7 @@ impl Ui {
                     let cy = y + row_height / 2.0;
                     let mut right = left + width - ROW_SIDE;
                     for (text, target, kind) in buttons {
-                        right = self.button(frame, palette, &text, right, cy, target, kind, &hovered) - 8.0;
+                        right = self.button(frame, palette, &text, right, cy, target, kind) - 8.0;
                     }
                     frame.icon(Icon::of_device(kind.as_deref()), Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
                     field_label(frame, palette, &name, Some(&detail), label, hint, left + ITEM_INSET, cy, right - 8.0 - left - ITEM_INSET);
@@ -9013,7 +9068,7 @@ impl Ui {
                         dragged = Some((id, row_height));
                         continue;
                     }
-                    self.module_row(frame, palette, &id, left, y + offset, width, row_height, reach[&id], now, &hovered, false);
+                    self.module_row(frame, palette, &id, left, y + offset, width, row_height, reach[&id], now, false);
                 }
                 // The rows inside a module's card (drawn with its row) glide
                 // with it, each under a hairline; while the module is off they
@@ -9036,13 +9091,17 @@ impl Ui {
                         let pen = Target::Rename(id.clone(), name.clone());
                         field_label_in(frame, colors, &name_text, detail.as_deref(), label, hint, words_left, cy, room - PEN - 4.0);
                         let pen_left = words_left + frame.gfx.measure(&name_text, label).min(room - PEN - 4.0) + 4.0;
-                        let lit = self.hovered_now.as_ref() == Some(&pen);
+                        let lit = self.lit(&pen);
                         let focused = self.keyboard && self.focus.as_ref() == Some(&pen);
-                        if lit || focused || self.hovered_now.as_ref() == Some(&target) {
-                            if lit {
-                                fill(frame, palette.hover, pen_left, cy - PEN / 2.0, PEN, PEN, 6.0);
-                            }
-                            frame.icon(Icon::SquarePen, Point { x: pen_left + PEN / 2.0, y: cy }, 14.0, if lit { palette.text } else { palette.text3 });
+                        // (Coming and going as the pointer comes onto the row or the pen and leaves.)
+                        let shows = if focused { 1.0 } else { lit.max(self.lit(&target)) };
+                        if shows > 0.0 {
+                            frame.scaled(pen_left + PEN / 2.0, cy, self.held_size(&pen), |frame| {
+                                if lit > 0.0 {
+                                    fill(frame, palette.hover.alpha(lit), pen_left, cy - PEN / 2.0, PEN, PEN, 6.0);
+                                }
+                                frame.icon(Icon::SquarePen, Point { x: pen_left + PEN / 2.0, y: cy }, 14.0, palette.text3.mix(palette.text, lit).alpha(shows));
+                            });
                         }
                         self.targets.push((Rect { x: pen_left, y: cy - PEN / 2.0, w: PEN, h: PEN }, pen));
                     } else {
@@ -9065,7 +9124,7 @@ impl Ui {
                     let mut right = left + width - ROW_SIDE - CHEVRON_ROOM;
                     let targets = self.targets.len();
                     for (text, target, kind) in buttons {
-                        right = self.button(frame, palette, &text, right, cy, target, kind, &hovered) - 8.0;
+                        right = self.button(frame, palette, &text, right, cy, target, kind) - 8.0;
                     }
                     if !usable {
                         self.targets.truncate(targets);
@@ -9088,11 +9147,13 @@ impl Ui {
                             continue;
                         }
                         let boxed = Rect { x: right - (at + 1) as f32 * FOLDER_BUTTON, y: cy - FOLDER_BUTTON / 2.0, w: FOLDER_BUTTON, h: FOLDER_BUTTON };
-                        let lit = active && hovered.as_ref() == Some(&target);
-                        if lit {
-                            fill(frame, palette.hover, boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
-                        }
-                        frame.icon(icon, Point { x: boxed.x + boxed.w / 2.0, y: cy }, 14.0, if lit { palette.text } else { colors.1 });
+                        let lit = if active { self.lit(&target) } else { 0.0 };
+                        frame.scaled(boxed.x + boxed.w / 2.0, cy, if active { self.held_size(&target) } else { 1.0 }, |frame| {
+                            if lit > 0.0 {
+                                fill(frame, palette.hover.alpha(lit), boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
+                            }
+                            frame.icon(icon, Point { x: boxed.x + boxed.w / 2.0, y: cy }, 14.0, colors.1.mix(palette.text, lit));
+                        });
                         if active && usable {
                             self.targets.push((boxed, target));
                         }
@@ -9116,7 +9177,7 @@ impl Ui {
                     }
                     let mut name_right = boxed.x - 12.0;
                     if kept == crate::ai::keys::Kept::Given && !writing {
-                        name_right = self.button(frame, palette, pick(lang, "移除", "Remove"), boxed.x - 8.0, cy, Target::AiKeyRemove(id.clone(), field), Button::Plain, &hovered) - 12.0;
+                        name_right = self.button(frame, palette, pick(lang, "移除", "Remove"), boxed.x - 8.0, cy, Target::AiKeyRemove(id.clone(), field), Button::Plain) - 12.0;
                     }
                     let words_left = left + ITEM_INSET;
                     text_centred(frame, name, label, palette.text, words_left, cy, name_right - words_left, Align::Start);
@@ -9126,7 +9187,7 @@ impl Ui {
                     let mut words_right = boxed.x + boxed.w;
                     if self.offers_key_page(&id, field) {
                         words_top += KEY_PAGE_GAP;
-                        words_right = self.button(frame, palette, pick(lang, "获取密钥", "Get a key"), boxed.x + boxed.w, words_top + 10.0, Target::AiKeyPage(id.clone()), Button::Plain, &hovered) - 12.0;
+                        words_right = self.button(frame, palette, pick(lang, "获取密钥", "Get a key"), boxed.x + boxed.w, words_top + 10.0, Target::AiKeyPage(id.clone()), Button::Plain) - 12.0;
                     }
                     frame.text_wrapped(&words, hint, palette.text2, words_left, words_top, words_right - words_left);
                     if writing {
@@ -9134,8 +9195,8 @@ impl Ui {
                     } else {
                         // (Taken from a variable: one pasted here is taken before it.)
                         let target = Target::AiKey(id.clone(), field);
-                        let lit = hovered.as_ref() == Some(&target);
-                        fill(frame, if lit { palette.hover } else { palette.control }, boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
+                        let lit = self.lit(&target);
+                        fill(frame, palette.control.mix(palette.hover, lit), boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
                         stroke_inside(frame, boxed, 6.0, palette.rule);
                         let (shown, color) = match kept {
                             crate::ai::keys::Kept::Env(_) => (pick(lang, "环境变量", "Environment variable"), palette.text3),
@@ -9163,18 +9224,18 @@ impl Ui {
                         field_label_in(frame, (color, if active { palette.text2 } else { palette.text3 }), name, self.choice_hint(field), label, hint, left + ITEM_INSET, y + row_height / 2.0, words_room);
                         let shown = self.choice_shown(field);
                         let kind = if active { Button::Menu } else { Button::QuietMenu };
-                        self.button(frame, palette, &shown, right, y + row_height / 2.0, Target::ChoiceMenu(field), kind, &hovered);
+                        self.button(frame, palette, &shown, right, y + row_height / 2.0, Target::ChoiceMenu(field), kind);
                     } else if let Some(word) = self.choice_hint(field) {
                         let words = row_height - CHOICE_LINE * self.choice_lines(&options, room).len() as f32;
                         field_label_in(frame, (color, if active { palette.text2 } else { palette.text3 }), name, Some(word), label, hint, left + ITEM_INSET, y + words / 2.0, room);
-                        self.segmented(frame, palette, field, &options, chosen, active, right, y + words + CHOICE_LINE / 2.0 - 8.0, room, now, &hovered);
+                        self.segmented(frame, palette, field, &options, chosen, active, right, y + words + CHOICE_LINE / 2.0 - 8.0, room, now);
                     } else if self.beside_name(name, &options, room) {
                         text_centred(frame, name, label, color, left + ITEM_INSET, y + row_height / 2.0, width / 2.0 - ITEM_INSET, Align::Start);
-                        self.segmented(frame, palette, field, &options, chosen, active, right, y + row_height / 2.0, f32::INFINITY, now, &hovered);
+                        self.segmented(frame, palette, field, &options, chosen, active, right, y + row_height / 2.0, f32::INFINITY, now);
                     } else {
                         // (Not beside its name: on lines of their own under it.)
                         text_centred(frame, name, label, color, left + ITEM_INSET, y + ITEM_ROW / 2.0, room, Align::Start);
-                        self.segmented(frame, palette, field, &options, chosen, active, right, y + ITEM_ROW + CHOICE_LINE / 2.0 - 8.0, room, now, &hovered);
+                        self.segmented(frame, palette, field, &options, chosen, active, right, y + ITEM_ROW + CHOICE_LINE / 2.0 - 8.0, room, now);
                     }
                     if !usable {
                         self.targets.truncate(targets);
@@ -9191,7 +9252,7 @@ impl Ui {
                     card(frame, palette, left, y, width, row_height, view::over(palette.card, palette.selection.alpha(0.14 * flash)));
                     let mut right = left + width - ROW_SIDE;
                     for (text, target, kind) in buttons {
-                        right = self.button(frame, palette, &text, right, y + row_height / 2.0, target, kind, &hovered) - 8.0;
+                        right = self.button(frame, palette, &text, right, y + row_height / 2.0, target, kind) - 8.0;
                     }
                     // Its icon in the accent, beside its title (the first line of its words: see `field_label`).
                     let words_left = left + ROW_SIDE + NOTICE_ICON_ROOM;
@@ -9205,7 +9266,7 @@ impl Ui {
                     card(frame, palette, left, y, width, row_height, palette.card);
                     let mut right = left + width - ROW_SIDE;
                     for (text, target, kind) in buttons {
-                        right = self.button(frame, palette, &text, right, y + row_height / 2.0, target, kind, &hovered) - 8.0;
+                        right = self.button(frame, palette, &text, right, y + row_height / 2.0, target, kind) - 8.0;
                     }
                     let colors = if self.dimmed(&row) { (palette.text3, palette.text3) } else { (palette.text, palette.text2) };
                     field_label_in(frame, colors, &name, Some(&detail), label, hint, left + ROW_SIDE, y + row_height / 2.0, right - 8.0 - left - ROW_SIDE);
@@ -9216,7 +9277,7 @@ impl Ui {
         if let Some((id, row_height)) = dragged {
             let drag = self.drag.as_ref().unwrap();
             let y = drag.pointer - drag.grab - scroll;
-            self.module_row(frame, palette, &id, left, y, width, row_height, row_height, now, &hovered, true);
+            self.module_row(frame, palette, &id, left, y, width, row_height, row_height, now, true);
         }
         // The focus, shown once the keyboard is in use.
         if self.keyboard {
@@ -9239,8 +9300,9 @@ impl Ui {
             let thumb = (room * height / content).max(24.0);
             let at = top + (room - thumb) * self.scroll / (content - height);
             let over = self.pointer.is_some_and(|(x, _)| (NAV..NAV + self.pane()).contains(&x));
-            let w = if over { 4.0 } else { 2.0 };
-            fill(frame, palette.text3.alpha(if over { 0.7 } else { 0.45 }), NAV + PAD_SIDE + self.cards() + LIST_GAP / 3.0 - w / 2.0, at, w, thumb, w / 2.0);
+            let over = self.animate("list:thumb".into(), if over { 1.0 } else { 0.0 }, if over { super::motion::HOVER_IN } else { super::motion::HOVER_OUT }, now, false);
+            let w = 2.0 + 2.0 * over;
+            fill(frame, palette.text3.alpha(0.45 + 0.25 * over), NAV + PAD_SIDE + self.cards() + LIST_GAP / 3.0 - w / 2.0, at, w, thumb, w / 2.0);
         }
     }
 
@@ -9267,7 +9329,7 @@ impl Ui {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn module_row(&mut self, frame: &Frame, palette: &Palette, id: &str, left: f32, y: f32, width: f32, height: f32, reach: f32, now: Instant, hovered: &Option<Target>, held: bool) {
+    fn module_row(&mut self, frame: &Frame, palette: &Palette, id: &str, left: f32, y: f32, width: f32, height: f32, reach: f32, now: Instant, held: bool) {
         let label = Font::new(Family::Segoe, 14.0, 400.0);
         let hint = Font::new(Family::Segoe, HINT, 400.0);
         if held {
@@ -9288,8 +9350,9 @@ impl Ui {
         // module has no place among the others).
         let grip = Rect { x: left + 12.0, y: y + height / 2.0 - 16.0, w: 20.0, h: 32.0 };
         let draggable = !self.folded(id);
-        if draggable && (*hovered == Some(Target::Grip(id.to_string())) || held) {
-            fill(frame, palette.hover, grip.x, grip.y, grip.w, grip.h, 4.0);
+        let lit = if held { 1.0 } else { self.lit(&Target::Grip(id.to_string())) };
+        if draggable && lit > 0.0 {
+            fill(frame, palette.hover.alpha(lit), grip.x, grip.y, grip.w, grip.h, 4.0);
         }
         for (dx, dy) in [(-2.0, -5.0), (2.0, -5.0), (-2.0, 0.0), (2.0, 0.0), (-2.0, 5.0), (2.0, 5.0)].into_iter().filter(|_| draggable) {
             Canvas::fill_circle(frame, palette.text3, Point { x: grip.x + 10.0 + dx, y: grip.y + 16.0 + dy }, 1.2);
@@ -9330,29 +9393,32 @@ impl Ui {
     /// `target`: outlined in the card's hairline, or, the one thing a row
     /// asks for, filled in the accent; returns where its left edge is.
     #[allow(clippy::too_many_arguments)]
-    fn button(&mut self, frame: &Frame, palette: &Palette, text: &str, right: f32, cy: f32, target: Target, kind: Button, hovered: &Option<Target>) -> f32 {
+    fn button(&mut self, frame: &Frame, palette: &Palette, text: &str, right: f32, cy: f32, target: Target, kind: Button) -> f32 {
         let font = Font::new(Family::Segoe, 14.0, 400.0);
         let chevron = if kind.menu() { MENU_CHEVRON } else { 0.0 };
         let w = frame.gfx.measure(text, font) + 2.0 * BUTTON_PAD + chevron;
         let rect = Rect { x: right - w, y: cy - 16.0, w, h: 32.0 };
-        let hover = !kind.quiet() && hovered.as_ref() == Some(&target);
-        let ink = match kind {
-            Button::Accent => {
-                fill(frame, if hover { palette.switch_on.alpha(0.9) } else { palette.switch_on }, rect.x, rect.y, rect.w, rect.h, 6.0);
-                Color::hex(0xFFFFFF, 1.0)
-            }
-            _ => {
-                if hover || kind == Button::Taking {
-                    fill(frame, palette.hover, rect.x, rect.y, rect.w, rect.h, 6.0);
+        let (lit, size) = if kind.quiet() { (0.0, 1.0) } else { (self.lit(&target), self.held_size(&target)) };
+        frame.scaled(rect.x + rect.w / 2.0, cy, size, |frame| {
+            let ink = match kind {
+                Button::Accent => {
+                    fill(frame, palette.switch_on.alpha(1.0 - 0.1 * lit), rect.x, rect.y, rect.w, rect.h, 6.0);
+                    Color::hex(0xFFFFFF, 1.0)
                 }
-                stroke_inside(frame, rect, 6.0, if kind == Button::Taking { palette.selection } else { palette.rule });
-                if kind.quiet() { palette.text2 } else { palette.text }
+                _ => {
+                    let lit = if kind == Button::Taking { 1.0 } else { lit };
+                    if lit > 0.0 {
+                        fill(frame, palette.hover.alpha(lit), rect.x, rect.y, rect.w, rect.h, 6.0);
+                    }
+                    stroke_inside(frame, rect, 6.0, if kind == Button::Taking { palette.selection } else { palette.rule });
+                    if kind.quiet() { palette.text2 } else { palette.text }
+                }
+            };
+            text_centred(frame, text, font, ink, rect.x + BUTTON_PAD, cy, w - 2.0 * BUTTON_PAD - chevron + 1.0, Align::Start);
+            if kind.menu() {
+                frame.icon(Icon::ChevronDown, Point { x: rect.x + rect.w - 16.0 - 6.0, y: cy }, 14.0, if kind.quiet() { palette.text2.alpha(0.5) } else { palette.text2 });
             }
-        };
-        text_centred(frame, text, font, ink, rect.x + BUTTON_PAD, cy, w - 2.0 * BUTTON_PAD - chevron + 1.0, Align::Start);
-        if kind.menu() {
-            frame.icon(Icon::ChevronDown, Point { x: rect.x + rect.w - 16.0 - 6.0, y: cy }, 14.0, if kind.quiet() { palette.text2.alpha(0.5) } else { palette.text2 });
-        }
+        });
         if !kind.quiet() {
             self.targets.push((rect, target));
         }
@@ -9366,7 +9432,7 @@ impl Ui {
     /// Its first line centred on `cy`, each right-aligned at `right`, as many to a line as fit in `room` (see
     /// `choice_lines`), a line under another `CHOICE_LINE` apart.
     #[allow(clippy::too_many_arguments)]
-    fn segmented(&mut self, frame: &Frame, palette: &Palette, field: Field, options: &[String], chosen: Option<usize>, enabled: bool, right: f32, cy: f32, room: f32, now: Instant, hovered: &Option<Target>) {
+    fn segmented(&mut self, frame: &Frame, palette: &Palette, field: Field, options: &[String], chosen: Option<usize>, enabled: bool, right: f32, cy: f32, room: f32, now: Instant) {
         let font = Font::new(Family::Segoe, 13.0, 400.0);
         let widths = self.choice_widths(options);
         // Each choice where it is: its left, its width, and the middle of its line.
@@ -9396,12 +9462,8 @@ impl Ui {
         }
         for (i, ((sx, sw, line_cy), option)) in spans.iter().zip(options).enumerate() {
             let target = Target::Choice(field, i);
-            let lit = chosen == Some(i) || *hovered == Some(target.clone());
-            let color = match (enabled, lit) {
-                (false, _) => palette.text3,
-                (true, true) => palette.text,
-                (true, false) => palette.text2,
-            };
+            let lit = if chosen == Some(i) { 1.0 } else { self.lit(&target) };
+            let color = if enabled { palette.text2.mix(palette.text, lit) } else { palette.text3 };
             let text_w = frame.gfx.measure(option, font);
             text_centred(frame, option, font, color, sx + (sw - text_w) / 2.0, *line_cy, *sw, Align::Start);
             if enabled {
@@ -9415,25 +9477,27 @@ impl Ui {
     #[allow(clippy::too_many_arguments)]
     fn toggle(&mut self, frame: &Frame, palette: &Palette, key: String, on: bool, enabled: bool, x: f32, cy: f32, now: Instant, pressed: bool) {
         let dim = 1.0 - self.animate(format!("{key}:enabled"), if enabled { 1.0 } else { 0.0 }, FLIP, now, false).clamp(0.0, 1.0);
-        let t = self.animate(key, if on { 1.0 } else { 0.0 }, FLIP, now, false).clamp(0.0, 1.0);
+        let t = self.animate(key.clone(), if on { 1.0 } else { 0.0 }, FLIP, now, false).clamp(0.0, 1.0);
         let track = Rect { x, y: cy - 11.0, w: 40.0, h: 22.0 };
         // Off: an outlined track; on: a filled one. Between, the two
         // cross-fade. Disabled, the off track is outline alone, and both
         // take the disabled grey.
         if t < 1.0 {
             fill(frame, palette.switch_off.alpha((1.0 - t) * (1.0 - dim)), track.x, track.y, track.w, track.h, 11.0);
-            stroke_inside(frame, track, 11.0, mix(palette.switch_stroke, palette.disabled, dim).alpha(1.0 - t));
+            stroke_inside(frame, track, 11.0, palette.switch_stroke.mix(palette.disabled, dim).alpha(1.0 - t));
         }
         if t > 0.0 {
-            fill(frame, mix(palette.switch_on, palette.disabled, dim).alpha(t), track.x, track.y, track.w, track.h, 11.0);
+            fill(frame, palette.switch_on.mix(palette.disabled, dim).alpha(t), track.x, track.y, track.w, track.h, 11.0);
         }
-        // The knob grows as it crosses, and stretches while pressed.
+        // The knob grows as it crosses, and stretches while pressed (and back as it is let go: see `motion::PRESS_IN`).
         let size = 12.0 + 2.0 * t;
-        let stretch = if pressed && enabled { 16.0 - size } else { 0.0 };
+        let held = pressed && enabled;
+        let how = if held { crate::ui::motion::PRESS_IN } else { (crate::ui::motion::QUICK, crate::ui::motion::MOVE) };
+        let stretch = (16.0 - size) * self.animate(format!("{key}:held"), if held { 1.0 } else { 0.0 }, how, now, false);
         let left = x + 4.0 + 17.0 * t - if on { stretch } else { 0.0 };
-        let knob_off = mix(palette.switch_knob, palette.disabled, dim);
-        let knob_on = mix(Color::hex(0xFFFFFF, 1.0), palette.disabled_knob, dim);
-        fill(frame, mix(knob_off, knob_on, t), left, cy - size / 2.0, size + stretch, size, size / 2.0);
+        let knob_off = palette.switch_knob.mix(palette.disabled, dim);
+        let knob_on = Color::hex(0xFFFFFF, 1.0).mix(palette.disabled_knob, dim);
+        fill(frame, knob_off.mix(knob_on, t), left, cy - size / 2.0, size + stretch, size, size / 2.0);
     }
 
     /// The overlay's preview: the whole screen, and the overlay where it was
@@ -9828,7 +9892,6 @@ impl Ui {
     /// used under that; the pairing code with when it is offered anew (see `keep_offer`). Gives where what it shows ends.
     fn paint_adding(&mut self, frame: &Frame, palette: &Palette, area: Rect, now: Instant) -> f32 {
         let lang = self.lang;
-        let hovered = self.hovered_now.clone();
         let hint = Font::new(Family::Segoe, HINT, 400.0);
         let cx = area.x + area.w / 2.0;
         frame.clip(area.x, area.y, area.w, area.h);
@@ -9882,7 +9945,7 @@ impl Ui {
         let (_, options, chosen) = self.choices(Field::Adding);
         let mut y = area.y + 40.0 * gaps;
         let total = self.segmented_width(&options);
-        self.segmented(frame, palette, Field::Adding, &options, chosen, true, cx + total / 2.0, y + 16.0, f32::INFINITY, now, &hovered);
+        self.segmented(frame, palette, Field::Adding, &options, chosen, true, cx + total / 2.0, y + 16.0, f32::INFINITY, now);
         y += 32.0 + 24.0 * gaps;
         // The code: dark on white whatever the theme (what a phone's camera reads); else, in its square, why there is
         // none.
@@ -9923,7 +9986,7 @@ impl Ui {
         match self.stage_shows {
             CodeFor::Pairing if running && self.offer_failed => {
                 let w = frame.gfx.measure(pick(lang, "重试", "Try again"), Font::new(Family::Segoe, 14.0, 400.0)) + 32.0;
-                self.button(frame, palette, pick(lang, "重试", "Try again"), cx + w / 2.0, y + 16.0, Target::Pair, Button::Plain, &hovered);
+                self.button(frame, palette, pick(lang, "重试", "Try again"), cx + w / 2.0, y + 16.0, Target::Pair, Button::Plain);
                 y += 32.0;
             }
             CodeFor::Pairing => {
@@ -9956,7 +10019,7 @@ impl Ui {
             // Where the page is opened: at the end of the iPhone's name, or under it.
             if either && at == 1 {
                 let (right, choice_cy) = if beside { (left + width, cy) } else { (words_left + choice_w, y + 20.0 + PAIR_BY_TALL / 2.0) };
-                self.segmented(frame, palette, Field::PairBy, &pair_by, pair_by_chosen, true, right, choice_cy, f32::INFINITY, now, &hovered);
+                self.segmented(frame, palette, Field::PairBy, &pair_by, pair_by_chosen, true, right, choice_cy, f32::INFINITY, now);
             }
             let room = if either && at == 1 && beside { width - 28.0 - choice_w - 12.0 } else { width - 28.0 };
             text_centred(frame, name, hint, palette.text, words_left, cy, room, Align::Start);
@@ -10107,7 +10170,6 @@ impl Ui {
             format!("{first} {last}")
         });
         let buttons = self.pairing_buttons(pairing);
-        let hovered = self.hovered_now.clone();
         self.targets.clear();
         fill(frame, Color::hex(0x000000, if self.dark { 0.45 } else { 0.3 }), 0.0, 0.0, width, height, 0.0);
         let (title_font, hint, digits_font) = (Font::new(Family::SegoeDisplay, 18.0, 600.0), Font::new(Family::Segoe, HINT, 400.0), Font::new(Family::SegoeDisplay, 34.0, 600.0));
@@ -10134,7 +10196,7 @@ impl Ui {
         at += 24.0;
         let mut right = x + w - PAIR_PAD;
         for (text, target, kind) in buttons {
-            right = self.button(frame, palette, text, right, at + 16.0, target, kind, &hovered) - 8.0;
+            right = self.button(frame, palette, text, right, at + 16.0, target, kind) - 8.0;
         }
         if self.keyboard {
             if let Some((r, _)) = self.focus.as_ref().and_then(|focus| self.targets.iter().find(|(_, target)| target == focus)) {
@@ -10518,10 +10580,6 @@ fn desktop_at(frame: &Frame, bitmap: Option<&ID2D1Bitmap1>, none: Color, area: R
     }
     unsafe { frame.dc.PopLayer() };
     drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
-}
-
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
 }
 
 fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {

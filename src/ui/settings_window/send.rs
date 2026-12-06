@@ -558,12 +558,15 @@ impl Ui {
         for (at, (icon, name, kind)) in kinds.into_iter().enumerate() {
             let rect = Rect { x: left + at as f32 * (tile + ROW_GAP), y, w: tile, h: TILE };
             let target = Target::SendKind(kind);
-            card(frame, palette, rect.x, rect.y, rect.w, rect.h, palette.card);
-            if hovered.as_ref() == Some(&target) {
-                fill(frame, palette.hover, rect.x, rect.y, rect.w, rect.h, CARD_RADIUS);
-            }
-            frame.icon(icon, Point { x: rect.x + rect.w / 2.0, y: rect.y + 31.0 }, 24.0, palette.selection);
-            across(frame, name, label, palette.text, rect.x, rect.y + 63.0, rect.w);
+            let lit = self.lit(&target);
+            frame.scaled(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, self.held_size(&target), |frame| {
+                card(frame, palette, rect.x, rect.y, rect.w, rect.h, palette.card);
+                if lit > 0.0 {
+                    fill(frame, palette.hover.alpha(lit), rect.x, rect.y, rect.w, rect.h, CARD_RADIUS);
+                }
+                frame.icon(icon, Point { x: rect.x + rect.w / 2.0, y: rect.y + 31.0 }, 24.0, palette.selection);
+                across(frame, name, label, palette.text, rect.x, rect.y + 63.0, rect.w);
+            });
             self.targets.push((rect, target));
         }
         y += TILE + ROW_GAP;
@@ -581,7 +584,7 @@ impl Ui {
         let cy = y + ROW / 2.0;
         let mut words_right = right - ROW_SIDE;
         if !self.send.chosen.is_empty() {
-            words_right = self.button(frame, palette, pick(lang, "清除", "Clear"), words_right, cy, Target::SendClear, Button::Plain, &hovered) - 8.0;
+            words_right = self.button(frame, palette, pick(lang, "清除", "Clear"), words_right, cy, Target::SendClear, Button::Plain) - 8.0;
         }
         let bytes: u64 = self.send.chosen.iter().filter_map(|chosen| chosen.size).sum();
         let count = self.send.chosen.len();
@@ -605,10 +608,7 @@ impl Ui {
             frame.icon(icon, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
             let remove = Rect { x: right - 14.0 - 28.0, y: cy - 14.0, w: 28.0, h: 28.0 };
             let target = Target::SendRemove(chosen.id);
-            if hovered.as_ref() == Some(&target) {
-                fill(frame, palette.hover, remove.x, remove.y, remove.w, remove.h, 6.0);
-            }
-            frame.icon(Icon::Close, Point { x: remove.x + 14.0, y: cy }, 14.0, palette.text2);
+            self.lit_icon(frame, palette, remove, &target, Icon::Close, 14.0, palette.text2);
             self.targets.push((remove, target));
             let size = chosen.size.map_or_else(|| pick(lang, "正在计算", "Calculating").to_string(), |size| crate::ui::text::bytes(size as f64));
             let size_w = frame.gfx.measure(&size, hint);
@@ -638,11 +638,11 @@ impl Ui {
             (plus, Icon::Add, 15.0, Target::SendAddress, pick(lang, "按地址添加", "Add by address")),
             (refresh, Icon::Update, 14.0, Target::SendRefresh, pick(lang, "刷新", "Refresh")),
         ] {
-            let lit = hovered.as_ref() == Some(&target) || (target == Target::SendAddress && self.send.adder.is_some());
-            if lit {
+            let open = target == Target::SendAddress && self.send.adder.is_some();
+            if open {
                 fill(frame, palette.hover, rect.x, rect.y, rect.w, rect.h, 6.0);
             }
-            frame.icon(icon, Point { x: rect.x + 14.0, y: rect.y + 14.0 }, size, palette.text2);
+            self.lit_icon(frame, palette, rect, &target, icon, size, palette.text2);
             if hovered.as_ref() == Some(&target) {
                 tip = Some((rect, said, target.clone()));
             }
@@ -654,7 +654,7 @@ impl Ui {
         if open > 0.0 && self.send.adder.is_some() {
             let tall = self.adder_height(frame, width);
             frame.clip(left, y, width, tall * open);
-            self.paint_adder(frame, palette, left, y, width, now, &hovered);
+            self.paint_adder(frame, palette, left, y, width, now);
             frame.unclip();
             y += (tall + ROW_GAP) * open;
         }
@@ -670,12 +670,12 @@ impl Ui {
             let opened = if self.motion.contains_key(&key) { self.animate(key.clone(), 1.0, folding(true), now, false) } else { 1.0 };
             if opened < 1.0 {
                 frame.clip(left - 4.0, y - 4.0, width + 8.0, (ROW + 4.0) * opened);
-                self.paint_send_device(frame, palette, device, &shown, left, y, width, &hovered);
+                self.paint_send_device(frame, palette, device, &shown, left, y, width);
                 frame.unclip();
                 y += (ROW + ROW_GAP) * opened;
             } else {
                 self.motion.remove(&key);
-                y = self.paint_send_device(frame, palette, device, &shown, left, y, width, &hovered) + ROW_GAP;
+                y = self.paint_send_device(frame, palette, device, &shown, left, y, width) + ROW_GAP;
             }
         }
         // What the icon the pointer rests on does, over it, once it has rested a while.
@@ -735,7 +735,7 @@ impl Ui {
     /// cancels it while it is waited on or goes, and a bar along the card's foot while it goes); dimmed where it is a
     /// phone paired not receiving. Where it ends.
     #[allow(clippy::too_many_arguments)]
-    fn paint_send_device(&mut self, frame: &Frame, palette: &Palette, device: &SendDevice, shown: &crate::nearby::Shown, left: f32, y: f32, width: f32, hovered: &Option<Target>) -> f32 {
+    fn paint_send_device(&mut self, frame: &Frame, palette: &Palette, device: &SendDevice, shown: &crate::nearby::Shown, left: f32, y: f32, width: f32) -> f32 {
         let lang = self.lang;
         let label = Font::new(Family::Segoe, 14.0, 400.0);
         let hint = Font::new(Family::Segoe, HINT, 400.0);
@@ -765,16 +765,13 @@ impl Ui {
             // Nothing sent to it lately: what sends to it.
             None => {
                 let kind = if device.reachable && !self.send.chosen.is_empty() { Button::Plain } else { Button::Quiet };
-                right = self.button(frame, palette, pick(lang, "发送", "Send"), right, cy, Target::SendTo(device.fingerprint.clone()), kind, hovered) - 8.0;
+                right = self.button(frame, palette, pick(lang, "发送", "Send"), right, cy, Target::SendTo(device.fingerprint.clone()), kind) - 8.0;
             }
             Some((said, sent, cancel, part)) => {
                 if let Some(job) = cancel {
                     let x = Rect { x: right + 6.0 - 28.0, y: cy - 14.0, w: 28.0, h: 28.0 };
                     let target = Target::SendCancel(job);
-                    if hovered.as_ref() == Some(&target) {
-                        fill(frame, palette.hover, x.x, x.y, x.w, x.h, 6.0);
-                    }
-                    frame.icon(Icon::Close, Point { x: x.x + 14.0, y: cy }, 14.0, palette.text2);
+                    self.lit_icon(frame, palette, x, &target, Icon::Close, 14.0, palette.text2);
                     self.targets.push((x, target));
                     right = x.x - 6.0;
                 }
@@ -843,7 +840,7 @@ impl Ui {
     /// The box an address is written in, at `y`: its field (written in, or as it was written: greyed while it is
     /// tried), what it says under it, and what adds the device and what leaves the box.
     #[allow(clippy::too_many_arguments)]
-    fn paint_adder(&mut self, frame: &Frame, palette: &Palette, left: f32, y: f32, width: f32, now: Instant, hovered: &Option<Target>) {
+    fn paint_adder(&mut self, frame: &Frame, palette: &Palette, left: f32, y: f32, width: f32, now: Instant) {
         let lang = self.lang;
         let label = Font::new(Family::Segoe, 14.0, 400.0);
         let tall = self.adder_height(frame, width);
@@ -877,15 +874,14 @@ impl Ui {
         }
         let foot = at + 8.0 + 14.0;
         let add = if trying || empty { Button::Quiet } else { Button::Accent };
-        let add_left = self.button(frame, palette, pick(lang, "添加", "Add"), left + width - 16.0, foot, Target::SendAddressAdd, add, hovered);
-        self.button(frame, palette, pick(lang, "取消", "Cancel"), add_left - 8.0, foot, Target::SendAddressCancel, Button::Plain, hovered);
+        let add_left = self.button(frame, palette, pick(lang, "添加", "Add"), left + width - 16.0, foot, Target::SendAddressAdd, add);
+        self.button(frame, palette, pick(lang, "取消", "Cancel"), add_left - 8.0, foot, Target::SendAddressCancel, Button::Plain);
     }
 
     /// The box words are written in to send, at `y`: wrapped, the caret and what is chosen in them shown, how many
     /// characters under them, and what adds them or leaves them. Where it ends.
     fn paint_writer(&mut self, frame: &Frame, palette: &Palette, left: f32, y: f32, width: f32, now: Instant) -> f32 {
         let lang = self.lang;
-        let hovered = self.hovered_now.clone();
         let font = WORDS_FONT;
         let boxed = Rect { x: left, y, w: width, h: WRITER + 44.0 };
         fill(frame, palette.card, boxed.x, boxed.y, boxed.w, boxed.h, 8.0);
@@ -933,8 +929,8 @@ impl Ui {
             Lang::En => format!("{count} characters"),
         };
         text_centred(frame, &said, Font::new(Family::Segoe, HINT, 400.0), palette.text2, left + 12.0, foot, width / 2.0, Align::Start);
-        let add_left = self.button(frame, palette, pick(lang, "添加", "Add"), left + width - 10.0, foot, Target::SendWordsAdd, Button::Accent, &hovered);
-        self.button(frame, palette, pick(lang, "取消", "Cancel"), add_left - 8.0, foot, Target::SendWordsCancel, Button::Plain, &hovered);
+        let add_left = self.button(frame, palette, pick(lang, "添加", "Add"), left + width - 10.0, foot, Target::SendWordsAdd, Button::Accent);
+        self.button(frame, palette, pick(lang, "取消", "Cancel"), add_left - 8.0, foot, Target::SendWordsCancel, Button::Plain);
         y + boxed.h
     }
 

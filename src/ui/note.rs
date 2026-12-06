@@ -141,10 +141,10 @@ pub fn button_at(nth: usize, (x, y, width): (f32, f32, f32)) -> (f32, f32, f32, 
     (x + width - BUTTON_IN - BUTTON - nth as f32 * (BUTTON + 4.0), y + BUTTON_TOP, BUTTON, BUTTON)
 }
 
-/// A button of a note's head at `place` (see `button_at`): its mark, on a plate where the pointer is on it (`lit`).
-pub fn paint_button(frame: &dyn Canvas, theme: &Theme, place: (f32, f32, f32, f32), icon: Icon, lit: bool) {
-    if lit {
-        frame.fill_rounded(theme.hover, place.0, place.1, place.2, place.3, theme.control_radius.min(14.0));
+/// A button of a note's head at `place` (see `button_at`): its mark, on a plate as lit as the pointer has it (`lit`).
+pub fn paint_button(frame: &dyn Canvas, theme: &Theme, place: (f32, f32, f32, f32), icon: Icon, lit: f32) {
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), place.0, place.1, place.2, place.3, theme.control_radius.min(14.0));
     }
     frame.icon(icon, Point { x: place.0 + place.2 / 2.0, y: place.1 + place.3 / 2.0 }, 16.0, theme.text2);
 }

@@ -871,6 +871,8 @@ struct Widget {
     hover: bool,
     /// What a press would do something with under the pointer (see `view::Hit::takes_press`): lit as it is drawn.
     hit_hover: Option<view::Hit>,
+    /// What the pointer pressed on it and holds down (see `Widgets::hold_down`).
+    held_down: Option<view::Hit>,
     /// The preview's shortcut said on what the pointer rests on (see `view::Hint`).
     preview_hint: view::Hint,
     /// What is under the pointer said under it (see `hover`): taken away as the pointer leaves it, the widget goes, or
@@ -915,6 +917,10 @@ struct Widget {
     reached: bool,
     /// The button the pointer is on, said under it.
     tip: Option<Button>,
+    /// How lit its buttons are as the pointer comes onto one and leaves it, and how large the one pressed is drawn; the
+    /// one a press went down on, till it is let go.
+    button_lights: crate::ui::motion::Lights<Button>,
+    button_down: Option<Button>,
     /// What of what it shows takes a press (what plays, the sound), where each
     /// is from the corner of what it shows (its own DIPs), as last drawn.
     hits: Vec<view::HitBox>,
@@ -1091,6 +1097,9 @@ struct InPlace {
     styled: (f32, Skin, bool),
     /// Its card, where it was last drawn (DIPs from its window's corner).
     card: (f32, f32, f32, f32),
+    /// How lit its menu's button is (0 to 1), its plate coming as the pointer comes onto it and going as it leaves (see
+    /// `motion::HOVER_IN`), as it was last drawn.
+    menu_lit: crate::ui::motion::Transition,
 }
 
 /// Let go of with its widget (put away, merged, the note taken off the desktop): what was written kept, or where it
@@ -2459,6 +2468,24 @@ impl Widgets {
         let _ = saver.send(kept);
     }
 
+    /// The pointer's button gone down at `client` on the widget at `hwnd`: what it went down on held down, drawn smaller
+    /// as long as it is (see `thumb::Dots::light`).
+    pub fn hold_down(&mut self, hwnd: HWND, client: POINT) {
+        let held = self.hit_at(hwnd, client);
+        let Some(widget) = self.list.iter_mut().find(|w| w.window.hwnd == hwnd) else { return };
+        widget.held_down = held;
+        widget.next_frame = Instant::now();
+    }
+
+    /// The pointer's button gone up (or the pointer taken by another window) over the widget at `hwnd`: what was held
+    /// down let go, springing back.
+    pub fn let_up(&mut self, hwnd: HWND) {
+        let Some(widget) = self.list.iter_mut().find(|w| w.window.hwnd == hwnd) else { return };
+        if widget.held_down.take().is_some() {
+            widget.next_frame = Instant::now();
+        }
+    }
+
     /// A press on a widget's window at `client` (physical px in it), `keys` held.
     pub fn press(&mut self, hwnd: HWND, client: POINT, keys: crate::station::select::Keys) {
         let Some(widget) = self.list.iter_mut().find(|w| w.window.hwnd == hwnd) else { return };
@@ -2525,6 +2552,8 @@ impl Widgets {
         let over = widget.button_at(x, y);
         if over != widget.tip {
             widget.tip = over;
+            // (Drawn again: the one it came onto lit, the one it left going out.)
+            widget.hits_moved = true;
             // (Under the button itself, where that is on the screen, as large as it is there however the widget is zoomed:
             // not wherever the pointer came onto it.)
             let about = over.and_then(|button| widget.button_rect(button));
@@ -3764,7 +3793,7 @@ impl Widget {
             let now = Instant::now();
             let chosen = writing.editor.selection();
             let hwnd = self.window.hwnd;
-            self.in_place = Some(InPlace { writing, number, name, hwnd, lang: crate::update::language(), taking: false, before: HWND::default(), clicks: Default::default(), selecting: false, menu_pressed: false, keep_at: None, read_at: now + READ_OUTSIDE, blink_from: now, chosen, styled: (px, theme.skin, theme.dark), card });
+            self.in_place = Some(InPlace { writing, number, name, hwnd, lang: crate::update::language(), taking: false, before: HWND::default(), clicks: Default::default(), selecting: false, menu_pressed: false, keep_at: None, read_at: now + READ_OUTSIDE, blink_from: now, chosen, styled: (px, theme.skin, theme.dark), card, menu_lit: crate::ui::motion::Transition::settled(0.0) });
         }
         self.take_keys();
         true
@@ -4060,6 +4089,7 @@ impl Widget {
             split: None,
             hover: false,
             hit_hover: None,
+            held_down: None,
             preview_hint: view::Hint::default(),
             saying: false,
             said: None,
@@ -4080,6 +4110,8 @@ impl Widget {
             settings_from: None,
             reached: false,
             tip: None,
+            button_lights: Default::default(),
+            button_down: None,
             hits: Vec::new(),
             hits_from: (0.0, 0.0),
             hits_moved: false,
@@ -4608,6 +4640,7 @@ impl Widget {
             note(format!("widget: press at ({x:.0}, {y:.0}) outside its {w:.0} x {h:.0}"));
             return;
         }
+        self.button_down = self.button_at(x, y);
         let Some(from) = cursor_position() else { return };
         // Caught as it was flung or settling: kept where it was caught.
         self.unsaved |= self.settle.is_some() || self.fling.is_some();
@@ -4979,6 +5012,7 @@ impl Widget {
     /// Let go: a press where it was is a click (on a button, what it does); a move, flung if fast enough. Cancelled
     /// (the capture taken away), neither: what was pressed is not done, and it stays where it was.
     fn release(&mut self, now: Instant, cancelled: bool) -> Released {
+        self.button_down = None;
         // (Its own capture: not one another has taken since, a part torn out of it.)
         crate::ui::window::let_go_of_capture(self.window.hwnd);
         // Back where it is kept, let go: but a note pulled off the panel going back to it, over the panel still on its
@@ -5511,6 +5545,11 @@ impl Widget {
         };
         let held = sliding.and_then(|sliding| self.hits.iter().map(|hit| hit.4).find(|hit| hit.slider() == Some(sliding)));
         moving |= self.thumbs.step(now, self.hit_hover.filter(|hit| hit.eases()), held);
+        // (Its hovers' grounds coming and going, and what is held down, held while the pointer is on it.)
+        moving |= self.thumbs.light(now, self.hit_hover, self.held_down.filter(|held| self.hit_hover == Some(*held)));
+        // (Its buttons' alike: the one pressed held down while the pointer is on it, and it is not being moved.)
+        let button_held = self.button_down.filter(|down| self.tip == Some(*down) && !matches!(self.drag, Some(Drag::Move { moved: true, .. })));
+        moving |= self.button_lights.light(now, self.tip.as_ref(), button_held.as_ref());
         // (What is chosen of several, its mark sliding to it as it changes: the station's page, the notes' view.)
         // (What it shows of them alone: what is chosen, its mark sliding as it changes; what is kept at hand, going to its
         // places as its order changes. A widget showing none of them asks no frames for them.)
@@ -6108,7 +6147,9 @@ impl Widget {
             Content::Merged(merged) => merged.busy(),
             Content::Music(shown) => shown.busy,
         };
-        let moving = moving || choices_moving || easing || turning || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding());
+        // (And a note written in where it is, its menu's button lit or going out.)
+        let lighting = self.in_place.as_ref().is_some_and(|in_place| !in_place.menu_lit.done(now));
+        let moving = moving || choices_moving || easing || turning || lighting || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding());
         self.paced.moved(moving);
         if moving { Frame::Moving } else { Frame::Rest }
     }
@@ -6188,6 +6229,7 @@ impl Widget {
         // (None while a note is carried: it is in hand, or settling as it was let go.)
         let carrying = self.pulled.is_some() || self.lift.value > 0.01;
         let offered = if carrying { Vec::new() } else { self.offered() };
+        let button_looks: Vec<(f32, f32)> = offered.iter().map(|(_, button)| (self.button_lights.lit(button, self.tip == Some(*button)), self.button_lights.pressed(button))).collect();
         // A note lifted and leaning (see `carry`): drawn larger about where it is held and turned there, its shadow
         // under it; pulled off the panel, its card under it as much as it is still its card.
         let carried = self.content.stuck_note().is_some().then(|| {
@@ -6355,11 +6397,12 @@ impl Widget {
                             in_place.writing.paint(frame, theme, scene.lang, card, (0.0, 0.0), px, in_place.taking && in_place.caret_on(now));
                             if in_place.taking {
                                 let place = in_place.menu_button();
-                                let lit = cursor_position().is_some_and(|c| {
+                                let on = cursor_position().is_some_and(|c| {
                                     let (x, y) = ((c.x - window.left) as f32 / px, (c.y - window.top) as f32 / px);
                                     x >= place.0 && x < place.0 + place.2 && y >= place.1 && y < place.1 + place.3
                                 });
-                                crate::ui::note::paint_button(frame, theme, place, Icon::Ellipsis, lit);
+                                in_place.menu_lit.toward(if on { 1.0 } else { 0.0 }, now, crate::ui::motion::HOVER_IN, crate::ui::motion::HOVER_OUT);
+                                crate::ui::note::paint_button(frame, theme, place, Icon::Ellipsis, in_place.menu_lit.value(now));
                             }
                         });
                     }
@@ -6378,16 +6421,16 @@ impl Widget {
             }
             // The pointer over it: its buttons (letting clicks through, the one that ends that).
             let front_is_game = crate::ui::view::game_shown(scene.history);
-            for (centre, button) in offered {
+            for ((centre, button), (over, pressed)) in offered.into_iter().zip(button_looks) {
                 // Lit while on: pinned, letting clicks through, the window in front a game.
                 // (Its settings' button, while the settings asked from it are open.)
                 let lit = (button == Button::Pin && pinned) || (button == Button::Through && through) || (button == Button::Game && front_is_game) || (button == Button::Settings && settings_lit.is_some());
                 let grown = if button == Button::Settings { settings_lit.unwrap_or(1.0) } else { 1.0 };
                 // (As large on the screen however it is zoomed: see `chrome`.)
-                frame.place(Matrix3x2::translation(-centre.x, -centre.y) * Matrix3x2::scale(chrome, chrome) * Matrix3x2::translation(margin + centre.x, margin + centre.y));
+                frame.place(Matrix3x2::translation(-centre.x, -centre.y) * Matrix3x2::scale(chrome * pressed, chrome * pressed) * Matrix3x2::translation(margin + centre.x, margin + centre.y));
                 match button_ground {
-                    Some(ground) => buttons::paint_on(frame, centre, button, lit, false, ground, grown),
-                    None => buttons::paint(frame, centre, button, lit, false, theme.dark, theme.text3.alpha(0.5), grown),
+                    Some(ground) => buttons::paint_on(frame, centre, button, lit, over, ground, grown),
+                    None => buttons::paint(frame, centre, button, lit, over, theme.dark, theme.text3.alpha(0.5), grown),
                 }
             }
             frame.place(Matrix3x2::translation(margin, margin));

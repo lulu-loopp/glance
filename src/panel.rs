@@ -1025,11 +1025,8 @@ impl Controller {
                     if let Some((open, of)) = menu.as_mut() {
                         of.devices_again(open);
                     }
-                    // (A list opened by the pointer resting on its button, coming in: see `Menu::come_in`. Gone as the pointer
-                    // has left it and its button, followed till then: see `Menu::pointer_left`.)
-                    if let Some(due) = menu.as_mut().and_then(|(open, _)| open.come_in()) {
-                        wait = Some(wait.map_or(due, |wait: Duration| wait.min(due)));
-                    }
+                    // (A list opened by the pointer resting on its button gone as the pointer has left it and its button,
+                    // followed till then: see `Menu::pointer_left`.)
                     match menu.as_mut().and_then(|(open, _)| open.pointer_left()) {
                         Some(true) => self.end_menu(&mut menu, None, &mut panels, &mut menu_of, &mut widgets, &mut overlay),
                         Some(false) => wait = Some(wait.map_or(Duration::from_millis(30), |wait: Duration| wait.min(Duration::from_millis(30)))),
@@ -1412,6 +1409,21 @@ impl Controller {
                         peek.screens_changed();
                         continue;
                     }
+                    _ => {}
+                }
+            }
+            // A button of a panel pressed, as the pointer holds it (drawn smaller), or let go (springing back): whatever
+            // the press or the letting go then does.
+            if let Some(at) = owner {
+                match msg.message {
+                    WM_LBUTTONDOWN => panels[at].hold_down(lparam_point(msg.lParam), now),
+                    WM_LBUTTONUP | crate::ui::window::CAPTURE_LOST => panels[at].let_up(now),
+                    _ => {}
+                }
+            } else if widgets.owns(msg.hwnd) {
+                match msg.message {
+                    WM_LBUTTONDOWN => widgets.hold_down(msg.hwnd, lparam_point(msg.lParam)),
+                    WM_LBUTTONUP | crate::ui::window::CAPTURE_LOST => widgets.let_up(msg.hwnd),
                     _ => {}
                 }
             }
@@ -3119,6 +3131,8 @@ struct Panel<'a> {
     /// Its station's page shown (see `view::Tab`).
     tab: view::Tab,
     hover: Option<Hit>,
+    /// What the pointer pressed on it and holds down (drawn smaller while the pointer is on it: see `hold_down`).
+    held_down: Option<Hit>,
     /// The preview's shortcut said on what the pointer rests on (see `view::Hint`).
     hint: view::Hint,
     /// What is under the pointer said under it (see `hover_at`): taken away as the pointer leaves it, the panel goes,
@@ -3336,6 +3350,7 @@ impl<'a> Panel<'a> {
             choice_shown: view::ChoiceShown::default(),
             tab: view::Tab::default(),
             hover: None,
+            held_down: None,
             hint: view::Hint::default(),
             saying: false,
             carding: false,
@@ -4424,6 +4439,20 @@ impl<'a> Panel<'a> {
     /// A press on the panel at `client` (physical px in the window), `keys` held: unless
     /// it is pinned, on its edges it begins to size it, elsewhere (see
     /// `grip_at`) to move it.
+    /// The pointer's button gone down at `client`: what it went down on held down, drawn smaller as long as it is (see
+    /// `thumb::Dots::light`).
+    fn hold_down(&mut self, client: POINT, now: Instant) {
+        self.held_down = self.on_panel(client).then(|| self.hit_at(client)).flatten();
+        self.next_frame = now;
+    }
+
+    /// The pointer's button gone up (or the pointer taken by another window): what was held down let go, springing back.
+    fn let_up(&mut self, now: Instant) {
+        if self.held_down.take().is_some() {
+            self.next_frame = now;
+        }
+    }
+
     fn press(&mut self, client: POINT, keys: crate::station::select::Keys) {
         // (Off the panel, in its window before it was told to let clicks through there: nothing of the panel's.)
         if !self.on_panel(client) {
@@ -5300,6 +5329,8 @@ impl<'a> Panel<'a> {
         // The knob under the pointer, and the one held (the slider in hand's).
         let held = self.sliding.and_then(|sliding| self.hits.iter().map(|hit| hit.4).find(|hit| hit.slider() == Some(sliding)));
         let thumbs_moving = self.thumbs.step(now, self.hover.filter(|hit| hit.eases()), held);
+        // (Its hovers' grounds coming and going, and what is held down, held while the pointer is on it.)
+        let thumbs_moving = self.thumbs.light(now, self.hover, self.held_down.filter(|held| self.hover == Some(*held))) | thumbs_moving;
         // (What is chosen of several, its mark sliding to it as it changes: the station's page, the notes' view.)
         let thumbs_moving = self.thumbs.choose(now, &view::choices(self.tab)) | thumbs_moving;
         // (What was just copied from it, marked so a moment.)
@@ -5341,7 +5372,7 @@ impl<'a> Panel<'a> {
             let (w, h) = DOCK_RACK;
             (width - w, if under { height } else { -h }, w, h)
         });
-        let (settings_lit, hover) = (self.settings_lit(), self.hover);
+        let settings_lit = self.settings_lit();
         let racked = rack.filter(|_| self.pointer.is_some_and(|pointer| self.on_panel(pointer)) || settings_lit.is_some());
         let turning = &mut self.turn;
         let (layers, behind, frost) = (&mut self.layers, &mut self.behind, self.frost);
@@ -5437,7 +5468,7 @@ impl<'a> Panel<'a> {
             }
             if let Some((rx, ry, rw, _)) = racked {
                 frame.origin(x, y);
-                paint_rack(frame, theme, (rx, ry, rw), scene.pinned, settings_lit, hover, &mut rack_hits);
+                paint_rack(frame, theme, (rx, ry, rw), scene.pinned, settings_lit, (&|hit| scene.lit(hit), &|hit| scene.pressed(hit)), &mut rack_hits);
                 frame.origin(0.0, 0.0);
             }
             if let Some((size, limit)) = sizing {
@@ -5650,6 +5681,7 @@ impl<'a> Panel<'a> {
         let family = self.theme.body.family;
         let ground = crate::ui::music::Ground::of(&shows, self.theme.dark);
         let (theme, frost, behind, skin_ground) = (&self.theme, self.frost, &mut self.behind, &mut self.music_ground);
+        let thumbs = &self.thumbs;
         let music = &mut self.music;
         let layer = &mut self.music_layer;
         self.music_frames += 1;
@@ -5709,11 +5741,12 @@ impl<'a> Panel<'a> {
                     let lit = (button == crate::ui::buttons::Button::Pin && pinned) || (settings && settings_lit.is_some());
                     let grown = if settings { settings_lit.unwrap_or(1.0) } else { 1.0 };
                     let centre = crate::ui::canvas::Point { x: bx + side / 2.0, y: by + side / 2.0 };
+                    let over = thumbs.lit(hit).unwrap_or(if over { 1.0 } else { 0.0 });
                     // (On the skin, as the readings' are; else in the colour of its own ground there.)
-                    match ground {
+                    frame.scaled(centre.x, centre.y, thumbs.pressed(hit), |frame| match ground {
                         crate::ui::music::Ground::Skin { .. } => crate::ui::buttons::paint(frame, centre, button, lit, over, theme.dark, theme.text3.alpha(0.5), grown),
                         _ => crate::ui::buttons::paint_on(frame, centre, button, lit, over, colour, grown),
-                    }
+                    });
                     buttons.push((bx, by, side, side, hit));
                 }
             }
@@ -6706,7 +6739,7 @@ const RACK_INSET: f32 = 6.0;
 /// `hover` names (the pointer over it) tinted, not lit: lit then too, the pin unpinned by a press stayed lit, as if
 /// pinned still, while the pointer was on it. Where each is pressed, into `hits`.
 #[allow(clippy::too_many_arguments)]
-fn paint_rack(frame: &dyn crate::ui::canvas::Canvas, theme: &Theme, (rx, ry, rw): (f32, f32, f32), pinned: bool, settings_lit: Option<f32>, hover: Option<Hit>, hits: &mut Vec<view::HitBox>) {
+fn paint_rack(frame: &dyn crate::ui::canvas::Canvas, theme: &Theme, (rx, ry, rw): (f32, f32, f32), pinned: bool, settings_lit: Option<f32>, (hover, pressed): (&dyn Fn(Hit) -> f32, &dyn Fn(Hit) -> f32), hits: &mut Vec<view::HitBox>) {
     let side = crate::ui::buttons::SIZE;
     for (index, hit) in [Hit::Pin, Hit::Settings].into_iter().enumerate() {
         let (bx, by) = (rx + rw - side - index as f32 * (side + crate::ui::buttons::GAP), ry + RACK_INSET);
@@ -6714,7 +6747,7 @@ fn paint_rack(frame: &dyn crate::ui::canvas::Canvas, theme: &Theme, (rx, ry, rw)
         let lit = (hit == Hit::Pin && pinned) || (settings && settings_lit.is_some());
         let grown = if settings { settings_lit.unwrap_or(1.0) } else { 1.0 };
         let centre = crate::ui::canvas::Point { x: bx + side / 2.0, y: by + side / 2.0 };
-        crate::ui::buttons::paint(frame, centre, button, lit, hover == Some(hit), theme.dark, theme.text3.alpha(0.5), grown);
+        frame.zoomed(centre.x, centre.y, pressed(hit), &mut || crate::ui::buttons::paint(frame, centre, button, lit, hover(hit), theme.dark, theme.text3.alpha(0.5), grown));
         hits.push((bx, by, side, side, hit));
     }
 }
@@ -7217,7 +7250,7 @@ mod tests {
             // (The plate's colour by the button's edge, clear of its mark.)
             let plate = |hit: Hit, pinned: bool, settings: Option<f32>, hover: Option<Hit>| {
                 let mut hits = Vec::new();
-                let pixels = gfx.draw_offscreen((w.ceil() as u32, h.ceil() as u32), 1.0, |frame| paint_rack(frame, &theme, (0.0, 0.0, w), pinned, settings, hover, &mut hits)).unwrap();
+                let pixels = gfx.draw_offscreen((w.ceil() as u32, h.ceil() as u32), 1.0, |frame| paint_rack(frame, &theme, (0.0, 0.0, w), pinned, settings, (&|hit| if hover == Some(hit) { 1.0 } else { 0.0 }, &|_| 1.0), &mut hits)).unwrap();
                 let &(bx, by, bw, bh, _) = hits.iter().find(|box_| box_.4 == hit).unwrap();
                 let (x, y) = ((bx + bw / 2.0) as usize, (by + bh * 0.85) as usize);
                 let at = (y * w.ceil() as usize + x) * 4;

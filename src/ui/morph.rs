@@ -68,19 +68,15 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-fn lerp_color(a: Color, b: Color, t: f32) -> Color {
-    Color { r: lerp(a.r, b.r, t), g: lerp(a.g, b.g, t), b: lerp(a.b, b.b, t), a: lerp(a.a, b.a, t) }
-}
-
 fn lerp_point(a: Point, b: Point, t: f32) -> Point {
     Point { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t) }
 }
 
 fn lerp_fill(a: Fill, b: Fill, t: f32) -> Fill {
     match (a, b) {
-        (Fill::Solid(a), Fill::Solid(b)) => Fill::Solid(lerp_color(a, b, t)),
+        (Fill::Solid(a), Fill::Solid(b)) => Fill::Solid(a.mix(b, t)),
         (Fill::Down { top: at, from: af, bottom: ab, to: ato }, Fill::Down { top: bt, from: bf, bottom: bb, to: bto }) => {
-            Fill::Down { top: lerp(at, bt, t), from: lerp_color(af, bf, t), bottom: lerp(ab, bb, t), to: lerp_color(ato, bto, t) }
+            Fill::Down { top: lerp(at, bt, t), from: af.mix(bf, t), bottom: lerp(ab, bb, t), to: ato.mix(bto, t) }
         }
         (_, b) => b,
     }
@@ -262,7 +258,7 @@ impl Op {
                 let size = lerp(af.size * asc, bf.size * bsc, t);
                 if at == bt && af.family == bf.family && af.weight == bf.weight {
                     // In the font of the end it is nearer: either end drawn as it is.
-                    let (color, inked) = (lerp_color(*ac, *bc, t), lerp(*ai, *bi, t));
+                    let (color, inked) = ((*ac).mix(*bc, t), lerp(*ai, *bi, t));
                     let font = if t < 0.5 { *af } else { *bf };
                     vec![Op::Text { text: bt.clone(), font, color, x, y, width, align: *ba, inked, scale: size / font.size }]
                 } else {
@@ -286,10 +282,10 @@ impl Op {
                 vec![Op::Markdown { text: bt.clone(), font: Font { size: lerp(af.size, bf.size, t), ..*bf }, inks: *bi, x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), w: lerp(*aw, *bw, t), h: lerp(*ah, *bh, t), scrolled: lerp(*a_scrolled, *b_scrolled, t) }]
             }
             (Op::Fill { color: ac, x: ax, y: ay, w: aw, h: ah }, Op::Fill { color: bc, x: bx, y: by, w: bw, h: bh }) => {
-                vec![Op::Fill { color: lerp_color(*ac, *bc, t), x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), w: lerp(*aw, *bw, t), h: lerp(*ah, *bh, t) }]
+                vec![Op::Fill { color: (*ac).mix(*bc, t), x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), w: lerp(*aw, *bw, t), h: lerp(*ah, *bh, t) }]
             }
             (Op::Rounded { color: ac, x: ax, y: ay, w: aw, h: ah, radius: ar }, Op::Rounded { color: bc, x: bx, y: by, w: bw, h: bh, radius: br }) => vec![Op::Rounded {
-                color: lerp_color(*ac, *bc, t),
+                color: (*ac).mix(*bc, t),
                 x: lerp(*ax, *bx, t),
                 y: lerp(*ay, *by, t),
                 w: lerp(*aw, *bw, t),
@@ -297,7 +293,7 @@ impl Op {
                 radius: lerp(*ar, *br, t),
             }],
             (Op::Circle { color: ac, centre: acen, radius: ar }, Op::Circle { color: bc, centre: bcen, radius: br }) => {
-                vec![Op::Circle { color: lerp_color(*ac, *bc, t), centre: lerp_point(*acen, *bcen, t), radius: lerp(*ar, *br, t) }]
+                vec![Op::Circle { color: (*ac).mix(*bc, t), centre: lerp_point(*acen, *bcen, t), radius: lerp(*ar, *br, t) }]
             }
             (Op::Arc { centre: acen, radius: ar, from: af, sweep: asw, color: ac, width: aw }, Op::Arc { centre: bcen, radius: br, from: bf, sweep: bsw, color: bc, width: bw }) => {
                 vec![Op::Arc {
@@ -305,22 +301,22 @@ impl Op {
                     radius: lerp(*ar, *br, t),
                     from: lerp(*af, *bf, t),
                     sweep: lerp(*asw, *bsw, t),
-                    color: lerp_color(*ac, *bc, t),
+                    color: (*ac).mix(*bc, t),
                     width: lerp(*aw, *bw, t),
                 }]
             }
             (Op::Icon { icon: ai, centre: ac, size: asz, color: acol }, Op::Icon { icon: bi, centre: bc, size: bsz, color: bcol }) if ai == bi => {
-                vec![Op::Icon { icon: *bi, centre: lerp_point(*ac, *bc, t), size: lerp(*asz, *bsz, t), color: lerp_color(*acol, *bcol, t) }]
+                vec![Op::Icon { icon: *bi, centre: lerp_point(*ac, *bc, t), size: lerp(*asz, *bsz, t), color: (*acol).mix(*bcol, t) }]
             }
             (Op::Mark { mark: am, centre: ac, size: asz, text: at, opacity: ao }, Op::Mark { mark: bm, centre: bc, size: bsz, text: bt, opacity: bo }) if am == bm => {
-                vec![Op::Mark { mark: *bm, centre: lerp_point(*ac, *bc, t), size: lerp(*asz, *bsz, t), text: lerp_color(*at, *bt, t), opacity: lerp(*ao, *bo, t) }]
+                vec![Op::Mark { mark: *bm, centre: lerp_point(*ac, *bc, t), size: lerp(*asz, *bsz, t), text: (*at).mix(*bt, t), opacity: lerp(*ao, *bo, t) }]
             }
             (Op::Picture { picture: ap, at: aa, within: aw, radius: ar, opacity: ao }, Op::Picture { picture: bp, at: ba, within: bw, radius: br, opacity: bo }) if ap == bp => {
                 let bounds = |a: &Bounds, b: &Bounds| Bounds { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t), w: lerp(a.w, b.w, t), h: lerp(a.h, b.h, t) };
                 vec![Op::Picture { picture: bp.clone(), at: bounds(aa, ba), within: bounds(aw, bw), radius: lerp(*ar, *br, t), opacity: lerp(*ao, *bo, t) }]
             }
             (Op::Stroke { points: ap, color: ac, width: aw, dashed: ad }, Op::Stroke { points: bp, color: bc, width: bw, dashed: bd }) if ad == bd => {
-                let color = lerp_color(*ac, *bc, t);
+                let color = (*ac).mix(*bc, t);
                 let width = lerp(*aw, *bw, t);
                 if ap.len() == bp.len() {
                     vec![Op::Stroke { points: ap.iter().zip(bp).map(|(a, b)| lerp_point(*a, *b, t)).collect(), color, width, dashed: *bd }]
@@ -354,7 +350,7 @@ impl Op {
                 }]
             }
             (Op::Shadow { color: ac, x: ax, y: ay, w: aw, h: ah, radius: ar, blur: ab, drop: ad }, Op::Shadow { color: bc, x: bx, y: by, w: bw, h: bh, radius: br, blur: bb, drop: bd }) => vec![Op::Shadow {
-                color: lerp_color(*ac, *bc, t),
+                color: (*ac).mix(*bc, t),
                 x: lerp(*ax, *bx, t),
                 y: lerp(*ay, *by, t),
                 w: lerp(*aw, *bw, t),

@@ -535,7 +535,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         // comes in, as the sound's page does: see `appear`.)
         if card.shown.is_none() {
             crate::ai::refresh();
-            CAME.set((!crate::ui::motion::reduced()).then(|| (now, going.unwrap_or(0.0))));
+            CAME.set(Some((now, going.unwrap_or(0.0))));
         }
         // (From the middle of what it is of: see `appear`.)
         let along = match side {
@@ -701,7 +701,7 @@ pub fn holds(at: POINT) -> bool {
 pub fn hide() {
     CARD.with(|kept| {
         if let Some(card) = kept.borrow_mut().as_mut().filter(|card| card.shown.is_some()) {
-            if card.last.is_some() && card.surface.is_some() && !crate::ui::motion::reduced() {
+            if card.last.is_some() && card.surface.is_some() {
                 let now = Instant::now();
                 GOING.set(Some((now, how_far_in(now))));
                 card.window.set_click_through(true);
@@ -730,7 +730,7 @@ pub fn hide() {
 /// to be asked again, while it is going.
 pub fn going_on() -> Option<Duration> {
     let (since, _) = GOING.get()?;
-    let left = super::appear::OUT.saturating_sub(since.elapsed());
+    let left = super::appear::takes_out().saturating_sub(since.elapsed());
     let shown = how_far_in(Instant::now());
     let drawn = (!left.is_zero()).then(|| {
         CARD.with(|kept| {

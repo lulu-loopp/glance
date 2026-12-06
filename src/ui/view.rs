@@ -186,23 +186,26 @@ const MIN_FRAME_SCALE: f64 = 10.0;
 /// accent (by the caller), as its links are; glass, already lit along its
 /// rims, leaves it bright and no more. And after it, a folder: what a press opens. The folder is
 /// centred on the name's ink, not its line (a name of capitals and a colon
-/// has no descender, and sits high in its line).
-fn opens_marked(frame: &dyn Canvas, theme: &Theme, label: &str, left: f32, top: f32) {
-    pressed_marked(frame, theme, label, left, top, Icon::Folder);
+/// has no descender, and sits high in its line). As clear as `lit` says (0 to 1: see `Scene::lit`).
+fn opens_marked(frame: &dyn Canvas, theme: &Theme, label: &str, left: f32, top: f32, lit: f32) {
+    pressed_marked(frame, theme, label, left, top, Icon::Folder, lit);
 }
 
 /// As `opens_marked`, `icon` after the label telling what a press does.
-fn pressed_marked(frame: &dyn Canvas, theme: &Theme, label: &str, left: f32, top: f32, icon: Icon) {
+fn pressed_marked(frame: &dyn Canvas, theme: &Theme, label: &str, left: f32, top: f32, icon: Icon, lit: f32) {
+    if lit <= 0.0 {
+        return;
+    }
     let font = theme.small;
     let (ink_top, ink_bottom) = frame.ink(label, font);
     let wide = frame.measure(label, font);
     match theme.skin {
-        Skin::Paper => frame.fill(theme.text, left, top + ink_bottom + 1.5, wide, 1.0),
+        Skin::Paper => frame.fill(theme.text.alpha(lit), left, top + ink_bottom + 1.5, wide, 1.0),
         Skin::Glass | Skin::Fluent => {}
     }
     let middle = top + (ink_top + ink_bottom) / 2.0;
     let ink = if theme.skin == Skin::Fluent { super::theme::accent(theme.dark) } else { theme.text2 };
-    frame.icon(icon, Point { x: left + wide + 5.0 + 6.0, y: middle }, 12.0, ink);
+    frame.icon(icon, Point { x: left + wide + 5.0 + 6.0, y: middle }, 12.0, ink.alpha(lit));
 }
 
 /// One of the addresses the network module tells, as a press on its row copies it.
@@ -1063,6 +1066,17 @@ impl Scene<'_> {
 
     fn latest(&self) -> &Sample {
         self.history.last().unwrap()
+    }
+
+    /// How lit `hit`'s hover's ground is (0 to 1), as it comes up under the pointer and goes as it leaves (see
+    /// `thumb::Dots::light`); where nothing lights it as the pointer moves (a picture of it), lit where its hover is.
+    pub fn lit(&self, hit: Hit) -> f32 {
+        self.thumbs.lit(hit).unwrap_or(if self.hover == Some(hit) { 1.0 } else { 0.0 })
+    }
+
+    /// How large `hit` is drawn as it is pressed, of its size (see `thumb::Dots::light`).
+    pub fn pressed(&self, hit: Hit) -> f32 {
+        self.thumbs.pressed(hit)
     }
 
     /// Whether it shows a PC paired with this one, not this PC (see `Pcs`): nothing in it acts on either.
@@ -2275,7 +2289,7 @@ pub(crate) fn paint_carried_card(frame: &dyn Canvas, scene: &Scene, number: u64,
     let shown = crate::notes::shown();
     let Some(note) = shown.iter().find(|note| crate::notes::number_of(&note.name) == number) else { return };
     let card = NoteCard { held: Held::Not, ..note_card(note, scene.lang, crate::station::now_ms(), NOTE_CARD_LINES) };
-    paint_note_card(frame, scene, &card, room, false);
+    paint_note_card(frame, scene, &card, room, 0.0);
 }
 
 /// A note stuck on the desktop (`name`, its file's): its page as it is written in (see `ui::note::paint_stuck`), so that
@@ -2377,13 +2391,13 @@ type Under<'a> = &'a dyn Fn(&dyn Canvas);
 /// Its shadow on the sheet, its ground of its colour (see `note_card_fill`), its rim (see `note_card_rim`). `plain`
 /// (under another in a deck), on glass its colour alone.
 #[allow(clippy::too_many_arguments)]
-fn note_card_ground(frame: &dyn Canvas, theme: &Theme, colour: crate::notes::Colour, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: bool, plain: bool, below: Option<Under>) {
+fn note_card_ground(frame: &dyn Canvas, theme: &Theme, colour: crate::notes::Colour, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: f32, plain: bool, below: Option<Under>) {
     let glass = theme.skin == Skin::Glass;
     if !plain {
         let shade = if theme.dark { 2.5 } else { 1.0 };
         match theme.skin {
             Skin::Glass => {
-                frame.shadow(Color::hex(0, (if lit { 0.06 } else { 0.035 }) * shade), x, y, w, h, radius, 12.0, 8.0);
+                frame.shadow(Color::hex(0, (0.035 + 0.025 * lit) * shade), x, y, w, h, radius, 12.0, 8.0);
                 frame.shadow(Color::hex(0, 0.045 * shade), x, y, w, h, radius, 3.0, 2.0);
             }
             // (A soft shadow under it, as Windows 11's cards on a sheet have, and as it needs stuck on the desktop.)
@@ -2447,23 +2461,19 @@ fn page_place(wide: f32, off: f32) -> (f32, f32, f32) {
 }
 
 /// A note's card's rim: glass's soft white, brighter under the pointer; Windows 11's a rule, the note's colour under
-/// the pointer; chart paper's ruled round in the sheet's ink, as chart paper's rules are (and lit all over).
-fn note_card_rim(frame: &dyn Canvas, theme: &Theme, colour: crate::notes::Colour, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: bool) {
+/// the pointer; chart paper's ruled round in the sheet's ink, as chart paper's rules are (and lit all over). As lit as
+/// `lit` says (0 to 1: see `Scene::lit`).
+fn note_card_rim(frame: &dyn Canvas, theme: &Theme, colour: crate::notes::Colour, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: f32) {
     match theme.skin {
         Skin::Glass => {
-            let rim = match (theme.dark, lit) {
-                (false, false) => 0.65,
-                (false, true) => 0.9,
-                (true, false) => 0.22,
-                (true, true) => 0.45,
-            };
+            let rim = if theme.dark { 0.22 + 0.23 * lit } else { 0.65 + 0.25 * lit };
             frame.stroke_rounded(Fill::Solid(Color::hex(0xFFFFFF, rim)), x, y, w, h, radius, 1.5);
         }
-        Skin::Fluent => frame.stroke_rounded(Fill::Solid(if lit { note_colour(colour).alpha(0.8) } else { theme.rule }), x, y, w, h, radius, if lit { 1.5 } else { 1.0 }),
+        Skin::Fluent => frame.stroke_rounded(Fill::Solid(theme.rule.mix(note_colour(colour).alpha(0.8), lit)), x, y, w, h, radius, 1.0 + 0.5 * lit),
         Skin::Paper => {
             frame.stroke_rounded(Fill::Solid(theme.stroke), x, y, w, h, radius, 1.0);
-            if lit {
-                frame.fill_rounded(theme.hover, x, y, w, h, radius);
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), x, y, w, h, radius);
             }
         }
     }
@@ -2534,7 +2544,7 @@ fn paint_notes(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32,
         centred(frame, lang.pick("还没有便签", "No notes yet"), theme.small, theme.text2, left, middle + 4.0, width);
         return;
     }
-    let lit = |at: usize| notes.get(at).is_some_and(|note| scene.hover == Some(Hit::Note(note.number)));
+    let lit = |at: usize| notes.get(at).map_or(0.0, |note| scene.lit(Hit::Note(note.number)));
     let bold = |font: Font, weight: f32| Font { weight, ..font };
     // (Chart paper's colour a dot by the title; glass's card is of it, Windows 11's banded in it.)
     let dotted = theme.skin == Skin::Paper;
@@ -2586,7 +2596,7 @@ fn paint_notes(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32,
                     frame.clip(left - side, top - 2.0, width + 2.0 * side, under_room);
                     for below in (1..at).filter(|below| shows(*below) && notes[*below].held != Held::Away) {
                         let (x, w) = across(below);
-                        note_card_ground(frame, theme, notes[below].colour, (x, strip_y(below), w, NOTE_STRIP + foot), radius, false, true, None);
+                        note_card_ground(frame, theme, notes[below].colour, (x, strip_y(below), w, NOTE_STRIP + foot), radius, 0.0, true, None);
                     }
                     frame.unclip();
                 };
@@ -2597,7 +2607,7 @@ fn paint_notes(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32,
                     }
                     return;
                 }
-                note_card_ground(frame, theme, note.colour, (x, y, w, NOTE_STRIP + foot), radius, !plain && lit(at), plain, (at > 1).then_some(&under as Under));
+                note_card_ground(frame, theme, note.colour, (x, y, w, NOTE_STRIP + foot), radius, if plain { 0.0 } else { lit(at) }, plain, (at > 1).then_some(&under as Under));
                 let (title_ink, _, faint) = note_inks(theme, note.colour);
                 let middle = y + NOTE_STRIP / 2.0 + banded;
                 let when_w = frame.measure(&note.when, theme.small);
@@ -2689,7 +2699,7 @@ fn paint_notes(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32,
 /// A note's card as the cards show it, in the box (`x`, `y`, `w`, `h`), `lit` under the pointer: its colour's ground,
 /// its title (after its colour's dot, on chart paper), as many of its lines as fit over when it was written, at its
 /// foot.
-fn paint_note_card(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32, f32, f32, f32), lit: bool) {
+fn paint_note_card(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32, f32, f32, f32), lit: f32) {
     let theme = scene.theme;
     let Some((x, y, w, h)) = held_room(frame, theme, note.held, room, note_radius(theme, true)) else { return };
     note_card_ground(frame, theme, note.colour, (x, y, w, h), note_radius(theme, true), lit, false, None);
@@ -2714,11 +2724,11 @@ fn paint_note_card(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f3
 
 /// A note's row as the list shows it, in the box (`left`, `y`, `width`, `h`), `lit` under the pointer: its colour
 /// (Windows 11's a band of it, the others' a dot), its title over its first line, when it was written at its end.
-fn paint_note_row(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32, f32, f32, f32), lit: bool) {
+fn paint_note_row(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32, f32, f32, f32), lit: f32) {
     let theme = scene.theme;
     let Some((left, y, width, h)) = held_room(frame, theme, note.held, room, plate_round(theme, GLASS_ROW_ROUND - 4.0, 4.0)) else { return };
-    if lit {
-        frame.fill_rounded(theme.hover, left - 4.0, y + 1.0, width + 8.0, h - 2.0, plate_round(theme, GLASS_ROW_ROUND - 4.0, 4.0));
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), left - 4.0, y + 1.0, width + 8.0, h - 2.0, plate_round(theme, GLASS_ROW_ROUND - 4.0, 4.0));
     }
     // (Its title over its first line; with none, in the row's middle, as when it was written is.)
     let title = Font { weight: 600.0, ..theme.body };
@@ -2746,7 +2756,7 @@ fn paint_note_row(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32
 /// The deck's last written note, whole, in the box (`x`, `y`, `w`, `h`), `lit` under the pointer, over what `below`
 /// draws (see `note_card_ground`): when it was written, its title, as many of its lines as fit.
 #[allow(clippy::too_many_arguments)]
-fn paint_front_note(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32, f32, f32, f32), lit: bool, below: Option<Under>, hits: &mut Vec<HitBox>) {
+fn paint_front_note(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32, f32, f32, f32), lit: f32, below: Option<Under>, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let Some((left, y, width, card)) = held_room(frame, theme, note.held, room, note_radius(theme, false)) else { return };
     note_card_ground(frame, theme, note.colour, (left, y, width, card), note_radius(theme, false), lit, false, below);
@@ -2934,10 +2944,10 @@ fn tag_of(name: &str) -> String {
 /// (`over`: something dragged over what is kept at hand: the place it goes to, in the accent, an arrow down in it.)
 fn paint_adder(frame: &dyn Canvas, scene: &Scene, x: f32, y: f32, side: f32, over: bool, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
-    let lit = scene.hover == Some(Hit::AddApp);
+    let lit = scene.lit(Hit::AddApp);
     let centre = Point { x: x + side / 2.0, y: y + side / 2.0 };
     let accent = if theme.skin == Skin::Paper { theme.text } else { super::theme::accent(theme.dark) };
-    let edge = if over { accent } else if lit { theme.text2 } else { theme.text3 };
+    let edge = if over { accent } else { theme.text3.mix(theme.text2, lit) };
     // Its ring dashed, its corners rounded as its skin rounds a small square (glass's the most).
     let (ring, round) = (side * 0.92, match theme.skin {
         Skin::Glass => side * 0.26,
@@ -2948,11 +2958,13 @@ fn paint_adder(frame: &dyn Canvas, scene: &Scene, x: f32, y: f32, side: f32, ove
     if over {
         frame.fill_rounded(accent.alpha(0.12), rx, ry, ring, ring, round);
     }
-    frame.stroke_dashed(&rounded_outline(rx, ry, ring, ring, round), edge, if over { 1.6 } else { 1.2 });
-    match over {
-        true => frame.icon(Icon::ArrowDown, centre, side * 0.45, accent),
-        false => frame.icon(Icon::Add, centre, side * 0.45, if lit { theme.text } else { theme.text2 }),
-    }
+    frame.zoomed(centre.x, centre.y, scene.pressed(Hit::AddApp), &mut || {
+        frame.stroke_dashed(&rounded_outline(rx, ry, ring, ring, round), edge, if over { 1.6 } else { 1.2 });
+        match over {
+            true => frame.icon(Icon::ArrowDown, centre, side * 0.45, accent),
+            false => frame.icon(Icon::Add, centre, side * 0.45, theme.text2.mix(theme.text, lit)),
+        }
+    });
     hits.push((x, y, side, side, Hit::AddApp));
 }
 
@@ -3016,11 +3028,14 @@ fn paint_apps(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32, 
         let hit = Hit::App(crate::station::apps::number_of(target));
         // (Its name written in where it shows, under it: drawn so, not lit.)
         let written = scene.naming.filter(|written| named && written.of.names(hit));
-        if scene.hover == Some(hit) && written.is_none() {
-            frame.fill_rounded(theme.hover, x - 2.0, y - 2.0, (if named { cell_w } else { APP_SIDE }) + 4.0, cell_h + 4.0, plate_round(theme, GLASS_ROW_ROUND, 2.0));
-        }
+        let (lit, plate_w) = (scene.lit(hit), (if named { cell_w } else { APP_SIDE }) + 4.0);
         frame.key(&format!("app.{target}"));
-        paint_app(frame, theme, name, target, px, y, APP_SIDE, named);
+        frame.zoomed(x - 2.0 + plate_w / 2.0, y + cell_h / 2.0, scene.pressed(hit), &mut || {
+            if lit > 0.0 && written.is_none() {
+                frame.fill_rounded(theme.hover.alpha(lit), x - 2.0, y - 2.0, plate_w, cell_h + 4.0, plate_round(theme, GLASS_ROW_ROUND, 2.0));
+            }
+            paint_app(frame, theme, name, target, px, y, APP_SIDE, named);
+        });
         // (Its name under it where it is named, shortened to the cell: its whole name said as the pointer comes over it
         // where it is shortened, or not shown.)
         let shown = if named { fitted(frame, name, theme.small, cell_w) } else { "".into() };
@@ -3112,7 +3127,6 @@ fn paint_rail(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, side: 
         let on = start + at as f32 * along;
         if across { (on, area.y + (area.h - cell_h) / 2.0) } else { (area.x + (area.w - cell_w) / 2.0, on) }
     };
-    let lit_on = |hit: Hit| scene.hover == Some(hit);
     // Its things, and the place to add more after them, scrolled along by the wheel where they are more than fit.
     let whole = (apps.len() + 1) as f32 * along;
     let most = (whole - length).max(0.0);
@@ -3144,10 +3158,13 @@ fn paint_rail(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, side: 
         let hit = Hit::App(crate::station::apps::number_of(target));
         // (Its name written in where it shows, under it: drawn so, not lit.)
         let written = scene.naming.filter(|written| named && written.of.names(hit));
-        if lit_on(hit) && written.is_none() {
-            frame.fill_rounded(theme.hover, x + 2.0, y + 2.0, cell_w - 4.0, cell_h - 4.0, plate_round(theme, GLASS_ROW_ROUND, (cell_w.min(cell_h) - 4.0 - RAIL_SIDE) / 2.0));
-        }
-        paint_app(frame, theme, name, target, x + picture_x, y + picture_y, RAIL_SIDE, named);
+        let lit = scene.lit(hit);
+        frame.zoomed(x + cell_w / 2.0, y + cell_h / 2.0, scene.pressed(hit), &mut || {
+            if lit > 0.0 && written.is_none() {
+                frame.fill_rounded(theme.hover.alpha(lit), x + 2.0, y + 2.0, cell_w - 4.0, cell_h - 4.0, plate_round(theme, GLASS_ROW_ROUND, (cell_w.min(cell_h) - 4.0 - RAIL_SIDE) / 2.0));
+            }
+            paint_app(frame, theme, name, target, x + picture_x, y + picture_y, RAIL_SIDE, named);
+        });
         // (As in the station's lane: its whole name said on hover where it is shortened or not shown.)
         let room = cell_w - 4.0;
         let shown = if named { fitted(frame, name, name_font, room) } else { "".into() };
@@ -5607,8 +5624,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                         _ => None,
                     });
                     if theme.skin == Skin::Glass {
-                        let hovered = views.iter().position(|(view, _)| scene.hover == Some(Hit::NotesShow(*view)));
-                        glass_choice(frame, theme, (button, MEDIA_ROW), &boxes, at(shown).unwrap_or(0), slid, hovered);
+                        glass_choice(frame, theme, (button, MEDIA_ROW), &boxes, at(shown).unwrap_or(0), slid, &|at| scene.lit(Hit::NotesShow(views[at].0)));
                     } else {
                         choice_mark(frame, theme, &boxes, at(shown).unwrap_or(0), slid, button + MEDIA_ROW + 1.0, 14.0, 4.0);
                     }
@@ -5617,14 +5633,14 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                     let x = x0 + 2.0 + at as f32 * cell;
                     let hit = Hit::NotesShow(view);
                     let chosen = view == shown;
-                    match theme.skin {
-                        Skin::Glass => {}
-                        _ if chosen => {}
-                        _ if scene.hover == Some(hit) => frame.fill_rounded(theme.hover, x, button, cell, MEDIA_ROW, if theme.skin == Skin::Glass { MEDIA_ROW / 2.0 } else { round }),
-                        _ => {}
-                    }
-                    let ink = if chosen { theme.text } else { theme.text3 };
-                    frame.icon(icon, Point { x: x + cell / 2.0, y: button + MEDIA_ROW / 2.0 }, 16.0, ink);
+                    let lit = scene.lit(hit);
+                    frame.zoomed(x + cell / 2.0, button + MEDIA_ROW / 2.0, scene.pressed(hit), &mut || {
+                        if theme.skin != Skin::Glass && !chosen && lit > 0.0 {
+                            frame.fill_rounded(theme.hover.alpha(lit), x, button, cell, MEDIA_ROW, round);
+                        }
+                        let ink = if chosen { theme.text } else { theme.text3 };
+                        frame.icon(icon, Point { x: x + cell / 2.0, y: button + MEDIA_ROW / 2.0 }, 16.0, ink);
+                    });
                     hits.push((x, button, cell, MEDIA_ROW, hit));
                 }
             }
@@ -5706,7 +5722,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                     let cy = y + 10.0;
                     // Its clock and load, in the CPU's facts, while the pointer is on it.
                     hits.push((cx - gap / 2.0, y, cell + gap, 24.0, Hit::Thread(i as u16)));
-                    let track = if scene.hover == Some(Hit::Thread(i as u16)) { theme.text3 } else { theme.track };
+                    let track = theme.track.mix(theme.text3, scene.lit(Hit::Thread(i as u16)));
                     let whole = frame.on_pixels(cx, cy, cell, 14.0);
                     let (bx, by, bw, bh) = whole;
                     frame.fill_rounded(track, bx, by, bw, bh, radius);
@@ -5749,19 +5765,21 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                     // while they are open. (The arrow as narrow as it is drawn: the name has the rest.)
                     Some(name) => {
                         let hit = Hit::Outputs;
-                        let lit = *open || scene.hover == Some(hit);
+                        let lit = if *open { 1.0 } else { scene.lit(hit) };
                         let (pad, arrow, gap) = (OUTPUT_PAD, OUTPUT_ARROW, 2.0);
                         let arrow_width = arrow / 2.0;
                         let plate_left = left - pad;
                         let most = LABEL - gap - arrow_width - 6.0;
                         let name_width = frame.measure(name, theme.small).min(most);
                         let plate_width = pad + name_width + gap + arrow_width + 6.0;
-                        if lit {
-                            frame.fill_rounded(theme.hover, plate_left, row, plate_width, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
-                        }
-                        let ink = if lit { theme.text } else { theme.text2 };
-                        frame.text(name, theme.small, ink, left, frame.line_top(theme.small, middle), name_width, Align::Start);
-                        frame.icon(Icon::ChevronRight, Point { x: left + name_width + gap + arrow_width / 2.0, y: middle }, arrow, ink);
+                        frame.zoomed(plate_left + plate_width / 2.0, middle, scene.pressed(hit), &mut || {
+                            if lit > 0.0 {
+                                frame.fill_rounded(theme.hover.alpha(lit), plate_left, row, plate_width, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
+                            }
+                            let ink = theme.text2.mix(theme.text, lit);
+                            frame.text(name, theme.small, ink, left, frame.line_top(theme.small, middle), name_width, Align::Start);
+                            frame.icon(Icon::ChevronRight, Point { x: left + name_width + gap + arrow_width / 2.0, y: middle }, arrow, ink);
+                        });
                         hits.push((plate_left, row, plate_width, MEDIA_ROW, hit));
                     }
                     None => frame.text(scene.lang.pick("音量", "Volume"), theme.small, theme.text2, left, frame.line_top(theme.small, middle), LABEL, Align::Start),
@@ -5810,8 +5828,8 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 // pointer; what a press does said under it).
                 let switches = *players > 1;
                 let switch = Hit::Media(crate::playing::Key::Player, crate::playing::Follow::Any);
-                let lit = switches && scene.hover == Some(switch);
-                frame.text(about, theme.small, if lit { theme.text } else { theme.text3 }, left, top + LINE, pressed_from - 8.0 - left, Align::Start);
+                let lit = if switches { scene.lit(switch) } else { 0.0 };
+                frame.text(about, theme.small, theme.text3.mix(theme.text, lit), left, top + LINE, pressed_from - 8.0 - left, Align::Start);
                 if switches {
                     hits.push((left, top + LINE, pressed_from - 8.0 - left, LINE, switch));
                 }
@@ -5848,12 +5866,10 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 // Under the pointer, a row that opens its drive says so, lightly (the rows are close, and a band
                 // across one would crowd them): its words in full ink, its name marked as its skin marks what opens,
                 // and a folder after it.
-                let hovered = opens.is_some_and(|drive| scene.hover == Some(Hit::Drive(drive)));
-                let words = if hovered { theme.text } else { theme.text2 };
-                let name = if hovered && theme.skin == Skin::Fluent { super::theme::accent(theme.dark) } else { words };
-                if hovered {
-                    opens_marked(frame, theme, label, left, row_y);
-                }
+                let hovered = opens.map_or(0.0, |drive| scene.lit(Hit::Drive(drive)));
+                let words = theme.text2.mix(theme.text, hovered);
+                let name = if theme.skin == Skin::Fluent { theme.text2.mix(super::theme::accent(theme.dark), hovered) } else { words };
+                opens_marked(frame, theme, label, left, row_y, hovered);
                 frame.text(label, theme.small, name, left, row_y, LABEL, Align::Start);
                 let value_width = frame.measure(value, theme.small);
                 frame.text(value, theme.small, words, left, row_y, width, Align::End);
@@ -5889,11 +5905,11 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                     if let Some(hit) = pressed {
                         hits.push((left, row_y, width, LINE, hit));
                     }
-                    let hovered = pressed.is_some_and(|hit| scene.hover == Some(hit));
-                    let words = if hovered { theme.text } else { theme.text2 };
-                    let name = if hovered && theme.skin == Skin::Fluent { super::theme::accent(theme.dark) } else { words };
-                    if let Some(hit) = pressed.filter(|_| hovered) {
-                        pressed_marked(frame, theme, label, left, row_y, if matches!(hit, Hit::Address(_)) { Icon::Copy } else { Icon::ChevronRight });
+                    let hovered = pressed.map_or(0.0, |hit| scene.lit(hit));
+                    let words = theme.text2.mix(theme.text, hovered);
+                    let name = if theme.skin == Skin::Fluent { theme.text2.mix(super::theme::accent(theme.dark), hovered) } else { words };
+                    if let Some(hit) = pressed {
+                        pressed_marked(frame, theme, label, left, row_y, if matches!(hit, Hit::Address(_)) { Icon::Copy } else { Icon::ChevronRight }, hovered);
                     }
                     // (Copied: its name rises and fades over the first half of the way, the word saying so rises into
                     // its place over the second, neither over the other; back the same way as it goes. The way eased
@@ -5948,8 +5964,8 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 for ((label, key), (cx, cw)) in headings.iter().zip(&columns[1..]) {
                     let chosen = key.is_some() && key == sort;
                     let font = if chosen { Font { weight: 650.0, ..theme.small } } else { theme.small };
-                    let lit = chosen || key.is_some_and(|key| scene.hover == Some(Hit::Sort(key)));
-                    frame.text(label, font, if lit { theme.text } else { theme.text2 }, *cx, centre - middle(label, font), *cw, Align::End);
+                    let lit = if chosen { 1.0 } else { key.map_or(0.0, |key| scene.lit(Hit::Sort(key))) };
+                    frame.text(label, font, theme.text2.mix(theme.text, lit), *cx, centre - middle(label, font), *cw, Align::End);
                     if let Some(key) = key {
                         hits.push((*cx, head_y, *cw, HEAD, Hit::Sort(*key)));
                     }
@@ -6141,11 +6157,13 @@ fn paint_strip(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, area: 
     }
     for (chip, &(cx, cy, cw, ch)) in strip.chips.iter().zip(&chips) {
         let cy = cy + drop;
+        // (Under the pointer, one sending says a press cancels it: what it says changes at once, its ground comes up.)
         let cancelling = cancels(chip) && scene.hover == Some(Hit::SendTo(chip.key));
+        let cancel_lit = if cancels(chip) { scene.lit(Hit::SendTo(chip.key)) } else { 0.0 };
         if chip.lit {
             frame.fill_rounded(seen(ink.trace, 0.22), cx, cy, cw, ch, CHIP_ROUND);
-        } else if cancelling {
-            frame.fill_rounded(seen(plate.highlight, 1.0), cx, cy, cw, ch, CHIP_ROUND);
+        } else if cancel_lit > 0.0 {
+            frame.fill_rounded(seen(plate.highlight, cancel_lit), cx, cy, cw, ch, CHIP_ROUND);
         }
         // (Each in from its box's edge by the room inside it, all round.)
         let (inner_x, inner_w) = (cx + CHIP_INSET, cw - 2.0 * CHIP_INSET);
@@ -6230,16 +6248,16 @@ fn paint_tabs(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32, 
         let name_w = frame.measure(name, theme.title);
         let aside_w = if aside.is_empty() { 0.0 } else { frame.measure(&aside, small) + 5.0 };
         let wide = (pad + name_w + aside_w + 6.0 + 10.0 + pad).min(room);
-        let lit = scene.hover == Some(Hit::StationPages);
-        if lit {
-            frame.fill_rounded(theme.hover, start, row, wide, TAB_H, if glass { TAB_H / 2.0 } else { theme.control_radius.min(TAB_H / 2.0) });
+        let lit = scene.lit(Hit::StationPages);
+        if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), start, row, wide, TAB_H, if glass { TAB_H / 2.0 } else { theme.control_radius.min(TAB_H / 2.0) });
         }
         let name_top = top + (HEAD - theme.title.size) / 2.0 - 1.0;
         frame.text(&fitted(frame, name, theme.title, wide - 2.0 * pad - aside_w - 16.0), theme.title, theme.text, start + pad, name_top, name_w + 1.0, Align::Start);
         if !aside.is_empty() {
             frame.text(&aside, small, theme.text3, start + pad + name_w + 5.0, name_top + 2.0, aside_w, Align::Start);
         }
-        frame.icon(Icon::ChevronDown, Point { x: start + wide - pad - 5.0, y: row + TAB_H / 2.0 + 0.5 }, 10.0, if lit { theme.text } else { theme.text2 });
+        frame.icon(Icon::ChevronDown, Point { x: start + wide - pad - 5.0, y: row + TAB_H / 2.0 + 0.5 }, 10.0, theme.text2.mix(theme.text, lit));
         hits.push((start, row, wide, TAB_H, Hit::StationPages));
         paint_view_button(frame, scene, (left, top, width), view, hits);
         return;
@@ -6284,23 +6302,22 @@ fn paint_tabs(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32, 
             _ => None,
         });
         if glass {
-            let hovered = laid.iter().position(|tab| scene.hover == Some(Hit::Tab(tab.0)));
-            glass_choice(frame, theme, (row, TAB_H), &boxes, chosen, slid, hovered);
+            glass_choice(frame, theme, (row, TAB_H), &boxes, chosen, slid, &|at| scene.lit(Hit::Tab(laid[at].0)));
         } else {
             choice_mark(frame, theme, &boxes, chosen, slid, name_top + ink_bottom + 4.0, 16.0, 0.0);
         }
     }
     for (page, name, name_w, aside, aside_w, x, wide) in laid {
         let chosen = page == tab;
-        let hovered = scene.hover == Some(Hit::Tab(page));
-        if theme.skin == Skin::Fluent && hovered {
-            frame.fill_rounded(theme.hover.alpha(0.6), x, row, wide, TAB_H, theme.control_radius.min(TAB_H / 2.0));
+        let lit = scene.lit(Hit::Tab(page));
+        if theme.skin == Skin::Fluent && lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(0.6 * lit), x, row, wide, TAB_H, theme.control_radius.min(TAB_H / 2.0));
         }
         // (Glass's others a shade lighter than the chosen one's, none faint.)
-        let words = match (chosen || hovered, glass) {
+        let words = match (chosen, glass) {
             (true, _) => theme.text,
-            (false, true) => theme.text2,
-            (false, false) => theme.text3,
+            (false, true) => theme.text2.mix(theme.text, lit),
+            (false, false) => theme.text3.mix(theme.text, lit),
         };
         frame.text(&name, font, words, x + pad, name_top, name_w + 1.0, Align::Start);
         if aside_w > 0.0 {
@@ -6309,6 +6326,19 @@ fn paint_tabs(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32, 
         hits.push((x, row, wide, TAB_H, Hit::Tab(page)));
     }
     paint_view_button(frame, scene, (left, top, width), view, hits);
+}
+
+/// A button `hit` in the box `plate`: its hover's ground (`ground`, as round as `round`) as lit as it is, and what is on
+/// it drawn by `face` (told how lit it is, 0 to 1), all of it smaller about its middle while it is pressed (see
+/// `Scene::lit`, `Scene::pressed`).
+fn lit_button(frame: &dyn Canvas, scene: &Scene, hit: Hit, (x, y, w, h): (f32, f32, f32, f32), round: f32, ground: Color, face: &mut dyn FnMut(f32)) {
+    let lit = scene.lit(hit);
+    frame.zoomed(x + w / 2.0, y + h / 2.0, scene.pressed(hit), &mut || {
+        if lit > 0.0 {
+            frame.fill_rounded(ground.alpha(lit), x, y, w, h, round);
+        }
+        face(lit);
+    });
 }
 
 /// The station's head's menu button at its end (on the head row at `top`, from `left`, `width` across): how what is on
@@ -6323,18 +6353,16 @@ fn paint_view_button(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32
     {
         let wide = MEDIA_ROW + 12.0;
         let vx = left + width - wide;
-        let lit = scene.hover == Some(Hit::StationView);
-        if lit {
-            frame.fill_rounded(theme.hover, vx, row, wide, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
-        }
-        let color = if lit { theme.text } else { theme.text2 };
         let icon = match view {
             ShelfView::Cards => Icon::LayoutGrid,
             ShelfView::Large => Icon::Image,
             ShelfView::List => Icon::List,
         };
-        frame.icon(icon, Point { x: vx + MEDIA_ROW / 2.0, y: row + MEDIA_ROW / 2.0 }, 16.0, color);
-        frame.icon(Icon::ChevronDown, Point { x: vx + MEDIA_ROW + 3.0, y: row + MEDIA_ROW / 2.0 + 0.5 }, 10.0, color);
+        lit_button(frame, scene, Hit::StationView, (vx, row, wide, MEDIA_ROW), theme.control_radius.min(MEDIA_ROW / 2.0), theme.hover, &mut |lit| {
+            let color = theme.text2.mix(theme.text, lit);
+            frame.icon(icon, Point { x: vx + MEDIA_ROW / 2.0, y: row + MEDIA_ROW / 2.0 }, 16.0, color);
+            frame.icon(Icon::ChevronDown, Point { x: vx + MEDIA_ROW + 3.0, y: row + MEDIA_ROW / 2.0 + 0.5 }, 10.0, color);
+        });
         hits.push((vx, row, wide, MEDIA_ROW, Hit::StationView));
     }
 }
@@ -6342,15 +6370,19 @@ fn paint_view_button(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32
 /// Glass's choice of one of several, in the panel's own look: the chosen one (`chosen` of `boxes`, each its left and
 /// width, all `pills` (top, height) down) on a pill of the sheet's glass, as the lanes lie on it (whiter than what is
 /// round it, a rim lit along its top, fainter round its foot), `slid` from the one chosen before so far (eased: see
-/// `thumb::Dots::choose`); the one under the pointer, `hovered`, lit faintly. What each says is drawn over it after.
-pub(crate) fn glass_choice(frame: &dyn Canvas, theme: &Theme, pills: (f32, f32), boxes: &[(f32, f32)], chosen: usize, slid: Option<SlidAt>, hovered: Option<usize>) {
+/// `thumb::Dots::choose`); the others lit faintly as `lit` says each is (0 to 1, by its place: see `Scene::lit`). What
+/// each says is drawn over it after.
+pub(crate) fn glass_choice(frame: &dyn Canvas, theme: &Theme, pills: (f32, f32), boxes: &[(f32, f32)], chosen: usize, slid: Option<SlidAt>, lit: &dyn Fn(usize) -> f32) {
     let (py, ph) = pills;
     let dark = theme.dark;
-    if let Some(&(x, w)) = hovered.filter(|at| *at != chosen).and_then(|at| boxes.get(at)) {
-        frame.fill_rounded(if dark { Color::hex(0xFFFFFF, 0.06) } else { Color::hex(0xFFFFFF, 0.24) }, x, py, w, ph, ph / 2.0);
+    for (at, &(x, w)) in boxes.iter().enumerate().filter(|(at, _)| *at != chosen) {
+        let lit = lit(at);
+        if lit > 0.0 {
+            frame.fill_rounded(Color::hex(0xFFFFFF, if dark { 0.06 } else { 0.24 } * lit), x, py, w, ph, ph / 2.0);
+        }
     }
     let (x, w) = slid_box(boxes, chosen, slid);
-    glass_pill(frame, theme, (x, py, w, ph), ph / 2.0, false);
+    glass_pill(frame, theme, (x, py, w, ph), ph / 2.0, 0.0);
 }
 
 /// Where the mark of what is chosen (`chosen` of `boxes`, each its left and width) is: on it, or on its way to it from
@@ -6404,62 +6436,54 @@ pub(crate) fn choice_mark(frame: &dyn Canvas, theme: &Theme, boxes: &[(f32, f32)
 /// under the pointer takes, rounded by `radius`, `lit` as the pointer is over it: on glass its blue washed in under a
 /// hairline of it, as what was copied is marked, on chart paper its ink washed in faintly, ruled round in its pencil line (in
 /// ink under the pointer), on Windows 11 its accent washed in under a hairline of it, as Explorer marks what is chosen.
-pub(crate) fn chosen_plate(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: bool) {
+/// (`lit` 0 to 1: see `Scene::lit`.)
+pub(crate) fn chosen_plate(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: f32) {
     match theme.skin {
         // (Glass's blue, as what was copied is marked, washed in and edged: glass's own white, as its pages' chosen
         // tab is drawn, was white on white as the plate under the pointer is, and what was chosen looked pointed at.)
         Skin::Glass => {
             let blue = theme.ink("station").trace;
-            let wash = match (theme.dark, lit) {
-                (true, false) => 0.22,
-                (true, true) => 0.28,
-                (false, false) => 0.14,
-                (false, true) => 0.19,
-            };
+            let wash = if theme.dark { 0.22 + 0.06 * lit } else { 0.14 + 0.05 * lit };
             frame.fill_rounded(blue.alpha(wash), x, y, w, h, radius);
             frame.stroke_rounded(Fill::Solid(blue.alpha(0.45)), x, y, w, h, radius, 1.0);
         }
         Skin::Paper => {
-            frame.fill_rounded(theme.text.alpha(if lit { 0.13 } else { 0.09 }), x, y, w, h, radius);
-            frame.stroke_rounded(Fill::Solid(if lit { theme.text } else { theme.text2 }), x, y, w, h, radius, 1.0);
+            frame.fill_rounded(theme.text.alpha(0.09 + 0.04 * lit), x, y, w, h, radius);
+            frame.stroke_rounded(Fill::Solid(theme.text2.mix(theme.text, lit)), x, y, w, h, radius, 1.0);
         }
         Skin::Fluent => {
             let accent = super::theme::accent(theme.dark);
-            frame.fill_rounded(accent.alpha(if lit { 0.18 } else { 0.13 }), x, y, w, h, radius);
+            frame.fill_rounded(accent.alpha(0.13 + 0.05 * lit), x, y, w, h, radius);
             frame.stroke_rounded(Fill::Solid(accent.alpha(0.42)), x, y, w, h, radius, 1.0);
         }
     }
 }
 
 /// Under a thing on a station's lane in the box `room`, rounded by `radius`: its mark chosen (see `chosen_plate`), else
-/// the plate under the pointer where it is `lit`, else nothing.
-fn tile_plate(frame: &dyn Canvas, theme: &Theme, room: (f32, f32, f32, f32), radius: f32, lit: bool, chosen: bool) {
+/// the plate under the pointer as `lit` as it is, else nothing.
+fn tile_plate(frame: &dyn Canvas, theme: &Theme, room: (f32, f32, f32, f32), radius: f32, lit: f32, chosen: bool) {
     if chosen {
         chosen_plate(frame, theme, room, radius, lit);
-    } else if lit {
-        frame.fill_rounded(theme.hover, room.0, room.1, room.2, room.3, radius);
+    } else if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), room.0, room.1, room.2, room.3, radius);
     }
 }
 
 /// A pill of glass's glass at (x, y, w, h), its corners `radius` round, as the lanes lie on the sheet (whiter than what
-/// is round it, a rim lit along its top, fainter round its foot): what is chosen, a button; `lit` under the pointer.
-pub(crate) fn glass_pill(frame: &dyn Canvas, theme: &Theme, (x, py, w, ph): (f32, f32, f32, f32), radius: f32, lit: bool) {
+/// is round it, a rim lit along its top, fainter round its foot): what is chosen, a button; as `lit` as the pointer
+/// makes it (0 to 1: see `Scene::lit`).
+pub(crate) fn glass_pill(frame: &dyn Canvas, theme: &Theme, (x, py, w, ph): (f32, f32, f32, f32), radius: f32, lit: f32) {
     let dark = theme.dark;
     // (On a light sheet, white on white: its shadow and a faint dark edge under its lit one tell it from what is round
     // it, as the lanes' tell them from the sheet.)
     if !dark {
         frame.shadow(Color::hex(0, 0.08), x, py, w, ph, radius, 3.0, 1.0);
     }
-    let fill = match (dark, lit) {
-        (true, false) => Color::hex(0xFFFFFF, 0.12),
-        (true, true) => Color::hex(0xFFFFFF, 0.18),
-        (false, false) => Color::hex(0xFFFFFF, 0.62),
-        (false, true) => Color::hex(0xFFFFFF, 0.85),
-    };
+    let fill = if dark { Color::hex(0xFFFFFF, 0.12 + 0.06 * lit) } else { Color::hex(0xFFFFFF, 0.62 + 0.23 * lit) };
     frame.fill_rounded(fill, x, py, w, ph, radius);
     // (Under the pointer, also as everything else on glass is: white on a white sheet, whiter only was not seen.)
-    if lit {
-        frame.fill_rounded(theme.hover, x, py, w, ph, radius);
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), x, py, w, ph, radius);
     }
     if !dark {
         frame.stroke_rounded(Fill::Solid(Color::hex(0, 0.07)), x, py, w, ph, radius, 1.0);
@@ -6536,15 +6560,21 @@ fn paint_count(frame: &dyn Canvas, theme: &Theme, count: usize, unfolded: bool, 
     (x, top, wide, tall)
 }
 
-/// The count on what holds things together drawn on its picture (`face`), in its corner, the pointer on it or not
-/// (`on`): its box, where the picture is large enough for it.
-fn count_on_face(frame: &dyn Canvas, theme: &Theme, count: usize, unfolded: bool, on: bool, (x, y, w, h): (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
+/// The count on what holds things together drawn on its picture (`face`), in its corner, pressed as `unfold` (lit and
+/// held as it is): its box, where the picture is large enough for it.
+fn count_on_face(frame: &dyn Canvas, scene: &Scene, count: usize, unfolded: bool, unfold: Hit, (x, y, w, h): (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
+    let theme = scene.theme;
     if w.min(h) < 40.0 {
         return None;
     }
-    let ground = if on { theme.text } else { theme.text2 };
+    let lit = scene.lit(unfold);
+    let ground = theme.text2.mix(theme.text, lit);
+    let ink = ink_on(theme.text2).mix(ink_on(theme.text), lit);
     let wide = count_width(frame, theme, count).min(w - 6.0);
-    Some(paint_count(frame, theme, count, unfolded, (ground, ink_on(ground)), x + w - 5.0 - wide, y + h - 5.0 - COUNT_FACE / 2.0, COUNT_FACE))
+    let (left, middle) = (x + w - 5.0 - wide, y + h - 5.0 - COUNT_FACE / 2.0);
+    let mut at = None;
+    frame.zoomed(left + wide / 2.0, middle, scene.pressed(unfold), &mut || at = Some(paint_count(frame, theme, count, unfolded, (ground, ink), left, middle, COUNT_FACE)));
+    at
 }
 
 /// What is written or drawn on a mark of `ground`: white on a dark one, near black on a light one (chart paper's dark
@@ -6660,8 +6690,9 @@ fn paint_heading(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (lef
     // (No rounder than its words, at its edge, stand clear of.)
     let round = theme.control_radius.min(6.0);
     let plate = |hit: Hit| {
-        if scene.hover == Some(hit) {
-            frame.fill_rounded(theme.hover, left - 4.0, top + 1.0, width + 8.0, HEADING - 2.0, round);
+        let lit = scene.lit(hit);
+        if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), left - 4.0, top + 1.0, width + 8.0, HEADING - 2.0, round);
         }
         (left - 4.0, top, width + 8.0, HEADING, hit)
     };
@@ -6677,7 +6708,7 @@ fn paint_heading(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (lef
         Heading::Pinned => {
             let head = Hit::PinsHead(page.tab.station_page());
             let hit = plate(head);
-            let words = if scene.hover == Some(head) { theme.text } else { theme.text3 };
+            let words = theme.text3.mix(theme.text, scene.lit(head));
             frame.text(&format!("{} {}", lang.pick("已固定", "Pinned"), groups.pinned), theme.small, words, left, line, width - 20.0, Align::Start);
             frame.icon(if groups.folded { Icon::ChevronRight } else { Icon::ChevronDown }, Point { x: left + width - 7.0, y: top + HEADING / 2.0 }, 11.0, words);
             Some(hit)
@@ -6836,7 +6867,7 @@ fn paint_face(frame: &dyn Canvas, theme: &Theme, ink: super::theme::Ink, tile: &
             frame.icon(badge, corner, 11.0, ink_on(ink.trace));
         }
         if tile.pinned {
-            paint_button(frame, theme, corner_button(tile, (x, y, w, h), 0), Icon::Pin, Some(ink.trace), false);
+            paint_button(frame, theme, corner_button(tile, (x, y, w, h), 0), Icon::Pin, Some(ink.trace), 0.0);
         }
     }
 }
@@ -7112,9 +7143,12 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
         let held = tile_held(pressed);
         // (Its name written in where it shows: drawn so, not lit, its buttons and the preview's shortcut put away.)
         let written = scene.naming.filter(|written| written.of.names(pressed));
-        let lit = (scene.hover == Some(pressed) || on_button) && held != Held::Away && written.is_none();
+        let shown = held != Held::Away && written.is_none();
+        let on = (scene.hover == Some(pressed) || on_button) && shown;
+        // (How lit it is, coming and going: as it is, or as its buttons are, the pointer on one of them.)
+        let lit = if shown { buttons.iter().flatten().map(|(button, _)| scene.lit(*button)).chain(unfold.map(|unfold| scene.lit(unfold))).fold(scene.lit(pressed), f32::max) } else { 0.0 };
         let chosen = scene.thumbs.chosen(pressed);
-        let words = if lit || chosen { theme.text } else { theme.text2 };
+        let words = if chosen { theme.text } else { theme.text2.mix(theme.text, lit) };
         let copied = scene.thumbs.copied(pressed);
         let arriving = arriving(scene.thumbs.arrived(pressed));
         // Carried off it: the room it left, outlined (its picture's, or as a row, the row's), nothing of it there.
@@ -7135,7 +7169,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
         // count of what it holds together in its stead, where it has one).
         let on_face = |face: (f32, f32, f32, f32), hits: &mut Vec<HitBox>| {
             if let (Grouped::Holds { count, unfolded }, Some(unfold)) = (tile.group, unfold) {
-                if let Some(at) = count_on_face(frame, theme, count, unfolded, scene.hover == Some(unfold), face) {
+                if let Some(at) = count_on_face(frame, scene, count, unfolded, unfold, face) {
                     hits.extend(shown_in((at.0, at.1, at.2, at.3, unfold), room));
                 }
             } else if let Some((_, said, says)) = scene.hint.filter(|hint| hint.0 == pressed && copied <= 0.0 && written.is_none()) {
@@ -7143,14 +7177,25 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
             }
             for (at, (button, icon)) in buttons.iter().flatten().enumerate() {
                 let pin = *icon == Icon::Pin;
-                if !(lit || pin && tile.pinned) {
+                let kept = pin && tile.pinned;
+                if !(lit > 0.0 || kept) {
                     continue;
                 }
                 let at = corner_button(tile, face, at);
-                if lit {
-                    paint_button(frame, theme, at, *icon, (pin && tile.pinned).then_some(ink.trace), scene.hover == Some(*button));
+                if lit > 0.0 {
+                    // (Coming and going with the pointer, as the card is lit: a pinned one's pin stays.)
+                    let fading = !kept && lit < 1.0;
+                    if fading {
+                        frame.fade(lit);
+                    }
+                    frame.zoomed(at.0 + at.2 / 2.0, at.1 + at.3 / 2.0, scene.pressed(*button), &mut || paint_button(frame, theme, at, *icon, kept.then_some(ink.trace), scene.lit(*button)));
+                    if fading {
+                        frame.unfade();
+                    }
                 }
-                hits.extend(shown_in((at.0, at.1, at.2, at.3, *button), room));
+                if on || kept {
+                    hits.extend(shown_in((at.0, at.1, at.2, at.3, *button), room));
+                }
             }
         };
         let shown = match shows {
@@ -7221,26 +7266,35 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                 // come on the line or not: its buttons come before it), a button as they are: how many it holds is said
                 // under its name.
                 if let (Grouped::Holds { unfolded, .. }, Some(unfold)) = (tile.group, unfold) {
-                    let (bx, by, on) = (right - ROW_PIN, y + (LIST_ROW - ROW_PIN) / 2.0, scene.hover == Some(unfold));
-                    if on {
-                        frame.fill_rounded(theme.hover, bx, by, ROW_PIN, ROW_PIN, theme.control_radius.min(ROW_PIN / 2.0));
-                    }
-                    frame.icon(if unfolded { Icon::ChevronUp } else { Icon::ChevronDown }, Point { x: bx + ROW_PIN / 2.0, y: y + LIST_ROW / 2.0 }, 13.0, if on { theme.text } else { theme.text2 });
+                    let (bx, by) = (right - ROW_PIN, y + (LIST_ROW - ROW_PIN) / 2.0);
+                    lit_button(frame, scene, unfold, (bx, by, ROW_PIN, ROW_PIN), theme.control_radius.min(ROW_PIN / 2.0), theme.hover, &mut |on| {
+                        frame.icon(if unfolded { Icon::ChevronUp } else { Icon::ChevronDown }, Point { x: bx + ROW_PIN / 2.0, y: y + LIST_ROW / 2.0 }, 13.0, theme.text2.mix(theme.text, on));
+                    });
                     hits.extend(shown_in((bx, by, ROW_PIN, ROW_PIN, unfold), room));
                     right = bx;
                 }
                 for (button, icon) in buttons.iter().flatten() {
                     let pin = *icon == Icon::Pin;
-                    if !(lit || pin && tile.pinned) {
+                    let kept = pin && tile.pinned;
+                    if !(lit > 0.0 || kept) {
                         continue;
                     }
-                    let (bx, by, on) = (right - ROW_PIN, y + (LIST_ROW - ROW_PIN) / 2.0, scene.hover == Some(*button));
-                    if on {
-                        frame.fill_rounded(theme.hover, bx, by, ROW_PIN, ROW_PIN, theme.control_radius.min(ROW_PIN / 2.0));
+                    let (bx, by) = (right - ROW_PIN, y + (LIST_ROW - ROW_PIN) / 2.0);
+                    // (Coming and going with the pointer, as the line is lit: a pinned one's pin stays.)
+                    let fading = !kept && lit < 1.0;
+                    if fading {
+                        frame.fade(lit);
                     }
-                    let mark = if pin && tile.pinned { ink.trace } else if on { theme.text } else { theme.text2 };
-                    frame.icon(*icon, Point { x: bx + ROW_PIN / 2.0, y: y + LIST_ROW / 2.0 }, 13.0, mark);
-                    hits.extend(shown_in((bx, by, ROW_PIN, ROW_PIN, *button), room));
+                    lit_button(frame, scene, *button, (bx, by, ROW_PIN, ROW_PIN), theme.control_radius.min(ROW_PIN / 2.0), theme.hover, &mut |on| {
+                        let mark = if kept { ink.trace } else { theme.text2.mix(theme.text, on) };
+                        frame.icon(*icon, Point { x: bx + ROW_PIN / 2.0, y: y + LIST_ROW / 2.0 }, 13.0, mark);
+                    });
+                    if fading {
+                        frame.unfade();
+                    }
+                    if on || kept {
+                        hits.extend(shown_in((bx, by, ROW_PIN, ROW_PIN, *button), room));
+                    }
                     right -= ROW_PIN;
                 }
                 // Before them, the preview's shortcut, where the pointer has rested on it (its picture too small to hold
@@ -7251,7 +7305,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                     hint_plate(frame, theme, says, said, (right - gap - wide, y + (LIST_ROW - HINT_TALL) / 2.0));
                     right -= gap + wide;
                 }
-                if let Some(when) = tile.when.as_ref().filter(|_| !lit && written.is_none()) {
+                if let Some(when) = tile.when.as_ref().filter(|_| !on && written.is_none()) {
                     let wide = frame.measure(when, theme.small);
                     frame.text(when, theme.small, theme.text3, right - wide, frame.line_in(theme.small, y, LIST_ROW), wide + 1.0, Align::Start);
                     right -= wide;
@@ -7269,7 +7323,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                     Some(said) => naming::paint_said(frame, theme, said, x + LIST_PICTURE + 10.0, y + 4.0 + LINE, words_room),
                     None => paint_about(frame, theme, tile, x + LIST_PICTURE + 10.0, y + 4.0 + LINE, words_room),
                 }
-                copied_mark(frame, theme, scene.lang, ink.trace, copied, Mark::Right(if lit { right } else { x + width }, y + LIST_ROW / 2.0));
+                copied_mark(frame, theme, scene.lang, ink.trace, copied, Mark::Right(if on { right } else { x + width }, y + LIST_ROW / 2.0));
                 shown
             }
         };
@@ -7368,8 +7422,7 @@ fn paint_choices(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f3
         });
         let marked = place(chosen).unwrap_or(0);
         if theme.skin == Skin::Glass {
-            let hovered = choices.iter().position(|one| scene.hover == Some(Hit::Tab(one.tab)));
-            glass_choice(frame, theme, (top, CHIP_H), &boxes, marked, slid, hovered);
+            glass_choice(frame, theme, (top, CHIP_H), &boxes, marked, slid, &|at| scene.lit(Hit::Tab(choices[at].tab)));
         } else {
             let under = if theme.skin == Skin::Paper { top + CHIP_H - 2.0 } else { top + CHIP_H - 3.0 };
             choice_mark(frame, theme, &boxes, marked, slid, under, 14.0, 4.0);
@@ -7385,12 +7438,12 @@ fn paint_choices(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f3
         let is_chosen = choice.tab == chosen;
         let hit = Hit::Tab(choice.tab);
         let button = choice.tab.tag().filter(|_| more > 0.0).map(Hit::TagMore);
-        let on_button = button.is_some() && scene.hover == button;
-        let hovered = scene.hover == Some(hit) || on_button;
-        if hovered && !is_chosen && theme.skin != Skin::Glass {
-            frame.fill_rounded(theme.hover, x, top, wide, CHIP_H, theme.control_radius.min(CHIP_H / 2.0));
+        let on_button = button.map_or(0.0, |button| scene.lit(button));
+        let hovered = scene.lit(hit).max(on_button);
+        if hovered > 0.0 && !is_chosen && theme.skin != Skin::Glass {
+            frame.fill_rounded(theme.hover.alpha(hovered), x, top, wide, CHIP_H, theme.control_radius.min(CHIP_H / 2.0));
         }
-        let words = if is_chosen || hovered { theme.text } else { theme.text2 };
+        let words = if is_chosen { theme.text } else { theme.text2.mix(theme.text, hovered) };
         if choice.tag {
             frame.icon(Icon::Tag, Point { x: x + pad + CHOICE_MARK / 2.0, y: top + CHIP_H / 2.0 }, CHOICE_MARK, words.alpha(0.8));
         }
@@ -7405,10 +7458,12 @@ fn paint_choices(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f3
         // (The button of its menu, a press on it apart from its own.)
         if let Some(button) = button {
             let side = (x + wide - (CHIP_H - CHIP_MORE) / 2.0 - CHIP_MORE, top + (CHIP_H - CHIP_MORE) / 2.0);
-            if on_button {
-                frame.fill_rounded(theme.hover, side.0, side.1, CHIP_MORE, CHIP_MORE, theme.control_radius.min(CHIP_MORE / 2.0));
-            }
-            frame.icon(Icon::Ellipsis, Point { x: side.0 + CHIP_MORE / 2.0, y: top + CHIP_H / 2.0 }, 13.0, if on_button { theme.text } else { theme.text2 });
+            frame.zoomed(side.0 + CHIP_MORE / 2.0, top + CHIP_H / 2.0, scene.pressed(button), &mut || {
+                if on_button > 0.0 {
+                    frame.fill_rounded(theme.hover.alpha(on_button), side.0, side.1, CHIP_MORE, CHIP_MORE, theme.control_radius.min(CHIP_MORE / 2.0));
+                }
+                frame.icon(Icon::Ellipsis, Point { x: side.0 + CHIP_MORE / 2.0, y: top + CHIP_H / 2.0 }, 13.0, theme.text2.mix(theme.text, on_button));
+            });
             hits.extend(shown_in((side.0, side.1, CHIP_MORE, CHIP_MORE, button), room));
         }
         hits.extend(shown_in((x, top, wide, CHIP_H, hit), room));
@@ -7474,14 +7529,14 @@ fn corner_button(tile: &Tile, (x, y, w, h): (f32, f32, f32, f32), at: usize) -> 
 /// A button on a thing's picture, `icon` on a plate of the skin's menus' sheet as round as its buttons are (glass's a
 /// circle), with no edge drawn round it (as the lane's own buttons have none): in `ink` where it is on (its pin,
 /// pinned), lit with the pointer `on` it (where it is pressed).
-fn paint_button(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), icon: Icon, ink: Option<Color>, on: bool) {
+fn paint_button(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), icon: Icon, ink: Option<Color>, lit: f32) {
     let colours = super::menu::Colours::new(super::menu::Look::of(theme.skin, theme.dark), false);
     let radius = theme.control_radius.min(h / 2.0);
     frame.fill_rounded(colours.sheet, x, y, w, h, radius);
-    if on {
-        frame.fill_rounded(colours.text.alpha(0.08), x, y, w, h, radius);
+    if lit > 0.0 {
+        frame.fill_rounded(colours.text.alpha(0.08 * lit), x, y, w, h, radius);
     }
-    let mark = ink.unwrap_or(if on { colours.text } else { colours.text.alpha(0.75) });
+    let mark = ink.unwrap_or(colours.text.alpha(0.75).mix(colours.text, lit));
     frame.icon(icon, Point { x: x + w / 2.0, y: y + h / 2.0 }, (h * 0.6).min(13.0), mark);
 }
 
@@ -7897,11 +7952,13 @@ pub(crate) fn filled_part(frame: &dyn Canvas, whole: (f32, f32, f32, f32), fract
 #[allow(clippy::too_many_arguments)]
 fn pressed(frame: &dyn Canvas, scene: &Scene, hits: &mut Vec<HitBox>, hit: Hit, icon: Icon, left: f32, top: f32, lit: bool) {
     let theme = scene.theme;
-    let hovered = scene.hover == Some(hit);
-    if hovered || lit {
-        frame.fill_rounded(theme.hover, left, top, MEDIA_ROW, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
-    }
-    frame.icon(icon, Point { x: left + MEDIA_ROW / 2.0, y: top + MEDIA_ROW / 2.0 }, 15.0, if hovered || lit { theme.text } else { theme.text2 });
+    let held = if lit { 1.0 } else { 0.0 };
+    lit_button(frame, scene, hit, (left, top, MEDIA_ROW, MEDIA_ROW), theme.control_radius.min(MEDIA_ROW / 2.0), theme.hover.alpha(1.0 - held), &mut |on| {
+        if held > 0.0 {
+            frame.fill_rounded(theme.hover, left, top, MEDIA_ROW, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
+        }
+        frame.icon(icon, Point { x: left + MEDIA_ROW / 2.0, y: top + MEDIA_ROW / 2.0 }, 15.0, theme.text2.mix(theme.text, on.max(held)));
+    });
     hits.push((left, top, MEDIA_ROW, MEDIA_ROW, hit));
 }
 
@@ -8022,8 +8079,7 @@ fn paint_pcs(frame: &dyn Canvas, scene: &Scene, pcs: &Pcs, bar: Rect, (left, rig
         let shown = at == pcs.shown;
         let wide = if shown { PC_DOT_SHOWN } else { PC_DOT };
         let hit = Hit::Pc(at as u8);
-        let lit = scene.hover == Some(hit);
-        let ink = if shown || lit { theme.text } else { theme.text3 };
+        let ink = if shown { theme.text } else { theme.text3.mix(theme.text, scene.lit(hit)) };
         if dot.reached || shown {
             frame.fill_rounded(ink, x, middle - PC_DOT / 2.0, wide, PC_DOT, PC_DOT / 2.0);
         } else {
@@ -8035,14 +8091,12 @@ fn paint_pcs(frame: &dyn Canvas, scene: &Scene, pcs: &Pcs, bar: Rect, (left, rig
     }
     let name_x = from + dots_w + PC_DOT_GAP * 2.0;
     let named_w = name_w + after;
-    let lit = scene.hover == Some(Hit::PcName);
     let plate = BUTTON.min(bar.h);
     frame.key(PC_NAME);
-    if lit {
-        frame.fill_rounded(theme.hover, name_x - PC_DOT_GAP, middle - plate / 2.0, named_w + 2.0 * PC_DOT_GAP, plate, theme.control_radius.min(plate / 2.0));
-    }
-    frame.text(&name, font, theme.text, name_x, frame.line_in(font, bar.y, bar.h), name_w + 1.0, Align::Start);
-    frame.icon(Icon::ChevronDown, Point { x: name_x + name_w + CHEVRON_GAP + CHEVRON / 2.0, y: middle }, CHEVRON, if lit { theme.text } else { theme.text2 });
+    lit_button(frame, scene, Hit::PcName, (name_x - PC_DOT_GAP, middle - plate / 2.0, named_w + 2.0 * PC_DOT_GAP, plate), theme.control_radius.min(plate / 2.0), theme.hover, &mut |lit| {
+        frame.text(&name, font, theme.text, name_x, frame.line_in(font, bar.y, bar.h), name_w + 1.0, Align::Start);
+        frame.icon(Icon::ChevronDown, Point { x: name_x + name_w + CHEVRON_GAP + CHEVRON / 2.0, y: middle }, CHEVRON, theme.text2.mix(theme.text, lit));
+    });
     if lost {
         frame.key("bar/lost");
         frame.fill_circle(theme.signal, Point { x: name_x + name_w + CHEVRON_GAP + CHEVRON + CHEVRON_GAP + PC_DOT / 2.0, y: middle }, PC_DOT / 2.0);
@@ -8257,14 +8311,16 @@ pub fn paint_pc_page(frame: &dyn Canvas, scene: &Scene, area: Rect, name: &str, 
     let accent = super::theme::accent(theme.dark);
     let round = theme.control_radius.max(6.0);
     for ((hit, said), wide) in buttons.into_iter().zip(widths) {
-        let lit = scene.hover == Some(hit);
+        let lit = scene.lit(hit);
         let (ground, words) = if hit == Hit::PcRetry { (accent, ink_on(accent)) } else { (theme.track, theme.text) };
-        frame.fill_rounded(if lit { ground.alpha(0.82) } else { ground }, x, y, wide, PC_BUTTON, round);
-        if lit && hit == Hit::PcHome {
-            frame.fill_rounded(theme.hover, x, y, wide, PC_BUTTON, round);
-        }
-        let said_w = frame.measure(said, font);
-        frame.text(said, font, words, x + (wide - said_w) / 2.0, frame.line_in(font, y, PC_BUTTON), said_w + 1.0, Align::Start);
+        frame.zoomed(x + wide / 2.0, y + PC_BUTTON / 2.0, scene.pressed(hit), &mut || {
+            frame.fill_rounded(ground.alpha(1.0 - 0.18 * lit), x, y, wide, PC_BUTTON, round);
+            if lit > 0.0 && hit == Hit::PcHome {
+                frame.fill_rounded(theme.hover.alpha(lit), x, y, wide, PC_BUTTON, round);
+            }
+            let said_w = frame.measure(said, font);
+            frame.text(said, font, words, x + (wide - said_w) / 2.0, frame.line_in(font, y, PC_BUTTON), said_w + 1.0, Align::Start);
+        });
         hits.push((x, y, wide, PC_BUTTON, hit));
         x += wide + 8.0;
     }
@@ -8284,20 +8340,17 @@ fn panel_button(frame: &dyn Canvas, scene: &Scene, hit: Hit, left: f32, top: f32
     };
     // Under the pointer, on a plate; on (pinned, the overlay up, the game shown), in the accent (chart paper's, its
     // ink and a line under it): on a plate both ways, which was which could not be told under the pointer.
-    let hovered = scene.hover == Some(hit);
-    if hovered {
-        frame.fill_rounded(theme.hover, left, top, BUTTON, BUTTON, theme.control_radius.min(BUTTON / 2.0));
-    }
-    let colour = match (on, theme.skin) {
-        (true, Skin::Paper) => theme.text,
-        (true, _) => super::theme::accent(theme.dark),
-        (false, _) if hovered => theme.text,
-        (false, _) => theme.text2,
-    };
-    frame.icon(icon, Point { x: left + BUTTON / 2.0, y: top + BUTTON / 2.0 }, 16.0 * grown, colour);
-    if on && theme.skin == Skin::Paper {
-        frame.fill(theme.text, left + BUTTON / 2.0 - 5.0, top + BUTTON - 3.0, 10.0, 1.5);
-    }
+    lit_button(frame, scene, hit, (left, top, BUTTON, BUTTON), theme.control_radius.min(BUTTON / 2.0), theme.hover, &mut |lit| {
+        let colour = match (on, theme.skin) {
+            (true, Skin::Paper) => theme.text,
+            (true, _) => super::theme::accent(theme.dark),
+            (false, _) => theme.text2.mix(theme.text, lit),
+        };
+        frame.icon(icon, Point { x: left + BUTTON / 2.0, y: top + BUTTON / 2.0 }, 16.0 * grown, colour);
+        if on && theme.skin == Skin::Paper {
+            frame.fill(theme.text, left + BUTTON / 2.0 - 5.0, top + BUTTON - 3.0, 10.0, 1.5);
+        }
+    });
     if hit == Hit::Settings && scene.newer {
         frame.fill_circle(super::theme::accent(theme.dark), Point { x: left + BUTTON - 7.0, y: top + 7.0 }, 3.0);
     }
@@ -8361,11 +8414,9 @@ fn paint_add(frame: &dyn Canvas, scene: &Scene, hits: &mut Vec<HitBox>, left: f3
 /// The same, on a ground its words are `ink` on (a note's).
 fn paint_add_on(frame: &dyn Canvas, scene: &Scene, hits: &mut Vec<HitBox>, left: f32, top: f32, side: f32, ink: Color) {
     let theme = scene.theme;
-    let lit = scene.hover == Some(Hit::NewNote);
-    if lit {
-        frame.fill_rounded(theme.hover, left, top, side, side, theme.control_radius.min(side / 2.0));
-    }
-    frame.icon(Icon::Add, Point { x: left + side / 2.0, y: top + side / 2.0 }, (side * 0.62).min(15.0), ink.alpha(if lit { 1.0 } else { 0.72 }));
+    lit_button(frame, scene, Hit::NewNote, (left, top, side, side), theme.control_radius.min(side / 2.0), theme.hover, &mut |lit| {
+        frame.icon(Icon::Add, Point { x: left + side / 2.0, y: top + side / 2.0 }, (side * 0.62).min(15.0), ink.alpha(0.72 + 0.28 * lit));
+    });
     hits.push((left, top, side, side, Hit::NewNote));
 }
 
@@ -8533,15 +8584,18 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, hits: &mut Vec<HitBox>, room: (
         let cx = cx + dx;
         let hit = Hit::NextPage(list, most.to_bits());
         let round = face_round(theme, cell);
-        frame.fill_rounded(theme.hover, cx, cy, cell, cell, round);
-        if current && scene.hover == Some(hit) {
+        let lit = if current { scene.lit(hit) } else { 0.0 };
+        frame.zoomed(cx + cell / 2.0, cy + cell / 2.0, if current { scene.pressed(hit) } else { 1.0 }, &mut || {
             frame.fill_rounded(theme.hover, cx, cy, cell, cell, round);
-        }
-        let inset = cell * 0.14;
-        let side = (cell - 2.0 * inset - inset * 0.6) / 2.0;
-        for k in 0..(count - next).min(4) {
-            small(next + k, (cx + inset + (k % 2) as f32 * (side + inset * 0.6), cy + inset + (k / 2) as f32 * (side + inset * 0.6)), side);
-        }
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), cx, cy, cell, cell, round);
+            }
+            let inset = cell * 0.14;
+            let side = (cell - 2.0 * inset - inset * 0.6) / 2.0;
+            for k in 0..(count - next).min(4) {
+                small(next + k, (cx + inset + (k % 2) as f32 * (side + inset * 0.6), cy + inset + (k / 2) as f32 * (side + inset * 0.6)), side);
+            }
+        });
         if grid.named {
             let more = scene.lang.pick("还有 {} 项", "{} more").replace("{}", &(count - next).to_string());
             centred(frame, &fitted(frame, &more, theme.small, cell + GRID_GAP), theme.small, theme.text2, cx - GRID_GAP / 2.0, cy + cell + 2.0, cell + GRID_GAP);
@@ -8669,13 +8723,12 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                 let name_w = frame.measure(name, theme.title).min(w - 40.0);
                 let count_w = frame.measure(&count, small);
                 let chip = (x - 4.0, y, (name_w + count_w + 30.0).min(w + 4.0), TAB_H);
-                if lit(Hit::StationPages) {
-                    frame.fill_rounded(theme.hover, chip.0, chip.1, chip.2, chip.3, TAB_H / 2.0);
-                }
-                let top = frame.line_in(theme.title, y, TAB_H);
-                frame.text(&fitted(frame, name, theme.title, name_w), theme.title, theme.text, x + 4.0, top, name_w + 1.0, Align::Start);
-                frame.text(&count, small, theme.text3, x + 4.0 + name_w + 5.0, top + 2.0, count_w + 1.0, Align::Start);
-                frame.icon(Icon::ChevronDown, Point { x: x + name_w + count_w + 18.0, y: y + TAB_H / 2.0 + 0.5 }, 9.0, theme.text2);
+                lit_button(frame, scene, Hit::StationPages, chip, TAB_H / 2.0, theme.hover, &mut |_| {
+                    let top = frame.line_in(theme.title, y, TAB_H);
+                    frame.text(&fitted(frame, name, theme.title, name_w), theme.title, theme.text, x + 4.0, top, name_w + 1.0, Align::Start);
+                    frame.text(&count, small, theme.text3, x + 4.0 + name_w + 5.0, top + 2.0, count_w + 1.0, Align::Start);
+                    frame.icon(Icon::ChevronDown, Point { x: x + name_w + count_w + 18.0, y: y + TAB_H / 2.0 + 0.5 }, 9.0, theme.text2);
+                });
                 hits.push((chip.0, chip.1, chip.2, chip.3, Hit::StationPages));
                 room = (x, y + TAB_H + 6.0, w, h - TAB_H - 6.0);
             }
@@ -8692,12 +8745,15 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                 let written = scene.naming.filter(|written| named && current && written.of.names(*hit));
                 if current {
                     frame.key(&tile_key(*hit));
-                    if lit(*hit) && written.is_none() {
-                        frame.fill_rounded(theme.hover, cx - 3.0, cy - 3.0, side + 6.0, side + 6.0 + if named { GRID_NAME } else { 0.0 }, face_round(theme, side) + 3.0);
-                    }
                 }
+                let lit = if current && written.is_none() { scene.lit(*hit) } else { 0.0 };
                 let arriving = arriving(scene.thumbs.arrived(*hit));
-                paint_face(frame, theme, ink, tile, cx, cy, side, side, arriving.0);
+                frame.zoomed(cx + side / 2.0, cy + side / 2.0, if current { scene.pressed(*hit) } else { 1.0 }, &mut || {
+                    if lit > 0.0 {
+                        frame.fill_rounded(theme.hover.alpha(lit), cx - 3.0, cy - 3.0, side + 6.0, side + 6.0 + if named { GRID_NAME } else { 0.0 }, face_round(theme, side) + 3.0);
+                    }
+                    paint_face(frame, theme, ink, tile, cx, cy, side, side, arriving.0);
+                });
                 arrival_glow(frame, theme, ink, arriving.1, (cx, cy, side, side));
                 // (Copied by a press: marked so on its picture, as on the station's pages.)
                 if current {
@@ -8720,7 +8776,7 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                 if current {
                     // (The count on what it holds together on its picture, pressed apart from it.)
                     if let (Grouped::Holds { count, unfolded }, Some(unfold)) = (tile.group, crate::station::Thing::of(*hit).map(Hit::Unfold)) {
-                        if let Some(at) = count_on_face(frame, theme, count, unfolded, lit(unfold), (cx, cy, side, side)) {
+                        if let Some(at) = count_on_face(frame, scene, count, unfolded, unfold, (cx, cy, side, side)) {
                             hits.push((at.0, at.1, at.2, at.3, unfold));
                         }
                     }
@@ -8759,13 +8815,16 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                 let hit = Hit::App(crate::station::apps::number_of(target));
                 // (Its name written in where it shows, under it: drawn so, not lit.)
                 let written = scene.naming.filter(|written| named && current && written.of.names(hit));
+                let lit = if current && written.is_none() { scene.lit(hit) } else { 0.0 };
                 if current {
-                    if lit(hit) && written.is_none() {
-                        frame.fill_rounded(theme.hover, cx - 3.0, cy - 3.0, side + 6.0, side + 6.0 + if named { GRID_NAME } else { 0.0 }, plate_round(theme, GLASS_ROW_ROUND, 3.0));
-                    }
                     frame.key(&format!("app.{target}"));
                 }
-                paint_app(frame, theme, name, target, cx, cy, side, named);
+                frame.zoomed(cx + side / 2.0, cy + side / 2.0, if current { scene.pressed(hit) } else { 1.0 }, &mut || {
+                    if lit > 0.0 {
+                        frame.fill_rounded(theme.hover.alpha(lit), cx - 3.0, cy - 3.0, side + 6.0, side + 6.0 + if named { GRID_NAME } else { 0.0 }, plate_round(theme, GLASS_ROW_ROUND, 3.0));
+                    }
+                    paint_app(frame, theme, name, target, cx, cy, side, named);
+                });
                 let shown = if named { fitted(frame, name, theme.small, side + GRID_GAP - 2.0).to_string() } else { String::new() };
                 match written {
                     Some(written) => {
@@ -8916,7 +8975,7 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                 let page_frame = super::morph::Recorder::new(frame, scale, (left - lane.x * scale, top - lane.y * scale));
                 note_card_fill(&page_frame, theme, each.colour, (lane.x, lane.y, lane.w, lane.h), radius, None);
                 words_of(&page_frame, each);
-                note_card_rim(&page_frame, theme, each.colour, (lane.x, lane.y, lane.w, lane.h), radius, std::ptr::eq(each, note) && lit(Hit::Note(each.number)));
+                note_card_rim(&page_frame, theme, each.colour, (lane.x, lane.y, lane.w, lane.h), radius, if std::ptr::eq(each, note) { scene.lit(Hit::Note(each.number)) } else { 0.0 });
                 let parts: Vec<super::morph::Part> = page_frame.parts().iter().map(|part| part.faded(shows)).collect();
                 super::morph::draw(frame, &parts);
             }
@@ -9030,8 +9089,9 @@ fn paint_search(frame: &dyn Canvas, scene: &Scene, lane: Rect, keys: &str, hits:
     let theme = scene.theme;
     let Rect { x, y, w, h } = lane;
     let round = theme.radius.min(w.min(h) / 2.0);
-    if scene.hover == Some(Hit::Search) {
-        frame.fill_rounded(theme.hover, x, y, w, h, round);
+    let lit = scene.lit(Hit::Search);
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), x, y, w, h, round);
     }
     let inset = round.max(theme.pad_x);
     let middle = y + h / 2.0;
@@ -9067,14 +9127,14 @@ pub(crate) fn field_fit(theme: &Theme, corner: f32, pad: f32) -> (f32, f32) {
 /// A field to write in, `(x, y, w)` (`FIELD_TALL` high), `round`: its ground (lit under the pointer), and, written in,
 /// what marks it so (Windows 11's look its accent along its foot, the others a ring of it). Its icon, at
 /// `FIELD_ICON_AT`, and its words, from `FIELD_WORDS`, are the caller's.
-pub(crate) fn paint_field_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w): (f32, f32, f32), round: f32, lit: bool, writing: bool) {
+pub(crate) fn paint_field_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w): (f32, f32, f32), round: f32, lit: f32, writing: bool) {
     paint_ground(frame, theme, (x, y, w, FIELD_TALL), round, lit, writing);
 }
 
 /// The ground of what is written in, `(x, y, w, h)`, as a field's is (see `paint_field_ground`): a form of more than
 /// one line's.
-pub(crate) fn paint_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), round: f32, lit: bool, writing: bool) {
-    frame.fill_rounded(if lit { theme.hover } else { theme.track }, x, y, w, h, round);
+pub(crate) fn paint_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), round: f32, lit: f32, writing: bool) {
+    frame.fill_rounded(theme.track.mix(theme.hover, lit), x, y, w, h, round);
     if writing {
         let (mark, _) = todo::mark(theme);
         match theme.skin {
@@ -9495,7 +9555,7 @@ otepad.exe", "Notepad"),
                         let pill = crate::ui::pill::Pill::new(current.dots.clone(), 1, lost, name, barred.small, measure);
                         pill.paint(frame, (x, y), dark, barred.text3.alpha(0.5), barred.signal);
                         for (at, button) in crate::ui::buttons::ALL.iter().enumerate() {
-                            crate::ui::buttons::paint(frame, Point { x: x + 200.0 + at as f32 * 26.0, y: y + 11.0 }, *button, false, false, dark, barred.text3.alpha(0.5), 1.0);
+                            crate::ui::buttons::paint(frame, Point { x: x + 200.0 + at as f32 * 26.0, y: y + 11.0 }, *button, false, 0.0, dark, barred.text3.alpha(0.5), 1.0);
                         }
                         y += 40.0;
                     }
@@ -14880,11 +14940,11 @@ seven".into()));
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let card = |held| NoteCard { number: 1, title: "Title".into(), lines: vec!["line".into()], when: "now".into(), colour: Default::default(), held };
         let room = (10.0, 20.0, 170.0, 104.0);
-        type Paint = fn(&dyn Canvas, &Scene, &NoteCard, (f32, f32, f32, f32), bool);
+        type Paint = fn(&dyn Canvas, &Scene, &NoteCard, (f32, f32, f32, f32), f32);
         for (paint, what) in [(paint_note_card as Paint, "card"), (paint_note_row as Paint, "row")] {
             let drawn = |held| {
                 let reach = Reach::default();
-                paint(&reach, &scene, &card(held), room, false);
+                paint(&reach, &scene, &card(held), room, 0.0);
                 (reach.reach.get().unwrap(), reach.said.take())
             };
             let (away, said) = drawn(Held::Away);
@@ -15143,9 +15203,9 @@ seven".into()));
                     Skin::Fluent => Some(super::super::theme::accent(dark)),
                     Skin::Paper => None,
                 };
-                let hovered = drawn(&|frame| tile_plate(frame, &theme, room, 8.0, true, false));
+                let hovered = drawn(&|frame| tile_plate(frame, &theme, room, 8.0, 1.0, false));
                 for lit in [false, true] {
-                    let chosen = drawn(&|frame| tile_plate(frame, &theme, room, 8.0, lit, true));
+                    let chosen = drawn(&|frame| tile_plate(frame, &theme, room, 8.0, if lit { 1.0 } else { 0.0 }, true));
                     assert!(chosen.iter().all(|op| !hovered.contains(op)), "{skin:?} {dark} {lit}: drawn as under the pointer");
                     match mark {
                         Some(mark) => {

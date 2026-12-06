@@ -1355,6 +1355,10 @@ struct Looker {
     pointer: Option<(f32, f32)>,
     tracking: bool,
     pressed: Option<Hit>,
+    /// How lit what the pointer is over, or just left, is, and how large the button it holds down is drawn; whether any
+    /// is on its way still (drawn each frame till they are there).
+    lights: crate::ui::motion::Lights<Hit>,
+    lighting: bool,
     /// A file pressed on (one of those shown together, or the file shown), and where (on the window, px): dragged out
     /// as the pointer goes far enough from there (see `drag_out`).
     drag_from: Option<(Given, (i32, i32))>,
@@ -1434,6 +1438,8 @@ impl Looker {
             pointer: None,
             tracking: false,
             pressed: None,
+            lights: Default::default(),
+            lighting: false,
             drag_from: None,
             lifting: None,
             hits: Vec::new(),
@@ -2347,7 +2353,7 @@ impl Looker {
 
     /// Whether it is drawn each frame at rest: what plays moves on, or files put back spring back into their places.
     fn frames_wanted(&self, now: Instant) -> bool {
-        self.plays_on(now) || cells_landing()
+        self.plays_on(now) || cells_landing() || self.lighting
     }
 
     /// How the files it shows are carried off it changed (see `carry_cells`): drawn so where it is up, and each frame
@@ -2587,6 +2593,13 @@ impl Looker {
         let placed = Matrix3x2::scale(sx, sy) * Matrix3x2::translation(shape.at.x, shape.at.y);
         frame.place(placed);
         let _moving = frame.moving_while(!matches!(self.motion, Motion::Resting));
+        // (What the pointer is over lit, by where things were drawn last: none other while one is held down.)
+        let over = self.pointer.and_then(|on| self.hit_at(on)).filter(|&hit| self.pressed.is_none_or(|pressed| pressed == hit));
+        let held = self.pressed.filter(|&pressed| over == Some(pressed));
+        self.lighting = self.lights.light(Instant::now(), over.as_ref(), held.as_ref());
+        if self.lighting {
+            crate::ui::motion::frames::every(self.hwnd, FRAME);
+        }
         self.hits.clear();
         faded(frame, shape.opacity, || {
             let c = self.colours(frosted);
@@ -2685,26 +2698,28 @@ impl Looker {
             let wide = (frame.measure(label, font) + 14.0 + 6.0 + 22.0).ceil();
             right -= wide;
             let at = Rect { x: right, y: pad + (NAME - BUTTON) / 2.0, w: wide, h: BUTTON };
-            let lit = self.pointer_on(at) && self.pressed.is_none_or(|pressed| pressed == hit);
-            // (Glass's each a pill of its glass, as its buttons on the panel are; Windows 11's main one in its accent and the
-            // other plain, as its own are; chart paper's main one in its ink.)
-            let ink = if self.skin == Skin::Glass {
-                super::view::glass_pill(frame, theme, (at.x, at.y, at.w, at.h), radius, lit);
-                theme.text
-            } else {
-                let (fill, ink) = if main { (accent, on_accent) } else { (theme.track, theme.text) };
-                frame.fill_rounded(fill, at.x, at.y, at.w, at.h, radius);
-                if lit {
-                    frame.fill_rounded(if main { Color::hex(0xFFFFFF, if self.dark { 0.12 } else { 0.16 }) } else { theme.hover }, at.x, at.y, at.w, at.h, radius);
-                }
-                if !main {
-                    frame.stroke_rounded(Fill::Solid(theme.rule), at.x, at.y, at.w, at.h, radius, 1.0);
-                }
-                ink
-            };
-            frame.icon(icon, Point { x: at.x + 11.0 + 7.0, y: at.y + BUTTON / 2.0 }, 14.0, ink);
-            let (ascent, descent) = frame.gfx.baseline(font);
-            frame.text(label, font, ink, at.x + 11.0 + 14.0 + 6.0, at.y + (BUTTON - ascent - descent) / 2.0, wide, Align::Start);
+            let lit = self.lights.lit(&hit, self.pointer_on(at) && self.pressed.is_none_or(|pressed| pressed == hit));
+            frame.scaled(at.x + at.w / 2.0, at.y + at.h / 2.0, self.lights.pressed(&hit), |frame| {
+                // (Glass's each a pill of its glass, as its buttons on the panel are; Windows 11's main one in its accent and
+                // the other plain, as its own are; chart paper's main one in its ink.)
+                let ink = if self.skin == Skin::Glass {
+                    super::view::glass_pill(frame, theme, (at.x, at.y, at.w, at.h), radius, lit);
+                    theme.text
+                } else {
+                    let (fill, ink) = if main { (accent, on_accent) } else { (theme.track, theme.text) };
+                    frame.fill_rounded(fill, at.x, at.y, at.w, at.h, radius);
+                    if lit > 0.0 {
+                        frame.fill_rounded(if main { Color::hex(0xFFFFFF, if self.dark { 0.12 } else { 0.16 }) } else { theme.hover }.alpha(lit), at.x, at.y, at.w, at.h, radius);
+                    }
+                    if !main {
+                        frame.stroke_rounded(Fill::Solid(theme.rule), at.x, at.y, at.w, at.h, radius, 1.0);
+                    }
+                    ink
+                };
+                frame.icon(icon, Point { x: at.x + 11.0 + 7.0, y: at.y + BUTTON / 2.0 }, 14.0, ink);
+                let (ascent, descent) = frame.gfx.baseline(font);
+                frame.text(label, font, ink, at.x + 11.0 + 14.0 + 6.0, at.y + (BUTTON - ascent - descent) / 2.0, wide, Align::Start);
+            });
             self.hits.push((at, hit));
             right -= 8.0;
         }
@@ -2731,14 +2746,16 @@ impl Looker {
         let mut left = pad;
         if self.deeper() {
             let at = Rect { x: pad, y: pad + (NAME - BUTTON) / 2.0, w: BUTTON, h: BUTTON };
-            let lit = self.pointer_on(at) && self.pressed.is_none_or(|pressed| pressed == Hit::Back);
-            if self.skin == Skin::Glass {
-                super::view::glass_pill(frame, theme, (at.x, at.y, at.w, at.h), radius, lit);
-            } else {
-                frame.fill_rounded(if lit { theme.hover } else { theme.track }, at.x, at.y, at.w, at.h, radius);
-                frame.stroke_rounded(Fill::Solid(theme.rule), at.x, at.y, at.w, at.h, radius, 1.0);
-            }
-            frame.icon(Icon::ChevronLeft, Point { x: at.x + BUTTON / 2.0, y: at.y + BUTTON / 2.0 }, 16.0, theme.text);
+            let lit = self.lights.lit(&Hit::Back, self.pointer_on(at) && self.pressed.is_none_or(|pressed| pressed == Hit::Back));
+            frame.scaled(at.x + at.w / 2.0, at.y + at.h / 2.0, self.lights.pressed(&Hit::Back), |frame| {
+                if self.skin == Skin::Glass {
+                    super::view::glass_pill(frame, theme, (at.x, at.y, at.w, at.h), radius, lit);
+                } else {
+                    frame.fill_rounded(theme.track.mix(theme.hover, lit), at.x, at.y, at.w, at.h, radius);
+                    frame.stroke_rounded(Fill::Solid(theme.rule), at.x, at.y, at.w, at.h, radius, 1.0);
+                }
+                frame.icon(Icon::ChevronLeft, Point { x: at.x + BUTTON / 2.0, y: at.y + BUTTON / 2.0 }, 16.0, theme.text);
+            });
             self.hits.push((at, Hit::Back));
             left += BUTTON + 10.0;
         }
@@ -2826,7 +2843,7 @@ impl Looker {
             if at.y + at.h + below < body.y || at.y > body.y + body.h || apart == Some(place) {
                 continue;
             }
-            let lit = resting && self.pointer_on(at) && self.pressed.is_none_or(|pressed| pressed == Hit::Cell(place));
+            let lit = if resting { self.lights.lit(&Hit::Cell(place), self.pointer_on(at) && self.pressed.is_none_or(|pressed| pressed == Hit::Cell(place))) } else { 0.0 };
             let picked = listing.picked == Some(place);
             // (Pressed to be dragged out, drawn in a little; carried off, its place drawn as left: see `carry`.)
             let (held, landed) = cell_held((listing.key, place), live && self.drag_from.is_some() && self.pressed == Some(Hit::Cell(place)));
@@ -2848,12 +2865,12 @@ impl Looker {
     /// its picture (see `paint_face`), ringed where it is picked or `lit`, else its place left outlined; its name under
     /// it.
     #[allow(clippy::too_many_arguments)]
-    fn paint_cell(&self, frame: &Frame, theme: &Theme, at: Rect, member: &Member, lit: bool, picked: bool, held: Held, landed: Option<Instant>) {
+    fn paint_cell(&self, frame: &Frame, theme: &Theme, at: Rect, member: &Member, lit: f32, picked: bool, held: Held, landed: Option<Instant>) {
         let radius = self.body_radius();
         if let Some((x, y, w, h)) = super::view::held_room(frame, theme, held, (at.x, at.y, at.w, at.h), radius) {
             let face = shrunk(Rect { x, y, w, h }, landed.map_or(1.0, super::view::landed_size));
             self.paint_face(frame, theme, face, &member.path, member.seen.is_some());
-            let ring = if picked { Some(theme::accent(self.dark)) } else { lit.then(|| theme.text.alpha(0.3)) };
+            let ring = if picked { Some(theme::accent(self.dark)) } else { (lit > 0.0).then(|| theme.text.alpha(0.3 * lit)) };
             if let Some(ring) = ring {
                 frame.stroke_rounded(Fill::Solid(ring), at.x - 2.0, at.y - 2.0, at.w + 4.0, at.h + 4.0, radius + 2.0, 2.0);
             }
@@ -2891,7 +2908,7 @@ impl Looker {
     /// marked where it is `picked`. Held as `held`: carried off, its place left outlined; pressed, or put back in its
     /// place `landed`, its picture drawn in a little (springing back to its size).
     #[allow(clippy::too_many_arguments)]
-    fn paint_row(&self, frame: &dyn Canvas, theme: &Theme, at: Rect, member: &Member, lit: bool, picked: bool, held: Held, landed: Option<Instant>) {
+    fn paint_row(&self, frame: &dyn Canvas, theme: &Theme, at: Rect, member: &Member, lit: f32, picked: bool, held: Held, landed: Option<Instant>) {
         let radius = self.body_radius().min(8.0);
         if matches!(held, Held::Away) {
             super::view::held_room(frame, theme, held, (at.x, at.y, at.w, at.h), radius);
@@ -2909,8 +2926,8 @@ impl Looker {
         if picked {
             frame.fill_rounded(accent.alpha(0.16), at.x, at.y, at.w, at.h, radius);
             frame.stroke_rounded(Fill::Solid(accent), at.x, at.y, at.w, at.h, radius, 1.5);
-        } else if lit {
-            frame.fill_rounded(theme.hover, at.x, at.y, at.w, at.h, radius);
+        } else if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), at.x, at.y, at.w, at.h, radius);
         }
         let pictured = !member.folder && matches!(kind_of(&member.path), Kind::Picture | Kind::Video);
         let icon = shrunk(row_icon(at, member.seen), k);
@@ -3176,12 +3193,16 @@ impl Looker {
         let start = toggle.x + toggle.w + 4.0 + clock_wide + 6.0;
         let track = Rect { x: start, y: mid - 9.0, w: (length_x - 6.0 - start).max(0.0), h: 18.0 };
         let part = length.map_or(0.0, |length| (at / length).clamp(0.0, 1.0)) as f32;
-        let lit = self.holding.is_some_and(|held| matches!(held, Holding::Track(_))) || self.pointer_on(track);
-        let thick = if lit { 6.0 } else { 4.0 };
+        let held = self.holding.is_some_and(|held| matches!(held, Holding::Track(_)));
+        let lit = if held { 1.0 } else { self.lights.lit(&Hit::Track, self.pointer_on(track)) };
+        let thick = 4.0 + 2.0 * lit;
         frame.fill_rounded(white.alpha(0.22), track.x, mid - thick / 2.0, track.w, thick, thick / 2.0);
         frame.fill_rounded(white, track.x, mid - thick / 2.0, track.w * part, thick, thick / 2.0);
-        if lit {
-            frame.fill_rounded(white, track.x + track.w * part - KNOB / 2.0, mid - KNOB / 2.0, KNOB, KNOB, KNOB / 2.0);
+        if lit > 0.0 {
+            let knob = KNOB * (0.5 + 0.5 * lit);
+            frame.fill_rounded(white.alpha(lit), track.x + track.w * part - knob / 2.0, mid - knob / 2.0, knob, knob, knob / 2.0);
+        }
+        if held || self.pointer_on(track) {
             self.paint_time_tip(frame, track, strip.y - 6.0, length);
         }
         self.track_at = Some(track);
@@ -3205,8 +3226,10 @@ impl Looker {
             let loud = long * if silent { 0.0 } else { self.volume };
             frame.fill_rounded(rail, start, mid - 2.0, long, 4.0, 2.0);
             frame.fill_rounded(ink, start, mid - 2.0, loud, 4.0, 2.0);
-            if self.holding == Some(Holding::Volume) || self.pointer_on(slider) {
-                frame.fill_rounded(ink, start + loud - KNOB / 2.0, mid - KNOB / 2.0, KNOB, KNOB, KNOB / 2.0);
+            let lit = if self.holding == Some(Holding::Volume) { 1.0 } else { self.lights.lit(&Hit::Volume, self.pointer_on(slider)) };
+            if lit > 0.0 {
+                let knob = KNOB * (0.5 + 0.5 * lit);
+                frame.fill_rounded(ink.alpha(lit), start + loud - knob / 2.0, mid - knob / 2.0, knob, knob, knob / 2.0);
             }
             frame.unclip();
             self.hits.push((slider, Hit::Volume));
@@ -3219,13 +3242,13 @@ impl Looker {
     /// A button at `at` with `icon` in `ink`, a little dimmer till the pointer is on it (played or paused: solid):
     /// `hit` as it is clicked.
     fn round_button(&mut self, frame: &Frame, at: Rect, icon: Icon, ink: Color, hit: Hit) {
-        let ink = ink.alpha(if self.pointer_on(at) { 1.0 } else { 0.78 });
+        let ink = ink.alpha(0.78 + 0.22 * self.lights.lit(&hit, self.pointer_on(at)));
         let centre = Point { x: at.x + at.w / 2.0, y: at.y + at.h / 2.0 };
-        match icon {
+        frame.scaled(centre.x, centre.y, self.lights.pressed(&hit), |frame| match icon {
             Icon::Play => frame.icon_solid(icon, Point { x: centre.x + 1.0, ..centre }, 13.0, ink),
             Icon::Pause => frame.icon_solid(icon, centre, 13.0, ink),
             _ => frame.icon(icon, centre, 16.0, ink),
-        }
+        });
         self.hits.push((at, hit));
     }
 
@@ -3316,10 +3339,12 @@ impl Looker {
         frame.text(&clock(at), font, theme.text2, x, below, wide, Align::Start);
         frame.text(&length.map_or_else(|| "--:--".into(), clock), font, theme.text2, x, below, wide, Align::End);
         let button = Rect { x, y: body.y + body.h - 40.0, w: 40.0, h: 40.0 };
-        let lit = self.pointer_on(button);
-        frame.fill_rounded(theme.text.alpha(if lit { 1.0 } else { 0.9 }), button.x, button.y, 40.0, 40.0, 20.0);
+        let lit = self.lights.lit(&Hit::Toggle, self.pointer_on(button));
         let ink = Color::hex(if self.dark { 0x14161A } else { 0xFFFFFF }, 1.0);
-        frame.icon_solid(if playing { Icon::Pause } else { Icon::Play }, Point { x: button.x + 20.0 + if playing { 0.0 } else { 1.5 }, y: button.y + 20.0 }, 15.0, ink);
+        frame.scaled(button.x + 20.0, button.y + 20.0, self.lights.pressed(&Hit::Toggle), |frame| {
+            frame.fill_rounded(theme.text.alpha(0.9 + 0.1 * lit), button.x, button.y, 40.0, 40.0, 20.0);
+            frame.icon_solid(if playing { Icon::Pause } else { Icon::Play }, Point { x: button.x + 20.0 + if playing { 0.0 } else { 1.5 }, y: button.y + 20.0 }, 15.0, ink);
+        });
         self.hits.push((button, Hit::Toggle));
         self.paint_volume(frame, button.x + 40.0 + 10.0, true, button.y + 20.0, theme.text, theme.text.alpha(0.18));
     }
@@ -3431,7 +3456,7 @@ impl Looker {
                 let member = listing.members.get(member)?;
                 let recorder = Recorder::new(frame, 1.0, (-at.x, -at.y));
                 if listing.rows {
-                    self.paint_row(&recorder, &theme, at, member, false, false, Held::Not, None);
+                    self.paint_row(&recorder, &theme, at, member, 0.0, false, Held::Not, None);
                 } else {
                     self.paint_face(&recorder, &theme, at, &member.path, member.seen.is_some());
                 }
@@ -3712,7 +3737,7 @@ impl Looker {
         let track = f64::from(self.track_at.map_or(0.0, |track| track.w * self.scale));
         let gone_on = at.floor() != drawn_at.floor() || (length > 0.0 && (at - drawn_at).abs() / length * track >= 0.5);
         // (Files put back in their places drawn as they spring back to their size: see `land_cells`.)
-        if fresh || gone_on || cells_landing() || self.controls_clear(now) != drawn_clear || self.slider_open_now(now) != drawn_open {
+        if fresh || gone_on || cells_landing() || self.lighting || self.controls_clear(now) != drawn_clear || self.slider_open_now(now) != drawn_open {
             self.draw();
         }
         if self.hides_pointer() {

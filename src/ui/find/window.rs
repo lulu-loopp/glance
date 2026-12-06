@@ -74,6 +74,9 @@ const WATCH_EVERY: u32 = 250;
 const SLIDING: usize = 3;
 /// A frame of a fetch's ring turning (see `Finder::paint_fetch`).
 const TURNING: usize = 4;
+/// A frame of what the pointer is over lighting up or going out, or of what it let go of springing back (see
+/// `motion::Lights`).
+const LIGHTING: usize = 5;
 
 /// Its measures (DIPs): how wide its sheet is; the field written in, the row of kinds, a heading, a name, the best
 /// name, the line saying how many more there are, the foot; how tall the list grows before it scrolls; the room round
@@ -471,6 +474,10 @@ struct Finder {
     caret: Option<Rect>,
     /// What a button went down on, and where (screen px); whether words are being selected by the mouse.
     pressed: Option<(Hit, POINT)>,
+    /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn; and what it was
+    /// over as the sheet was last drawn (what it is over, by the places drawn before).
+    lights: crate::ui::motion::Lights<Hit>,
+    over: Option<Hit>,
     selecting: bool,
     /// Where the pointer was last moved to (screen px): a name comes under a pointer that stays where it is as the
     /// list scrolls, and is not picked by that. And whether it is on the window, as Windows told it last (moved
@@ -557,6 +564,8 @@ impl Finder {
             words: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             caret: None,
             pressed: None,
+            lights: Default::default(),
+            over: None,
             selecting: false,
             pointer: POINT::default(),
             pointer_on: false,
@@ -1290,6 +1299,10 @@ impl Finder {
     fn paint(&mut self, frame: &Frame, frosted: bool, (x, y): (f32, f32)) {
         frame.origin(x, y);
         frame.crisp_text();
+        // (What the pointer is over lit, and what it holds down pressed, by where things were drawn last.)
+        self.over = self.hovered();
+        let held = self.pressed.map(|(hit, _)| hit).filter(|&hit| self.over == Some(hit));
+        let lighting = self.lights.light(std::time::Instant::now(), self.over.as_ref(), held.as_ref());
         self.hits.clear();
         let c = self.colours(frosted);
         let height = self.height;
@@ -1336,6 +1349,28 @@ impl Finder {
         } else {
             frames::none(self.hwnd, TURNING);
         }
+        if lighting {
+            frames::every(self.hwnd, LIGHTING);
+        } else {
+            frames::none(self.hwnd, LIGHTING);
+        }
+    }
+
+    /// How lit `hit` is (0 to 1): its hover's ground coming up as the pointer is on it, going as it leaves.
+    fn lit(&self, hit: Hit) -> f32 {
+        self.lights.lit(&hit, self.over == Some(hit))
+    }
+
+    /// `hit`'s button at `r`: its hover's ground (`ground`, rounded `round`) as lit as it is, `face` drawn on it, the
+    /// whole as large as it is pressed.
+    fn button(&self, frame: &Frame, (r, round): (Rect, f32), ground: Color, hit: Hit, face: impl FnOnce(&Frame)) {
+        let lit = self.lit(hit);
+        frame.scaled(r.x + r.w / 2.0, r.y + r.h / 2.0, self.lights.pressed(&hit), |frame| {
+            if lit > 0.0 {
+                frame.fill_rounded(ground.alpha(lit), r.x, r.y, r.w, r.h, round);
+            }
+            face(frame);
+        });
     }
 
     fn paint_field(&mut self, frame: &Frame, ink: &Inks) {
@@ -1383,10 +1418,8 @@ impl Finder {
         self.hits.push((words, Hit::Field));
         if typed {
             let r = Rect { x: WIDTH - clear - 8.0, y: (FIELD - 32.0) / 2.0, w: 32.0 + 8.0, h: 32.0 };
-            if self.hovered() == Some(Hit::Clear) {
-                frame.fill_rounded(ink.hover, r.x + 4.0, r.y, 32.0, 32.0, 6.0);
-            }
-            frame.icon(Icon::Close, Point { x: r.x + 4.0 + 16.0, y: FIELD / 2.0 }, 16.0, ink.text3);
+            let face = Rect { x: r.x + 4.0, w: 32.0, ..r };
+            self.button(frame, (face, 6.0), ink.hover, Hit::Clear, |frame| frame.icon(Icon::Close, Point { x: r.x + 4.0 + 16.0, y: FIELD / 2.0 }, 16.0, ink.text3));
             self.hits.push((r, Hit::Clear));
         }
     }
@@ -1403,7 +1436,6 @@ impl Finder {
         let (tall, pad, gap) = if paper { (26.0, 0.0, 20.0) } else { (26.0, 12.0, 4.0) };
         let y = top + (CHIPS - tall) / 2.0;
         let (ascent, descent) = frame.gfx.baseline(font);
-        let hovered = self.hovered();
         // Room kept at the right for the order's button (in every kind, and whatever the order, that they stay where
         // they are as it shows, goes and changes): see `kept_for_button`.
         let names: Vec<f32> = View::EVERY.iter().map(|view| frame.gfx.measure(view.name(self.lang), font)).collect();
@@ -1423,8 +1455,9 @@ impl Finder {
         if self.ordering() {
             let form = button.widest_within(WIDTH - SORT_RIGHT - SORT_GAP - end - scope.map_or(0.0, |(whole, bare)| SORT_GAP + if named { whole } else { bare }));
             let menu_up = matches!(self.menu, Some((_, MenuOf::Sort)));
-            let lit = if menu_up { Some(Hit::Sort) } else { hovered.filter(|hit| matches!(hit, Hit::Sort | Hit::Turn)) };
-            let (turn, r) = button.paint(frame, ink, &theme, (WIDTH - SORT_RIGHT, y, tall), form, lit);
+            let lit = (self.lit(Hit::Turn), if menu_up { 1.0 } else { self.lit(Hit::Sort) });
+            let pressed = self.lights.pressed(&Hit::Sort).min(self.lights.pressed(&Hit::Turn));
+            let (turn, r) = button.paint(frame, ink, &theme, (WIDTH - SORT_RIGHT, y, tall), form, (lit.0, lit.1, pressed));
             right = turn.map_or(r.x, |turn| turn.x) - SORT_GAP;
             self.hits.push((r, Hit::Sort));
             if let Some(turn) = turn {
@@ -1432,27 +1465,28 @@ impl Finder {
             }
         }
         if scope.is_some() {
-            let lit = matches!(self.menu, Some((_, MenuOf::Scope(_)))) || hovered == Some(Hit::Scope);
+            let lit = if matches!(self.menu, Some((_, MenuOf::Scope(_)))) { 1.0 } else { self.lit(Hit::Scope) };
             let r = self.paint_scope(frame, ink, &theme, (right, y, tall), right - end - SORT_GAP, lit, scope_font);
             self.hits.push((r, Hit::Scope));
         }
         let chosen = View::EVERY.iter().position(|&view| view == self.view).unwrap_or(0);
-        let hovered_at = View::EVERY.iter().position(|&view| hovered == Some(Hit::Chip(view)));
         let sliding = self.marks.choose(std::time::Instant::now(), &[(0, self.view)]);
+        let lit = |at: usize| View::EVERY.get(at).map_or(0.0, |&view| self.lit(Hit::Chip(view)));
         let slid = crate::ui::view::slid_at(self.marks.slid(0, self.view), |from| View::EVERY.iter().position(|&view| view == from));
         if self.skin == Skin::Glass {
-            crate::ui::view::glass_choice(frame, &theme, (y, tall), &boxes, chosen, slid, hovered_at);
+            crate::ui::view::glass_choice(frame, &theme, (y, tall), &boxes, chosen, slid, &lit);
         } else {
-            if let Some(&(x, w)) = hovered_at.filter(|&at| at != chosen).and_then(|at| boxes.get(at)) {
-                frame.fill_rounded(theme.hover, x, y, w, tall, theme.control_radius.min(tall / 2.0));
+            for (at, &(x, w)) in boxes.iter().enumerate().filter(|&(at, _)| at != chosen && lit(at) > 0.0) {
+                frame.fill_rounded(theme.hover.alpha(lit(at)), x, y, w, tall, theme.control_radius.min(tall / 2.0));
             }
             let under = if paper { y + tall - 2.0 } else { y + tall - 3.0 };
             crate::ui::view::choice_mark(frame, &theme, &boxes, chosen, slid, under, 14.0, 4.0);
         }
+        let lits: Vec<f32> = (0..boxes.len()).map(lit).collect();
         for (at, (&view, &(x, w))) in View::EVERY.iter().zip(&boxes).enumerate() {
             // (One a paired PC alone has none of: dimmed, not to be chosen.)
             let takes = self.takes(view);
-            let colour = if !takes { ink.text3.alpha(0.55) } else if at == chosen || hovered_at == Some(at) { ink.text } else { ink.text2 };
+            let colour = if !takes { ink.text3.alpha(0.55) } else if at == chosen { ink.text } else { ink.text2.mix(ink.text, lits[at]) };
             frame.text(view.name(self.lang), font, colour, x + pad, y + (tall - ascent - descent) / 2.0, w, Align::Start);
             if takes {
                 self.hits.push((Rect { x, y, w, h: tall }, Hit::Chip(view)));
@@ -1465,18 +1499,19 @@ impl Finder {
     /// under the pointer or its list is up: a screen, where it looks (as much of its name as fits), a chevron. Where it
     /// is.
     #[allow(clippy::too_many_arguments)]
-    fn paint_scope(&self, frame: &Frame, ink: &Inks, theme: &Theme, (right, y, tall): (f32, f32, f32), room: f32, lit: bool, font: Font) -> Rect {
+    fn paint_scope(&self, frame: &Frame, ink: &Inks, theme: &Theme, (right, y, tall): (f32, f32, f32), room: f32, lit: f32, font: Font) -> Rect {
         let said = self.scope_said(&self.scope);
         let name_room = (room - scope_bare() - SCOPE_SPACE).min(SCOPE_NAME_MOST);
         let shown = if name_room >= 24.0 { crate::ui::canvas::fitted(frame, &said, font, name_room).into_owned() } else { String::new() };
         let wide = if shown.is_empty() { 0.0 } else { SCOPE_SPACE + frame.gfx.measure(&shown, font) };
         let w = scope_bare() + wide;
         let r = Rect { x: right - w, y, w, h: tall };
-        if lit {
-            frame.fill_rounded(theme.hover, r.x, r.y, r.w, r.h, theme.control_radius.min(tall / 2.0));
+        frame.scaled(r.x + r.w / 2.0, r.y + r.h / 2.0, self.lights.pressed(&Hit::Scope), |frame| {
+        if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), r.x, r.y, r.w, r.h, theme.control_radius.min(tall / 2.0));
         }
         let middle = y + tall / 2.0;
-        let colour = if lit { ink.text } else { ink.text2 };
+        let colour = ink.text2.mix(ink.text, lit);
         frame.icon(Icon::Monitor, Point { x: r.x + SCOPE_PAD + SCOPE_ICON / 2.0, y: middle }, SCOPE_ICON, colour);
         let mut x = r.x + SCOPE_PAD + SCOPE_ICON;
         if !shown.is_empty() {
@@ -1485,6 +1520,7 @@ impl Finder {
             x += wide;
         }
         frame.icon(Icon::ChevronDown, Point { x: x + SCOPE_SPACE + SCOPE_CHEVRON / 2.0, y: middle }, SCOPE_CHEVRON, ink.text3);
+        });
         r
     }
 
@@ -1594,10 +1630,7 @@ impl Finder {
                 };
                 let wide = frame.gfx.measure(&said, font);
                 let r = Rect { x: WIDTH - 18.0 - wide - 8.0, y: y + 3.0, w: wide + 16.0, h: HEAD - 4.0 };
-                if self.hovered() == Some(Hit::ShowAll) {
-                    frame.fill_rounded(ink.hover, r.x, r.y, r.w, r.h, 4.0);
-                }
-                frame.text(&said, font, ink.link, r.x + 8.0, middle - (ascent + descent) / 2.0, wide + 1.0, Align::Start);
+                self.button(frame, (r, 4.0), ink.hover, Hit::ShowAll, |frame| frame.text(&said, font, ink.link, r.x + 8.0, middle - (ascent + descent) / 2.0, wide + 1.0, Align::Start));
                 self.hits.push((r, Hit::ShowAll));
             }
         }
@@ -1629,10 +1662,7 @@ impl Finder {
                 let said = self.lang.pick("显示全部", "Show all");
                 let wide = frame.gfx.measure(said, font);
                 let r = Rect { x: WIDTH - 18.0 - wide - 8.0, y: y + 3.0, w: wide + 16.0, h: HEAD - 4.0 };
-                if self.hovered() == Some(Hit::ShowPc(n)) {
-                    frame.fill_rounded(ink.hover, r.x, r.y, r.w, r.h, 4.0);
-                }
-                frame.text(said, font, ink.link, r.x + 8.0, middle - (ascent + descent) / 2.0, wide + 1.0, Align::Start);
+                self.button(frame, (r, 4.0), ink.hover, Hit::ShowPc(n), |frame| frame.text(said, font, ink.link, r.x + 8.0, middle - (ascent + descent) / 2.0, wide + 1.0, Align::Start));
                 self.hits.push((r, Hit::ShowPc(n)));
             }
         }
@@ -1643,25 +1673,24 @@ impl Finder {
     /// an arrow into a tray.
     fn paint_fetch(&mut self, frame: &Frame, ink: &Inks, r: Rect, at: usize, fetch: Option<&seek::Fetch>) {
         let centre = Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 };
-        if self.hovered() == Some(Hit::Fetch(at)) {
-            frame.fill_rounded(ink.hover, r.x, r.y, r.w, r.h, 7.0);
-        }
-        match fetch.map(|fetch| fetch.state) {
+        let mut turning = false;
+        self.button(frame, (r, 7.0), ink.hover, Hit::Fetch(at), |frame| match fetch.map(|fetch| fetch.state) {
             Some(seek::State::Came { .. }) => frame.icon(Icon::Check, centre, 16.0, ink.accent),
             Some(seek::State::Coming { done, of }) => {
                 frame.arc(centre, 7.0, 0.0, std::f32::consts::TAU, ink.text3.alpha(0.35), 2.0);
                 let part = if of == 0 { 1.0 } else { (done as f64 / of as f64).clamp(0.0, 1.0) as f32 };
                 frame.arc(centre, 7.0, 0.0, std::f32::consts::TAU * part.max(0.02), ink.accent, 2.0);
-                self.turning |= of == 0;
+                turning = of == 0;
             }
             Some(seek::State::Listing | seek::State::Asking { .. }) => {
                 let phase = (crate::station::now_ms() % 1000) as f32 / 1000.0;
                 frame.arc(centre, 7.0, 0.0, std::f32::consts::TAU, ink.text3.alpha(0.35), 2.0);
                 frame.arc(centre, 7.0, phase * std::f32::consts::TAU, std::f32::consts::TAU / 4.0, ink.accent, 2.0);
-                self.turning = true;
+                turning = true;
             }
             Some(seek::State::Failed(_)) | None => frame.icon(Icon::Download, centre, 16.0, ink.text2),
-        }
+        });
+        self.turning |= turning;
         self.hits.push((r, Hit::Fetch(at)));
     }
 
@@ -1692,7 +1721,7 @@ impl Finder {
         let fetch_room = match &row.what {
             What::Remote { pc, path } => {
                 let fetch = seek::of(pc, path);
-                let under = matches!(self.hovered(), Some(Hit::Row(on) | Hit::Fetch(on)) if on == at);
+                let under = matches!(self.over, Some(Hit::Row(on) | Hit::Fetch(on)) if on == at);
                 if at == self.pick || under || fetch.as_ref().is_some_and(|fetch| !matches!(fetch.state, seek::State::Failed(_))) {
                     let r = Rect { x: WIDTH - INSET - 4.0 - FETCH, y: y + (tall - FETCH) / 2.0, w: FETCH, h: FETCH };
                     if r.y >= list.y && r.y + r.h <= list.y + list.h {
@@ -1706,14 +1735,11 @@ impl Finder {
             // (A file's or folder's: the button opening the folder it is in, at its right as it is picked or under the
             // pointer.)
             What::Path(_) => {
-                let under = matches!(self.hovered(), Some(Hit::Row(on) | Hit::Reveal(on)) if on == at);
+                let under = matches!(self.over, Some(Hit::Row(on) | Hit::Reveal(on)) if on == at);
                 if at == self.pick || under {
                     let r = Rect { x: WIDTH - INSET - 4.0 - FETCH, y: y + (tall - FETCH) / 2.0, w: FETCH, h: FETCH };
                     if r.y >= list.y && r.y + r.h <= list.y + list.h {
-                        if self.hovered() == Some(Hit::Reveal(at)) {
-                            frame.fill_rounded(ink.hover, r.x, r.y, r.w, r.h, 7.0);
-                        }
-                        frame.icon(Icon::FolderOpen, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 16.0, ink.text2);
+                        self.button(frame, (r, 7.0), ink.hover, Hit::Reveal(at), |frame| frame.icon(Icon::FolderOpen, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 16.0, ink.text2));
                         self.hits.push((r, Hit::Reveal(at)));
                     }
                     FETCH_ROOM
@@ -1842,10 +1868,7 @@ impl Finder {
             for (hit, label) in [(Hit::Go, lang.pick("取回", "Fetch")), (Hit::Stop, lang.pick("取消", "Cancel"))] {
                 let wide = frame.gfx.measure(label, font);
                 let r = Rect { x, y: top + 3.0, w: wide + 16.0, h: FOOT - 6.0 };
-                if self.hovered() == Some(hit) {
-                    frame.fill_rounded(ink.hover, r.x, r.y, r.w, r.h, 4.0);
-                }
-                frame.text(label, font, if hit == Hit::Go { ink.link } else { ink.text2 }, r.x + 8.0, y, wide + 1.0, Align::Start);
+                self.button(frame, (r, 4.0), ink.hover, hit, |frame| frame.text(label, font, if hit == Hit::Go { ink.link } else { ink.text2 }, r.x + 8.0, y, wide + 1.0, Align::Start));
                 self.hits.push((r, hit));
                 x += r.w + 4.0;
             }
@@ -2824,26 +2847,28 @@ impl SortButton {
         [Form::Whole, Form::Named].into_iter().find(|&form| self.width(form) <= room + 0.001).unwrap_or(Form::Bare)
     }
 
-    /// Drawn as `form` says, its right edge at `right`, at `y` and `tall` (DIPs), what of it is `lit` (under the pointer,
-    /// or its menu up): where its arrows are, where they are a button of their own, and where the rest of it is.
-    fn paint(&self, frame: &Frame, ink: &Inks, theme: &Theme, (right, y, tall): (f32, f32, f32), form: Form, lit: Option<Hit>) -> (Option<Rect>, Rect) {
+    /// Drawn as `form` says, its right edge at `right`, at `y` and `tall` (DIPs), its arrows and the rest of it as lit as
+    /// they are (under the pointer, or its menu up), the whole as large as it is `pressed`: where its arrows are, where
+    /// they are a button of their own, and where the rest of it is.
+    fn paint(&self, frame: &Frame, ink: &Inks, theme: &Theme, (right, y, tall): (f32, f32, f32), form: Form, (turn_lit, lit, pressed): (f32, f32, f32)) -> (Option<Rect>, Rect) {
         let w = self.width(form);
         let whole = Rect { x: right - w, y, w, h: tall };
         let turn = self.way.map(|_| Rect { w: self.arrows_end(), ..whole });
         let rest = turn.map_or(whole, |turn| Rect { x: whole.x + turn.w, w: w - turn.w, ..whole });
-        for (r, hit) in turn.map(|turn| (turn, Hit::Turn)).into_iter().chain([(rest, Hit::Sort)]) {
-            if lit == Some(hit) {
-                frame.fill_rounded(theme.hover, r.x, r.y, r.w, r.h, theme.control_radius.min(tall / 2.0));
+        frame.scaled(whole.x + w / 2.0, y + tall / 2.0, pressed, |frame| {
+        for (r, lit) in turn.map(|turn| (turn, turn_lit)).into_iter().chain([(rest, lit)]) {
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), r.x, r.y, r.w, r.h, theme.control_radius.min(tall / 2.0));
             }
         }
-        let (text, quiet) = if lit == Some(Hit::Sort) { (ink.text, ink.text2) } else { (ink.text2, ink.text3) };
+        let (text, quiet) = (ink.text2.mix(ink.text, lit), ink.text3.mix(ink.text2, lit));
         let middle = y + tall / 2.0;
         let mut x = whole.x + self.arrows_end();
         if turn.is_some() {
             let arrows = Point { x: whole.x + TURN_PAD + SORT_ICON / 2.0, y: middle };
             let (on, off) = if self.down { (Icon::ArrowDownOfTwo, Icon::ArrowUpOfTwo) } else { (Icon::ArrowUpOfTwo, Icon::ArrowDownOfTwo) };
             frame.icon(off, arrows, SORT_ICON, ink.text3.alpha(0.6));
-            frame.icon(on, arrows, SORT_ICON, if lit == Some(Hit::Turn) { ink.text } else { ink.text2 });
+            frame.icon(on, arrows, SORT_ICON, ink.text2.mix(ink.text, turn_lit));
         } else {
             frame.icon(Icon::ArrowUpDown, Point { x: x - SORT_ICON / 2.0, y: middle }, SORT_ICON, text);
         }
@@ -2859,6 +2884,7 @@ impl SortButton {
             words(way, self.fonts.1, self.widths.1, quiet);
         }
         frame.icon(Icon::ChevronDown, Point { x: x + SORT_SPACE + SORT_CHEVRON / 2.0, y: middle }, SORT_CHEVRON, quiet);
+        });
         (turn, rest)
     }
 }
@@ -3220,12 +3246,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         WM_LBUTTONDOWN => {
             let at = on_screen(lparam);
-            with(|finder| finder.press(at, held(VK_SHIFT)));
+            // (Drawn after: what it went down on pressed, as it springs back after it is let go.)
+            with(|finder| {
+                finder.press(at, held(VK_SHIFT));
+                finder.draw();
+            });
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let at = on_screen(lparam);
-            with(|finder| finder.release(at, held(VK_CONTROL)));
+            with(|finder| {
+                finder.release(at, held(VK_CONTROL));
+                finder.draw();
+            });
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -3252,7 +3285,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     finder.caret_on = !finder.caret_on;
                     finder.draw();
                 }),
-                SLIDING | TURNING => {
+                SLIDING | TURNING | LIGHTING => {
                     crate::ui::motion::frames::took(hwnd);
                     with(Finder::draw)
                 }
@@ -3320,7 +3353,7 @@ mod tests {
             for way in [Some("新的在前"), None] {
                 let button = SortButton { label: "修改时间", way, down: true, widths: (50.0, if way.is_some() { 46.0 } else { 0.0 }), fonts: (font, font) };
                 let mut painted = None;
-                gfx.draw_offscreen((300, 40), 1.0, |frame| painted = Some(button.paint(frame, &ink, &theme, (290.0, 6.0, 26.0), form, None))).unwrap();
+                gfx.draw_offscreen((300, 40), 1.0, |frame| painted = Some(button.paint(frame, &ink, &theme, (290.0, 6.0, 26.0), form, (0.0, 0.0, 1.0)))).unwrap();
                 let (turn, rest) = painted.unwrap();
                 assert_eq!(turn.is_some(), way.is_some(), "{form:?}");
                 let left = turn.map_or(rest.x, |turn| turn.x);

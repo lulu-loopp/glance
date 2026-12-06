@@ -591,11 +591,11 @@ impl Organizer {
             let pressed = self.fade(&target, Look::On, on, QUICK);
             let _faint = if usable { None } else { faint(frame, 0.4) };
             button(frame, p, r, 6.0, pressed, 1.06, lit);
-            let ink = mix(p.text, p.on_accent, pressed);
+            let ink = p.text.mix(p.on_accent, pressed);
             frame.icon(icon, Point { x: r.x + 11.0 + 7.0, y: r.y + r.h / 2.0 }, 14.0, ink);
             frame.text(&label, font, ink, r.x + 11.0 + 14.0 + 8.0, frame.line_in(font, r.y, r.h), r.w, Align::Start);
             if menu {
-                frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 11.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, mix(p.text2, p.on_accent, pressed));
+                frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 11.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, p.text2.mix(p.on_accent, pressed));
             }
             if usable {
                 self.spot(r, target);
@@ -656,7 +656,7 @@ impl Organizer {
                 fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
             }
             let font = crumb_font(last);
-            frame.text(&crumbs[at].0, font, if last { p.text } else { mix(p.text2, p.text, lit) }, r.x + 6.0, frame.line_in(font, r.y, r.h), r.w - 12.0, Align::Start);
+            frame.text(&crumbs[at].0, font, if last { p.text } else { p.text2.mix(p.text, lit) }, r.x + 6.0, frame.line_in(font, r.y, r.h), r.w - 12.0, Align::Start);
             if !last {
                 self.spot(r, target);
             }
@@ -674,7 +674,7 @@ impl Organizer {
                 if lit > 0.0 {
                     fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
                 }
-                frame.icon(Icon::Ellipsis, Point { x: r.x + 16.0, y: r.y + 16.0 }, 16.0, mix(p.text2, p.text, lit));
+                frame.icon(Icon::Ellipsis, Point { x: r.x + 16.0, y: r.y + 16.0 }, 16.0, p.text2.mix(p.text, lit));
                 self.spot(r, target);
                 x += MORE;
                 frame.icon(Icon::ChevronRight, Point { x: x + SEPARATOR / 2.0, y: top + 16.0 }, 12.0, p.text3);
@@ -902,8 +902,8 @@ impl Organizer {
                 }
                 let name_w = frame.measure(&name, chip_font);
                 let line_y = frame.line_in(chip_font, r.y, r.h);
-                frame.text(&name, chip_font, mix(p.text, p.on_accent, pressed), r.x + 24.0, line_y, name_w + 2.0, Align::Start);
-                frame.text(&value, chip_font, mix(p.text2, p.on_accent, pressed), r.x + 24.0 + name_w + 6.0, line_y, r.w, Align::Start);
+                frame.text(&name, chip_font, p.text.mix(p.on_accent, pressed), r.x + 24.0, line_y, name_w + 2.0, Align::Start);
+                frame.text(&value, chip_font, p.text2.mix(p.on_accent, pressed), r.x + 24.0 + name_w + 6.0, line_y, r.w, Align::Start);
                 self.spot(r, target);
                 x += w + 2.0;
             }
@@ -982,7 +982,9 @@ impl Organizer {
                 let to = if lights && !self.lit(shown, &piece.item, lighting) { 1.0 } else { 0.0 };
                 piece_dims.push(eased(&mut self.dims, piece_key(shown, item, &piece.item), to, k, &mut dims_moving));
             }
-            let hovered = hover_key == Some(placed.key);
+            // (Lit as the pointer comes onto it, from unlit; going out as it leaves.)
+            self.hots.entry(placed.key).or_insert(0.0);
+            let hot = eased(&mut self.hots, placed.key, if hover_key == Some(placed.key) { 1.0 } else { 0.0 }, k, &mut dims_moving);
             let as_block = alpha * (1.0 - ground);
             if as_block > 0.01 {
                 let about = self.about(shown, item);
@@ -1015,16 +1017,15 @@ impl Organizer {
                 let seen_as = 1.0 - dim * DIMS;
                 within(frame, r, radius, as_block, || {
                     if pieces.is_empty() {
-                        let fills = if hovered { &p.fill_hot } else { &p.fill };
-                        fill(frame, fills[kind.at()].alpha(seen_as), r.x, r.y, r.w, r.h, 0.0);
+                        fill(frame, p.fill[kind.at()].mix(p.fill_hot[kind.at()], hot).alpha(seen_as), r.x, r.y, r.w, r.h, 0.0);
                     } else {
                         fill(frame, p.ring, r.x, r.y, r.w, r.h, 0.0);
                         for (piece, piece_dim) in pieces.iter().zip(&piece_dims) {
                             let pr = piece_rect(&piece.at);
                             fill(frame, p.fill[piece.item.kind(tree).at()].alpha(1.0 - piece_dim * DIMS), pr.x, pr.y, pr.w, pr.h, 0.0);
                         }
-                        if hovered {
-                            fill(frame, p.hover, r.x, r.y, r.w, r.h, 0.0);
+                        if hot > 0.0 {
+                            fill(frame, p.hover.alpha(hot), r.x, r.y, r.w, r.h, 0.0);
                         }
                     }
                     if gathered {
@@ -1059,8 +1060,8 @@ impl Organizer {
                 // not up), quiet under the pointer.
                 let about = self.about(&placed.shown, &placed.block.item);
                 fill(frame, p.ground.alpha(as_ground), r.x, r.y, r.w, r.h, radius);
-                if hovered {
-                    fill(frame, p.hover.alpha(as_ground), r.x, r.y, r.w, r.h, radius);
+                if hot > 0.0 {
+                    fill(frame, p.hover.alpha(as_ground * hot), r.x, r.y, r.w, r.h, radius);
                 }
                 if r.h >= 20.0 && r.w >= 40.0 {
                     let font = body(12.0, 600.0);
@@ -1126,6 +1127,7 @@ impl Organizer {
                 keys.extend(placed.block.pieces.iter().map(|piece| piece_key(&placed.shown, &placed.block.item, &piece.item)));
             }
             self.dims.retain(|key, _| keys.contains(key));
+            self.hots.retain(|key, hot| keys.contains(key) && *hot > 0.0);
         }
         animating || dims_moving
     }
@@ -1481,7 +1483,7 @@ impl Organizer {
         if let Some((thumb, _)) = self.thumb(area, count) {
             let held = matches!(self.press, Some(Press { on: Pressed::Thumb(_), .. }));
             let lit = self.fade(&Target::Thumb, Look::Hot, held || *hot == Some(Target::Thumb), QUICK);
-            fill(frame, mix(p.rule, p.text3, lit), thumb.x, thumb.y, thumb.w, thumb.h, 2.0);
+            fill(frame, p.rule.mix(p.text3, lit), thumb.x, thumb.y, thumb.w, thumb.h, 2.0);
             self.spot(Rect { x: thumb.x - 2.0, w: thumb.w + 4.0, ..thumb }, Target::Thumb);
         }
         moving
@@ -1549,7 +1551,7 @@ impl Organizer {
             if ready > 0.0 {
                 Canvas::stroke_rounded(frame, Fill::Solid(p.accent.alpha(ready)), foot.x, foot.y, foot.w, foot.h, CARD_RADIUS, 2.0);
             }
-            frame.icon(Icon::Inbox, mark, 18.0, mix(p.text2, p.accent, ready));
+            frame.icon(Icon::Inbox, mark, 18.0, p.text2.mix(p.accent, ready));
             let middle = frame.line_in(title_font, foot.y, foot.h);
             frame.text(lang.pick("拖入文件或文件夹，集中移至回收站", "Drag files or folders here to move them to the Recycle Bin together"), title_font, p.text, words_x, middle, foot.w - 64.0, Align::Start);
             return moving;
@@ -1741,7 +1743,7 @@ impl Organizer {
                 if lit > 0.0 {
                     fill(frame, p.hover.alpha(lit), close.x, close.y, close.w, close.h, 4.0);
                 }
-                frame.icon(Icon::Close, Point { x: close.x + 12.0, y: close.y + 12.0 }, 12.0, mix(p.text2, p.text, lit));
+                frame.icon(Icon::Close, Point { x: close.x + 12.0, y: close.y + 12.0 }, 12.0, p.text2.mix(p.text, lit));
                 self.spot(close, target);
             }
             x += w + 6.0;
@@ -1754,7 +1756,7 @@ impl Organizer {
             if live {
                 let target = Target::GatheredMore(hidden.clone());
                 let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), QUICK);
-                fill(frame, mix(p.control, p.rule, lit), r.x, r.y, r.w, r.h, 6.0);
+                fill(frame, p.control.mix(p.rule, lit), r.x, r.y, r.w, r.h, 6.0);
                 frame.text(&label, name_font, p.text, r.x + 12.0, frame.line_in(name_font, r.y, r.h), r.w, Align::Start);
                 self.spot(r, target);
                 // (One taken out of its menu: the menu again, of those not shown now.)
@@ -2188,7 +2190,7 @@ impl Organizer {
         if most > 0.0 {
             let h = (inside.h * inside.h / all).max(24.0);
             let y = inside.y + (inside.h - h) * scroll / most;
-            fill(frame, mix(p.rule, p.text3, 0.5), r.x + r.w - 5.0, y, 2.0, h, 1.0);
+            fill(frame, p.rule.mix(p.text3, 0.5), r.x + r.w - 5.0, y, 2.0, h, 1.0);
         }
         let _clip = frame.clipped(inside.x, inside.y, inside.w, inside.h);
         for (n, ((icon, label, size, target, on), (label_x, label_w))) in items.into_iter().zip(laid.labels).enumerate() {
@@ -2335,7 +2337,7 @@ fn flyout(frame: &Frame, p: &Palette, r: Rect) {
 /// as much under the pointer as `hover` says (the accent's then lifted `lift` times as bright).
 fn button(frame: &Frame, p: &Palette, r: Rect, radius: f32, pressed: f32, lift: f32, hover: f32) {
     let accent = bright(p.accent, 1.0 + (lift - 1.0) * hover);
-    fill(frame, mix(p.button, accent, pressed), r.x, r.y, r.w, r.h, radius);
+    fill(frame, p.button.mix(accent, pressed), r.x, r.y, r.w, r.h, radius);
     // (Under the pointer, a layer over it: a colour of its own would come out as the card under it does.)
     if pressed < 1.0 && hover > 0.0 {
         fill(frame, p.button_hover.alpha(hover * (1.0 - pressed)), r.x, r.y, r.w, r.h, radius);
@@ -2355,12 +2357,6 @@ fn row_button(frame: &Frame, p: &Palette, r: Rect, icon: Icon, hot: bool) {
 /// How wide a block's button freeing it to the cloud is: its icon and words.
 fn release_width(frame: &Frame, lang: Lang) -> f32 {
     6.0 + 14.0 + 6.0 + frame.measure(lang.pick("释放空间", "Free up space"), body(12.0, 400.0)) + 8.0
-}
-
-/// `a` going to `b`, as far as `t` says (0 to 1).
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    let t = t.clamp(0.0, 1.0);
-    Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
 }
 
 /// `c` `k` times as bright, as CSS's brightness() makes it.

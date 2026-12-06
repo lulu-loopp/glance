@@ -13,7 +13,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetCapture, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, IsIconic, PostMessageW, SetForegroundWindow, MSG, SC_RESTORE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WHEEL_DELTA, WM_MOUSEWHEEL, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WHEEL_DELTA, WM_MOUSEWHEEL, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
 };
 
 use super::canvas::{Align, Canvas, Color, Family, Fill, Font, Point};
@@ -293,6 +293,11 @@ pub const SHADOW: f32 = 2.0 * SHADOW_BLUR + SHADOW_DROP;
 /// was up may hold it (see `Panel::collect_behind`).
 pub static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The timer a menu's window is sent each frame of the screen while anything of it moves (see `motion::frames`): it
+/// coming in, going, or a choice's highlight coming or going. Its owner hands it the frames of a menu up (see
+/// `Menu::handle`), the window's own procedure those of one going (see `window`).
+pub const FRAME: usize = 0x4D45;
+
 thread_local! {
     /// Menus of this thread left, going back as they came (see `Menu::close`).
     static GOING: std::cell::RefCell<Vec<Menu>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -304,7 +309,7 @@ pub fn going_on() -> Option<std::time::Duration> {
     let going = GOING.with(|going| std::mem::take(&mut *going.borrow_mut()));
     let mut left = Vec::new();
     for mut menu in going {
-        if menu.going.is_some_and(|(since, _)| since.elapsed() >= super::appear::OUT) {
+        if menu.going.is_some_and(|(since, _)| since.elapsed() >= super::appear::takes_out()) {
             menu.gone();
         } else {
             menu.draw();
@@ -383,6 +388,8 @@ pub struct Menu {
     came_from: Option<(super::appear::Toward, f32)>,
     /// Left, going back as it came, since when, and from how far in (see `going_on`).
     going: Option<(std::time::Instant, f32)>,
+    /// How lit each choice is, its highlight coming as it is lit and going as it is left (see `motion::Lights`).
+    lights: super::motion::Lights<usize>,
     /// Opened by the pointer resting on it (see `looked`): the button it opened from, on the screen, and since when the
     /// pointer is off both (see `pointer_left`).
     looked_from: Option<RECT>,
@@ -447,16 +454,10 @@ impl Menu {
         if looked {
             menu.looked = true;
             menu.looked_from = Some(button);
-            // (Under its button, it comes down from it; over it, up; from the button's middle.)
-            if !crate::ui::motion::reduced() {
-                let toward = if menu.rect.top + (menu.room * menu.scale) as i32 >= button.bottom { super::appear::Toward::Up } else { super::appear::Toward::Down };
-                let along = ((button.left + button.right) / 2 - menu.rect.left) as f32 / menu.scale - menu.room;
-                menu.coming = Some((std::time::Instant::now(), toward, along));
-                menu.came_from = Some((toward, along));
-                menu.draw();
-            }
+            menu.come_from_button(button);
             return Some(menu);
         }
+        menu.come_from_button(button);
         Menu::brought_forward(menu)
     }
 
@@ -474,6 +475,11 @@ impl Menu {
             }
             (left, top)
         })?;
+        // (From where it was asked for: down from it under it, up from it over it, from that point of its edge.)
+        let mut menu = menu;
+        let sheet = menu.sheet_on_screen();
+        let toward = if sheet.top >= at.y { super::appear::Toward::Up } else { super::appear::Toward::Down };
+        menu.come_from(toward, (at.x - sheet.left) as f32 / menu.scale);
         Menu::brought_forward(menu)
     }
 
@@ -538,7 +544,7 @@ impl Menu {
         let left = left.clamp(work.left - margin, (work.right - w + margin).max(work.left - margin));
         let top = top.clamp(work.top - margin, (work.bottom - h + margin).max(work.top - margin));
         let rect = RECT { left, top, right: left + w, bottom: top + h };
-        let mut menu = Menu { gfx, window, surface, items, sheet, look, scale, room, size: (w, h), rect, lit: None, before: HWND::default(), with_the_panel, looked: false, coming: None, came_from: None, going: None, looked_from: None, away_since: None, way: Default::default(), choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, _showing: showing };
+        let mut menu = Menu { gfx, window, surface, items, sheet, look, scale, room, size: (w, h), rect, lit: None, before: HWND::default(), with_the_panel, looked: false, coming: None, came_from: None, going: None, lights: super::motion::Lights::new(), looked_from: None, away_since: None, way: Default::default(), choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, _showing: showing };
         if !menu.draw() {
             menu.window.destroy();
             return None;
@@ -590,6 +596,8 @@ impl Menu {
         // Where the pointer is in the choices up beside it, where it is on their sheet.
         let in_sub = self.sub.as_ref().map(|(_, sub)| (x + self.rect.left - sub.rect.left, y + self.rect.top - sub.rect.top)).filter(|(sx, sy)| self.sub.as_ref().is_some_and(|(_, sub)| sub.inside(*sx, *sy)));
         match msg.message {
+            WM_TIMER if msg.wParam.0 == FRAME && msg.hwnd == self.window.hwnd => self.next_frame(),
+            WM_TIMER if msg.wParam.0 == FRAME && self.sub.as_ref().is_some_and(|(_, sub)| sub.owns(msg.hwnd)) => self.sub_act(Menu::next_frame),
             WM_MOUSEMOVE if self.pointer == Some((x, y)) => Handled::Taken,
             WM_MOUSEMOVE => {
                 self.pointer = Some((x, y));
@@ -735,7 +743,11 @@ impl Menu {
             let left = if right + w - margin > work.right { beside.left + over + margin - w } else { right };
             (left, beside.top - inset - margin)
         });
-        if let Some(sub) = sub {
+        if let Some(mut sub) = sub {
+            // (From the choice it opens from: beside it, level with it.)
+            let sheet = sub.sheet_on_screen();
+            let toward = if sheet.left >= beside.left { super::appear::Toward::Left } else { super::appear::Toward::Right };
+            sub.come_from(toward, ((beside.top + beside.bottom) / 2 - sheet.top) as f32 / sub.scale);
             self.sub = Some((row, Box::new(sub)));
         }
     }
@@ -766,14 +778,28 @@ impl Menu {
         self.with_the_panel
     }
 
-    /// Drawn as far in as it has come (see `coming`): when it is to be drawn again, none once it is in.
-    pub fn come_in(&mut self) -> Option<std::time::Duration> {
-        let (came, _, _) = self.coming?;
-        if came.elapsed() >= super::appear::IN {
+    /// Coming in from what it opened from `toward` it, `along` its edge facing that (DIPs: see `appear::Appear::at`), and
+    /// going back that way as it is left (see `close`).
+    fn come_from(&mut self, toward: super::appear::Toward, along: f32) {
+        self.coming = Some((std::time::Instant::now(), toward, along));
+        self.came_from = Some((toward, along));
+        self.draw();
+    }
+
+    /// Coming in from `button` (on the screen): down from it under it, up from it over it, from its middle.
+    fn come_from_button(&mut self, button: RECT) {
+        let sheet = self.sheet_on_screen();
+        let toward = if sheet.top >= button.bottom { super::appear::Toward::Up } else { super::appear::Toward::Down };
+        self.come_from(toward, ((button.left + button.right) / 2 - sheet.left) as f32 / self.scale);
+    }
+
+    /// A frame of the screen (see `FRAME`): drawn as far as what moves of it has come, its coming done once it is in.
+    fn next_frame(&mut self) -> Handled {
+        super::motion::frames::took(self.window.hwnd);
+        if self.coming.is_some_and(|(came, _, _)| came.elapsed() >= super::appear::takes_in()) {
             self.coming = None;
         }
-        self.draw();
-        self.coming.map(|_| crate::ui::motion::until_refresh())
+        if self.draw() { Handled::Taken } else { Handled::Done(None) }
     }
 
     /// Opened by the pointer resting on its button (see `open_picker_looked`): whether the pointer has left its sheet,
@@ -828,16 +854,17 @@ impl Menu {
         }
         let held = !self.looked && !self.left();
         super::window::let_go_of_capture(self.window.hwnd);
-        if self.came_from.is_some() && !crate::ui::motion::reduced() {
-            // (From as far in as it had come.)
+        let before = self.before;
+        if self.came_from.is_some() {
+            // (From as far in as it had come, taking nothing meanwhile.)
             let had = self.coming.take().map_or(1.0, |(came, _, _)| super::appear::coming(0.0, came.elapsed()));
             self.going = Some((std::time::Instant::now(), had));
+            self.window.set_click_through(true);
             self.draw();
             GOING.with(|going| going.borrow_mut().push(self));
-            return;
+        } else {
+            self.gone();
         }
-        let before = self.before;
-        self.gone();
         // (A game that went down, a fullscreen one stepping out as the menu came, is restored as a click on its
         // taskbar button would.)
         if held && !before.is_invalid() {
@@ -901,7 +928,17 @@ impl Menu {
     }
 
     fn draw(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let lighting = self.lights.light(now, self.lit.as_ref(), None);
+        // (Its frames while anything of it moves, none once it is still.)
+        if lighting || self.coming.is_some() || self.going.is_some() {
+            super::motion::frames::every(self.window.hwnd, FRAME);
+        } else {
+            super::motion::frames::none(self.window.hwnd, FRAME);
+        }
+        let lights = &self.lights;
         let (sheet, items, look, lit) = (&self.sheet, &self.items, self.look, self.lit);
+        let lit = |row: usize| lights.lit(&row, lit == Some(row));
         let size = (self.size.0 as u32, self.size.1 as u32);
         // (Its choices' words are as they were whichever is lit.)
         let appear = match (self.going, self.came_from, self.coming) {
@@ -909,7 +946,7 @@ impl Menu {
             (_, _, Some((came, toward, along))) => super::appear::Appear::at(Some(came.elapsed()), toward, (sheet.width, sheet.shown), along),
             _ => super::appear::Appear::IN,
         };
-        let drawn = self.surface.draw(&self.gfx, size, self.scale, look, self.room, (sheet.width, sheet.shown), sheet_radius(look, true, sheet.shown), &mut self.choices, sheet.scroll.to_bits() as u64, appear, |frame, frosted| sheet.paint_rows(frame, items, look, lit, frosted), |frame, frosted| sheet.paint_choices(frame, items, look, frosted));
+        let drawn = self.surface.draw(&self.gfx, size, self.scale, look, self.room, (sheet.width, sheet.shown), sheet_radius(look, true, sheet.shown), &mut self.choices, sheet.scroll.to_bits() as u64, appear, |frame, frosted| sheet.paint_rows(frame, items, look, &lit, frosted), |frame, frosted| sheet.paint_choices(frame, items, look, frosted));
         if let Err(error) = &drawn {
             gfx::failed("menu", &self.gfx, Some(error));
         }
@@ -1076,12 +1113,12 @@ impl Sheet {
         let (width, height) = (self.width, self.shown);
         let colours = Colours::new(look, frosted);
         paint_plate(frame, &colours, (0.0, 0.0, width, height), colours.radius);
-        self.paint_rows(frame, items, look, lit, frosted);
+        self.paint_rows(frame, items, look, &|row| if lit == Some(row) { 1.0 } else { 0.0 }, frosted);
     }
 
     /// On its sheet: the rules between groups and the choice `lit`'s highlight; where it is turned (more choices than
     /// fit), how far, by a thumb along its right edge.
-    fn paint_rows(&self, frame: &gfx::Frame, items: &[Item], look: Look, lit: Option<usize>, frosted: bool) {
+    fn paint_rows(&self, frame: &gfx::Frame, items: &[Item], look: Look, lit: &dyn Fn(usize) -> f32, frosted: bool) {
         let width = self.width;
         let colours = Colours::new(look, frosted);
         let highlight_radius = colours.radius - INSET;
@@ -1099,8 +1136,8 @@ impl Sheet {
             }
             match &plates {
                 // (The value picked on its skin's plate, lit as the pointer is over it.)
-                Some(theme) if item.checked => super::view::chosen_plate(frame, theme, (INSET, top, width - 2.0 * INSET, item.tall()), highlight_radius, lit == Some(i)),
-                _ if lit == Some(i) => frame.fill_rounded(colours.highlight, INSET, top, width - 2.0 * INSET, item.tall(), highlight_radius),
+                Some(theme) if item.checked => super::view::chosen_plate(frame, theme, (INSET, top, width - 2.0 * INSET, item.tall()), highlight_radius, lit(i)),
+                _ if lit(i) > 0.0 => frame.fill_rounded(colours.highlight.alpha(lit(i)), INSET, top, width - 2.0 * INSET, item.tall(), highlight_radius),
                 _ => {}
             }
         }
@@ -1373,7 +1410,7 @@ mod sized {
                     sheet.picks = picks;
                     let (w, h) = (sheet.width.ceil() as usize, sheet.height.ceil() as usize);
                     let pixels = gfx.draw_offscreen((w as u32, h as u32), 1.0, |frame| sheet.paint_choices(frame, &items, look, false)).unwrap();
-                    let rows = gfx.draw_offscreen((w as u32, h as u32), 1.0, |frame| sheet.paint_rows(frame, &items, look, None, false)).unwrap();
+                    let rows = gfx.draw_offscreen((w as u32, h as u32), 1.0, |frame| sheet.paint_rows(frame, &items, look, &|_| 0.0, false)).unwrap();
                     let middle = |row: usize| ((sheet.tops[row] + sheet.bottoms[row]) / 2.0) as usize;
                     let near_accent = |x: usize, y: usize| {
                         let at = (y * w + x) * 4;
@@ -1537,7 +1574,7 @@ mod tests {
         let size = ((sheet.width + 2.0 * room) as i32, (sheet.shown + 2.0 * room) as i32);
         let rect = RECT { left, top: 0, right: left + size.0, bottom: size.1 };
         let showing = super::super::life::Showing::of(&gfx);
-        Menu { gfx, window, surface, items, sheet, look, scale: 1.0, room, size, rect, lit: None, before: HWND::default(), with_the_panel: false, looked: false, coming: None, came_from: None, going: None, looked_from: None, away_since: None, way: Default::default(), choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, _showing: showing }
+        Menu { gfx, window, surface, items, sheet, look, scale: 1.0, room, size, rect, lit: None, before: HWND::default(), with_the_panel: false, looked: false, coming: None, came_from: None, going: None, looked_from: None, away_since: None, way: Default::default(), choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, lights: Default::default(), _showing: showing }
     }
 
     /// The choices one opens, more than fit, are turned through as a menu's own are: by the wheel over them (the menu's
@@ -1689,7 +1726,7 @@ mod tests {
                 let piece = super::super::view::Rect { x: 0.0, y: 0.0, w: sheet.width, h: sheet.height };
                 super::super::skins::glass_sheet(frame, &super::super::theme::Theme::new(Skin::Glass, dark), piece, Colours::new(look, true).radius, look.frost).unwrap();
                 frame.origin(x, y);
-                sheet.paint_rows(frame, &items, look, Some(1), true);
+                sheet.paint_rows(frame, &items, look, &|row| if row == 1 { 1.0 } else { 0.0 }, true);
             }
         }).expect("drawn");
         let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
@@ -1738,7 +1775,7 @@ mod tests {
                         let piece = super::super::view::Rect { x: 0.0, y: 0.0, w: sheet.width, h: sheet.height };
                         super::super::skins::glass_sheet(frame, &super::super::theme::Theme::new(Skin::Glass, look.dark), piece, Colours::new(*look, true).radius, look.frost).unwrap();
                         frame.origin(x, y);
-                        sheet.paint_rows(frame, &items, *look, lit, true);
+                        sheet.paint_rows(frame, &items, *look, &|row| if lit == Some(row) { 1.0 } else { 0.0 }, true);
                         sheet.paint_choices(frame, &items, *look, true);
                     } else {
                         sheet.paint(frame, &items, *look, lit, false);

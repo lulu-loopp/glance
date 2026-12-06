@@ -112,7 +112,7 @@ impl Ui {
     /// as it looks now, small (the readings' load and its chart, the workbench's time and what plays, what plays as its
     /// strip shows it), its name and what it shows under that.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn paint_library(&mut self, frame: &Frame, palette: &Palette, left: f32, y: f32, width: f32, height: f32, hovered: &Option<Target>) {
+    pub(super) fn paint_library(&mut self, frame: &Frame, palette: &Palette, left: f32, y: f32, width: f32, height: f32) {
         card(frame, palette, left, y, width, height, palette.card);
         self.library_at = Some(Rect { x: left, y, w: width, h: height });
         let (label, hint) = (Font::new(Family::Segoe, 14.0, 400.0), Font::new(Family::Segoe, HINT, 400.0));
@@ -125,7 +125,8 @@ impl Ui {
             let r = Rect { x: left + ROW_SIDE + index as f32 * (wide + TILE_GAP), y: y + head, w: wide, h: TILE };
             let target = Target::Library(part);
             let carried = self.carry.as_ref().is_some_and(|carry| carry.moved && carry.part == part && carry.from.is_none());
-            fill(frame, if hovered.as_ref() == Some(&target) || carried { palette.control_on } else { palette.control }, r.x, r.y, r.w, r.h, 8.0);
+            let lit = if carried { 1.0 } else { self.lit(&target) };
+            fill(frame, palette.control.mix(palette.control_on, lit), r.x, r.y, r.w, r.h, 8.0);
             stroke_inside(frame, r, 8.0, palette.card_stroke);
             // Its picture: the component as it looks now, as a widget of it would on the desktop, small (each the
             // same way: the real thing over the wallpaper).
@@ -237,7 +238,6 @@ impl Ui {
     /// The editor, in the preview's room: its head (the screens to show, every screen alike), the screens, and the
     /// words under them. Returns how soon to draw again (see `paint`), while the real panel shows.
     pub(super) fn paint_layout(&mut self, frame: &Frame, palette: &Palette, area: Rect, now: Instant) -> Option<f32> {
-        let hovered = self.hovered_now.clone();
         let lang = self.lang;
         self.zones.clear();
         self.editor_at = Some(area);
@@ -259,7 +259,7 @@ impl Ui {
                     (x, cy) = (0.0, cy + EDITOR_ROW);
                 }
                 let kind = if view == shown { Button::Accent } else { Button::Plain };
-                self.button(frame, palette, &text, area.x + EDITOR_ROOM + x + w, cy, Target::View(view), kind, &hovered);
+                self.button(frame, palette, &text, area.x + EDITOR_ROOM + x + w, cy, Target::View(view), kind);
                 x += w + 8.0;
             }
             let label = pick(lang, "所有屏幕同样布局", "Same layout on all screens");
@@ -302,9 +302,9 @@ impl Ui {
             return None;
         }
         let creep = match &shown {
-            Some(screen) => self.paint_one_screen(frame, palette, &places, screen, canvas, &hovered),
+            Some(screen) => self.paint_one_screen(frame, palette, &places, screen, canvas),
             None => {
-                self.paint_all_screens(frame, palette, &places, canvas, &hovered);
+                self.paint_all_screens(frame, palette, &places, canvas);
                 None
             }
         };
@@ -332,7 +332,7 @@ impl Ui {
     }
 
     /// Every screen, small, as Windows arranges them: each its desktop and its number, its edges with what they open.
-    fn paint_all_screens(&mut self, frame: &Frame, palette: &Palette, places: &Places, canvas: Rect, hovered: &Option<Target>) {
+    fn paint_all_screens(&mut self, frame: &Frame, palette: &Palette, places: &Places, canvas: Rect) {
         let screens = self.screens.clone();
         let bound = |pick: fn(&RECT) -> i32, most: bool| {
             let all = screens.iter().map(|screen| pick(&screen.monitor));
@@ -348,11 +348,11 @@ impl Ui {
             let m = screen.monitor;
             let r = Rect { x: ox + (m.left - left) as f32 * k + 2.0, y: oy + (m.top - top) as f32 * k + 2.0, w: (m.right - m.left) as f32 * k - 4.0, h: (m.bottom - m.top) as f32 * k - 4.0 };
             let target = Target::View(Some(screen.id.clone()));
-            let pointed = hovered.as_ref() == Some(&target);
+            let pointed = self.lit(&target);
             let pixels = ((r.w * self.scale).round().max(1.0) as u32, (r.h * self.scale).round().max(1.0) as u32);
             let radius = screen_shown(r).1;
             match self.map_picture(frame, &screen.id, m, pixels) {
-                Some(picture) => picture_rounded(frame, &picture, r, radius, if pointed { 1.0 } else { 0.85 }),
+                Some(picture) => picture_rounded(frame, &picture, r, radius, 0.85 + 0.15 * pointed),
                 None => fill(frame, palette.switch_off, r.x, r.y, r.w, r.h, radius),
             }
             stroke_inside(frame, r, radius, palette.card_stroke);
@@ -366,7 +366,7 @@ impl Ui {
             fill(frame, palette.window.alpha(0.92), round.x, round.y, round.w, round.h, round.h / 2.0);
             text_centred(frame, &digit, number, palette.text, round.x + (round.w - digit_w) / 2.0, round.y + round.h / 2.0, digit_w + 1.0, Align::Start);
             let along = |px: i32, upright: bool| if upright { r.y + (px - m.top) as f32 * r.h / (m.bottom - m.top).max(1) as f32 } else { r.x + (px - m.left) as f32 * r.w / (m.right - m.left).max(1) as f32 };
-            self.paint_zones(frame, palette, places, &screen.id, &monitors, index, r, &along, false, hovered);
+            self.paint_zones(frame, palette, places, &screen.id, &monitors, index, r, &along, false);
             // The screen takes a press where its edges do not (they are found first).
             self.targets.push((r, target));
         }
@@ -374,7 +374,7 @@ impl Ui {
 
     /// One screen, large: its desktop, the real panel slid out from the edge last pressed (where that edge opens one),
     /// and its edges with what they open.
-    fn paint_one_screen(&mut self, frame: &Frame, palette: &Palette, places: &Places, screen: &str, canvas: Rect, hovered: &Option<Target>) -> Option<f32> {
+    fn paint_one_screen(&mut self, frame: &Frame, palette: &Palette, places: &Places, screen: &str, canvas: Rect) -> Option<f32> {
         let index = self.screens.iter().position(|known| known.id == screen)?;
         // While one is carried over an edge, what it would open there; else what the edge last pressed opens. (The
         // screen is drawn whole wherever a panel is: where it is is known before it is drawn.)
@@ -402,7 +402,7 @@ impl Ui {
         let work = self.stage.work;
         let monitors: Vec<RECT> = self.screens.iter().map(|known| known.monitor).collect();
         let along = |px: i32, upright: bool| if upright { r.y + (px - work.top) as f32 * r.h / (work.bottom - work.top).max(1) as f32 } else { r.x + (px - work.left) as f32 * r.w / (work.right - work.left).max(1) as f32 };
-        self.paint_zones(frame, palette, places, screen, &monitors, index, r, &along, true, hovered);
+        self.paint_zones(frame, palette, places, screen, &monitors, index, r, &along, true);
         creep
     }
 
@@ -454,7 +454,7 @@ impl Ui {
     /// the accent where it opens anything), and the component it holds in a pill at its middle; each the zone it takes
     /// a drop in.
     #[allow(clippy::too_many_arguments)]
-    fn paint_zones(&mut self, frame: &Frame, palette: &Palette, places: &Places, screen: &str, monitors: &[RECT], index: usize, r: Rect, along: &dyn Fn(i32, bool) -> f32, large: bool, hovered: &Option<Target>) {
+    fn paint_zones(&mut self, frame: &Frame, palette: &Palette, places: &Places, screen: &str, monitors: &[RECT], index: usize, r: Rect, along: &dyn Fn(i32, bool) -> f32, large: bool) {
         let eased = crate::screens::eased();
         let deep = if large { ZONE_LARGE } else { ZONE_SMALL.min(r.w / 4.0) };
         let deep_top = if large { ZONE_TOP_LARGE } else { ZONE_SMALL.min(r.h / 4.0) };
@@ -471,8 +471,11 @@ impl Ui {
             let glow = self.animate(format!("glow:{screen}:{edge:?}:{large}"), if over { GLOW.1 } else if carrying { GLOW.0 } else { 0.0 }, GLOW_FADE, now, false);
             if glow > 0.0 {
                 edge_glow(frame, r, edge, if large { GLOW_LARGE } else { GLOW_SMALL }.min(if upright { r.w } else { r.h } / 3.0), palette.selection, glow);
-            } else if large && hovered.as_ref() == Some(&Target::Zone(screen.to_string(), edge)) {
-                edge_glow(frame, r, edge, GLOW_LARGE.min(if upright { r.w } else { r.h } / 3.0), Color::hex(0xFFFFFF, 1.0), 0.22);
+            } else if large {
+                let lit = self.lit(&Target::Zone(screen.to_string(), edge));
+                if lit > 0.0 {
+                    edge_glow(frame, r, edge, GLOW_LARGE.min(if upright { r.w } else { r.h } / 3.0), Color::hex(0xFFFFFF, 1.0), 0.22 * lit);
+                }
             }
             // The line along the edge, stretch by stretch: in the accent while one is carried (thicker where it would
             // go), else where the edge opens anything.
@@ -511,8 +514,8 @@ impl Ui {
             if let Some(part) = held {
                 let rect = if large { pill_at(r, zone, edge, (self.chip_width(frame, part), CHIP), PILL_IN) } else { small_pill_at(r, zone, edge, marks_size(r)) };
                 let lifted = self.carry.as_ref().is_some_and(|carry| carry.moved && carry.from.as_ref().is_some_and(|(s, e)| s == screen && *e == edge));
-                let pointed = hovered.as_ref().is_some_and(|target| matches!(target, Target::Chip(s, e, _) | Target::Unplace(s, e) if s == screen && *e == edge));
-                self.chip(frame, palette, part, rect, large, if lifted && !over { 0.35 } else { 1.0 }, large.then_some(pointed && !carrying));
+                let pointed = if carrying { 0.0 } else { self.lit(&Target::Chip(screen.to_string(), edge, part)).max(self.lit(&Target::Unplace(screen.to_string(), edge))) };
+                self.chip(frame, palette, part, rect, large, if lifted && !over { 0.35 } else { 1.0 }, large.then_some(pointed));
                 // What takes a press: the pill's button first, then the pill.
                 if large && !over {
                     self.targets.push((Rect { x: rect.x + rect.w - CHIP, y: rect.y, w: CHIP, h: rect.h }, Target::Unplace(screen.to_string(), edge)));
@@ -535,7 +538,7 @@ impl Ui {
     /// window's ink (and, large, its name, and where `button` says, the button that takes it off, lit while the
     /// pointer is on the pill). (Which edges hold one, their lines say, in the accent.)
     #[allow(clippy::too_many_arguments)]
-    fn chip(&self, frame: &Frame, palette: &Palette, part: Part, r: Rect, large: bool, opacity: f32, button: Option<bool>) {
+    fn chip(&self, frame: &Frame, palette: &Palette, part: Part, r: Rect, large: bool, opacity: f32, button: Option<f32>) {
         let ink = palette.text.alpha(opacity);
         fill(frame, Color::hex(0x000000, 0.14 * opacity), r.x, r.y + 1.0, r.w, r.h, r.h / 2.0);
         fill(frame, palette.window.alpha(0.92 * opacity), r.x, r.y, r.w, r.h, r.h / 2.0);
@@ -549,7 +552,7 @@ impl Ui {
         text_centred(frame, name, font, ink, r.x + 30.0, r.y + r.h / 2.0, frame.gfx.measure(name, font) + 4.0, Align::Start);
         let Some(pointed) = button else { return };
         let (cx, cy) = (r.x + r.w - CHIP / 2.0, r.y + r.h / 2.0);
-        fill(frame, palette.text.alpha(if pointed { 0.16 } else { 0.08 } * opacity), cx - 8.0, cy - 8.0, 16.0, 16.0, 8.0);
+        fill(frame, palette.text.alpha((0.08 + 0.08 * pointed) * opacity), cx - 8.0, cy - 8.0, 16.0, 16.0, 8.0);
         frame.icon(Icon::Close, Point { x: cx, y: cy }, 10.0, ink);
     }
 

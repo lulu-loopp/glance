@@ -200,6 +200,10 @@ struct Card {
     pointed: Option<Option<u8>>,
     hover: Option<EditHit>,
     pressed: Option<EditHit>,
+    /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn (on it and on its
+    /// plate alike); whether any is on its way still (drawn each frame of the screen till they are there: see `tick`).
+    lights: crate::ui::motion::Lights<EditHit>,
+    lighting: bool,
     hits: Vec<(f32, f32, f32, f32, EditHit)>,
     sub_hits: Vec<(f32, f32, f32, f32, EditHit)>,
     /// When its caret is next drawn.
@@ -344,15 +348,20 @@ pub fn keys_left(wparam: WPARAM) -> bool {
     CARD.with_borrow_mut(|card| card.as_mut().is_some_and(|card| card.stop_writing(wparam.0 != 1)))
 }
 
-/// Its caret blinked as it is due by `now`: when it is due next (none where it is not up, or none blinks).
+/// Its caret blinked as it is due by `now`, and what the pointer is over or left lit on as it lights up or goes out:
+/// when it is due next (the screen's next frame, while they light; none where it is not up, or nothing changes).
 pub fn tick(now: Instant) -> Option<Duration> {
     CARD.with_borrow_mut(|card| {
         let card = card.as_mut()?;
-        let due = card.due?;
-        if due <= now {
+        if card.lighting || card.due.is_some_and(|due| due <= now) {
             card.redraw();
         }
-        Some(card.due?.saturating_duration_since(now))
+        let blink = card.due.map(|due| due.saturating_duration_since(now));
+        let frame = card.lighting.then(crate::ui::motion::until_refresh);
+        match (blink, frame) {
+            (Some(blink), Some(frame)) => Some(blink.min(frame)),
+            (blink, frame) => blink.or(frame),
+        }
     })
 }
 
@@ -426,6 +435,8 @@ impl Card {
             pointed: None,
             hover: None,
             pressed: None,
+            lights: Default::default(),
+            lighting: false,
             hits: Vec::new(),
             sub_hits: Vec::new(),
             due: None,
@@ -678,12 +689,22 @@ impl Card {
                         }
                     }
                 }
+                // (What it went down on drawn pressed.)
+                self.redraw();
                 Handled::Taken
             }
-            WM_LBUTTONUP => match self.pressed.take().filter(|pressed| self.hit_at(at).as_ref() == Some(pressed)) {
-                Some(hit) => self.press(hit),
-                None => Handled::Taken,
-            },
+            WM_LBUTTONUP => {
+                let pressed = self.pressed.take();
+                let handled = match pressed.filter(|pressed| self.hit_at(at).as_ref() == Some(pressed)) {
+                    Some(hit) => self.press(hit),
+                    None => Handled::Taken,
+                };
+                // (What was let go of springing back, where the card stays up.)
+                if pressed.is_some() && !matches!(handled, Handled::Done { .. }) {
+                    self.redraw();
+                }
+                handled
+            }
             WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONUP => Handled::Taken,
             WM_KEYDOWN if VIRTUAL_KEY(msg.wParam.0 as u16) == VK_ESCAPE => {
                 if self.sub.is_some() {
@@ -942,6 +963,8 @@ impl Card {
     /// Drawn again as the event is now: whether it is still there.
     fn redraw(&mut self) -> bool {
         let Some(shown) = self.shown() else { return false };
+        let held = self.pressed.filter(|&pressed| self.hover == Some(pressed));
+        self.lighting = self.lights.light(Instant::now(), self.hover.as_ref(), held.as_ref());
         // (As tall as it is now: its title kept where it was, what is over it come or gone, all of it on the screen.)
         let px = |dips: f32| (dips * self.scale).round() as i32;
         let h = px(self.height(&shown) + 2.0 * self.plate.room);
@@ -1004,7 +1027,7 @@ impl Card {
         let (font, small, title_font) = (self.font(), self.small(), self.title_font());
         let highlight = menu::Colours::new(self.look, frosted).highlight;
         let round = 10.0;
-        let lit = |hit: EditHit| self.hover == Some(hit) || self.sub.as_ref().is_some_and(|sub| (sub.of == SubOf::Calendars && hit == EditHit::Calendars) || (sub.of == SubOf::Colours && hit == EditHit::Colours));
+        let lit = |hit: EditHit| if self.sub.as_ref().is_some_and(|sub| (sub.of == SubOf::Calendars && hit == EditHit::Calendars) || (sub.of == SubOf::Colours && hit == EditHit::Colours)) { 1.0 } else { self.lit(hit) };
         let inner = WIDTH - 2.0 * PAD;
         let fixed = shown.fixed.is_some();
         for &((x, y, w, h), hit) in placed {
@@ -1017,25 +1040,27 @@ impl Card {
                     let chosen = self.scope == scope;
                     // (The other under the pointer in the shape of the one chosen: glass's a pill, the rest's a plate.)
                     let radius = if theme.skin == Skin::Glass { h / 2.0 } else { 8.0 };
-                    if chosen {
-                        if theme.skin == Skin::Glass {
-                            crate::ui::view::glass_pill(frame, theme, (x, y, w, h), radius, lit(hit));
-                        } else {
-                            frame.fill_rounded(theme.track, x, y, w, h, radius);
+                    frame.zoomed(x + w / 2.0, y + h / 2.0, self.lights.pressed(&hit), &mut || {
+                        if chosen {
+                            if theme.skin == Skin::Glass {
+                                crate::ui::view::glass_pill(frame, theme, (x, y, w, h), radius, lit(hit));
+                            } else {
+                                frame.fill_rounded(theme.track, x, y, w, h, radius);
+                            }
+                        } else if lit(hit) > 0.0 {
+                            frame.fill_rounded(highlight.alpha(lit(hit)), x, y, w, h, radius);
                         }
-                    } else if lit(hit) {
-                        frame.fill_rounded(highlight, x, y, w, h, radius);
-                    }
-                    let wide = frame.measure(label, font);
-                    frame.text(label, font, if chosen { theme.text } else { theme.text2 }, x + (w - wide) / 2.0, frame.line_in(font, y, h), wide + 1.0, Align::Start);
+                        let wide = frame.measure(label, font);
+                        frame.text(label, font, if chosen { theme.text } else { theme.text2.mix(theme.text, lit(hit)) }, x + (w - wide) / 2.0, frame.line_in(font, y, h), wide + 1.0, Align::Start);
+                    });
                     hits.push((x, y, w, h, hit));
                 }
                 EditHit::Title => {
                     let writing = self.writing.as_ref().filter(|(writes, ..)| *writes == Writes::Title);
                     if writing.is_some() {
                         frame.fill_rounded(highlight, x, y, w, h, round);
-                    } else if lit(hit) && !fixed {
-                        frame.fill_rounded(highlight.alpha(0.6), x, y, w, h, round);
+                    } else if lit(hit) > 0.0 && !fixed {
+                        frame.fill_rounded(highlight.alpha(0.6 * lit(hit)), x, y, w, h, round);
                     }
                     let untitled = self.pick("（无标题）", "(No title)");
                     self.paint_field(frame, writing.map(|(_, typing, from)| (typing, *from)), &shown.title, untitled, title_font, (x + INSET, y, w - 2.0 * INSET, h), now);
@@ -1044,8 +1069,9 @@ impl Card {
                     }
                 }
                 EditHit::When => {
-                    if !fixed && (lit(hit) || crate::ui::pick::up_for(self.plate.window.hwnd)) {
-                        frame.fill_rounded(highlight, x, y, w, h, round);
+                    let lit = if crate::ui::pick::up_for(self.plate.window.hwnd) { 1.0 } else { lit(hit) };
+                    if !fixed && lit > 0.0 {
+                        frame.fill_rounded(highlight.alpha(lit), x, y, w, h, round);
                     }
                     let lines = self.when_lines(shown);
                     self.paint_row(frame, (x, y, w, ROW), Some(Icon::Clock), None, &lines[0]);
@@ -1058,15 +1084,15 @@ impl Card {
                     }
                 }
                 EditHit::Calendars => {
-                    if lit(hit) {
-                        frame.fill_rounded(highlight, x, y, w, h, round);
+                    if lit(hit) > 0.0 {
+                        frame.fill_rounded(highlight.alpha(lit(hit)), x, y, w, h, round);
                     }
                     self.paint_row(frame, (x, y, w, h), None, Some(shown.calendar_colour), &shown.calendar);
                     hits.push((x, y, w, h, hit));
                 }
                 EditHit::Colours => {
-                    if lit(hit) {
-                        frame.fill_rounded(highlight, x, y, w, h, round);
+                    if lit(hit) > 0.0 {
+                        frame.fill_rounded(highlight.alpha(lit(hit)), x, y, w, h, round);
                     }
                     let (colour, name) = colour_named(shown.colour, shown.calendar_colour, self.zh());
                     self.paint_row(frame, (x, y, w, h), Some(Icon::Palette), Some(colour), &name);
@@ -1076,8 +1102,8 @@ impl Card {
                     let writing = self.writing.as_ref().filter(|(writes, ..)| *writes == Writes::Place);
                     if writing.is_some() {
                         frame.fill_rounded(highlight, x, y, w, h, round);
-                    } else if lit(hit) {
-                        frame.fill_rounded(highlight.alpha(0.6), x, y, w, h, round);
+                    } else if lit(hit) > 0.0 {
+                        frame.fill_rounded(highlight.alpha(0.6 * lit(hit)), x, y, w, h, round);
                     }
                     frame.icon(Icon::MapPin, Point { x: x + INSET + ICON / 2.0, y: y + h / 2.0 }, ICON, theme.text2);
                     self.paint_field(frame, writing.map(|(_, typing, from)| (typing, *from)), &shown.place, self.pick("添加地点", "Add a place"), font, (x + WORDS, y, w - WORDS - INSET, h), now);
@@ -1093,10 +1119,12 @@ impl Card {
                     let label = self.pick("删除日程", "Delete event");
                     let wide = frame.measure(label, font) + 16.0;
                     let (bx, by, bh) = (x + w - wide, y + 8.0, h - 12.0);
-                    if lit(hit) {
-                        frame.fill_rounded(highlight, bx, by, wide, bh, 8.0);
-                    }
-                    frame.text(label, font, theme.signal, bx + 8.0, frame.line_in(font, by, bh), wide, Align::Start);
+                    frame.zoomed(bx + wide / 2.0, by + bh / 2.0, self.lights.pressed(&hit), &mut || {
+                        if lit(hit) > 0.0 {
+                            frame.fill_rounded(highlight.alpha(lit(hit)), bx, by, wide, bh, 8.0);
+                        }
+                        frame.text(label, font, theme.signal, bx + 8.0, frame.line_in(font, by, bh), wide, Align::Start);
+                    });
                     hits.push((bx, by, wide, bh, hit));
                 }
                 EditHit::Join => {
@@ -1106,9 +1134,11 @@ impl Card {
                     let wide = frame.measure(label, bold) + 40.0;
                     let (bx, by, bh) = (x + w - wide, y + 8.0, h - 12.0);
                     let (fill, ink) = crate::ui::view::calendar::tinted(theme, lit(hit));
-                    frame.fill_rounded(fill, bx, by, wide, bh, bh / 2.0);
-                    frame.icon(Icon::Video, Point { x: bx + 17.0, y: by + bh / 2.0 }, 14.0, ink);
-                    frame.text(label, bold, ink, bx + 30.0, frame.line_in(bold, by, bh), wide - 30.0, Align::Start);
+                    frame.zoomed(bx + wide / 2.0, by + bh / 2.0, self.lights.pressed(&hit), &mut || {
+                        frame.fill_rounded(fill, bx, by, wide, bh, bh / 2.0);
+                        frame.icon(Icon::Video, Point { x: bx + 17.0, y: by + bh / 2.0 }, 14.0, ink);
+                        frame.text(label, bold, ink, bx + 30.0, frame.line_in(bold, by, bh), wide - 30.0, Align::Start);
+                    });
                     hits.push((bx, by, wide, bh, hit));
                 }
                 EditHit::Calendar(_) | EditHit::Closed(_) | EditHit::Colour(_) => {}
@@ -1139,6 +1169,11 @@ impl Card {
                 y += 18.0;
             }
         }
+    }
+
+    /// How lit `hit` is (0 to 1): its hover's ground coming up as the pointer is on it, going as it leaves.
+    fn lit(&self, hit: EditHit) -> f32 {
+        self.lights.lit(&hit, self.hover == Some(hit))
     }
 
     /// A row: its icon, or a colour's square in its place (or both, the square after the icon), its words.
@@ -1215,8 +1250,8 @@ impl Card {
                     let open = current || movable.is_ok();
                     let why = movable.err().and_then(|why| why.said(self.lang)).filter(|_| !current);
                     let hit = EditHit::Calendar(n);
-                    if open && self.hover == Some(hit) {
-                        frame.fill_rounded(highlight, x, y, w, h, 8.0);
+                    if open && self.lit(hit) > 0.0 {
+                        frame.fill_rounded(highlight.alpha(self.lit(hit)), x, y, w, h, 8.0);
                     }
                     let fade = if open { 1.0 } else { 0.45 };
                     frame.fill_rounded(Color::hex(calendar.colour, fade), x + 10.0, y + h / 2.0 - 4.5, 9.0, 9.0, 3.0);
@@ -1254,10 +1289,10 @@ impl Card {
                     if chosen {
                         frame.fill_rounded(theme.hover, x, y, SWATCH, SWATCH, 9.0);
                         frame.stroke_rounded(Fill::Solid(theme.text3), x, y, SWATCH, SWATCH, 9.0, 1.0);
-                    } else if self.hover == Some(hit) {
-                        frame.fill_rounded(highlight, x, y, SWATCH, SWATCH, 9.0);
+                    } else if self.lit(hit) > 0.0 {
+                        frame.fill_rounded(highlight.alpha(self.lit(hit)), x, y, SWATCH, SWATCH, 9.0);
                     }
-                    let grow = if self.hover == Some(hit) { 1.0 } else { 0.0 };
+                    let grow = self.lit(hit);
                     let colour = option.and_then(store::colour_of).unwrap_or(shown.calendar_colour);
                     let (sx, sy, size) = (x + 5.0 - grow, y + 5.0 - grow, 16.0 + 2.0 * grow);
                     frame.fill_rounded(Color::hex(colour, 1.0), sx, sy, size, size, 5.0);
@@ -1426,6 +1461,8 @@ impl Card {
             pointed: None,
             hover: None,
             pressed: None,
+            lights: Default::default(),
+            lighting: false,
             hits: Vec::new(),
             sub_hits: Vec::new(),
             due: None,

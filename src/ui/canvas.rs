@@ -26,6 +26,12 @@ impl Color {
         Color { a: self.a * a, ..self }
     }
 
+    /// This colour going to `to`, as far as `t` says (0 to 1: a colour goes no further than either).
+    pub fn mix(self, to: Color, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let at = |a: f32, b: f32| a + (b - a) * t;
+        Color { r: at(self.r, to.r), g: at(self.g, to.g), b: at(self.b, to.b), a: at(self.a, to.a) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -316,6 +322,11 @@ pub trait Canvas {
     /// (else as it is). Paired with `unfade`, nested with clips as they are.
     fn fade(&self, _opacity: f32) {}
     fn unfade(&self) {}
+    /// What `paint` draws (on this canvas) drawn `scale` times as large about `(x, y)` (DIPs), where the canvas can
+    /// (else as it is: what measures or records it measures it at its size): a button as it is pressed.
+    fn zoomed(&self, _x: f32, _y: f32, _scale: f32, paint: &mut dyn FnMut()) {
+        paint();
+    }
     /// The rectangle as a fill of it comes out on whole pixels (see `Frame::on_pixels`): for a control drawn in parts
     /// (a track and what fills it, a bar standing on a floor) to cut its parts out of one box, not each put on pixels
     /// alone, which left them a pixel apart. As it is, where nothing is put on pixels.

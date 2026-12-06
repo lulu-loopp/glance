@@ -48,6 +48,8 @@ pub struct Dots<K> {
     arrived: Option<(Vec<K>, f32)>,
     /// What is chosen together, marked so (see `chosen`), by the keys it shows as.
     chosen: Vec<K>,
+    /// How lit each thing under the pointer, or just left by it, is, and how large the one held down is drawn.
+    lights: motion::Lights<K>,
 }
 
 /// What is kept at hand moving among itself (one dragged along the others, or their order changed): the order they
@@ -134,7 +136,32 @@ pub struct Slid<K> {
 
 impl<K: Copy + PartialEq> Dots<K> {
     pub const fn new() -> Self {
-        Dots { now: Vec::new(), at: None, moving: false, slides: Vec::new(), apps: Apps { order: Vec::new(), moves: Vec::new(), held: None }, copied: None, arrived: None, chosen: Vec::new() }
+        Dots {
+            now: Vec::new(),
+            at: None,
+            moving: false,
+            slides: Vec::new(),
+            apps: Apps { order: Vec::new(), moves: Vec::new(), held: None },
+            copied: None,
+            arrived: None,
+            chosen: Vec::new(),
+            lights: motion::Lights::new(),
+        }
+    }
+
+    /// Lit on to `now` (see `motion::Lights::light`). Whether any is on its way still (more frames wanted).
+    pub fn light(&mut self, now: Instant, over: Option<K>, pressed: Option<K>) -> bool {
+        self.lights.light(now, over.as_ref(), pressed.as_ref())
+    }
+
+    /// How lit `key`'s hover's ground is (0 to 1), as they were last lit: none where they have not lit it.
+    pub fn lit(&self, key: K) -> Option<f32> {
+        self.lights.of(&key)
+    }
+
+    /// How large `key` is drawn as it is pressed, of its size (1, not pressed).
+    pub fn pressed(&self, key: K) -> f32 {
+        self.lights.pressed(&key)
     }
 
     /// What is chosen together now (see `station::select`), by the keys it shows as: each marked so as it is drawn.
@@ -363,6 +390,7 @@ impl<K: std::hash::Hash> std::hash::Hash for Dots<K> {
         if let Some((keys, clear)) = &self.copied {
             (keys, clear.to_bits()).hash(state);
         }
+        self.lights.hash(state);
     }
 }
 

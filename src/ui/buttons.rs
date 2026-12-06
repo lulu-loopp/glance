@@ -72,17 +72,18 @@ pub fn plate(dark: bool) -> (Color, Color) {
     if dark { (Color::hex(0x1E1E1E, 0.94), Color::hex(0xFFFFFF, 1.0)) } else { (Color::hex(0xFFFFFF, 0.94), Color::hex(0x1A1A1A, 1.0)) }
 }
 
-/// A button's `plate`, `hovered` (the pointer over it), a little toward its `mark`, else as it is: told from it as it
-/// rests, and far from it lit (inverted), as the bar's buttons keep the two apart (see `view::panel_button`).
-pub fn toward(plate: Color, mark: Color, hovered: bool) -> Color {
-    let by = if hovered { 0.14 } else { 0.0 };
+/// A button's `plate`, as `hovered` as it is (0 to 1: the pointer coming onto it, or leaving), toward its `mark` by up
+/// to a little, else as it is: told from it as it rests, and far from it lit (inverted), as the bar's buttons keep the
+/// two apart (see `view::panel_button`).
+pub fn toward(plate: Color, mark: Color, hovered: f32) -> Color {
+    let by = 0.14 * hovered;
     Color { r: plate.r + (mark.r - plate.r) * by, g: plate.g + (mark.g - plate.g) * by, b: plate.b + (mark.b - plate.b) * by, a: plate.a }
 }
 
 /// Draws `button` round `centre` beside a widget whose ground is `ground` (straight RGB): a plate of that colour,
 /// a little lighter, the mark white; lit (on), inverted; `hovered` and not lit, tinted (see `toward`).
 #[allow(clippy::too_many_arguments)]
-pub fn paint_on(frame: &dyn Canvas, centre: Point, button: Button, lit: bool, hovered: bool, [r, g, b]: [f32; 3], grown: f32) {
+pub fn paint_on(frame: &dyn Canvas, centre: Point, button: Button, lit: bool, hovered: f32, [r, g, b]: [f32; 3], grown: f32) {
     let lighter = |c: f32| c + (1.0 - c) * 0.12;
     let plate = Color { r: lighter(r), g: lighter(g), b: lighter(b), a: 0.94 };
     let mark = Color::hex(0xFFFFFF, 1.0);
@@ -97,7 +98,7 @@ pub fn paint_on(frame: &dyn Canvas, centre: Point, button: Button, lit: bool, ho
 /// it, light on a light ground and dark on a dark one; lit (on), inverted; `hovered` and not lit, tinted (see
 /// `toward`).
 #[allow(clippy::too_many_arguments)]
-pub fn paint(frame: &dyn Canvas, centre: Point, button: Button, lit: bool, hovered: bool, dark: bool, rim: Color, grown: f32) {
+pub fn paint(frame: &dyn Canvas, centre: Point, button: Button, lit: bool, hovered: f32, dark: bool, rim: Color, grown: f32) {
     let (plate, mark) = plate(dark);
     let (ground, ink) = if lit { (mark, plate) } else { (toward(plate, mark, hovered), mark) };
     let size = SIZE * grown;

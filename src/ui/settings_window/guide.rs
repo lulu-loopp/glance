@@ -267,6 +267,9 @@ struct Popup {
     hits_from: (f32, f32),
     pointer: Option<(f32, f32)>,
     pressed: Option<Hit>,
+    /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn (see
+    /// `motion::Lights`): lit as it is drawn.
+    lights: crate::ui::motion::Lights<Hit>,
     /// Its plate in it (DIPs), and the tip's beak: the side it is on and how far down that side it is; none where it
     /// stands over the window, pointing at nothing.
     plate: Rect,
@@ -277,6 +280,11 @@ impl Popup {
     fn hovered(&self) -> Option<Hit> {
         let (x, y) = self.pointer?;
         self.hits.iter().find(|(r, _)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).map(|(_, hit)| *hit)
+    }
+
+    /// How lit `hit` is (0 to 1), as it was last lit (see `lights`).
+    fn lit(&self, hit: Hit) -> f32 {
+        self.lights.lit(&hit, self.hovered() == Some(hit))
     }
 }
 
@@ -1140,16 +1148,18 @@ fn centred(frame: &Frame, text: &str, font: Font, color: Color, r: Rect) {
 /// the pointer, darker held down.
 #[allow(clippy::too_many_arguments)]
 fn button(frame: &Frame, palette: &Palette, grounds: &Grounds, popup: &mut Popup, r: Rect, text: &str, hit: Hit, accent: bool) {
-    let hover = popup.hovered() == Some(hit);
-    let down = hover && popup.pressed == Some(hit);
-    if accent {
-        fill(frame, palette.switch_on.alpha(if down { 0.8 } else if hover { 0.9 } else { 1.0 }), r.x, r.y, r.w, r.h, 4.0);
-        centred(frame, text, BODY, Color::hex(0xFFFFFF, 1.0), r);
-    } else {
-        fill(frame, if hover { grounds.button_hover } else { grounds.button }, r.x, r.y, r.w, r.h, 4.0);
-        stroke_inside(frame, r, 4.0, grounds.button_stroke);
-        centred(frame, text, BODY, if down { palette.text2 } else { palette.text }, r);
-    }
+    let lit = popup.lit(hit);
+    let down = popup.hovered() == Some(hit) && popup.pressed == Some(hit);
+    frame.scaled(r.x + r.w / 2.0, r.y + r.h / 2.0, popup.lights.pressed(&hit), |frame| {
+        if accent {
+            fill(frame, palette.switch_on.alpha(if down { 0.8 } else { 1.0 - 0.1 * lit }), r.x, r.y, r.w, r.h, 4.0);
+            centred(frame, text, BODY, Color::hex(0xFFFFFF, 1.0), r);
+        } else {
+            fill(frame, grounds.button.mix(grounds.button_hover, lit), r.x, r.y, r.w, r.h, 4.0);
+            stroke_inside(frame, r, 4.0, grounds.button_stroke);
+            centred(frame, text, BODY, if down { palette.text2 } else { palette.text }, r);
+        }
+    });
     popup.hits.push((r, hit));
 }
 
@@ -1401,7 +1411,7 @@ impl Ui {
             let surface = Surface::new(&self.gfx, hwnd).ok();
             let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             let plate = Rect { x: ROOM, y: ROOM, w: WIDE, h: DESK };
-            Some(Popup { hwnd, surface, scale, size, hits: Vec::new(), hits_from: (ROOM, ROOM), pointer: None, pressed: None, plate, beak: None })
+            Some(Popup { hwnd, surface, scale, size, hits: Vec::new(), hits_from: (ROOM, ROOM), pointer: None, pressed: None, lights: crate::ui::motion::Lights::new(), plate, beak: None })
         }
     }
 
@@ -1411,7 +1421,7 @@ impl Ui {
             let module = GetModuleHandleW(None).ok()?;
             let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW, CLASS, w!(""), WS_POPUP, 0, 0, 1, 1, Some(self.hwnd), None, Some(module.into()), None).ok()?;
             let surface = Surface::new(&self.gfx, hwnd).ok();
-            Some(Popup { hwnd, surface, scale: self.scale, size: (0.0, 0.0), hits: Vec::new(), hits_from: (0.0, 0.0), pointer: None, pressed: None, plate: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, beak: None })
+            Some(Popup { hwnd, surface, scale: self.scale, size: (0.0, 0.0), hits: Vec::new(), hits_from: (0.0, 0.0), pointer: None, pressed: None, lights: crate::ui::motion::Lights::new(), plate: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, beak: None })
         }
     }
 
@@ -1677,6 +1687,10 @@ impl Ui {
         }
         let size = ((client.right - client.left).max(1) as u32, (client.bottom - client.top).max(1) as u32);
         let scale = popup.scale;
+        // (Lit as it is now: it is drawn at every frame of the screen while the guide shows, so whatever is on its way
+        // goes on.)
+        let over = popup.hovered();
+        popup.lights.light(Instant::now(), over.as_ref(), popup.pressed.filter(|held| over == Some(*held)).as_ref());
         let window_scale = std::mem::replace(&mut self.scale, scale);
         let drawn = surface.draw(gfx, size, scale, |frame| {
             frame.origin(0.0, 0.0);
@@ -1710,7 +1724,7 @@ impl Ui {
         faded(frame, whole, look.opacity, || {
             frame.within(about, |frame| {
                 frame.shadow(grounds.shadow, p.x, p.y, p.w, p.h, 8.0, 14.0, 8.0);
-                fill(frame, mix(grounds.dialog, grounds.flyout, look.carried), p.x, p.y, p.w, p.h, 8.0);
+                fill(frame, grounds.dialog.mix(grounds.flyout, look.carried), p.x, p.y, p.w, p.h, 8.0);
                 // (The footer the plate's foot, in its own ground.)
                 faded(frame, p, look.footer, || {
                     unsafe { frame.dc.PushAxisAlignedClip(&rect(p.x, footer, p.w, FOOTER), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
@@ -1807,10 +1821,9 @@ impl Ui {
             (Hit::Search, p("搜索", "Search"), p("应用、文件与便签", "Apps, files and notes"), self.settings.search_shortcut),
             (Hit::Look, p("预览", "Preview"), p("选中的文件或卡片", "The file or card picked"), self.settings.preview_shortcut),
         ];
-        let hovered = popup.hovered();
         for (at, (hit, name, about, shortcut)) in rows.into_iter().enumerate() {
             let row = Rect { x: r.x, y: r.y + at as f32 * (KEY_ROW + 8.0), w: r.w, h: KEY_ROW };
-            fill(frame, if hovered == Some(hit) { palette.control_on } else { palette.control }, row.x, row.y, row.w, row.h, 4.0);
+            fill(frame, palette.control.mix(palette.control_on, popup.lit(hit)), row.x, row.y, row.w, row.h, 4.0);
             stroke_inside(frame, row, 4.0, palette.card_stroke);
             frame.text(name, BODY, palette.text, row.x + 14.0, row.y + 8.0, row.w / 2.0, Align::Start);
             frame.text(about, SMALL, palette.text2, row.x + 14.0, row.y + 28.0, row.w / 2.0, Align::Start);

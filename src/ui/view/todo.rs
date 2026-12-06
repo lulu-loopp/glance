@@ -417,17 +417,15 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
 fn paint_field(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), round: f32, field: &Field, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let (mark, _) = mark(theme);
-    let lit = scene.hover == Some(Hit::Todo(TodoHit::Field)) && !field.writing;
+    let lit = if field.writing { 0.0 } else { scene.lit(Hit::Todo(TodoHit::Field)) };
     paint_field_ground(frame, theme, (left, y, width), round, lit, field.writing);
     let middle = y + FIELD / 2.0;
     frame.icon(Icon::Add, Point { x: left + FIELD_ICON_AT, y: middle }, FIELD_ICON, theme.text3);
     // The time's button, and the time set before it.
     let button = left + width - ACT - (FIELD - ACT) / 2.0;
-    let lit = scene.hover == Some(Hit::Todo(TodoHit::FieldDue));
-    if lit {
-        frame.fill_rounded(theme.hover, button, y + (FIELD - ACT) / 2.0, ACT, ACT, theme.control_radius.min(ACT / 2.0));
-    }
-    frame.icon(Icon::Calendar, Point { x: button + ACT / 2.0, y: y + FIELD / 2.0 }, 15.0, if lit { theme.text } else { theme.text2 });
+    lit_button(frame, scene, Hit::Todo(TodoHit::FieldDue), (button, y + (FIELD - ACT) / 2.0, ACT, ACT), theme.control_radius.min(ACT / 2.0), theme.hover, &mut |lit| {
+        frame.icon(Icon::Calendar, Point { x: button + ACT / 2.0, y: y + FIELD / 2.0 }, 15.0, theme.text2.mix(theme.text, lit));
+    });
     hits.push((button, y + (FIELD - ACT) / 2.0, ACT, ACT, Hit::Todo(TodoHit::FieldDue)));
     let mut words_right = button - 4.0;
     let small = theme.small;
@@ -479,6 +477,8 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
     let (n, key) = (row.n, row.key);
     let edit = edit.filter(|edit| (edit.n, edit.key) == (n, key) && !row.done);
     let on = edit.is_none() && matches!(scene.hover, Some(Hit::Todo(hit)) if hit.item() == Some((n as usize, key)));
+    // (How lit it is, coming and going: as the most lit of what is on it is, its buttons fading in and out with it.)
+    let row_lit = if edit.is_none() { [TodoHit::Row(n, key), TodoHit::Words(n, key), TodoHit::Tick(n, key), TodoHit::Due(n, key), TodoHit::Remove(n, key)].into_iter().map(|hit| scene.lit(Hit::Todo(hit))).fold(0.0, f32::max) } else { 0.0 };
     let (mark, on_mark) = mark(theme);
     let alpha = |color: Color| color.alpha(fade);
     // Lit, opened from its notification: a wash of the accent behind it all.
@@ -493,18 +493,20 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
         Skin::Paper => 5.0,
         Skin::Fluent => 4.0,
     };
-    let tick_lit = scene.hover == Some(Hit::Todo(TodoHit::Tick(n, key)));
+    let tick = Hit::Todo(TodoHit::Tick(n, key));
     let filled = crate::ui::motion::ENTER.at(row.tick * TICK.as_secs_f32() / FILL.as_secs_f32());
-    if filled < 1.0 {
-        let edge = if tick_lit { mark } else { theme.text3 };
-        frame.stroke_rounded(Fill::Solid(alpha(edge)), bx + 0.8, by + 0.8, BOX - 1.6, BOX - 1.6, radius, 1.6);
-    }
-    if row.tick > 0.0 {
-        frame.fill_rounded(alpha(mark.alpha(filled)), bx, by, BOX, BOX, radius);
-        frame.clip_part(bx, by, BOX, BOX, crate::ui::motion::MOVE.at(row.tick), false);
-        frame.icon(Icon::Check, Point { x: bx + BOX / 2.0, y: by + BOX / 2.0 }, BOX * 0.72, alpha(on_mark));
-        frame.unclip();
-    }
+    frame.zoomed(bx + BOX / 2.0, by + BOX / 2.0, scene.pressed(tick), &mut || {
+        if filled < 1.0 {
+            let edge = theme.text3.mix(mark, scene.lit(tick));
+            frame.stroke_rounded(Fill::Solid(alpha(edge)), bx + 0.8, by + 0.8, BOX - 1.6, BOX - 1.6, radius, 1.6);
+        }
+        if row.tick > 0.0 {
+            frame.fill_rounded(alpha(mark.alpha(filled)), bx, by, BOX, BOX, radius);
+            frame.clip_part(bx, by, BOX, BOX, crate::ui::motion::MOVE.at(row.tick), false);
+            frame.icon(Icon::Check, Point { x: bx + BOX / 2.0, y: by + BOX / 2.0 }, BOX * 0.72, alpha(on_mark));
+            frame.unclip();
+        }
+    });
     hits.push((bx - 4.0, y, BOX + 8.0, ROW, Hit::Todo(TodoHit::Tick(n, key))));
     // Its time, at the end (a button where the pointer is on it), and its buttons before it as it is.
     let small = theme.small;
@@ -512,14 +514,21 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
     let remove = Hit::Todo(TodoHit::Remove(n, key));
     let due = Hit::Todo(TodoHit::Due(n, key));
     let act = |frame: &dyn Canvas, hits: &mut Vec<HitBox>, x: f32, hit: Hit, icon: Icon| {
-        let lit = scene.hover == Some(hit);
-        if lit {
-            frame.fill_rounded(theme.hover, x, y + (ROW - ACT) / 2.0, ACT, ACT, theme.control_radius.min(ACT / 2.0));
+        let fading = row_lit < 1.0;
+        if fading {
+            frame.fade(row_lit);
         }
-        frame.icon(icon, Point { x: x + ACT / 2.0, y: y + ROW / 2.0 }, 14.0, if lit { theme.text } else { theme.text2 });
-        hits.push((x, y + (ROW - ACT) / 2.0, ACT, ACT, hit));
+        lit_button(frame, scene, hit, (x, y + (ROW - ACT) / 2.0, ACT, ACT), theme.control_radius.min(ACT / 2.0), theme.hover, &mut |lit| {
+            frame.icon(icon, Point { x: x + ACT / 2.0, y: y + ROW / 2.0 }, 14.0, theme.text2.mix(theme.text, lit));
+        });
+        if fading {
+            frame.unfade();
+        }
+        if on {
+            hits.push((x, y + (ROW - ACT) / 2.0, ACT, ACT, hit));
+        }
     };
-    if on {
+    if row_lit > 0.0 {
         right -= ACT;
         act(frame, hits, right, remove, Icon::Close);
         right -= 2.0;
@@ -534,10 +543,13 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
         let color = if row.done { theme.text3 } else if row.soon { soon(theme) } else { theme.text2 };
         let wide = frame.measure(label, font) + 12.0;
         let x = right - wide;
-        if scene.hover == Some(due) {
-            frame.fill_rounded(theme.hover, x, y + (ROW - ACT) / 2.0, wide, ACT, 6.0);
-        }
-        frame.text(label, font, alpha(color), x + 6.0, frame.line_in(font, y, ROW), wide, Align::Start);
+        let lit = if row.done { 0.0 } else { scene.lit(due) };
+        frame.zoomed(x + wide / 2.0, y + ROW / 2.0, scene.pressed(due), &mut || {
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), x, y + (ROW - ACT) / 2.0, wide, ACT, 6.0);
+            }
+            frame.text(label, font, alpha(color), x + 6.0, frame.line_in(font, y, ROW), wide, Align::Start);
+        });
         if !row.done {
             hits.push((x, y + (ROW - ACT) / 2.0, wide, ACT, due));
         }
@@ -601,19 +613,17 @@ fn paint_done_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f3
     let small = theme.small;
     let says = format!("{} {done}", scene.lang.pick("已完成", "Done"));
     let font = Font { weight: 600.0, ..small };
-    let lit = scene.hover == Some(Hit::Todo(TodoHit::Done));
+    let lit = scene.lit(Hit::Todo(TodoHit::Done));
     let text_y = frame.line_top(font, y + 2.0 + (DONE_HEAD - 2.0) / 2.0);
-    frame.text(&says, font, if lit { theme.text } else { theme.text2 }, left, text_y, width, Align::Start);
+    frame.text(&says, font, theme.text2.mix(theme.text, lit), left, text_y, width, Align::Start);
     let wide = frame.measure(&says, font);
     frame.icon(if open { Icon::ChevronUp } else { Icon::ChevronDown }, Point { x: left + wide + 12.0, y: y + 2.0 + (DONE_HEAD - 2.0) / 2.0 }, 12.0, theme.text2);
     let clear = scene.lang.pick("清除", "Clear");
     let clear_w = frame.measure(clear, small) + 16.0;
     let x = left + width - clear_w;
-    let clear_lit = scene.hover == Some(Hit::Todo(TodoHit::Clear));
-    if clear_lit {
-        frame.fill_rounded(theme.hover, x, y + 2.0 + (DONE_HEAD - 2.0 - ACT) / 2.0, clear_w, ACT, 6.0);
-    }
-    frame.text(clear, small, if clear_lit { theme.text } else { theme.text3 }, x + 8.0, frame.line_top(small, y + 2.0 + (DONE_HEAD - 2.0) / 2.0), clear_w, Align::Start);
+    lit_button(frame, scene, Hit::Todo(TodoHit::Clear), (x, y + 2.0 + (DONE_HEAD - 2.0 - ACT) / 2.0, clear_w, ACT), 6.0, theme.hover, &mut |lit| {
+        frame.text(clear, small, theme.text3.mix(theme.text, lit), x + 8.0, frame.line_top(small, y + 2.0 + (DONE_HEAD - 2.0) / 2.0), clear_w, Align::Start);
+    });
     hits.push((x, y + 2.0 + (DONE_HEAD - 2.0 - ACT) / 2.0, clear_w, ACT, Hit::Todo(TodoHit::Clear)));
     hits.push((left, y, width, DONE_HEAD, Hit::Todo(TodoHit::Done)));
 }
@@ -825,7 +835,7 @@ mod tests {
                         if words {
                             paint_field(frame, &scene, (0.0, 0.0, wide), 8.0, &field, &mut hits);
                         } else {
-                            paint_field_ground(frame, &theme, (0.0, 0.0, wide), 8.0, false, false);
+                            paint_field_ground(frame, &theme, (0.0, 0.0, wide), 8.0, 0.0, false);
                         }
                     })
                     .expect("drawn")

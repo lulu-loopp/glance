@@ -313,11 +313,13 @@ impl Dialog {
 
     /// The button that closes it: its icon, on a light ground while pointed at.
     fn close_button(&mut self, frame: &Frame, c: &Colours, r: Rect) {
-        let hover = self.hovered() == Some(Hit::No);
-        if hover {
-            frame.fill_rounded(if self.pressed == Some(Hit::No) { c.shade } else { c.subtle }, r.x, r.y, r.w, r.h, 6.0);
-        }
-        frame.icon(Icon::Close, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 16.0, c.text2);
+        let lit = self.lit(Hit::No);
+        frame.scaled(r.x + r.w / 2.0, r.y + r.h / 2.0, self.lights.pressed(&Hit::No), |frame| {
+            if lit > 0.0 {
+                frame.fill_rounded(c.subtle.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
+            }
+            frame.icon(Icon::Close, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 16.0, c.text2);
+        });
         self.ring(frame, c, r, 6.0, Hit::No);
         self.drawn.push((r, Hit::No));
     }
@@ -370,8 +372,8 @@ impl Dialog {
             let thumb = (inside.1 * r.h / whole).max(24.0);
             let at = inside.0 + (inside.1 - thumb) * self.scroll / self.scroll_most;
             self.track = (inside.0, inside.1, thumb);
-            let wide = matches!(self.hovered(), Some(Hit::Thumb)) || self.held.is_some();
-            let across = if wide { 6.0 } else { 3.0 };
+            let wide = if self.held.is_some() { 1.0 } else { self.lit(Hit::Thumb) };
+            let across = 3.0 + 3.0 * wide;
             frame.fill_rounded(c.scroll, r.x + r.w - 5.0 - across, at, across, thumb, across / 2.0);
             self.drawn.push((Rect { x: r.x + r.w - 16.0, y: at, w: 16.0, h: thumb }, Hit::Thumb));
         } else {
@@ -486,19 +488,15 @@ impl Dialog {
     /// A button of an icon and words, plain, greyed and not to be pressed unless `enabled`.
     #[allow(clippy::too_many_arguments)]
     fn tool_while(&mut self, frame: &Frame, c: &Colours, r: Rect, icon: Icon, words: &str, hit: Hit, enabled: bool) {
-        let hover = enabled && self.hovered() == Some(hit);
-        let down = hover && self.pressed == Some(hit);
-        frame.fill_rounded(if hover { c.button_hover } else { c.button }, r.x, r.y, r.w, r.h, 6.0);
-        frame.stroke_rounded(Fill::Solid(c.button_stroke), r.x, r.y, r.w, r.h, 6.0, 1.0);
-        let (icon_ink, ink) = match (enabled, hover, down) {
-            (false, ..) => (c.text3, c.text3),
-            (true, true, true) => (c.accent_text, c.text2),
-            (true, true, false) => (c.accent_text, c.text),
-            (true, false, _) => (c.text2, c.text),
-        };
-        frame.icon(icon, Point { x: r.x + 20.0, y: r.y + r.h / 2.0 }, 16.0, icon_ink);
-        let (ascent, descent) = frame.gfx.baseline(BODY);
-        frame.text(words, BODY, ink, r.x + 34.0, r.y + (r.h - ascent - descent) / 2.0, r.w - 40.0, Align::Start);
+        let lit = if enabled { self.lit(hit) } else { 0.0 };
+        let (icon_ink, ink) = if enabled { (c.text2.mix(c.accent_text, lit), c.text) } else { (c.text3, c.text3) };
+        frame.scaled(r.x + r.w / 2.0, r.y + r.h / 2.0, self.lights.pressed(&hit), |frame| {
+            frame.fill_rounded(c.button.mix(c.button_hover, lit), r.x, r.y, r.w, r.h, 6.0);
+            frame.stroke_rounded(Fill::Solid(c.button_stroke), r.x, r.y, r.w, r.h, 6.0, 1.0);
+            frame.icon(icon, Point { x: r.x + 20.0, y: r.y + r.h / 2.0 }, 16.0, icon_ink);
+            let (ascent, descent) = frame.gfx.baseline(BODY);
+            frame.text(words, BODY, ink, r.x + 34.0, r.y + (r.h - ascent - descent) / 2.0, r.w - 40.0, Align::Start);
+        });
         self.ring(frame, c, r, 6.0, hit);
         if enabled {
             self.drawn.push((r, hit));
@@ -507,20 +505,21 @@ impl Dialog {
 
     /// The button that sends, in the accent with its icon (greyed while there is nothing to send, or it is being sent).
     fn send_button(&mut self, frame: &Frame, c: &Colours, r: Rect, words: &str, enabled: bool) {
-        let hover = enabled && self.hovered() == Some(Hit::Yes);
-        let down = hover && self.pressed == Some(Hit::Yes);
-        let ink = if enabled {
-            frame.fill_rounded(c.accent.alpha(if down { 0.8 } else if hover { 0.9 } else { 1.0 }), r.x, r.y, r.w, r.h, 6.0);
-            Color::hex(0xFFFFFF, 1.0)
-        } else {
-            frame.fill_rounded(c.subtle, r.x, r.y, r.w, r.h, 6.0);
-            c.text3
-        };
-        let wide = 16.0 + 8.0 + frame.gfx.measure(words, BODY).ceil();
-        let x = r.x + (r.w - wide) / 2.0;
-        frame.icon(Icon::Send, Point { x: x + 8.0, y: r.y + r.h / 2.0 }, 15.0, ink);
-        let (ascent, descent) = frame.gfx.baseline(BODY);
-        frame.text(words, BODY, ink, x + 24.0, r.y + (r.h - ascent - descent) / 2.0, wide - 23.0, Align::Start);
+        let lit = if enabled { self.lit(Hit::Yes) } else { 0.0 };
+        frame.scaled(r.x + r.w / 2.0, r.y + r.h / 2.0, self.lights.pressed(&Hit::Yes), |frame| {
+            let ink = if enabled {
+                frame.fill_rounded(c.accent.alpha(1.0 - 0.1 * lit), r.x, r.y, r.w, r.h, 6.0);
+                Color::hex(0xFFFFFF, 1.0)
+            } else {
+                frame.fill_rounded(c.subtle, r.x, r.y, r.w, r.h, 6.0);
+                c.text3
+            };
+            let wide = 16.0 + 8.0 + frame.gfx.measure(words, BODY).ceil();
+            let x = r.x + (r.w - wide) / 2.0;
+            frame.icon(Icon::Send, Point { x: x + 8.0, y: r.y + r.h / 2.0 }, 15.0, ink);
+            let (ascent, descent) = frame.gfx.baseline(BODY);
+            frame.text(words, BODY, ink, x + 24.0, r.y + (r.h - ascent - descent) / 2.0, wide - 23.0, Align::Start);
+        });
         self.ring(frame, c, r, 6.0, Hit::Yes);
         if enabled {
             self.drawn.push((r, Hit::Yes));

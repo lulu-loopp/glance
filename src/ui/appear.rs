@@ -3,8 +3,10 @@
 //! what it opened from and a little smaller (`FROM` as large), about the point of its edge nearest that (by the middle
 //! of what it opened from: else it grew from a corner, away from it), seen whole and in place within `IN`, all on the
 //! one curve, as a small thing comes on the screen (see `motion`). It goes back the same way from as far as it had come,
-//! in two thirds of the time (`OUT`), as a thing leaves. The sound's page beside (see `beside`), the list of the PCs
-//! opened from a name, and the card of what the pointer rests on (see `hover_card`).
+//! in two thirds of the time (`OUT`), as a thing leaves. With Windows' animation effects off, it fades in place over
+//! `motion::REDUCED` instead, and back out in two thirds of that (see `takes_in`). The sound's page beside (see
+//! `beside`), the lists and menus opened from a button or by a press (see `menu`), and the card of what the pointer
+//! rests on (see `hover_card`).
 
 use std::time::Duration;
 
@@ -17,14 +19,24 @@ pub const OUT: Duration = motion::leaving(IN);
 pub const NEAR: f32 = 8.0;
 pub const FROM: f32 = 0.985;
 
+/// How long a page takes to come in: `IN`, or with Windows' animation effects off, `motion::REDUCED` (a fade alone).
+pub fn takes_in() -> Duration {
+    if motion::reduced() { motion::REDUCED } else { IN }
+}
+
+/// How long a page takes to go: two thirds of `takes_in`.
+pub fn takes_out() -> Duration {
+    motion::leaving(takes_in())
+}
+
 /// How far in a page is (0 to 1), `came` after it was shown: from `from` (as far as it was, shown again as it went).
 pub fn coming(from: f32, came: Duration) -> f32 {
-    from + (1.0 - from) * motion::ENTER.at(came.as_secs_f32() / IN.as_secs_f32())
+    from + (1.0 - from) * motion::ENTER.at(came.as_secs_f32() / takes_in().as_secs_f32())
 }
 
 /// How far in a page is (0 to 1), `went` after it began to go from as far in as `had`.
 pub fn going(had: f32, went: Duration) -> f32 {
-    had * (1.0 - motion::LEAVE.at(went.as_secs_f32() / OUT.as_secs_f32()))
+    had * (1.0 - motion::LEAVE.at(went.as_secs_f32() / takes_out().as_secs_f32()))
 }
 
 /// Where what a page opened from is, from the page.
@@ -60,10 +72,11 @@ impl Appear {
         }
     }
 
-    /// `shown` of the way in (0 to 1: see `coming` and `going`), as `at` says of the rest.
+    /// `shown` of the way in (0 to 1: see `coming` and `going`), as `at` says of the rest. (With Windows' animation
+    /// effects off, faded alone, in place and as large as it is.)
     pub fn shown(shown: f32, toward: Toward, area: (f32, f32), along: f32) -> Appear {
         let opacity = shown.clamp(0.0, 1.0);
-        let left = 1.0 - opacity;
+        let left = if motion::reduced() { 0.0 } else { 1.0 - opacity };
         let (way, about) = match toward {
             Toward::Left => ((-1.0, 0.0), (0.0, along.clamp(0.0, area.1))),
             Toward::Right => ((1.0, 0.0), (area.0, along.clamp(0.0, area.1))),

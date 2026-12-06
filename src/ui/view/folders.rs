@@ -94,10 +94,10 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32,
     }
     for row in rows {
         let hit = Hit::Folder(row.number);
-        let lit = scene.hover == Some(hit);
+        let lit = scene.lit(hit);
         frame.key(&format!("storage.folder.{}", row.number));
-        if lit {
-            frame.fill_rounded(theme.hover, left - REACH, y, width + 2.0 * REACH, ROW, plate_round(theme, GLASS_ROW_ROUND, 0.0));
+        if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), left - REACH, y, width + 2.0 * REACH, ROW, plate_round(theme, GLASS_ROW_ROUND, 0.0));
         }
         let middle = y + ROW / 2.0;
         frame.icon(Icon::Folder, Point { x: left + PICTURE / 2.0, y: middle }, PICTURE, picture_ink(theme));
@@ -112,7 +112,7 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32,
         let within = row.within.as_deref().map(|within| (within, frame.measure(within, theme.small)));
         let name_room = within.map_or(room, |(_, wide)| (room - 6.0 - wide.min(room * 0.4)).max(0.0));
         let name = fitted(frame, &row.name, theme.small, name_room);
-        frame.text(&name, theme.small, if lit { theme.text } else { theme.text2 }, name_left, line, name_room, Align::Start);
+        frame.text(&name, theme.small, theme.text2.mix(theme.text, lit), name_left, line, name_room, Align::Start);
         if let Some((within, _)) = within {
             let from = frame.measure(&name, theme.small) + 6.0;
             let shown = fitted(frame, within, theme.small, room - from);

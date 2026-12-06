@@ -1649,6 +1649,13 @@ impl Canvas for Frame<'_> {
         unsafe { self.dc.PopLayer() };
     }
 
+    fn zoomed(&self, x: f32, y: f32, scale: f32, paint: &mut dyn FnMut()) {
+        if scale == 1.0 {
+            return paint();
+        }
+        self.scaled(x, y, scale, |_| paint());
+    }
+
     fn ring(&self, halo: Color) {
         let begun = unsafe {
             (|| -> Result<Ring> {
