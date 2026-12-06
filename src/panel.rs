@@ -895,8 +895,6 @@ impl Controller {
                     continue;
                 }
                 frame_at = None;
-                // (Its drawing ahead of other programs' on the card while a panel is open alone: see `gfx::ahead`.)
-                crate::ui::gfx::ahead(panels.iter().any(Panel::is_shown));
                 // A menu left for another window come to the front, or for the panel come since it opened (by its
                 // shortcut, an edge).
                 if menu.as_ref().is_some_and(|(open, _)| open.left() || (panels.iter().any(Panel::is_shown) && !open.over_the_panel())) {
