@@ -6016,6 +6016,7 @@ impl<'a> Panel<'a> {
             }
             Some(Hit::PcRetry) => self.retry_pc(),
             Some(Hit::PcHome) => self.turn_to(None, false),
+            Some(Hit::Weather) => crate::show_workbench_settings(self.on_screen(Hit::Weather)),
             Some(Hit::Settings) => {
                 self.settings_from = self.on_screen(Hit::Settings);
                 crate::show_settings(self.settings_from);

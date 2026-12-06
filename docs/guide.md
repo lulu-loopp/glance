@@ -41,7 +41,7 @@ blocks out for the room.
 - **Quick launch**: programs, files, folders and web links side by side, a
   click away, picked from every program in the Start menu, from what you used
   lately, or dragged in.
-- **Time and media**: the time and the date, and what is playing.
+- **Weather**: laid out as iPhone's Weather: the place, the temperature now, today's high and low, then the next hours (sunrise and sunset among them) and the next 7 days, each a bar from its low to its high coloured by how warm. Small, it shows today alone. Read from Open-Meteo every 30 minutes. The place is Windows' location service's (allow desktop apps to use your location in Windows Settings > Privacy & security > Location), or a city written in the module's card in the settings and Enter pressed ("City, country or region" tells cities of one name apart). The card also switches to °F. Offline, the last weather read shows with when it was read.
 
 - **Search**: a box that opens search where it is pressed (see [Search and quick look](#search-and-quick-look)).
 

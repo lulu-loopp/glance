@@ -1038,6 +1038,10 @@ pub struct Settings {
     /// `calendar::account`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calendar_accounts: Vec<CalendarAccount>,
+    /// The city the weather is shown for, where the user chose one (none: where Windows' location service says this PC
+    /// is, see `weather`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_place: Option<WeatherPlace>,
     /// Whether what a device nearby sends is told at the screen's edge while the panel is put away (see `ui::peek`): a
     /// device asking to send is asked about there either way.
     pub nearby_notice: bool,
@@ -1276,6 +1280,7 @@ impl Default for Settings {
             calendar_home: None,
             calendar_subscriptions: Vec::new(),
             calendar_accounts: Vec::new(),
+            weather_place: None,
             nearby_notice: true,
             nearby_folder: None,
             agent_interface: false,
@@ -1348,6 +1353,14 @@ pub struct CalendarSubscription {
     pub name: String,
     pub colour: u32,
     pub site: String,
+}
+
+/// A city the weather is shown for (see `weather::search`): its name as shown, and where it is.
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+pub struct WeatherPlace {
+    pub name: String,
+    pub latitude: f64,
+    pub longitude: f64,
 }
 
 /// A Google or Outlook account connected for its calendars (see `calendar::account`): what it is known by, whose it is

@@ -5036,6 +5036,7 @@ impl Widget {
                                         crate::ui::naming::press(&self.window, &self.gfx, into);
                                     }
                                 }
+                                Some(view::Hit::Weather) => crate::show_workbench_settings(self.box_on_screen(view::Hit::Weather)),
                                 Some(view::Hit::Calendar(hit)) => match crate::ui::calendar::pressed(hit) {
                                     crate::ui::calendar::Act::Nothing => {}
                                     // (Its card held: in front, where it is changed.)
