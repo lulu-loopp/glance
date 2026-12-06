@@ -50,6 +50,8 @@ const FADE: Duration = crate::ui::motion::LARGE;
 /// How long things take, in seconds (see `motion`): a hover's or a colour's change; a small thing coming or moving; a
 /// layout changing.
 const QUICK: f32 = crate::ui::motion::QUICK.as_secs_f32();
+/// How long a hover's ground takes to come up (see `motion::HOVER_IN`).
+const HOVER: f32 = crate::ui::motion::HOVER_IN.0.as_secs_f32();
 const STANDARD: f32 = crate::ui::motion::STANDARD.as_secs_f32();
 const LARGE: f32 = crate::ui::motion::LARGE.as_secs_f32();
 

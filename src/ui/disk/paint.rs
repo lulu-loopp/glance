@@ -412,7 +412,7 @@ impl Organizer {
             let name_w = frame.measure(&name, font).min(180.0);
             let r = Rect { x: PAGE_X + frame.measure(title, title_font) + 16.0, y: TITLE_Y + 6.0, w: 12.0 + 16.0 + 8.0 + name_w + 8.0 + 12.0 + 10.0, h: BUTTON_H };
             let target = Target::Pcs;
-            let lit = self.fade(&target, Look::Hot, hot == Some(target.clone()), QUICK);
+            let lit = self.fade(&target, Look::Hot, hot == Some(target.clone()), HOVER);
             button(frame, p, r, 6.0, 0.0, 1.08, lit);
             frame.icon(Icon::Monitor, Point { x: r.x + 12.0 + 8.0, y: r.y + r.h / 2.0 }, 16.0, p.text2);
             frame.text(&name, font, p.text, r.x + 12.0 + 16.0 + 8.0, frame.line_in(font, r.y, r.h), name_w + 2.0, Align::Start);
@@ -518,7 +518,7 @@ impl Organizer {
             let is_shown = Some(at) == chosen;
             let target = Target::Drive(at);
             let r = Rect { x: x - 12.0, y: TABS_Y, w: widths[at] + 24.0, h };
-            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()) && !is_shown, QUICK);
+            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()) && !is_shown, HOVER);
             if lit > 0.0 {
                 fill(frame, p.hover.alpha(lit), r.x, r.y + 4.0, r.w, r.h - 8.0, 6.0);
             }
@@ -537,7 +537,7 @@ impl Organizer {
         if !hidden.is_empty() {
             let r = Rect { x: x - 12.0, y: TABS_Y + 4.0, w: MORE, h: h - 8.0 };
             let target = Target::DriveMore(hidden.clone());
-            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), QUICK);
+            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
             if lit > 0.0 {
                 fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
             }
@@ -587,7 +587,7 @@ impl Organizer {
         let tools_left = x;
         for (r, target, icon, label, on, menu) in placed.into_iter().rev() {
             let usable = !(not_read && matches!(target, Target::FilterOld | Target::FilterSize | Target::FilterPreset));
-            let lit = self.fade(&target, Look::Hot, usable && *hot == Some(target.clone()), QUICK);
+            let lit = self.fade(&target, Look::Hot, usable && *hot == Some(target.clone()), HOVER);
             let pressed = self.fade(&target, Look::On, on, QUICK);
             let _faint = if usable { None } else { faint(frame, 0.4) };
             button(frame, p, r, 6.0, pressed, 1.06, lit);
@@ -605,7 +605,7 @@ impl Organizer {
         let back = Rect { x: PAGE_X, y: top, w: 32.0, h: 32.0 };
         let can_go_up = !self.at_root();
         let usable = self.fade(&Target::Back, Look::On, can_go_up, STANDARD);
-        let lit = self.fade(&Target::Back, Look::Hot, can_go_up && *hot == Some(Target::Back), QUICK);
+        let lit = self.fade(&Target::Back, Look::Hot, can_go_up && *hot == Some(Target::Back), HOVER);
         if lit > 0.0 {
             fill(frame, p.hover.alpha(lit), back.x, back.y, back.w, back.h, 6.0);
         }
@@ -651,7 +651,7 @@ impl Organizer {
             let w = width_shown(at);
             let r = Rect { x, y: top, w, h: 32.0 };
             let target = Target::Crumb(crumbs[at].1.clone());
-            let lit = self.fade(&target, Look::Hot, !last && *hot == Some(target.clone()), QUICK);
+            let lit = self.fade(&target, Look::Hot, !last && *hot == Some(target.clone()), HOVER);
             if lit > 0.0 {
                 fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
             }
@@ -670,7 +670,7 @@ impl Organizer {
                 let between: Vec<(String, Step)> = crumbs[1..1 + hidden].iter().rev().cloned().collect();
                 let r = Rect { x, y: top, w: MORE, h: 32.0 };
                 let target = Target::CrumbMore(between);
-                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), QUICK);
+                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
                 if lit > 0.0 {
                     fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
                 }
@@ -783,7 +783,7 @@ impl Organizer {
         let mut x = middle - (widths.iter().sum::<f32>() + 8.0) / 2.0;
         for ((label, target, primary), w) in buttons.into_iter().zip(widths) {
             let r = Rect { x, y, w, h: BUTTON_H };
-            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), QUICK);
+            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
             button(frame, p, r, 6.0, if primary { 1.0 } else { 0.0 }, 1.08, lit);
             centred(frame, label, font, if primary { p.on_accent } else { p.text }, r.x, frame.line_in(font, r.y, r.h), r.w);
             self.spot(r, target);
@@ -850,7 +850,7 @@ impl Organizer {
         }
         y += 16.0;
         let r = Rect { x: middle - button_w / 2.0, y, w: button_w, h: BUTTON_H };
-        let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), QUICK);
+        let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
         button(frame, p, r, 6.0, 1.0, 1.08, lit);
         centred(frame, label, words_font, p.on_accent, r.x, frame.line_in(words_font, r.y, r.h), r.w);
         self.spot(r, target);
@@ -889,7 +889,7 @@ impl Organizer {
             for (kind, name, value, w) in line {
                 let r = Rect { x, y, w, h: CHIP_H };
                 let target = Target::Legend(kind);
-                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), QUICK);
+                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
                 let pressed = self.fade(&target, Look::On, self.light == Some(Light::Kind(kind)), QUICK);
                 button(frame, p, r, 4.0, pressed, 1.0, lit);
                 let swatch = Rect { x: r.x + 8.0, y: r.y + 7.0, w: 10.0, h: 10.0 };
@@ -945,9 +945,9 @@ impl Organizer {
         }
         let radius = crate::disk::map::RADIUS;
         let lights = self.filter.on() || lighting.is_some();
-        // (Dimmed and lit as colours change: nineteen parts in twenty of the way in `motion::QUICK`; with motion reduced,
+        // (Dimmed and lit as colours change: nineteen parts in twenty of the way in a hover's time; with motion reduced,
         // at once.)
-        let k = if crate::ui::motion::reduced() { 1.0 } else { 1.0 - (-dt * 3.0 / QUICK).exp() };
+        let k = if crate::ui::motion::reduced() { 1.0 } else { 1.0 - (-dt * 3.0 / HOVER).exp() };
         let mut dims_moving = false;
         frame.clip(map.x - 2.0, map.y - 2.0, map.w + 4.0, map.h + 4.0);
         let hover_key = self.hover.and_then(|at| self.laid.get(at)).map(|placed| placed.key).filter(|_| !animating);
@@ -1287,7 +1287,7 @@ impl Organizer {
             let r = Rect { x, y: side.y + 6.0, w, h: TABS_H - 12.0 };
             let target = Target::Tab(tab);
             let on = self.tab == tab;
-            let lit = self.fade(&target, Look::Hot, !on && *hot == Some(target.clone()), QUICK);
+            let lit = self.fade(&target, Look::Hot, !on && *hot == Some(target.clone()), HOVER);
             if lit > 0.0 {
                 fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
             }
@@ -1353,7 +1353,7 @@ impl Organizer {
             let link_font = body(13.0, 400.0);
             let content = 12.0 + 4.0 + frame.measure(label, link_font);
             let r = Rect { x: side.x + side.w - 16.0 - content - 4.0, y: side.y + TABS_H + 3.0, w: content + 8.0, h: SUM_H - 6.0 };
-            let lit = self.fade(&Target::AddAll, Look::Hot, *hot == Some(Target::AddAll), QUICK);
+            let lit = self.fade(&Target::AddAll, Look::Hot, *hot == Some(Target::AddAll), HOVER);
             if lit > 0.0 {
                 fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 4.0);
             }
@@ -1424,9 +1424,9 @@ impl Organizer {
                 }
             };
             let row_hot = *hot == Some(target.clone()) || matches!(hot, Some(Target::RowAdd(n) | Target::RowRelease(n)) if *n == at && self.tab == Tab::Largest);
-            let lit = self.fade(&target, Look::Hot, row_hot || from_map == Some(at), QUICK);
+            let lit = self.fade(&target, Look::Hot, row_hot || from_map == Some(at), HOVER);
             let has_tools = add || release;
-            let tools = if has_tools { self.fade(&target, Look::Tools, row_hot, QUICK) } else { 0.0 };
+            let tools = if has_tools { self.fade(&target, Look::Tools, row_hot, HOVER) } else { 0.0 };
             let add_r = Rect { x: r.x + r.w - 8.0 - 24.0, y: r.y + 10.0, w: 24.0, h: 24.0 };
             let release_r = Rect { x: if add { r.x + r.w - 36.0 - 24.0 } else { add_r.x }, ..add_r };
             {
@@ -1482,7 +1482,7 @@ impl Organizer {
         // A thin scroll thumb, as the mockup's list has (held and dragged to scroll).
         if let Some((thumb, _)) = self.thumb(area, count) {
             let held = matches!(self.press, Some(Press { on: Pressed::Thumb(_), .. }));
-            let lit = self.fade(&Target::Thumb, Look::Hot, held || *hot == Some(Target::Thumb), QUICK);
+            let lit = self.fade(&Target::Thumb, Look::Hot, held || *hot == Some(Target::Thumb), HOVER);
             fill(frame, p.rule.mix(p.text3, lit), thumb.x, thumb.y, thumb.w, thumb.h, 2.0);
             self.spot(Rect { x: thumb.x - 2.0, w: thumb.w + 4.0, ..thumb }, Target::Thumb);
         }
@@ -1534,7 +1534,7 @@ impl Organizer {
         let flash = if crate::ui::motion::reduced() { 1.0 } else { 0.3 + 0.7 * MOVE.at(since / STANDARD) };
         let moving = flash < 1.0;
         let ready_now = self.drag.as_ref().is_some_and(|drag| drag.why_not.is_none() && self.pending.is_none() && self.over_foot(drag.at.0, drag.at.1));
-        let ready = self.fade(&Target::Foot, Look::Hot, ready_now, QUICK);
+        let ready = self.fade(&Target::Foot, Look::Hot, ready_now, HOVER);
         let _faint = faint(frame, flash);
         let title_font = body(13.0, 400.0);
         let sub_font = body(12.0, 400.0);
@@ -1682,7 +1682,7 @@ impl Organizer {
         let content = icon.map_or(0.0, |_| 14.0 + 8.0) + frame.measure(label, font);
         let w = (content + 24.0).max(96.0);
         let r = Rect { x: right - w, y, w, h: BUTTON_H };
-        let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), QUICK);
+        let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
         button(frame, p, r, 6.0, if primary { 1.0 } else { 0.0 }, 1.08, lit);
         let ink = if primary { p.on_accent } else { p.text };
         let mut x = r.x + (w - content) / 2.0;
@@ -1739,7 +1739,7 @@ impl Organizer {
             if live {
                 let close = Rect { x: r.x + r.w - 4.0 - 24.0, y: r.y + 4.0, w: 24.0, h: 24.0 };
                 let target = Target::Ungather(at);
-                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), QUICK);
+                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
                 if lit > 0.0 {
                     fill(frame, p.hover.alpha(lit), close.x, close.y, close.w, close.h, 4.0);
                 }
@@ -1755,7 +1755,7 @@ impl Organizer {
             let label = more_label(hidden.len());
             if live {
                 let target = Target::GatheredMore(hidden.clone());
-                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), QUICK);
+                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
                 fill(frame, p.control.mix(p.rule, lit), r.x, r.y, r.w, r.h, 6.0);
                 frame.text(&label, name_font, p.text, r.x + 12.0, frame.line_in(name_font, r.y, r.h), r.w, Align::Start);
                 self.spot(r, target);
@@ -2109,7 +2109,7 @@ impl Organizer {
                 x -= w;
                 let br = Rect { x, y, w, h: BUTTON_H };
                 let target = Target::PlateAct(act);
-                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), QUICK);
+                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
                 button(frame, p, br, 6.0, if primary { 1.0 } else { 0.0 }, 1.08, lit);
                 centred(frame, &label, body_font, if primary { p.on_accent } else { p.text }, br.x, frame.line_in(body_font, br.y, br.h), br.w);
                 if live {

@@ -16,8 +16,8 @@ const DOT: f32 = 4.5 / FACE;
 pub const OVER: f32 = 1.4;
 pub const HELD: f32 = 0.85;
 /// How quickly the dot goes toward its size: each moment, this much of the way left a second, as an exponent (fast
-/// at first, slowing as it comes; nineteen parts in twenty of the way in `motion::QUICK`, as hover changes).
-const EASE: f32 = 25.0;
+/// at first, slowing as it comes; nineteen parts in twenty of the way in a hover's time: see `motion::HOVER_IN`).
+const EASE: f32 = 3.0 / motion::HOVER_IN.0.as_secs_f32();
 /// Close enough to its size to be there.
 const THERE: f32 = 0.004;
 
