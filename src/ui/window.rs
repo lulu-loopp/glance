@@ -162,6 +162,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             super::menu::going_on();
             LRESULT(0)
         }
+        // A frame of the tip coming in.
+        WM_TIMER if wparam.0 == super::tip::FRAME => {
+            super::motion::frames::took(hwnd);
+            super::tip::coming_on();
+            LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }

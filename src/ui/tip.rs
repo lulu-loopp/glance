@@ -24,6 +24,89 @@ struct Tip {
     showing: Option<Showing>,
     /// What it says where (empty: away), not drawn again for the same.
     said: (String, RECT),
+    /// How it is drawn (see `Drawing`), and since when it has been coming in (none: in), shown where it was not.
+    drawing: Option<Drawing>,
+    came: Option<std::time::Instant>,
+}
+
+/// How a tip is drawn: its words (on one line or wrapped), its plate's size (DIPs), its size in pixels and how many
+/// a DIP is, light or dark.
+#[derive(Clone)]
+struct Drawing {
+    said: String,
+    one_line: bool,
+    plate: (f32, f32),
+    pixels: (u32, u32),
+    scale: f32,
+    dark: bool,
+}
+
+/// The timer a tip's window is sent each frame of the screen while it comes in (see `motion::frames`): handled by
+/// the window's own procedure (see `window`).
+pub const FRAME: usize = 0x5449;
+
+/// The tip of this thread a frame on as it comes in: drawn as clear as it is now, its frames ended once it is in.
+pub fn coming_on() {
+    TIP.with(|kept| {
+        if let Some(tip) = kept.borrow_mut().as_mut() {
+            tip.draw();
+        }
+    });
+}
+
+impl Tip {
+    /// Drawn as `drawing` says, as clear as it is coming in (as a small thing comes: faded in over `motion::QUICK`).
+    /// Whether it could be.
+    fn draw(&mut self) -> bool {
+        let Some(drawing) = self.drawing.clone() else { return false };
+        let reduced = super::motion::reduced();
+        let long = if reduced { super::motion::REDUCED } else { super::motion::QUICK };
+        let seen = self.came.map_or(1.0, |came| {
+            let t = came.elapsed().as_secs_f32() / long.as_secs_f32();
+            if reduced { super::motion::LINEAR.at(t) } else { super::motion::ENTER.at(t) }
+        });
+        if seen >= 1.0 {
+            self.came = None;
+            super::motion::frames::none(self.window.hwnd, FRAME);
+        } else {
+            super::motion::frames::every(self.window.hwnd, FRAME);
+        }
+        let surface = match self.surface.take() {
+            Some(surface) => Ok(surface),
+            None => Surface::new(&self.gfx, self.window.hwnd),
+        };
+        let Ok(mut surface) = surface else { return false };
+        self.shown();
+        let (plate, rim, ink) = colours(drawing.dark);
+        let font = Font::new(Family::Segoe, 12.0, 400.0);
+        let (wide, tall) = drawing.plate;
+        let said = &drawing.said;
+        let drawn = surface.draw(&self.gfx, drawing.pixels, drawing.scale, |frame| {
+            if seen < 1.0 {
+                frame.fade(seen);
+            }
+            frame.fill_rounded(plate, 0.0, 0.0, wide, tall, 6.0);
+            frame.stroke_rounded(Fill::Solid(rim), 0.0, 0.0, wide, tall, 6.0, 1.0);
+            if drawing.one_line {
+                let (ink_top, ink_bottom) = frame.ink(said, font);
+                frame.text(said, font, ink, PAD, tall / 2.0 - (ink_top + ink_bottom) / 2.0, wide - 2.0 * PAD + 2.0, Align::Start);
+            } else {
+                frame.text_wrapped(said, font, ink, PAD, (TALL - font.size * 1.3) / 2.0, wide - 2.0 * PAD);
+            }
+            if seen < 1.0 {
+                frame.unfade();
+            }
+        });
+        // (The device gone, its surface is made anew on the next.)
+        if let Err(error) = &drawn {
+            if !gfx::failed("tip", &self.gfx, Some(error)) {
+                self.surface = Some(surface);
+            }
+            return false;
+        }
+        self.surface = Some(surface);
+        true
+    }
 }
 
 impl Lives for Tip {
@@ -127,7 +210,7 @@ pub fn show_clear(owner: HWND, text: &str, about: RECT, clear: Option<RECT>, dar
         let mut kept = kept.borrow_mut();
         if kept.is_none() {
             let Ok(window) = made() else { return };
-            *kept = Some(Tip { window, gfx: gfx.clone(), surface: None, showing: None, said: (String::new(), RECT::default()) });
+            *kept = Some(Tip { window, gfx: gfx.clone(), surface: None, showing: None, said: (String::new(), RECT::default()), drawing: None, came: None });
         }
         let tip = kept.as_mut().unwrap();
         OWNER.set(owner);
@@ -163,31 +246,14 @@ pub fn show_clear(owner: HWND, text: &str, about: RECT, clear: Option<RECT>, dar
         if tip.said.0 == said && tip.said.1 == rect {
             return;
         }
-        let surface = match tip.surface.take() {
-            Some(surface) => Ok(surface),
-            None => Surface::new(&gfx, tip.window.hwnd),
-        };
-        let Ok(mut surface) = surface else { return };
-        tip.shown();
-        let (plate, rim, ink) = colours(dark);
-        let drawn = surface.draw(&gfx, (width as u32, height as u32), scale, |frame| {
-            frame.fill_rounded(plate, 0.0, 0.0, wide, tall, 6.0);
-            frame.stroke_rounded(Fill::Solid(rim), 0.0, 0.0, wide, tall, 6.0, 1.0);
-            if one_line {
-                let (ink_top, ink_bottom) = frame.ink(&said, font);
-                frame.text(&said, font, ink, PAD, tall / 2.0 - (ink_top + ink_bottom) / 2.0, wide - 2.0 * PAD + 2.0, Align::Start);
-            } else {
-                frame.text_wrapped(&said, font, ink, PAD, (TALL - font.size * 1.3) / 2.0, wide - 2.0 * PAD);
-            }
-        });
-        // (The device gone, its surface is made anew on the next.)
-        if let Err(error) = &drawn {
-            if !gfx::failed("tip", &tip.gfx, Some(error)) {
-                tip.surface = Some(surface);
-            }
+        // (Coming in where it was away; one saying something else in its place, at once.)
+        if tip.said.0.is_empty() {
+            tip.came = Some(std::time::Instant::now());
+        }
+        tip.drawing = Some(Drawing { said: said.clone(), one_line, plate: (wide, tall), pixels: (width as u32, height as u32), scale, dark });
+        if !tip.draw() {
             return;
         }
-        tip.surface = Some(surface);
         tip.window.place(rect);
         tip.window.show();
         tip.said = (said, rect);
@@ -221,6 +287,8 @@ pub fn hide() {
             if let Some(surface) = &mut tip.surface {
                 surface.release(&tip.gfx);
             }
+            tip.came = None;
+            super::motion::frames::none(tip.window.hwnd, FRAME);
             tip.window.hide();
             tip.said.0.clear();
             tip.hidden();
@@ -249,7 +317,7 @@ mod tests {
         let _left = Left;
         let kept = |gfx: std::rc::Rc<crate::ui::gfx::Gfx>| {
             let window = crate::ui::window::Window::new().expect("a window");
-            let tip = super::Tip { window, gfx, surface: None, showing: None, said: (String::new(), windows::Win32::Foundation::RECT::default()) };
+            let tip = super::Tip { window, gfx, surface: None, showing: None, said: (String::new(), windows::Win32::Foundation::RECT::default()), drawing: None, came: None };
             super::TIP.with(|kept| *kept.borrow_mut() = Some(tip));
         };
         kept(crate::ui::gfx::for_main_screen().expect("graphics"));

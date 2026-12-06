@@ -97,6 +97,8 @@ pub struct FullMusic {
     /// last turned by the wheel or a key (the bar then open a moment, saying how loud).
     volume_open: bool,
     volume_turned: Option<Instant>,
+    /// How much of the volume's bar shows (0 to 1: coming in as it opens, going as it closes, as a small thing does).
+    volume_seen: crate::ui::motion::Transition,
     /// The wheel's turns not yet a step of the sound (a touchpad turns it by parts of a notch), toward the next (in
     /// steps of a hundred and twentieth).
     wheeled: i32,
@@ -141,6 +143,7 @@ impl FullMusic {
             pointer_hidden: None,
             volume_open: false,
             volume_turned: None,
+            volume_seen: crate::ui::motion::Transition::settled(0.0),
             wheeled: 0,
             hits: Vec::new(),
             pressed: None,
@@ -267,6 +270,7 @@ impl FullMusic {
         let (pointer, controls, dragging, seen) = (self.pointer, self.controls.value(now), self.dragging, self.seen.value(now));
         let rise = if crate::ui::motion::reduced() { 0.0 } else { (1.0 - controls) * CONTROLS_RISE };
         let mut volume_open = self.volume_open;
+        let volume_seen = self.volume_seen.value(now);
         let flash = self.volume_turned.is_some_and(|turned| now.duration_since(turned) < AWAKE);
         let mut hits = Vec::new();
         let gfx = self.gfx.clone();
@@ -283,7 +287,7 @@ impl FullMusic {
             if controls > 0.0 {
                 // (Coming up a little as they come in.)
                 frame.origin(0.0, rise);
-                draw_controls(frame, (w, h), controls, pointer, dragging, &mut volume_open, flash, playing, position, length, &mut hits);
+                draw_controls(frame, (w, h), controls, pointer, dragging, (&mut volume_open, volume_seen), flash, playing, position, length, &mut hits);
                 frame.origin(0.0, 0.0);
             }
             if seen < 1.0 {
@@ -298,6 +302,9 @@ impl FullMusic {
         }
         self.hits = hits;
         self.volume_open = volume_open;
+        let reduced = crate::ui::motion::reduced();
+        let (coming, going) = if reduced { ((crate::ui::motion::REDUCED, crate::ui::motion::LINEAR), (crate::ui::motion::leaving(crate::ui::motion::REDUCED), crate::ui::motion::LINEAR)) } else { ((crate::ui::motion::QUICK, crate::ui::motion::ENTER), (crate::ui::motion::leaving(crate::ui::motion::QUICK), crate::ui::motion::LEAVE)) };
+        self.volume_seen.toward(if volume_open { 1.0 } else { 0.0 }, now, coming, going);
         // What was laid out for lines no longer drawn, let go (with no widget or panel drawing meanwhile, it was kept
         // for the whole of a playlist).
         self.gfx.sweep();
@@ -772,7 +779,7 @@ fn draw_said(frame: &Frame, (w, h): (f32, f32), title: &str, artist: &str, why: 
 /// ends, the keys under it, the volume and the way out at the right; each lit under the pointer. What they are is
 /// put in `hits`.
 #[allow(clippy::too_many_arguments)]
-fn draw_controls(frame: &Frame, (w, h): (f32, f32), shown: f32, pointer: Option<(f32, f32)>, dragging: Option<Hit>, volume_open: &mut bool, flash: bool, playing: bool, position: f64, length: Option<(f64, bool)>, hits: &mut Vec<((f32, f32, f32, f32), Hit)>) {
+fn draw_controls(frame: &Frame, (w, h): (f32, f32), shown: f32, pointer: Option<(f32, f32)>, dragging: Option<Hit>, (volume_open, volume_seen): (&mut bool, f32), flash: bool, playing: bool, position: f64, length: Option<(f64, bool)>, hits: &mut Vec<((f32, f32, f32, f32), Hit)>) {
     let under = |x: f32, y: f32, wide: f32, tall: f32| pointer.is_some_and(|(px, py)| px >= x && px < x + wide && py >= y && py < y + tall);
     // A darkening along the bottom for them to be read on.
     frame.fill_shape(
@@ -833,7 +840,10 @@ fn draw_controls(frame: &Frame, (w, h): (f32, f32), shown: f32, pointer: Option<
     *volume_open = on_icon || flash || dragging == Some(Hit::Volume) || (*volume_open && under(pop_x - 6.0, pop_y - 6.0, pop_w + 12.0, row + cell - pop_y + 6.0));
     frame.icon(if muted || level == 0 { Icon::Muted } else { Icon::Volume }, Point { x: mute_x + cell / 2.0, y: middle }, 20.0, ink(on_icon));
     hits.push(((mute_x, row, cell, cell), Hit::Mute));
-    if *volume_open {
+    // (Coming in as it opens, going as it closes: see `volume_seen`.)
+    if *volume_open || volume_seen > 0.0 {
+        let open = *volume_open;
+        let shown = shown * volume_seen;
         // On nothing but the picture, as the track is: the line alone, and, the pointer over it, beside the pointer
         // how loud that place along it is.
         let fraction = if muted { 0.0 } else { level as f32 / 100.0 };
@@ -857,7 +867,9 @@ fn draw_controls(frame: &Frame, (w, h): (f32, f32), shown: f32, pointer: Option<
             let wide = frame.measure(&said, small);
             said_bare(frame, &said, small, pop_x + pop_w / 2.0 - 12.0 - wide, py.clamp(top, bottom) - 8.0, shown);
         }
-        hits.push(((pop_x, pop_y, pop_w, pop_h), Hit::Volume));
+        if open {
+            hits.push(((pop_x, pop_y, pop_w, pop_h), Hit::Volume));
+        }
     }
 }
 
@@ -913,7 +925,7 @@ mod pictures {
                 smoke.paint(frame, rect(0.0, 0.0, w, h));
                 draw_lines(frame, (w, h), &lines, Some(0), None, 12.6, 3.0, &music);
                 let mut hits = Vec::new();
-                draw_controls(frame, (w, h), 1.0, Some((w / 2.0, h - 88.0)), None, &mut true, true, true, 80.0, Some((226.0, true)), &mut hits);
+                draw_controls(frame, (w, h), 1.0, Some((w / 2.0, h - 88.0)), None, (&mut true, 1.0), true, true, 80.0, Some((226.0, true)), &mut hits);
             })
             .unwrap();
         let out = format!("{}/target/music", env!("CARGO_MANIFEST_DIR"));

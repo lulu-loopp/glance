@@ -56,11 +56,14 @@ pub struct Appear {
     pub by: (f32, f32),
     pub size: f32,
     pub about: (f32, f32),
+    /// How clear what is on its page is, its page aside (0 to 1): what it shows of something else coming in over the
+    /// page, which stays (a card gliding from one thing's place to another's).
+    pub content: f32,
 }
 
 impl Appear {
     /// In place, seen whole.
-    pub const IN: Appear = Appear { opacity: 1.0, by: (0.0, 0.0), size: 1.0, about: (0.0, 0.0) };
+    pub const IN: Appear = Appear { opacity: 1.0, by: (0.0, 0.0), size: 1.0, about: (0.0, 0.0), content: 1.0 };
 
     /// `since` it was shown (none: shown in place at once), what it opened from `toward`, its page `area` large (DIPs),
     /// `along` its edge facing that how far the middle of what it opened from is (DIPs from that edge's start: its top,
@@ -83,12 +86,12 @@ impl Appear {
             Toward::Up => ((0.0, -1.0), (along.clamp(0.0, area.0), 0.0)),
             Toward::Down => ((0.0, 1.0), (along.clamp(0.0, area.0), area.1)),
         };
-        Appear { opacity, by: (way.0 * NEAR * left, way.1 * NEAR * left), size: 1.0 - (1.0 - FROM) * left, about }
+        Appear { opacity, by: (way.0 * NEAR * left, way.1 * NEAR * left), size: 1.0 - (1.0 - FROM) * left, about, content: 1.0 }
     }
 
     /// Whether it is in place, seen whole.
     pub fn done(&self) -> bool {
-        self.opacity >= 1.0 && self.by == (0.0, 0.0) && self.size >= 1.0
+        self.opacity >= 1.0 && self.by == (0.0, 0.0) && self.size >= 1.0 && self.content >= 1.0
     }
 
     /// How its page is placed (DIPs, from the page's corner): made as large as it is about its point, then moved.

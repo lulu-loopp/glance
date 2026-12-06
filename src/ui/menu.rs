@@ -123,8 +123,10 @@ impl Drawn {
                 let _placed = frame.moved(Matrix3x2::translation(-room, -room) * appear.matrix() * Matrix3x2::translation(room, room));
                 frame.faded(appear.opacity, || {
                     plain(frame, look, room, (width, height), radius, |frame| {
-                        on(frame, false);
-                        words(frame, false);
+                        frame.faded(appear.content, || {
+                            on(frame, false);
+                            words(frame, false);
+                        })
                     })
                 })
             }),
@@ -135,14 +137,16 @@ impl Drawn {
                     if let Err(error) = rounded_sheet(frame, look, (0.0, 0.0, width, height), true, radius) {
                         gfx::failed("menu", gfx, Some(&error));
                     }
-                    on(frame, true);
-                    let laid = layer.draw(frame, key, windows_numerics::Matrix3x2::identity(), (0.0, 0.0, width, height), px, halo, |frame| {
-                        words(frame, true);
-                        Ok(())
-                    });
-                    if let Err(error) = laid {
-                        gfx::failed("menu", gfx, Some(&error));
-                    }
+                    frame.faded(appear.content, || {
+                        on(frame, true);
+                        let laid = layer.draw(frame, key, windows_numerics::Matrix3x2::identity(), (0.0, 0.0, width, height), px, halo, |frame| {
+                            words(frame, true);
+                            Ok(())
+                        });
+                        if let Err(error) = laid {
+                            gfx::failed("menu", gfx, Some(&error));
+                        }
+                    })
                 })))
             }
         }

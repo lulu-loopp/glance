@@ -131,8 +131,8 @@ thread_local! {
     static SCROLLED: Cell<(Option<Hit>, f32, f32)> = const { Cell::new((None, 0.0, 0.0)) };
     /// Where its sheet's top was last put on the screen (px), while it shows; and, moving to another spot's, since when
     /// it glides from where it was to where that one's is (see `GLIDE`).
-    static PLACED: Cell<Option<i32>> = const { Cell::new(None) };
-    static GLIDING: Cell<Option<(Instant, i32, i32)>> = const { Cell::new(None) };
+    static PLACED: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    static GLIDING: Cell<Option<(Instant, (i32, i32), (i32, i32))>> = const { Cell::new(None) };
     /// Since when it is coming in, first shown (see `appear`), and from how far in (shown again as it went), till it is
     /// in.
     static CAME: Cell<Option<(Instant, f32)>> = const { Cell::new(None) };
@@ -169,9 +169,10 @@ fn toward_of(side: Side) -> super::appear::Toward {
     }
 }
 
-/// The top its sheet is put at now, its place's `to` (px), shown before of `before` and now of `hit` (motion not
-/// reduced): gliding there from where it was put, shown of another; there at once, first shown, or shown of the same.
-fn glided(before: Option<Hit>, hit: Hit, to: i32, now: Instant) -> i32 {
+/// The top its sheet is put at now and how tall it is, its place's `to` (px), shown before of `before` and now of `hit`
+/// (motion not reduced): gliding there from where it was put and growing or shrinking to its height, shown of another,
+/// what it shows of that coming in over it (see `content_in`); there at once, first shown, or shown of the same.
+fn glided(before: Option<Hit>, hit: Hit, to: (i32, i32), now: Instant) -> (i32, i32) {
     let placed = PLACED.get();
     match (before, placed) {
         (Some(before), Some(from)) if before != hit && from != to && !crate::ui::motion::reduced() => GLIDING.set(Some((now, from, to))),
@@ -180,7 +181,8 @@ fn glided(before: Option<Hit>, hit: Hit, to: i32, now: Instant) -> i32 {
     let at = match GLIDING.get() {
         Some((since, from, end)) if end == to && now.saturating_duration_since(since) < GLIDE => {
             let eased = crate::ui::motion::MOVE.at(now.saturating_duration_since(since).as_secs_f32() / GLIDE.as_secs_f32());
-            from + ((to - from) as f32 * eased).round() as i32
+            let between = |a: i32, b: i32| a + ((b - a) as f32 * eased).round() as i32;
+            (between(from.0, to.0), between(from.1, to.1))
         }
         _ => {
             GLIDING.set(None);
@@ -189,6 +191,15 @@ fn glided(before: Option<Hit>, hit: Hit, to: i32, now: Instant) -> i32 {
     };
     PLACED.set(Some(at));
     at
+}
+
+/// How clear what it shows is at `now`, gliding to another spot's place (see `glided`): coming in over its sheet as
+/// content chosen in place of other does (see `motion::SWAP_IN`).
+fn content_in(now: Instant) -> f32 {
+    match GLIDING.get() {
+        Some((since, ..)) => crate::ui::motion::ENTER.at((now.saturating_duration_since(since).as_secs_f32() / crate::ui::motion::SWAP_IN.as_secs_f32()).min(1.0)),
+        None => 1.0,
+    }
 }
 
 /// The wheel turned `delta` (`across` or not) over `under` (what is under the pointer, the topmost first): where that is
@@ -515,7 +526,10 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
     let (plate_w, plate_h, gap) = (px(plate.0), px(plate.1), px(GAP));
     // Beside it; along it, its middle by the spot's, all of it in the work area.
     let sheet = stood(by, about, side, (plate_w, plate_h), gap, work, clear);
-    let (left, top) = (sheet.left, glided(before, of.hit, sheet.top, Instant::now()));
+    // (Gliding from another spot's place, as tall as it is on the way.)
+    let (top, tall) = glided(before, of.hit, (sheet.top, plate_h), Instant::now());
+    let left = sheet.left;
+    let (plate_h, plate) = if tall == plate_h { (plate_h, plate) } else { (tall, (plate.0, tall as f32 / scale)) };
     let holds = reached(of.hit).then_some((about, sheet));
     // (On the device for the screen it shows on: see `gfx::on_screen`.)
     let Ok(gfx) = gfx::for_area(sheet) else { return };
@@ -542,7 +556,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
             Side::Left | Side::Right => (at.y - top) as f32 / scale,
             Side::Above | Side::Below => (at.x - left) as f32 / scale,
         };
-        let appear = super::appear::Appear::shown(how_far_in(now), toward_of(side), plate, along);
+        let appear = super::appear::Appear { content: content_in(now), ..super::appear::Appear::shown(how_far_in(now), toward_of(side), plate, along) };
         if appear.done() {
             CAME.set(None);
         }
@@ -578,7 +592,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         let key = key.finish();
         // (Drawn again as it comes in; what is written on it is kept by what it shows alone.)
         let mut drawn_key = std::hash::DefaultHasher::new();
-        (key, appear.opacity.to_bits(), appear.size.to_bits(), appear.by.0.to_bits(), appear.by.1.to_bits()).hash(&mut drawn_key);
+        (key, appear.opacity.to_bits(), appear.size.to_bits(), appear.by.0.to_bits(), appear.by.1.to_bits(), appear.content.to_bits()).hash(&mut drawn_key);
         let drawn_key = drawn_key.finish();
         if card.drawn_as(drawn_key) {
             return;
@@ -993,8 +1007,9 @@ mod tests {
         SCROLLED.set((None, 0.0, 0.0));
     }
 
-    /// Shown of another spot, the card glides from where it was put to that one's place, eased, for `GLIDE`; first shown,
-    /// or shown again of the same, it is there at once.
+    /// Shown of another spot, the card glides from where it was put to that one's place, growing or shrinking to its
+    /// height, eased, for `GLIDE`, what it shows coming in over it. First shown, or shown again of the same, it is there
+    /// at once.
     #[test]
     fn the_card_glides_to_another_spot_s_place() {
         use view::calendar::CalendarHit::Day;
@@ -1002,13 +1017,14 @@ mod tests {
         let now = Instant::now();
         PLACED.set(None);
         GLIDING.set(None);
-        assert_eq!(glided(None, one, 100, now), 100);
-        assert_eq!(glided(Some(one), one, 100, now), 100);
-        assert_eq!(glided(Some(one), two, 200, now), 100);
+        assert_eq!(glided(None, one, (100, 300), now), (100, 300));
+        assert_eq!(glided(Some(one), one, (100, 300), now), (100, 300));
+        assert_eq!(glided(Some(one), two, (200, 500), now), (100, 300));
         assert!(gliding());
-        let halfway = glided(Some(two), two, 200, now + GLIDE / 2);
-        assert!(halfway > 150 && halfway < 200, "{halfway}");
-        assert_eq!(glided(Some(two), two, 200, now + GLIDE), 200);
+        assert_eq!(content_in(now), 0.0);
+        let halfway = glided(Some(two), two, (200, 500), now + GLIDE / 2);
+        assert!(halfway.0 > 150 && halfway.0 < 200 && halfway.1 > 400 && halfway.1 < 500, "{halfway:?}");
+        assert_eq!(glided(Some(two), two, (200, 500), now + GLIDE), (200, 500));
         PLACED.set(None);
         GLIDING.set(None);
     }

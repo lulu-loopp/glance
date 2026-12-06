@@ -333,6 +333,10 @@ pub struct Music {
     /// they move under a pointer that stands still).
     track_lit: Transition,
     sound_lit: Transition,
+    /// How lit each key is (back, play or pause, skip: 0 to 1, as a hover's ground comes and goes), and how far the
+    /// middle one shows pause, not play (0 to 1: the one crossing into the other as what plays is paused or played).
+    keys_lit: [Transition; 3],
+    playing: Option<Transition>,
     /// Whether one of those was drawn short of where it is going, this frame (more frames wanted). Not where they
     /// stand: one not drawn (the controls gone, another layout) is not eased on, and stands short of it for good.
     easing: bool,
@@ -491,6 +495,8 @@ impl Default for Music {
             sound_in: Transition::settled(0.0),
             track_lit: Transition::settled(0.0),
             sound_lit: Transition::settled(0.0),
+            keys_lit: [Transition::settled(0.0); 3],
+            playing: None,
             easing: false,
             sound_left: None,
             sound_seen: None,
@@ -996,6 +1002,7 @@ struct Kept {
     easing: bool,
     sound: (bool, Transition, Transition, Option<Instant>, Option<(u8, bool)>),
     track_lit: Transition,
+    keys: ([Transition; 3], Option<Transition>),
     #[cfg(test)]
     drawn_lines: Vec<(usize, f32, f32)>,
 }
@@ -1008,6 +1015,7 @@ impl Music {
             easing: self.easing,
             sound: (self.sound_open, self.sound_in, self.sound_lit, self.sound_left, self.sound_seen),
             track_lit: self.track_lit,
+            keys: (self.keys_lit, self.playing),
             #[cfg(test)]
             drawn_lines: self.drawn_lines.clone(),
         }
@@ -1016,6 +1024,7 @@ impl Music {
     fn restore(&mut self, kept: Kept) {
         (self.anchor, self.anchoring, self.easing, self.track_lit) = (kept.anchor, kept.anchoring, kept.easing, kept.track_lit);
         (self.sound_open, self.sound_in, self.sound_lit, self.sound_left, self.sound_seen) = kept.sound;
+        (self.keys_lit, self.playing) = kept.keys;
         #[cfg(test)]
         {
             self.drawn_lines = kept.drawn_lines;
@@ -1541,23 +1550,45 @@ impl Drawing<'_> {
     /// come).
     fn key(&mut self, key: Key, x: f32, row: f32, fade: f32) {
         let frame = self.frame;
-        let icon = match key {
-            Key::Previous => Icon::SkipBack,
-            Key::Next => Icon::SkipForward,
-            _ => if self.moment.playing { Icon::Pause } else { Icon::Play },
+        let now = self.now;
+        // (Pause crossing into play and back, each growing into its place as it comes: see `playing`.)
+        let paused = {
+            let to = if self.moment.playing { 1.0 } else { 0.0 };
+            let playing = self.music.playing.get_or_insert_with(|| Transition::settled(to));
+            let ways = if super::motion::reduced() { (super::motion::REDUCED, super::motion::LINEAR) } else { (super::motion::QUICK, super::motion::MOVE) };
+            self.music.easing |= key == Key::Toggle && playing.toward(to, now, ways, ways);
+            playing.value(now)
+        };
+        let icons: Vec<(Icon, f32)> = match key {
+            Key::Previous => vec![(Icon::SkipBack, 1.0)],
+            Key::Next => vec![(Icon::SkipForward, 1.0)],
+            _ => [(Icon::Play, 1.0 - paused), (Icon::Pause, paused)].into_iter().filter(|(_, shown)| *shown > 0.0).collect(),
         };
         let on = self.pointer.is_some_and(|(px, py)| px >= x && px < x + CONTROL && py >= row && py < row + CONTROL);
-        if on {
-            frame.fill_rounded(Color::hex(self.ink, 0.14 * fade), x, row, CONTROL, CONTROL, CONTROL / 2.0);
+        // (Lit as a hover's ground comes and goes.)
+        let at = match key {
+            Key::Previous => 0,
+            Key::Toggle => 1,
+            _ => 2,
+        };
+        self.music.easing |= self.music.keys_lit[at].toward(if on { 1.0 } else { 0.0 }, now, super::motion::HOVER_IN, super::motion::HOVER_OUT);
+        let lit = self.music.keys_lit[at].value(now);
+        if lit > 0.0 {
+            frame.fill_rounded(Color::hex(self.ink, 0.14 * lit * fade), x, row, CONTROL, CONTROL, CONTROL / 2.0);
         }
         let side = if key == Key::Toggle { TOGGLE_ICON } else { KEY_ICON };
-        let colour = Color::hex(self.ink, (if on { 1.0 } else { 0.85 }) * fade);
+        let colour = Color::hex(self.ink, (0.85 + 0.15 * lit) * fade);
         let centre = Point { x: x + CONTROL / 2.0, y: row + CONTROL / 2.0 };
-        // (With no ground, a dark edge under it, as its words have.)
-        if self.edged {
-            frame.icon(icon, Point { x: centre.x + 0.6, y: centre.y + 1.0 }, side, Color::hex(0x000000, 0.45 * colour.a));
+        for (icon, shown) in icons {
+            let colour = colour.alpha(shown);
+            frame.zoomed(centre.x, centre.y, 0.8 + 0.2 * shown, &mut || {
+                // (With no ground, a dark edge under it, as its words have.)
+                if self.edged {
+                    frame.icon(icon, Point { x: centre.x + 0.6, y: centre.y + 1.0 }, side, Color::hex(0x000000, 0.45 * colour.a));
+                }
+                frame.icon(icon, centre, side, colour);
+            });
         }
-        frame.icon(icon, centre, side, colour);
         if self.music.controls_in.value(self.now) >= 0.5 {
             self.hits.push((x, row, CONTROL, CONTROL, Hit::Media(key, crate::playing::Follow::Music)));
         }

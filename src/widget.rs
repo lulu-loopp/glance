@@ -3578,7 +3578,6 @@ impl Widgets {
         from.push(Some(came_from));
         merged.moving = (!crate::ui::motion::reduced()).then_some((now, from));
         target.content = Content::Merged(merged);
-        target.settle = Some((Instant::now(), target.surface_size));
         note(format!("widget: merged into another, {}", if drop.beside { "beside it" } else { "below it" }));
         target.drop_target = None;
         target.settle = None;
