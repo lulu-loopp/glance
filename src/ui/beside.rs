@@ -377,6 +377,8 @@ struct Beside {
     /// Closed, when it began to go back into what it opened from (as it came, backwards), no longer the page up: its
     /// window kept for that, taking nothing (see `GOING`).
     going: Option<std::time::Instant>,
+    /// Given way to a page not shown yet: how far it had gone then, held there till that page shows (see `going_on`).
+    held_at: Option<std::time::Duration>,
     /// The kind listed's mark, sliding to it as another is chosen (glass's: see `view::glass_choice`).
     marks: super::thumb::Dots<Kinds>,
     /// The sound's page's own (see `outputs`).
@@ -638,6 +640,19 @@ fn placed_in(opening: &Opening, room: RECT, scale: f32) -> RECT {
     RECT { left: x, top: y, right: x + wide, bottom: y + tall }
 }
 
+/// No page came for the pages going, which gave way to it (see `Beside::hand_over`): what is behind is taken for none
+/// any longer, as it is not once the last page is gone (see `window_gone`).
+fn none_came() {
+    BEHIND.with(|held| {
+        let mut held = held.borrow_mut();
+        if let Some(scene) = held.0.as_mut() {
+            scene.rest();
+        }
+        held.1 = None;
+        held.2 = None;
+    });
+}
+
 /// The page `opening` asks for, up beside what it opens from.
 fn show(opening: Opening) {
     // (Those closed and going go on going under it, what was behind them kept for them (see `hand_over`): gone at once,
@@ -653,7 +668,7 @@ fn show(opening: Opening) {
     crate::perf::mark(|| "beside thread".into());
     let (page, scale) = placed(&opening);
     // (On the device for the screen it opens on: see `gfx::on_screen`.)
-    let Ok(gfx) = gfx::for_area(page) else { return };
+    let Ok(gfx) = gfx::for_area(page) else { return none_came() };
     crate::perf::mark(|| "beside device".into());
     let showing = super::life::Showing::of(&gfx);
     let (x, y, wide, tall) = (page.left, page.top, page.right - page.left, page.bottom - page.top);
@@ -663,7 +678,7 @@ fn show(opening: Opening) {
         let theme = Theme::new(opening.skin, opening.dark);
         let inset = theme.margin;
         let room_px = (inset * scale).round() as i32;
-        let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, w!("GlanceBeside"), &HSTRING::from("Glance"), WS_POPUP, x - room_px, y - room_px, wide + 2 * room_px, tall + 2 * room_px, None, None, None, None) else { return };
+        let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, w!("GlanceBeside"), &HSTRING::from("Glance"), WS_POPUP, x - room_px, y - room_px, wide + 2 * room_px, tall + 2 * room_px, None, None, None, None) else { return none_came() };
         crate::perf::mark(|| "beside window".into());
         let square = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as *const _, size_of_val(&square) as u32);
@@ -706,7 +721,7 @@ fn show(opening: Opening) {
             marks: super::thumb::Dots::new(),
             sound: super::outputs::Sound::of(if let Page::Sound { pc, .. } = &opening.page { pc.clone() } else { None }),
             behind_kept: RefCell::new(None),
-            handed: std::cell::Cell::new(false),
+            handed: std::cell::Cell::new(false), held_at: None,
         };
         let page = beside.page.clone();
         let theme = beside.theme.clone();
@@ -825,9 +840,11 @@ fn let_go(told: bool) {
         open.close();
     }
     if let Some(mut beside) = held {
-        // (The text services let go of before the window they write in.)
+        // (Its words' box told nothing more, its caret away. Its words drawn still as it goes, the text services let go
+        // of as its window is, before it: let go of here, it went saying it could not open the editor.)
         ANSWER.with(|held| held.borrow_mut().take());
-        beside.writing = None;
+        beside.caret = None;
+        beside.caret_on = false;
         unsafe {
             let _ = windows::Win32::System::Ole::RevokeDragDrop(beside.hwnd);
         }
@@ -868,7 +885,9 @@ fn let_go(told: bool) {
 
 /// A page's window gone, and what is behind it as it was taken let go of (where it is still its: not handed over to
 /// another page, see `Beside::hand_over`).
-fn window_gone(beside: Beside) {
+fn window_gone(mut beside: Beside) {
+    // (The text services let go of before the window they write in.)
+    beside.writing = None;
     crate::ui::motion::frames::forget(beside.hwnd);
     unsafe {
         let _ = DestroyWindow(beside.hwnd);
@@ -894,10 +913,15 @@ fn going_on() {
     let waiting = BESIDE.with(|cell| cell.try_borrow().ok().is_some_and(|beside| beside.as_ref().is_some_and(|beside| !beside.shown)));
     let over: Vec<Beside> = GONE.with(|gone| {
         let mut gone = gone.borrow_mut();
-        if waiting {
-            let now = std::time::Instant::now();
-            for beside in gone.iter_mut().filter(|beside| beside.handed.get()) {
-                beside.going = Some(now);
+        // (Held where each was, going on from there after: one already half gone held half gone, not whole again.)
+        let now = std::time::Instant::now();
+        for beside in gone.iter_mut().filter(|beside| beside.handed.get()) {
+            match (waiting, beside.going) {
+                (true, Some(going)) => {
+                    let held = *beside.held_at.get_or_insert(now.saturating_duration_since(going));
+                    beside.going = Some(now - held);
+                }
+                _ => beside.held_at = None,
             }
         }
         let (over, left): (Vec<Beside>, Vec<Beside>) = std::mem::take(&mut *gone).into_iter().partition(|beside| beside.going.is_some_and(|going| going.elapsed() >= super::appear::takes_out()));
@@ -2452,7 +2476,7 @@ otepad.exe"),
                             marks: super::super::thumb::Dots::new(),
                             sound: super::super::outputs::Sound::default(),
                             behind_kept: RefCell::new(None),
-                            handed: std::cell::Cell::new(false),
+                            handed: std::cell::Cell::new(false), held_at: None,
                         };
                         beside.search.put(&search.encode_utf16().collect::<Vec<_>>());
                         let pixels = gfx.draw_offscreen(((w * 1.5) as u32, (h * 1.5) as u32), 1.5, |frame| beside.paint(frame, (w, h))).unwrap();
@@ -2531,7 +2555,7 @@ otepad.exe"),
                             marks: super::super::thumb::Dots::new(),
                             sound: super::super::outputs::Sound::default(),
                             behind_kept: RefCell::new(None),
-                            handed: std::cell::Cell::new(false),
+                            handed: std::cell::Cell::new(false), held_at: None,
                         };
                         // (Drawn once for where things are, the knob under the pointer eased to its size, then again.)
                         gfx.draw_offscreen(((w * 1.5) as u32, (h * 1.5) as u32), 1.5, |frame| beside.paint(frame, (w, h))).unwrap();

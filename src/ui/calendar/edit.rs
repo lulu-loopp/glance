@@ -1127,16 +1127,18 @@ impl Card {
     }
 
     fn hit_at(&self, at: POINT) -> Option<EditHit> {
-        let find = |plate: &Plate, hits: &[(f32, f32, f32, f32, EditHit)]| {
-            let (x, y) = ((at.x - plate.rect.left) as f32 / self.scale - plate.room, (at.y - plate.rect.top) as f32 / self.scale - plate.room);
+        // (Each where it is drawn as it comes in: moved and made smaller as far as it is still to come.)
+        let now = Instant::now();
+        let find = |plate: &Plate, appear: Appear, hits: &[(f32, f32, f32, f32, EditHit)]| {
+            let (x, y) = appear.back(((at.x - plate.rect.left) as f32 / self.scale - plate.room, (at.y - plate.rect.top) as f32 / self.scale - plate.room));
             hits.iter().find(|(hx, hy, w, h, _)| x >= *hx && x < hx + w && y >= *hy && y < hy + h).map(|hit| hit.4)
         };
         if let Some(sub) = self.sub.as_ref() {
-            if let Some(hit) = find(&sub.plate, &self.sub_hits) {
+            if let Some(hit) = find(&sub.plate, sub.appear(now), &self.sub_hits) {
                 return Some(hit);
             }
         }
-        find(&self.plate, &self.hits)
+        find(&self.plate, self.appear(now), &self.hits)
     }
 
     /// Drawn again as the event is now: whether it is still there.

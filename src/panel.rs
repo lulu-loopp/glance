@@ -5093,6 +5093,8 @@ impl<'a> Panel<'a> {
         let placement = self.placement.as_mut().unwrap();
         let was = placement.reach;
         place(placement, self.edge, &self.theme, size, zoom, rack);
+        // (Its window holds its screen: what shows of Glance there is only what it draws on.)
+        crate::ui::genie::draws_on(self.window.hwnd, Some(placement.painted));
         if cursor_position().is_some_and(|cursor| went_from_under(&was, &placement.reach, cursor)) {
             self.not_yet_on();
         }

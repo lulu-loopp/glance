@@ -125,7 +125,15 @@ impl Drawn {
                     plain(frame, look, room, (width, height), radius, |frame| {
                         frame.faded(appear.content, || {
                             on(frame, false);
-                            words(frame, false);
+                            // (Kept by `key` as on a frosted sheet: drawn again as it was, its words are not asked
+                            // again, and a sheet going shows what it showed.)
+                            let laid = layer.draw(frame, key, windows_numerics::Matrix3x2::identity(), (0.0, 0.0, width, height), px, None, |frame| {
+                                words(frame, false);
+                                Ok(())
+                            });
+                            if let Err(error) = laid {
+                                gfx::failed("menu", gfx, Some(&error));
+                            }
                         })
                     })
                 })
@@ -576,9 +584,12 @@ impl Menu {
         }
         // (The same window drawn with them where it is: closed and opened again, they blinked out and came in anew as
         // they were read.)
+        // (Up on its left, where its right would have left the screen: grown or shrunk from its right edge, over
+        // nothing of the menu.)
         let more = self.items[row].more.clone();
+        let left_of = self.sub.as_ref().is_some_and(|(_, sub)| sub.rect.left < self.rect.left);
         if let Some((_, sub)) = self.sub.as_mut() {
-            if !sub.refill(more) {
+            if !sub.refill(more, left_of) {
                 if let Some((_, sub)) = self.sub.take() {
                     sub.close();
                 }
@@ -587,9 +598,10 @@ impl Menu {
         }
     }
 
-    /// Its choices now `items` (what they list changed while it is up): drawn so where it is (its top kept, on its
-    /// screen) at their size, the one lit and how far it was turned kept as far as they still are. Whether it could be.
-    fn refill(&mut self, items: Vec<Item<'static>>) -> bool {
+    /// Its choices now `items` (what they list changed while it is up): drawn so where it is (its top kept, and its
+    /// left edge, or its right one for `from_right`, on its screen) at their size, the one lit and how far it was
+    /// turned kept as far as they still are. Whether it could be.
+    fn refill(&mut self, items: Vec<Item<'static>>, from_right: bool) -> bool {
         let margin = (self.room * self.scale) as i32;
         let Some(contact) = crate::mouse::monitor_at(POINT { x: self.rect.left + margin, y: self.rect.top + margin }) else { return false };
         let work = contact.work;
@@ -597,10 +609,14 @@ impl Menu {
         sheet.shown = sheet.height.min(((work.bottom - work.top) as f32 / self.scale).floor());
         sheet.scroll = sheet.turned(self.sheet.scroll);
         let (w, h) = (((sheet.width + 2.0 * self.room) * self.scale) as i32, ((sheet.shown + 2.0 * self.room) * self.scale) as i32);
-        let left = self.rect.left.clamp(work.left - margin, (work.right - w + margin).max(work.left - margin));
+        let left = if from_right { self.rect.right - w } else { self.rect.left };
+        let left = left.clamp(work.left - margin, (work.right - w + margin).max(work.left - margin));
         let top = self.rect.top.clamp(work.top - margin, (work.bottom - h + margin).max(work.top - margin));
         self.lit = self.lit.filter(|lit| *lit < items.len() && items[*lit].open());
         (self.items, self.sheet, self.size) = (items, sheet, (w, h));
+        // (Its words drawn anew: what was drawn of the choices before, kept as long as it was turned no further, named
+        // the old ones in the new ones' rows.)
+        self.choices = gfx::Layer::default();
         let rect = RECT { left, top, right: left + w, bottom: top + h };
         let moved = rect != self.rect;
         self.rect = rect;
@@ -972,11 +988,7 @@ impl Menu {
         let lit = |row: usize| lights.lit(&row, lit == Some(row));
         let size = (self.size.0 as u32, self.size.1 as u32);
         // (Its choices' words are as they were whichever is lit.)
-        let appear = match (self.going, self.came_from, self.coming) {
-            (Some((going, had)), Some((toward, along)), _) => super::appear::Appear::shown(super::appear::going(had, going.elapsed()), toward, (sheet.width, sheet.shown), along),
-            (_, _, Some((came, toward, along))) => super::appear::Appear::at(Some(came.elapsed()), toward, (sheet.width, sheet.shown), along),
-            _ => super::appear::Appear::IN,
-        };
+        let appear = self.appear();
         let drawn = self.surface.draw(&self.gfx, size, self.scale, look, self.room, (sheet.width, sheet.shown), sheet_radius(look, true, sheet.shown), &mut self.choices, sheet.scroll.to_bits() as u64, appear, |frame, frosted| sheet.paint_rows(frame, items, look, &lit, frosted), |frame, frosted| sheet.paint_choices(frame, items, look, frosted));
         if let Err(error) = &drawn {
             gfx::failed("menu", &self.gfx, Some(error));
@@ -984,9 +996,19 @@ impl Menu {
         drawn.is_ok()
     }
 
-    /// Which choice a point in the window (physical px) is on.
+    /// How far in its sheet is now: coming from what it opened from, going back to it, or in place.
+    fn appear(&self) -> super::appear::Appear {
+        let sheet = &self.sheet;
+        match (self.going, self.came_from, self.coming) {
+            (Some((going, had)), Some((toward, along)), _) => super::appear::Appear::shown(super::appear::going(had, going.elapsed()), toward, (sheet.width, sheet.shown), along),
+            (_, _, Some((came, toward, along))) => super::appear::Appear::at(Some(came.elapsed()), toward, (sheet.width, sheet.shown), along),
+            _ => super::appear::Appear::IN,
+        }
+    }
+
+    /// Which choice a point in the window (physical px) is on, where its sheet is drawn now (see `appear`).
     fn row_at(&self, x: i32, y: i32) -> Option<usize> {
-        let (x, y) = (x as f32 / self.scale - self.room, y as f32 / self.scale - self.room);
+        let (x, y) = self.appear().back((x as f32 / self.scale - self.room, y as f32 / self.scale - self.room));
         if x < 0.0 || x > self.sheet.width || y < 0.0 || y > self.sheet.shown {
             return None;
         }

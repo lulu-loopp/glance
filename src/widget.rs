@@ -5518,6 +5518,7 @@ impl Widget {
         // Just under the widget in hand, as Windows' own snap preview is under the window moved: over it, the hint's
         // pane lay on the widget where the two met, which came out dimmed, lighter or darker, as it was picked up.
         hint.window.place_under(area, Some(self.window.hwnd));
+        crate::ui::genie::draws_on(hint.window.hwnd, Some(rect));
         if hint.area != Some(area) {
             hint.area = Some(area);
             hint.window.show_in_place();
@@ -5536,6 +5537,7 @@ impl Widget {
     fn drop_hint(&mut self) {
         if let Some(hint) = self.hint.take() {
             crate::ui::scene::leave_out(hint.window.hwnd, false);
+            crate::ui::genie::draws_on(hint.window.hwnd, None);
             hint.window.destroy();
         }
     }

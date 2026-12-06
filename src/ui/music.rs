@@ -1579,9 +1579,11 @@ impl Drawing<'_> {
         let side = if key == Key::Toggle { TOGGLE_ICON } else { KEY_ICON };
         let colour = Color::hex(self.ink, (0.85 + 0.15 * lit) * fade);
         let centre = Point { x: x + CONTROL / 2.0, y: row + CONTROL / 2.0 };
+        // (Each grown in as it fades in. With Windows' animation effects off, faded alone, as large as it is.)
+        let reduced = super::motion::reduced();
         for (icon, shown) in icons {
             let colour = colour.alpha(shown);
-            frame.zoomed(centre.x, centre.y, 0.8 + 0.2 * shown, &mut || {
+            frame.zoomed(centre.x, centre.y, if reduced { 1.0 } else { 0.8 + 0.2 * shown }, &mut || {
                 // (With no ground, a dark edge under it, as its words have.)
                 if self.edged {
                     frame.icon(icon, Point { x: centre.x + 0.6, y: centre.y + 1.0 }, side, Color::hex(0x000000, 0.45 * colour.a));

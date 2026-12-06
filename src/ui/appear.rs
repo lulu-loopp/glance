@@ -99,6 +99,13 @@ impl Appear {
         self.matrix_in(1.0)
     }
 
+    /// Where on its page (DIPs, from the page's corner) the point `at` it is drawn at is: what is pressed there as it
+    /// moves in, tested where it is drawn, not where it is to come to.
+    pub fn back(&self, at: (f32, f32)) -> (f32, f32) {
+        let size = self.size.max(f32::EPSILON);
+        ((at.0 - self.about.0 - self.by.0) / size + self.about.0, (at.1 - self.about.1 - self.by.1) / size + self.about.1)
+    }
+
     /// As `matrix`, in px `scale` DIPs to a pixel.
     pub fn matrix_in(&self, scale: f32) -> Matrix3x2 {
         let (x, y) = (self.about.0 * scale, self.about.1 * scale);

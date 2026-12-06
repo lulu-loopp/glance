@@ -261,6 +261,9 @@ pub struct Picker {
     /// How far down its window its sheet was last drawn (DIPs): above its button, the room over it as the month shown
     /// is shorter than the longest (see `above`).
     lifted: std::cell::Cell<f32>,
+    /// How tall its month's grid was last drawn (DIPs), as it grows or shrinks to the month shown: where the ruler and
+    /// its foot are drawn and pressed (none, not drawn yet: as the month shown takes).
+    grid_tall: std::cell::Cell<Option<f32>>,
     owner: isize,
     of: For,
     mode: Mode,
@@ -551,6 +554,7 @@ impl Picker {
             work: RECT::default(),
             above: false,
             lifted: std::cell::Cell::new(0.0),
+            grid_tall: std::cell::Cell::new(None),
             owner: 0,
             of,
             mode,
@@ -634,13 +638,14 @@ impl Picker {
         self.ruler_y(weeks as f32 * CELL) + RULER + FOOT
     }
 
-    fn height(&self) -> f32 {
-        self.height_of(self.weeks(self.month))
+    /// How tall the month's grid is drawn (DIPs): as last drawn, growing or shrinking to the month shown.
+    fn grid_drawn(&self) -> f32 {
+        self.grid_tall.get().unwrap_or(self.weeks(self.month) as f32 * CELL)
     }
 
-    /// Where the ruler is (DIPs), as the month shown takes its room.
+    /// Where the ruler is (DIPs), as the month's grid is drawn.
     fn ruler_area(&self) -> Area {
-        (PAD, self.ruler_y(self.weeks(self.month) as f32 * CELL), INNER, RULER)
+        (PAD, self.ruler_y(self.grid_drawn()), INNER, RULER)
     }
 
     // What is chosen, and how it changes (as the agreed design's picker has it).
@@ -1312,7 +1317,7 @@ impl Picker {
     }
 
     fn inside(&self, (x, y): (f32, f32)) -> bool {
-        (0.0..=WIDTH).contains(&x) && (0.0..=self.height()).contains(&y)
+        (0.0..=WIDTH).contains(&x) && (0.0..=self.ruler_y(self.grid_drawn()) + RULER + FOOT).contains(&y)
     }
 
     fn hit_at(&self, (x, y): (f32, f32)) -> Option<Hit> {
@@ -1335,6 +1340,7 @@ impl Picker {
         self.lighting = self.lights.light(now, self.hover.as_ref(), held.as_ref());
         let weeks = self.weeks(self.month);
         let grid = self.animate("grid", weeks as f32 * CELL, GROW, now, reduced());
+        self.grid_tall.set(Some(grid));
         let tall = self.ruler_y(grid) + RULER + FOOT;
         // (Above its button, its sheet at the bottom of its window: its top moving up as it grows, down as it shrinks,
         // its window where it is, both in one frame of the compositor's.)

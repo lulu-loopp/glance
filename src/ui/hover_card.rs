@@ -530,7 +530,10 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
     let (top, tall) = glided(before, of.hit, (sheet.top, plate_h), Instant::now());
     let left = sheet.left;
     let (plate_h, plate) = if tall == plate_h { (plate_h, plate) } else { (tall, (plate.0, tall as f32 / scale)) };
-    let holds = reached(of.hit).then_some((about, sheet));
+    // (Where it is drawn on its way, which takes the pointer. It is kept by the pointer there or where it is going.)
+    let drawn = RECT { left, top, right: left + plate_w, bottom: top + plate_h };
+    let kept_by = RECT { left: sheet.left.min(drawn.left), top: sheet.top.min(drawn.top), right: sheet.right.max(drawn.right), bottom: sheet.bottom.max(drawn.bottom) };
+    let holds = reached(of.hit).then_some((about, kept_by));
     // (On the device for the screen it shows on: see `gfx::on_screen`.)
     let Ok(gfx) = gfx::for_area(sheet) else { return };
     CARD.with(|kept| {
@@ -570,7 +573,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         // (The room round the sheet for its shadows is over the dock: the pointer there is the dock's. A card not
         // reached lets the pointer through, all of it.)
         card.window.set_click_through(!reached(of.hit));
-        card.window.take_pointer_within(Some(sheet));
+        card.window.take_pointer_within(Some(drawn));
         // Glass frosted as what is behind the card asks (see `Card::frost`), what is behind every spot's card taken
         // (where they show found again as the dock or what a card tells moves this one out of it).
         let look = match of.theme.skin {

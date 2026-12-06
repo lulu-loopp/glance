@@ -379,8 +379,23 @@ fn screens() -> Vec<RECT> {
     screens
 }
 
+/// Glance's windows that hold more of their screen than they draw on (the panel's holds its screen, the snap hint's
+/// too), each with what of it is drawn on (physical px): see `glance_shows_at`.
+static DRAWN_ON: std::sync::Mutex<Vec<(isize, RECT)>> = std::sync::Mutex::new(Vec::new());
+
+/// `window`, one of Glance's, draws only on `part` of its window from now on (physical px, on the screen). None: on all
+/// of it, as it is, or it is gone.
+pub fn draws_on(window: HWND, part: Option<RECT>) {
+    let mut drawn = DRAWN_ON.lock().unwrap();
+    drawn.retain(|(hwnd, _)| *hwnd != window.0 as isize);
+    if let Some(part) = part {
+        drawn.push((window.0 as isize, part));
+    }
+}
+
 /// Whether one of Glance's own windows is what shows at the middle of `place` on the screen, `window` left out: the first
-/// window there from the top, shown and not cloaked, is this process's.
+/// window there from the top, shown and not cloaked, is this process's. (One of Glance's that does not draw there, but
+/// holds it, is seen through: see `draws_on`.)
 fn glance_shows_at(window: HWND, place: RECT) -> bool {
     use windows::Win32::Foundation::{LPARAM, POINT};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -400,6 +415,10 @@ fn glance_shows_at(window: HWND, place: RECT) -> bool {
         let _ = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4) };
         let mut rect = RECT::default();
         if cloaked != 0 || unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() || !unsafe { PtInRect(&rect, looking.middle) }.as_bool() {
+            return true.into();
+        }
+        let drawn = DRAWN_ON.lock().unwrap().iter().find(|(of, _)| *of == hwnd.0 as isize).map(|(_, part)| *part);
+        if drawn.is_some_and(|part| !unsafe { PtInRect(&part, looking.middle) }.as_bool()) {
             return true.into();
         }
         looking.found = Some(hwnd);

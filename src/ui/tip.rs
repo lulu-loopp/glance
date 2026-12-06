@@ -45,10 +45,11 @@ struct Drawing {
 /// the window's own procedure (see `window`).
 pub const FRAME: usize = 0x5449;
 
-/// The tip of this thread a frame on as it comes in: drawn as clear as it is now, its frames ended once it is in.
+/// The tip of this thread a frame on as it comes in: drawn as clear as it is now, its frames ended once it is in. (A
+/// frame told before it was hidden, come after: nothing, its surface not made again for a tip away.)
 pub fn coming_on() {
     TIP.with(|kept| {
-        if let Some(tip) = kept.borrow_mut().as_mut() {
+        if let Some(tip) = kept.borrow_mut().as_mut().filter(|tip| tip.came.is_some()) {
             tip.draw();
         }
     });
