@@ -308,6 +308,14 @@ pub struct Peek {
     places: Vec<(usize, f32)>,
     /// Drawn again on the next look: what it shows changed, or its picture was not yet made.
     stale: bool,
+    /// What it said giving way to what it says now, out, where it says another thing (see `motion::Swap`): told apart
+    /// by the number each was given as it was told, the last told's `told_as`. What it said before is in `said`, while
+    /// it shows.
+    swap: Option<super::motion::Swap<u64>>,
+    told_as: u64,
+    said: Vec<(u64, Says)>,
+    /// How tall its plate is drawn (DIPs), on its way to its height for what it says now, while it is.
+    tall: Option<super::motion::Transition>,
 }
 
 impl Peek {
@@ -400,6 +408,17 @@ impl Peek {
             } else {
                 due = Some(due.map_or(LOOK_EVERY, |due: Duration| due.min(LOOK_EVERY)));
             }
+        }
+        // What it said giving way to what it says, its plate moving to its height: drawn each frame till both are done.
+        if self.swap.is_some() || self.tall.is_some() {
+            let swapping = self.swap.as_ref().is_some_and(|swap| swap.at(now).is_some());
+            let moving = self.tall.as_ref().is_some_and(|tall| !tall.done(now));
+            if swapping || moving {
+                due = Some(Duration::ZERO);
+            } else {
+                self.rest();
+            }
+            self.stale = true;
         }
         if self.stale && self.plate.is_some() {
             self.stale = false;
@@ -503,10 +522,45 @@ impl Peek {
             self.says = None;
             return;
         }
+        // Out already, saying another thing: what it said goes and what it says now comes in, as content gives way to
+        // content (see `motion::Swap`), its plate moving to its height meanwhile (at once with Windows' animation
+        // effects off: a move). Coming out, it is what it says from the first.
+        match self.plate.take().filter(|_| out) {
+            Some(said) => {
+                if !same_telling(&said, &says) {
+                    let before = self.told_as;
+                    self.told_as += 1;
+                    let swap = super::motion::Swap::after(self.swap.as_ref(), before, self.told_as, now);
+                    self.said.push((before, said.clone()));
+                    let going = match swap.at(now) {
+                        Some(super::motion::Swapping::Out { from, .. } | super::motion::Swapping::In { from, .. }) => Some(from),
+                        None => None,
+                    };
+                    self.said.retain(|(told, _)| Some(*told) == going);
+                    self.swap = Some(swap);
+                }
+                let mut height = self.tall.take().unwrap_or_else(|| super::motion::Transition::settled(tall(&said)));
+                if super::motion::reduced() {
+                    height.jump(size.1);
+                } else {
+                    let (rise, fall) = super::motion::opening();
+                    height.toward(size.1, now, rise, fall);
+                }
+                self.tall = Some(height);
+            }
+            None => self.rest(),
+        }
         self.plate = Some(says);
         if !out {
             self.slide(true, now);
         }
+    }
+
+    /// What it shows at rest: what it says alone, its plate as tall as that.
+    fn rest(&mut self) {
+        self.swap = None;
+        self.said.clear();
+        self.tall = None;
     }
 
     /// Its window made (once), on the device for its screen, to be placed at `place` as it is drawn there (see `draw`):
@@ -549,6 +603,7 @@ impl Peek {
     fn hide(&mut self) {
         self.says = None;
         self.plate = None;
+        self.rest();
         self.out = 0.0;
         self.over = None;
         self.pressed = None;
@@ -828,16 +883,23 @@ impl Peek {
         let (skin, dark, lang) = look();
         let theme = Theme::new(skin, dark);
         let scale = place.contact.scale;
-        let size = ((place.window.right - place.window.left) as u32, (place.window.bottom - place.window.top) as u32);
-        let corner = ((place.plate.left - place.window.left) as f32 / scale, (place.plate.top - place.window.top) as f32 / scale);
+        let now = Instant::now();
+        // (Its plate as tall as it is on its way to its height, in a window as large as the larger of the two: put
+        // where it is drawn as it is, see below.)
+        let target = tall(&says);
+        let high = self.tall.as_ref().map_or(target, |tall| tall.value(now));
+        let window = placed(place.contact, place.edge, (WIDE, high.max(target)), place.line).window;
+        let shown = placed(place.contact, place.edge, (WIDE, high), place.line).plate;
+        let size = ((window.right - window.left) as u32, (window.bottom - window.top) as u32);
+        let corner = ((shown.left - window.left) as f32 / scale, (shown.top - window.top) as f32 / scale);
         // (Slid back by as much as it is not out, toward its edge, past which it is cut off; with Windows' animation
         // effects off, as clear as it is out, where it is.)
         let still = super::motion::reduced();
         let seen = if still { self.out.clamp(0.0, 1.0) } else { 1.0 };
         let back = if still { 0.0 } else { 1.0 - self.out } * match place.edge {
-            Edge::Left => -((place.plate.right - place.window.left) as f32 / scale + ROOM),
-            Edge::Right => (place.window.right - place.plate.left) as f32 / scale + ROOM,
-            Edge::Top => -((place.plate.bottom - place.window.top) as f32 / scale + ROOM),
+            Edge::Left => -((shown.right - window.left) as f32 / scale + ROOM),
+            Edge::Right => (window.right - shown.left) as f32 / scale + ROOM,
+            Edge::Top => -((shown.bottom - window.top) as f32 / scale + ROOM),
         };
         let (dx, dy) = if place.edge == Edge::Top { (0.0, back) } else { (back, 0.0) };
         let look = super::menu::Look::of(skin, dark);
@@ -849,9 +911,16 @@ impl Peek {
         let (over, trust, away, copied) = (self.over, self.trust.1, self.away, self.copied);
         // (Pressed to be dragged off: drawn in a little round its middle.)
         let held = if self.held.is_some() { super::view::PRESSED_IN } else { 1.0 };
-        let plate = (WIDE, tall(&says));
+        let plate = (WIDE, high);
         let mut face = Vec::new();
-        let now = Instant::now();
+        // What it shows: what it said going, or what it says coming in after it, or that alone.
+        let showing: Vec<Shown> = match self.swap.as_ref().and_then(|swap| swap.at(now)) {
+            Some(super::motion::Swapping::Out { from, opacity }) => {
+                self.said.iter().filter(|(told, _)| *told == from).map(|(_, said)| Shown { says: said, opacity, shift: 0.0, now: false }).collect()
+            }
+            Some(super::motion::Swapping::In { opacity, shift, .. }) => vec![Shown { says: &says, opacity, shift: shift * super::motion::SWAP_SHIFT, now: true }],
+            None => vec![Shown { says: &says, opacity: 1.0, shift: 0.0, now: true }],
+        };
         let field = self.written.as_ref().map(|written| Field {
             typing: &written.typing,
             keys: written.keys,
@@ -869,7 +938,7 @@ impl Peek {
                 unsafe { frame.dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: everything, opacity: seen, ..Default::default() }, None) };
             }
             frame.place(placed);
-            whole = paint(frame, &theme, lang, &says, (over, trust, away, copied), frosted, field.as_ref(), &mut spots, &mut places);
+            whole = paint_shown(frame, &theme, lang, high, &showing, (over, trust, away, copied), frosted, field.as_ref(), &mut spots, &mut places);
             frame.origin(0.0, 0.0);
             if faded {
                 unsafe { frame.dc.PopLayer() };
@@ -895,9 +964,9 @@ impl Peek {
         }
         // (Moved there once drawn for there: moved as what it says changed and drawn on the next frame, it showed what
         // it said before, in a window as large as what it says now, for a frame.)
-        if drawn.placed != Some(place.window) {
-            drawn.window.place(place.window);
-            drawn.placed = Some(place.window);
+        if drawn.placed != Some(window) {
+            drawn.window.place(window);
+            drawn.placed = Some(window);
         }
         drawn.window.show();
         // (A PIN asked for: written at once, out, without a press first.)
@@ -1167,6 +1236,19 @@ fn placed(contact: Contact, edge: Edge, (wide, tall): (f32, f32), line: Option<i
     Place { contact, edge, plate, window, line }
 }
 
+/// Whether `now` tells what `was` told, on: the same asking, what comes still coming, the same thing come, the same
+/// sending's PIN, the same PC asking to pair (drawn again as it is, not given way to).
+fn same_telling(was: &Says, now: &Says) -> bool {
+    match (was, now) {
+        (Says::Ask(was), Says::Ask(now)) => was.id == now.id,
+        (Says::Coming(_), Says::Coming(_)) => true,
+        (Says::Came { id: was, .. }, Says::Came { id: now, .. }) => was == now,
+        (Says::Pin { job: was, .. }, Says::Pin { job: now, .. }) => was == now,
+        (Says::Pair { asked: was, .. }, Says::Pair { asked: now, .. }) => was.id == now.id,
+        _ => false,
+    }
+}
+
 /// The panel opened where the notice stands: at its edge, along it at its middle.
 fn open_at(place: Place) -> Act {
     let at = POINT { x: (place.plate.left + place.plate.right) / 2, y: (place.plate.top + place.plate.bottom) / 2 };
@@ -1301,9 +1383,25 @@ fn words(says: &Says, lang: Lang) -> (String, String) {
 /// a PIN's box as `field` is; its parts a press does something on put in `spots`, and where in the PIN's box each place
 /// between its characters is in `places`. Whether all of it was drawn (its picture made).
 #[allow(clippy::too_many_arguments)]
-fn paint(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, (over, trust, away, copied): (Option<Spot>, bool, bool, bool), frosted: bool, field: Option<&Field>, spots: &mut Vec<(f32, f32, f32, f32, Spot)>, places: &mut Vec<(usize, f32)>) -> bool {
+fn paint(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, state: (Option<Spot>, bool, bool, bool), frosted: bool, field: Option<&Field>, spots: &mut Vec<(f32, f32, f32, f32, Spot)>, places: &mut Vec<(usize, f32)>) -> bool {
+    paint_shown(frame, theme, lang, tall(says), &[Shown { says, opacity: 1.0, shift: 0.0, now: true }], state, frosted, field, spots, places)
+}
+
+/// What a plate shows as what it says gives way to what it says now (see `motion::Swap`): one of them, as clear as
+/// it is, still `shift` (DIPs) under its place, and whether it is what it says now.
+struct Shown<'a> {
+    says: &'a Says,
+    opacity: f32,
+    shift: f32,
+    now: bool,
+}
+
+/// The same, its plate `height` tall (on its way to its height for what it says now: see `Notice::draw`), each of
+/// `shown` drawn on it as it shows, cut at its plate. What it says now alone takes the pointer, the press and the keys:
+/// its parts put in `spots` and `places` where they are drawn (none while what it said goes).
+#[allow(clippy::too_many_arguments)]
+fn paint_shown(frame: &Frame, theme: &Theme, lang: Lang, height: f32, shown: &[Shown], state: (Option<Spot>, bool, bool, bool), frosted: bool, field: Option<&Field>, spots: &mut Vec<(f32, f32, f32, f32, Spot)>, places: &mut Vec<(usize, f32)>) -> bool {
     let canvas: &dyn Canvas = frame;
-    let height = tall(says);
     let plate = match super::menu::sheet(frame, super::menu::Look::of(theme.skin, theme.dark), (0.0, 0.0, WIDE, height), frosted) {
         Ok(plate) => plate,
         Err(error) => {
@@ -1311,6 +1409,41 @@ fn paint(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, (over, trust, aw
             return true;
         }
     };
+    // (What came, as it comes or once it came, is pressed anywhere on it: under its own parts.)
+    if shown.iter().any(|shown| shown.now && matches!(shown.says, Says::Coming(_) | Says::Came { .. })) {
+        spots.push((0.0, 0.0, WIDE, height, Spot::Body));
+    }
+    let mut whole = true;
+    canvas.clip(0.0, 0.0, WIDE, height);
+    for shown in shown {
+        let faded = shown.opacity < 1.0;
+        if faded {
+            canvas.fade(shown.opacity);
+        }
+        let moved = frame.moved(Matrix3x2::translation(0.0, shown.shift));
+        let (mut own, mut at) = (Vec::new(), Vec::new());
+        whole &= paint_says(frame, theme, lang, shown.says, &plate, state, field.filter(|_| shown.now), &mut own, &mut at);
+        drop(moved);
+        if faded {
+            canvas.unfade();
+        }
+        if shown.now {
+            spots.extend(own.into_iter().map(|(x, y, w, h, spot)| (x, y + shown.shift, w, h, spot)));
+            places.extend(at);
+        }
+    }
+    canvas.unclip();
+    // (Lit as the pointer is on it, where all of it is pressed.)
+    if state.0 == Some(Spot::Body) {
+        canvas.fill_rounded(plate.highlight, 0.0, 0.0, WIDE, height, plate.radius);
+    }
+    whole
+}
+
+/// What `says` says, drawn on its plate (`plate`) from the frame's origin: as `paint` draws it.
+#[allow(clippy::too_many_arguments)]
+fn paint_says(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, plate: &super::menu::Plate, (over, trust, away, copied): (Option<Spot>, bool, bool, bool), field: Option<&Field>, spots: &mut Vec<(f32, f32, f32, f32, Spot)>, places: &mut Vec<(usize, f32)>) -> bool {
+    let canvas: &dyn Canvas = frame;
     let accent = match theme.skin {
         Skin::Paper => theme.text,
         _ => super::theme::accent(theme.dark),
@@ -1465,7 +1598,6 @@ fn paint(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, (over, trust, aw
             if done > 0.0 {
                 canvas.fill_rounded(ink.trace, PAD, y, (inner * done).max(BAR), BAR, BAR / 2.0);
             }
-            spots.push((0.0, 0.0, WIDE, height, Spot::Body));
         }
         // Words: their mark, they themselves beside it (as many lines as fit), and under them what they are, from whom,
         // and the button that copies them (it says when it has).
@@ -1478,7 +1610,6 @@ fn paint(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, (over, trust, aw
             let left = PAD + THUMB + 12.0;
             frame.text_wrapped(&title, theme.body, theme.text, left, PAD, WORDS_WIDE);
             let y = PAD + tall + WORDS_GAP;
-            spots.push((0.0, 0.0, WIDE, height, Spot::Body));
             let (said, mark, ink) = if copied { (lang.pick("已复制", "Copied"), Icon::Check, accent) } else { (lang.pick("复制", "Copy"), Icon::Copy, theme.text) };
             let said_w = canvas.measure(said, theme.small);
             let wide = (COPY_PAD + 14.0 + 5.0 + said_w + COPY_PAD).ceil();
@@ -1497,17 +1628,11 @@ fn paint(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, (over, trust, aw
         Says::Came { from, .. } if away => {
             super::view::paint_kept_room(canvas, theme, (PAD, PAD, THUMB, THUMB));
             text_beside(canvas, theme, title_font, &title, &under, from);
-            spots.push((0.0, 0.0, WIDE, height, Spot::Body));
         }
         Says::Came { id, from, .. } => {
             whole = super::view::paint_kept_face(canvas, theme, *id, (PAD, PAD, THUMB, THUMB), 1.0, lang).unwrap_or(true);
             text_beside(canvas, theme, title_font, &title, &under, from);
-            spots.push((0.0, 0.0, WIDE, height, Spot::Body));
         }
-    }
-    // (Lit as the pointer is on it, where all of it is pressed.)
-    if over == Some(Spot::Body) {
-        canvas.fill_rounded(plate.highlight, 0.0, 0.0, WIDE, height, plate.radius);
     }
     whole
 }
@@ -1611,6 +1736,22 @@ mod tests {
     /// Words that came are shown on one line as the station's tile names them: a web address without its scheme or its
     /// last "/", text with its runs of spaces and its line breaks one space each, no more of it than is looked at.
     /// Anything else is not words.
+    #[test]
+    fn another_thing_told_gives_way_and_the_same_one_told_on_does_not() {
+        let photo = offered("IMG_1.jpg", "image/jpeg", 3_400_000);
+        let ask = |id: u64| Says::Ask(Asking { id, from: sender(true), files: vec![photo.clone()] });
+        let came = |id: u64| Says::Came { id, from: "Z Fold".into(), kind: None, got: Got::Files { count: 1, pictures: true } };
+        let pin = |job: u64, tried: u32| Says::Pin { job, to: "Z Fold".into(), what: "IMG_1.jpg".into(), tried };
+        assert!(same_telling(&ask(1), &ask(1)));
+        assert!(!same_telling(&ask(1), &ask(2)));
+        assert!(!same_telling(&ask(1), &came(1)));
+        assert!(same_telling(&came(3), &came(3)));
+        assert!(!same_telling(&came(3), &came(4)));
+        // (A PIN turned down is the same asking told on: its box shakes, it does not give way.)
+        assert!(same_telling(&pin(5, 0), &pin(5, 1)));
+        assert!(!same_telling(&pin(5, 0), &pin(6, 0)));
+    }
+
     #[test]
     fn words_that_came_are_shown_on_one_line() {
         use crate::station::shelf::What;
