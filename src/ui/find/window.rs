@@ -77,6 +77,8 @@ const TURNING: usize = 4;
 /// A frame of what the pointer is over lighting up or going out, or of what it let go of springing back (see
 /// `motion::Lights`).
 const LIGHTING: usize = 5;
+/// A frame of it coming in as it opens (see `Finder::came`).
+const COMING: usize = 6;
 
 /// Its measures (DIPs): how wide its sheet is; the field written in, the row of kinds, a heading, a name, the best
 /// name, the line saying how many more there are, the foot; how tall the list grows before it scrolls; the room round
@@ -423,6 +425,8 @@ struct Finder {
     /// Whether it is up: from `show` till `close`, shown once it can be (see `appear`). Not up, it draws nothing: what
     /// comes for it meanwhile (what was found, what is told of it, the look gone) is taken in for when it is next drawn.
     up: bool,
+    /// Since when it has been coming in, opened (none: in): faded in as a small thing comes, its glass and all.
+    came: Option<std::time::Instant>,
     /// The device it draws with, its screen's, while it shows (none while it is hidden: see `close`).
     gfx: Option<Rc<Gfx>>,
     drawn: Option<Drawn>,
@@ -531,6 +535,7 @@ impl Finder {
         Finder {
             hwnd,
             up: false,
+            came: None,
             gfx: None,
             drawn: None,
             footprint: gfx::Footprint::of(hwnd),
@@ -687,8 +692,9 @@ impl Finder {
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), left, top, self.rect.right - left, self.rect.bottom - top, SWP_NOACTIVATE);
         }
-        // (Shown, and in front, as it is drawn: see `appear`.)
+        // (Shown, and in front, as it is drawn: see `appear`. Coming in as it is.)
         self.up = true;
+        self.came = Some(std::time::Instant::now());
         self.draw();
         unsafe {
             let _ = SetTimer(Some(self.hwnd), CARET, GetCaretBlinkTime(), None);
@@ -1260,16 +1266,18 @@ impl Finder {
         let frosted = matches!(drawn, Drawn::Frosted(_));
         let taken = self.footprint.take(showing, || if frosted { unsafe { windows::Win32::Graphics::Dwm::DwmFlush() } } else { unsafe { gfx.dcomp.WaitForCommitCompletion() } });
         let held = self.footprint.holds(showing);
+        // (Coming in: as clear as it is now, a frame on each of the screen's till it is in.)
+        let seen = self.seen();
         let done = taken.and_then(|_| match &mut drawn {
             Drawn::Plain(surface) => surface.draw(&gfx, size, scale, |frame| {
-                self.paint(frame, false, (room, room));
+                frame.faded(seen, || self.paint(frame, false, (room, room)));
             }),
             Drawn::Frosted(frosted) => {
                 // (Glass as frosted as the panel's would be there, Windows 11's acrylic always: as their menus are.)
                 frosted.set_frost(if self.skin == Skin::Glass { self.frost } else { 1.0 });
                 let radius = self.colours(true).radius;
-                let pane = (room * scale, room * scale, WIDTH * scale, self.height * scale, radius * scale);
-                frosted.draw(&gfx, size, scale, pane, |frame| self.paint(frame, true, (room, room)))
+                let pane = crate::ui::glass::Pane { size: (WIDTH * scale, self.height * scale), radius: radius * scale, at: windows_numerics::Matrix3x2::translation(room * scale, room * scale), seen };
+                frosted.draw_pane(&gfx, size, scale, pane, |frame| frame.faded(seen, || self.paint(frame, true, (room, room))))
             }
         });
         if done.is_ok() {
@@ -1287,6 +1295,22 @@ impl Finder {
         // (The card under the pointer saying what its button does as it is drawn now: a fetch that came, or stopped.)
         let hovered = self.hovered();
         self.tip_for(hovered);
+    }
+
+    /// How clear it is now, coming in as it opens (see `came`): faded in over `motion::QUICK` (with Windows' animation
+    /// effects off, `motion::REDUCED`), its frames asked for till it is in.
+    fn seen(&mut self) -> f32 {
+        let Some(came) = self.came else { return 1.0 };
+        let reduced = crate::ui::motion::reduced();
+        let long = if reduced { crate::ui::motion::REDUCED } else { crate::ui::motion::QUICK };
+        let t = came.elapsed().as_secs_f32() / long.as_secs_f32();
+        if t >= 1.0 {
+            self.came = None;
+            crate::ui::motion::frames::none(self.hwnd, COMING);
+            return 1.0;
+        }
+        crate::ui::motion::frames::every(self.hwnd, COMING);
+        if reduced { crate::ui::motion::LINEAR.at(t) } else { crate::ui::motion::ENTER.at(t) }
     }
 
     /// How tall the sheet is for what it shows (DIPs).
@@ -3285,7 +3309,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     finder.caret_on = !finder.caret_on;
                     finder.draw();
                 }),
-                SLIDING | TURNING | LIGHTING => {
+                SLIDING | TURNING | LIGHTING | COMING => {
                     crate::ui::motion::frames::took(hwnd);
                     with(Finder::draw)
                 }
