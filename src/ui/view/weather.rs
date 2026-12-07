@@ -262,7 +262,8 @@ fn paint_top(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), fore
         frame.icon(Icon::MapPin, Point { x: left + 6.0, y: y + PLACE / 2.0 }, 12.0, theme.text2);
     }
     frame.text(&place, theme.title, theme.text, left + pin, frame.line_in(theme.title, y, PLACE), wide - pin + 1.0, Align::Start);
-    let big = Font { size: 52.0, weight: 250.0, ..theme.figure };
+    // (As heavy as the panel's own large figures, in every skin.)
+    let big = Font { size: 52.0, ..theme.figure };
     let now = degrees(forecast.temp, fahrenheit);
     // (The degree sign hangs past the middle, as iPhone's: the figure alone is centred.)
     let figure_w = frame.measure(&now.to_string(), big);
