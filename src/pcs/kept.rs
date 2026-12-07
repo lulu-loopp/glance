@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn what_was_known_of_a_pc_is_read_back() {
         let dir = crate::settings::local_dir().join("pcs-seen");
-        let mut known = Machine { info: Some(Arc::new(crate::ui::view::tests::info())), interval_ms: 1000, ..Machine::default() };
+        let known = Machine { info: Some(Arc::new(crate::ui::view::tests::info())), interval_ms: 1000, ..Machine::default() };
         for t in [1_000, 2_000, 3_000] {
             known.history.push(Sample { t, cpu: Some(t as f32 / 100.0), ..crate::ui::view::tests::sample(None, None, None) }, 10);
         }

@@ -364,6 +364,9 @@ pub struct GpuSample {
     pub fan_rpm: Option<u32>,
     /// Watts, as a discrete card's driver reports them.
     pub power: Option<f32>,
+    /// What holds its clock back, as its maker's library tells (NVIDIA's): none where that is not read.
+    #[serde(default)]
+    pub limit: Option<GpuLimit>,
     /// Whether it sleeps (powered down, as a laptop's discrete GPU is while nothing draws on it): its driver is not
     /// asked anything then, and it has no readings but its use and its memory, as Windows counts them.
     #[serde(default)]

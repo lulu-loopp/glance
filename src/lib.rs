@@ -20,6 +20,8 @@ mod detector;
 mod push;
 #[cfg(windows)]
 mod handoff;
+#[cfg(windows)]
+mod history;
 mod frames;
 #[cfg(windows)]
 mod clipboard;
@@ -832,6 +834,9 @@ pub fn run() {
                     told.tell(&sample, &app().info());
                 }
                 pcs::sampled(&sample, &app().info(), want.interval_ms as u64);
+                // (Kept on disk, a day of it: see `history`.)
+                #[cfg(windows)]
+                history::sampled(&sample, &app().info(), Duration::from_millis(want.interval_ms as u64));
                 controller.record(sample);
             }
         }

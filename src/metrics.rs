@@ -681,6 +681,7 @@ impl Sampler {
                 fan_rpm: None,
                 clock_mhz: None,
                 power: None,
+                limit: None,
                 asleep: adapter.asleep,
             };
             let libraries = from_libraries.get(at).copied().flatten();
@@ -768,6 +769,7 @@ fn from_driver(libraries: Option<gpu_libraries::Read>, integrated: bool, graphic
         // Intel's graphics built into the CPU: what the CPU counts its graphics' plane drew, where it counts it (its
         // library said, of older ones, what the whole CPU drew), else what the library says.
         power: graphics_power.filter(|_| integrated).or_else(|| libraries.and_then(|read| read.power)),
+        limit: libraries.and_then(|read| read.limit),
         ..gpu
     }
 }
