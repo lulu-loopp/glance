@@ -3198,6 +3198,8 @@ struct Panel<'a> {
     /// Where clicks and wheel turns land, from the panel's corner, and
     /// where that corner is in the window (DIPs).
     hits: Vec<HitBox>,
+    /// Those of `hits` that move with the charts' paper, as they were last drawn (see `render::Drawn::moving`).
+    moving: Vec<HitBox>,
     /// Where each thing on its station has its face, as `hits` are (see `view::faces`).
     faces: Vec<(Hit, view::Rect)>,
     /// Where its settings' button was as the settings were asked from it, while they are (see `settings_here`).
@@ -3385,6 +3387,7 @@ impl<'a> Panel<'a> {
             held: None,
             style: String::new(),
             hits: Vec::new(),
+            moving: Vec::new(),
             faces: Vec::new(),
             settings_from: None,
             corner: (0.0, 0.0),
@@ -5446,7 +5449,7 @@ impl<'a> Panel<'a> {
                 return;
             }
         };
-        let (hits, grounded) = (drawn.hits, drawn.grounded);
+        let (hits, moving, grounded) = (drawn.hits, drawn.moving, drawn.grounded);
         if let (Some((_, carried, drag, from, _)), Some(recorded)) = (lifting, lifted) {
             // (Each in its room on the screen, its box as large as it is drawn there.)
             let tiles: Vec<crate::carry::Tile> = recorded
@@ -5481,7 +5484,9 @@ impl<'a> Panel<'a> {
         let mut choices_moving = false;
         if let Some(hits) = hits {
             // (Its buttons over what is under them.)
-            self.hits = rack_hits.into_iter().chain(hits).collect();
+            // (What moves with the charts first, over them.)
+            self.hits = rack_hits.into_iter().chain(moving.iter().copied()).chain(hits).collect();
+            self.moving = moving;
             // Another PC shown: nothing in it acts on either PC, nor is lit as though it would (see `remote_takes`), but
             // what plays there where it lets this PC control it.
             if remote {
@@ -5492,6 +5497,14 @@ impl<'a> Panel<'a> {
             choices_moving = view::show_choice(&mut self.scrolls, &mut self.choice_shown, &self.hits, self.tab.there(&crate::station::run::shown()));
             self.follow_settings();
             self.hover_again();
+        } else if moving != self.moving {
+            // (Where they are now, the rest as they were: the pointer over one now, or no longer, is told.)
+            self.hits.retain(|hit| !self.moving.contains(hit));
+            self.hits.splice(0..0, moving.iter().copied());
+            self.moving = moving;
+            if self.pointer.is_some_and(|at| self.lit_at(at) != self.hover) {
+                self.hover_again();
+            }
         }
         // (In the window: where it is painted in it, and where in that.)
         self.corner = (x + offset.0 as f32 / px, y + offset.1 as f32 / px);
@@ -6150,6 +6163,7 @@ impl<'a> Panel<'a> {
                 self.next_frame = Instant::now();
             }
             Some(Hit::AiKey(source)) => crate::show_ai_key(source.id(), self.on_screen(Hit::AiKey(source))),
+            Some(Hit::Stop) => crate::show_history(self.on_screen(Hit::Stop)),
             Some(hit) if crate::station::pressed(hit) => {}
             Some(Hit::Tab(tab)) => {
                 self.tab = tab;
@@ -7351,6 +7365,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The panel's charts going on from the readings kept before a stop Windows logged, the stop marked, and the mark's
+    /// card, in each skin, light and dark, in Chinese and English (in `target/stop`).
+    #[test]
+    #[cfg(feature = "studio")]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn draws_the_stop_on_the_charts() {
+        use crate::history::{Field, HardwareError, Part, Restart, Second, Stopped, FIELDS};
+        use crate::ui::theme::Skin;
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        let gfx = gfx::held().unwrap();
+        let out = std::path::PathBuf::from(format!("{}/target/stop", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        let mut known = vec!["cpu".to_string()];
+        known.extend(info.gpu_modules());
+        known.extend(["memory", "network"].map(String::from));
+        let prefs = Prefs::resolve(&serde_json::Value::Null, &known);
+        // Forty seconds kept before the stop, hot and busy, eight unread while the PC started again, then twenty read.
+        let start = 1_765_000_000u64;
+        let kept = |at: u64| {
+            let mut values = [None; FIELDS];
+            let wave = ((at % 7) as f32 - 3.0) * 0.8;
+            for (field, value) in [(Field::CpuTemp, 92.0), (Field::CpuPower, 225.0), (Field::CpuGhz, 5.4), (Field::CpuLoad, 95.0), (Field::GpuTemp, 83.0), (Field::GpuHotSpot, 103.0), (Field::GpuPower, 310.0), (Field::GpuLoad, 98.0), (Field::MemoryLoad, 71.0), (Field::NetDown, 1.2e6), (Field::NetUp, 0.2e6)] {
+                values[field as usize] = Some(value + wave);
+            }
+            Second { at: at as u32, interval_ms: 1000, cpu_limit: None, gpu_limit: None, values }
+        };
+        let seconds: Vec<Second> = (start..start + 40).map(kept).collect();
+        let mut samples: Vec<Sample> = seconds.iter().map(|second| crate::history::sample_of(Some(second), 0, &info)).collect();
+        samples.push(crate::history::sample_of(None, (start + 41) * 1000, &info));
+        let back = start + 48;
+        samples.extend((0..20).map(|at| crate::studio::made_up(&info, ((back + at) * 1000) as f64, at, 0.2, None)));
+        let history: Vec<Arc<Sample>> = samples.into_iter().map(Arc::new).collect();
+        let seen = Seen::of(&history);
+        let pen = history.last().unwrap().t as f64 - 1000.0 - PEN_LAG_MS;
+        let last = seconds.last().unwrap().clone();
+        crate::history::pretend_stopped(Some(Stopped {
+            at_ms: (last.at as u64 + 1) * 1000,
+            restart: Restart { logged: (back - 2) * 1000, bug_check: None },
+            errors: vec![HardwareError { logged: (start + 39) * 1000, part: Part::Processor, fatal: false }],
+            last,
+        }));
+        let scale = 2.0;
+        for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
+            for dark in [false, true] {
+                for lang in [Lang::Zh, Lang::En] {
+                    let theme = Theme::new(skin, dark);
+                    let scene = Scene { music_apart: false, hint: None, thumbs: &crate::ui::view::RESTING, info: &info, prefs: &prefs, theme: &theme, lang, history: &history, seen: &seen, pen_ms: pen, scrolls: view::Scrolls::default(), tab: view::Tab::default(), hover: Some(Hit::Stop), pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+                    let name = format!("{skin:?}-{}-{}", if dark { "dark" } else { "light" }, if lang == Lang::Zh { "zh" } else { "en" });
+                    for (what, lanes) in [("panel", view::lanes(&scene)), ("card", vec![view::stop_card(&scene).unwrap()])] {
+                        let layout = Layout::with_columns(lanes.iter().map(|lane| lane.height(&theme)).collect(), 1, &theme);
+                        let size = ((layout.width() * scale).ceil() as u32, (layout.height() * scale).ceil() as u32);
+                        let mut moving = Vec::new();
+                        let pixels = gfx
+                            .draw_offscreen(size, scale, |frame| {
+                                let mut layers = PanelLayers::default();
+                                let picture = render::Picture { scene: &scene, lanes: &lanes, layout: &layout, small: None, size: (layout.width(), layout.height()), at: (0.0, 0.0), edge: None, backdrop: None, frost: 0.4, rough: false };
+                                moving = layers.draw(frame, &picture, Matrix3x2::identity(), scale).unwrap().moving;
+                            })
+                            .unwrap();
+                        crate::studio::save_png(&out.join(format!("{name}-{what}.png")), size.0, size.1, &pixels).unwrap();
+                        // (Each chart's mark may be pointed at, there alone.)
+                        if what == "panel" {
+                            assert!(!moving.is_empty() && moving.iter().all(|hit| hit.4 == Hit::Stop && hit.2 < 20.0), "{name}: {moving:?}");
+                        }
+                    }
+                }
+            }
+        }
+        crate::history::pretend_stopped(None);
     }
 
     /// The calendar's lane, with made-up events today and on days about it, in each skin, light and dark, in Chinese and

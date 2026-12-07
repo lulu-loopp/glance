@@ -463,6 +463,13 @@ pub(crate) fn show_calendar_settings(place: Option<windows::Win32::Foundation::R
     ui::settings_window::open_at_calendar(place);
 }
 
+/// The settings shown at the history's page, at the stop the charts mark, poured out of `place`: from that mark.
+#[cfg(windows)]
+pub(crate) fn show_history(place: Option<windows::Win32::Foundation::RECT>) {
+    app().controller.dismiss();
+    ui::settings_window::open_at_history(place);
+}
+
 /// The settings shown at the workbench's page (the station's choices are there), poured out of `place`.
 pub(crate) fn show_workbench_settings(place: Option<windows::Win32::Foundation::RECT>) {
     app().controller.dismiss();
@@ -775,9 +782,9 @@ pub fn run() {
     #[cfg(windows)]
     if app().settings.lock().unwrap().history {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
-        let restored = history::restored(&app().info(), panel::LONGEST_SPAN, now);
-        if let Some(last) = restored.iter().rev().nth(1) {
-            history::look_for_a_stop((last.t / 1000) as u32);
+        let (restored, last) = history::restored(&app().info(), panel::LONGEST_SPAN, now);
+        if let Some(last) = last {
+            history::look_for_a_stop(last);
         }
         controller.restore(restored);
     }

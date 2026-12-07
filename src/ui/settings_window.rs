@@ -351,6 +351,8 @@ const TO_DEVICES: u32 = WM_APP + 55;
 const TO_AI_KEY: u32 = WM_APP + 56;
 /// Asked to turn to the calendar's page: from the red dot of a calendar not read.
 const TO_CALENDAR: u32 = WM_APP + 57;
+/// Asked to turn to the history's page, at the stop marked on the panel's charts (see `open_at_history`).
+const TO_HISTORY: u32 = WM_APP + 58;
 const GUIDE_TOLD: u32 = WM_APP + 47;
 /// What the window of a report's thread tells it (see `ask::thread::open`): the user sent what they wrote there,
 /// closed the report or opened it again, or closed the window. Kept as told (`THREAD_SEND`, `THREAD_TURN`,
@@ -449,6 +451,12 @@ pub fn open_at_devices(place: Option<RECT>) {
     open_at(Asked { to: Some(To::Devices), place });
 }
 
+/// Opens the window (as `open`) at the history's page, the ten minutes before the stop the panel's charts mark shown:
+/// from that mark, pressed.
+pub fn open_at_history(place: Option<RECT>) {
+    open_at(Asked { to: Some(To::History), place });
+}
+
 /// The AI provider whose key was asked for (by its lane's id), till the window takes it (see `To::AiKey`).
 static AI_KEY_ASKED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -493,6 +501,8 @@ enum To {
     AiKey,
     /// The calendar's page (see `open_at_calendar`).
     Calendar,
+    /// The history's page, at the stop the panel's charts mark (see `open_at_history`).
+    History,
 }
 
 impl Asked {
@@ -517,6 +527,7 @@ impl To {
             Some(To::Devices) => 8,
             Some(To::AiKey) => 9,
             Some(To::Calendar) => 10,
+            Some(To::History) => 11,
         }
     }
 
@@ -532,6 +543,7 @@ impl To {
             8 => Some(To::Devices),
             9 => Some(To::AiKey),
             10 => Some(To::Calendar),
+            11 => Some(To::History),
             _ => None,
         }
     }
@@ -552,6 +564,7 @@ fn open_at(asked: Asked) {
             Some(To::Devices) => Some(TO_DEVICES),
             Some(To::AiKey) => Some(TO_AI_KEY),
             Some(To::Calendar) => Some(TO_CALENDAR),
+            Some(To::History) => Some(TO_HISTORY),
             None => None,
         };
         if let Some(message) = message {
@@ -3246,6 +3259,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             with_ui(|ui| ui.turn_as_asked(To::Calendar));
             LRESULT(0)
         }
+        TO_HISTORY => {
+            with_ui(|ui| ui.turn_as_asked(To::History));
+            LRESULT(0)
+        }
         TO_AI_KEY => {
             with_ui(|ui| ui.turn_as_asked(To::AiKey));
             LRESULT(0)
@@ -4440,6 +4457,12 @@ impl Ui {
             To::Disk => self.turn_to(Page::Disk),
             To::Devices => self.turn_to(Page::Devices),
             To::Calendar => self.turn_to(Page::Calendar),
+            To::History => {
+                self.turn_to(Page::History);
+                if let (Some(history), Some(stopped)) = (self.history.as_mut(), crate::history::stopped()) {
+                    history.look_before(stopped.last.at);
+                }
+            }
             // The provider's card opened, its first key not set (else its first) being written and marked a moment.
             To::AiKey => {
                 let Some(id) = AI_KEY_ASKED.lock().unwrap().take() else { return };
@@ -4499,7 +4522,7 @@ impl Ui {
             let (hwnd, dark, lang) = (self.hwnd, self.dark, self.lang);
             match self.history.as_mut() {
                 Some(history) => history.opened(),
-                None => self.history = Some(crate::ui::history::Viewer::new(hwnd, dark, lang)),
+                None => self.history = Some(crate::ui::history::Viewer::new(hwnd, dark, lang, &self.settings.history_lines)),
             }
         }
         self.next_frame = Instant::now();
@@ -7364,13 +7387,19 @@ impl Ui {
         }
         // (The history's: its switch pressed turns the recording on or off here, as the settings' switches do.)
         if std::mem::take(&mut self.history_pressed) {
-            let flipped = self.history.as_mut().is_some_and(|history| {
+            let (flipped, lines) = self.history.as_mut().map_or((false, None), |history| {
                 history.released(x, y);
-                history.take_flip()
+                (history.take_flip(), history.take_lines())
             });
             super::window::let_go_of_capture(self.hwnd);
             if flipped {
                 self.settings.history ^= true;
+            }
+            let chosen = lines.is_some();
+            if let Some(lines) = lines {
+                self.settings.history_lines = lines;
+            }
+            if flipped || chosen {
                 self.save();
             }
             return;

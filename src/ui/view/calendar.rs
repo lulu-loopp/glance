@@ -947,6 +947,11 @@ pub fn problem_card(scene: &Scene) -> Option<Lane> {
     (!lines.is_empty()).then(|| Lane { id: "calendar".into(), blocks: vec![Block::EventCard(EventCard { title: scene.lang.pick("日历未能更新", "Calendars not updated").to_string(), lines })], ink: scene.theme.ink("calendar") })
 }
 
+/// A card told as an event's is, of something else: its title and its lines, in the ink of the lane `id`.
+pub(crate) fn told_card(id: &str, title: String, lines: Vec<(Icon, Option<u32>, String)>, ink: Ink) -> Lane {
+    Lane { id: id.into(), blocks: vec![Block::EventCard(EventCard { title, lines })], ink }
+}
+
 /// The lines of that card, in `lang`.
 fn problems_told(lang: Lang) -> Vec<(Icon, Option<u32>, String)> {
     let snapshot = store::snapshot();

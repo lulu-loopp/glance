@@ -116,6 +116,42 @@ pub struct Second {
     pub values: [Option<f32>; FIELDS],
 }
 
+impl Field {
+    /// Every one, in the order of a slot.
+    pub const ALL: [Field; FIELDS] = [Field::CpuTemp, Field::CpuPower, Field::CpuGhz, Field::CpuLoad, Field::GpuTemp, Field::GpuHotSpot, Field::GpuMemoryTemp, Field::GpuPower, Field::GpuMhz, Field::GpuLoad, Field::GpuFan, Field::CpuFan, Field::MemoryLoad, Field::BoardTemp, Field::DriveTemp, Field::NetDown, Field::NetUp, Field::DiskRead, Field::DiskWrite];
+
+    /// Its name where it is kept or asked for (the settings keep the history's lines by it; the agent's series are named
+    /// alike, the card's with its number): never changed once given.
+    pub fn key(self) -> &'static str {
+        match self {
+            Field::CpuTemp => "cpu.celsius",
+            Field::CpuPower => "cpu.watts",
+            Field::CpuGhz => "cpu.ghz",
+            Field::CpuLoad => "cpu.percent",
+            Field::GpuTemp => "gpu.celsius",
+            Field::GpuHotSpot => "gpu.hot_spot_celsius",
+            Field::GpuMemoryTemp => "gpu.memory_celsius",
+            Field::GpuPower => "gpu.watts",
+            Field::GpuMhz => "gpu.mhz",
+            Field::GpuLoad => "gpu.percent",
+            Field::GpuFan => "gpu.fan_rpm",
+            Field::CpuFan => "cpu.fan_rpm",
+            Field::MemoryLoad => "memory.percent",
+            Field::BoardTemp => "board.celsius",
+            Field::DriveTemp => "drive.celsius",
+            Field::NetDown => "network.down_bytes_per_s",
+            Field::NetUp => "network.up_bytes_per_s",
+            Field::DiskRead => "disk.read_bytes_per_s",
+            Field::DiskWrite => "disk.write_bytes_per_s",
+        }
+    }
+
+    /// The one named `key`, if any is.
+    pub fn of_key(key: &str) -> Option<Field> {
+        Field::ALL.into_iter().find(|field| field.key() == key)
+    }
+}
+
 impl Second {
     /// What is kept of `sample`, taken `interval` after the one before, of the PC `info` tells of: its CPU's, its
     /// first card's not built into the CPU (or its only card's), its CPU fan's (the first fan, where none is named
@@ -322,34 +358,71 @@ pub fn sample_of(second: Option<&Second>, at_ms: u64, info: &StaticInfo) -> Samp
 }
 
 /// The samples the panel's charts go on from as Glance starts, `now_ms` it being now: what was kept in the `span`
-/// before, then a sample of nothing (the line breaks there); none, where nothing was kept that recently.
-pub fn restored(info: &StaticInfo, span: Duration, now_ms: u64) -> Vec<Sample> {
+/// before, then a sample of nothing (the line breaks there), and the last second kept; none, where nothing was kept
+/// that recently.
+pub fn restored(info: &StaticInfo, span: Duration, now_ms: u64) -> (Vec<Sample>, Option<Second>) {
     let now = (now_ms / 1000) as u32;
     let seconds = read(now.saturating_sub(span.as_secs() as u32), now + 1);
-    let Some(last) = seconds.last() else { return Vec::new() };
+    let Some(last) = seconds.last().cloned() else { return (Vec::new(), None) };
     let broken = last.at as u64 * 1000 + last.interval_ms.max(1000) as u64;
-    seconds.iter().map(|second| sample_of(Some(second), 0, info)).chain(std::iter::once(sample_of(None, broken.min(now_ms), info))).collect()
+    let samples = seconds.iter().map(|second| sample_of(Some(second), 0, info)).chain(std::iter::once(sample_of(None, broken.min(now_ms), info))).collect();
+    (samples, Some(last))
 }
 
-/// When the PC stopped without shutting down before this start (milliseconds since the Unix epoch, the second after
-/// the last kept before it), as Windows logged it (see `look_for_a_stop`): the panel's charts mark it.
-static STOPPED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-
-pub fn stopped() -> Option<u64> {
-    *STOPPED.lock().unwrap()
+/// A stop without shutting down before this start, as Windows logged it, that the panel's charts mark: the second after
+/// the last kept before it (ms since the Unix epoch, where the mark is), the restart logged, the hardware errors logged
+/// about it and that last second kept.
+#[derive(Clone, Debug)]
+pub struct Stopped {
+    pub at_ms: u64,
+    pub restart: Restart,
+    pub errors: Vec<HardwareError>,
+    pub last: Second,
 }
 
-/// Whether Windows logged a stop without shutting down after the second `last` (seconds since the Unix epoch, the last
-/// kept before this start): if so, when it is kept (see `stopped`). Asked on a thread of its own as Glance starts.
-pub fn look_for_a_stop(last: u32) {
+/// That stop, where there is one (see `look_for_a_stop`).
+static STOPPED: std::sync::Mutex<Option<Stopped>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    /// In a test, the stop it made up (see `pretend_stopped`), seen by its thread alone: none other's charts mark it.
+    static PRETENDED: std::cell::RefCell<Option<Stopped>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn pretend_stopped(stopped: Option<Stopped>) {
+    PRETENDED.with(|pretended| *pretended.borrow_mut() = stopped);
+}
+
+pub fn stopped() -> Option<Stopped> {
+    #[cfg(test)]
+    return PRETENDED.with(|pretended| pretended.borrow().clone());
+    #[cfg(not(test))]
+    STOPPED.lock().unwrap().clone()
+}
+
+/// Where its mark is, alone (ms since the Unix epoch): asked of every chart as it is drawn.
+pub fn stopped_at() -> Option<u64> {
+    #[cfg(test)]
+    return PRETENDED.with(|pretended| pretended.borrow().as_ref().map(|stopped| stopped.at_ms));
+    #[cfg(not(test))]
+    STOPPED.lock().unwrap().as_ref().map(|stopped| stopped.at_ms)
+}
+
+/// Whether Windows logged a stop without shutting down after `last`, the last second kept before this start: if so,
+/// it is kept (see `stopped`), with the hardware errors logged within ten minutes of it. Asked on a thread of its own
+/// as Glance starts.
+pub fn look_for_a_stop(last: Second) {
     std::thread::Builder::new()
         .name("glance: a stop looked for".into())
         .spawn(move || {
-            let (restarts, _) = told_by_windows(Duration::from_secs(3600));
-            if restarts.iter().any(|restart| restart.logged / 1000 > last as u64) {
-                // (Drawn with the next sample, a second away.)
-                *STOPPED.lock().unwrap() = Some((last as u64 + 1) * 1000);
-            }
+            let (restarts, errors) = told_by_windows(Duration::from_secs(3600));
+            let after = last.at as u64 * 1000;
+            let Some(restart) = restarts.into_iter().find(|restart| restart.logged > after) else { return };
+            const AROUND: u64 = 600_000;
+            let errors = errors.into_iter().filter(|error| error.logged + AROUND >= after && error.logged <= restart.logged + AROUND).collect();
+            // (Drawn with the next sample, a second away.)
+            *STOPPED.lock().unwrap() = Some(Stopped { at_ms: after + 1000, restart, errors, last });
         })
         .expect("a thread started");
 }
@@ -552,6 +625,15 @@ mod tests {
         let gap = sample_of(None, 5, &info);
         assert_eq!((gap.t, gap.cpu, gap.memory.used, gap.net_down, gap.cpu_sensors.is_none()), (5, None, 0, None, true));
         assert!(gap.gpus.iter().all(|gpu| gpu.power.is_none() && gpu.usage.is_none()));
+    }
+
+    /// Each reading has a key of its own, read back as itself, in the order of a slot.
+    #[test]
+    fn each_field_is_named_once() {
+        for (at, field) in Field::ALL.into_iter().enumerate() {
+            assert_eq!(field as usize, at);
+            assert_eq!(Field::of_key(field.key()), Some(field));
+        }
     }
 
     #[test]

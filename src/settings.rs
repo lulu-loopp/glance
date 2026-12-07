@@ -1061,6 +1061,9 @@ pub struct Settings {
     pub file_index: bool,
     /// Whether the readings of the last day are kept on disk as they are taken (see `history`).
     pub history: bool,
+    /// The readings whose lines the history's page lays over its chart, in the order they were chosen (by
+    /// `history::Field::key`).
+    pub history_lines: Vec<String>,
     pub view: serde_json::Value,
 }
 
@@ -1293,6 +1296,7 @@ impl Default for Settings {
             agent_interface: false,
             file_index: true,
             history: true,
+            history_lines: ["cpu.celsius", "cpu.watts", "cpu.ghz"].map(String::from).to_vec(),
             view: serde_json::Value::Null,
         }
     }

@@ -377,6 +377,7 @@ fn within_area(inner: RECT, outer: RECT) -> bool {
 fn told(scene: &Scene, hit: Hit, there: Option<&Vec<crate::folders::Folder>>) -> Option<view::Lane> {
     match hit {
         Hit::Weather => view::weather::card(scene),
+        Hit::Stop => view::stop_card(scene),
         Hit::AiSlot(spot) => view::ai::card(scene, spot),
         Hit::Folder(number) => match there {
             Some(there) => view::folders::card(scene, there, number),

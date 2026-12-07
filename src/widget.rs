@@ -1598,7 +1598,7 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
         Some((_, Before::Shown(old))) => Some((view::lanes_at(scene, |_| old.detail), placed(old), old.clone())),
         _ => None,
     };
-    let (layers, before, drawn, morph_layer) = (&mut readings.layers, readings.morph.as_mut().map(|(_, before)| before), &mut readings.drawn, &mut readings.morph_layer);
+    let (layers, before, drawn, morph_layer, (content, moving)) = (&mut readings.layers, readings.morph.as_mut().map(|(_, before)| before), &mut readings.drawn, &mut readings.morph_layer, (&mut readings.content, &mut readings.moving));
     match (turning, before) {
         (Some(t), Some(before)) => {
             // Turning: the skin's ground as it is now, and over it each
@@ -1631,8 +1631,17 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
             (None, whole)
         }
         _ => match layers.draw_on(frame, picture, local, px, others) {
-            // (Its readings drawn again: where each thing to press now is.)
-            Ok(drawn) => (drawn.hits, whole),
+            // (Its readings drawn again: where each thing to press now is. Or what moves with its charts moved: where
+            // that is now, the rest where it was.)
+            Ok(drawn) => {
+                let anew = drawn.hits.is_some();
+                if let Some(hits) = drawn.hits {
+                    *content = hits;
+                }
+                let moved = drawn.moving != *moving;
+                *moving = drawn.moving;
+                ((anew || moved).then(|| moving.iter().chain(content.iter()).copied().collect()), whole)
+            }
             Err(error) => {
                 note(format!("widget: not drawn: {error}"));
                 (None, false)
@@ -1710,6 +1719,10 @@ struct Readings {
     /// Where a press finds what it shows, as it was last drawn anew (DIPs from its corner): merged, given with what
     /// plays' again each frame it is drawn from its layers as it was (see `draw_merged`).
     hits: Vec<view::HitBox>,
+    /// Where clicks land on its readings as they were last drawn anew, and on what moves with its charts' paper as it
+    /// was drawn last frame (see `render::Drawn::moving`): this frame's are both, those first.
+    content: Vec<view::HitBox>,
+    moving: Vec<view::HitBox>,
 }
 
 impl Readings {
@@ -1719,7 +1732,7 @@ impl Readings {
     }
 
     fn new(choice: Choice) -> Self {
-        Readings { layers: PanelLayers::default(), choice, last: None, morph: None, drawn: Vec::new(), morph_layer: Layer::default(), arranged: None, away: render::Away::default(), station_was: None, taken: None, scrolls: view::Scrolls::default(), tab: view::Tab::default(), laid: Vec::new(), lanes: crate::settings::Part::Monitor, only: None, note_shown: view::NoteShown::default(), source_shown: view::SourceShown::default(), choice_shown: view::ChoiceShown::default(), hits: Vec::new() }
+        Readings { layers: PanelLayers::default(), choice, last: None, morph: None, drawn: Vec::new(), morph_layer: Layer::default(), arranged: None, away: render::Away::default(), station_was: None, taken: None, scrolls: view::Scrolls::default(), tab: view::Tab::default(), laid: Vec::new(), lanes: crate::settings::Part::Monitor, only: None, note_shown: view::NoteShown::default(), source_shown: view::SourceShown::default(), choice_shown: view::ChoiceShown::default(), hits: Vec::new(), content: Vec::new(), moving: Vec::new() }
     }
 
     /// Where a press finds what it shows, as it was drawn this frame: anew (where `drawn` says), or from its layers as
@@ -5129,6 +5142,7 @@ impl Widget {
                                     self.next_frame = Instant::now();
                                 }
                                 Some(view::Hit::AiKey(source)) => crate::show_ai_key(source.id(), self.box_on_screen(view::Hit::AiKey(source))),
+                                Some(view::Hit::Stop) => crate::show_history(self.box_on_screen(view::Hit::Stop)),
                                 // Its process list sorted by the header clicked, as a panel's is (the sort is one for
                                 // all: kept, every one shows it as it restyles).
                                 Some(view::Hit::Sort(sort)) => {

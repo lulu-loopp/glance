@@ -1,7 +1,8 @@
 //! The history page of the settings window (see `settings_window`, `Page::History`): the readings kept of the last day
-//! (see `crate::history`) as charts one under another, each component's in its skin's colour, what held the processors
-//! back as lanes under them; above them each start after a stop Windows logged, with what it logged of it and what was
-//! read last before it. A range is chosen by its buttons, or dragged over the charts to be looked at closer (down to
+//! (see `crate::history`) listed on the left with what each read at the pointer and its least, mean and most in the
+//! range, those chosen from the list laid over one chart on the right (each over its own range, in the window's accent
+//! and the disk organizer's colours), what held the processors back as lanes under it; above them each start after a
+//! stop Windows logged, with what it logged of it and what was read last before it. A range is chosen by its buttons, or dragged over the charts to be looked at closer (down to
 //! ten seconds), the wheel turned over them to zoom about the pointer; a double-click shows the range chosen again.
 
 use std::thread::JoinHandle;
@@ -12,7 +13,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::disk::map::Rect;
-use crate::history::{Field, HardwareError, Limit, Part, Restart, Second, SECONDS};
+use crate::history::{Field, HardwareError, Limit, Part, Restart, Second, FIELDS, SECONDS};
 use crate::ui::canvas::{Align, Canvas, Color, Family, Fill, Font, Point};
 use crate::ui::disk::{button, fill, Palette};
 use crate::ui::gfx::Frame;
@@ -29,12 +30,14 @@ const SWITCH_H: f32 = 68.0;
 const STOP_H: f32 = 74.0;
 /// The stops listed at most, the latest first.
 const STOPS_SHOWN: usize = 3;
-/// The room of a chart's value and unit, right of its name.
-const VALUE_W: f32 = 76.0;
-/// How tall a chart is at least and at most, and a limit's lane.
-const TRACK_LEAST: f32 = 34.0;
-const TRACK_MOST: f32 = 60.0;
-const LANE_H: f32 = 24.0;
+/// The readings' list: how wide it is at most, its head's height, a row's and a group's name's, the room of a unit.
+const TABLE_W: f32 = 440.0;
+const HEAD_H: f32 = 22.0;
+const ROW_H: f32 = 26.0;
+const GROUP_H: f32 = 24.0;
+const UNIT_W: f32 = 34.0;
+/// A limit's lane, its name over its band.
+const LANE_H: f32 = 26.0;
 /// The shortest range looked at.
 const SHORTEST: u32 = 10;
 /// How long before a stop the range before it shows.
@@ -48,27 +51,11 @@ fn body(size: f32, weight: f32) -> Font {
     Font::new(Family::Segoe, size, weight)
 }
 
-/// The charts, in the order they are shown as the room allows: the CPU's and the card's first.
-const CHARTS: [Field; 19] = [
-    Field::CpuTemp,
-    Field::CpuPower,
-    Field::CpuGhz,
-    Field::CpuLoad,
-    Field::GpuTemp,
-    Field::GpuHotSpot,
-    Field::GpuPower,
-    Field::GpuMhz,
-    Field::CpuFan,
-    Field::GpuLoad,
-    Field::GpuMemoryTemp,
-    Field::GpuFan,
-    Field::MemoryLoad,
-    Field::BoardTemp,
-    Field::DriveTemp,
-    Field::NetDown,
-    Field::NetUp,
-    Field::DiskRead,
-    Field::DiskWrite,
+/// The readings as the list groups them, each group named.
+const GROUPS: [(&str, &str, &[Field]); 3] = [
+    ("CPU", "CPU", &[Field::CpuTemp, Field::CpuPower, Field::CpuGhz, Field::CpuLoad, Field::CpuFan]),
+    ("显卡", "GPU", &[Field::GpuTemp, Field::GpuHotSpot, Field::GpuMemoryTemp, Field::GpuPower, Field::GpuMhz, Field::GpuLoad, Field::GpuFan]),
+    ("其他", "Other", &[Field::MemoryLoad, Field::BoardTemp, Field::DriveTemp, Field::NetDown, Field::NetUp, Field::DiskRead, Field::DiskWrite]),
 ];
 
 /// A chart's name, its unit and how many decimals its values are told with, and what a value kept is divided by for
@@ -100,17 +87,6 @@ fn named(field: Field, lang: Lang) -> (&'static str, &'static str, usize) {
         Field::NetUp => (lang.pick("网络上传", "Upload"), "MB/s", 1),
         Field::DiskRead => (lang.pick("磁盘读取", "Disk read"), "MB/s", 1),
         Field::DiskWrite => (lang.pick("磁盘写入", "Disk write"), "MB/s", 1),
-    }
-}
-
-/// The least and most a chart's values are drawn between, of the values `seen` in the range: a temperature from 20 °C
-/// to 100 °C at least, a load from none to all, the rest from none to a tenth over the most seen.
-fn scale_of(field: Field, seen: Option<(f32, f32)>) -> (f32, f32) {
-    let (least, most) = seen.unwrap_or((0.0, 1.0));
-    match field {
-        Field::CpuLoad | Field::GpuLoad | Field::MemoryLoad => (0.0, 100.0),
-        Field::CpuTemp | Field::GpuTemp | Field::GpuHotSpot | Field::GpuMemoryTemp | Field::BoardTemp | Field::DriveTemp => (least.min(20.0), most.max(100.0)),
-        _ => (0.0, (most * 1.1).max(1.0)),
     }
 }
 
@@ -160,6 +136,10 @@ enum Target {
     Range(Range),
     Stop(u32),
     Reset,
+    /// A reading's row in the list: its line laid over the chart or taken off.
+    Row(Field),
+    /// The list's scroll thumb.
+    Thumb,
 }
 
 /// A drag over the charts: where it began and where it is now, as shares of the charts' width.
@@ -194,10 +174,23 @@ pub struct Viewer {
     flip: bool,
     /// Whether a range was chosen yet: till one is, the latest stop's is shown as it is found.
     chosen: bool,
+    /// The readings whose lines are laid over the chart, in the order chosen, and whether that changed since the
+    /// window last asked (see `take_lines`).
+    lines: Vec<Field>,
+    lines_changed: bool,
+    /// What the range holds, as last summed up (see `Summary`).
+    summary: Option<Summary>,
+    /// Where the list's rows are drawn, how far they scroll, how far they are scrolled, and how far down its thumb was
+    /// taken hold of while it is held.
+    list: Rect,
+    list_most: f32,
+    scroll: f32,
+    thumb_held: Option<f32>,
 }
 
 impl Viewer {
-    pub fn new(hwnd: HWND, dark: bool, lang: Lang) -> Viewer {
+    /// Made with the lines of the readings `lines` (by `Field::key`, as the settings keep them) laid over the chart.
+    pub fn new(hwnd: HWND, dark: bool, lang: Lang, lines: &[String]) -> Viewer {
         let mut viewer = Viewer {
             hwnd,
             lang,
@@ -217,6 +210,13 @@ impl Viewer {
             plot: Rect::default(),
             flip: false,
             chosen: false,
+            lines: lines.iter().filter_map(|key| Field::of_key(key)).collect(),
+            lines_changed: false,
+            summary: None,
+            list: Rect::default(),
+            list_most: 0.0,
+            scroll: 0.0,
+            thumb_held: None,
         };
         viewer.opened();
         viewer
@@ -228,6 +228,15 @@ impl Viewer {
         if self.reading_log.is_none() {
             self.reading_log = Some(std::thread::spawn(|| crate::history::told_by_windows(Duration::from_secs(SECONDS as u64 + 3600))));
         }
+        self.next_frame = Instant::now();
+    }
+
+    /// The ten minutes before the stop whose last second kept is `last` looked at, as though chosen: from its mark on
+    /// the panel's charts.
+    pub fn look_before(&mut self, last: u32) {
+        self.range = Range::Before(last);
+        self.view = None;
+        self.chosen = true;
         self.next_frame = Instant::now();
     }
 
@@ -246,6 +255,12 @@ impl Viewer {
     /// Whether its switch was pressed since this was last asked: the window turns the recording on or off.
     pub fn take_flip(&mut self) -> bool {
         std::mem::take(&mut self.flip)
+    }
+
+    /// The readings whose lines are laid over the chart (by `Field::key`), where they changed since this was last asked:
+    /// the window keeps them in the settings.
+    pub fn take_lines(&mut self) -> Option<Vec<String>> {
+        std::mem::take(&mut self.lines_changed).then(|| self.lines.iter().map(|field| field.key().to_string()).collect())
     }
 
     fn client(&self) -> (f32, f32) {
@@ -380,11 +395,7 @@ impl Viewer {
         let font = body(14.0, 400.0);
         let note = body(12.0, 400.0);
         let words_w = r.w - 44.0 - 160.0;
-        let (month, day, hour, minute) = local(stop.last.unwrap_or(stop.logged));
-        let title = match lang {
-            Lang::Zh => format!("{month}月{day}日 {hour:02}:{minute:02} 意外重启"),
-            Lang::En => format!("Unexpected restart, {} {day}, {hour:02}:{minute:02}", MONTHS[(month as usize).clamp(1, 12) - 1]),
-        };
+        let title = stop_title(stop.last.unwrap_or(stop.logged), lang);
         frame.text(&title, font, p.text, r.x + 36.0, frame.line_in(font, r.y + 13.0, 20.0), words_w, Align::Start);
         frame.text(&windows_said(stop, lang), note, p.text2, r.x + 36.0, frame.line_in(note, r.y + 34.0, 17.0), words_w, Align::Start);
         let last = stop.last.and_then(|last| self.seconds.binary_search_by_key(&last, |second| second.at).ok()).map(|at| &self.seconds[at]);
@@ -431,18 +442,17 @@ impl Viewer {
             } else if hot == Some(Target::Range(*range)) {
                 fill(frame, p.hover, b.x, b.y, b.w, b.h, 4.0);
             }
-            centred(frame, label, font, p.text, b.x, frame.line_in(font, b.y, b.h), b.w);
+            centred(frame, label, if chosen { body(13.0, 600.0) } else { font }, p.text, b.x, frame.line_in(font, b.y, b.h), b.w);
             self.spot(b, Target::Range(*range));
             x += w + 4.0;
         }
         let (from, till) = self.bounds(at);
         let span = (till - from).max(1);
         // The range zoomed to, and the way back.
-        let mut right_x = inner.x + inner.w;
         if self.view.is_some() {
             let label = lang.pick("还原", "Reset");
             let w = frame.measure(label, font) + 24.0;
-            let b = Rect { x: bar.x + bar.w + 14.0 + 0.0, y: bar.y, w, h: bar.h };
+            let b = Rect { x: bar.x + bar.w + 14.0, y: bar.y, w, h: bar.h };
             let said = format!("{} {} {}", moment(from, from, till, lang), lang.pick("至", "to"), moment(till, from, till, lang));
             let said_w = frame.measure(&said, font) + 4.0;
             frame.text(&said, font, p.text, b.x, frame.line_in(font, b.y, b.h), said_w, Align::Start);
@@ -451,110 +461,176 @@ impl Viewer {
             centred(frame, label, font, p.text, b.x, frame.line_in(font, b.y, b.h), b.w);
             self.spot(b, Target::Reset);
         }
-        // The second the values are told of: under the pointer, else the range's last.
-        // The names' column as wide as its widest name (the charts' and the lanes'), its values after it.
-        let small = body(12.0, 400.0);
-        let widest = CHARTS.iter().map(|field| chart_of(*field, lang).0).chain([lang.pick("CPU 限制", "CPU limit"), lang.pick("显卡限制", "GPU limit")]).map(|name| frame.measure(name, small)).fold(0.0f32, f32::max);
-        let names_w = 14.0 + widest + 12.0 + VALUE_W;
-        let plot_x = inner.x + names_w + 16.0;
+        // The list on the left, the chart on the right.
+        let top = bar.y + bar.h + 12.0;
+        let foot = 16.0 + 6.0 + 18.0;
+        let area_h = (inner.y + inner.h - foot - top).max(120.0);
+        let table = Rect { x: inner.x, y: top, w: TABLE_W.min(inner.w * 0.5), h: area_h };
+        let plot_x = table.x + table.w + 18.0;
         let plot_w = (inner.x + inner.w - plot_x).max(60.0);
-        let under = self.pointer.filter(|(x, y)| self.pick.is_none() && *x >= plot_x && *x < plot_x + plot_w && *y >= self.plot.y && *y < self.plot.y + self.plot.h).map(|(x, _)| from + (((x - plot_x) / plot_w) * span as f32) as u32);
-        let first = self.seconds.partition_point(|second| second.at < from);
-        let last = self.seconds.partition_point(|second| second.at < till);
-        let shown = &self.seconds[first..last];
+        // The limits' lanes kept, under the chart.
+        let lanes: Vec<bool> = [true, false].into_iter().filter(|cpu| self.seconds.iter().any(|second| if *cpu { second.cpu_limit.is_some() } else { second.gpu_limit.is_some() })).collect();
+        let chart_h = (area_h - lanes.len() as f32 * LANE_H - if lanes.is_empty() { 0.0 } else { 8.0 }).max(60.0);
+        self.plot = Rect { x: plot_x, y: top, w: plot_w, h: area_h };
+        let kept: Vec<Field> = Field::ALL.into_iter().filter(|field| self.seconds.iter().any(|second| second.get(*field).is_some())).collect();
+        if !on && self.seconds.is_empty() || kept.is_empty() {
+            let said = if on { lang.pick("尚无记录。Glance 运行时会每秒记录一次。", "Nothing recorded yet. Glance records every second while it runs.") } else { lang.pick("记录已关闭。", "Recording is off.") };
+            frame.text(said, body(13.0, 400.0), p.text2, inner.x, frame.line_in(body(13.0, 400.0), top + 8.0, 20.0), inner.w, Align::Start);
+            return;
+        }
+        // (Taken out while drawn, given back at the end: the targets are spotted as the rows are drawn.)
+        let seconds = std::mem::take(&mut self.seconds);
+        let first = seconds.partition_point(|second| second.at < from);
+        let last = seconds.partition_point(|second| second.at < till);
+        let buckets = (plot_w.floor() as u32).clamp(1, span);
+        let key = (from, till, buckets, seconds.len(), seconds.last().map_or(0, |second| second.at));
+        if self.summary.as_ref().is_none_or(|summary| summary.key != key) {
+            self.summary = Some(Summary::of(&seconds[first..last], from, buckets, key));
+        }
+        let summary = self.summary.take().unwrap();
+        let shown = &seconds[first..last];
+        // The second the values are told of: under the pointer, else the range's last.
+        let under = self.pointer.filter(|(x, y)| self.pick.is_none() && *x >= plot_x && *x < plot_x + plot_w && *y >= top && *y < top + area_h).map(|(x, _)| from + (((x - plot_x) / plot_w) * span as f32) as u32);
         let told = match under {
             Some(second) => shown[..shown.partition_point(|s| s.at <= second)].last(),
             None => shown.last(),
         };
         let told_at = under.or(told.map(|second| second.at));
         if let Some(second) = told_at {
-            let said = clock(second, true);
-            let w = frame.measure(&said, font) + 2.0;
-            right_x -= w;
-            frame.text(&said, font, p.text2, right_x, frame.line_in(font, bar.y, bar.h), w, Align::Start);
-        }
-        // The charts with something kept of the day, as many as there is room for, and the limits' lanes kept.
-        let lanes: Vec<(bool, &str)> = [(true, lang.pick("CPU 限制", "CPU limit")), (false, lang.pick("显卡限制", "GPU limit"))]
-            .into_iter()
-            .filter(|(cpu, _)| self.seconds.iter().any(|second| if *cpu { second.cpu_limit.is_some() } else { second.gpu_limit.is_some() }))
-            .collect();
-        let top = bar.y + bar.h + 14.0;
-        let foot = 18.0 + if lanes.is_empty() { 0.0 } else { 22.0 } + 20.0;
-        let room = (inner.y + inner.h - foot - top - lanes.len() as f32 * LANE_H).max(0.0);
-        let kept: Vec<Field> = CHARTS.into_iter().filter(|field| self.seconds.iter().any(|second| second.get(*field).is_some())).collect();
-        let count = ((room / TRACK_LEAST).floor() as usize).min(kept.len());
-        let track_h = if count == 0 { TRACK_LEAST } else { (room / count as f32).min(TRACK_MOST) };
-        let plot_h = track_h * count as f32 + LANE_H * lanes.len() as f32;
-        self.plot = Rect { x: plot_x, y: top, w: plot_w, h: plot_h };
-        if !on && self.seconds.is_empty() || kept.is_empty() {
-            let said = if on { lang.pick("尚无记录。Glance 运行时会每秒记录一次。", "Nothing recorded yet. Glance records every second while it runs.") } else { lang.pick("记录已关闭。", "Recording is off.") };
-            frame.text(said, body(13.0, 400.0), p.text2, inner.x, frame.line_in(body(13.0, 400.0), top + 8.0, 20.0), inner.w, Align::Start);
-            return;
-        }
-        // (Seconds told from the range's first: as many since 1970 are more than an `f32` holds to the second.)
-        let x_of = |since: f32| plot_x + since / span as f32 * plot_w;
-        let buckets = (plot_w.floor() as u32).clamp(1, span);
-        let cpu = theme.ink("cpu").trace;
-        let gpu = theme.ink("gpu").trace;
-        for (row, field) in kept[..count].iter().enumerate() {
-            let y = top + row as f32 * track_h;
-            let color = match field {
-                Field::CpuTemp | Field::CpuPower | Field::CpuGhz | Field::CpuLoad => cpu,
-                Field::GpuTemp | Field::GpuHotSpot | Field::GpuMemoryTemp | Field::GpuPower | Field::GpuMhz | Field::GpuLoad | Field::GpuFan => gpu,
-                _ => p.text2,
+            let said = match under {
+                None if till > at => format!("{} {}", lang.pick("现在", "Now"), clock(second, true)),
+                None if self.stops.iter().any(|stop| stop.last == Some(second)) => format!("{} {}", lang.pick("重启前最后一次读数", "Last readings before the restart"), clock(second, true)),
+                _ => clock(second, true),
             };
-            let (name, unit, decimals, per) = chart_of(*field, lang);
-            let small = body(12.0, 400.0);
-            let value_font = body(15.0, 600.0);
-            frame.fill(color, inner.x, y + track_h / 2.0 - 1.0, 8.0, 2.0);
-            frame.text(name, small, p.text2, inner.x + 14.0, frame.line_in(small, y, track_h), widest + 2.0, Align::Start);
-            let value = told.and_then(|second| second.get(*field)).map_or("—".to_string(), |value| format!("{:.decimals$}", value / per));
-            let unit_w = frame.measure(unit, small) + 2.0;
-            frame.text(unit, small, p.text3, inner.x + names_w - unit_w, frame.line_in(small, y, track_h), unit_w, Align::Start);
-            frame.text(&value, value_font, p.text, inner.x + names_w - unit_w - 64.0 - 3.0, frame.line_in(value_font, y, track_h), 64.0, Align::End);
-            frame.fill(p.rule, plot_x, y + track_h - 1.0, plot_w, 1.0);
-            // Each bucket's mean, joined where the seconds were not further apart than they were taken.
-            let mut points: Vec<(f32, f32, u32)> = Vec::new();
-            let mut seen: Option<(f32, f32)> = None;
-            let mut next = 0usize;
-            for bucket in 0..buckets {
-                let (a, b) = (from + (bucket as u64 * span as u64 / buckets as u64) as u32, from + ((bucket as u64 + 1) * span as u64 / buckets as u64) as u32);
-                let (mut sum, mut n, mut latest) = (0.0f32, 0u32, 0u32);
-                while next < shown.len() && shown[next].at < b {
-                    if shown[next].at >= a {
-                        if let Some(value) = shown[next].get(*field) {
-                            sum += value;
-                            n += 1;
-                            latest = shown[next].at;
-                            seen = Some(seen.map_or((value, value), |(least, most)| (least.min(value), most.max(value))));
+            let w = frame.measure(&said, font) + 2.0;
+            frame.text(&said, font, p.text2, inner.x + inner.w - w, frame.line_in(font, bar.y, bar.h), w, Align::Start);
+        }
+        let colours = line_colours(p);
+        let lines: Vec<Field> = self.lines.iter().copied().filter(|field| kept.contains(field)).collect();
+        let colour_of = |field: Field| lines.iter().position(|one| *one == field).map(|at| colours[at % colours.len()]);
+
+        // The list: a head, then each group's readings kept, the limits after.
+        let small = body(12.0, 400.0);
+        let tiny = body(11.0, 400.0);
+        let cols = table_columns(table);
+        let head = [lang.pick("读数", "Reading"), lang.pick("当前", "Now"), lang.pick("最低", "Min"), lang.pick("平均", "Avg"), lang.pick("最高", "Max")];
+        frame.text(head[0], tiny, p.text3, cols.name, frame.line_in(tiny, table.y, HEAD_H), 80.0, Align::Start);
+        for (at, said) in head[1..].iter().enumerate() {
+            let (x, w) = cols.numbers[at];
+            frame.text(said, tiny, p.text3, x, frame.line_in(tiny, table.y, HEAD_H), w, Align::End);
+        }
+        let list = Rect { x: table.x, y: table.y + HEAD_H, w: table.w, h: table.h - HEAD_H };
+        self.list = list;
+        let mut rows: Vec<Row> = Vec::new();
+        for (zh, en, fields) in GROUPS {
+            let fields: Vec<Field> = fields.iter().copied().filter(|field| kept.contains(field)).collect();
+            if fields.is_empty() {
+                continue;
+            }
+            rows.push(Row::Group(lang.pick(zh, en)));
+            rows.extend(fields.into_iter().map(Row::Reading));
+        }
+        if !lanes.is_empty() {
+            rows.push(Row::Group(lang.pick("限速原因", "Limits")));
+            rows.extend(lanes.iter().map(|cpu| Row::Limit(*cpu)));
+        }
+        let whole: f32 = rows.iter().map(Row::height).sum();
+        self.list_most = (whole - list.h).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.list_most);
+        frame.clip(list.x, list.y, list.w, list.h);
+        let mut y = list.y - self.scroll;
+        let value_font = body(12.5, 600.0);
+        for row in &rows {
+            let h = row.height();
+            if y + h >= list.y && y <= list.y + list.h {
+                match *row {
+                    Row::Group(name) => frame.text(name, tiny, p.text3, cols.name - 22.0, frame.line_in(tiny, y + 6.0, h - 6.0), 200.0, Align::Start),
+                    Row::Reading(field) => {
+                        let b = Rect { x: table.x, y, w: table.w - 10.0, h: h - 2.0 };
+                        let colour = colour_of(field);
+                        if colour.is_some() {
+                            fill(frame, p.chosen, b.x, b.y, b.w, b.h, 4.0);
+                        } else if hot == Some(Target::Row(field)) {
+                            fill(frame, p.hover, b.x, b.y, b.w, b.h, 4.0);
+                        }
+                        // Its mark: filled in its line's colour where it is on the chart, an empty box where not.
+                        let m = Rect { x: table.x + 8.0, y: y + (h - 12.0) / 2.0 - 1.0, w: 12.0, h: 12.0 };
+                        match colour {
+                            Some(colour) => fill(frame, colour, m.x, m.y, m.w, m.h, 3.0),
+                            None => frame.stroke_rounded(Fill::Solid(p.text3), m.x + 0.75, m.y + 0.75, m.w - 1.5, m.h - 1.5, 2.5, 1.5),
+                        }
+                        let (name, unit, decimals, per) = chart_of(field, lang);
+                        frame.text(name, small, p.text, cols.name, frame.line_in(small, y, h - 2.0), cols.numbers[0].0 - cols.name - 4.0, Align::Start);
+                        let said = |value: Option<f32>| value.map_or("—".to_string(), |value| format!("{:.decimals$}", value / per));
+                        let (now_x, now_w) = cols.numbers[0];
+                        let unit_w = UNIT_W;
+                        frame.text(unit, tiny, p.text3, now_x + now_w - unit_w + 2.0, frame.line_in(tiny, y + 1.0, h - 2.0), unit_w, Align::Start);
+                        frame.text(&said(told.and_then(|second| second.get(field))), value_font, p.text, now_x, frame.line_in(value_font, y, h - 2.0), now_w - unit_w, Align::End);
+                        let stat = summary.stats[field as usize];
+                        for (at, value) in [stat.map(|s| s.least), stat.map(|s| (s.sum / s.count as f64) as f32), stat.map(|s| s.most)].into_iter().enumerate() {
+                            let (x, w) = cols.numbers[at + 1];
+                            frame.text(&said(value), small, p.text2, x, frame.line_in(small, y, h - 2.0), w, Align::End);
+                        }
+                        let visible = Rect { x: b.x, y: b.y.max(list.y), w: b.w, h: (b.y + b.h).min(list.y + list.h) - b.y.max(list.y) };
+                        if visible.h > 0.0 {
+                            self.spot(visible, Target::Row(field));
                         }
                     }
-                    next += 1;
-                }
-                if n > 0 {
-                    points.push(((a - from) as f32 + (b - a) as f32 / 2.0, sum / n as f32, latest));
+                    Row::Limit(cpu) => {
+                        frame.text(if cpu { "CPU" } else { lang.pick("显卡", "GPU") }, small, p.text, cols.name, frame.line_in(small, y, h - 2.0), 120.0, Align::Start);
+                        let now_limit = told.and_then(|second| if cpu { second.cpu_limit } else { second.gpu_limit });
+                        let (now_x, now_w) = cols.numbers[0];
+                        frame.text(limit_said(now_limit, lang), value_font, now_limit.and_then(|limit| limit_colours(p, limit).map(|(hue, _)| hue)).unwrap_or(p.text2), now_x, frame.line_in(value_font, y, h - 2.0), now_w - UNIT_W, Align::End);
+                    }
                 }
             }
-            let (least, most) = scale_of(*field, seen);
-            let y_of = |value: f32| y + 3.0 + (1.0 - ((value - least) / (most - least)).clamp(0.0, 1.0)) * (track_h - 7.0);
-            let bucket_s = span as f32 / buckets as f32;
+            y += h;
+        }
+        frame.unclip();
+        // A thin scroll thumb, as the disk organizer's list has (held and dragged to scroll).
+        if let Some(thumb) = self.thumb() {
+            let lit = self.thumb_held.is_some() || hot == Some(Target::Thumb);
+            fill(frame, if lit { p.text3 } else { p.rule }, thumb.x, thumb.y, thumb.w, thumb.h, 2.0);
+            self.spot(Rect { x: thumb.x - 3.0, w: thumb.w + 6.0, ..thumb }, Target::Thumb);
+        }
+
+        // The chart: a few rules across it, each line chosen over its own range in the time shown (their shapes compared,
+        // not their sizes), the first washed under.
+        for rule in 1..4 {
+            frame.fill(p.rule, plot_x, top + chart_h * rule as f32 / 4.0, plot_w, 1.0);
+        }
+        frame.fill(p.rule, plot_x, top + chart_h - 1.0, plot_w, 1.0);
+        // (Seconds told from the range's first: as many since 1970 are more than an `f32` holds to the second.)
+        let x_of = |since: f32| plot_x + since / span as f32 * plot_w;
+        let bucket_s = span as f32 / buckets as f32;
+        for (order, field) in lines.iter().enumerate().rev() {
+            let colour = colours[order % colours.len()];
+            let Some(stat) = summary.stats[*field as usize] else { continue };
+            let pad = ((stat.most - stat.least) * 0.12).max(stat.most.abs() * 0.02).max(1e-3);
+            let (least, most) = (stat.least - pad, stat.most + pad);
+            let y_of = |value: f32| top + 3.0 + (1.0 - ((value - least) / (most - least)).clamp(0.0, 1.0)) * (chart_h - 7.0);
             let mut run: Vec<Point> = Vec::new();
             let mut was: Option<(f32, u32)> = None;
             let draw = |run: &mut Vec<Point>| {
                 if run.len() > 1 {
-                    let mut area = run.clone();
-                    area.push(Point { x: run[run.len() - 1].x, y: y + track_h - 1.0 });
-                    area.push(Point { x: run[0].x, y: y + track_h - 1.0 });
-                    frame.fill_shape(&area, Fill::Solid(color.alpha(0.08)));
-                    frame.stroke(run, color, 1.5);
+                    if order == 0 {
+                        let mut area = run.clone();
+                        area.push(Point { x: run[run.len() - 1].x, y: top + chart_h - 1.0 });
+                        area.push(Point { x: run[0].x, y: top + chart_h - 1.0 });
+                        frame.fill_shape(&area, Fill::Solid(colour.alpha(if p.dark { 0.16 } else { 0.10 })));
+                    }
+                    frame.stroke(run, colour, if order == 0 { 2.0 } else { 1.5 });
                 } else if run.len() == 1 {
-                    frame.fill_circle(color, run[0], 1.5);
+                    frame.fill_circle(colour, run[0], 1.5);
                 }
                 run.clear();
             };
-            for (second, value, latest) in points {
+            for (bucket, point) in summary.columns[*field as usize].iter().enumerate() {
+                let Some((value, latest)) = *point else { continue };
+                let second = (bucket as f32 + 0.5) * bucket_s;
+                // (Joined where the seconds were not further apart than they were taken.)
                 if let Some((before, before_latest)) = was {
-                    let interval = shown.iter().rev().find(|s| s.at <= latest).map_or(1.0, |s| s.interval_ms as f32 / 1000.0);
+                    let interval = interval_at(shown, latest);
                     if second - before > bucket_s.max(interval) * 1.5 + 1.0 && latest - before_latest > (interval * 1.5) as u32 + 1 {
                         draw(&mut run);
                     }
@@ -564,64 +640,27 @@ impl Viewer {
             }
             draw(&mut run);
         }
-        // The limits' lanes: each bucket's strongest limit.
-        // (Colours of their own, not the skin's: a skin of one ink would draw them alike.)
-        let (heat, power) = if p.dark { (Color::hex(0xFF9F0A, 1.0), Color::hex(0xC77DFF, 1.0)) } else { (Color::hex(0xE8890C, 1.0), Color::hex(0xA64FD6, 1.0)) };
-        let limit_color = |limit: Limit| match limit {
-            Limit::Thermal => Some(heat),
-            Limit::Power => Some(power),
-            Limit::Current => Some(p.text2),
-            Limit::Hardware => Some(p.text3),
-            Limit::Free => None,
-        };
-        let strength = |limit: Limit| match limit {
-            Limit::Thermal => 4,
-            Limit::Current => 3,
-            Limit::Power => 2,
-            Limit::Hardware => 1,
-            Limit::Free => 0,
-        };
-        for (row, (is_cpu, name)) in lanes.iter().enumerate() {
-            let y = top + count as f32 * track_h + row as f32 * LANE_H;
-            let small = body(12.0, 400.0);
-            frame.text(name, small, p.text2, inner.x + 14.0, frame.line_in(small, y, LANE_H), widest + 2.0, Align::Start);
-            let of = |second: &Second| if *is_cpu { second.cpu_limit } else { second.gpu_limit };
-            let now_limit = told.and_then(of);
-            let said = match now_limit {
-                Some(Limit::Thermal) => lang.pick("温度", "Heat"),
-                Some(Limit::Power) => lang.pick("功耗", "Power"),
-                Some(Limit::Current) => lang.pick("电流", "Current"),
-                Some(Limit::Hardware) => lang.pick("主板", "Board"),
-                Some(Limit::Free) => lang.pick("无", "None"),
-                None => "—",
-            };
-            let said_font = body(12.0, 600.0);
-            frame.text(said, said_font, now_limit.and_then(limit_color).unwrap_or(p.text2), inner.x + names_w - 64.0, frame.line_in(said_font, y, LANE_H), 64.0, Align::End);
+        if lines.is_empty() {
+            let said = lang.pick("单击左侧的读数，将其曲线加入图中对比", "Click a reading on the left to compare its line here");
+            centred(frame, said, small, p.text2, plot_x, frame.line_in(small, top, chart_h), plot_w);
+        }
+        // The limits' lanes: each bucket's strongest limit, named over its band.
+        for (row, cpu) in lanes.iter().enumerate() {
+            let y = top + chart_h + 8.0 + row as f32 * LANE_H;
+            frame.text(if *cpu { lang.pick("CPU 限制", "CPU limit") } else { lang.pick("显卡限制", "GPU limit") }, tiny, p.text3, plot_x, frame.line_in(tiny, y, 14.0), 120.0, Align::Start);
             frame.fill(p.rule, plot_x, y + LANE_H - 1.0, plot_w, 1.0);
-            let mut next = 0usize;
-            let mut open: Option<(f32, Color)> = None;
+            let column = &summary.limits[if *cpu { 0 } else { 1 }];
             let bucket_w = plot_w / buckets as f32;
-            for bucket in 0..=buckets {
-                let mut strongest: Option<Limit> = None;
-                if bucket < buckets {
-                    let b = from + ((bucket as u64 + 1) * span as u64 / buckets as u64) as u32;
-                    while next < shown.len() && shown[next].at < b {
-                        if let Some(limit) = of(&shown[next]) {
-                            if strongest.is_none_or(|was| strength(limit) > strength(was)) {
-                                strongest = Some(limit);
-                            }
-                        }
-                        next += 1;
-                    }
-                }
-                let color = strongest.and_then(limit_color);
+            let mut open: Option<(f32, Color)> = None;
+            for bucket in 0..=column.len() {
+                let colour = column.get(bucket).copied().flatten().and_then(|limit| limit_colours(p, limit)).map(|(_, area)| area);
                 let x = plot_x + bucket as f32 * bucket_w;
-                if open.is_some_and(|(_, was)| Some(was) != color) {
+                if open.is_some_and(|(_, was)| Some(was) != colour) {
                     let (start, was) = open.take().unwrap();
-                    fill(frame, was, start, y + 6.0, (x - start).max(1.5), LANE_H - 12.0, 2.0);
+                    fill(frame, was, start, y + 15.0, (x - start).max(1.5), LANE_H - 19.0, 2.0);
                 }
-                if let (Some(color), None) = (color, open) {
-                    open = Some((x, color));
+                if let (Some(colour), None) = (colour, open) {
+                    open = Some((x, colour));
                 }
             }
         }
@@ -634,54 +673,86 @@ impl Viewer {
             }
             let back = stop.back.unwrap_or(till).min(till);
             let (x0, x1) = (x_of((stopped - from) as f32), x_of((back - from) as f32));
-            frame.fill(theme.signal.alpha(0.08), x0, top, (x1 - x0).max(0.0), plot_h);
-            frame.stroke_dashed(&[Point { x: x0, y: top - 2.0 }, Point { x: x0, y: top + plot_h }], theme.signal, 1.5);
+            frame.fill(theme.signal.alpha(0.08), x0, top, (x1 - x0).max(0.0), chart_h);
+            frame.stroke_dashed(&[Point { x: x0, y: top - 2.0 }, Point { x: x0, y: top + area_h }], theme.signal, 1.5);
             frame.fill_circle(theme.signal, Point { x: x0, y: top - 2.0 }, 4.0);
         }
-        // The drag, and the line under the pointer.
+        // The drag, and the line under the pointer with what each line reads there.
         if let Some(pick) = self.pick {
             let (a, b) = (pick.from.min(pick.to), pick.from.max(pick.to));
-            frame.fill(p.text.alpha(0.07), plot_x + a * plot_w, top, (b - a) * plot_w, plot_h);
+            frame.fill(p.accent.alpha(0.12), plot_x + a * plot_w, top, (b - a) * plot_w, area_h);
         } else if let Some(second) = under {
-            frame.fill(p.text.alpha(0.45), x_of((second - from) as f32 + 0.5), top, 1.0, plot_h);
+            let line_x = x_of((second - from) as f32 + 0.5);
+            frame.fill(p.text.alpha(0.45), line_x, top, 1.0, area_h);
+            if let (Some(told), false) = (told, lines.is_empty()) {
+                let said: Vec<(Color, String)> = lines
+                    .iter()
+                    .enumerate()
+                    .map(|(order, field)| {
+                        let (name, unit, decimals, per) = chart_of(*field, lang);
+                        (colours[order % colours.len()], format!("{name} {} {unit}", told.get(*field).map_or("—".to_string(), |value| format!("{:.decimals$}", value / per))))
+                    })
+                    .collect();
+                let w = said.iter().map(|(_, line)| frame.measure(line, small)).fold(frame.measure(&clock(told.at, true), tiny), f32::max) + 40.0;
+                let h = 26.0 + said.len() as f32 * 18.0;
+                let bx = if line_x + 12.0 + w > plot_x + plot_w { line_x - 12.0 - w } else { line_x + 12.0 };
+                fill(frame, p.fly_stroke, bx - 1.0, top + 7.0, w + 2.0, h + 2.0, 7.0);
+                fill(frame, p.fly, bx, top + 8.0, w, h, 6.0);
+                frame.text(&clock(told.at, true), tiny, p.text2, bx + 10.0, frame.line_in(tiny, top + 12.0, 16.0), w - 20.0, Align::Start);
+                for (at, (colour, line)) in said.iter().enumerate() {
+                    let ly = top + 30.0 + at as f32 * 18.0;
+                    fill(frame, *colour, bx + 10.0, ly + 4.0, 9.0, 9.0, 2.0);
+                    frame.text(line, small, p.text, bx + 25.0, frame.line_in(small, ly, 17.0), w - 35.0, Align::Start);
+                }
+            }
         }
-        // The time along the charts, the limits' colours, the way to zoom.
-        let small = body(12.0, 400.0);
-        let axis_y = top + plot_h + 4.0;
+        // The time along the chart, the limits' colours, the ways to look closer.
+        let axis_y = top + area_h + 4.0;
         let fine = span <= 3600;
         let end = if till > at { lang.pick("现在", "Now").to_string() } else { clock(till, fine) };
         frame.text(&clock(from, fine), small, p.text2, plot_x, frame.line_in(small, axis_y, 16.0), plot_w / 3.0, Align::Start);
         centred(frame, &clock(from + span / 2, fine), small, p.text2, plot_x + plot_w / 3.0, frame.line_in(small, axis_y, 16.0), plot_w / 3.0);
         frame.text(&end, small, p.text2, plot_x + plot_w * 2.0 / 3.0, frame.line_in(small, axis_y, 16.0), plot_w / 3.0, Align::End);
-        let mut x = plot_x;
         let legend_y = axis_y + 22.0;
-        // (Each limit the lanes show, by its colour.)
-        let seen = |limit: Limit| self.seconds.iter().any(|second| lanes.iter().any(|(cpu, _)| (if *cpu { second.cpu_limit } else { second.gpu_limit }) == Some(limit)));
-        let legend: Vec<(Color, &str)> = [
-            (Limit::Thermal, heat, lang.pick("受温度限制", "Thermal limit")),
-            (Limit::Power, power, lang.pick("受功耗限制", "Power limit")),
-            (Limit::Current, p.text2, lang.pick("受电流或电压限制", "Current or voltage limit")),
-            (Limit::Hardware, p.text3, lang.pick("主板降频", "Board slowdown")),
-        ]
-        .into_iter()
-        .filter(|(limit, _, _)| seen(*limit))
-        .map(|(_, color, said)| (color, said))
-        .collect();
-        {
-            for (color, said) in legend {
-                fill(frame, color, x, legend_y + 3.0, 14.0, 10.0, 2.0);
-                let w = frame.measure(said, small) + 2.0;
-                frame.text(said, small, p.text2, x + 20.0, frame.line_in(small, legend_y, 16.0), w, Align::Start);
-                x += 20.0 + w + 16.0;
-            }
+        let seen = |limit: Limit| summary.limits.iter().any(|column| column.contains(&Some(limit)));
+        let mut x = plot_x;
+        for (limit, said) in [
+            (Limit::Thermal, lang.pick("受温度限制", "Thermal limit")),
+            (Limit::Power, lang.pick("受功耗限制", "Power limit")),
+            (Limit::Current, lang.pick("受电流或电压限制", "Current or voltage limit")),
+            (Limit::Hardware, lang.pick("主板降频", "Board slowdown")),
+        ] {
+            let Some((_, area)) = limit_colours(p, limit).filter(|_| seen(limit)) else { continue };
+            fill(frame, area, x, legend_y + 3.0, 14.0, 10.0, 2.0);
+            let w = frame.measure(said, small) + 2.0;
+            frame.text(said, small, p.text2, x + 20.0, frame.line_in(small, legend_y, 16.0), w, Align::Start);
+            x += 20.0 + w + 16.0;
         }
-        let hint = lang.pick("在曲线上拖动可放大，双击还原", "Drag over the charts to zoom in, double-click to reset");
-        let hint_w = frame.measure(hint, small) + 2.0;
-        frame.text(hint, small, p.text3, plot_x + plot_w - hint_w, frame.line_in(small, if lanes.is_empty() { legend_y - 22.0 + 20.0 } else { legend_y }, 16.0), hint_w, Align::Start);
+        // (Under the list, where the legend leaves it room whatever the language.)
+        let hint = lang.pick("在曲线上拖动可放大，滚轮缩放，双击还原", "Drag over the chart to zoom in, double-click to reset");
+        frame.text(hint, small, p.text3, cols.name - 20.0, frame.line_in(small, legend_y, 16.0), table.w, Align::Start);
+        self.summary = Some(summary);
+        self.seconds = seconds;
+    }
+
+    /// The list's scroll thumb, as it is scrolled now: none where it all shows.
+    fn thumb(&self) -> Option<Rect> {
+        let list = self.list;
+        if self.list_most <= 0.5 || list.h <= 0.0 {
+            return None;
+        }
+        let whole = list.h + self.list_most;
+        let h = (list.h * list.h / whole).max(24.0);
+        let y = list.y + (self.scroll / self.list_most).clamp(0.0, 1.0) * (list.h - h);
+        Some(Rect { x: list.x + list.w - 4.0, y, w: 4.0, h })
     }
 
     pub fn moved(&mut self, x: f32, y: f32) {
         self.pointer = Some((x, y));
+        // The list's thumb held: the list scrolled as far as it is dragged.
+        if let (Some(held), Some(thumb)) = (self.thumb_held, self.thumb()) {
+            self.scroll = ((y - held - self.list.y) / (self.list.h - thumb.h).max(1.0)).clamp(0.0, 1.0) * self.list_most;
+        }
         if let Some(pick) = &mut self.pick {
             pick.to = ((x - self.plot.x) / self.plot.w).clamp(0.0, 1.0);
         }
@@ -711,6 +782,9 @@ impl Viewer {
             return;
         }
         self.pressed = self.hot();
+        if self.pressed == Some(Target::Thumb) {
+            self.thumb_held = self.thumb().map(|thumb| y - thumb.y);
+        }
     }
 
     pub fn released(&mut self, x: f32, y: f32) {
@@ -729,6 +803,9 @@ impl Viewer {
             return;
         }
         let pressed = self.pressed.take();
+        if self.thumb_held.take().is_some() {
+            return;
+        }
         if pressed.is_none() || pressed != self.hot() {
             return;
         }
@@ -745,13 +822,28 @@ impl Viewer {
                 self.chosen = true;
             }
             Target::Reset => self.view = None,
+            Target::Row(field) => {
+                match self.lines.iter().position(|one| *one == field) {
+                    Some(at) => {
+                        self.lines.remove(at);
+                    }
+                    None => self.lines.push(field),
+                }
+                self.lines_changed = true;
+            }
+            Target::Thumb => {}
         }
     }
 
     /// The wheel turned `delta` over the charts: closer for each notch up, about the second under the pointer.
     pub fn wheel(&mut self, delta: i16) {
-        let Some((x, y)) = self.pointer.filter(|(x, y)| self.over_plot(*x, *y)) else { return };
-        let _ = y;
+        // (Over the list: the list scrolled, two rows a notch.)
+        if let Some((_, _)) = self.pointer.filter(|(x, y)| *x >= self.list.x && *x < self.list.x + self.list.w && *y >= self.list.y && *y < self.list.y + self.list.h) {
+            self.scroll = (self.scroll - delta as f32 / 120.0 * ROW_H * 2.0).clamp(0.0, self.list_most);
+            self.next_frame = Instant::now();
+            return;
+        }
+        let Some((x, _)) = self.pointer.filter(|(x, y)| self.over_plot(*x, *y)) else { return };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
         let (from, till) = self.bounds(now);
         let span = (till - from) as f64;
@@ -793,7 +885,140 @@ impl Viewer {
     pub fn pointer_lost(&mut self) {
         self.pick = None;
         self.pressed = None;
+        self.thumb_held = None;
         self.next_frame = Instant::now();
+    }
+}
+
+/// A row of the readings' list.
+#[derive(Clone, Copy)]
+enum Row {
+    Group(&'static str),
+    Reading(Field),
+    /// The CPU's limits (else the card's).
+    Limit(bool),
+}
+
+impl Row {
+    fn height(&self) -> f32 {
+        match self {
+            Row::Group(_) => GROUP_H,
+            _ => ROW_H,
+        }
+    }
+}
+
+/// Where the list's columns are: its names' left, and the left and width of each number's (now, least, mean, most),
+/// the values right-aligned in theirs, the scroll thumb's room right of them.
+struct Columns {
+    name: f32,
+    numbers: [(f32, f32); 4],
+}
+
+fn table_columns(table: Rect) -> Columns {
+    let right = table.x + table.w - 14.0;
+    let (stat_w, now_w) = (50.0, 96.0);
+    let most = right - stat_w;
+    let mean = most - stat_w - 6.0;
+    let least = mean - stat_w - 6.0;
+    let now = least - now_w - 6.0;
+    Columns { name: table.x + 28.0, numbers: [(now, now_w), (least, stat_w), (mean, stat_w), (most, stat_w)] }
+}
+
+/// A reading's least, most and sum over the range, and how many seconds read it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Stat {
+    least: f32,
+    most: f32,
+    sum: f64,
+    count: u32,
+}
+
+/// What a range holds, summed up once for as long as it and what was kept stay as they were: each reading's `Stat`,
+/// its mean in each of the chart's columns with the latest second in it, and each column's strongest limit of the CPU
+/// and of the card.
+struct Summary {
+    key: (u32, u32, u32, usize, u32),
+    stats: [Option<Stat>; FIELDS],
+    columns: Vec<Vec<Option<(f32, u32)>>>,
+    limits: [Vec<Option<Limit>>; 2],
+}
+
+impl Summary {
+    /// Of the seconds `shown` (in order, from `from` on), in `buckets` columns over the range of `key`.
+    fn of(shown: &[Second], from: u32, buckets: u32, key: (u32, u32, u32, usize, u32)) -> Summary {
+        let span = (key.1 - from).max(1) as u64;
+        let mut stats = [None; FIELDS];
+        let mut sums = vec![vec![(0.0f64, 0u32, 0u32); buckets as usize]; FIELDS];
+        let mut limits = [vec![None; buckets as usize], vec![None; buckets as usize]];
+        for second in shown {
+            let bucket = (((second.at - from) as u64 * buckets as u64 / span) as usize).min(buckets as usize - 1);
+            for field in Field::ALL {
+                let Some(value) = second.get(field) else { continue };
+                let stat: &mut Option<Stat> = &mut stats[field as usize];
+                *stat = Some(match *stat {
+                    Some(s) => Stat { least: s.least.min(value), most: s.most.max(value), sum: s.sum + value as f64, count: s.count + 1 },
+                    None => Stat { least: value, most: value, sum: value as f64, count: 1 },
+                });
+                let sum = &mut sums[field as usize][bucket];
+                *sum = (sum.0 + value as f64, sum.1 + 1, second.at);
+            }
+            for (at, limit) in [second.cpu_limit, second.gpu_limit].into_iter().enumerate() {
+                let Some(limit) = limit else { continue };
+                let strongest = &mut limits[at][bucket];
+                if strongest.is_none_or(|was| strength(limit) > strength(was)) {
+                    *strongest = Some(limit);
+                }
+            }
+        }
+        let columns = sums.into_iter().map(|column| column.into_iter().map(|(sum, n, latest)| (n > 0).then(|| ((sum / n as f64) as f32, latest))).collect()).collect();
+        Summary { key, stats, columns, limits }
+    }
+}
+
+/// Which limit a column shows where several held it back: heat, then current, then power, then the board's.
+fn strength(limit: Limit) -> u8 {
+    match limit {
+        Limit::Thermal => 4,
+        Limit::Current => 3,
+        Limit::Power => 2,
+        Limit::Hardware => 1,
+        Limit::Free => 0,
+    }
+}
+
+/// How often readings were being taken at the second `at` of `shown` (in seconds).
+fn interval_at(shown: &[Second], at: u32) -> f32 {
+    shown[..shown.partition_point(|second| second.at <= at)].last().map_or(1.0, |second| second.interval_ms as f32 / 1000.0)
+}
+
+/// The lines' colours in the order they were chosen: the window's accent, then the disk organizer's coral, teal, green
+/// and slate.
+fn line_colours(p: &Palette) -> [Color; 5] {
+    [p.accent, p.hue[2], p.hue[5], p.hue[6], p.hue[3]]
+}
+
+/// A limit's colour as words are written in it, and as its band is filled (the disk organizer's, as its kinds'
+/// names and blocks are): none where nothing held the part back.
+fn limit_colours(p: &Palette, limit: Limit) -> Option<(Color, Color)> {
+    let at = match limit {
+        Limit::Thermal => 4,
+        Limit::Power => 0,
+        Limit::Current => 7,
+        Limit::Hardware => 8,
+        Limit::Free => return None,
+    };
+    Some((p.hue[at], p.fill[at]))
+}
+
+fn limit_said(limit: Option<Limit>, lang: Lang) -> &'static str {
+    match limit {
+        Some(Limit::Thermal) => lang.pick("温度", "Heat"),
+        Some(Limit::Power) => lang.pick("功耗", "Power"),
+        Some(Limit::Current) => lang.pick("电流", "Current"),
+        Some(Limit::Hardware) => lang.pick("主板", "Board"),
+        Some(Limit::Free) => lang.pick("无", "None"),
+        None => "—",
     }
 }
 
@@ -849,11 +1074,54 @@ fn moment(at: u32, from: u32, till: u32, lang: Lang) -> String {
     }
 }
 
+/// A stop's title: when it was (`at`, its last second kept, or when it was logged where none was).
+fn stop_title(at: u32, lang: Lang) -> String {
+    let (month, day, hour, minute) = local(at);
+    match lang {
+        Lang::Zh => format!("{month}月{day}日 {hour:02}:{minute:02} 意外重启"),
+        Lang::En => format!("Unexpected restart, {} {day}, {hour:02}:{minute:02}", MONTHS[(month as usize).clamp(1, 12) - 1]),
+    }
+}
+
+/// What the card of the mark of `stopped` on the panel's charts tells (see `history::stopped`), as this page's card of
+/// it does, a line for each thing.
+pub(crate) fn stopped_told(stopped: &crate::history::Stopped, lang: Lang) -> Told {
+    let logged = (stopped.restart.logged / 1000) as u32;
+    let stop = Stop { logged, last: Some(stopped.last.at), back: None, bug_check: stopped.restart.bug_check, errors: stopped.errors.clone() };
+    let (how, errors) = windows_logged(&stop, lang);
+    // (As a line begins: its first letter a capital.)
+    let how = match lang {
+        Lang::Zh => how,
+        Lang::En => how[..1].to_uppercase() + &how[1..],
+    };
+    Told { title: stop_title(stopped.last.at, lang), how, errors, read: last_parts(&stopped.last, lang) }
+}
+
+/// What a stop's card tells: its title, how it stopped and the hardware errors about it as Windows logged them, and
+/// each part's last readings before it.
+pub(crate) struct Told {
+    pub title: String,
+    pub how: String,
+    pub errors: Option<String>,
+    pub read: Vec<String>,
+}
+
 /// What Windows logged of a stop: whether a bug check stopped it, the hardware errors about it.
 fn windows_said(stop: &Stop, lang: Lang) -> String {
-    let mut said = match stop.bug_check {
-        Some(code) => format!("{}0x{code:08X}", lang.pick("Windows 记录：蓝屏，停止代码 ", "Windows logged a blue screen, stop code ")),
-        None => lang.pick("Windows 记录：未正常关机，无蓝屏代码", "Windows logged a stop without shutting down, no blue screen").to_string(),
+    let (how, errors) = windows_logged(stop, lang);
+    let lead = lang.pick("Windows 记录：", "Windows logged: ");
+    match errors {
+        Some(errors) => format!("{lead}{how}{}{errors}", lang.pick("，", ", ")),
+        None => format!("{lead}{how}"),
+    }
+}
+
+/// What Windows logged of a stop, apart: how it stopped (its blue screen's code, where it had one), and the hardware
+/// errors it logged about it, where it did.
+fn windows_logged(stop: &Stop, lang: Lang) -> (String, Option<String>) {
+    let how = match stop.bug_check {
+        Some(code) => format!("{}0x{code:08X}", lang.pick("蓝屏，停止代码 ", "blue screen, stop code ")),
+        None => lang.pick("未正常关机，无蓝屏代码", "not shut down normally, no blue screen").to_string(),
     };
     let part_of = |part: Part| match part {
         Part::Processor => lang.pick("处理器", "processor"),
@@ -867,33 +1135,39 @@ fn windows_said(stop: &Stop, lang: Lang) -> String {
             parts.push(error.part);
         }
     }
-    if !stop.errors.is_empty() {
+    let errors = (!stop.errors.is_empty()).then(|| {
         let named = parts.iter().map(|part| part_of(*part)).collect::<Vec<_>>().join(lang.pick("、", ", "));
         let fatal = stop.errors.iter().any(|error| error.fatal);
-        said += &match lang {
-            Lang::Zh => format!("，前后 10 分钟内有 {} 条{}硬件错误（{named}）", stop.errors.len(), if fatal { "包含致命错误的" } else { "" }),
-            Lang::En => format!(", {} hardware error{} within 10 minutes{} ({named})", stop.errors.len(), if stop.errors.len() == 1 { "" } else { "s" }, if fatal { ", one fatal" } else { "" }),
-        };
-    }
-    said
+        match lang {
+            Lang::Zh => format!("前后 10 分钟内有 {} 条{}硬件错误（{named}）", stop.errors.len(), if fatal { "包含致命错误的" } else { "" }),
+            Lang::En => format!("{} hardware error{} within 10 min{} ({named})", stop.errors.len(), if stop.errors.len() == 1 { "" } else { "s" }, if fatal { ", one fatal" } else { "" }),
+        }
+    });
+    (how, errors)
 }
 
 /// What was read last before a stop, of the CPU and the card: none, where Glance did not run then.
 fn last_read(last: Option<&Second>, lang: Lang) -> String {
     let Some(second) = last else { return lang.pick("Glance 当时未在运行，没有读数", "Glance was not running then: no readings").to_string() };
-    let mut parts: Vec<String> = Vec::new();
+    let parts = last_parts(second, lang);
+    let lead = lang.pick("重启前最后一次读数：", "Last readings before it: ");
+    if parts.is_empty() { format!("{lead}—") } else { format!("{lead}{}", parts.join(lang.pick("，", ", "))) }
+}
+
+/// The CPU's and the card's last readings in `second`, each its own: none of what was not read.
+fn last_parts(second: &Second, lang: Lang) -> Vec<String> {
     let part = |label: &str, temp: Option<f32>, power: Option<f32>| -> Option<String> {
         let mut values = Vec::new();
         values.extend(temp.map(|t| format!("{t:.0} °C")));
         values.extend(power.map(|w| format!("{w:.0} W")));
         (!values.is_empty()).then(|| format!("{label} {}", values.join(" ")))
     };
+    let mut parts: Vec<String> = Vec::new();
     parts.extend(part("CPU", second.get(Field::CpuTemp), second.get(Field::CpuPower)));
     // (The card's hot spot where it is read, named so: its warmest point, not its temperature.)
     let gpu = if second.get(Field::GpuHotSpot).is_some() { lang.pick("显卡热点", "GPU hot spot") } else { lang.pick("显卡", "GPU") };
     parts.extend(part(gpu, second.get(Field::GpuHotSpot).or(second.get(Field::GpuTemp)), second.get(Field::GpuPower)));
-    let lead = lang.pick("重启前最后一次读数：", "Last readings before it: ");
-    if parts.is_empty() { format!("{lead}—") } else { format!("{lead}{}", parts.join(lang.pick("，", ", "))) }
+    parts
 }
 
 #[cfg(test)]
@@ -932,6 +1206,8 @@ mod tests {
         let stop = Stop { logged: 0, last: None, back: None, bug_check: None, errors: vec![HardwareError { logged: 0, part: Part::Processor, fatal: false }; 3] };
         assert_eq!(windows_said(&stop, Lang::Zh), "Windows 记录：未正常关机，无蓝屏代码，前后 10 分钟内有 3 条硬件错误（处理器）");
         let stop = Stop { bug_check: Some(0x124), errors: Vec::new(), ..stop };
-        assert_eq!(windows_said(&stop, Lang::En), "Windows logged a blue screen, stop code 0x00000124");
+        assert_eq!(windows_said(&stop, Lang::En), "Windows logged: blue screen, stop code 0x00000124");
+        let stop = Stop { errors: vec![HardwareError { logged: 0, part: Part::Memory, fatal: true }], ..stop };
+        assert_eq!(windows_logged(&stop, Lang::En), ("blue screen, stop code 0x00000124".to_string(), Some("1 hardware error within 10 min, one fatal (memory)".to_string())));
     }
 }

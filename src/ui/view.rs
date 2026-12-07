@@ -413,6 +413,9 @@ pub enum Hit {
     /// A spot of the AI component's dock (what every source spent today, a source's ring, the sessions at work): its
     /// card shown beside the dock as the pointer rests there (see `ai::paint_dock`).
     AiSlot(ai::Spot),
+    /// The mark on this PC's charts of where it stopped without shutting down before Glance started (see
+    /// `history::stopped`): rested on, its card tells of it, pressed, the history's page opens at it.
+    Stop,
 }
 
 impl Hit {
@@ -430,7 +433,7 @@ impl Hit {
 
     /// Whether a card tells of it beside the window it is drawn in as the pointer rests on it (see `ui::hover_card`).
     pub fn carded(self) -> bool {
-        matches!(self, Hit::AiSlot(_) | Hit::Folder(_) | Hit::Weather | Hit::Calendar(calendar::CalendarHit::Event(_) | calendar::CalendarHit::Problem | calendar::CalendarHit::Day(_)))
+        matches!(self, Hit::AiSlot(_) | Hit::Folder(_) | Hit::Weather | Hit::Stop | Hit::Calendar(calendar::CalendarHit::Event(_) | calendar::CalendarHit::Problem | calendar::CalendarHit::Day(_)))
     }
 
     /// The track it is, where it is one dragged along.
@@ -5599,15 +5602,15 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             (Block::Across(rows), _) => paint_across(frame, scene, rows, (left, y, width), pass, hits),
             (Block::Readout { plot: Some(plot), .. }, Pass::Plots) => {
                 name("chart");
-                paint_plot(frame, scene, ink, plot, plot_left, y, plot_width, height);
+                paint_plot(frame, scene, ink, plot, plot_left, y, plot_width, height, hits);
             }
             (Block::Rates { plot: Some(plot), .. }, Pass::Plots) => {
                 name("chart");
-                paint_plot(frame, scene, ink, plot, plot_left + RATE_INDENT, y, plot_width - RATE_INDENT, height);
+                paint_plot(frame, scene, ink, plot, plot_left + RATE_INDENT, y, plot_width - RATE_INDENT, height, hits);
             }
             (Block::Trace { plot, gap, .. }, Pass::Plots) => {
                 part("chart");
-                paint_plot(frame, scene, ink, plot, plot_left, y + gap, plot_width, height - gap);
+                paint_plot(frame, scene, ink, plot, plot_left, y + gap, plot_width, height - gap, hits);
             }
             (_, Pass::Plots) => {}
             (Block::Head { title, device, .. }, Pass::Content) if lane.id == "todo" => todo::paint_head(frame, scene, (left, y, width), title, device, hits),
@@ -7737,10 +7740,27 @@ fn table_columns(left: f32, width: f32, widths: [f32; 4]) -> [(f32, f32); 5] {
     columns
 }
 
+/// The card of the mark of where this PC stopped on its charts (see `Hit::Stop`): when, what Windows logged, what was
+/// read last before it, and that pressed it opens the history's page.
+#[cfg(windows)]
+pub fn stop_card(scene: &Scene) -> Option<Lane> {
+    let stopped = crate::history::stopped()?;
+    let lang = scene.lang;
+    let told = crate::ui::history::stopped_told(&stopped, lang);
+    let mut lines = vec![(Icon::Info, None, told.how)];
+    lines.extend(told.errors.map(|errors| (Icon::Info, None, errors)));
+    lines.extend(told.read.into_iter().map(|read| (Icon::Gauge, None, read)));
+    lines.push((Icon::History, None, lang.pick("单击可在历史记录中查看", "Click to view it in History").to_string()));
+    Some(calendar::told_card("cpu", told.title, lines, scene.theme.ink("cpu")))
+}
+
+/// How far from a stop's mark the pointer is on it (DIPs either side, and above its dot).
+const STOP_REACH: f32 = 6.0;
+
 /// When this PC stopped without shutting down before Glance started (ms since 1970), as its charts mark it.
 #[cfg(windows)]
 fn stop_mark() -> Option<u64> {
-    crate::history::stopped()
+    crate::history::stopped_at()
 }
 
 #[cfg(not(windows))]
@@ -7749,7 +7769,7 @@ fn stop_mark() -> Option<u64> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_plot(frame: &dyn Canvas, scene: &Scene, ink: Ink, plot: &Plot, left: f32, top: f32, width: f32, height: f32) {
+fn paint_plot(frame: &dyn Canvas, scene: &Scene, ink: Ink, plot: &Plot, left: f32, top: f32, width: f32, height: f32, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let span = scene.prefs.chart_seconds * 1000.0;
     let pen = scene.pen_ms;
@@ -7816,6 +7836,9 @@ fn paint_plot(frame: &dyn Canvas, scene: &Scene, ink: Ink, plot: &Plot, left: f3
         if at >= left && at <= right {
             frame.stroke_dashed(&[Point { x: at, y: top }, Point { x: at, y: bottom }], theme.signal, 1.0);
             frame.fill_circle(theme.signal, Point { x: at, y: top }, 2.5);
+            // (Rested on, its card tells of the stop: pressed, the history's page opens at it. Where it is this frame,
+            // as it moves with the paper.)
+            hits.push((at - STOP_REACH, top - STOP_REACH, 2.0 * STOP_REACH, height + STOP_REACH, Hit::Stop));
         }
     }
 
