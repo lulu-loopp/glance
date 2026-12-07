@@ -1633,7 +1633,8 @@ impl Finder {
     /// an arrow into a tray.
     fn paint_fetch(&mut self, frame: &Frame, ink: &Inks, r: Rect, at: usize, fetch: Option<&seek::Fetch>) {
         let centre = Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 };
-        if self.hovered() == Some(Hit::Fetch(at)) {
+        // (Lit under the pointer: found where it is drawn now, not among what was there as it was last drawn.)
+        if self.pointer_within(r) {
             frame.fill_rounded(ink.hover, r.x, r.y, r.w, r.h, 7.0);
         }
         match fetch.map(|fetch| fetch.state) {
@@ -1700,7 +1701,7 @@ impl Finder {
                 if at == self.pick || under {
                     let r = Rect { x: WIDTH - INSET - 4.0 - FETCH, y: y + (tall - FETCH) / 2.0, w: FETCH, h: FETCH };
                     if r.y >= list.y && r.y + r.h <= list.y + list.h {
-                        if self.hovered() == Some(Hit::Reveal(at)) {
+                        if self.pointer_within(r) {
                             frame.fill_rounded(ink.hover, r.x, r.y, r.w, r.h, 7.0);
                         }
                         frame.icon(Icon::FolderOpen, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 16.0, ink.text2);
@@ -1885,6 +1886,13 @@ impl Finder {
     }
 
     /// What the pointer is on (nothing, off the window).
+    /// Whether the pointer is on the window, over `r` on its sheet (a button being drawn there now, with what is
+    /// pressed where not yet found again).
+    fn pointer_within(&self, r: Rect) -> bool {
+        let (x, y) = self.on_sheet(self.pointer);
+        self.pointer_on && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+    }
+
     fn hovered(&self) -> Option<Hit> {
         if !self.pointer_on {
             return None;

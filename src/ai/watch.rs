@@ -269,7 +269,7 @@ fn keep(roots: impl Fn() -> Vec<(Tool, PathBuf)>, wanted: impl Fn() -> bool, tol
         // What was kept of it shown at once (read as Glance last ran), as the records wait for the machine to settle
         // (read since, they may be many: see `settle`), and what the providers' accounts answer meanwhile with it.
         // Never read before, nothing is shown till they are.
-        match ready_in(ledger, || crate::settle::ready(crate::settle::Work::AiUsage), &wanted, &told, &heard) {
+        match ready_in(ledger, || crate::settle::ready(crate::settle::Work::AiUsage), &wanted, &told, &|ledger| keep_in(ledger, &dir), &heard) {
             Gated::Ready => {}
             Gated::Unwanted => continue,
             Gated::Ended => return,
@@ -380,9 +380,12 @@ enum Gated {
 
 /// Waits till the records may be read (`ready`: the machine settled, or the user asked for them), showing what `ledger` kept
 /// till then, and taking what `heard` tells of the providers' accounts meanwhile (what it tells of the records is read
-/// with all of them as they are), unless it is no longer `wanted` or `heard` ends first.
-fn ready_in(ledger: &mut Ledger, ready: impl Fn() -> bool, wanted: &impl Fn() -> bool, told: &impl Fn(), heard: &Receiver<Heard>) -> Gated {
-    if ledger.read_before() {
+/// with all of them as they are, and `kept` as each changes it: the next start shows it so, whatever comes after),
+/// unless it is no longer `wanted` or `heard` ends first.
+fn ready_in(ledger: &mut Ledger, ready: impl Fn() -> bool, wanted: &impl Fn() -> bool, told: &impl Fn(), kept: &impl Fn(&Ledger), heard: &Receiver<Heard>) -> Gated {
+    // (Shown once: every change shown after, the last thing it showed taken away too.)
+    let shown = ledger.read_before();
+    if shown {
         tell(ledger, crate::station::now_ms(), told);
     }
     while !ready() {
@@ -394,8 +397,11 @@ fn ready_in(ledger: &mut Ledger, ready: impl Fn() -> bool, wanted: &impl Fn() ->
             Ok(_) | Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => return Gated::Ended,
         };
-        if changed && ledger.read_before() {
-            tell(ledger, crate::station::now_ms(), told);
+        if changed {
+            kept(ledger);
+            if shown || ledger.read_before() {
+                tell(ledger, crate::station::now_ms(), told);
+            }
         }
     }
     Gated::Ready
@@ -549,12 +555,14 @@ mod tests {
             looks.set(looks.get() + 1);
             looks.get() >= 3
         };
-        assert!(matches!(ready_in(&mut ledger, ready, &|| true, &|| told.set(told.get() + 1), &heard), Gated::Ready));
+        let kept = std::cell::Cell::new(0);
+        assert!(matches!(ready_in(&mut ledger, ready, &|| true, &|| told.set(told.get() + 1), &|_| kept.set(kept.get() + 1), &heard), Gated::Ready));
         assert!(ledger.unkeyed.contains(&Tool::DeepSeek));
         assert_eq!(told.get(), 0, "never read: nothing shown");
-        assert!(matches!(ready_in(&mut ledger, || false, &|| false, &|| {}, &heard), Gated::Unwanted));
+        assert_eq!(kept.get(), 1, "what changed kept for the next start");
+        assert!(matches!(ready_in(&mut ledger, || false, &|| false, &|| {}, &|_| {}, &heard), Gated::Unwanted));
         drop(ear);
-        assert!(matches!(ready_in(&mut ledger, || false, &|| true, &|| {}, &heard), Gated::Ended));
+        assert!(matches!(ready_in(&mut ledger, || false, &|| true, &|| {}, &|_| {}, &heard), Gated::Ended));
     }
 
     /// What was spent told anew changes the stamp what shows it is drawn again by (the dock reads it as it is drawn,
