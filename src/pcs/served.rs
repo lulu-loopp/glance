@@ -83,7 +83,7 @@ pub fn asked(id: u64, question: Value, within: Duration) {
         return reply(id, &super::sound::served(asked));
     }
     if let Some(set) = question.get("sound_set") {
-        return reply(id, &sound_set(set, question["pc"].as_str().unwrap_or_default(), within, &super::listed()));
+        return reply(id, &sound_set(set, question["pc"].as_str().unwrap_or_default(), within, crate::phone::control_allowed(), &super::listed()));
     }
     if crate::elevation::is_elevated() {
         return reply(id, &json!({ "refused": "elevated" }));
@@ -127,13 +127,14 @@ fn index_refused(question: &Value, on: bool) -> Option<Value> {
 }
 
 /// The sound `set` as the PC of fingerprint `pc` asks, with `within` left of the time the helper waits: done only where
-/// that PC may still control this one, as `paired` says as its turn comes (its switch turned off, or it unpaired, while
-/// the question waited, refused), and while the helper waits for it (after it gave up, nothing is done).
-fn sound_set(set: &Value, pc: &str, within: Duration, paired: &[super::Paired]) -> Value {
+/// that PC may still control this one as its turn comes, remote control `allowed` and as `paired` says (remote control
+/// turned off, its switch turned off, or it unpaired, while the question waited, refused), and while the helper waits
+/// for it (after it gave up, nothing is done).
+fn sound_set(set: &Value, pc: &str, within: Duration, allowed: bool, paired: &[super::Paired]) -> Value {
     if within.is_zero() {
         return json!({ "refused": "late" });
     }
-    if !paired.iter().any(|paired| paired.fingerprint.eq_ignore_ascii_case(pc) && paired.view_me && paired.control_me) {
+    if !allowed || !paired.iter().any(|paired| paired.fingerprint.eq_ignore_ascii_case(pc) && paired.view_me && paired.control_me) {
         return json!({ "refused": "not allowed" });
     }
     super::sound::set_here(set)
@@ -292,7 +293,8 @@ mod tests {
     #[test]
     fn a_sound_set_is_done_only_while_allowed_and_awaited() {
         let paired = |view_me, control_me| vec![super::super::Paired { fingerprint: "AB".into(), view_me, control_me, ..Default::default() }];
-        let refused = |pc: &str, within: u64, paired: &[super::super::Paired]| sound_set(&json!({}), pc, Duration::from_millis(within), paired)["refused"].as_str().map(str::to_string);
+        let refused = |pc: &str, within: u64, paired: &[super::super::Paired]| sound_set(&json!({}), pc, Duration::from_millis(within), true, paired)["refused"].as_str().map(str::to_string);
+        assert_eq!(sound_set(&json!({}), "ab", Duration::from_millis(1000), false, &paired(true, true))["refused"], "not allowed", "remote control turned off");
         assert_eq!(refused("ab", 1000, &paired(true, false)).as_deref(), Some("not allowed"), "control turned off");
         assert_eq!(refused("ab", 1000, &paired(false, true)).as_deref(), Some("not allowed"), "view turned off");
         assert_eq!(refused("CD", 1000, &paired(true, true)).as_deref(), Some("not allowed"), "not paired");

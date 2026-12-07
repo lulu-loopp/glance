@@ -149,9 +149,11 @@ pub fn follow_settings(settings: &crate::settings::Settings) {
 }
 
 /// `paired` put in the order of `order` (fingerprints, case aside): those in it first as it has them, the rest after
-/// in the order they were.
+/// in the order they were. A PC paired anew since Glance was installed anew on it keeps the place its certificate before
+/// had (see `Paired::was`).
 pub fn ordered(paired: &mut [Paired], order: &[String]) {
-    paired.sort_by_key(|pc| order.iter().position(|at| at.eq_ignore_ascii_case(&pc.fingerprint)).unwrap_or(usize::MAX));
+    let place = |fingerprint: &str| order.iter().position(|at| at.eq_ignore_ascii_case(fingerprint));
+    paired.sort_by_key(|pc| place(&pc.fingerprint).or_else(|| pc.was.iter().filter_map(|was| place(was)).min()).unwrap_or(usize::MAX));
 }
 
 /// The PCs paired in the order the user put them, as kept now.
@@ -288,7 +290,7 @@ pub fn watch(on: bool) {
 /// What this PC's storage component tells of the folders it is told of, as the helper is told it (see
 /// `crate::folders::shown`).
 fn folders_line() -> Value {
-    json!({ "kind": "folders", "folders": &*crate::folders::shown() })
+    json!({ "kind": "folders", "folders": crate::folders::told_today(&crate::folders::shown()) })
 }
 
 fn machine_line(info: &str, interval_ms: u64) -> Value {
@@ -583,6 +585,10 @@ mod tests {
         let mut paired = vec![pc("AA"), pc("BB"), pc("CC"), pc("DD")];
         ordered(&mut paired, &["cc".into(), "GONE".into(), "AA".into()]);
         assert_eq!(paired.iter().map(|pc| pc.fingerprint.as_str()).collect::<Vec<_>>(), ["CC", "AA", "BB", "DD"]);
+        // (Paired anew by another certificate: in the place of the one before.)
+        let mut paired = vec![pc("BB"), Paired { fingerprint: "A2".into(), was: vec!["aa".into()], ..Default::default() }];
+        ordered(&mut paired, &["AA".into(), "BB".into()]);
+        assert_eq!(paired.iter().map(|pc| pc.fingerprint.as_str()).collect::<Vec<_>>(), ["A2", "BB"]);
     }
 
     /// A PC whose viewing failed after its hello said it was reached is taken for not reached; a hello after that, as

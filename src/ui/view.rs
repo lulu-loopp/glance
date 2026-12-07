@@ -11918,7 +11918,7 @@ otepad.exe", "Notepad"),
         use crate::folders::{Folder, Held};
         let _device = crate::ui::gfx::held().unwrap();
         let _pretending = crate::pretending();
-        let folder = |path: &str, bytes: Option<u64>, away: bool| Folder { path: path.into(), name: path.rsplit('\\').next().unwrap().into(), held: bytes.map(|bytes| Held { bytes, files: 1, largest: Vec::new() }), away, days: Vec::new() };
+        let folder = |path: &str, bytes: Option<u64>, away: bool| Folder { path: path.into(), name: path.rsplit('\\').next().unwrap().into(), held: bytes.map(|bytes| Held { bytes, files: 1, largest: Vec::new() }), away, days: Vec::new(), today: None };
         let told = [folder(r"D:\项目", Some(3 << 30), false), folder(r"C:\备份\项目", None, false), folder(r"C:\下载", Some(5 << 20), true)];
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(Sample { volumes: vec![crate::reading::VolumeSample { name: "C:".into(), used: 1 << 30, total: 2 << 30 }], ..sample(None, None, None) })]));
         let bare: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));

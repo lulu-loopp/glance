@@ -32,7 +32,8 @@ pub struct Held {
 
 /// A folder as it is told: its path, the name Explorer shows it by, what it holds (none: not counted yet), whether it
 /// is not where it was, or on a drive search does not find names on, and how large it was on the days since it was
-/// added (each by its number, see `Day::number`, the oldest first).
+/// added (each by its number, see `Day::number`, the oldest first). Told of by another PC, which day it is there (its
+/// days are its own: a PC whose date is another's tells them by its, see `told_today`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Folder {
     pub path: String,
@@ -40,6 +41,8 @@ pub struct Folder {
     pub held: Option<Held>,
     pub away: bool,
     pub days: Vec<(i64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today: Option<i64>,
 }
 
 /// How a folder's size changed (bytes, up above 0).
@@ -68,6 +71,12 @@ impl Folder {
 /// The number of today.
 pub fn today() -> i64 {
     Day::today().number()
+}
+
+/// `folders` as this PC tells another of them: each with which day it is here.
+pub fn told_today(folders: &[Folder]) -> Vec<Folder> {
+    let today = today();
+    folders.iter().map(|folder| Folder { today: Some(today), ..folder.clone() }).collect()
 }
 
 /// `bytes` counted on `today` put among `days`, where it is the first counting of the day: the days of the last week
@@ -375,7 +384,7 @@ fn run() {
                     Some(at) => folders.swap_remove(at),
                     None => {
                         let Kept { held, days } = kept.get(path).cloned().unwrap_or_default();
-                        Counted::new(Folder { name: name_of(path), path: path.clone(), held, away: false, days })
+                        Counted::new(Folder { name: name_of(path), path: path.clone(), held, away: false, days, today: None })
                     }
                 })
                 .collect();
@@ -426,7 +435,7 @@ mod tests {
     use super::*;
 
     fn folder(bytes: u64, days: &[(i64, u64)]) -> Folder {
-        Folder { path: r"C:\a".into(), name: "a".into(), held: Some(Held { bytes, files: 1, largest: Vec::new() }), away: false, days: days.to_vec() }
+        Folder { path: r"C:\a".into(), name: "a".into(), held: Some(Held { bytes, files: 1, largest: Vec::new() }), away: false, days: days.to_vec(), today: None }
     }
 
     /// A folder's change is told over the last week, from what it was at the first counting of the day a week back (or

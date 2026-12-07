@@ -2424,16 +2424,21 @@ struct PhonePage {
     painted: Instant,
     /// Why another PC shown did not answer how it is, as it was last asked.
     why: Option<crate::pcs::page::Why>,
-    /// Where each PC paired's chip was last drawn in the window, the row not moved along (by its fingerprint: a chip
-    /// whose place changed glides there, see `phone_pc_glide`), and the PC let go of that settles into its place,
-    /// raised over the others till it has.
+    /// Where each PC paired's chip is in the window from the row's start, the row not moved along (by its fingerprint:
+    /// a chip whose place changed glides there, see `phone_pc_glide`), and the PC let go of that settles into its
+    /// place, raised over the others till it has.
     slots: HashMap<String, f32>,
     raised: Option<String>,
-    /// Where the remote's answers come back (each asked on a thread of its own): of which PC (none: this one), whether
-    /// it was asked how that PC is, and what it answered.
+    /// Where the remote's answers come back: of which showing of a PC (see `shown`), of which PC (none: this one),
+    /// whether it was asked how that PC is, and what it answered. Each PC is asked on a thread of its own, in the
+    /// order it is asked (two changes one after the other done in that order), the others not waiting on it.
     link: Option<(std::sync::mpsc::Sender<Answered>, std::sync::mpsc::Receiver<Answered>)>,
-    /// When the remote was last asked how the PC is, and how many askings are unanswered.
-    asked: Instant,
+    askers: HashMap<Option<String>, std::sync::mpsc::Sender<Asking>>,
+    /// How many times a PC was shown: what was asked of one shown before is not answered to it (shown again since).
+    shown: u64,
+    /// When the remote was last asked how the PC shown is (none: not yet since it is shown), and how many askings
+    /// are unanswered.
+    asked: Option<Instant>,
     waiting: usize,
 }
 
@@ -2443,9 +2448,9 @@ struct Grip {
     from: (f32, f32),
     scroll: f32,
     shift: f32,
-    /// Whether it began on that row, and on which chip there (by its place in the row).
+    /// Whether it began on that row, and the PC paired whose chip it began on there (none: on none, or this PC's).
     on_row: bool,
-    chip: Option<usize>,
+    chip_pc: Option<String>,
     how: Gripped,
 }
 
@@ -2470,7 +2475,9 @@ fn phone_pc_glide(pc: &str) -> String {
 }
 
 /// What the remote answered the phone's page (see `PhonePage::link`).
-type Answered = (Option<String>, bool, Result<serde_json::Value, Option<crate::pcs::page::Why>>);
+type Answered = (u64, Option<String>, bool, Result<serde_json::Value, Option<crate::pcs::page::Why>>);
+/// What a PC's remote is asked: for which showing of it (see `PhonePage::shown`), the method, path and body.
+type Asking = (u64, String, String, String);
 
 /// How often the remote is asked how the PC is, while its page shows.
 const PHONE_ASKED_EVERY: Duration = Duration::from_millis(1500);
@@ -2973,7 +2980,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             added: None,
             thread: None,
             phone_from: Instant::now(),
-            phone: PhonePage { state: None, parts: Vec::new(), at: None, scroll: 0.0, most: 0.0, slid: None, pressed: None, making: None, held_since: Instant::now(), removing: false, pc: None, row_shift: 0.0, row_most: 0.0, row: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, chips: Vec::new(), row_start: 0.0, grip: None, painted: Instant::now(), why: None, slots: HashMap::new(), raised: None, link: None, asked: Instant::now(), waiting: 0 },
+            phone: PhonePage { state: None, parts: Vec::new(), at: None, scroll: 0.0, most: 0.0, slid: None, pressed: None, making: None, held_since: Instant::now(), removing: false, pc: None, row_shift: 0.0, row_most: 0.0, row: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, chips: Vec::new(), row_start: 0.0, grip: None, painted: Instant::now(), why: None, slots: HashMap::new(), raised: None, link: None, askers: HashMap::new(), shown: 0, asked: None, waiting: 0 },
             uninstaller: std::env::current_exe().ok().and_then(|exe| elevation::trusted(&exe.with_file_name("uninstall.exe"))),
             scroll: 0.0,
             scroll_target: 0.0,
@@ -5283,7 +5290,8 @@ impl Ui {
                 let phone = self.phone_of(id)?;
                 let name = if phone.name.is_empty() { p("未命名的手机", "Unnamed phone") } else { phone.name.clone() };
                 let mut said = vec![if phone.web { pick(lang, "网页", "Web page") } else { pick(lang, "Glance 手机", "Glance phone") }];
-                said.push(if phone.control { pick(lang, "可控制本机", "Can control this PC") } else { pick(lang, "仅查看状态", "View status only") });
+                // (What it may do now: with remote control not allowed, no device controls this PC.)
+                said.push(if phone.control && self.remote { pick(lang, "可控制本机", "Can control this PC") } else { pick(lang, "仅查看状态", "View status only") });
                 if phone.files {
                     said.push(pick(lang, "直接接收文件", "Accepts files automatically"));
                 }
@@ -5297,8 +5305,8 @@ impl Ui {
                 if pc.view_me {
                     said.push(pick(lang, "可查看本机", "Can view this PC"));
                 }
-                if pc.view_me && pc.control_me {
-                    said.push(pick(lang, "可控制播放", "Can control playback"));
+                if pc.view_me && pc.control_me && self.remote {
+                    said.push(pick(lang, "可控制本机", "Can control this PC"));
                 }
                 if pc.files {
                     said.push(pick(lang, "直接接收文件", "Accepts files automatically"));
@@ -7269,7 +7277,17 @@ impl Ui {
         // next press anywhere sent its value). A press held on it is let go of too, nothing done (a PC lifted put back
         // as the helper lists them).
         self.phone.slid = None;
-        self.phone.grip = None;
+        if let Some(Grip { how: Gripped::Lifted { pc, .. }, .. }) = self.phone.grip.take() {
+            // (The PCs back in the order kept, the chip settling into its place there, lowered.)
+            if let Some(nearby) = self.nearby.as_mut() {
+                crate::pcs::ordered(&mut nearby.paired, &self.settings.pcs_order);
+            }
+            if let Some(raised) = self.motion.get_mut(PHONE_RAISED) {
+                raised.retarget(0.0, SETTLE.0, SETTLE.1, Instant::now());
+            }
+            self.phone.raised = Some(pc);
+            self.next_frame = Instant::now();
+        }
         // Shown live as it slid.
         if let Some((field, _)) = self.sliding.take() {
             self.pressed = None;
@@ -9845,14 +9863,21 @@ impl Ui {
         if self.phone.pc.as_ref().is_some_and(|pc| self.paired_pc(pc).is_none()) {
             self.show_phone_pc(0);
         }
+        // A PC's chip held, or lifted, whose PC is paired with no longer: let go of, nothing done.
+        if self.phone.grip.as_ref().and_then(|grip| grip.chip_pc.as_ref()).is_some_and(|pc| self.paired_pc(pc).is_none()) {
+            (self.phone.grip, self.phone.pressed) = (None, None);
+            super::window::let_go_of_capture(self.hwnd);
+        }
         // A PC's chip held a while, not moved: lifted, to be put elsewhere in the row (not this PC's, always first).
         let lift = self.phone.grip.as_ref().filter(|grip| matches!(grip.how, Gripped::Pressed) && self.phone.held_since.elapsed() >= super::buttons::LINGER).and_then(|grip| {
-            let place = grip.chip.filter(|place| *place > 0)?;
-            Some((self.paired_pcs().get(place - 1)?.fingerprint.clone(), grip.from.0 - self.phone.chips.get(place)?.x))
+            let pc = grip.chip_pc.clone()?;
+            let at = self.paired_pcs().iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(&pc))?;
+            Some((pc, grip.from.0 - self.phone.chips.get(at + 1)?.x))
         });
         if let (Some((pc, grab)), Some(grip)) = (lift, self.phone.grip.as_mut()) {
             grip.how = Gripped::Lifted { pc, grab };
-            self.phone.pressed = None;
+            // (The one let go of before and still settling is lowered at once: this one is raised.)
+            (self.phone.pressed, self.phone.raised) = (None, None);
             // (Raised as it is lifted, as the app's grows.)
             let mut raising = Transition::settled(0.0);
             raising.retarget(1.0, PHONE_LIFT, SETTLE.1, Instant::now());
@@ -9923,6 +9948,31 @@ impl Ui {
         };
         // (Each chip gliding to its place, from where it was drawn; one raised over the others: lifted, or settling.)
         let now = Instant::now();
+        // Where each chip comes to in the row, from its start, as it is laid out now: one put elsewhere (another put in
+        // its place, or the row's PCs changed) glides there from where it was, from this frame on (the one lifted
+        // follows the pointer).
+        let lifted_pc = match &self.phone.grip {
+            Some(Grip { how: Gripped::Lifted { pc, .. }, .. }) => Some(pc.clone()),
+            _ => None,
+        };
+        let widths = super::phone_art::chip_widths(frame, &super::phone_art::chip_names(self.lang, &own, &others), chosen);
+        let mut slots = Vec::new();
+        let mut from = widths.first().map_or(0.0, |wide| wide + 8.0);
+        for (pc, wide) in self.paired_pcs().iter().zip(widths.iter().skip(1)) {
+            slots.push((pc.fingerprint.clone(), from * k));
+            from += wide + 8.0;
+        }
+        for (pc, slot) in &slots {
+            let was = self.phone.slots.insert(pc.clone(), *slot);
+            if let Some(was) = was.filter(|was| (was - slot).abs() > 0.5 && lifted_pc.as_deref() != Some(pc.as_str())) {
+                let key = phone_pc_glide(pc);
+                let from = was - slot + self.motion.get(&key).map_or(0.0, |glide| glide.value(now));
+                let mut glide = Transition::settled(from);
+                glide.retarget(0.0, SETTLE.0, SETTLE.1, now);
+                self.motion.insert(key, glide);
+            }
+        }
+        self.phone.slots.retain(|pc, _| slots.iter().any(|(slot_pc, _)| slot_pc == pc));
         let offsets: Vec<f32> = std::iter::once(0.0).chain(self.paired_pcs().iter().map(|pc| self.motion.get(&phone_pc_glide(&pc.fingerprint)).map_or(0.0, |glide| glide.value(now)) / k)).collect();
         let up = self.motion.get(PHONE_RAISED).map_or(0.0, |raised| raised.value(now));
         let raised_pc = match &self.phone.grip {
@@ -9938,23 +9988,6 @@ impl Ui {
         self.phone.row_most = painted.row_most;
         self.phone.row_shift = self.phone.row_shift.min(painted.row_most);
         self.phone.row_start = painted.chips.get(1).map_or(0.0, |chip| chip.x + row.shift.min(painted.row_most) * k);
-        // A chip drawn elsewhere than it was (another put in its place, or the row's PCs changed) glides there from
-        // where it was (the one lifted follows the pointer).
-        let lifted_pc = match &self.phone.grip {
-            Some(Grip { how: Gripped::Lifted { pc, .. }, .. }) => Some(pc.clone()),
-            _ => None,
-        };
-        let placed: Vec<(String, f32)> = self.paired_pcs().iter().zip(painted.chips.iter().skip(1)).map(|(pc, chip)| (pc.fingerprint.clone(), chip.x + row.shift.min(painted.row_most) * k)).collect();
-        for (pc, slot) in placed {
-            let was = self.phone.slots.insert(pc.clone(), slot);
-            if let Some(was) = was.filter(|was| (was - slot).abs() > 0.5 && lifted_pc.as_deref() != Some(pc.as_str())) {
-                let key = phone_pc_glide(&pc);
-                let from = was - slot + self.motion.get(&key).map_or(0.0, |glide| glide.value(now));
-                let mut glide = Transition::settled(from);
-                glide.retarget(0.0, SETTLE.0, SETTLE.1, now);
-                self.motion.insert(key, glide);
-            }
-        }
         (self.phone.row, self.phone.chips) = (painted.row, painted.chips);
         self.phone.parts = painted.parts;
         // (Drawn again soon whether or not its fans turn: how the PC is, is asked meanwhile.)
@@ -9964,17 +9997,27 @@ impl Ui {
     /// Asks the remote of the PC the page shows, on a thread of its own (it answers when it has done it: the window goes
     /// on meanwhile): this PC's own, or another's through this PC's helper as a phone asks it (see `pcs::page`).
     fn ask_phone(&mut self, method: &str, path: &str, body: String) {
-        let answer = self.phone.link.get_or_insert_with(std::sync::mpsc::channel).0.clone();
-        let (pc, method, path) = (self.phone.pc.clone(), method.to_string(), path.to_string());
-        std::thread::spawn(move || {
-            let said = match &pc {
-                Some(pc) => crate::pcs::page::ask(pc, &method, &path, &body).map_err(Some),
-                None => crate::phone::said(&method, &path, &body).ok_or(None),
-            };
-            let _ = answer.send((pc, method == "GET", said));
+        let answers = self.phone.link.get_or_insert_with(std::sync::mpsc::channel).0.clone();
+        let pc = self.phone.pc.clone();
+        let asker = self.phone.askers.entry(pc.clone()).or_insert_with(|| {
+            let (ask, asked) = std::sync::mpsc::channel::<Asking>();
+            std::thread::spawn(move || {
+                // (Till the window goes.)
+                for (shown, method, path, body) in asked {
+                    let said = match &pc {
+                        Some(pc) => crate::pcs::page::ask(pc, &method, &path, &body).map_err(Some),
+                        None => crate::phone::said(&method, &path, &body).ok_or(None),
+                    };
+                    if answers.send((shown, pc.clone(), method == "GET", said)).is_err() {
+                        break;
+                    }
+                }
+            });
+            ask
         });
+        let _ = asker.send((self.phone.shown, method.to_string(), path.to_string(), body));
         self.phone.waiting += 1;
-        self.phone.asked = Instant::now();
+        self.phone.asked = Some(Instant::now());
     }
 
     /// Takes what the remote has answered, and asks it again how the PC is once that is due.
@@ -9983,9 +10026,9 @@ impl Ui {
             self.phone.state = None;
             return;
         }
-        while let Some((pc, looked, answer)) = self.phone.link.as_ref().and_then(|(_, answered)| answered.try_recv().ok()) {
-            // (Of a PC the page no longer shows: not how this one is.)
-            if pc != self.phone.pc {
+        while let Some((shown, pc, looked, answer)) = self.phone.link.as_ref().and_then(|(_, answered)| answered.try_recv().ok()) {
+            // (Of a PC the page no longer shows, or showed before: not how it is now.)
+            if shown != self.phone.shown || pc != self.phone.pc {
                 continue;
             }
             self.phone.waiting = self.phone.waiting.saturating_sub(1);
@@ -9999,7 +10042,8 @@ impl Ui {
                 }
             }
         }
-        if self.phone.waiting == 0 && (self.phone.state.is_none() || self.phone.asked.elapsed() >= PHONE_ASKED_EVERY) {
+        // (Asked at once as it is shown, then no more often than that, whatever it answered.)
+        if self.phone.waiting == 0 && self.phone.asked.is_none_or(|asked| asked.elapsed() >= PHONE_ASKED_EVERY) {
             self.ask_phone("GET", "/v1/state", String::new());
         }
     }
@@ -10028,7 +10072,8 @@ impl Ui {
         }
         let on_row = within(&self.phone.row);
         let chip = self.phone.chips.iter().position(|chip| on_row && within(chip));
-        self.phone.grip = Some(Grip { from: (x, y), scroll: self.phone.scroll, shift: self.phone.row_shift, on_row, chip, how: Gripped::Pressed });
+        let chip_pc = chip.and_then(|place| place.checked_sub(1)).and_then(|at| self.paired_pcs().get(at)).map(|pc| pc.fingerprint.clone());
+        self.phone.grip = Some(Grip { from: (x, y), scroll: self.phone.scroll, shift: self.phone.row_shift, on_row, chip_pc, how: Gripped::Pressed });
         self.phone.pressed = part.map(|(_, part)| part);
         self.phone.held_since = Instant::now();
         true
@@ -10092,7 +10137,9 @@ impl Ui {
     fn release_phone(&mut self, x: f32, y: f32) -> bool {
         use super::phone_art::Part;
         use serde_json::json;
+        let mut pressed_pc = None;
         if let Some(grip) = self.phone.grip.take() {
+            pressed_pc = grip.chip_pc.clone();
             super::window::let_go_of_capture(self.hwnd);
             self.next_frame = Instant::now();
             match grip.how {
@@ -10163,8 +10210,11 @@ impl Ui {
                 self.turn_to(Page::Devices);
                 return true;
             }
+            // (The PC pressed: another put in its place since, nothing.)
             Part::Pc(place) => {
-                self.show_phone_pc(*place);
+                if *place == 0 || self.paired_pcs().get(place - 1).is_some_and(|pc| pressed_pc.as_ref().is_some_and(|pressed| pressed.eq_ignore_ascii_case(&pc.fingerprint))) {
+                    self.show_phone_pc(*place);
+                }
                 return true;
             }
             Part::Night => ("/v1/night", json!({ "on": flag("night") != Some(true) })),
@@ -10275,6 +10325,13 @@ impl Ui {
     fn show_phone_pc(&mut self, place: usize) {
         self.phone.pc = place.checked_sub(1).and_then(|at| self.paired_pcs().get(at)).map(|pc| pc.fingerprint.clone());
         (self.phone.state, self.phone.waiting, self.phone.why) = (None, 0, None);
+        (self.phone.shown, self.phone.asked) = (self.phone.shown + 1, None);
+        // (What was in hand was of the PC shown before: let go of, nothing done.)
+        let held = self.phone.slid.take().is_some() | self.phone.grip.take().is_some();
+        self.phone.pressed = None;
+        if held {
+            super::window::let_go_of_capture(self.hwnd);
+        }
         self.phone.making = None;
         self.phone.removing = false;
         self.phone.scroll = 0.0;

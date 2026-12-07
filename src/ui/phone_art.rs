@@ -32,6 +32,8 @@ const ROUND: f32 = 9.0;
 const ROOM: (f32, f32, f32, f32) = (-190.0, -148.0, 320.0, 254.0);
 /// The heat at which a part is drawn amber, and red (°C).
 const WARM: i64 = 62;
+/// The most steps a keyboard's light is shown with (a helper tells 3: one saying more is drawn with no more than these).
+const KEY_STEPS: u64 = 10;
 const HOT: i64 = 75;
 /// How many turns of a fan one turn of its picture stands for.
 const SLOWED: f32 = 16.0;
@@ -625,6 +627,21 @@ fn colour(hex: &str) -> Color {
 /// change places they glide there: each drawn `offsets` from its place (by place, none: 0), and one `raised` over the
 /// others (its place, and how far it is raised, 0 to 1: larger, its shadow under it), the one lifted, or one let go
 /// settling into its place.
+/// The words of a chip in the row of PCs, the one looked at's (bold) and the others'.
+const CHIP_FONTS: (Font, Font) = (Font::new(Family::Segoe, 13.5, 600.0), Font::new(Family::Segoe, 13.5, 400.0));
+
+/// What each chip in the row of PCs drawn on a PC says: its own first, marked 本机, then those it is paired with.
+pub fn chip_names<'a>(lang: Lang, own: &'a str, others: &'a [String]) -> Vec<(&'a str, Option<&'a str>)> {
+    std::iter::once((own, Some(lang.pick("本机", "This PC")))).chain(others.iter().map(|other| (other.as_str(), None))).collect()
+}
+
+/// How wide each chip of `names` is in the row of PCs, in the screen's measure, the one at `chosen` lit: where each is
+/// drawn follows (8 apart).
+pub fn chip_widths(frame: &Frame, names: &[(&str, Option<&str>)], chosen: usize) -> Vec<f32> {
+    let (lit, plain) = CHIP_FONTS;
+    names.iter().enumerate().map(|(place, (called, mark))| frame.gfx.measure(called, if place == chosen { lit } else { plain }) + mark.map_or(0.0, |mark| 6.0 + frame.gfx.measure(mark, plain)) + 28.0).collect()
+}
+
 pub struct Row<'a> {
     pub own: &'a str,
     pub others: &'a [String],
@@ -644,9 +661,9 @@ pub struct Row<'a> {
 #[allow(clippy::too_many_arguments)]
 fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, row: Option<&Row>, side: f32, at: Rect, k: f32) -> (Vec<(Rect, Part)>, f32, Rect, Vec<Rect>) {
     let (middle, tall) = (8.0 + 22.0, 36.0);
-    let (lit, plain) = (Font::new(Family::Segoe, 13.5, 600.0), Font::new(Family::Segoe, 13.5, 400.0));
+    let (lit, plain) = CHIP_FONTS;
     let names: Vec<(&str, Option<&str>)> = match row {
-        Some(row) => std::iter::once((row.own, Some(lang.pick("本机", "This PC")))).chain(row.others.iter().map(|other| (other.as_str(), None))).collect(),
+        Some(row) => chip_names(lang, row.own, row.others),
         None => vec![(name, None)],
     };
     let chosen = row.map_or(0, |row| row.chosen);
@@ -655,7 +672,7 @@ fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, row: Option
     let window = |r: Rect| Rect { x: at.x + r.x * k, y: at.y + r.y * k, w: r.w * k, h: r.h * k };
     // Each chip's width, and the one to add one; the row moved along no further than its end shows.
     let fonts = |place: usize| if place == chosen { lit } else { plain };
-    let widths: Vec<f32> = names.iter().enumerate().map(|(place, (called, mark))| frame.gfx.measure(called, fonts(place)) + mark.map_or(0.0, |mark| 6.0 + frame.gfx.measure(mark, plain)) + 28.0).collect();
+    let widths = chip_widths(frame, &names, chosen);
     let add = lang.pick("添加", "Add");
     let add_w = 10.0 + 18.0 + 4.0 + frame.gfx.measure(add, plain) + 14.0;
     let most = (side + widths.iter().map(|wide| wide + 8.0).sum::<f32>() + add_w + 4.0 - end).max(0.0);
@@ -688,10 +705,16 @@ fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, row: Option
             // (Lifted: drawn last, where it is held; its place left empty.)
             (Some((at_place, left)), _) if at_place == place => held = Some((place, (left - at.x) / k, wide, named)),
             // (Raised as it settles: drawn last, over the others.)
-            (_, Some((at_place, _))) if at_place == place => held = Some((place, drawn, wide, named)),
+            // (Pressed where it is drawn, before those under it.)
+            (_, Some((at_place, _))) if at_place == place => {
+                held = Some((place, drawn, wide, named));
+                if let Some(shows) = showing(drawn, wide).filter(|_| place != chosen) {
+                    parts.insert(0, (shows, Part::Pc(place)));
+                }
+            }
             _ => {
                 chip(place, drawn, wide, named);
-                if let Some(shows) = showing(x, wide).filter(|_| row.is_some() && place != chosen) {
+                if let Some(shows) = showing(drawn, wide).filter(|_| row.is_some() && place != chosen) {
                     parts.push((shows, Part::Pc(place)));
                 }
             }
@@ -1043,7 +1066,8 @@ pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, row: Option<&Row>,
 
     // A laptop's keys: how bright the light under them is, with the lights.
     if let Some(keys) = said.get("keys").filter(|keys| !keys.is_null() && lights != Some(false) && !night) {
-        let (level, most) = (keys.get("level").and_then(Value::as_u64), keys.get("most").and_then(Value::as_u64).unwrap_or(3));
+        // (As many steps as a laptop's keys have: another PC's remote saying more is not believed.)
+        let (level, most) = (keys.get("level").and_then(Value::as_u64), keys.get("most").and_then(Value::as_u64).unwrap_or(3).clamp(1, KEY_STEPS));
         picture.plate(Rect { x: side, y, w: wide, h: 92.0 }, 20.0, CARD);
         picture.words(if keys_alone { lang.pick("背光亮度", "Backlight") } else { lang.pick("键盘背光", "Keyboard light") }, label, DIM, side + 16.0, y + 27.0, false);
         // Out, then each step up to the brightest: named where there are the usual three, numbered otherwise.

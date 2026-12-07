@@ -181,7 +181,8 @@ impl std::hash::Hash for Card {
 /// The card of the folder `number` stands for: none where it is told of no more, or not counted yet.
 pub fn card(scene: &Scene, folders: &[Folder], number: u64) -> Option<Lane> {
     let folder = folders.iter().find(|folder| crate::folders::number_of(&folder.path) == number)?;
-    let card = card_of(folder, crate::folders::today(), scene.lang)?;
+    // (Another PC's: by the day it is there.)
+    let card = card_of(folder, folder.today.unwrap_or_else(crate::folders::today), scene.lang)?;
     Some(Lane { id: "storage".into(), blocks: vec![Block::Folder(card)], ink: scene.theme.ink("storage") })
 }
 
@@ -339,7 +340,7 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn folder(bytes: u64, days: &[(i64, u64)]) -> Folder {
-        Folder { path: r"D:\a".into(), name: "a".into(), held: Some(Held { bytes, files: 2914, largest: vec![("b".into(), GB)] }), away: false, days: days.to_vec() }
+        Folder { path: r"D:\a".into(), name: "a".into(), held: Some(Held { bytes, files: 2914, largest: vec![("b".into(), GB)] }), away: false, days: days.to_vec(), today: None }
     }
 
     /// A folder's change is said: up or down by how much in the week (not changed: so), since when where that is less
