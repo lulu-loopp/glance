@@ -579,6 +579,21 @@ pub struct Painted {
     pub chips: Vec<Rect>,
 }
 
+/// Why the remote has not answered how the PC is (see `paint`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unanswered {
+    /// Asked, its answer awaited.
+    Asking,
+    /// Its remote is not turned on.
+    Off,
+    /// Another PC, not reached.
+    Unreached,
+    /// Another PC, whose Glance is from before a PC could show its page.
+    Outdated,
+    /// Another PC, which does not let this one view it.
+    Refused,
+}
+
 /// The colours the app starts with.
 const GIVEN: [&str; 6] = ["FF7B4A", "FFFFFF", "70B3FF", "59C98A", "C68CFF", "FF5E7E"];
 /// How far apart the colours to choose from are, each way (the screen's measure).
@@ -606,13 +621,18 @@ fn colour(hex: &str) -> Color {
 /// The PCs the row atop the page has, drawn on a PC: its own name (marked 本机, first), the names of the PCs it is
 /// paired with (after it), which of them the page shows (0: this PC), how far the row is moved along (as the app's
 /// row is swiped, where it runs on past the gear), and a chip lifted to be put elsewhere in the row (its place, and
-/// where its left edge is in the window: its own place is left empty, it is drawn there, over the others).
+/// where its left edge is in the window: its own place is left empty, it is drawn there, over the others). As chips
+/// change places they glide there: each drawn `offsets` from its place (by place, none: 0), and one `raised` over the
+/// others (its place, and how far it is raised, 0 to 1: larger, its shadow under it), the one lifted, or one let go
+/// settling into its place.
 pub struct Row<'a> {
     pub own: &'a str,
     pub others: &'a [String],
     pub chosen: usize,
     pub shift: f32,
     pub lifted: Option<(usize, f32)>,
+    pub offsets: &'a [f32],
+    pub raised: Option<(usize, f32)>,
 }
 
 /// The row atop the app's page (see the app's `Computers`): a chip for each PC paired with, the one looked at lit, one
@@ -658,16 +678,19 @@ fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, row: Option
             picture.words(mark, plain, Color { a: 0.6, ..ink }, x + 14.0 + frame.gfx.measure(called, font) + 6.0, middle + 4.5, false);
         }
     };
-    let lifted = row.and_then(|row| row.lifted);
+    let (lifted, raised) = (row.and_then(|row| row.lifted), row.and_then(|row| row.raised));
     let mut held = None;
     let mut x = side - shift;
     for (place, (named, wide)) in names.into_iter().zip(widths).enumerate() {
         chips.push(window(Rect { x, y: middle - tall / 2.0, w: wide, h: tall }));
-        match lifted {
+        let drawn = x + row.and_then(|row| row.offsets.get(place)).copied().unwrap_or(0.0);
+        match (lifted, raised) {
             // (Lifted: drawn last, where it is held; its place left empty.)
-            Some((at_place, left)) if at_place == place => held = Some((place, (left - at.x) / k, wide, named)),
+            (Some((at_place, left)), _) if at_place == place => held = Some((place, (left - at.x) / k, wide, named)),
+            // (Raised as it settles: drawn last, over the others.)
+            (_, Some((at_place, _))) if at_place == place => held = Some((place, drawn, wide, named)),
             _ => {
-                chip(place, x, wide, named);
+                chip(place, drawn, wide, named);
                 if let Some(shows) = showing(x, wide).filter(|_| row.is_some() && place != chosen) {
                     parts.push((shows, Part::Pc(place)));
                 }
@@ -678,10 +701,15 @@ fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, row: Option
     picture.plate(Rect { x, y: middle - tall / 2.0, w: add_w, h: tall }, tall / 2.0, CARD);
     frame.icon(super::icons::Icon::Add, super::canvas::Point { x: x + 10.0 + 9.0, y: middle }, 18.0, DIM);
     picture.words(add, plain, DIM, x + 10.0 + 18.0 + 4.0, middle + 4.5, false);
-    // The chip lifted, over the others, its shadow under it.
+    // The chip raised, over the others, as much larger as it is raised (as the app's grows), its shadow under it.
     if let Some((place, left, wide, named)) = held {
-        picture.plate(Rect { x: left, y: middle - tall / 2.0 + 3.0, w: wide, h: tall }, tall / 2.0, Color::hex(0x000000, 0.45));
+        let up = raised.filter(|(at_place, _)| *at_place == place).map_or(1.0, |(_, up)| up.clamp(0.0, 1.0));
+        let grown = 1.0 + 0.06 * up;
+        let (cx, cy) = (left + wide / 2.0, middle);
+        frame.place(Matrix3x2::translation(-cx, -cy) * Matrix3x2::scale(grown, grown) * Matrix3x2::translation(cx, cy) * picture.screen);
+        picture.plate(Rect { x: left, y: middle - tall / 2.0 + 3.0 * up, w: wide, h: tall }, tall / 2.0, Color::hex(0x000000, 0.45 * up));
         chip(place, left, wide, named);
+        frame.place(picture.screen);
     }
     unsafe { frame.dc.PopAxisAlignedClip() };
     frame.icon(super::icons::Icon::Settings, super::canvas::Point { x: SCREEN.0 - 6.0 - 22.0, y: middle }, 22.0, DIM);
@@ -697,14 +725,13 @@ fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, row: Option
 /// would be told of it now
 /// (`reads`: see `remote::figures`), and how the remote says it is
 /// (`state`: what a phone is answered; none, while the remote has not
-/// answered: the page is then a picture, with nothing to press; `off`,
-/// where the remote is not turned on at all), `seconds` into the fans'
+/// answered: the page is then a picture, with nothing to press, and `unanswered` says why), `seconds` into the fans'
 /// turning, the page under its head moved up by `scroll`,
 /// and a slider in hand shown where it is held (`held`: which, and how far
 /// along); the ring a colour is made on is open while one is `making`;
 /// the colours kept are being taken away while `removing`.
 #[allow(clippy::too_many_arguments)]
-pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, row: Option<&Row>, reads: &Value, state: Option<&Value>, off: bool, seconds: f32, scroll: f32, held: Option<(&Part, f32)>, making: Option<&Making>, removing: bool) -> Painted {
+pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, row: Option<&Row>, reads: &Value, state: Option<&Value>, unanswered: Unanswered, seconds: f32, scroll: f32, held: Option<(&Part, f32)>, making: Option<&Making>, removing: bool) -> Painted {
     let nothing = Painted { parts: Vec::new(), tall: 0.0, row_most: 0.0, row: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, chips: Vec::new() };
     let k = at.w / SCREEN.0;
     let screen = Matrix3x2::scale(k, k) * Matrix3x2::translation(at.x, at.y);
@@ -730,10 +757,13 @@ pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, row: Option<&Row>,
     let (row, row_most, row_at, chips) = pcs_row(frame, &picture, lang, name, row, side, at, k);
     // Whose it is, and whether it answers.
     picture.words(name, Font::new(Family::Segoe, 21.0, 600.0), INK, side, PCS_ROW + 50.0, false);
-    let answering = match (state.is_some(), off) {
+    let answering = match (state.is_some(), unanswered) {
         (true, _) => lang.pick("已连接", "Connected"),
-        (false, true) => lang.pick("遥控未开启", "The remote is off"),
-        (false, false) => lang.pick("正在连接…", "Connecting…"),
+        (false, Unanswered::Asking) => lang.pick("正在连接…", "Connecting…"),
+        (false, Unanswered::Off) => lang.pick("遥控未开启", "The remote is off"),
+        (false, Unanswered::Unreached) => lang.pick("无法连接", "Can't connect"),
+        (false, Unanswered::Outdated) => lang.pick("该电脑需更新 Glance", "Update Glance on that PC"),
+        (false, Unanswered::Refused) => lang.pick("该电脑未允许查看", "That PC doesn't allow viewing"),
     };
     let small = Font::new(Family::Segoe, 12.5, 400.0);
     picture.words(answering, small, DIM, SCREEN.0 - side, PCS_ROW + 48.0, true);
@@ -1153,13 +1183,13 @@ mod tests {
         let _device = super::super::gfx::held().unwrap();
         let gfx = super::super::gfx::Gfx::new().unwrap();
         let others = ["WEIYI-270KP".to_string()];
-        let row = Row { own: "DESKTOP-9950X", others: &others, chosen, shift: 0.0, lifted: None };
+        let row = Row { own: "DESKTOP-9950X", others: &others, chosen, shift: 0.0, lifted: None, offsets: &[], raised: None };
         let mut parts = Vec::new();
         // (A screen tall enough for the whole page: every part of it shows.)
         let tall = 2400.0;
         gfx.draw_offscreen((SCREEN.0 as u32, tall as u32), 1.0, |frame| {
             let at = Rect { x: 0.0, y: 0.0, w: SCREEN.0, h: tall };
-            parts = paint(frame, at, Lang::Zh, "PC", Some(&row), &Value::Null, Some(state), false, 0.0, 0.0, None, None, false).parts.into_iter().map(|(_, part)| part).collect();
+            parts = paint(frame, at, Lang::Zh, "PC", Some(&row), &Value::Null, Some(state), Unanswered::Asking, 0.0, 0.0, None, None, false).parts.into_iter().map(|(_, part)| part).collect();
         })
         .unwrap();
         parts
@@ -1196,10 +1226,10 @@ mod tests {
         let gfx = super::super::gfx::Gfx::new().unwrap();
         let others = ["FOLIO-WIN11".to_string(), "FOLIO-WIN10".to_string(), "DESKTOP-9950X".to_string()];
         let painted = |shift: f32| {
-            let row = Row { own: "WEIYI-270KP", others: &others, chosen: 0, shift, lifted: None };
+            let row = Row { own: "WEIYI-270KP", others: &others, chosen: 0, shift, lifted: None, offsets: &[], raised: None };
             let mut painted = None;
             gfx.draw_offscreen((SCREEN.0 as u32, SCREEN.1 as u32), 1.0, |frame| {
-                painted = Some(paint(frame, Rect { x: 0.0, y: 0.0, w: SCREEN.0, h: SCREEN.1 }, Lang::Zh, "PC", Some(&row), &Value::Null, None, false, 0.0, 0.0, None, None, false));
+                painted = Some(paint(frame, Rect { x: 0.0, y: 0.0, w: SCREEN.0, h: SCREEN.1 }, Lang::Zh, "PC", Some(&row), &Value::Null, None, Unanswered::Asking, 0.0, 0.0, None, None, false));
             })
             .unwrap();
             let painted = painted.unwrap();

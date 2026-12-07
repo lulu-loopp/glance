@@ -275,7 +275,7 @@ impl Running {
             },
             Command::Page { job, pc, ask } => match pcs::page_asked(&ask) {
                 Some(_) => self.controls.page(&self.receiver, job, pc, ask),
-                None => self.told.tell(Event::Paged { job, pc, answer: None }),
+                None => self.told.tell(Event::Paged { job, pc, answer: None, why: None }),
             },
             Command::FetchGo { job } => self.fetches.decide(job, true),
             Command::StopFetch { job } => self.fetches.decide(job, false),

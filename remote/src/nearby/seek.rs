@@ -334,7 +334,7 @@ impl Acting {
         match self {
             Acting::Play => Event::Controlled { job, pc, playing: None, taken: false },
             Acting::Sound => Event::SoundUnread { job, pc, why: "refused".into() },
-            Acting::Page => Event::Paged { job, pc, answer: None },
+            Acting::Page => Event::Paged { job, pc, answer: None, why: None },
         }
     }
 }
@@ -437,13 +437,18 @@ impl Controls {
             }
             if acting == Acting::Page {
                 let asked = ask(receiver, pc, "POST", "/page", &act, MOST_CONTROL, Instant::now() + PAGE_FOR, &Breakable::default(), true);
-                receiver.told.tell(match asked {
-                    Asked::Answered(200, answer) if answer.is_object() => Event::Paged { job, pc: pc.to_string(), answer: Some(answer) },
-                    _ => {
-                        crate::journal::note(format!("nearby: {} page not answered", &pc[..pc.len().min(8)]));
-                        acting.not_done(job, pc.to_string())
+                let why = match asked {
+                    Asked::Answered(200, answer) if answer.is_object() => {
+                        receiver.told.tell(Event::Paged { job, pc: pc.to_string(), answer: Some(answer), why: None });
+                        continue;
                     }
-                });
+                    // (A Glance from before PCs asked for the page: it has no such thing.)
+                    Asked::Answered(404, _) => "outdated",
+                    Asked::Answered(401 | 403, _) => "refused",
+                    _ => "unreached",
+                };
+                crate::journal::note(format!("nearby: {} page not answered ({why})", &pc[..pc.len().min(8)]));
+                receiver.told.tell(Event::Paged { job, pc: pc.to_string(), answer: None, why: Some(why) });
                 continue;
             }
             let asked = ask(receiver, pc, "POST", "/control", &act, MOST_CONTROL, Instant::now() + CONTROL_FOR, &Breakable::default(), true);

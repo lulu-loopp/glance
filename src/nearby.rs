@@ -225,7 +225,7 @@ enum Told {
     Machine { pc: String, info: serde_json::Value, interval_ms: u64 },
     Samples { pc: String, samples: Vec<serde_json::Value> },
     Folders { pc: String, folders: serde_json::Value },
-    Paged { job: u64, answer: Option<serde_json::Value> },
+    Paged { job: u64, answer: Option<serde_json::Value>, why: Option<String> },
     Viewing { pc: String, state: crate::pcs::Viewing },
     Hello {
         pc: String,
@@ -770,7 +770,7 @@ fn heard(told: Told) {
         Told::Machine { pc, info, interval_ms } => crate::pcs::machine_told(&pc, info, interval_ms),
         Told::Samples { pc, samples } => crate::pcs::samples_told(&pc, samples),
         Told::Folders { pc, folders } => crate::pcs::folders_told(&pc, folders),
-        Told::Paged { job, answer } => crate::pcs::page::answered(job, answer),
+        Told::Paged { job, answer, why } => crate::pcs::page::answered(job, answer.ok_or_else(|| crate::pcs::page::Why::said(why.as_deref()))),
         Told::Viewing { pc, state } => crate::pcs::viewing_told(&pc, state),
         Told::Hello { pc, reached, view, loads } => crate::pcs::hello_told(&pc, crate::pcs::Hello { reached, view, loads }),
         Told::Question { id, question, until_ms } => crate::pcs::served::asked(id, question, std::time::Duration::from_millis(until_ms.saturating_sub(crate::pcs::served::now_ms()))),

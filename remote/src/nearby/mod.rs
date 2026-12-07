@@ -210,8 +210,10 @@ pub enum Event {
     Samples { pc: String, samples: Vec<Value> },
     /// The folders its storage component tells the sizes of, as it told them (told again as they change).
     Folders { pc: String, folders: Value },
-    /// What the phone's page of a paired PC answered `job` (`link::Command::Page`): none where it did not.
-    Paged { job: u64, pc: String, answer: Option<Value> },
+    /// What the phone's page of a paired PC answered `job` (`link::Command::Page`): none where it did not, and why where
+    /// it was asked ("unreached": it was not reached; "outdated": its Glance has no such page for a PC; "refused": it
+    /// does not let this PC view it, or do that).
+    Paged { job: u64, pc: String, answer: Option<Value>, why: Option<&'static str> },
     /// How viewing it goes.
     Viewing { pc: String, state: pcs::Viewing },
     /// How a paired PC answered its hello: reached or not, whether it lets this PC view it, its loads where it does.

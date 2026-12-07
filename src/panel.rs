@@ -6662,8 +6662,9 @@ pub(crate) fn remote_takes(hit: Hit, controls: bool) -> bool {
     matches!(hit, Hit::Pin | Hit::Settings | Hit::Pc(_) | Hit::PcName | Hit::PcNamed | Hit::PcRetry | Hit::PcHome | Hit::List(..) | Hit::Bar(..) | Hit::Pages(..) | Hit::NextPage(..) | Hit::Thread(_) | Hit::Shortened | Hit::Sort(_) | Hit::Outputs)
         // (What plays there and how loud, where it lets this PC control them: its outputs are its own to choose.)
         || (controls && matches!(hit, Hit::Media(..) | Hit::Volume | Hit::VolumeUp | Hit::Seek(_)))
-        // (A folder's card tells what it holds there: it is not opened here.)
-        || matches!(hit, Hit::Folder(_))
+        // (A folder's card tells what it holds there: it is not opened here. It stands beside the folders' lane, as this
+        // PC's does: the lane is kept, though nothing is let go on it, see `lands`.)
+        || matches!(hit, Hit::Folder(_) | Hit::FoldersArea)
 }
 
 /// What a desktop widget's readings are drawn with at this moment, of the machine `info` says (`Controller::info`): of
@@ -7516,8 +7517,8 @@ END:VEVENT
 
     #[test]
     fn nothing_acts_while_another_pc_is_shown() {
-        // (A folder of it, for its card: it is not opened here.)
-        for hit in [Hit::Pin, Hit::Settings, Hit::Pc(1), Hit::PcName, Hit::PcRetry, Hit::PcHome, Hit::Sort(crate::ui::prefs::ProcessSort::Cpu), Hit::Shortened, Hit::Folder(1)] {
+        // (A folder of it, for its card: it is not opened here. The folders' lane, the card stood beside it.)
+        for hit in [Hit::Pin, Hit::Settings, Hit::Pc(1), Hit::PcName, Hit::PcRetry, Hit::PcHome, Hit::Sort(crate::ui::prefs::ProcessSort::Cpu), Hit::Shortened, Hit::Folder(1), Hit::FoldersArea] {
             assert!(remote_takes(hit, false), "{hit:?}");
         }
         for hit in [Hit::Game, Hit::Overlay, Hit::Drive('C'), Hit::Volume, Hit::Search, Hit::NewNote, Hit::Full, Hit::AddApp] {
