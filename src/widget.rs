@@ -4230,7 +4230,9 @@ impl Widget {
     /// may be looked at larger is, told to the look at one of them up (see `ui::look::tiles`).
     fn show_stations(&self) {
         let on_screen = self.hits_on_screen();
-        crate::station::run::shows_at(self.window.hwnd, on_screen.iter().filter_map(|(rect, hit)| Some((*rect, hit.lands()?))).collect());
+        // (Another PC's storage lane takes no folder: those told of there are its own.)
+        let lands = |hit: &view::Hit| hit.lands().filter(|lands| self.there.is_none() || !matches!(lands, crate::station::run::Lands::Folders));
+        crate::station::run::shows_at(self.window.hwnd, on_screen.iter().filter_map(|(rect, hit)| Some((*rect, lands(hit)?))).collect());
         crate::ui::look::tiles(self.window.hwnd, crate::panel::looks_in(&on_screen).into_iter().map(|(hit, rect)| (hit.key(), rect)).collect());
     }
 
@@ -4686,8 +4688,10 @@ impl Widget {
         });
         let lane = on_screen.iter().find(|(_, hit)| *hit == view::Hit::FoldersArea).map(|(rect, _)| *rect);
         let (whole, by) = (by, crate::ui::hover_card::beside(hit, by, lane, side));
+        // (Another PC shown: the folders it told of, none known yet where it told none.)
+        let there = self.there.as_ref().map(|there| crate::pcs::machine(&there.pc, |machine| machine.folders.clone()).unwrap_or_default());
         self.resting.shown();
-        crate::ui::hover_card::show(self.window.hwnd, crate::ui::hover_card::Of { hit, theme, prefs, lang, look, whole }, by, &spots, side, clear);
+        crate::ui::hover_card::show(self.window.hwnd, crate::ui::hover_card::Of { hit, theme, prefs, lang, look, whole, there }, by, &spots, side, clear);
         self.carding = true;
         if self.holding.take().is_some() {
             crate::ui::hover_card::hold();
@@ -5099,8 +5103,9 @@ impl Widget {
                                 // Another PC's page: reached again, or this PC shown.
                                 Some(view::Hit::PcRetry) => self.retry_pc(),
                                 Some(view::Hit::PcHome) => self.show_pc(None),
-                                Some(view::Hit::Drive(letter)) => crate::panel::open_drive(letter),
-                                Some(view::Hit::Folder(number)) => crate::panel::open_folder(number),
+                                // (Another PC's are not opened here: see `view::folders::Row`.)
+                                Some(view::Hit::Drive(letter)) if self.there.is_none() => crate::panel::open_drive(letter),
+                                Some(view::Hit::Folder(number)) if self.there.is_none() => crate::panel::open_folder(number),
                                 Some(view::Hit::Address(address)) => {
                                     crate::panel::copy_address(address, self.window.hwnd);
                                     self.next_frame = Instant::now();
@@ -5583,6 +5588,7 @@ impl Widget {
             wide: 0,
             lit: 1.0,
             playing: None,
+            folders: Default::default(),
         });
         let pcs = there.as_ref().map(|there| &there.pcs).or(here.as_ref());
         let (info, history, seen, prefs, interval) = match there.as_ref().and_then(|there| there.readings.as_ref()) {
@@ -6655,14 +6661,15 @@ impl Widget {
         use view::PcStatus;
         let there = self.there.as_mut()?;
         let since = there.since;
-        let known = crate::pcs::machine(&there.pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown()));
+        let known = crate::pcs::machine(&there.pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown(), machine.folders.clone()));
         let status = known.as_ref().map_or_else(|| crate::pcs::status(None, since, now), |known| known.0);
+        let folders = known.as_ref().map(|known| known.6.clone()).unwrap_or_default();
         // (Its controls act on it only while its readings are current: not on what was last heard of it.)
         let playing = known.as_ref().and_then(|known| known.5.as_ref()).map(|played| crate::pcs::playback::there(played, crate::pcs::playback::now_ms(), status == PcStatus::Current));
         // (Its readings there to show only where it shows some of what they are: its time only once what plays there is
         // known, its GPUs' only where it has some.)
         let alone = self.content.only().is_some();
-        let readings = known.and_then(|(_, info, samples, seen, interval_ms, _)| {
+        let readings = known.and_then(|(_, info, samples, seen, interval_ms, _, _)| {
             let info = info?;
             let prefs = crate::panel::remote_prefs(prefs, &info, alone);
             let shows = !samples.is_empty() && !view::remote_ids(&prefs, playing.is_some()).is_empty();
@@ -6690,7 +6697,7 @@ impl Widget {
             }
         };
         self.hits_moved |= told_otherwise;
-        let pcs = view::Pcs { dots, shown: at, status: shown, tall: self.pc_room.0, wide: self.pc_room.1, lit, playing };
+        let pcs = view::Pcs { dots, shown: at, status: shown, tall: self.pc_room.0, wide: self.pc_room.1, lit, playing, folders };
         Some(ThereNow { readings, pcs, fading: lit != lit_to })
     }
 

@@ -58,6 +58,9 @@ pub enum Command {
     Machine { info: serde_json::Value, interval_ms: u64 },
     Samples { samples: Vec<serde_json::Value> },
     HistoryDone,
+    /// While this PC is watched: the folders its storage component tells the sizes of, as Glance tells them (told
+    /// again as they change).
+    Folders { folders: serde_json::Value },
     /// Search the paired PCs `pcs` (their fingerprints) for `search` (as `/search` takes it), as search `job`: every
     /// older search given up (told as `Event::Found`, `Unsearched`).
     Search { job: u64, pcs: Vec<String>, search: serde_json::Value },

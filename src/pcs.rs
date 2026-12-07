@@ -217,10 +217,11 @@ pub fn hello() -> bool {
 // ---- This PC viewed ----
 
 /// What the helper was last told of this PC while it is watched: its interval and hardware (as JSON), sent again
-/// where either changed.
+/// where either changed, and its folders (see `folders_line`).
 struct Telling {
     interval_ms: u64,
     info: String,
+    folders: Value,
 }
 
 /// While a paired PC views this one: what was told of it. Held while a sample is told, so that the history is told
@@ -253,8 +254,17 @@ pub fn watch(on: bool) {
     for line in sample_lines(history.iter().map(|sample| &**sample)) {
         crate::nearby::command(&line);
     }
+    // (Its folders before its history is whole: the first answer has them.)
+    let folders = folders_line();
+    crate::nearby::command(&folders);
     crate::nearby::command(&json!({ "kind": "history_done" }));
-    *watched = Some(Telling { interval_ms, info });
+    *watched = Some(Telling { interval_ms, info, folders });
+}
+
+/// What this PC's storage component tells of the folders it is told of, as the helper is told it (see
+/// `crate::folders::shown`).
+fn folders_line() -> Value {
+    json!({ "kind": "folders", "folders": &*crate::folders::shown() })
 }
 
 fn machine_line(info: &str, interval_ms: u64) -> Value {
@@ -284,14 +294,20 @@ fn sample_lines<'a>(samples: impl Iterator<Item = &'a Sample>) -> Vec<Value> {
 }
 
 /// A sample this PC read (`sample`, as `info` and `interval_ms` read it), told to the helper while this PC is watched:
-/// its interval and hardware told again first where either changed.
+/// its interval and hardware told again first where either changed, and its folders where they changed.
 pub fn sampled(sample: &Sample, info: &StaticInfo, interval_ms: u64) {
     let mut watched = WATCHED.lock().unwrap();
     let Some(telling) = watched.as_mut() else { return };
     let info = serde_json::to_string(info).expect("the hardware is told");
     if telling.interval_ms != interval_ms || telling.info != info {
         crate::nearby::command(&machine_line(&info, interval_ms));
-        *telling = Telling { interval_ms, info };
+        telling.interval_ms = interval_ms;
+        telling.info = info;
+    }
+    let folders = folders_line();
+    if telling.folders != folders {
+        crate::nearby::command(&folders);
+        telling.folders = folders;
     }
     for line in sample_lines(std::iter::once(sample)) {
         crate::nearby::command(&line);
@@ -339,7 +355,7 @@ pub struct Hello {
 
 /// A paired PC as this PC knows it: its hardware and interval (once it told them), its samples of the longest chart
 /// span (this PC's clock), what they have shown, how viewing it goes and when its last sample came, how it last
-/// answered its hello, and what plays there (see `playback`).
+/// answered its hello, what plays there (see `playback`), and the folders its storage component tells of.
 #[derive(Default)]
 pub struct Machine {
     pub info: Option<Arc<StaticInfo>>,
@@ -350,6 +366,7 @@ pub struct Machine {
     pub came: Option<Instant>,
     pub hello: Option<Hello>,
     pub playback: playback::Playback,
+    pub folders: Arc<Vec<crate::folders::Folder>>,
 }
 
 impl Machine {
@@ -455,6 +472,18 @@ pub fn samples_told(pc: &str, samples: Vec<Value>) {
         }
         machine.came = Some(Instant::now());
     });
+}
+
+/// The helper told the folders a PC viewed tells of (as its Glance serializes them): kept, as many as one tells of at
+/// most.
+pub fn folders_told(pc: &str, folders: Value) {
+    match serde_json::from_value::<Vec<crate::folders::Folder>>(folders) {
+        Ok(mut folders) => {
+            folders.truncate(crate::folders::MOST);
+            changing(pc, |machine| machine.folders = Arc::new(folders));
+        }
+        Err(error) => crate::journal::note(format!("pcs: the folders {pc} told are not understood ({error})")),
+    }
 }
 
 /// The helper told how viewing a PC goes.

@@ -208,6 +208,8 @@ pub enum Event {
     Machine { pc: String, info: Value, interval_ms: u64 },
     /// Its samples, oldest first, their times as this PC's clock has them.
     Samples { pc: String, samples: Vec<Value> },
+    /// The folders its storage component tells the sizes of, as it told them (told again as they change).
+    Folders { pc: String, folders: Value },
     /// How viewing it goes.
     Viewing { pc: String, state: pcs::Viewing },
     /// How a paired PC answered its hello: reached or not, whether it lets this PC view it, its loads where it does.

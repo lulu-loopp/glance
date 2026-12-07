@@ -10,6 +10,7 @@ use super::super::theme::{Ink, Skin, Theme};
 use super::{fitted, name_shown, plate_round, rounded_outline, text_on_line, Block, Hit, HitBox, Lane, Rect, Scene, FACT_GAP, GLASS_ROW_ROUND, HEAD, LINE, PLOT};
 use crate::folders::{Change, Folder};
 use crate::todo::Day;
+use std::sync::Arc;
 
 /// A row's height.
 const ROW: f32 = 26.0;
@@ -22,7 +23,8 @@ const PICTURE: f32 = 15.0;
 const PICTURE_GAP: f32 = 8.0;
 
 /// A folder's row: the number a press on it names it by, its name, the folder it is in where another bears its name,
-/// and how large what it holds is (said, where that is not known).
+/// how large what it holds is (said, where that is not known), and whether a press opens it (this PC's: another PC's
+/// is told of, its card shown, but not opened here).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(super) struct Row {
     number: u64,
@@ -32,11 +34,21 @@ pub(super) struct Row {
     known: bool,
     /// The card tells of it (see `card`): its name whole there.
     told: bool,
+    opens: bool,
 }
 
-/// The rows, as the folders are told now.
-pub(super) fn rows(lang: Lang) -> Vec<Row> {
-    let folders = crate::folders::shown();
+/// The folders told of on the PC `scene` shows: this one's, or another's as it told them.
+fn told(scene: &Scene) -> Arc<Vec<Folder>> {
+    match scene.pcs.filter(|pcs| pcs.remote()) {
+        Some(pcs) => pcs.folders.clone(),
+        None => crate::folders::shown(),
+    }
+}
+
+/// The rows, as the folders on the PC `scene` shows are told now.
+pub(super) fn rows(scene: &Scene) -> Vec<Row> {
+    let (lang, opens) = (scene.lang, !scene.remote());
+    let folders = told(scene);
     folders
         .iter()
         .map(|folder| {
@@ -48,7 +60,7 @@ pub(super) fn rows(lang: Lang) -> Vec<Row> {
                 (Some(held), false) => (text::bytes(held.bytes as f64), true),
                 (None, false) => (lang.pick("正在统计", "Counting").into(), false),
             };
-            Row { number: crate::folders::number_of(&folder.path), name: folder.name.clone(), within, value, known, told: folder.held.is_some() || folder.away }
+            Row { number: crate::folders::number_of(&folder.path), name: folder.name.clone(), within, value, known, told: folder.held.is_some() || folder.away, opens }
         })
         .collect()
 }
@@ -96,7 +108,7 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32,
         let hit = Hit::Folder(row.number);
         let lit = scene.hover == Some(hit);
         frame.key(&format!("storage.folder.{}", row.number));
-        if lit {
+        if lit && row.opens {
             frame.fill_rounded(theme.hover, left - REACH, y, width + 2.0 * REACH, ROW, plate_round(theme, GLASS_ROW_ROUND, 0.0));
         }
         let middle = y + ROW / 2.0;
@@ -168,9 +180,9 @@ impl std::hash::Hash for Card {
 }
 
 /// The card of the folder `number` stands for: none where it is told of no more, or not counted yet.
-pub fn card(scene: &Scene, number: u64) -> Option<Lane> {
-    let folder = crate::folders::numbered(number)?;
-    let card = card_of(&folder, crate::folders::today(), scene.lang)?;
+pub fn card(scene: &Scene, folders: &[Folder], number: u64) -> Option<Lane> {
+    let folder = folders.iter().find(|folder| crate::folders::number_of(&folder.path) == number)?;
+    let card = card_of(folder, crate::folders::today(), scene.lang)?;
     Some(Lane { id: "storage".into(), blocks: vec![Block::Folder(card)], ink: scene.theme.ink("storage") })
 }
 

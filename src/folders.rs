@@ -33,7 +33,7 @@ pub struct Held {
 /// A folder as it is told: its path, the name Explorer shows it by, what it holds (none: not counted yet), whether it
 /// is not where it was, or on a drive search does not find names on, and how large it was on the days since it was
 /// added (each by its number, see `Day::number`, the oldest first).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Folder {
     pub path: String,
     pub name: String,

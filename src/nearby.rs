@@ -224,6 +224,7 @@ enum Told {
     /// `pcs`).
     Machine { pc: String, info: serde_json::Value, interval_ms: u64 },
     Samples { pc: String, samples: Vec<serde_json::Value> },
+    Folders { pc: String, folders: serde_json::Value },
     Viewing { pc: String, state: crate::pcs::Viewing },
     Hello {
         pc: String,
@@ -767,6 +768,7 @@ fn heard(told: Told) {
         Told::Watched { on } => crate::pcs::watch(on),
         Told::Machine { pc, info, interval_ms } => crate::pcs::machine_told(&pc, info, interval_ms),
         Told::Samples { pc, samples } => crate::pcs::samples_told(&pc, samples),
+        Told::Folders { pc, folders } => crate::pcs::folders_told(&pc, folders),
         Told::Viewing { pc, state } => crate::pcs::viewing_told(&pc, state),
         Told::Hello { pc, reached, view, loads } => crate::pcs::hello_told(&pc, crate::pcs::Hello { reached, view, loads }),
         Told::Question { id, question, until_ms } => crate::pcs::served::asked(id, question, std::time::Duration::from_millis(until_ms.saturating_sub(crate::pcs::served::now_ms()))),

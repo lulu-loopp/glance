@@ -12,6 +12,7 @@
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -371,12 +372,16 @@ fn within_area(inner: RECT, outer: RECT) -> bool {
     inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right && inner.bottom <= outer.bottom
 }
 
-/// What the card of `hit` tells, laid out as a lane: none where it has none now (a folder not counted yet).
-fn told(scene: &Scene, hit: Hit) -> Option<view::Lane> {
+/// What the card of `hit` tells, laid out as a lane: none where it has none now (a folder not counted yet). A folder's
+/// is of those another PC told of (`there`), or this one's.
+fn told(scene: &Scene, hit: Hit, there: Option<&Vec<crate::folders::Folder>>) -> Option<view::Lane> {
     match hit {
         Hit::Weather => view::weather::card(scene),
         Hit::AiSlot(spot) => view::ai::card(scene, spot),
-        Hit::Folder(number) => view::folders::card(scene, number),
+        Hit::Folder(number) => match there {
+            Some(there) => view::folders::card(scene, there, number),
+            None => view::folders::card(scene, &crate::folders::shown(), number),
+        },
         Hit::Calendar(view::calendar::CalendarHit::Event(key)) => view::calendar::card(scene, key),
         Hit::Calendar(view::calendar::CalendarHit::Problem) => view::calendar::problem_card(scene),
         Hit::Calendar(view::calendar::CalendarHit::Day(number)) => view::calendar::day_card(scene, number),
@@ -441,7 +446,7 @@ pub fn showing() -> Option<Hit> {
 
 /// What the card shows of: `hit`, in `theme`, as `prefs` show the components (their modules held: see
 /// `Prefs::holding`), in `lang`, on a sheet that looks as a menu opened there does (`look`), in `whole` of a panel or a
-/// widget (on the screen).
+/// widget (on the screen), of another PC the panel shows (`there`: the folders it told of) or of this one (none).
 pub struct Of<'a> {
     pub hit: Hit,
     pub theme: &'a Theme,
@@ -449,6 +454,7 @@ pub struct Of<'a> {
     pub lang: Lang,
     pub look: Look,
     pub whole: RECT,
+    pub there: Option<Arc<Vec<crate::folders::Folder>>>,
 }
 
 /// Shows `of`'s card beside `by` (what it is drawn in, on the screen) on `side`, its middle by its spot's (among `spots`,
@@ -490,7 +496,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         music_apart: false,
         naming: None, pcs: None,
     };
-    let Some(lane) = told(&scene, of.hit) else { return hide() };
+    let Some(lane) = told(&scene, of.hit, of.there.as_deref()) else { return hide() };
     // Its list as far as it was scrolled while it showed this, else at its top.
     let most = lane.card_scrolls();
     let scrolled = match SCROLLED.get() {
@@ -565,7 +571,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
             super::theme::Skin::Glass => {
                 if card.reach.is_none_or(|reach| !within_area(sheet, reach)) {
                     let sheets = spots.iter().filter(|(spot, _)| reached(*spot) == reached(of.hit)).filter_map(|&(spot, about)| {
-                        let (plate, _) = sheet_of(of.theme, laid(&told(&scene, spot)?).lanes()[0]);
+                        let (plate, _) = sheet_of(of.theme, laid(&told(&scene, spot, of.there.as_deref())?).lanes()[0]);
                         Some(stood(by, about, side, (px(plate.0), px(plate.1)), gap, work, clear))
                     });
                     card.reach = reach(sheets.chain([sheet]));
@@ -909,7 +915,7 @@ mod tests {
         let card = Card { window, gfx: gfx::for_main_screen().expect("graphics"), surface: None, words: gfx::Layer::default(), holds: None, way: Default::default(), reach: None, seen: None, behind: None, asked: None, frost: 1.0, showing: None, shown: Some(7), plain_words: gfx::Layer::default(), last: None };
         CARD.with(|kept| *kept.borrow_mut() = Some(card));
         let (theme, prefs) = (Theme::new(super::super::theme::Skin::Paper, false), Prefs::default());
-        let of = Of { hit: Hit::AiSlot(view::ai::Spot::Today), theme: &theme, prefs: &prefs, lang: Lang::En, look: Look::system(), whole: RECT::default() };
+        let of = Of { hit: Hit::AiSlot(view::ai::Spot::Today), theme: &theme, prefs: &prefs, lang: Lang::En, look: Look::system(), whole: RECT::default(), there: None };
         show(HWND::default(), of, RECT::default(), &[(Hit::AiSlot(view::ai::Spot::Sessions), RECT::default())], Side::Below, None);
         let card = CARD.with(|kept| kept.borrow_mut().take()).unwrap();
         assert_eq!(card.shown, None);

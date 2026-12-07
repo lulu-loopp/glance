@@ -68,7 +68,8 @@ pub(super) fn now_ms() -> u64 {
 
 /// What Glance told of its readings while viewed: of one generation (a first request after none begins another), its
 /// hardware and interval (`revision` counting how often they were told), its samples numbered as they came (the
-/// cursor), and whether its history was told whole yet.
+/// cursor), whether its history was told whole yet, and its folders (`folders_revision` counting how often they
+/// changed).
 #[derive(Default)]
 struct Mirrored {
     generation: u64,
@@ -82,6 +83,8 @@ struct Mirrored {
     asked: Option<Instant>,
     /// When Glance was told it is watched, this generation.
     told: Option<Instant>,
+    folders: Option<Value>,
+    folders_revision: u64,
 }
 
 impl Mirrored {
@@ -147,6 +150,15 @@ impl Mirror {
         self.came.notify_all();
     }
 
+    /// Glance told its folders: kept, where they changed, as another revision of them.
+    pub fn folders(&self, folders: Value) {
+        let mut kept = self.kept.lock().unwrap();
+        if kept.watched && kept.folders.as_ref() != Some(&folders) {
+            kept.folders = Some(folders);
+            kept.folders_revision += 1;
+        }
+    }
+
     /// Glance's history told whole.
     pub fn history_done(&self) {
         let mut kept = self.kept.lock().unwrap();
@@ -163,12 +175,13 @@ impl Mirror {
             return None;
         }
         let samples: Vec<&Value> = kept.samples.iter().map(|(_, _, sample)| sample).collect();
-        Some(json!({ "generation": generation, "revision": kept.revision, "next": kept.next, "now": now_ms(), "info": kept.info, "interval_ms": kept.interval_ms, "samples": samples }))
+        Some(json!({ "generation": generation, "revision": kept.revision, "next": kept.next, "now": now_ms(), "info": kept.info, "interval_ms": kept.interval_ms, "samples": samples, "folders": kept.folders, "folders_revision": kept.folders_revision }))
     }
 
-    /// The samples of `generation` from cursor `from` on, waited for up to `NEXT_WAITS` (none came: none): none at all
-    /// where the generation is over (another, or none, now).
-    fn next(&self, generation: u64, from: u64) -> Option<Value> {
+    /// The samples of `generation` from cursor `from` on, waited for up to `NEXT_WAITS` (none came: none), and its
+    /// folders where they are of another revision than `folders` (that of those the asker has): none at all where the
+    /// generation is over (another, or none, now).
+    fn next(&self, generation: u64, from: u64, folders: Option<u64>) -> Option<Value> {
         let mut kept = self.kept.lock().unwrap();
         kept.asked = Some(Instant::now());
         let (kept, _) = self.came.wait_timeout_while(kept, NEXT_WAITS, |kept| kept.watched && kept.generation == generation && kept.next <= from).unwrap();
@@ -176,7 +189,11 @@ impl Mirror {
             return None;
         }
         let samples: Vec<&Value> = kept.samples.iter().filter(|(cursor, _, _)| *cursor >= from).map(|(_, _, sample)| sample).collect();
-        Some(json!({ "revision": kept.revision, "next": kept.next, "now": now_ms(), "samples": samples }))
+        let mut answer = json!({ "revision": kept.revision, "next": kept.next, "now": now_ms(), "samples": samples, "folders_revision": kept.folders_revision });
+        if folders != Some(kept.folders_revision) {
+            answer["folders"] = kept.folders.clone().unwrap_or(Value::Null);
+        }
+        Some(answer)
     }
 
     /// No request for `UNWATCHED_AFTER`: let go of, Glance told (looked at now and then).
@@ -675,7 +692,7 @@ impl Receiver {
                 }
                 let number = |name: &str| head.query(name).and_then(|value| value.parse::<u64>().ok());
                 let (Some(generation), Some(from)) = (number("generation"), number("from")) else { return Err((400, "no cursor")) };
-                let mut answer = self.mirror.next(generation, from).ok_or((409, "start again"))?;
+                let mut answer = self.mirror.next(generation, from, number("folders")).ok_or((409, "start again"))?;
                 answer["playing"] = self.playing_for(&paired.fingerprint);
                 if !viewing(&paired.fingerprint) {
                     return Err((403, "not allowed"));
@@ -1169,16 +1186,29 @@ fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
                 stop.unless_stopped(|| told.tell(Event::Playing { pc: pc.to_string(), playing }));
             }
         };
+        // (Its folders, told with an answer where they changed: the revision of those told, asked with the next.)
+        let mut folders_told = None;
+        let tell_folders = |answer: &Value, folders_told: &mut Option<u64>| {
+            let (Some(folders), Some(revision)) = (answer.get("folders").filter(|folders| folders.is_array()), answer.get("folders_revision").and_then(Value::as_u64)) else { return };
+            let event = Event::Folders { pc: pc.to_string(), folders: folders.clone() };
+            // (Too long to tell Glance in a line: not told.)
+            if serde_json::to_string(&event).is_ok_and(|line| line.len() <= MOST_LINE) {
+                stop.unless_stopped(|| told.tell(event));
+            }
+            *folders_told = Some(revision);
+        };
         stop.unless_stopped(|| {
             told.tell(machine);
             tell_samples(told, pc, samples, skew);
         });
+        tell_folders(&panel, &mut folders_told);
         tell_playing(&panel, came);
         state(Viewing::Reached);
         // Then what comes after, till it is begun again (its generation over, its hardware told again) or fails.
         while !stop.stopped() {
             let began = now_ms();
-            match answered(ask(at, &format!("/panel/next?generation={generation}&from={next}"))) {
+            let known = folders_told.map_or(String::new(), |revision| format!("&folders={revision}"));
+            match answered(ask(at, &format!("/panel/next?generation={generation}&from={next}{known}"))) {
                 Answered::Read(more) if number(&more, "revision") == revision => {
                     let came = now_ms();
                     if let Some(now) = more.get("now").and_then(Value::as_u64) {
@@ -1189,6 +1219,7 @@ fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
                     if !samples.is_empty() {
                         stop.unless_stopped(|| tell_samples(told, pc, samples, skew));
                     }
+                    tell_folders(&more, &mut folders_told);
                     tell_playing(&more, came);
                 }
                 Answered::Read(_) | Answered::Again => break,

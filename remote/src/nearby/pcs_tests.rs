@@ -282,6 +282,47 @@ fn a_pc_viewed_answers_from_what_its_glance_tells() {
     assert!(!both.heard.events.lock().unwrap().iter().any(|event| matches!(event, Event::Watched { on: false })), "asked lately");
 }
 
+/// A PC viewed tells the folders its Glance told with its first answer, and again with a later one only where they
+/// changed since the revision the viewer has.
+#[test]
+fn a_pc_viewed_tells_its_folders_where_they_changed() {
+    let both = both("pcs-folders", None, Kept::default());
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
+    let receiver = both.receiver.clone();
+    let heard = both.heard.clone();
+    let folders = json!([{ "path": r"D:\Projects", "name": "Projects", "held": null, "away": false, "days": [] }]);
+    let told = folders.clone();
+    let glance = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !heard.events.lock().unwrap().iter().any(|event| matches!(event, Event::Watched { on: true })) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        receiver.mirror.machine(json!({ "cpu_name": "Ryzen" }), 1000);
+        receiver.mirror.samples(vec![sample(1_000)]);
+        receiver.mirror.folders(told);
+        receiver.mirror.history_done();
+    });
+    let (status, panel) = asked_as(&both, "GET", "/panel", b"", true);
+    glance.join().unwrap();
+    assert_eq!((status, &panel["folders"], panel["folders_revision"].as_u64()), (200, &folders, Some(1)));
+    let generation = panel["generation"].as_u64().unwrap();
+    let next = |known: &str| {
+        both.receiver.mirror.samples(vec![sample(2_000 + 1_000 * both.receiver.mirror.testing_span().2)]);
+        let (_, next) = asked_as(&both, "GET", &format!("/panel/next?generation={generation}&from={}{known}", both.receiver.mirror.testing_span().2 - 1), b"", true);
+        next
+    };
+    // Known already: not told again. Told alike: no other revision.
+    both.receiver.mirror.folders(folders.clone());
+    let same = next("&folders=1");
+    assert_eq!((same.get("folders"), same["folders_revision"].as_u64()), (None, Some(1)));
+    // Changed, or asked without the revision known: told.
+    let changed = json!([]);
+    both.receiver.mirror.folders(changed.clone());
+    let more = next("&folders=1");
+    assert_eq!((&more["folders"], more["folders_revision"].as_u64()), (&changed, Some(2)));
+    assert_eq!(next("")["folders"], changed);
+}
+
 /// The mirror keeps the last 300 s of samples by their times, numbered as they came, none older than the last.
 #[test]
 fn the_mirror_keeps_the_longest_chart() {

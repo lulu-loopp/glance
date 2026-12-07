@@ -1095,13 +1095,15 @@ pub struct Pcs {
     pub lit: f32,
     /// What plays on another PC shown, as its time's lane shows it, once it is known (see `pcs::playback`).
     pub playing: Option<PlayedThere>,
+    /// The folders another PC shown tells the sizes of, as it told them (see `pcs::folders_told`).
+    pub folders: Arc<Vec<crate::folders::Folder>>,
 }
 
 // (How lit its readings are is not drawn in them: they are drawn as they are, and shown through a layer as lit.)
 impl std::hash::Hash for Pcs {
     fn hash<H: std::hash::Hasher>(&self, key: &mut H) {
-        let Pcs { dots, shown, status, tall, wide, lit: _, playing } = self;
-        (dots, shown, status, tall, wide, playing).hash(key);
+        let Pcs { dots, shown, status, tall, wide, lit: _, playing, folders } = self;
+        (dots, shown, status, tall, wide, playing, folders).hash(key);
     }
 }
 
@@ -4564,8 +4566,8 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
         "storage" => {
             // The drives switched on (see `Prefs::shows`), and the folders told of; neither, no lane.
             let drives: Vec<&String> = scene.seen.volumes.iter().filter(|name| on(&format!("volumes:{name}"))).collect();
-            // (The folders told of are this PC's: not shown of another.)
-            let rows = if scene.remote() { Vec::new() } else { folders::rows(lang) };
+            // (Another PC's folders, as it told them: told of there, not opened here.)
+            let rows = folders::rows(scene);
             if drives.is_empty() && rows.is_empty() {
                 return None;
             }
@@ -4582,7 +4584,8 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
                     value: shown(volume, |v| text::usage(v.used, v.total)),
                     hot: fraction * 100.0 > hot_load,
                     gap: if i == 0 { 0.0 } else { 8.0 },
-                    opens: scene.seen.volumes.iter().any(|seen| seen == name).then(|| name.chars().next()).flatten(),
+                    // (Another PC's drives are not opened here.)
+                    opens: scene.seen.volumes.iter().any(|seen| seen == name).then(|| name.chars().next()).flatten().filter(|_| !scene.remote()),
                 });
             }
             blocks.push(Block::Folders { rows, divided, over });
@@ -9563,7 +9566,7 @@ otepad.exe", "Notepad"),
         let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         let dot = |name: &str| PcDot { pc: (name != "DESKTOP-7K2QM").then(|| name.into()), name: name.into(), reached: true };
-        let pcs = |status: PcStatus| Pcs { dots: vec![dot("DESKTOP-7K2QM"), dot("WORKSTATION")], shown: 1, status, tall: 0, wide: 0, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None };
+        let pcs = |status: PcStatus| Pcs { dots: vec![dot("DESKTOP-7K2QM"), dot("WORKSTATION")], shown: 1, status, tall: 0, wide: 0, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None, folders: Default::default() };
         let (current, lost) = (pcs(PcStatus::Current), pcs(PcStatus::Lost));
         for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
             for dark in [false, true] {
@@ -11954,6 +11957,19 @@ otepad.exe", "Notepad"),
         let (_, hits, _) = drawn(history, &[]).unwrap();
         assert_eq!(of(&hits), [Hit::Drive('C')]);
         assert!(hits.iter().any(|hit| hit.4 == Hit::FoldersArea));
+        // Another PC shown: the folders it told of, not this one's, its drives and they not opened here.
+        crate::folders::pretend(told[..1].to_vec());
+        let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["storage".to_string()]));
+        let seen = Seen::of(history);
+        let dot = |name: &str| PcDot { pc: Some(name.into()), name: name.into(), reached: true };
+        let there = Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Arc::new(told[1..].to_vec()) };
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(&there) };
+        let blocks = lane(&scene, "storage", Detail::Full).unwrap();
+        let rows = blocks.iter().find_map(|block| if let Block::Folders { rows, .. } = block { Some(format!("{rows:?}")) } else { None }).unwrap();
+        assert!(rows.contains("正在统计") && rows.contains("下载") && !rows.contains("3.0 GB") && !rows.contains("opens: true"), "{rows}");
+        assert!(blocks.iter().all(|block| !matches!(block, Block::Meter { opens: Some(_), .. })));
+        let card = |folders: &[Folder], path: &str| folders::card(&scene, folders, crate::folders::number_of(path)).is_some();
+        assert!(card(&told[1..], r"C:\下载") && !card(&told[1..], r"D:\项目"));
     }
 
     /// Folders as the storage lane tells them, and the card of one: under the drives (two of one name, one being counted,
@@ -12028,7 +12044,7 @@ otepad.exe", "Notepad"),
                         if x > 5.0 * lane_w {
                             top = y;
                         }
-                        let card = folders::card(&scene, crate::folders::number_of(&folders()[at].path)).unwrap();
+                        let card = folders::card(&scene, &folders(), crate::folders::number_of(&folders()[at].path)).unwrap();
                         let area = Layout::with_columns(vec![card.height(&theme)], 1, &theme).lanes()[0];
                         let (plate, shift) = hover_card::sheet_of(&theme, area);
                         frame.within(windows_numerics::Matrix3x2::translation(x, top), |frame| {
@@ -14336,7 +14352,7 @@ seven".into()));
         // (03:04 UTC on 2026-11-30: 12:04 where it is, nine hours east.)
         let now = crate::playing::Now { title: "Song".into(), artist: "Singer".into(), app: "Player".into(), playing: true, volume: Some(30), timeline: Some(crate::playing::Timeline { at: 61.0, length: 200.0, seekable: true }), players: 2, ..Default::default() };
         let there = |control| PlayedThere { now: now.clone(), clock: 1_796_007_840_000, offset_min: 540, output: Some("Headphones".into()), control };
-        let pcs = |playing| Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing };
+        let pcs = |playing| Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing, folders: Default::default() };
         let shown = |pcs: &Pcs| {
             let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(pcs) };
             (shown_ids(&scene), lane(&scene, "time", Detail::Full).unwrap_or_default())
@@ -14364,7 +14380,7 @@ seven".into()));
         let seen = Seen::of(history);
         let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
         let there = PlayedThere { now: Default::default(), clock: 1_796_007_840_000, offset_min: 540, output: None, control: false };
-        let other = Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing: Some(there) };
+        let other = Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing: Some(there), folders: Default::default() };
         for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
             let theme = Theme::new(skin, false);
             for pcs in [None, Some(&other)] {
@@ -14475,7 +14491,7 @@ seven".into()));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
         let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
-        let pcs = |status| Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status, tall: 0, wide: 0, lit: 1.0, playing: None };
+        let pcs = |status| Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default() };
         let (current, lost) = (pcs(PcStatus::Current), pcs(PcStatus::Lost));
         let inside = |hit: &HitBox, band: Rect| {
             let (x, y) = (hit.0 + hit.2 / 2.0, hit.1 + hit.3 / 2.0);
@@ -14589,7 +14605,7 @@ seven".into()));
         let seen = Seen::of(history);
         let theme = Theme::new(Skin::Fluent, false);
         let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
-        let pcs = Pcs { dots: vec![dot("HERE"), dot("LAPTOP-5QH8T3N")], shown: 1, status: PcStatus::Unreached, tall: 0, wide: 0, lit: 1.0, playing: None };
+        let pcs = Pcs { dots: vec![dot("HERE"), dot("LAPTOP-5QH8T3N")], shown: 1, status: PcStatus::Unreached, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default() };
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: false, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(&pcs) };
         let buttons = |area: Rect| {
             let mut hits = Vec::new();
@@ -14624,7 +14640,7 @@ seven".into()));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
         let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
-        let pcs = |shown, status| Pcs { dots: vec![dot("HERE"), dot("LAB"), dot("STUDY")], shown, status, tall: 0, wide: 0, lit: 1.0, playing: None };
+        let pcs = |shown, status| Pcs { dots: vec![dot("HERE"), dot("LAB"), dot("STUDY")], shown, status, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default() };
         for skin in [Skin::Fluent, Skin::Paper, Skin::Glass] {
             let plain = Theme::new(skin, false);
             let mut theme = Theme::new(skin, false);
@@ -14663,7 +14679,7 @@ seven".into()));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
         let dot = |name: &str, reached| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached };
-        let pcs = |shown, status| Pcs { dots: vec![dot("HERE", true), dot("LAB", false), dot("STUDY", true)], shown, status, tall: 240, wide: 700, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None };
+        let pcs = |shown, status| Pcs { dots: vec![dot("HERE", true), dot("LAB", false), dot("STUDY", true)], shown, status, tall: 240, wide: 700, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None, folders: Default::default() };
         let (here, there, page) = (pcs(0, PcStatus::Here), pcs(2, PcStatus::Current), pcs(1, PcStatus::Unreached));
         let scene = |pcs: Option<&Pcs>| -> Vec<(Vec<String>, Vec<Hit>)> {
             let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs };

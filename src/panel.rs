@@ -2446,10 +2446,16 @@ impl Controller {
     }
 
     /// `panel` opened by hand (the shortcut, the tray): where the panel is kept moved away from its edge, or at the
-    /// edge a panel was last opened at (`last`), where it was; else as by hand ever (see `Panel::open_by_hand`).
+    /// edge a panel was last opened at (`last`), where it was and that edge holds a component still; else as by hand
+    /// ever (see `Panel::open_by_hand`). (The music taken off the top edge, the panel last opened there came back at the
+    /// top, showing the workbench, which no edge there holds.)
     fn open_by_hand(&self, panel: &mut Panel, last: Option<(POINT, Edge)>, now: Instant) {
         let floating = self.config.lock().unwrap().panel_at.is_some();
-        match last.filter(|_| !floating).and_then(|(point, edge)| Some((point, edge, monitor_at(point)?))) {
+        let holds = |contact: &Contact, edge: Edge| {
+            let config = self.config.lock().unwrap();
+            crate::screens::id_of(contact.monitor).and_then(|id| config.edges.places.part(&id, edge)).is_some()
+        };
+        match last.filter(|_| !floating).and_then(|(point, edge)| Some((point, edge, monitor_at(point)?))).filter(|(_, edge, contact)| holds(contact, *edge)) {
             Some((point, edge, contact)) => panel.open(point, contact, edge, None, false, now),
             None => panel.open_by_hand(now),
         }
@@ -5754,7 +5760,9 @@ impl<'a> Panel<'a> {
     /// may be looked at larger is, told to the look at one of them up (see `ui::look::tiles`).
     fn show_stations(&self) {
         let on_screen = self.hits_on_screen();
-        crate::station::run::shows_at(self.window.hwnd, on_screen.iter().filter_map(|(rect, hit)| Some((*rect, hit.lands()?))).collect());
+        // (Another PC's storage lane takes no folder: those told of there are its own.)
+        let lands = |hit: &Hit| hit.lands().filter(|lands| self.pc.is_none() || !matches!(lands, crate::station::run::Lands::Folders));
+        crate::station::run::shows_at(self.window.hwnd, on_screen.iter().filter_map(|(rect, hit)| Some((*rect, lands(hit)?))).collect());
         crate::ui::look::tiles(self.window.hwnd, looks_in(&on_screen).into_iter().map(|(hit, rect)| (hit.key(), rect)).collect());
     }
 
@@ -5846,7 +5854,9 @@ impl<'a> Panel<'a> {
         let lane = self.hits.iter().find(|hit| hit.4 == Hit::FoldersArea).and_then(|&(x, y, w, h, _)| self.box_on_screen((x, y, w, h)));
         let by = crate::ui::hover_card::beside(hit, placement.panel, lane, side);
         self.resting.shown();
-        crate::ui::hover_card::show(self.window.hwnd, crate::ui::hover_card::Of { hit, theme: &self.theme, prefs: &self.drawn, lang: self.lang, look, whole: placement.panel }, by, &spots, side, clear);
+        // (Another PC shown: the folders it told of, none known yet where it told none.)
+        let there = self.pc.as_ref().filter(|_| self.part == Part::Monitor).map(|pc| crate::pcs::machine(pc, |machine| machine.folders.clone()).unwrap_or_default());
+        crate::ui::hover_card::show(self.window.hwnd, crate::ui::hover_card::Of { hit, theme: &self.theme, prefs: &self.drawn, lang: self.lang, look, whole: placement.panel, there }, by, &spots, side, clear);
         self.carding = true;
         if self.holding.take().is_some() {
             crate::ui::hover_card::hold();
@@ -6105,8 +6115,9 @@ impl<'a> Panel<'a> {
                 crate::ui::music::play_line(index);
                 self.music.back_to_now();
             }
-            Some(Hit::Drive(letter)) => open_drive(letter),
-            Some(Hit::Folder(number)) => open_folder(number),
+            // (Another PC's are not opened here: see `view::folders::Row`.)
+            Some(Hit::Drive(letter)) if self.pc.is_none() => open_drive(letter),
+            Some(Hit::Folder(number)) if self.pc.is_none() => open_folder(number),
             Some(Hit::Address(address)) => {
                 copy_address(address, self.window.hwnd);
                 self.next_frame = Instant::now();
@@ -6305,16 +6316,17 @@ impl<'a> Panel<'a> {
         }
         let dots = pc_dots(&paired);
         let shown = self.pc.as_ref().and_then(|pc| paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
-        let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0, wide: 0, lit: 1.0, playing: None })) };
+        let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default() })) };
         let since = self.pc_since;
-        let known = crate::pcs::machine(pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown()));
+        let known = crate::pcs::machine(pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown(), machine.folders.clone()));
         let status = known.as_ref().map_or_else(|| crate::pcs::status(None, since, now), |known| known.0);
         let lit = self.pc_lit.as_ref().map_or(if status.dim() { render::DIMMED } else { 1.0 }, |fade| fade.at(now));
         // (Its controls act on it only while its readings are current: not on what was last heard of it.)
         let playing = known.as_ref().and_then(|known| known.5.as_ref()).map(|played| crate::pcs::playback::there(played, crate::pcs::playback::now_ms(), status == view::PcStatus::Current));
-        let pcs = view::Pcs { dots, shown: at + 1, status, tall: self.pc_tall, wide: self.pc_wide, lit, playing };
+        let folders = known.as_ref().map(|known| known.6.clone()).unwrap_or_default();
+        let pcs = view::Pcs { dots, shown: at + 1, status, tall: self.pc_tall, wide: self.pc_wide, lit, playing, folders };
         match known {
-            Some((status, Some(info), samples, seen, interval_ms, _)) if !status.page() && !samples.is_empty() => {
+            Some((status, Some(info), samples, seen, interval_ms, _, _)) if !status.page() && !samples.is_empty() => {
                 // (At the edge it is laid out for now, as `arrange_lanes` has this PC's.)
                 let mut prefs = remote_prefs(&self.drawn, &info, false);
                 prefs.across = self.lays_across();
@@ -7271,7 +7283,7 @@ mod tests {
                     let layout = Layout::with_columns(lanes.iter().map(|lane| lane.height(&theme)).collect(), 1, &theme);
                     (lanes, layout)
                 };
-                let here = Pcs { dots: dots.clone(), shown: 0, status: PcStatus::Here, tall: 0, wide: 0, lit: 1.0, playing: None };
+                let here = Pcs { dots: dots.clone(), shown: 0, status: PcStatus::Here, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default() };
                 let (here_lanes, here_layout) = laid(&scene_of!(&here, Lang::Zh));
                 let tall = (here_layout.lanes().iter().map(|lane| lane.y + lane.h).fold(0.0, f32::max) - here_layout.lanes()[0].y - theme.pad_top - theme.pad_bottom).round() as u32;
                 let wide = here_layout.lanes()[0].w.round() as u32;
@@ -7286,7 +7298,7 @@ mod tests {
                     ("not-running", Lang::Zh, 2, PcStatus::NotRunning, false),
                     ("sliding", Lang::Zh, 1, PcStatus::Current, true),
                 ] {
-                    let pcs = Pcs { dots: dots.clone(), shown, status, tall, wide, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None };
+                    let pcs = Pcs { dots: dots.clone(), shown, status, tall, wide, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None, folders: Default::default() };
                     let scene = scene_of!(&pcs, lang);
                     let (lanes, layout) = laid(&scene);
                     let (width, height) = (layout.width().max(here_layout.width()), layout.height().max(here_layout.height()));

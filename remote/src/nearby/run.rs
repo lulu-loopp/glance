@@ -282,6 +282,7 @@ impl Running {
             Command::Machine { info, interval_ms } => self.receiver.mirror.machine(info, interval_ms),
             Command::Samples { samples } => self.receiver.mirror.samples(samples),
             Command::HistoryDone => self.receiver.mirror.history_done(),
+            Command::Folders { folders } => self.receiver.mirror.folders(folders),
             Command::Pin { job, pin } => {
                 if let Some(going) = self.jobs.lock().unwrap().get(&job) {
                     going.give_pin(pin);
