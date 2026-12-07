@@ -115,52 +115,72 @@ pub fn card(scene: &Scene) -> Option<Lane> {
     if shown.forecast.is_none() && !matches!(shown.why, Some(Why::Unread | Why::NoPlace)) {
         return None;
     }
-    let lane = WeatherLane { shown, full: true, zh: scene.lang == Lang::Zh, fahrenheit: scene.prefs.shows("time", "fahrenheit") };
+    let lane = WeatherLane::now(shown, scene.lang == Lang::Zh, scene.prefs.shows("time", "fahrenheit"));
     Some(Lane { id: "weather".into(), blocks: vec![Block::Weather(Box::new(lane))], ink: scene.theme.ink("time") })
 }
 
 /// The forecast a time widget made taller tells under its lane (see `Block::Forecast`), where the time module shows the
 /// weather and one is read.
 pub(super) fn forecast(prefs: &Prefs, lang: Lang) -> Option<WeatherLane> {
+    if !prefs.shows("time", "weather") {
+        return None;
+    }
     let shown = crate::weather::shown();
-    (prefs.shows("time", "weather") && shown.forecast.is_some()).then(|| WeatherLane { shown, full: true, zh: lang == Lang::Zh, fahrenheit: prefs.shows("time", "fahrenheit") })
+    shown.forecast.is_some().then(|| WeatherLane::now(shown, lang == Lang::Zh, prefs.shows("time", "fahrenheit")))
 }
 
-/// What the card (or a widget's lane) shows: the forecast (or why there is none), whether all of it (else the place
-/// and now alone), in Chinese or not, in °F or not.
+/// What the card (or a widget's lane) shows: the forecast (or why there is none) as it is now (see `Forecast::from_now`),
+/// the day it is at its place (see `Forecast::today`), whether all of it (else the place and now alone), in Chinese or
+/// not, in °F or not.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct WeatherLane {
     pub shown: Shown,
+    pub today: i64,
     pub full: bool,
     pub zh: bool,
     pub fahrenheit: bool,
 }
 
-/// "13:40".
-fn read_at(forecast: &Forecast) -> String {
-    let at = text::Local::at(forecast.read_at.max(0) as u64 * 1000);
-    format!("{:02}:{:02}", at.hour, at.minute)
+impl WeatherLane {
+    /// `shown` as it is shown now, all of it.
+    fn now(shown: Shown, zh: bool, fahrenheit: bool) -> WeatherLane {
+        let now = crate::weather::now();
+        let today = shown.forecast.as_ref().map_or(0, |forecast| forecast.today(now));
+        let forecast = shown.forecast.map(|forecast| forecast.from_now(now));
+        WeatherLane { shown: Shown { forecast, ..shown }, today, full: true, zh, fahrenheit }
+    }
+}
+
+/// When `forecast` was read: "13:40" where it was today, else with its day ("12月5日 13:40", "Dec 5, 13:40").
+fn read_at(forecast: &Forecast, zh: bool) -> String {
+    let (at, now) = (text::Local::at(forecast.read_at.max(0) as u64 * 1000), text::Local::at(crate::weather::now().max(0) as u64 * 1000));
+    let clock = format!("{:02}:{:02}", at.hour, at.minute);
+    if (at.year, at.month, at.day) == (now.year, now.month, now.day) {
+        return clock;
+    }
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    if zh { format!("{}月{}日 {clock}", at.month, at.day) } else { format!("{} {}, {clock}", MONTHS[(at.month as usize + 11) % 12], at.day) }
 }
 
 /// The lines saying why there is no forecast, or why the one shown is not new.
 fn said(lane: &WeatherLane) -> Vec<String> {
     let zh = lane.zh;
     match (&lane.shown.forecast, lane.shown.why) {
-        (Some(forecast), Some(Why::Unread)) => vec![if zh { format!("无法连接天气服务，显示 {} 读取的数据", read_at(forecast)) } else { format!("The weather could not be read. Shown as read at {}", read_at(forecast)) }],
-        (Some(forecast), Some(Why::NoPlace)) => vec![if zh { format!("未获取到位置，显示 {} 读取的数据", read_at(forecast)) } else { format!("Location unknown. Shown as read at {}", read_at(forecast)) }],
+        (Some(forecast), Some(Why::Unread)) => vec![if zh { format!("无法连接天气服务，显示 {} 读取的数据", read_at(forecast, zh)) } else { format!("The weather could not be read. Shown as read at {}", read_at(forecast, zh)) }],
+        (Some(forecast), Some(Why::NoPlace)) => vec![if zh { format!("未获取到位置，显示 {} 读取的数据", read_at(forecast, zh)) } else { format!("Location unknown. Shown as read at {}", read_at(forecast, zh)) }],
         (None, Some(Why::NoPlace)) => vec![(if zh { "未获取到位置" } else { "Location unknown" }).into(), (if zh { "单击选择城市" } else { "Click to choose a city" }).into()],
         (None, Some(Why::Unread)) => vec![(if zh { "无法连接天气服务" } else { "The weather could not be read" }).into()],
         _ => Vec::new(),
     }
 }
 
-/// The hours' card, and the days', each with its gap above it.
-pub(super) fn hours_tall() -> f32 {
-    GAP + HOUR_TALL + 2.0 * CARD_PAD
+/// The hours' card, and the days', each with its gap above it: none where none is left to show (read long ago).
+pub(super) fn hours_tall(forecast: &Forecast) -> f32 {
+    if forecast.hours.is_empty() { 0.0 } else { GAP + HOUR_TALL + 2.0 * CARD_PAD }
 }
 
 fn days_tall(forecast: &Forecast) -> f32 {
-    GAP + forecast.days.len() as f32 * DAY_ROW + 2.0 * CARD_PAD
+    if forecast.days.is_empty() { 0.0 } else { GAP + forecast.days.len() as f32 * DAY_ROW + 2.0 * CARD_PAD }
 }
 
 pub(super) fn height(lane: &WeatherLane) -> f32 {
@@ -170,12 +190,12 @@ pub(super) fn height(lane: &WeatherLane) -> f32 {
     if !lane.full {
         return top;
     }
-    top + hours_tall() + days_tall(forecast) + if lines > 0.0 { GAP + lines } else { 0.0 }
+    top + hours_tall(forecast) + days_tall(forecast) + if lines > 0.0 { GAP + lines } else { 0.0 }
 }
 
 /// How tall the forecast a time widget tells under its lane is, with all of it (see `Block::told_height`).
 pub(super) fn told(lane: &WeatherLane) -> f32 {
-    lane.shown.forecast.as_ref().map_or(0.0, |forecast| hours_tall() + days_tall(forecast))
+    lane.shown.forecast.as_ref().map_or(0.0, |forecast| hours_tall(forecast) + days_tall(forecast))
 }
 
 /// The sun's yellow and the moon's on a dark ground (the moon's paler), the deeper amber both are on a light one (a
@@ -259,13 +279,14 @@ fn hour_words(hour: &Hour, zh: bool, fahrenheit: bool) -> (String, String) {
 }
 
 fn weekday_name(day: &Day, today: bool, zh: bool) -> &'static str {
+    let weekday = day.weekday() as usize % 7;
     const ZH: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
     const EN: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     match (today, zh) {
         (true, true) => "今天",
         (true, false) => "Today",
-        (false, true) => ZH[day.weekday as usize % 7],
-        (false, false) => EN[day.weekday as usize % 7],
+        (false, true) => ZH[weekday],
+        (false, false) => EN[weekday],
     }
 }
 
@@ -294,9 +315,15 @@ fn paint_top(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), fore
     // (The degree sign hangs past the middle, as iPhone's: the figure alone is centred.)
     let figure_w = frame.measure(&now.to_string(), big);
     frame.text(&format!("{now}°"), big, theme.text, x + (w - figure_w) / 2.0, y + PLACE + (NOW - big.size * 1.2) / 2.0, w, Align::Start);
-    let today = &forecast.days[0];
-    let (high, low) = (degrees(today.high, fahrenheit), degrees(today.low, fahrenheit));
-    let under = if zh { format!("{}  最高 {high}° 最低 {low}°", forecast.sky.name(true)) } else { format!("{}  H:{high}° L:{low}°", forecast.sky.name(false)) };
+    // (Today's highest and lowest, where the forecast still has today.)
+    let sky = forecast.sky.name(zh);
+    let under = match forecast.days.iter().find(|day| day.date == lane.today) {
+        Some(today) => {
+            let (high, low) = (degrees(today.high, fahrenheit), degrees(today.low, fahrenheit));
+            if zh { format!("{sky}  最高 {high}° 最低 {low}°") } else { format!("{sky}  H:{high}° L:{low}°") }
+        }
+        None => sky.to_string(),
+    };
     centred(frame, &under, theme.small, theme.text2, x, frame.line_in(theme.small, y + PLACE + NOW, UNDER), w);
 }
 
@@ -309,6 +336,9 @@ fn ground(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32))
 /// The hours' row in a card from (`x`, `y`), `w` across: as many hours as fit.
 fn paint_hours(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), forecast: &Forecast, lane: &WeatherLane) {
     let theme = scene.theme;
+    if forecast.hours.is_empty() {
+        return;
+    }
     ground(frame, theme, (x, y, w, HOUR_TALL + 2.0 * CARD_PAD));
     let inner = w - 2.0 * CARD_PAD;
     let fits = ((inner / HOUR_CELL).floor() as usize).clamp(1, forecast.hours.len());
@@ -332,6 +362,9 @@ fn paint_hours(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), fo
 /// The days' rows in a card from (`x`, `y`), `w` across.
 fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), forecast: &Forecast, lane: &WeatherLane) {
     let (theme, fahrenheit) = (scene.theme, lane.fahrenheit);
+    if forecast.days.is_empty() {
+        return;
+    }
     let tall = forecast.days.len() as f32 * DAY_ROW + 2.0 * CARD_PAD;
     ground(frame, theme, (x, y, w, tall));
     let week = forecast.days.iter().fold((i32::MAX, i32::MIN), |(low, high), day| (low.min(day.low), high.max(day.high)));
@@ -346,7 +379,7 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), for
             frame.fill(theme.rule, left, top, right - left, 1.0);
         }
         let middle = top + DAY_ROW / 2.0;
-        let today = at == 0;
+        let today = day.date == lane.today;
         frame.text(weekday_name(day, today, lane.zh), theme.body, theme.text, left, frame.line_top(theme.body, middle), WEEKDAY, Align::Start);
         let sky = icon_of(day.sky, true, theme);
         let telling = day.sky.wet() && day.rain >= 30;
@@ -416,11 +449,11 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32
     if !lane.full {
         return;
     }
-    let mut top = y + PLACE + NOW + UNDER + GAP;
-    paint_hours(frame, scene, (x, top, w), forecast, lane);
-    top += hours_tall();
-    paint_days(frame, scene, (x, top, w), forecast, lane);
-    top += days_tall(forecast) - GAP;
+    let mut top = y + PLACE + NOW + UNDER;
+    paint_hours(frame, scene, (x, top + GAP, w), forecast, lane);
+    top += hours_tall(forecast);
+    paint_days(frame, scene, (x, top + GAP, w), forecast, lane);
+    top += days_tall(forecast);
     if !lines.is_empty() {
         paint_said(frame, scene, (x, top + GAP, w), &lines, false);
     }
@@ -430,12 +463,12 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32
 /// they fit, then the days where they fit too.
 pub(super) fn paint_told(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), room: f32, lane: &WeatherLane) {
     let Some(forecast) = &lane.shown.forecast else { return };
-    if room + 0.5 < hours_tall() {
+    if room + 0.5 < hours_tall(forecast) {
         return;
     }
     paint_hours(frame, scene, (x, y + GAP, w), forecast, lane);
-    if room + 0.5 >= hours_tall() + days_tall(forecast) {
-        paint_days(frame, scene, (x, y + hours_tall() + GAP, w), forecast, lane);
+    if room + 0.5 >= hours_tall(forecast) + days_tall(forecast) {
+        paint_days(frame, scene, (x, y + hours_tall(forecast) + GAP, w), forecast, lane);
     }
 }
 
@@ -462,7 +495,7 @@ mod tests {
 
     #[test]
     fn hours_say_what_they_are() {
-        let hour = |kind, at| Hour { kind, at, temp: 72, sky: Sky::Overcast, day: true };
+        let hour = |kind, at| Hour { kind, date: 0, at, temp: 72, sky: Sky::Overcast, day: true };
         assert_eq!(hour_words(&hour(HourKind::Now, (13, 0)), true, false), ("现在".into(), "7°".into()));
         assert_eq!(hour_words(&hour(HourKind::Hour, (14, 0)), false, true), ("14".into(), "45°".into()));
         assert_eq!(hour_words(&hour(HourKind::Sunset, (16, 40)), false, false), ("16:40".into(), "Sunset".into()));
@@ -471,7 +504,7 @@ mod tests {
     #[test]
     fn the_card_says_why_it_is_not_new() {
         let forecast = crate::weather::made_up(true);
-        let lane = |forecast: Option<Forecast>, why| WeatherLane { shown: Shown { forecast, why }, full: true, zh: true, fahrenheit: false };
+        let lane = |forecast: Option<Forecast>, why| WeatherLane::now(Shown { forecast, why }, true, false);
         assert!(said(&lane(Some(forecast.clone()), None)).is_empty());
         assert_eq!(said(&lane(Some(forecast.clone()), Some(Why::Unread))).len(), 1);
         assert_eq!(said(&lane(None, Some(Why::NoPlace))), ["未获取到位置", "单击选择城市"]);

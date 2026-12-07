@@ -126,9 +126,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         NOTIFY => {
             // Version 4: the event in the low word.
             match (lparam.0 & 0xFFFF) as u32 {
-                // Clicked, or chosen from the keyboard (Win+B, then Enter or Space): the panel opened, as its menu no
-                // longer offers. (Enter may come twice: the panel opened already stays as it is.)
-                WM_LBUTTONUP | NIN_KEYSELECT => crate::app().controller.open_from_tray(),
+                // Clicked, chosen with the mouse (a click tells it too, after the button's), or from the keyboard
+                // (Win+B, then Enter or Space): the panel opened, as its menu no longer offers. (Told twice for one
+                // choice: the panel opened already stays as it is.)
+                WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => crate::app().controller.open_from_tray(),
                 // Version 4: where to put the menu, in the WPARAM.
                 WM_CONTEXTMENU => menu(hwnd, (wparam.0 & 0xFFFF) as u16 as i16 as i32, ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32),
                 // A notification of ours clicked: the settings, at what it was about, poured out of the icon.
@@ -428,7 +429,9 @@ fn menu(_hwnd: HWND, x: i32, y: i32) {
     crate::app().controller.tray_menu(x, y);
 }
 
-/// The icon chosen from the keyboard, as Windows tells it (NIN_SELECT | NINF_KEY, WM_USER + 1).
+/// The icon chosen with the mouse (WM_USER), and from the keyboard (NIN_SELECT | NINF_KEY, WM_USER + 1), as Windows
+/// tells it.
+const NIN_SELECT: u32 = 0x0400;
 const NIN_KEYSELECT: u32 = 0x0401;
 
 /// What the choices of the icon's menu are (see `open_menu`). (The panel is not one: the icon clicked, or chosen from
