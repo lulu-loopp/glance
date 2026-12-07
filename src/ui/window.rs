@@ -277,7 +277,9 @@ impl Window {
     }
 
     /// Placed at `rect`, above all, or just below `above` (another window
-    /// above all) while there is one, or the window it gives way to.
+    /// above all) while there is one, or the window it gives way to while that one is above all still (see `stand`).
+    /// (A menu gone, which a panel never opened gave way to, was no window by the time the tray's choice in it opened
+    /// that panel: placed after it, the panel was not placed at all, shown as it was made, a pixel.)
     pub fn place_under(&self, rect: RECT, above: Option<HWND>) {
         if self.low() {
             unsafe {
@@ -289,7 +291,7 @@ impl Window {
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
-                Some(above.or(self.under.get()).unwrap_or(HWND_TOPMOST)),
+                Some(above.or(self.under.get()).filter(|after| above_all(*after)).unwrap_or(HWND_TOPMOST)),
                 rect.left,
                 rect.top,
                 rect.right - rect.left,
@@ -731,5 +733,24 @@ mod tests {
         assert!(below);
         assert!(stays);
         assert!(over);
+    }
+
+    /// A window giving way to one gone since (a menu, closed by its choice, which opens the panel before it is told
+    /// to give way no more) is placed where it is asked to be all the same, above all.
+    #[test]
+    fn a_window_giving_way_to_one_gone_is_placed_all_the_same() {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let (panel, menu) = (Window::new().unwrap(), Window::new().unwrap());
+        menu.show();
+        panel.yield_to(Some(menu.hwnd));
+        menu.destroy();
+        let rect = RECT { left: 200, top: 150, right: 520, bottom: 430 };
+        panel.place(rect);
+        let mut placed = RECT::default();
+        let _ = unsafe { GetWindowRect(panel.hwnd, &mut placed) };
+        let topmost = above_all(panel.hwnd);
+        panel.destroy();
+        assert_eq!((placed.left, placed.top, placed.right, placed.bottom), (rect.left, rect.top, rect.right, rect.bottom));
+        assert!(topmost);
     }
 }
