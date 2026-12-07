@@ -243,13 +243,24 @@ pub fn held() -> bool {
 /// screen) keeps it: on it, on its event's row or on the way between them (see `outputs::on_way`). Off it, nothing on
 /// it is lit.
 pub fn keeps(owner: HWND, at: POINT) -> bool {
+    keeps_over(owner, at, false)
+}
+
+/// As `keeps`, the pointer on another event's row (`other`) there, where it may have come under the pointer as the
+/// list moved: kept only as the pointer heads on over it to the card (see `outputs::passing`), that row's own card
+/// opened as it rests there.
+pub fn keeps_over(owner: HWND, at: POINT, other: bool) -> bool {
     CARD.with_borrow_mut(|card| {
         let Some(card) = card.as_mut().filter(|card| card.owner == owner.0 as isize && !card.held) else { return false };
         if !card.inside(at) && card.hover.take().is_some() {
             card.redraw();
         }
         let sheet = card.sheet();
-        crate::ui::outputs::on_way(at, sheet, card.row, &mut card.way)
+        if other {
+            crate::ui::outputs::passing(at, sheet, card.row, &mut card.way)
+        } else {
+            crate::ui::outputs::on_way(at, sheet, card.row, &mut card.way)
+        }
     })
 }
 
@@ -628,13 +639,21 @@ impl Card {
     }
 
     fn handle(&mut self, msg: &MSG) -> Handled {
-        // Looked at alone, a press on it holds it, and is its as held.
-        if !self.held && matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && !self.hold() {
-            return Handled::Done { asked: false };
-        }
         let (x, y) = ((msg.lParam.0 & 0xFFFF) as i16 as i32, ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32);
-        // (On the screen: the plate under a row is a window of its own, the mouse the card's.)
-        let at = POINT { x: self.plate.rect.left + x, y: self.plate.rect.top + y };
+        // (On the screen: the plate under a row is a window of its own, the mouse the card's. Where the card was as the
+        // message was sent.)
+        let mut at = POINT { x: self.plate.rect.left + x, y: self.plate.rect.top + y };
+        // Looked at alone, a press on it holds it, and is its as held: on what it was pressed on, where on it, however
+        // the card was laid out anew as it was held (what is shown only held come over it).
+        if !self.held && matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+            let pressed = self.hit_at(at).and_then(|hit| Some((hit, self.hit_origin(hit)?)));
+            if !self.hold() {
+                return Handled::Done { asked: false };
+            }
+            if let Some((was, now)) = pressed.and_then(|(hit, was)| Some((was, self.hit_origin(hit)?))) {
+                (at.x, at.y) = (at.x + now.x - was.x, at.y + now.y - was.y);
+            }
+        }
         match msg.message {
             WM_MOUSEMOVE => {
                 let hover = self.hit_at(at);
@@ -924,6 +943,13 @@ impl Card {
             (0.0..=w).contains(&x) && (0.0..=h).contains(&y)
         };
         on(&self.plate, WIDTH) || self.sub.as_ref().is_some_and(|sub| on(&sub.plate, SUB_W))
+    }
+
+    /// Where on the screen what is pressed as `hit` on the card itself begins, as it was last drawn.
+    fn hit_origin(&self, hit: EditHit) -> Option<POINT> {
+        let px = |dips: f32| (dips * self.scale).round() as i32;
+        let (x, y, _, _, _) = self.hits.iter().find(|(_, _, _, _, at)| *at == hit)?;
+        Some(POINT { x: self.plate.rect.left + px(self.plate.room + x), y: self.plate.rect.top + px(self.plate.room + y) })
     }
 
     fn hit_at(&self, at: POINT) -> Option<EditHit> {

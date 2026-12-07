@@ -1222,25 +1222,30 @@ impl Controller {
                         // A press on another event where it was opened from (or on another's join button): that one's,
                         // as it would be with no card up (its card opened in this one's place), the press given to it.
                         // Else the press is the card's alone (on its own event's row, pressed again, it only closes).
-                        let other = (msg.message == WM_LBUTTONDOWN).then_some(card).flatten().filter(|&(owner, key)| {
+                        // (Whether on another's join button.)
+                        let other = (msg.message == WM_LBUTTONDOWN).then_some(card).flatten().and_then(|(owner, key)| {
                             let hit = if widgets.owns(owner) { widgets.hit_at_screen(owner, msg.pt) } else { panels.iter().find(|panel| panel.window.hwnd == owner).and_then(|panel| panel.hit_at_screen(msg.pt)) };
                             match hit {
-                                Some(Hit::Calendar(view::calendar::CalendarHit::Event(other))) => other != key,
-                                Some(Hit::Calendar(view::calendar::CalendarHit::Join(_))) => true,
-                                _ => false,
+                                Some(Hit::Calendar(view::calendar::CalendarHit::Event(other))) if other != key => Some((owner, false)),
+                                Some(Hit::Calendar(view::calendar::CalendarHit::Join(_))) => Some((owner, true)),
+                                _ => None,
                             }
                         });
                         match other {
-                            Some((owner, _)) => {
+                            Some((owner, join)) => {
                                 let mut client = msg.pt;
                                 let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(owner, &mut client) };
                                 // (Counted as the panel's own once, as it came to the card: not again as it comes there.)
                                 OURS.fetch_sub(1, Ordering::Relaxed);
-                                // (Its button's coming up too, given there now: let go quickly, that came to the card as
-                                // it closed. That which comes after goes to the card it opens, which takes the mouse.)
                                 let at = LPARAM(point_param(client.x, client.y));
                                 let _ = unsafe { PostMessageW(Some(owner), WM_LBUTTONDOWN, msg.wParam, at) };
-                                let _ = unsafe { PostMessageW(Some(owner), WM_LBUTTONUP, WPARAM(0), at) };
+                                // (An event's row: its button's coming up too, given there now, let go quickly, that came
+                                // to the card as it closed. That which comes after goes to the card it opens, which takes
+                                // the mouse. A join button: its button comes up there itself, the meeting joined as it
+                                // does, once.)
+                                if !join {
+                                    let _ = unsafe { PostMessageW(Some(owner), WM_LBUTTONUP, WPARAM(0), at) };
+                                }
                             }
                             None => closing_press.closed_by(msg.message),
                         }
@@ -5804,10 +5809,11 @@ impl<'a> Panel<'a> {
         // comes; beside another window, none of this one's meanwhile.
         let held = match crate::ui::hover_card::held() {
             Some(owner) if owner != self.window.hwnd => return,
-            Some(_) if !crate::ui::hover_card::gliding() => return,
             Some(_) => crate::ui::hover_card::showing(),
             None => None,
         };
+        // (Come in and held: as what it tells changes, drawn so, while what it is of shows here. Else as it is.)
+        let settled = held.is_some() && !crate::ui::hover_card::gliding();
         if held.is_none() {
             // (Let go, it stays away while the pointer stays where it was: see `hover_card::kept_away`.)
             if crate::ui::hover_card::kept_away(self.window.hwnd, self.hover) {
@@ -5842,6 +5848,9 @@ impl<'a> Panel<'a> {
         let Some(placement) = self.placement.as_ref() else { return };
         // (Every spot that has one: what is behind each one's card is taken with this one's, see `hover_card::show`.)
         let spots: Vec<_> = self.hits.iter().filter(|hit| hit.4.carded()).filter_map(|&(x, y, w, h, hit)| Some((hit, self.box_on_screen((x, y, w, h))?))).collect();
+        if settled && !spots.iter().any(|(spot, _)| Some(*spot) == held) {
+            return;
+        }
         use crate::ui::hover_card::Side;
         let side = match self.edge {
             Edge::Left => Side::Right,
@@ -5949,7 +5958,8 @@ impl<'a> Panel<'a> {
             // (What the card shows of, where the pointer passed over other days on its way to a day's.)
             (hover, Some(kept)) if kept.carded() && !hover.is_some_and(|hover| matches!(hover, Hit::Pin | Hit::Settings)) && self.carding && self.placement.as_ref().is_some_and(|placement| crate::ui::hover_card::holds(POINT { x: client.x + placement.window.left, y: client.y + placement.window.top })) => Some(crate::ui::hover_card::showing().unwrap_or(kept)),
             // (So on the way from an event's row to its card, looked at: that row still, its card up.)
-            (hover, Some(kept @ Hit::Calendar(view::calendar::CalendarHit::Event(_)))) if !hover.is_some_and(|hover| matches!(hover, Hit::Pin | Hit::Settings)) && self.placement.as_ref().is_some_and(|placement| crate::ui::calendar::edit::keeps(self.window.hwnd, POINT { x: client.x + placement.window.left, y: client.y + placement.window.top })) => Some(kept),
+            // (Over another event's row, only as it heads on over it to the card.)
+            (hover, Some(kept @ Hit::Calendar(view::calendar::CalendarHit::Event(_)))) if !hover.is_some_and(|hover| matches!(hover, Hit::Pin | Hit::Settings)) && self.placement.as_ref().is_some_and(|placement| crate::ui::calendar::edit::keeps_over(self.window.hwnd, POINT { x: client.x + placement.window.left, y: client.y + placement.window.top }, matches!(hover, Some(Hit::Calendar(view::calendar::CalendarHit::Event(other))) if Some(other) != crate::ui::calendar::edit::shown_for(self.window.hwnd)))) => Some(kept),
             // (On the way from the output's name to the sound's page beside it, or on the page: the name still.)
             (hover, Some(Hit::Outputs)) if hover != Some(Hit::Outputs) && crate::ui::beside::sound_up_for(self.window.hwnd) && self.placement.as_ref().is_some_and(|placement| crate::ui::beside::sound_holds(POINT { x: client.x + placement.window.left, y: client.y + placement.window.top })) && !hover.is_some_and(|hover| hover.slider().is_some() || matches!(hover, Hit::Media(crate::playing::Key::Mute, _))) => Some(Hit::Outputs),
             (hover, _) => hover,

@@ -106,6 +106,11 @@ pub fn on_way(at: windows::Win32::Foundation::POINT, page: windows::Win32::Found
     way.keeps(at, page, about, Instant::now())
 }
 
+/// As `on_way`, the pointer on another such as `about` (see `Way::passes`).
+pub fn passing(at: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT, about: windows::Win32::Foundation::RECT, way: &mut Way) -> bool {
+    way.passes(at, page, about, Instant::now())
+}
+
 /// When the pointer, stopped on its way to a page, is no longer on its way (see `Way`), the latest such moment of any
 /// page: what is lit as the pointer stands still is looked at again then, though it has not moved.
 static WAY_DUE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
@@ -157,11 +162,25 @@ impl Way {
     /// Whether the pointer at `at` keeps `page`, opened from `about`, up at `now`: on either, on the gap between
     /// (`between`), or on its way from there to the page.
     pub fn keeps(&mut self, at: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT, about: windows::Win32::Foundation::RECT, now: Instant) -> bool {
+        self.kept_at(at, page, about, false, now)
+    }
+
+    /// As `keeps`, the pointer on another such as what the page opened from (another event's row, under the one whose
+    /// card is up): what the page opened from and the gap to it are only the way there then, kept as the pointer heads
+    /// on over them, not where it stops on them (that other one's own page opens as the pointer rests on it).
+    pub fn passes(&mut self, at: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT, about: windows::Win32::Foundation::RECT, now: Instant) -> bool {
+        self.kept_at(at, page, about, true, now)
+    }
+
+    fn kept_at(&mut self, at: windows::Win32::Foundation::POINT, page: windows::Win32::Foundation::RECT, about: windows::Win32::Foundation::RECT, passing: bool, now: Instant) -> bool {
         let off = distance(at, page);
         // (On either or the gap straight between, the way begins where it leaves them. Where the page is off both
         // sides of what it opened from, the box between them, toward the page's nearest corner, is the way itself:
-        // kept as the pointer heads on over it, not where it stops there.)
+        // kept as the pointer heads on over it, not where it stops there. Passing over another such as what it opened
+        // from, all but the page is.)
         let (on, across) = rests(at, page, about);
+        let within_page = at.x >= page.left && at.x < page.right && at.y >= page.top && at.y < page.bottom;
+        let (on, across) = if passing { (within_page, across || (on && !within_page)) } else { (on, across) };
         if on {
             *self = Way { from: Some(at), nearest: off, since: Some(now) };
             return true;
@@ -641,6 +660,35 @@ mod tests {
         for (at, want) in [((3310, 400), true), ((3350, 430), true), ((3284, 436), true), ((3283, 436), true), ((3400, 400), false), ((3350, 290), false), ((3310, 740), false)] {
             assert_eq!(kept(card, ring, at), want, "corner {at:?}");
         }
+    }
+
+    /// An event's card below a panel at the top of the screen, its row the first: the gap straight down to the card
+    /// crosses the rows under it. On one of those, it keeps the card only as the pointer heads on down toward it, not
+    /// where it stops there (that row's card opens then), and the card's own row so too where another event came under
+    /// the pointer as the list moved. On the card itself, as long as it stays.
+    #[test]
+    fn another_row_on_the_way_keeps_the_card_only_as_the_pointer_heads_on() {
+        use windows::Win32::Foundation::{POINT, RECT};
+        let row = RECT { left: 40, top: 100, right: 360, bottom: 144 };
+        let card = RECT { left: 40, top: 420, right: 360, bottom: 700 };
+        let t0 = Instant::now();
+        let ms = |ms: u64| t0 + Duration::from_millis(ms);
+        let p = |x: i32, y: i32| POINT { x, y };
+        let mut way = Way::default();
+        assert!(way.keeps(p(200, 130), card, row, ms(0)));
+        // (Resting on the gap, it holds, as ever, where nothing else is under the pointer.)
+        assert!(way.keeps(p(200, 160), card, row, ms(10) + Way::STOP));
+        let mut way = Way::default();
+        assert!(way.keeps(p(200, 130), card, row, ms(0)));
+        assert!(way.passes(p(200, 170), card, row, ms(16)));
+        assert!(way.passes(p(200, 200), card, row, ms(32)));
+        assert!(!way.passes(p(200, 200), card, row, ms(32) + Way::STOP));
+        // (The card's own row, another event in its place.)
+        let mut way = Way::default();
+        assert!(way.keeps(p(200, 130), card, row, ms(0)));
+        assert!(!way.passes(p(200, 130), card, row, ms(0) + Way::STOP));
+        // (On the card: kept.)
+        assert!(way.passes(p(200, 500), card, row, ms(0) + Way::STOP * 3));
     }
 
     /// An event's card beside the row it opened from, the pointer gone from the row toward the card's lower part over

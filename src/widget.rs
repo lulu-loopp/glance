@@ -321,6 +321,14 @@ fn behind_changed() {
     }
 }
 
+/// An event's card opened from the widget of `hwnd` put away, the widget hidden or gone: no longer beside what it was
+/// opened from, it would stay on the screen over what is there.
+fn card_gone_with(hwnd: HWND) {
+    if crate::ui::calendar::edit::up_for(hwnd) {
+        crate::ui::calendar::edit::close(false);
+    }
+}
+
 /// One of Glance's own windows (the panel) came or went at `rect`: the
 /// system does not say so (see `WindowWatch`), and a widget that took the
 /// desktop with it there shows it still.
@@ -2159,6 +2167,7 @@ impl Widgets {
         match part {
             None => {
                 let mut widget = self.list.remove(index);
+                card_gone_with(widget.window.hwnd);
                 widget.gone();
                 widget.window.destroy();
             }
@@ -2504,7 +2513,8 @@ impl Widgets {
             // (What the card shows of, where the pointer passed over other days on its way to a day's.)
             (hit, Some(kept)) if kept.carded() && over.is_none() && widget.carding && cursor_position().is_some_and(crate::ui::hover_card::holds) => Some(crate::ui::hover_card::showing().unwrap_or(kept)),
             // (So on the way from an event's row to its card, looked at: that row still, its card up.)
-            (hit, Some(kept @ view::Hit::Calendar(view::calendar::CalendarHit::Event(_)))) if over.is_none() && cursor_position().is_some_and(|at| crate::ui::calendar::edit::keeps(widget.window.hwnd, at)) => Some(kept),
+            // (Over another event's row, only as it heads on over it to the card.)
+            (hit, Some(kept @ view::Hit::Calendar(view::calendar::CalendarHit::Event(_)))) if over.is_none() && cursor_position().is_some_and(|at| crate::ui::calendar::edit::keeps_over(widget.window.hwnd, at, matches!(hit, Some(view::Hit::Calendar(view::calendar::CalendarHit::Event(other))) if Some(other) != crate::ui::calendar::edit::shown_for(widget.window.hwnd)))) => Some(kept),
             // (On the way from the output's name to the sound's page beside it, or on the page: the name still.)
             (hit, Some(view::Hit::Outputs)) if hit != Some(view::Hit::Outputs) && !hit.is_some_and(|hit| hit.slider().is_some() || matches!(hit, view::Hit::Media(crate::playing::Key::Mute, _))) && crate::ui::beside::sound_up_for(widget.window.hwnd) && cursor_position().is_some_and(crate::ui::beside::sound_holds) => Some(view::Hit::Outputs),
             (hit, _) => hit,
@@ -3236,6 +3246,7 @@ impl Widgets {
             }
             if hidden {
                 widget.window.hide();
+                card_gone_with(widget.window.hwnd);
                 // (Nothing behind it looked at meanwhile: as it shows again, again.)
                 widget.hidden();
                 continue;
@@ -3367,6 +3378,7 @@ impl Widgets {
             if back {
                 let mut widget = self.list.remove(index);
                 note("widget: a note pulled off the panel gone back to it, not stuck");
+                card_gone_with(widget.window.hwnd);
                 widget.gone();
                 widget.window.destroy();
             } else {
@@ -3420,6 +3432,7 @@ impl Widgets {
         let (Some(guest), Some(_)) = (self.list.iter().position(|w| w.window.hwnd.0 as isize == drop.guest), self.list.iter().position(|w| w.window.hwnd.0 as isize == drop.target)) else { return };
         let mut guest = self.list.remove(guest);
         crate::ui::window::let_go_of_capture(guest.window.hwnd);
+        card_gone_with(guest.window.hwnd);
         guest.hide_hint();
         if guest.tip.take().is_some() | std::mem::take(&mut guest.saying) {
             crate::ui::tip::hide();
@@ -3484,6 +3497,7 @@ impl Widgets {
     /// under the pointer gone with it (the pointer, no longer over it, would never take it away).
     fn put_away_at(&mut self, index: usize) {
         let widget = self.list.remove(index);
+        card_gone_with(widget.window.hwnd);
         if widget.tip.is_some() || widget.saying {
             crate::ui::tip::hide();
         }
@@ -4640,10 +4654,11 @@ impl Widget {
         // comes; beside another window, none of this one's meanwhile.
         let held = match crate::ui::hover_card::held() {
             Some(owner) if owner != self.window.hwnd => return,
-            Some(_) if !crate::ui::hover_card::gliding() => return,
             Some(_) => crate::ui::hover_card::showing(),
             None => None,
         };
+        // (Come in and held: as what it tells changes, drawn so, while what it is of shows here. Else as it is.)
+        let settled = held.is_some() && !crate::ui::hover_card::gliding();
         if held.is_none() {
             // (Let go, it stays away while the pointer stays where it was: see `hover_card::kept_away`.)
             if crate::ui::hover_card::kept_away(self.window.hwnd, self.hit_hover) {
@@ -4676,6 +4691,9 @@ impl Widget {
         // (Every spot that has one: what is behind each one's card is taken with this one's, see `hover_card::show`.)
         let on_screen = self.hits_on_screen();
         let spots: Vec<_> = on_screen.iter().filter(|(_, hit)| hit.carded()).map(|&(rect, hit)| (hit, rect)).collect();
+        if settled && !spots.iter().any(|(spot, _)| Some(*spot) == held) {
+            return;
+        }
         let (by, screen) = (self.rect(), self.contact.monitor);
         let side = side_of(hit, by, screen);
         let look = self.menu_look();
