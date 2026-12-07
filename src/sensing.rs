@@ -109,7 +109,7 @@ pub fn run() {
     crate::presents::start();
     crate::openrgb::watch();
     std::thread::Builder::new().name("glance sensors: edges".into()).spawn(watch_edges).expect("a thread started");
-    let want = Arc::new(Mutex::new(Want { interval_ms: 1000, refresh_slow: true, wsl: false, docker: false }));
+    let want = Arc::new(Mutex::new(Want { interval_ms: 1000, refresh_slow: true, wsl: false, docker: false, limits: false }));
     let pipes = Arc::new(pipes);
     loop {
         // The rest, come (or back): waited for no longer than it may be gone.
@@ -236,7 +236,7 @@ pub fn run() {
                 break;
             }
             *READING_SINCE.lock().unwrap() = Some((awake(), STUCK_AFTER));
-            let sample = sampler.sample(refresh_slow, wanted.wsl, wanted.docker, interval);
+            let sample = sampler.sample(refresh_slow, wanted.wsl, wanted.docker, wanted.limits, interval);
             *READING_SINCE.lock().unwrap() = None;
             if let Some(sample) = sample {
                 if !tell(&Told::Sample(Box::new(sample))) || !tell(&Told::Presenting { games: crate::presents::presenting(), mode: crate::presents::game_mode().into() }) {

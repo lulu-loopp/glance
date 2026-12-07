@@ -550,7 +550,7 @@ impl Source {
                 }
                 std::thread::sleep(next.saturating_duration_since(now));
                 *tick += 1;
-                let sample = sampler.sample(want.refresh_slow || *tick % crate::HIDDEN_SLOW_TICKS == 0, want.wsl, want.docker, interval);
+                let sample = sampler.sample(want.refresh_slow || *tick % crate::HIDDEN_SLOW_TICKS == 0, want.wsl, want.docker, want.limits, interval);
                 // (What its GPUs' looking up came to, once it is known: see `Sampler::found_anew`.)
                 if let Some(found) = sampler.found_anew() {
                     *FOUND.lock().unwrap() = Some(found);

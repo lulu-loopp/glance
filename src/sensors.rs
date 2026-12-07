@@ -392,7 +392,9 @@ impl IntelCpu {
         Some(IntelCpu { module, thermal, thermal_status, power_status, current_cores, current_status, packages, graphics })
     }
 
-    pub fn read(&mut self) -> CpuSensors {
+    /// Its temperature and power read now, and what holds it back where `limits`: each core woken for its current
+    /// limit then (1.6 ms on a Core Ultra 7 270K Plus's 24), so only while History keeps it.
+    pub fn read(&mut self, limits: bool) -> CpuSensors {
         let mut sensors = CpuSensors::default();
         let mut held = Held::default();
         let mut told = false;
@@ -410,10 +412,12 @@ impl IntelCpu {
             let celsius = tj_max - ((status >> 16) & 0xFF) as f32;
             sensors.temp = Some(sensors.temp.map_or(celsius, |hottest: f32| hottest.max(celsius)));
         }
-        for status in on_each(&self.current_cores, || self.module.read("ioctl_read_msr", IA32_THERM_STATUS)).into_iter().flatten().flatten() {
-            held.current |= status & (1 << 12) != 0;
+        if limits {
+            for status in on_each(&self.current_cores, || self.module.read("ioctl_read_msr", IA32_THERM_STATUS)).into_iter().flatten().flatten() {
+                held.current |= status & (1 << 12) != 0;
+            }
+            sensors.limit = told.then(|| held.limit());
         }
-        sensors.limit = told.then(|| held.limit());
         if !self.packages.is_empty() {
             sensors.power = total_power(&self.module, &mut self.packages, MSR_PKG_ENERGY_STATUS);
         }
@@ -485,10 +489,11 @@ impl CpuReader {
         AmdCpu::open().map(CpuReader::Amd).or_else(|| IntelCpu::open().map(CpuReader::Intel))
     }
 
-    pub fn read(&mut self) -> CpuSensors {
+    /// Its sensors read now, what holds it back with them where `limits` (see `link::Want`).
+    pub fn read(&mut self, limits: bool) -> CpuSensors {
         match self {
             CpuReader::Amd(cpu) => cpu.read(),
-            CpuReader::Intel(cpu) => cpu.read(),
+            CpuReader::Intel(cpu) => cpu.read(limits),
         }
     }
 
@@ -538,14 +543,14 @@ mod tests {
         println!("first core status {:#x?}", cpu.current_cores.first().and_then(|core| on(core, || cpu.module.read("ioctl_read_msr", IA32_THERM_STATUS))));
         let read = |cpu: &mut IntelCpu, what: &str| {
             for _ in 0..20 {
-                let sensors = cpu.read();
+                let sensors = cpu.read(true);
                 println!("{what} {:?} °C {:?} W {:?}", sensors.temp, sensors.power, sensors.limit);
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         };
         let started = std::time::Instant::now();
         for _ in 0..100 {
-            cpu.read();
+            cpu.read(true);
         }
         println!("one read {:?}", started.elapsed() / 100);
         println!("cores' logs {:x?}", on_each(&cpu.current_cores, || cpu.module.read("ioctl_read_msr", IA32_THERM_STATUS)).into_iter().map(|status| status.and_then(Result::ok).map(|status| status & 0xFF00)).collect::<Vec<_>>());

@@ -832,6 +832,7 @@ pub fn run() {
                     refresh_slow: controller.is_shown() || controller.widget_processes() || ui::settings_window::is_seen() || pcs::watched(),
                     wsl: ui::prefs::module_on(&settings.view, "wsl") || alone(&settings, "wsl"),
                     docker: ui::prefs::module_on(&settings.view, "docker") || alone(&settings, "docker"),
+                    limits: settings.history,
                 }
             };
             if let Some(mut sample) = source.next(want, controller.edges()) {

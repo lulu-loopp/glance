@@ -121,13 +121,16 @@ pub enum Asked {
 }
 
 /// How often the sensors read (milliseconds), whether what changes slowly is read afresh each time (something
-/// shows it), and whether WSL's and Docker's are read.
+/// shows it), whether WSL's and Docker's are read, and what holds the CPU back (kept by History alone: each core is
+/// woken to be read for it, see `sensors::IntelCpu`).
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Want {
     pub interval_ms: u32,
     pub refresh_slow: bool,
     pub wsl: bool,
     pub docker: bool,
+    #[serde(default)]
+    pub limits: bool,
 }
 
 impl Want {
@@ -541,7 +544,7 @@ mod tests {
 
     #[test]
     fn a_want_is_kept_within_what_is_offered() {
-        let want = Want { interval_ms: 5, refresh_slow: true, wsl: false, docker: true }.checked();
+        let want = Want { interval_ms: 5, refresh_slow: true, wsl: false, docker: true, limits: false }.checked();
         assert_eq!(want.interval_ms, 250);
         assert_eq!(Want { interval_ms: 60_000, ..want }.checked().interval_ms, 10_000);
     }
@@ -552,7 +555,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("glance-link-{}", std::process::id()));
         {
             let mut out = File::create(&path).unwrap();
-            assert!(send(&mut out, &Asked::Want(Want { interval_ms: 1000, refresh_slow: false, wsl: true, docker: false })));
+            assert!(send(&mut out, &Asked::Want(Want { interval_ms: 1000, refresh_slow: false, wsl: true, docker: false, limits: true })));
             assert!(send(&mut out, &Asked::GameMode(GameModeSent::On)));
         }
         let mut back = File::open(&path).unwrap();
