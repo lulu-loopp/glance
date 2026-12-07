@@ -28,8 +28,13 @@ impl Effect {
     /// Every effect, in the order they are offered.
     pub const ALL: [Effect; 4] = [Effect::Steady, Effect::Breathing, Effect::Rainbow, Effect::Heat];
 
+    /// The effect the helper calls `word`.
+    pub fn named(word: &str) -> Option<Effect> {
+        Effect::ALL.into_iter().find(|effect| effect.word() == word)
+    }
+
     /// Its name, as the helper takes it.
-    fn word(self) -> &'static str {
+    pub fn word(self) -> &'static str {
         match self {
             Effect::Steady => "steady",
             Effect::Breathing => "breathing",

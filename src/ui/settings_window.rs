@@ -2408,6 +2408,11 @@ struct PhonePage {
     /// whether they are being.
     held_since: Instant,
     removing: bool,
+    /// The PC paired the page shows, by its fingerprint (none: this PC).
+    pc: Option<String>,
+    /// How far the row of PCs atop is moved along, and how far it can be at most (see `phone_art::Row`).
+    row_shift: f32,
+    row_most: f32,
     link: Option<(std::sync::mpsc::Sender<(String, String, String)>, std::sync::mpsc::Receiver<Option<serde_json::Value>>)>,
     /// When the remote was last asked how the PC is, and how many askings are unanswered.
     asked: Instant,
@@ -2416,6 +2421,39 @@ struct PhonePage {
 
 /// How often the remote is asked how the PC is, while its page shows.
 const PHONE_ASKED_EVERY: Duration = Duration::from_millis(1500);
+
+/// The phone's page for the PC paired `pc`, as this PC has it from viewing it: what a phone would be told of it (see
+/// `remote::figures`), and how it is as its remote would answer a phone, of what a PC paired may do of it, its lights
+/// and its sound, with whether it lets this PC control them (none, while its readings are not current: not what was
+/// last heard of it).
+fn viewed_phone(pc: &str) -> (serde_json::Value, Option<serde_json::Value>) {
+    use serde_json::json;
+    let known = crate::pcs::machine(pc, |machine| (machine.history.latest().zip(machine.info.clone()), machine.current(), machine.lights.shown(), machine.playback.shown()));
+    let Some((latest, current, lights, played)) = known else { return (serde_json::Value::Null, None) };
+    let reads = latest.map_or(serde_json::Value::Null, |(sample, info)| crate::remote::figures(&sample, &info));
+    if !current {
+        return (reads, None);
+    }
+    let mut state = json!({ "lights_there": lights.is_some() });
+    if let Some(lights) = &lights {
+        state["lights"] = json!(lights.on);
+        state["colours_there"] = json!(lights.coloured);
+        state["light"] = json!({ "color": lights.color, "effect": lights.effect.word() });
+        state["colours"] = json!(lights.colours);
+        state["heat"] = json!(lights.heat);
+    }
+    if let Some(played) = &played {
+        if let Some(volume) = played.volume {
+            state["volume"] = json!(volume);
+            state["muted"] = json!(played.muted);
+        }
+        if !played.title.is_empty() || !played.app.is_empty() {
+            state["media"] = json!({ "title": played.title, "artist": played.artist, "app": played.app, "playing": played.playing });
+        }
+    }
+    state["control"] = json!(lights.as_ref().is_some_and(|lights| lights.control) || played.as_ref().is_some_and(|played| played.control));
+    (reads, Some(state))
+}
 
 struct Ui {
     hwnd: HWND,
@@ -2915,7 +2953,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             added: None,
             thread: None,
             phone_from: Instant::now(),
-            phone: PhonePage { state: None, parts: Vec::new(), at: None, scroll: 0.0, most: 0.0, slid: None, pressed: None, making: None, held_since: Instant::now(), removing: false, link: None, asked: Instant::now(), waiting: 0 },
+            phone: PhonePage { state: None, parts: Vec::new(), at: None, scroll: 0.0, most: 0.0, slid: None, pressed: None, making: None, held_since: Instant::now(), removing: false, pc: None, row_shift: 0.0, row_most: 0.0, link: None, asked: Instant::now(), waiting: 0 },
             uninstaller: std::env::current_exe().ok().and_then(|exe| elevation::trusted(&exe.with_file_name("uninstall.exe"))),
             scroll: 0.0,
             scroll_target: 0.0,
@@ -3442,6 +3480,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             with_ui(|ui| {
                 if let Some(menu) = ui.menu.take() {
                     menu.close();
+                }
+                if ui.phone.pc.take().is_some() {
+                    crate::pcs::show(ui.hwnd.0 as usize, None);
                 }
                 ui.let_go();
                 ui.withdraw_offer();
@@ -4373,6 +4414,10 @@ impl Ui {
         if page != self.page {
             self.put_words_by();
             self.close_adder();
+            // (Another PC the phone's page showed is viewed no longer: shown again, the page starts at this PC.)
+            if self.page == Page::Phone && self.phone.pc.take().is_some() {
+                crate::pcs::show(self.hwnd.0 as usize, None);
+            }
             // (Comes in as Windows' Settings bring a page, unless Windows is told to show no animations.)
             self.turned = Turn::to(page, self.page);
             let mut turn = Transition::settled(0.0);
@@ -7997,8 +8042,13 @@ impl Ui {
             return;
         }
         // Over the phone's screen, its page is what moves.
-        if let Some((_, k)) = self.phone.at.filter(|(at, _)| self.page == Page::Phone && x >= at.x && x < at.x + at.w && y >= at.y && y < at.y + at.h) {
-            self.phone.scroll = (self.phone.scroll - delta as f32 / 120.0 * WHEEL / k).clamp(0.0, self.phone.most);
+        // (Over the row of PCs atop it, that row, along: as the app's is swiped.)
+        if let Some((at, k)) = self.phone.at.filter(|(at, _)| self.page == Page::Phone && x >= at.x && x < at.x + at.w && y >= at.y && y < at.y + at.h) {
+            if y < at.y + super::phone_art::PCS_ROW * k {
+                self.phone.row_shift = (self.phone.row_shift - delta as f32 / 120.0 * WHEEL / k).clamp(0.0, self.phone.row_most);
+            } else {
+                self.phone.scroll = (self.phone.scroll - delta as f32 / 120.0 * WHEEL / k).clamp(0.0, self.phone.most);
+            }
             self.next_frame = Instant::now();
             return;
         }
@@ -9770,8 +9820,17 @@ impl Ui {
     /// middle of `area`: as tall as the room, in a phone's dark outline.
     /// Whether anything in it moves.
     fn paint_phone(&mut self, frame: &Frame, area: Rect) -> bool {
+        // The PC shown: one paired with no longer, this PC again. It is viewed while it is shown (see `pcs::show`).
+        if self.phone.pc.as_ref().is_some_and(|pc| self.paired_pc(pc).is_none()) {
+            self.phone.pc = None;
+        }
+        crate::pcs::show(self.hwnd.0 as usize, self.phone.pc.as_deref());
+        let viewed = self.phone.pc.as_deref().map(|pc| (pc.to_string(), viewed_phone(pc)));
         let app = crate::app();
-        let reads = app.controller.history.latest().map_or(serde_json::Value::Null, |sample| crate::remote::figures(&sample, &app.info()));
+        let reads = match &viewed {
+            Some((_, (reads, _))) => reads.clone(),
+            None => app.controller.history.latest().map_or(serde_json::Value::Null, |sample| crate::remote::figures(&sample, &app.info())),
+        };
         // The outline round it; the whole no taller or wider than the room, nor larger than a phone is.
         let (bezel, margin) = (10.0, 24.0);
         let (wide, tall) = super::phone_art::SCREEN;
@@ -9782,26 +9841,35 @@ impl Ui {
         let (w, h) = (wide * k, tall * k);
         let (x, y) = (area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0);
         fill(frame, Color::hex(0x15181D, 1.0), x - bezel, y - bezel, w + 2.0 * bezel, h + 2.0 * bezel, 26.0 * k + bezel);
-        let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+        let own = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
         self.hear_phone();
         let held = self.phone.slid.as_ref().map(|(part, _, at)| (part, *at));
-        let state = self.phone.state.as_ref().filter(|_| self.remote);
+        let state = match &viewed {
+            Some((_, (_, state))) => state.as_ref(),
+            None => self.phone.state.as_ref().filter(|_| self.remote),
+        };
         // (The ring is shut with the lights' card: where they are off, or the remote does not answer.)
         if !state.is_some_and(|state| state["lights"].as_bool() == Some(true) && state["night"].as_bool() != Some(true)) {
             self.phone.making = None;
             self.phone.removing = false;
         }
         // A colour held a while: the colours kept can be taken away (and it is not chosen as it is let go).
-        if matches!(self.phone.pressed, Some(super::phone_art::Part::Colour(_))) && self.phone.held_since.elapsed() >= super::buttons::LINGER {
+        // (Not another PC's: those it keeps are only chosen from here.)
+        if viewed.is_none() && matches!(self.phone.pressed, Some(super::phone_art::Part::Colour(_))) && self.phone.held_since.elapsed() >= super::buttons::LINGER {
             self.phone.pressed = None;
             self.phone.making = None;
             self.phone.removing = true;
         }
         let others: Vec<String> = self.paired_pcs().iter().map(|pc| if pc.alias.is_empty() { pick(self.lang, "未命名的电脑", "Unnamed PC").to_string() } else { pc.alias.clone() }).collect();
-        let painted = super::phone_art::paint(frame, Rect { x, y, w, h }, self.lang, &name, Some(&others), &reads, state, !self.remote, self.phone_from.elapsed().as_secs_f32(), self.phone.scroll, held, self.phone.making.as_ref(), self.phone.removing);
+        let chosen = viewed.as_ref().and_then(|(pc, _)| self.paired_pcs().iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(pc))).map_or(0, |at| at + 1);
+        let name = if chosen > 0 { others[chosen - 1].clone() } else { own.clone() };
+        let row = super::phone_art::Row { own: &own, others: &others, chosen, shift: self.phone.row_shift };
+        let painted = super::phone_art::paint(frame, Rect { x, y, w, h }, self.lang, &name, Some(&row), &reads, state, viewed.is_none() && !self.remote, self.phone_from.elapsed().as_secs_f32(), self.phone.scroll, held, self.phone.making.as_ref(), self.phone.removing);
         self.phone.at = Some((Rect { x, y, w, h }, k));
         self.phone.most = (painted.tall - tall).max(0.0);
         self.phone.scroll = self.phone.scroll.min(self.phone.most);
+        self.phone.row_most = painted.row_most;
+        self.phone.row_shift = self.phone.row_shift.min(painted.row_most);
         self.phone.parts = painted.parts;
         // (Drawn again soon whether or not its fans turn: how the PC is, is asked meanwhile.)
         true
@@ -9871,6 +9939,9 @@ impl Ui {
     fn release_phone(&mut self, x: f32, y: f32) -> bool {
         use super::phone_art::Part;
         use serde_json::json;
+        if let Some(pc) = self.phone.pc.clone() {
+            return self.release_viewed(&pc, x, y);
+        }
         let state = self.phone.state.clone().unwrap_or(serde_json::Value::Null);
         let flag = |name: &str| state.get(name).and_then(serde_json::Value::as_bool);
         if let Some((part, _, at)) = self.phone.slid.take() {
@@ -9914,6 +9985,10 @@ impl Ui {
             // (The phone's PCs are this PC's devices: a PC added, or its settings, there.)
             Part::Add | Part::Settings => {
                 self.turn_to(Page::Devices);
+                return true;
+            }
+            Part::Pc(place) => {
+                self.show_phone_pc(*place);
                 return true;
             }
             Part::Night => ("/v1/night", json!({ "on": flag("night") != Some(true) })),
@@ -10015,6 +10090,67 @@ impl Ui {
             }
         }
         self.ask_phone("POST", path, body.to_string());
+        self.next_frame = Instant::now();
+        true
+    }
+
+    /// The PC at `place` in the phone's row of PCs shown on its page (0: this PC; else the one paired at `place` - 1):
+    /// viewed from now, the page atop, nothing in hand.
+    fn show_phone_pc(&mut self, place: usize) {
+        self.phone.pc = place.checked_sub(1).and_then(|at| self.paired_pcs().get(at)).map(|pc| pc.fingerprint.clone());
+        crate::pcs::show(self.hwnd.0 as usize, self.phone.pc.as_deref());
+        self.phone.making = None;
+        self.phone.removing = false;
+        self.phone.scroll = 0.0;
+        self.next_frame = Instant::now();
+    }
+
+    /// The phone's page let go of at a point while it shows the PC paired `pc`: what a PC paired may do of it, its
+    /// lights and its sound, asked of it as this PC's panel asks (see `pcs::lights::set`, `pcs::playback::act`), shown
+    /// at once as it will be.
+    fn release_viewed(&mut self, pc: &str, x: f32, y: f32) -> bool {
+        use super::phone_art::Part;
+        use crate::pcs::lights::{Effect, Set};
+        use crate::playing::{Act, Key};
+        if let Some((part, _, at)) = self.phone.slid.take() {
+            super::window::let_go_of_capture(self.hwnd);
+            if part == Part::Volume {
+                crate::pcs::playback::act(pc, Act::Volume((at * 100.0).round() as u8));
+            }
+            self.next_frame = Instant::now();
+            return true;
+        }
+        let Some(part) = self.phone.pressed.take() else { return false };
+        if self.phone_part(x, y).map(|(_, part)| part) != Some(part.clone()) {
+            return true;
+        }
+        let lights = || crate::pcs::machine(pc, |machine| machine.lights.shown()).flatten();
+        match part {
+            Part::Add | Part::Settings => self.turn_to(Page::Devices),
+            Part::Pc(place) => self.show_phone_pc(place),
+            Part::Lights => {
+                if let Some(lights) = lights() {
+                    crate::pcs::lights::set(pc, Set::On(lights.on == Some(false)));
+                }
+            }
+            Part::Colour(colour) => crate::pcs::lights::set(pc, Set::Color(colour)),
+            Part::Effect(word) => {
+                if let Some(effect) = Effect::named(word) {
+                    crate::pcs::lights::set(pc, Set::Effect(effect));
+                }
+            }
+            Part::Mute => crate::pcs::playback::act(pc, Act::Key(Key::Mute)),
+            Part::Media(what) => {
+                let key = match what {
+                    "previous" => Key::Previous,
+                    "next" => Key::Next,
+                    _ => Key::Toggle,
+                };
+                crate::pcs::playback::act(pc, Act::Key(key));
+            }
+            // (Nothing else of another PC is drawn to be pressed.)
+            _ => {}
+        }
         self.next_frame = Instant::now();
         true
     }

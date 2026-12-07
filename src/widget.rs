@@ -5100,11 +5100,6 @@ impl Widget {
                                     Some(there) => crate::pcs::playback::act(&there.pc, crate::playing::Act::Key(key)),
                                     None => crate::playing::act_on(follow, crate::playing::Act::Key(key)),
                                 },
-                                Some(view::Hit::Lights(hit)) => {
-                                    if let Some(there) = &self.there {
-                                        crate::panel::press_lights(&there.pc, hit);
-                                    }
-                                }
                                 // Another PC's page: reached again, or this PC shown.
                                 Some(view::Hit::PcRetry) => self.retry_pc(),
                                 Some(view::Hit::PcHome) => self.show_pc(None),
@@ -5594,7 +5589,6 @@ impl Widget {
             lit: 1.0,
             playing: None,
             folders: Default::default(),
-            lights: None,
         });
         let pcs = there.as_ref().map(|there| &there.pcs).or(here.as_ref());
         let (info, history, seen, prefs, interval) = match there.as_ref().and_then(|there| there.readings.as_ref()) {
@@ -6667,16 +6661,15 @@ impl Widget {
         use view::PcStatus;
         let there = self.there.as_mut()?;
         let since = there.since;
-        let known = crate::pcs::machine(&there.pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown(), machine.folders.clone(), machine.lights.shown()));
+        let known = crate::pcs::machine(&there.pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown(), machine.folders.clone()));
         let status = known.as_ref().map_or_else(|| crate::pcs::status(None, since, now), |known| known.0);
         let folders = known.as_ref().map(|known| known.6.clone()).unwrap_or_default();
-        let lights = known.as_ref().and_then(|known| known.7.clone());
         // (Its controls act on it only while its readings are current: not on what was last heard of it.)
         let playing = known.as_ref().and_then(|known| known.5.as_ref()).map(|played| crate::pcs::playback::there(played, crate::pcs::playback::now_ms(), status == PcStatus::Current));
         // (Its readings there to show only where it shows some of what they are: its time only once what plays there is
         // known, its GPUs' only where it has some.)
         let alone = self.content.only().is_some();
-        let readings = known.and_then(|(_, info, samples, seen, interval_ms, _, _, _)| {
+        let readings = known.and_then(|(_, info, samples, seen, interval_ms, _, _)| {
             let info = info?;
             let prefs = crate::panel::remote_prefs(prefs, &info, alone);
             let shows = !samples.is_empty() && !view::remote_ids(&prefs, playing.is_some()).is_empty();
@@ -6692,7 +6685,7 @@ impl Widget {
         let told_otherwise = (there.name.as_str(), there.status, there.shown) != (name.as_str(), status, shown);
         (there.name, there.status, there.shown) = (name.clone(), status, shown);
         there.players = playing.as_ref().map(|there| there.now.players);
-        there.controls = playing.as_ref().is_some_and(|there| there.control) || lights.as_ref().is_some_and(|lights| lights.control);
+        there.controls = playing.as_ref().is_some_and(|there| there.control);
         // (Every PC it may show, as its pill has them and the panel's bar: its bar names them so. One no longer paired,
         // after them.)
         let mut dots = crate::panel::pc_dots(&paired);
@@ -6704,7 +6697,7 @@ impl Widget {
             }
         };
         self.hits_moved |= told_otherwise;
-        let pcs = view::Pcs { dots, shown: at, status: shown, tall: self.pc_room.0, wide: self.pc_room.1, lit, playing, folders, lights };
+        let pcs = view::Pcs { dots, shown: at, status: shown, tall: self.pc_room.0, wide: self.pc_room.1, lit, playing, folders };
         Some(ThereNow { readings, pcs, fading: lit != lit_to })
     }
 

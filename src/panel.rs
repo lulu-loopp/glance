@@ -5463,7 +5463,7 @@ impl<'a> Panel<'a> {
             // Another PC shown: nothing in it acts on either PC, nor is lit as though it would (see `remote_takes`), but
             // what plays there where it lets this PC control it.
             if remote {
-                let controls = self.pcs_shown.as_ref().is_some_and(view::Pcs::controlled);
+                let controls = self.pcs_shown.as_ref().and_then(|pcs| pcs.playing.as_ref()).is_some_and(|there| there.control);
                 self.hits.retain(|hit| remote_takes(hit.4, controls));
             }
             self.faces = faces;
@@ -6111,11 +6111,6 @@ impl<'a> Panel<'a> {
                 Some(pc) => crate::pcs::playback::act(pc, crate::playing::Act::Key(key)),
                 None => crate::playing::act_on(follow, crate::playing::Act::Key(key)),
             },
-            Some(Hit::Lights(hit)) => {
-                if let Some(pc) = &self.pc {
-                    press_lights(pc, hit);
-                }
-            }
             Some(Hit::Line(index)) => {
                 crate::ui::music::play_line(index);
                 self.music.back_to_now();
@@ -6321,18 +6316,17 @@ impl<'a> Panel<'a> {
         }
         let dots = pc_dots(&paired);
         let shown = self.pc.as_ref().and_then(|pc| paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
-        let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default(), lights: None })) };
+        let (Some(pc), Some(at)) = (&self.pc, shown) else { return own(Some(view::Pcs { dots, shown: 0, status: view::PcStatus::Here, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default() })) };
         let since = self.pc_since;
-        let known = crate::pcs::machine(pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown(), machine.folders.clone(), machine.lights.shown()));
+        let known = crate::pcs::machine(pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown(), machine.folders.clone()));
         let status = known.as_ref().map_or_else(|| crate::pcs::status(None, since, now), |known| known.0);
         let lit = self.pc_lit.as_ref().map_or(if status.dim() { render::DIMMED } else { 1.0 }, |fade| fade.at(now));
         // (Its controls act on it only while its readings are current: not on what was last heard of it.)
         let playing = known.as_ref().and_then(|known| known.5.as_ref()).map(|played| crate::pcs::playback::there(played, crate::pcs::playback::now_ms(), status == view::PcStatus::Current));
         let folders = known.as_ref().map(|known| known.6.clone()).unwrap_or_default();
-        let lights = known.as_ref().and_then(|known| known.7.clone());
-        let pcs = view::Pcs { dots, shown: at + 1, status, tall: self.pc_tall, wide: self.pc_wide, lit, playing, folders, lights };
+        let pcs = view::Pcs { dots, shown: at + 1, status, tall: self.pc_tall, wide: self.pc_wide, lit, playing, folders };
         match known {
-            Some((status, Some(info), samples, seen, interval_ms, _, _, _)) if !status.page() && !samples.is_empty() => {
+            Some((status, Some(info), samples, seen, interval_ms, _, _)) if !status.page() && !samples.is_empty() => {
                 // (At the edge it is laid out for now, as `arrange_lanes` has this PC's.)
                 let mut prefs = remote_prefs(&self.drawn, &info, false);
                 prefs.across = self.lays_across();
@@ -6666,9 +6660,8 @@ fn wheel_turned(message: u32, wparam: usize) -> (i16, bool) {
 /// cards tell what they hold. (All else acts on this PC, or on the other: nothing does.)
 pub(crate) fn remote_takes(hit: Hit, controls: bool) -> bool {
     matches!(hit, Hit::Pin | Hit::Settings | Hit::Pc(_) | Hit::PcName | Hit::PcNamed | Hit::PcRetry | Hit::PcHome | Hit::List(..) | Hit::Bar(..) | Hit::Pages(..) | Hit::NextPage(..) | Hit::Thread(_) | Hit::Shortened | Hit::Sort(_) | Hit::Outputs)
-        // (What plays there and how loud, and its lights, where it lets this PC control them: its outputs are its own to
-        // choose.)
-        || (controls && matches!(hit, Hit::Media(..) | Hit::Volume | Hit::VolumeUp | Hit::Seek(_) | Hit::Lights(_)))
+        // (What plays there and how loud, where it lets this PC control them: its outputs are its own to choose.)
+        || (controls && matches!(hit, Hit::Media(..) | Hit::Volume | Hit::VolumeUp | Hit::Seek(_)))
         // (A folder's card tells what it holds there: it is not opened here.)
         || matches!(hit, Hit::Folder(_))
 }
@@ -7044,14 +7037,6 @@ pub(crate) fn copy_address(address: crate::ui::view::Address, owner: HWND) {
 }
 
 /// The folder told of that `number` stands for opened in Explorer (see `folders`).
-/// `hit` of the lights of the PC `pc` shown pressed: what it asks of them, as they are shown, asked (see
-/// `pcs::lights::set`).
-pub(crate) fn press_lights(pc: &str, hit: view::LightsHit) {
-    if let Some(set) = crate::pcs::machine(pc, |machine| machine.lights.shown()).flatten().and_then(|lights| hit.set(&lights)) {
-        crate::pcs::lights::set(pc, set);
-    }
-}
-
 pub(crate) fn open_folder(number: u64) {
     if let Some(folder) = crate::folders::numbered(number) {
         crate::folders::open(folder.path);
@@ -7300,7 +7285,7 @@ mod tests {
                     let layout = Layout::with_columns(lanes.iter().map(|lane| lane.height(&theme)).collect(), 1, &theme);
                     (lanes, layout)
                 };
-                let here = Pcs { dots: dots.clone(), shown: 0, status: PcStatus::Here, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default(), lights: None };
+                let here = Pcs { dots: dots.clone(), shown: 0, status: PcStatus::Here, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default() };
                 let (here_lanes, here_layout) = laid(&scene_of!(&here, Lang::Zh));
                 let tall = (here_layout.lanes().iter().map(|lane| lane.y + lane.h).fold(0.0, f32::max) - here_layout.lanes()[0].y - theme.pad_top - theme.pad_bottom).round() as u32;
                 let wide = here_layout.lanes()[0].w.round() as u32;
@@ -7315,7 +7300,7 @@ mod tests {
                     ("not-running", Lang::Zh, 2, PcStatus::NotRunning, false),
                     ("sliding", Lang::Zh, 1, PcStatus::Current, true),
                 ] {
-                    let pcs = Pcs { dots: dots.clone(), shown, status, tall, wide, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None, folders: Default::default(), lights: None };
+                    let pcs = Pcs { dots: dots.clone(), shown, status, tall, wide, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None, folders: Default::default() };
                     let scene = scene_of!(&pcs, lang);
                     let (lanes, layout) = laid(&scene);
                     let (width, height) = (layout.width().max(here_layout.width()), layout.height().max(here_layout.height()));
@@ -7538,9 +7523,9 @@ END:VEVENT
         for hit in [Hit::Game, Hit::Overlay, Hit::Drive('C'), Hit::Volume, Hit::Search, Hit::NewNote, Hit::Full, Hit::AddApp] {
             assert!(!remote_takes(hit, false), "{hit:?}");
         }
-        // What plays there and how loud, and its lights, where it lets this PC control them. Its output's name opens
-        // its sound's page either way (set there only where it may be).
-        for hit in [Hit::Media(crate::playing::Key::Toggle, crate::playing::Follow::Any), Hit::Volume, Hit::VolumeUp, Hit::Seek(crate::playing::Follow::Any), Hit::Lights(view::LightsHit::Power), Hit::Lights(view::LightsHit::Colour(0))] {
+        // What plays there and how loud, where it lets this PC control them. Its output's name opens its sound's page
+        // either way (set there only where it may be).
+        for hit in [Hit::Media(crate::playing::Key::Toggle, crate::playing::Follow::Any), Hit::Volume, Hit::VolumeUp, Hit::Seek(crate::playing::Follow::Any)] {
             assert!(remote_takes(hit, true) && !remote_takes(hit, false), "{hit:?}");
         }
         assert!(remote_takes(Hit::Outputs, true) && remote_takes(Hit::Outputs, false));
