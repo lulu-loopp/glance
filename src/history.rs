@@ -8,7 +8,7 @@
 //! fails its check and is passed over. Readings are written as they come and the file flushed to the disk every few
 //! seconds: what was read in the last of them may be lost with the power, not more.
 
-use crate::reading::{GpuLimit, Sample, StaticInfo};
+use crate::reading::{CpuSensors, GpuLimit, GpuSample, MemorySample, Sample, StaticInfo, SystemSample};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -24,7 +24,7 @@ const HEAD: u64 = 32;
 /// A slot for each second of a day.
 pub const SECONDS: u32 = 86_400;
 /// How many readings each slot holds (see `Field`).
-pub const FIELDS: usize = 15;
+pub const FIELDS: usize = 19;
 /// A slot's bytes: its second, its interval, two limits, the readings, a check.
 const SLOT: usize = 4 + 2 + 1 + 1 + FIELDS * 4 + 4;
 /// How long a reading written may wait for the disk.
@@ -48,6 +48,12 @@ pub enum Field {
     MemoryLoad,
     BoardTemp,
     DriveTemp,
+    /// Bytes a second, received and sent (the panel's network chart goes on from them).
+    NetDown,
+    NetUp,
+    /// Bytes a second, read and written (its disk chart's).
+    DiskRead,
+    DiskWrite,
 }
 
 /// What held a processor back in a second, as far as it was read.
@@ -138,6 +144,10 @@ impl Second {
         put(Field::MemoryLoad, (info.mem_total > 0).then(|| sample.memory.used as f32 / info.mem_total as f32 * 100.0));
         put(Field::BoardTemp, board.and_then(|board| warmest(&mut board.temps.iter().map(|(_, t)| *t))));
         put(Field::DriveTemp, warmest(&mut sample.drive_temps.iter().map(|drive| drive.celsius)));
+        put(Field::NetDown, sample.net_down.map(|rate| rate as f32));
+        put(Field::NetUp, sample.net_up.map(|rate| rate as f32));
+        put(Field::DiskRead, sample.disk_read.map(|rate| rate as f32));
+        put(Field::DiskWrite, sample.disk_write.map(|rate| rate as f32));
         Second {
             at: (sample.t / 1000) as u32,
             interval_ms: interval.as_millis().min(u16::MAX as u128) as u16,
@@ -248,6 +258,100 @@ pub fn sampled(sample: &Sample, info: &StaticInfo, interval: Duration) {
     if let Some(kept) = KEPT.lock().unwrap().as_ref() {
         let _ = kept.send(Second::of(sample, info, interval));
     }
+}
+
+/// A sample of what `second` kept, of the PC `info` tells of, for the panel's charts to go on from as Glance starts:
+/// none (`second` none) a sample of nothing read at `at_ms`, where the charts' lines break (between what was kept before
+/// Glance last stopped and what it reads now).
+pub fn sample_of(second: Option<&Second>, at_ms: u64, info: &StaticInfo) -> Sample {
+    let get = |field: Field| second.and_then(|second| second.get(field));
+    let card = info.gpus.iter().position(|gpu| !gpu.integrated).unwrap_or(0);
+    let gpus = (0..info.gpus.len())
+        .map(|at| match at == card {
+            true => GpuSample {
+                usage: get(Field::GpuLoad),
+                temp: get(Field::GpuTemp),
+                hot_spot: get(Field::GpuHotSpot),
+                memory_temp: get(Field::GpuMemoryTemp),
+                clock_mhz: get(Field::GpuMhz),
+                fan_rpm: get(Field::GpuFan).map(|rpm| rpm as u32),
+                power: get(Field::GpuPower),
+                limit: None,
+                ..GpuSample::default()
+            },
+            false => GpuSample::default(),
+        })
+        .collect();
+    let rate = |field: Field| get(field).map(f64::from);
+    Sample {
+        t: second.map_or(at_ms, |second| second.at as u64 * 1000),
+        cpu: get(Field::CpuLoad),
+        cpu_utility: None,
+        threads: Vec::new(),
+        ghz: get(Field::CpuGhz),
+        kinds_ghz: Vec::new(),
+        threads_ghz: Vec::new(),
+        // (Nothing used: none read, as the memory's chart takes it.)
+        memory: MemorySample { used: get(Field::MemoryLoad).map_or(0, |load| (load as f64 / 100.0 * info.mem_total as f64) as u64), committed: 0, commit_limit: 0, cached: 0 },
+        gpus,
+        net_down: rate(Field::NetDown),
+        net_up: rate(Field::NetUp),
+        net_total_down: 0,
+        net_total_up: 0,
+        network: None,
+        ping_ms: None,
+        ping_loss: None,
+        disk_read: rate(Field::DiskRead),
+        disk_write: rate(Field::DiskWrite),
+        drive_rates: Vec::new(),
+        disk_active: None,
+        volumes: Vec::new(),
+        processes: Vec::new(),
+        system: SystemSample { uptime_s: 0, processes: 0, threads: 0, handles: 0 },
+        battery: None,
+        cpu_sensors: second.map(|_| CpuSensors { temp: get(Field::CpuTemp), power: get(Field::CpuPower), ..CpuSensors::default() }),
+        board: None,
+        drive_temps: Vec::new(),
+        dimm_temps: Vec::new(),
+        mic_muted: None,
+        game: None,
+        wsl: None,
+        docker: None,
+        devices: Vec::new(),
+    }
+}
+
+/// The samples the panel's charts go on from as Glance starts, `now_ms` it being now: what was kept in the `span`
+/// before, then a sample of nothing (the line breaks there); none, where nothing was kept that recently.
+pub fn restored(info: &StaticInfo, span: Duration, now_ms: u64) -> Vec<Sample> {
+    let now = (now_ms / 1000) as u32;
+    let seconds = read(now.saturating_sub(span.as_secs() as u32), now + 1);
+    let Some(last) = seconds.last() else { return Vec::new() };
+    let broken = last.at as u64 * 1000 + last.interval_ms.max(1000) as u64;
+    seconds.iter().map(|second| sample_of(Some(second), 0, info)).chain(std::iter::once(sample_of(None, broken.min(now_ms), info))).collect()
+}
+
+/// When the PC stopped without shutting down before this start (milliseconds since the Unix epoch, the second after
+/// the last kept before it), as Windows logged it (see `look_for_a_stop`): the panel's charts mark it.
+static STOPPED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+pub fn stopped() -> Option<u64> {
+    *STOPPED.lock().unwrap()
+}
+
+/// Whether Windows logged a stop without shutting down after the second `last` (seconds since the Unix epoch, the last
+/// kept before this start): if so, when it is kept (see `stopped`). Asked on a thread of its own as Glance starts.
+pub fn look_for_a_stop(last: u32) {
+    std::thread::Builder::new()
+        .name("glance: a stop looked for".into())
+        .spawn(move || {
+            let (restarts, _) = told_by_windows(Duration::from_secs(3600));
+            if restarts.iter().any(|restart| restart.logged / 1000 > last as u64) {
+                // (Drawn with the next sample, a second away.)
+                *STOPPED.lock().unwrap() = Some((last as u64 + 1) * 1000);
+            }
+        })
+        .expect("a thread started");
 }
 
 /// The seconds kept from `from` till before `to` (seconds since the Unix epoch), in order: none of more than a day ago.
@@ -426,6 +530,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A second kept is a sample of what it kept, its card the PC's first not built into the CPU, and the sample after
+    /// the last breaks every chart's line.
+    #[test]
+    fn a_second_kept_is_a_sample_for_the_charts_and_the_last_is_followed_by_a_break() {
+        let mut info = crate::ui::view::tests::info();
+        info.mem_total = 32 << 30;
+        let card = info.gpus.iter().position(|gpu| !gpu.integrated).unwrap_or(0);
+        let mut kept = second(1_765_000_000, 71.0);
+        kept.values[Field::MemoryLoad as usize] = Some(50.0);
+        kept.values[Field::NetDown as usize] = Some(2.0e6);
+        let sample = sample_of(Some(&kept), 0, &info);
+        assert_eq!(sample.t, 1_765_000_000_000);
+        assert_eq!(sample.cpu_sensors.as_ref().and_then(|cpu| cpu.temp), Some(71.0));
+        assert_eq!(sample.gpus.len(), info.gpus.len());
+        assert_eq!(sample.gpus[card].power, Some(312.5));
+        assert_eq!(sample.memory.used, 16 << 30);
+        assert_eq!(sample.net_down, Some(2.0e6));
+        let gap = sample_of(None, 5, &info);
+        assert_eq!((gap.t, gap.cpu, gap.memory.used, gap.net_down, gap.cpu_sensors.is_none()), (5, None, 0, None, true));
+        assert!(gap.gpus.iter().all(|gpu| gpu.power.is_none() && gpu.usage.is_none()));
     }
 
     #[test]

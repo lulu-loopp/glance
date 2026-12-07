@@ -8,6 +8,7 @@
 
 mod input;
 mod paint;
+pub(crate) use paint::{button, fill};
 pub(crate) mod worker;
 
 use std::collections::HashMap;
@@ -277,47 +278,47 @@ pub fn take_asked() -> Option<Asked> {
 /// How the organizer draws: Windows 11's colours, as the settings window takes them (see `settings_window::Palette`),
 /// and the map's own (each kind's, after Explorer's icons and Fluent's).
 #[derive(Clone)]
-struct Palette {
-    dark: bool,
-    text: crate::ui::canvas::Color,
-    text2: crate::ui::canvas::Color,
-    text3: crate::ui::canvas::Color,
-    hover: crate::ui::canvas::Color,
-    control: crate::ui::canvas::Color,
+pub(crate) struct Palette {
+    pub(crate) dark: bool,
+    pub(crate) text: crate::ui::canvas::Color,
+    pub(crate) text2: crate::ui::canvas::Color,
+    pub(crate) text3: crate::ui::canvas::Color,
+    pub(crate) hover: crate::ui::canvas::Color,
+    pub(crate) control: crate::ui::canvas::Color,
     /// A hairline's (a share's track, the list's scroll thumb).
-    rule: crate::ui::canvas::Color,
-    card: crate::ui::canvas::Color,
-    card_stroke: crate::ui::canvas::Color,
+    pub(crate) rule: crate::ui::canvas::Color,
+    pub(crate) card: crate::ui::canvas::Color,
+    pub(crate) card_stroke: crate::ui::canvas::Color,
     /// A first-level folder's ground; a chosen row's; a meter's track.
-    ground: crate::ui::canvas::Color,
-    chosen: crate::ui::canvas::Color,
-    meter: crate::ui::canvas::Color,
+    pub(crate) ground: crate::ui::canvas::Color,
+    pub(crate) chosen: crate::ui::canvas::Color,
+    pub(crate) meter: crate::ui::canvas::Color,
     /// A flyout's fill and its hairline.
-    fly: crate::ui::canvas::Color,
-    fly_stroke: crate::ui::canvas::Color,
+    pub(crate) fly: crate::ui::canvas::Color,
+    pub(crate) fly_stroke: crate::ui::canvas::Color,
     /// Windows 11's standard button: its fill, the layer over it under the pointer, its hairline and its lower edge.
-    button: crate::ui::canvas::Color,
-    button_hover: crate::ui::canvas::Color,
-    button_stroke: crate::ui::canvas::Color,
-    button_edge: crate::ui::canvas::Color,
-    accent: crate::ui::canvas::Color,
-    on_accent: crate::ui::canvas::Color,
+    pub(crate) button: crate::ui::canvas::Color,
+    pub(crate) button_hover: crate::ui::canvas::Color,
+    pub(crate) button_stroke: crate::ui::canvas::Color,
+    pub(crate) button_edge: crate::ui::canvas::Color,
+    pub(crate) accent: crate::ui::canvas::Color,
+    pub(crate) on_accent: crate::ui::canvas::Color,
     /// What warns (a drive nearly full).
-    signal: crate::ui::canvas::Color,
+    pub(crate) signal: crate::ui::canvas::Color,
     /// A block's outline under the pointer; the ring inside a chosen block's (the card's colour).
-    edge: crate::ui::canvas::Color,
-    ring: crate::ui::canvas::Color,
+    pub(crate) edge: crate::ui::canvas::Color,
+    pub(crate) ring: crate::ui::canvas::Color,
     /// The stripes over what is gathered to go.
-    stripe: crate::ui::canvas::Color,
+    pub(crate) stripe: crate::ui::canvas::Color,
     /// Each kind's colour, as its icons are drawn, and as a block of it is filled (mixed into the card's), and filled
     /// under the pointer.
-    hue: [crate::ui::canvas::Color; 9],
-    fill: [crate::ui::canvas::Color; 9],
-    fill_hot: [crate::ui::canvas::Color; 9],
+    pub(crate) hue: [crate::ui::canvas::Color; 9],
+    pub(crate) fill: [crate::ui::canvas::Color; 9],
+    pub(crate) fill_hot: [crate::ui::canvas::Color; 9],
 }
 
 impl Palette {
-    fn new(dark: bool) -> Palette {
+    pub(crate) fn new(dark: bool) -> Palette {
         use crate::ui::canvas::Color;
         let white = |a| Color::hex(0xFFFFFF, a);
         let black = |a| Color::hex(0x000000, a);

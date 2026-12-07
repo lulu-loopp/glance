@@ -924,6 +924,10 @@ fn tick(now: Instant) -> Option<Duration> {
                 ui.next_frame = ui.next_frame.min(disk.next_frame());
             }
         }
+        // (And the history's.)
+        if let Some(history) = ui.history.as_ref().filter(|_| ui.page == Page::History) {
+            ui.next_frame = ui.next_frame.min(history.next_frame());
+        }
         let held = ui.guide_holds_window();
         if now >= ui.next_frame && !held {
             ui.draw(now);
@@ -1242,6 +1246,8 @@ enum Page {
     Nearby,
     /// The disk organizer (see `ui::disk`): what a drive holds, as a map, and what is to go from it.
     Disk,
+    /// The readings kept of the last day, and the stops Windows logged (see `ui::history`).
+    History,
     General,
     /// The reports this PC sent, as threads: a page of General's, opened from it (see `Row::MyReports`).
     Reports,
@@ -1279,7 +1285,7 @@ enum NavItem {
     Rule,
 }
 
-const NAV_ITEMS: [NavItem; 13] = [
+const NAV_ITEMS: [NavItem; 14] = [
     NavItem::Page(Page::Layout),
     NavItem::Page(Page::Look),
     NavItem::Components,
@@ -1289,6 +1295,7 @@ const NAV_ITEMS: [NavItem; 13] = [
     NavItem::Page(Page::Ai),
     NavItem::Rule,
     NavItem::Page(Page::Disk),
+    NavItem::Page(Page::History),
     NavItem::Page(Page::Devices),
     NavItem::Page(Page::Phone),
     NavItem::Page(Page::Nearby),
@@ -1310,6 +1317,7 @@ impl NavItem {
             NavItem::Page(Page::Phone) => pick(lang, "手机遥控", "Phone remote"),
             NavItem::Page(Page::Nearby) => pick(lang, "附近传输", "Nearby sharing"),
             NavItem::Page(Page::Disk) => pick(lang, "磁盘整理", "Disk Organizer"),
+            NavItem::Page(Page::History) => pick(lang, "历史记录", "History"),
             NavItem::Page(Page::General | Page::Reports) => pick(lang, "通用", "General"),
         }
     }
@@ -1329,6 +1337,7 @@ impl Page {
             Page::Phone => Icon::Smartphone,
             Page::Nearby => Icon::Share,
             Page::Disk => Icon::Disk,
+            Page::History => Icon::History,
             Page::General | Page::Reports => Icon::Settings,
         }
     }
@@ -2506,6 +2515,9 @@ struct Ui {
     /// The disk organizer, made as its page is first shown, kept while the window is; whether a press on it is held.
     disk: Option<crate::ui::disk::Organizer>,
     disk_pressed: bool,
+    /// The history page (see `ui::history`), made as it is first shown; whether a press on it is held.
+    history: Option<crate::ui::history::Viewer>,
+    history_pressed: bool,
     /// The players music can be followed from, as the music page offers them (as Windows identifies each, and its
     /// name): those playing music now, and the one chosen, playing or not; taken anew each frame.
     sources: Vec<(String, String)>,
@@ -2906,6 +2918,8 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             page: Page::Layout,
             disk: None,
             disk_pressed: false,
+            history: None,
+            history_pressed: false,
             tab: Tab::Shown,
             sources: Vec::new(),
             music: super::music::Music::default(),
@@ -3374,6 +3388,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 if let Some(disk) = ui.disk.as_mut().filter(|_| ui.page == Page::Disk) {
                     disk.left();
                 }
+                if let Some(history) = ui.history.as_mut().filter(|_| ui.page == Page::History) {
+                    history.left();
+                }
             });
             LRESULT(0)
         }
@@ -3382,7 +3399,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             let (x, y) = point(lparam);
             with_ui(|ui| {
                 let (x, y) = (x as f32 / ui.scale, y as f32 / ui.scale);
-                if !ui.press_disk(x, y, message == WM_LBUTTONDBLCLK) {
+                if !ui.press_disk(x, y, message == WM_LBUTTONDBLCLK) && !ui.press_history(x, y, message == WM_LBUTTONDBLCLK) {
                     ui.press(x, y);
                 }
             });
@@ -3412,6 +3429,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 if std::mem::take(&mut ui.disk_pressed) {
                     if let Some(disk) = ui.disk.as_mut() {
                         disk.pointer_lost();
+                    }
+                }
+                if std::mem::take(&mut ui.history_pressed) {
+                    if let Some(history) = ui.history.as_mut() {
+                        history.pointer_lost();
                     }
                 }
             });
@@ -3614,6 +3636,9 @@ impl Ui {
         self.palette = Palette::new(self.dark);
         if let Some(disk) = self.disk.as_mut() {
             disk.restyle(self.dark, self.lang);
+        }
+        if let Some(history) = self.history.as_mut() {
+            history.restyle(self.dark, self.lang);
         }
         unsafe {
             let dark = BOOL::from(self.dark);
@@ -4061,7 +4086,7 @@ impl Ui {
             (Page::Phone, _) => self.remote_rows(&mut rows),
             (Page::Nearby, _) => self.nearby_rows(&mut rows),
             // (The organizer draws its page itself: see `paint`.)
-            (Page::Disk, _) => {}
+            (Page::Disk | Page::History, _) => {}
             (Page::Reports, _) => {
                 rows.extend(self.followed.iter().map(|report| Row::Report(report.id.clone())));
                 rows.push(Row::Note(pick(
@@ -4468,6 +4493,14 @@ impl Ui {
             let asked = crate::ui::disk::take_asked().unwrap_or_default();
             let (hwnd, dark, lang) = (self.hwnd, self.dark, self.lang);
             self.disk.get_or_insert_with(|| crate::ui::disk::Organizer::new(hwnd, dark, lang)).turn(&asked);
+        }
+        // The history made as its page is first shown, and read afresh each time it is.
+        if page == Page::History {
+            let (hwnd, dark, lang) = (self.hwnd, self.dark, self.lang);
+            match self.history.as_mut() {
+                Some(history) => history.opened(),
+                None => self.history = Some(crate::ui::history::Viewer::new(hwnd, dark, lang)),
+            }
         }
         self.next_frame = Instant::now();
     }
@@ -7144,6 +7177,9 @@ impl Ui {
         if let Some(disk) = self.disk.as_mut().filter(|_| self.page == Page::Disk) {
             disk.moved(x, y);
         }
+        if let Some(history) = self.history.as_mut().filter(|_| self.page == Page::History) {
+            history.moved(x, y);
+        }
         // Drawn again only where the pointer changes what shows: what it is over (lit), what it has in hand (a
         // slider, a row, a component carried: they follow it), or where what is drawn follows it. Moved over the
         // same, nothing changes: a frame drawn at every move had the window drawn whole as often as the mouse
@@ -7173,6 +7209,17 @@ impl Ui {
         unsafe { SetCapture(self.hwnd) };
         disk.pressed(x, y, double);
         self.disk_pressed = true;
+        true
+    }
+
+    /// A press at (`x`, `y`) on the history's page, the second of a double-click where `double`, taken by it (held till
+    /// it is let go of, wherever): whether it was.
+    fn press_history(&mut self, x: f32, y: f32, double: bool) -> bool {
+        let Some(history) = self.history.as_mut().filter(|_| self.page == Page::History && x >= NAV) else { return false };
+        self.pointer = Some((x, y));
+        unsafe { SetCapture(self.hwnd) };
+        history.pressed(x, y, double);
+        self.history_pressed = true;
         true
     }
 
@@ -7313,6 +7360,19 @@ impl Ui {
                 disk.released(x, y);
             }
             super::window::let_go_of_capture(self.hwnd);
+            return;
+        }
+        // (The history's: its switch pressed turns the recording on or off here, as the settings' switches do.)
+        if std::mem::take(&mut self.history_pressed) {
+            let flipped = self.history.as_mut().is_some_and(|history| {
+                history.released(x, y);
+                history.take_flip()
+            });
+            super::window::let_go_of_capture(self.hwnd);
+            if flipped {
+                self.settings.history ^= true;
+                self.save();
+            }
             return;
         }
         if self.release_phone(x, y) {
@@ -7886,6 +7946,12 @@ impl Ui {
         }
         // On the organizer's page: Esc closes a menu or a card it has up, else shows the folder above, and at a drive's
         // root closes the window as anywhere; Backspace shows the folder above.
+        if let Some(history) = self.history.as_mut().filter(|_| self.page == Page::History && !alt && key == VK_ESCAPE) {
+            if history.escape() {
+                self.next_frame = Instant::now();
+                return true;
+            }
+        }
         if let Some(disk) = self.disk.as_mut().filter(|_| self.page == Page::Disk && !alt) {
             match key {
                 VK_ESCAPE if !disk.escape() => return true,
@@ -8072,6 +8138,10 @@ impl Ui {
         }
         if let Some(disk) = self.disk.as_mut().filter(|_| self.page == Page::Disk && x >= NAV) {
             disk.wheel(delta);
+            return;
+        }
+        if let Some(history) = self.history.as_mut().filter(|_| self.page == Page::History && x >= NAV) {
+            history.wheel(delta);
             return;
         }
         // Over the phone's screen, its page is what moves.
@@ -8316,6 +8386,8 @@ impl Ui {
             // (The organizer's page: when it asks for its next frame, just drawn, else now and then for the pages'
             // list.)
             self.disk.as_ref().map_or(now + Duration::from_secs(1), |disk| disk.next_frame().min(now + Duration::from_secs(1)))
+        } else if self.page == Page::History {
+            self.history.as_ref().map_or(now + Duration::from_secs(1), |history| history.next_frame().min(now + Duration::from_secs(1)))
         } else {
             // Otherwise as often as the preview's charts creep a quarter pixel.
             now + creeping(creep).min(Duration::from_millis(250))
@@ -8708,6 +8780,19 @@ impl Ui {
             frame.faded(shows, || {
                 if let Some(disk) = self.disk.as_mut() {
                     disk.draw(frame, now);
+                }
+            });
+            self.paint_played_pointer(frame);
+            return None;
+        }
+        if self.page == Page::History {
+            let (moved, shows) = self.coming_in(now);
+            let _moved = frame.moved(moved);
+            frame.faded(shows, || {
+                let theme = Theme::new(Skin::named(&self.settings.skin), self.dark);
+                let on = self.settings.history;
+                if let Some(history) = self.history.as_mut() {
+                    history.draw(frame, now, on, &theme);
                 }
             });
             self.paint_played_pointer(frame);
@@ -11818,6 +11903,131 @@ mod pictures {
                 })
                 .unwrap();
             crate::studio::save_png(&out.join(format!("turn-{share}.png")), size.0, size.1, &pixels).unwrap();
+        }
+    }
+
+/// A made-up day of readings, `at` its last second: a PC busy in the evening, its CPU held back by its heat and its
+    /// card by its power before it stopped three minutes past five hours ago (and a minute after, it was back), and a
+    /// start Windows logged for it with three hardware errors of the processor before it.
+    fn made_up_day(at: u32) -> (Vec<crate::history::Second>, Vec<crate::history::Restart>, Vec<crate::history::HardwareError>) {
+        use crate::history::{Field, HardwareError, Limit, Part, Restart, Second, FIELDS};
+        let stop = at - 5 * 3600 + 180;
+        let back = stop + 150;
+        let mut seed = 7u32;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 1000) as f32 / 1000.0
+        };
+        let mut seconds = Vec::new();
+        for second in at + 1 - crate::history::SECONDS..=at {
+            if second > stop && second < back {
+                continue;
+            }
+            let hours = ((second % 86_400) as f32 / 3600.0 + 8.0) % 24.0;
+            let busy = if second > stop - 3000 && second <= stop {
+                0.85 + 0.15 * (second - (stop - 3000)) as f32 / 3000.0
+            } else if second >= back {
+                0.08
+            } else if (20.0..23.0).contains(&hours) {
+                0.6
+            } else if (9.0..12.0).contains(&hours) {
+                0.35
+            } else {
+                0.07
+            };
+            let heat = if second <= stop && second + 600 > stop { (600 - (stop - second)) as f32 / 100.0 } else { 0.0 };
+            let mut values = [None; FIELDS];
+            let mut put = |field: Field, value: f32| values[field as usize] = Some(value);
+            let cpu_temp = 34.0 + 54.0 * busy + heat + noise() * 2.5;
+            let gpu_power = 14.0 + 296.0 * busy + noise() * 18.0;
+            put(Field::CpuTemp, cpu_temp);
+            put(Field::CpuPower, 22.0 + 200.0 * busy + noise() * 14.0);
+            put(Field::CpuGhz, 3.2 + 2.2 * busy + noise() * 0.2 - if cpu_temp >= 95.0 { 0.5 } else { 0.0 });
+            put(Field::CpuLoad, 3.0 + 86.0 * busy + noise() * 6.0);
+            put(Field::GpuTemp, 33.0 + 46.0 * busy + heat * 0.5 + noise() * 2.0);
+            put(Field::GpuHotSpot, 43.0 + 56.0 * busy + heat * 0.5 + noise() * 2.0);
+            put(Field::GpuMemoryTemp, 40.0 + 40.0 * busy + noise() * 2.0);
+            put(Field::GpuPower, gpu_power);
+            put(Field::GpuMhz, 210.0 + 2550.0 * busy + noise() * 60.0);
+            put(Field::GpuLoad, 2.0 + 96.0 * busy);
+            put(Field::GpuFan, 900.0 * busy + 600.0);
+            put(Field::CpuFan, 540.0 + 1500.0 * busy + noise() * 40.0);
+            put(Field::MemoryLoad, 40.0 + 30.0 * busy);
+            put(Field::BoardTemp, 30.0 + 20.0 * busy);
+            put(Field::DriveTemp, 36.0 + 8.0 * busy);
+            let cpu_limit = Some(if cpu_temp >= 95.0 { Limit::Thermal } else { Limit::Free });
+            let gpu_limit = Some(if gpu_power >= 300.0 { Limit::Power } else { Limit::Free });
+            seconds.push(Second { at: second, interval_ms: 1000, cpu_limit, gpu_limit, values });
+        }
+        let restarts = vec![Restart { logged: (back as u64 - 40) * 1000, bug_check: None }];
+        let errors = (1..=3).map(|n| HardwareError { logged: (stop as u64 - 200 * n) * 1000, part: Part::Processor, fatal: false }).collect();
+        (seconds, restarts, errors)
+    }
+
+    /// The history's page with a made-up day: light and dark, in Chinese and in English; the ten minutes before the
+    /// stop, and a minute of them zoomed to, the pointer over the charts: `target/settings/history-*.png`.
+    #[test]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn draws_the_history() {
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        crate::pictured(info, Vec::new());
+        let gfx = gfx::held().unwrap();
+        let hwnd = make(gfx.clone(), None, None).unwrap();
+        let _gone = Made(hwnd);
+        let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        let scale = with_ui(|ui| ui.scale).unwrap();
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+        let (seconds, restarts, errors) = made_up_day(at);
+        let stop = seconds.iter().rev().find(|second| second.at < (restarts[0].logged / 1000) as u32).unwrap().at;
+        let (w, h) = SIZE;
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, (w * scale) as i32, (h * scale) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        for (lang, dark, looking, skin) in [
+            (Lang::Zh, false, "before", "glass"),
+            (Lang::Zh, true, "before", "glass"),
+            (Lang::En, false, "before", "glass"),
+            (Lang::Zh, false, "zoomed", "glass"),
+            (Lang::Zh, false, "day", "glass"),
+            (Lang::Zh, false, "before", "paper"),
+        ] {
+            with_ui(|ui| {
+                ui.lang = lang;
+                ui.dark = dark;
+                ui.palette = Palette::new(dark);
+                ui.settings.history = true;
+                ui.settings.skin = skin.into();
+                ui.turn_to(Page::History);
+                ui.page = Page::History;
+                let history = ui.history.as_mut().unwrap();
+                history.restyle(dark, lang);
+                history.pretend(seconds.clone(), restarts.clone(), errors.clone(), at);
+                match looking {
+                    "zoomed" => history.pretend_looking(Some((stop - 50, stop + 10)), Some((900.0, 560.0))),
+                    "day" => history.pretend_looking(Some((at + 1 - crate::history::SECONDS, at + 1)), Some((700.0, 600.0))),
+                    _ => {}
+                }
+            });
+            let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
+            let size = ((cw * scale).round() as u32, (ch * scale).round() as u32);
+            let paint = |frame: &Frame| {
+                with_ui(|ui| {
+                    fill(frame, ui.palette.window, 0.0, 0.0, cw, ch, 0.0);
+                    ui.paint(frame, Instant::now() + Duration::from_secs(5))
+                });
+            };
+            // (Drawn twice: the pointer's targets are as the first drew them.)
+            gfx.draw_offscreen(size, scale, paint).unwrap();
+            let pixels = gfx.draw_offscreen(size, scale, paint).unwrap();
+            let theme = if dark { "dark" } else { "light" };
+            crate::studio::save_png(&out.join(format!("history-{looking}-{}-{theme}-{skin}.png", lang.pick("zh", "en"))), size.0, size.1, &pixels).unwrap();
         }
     }
 

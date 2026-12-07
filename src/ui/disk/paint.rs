@@ -2282,7 +2282,7 @@ fn unread_said(why: crate::pcs::disk::Unread, name: &str, lang: Lang) -> String 
 }
 
 /// `fill`, its box on whole pixels, its radius no more than half its sides.
-pub(super) fn fill(frame: &Frame, color: Color, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+pub(crate) fn fill(frame: &Frame, color: Color, x: f32, y: f32, w: f32, h: f32, radius: f32) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
@@ -2328,7 +2328,7 @@ fn flyout(frame: &Frame, p: &Palette, r: Rect) {
 
 /// Windows 11's button, its corners rounded by `radius`: standard, or as much the accent's as `pressed` says (0 to 1),
 /// as much under the pointer as `hover` says (the accent's then lifted `lift` times as bright).
-fn button(frame: &Frame, p: &Palette, r: Rect, radius: f32, pressed: f32, lift: f32, hover: f32) {
+pub(crate) fn button(frame: &Frame, p: &Palette, r: Rect, radius: f32, pressed: f32, lift: f32, hover: f32) {
     let accent = bright(p.accent, 1.0 + (lift - 1.0) * hover);
     fill(frame, mix(p.button, accent, pressed), r.x, r.y, r.w, r.h, radius);
     // (Under the pointer, a layer over it: a colour of its own would come out as the card under it does.)

@@ -1059,6 +1059,8 @@ pub struct Settings {
     /// organizer, the storage panel's folders and AI tools' file tools read. Off, no drive is listed or kept current
     /// (what was kept of each stays on disk, read on from as it is turned on again).
     pub file_index: bool,
+    /// Whether the readings of the last day are kept on disk as they are taken (see `history`).
+    pub history: bool,
     pub view: serde_json::Value,
 }
 
@@ -1290,6 +1292,7 @@ impl Default for Settings {
             nearby_folder: None,
             agent_interface: false,
             file_index: true,
+            history: true,
             view: serde_json::Value::Null,
         }
     }
@@ -1982,6 +1985,8 @@ mod tests {
     #[test]
     fn the_file_index_is_on_unless_turned_off() {
         assert!(Settings::default().file_index);
+        assert!(Settings::default().history);
+        assert!(serde_json::from_str::<Settings>(r#"{"agent_interface":true}"#).unwrap().history);
         let before: Settings = serde_json::from_str(r#"{"agent_interface":true}"#).unwrap();
         assert!(before.file_index, "settings kept before it was a setting");
         let off: Settings = serde_json::from_str(r#"{"file_index":false}"#).unwrap();

@@ -74,7 +74,7 @@ const SEAM_CROSSED: Duration = Duration::from_millis(1500);
 const SEAM_STILL: f32 = 8.0;
 const SEAM_DWELL: Duration = Duration::from_millis(500);
 /// History is kept for the longest chart span the settings offer.
-const LONGEST_SPAN: Duration = Duration::from_secs(300);
+pub(crate) const LONGEST_SPAN: Duration = Duration::from_secs(300);
 /// A panel frame taking longer than this is noted: as long as two refreshes of a 60 Hz screen, a stall that is seen.
 const SLOW_FRAME: Duration = Duration::from_millis(33);
 /// The chart's pen runs this far behind the newest sample beyond one
@@ -432,6 +432,14 @@ impl Controller {
         let sink = self.sink.load(Ordering::Acquire);
         if sink != 0 {
             let _ = unsafe { PostMessageW(Some(HWND(sink as *mut _)), message, WPARAM(0), LPARAM(lparam)) };
+        }
+    }
+
+    /// What the charts go on from as Glance starts, older than any sample to come (see `history::restored`).
+    pub fn restore(&self, samples: Vec<Sample>) {
+        let keep = self.config.lock().unwrap().history;
+        for sample in samples {
+            self.history.push(sample, keep);
         }
     }
 

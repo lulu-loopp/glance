@@ -4407,7 +4407,8 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
                     figure: format!("{percent:.0}"),
                     unit: "%",
                     hot: percent > hot_load,
-                    plot: chart.then(|| Plot::new(scene, vec![std::rc::Rc::new(move |s| Some(s.memory.used as f64 / total * 100.0))], Some(100.0), Some(hot_load as f64))),
+                    // (None used: none read, as in a sample of nothing, where the line breaks: see `history::sample_of`.)
+                    plot: chart.then(|| Plot::new(scene, vec![std::rc::Rc::new(move |s| (s.memory.used > 0).then(|| s.memory.used as f64 / total * 100.0))], Some(100.0), Some(hot_load as f64))),
                 },
                 Block::Facts { rows: facts, gap: 10.0, presses: Vec::new() },
             ]
@@ -7736,6 +7737,17 @@ fn table_columns(left: f32, width: f32, widths: [f32; 4]) -> [(f32, f32); 5] {
     columns
 }
 
+/// When this PC stopped without shutting down before Glance started (ms since 1970), as its charts mark it.
+#[cfg(windows)]
+fn stop_mark() -> Option<u64> {
+    crate::history::stopped()
+}
+
+#[cfg(not(windows))]
+fn stop_mark() -> Option<u64> {
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_plot(frame: &dyn Canvas, scene: &Scene, ink: Ink, plot: &Plot, left: f32, top: f32, width: f32, height: f32) {
     let theme = scene.theme;
@@ -7796,6 +7808,16 @@ fn paint_plot(frame: &dyn Canvas, scene: &Scene, ink: Ink, plot: &Plot, left: f3
         }
     }
     frame.unclip();
+
+    // Where this PC stopped without shutting down before Glance started, as Windows logged it (see `history::stopped`):
+    // a dashed line in the skin's signal, a dot atop it. (Of this PC's charts alone.)
+    if let Some(stopped) = stop_mark().filter(|_| !scene.remote()) {
+        let at = x(stopped as f64);
+        if at >= left && at <= right {
+            frame.stroke_dashed(&[Point { x: at, y: top }, Point { x: at, y: bottom }], theme.signal, 1.0);
+            frame.fill_circle(theme.signal, Point { x: at, y: top }, 2.5);
+        }
+    }
 
     // The pen tip sits at the moment being drawn.
     let read = &plot.series[0];
@@ -11993,6 +12015,8 @@ otepad.exe", "Notepad"),
             held: size.map(|size| Held { bytes: gb(size), files: 412_880, largest: vec![("target".into(), gb(size * 0.6)), ("素材".into(), gb(size * 0.2)), ("一个名称很长的归档文件夹，包含以前各年的项目文件.zip".into(), gb(size * 0.1))] }),
             away: false,
             days: days.iter().enumerate().map(|(at, size)| (today - (days.len() - 1 - at) as i64, gb(*size))).collect(),
+            // (This PC's own: its days are its own.)
+            today: None,
         };
         let folders = || vec![
             folder(r"C:\Users\示例\Downloads", Some(38.2), &[36.6, 36.6, 37.1, 37.1, 36.2, 37.8, 38.2, 38.2]),

@@ -770,6 +770,17 @@ pub fn run() {
         |tool| ui::view::ai::module_of(tool).is_some_and(|id| ui::prefs::module_on_in(&app().settings.lock().unwrap().view, "ai", id)),
         || app().controller.ai_changed(),
     );
+    // The charts go on from what was kept before Glance last stopped, where that was in their span, and mark the PC's
+    // stop where Windows logged one since (see `history`).
+    #[cfg(windows)]
+    if app().settings.lock().unwrap().history {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
+        let restored = history::restored(&app().info(), panel::LONGEST_SPAN, now);
+        if let Some(last) = restored.iter().rev().nth(1) {
+            history::look_for_a_stop((last.t / 1000) as u32);
+        }
+        controller.restore(restored);
+    }
     thread::Builder::new().name("glance: samples".into()).spawn(move || {
         // What plays and how loud, while the module that shows them is on and something that can show it is on the
         // screen (the panel, a widget, the settings). The lyrics too, while either shows them.
@@ -834,9 +845,11 @@ pub fn run() {
                     told.tell(&sample, &app().info());
                 }
                 pcs::sampled(&sample, &app().info(), want.interval_ms as u64);
-                // (Kept on disk, a day of it: see `history`.)
+                // (Kept on disk, a day of it, while that is on: see `history`.)
                 #[cfg(windows)]
-                history::sampled(&sample, &app().info(), Duration::from_millis(want.interval_ms as u64));
+                if app().settings.lock().unwrap().history {
+                    history::sampled(&sample, &app().info(), Duration::from_millis(want.interval_ms as u64));
+                }
                 controller.record(sample);
             }
         }

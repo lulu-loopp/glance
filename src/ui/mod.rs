@@ -18,6 +18,7 @@ pub mod editor;
 pub mod note;
 #[cfg(windows)]
 pub mod disk;
+pub mod history;
 #[cfg(windows)]
 pub mod genie;
 pub mod gfx;
