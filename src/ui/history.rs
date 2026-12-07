@@ -548,9 +548,8 @@ impl Viewer {
                     Row::Reading(field) => {
                         let b = Rect { x: table.x, y, w: table.w - 10.0, h: h - 2.0 };
                         let colour = colour_of(field);
-                        if colour.is_some() {
-                            fill(frame, p.chosen, b.x, b.y, b.w, b.h, 4.0);
-                        } else if hot == Some(Target::Row(field)) {
+                        // (Its mark tells it is on the chart: the row is lit under the pointer alone.)
+                        if hot == Some(Target::Row(field)) {
                             fill(frame, p.hover, b.x, b.y, b.w, b.h, 4.0);
                         }
                         // Its mark: filled in its line's colour where it is on the chart, an empty box where not.
