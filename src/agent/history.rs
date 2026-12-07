@@ -9,6 +9,8 @@ use std::sync::Mutex;
 /// A series of readings, by what it is of.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Series {
+    /// What held the CPU back, as a number (see `limit_code`): told by its name.
+    CpuLimit,
     CpuPercent,
     CpuCelsius,
     CpuWatts,
@@ -94,6 +96,7 @@ impl Series {
             "cpu.celsius" => Some(Series::CpuCelsius),
             "cpu.watts" => Some(Series::CpuWatts),
             "cpu.ghz" => Some(Series::CpuGhz),
+            "cpu.limit" => Some(Series::CpuLimit),
             "memory.used_bytes" => Some(Series::MemoryUsed),
             "memory.committed_bytes" => Some(Series::MemoryCommitted),
             "network.down_bytes_per_s" => Some(Series::NetworkDown),
@@ -161,6 +164,7 @@ impl Series {
             Series::CpuCelsius => "cpu.celsius".into(),
             Series::CpuWatts => "cpu.watts".into(),
             Series::CpuGhz => "cpu.ghz".into(),
+            Series::CpuLimit => "cpu.limit".into(),
             Series::Gpu(index, field) => format!(
                 "gpu{index}.{}",
                 match field {
@@ -209,6 +213,7 @@ impl Series {
             Series::CpuCelsius => f(sample.cpu_sensors.as_ref()?.temp),
             Series::CpuWatts => f(sample.cpu_sensors.as_ref()?.power),
             Series::CpuGhz => f(sample.ghz),
+            Series::CpuLimit => sample.cpu_sensors.as_ref()?.limit.map(|limit| limit_code(limit.into())),
             Series::Gpu(index, field) => {
                 let gpu = sample.gpus.get(*index)?;
                 match field {
@@ -310,6 +315,7 @@ impl Series {
             Series::DiskRead => Field::DiskRead,
             Series::DiskWrite => Field::DiskWrite,
             Series::MemoryUsed => return Some(Kept::MemoryUsed),
+            Series::CpuLimit => return Some(Kept::CpuLimit),
             Series::Gpu(index, field) if *index == card => match field {
                 GpuSeries::Percent => Field::GpuLoad,
                 GpuSeries::Celsius => Field::GpuTemp,
@@ -327,7 +333,7 @@ impl Series {
 
     /// Whether it tells what held a part back (a limit's number, see `limit_code`), not a measure.
     pub fn is_limit(&self) -> bool {
-        matches!(self, Series::Gpu(_, GpuSeries::Limit))
+        matches!(self, Series::CpuLimit | Series::Gpu(_, GpuSeries::Limit))
     }
 }
 
@@ -337,6 +343,7 @@ impl Series {
 pub enum Kept {
     Field(crate::history::Field),
     MemoryUsed,
+    CpuLimit,
     GpuLimit,
 }
 
@@ -346,6 +353,7 @@ impl Kept {
         match self {
             Kept::Field(field) => second.get(field).map(f64::from),
             Kept::MemoryUsed => second.get(crate::history::Field::MemoryLoad).map(|percent| (f64::from(percent) / 100.0 * memory as f64).round()),
+            Kept::CpuLimit => second.cpu_limit.map(limit_code),
             Kept::GpuLimit => second.gpu_limit.map(limit_code),
         }
     }
@@ -482,6 +490,7 @@ pub(crate) mod tests {
             "gpu12.memory_used_bytes",
             "gpu1.hot_spot_celsius",
             "gpu0.limit",
+            "cpu.limit",
             "gpu0.mhz",
             "drive3.celsius",
             "board.CPU Socket.celsius",

@@ -398,6 +398,9 @@ fn restarts_of(stops: &[crate::history::Stop], kept: &[crate::history::Second], 
                 told.insert(name, num(value));
             }
         }
+        if let Some(limit) = second.cpu_limit {
+            told.insert("cpu.limit".into(), json!(super::history::limit_name(super::history::limit_code(limit))));
+        }
         if let Some(limit) = second.gpu_limit {
             told.insert(format!("gpu{card}.limit"), json!(super::history::limit_name(super::history::limit_code(limit))));
         }

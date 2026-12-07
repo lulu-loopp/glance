@@ -320,6 +320,21 @@ pub struct GameSample {
     pub by_hand: bool,
 }
 
+/// What holds a CPU's clock below what it is asked to run at, as its thermal status registers tell it now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum CpuLimit {
+    /// Nothing: it runs as fast as it is asked to.
+    Free,
+    /// A power limit of its package.
+    Power,
+    /// Its temperature, at the point it slows itself.
+    Thermal,
+    /// What its power delivery can carry (the current or voltage it is designed for).
+    Current,
+    /// The board asking it to slow (PROCHOT#), for its power delivery's heat or another part's.
+    Hardware,
+}
+
 /// What holds a GPU's clock below what it could run at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum GpuLimit {
@@ -453,6 +468,9 @@ pub struct CpuSensors {
     /// shown as theirs (see `metrics::Sampler::from_driver`), not with the CPU.
     #[serde(default)]
     pub graphics_power: Option<f32>,
+    /// What holds it back now, where its registers tell it (Intel's).
+    #[serde(default)]
+    pub limit: Option<CpuLimit>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -8,7 +8,7 @@
 //! fails its check and is passed over. Readings are written as they come and the file flushed to the disk every few
 //! seconds: what was read in the last of them may be lost with the power, not more.
 
-use crate::reading::{CpuSensors, GpuLimit, GpuSample, MemorySample, Sample, StaticInfo, SystemSample};
+use crate::reading::{CpuLimit, CpuSensors, GpuLimit, GpuSample, MemorySample, Sample, StaticInfo, SystemSample};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -89,6 +89,18 @@ impl Limit {
             4 => Some(Limit::Current),
             5 => Some(Limit::Hardware),
             _ => None,
+        }
+    }
+}
+
+impl From<CpuLimit> for Limit {
+    fn from(limit: CpuLimit) -> Limit {
+        match limit {
+            CpuLimit::Free => Limit::Free,
+            CpuLimit::Power => Limit::Power,
+            CpuLimit::Thermal => Limit::Thermal,
+            CpuLimit::Current => Limit::Current,
+            CpuLimit::Hardware => Limit::Hardware,
         }
     }
 }
@@ -192,7 +204,7 @@ impl Second {
         Second {
             at: (sample.t / 1000) as u32,
             interval_ms: interval.as_millis().min(u16::MAX as u128) as u16,
-            cpu_limit: None,
+            cpu_limit: sample.cpu_sensors.as_ref().and_then(|cpu| cpu.limit).map(Limit::from),
             gpu_limit: gpu.and_then(|gpu| gpu.limit).map(Limit::from),
             values,
         }

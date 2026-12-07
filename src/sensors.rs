@@ -2,7 +2,7 @@
 //! temperature and power. Needs administrator rights and the PawnIO driver;
 //! without either there are simply no readings.
 
-use crate::reading::CpuSensors;
+use crate::reading::{CpuLimit, CpuSensors};
 use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
@@ -311,6 +311,12 @@ pub struct IntelCpu {
     thermal: Vec<(Processors, f32)>,
     /// Which register holds those readings.
     thermal_status: u64,
+    /// Whether those registers tell a power limit holding it back (CPUID leaf 6, EAX bit 4), and the cores whose own
+    /// register tells a current limit doing so (bit 7: none where the CPU does not tell it, or its cores are read
+    /// for their temperatures already).
+    power_status: bool,
+    current_cores: Vec<Processors>,
+    current_status: bool,
     /// Each package's processors and energy counter, if the CPU has RAPL.
     packages: Vec<(Processors, EnergyCounter)>,
     /// The first package's graphics plane's (PP1: the graphics built into it) energy counter, where the CPU has one.
@@ -361,13 +367,21 @@ impl IntelCpu {
         if thermal.is_empty() && packages.is_empty() {
             return None;
         }
-        Some(IntelCpu { module, thermal, thermal_status, packages, graphics })
+        // (What holds it back is in the same registers: bits 0, 2, 10 and, of a core's, 12. See `limit_of`.)
+        let power_status = power_management & (1 << 4) != 0;
+        let current_status = power_management & (1 << 7) != 0;
+        let current_cores = if current_status && thermal_status == IA32_PACKAGE_THERM_STATUS { topology(RelationProcessorCore) } else { Vec::new() };
+        Some(IntelCpu { module, thermal, thermal_status, power_status, current_cores, current_status, packages, graphics })
     }
 
     pub fn read(&mut self) -> CpuSensors {
         let mut sensors = CpuSensors::default();
+        let mut held = Held::default();
+        let mut told = false;
         for (place, tj_max) in &self.thermal {
             let Some(Ok(status)) = on(place, || self.module.read("ioctl_read_msr", self.thermal_status)) else { continue };
+            held.add(status, self.power_status, self.current_status && self.thermal_status == IA32_THERM_STATUS);
+            told = true;
             // A core's reading is good only while bit 31 says so (the
             // package register has no such bit).
             if self.thermal_status == IA32_THERM_STATUS && status & (1 << 31) == 0 {
@@ -378,6 +392,12 @@ impl IntelCpu {
             let celsius = tj_max - ((status >> 16) & 0xFF) as f32;
             sensors.temp = Some(sensors.temp.map_or(celsius, |hottest: f32| hottest.max(celsius)));
         }
+        for core in &self.current_cores {
+            if let Some(Ok(status)) = on(core, || self.module.read("ioctl_read_msr", IA32_THERM_STATUS)) {
+                held.current |= status & (1 << 12) != 0;
+            }
+        }
+        sensors.limit = told.then(|| held.limit());
         if !self.packages.is_empty() {
             sensors.power = total_power(&self.module, &mut self.packages, MSR_PKG_ENERGY_STATUS);
         }
@@ -386,6 +406,42 @@ impl IntelCpu {
             sensors.graphics_power = count.and_then(|count| counter.power(count as u32));
         }
         sensors
+    }
+}
+
+/// What a CPU's thermal status registers (IA32_THERM_STATUS, a core's, and IA32_PACKAGE_THERM_STATUS, a package's)
+/// tell holds it back now, all read together: bit 0, at its thermal limit; bit 2, PROCHOT# asserted by another part of
+/// the board; bit 10, a power limit (where CPUID tells it); bit 12, a core's, its electrical design point (current).
+/// Their odd bits, set since cleared, are not read: what is told is how it runs as it is read.
+#[derive(Default, Debug, PartialEq)]
+struct Held {
+    thermal: bool,
+    board: bool,
+    power: bool,
+    current: bool,
+}
+
+impl Held {
+    fn add(&mut self, status: u64, power: bool, current: bool) {
+        self.thermal |= status & 1 != 0;
+        self.board |= status & (1 << 2) != 0;
+        self.power |= power && status & (1 << 10) != 0;
+        self.current |= current && status & (1 << 12) != 0;
+    }
+
+    /// The limit told, the strongest where several hold it back (heat, current, power, the board's).
+    fn limit(&self) -> CpuLimit {
+        if self.thermal {
+            CpuLimit::Thermal
+        } else if self.current {
+            CpuLimit::Current
+        } else if self.power {
+            CpuLimit::Power
+        } else if self.board {
+            CpuLimit::Hardware
+        } else {
+            CpuLimit::Free
+        }
     }
 }
 
@@ -453,6 +509,68 @@ fn cpu_family_model_intel() -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What holds this PC's Intel CPU back, read twice a second for ten seconds idle, then ten with every logical
+    /// processor kept busy: printed, to be compared with what HWiNFO tells.
+    #[test]
+    #[ignore = "reads this PC's CPU registers through PawnIO, run elevated on an Intel PC"]
+    fn reads_this_intel_cpus_limit() {
+        let mut cpu = IntelCpu::open().expect("an Intel CPU, and PawnIO installed");
+        println!("power told {} current told {} cores read for current {}", cpu.power_status, cpu.current_status, cpu.current_cores.len());
+        let (place, _) = &cpu.thermal[0];
+        println!("package status {:#x?}", on(place, || cpu.module.read("ioctl_read_msr", cpu.thermal_status)));
+        println!("first core status {:#x?}", cpu.current_cores.first().and_then(|core| on(core, || cpu.module.read("ioctl_read_msr", IA32_THERM_STATUS))));
+        let read = |cpu: &mut IntelCpu, what: &str| {
+            for _ in 0..20 {
+                let sensors = cpu.read();
+                println!("{what} {:?} °C {:?} W {:?}", sensors.temp, sensors.power, sensors.limit);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        };
+        read(&mut cpu, "idle");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let busy: Vec<_> = (0..std::thread::available_parallelism().unwrap().get())
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = 1.0f64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        for _ in 0..10_000 {
+                            x = (x * 1.000_001).sqrt() + 1.0;
+                        }
+                    }
+                    x
+                })
+            })
+            .collect();
+        read(&mut cpu, "busy");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for thread in busy {
+            let _ = thread.join();
+        }
+    }
+
+    /// What holds an Intel CPU back is read from the status bits of its thermal registers, all read together, the
+    /// strongest told: a power limit or a core's current only where CPUID says the registers tell them, never their
+    /// log bits (set since cleared).
+    #[test]
+    fn what_holds_an_intel_cpu_back_is_its_status_bits() {
+        let held = |statuses: &[u64], power: bool, current: bool| {
+            let mut held = Held::default();
+            for status in statuses {
+                held.add(*status, power, current);
+            }
+            held.limit()
+        };
+        assert_eq!(held(&[0, 0], true, true), CpuLimit::Free);
+        assert_eq!(held(&[1 << 10, 0], true, true), CpuLimit::Power);
+        assert_eq!(held(&[1 << 10], false, true), CpuLimit::Free, "no power limit told");
+        assert_eq!(held(&[1 << 12, 1 << 10], true, true), CpuLimit::Current);
+        assert_eq!(held(&[1 << 12], true, false), CpuLimit::Free, "no current limit told");
+        assert_eq!(held(&[1 << 2], true, true), CpuLimit::Hardware);
+        assert_eq!(held(&[1 << 2 | 1 << 10, 1], true, true), CpuLimit::Thermal);
+        assert_eq!(held(&[1 << 1 | 1 << 3 | 1 << 11 | 1 << 13], true, true), CpuLimit::Free, "log bits");
+    }
 
     /// The CPUs whose control temperature reads above their die's are read less by as much, by their name and
     /// family as Linux's k10temp has them; the others as they read.
