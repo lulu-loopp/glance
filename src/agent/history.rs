@@ -41,6 +41,36 @@ pub enum GpuSeries {
     Celsius,
     Watts,
     MemoryUsed,
+    HotSpot,
+    MemoryCelsius,
+    Mhz,
+    FanRpm,
+    /// What held its clock back, as a number (see `limit_code`): told by its name.
+    Limit,
+}
+
+/// What held a part back, as a number a series carries: the larger, the stronger (heat over current over power over
+/// the board's), so the most in a bucket is the one that held it back most.
+pub fn limit_code(limit: crate::history::Limit) -> f64 {
+    use crate::history::Limit;
+    match limit {
+        Limit::Free => 0.0,
+        Limit::Hardware => 1.0,
+        Limit::Power => 2.0,
+        Limit::Current => 3.0,
+        Limit::Thermal => 4.0,
+    }
+}
+
+/// The name a limit's number (see `limit_code`) is told by.
+pub fn limit_name(code: f64) -> &'static str {
+    match code.round() as i64 {
+        0 => "none",
+        1 => "board",
+        2 => "power",
+        3 => "current",
+        _ => "thermal",
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +121,11 @@ impl Series {
                 "celsius" => GpuSeries::Celsius,
                 "watts" => GpuSeries::Watts,
                 "memory_used_bytes" => GpuSeries::MemoryUsed,
+                "hot_spot_celsius" => GpuSeries::HotSpot,
+                "memory_celsius" => GpuSeries::MemoryCelsius,
+                "mhz" => GpuSeries::Mhz,
+                "fan_rpm" => GpuSeries::FanRpm,
+                "limit" => GpuSeries::Limit,
                 _ => return None,
             };
             return Some(Series::Gpu(index as usize, field));
@@ -133,6 +168,11 @@ impl Series {
                     GpuSeries::Celsius => "celsius",
                     GpuSeries::Watts => "watts",
                     GpuSeries::MemoryUsed => "memory_used_bytes",
+                    GpuSeries::HotSpot => "hot_spot_celsius",
+                    GpuSeries::MemoryCelsius => "memory_celsius",
+                    GpuSeries::Mhz => "mhz",
+                    GpuSeries::FanRpm => "fan_rpm",
+                    GpuSeries::Limit => "limit",
                 }
             ),
             Series::MemoryUsed => "memory.used_bytes".into(),
@@ -176,6 +216,11 @@ impl Series {
                     GpuSeries::Celsius => f(gpu.temp),
                     GpuSeries::Watts => f(gpu.power),
                     GpuSeries::MemoryUsed => gpu.mem_used.map(|bytes| bytes as f64),
+                    GpuSeries::HotSpot => f(gpu.hot_spot),
+                    GpuSeries::MemoryCelsius => f(gpu.memory_temp),
+                    GpuSeries::Mhz => f(gpu.clock_mhz),
+                    GpuSeries::FanRpm => gpu.fan_rpm.map(f64::from),
+                    GpuSeries::Limit => gpu.limit.map(|limit| limit_code(limit.into())),
                 }
             }
             Series::MemoryUsed => Some(sample.memory.used as f64),
@@ -224,7 +269,8 @@ impl Series {
             Series::GameFps,
         ];
         for index in 0..sample.gpus.len() {
-            fixed.extend([GpuSeries::Percent, GpuSeries::Celsius, GpuSeries::Watts, GpuSeries::MemoryUsed].map(|field| Series::Gpu(index, field)));
+            // (Not its limit: a minute's average of what held it back would be none of them.)
+            fixed.extend([GpuSeries::Percent, GpuSeries::Celsius, GpuSeries::Watts, GpuSeries::MemoryUsed, GpuSeries::HotSpot, GpuSeries::MemoryCelsius, GpuSeries::Mhz, GpuSeries::FanRpm].map(|field| Series::Gpu(index, field)));
         }
         let mut drives: Vec<u32> = sample.drive_rates.iter().map(|rate| rate.id).chain(sample.drive_temps.iter().map(|drive| drive.id)).collect();
         drives.sort_unstable();
@@ -245,6 +291,62 @@ impl Series {
             if let Some(value) = series.of(sample) {
                 each(series, value);
             }
+        }
+    }
+}
+
+impl Series {
+    /// What History keeps each second of it (see `crate::history`), the card History keeps being the GPU numbered
+    /// `card`: none where History keeps none of it, or keeps it as another reading.
+    pub fn kept(&self, card: usize) -> Option<Kept> {
+        use crate::history::Field;
+        Some(Kept::Field(match self {
+            Series::CpuPercent => Field::CpuLoad,
+            Series::CpuCelsius => Field::CpuTemp,
+            Series::CpuWatts => Field::CpuPower,
+            Series::CpuGhz => Field::CpuGhz,
+            Series::NetworkDown => Field::NetDown,
+            Series::NetworkUp => Field::NetUp,
+            Series::DiskRead => Field::DiskRead,
+            Series::DiskWrite => Field::DiskWrite,
+            Series::MemoryUsed => return Some(Kept::MemoryUsed),
+            Series::Gpu(index, field) if *index == card => match field {
+                GpuSeries::Percent => Field::GpuLoad,
+                GpuSeries::Celsius => Field::GpuTemp,
+                GpuSeries::Watts => Field::GpuPower,
+                GpuSeries::HotSpot => Field::GpuHotSpot,
+                GpuSeries::MemoryCelsius => Field::GpuMemoryTemp,
+                GpuSeries::Mhz => Field::GpuMhz,
+                GpuSeries::FanRpm => Field::GpuFan,
+                GpuSeries::Limit => return Some(Kept::GpuLimit),
+                GpuSeries::MemoryUsed => return None,
+            },
+            _ => return None,
+        }))
+    }
+
+    /// Whether it tells what held a part back (a limit's number, see `limit_code`), not a measure.
+    pub fn is_limit(&self) -> bool {
+        matches!(self, Series::Gpu(_, GpuSeries::Limit))
+    }
+}
+
+/// How History keeps a series each second: as a reading of its own, as the share of memory used (of the memory this
+/// PC has), or as the card's limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kept {
+    Field(crate::history::Field),
+    MemoryUsed,
+    GpuLimit,
+}
+
+impl Kept {
+    /// Its value in `second`, this PC having `memory` bytes of memory: none where it was not read.
+    pub fn of(self, second: &crate::history::Second, memory: u64) -> Option<f64> {
+        match self {
+            Kept::Field(field) => second.get(field).map(f64::from),
+            Kept::MemoryUsed => second.get(crate::history::Field::MemoryLoad).map(|percent| (f64::from(percent) / 100.0 * memory as f64).round()),
+            Kept::GpuLimit => second.gpu_limit.map(limit_code),
         }
     }
 }
@@ -378,6 +480,9 @@ pub(crate) mod tests {
             "cpu.percent",
             "gpu0.percent",
             "gpu12.memory_used_bytes",
+            "gpu1.hot_spot_celsius",
+            "gpu0.limit",
+            "gpu0.mhz",
             "drive3.celsius",
             "board.CPU Socket.celsius",
             "fan.CPU_FAN.rpm",

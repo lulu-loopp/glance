@@ -358,34 +358,126 @@ pub fn history(args: &Args) -> Result<Value, Failure> {
         return Err(Failure::invalid(format!("step_ms ({step}) must not be less than the interval Glance reads at ({interval} ms).")));
     }
     let samples = crate::app().controller.history.samples();
-    Ok(super::history::with_minutes(|minutes| history_of(&samples, minutes, &series, seconds, step, interval)))
+    // What History kept each second (while it records), from as far back as asked to the samples held.
+    let app = crate::app();
+    let recording = app.settings.lock().unwrap().history;
+    let kept_seconds = match (recording, samples.first(), samples.last()) {
+        (true, Some(first), Some(newest)) => crate::history::read((newest.t.saturating_sub(seconds * 1000) / 1000) as u32, first.t.div_ceil(1000) as u32),
+        _ => Vec::new(),
+    };
+    let info = app.controller.info();
+    let kept = KeptSeconds { seconds: &kept_seconds, card: crate::history::card_of(&info), memory: info.mem_total };
+    Ok(super::history::with_minutes(|minutes| history_of(&samples, minutes, Some(&kept), &series, seconds, step, interval)))
+}
+
+/// The starts after a stop Windows logged in the last hours asked, newest first, each with its blue screen, the
+/// hardware errors logged about it and the last readings History kept before it.
+pub fn restarts(args: &Args) -> Result<Value, Failure> {
+    let hours = args.int("hours")?.unwrap_or(24) as u64;
+    // (Errors logged up to ten minutes before the first restart asked about are told with it.)
+    let (restarts, errors) = crate::history::told_by_windows(std::time::Duration::from_secs(hours * 3600 + u64::from(crate::history::ERRORS_AROUND)));
+    let now = (super::now_ms() / 1000) as u32;
+    let kept = crate::history::read(now.saturating_sub(crate::history::SECONDS + crate::history::ERRORS_AROUND), now + 1);
+    let info = crate::app().controller.info();
+    Ok(restarts_of(&crate::history::stops_of(&kept, &restarts, &errors), &kept, now.saturating_sub((hours * 3600) as u32), crate::history::card_of(&info)))
+}
+
+/// The `stops` Windows logged since `since` (seconds since 1970), newest first, with the last of the seconds `kept`
+/// before each, the card History keeps being the GPU numbered `card`.
+fn restarts_of(stops: &[crate::history::Stop], kept: &[crate::history::Second], since: u32, card: usize) -> Value {
+    use crate::history::{Field, Part};
+    let readings = |second: &crate::history::Second| {
+        let mut told = Map::new();
+        for field in Field::ALL {
+            let key = field.key();
+            let name = match key.strip_prefix("gpu.") {
+                Some(rest) => format!("gpu{card}.{rest}"),
+                None => key.to_string(),
+            };
+            if let Some(value) = second.get(field) {
+                told.insert(name, num(value));
+            }
+        }
+        if let Some(limit) = second.gpu_limit {
+            told.insert(format!("gpu{card}.limit"), json!(super::history::limit_name(super::history::limit_code(limit))));
+        }
+        Value::Object(told)
+    };
+    let told: Vec<Value> = stops
+        .iter()
+        .rev()
+        .filter(|stop| stop.logged >= since)
+        .map(|stop| {
+            let last = stop.last.and_then(|last| kept.binary_search_by_key(&last, |second| second.at).ok()).map(|at| &kept[at]);
+            json!({
+                "restarted_ms": u64::from(stop.logged) * 1000,
+                "blue_screen": stop.bug_check.is_some(),
+                "bug_check": stop.bug_check.map(|code| format!("0x{code:08X}")),
+                "last_kept_ms": stop.last.map(|last| u64::from(last) * 1000),
+                "back_ms": stop.back.map(|back| u64::from(back) * 1000),
+                "hardware_errors": stop.errors.iter().map(|error| json!({
+                    "logged_ms": error.logged,
+                    "part": match error.part { Part::Processor => "processor", Part::Memory => "memory", Part::Pcie => "pcie", Part::Other => "other" },
+                    "fatal": error.fatal,
+                })).collect::<Vec<_>>(),
+                "last_readings": last.map(readings),
+            })
+        })
+        .collect();
+    json!({ "restarts": told })
+}
+
+/// What History kept each second (in order), the card it keeps being the GPU numbered `card`, this PC having `memory`
+/// bytes of memory.
+struct KeptSeconds<'a> {
+    seconds: &'a [crate::history::Second],
+    card: usize,
+    memory: u64,
 }
 
 /// A point of the readings over time: when, how many samples it stands for (a minute's many), and each series' value.
 struct Point {
     t: u64,
     weight: u32,
-    /// Each series' value, and how many samples it stands for (a minute's: those of its samples that had it).
-    values: Vec<Option<(f64, u32)>>,
+    /// Each series' value, how many samples it stands for (a minute's: those of its samples that had it), and the
+    /// most of them (a minute's: its average, the most of its samples not kept).
+    values: Vec<Option<(f64, u32, f64)>>,
 }
 
-/// `series` over the last `seconds` before the newest of `samples` (every one Glance holds) and of `minutes` (the day
-/// of them kept, where it is), averaged into buckets `step` wide where asked, read every `interval` ms.
-fn history_of(samples: &[std::sync::Arc<Sample>], minutes: Option<&super::history::Minutes>, series: &[Series], seconds: u64, step: Option<u64>, interval: u64) -> Value {
+/// `series` over the last `seconds` before the newest of `samples` (every one Glance holds), of what History `kept`
+/// each second before them where it keeps every series asked, and of `minutes` (the day of them kept, where it is)
+/// before those, averaged into buckets `step` wide where asked (the most in each told too), read every `interval` ms.
+#[allow(clippy::too_many_arguments)]
+fn history_of(samples: &[std::sync::Arc<Sample>], minutes: Option<&super::history::Minutes>, kept: Option<&KeptSeconds>, series: &[Series], seconds: u64, step: Option<u64>, interval: u64) -> Value {
     let first_sample = samples.first().map(|sample| sample.t);
     let newest = samples.last().map(|sample| sample.t).or_else(|| minutes.and_then(|minutes| minutes.between(0, u64::MAX).last().map(|minute| minute.start + MINUTE_MS)));
     let Some(newest) = newest else {
-        return json!({ "interval_ms": interval, "covered": { "from_ms": null, "to_ms": null, "samples": 0, "gaps": [] }, "minutes_until_ms": null, "t_ms": [], "series": series.iter().map(|series| (series.name(), json!([]))).collect::<Map<_, _>>(), "unknown": series.iter().map(Series::name).collect::<Vec<_>>() });
+        return json!({ "interval_ms": interval, "covered": { "from_ms": null, "to_ms": null, "samples": 0, "gaps": [] }, "minutes_until_ms": null, "seconds_kept": null, "t_ms": [], "series": series.iter().map(|series| (series.name(), json!([]))).collect::<Map<_, _>>(), "unknown": series.iter().map(Series::name).collect::<Vec<_>>() });
     };
     let from = newest.saturating_sub(seconds * 1000);
-    // Minutes wholly before the samples held, then the samples.
-    let kept: Vec<Minute> = minutes.map(|minutes| minutes.between(from, first_sample.unwrap_or(u64::MAX))).unwrap_or_default();
-    let minutes_until = kept.last().map(|minute| minute.start + MINUTE_MS);
-    let mut points: Vec<(Point, u64)> = kept
+    // The seconds History kept before the samples held, where it keeps each series asked.
+    let until = first_sample.unwrap_or(u64::MAX);
+    let (seconds_kept, ways): (&[crate::history::Second], Vec<super::history::Kept>) = kept
+        .and_then(|kept| series.iter().map(|series| series.kept(kept.card)).collect::<Option<Vec<_>>>().map(|ways| (kept, ways)))
+        .map_or((&[], Vec::new()), |(kept, ways)| {
+            let first = kept.seconds.partition_point(|second| u64::from(second.at) * 1000 < from);
+            let last = kept.seconds.partition_point(|second| u64::from(second.at) * 1000 < until);
+            (&kept.seconds[first..last], ways)
+        });
+    let memory = kept.map_or(0, |kept| kept.memory);
+    // Minutes wholly before those (or the samples), then the seconds, then the samples.
+    let minutes_kept: Vec<Minute> = minutes.map(|minutes| minutes.between(from, seconds_kept.first().map_or(until, |second| u64::from(second.at) * 1000))).unwrap_or_default();
+    let minutes_until = minutes_kept.last().map(|minute| minute.start + MINUTE_MS);
+    let mut points: Vec<(Point, u64)> = minutes_kept
         .iter()
-        .map(|minute| (Point { t: minute.start, weight: minute.samples, values: series.iter().map(|series| minutes.and_then(|minutes| minutes.value(minute, series))).collect() }, MINUTE_MS))
+        .map(|minute| (Point { t: minute.start, weight: minute.samples, values: series.iter().map(|series| minutes.and_then(|minutes| minutes.value(minute, series)).map(|(value, weight)| (value, weight, value))).collect() }, MINUTE_MS))
         .collect();
-    points.extend(samples.iter().filter(|sample| sample.t >= from).map(|sample| (Point { t: sample.t, weight: 1, values: series.iter().map(|series| series.of(sample).map(|value| (value, 1))).collect() }, interval)));
+    points.extend(seconds_kept.iter().map(|second| {
+        let values = ways.iter().map(|way| way.of(second, memory).map(|value| (value, 1, value))).collect();
+        // (Kept once a second, or as far apart as readings were being taken.)
+        (Point { t: u64::from(second.at) * 1000, weight: 1, values }, u64::from(second.interval_ms).max(1000))
+    }));
+    points.extend(samples.iter().filter(|sample| sample.t >= from).map(|sample| (Point { t: sample.t, weight: 1, values: series.iter().map(|series| series.of(sample).map(|value| (value, 1, value))).collect() }, interval)));
     // Spans with nothing read in them: where a point is missing, the next coming more than half its own spacing
     // after the one after the last was due (a sample a little late, as samples come, is not one missing). From the
     // minutes to the samples, the first sample may come up to a minute after the last whole minute: the minute it
@@ -406,44 +498,66 @@ fn history_of(samples: &[std::sync::Arc<Sample>], minutes: Option<&super::histor
     let points: Vec<Point> = match step {
         None => points.into_iter().map(|(point, _)| point).collect(),
         Some(step) => {
-            // (Each when it begins, how many points are in it, and each series' weighted sum and weight.)
-            type Bucket = (u64, u32, Vec<(f64, f64)>);
+            // (Each when it begins, how many points are in it, and each series' weighted sum, weight and most.)
+            type Bucket = (u64, u32, Vec<(f64, f64, f64)>);
             let mut buckets: Vec<Bucket> = Vec::new();
             for (point, _) in points {
                 let start = from + (point.t - from) / step * step;
                 if buckets.last().is_none_or(|(at, ..)| *at != start) {
-                    buckets.push((start, 0, vec![(0.0, 0.0); series.len()]));
+                    buckets.push((start, 0, vec![(0.0, 0.0, f64::NEG_INFINITY); series.len()]));
                 }
                 let (_, weight, sums) = buckets.last_mut().unwrap();
                 *weight += point.weight;
                 for (sum, value) in sums.iter_mut().zip(&point.values) {
-                    if let Some((value, weight)) = value {
+                    if let Some((value, weight, most)) = value {
                         sum.0 += value * f64::from(*weight);
                         sum.1 += f64::from(*weight);
+                        sum.2 = sum.2.max(*most);
                     }
                 }
             }
-            buckets.into_iter().map(|(t, weight, sums)| Point { t, weight, values: sums.into_iter().map(|(sum, count)| (count > 0.0).then(|| (sum / count, count as u32))).collect() }).collect()
+            // (A limit's bucket is what held the part back most in it: an average of limits is none of them.)
+            let limits: Vec<bool> = series.iter().map(Series::is_limit).collect();
+            buckets
+                .into_iter()
+                .map(|(t, weight, sums)| Point {
+                    t,
+                    weight,
+                    values: sums.into_iter().zip(&limits).map(|((sum, count, most), limit)| (count > 0.0).then(|| (if *limit { most } else { sum / count }, count as u32, most))).collect(),
+                })
+                .collect()
         }
     };
-    let value = |value: Option<(f64, u32)>| value.map_or(Value::Null, |(value, _)| json!((value * 1000.0).round() / 1000.0));
+    // (A limit told by its name.)
+    let value = |value: Option<f64>, limit: bool| match value {
+        None => Value::Null,
+        Some(value) if limit => json!(super::history::limit_name(value)),
+        Some(value) => json!((value * 1000.0).round() / 1000.0),
+    };
     let mut told = Map::new();
+    let mut most = Map::new();
     let mut unknown = Vec::new();
     for (at, series) in series.iter().enumerate() {
-        let values: Vec<Value> = points.iter().map(|point| value(point.values[at])).collect();
+        let values: Vec<Value> = points.iter().map(|point| value(point.values[at].map(|(value, ..)| value), series.is_limit())).collect();
         if values.iter().all(Value::is_null) {
             unknown.push(series.name());
         }
         told.insert(series.name(), json!(values));
+        most.insert(series.name(), json!(points.iter().map(|point| value(point.values[at].map(|(.., most)| most), series.is_limit())).collect::<Vec<_>>()));
     }
-    json!({
+    let mut answer = json!({
         "interval_ms": interval,
         "covered": { "from_ms": covered_from, "to_ms": newest, "samples": counted, "gaps": gaps },
         "minutes_until_ms": minutes_until,
+        "seconds_kept": seconds_kept.first().zip(seconds_kept.last()).map(|(first, last)| json!({ "from_ms": u64::from(first.at) * 1000, "to_ms": u64::from(last.at) * 1000 + 1000 })),
         "t_ms": points.iter().map(|point| point.t).collect::<Vec<_>>(),
         "series": told,
         "unknown": unknown,
-    })
+    });
+    if step.is_some() {
+        answer["max"] = Value::Object(most);
+    }
+    answer
 }
 
 pub fn ai_usage(args: &Args, call: &super::server::Call) -> Result<Value, Failure> {
@@ -521,13 +635,13 @@ mod tests {
     fn readings_over_time_are_the_seconds_asked() {
         let samples: Vec<Arc<Sample>> = [(100_000, Some(10.0)), (101_000, None), (102_000, Some(30.0)), (106_000, Some(40.0))].into_iter().map(|(t, cpu)| Arc::new(sample(t, cpu))).collect();
         let series = [Series::CpuPercent, Series::GameFps];
-        let told = history_of(&samples, None, &series, 5, None, 1000);
+        let told = history_of(&samples, None, None, &series, 5, None, 1000);
         assert_eq!(told["t_ms"], json!([101_000, 102_000, 106_000]));
         assert_eq!(told["series"]["cpu.percent"], json!([null, 30.0, 40.0]));
         assert_eq!(told["unknown"], json!(["game.fps"]));
         assert_eq!(told["covered"]["gaps"], json!([{ "from_ms": 102_000, "to_ms": 106_000 }]));
         // Averaged into buckets of two seconds, from the first second asked.
-        let told = history_of(&samples, None, &series, 6, Some(2000), 1000);
+        let told = history_of(&samples, None, None, &series, 6, Some(2000), 1000);
         assert_eq!(told["t_ms"], json!([100_000, 102_000, 106_000]));
         assert_eq!(told["series"]["cpu.percent"], json!([10.0, 30.0, 40.0]));
     }
@@ -567,7 +681,7 @@ mod tests {
         }
         let samples = vec![Arc::new(sample(900_000, Some(5.0)))];
         minutes.add(&samples[0]);
-        let told = history_of(&samples, Some(&minutes), &[Series::CpuPercent], 3600, Some(120_000), 1000);
+        let told = history_of(&samples, Some(&minutes), None, &[Series::CpuPercent], 3600, Some(120_000), 1000);
         let first = told["series"]["cpu.percent"][0].as_f64().unwrap();
         assert!((first - 100.0 / 61.0).abs() < 0.01, "{first}");
         assert_eq!(told["covered"]["gaps"], json!([{ "from_ms": 720_000, "to_ms": 780_000 }]));
@@ -577,9 +691,9 @@ mod tests {
     #[test]
     fn samples_come_late_without_a_gap() {
         let at = |times: &[u64]| -> Vec<Arc<Sample>> { times.iter().map(|&t| Arc::new(sample(t, Some(1.0)))).collect() };
-        let told = history_of(&at(&[100_000, 101_003, 102_010, 102_998, 104_004]), None, &[Series::CpuPercent], 10, None, 1000);
+        let told = history_of(&at(&[100_000, 101_003, 102_010, 102_998, 104_004]), None, None, &[Series::CpuPercent], 10, None, 1000);
         assert_eq!(told["covered"]["gaps"], json!([]), "late, not missing");
-        let told = history_of(&at(&[100_000, 101_003, 103_020, 104_010]), None, &[Series::CpuPercent], 10, None, 1000);
+        let told = history_of(&at(&[100_000, 101_003, 103_020, 104_010]), None, None, &[Series::CpuPercent], 10, None, 1000);
         assert_eq!(told["covered"]["gaps"], json!([{ "from_ms": 101_003, "to_ms": 103_020 }]), "one missing");
     }
 
@@ -592,12 +706,80 @@ mod tests {
         }
         let samples: Vec<Arc<Sample>> = (0..5).map(|second| Arc::new(sample(720_000 + second * 1000, Some(50.0)))).collect();
         minutes.add(&samples[0]);
-        let told = history_of(&samples, Some(&minutes), &[Series::CpuPercent], 3600, None, 1000);
+        let told = history_of(&samples, Some(&minutes), None, &[Series::CpuPercent], 3600, None, 1000);
         assert_eq!(told["t_ms"], json!([600_000, 660_000, 720_000, 721_000, 722_000, 723_000, 724_000]));
         assert_eq!(told["series"]["cpu.percent"], json!([20.0, 40.0, 50.0, 50.0, 50.0, 50.0, 50.0]));
         assert_eq!(told["minutes_until_ms"], json!(720_000));
         assert_eq!(told["covered"]["samples"], json!(125));
         assert_eq!(told["covered"]["gaps"], json!([]));
+    }
+
+    fn kept_second(at: u32, cpu: f32, limit: Option<crate::history::Limit>) -> crate::history::Second {
+        let mut values = [None; crate::history::FIELDS];
+        values[crate::history::Field::CpuLoad as usize] = Some(cpu);
+        values[crate::history::Field::MemoryLoad as usize] = Some(25.0);
+        crate::history::Second { at, interval_ms: 1000, cpu_limit: None, gpu_limit: limit, values }
+    }
+
+    /// Before the samples held, each second History kept answers where it keeps every series asked, the minutes
+    /// before those: memory told in bytes of the memory there is, the card's limit by its name. A series it does not
+    /// keep asked with them: minutes alone, as before.
+    #[test]
+    fn older_readings_are_the_seconds_kept() {
+        use crate::history::Limit;
+        let mut minutes = crate::agent::history::Minutes::default();
+        for second in 0..120 {
+            minutes.add(&sample(600_000 + second * 1000, Some(20.0)));
+        }
+        let samples: Vec<Arc<Sample>> = (0..3).map(|second| Arc::new(sample(730_000 + second * 1000, Some(50.0)))).collect();
+        minutes.add(&samples[0]);
+        let seconds: Vec<crate::history::Second> = (0..10).map(|at| kept_second(720 + at, at as f32, (at < 5).then_some(Limit::Power).or(Some(Limit::Thermal)))).collect();
+        let kept = KeptSeconds { seconds: &seconds, card: 0, memory: 16_000 };
+        let series = [Series::CpuPercent, Series::MemoryUsed, Series::Gpu(0, crate::agent::history::GpuSeries::Limit)];
+        let told = history_of(&samples, Some(&minutes), Some(&kept), &series, 3600, None, 1000);
+        let t: Vec<u64> = serde_json::from_value(told["t_ms"].clone()).unwrap();
+        assert_eq!(t[..2], [600_000, 660_000], "the minutes before the seconds");
+        assert_eq!(t[2..12], (720..730).map(|at| at * 1000).collect::<Vec<_>>()[..]);
+        assert_eq!(t[12..], [730_000, 731_000, 732_000]);
+        assert_eq!(told["series"]["cpu.percent"][2], json!(0.0));
+        assert_eq!(told["series"]["memory.used_bytes"][3], json!(4000.0));
+        assert_eq!(told["series"]["gpu0.limit"][2], json!("power"));
+        assert_eq!(told["series"]["gpu0.limit"][0], Value::Null, "minutes keep no limit");
+        assert_eq!(told["seconds_kept"], json!({ "from_ms": 720_000, "to_ms": 730_000 }));
+        assert_eq!(told["covered"]["gaps"], json!([]));
+        assert!(told.get("max").is_none());
+        // In buckets of ten seconds: the mean, the most, and the limit that held the card back most.
+        let told = history_of(&samples, Some(&minutes), Some(&kept), &series, 3600, Some(10_000), 1000);
+        let at = told["t_ms"].as_array().unwrap().iter().position(|t| t == &json!(720_000)).unwrap();
+        assert_eq!(told["series"]["cpu.percent"][at], json!(4.5));
+        assert_eq!(told["max"]["cpu.percent"][at], json!(9.0));
+        assert_eq!(told["series"]["gpu0.limit"][at], json!("thermal"));
+        // A series History does not keep asked too: the minutes answer, the seconds are not used.
+        let told = history_of(&samples, Some(&minutes), Some(&kept), &[Series::CpuPercent, Series::GameFps], 3600, None, 1000);
+        assert_eq!(told["seconds_kept"], Value::Null);
+        assert_eq!(told["t_ms"], json!([600_000, 660_000, 730_000, 731_000, 732_000]));
+    }
+
+    /// A restart is told newest first with its stop code, the errors about it and the last readings kept before it,
+    /// named as get_history names its series (the card's by its number).
+    #[test]
+    fn restarts_are_told_with_the_last_readings_kept() {
+        use crate::history::{HardwareError, Limit, Part, Stop};
+        let seconds = vec![kept_second(100, 97.0, Some(Limit::Thermal))];
+        let stops = [
+            Stop { logged: 50, last: None, back: Some(100), bug_check: None, errors: Vec::new() },
+            Stop { logged: 300, last: Some(100), back: None, bug_check: Some(0x124), errors: vec![HardwareError { logged: 99_000, part: Part::Processor, fatal: true }] },
+        ];
+        let told = restarts_of(&stops, &seconds, 0, 1);
+        assert_eq!(told["restarts"][0]["restarted_ms"], json!(300_000));
+        assert_eq!(told["restarts"][0]["bug_check"], json!("0x00000124"));
+        assert_eq!(told["restarts"][0]["blue_screen"], json!(true));
+        assert_eq!(told["restarts"][0]["hardware_errors"], json!([{ "logged_ms": 99_000, "part": "processor", "fatal": true }]));
+        assert_eq!(told["restarts"][0]["last_readings"]["cpu.percent"], json!(97.0));
+        assert_eq!(told["restarts"][0]["last_readings"]["gpu1.limit"], json!("thermal"));
+        assert_eq!(told["restarts"][1]["last_readings"], Value::Null);
+        // Those before the hours asked left out.
+        assert_eq!(restarts_of(&stops, &seconds, 100, 1)["restarts"].as_array().unwrap().len(), 1);
     }
 
     /// The busiest programs by the measure asked, one not measured by it last, those whose names hold what was asked.

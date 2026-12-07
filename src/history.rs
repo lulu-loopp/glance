@@ -116,6 +116,11 @@ pub struct Second {
     pub values: [Option<f32>; FIELDS],
 }
 
+/// The GPU whose readings are kept (by its number among the GPUs): the first that is not integrated, else the first.
+pub fn card_of(info: &StaticInfo) -> usize {
+    info.gpus.iter().position(|gpu| !gpu.integrated).unwrap_or(0)
+}
+
 impl Field {
     /// Every one, in the order of a slot.
     pub const ALL: [Field; FIELDS] = [Field::CpuTemp, Field::CpuPower, Field::CpuGhz, Field::CpuLoad, Field::GpuTemp, Field::GpuHotSpot, Field::GpuMemoryTemp, Field::GpuPower, Field::GpuMhz, Field::GpuLoad, Field::GpuFan, Field::CpuFan, Field::MemoryLoad, Field::BoardTemp, Field::DriveTemp, Field::NetDown, Field::NetUp, Field::DiskRead, Field::DiskWrite];
@@ -157,7 +162,7 @@ impl Second {
     /// first card's not built into the CPU (or its only card's), its CPU fan's (the first fan, where none is named
     /// for the CPU), its warmest board sensor's and drive's.
     pub fn of(sample: &Sample, info: &StaticInfo, interval: Duration) -> Second {
-        let card = info.gpus.iter().position(|gpu| !gpu.integrated).unwrap_or(0);
+        let card = card_of(info);
         let gpu = sample.gpus.get(card).filter(|gpu| !gpu.asleep);
         let board = sample.board.as_ref();
         let fans = board.map_or(&[][..], |board| &board.fans[..]);
@@ -498,6 +503,38 @@ fn hardware_error(id: u32) -> Option<(Part, bool)> {
         1 => (Part::Other, false),
         _ => return None,
     })
+}
+
+/// How far around a stop the hardware errors Windows logged are told with it (seconds).
+pub const ERRORS_AROUND: u32 = 600;
+
+/// A start after a stop, as History and the agent tell it: when Windows logged it (seconds since the Unix epoch), the last second
+/// kept before it (none: Glance did not run then), the first after, its bug check, the hardware errors logged about it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stop {
+    pub logged: u32,
+    pub last: Option<u32>,
+    pub back: Option<u32>,
+    pub bug_check: Option<u32>,
+    pub errors: Vec<HardwareError>,
+}
+
+/// The stops `restarts` tell of (oldest first), each with the seconds kept about it (`seconds`, in order) and the
+/// `errors` logged near it: the last second kept before each is after the start before it.
+pub fn stops_of(seconds: &[Second], restarts: &[Restart], errors: &[HardwareError]) -> Vec<Stop> {
+    let mut stops = Vec::new();
+    let mut since = 0u32;
+    for restart in restarts {
+        let logged = (restart.logged / 1000) as u32;
+        let before = seconds.partition_point(|second| second.at < logged);
+        let last = before.checked_sub(1).map(|at| seconds[at].at).filter(|at| *at >= since);
+        let back = seconds.get(before).map(|second| second.at);
+        let from = last.unwrap_or(logged).saturating_sub(ERRORS_AROUND);
+        let near = errors.iter().filter(|error| ((error.logged / 1000) as u32) >= from && ((error.logged / 1000) as u32) <= logged + ERRORS_AROUND).cloned().collect();
+        stops.push(Stop { logged, last, back, bug_check: restart.bug_check, errors: near });
+        since = logged;
+    }
+    stops
 }
 
 /// The starts after a stop and the hardware errors Windows logged in the last `within`, oldest first.

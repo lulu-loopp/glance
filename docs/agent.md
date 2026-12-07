@@ -33,7 +33,7 @@ The path is the installed folder's. Glance puts nothing on PATH. In Claude Code 
   version in `_meta`, `server/discover`, no handshake) and the versions before it with an `initialize` handshake
   (2025-11-25, 2025-06-18, 2025-03-26). Standard output carries nothing but MCP. It ends when standard input ends.
 - `glance-cli.exe query <command> [path or words] [--argument value ...]`: one call, its answer written as JSON.
-  Commands: `status`, `hardware`, `readings`, `history`, `processes`, `drives`, `folder-size`, `list`,
+  Commands: `status`, `hardware`, `readings`, `history`, `restarts`, `processes`, `drives`, `folder-size`, `list`,
   `largest-files`, `breakdown`, `search`, `ai-usage` (or a tool's own name). Arguments are the tool's, `_` written
   `-`. A list is `a,b`. A switch stands alone (`--reversed`). `glance-cli.exe --help` lists them.
   Exit codes: 0 done, 1 Glance not running, 2 arguments not read, 3 interface off, 4 the call failed,
@@ -53,7 +53,8 @@ is a result with `isError` and `{ error: { code, message } }`.
 | `glance_status` | Version, interval, where readings come from (sensors, own, direct), history held, each drive's index |
 | `get_hardware` | CPU, board, memory, GPUs, physical drives, network adapter |
 | `get_readings` | The latest sample, by parts (cpu, gpu, memory, network, disk, volumes, sensors, battery, game, devices, wsl, docker, system) |
-| `get_history` | Series over up to 24 hours: every sample for the last minutes, one-minute averages before (kept only while the interface is on) |
+| `get_history` | Series over up to 24 hours: every sample for the last minutes, each second History kept before (where it records and keeps every series asked), one-minute averages before or else (kept only while the interface is on). With a step, each bucket's most too |
+| `get_restarts` | Each unexpected restart Windows logged: its blue screen and stop code, the hardware errors about it, the last readings History kept before it |
 | `top_processes` | The busiest programs by CPU, memory, I/O or GPU |
 | `list_drives` | Indexed drives with space and index state, physical drives with temperature and rates |
 | `folder_size` | A folder's size with everything in it, and its largest children |
@@ -129,6 +130,11 @@ Glance 0.4.14-preview served it, and a test checks every Glance against it. What
 While the switch is on, Glance keeps one average per series per minute for 24 hours, in memory only, next to the few
 minutes of samples it always keeps. Series names are kept once each, and a minute holds only the series it had. Turned
 off, the minutes are let go.
+
+Where Glance's own History records (Settings, History), what it keeps of each second on disk for 24 hours answers
+`get_history` before the samples held, for the series it keeps: the CPU's, the discrete GPU's (all but its memory
+used), memory used (kept as a share of the memory, told in bytes), and the network and disk rates. A call asking any
+other series gets minutes there, so its points are alike. `seconds_kept` says the span the seconds cover.
 
 ## AI usage
 

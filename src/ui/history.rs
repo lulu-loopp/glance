@@ -13,7 +13,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::disk::map::Rect;
-use crate::history::{Field, HardwareError, Limit, Part, Restart, Second, FIELDS, SECONDS};
+use crate::history::{stops_of, Field, HardwareError, Limit, Part, Restart, Second, Stop, FIELDS, SECONDS};
 use crate::ui::canvas::{Align, Canvas, Color, Family, Fill, Font, Point};
 use crate::ui::disk::{button, fill, Palette};
 use crate::ui::gfx::Frame;
@@ -42,8 +42,6 @@ const LANE_H: f32 = 26.0;
 const SHORTEST: u32 = 10;
 /// How long before a stop the range before it shows.
 const BEFORE: u32 = 600;
-/// How far around a stop the hardware errors Windows logged are told with it.
-const ERRORS_AROUND: u32 = 600;
 /// How often what was kept since is read while the page shows.
 const READ_EVERY: Duration = Duration::from_secs(1);
 
@@ -90,34 +88,6 @@ fn named(field: Field, lang: Lang) -> (&'static str, &'static str, usize) {
     }
 }
 
-/// A start after a stop, as the page tells it: when Windows logged it (seconds since the Unix epoch), the last second
-/// kept before it (none: Glance did not run then), the first after, its bug check, the hardware errors logged about it.
-#[derive(Clone, Debug, PartialEq)]
-struct Stop {
-    logged: u32,
-    last: Option<u32>,
-    back: Option<u32>,
-    bug_check: Option<u32>,
-    errors: Vec<HardwareError>,
-}
-
-/// The stops `restarts` tell of (oldest first), each with the seconds kept about it (`seconds`, in order) and the
-/// `errors` logged near it: the last second kept before each is after the start before it.
-fn stops_of(seconds: &[Second], restarts: &[Restart], errors: &[HardwareError]) -> Vec<Stop> {
-    let mut stops = Vec::new();
-    let mut since = 0u32;
-    for restart in restarts {
-        let logged = (restart.logged / 1000) as u32;
-        let before = seconds.partition_point(|second| second.at < logged);
-        let last = before.checked_sub(1).map(|at| seconds[at].at).filter(|at| *at >= since);
-        let back = seconds.get(before).map(|second| second.at);
-        let from = last.unwrap_or(logged).saturating_sub(ERRORS_AROUND);
-        let near = errors.iter().filter(|error| ((error.logged / 1000) as u32) >= from && ((error.logged / 1000) as u32) <= logged + ERRORS_AROUND).cloned().collect();
-        stops.push(Stop { logged, last, back, bug_check: restart.bug_check, errors: near });
-        since = logged;
-    }
-    stops
-}
 
 /// What range of the day is looked at, as its buttons choose it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

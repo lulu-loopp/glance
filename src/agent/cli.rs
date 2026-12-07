@@ -9,11 +9,12 @@ use super::Failure;
 use serde_json::{json, Map, Value};
 
 /// The short names of the calls, and the call each names.
-const COMMANDS: [(&str, &str); 12] = [
+const COMMANDS: [(&str, &str); 13] = [
     ("status", "glance_status"),
     ("hardware", "get_hardware"),
     ("readings", "get_readings"),
     ("history", "get_history"),
+    ("restarts", "get_restarts"),
     ("processes", "top_processes"),
     ("drives", "list_drives"),
     ("folder-size", "folder_size"),
