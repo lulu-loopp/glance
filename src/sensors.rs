@@ -151,6 +151,24 @@ fn on<R>(processors: &Processors, read: impl FnOnce() -> R) -> Option<R> {
     Some(result)
 }
 
+/// `read` run on each of `places` in turn, the thread moved from one to the next and put back once at the end (each
+/// move costs as much as the read): what each read, none where the thread could not be moved there.
+fn on_each<R>(places: &[Processors], mut read: impl FnMut() -> R) -> Vec<Option<R>> {
+    let thread = unsafe { GetCurrentThread() };
+    let mut before = Processors::default();
+    let mut moved = false;
+    let mut told = Vec::with_capacity(places.len());
+    for place in places {
+        let here = unsafe { SetThreadGroupAffinity(thread, place, (!moved).then_some(&mut before as *mut _)) }.as_bool();
+        moved |= here;
+        told.push(here.then(&mut read));
+    }
+    if moved {
+        let _ = unsafe { SetThreadGroupAffinity(thread, &before, None) };
+    }
+    told
+}
+
 /// No CPU package draws a kilowatt. A gap between two readings of an energy
 /// counter shorter than it takes to wrap at that power holds at most one
 /// wrap, which wrapping subtraction undoes; over a longer gap (a stalled or
@@ -392,10 +410,8 @@ impl IntelCpu {
             let celsius = tj_max - ((status >> 16) & 0xFF) as f32;
             sensors.temp = Some(sensors.temp.map_or(celsius, |hottest: f32| hottest.max(celsius)));
         }
-        for core in &self.current_cores {
-            if let Some(Ok(status)) = on(core, || self.module.read("ioctl_read_msr", IA32_THERM_STATUS)) {
-                held.current |= status & (1 << 12) != 0;
-            }
+        for status in on_each(&self.current_cores, || self.module.read("ioctl_read_msr", IA32_THERM_STATUS)).into_iter().flatten().flatten() {
+            held.current |= status & (1 << 12) != 0;
         }
         sensors.limit = told.then(|| held.limit());
         if !self.packages.is_empty() {
@@ -527,6 +543,12 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         };
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            cpu.read();
+        }
+        println!("one read {:?}", started.elapsed() / 100);
+        println!("cores' logs {:x?}", on_each(&cpu.current_cores, || cpu.module.read("ioctl_read_msr", IA32_THERM_STATUS)).into_iter().map(|status| status.and_then(Result::ok).map(|status| status & 0xFF00)).collect::<Vec<_>>());
         read(&mut cpu, "idle");
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let busy: Vec<_> = (0..std::thread::available_parallelism().unwrap().get())
