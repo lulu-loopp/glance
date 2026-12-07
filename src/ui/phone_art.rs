@@ -596,27 +596,49 @@ fn colour(hex: &str) -> Color {
 }
 
 /// The row atop the app's page (see the app's `Computers`): a chip for each PC paired with, the one looked at (this
-/// one, called `name`) lit, one more to add one, and the settings' gear; from `side` on, the screen at `at`, `k` window
-/// pixels to its measure. Where the chip to add and the gear are in the window.
-fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, side: f32, at: Rect, k: f32) -> [(Rect, Part); 2] {
+/// one, called `name`) lit, one more to add one, and the settings' gear. Drawn on this PC (`here`: the PCs it is paired
+/// with, by their names), the one looked at is marked 本机 and those follow it; from `side` on, the screen at `at`, `k` window pixels to its measure. The chips
+/// run on under the gear as the app's row scrolls, cut short before it. Where the chip to add (where it shows) and the
+/// gear are in the window.
+#[allow(clippy::too_many_arguments)]
+fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, here: Option<&[String]>, side: f32, at: Rect, k: f32) -> Vec<(Rect, Part)> {
     let (middle, tall) = (8.0 + 22.0, 36.0);
     let (lit, plain) = (Font::new(Family::Segoe, 13.5, 600.0), Font::new(Family::Segoe, 13.5, 400.0));
-    let wide = frame.gfx.measure(name, lit) + 28.0;
+    let mark = here.map(|_| lang.pick("本机", "This PC"));
+    let wide = frame.gfx.measure(name, lit) + mark.map_or(0.0, |mark| 6.0 + frame.gfx.measure(mark, plain)) + 28.0;
+    // (As far as the row reaches before the gear.)
+    let end = SCREEN.0 - 6.0 - 44.0 - 4.0;
+    unsafe { frame.dc.PushAxisAlignedClip(&rect(0.0, 0.0, end, PCS_ROW), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
     picture.plate(Rect { x: side, y: middle - tall / 2.0, w: wide, h: tall }, tall / 2.0, ACCENT);
     picture.words(name, lit, Color::hex(0x000000, 1.0), side + 14.0, middle + 4.5, false);
+    if let Some(mark) = mark {
+        picture.words(mark, plain, Color::hex(0x000000, 0.6), side + 14.0 + frame.gfx.measure(name, lit) + 6.0, middle + 4.5, false);
+    }
+    let mut x = side + wide + 8.0;
+    for other in here.unwrap_or_default() {
+        let other_w = frame.gfx.measure(other, plain) + 28.0;
+        picture.plate(Rect { x, y: middle - tall / 2.0, w: other_w, h: tall }, tall / 2.0, CARD);
+        picture.words(other, plain, INK, x + 14.0, middle + 4.5, false);
+        x += other_w + 8.0;
+    }
     let add = lang.pick("添加", "Add");
-    let x = side + wide + 8.0;
     let add_w = 10.0 + 18.0 + 4.0 + frame.gfx.measure(add, plain) + 14.0;
     picture.plate(Rect { x, y: middle - tall / 2.0, w: add_w, h: tall }, tall / 2.0, CARD);
     frame.icon(super::icons::Icon::Add, super::canvas::Point { x: x + 10.0 + 9.0, y: middle }, 18.0, DIM);
     picture.words(add, plain, DIM, x + 10.0 + 18.0 + 4.0, middle + 4.5, false);
+    unsafe { frame.dc.PopAxisAlignedClip() };
     frame.icon(super::icons::Icon::Settings, super::canvas::Point { x: SCREEN.0 - 6.0 - 22.0, y: middle }, 22.0, DIM);
     let window = |r: Rect| Rect { x: at.x + r.x * k, y: at.y + r.y * k, w: r.w * k, h: r.h * k };
-    [(window(Rect { x, y: middle - tall / 2.0, w: add_w, h: tall }), Part::Add), (window(Rect { x: SCREEN.0 - 6.0 - 44.0, y: middle - 22.0, w: 44.0, h: 44.0 }), Part::Settings)]
+    let mut parts = Vec::new();
+    if x < end {
+        parts.push((window(Rect { x, y: middle - tall / 2.0, w: add_w.min(end - x), h: tall }), Part::Add));
+    }
+    parts.push((window(Rect { x: SCREEN.0 - 6.0 - 44.0, y: middle - 22.0, w: 44.0, h: 44.0 }), Part::Settings));
+    parts
 }
 
 /// Draws the app's page in `at` (a phone's screen: `SCREEN`, to whatever
-/// size), for the PC called `name`: what the phone would be told of it now
+/// size), for the PC called `name` (drawn on it: `here`, the PCs it is paired with, see `pcs_row`): what the phone would be told of it now
 /// (`reads`: see `remote::figures`), and how the remote says it is
 /// (`state`: what a phone is answered; none, while the remote has not
 /// answered: the page is then a picture, with nothing to press; `off`,
@@ -626,7 +648,7 @@ fn pcs_row(frame: &Frame, picture: &Picture, lang: Lang, name: &str, side: f32, 
 /// along); the ring a colour is made on is open while one is `making`;
 /// the colours kept are being taken away while `removing`.
 #[allow(clippy::too_many_arguments)]
-pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, reads: &Value, state: Option<&Value>, off: bool, seconds: f32, scroll: f32, held: Option<(&Part, f32)>, making: Option<&Making>, removing: bool) -> Painted {
+pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, here: Option<&[String]>, reads: &Value, state: Option<&Value>, off: bool, seconds: f32, scroll: f32, held: Option<(&Part, f32)>, making: Option<&Making>, removing: bool) -> Painted {
     let nothing = Painted { parts: Vec::new(), tall: 0.0 };
     let k = at.w / SCREEN.0;
     let screen = Matrix3x2::scale(k, k) * Matrix3x2::translation(at.x, at.y);
@@ -649,7 +671,7 @@ pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, reads: &Value, sta
 
     let (side, wide) = (16.0, SCREEN.0 - 32.0);
     // The PCs the phone is paired with, as the app has them in a row (this one, and one more to add), and its settings.
-    let row = pcs_row(frame, &picture, lang, name, side, at, k);
+    let row = pcs_row(frame, &picture, lang, name, here, side, at, k);
     // Whose it is, and whether it answers.
     picture.words(name, Font::new(Family::Segoe, 21.0, 600.0), INK, side, PCS_ROW + 50.0, false);
     let answering = match (state.is_some(), off) {
@@ -665,7 +687,7 @@ pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, reads: &Value, sta
     unsafe { frame.dc.PushAxisAlignedClip(&rect(0.0, HEAD, SCREEN.0, at.h / k - HEAD), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
     picture.screen = Matrix3x2::translation(0.0, -scroll) * screen;
     frame.place(picture.screen);
-    let mut parts: Vec<(Rect, Part)> = row.into();
+    let mut parts: Vec<(Rect, Part)> = row;
     // Where a part of the page is in the window, as much of it as shows under the head.
     let shown = |r: Rect| {
         let (top, bottom) = ((r.y - scroll).max(HEAD), (r.y + r.h - scroll).min(at.h / k));

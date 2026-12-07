@@ -9797,7 +9797,8 @@ impl Ui {
             self.phone.making = None;
             self.phone.removing = true;
         }
-        let painted = super::phone_art::paint(frame, Rect { x, y, w, h }, self.lang, &name, &reads, state, !self.remote, self.phone_from.elapsed().as_secs_f32(), self.phone.scroll, held, self.phone.making.as_ref(), self.phone.removing);
+        let others: Vec<String> = self.paired_pcs().iter().map(|pc| if pc.alias.is_empty() { pick(self.lang, "未命名的电脑", "Unnamed PC").to_string() } else { pc.alias.clone() }).collect();
+        let painted = super::phone_art::paint(frame, Rect { x, y, w, h }, self.lang, &name, Some(&others), &reads, state, !self.remote, self.phone_from.elapsed().as_secs_f32(), self.phone.scroll, held, self.phone.making.as_ref(), self.phone.removing);
         self.phone.at = Some((Rect { x, y, w, h }, k));
         self.phone.most = (painted.tall - tall).max(0.0);
         self.phone.scroll = self.phone.scroll.min(self.phone.most);
