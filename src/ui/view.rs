@@ -9015,9 +9015,9 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                     // place, the button left out first).
                     let under = y + h / 2.0 + big.size * 1.15 + if unit.is_empty() { 0.0 } else { theme.small.size * 1.4 } + 6.0;
                     let fits = under + MEDIA_ROW <= y + h;
-                    let chip = weather.as_ref().filter(|_| fits).map(|chip| (chip, weather::chip_width(frame, theme, chip, theme.figure)));
+                    // (A chip wider than the lane left out before the button's room is weighed: the button alone may fit.)
+                    let chip = weather.as_ref().filter(|_| fits).map(|chip| (chip, weather::chip_width(frame, theme, chip, theme.figure))).filter(|(_, wide)| *wide <= w);
                     let tray = ours && fits && MEDIA_ROW + chip.map_or(0.0, |(_, wide)| wide + 4.0) <= w;
-                    let chip = chip.filter(|(_, wide)| *wide <= w);
                     let across = if tray { MEDIA_ROW } else { 0.0 } + chip.map_or(0.0, |(_, wide)| wide + if tray { 4.0 } else { 0.0 });
                     let start = x + (w - across) / 2.0;
                     if let Some((chip, wide)) = chip {
@@ -9517,7 +9517,7 @@ otepad.exe", "Notepad"),
                 let panel = time(&scene);
                 let card = vec![super::weather::card(&scene).unwrap()];
                 let card_layout = Layout::with_columns(vec![card[0].height(&theme)], 1, &theme);
-                let (hours, days) = (super::weather::hours_tall(), super::weather::told(&super::weather::forecast(&celsius, Lang::Zh).unwrap()));
+                let (hours, days) = (super::weather::hours_tall(&crate::weather::made_up(true)), super::weather::told(&super::weather::forecast(&celsius, Lang::Zh).unwrap()));
                 let x2 = 30.0 + laid(&panel, 0.0).width() + 30.0;
                 let x3 = x2 + card_layout.width() + 30.0;
                 pictures.push(((lone.clone(), lone_layout, (30.0, 30.0)), &scene));
