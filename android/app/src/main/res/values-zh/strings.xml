@@ -138,7 +138,7 @@
     <string name="auto_send_videos">新视频自动发到该电脑</string>
     <string name="auto_send_what">拍照后几秒内发出，无需打开本应用。只在与电脑处于同一网络时发送。</string>
     <string name="auto_send_elsewhere">目前发到 %1$s。开启后改为发到该电脑。</string>
-    <string name="auto_screenshots">包括截图</string>
+    <string name="auto_screenshots">包括截图和录屏</string>
     <string name="auto_notice">发送后显示提示</string>
     <string name="auto_sent">已发到 %1$s</string>
     <plurals name="auto_sent_many">

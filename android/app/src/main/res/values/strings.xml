@@ -138,7 +138,7 @@
     <string name="auto_send_videos">Send new videos to this PC automatically</string>
     <string name="auto_send_what">Sent within seconds of being taken, without opening this app. Only on the same network as the PC.</string>
     <string name="auto_send_elsewhere">Currently sent to %1$s. Turning this on sends to this PC instead.</string>
-    <string name="auto_screenshots">Include screenshots</string>
+    <string name="auto_screenshots">Include screenshots and screen recordings</string>
     <string name="auto_notice">Show a notice after sending</string>
     <string name="auto_sent">Sent to %1$s</string>
     <plurals name="auto_sent_many">
@@ -257,7 +257,7 @@
     <string name="hand_failed_to">Couldn\'t send everything to %1$s</string>
     <string name="hand_failed_open">Open Glance to try again</string>
     <!-- Receiving from devices nearby, and sending to them (see docs/nearby.md, "Both ways"). -->
-    <string name="remote_off">This PC doesn't allow remote control. Turn on Allow remote control in Glance settings on the PC, on the Phone remote page.</string>
+    <string name="remote_off">This PC doesn\'t allow remote control. Turn on Allow remote control in Glance settings on the PC, on the Phone remote page.</string>
     <string name="read_only">This PC lets this phone view status only.</string>
     <string name="devices">Devices</string>
     <string name="device_paired">Paired · Can control this PC, accepts files automatically</string>
