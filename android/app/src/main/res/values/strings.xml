@@ -138,7 +138,7 @@
     <string name="auto_send_videos">Send new videos to this PC automatically</string>
     <string name="auto_send_what">Sent within seconds of being taken, without opening this app. Only on the same network as the PC.</string>
     <string name="auto_send_elsewhere">Currently sent to %1$s. Turning this on sends to this PC instead.</string>
-    <string name="auto_screenshots">Include screenshots</string>
+    <string name="auto_screenshots">Include screenshots and screen recordings</string>
     <string name="auto_notice">Show a notice after sending</string>
     <string name="auto_sent">Sent to %1$s</string>
     <plurals name="auto_sent_many">

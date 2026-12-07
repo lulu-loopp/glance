@@ -165,15 +165,16 @@ fun AutoSendCard(pc: Pc, pcs: List<Pc>) {
             Line(stringResource(R.string.auto_send), photosWhat) {
                 Toggle(sendsPhotos, stringResource(R.string.auto_send), enabled = turning == null) { wanted -> if (wanted) turnOn('i') else turnOff('i') }
             }
-            if (sendsPhotos) {
+            Rule()
+            Line(stringResource(R.string.auto_send_videos), if (sendsVideos && !videosReadable) stringResource(R.string.auto_videos_no_access) else null) {
+                Toggle(sendsVideos, stringResource(R.string.auto_send_videos), enabled = turning == null) { wanted -> if (wanted) turnOn('v') else turnOff('v') }
+            }
+            // (What is captured of the screen, pictures and recordings alike: chosen while either kind is sent.)
+            if (sendsPhotos || sendsVideos) {
                 Rule()
                 Line(stringResource(R.string.auto_screenshots), null) {
                     Toggle(screenshots, stringResource(R.string.auto_screenshots)) { AutoSend.setScreenshots(context, it); screenshots = it }
                 }
-            }
-            Rule()
-            Line(stringResource(R.string.auto_send_videos), if (sendsVideos && !videosReadable) stringResource(R.string.auto_videos_no_access) else null) {
-                Toggle(sendsVideos, stringResource(R.string.auto_send_videos), enabled = turning == null) { wanted -> if (wanted) turnOn('v') else turnOff('v') }
             }
             if (here) {
                 // Held in the background: the system's question where it was not let be, else its settings for the app.
