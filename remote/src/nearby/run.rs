@@ -273,6 +273,10 @@ impl Running {
                 Some(_) => self.controls.control(&self.receiver, job, pc, act),
                 None => self.told.tell(Event::Controlled { job, pc, playing: None, taken: false }),
             },
+            Command::Lights { job, pc, set } => match pcs::lights_asked(&set) {
+                Some(_) => self.controls.set_lights(&self.receiver, job, pc, set),
+                None => self.told.tell(Event::LightsSet { job, pc, set: false, lights: None }),
+            },
             Command::FetchGo { job } => self.fetches.decide(job, true),
             Command::StopFetch { job } => self.fetches.decide(job, false),
             Command::Hello => {
@@ -407,6 +411,7 @@ impl Receiver {
 pub fn kept_of(config: &Config) -> Kept {
     let mut kept = config.nearby.clone();
     kept.name = config.name.clone();
+    kept.remote_off = !config.remote;
     kept.trusted.retain(|trusted| trusted.phone.as_ref().is_none_or(|id| config.phones.iter().any(|phone| &phone.id == id && phone.device.is_some() && phone.files)));
     kept
 }

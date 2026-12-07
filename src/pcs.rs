@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::panel::History;
 
 pub mod disk;
+pub mod lights;
 pub mod playback;
 pub mod seek;
 pub mod served;
@@ -355,7 +356,8 @@ pub struct Hello {
 
 /// A paired PC as this PC knows it: its hardware and interval (once it told them), its samples of the longest chart
 /// span (this PC's clock), what they have shown, how viewing it goes and when its last sample came, how it last
-/// answered its hello, what plays there (see `playback`), and the folders its storage component tells of.
+/// answered its hello, what plays there (see `playback`), the folders its storage component tells of, and its lights
+/// (see `lights`).
 #[derive(Default)]
 pub struct Machine {
     pub info: Option<Arc<StaticInfo>>,
@@ -367,6 +369,7 @@ pub struct Machine {
     pub hello: Option<Hello>,
     pub playback: playback::Playback,
     pub folders: Arc<Vec<crate::folders::Folder>>,
+    pub lights: lights::Kept,
 }
 
 impl Machine {

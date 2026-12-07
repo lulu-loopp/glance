@@ -210,6 +210,11 @@ pub enum Event {
     Samples { pc: String, samples: Vec<Value> },
     /// The folders its storage component tells the sizes of, as it told them (told again as they change).
     Folders { pc: String, folders: Value },
+    /// Its lights, as it told them (see `pcs::Lighting::told`, none: it has none to set), told again as they change.
+    Lights { pc: String, lights: Value },
+    /// Lights set `job` (`link::Command::Lights`) of a paired PC done (`set`) or not, and its lights after it where it
+    /// answered.
+    LightsSet { job: u64, pc: String, set: bool, lights: Option<Value> },
     /// How viewing it goes.
     Viewing { pc: String, state: pcs::Viewing },
     /// How a paired PC answered its hello: reached or not, whether it lets this PC view it, its loads where it does.
@@ -299,6 +304,10 @@ pub struct Kept {
     /// What this PC is called, to others as to phones (`Config::name`, put here by `run::kept_of`: not kept here).
     #[serde(skip)]
     pub name: String,
+    /// No paired device may control this PC, phone or PC: the remote is off (`Config::remote`, put here by
+    /// `run::kept_of`: not kept here).
+    #[serde(skip)]
+    pub remote_off: bool,
     pub trusted: Vec<Trusted>,
     /// Devices not trusted are turned away, not asked about.
     pub others_refused: bool,
@@ -458,6 +467,12 @@ impl Kept {
     /// The PC paired with this one by the certificate of `fingerprint`, if it is.
     pub fn paired_with(&self, fingerprint: &str) -> Option<&Paired> {
         self.paired.iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint))
+    }
+
+    /// Whether the PC of `fingerprint` may control this one: paired, let do so (see `Paired::controls_me`), and the
+    /// remote on.
+    pub fn controlled_by(&self, fingerprint: &str) -> bool {
+        !self.remote_off && self.paired_with(fingerprint).is_some_and(Paired::controls_me)
     }
 
     /// The PC of `fingerprint`, called `alias`, reached at `at` (the first where it answered, the others where it is
@@ -672,6 +687,8 @@ pub struct Receiver {
     pub mirror: pcs::Mirror,
     /// What plays on this PC and how loud, read and controlled for a paired PC viewing it (see `pcs`).
     pub player: pcs::Player,
+    /// This PC's lights, as last read for a paired PC viewing it (see `pcs`).
+    pub lit: pcs::Lit,
     /// The paired PCs whose folder to fetch is being listed (one at a time for each).
     pub listings: pcs::Listings,
     /// The room the receiving and the fetches going take on the inbox's drive.
@@ -768,7 +785,7 @@ impl Receiver {
                 }
             }
         }
-        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), player: pcs::Player::default(), listings: pcs::Listings::default(), room: Room::default() })
+        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), player: pcs::Player::default(), lit: pcs::Lit::default(), listings: pcs::Listings::default(), room: Room::default() })
     }
 
     /// Serves what comes to `listener`, a thread to each, for as long as it listens.

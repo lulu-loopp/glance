@@ -4257,7 +4257,7 @@ impl Ui {
                 pick(lang, "可以查看本机", "Can view this PC"),
                 pick(lang, "它可以查看本机的监控读数、搜索和取回文件、查看磁盘", "It can view this PC's readings, search and fetch its files and look at its drives"),
             ),
-            PcMay::Control => (pick(lang, "可以控制播放和音量", "Can control playback and volume"), pick(lang, "关闭后，它只能查看本机的播放和音量", "When off, it can only see what's playing on this PC and its volume")),
+            PcMay::Control => (pick(lang, "控制本机", "Control this PC"), pick(lang, "关闭后，该设备仅能查看", "When off, this device can only view")),
             PcMay::Files => (pick(lang, "直接接收文件", "Accept files automatically"), pick(lang, "关闭后，这台电脑发来的文件每次询问", "When off, you are asked each time this PC sends files")),
         }
     }
@@ -4271,10 +4271,7 @@ impl Ui {
     fn phone_may_words(&self, may: crate::phone::May) -> (&'static str, &'static str) {
         let lang = self.lang;
         match may {
-            crate::phone::May::Control => (
-                pick(lang, "控制本机", "Control this PC"),
-                pick(lang, "屏幕、灯光、音量、亮度与电源模式。关闭后，手机仅能查看状态", "Screens, lights, volume, brightness and power mode. When off, the phone can only view status"),
-            ),
+            crate::phone::May::Control => (pick(lang, "控制本机", "Control this PC"), pick(lang, "关闭后，该设备仅能查看", "When off, this device can only view")),
             crate::phone::May::Files => (pick(lang, "直接接收文件", "Accept files automatically"), pick(lang, "关闭后，该手机发来的文件每次询问", "When off, you are asked each time this phone sends files")),
         }
     }
@@ -6164,13 +6161,14 @@ impl Ui {
                 )),
                 self.remote_screens,
             ),
+            // (Every device paired, phones and PCs alike: each one's own switch turns it to viewing alone.)
             Switch::Remote => {
                 let hint = if self.remote_there {
-                    p("通过手机关闭屏幕与灯光，调节音量与亮度。仅在本地网络中可用", "Control screens, lights, volume and brightness from a phone, on the local network only")
+                    p("已配对的手机和电脑可控制本机", "Paired phones and PCs can control this PC")
                 } else {
                     p("此版本的 Glance 未包含手机遥控程序", "This version of Glance doesn't include Phone remote")
                 };
-                return (p("开启手机遥控", "Phone remote"), Some(Cow::Borrowed(hint)), self.remote);
+                return (p("允许遥控本机", "Allow remote control"), Some(Cow::Borrowed(hint)), self.remote);
             }
             // (With what the devices nearby see this PC as: its name is changed on the devices' page.)
             Switch::Nearby => {
@@ -7493,8 +7491,8 @@ impl Ui {
                         pc.view_me ^= true;
                         ("view", pc.view_me)
                     }
-                    // (Not while it may not view this PC: dimmed then, see `paint`.)
-                    PcMay::Control if !pc.view_me => return,
+                    // (Not while it may not view this PC, or remote control is not allowed: dimmed then, see `paint`.)
+                    PcMay::Control if !pc.view_me || !self.remote => return,
                     PcMay::Control => {
                         pc.control_me ^= true;
                         ("control", pc.control_me)
@@ -7552,6 +7550,10 @@ impl Ui {
             // not taken), and the phones read again as it answers.
             Target::PhoneMay(id, may) => {
                 if self.remote_asked.as_ref().is_some_and(|asked| !asked.is_finished()) {
+                    return;
+                }
+                // (Not while remote control is not allowed: dimmed then, see `paint`.)
+                if may == crate::phone::May::Control && !self.remote {
                     return;
                 }
                 let Some(phone) = self.phones.iter_mut().find(|phone| phone.id == id) else { return };
@@ -9161,13 +9163,16 @@ impl Ui {
                         crate::phone::May::Control => phone.control,
                         crate::phone::May::Files => phone.files,
                     });
+                    // (Control dimmed and still while remote control is not allowed: no device controls this PC then.)
+                    let enabled = may != crate::phone::May::Control || self.remote;
                     let switch_left = left + width - ROW_SIDE - 40.0;
                     let cy = y + row_height / 2.0;
-                    field_label(frame, palette, name, Some(word), label, hint, left + ITEM_INSET, cy, switch_left - 16.0 - left - ITEM_INSET);
+                    let colors = if enabled { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
+                    field_label_in(frame, colors, name, Some(word), label, hint, left + ITEM_INSET, cy, switch_left - 16.0 - left - ITEM_INSET);
                     let target = Target::PhoneMay(id.clone(), may);
                     let pressed = self.pressed == Some(target.clone());
-                    self.toggle(frame, palette, format!("phone:{id}:{may:?}"), on, true, switch_left, cy, now, pressed);
-                    if usable {
+                    self.toggle(frame, palette, format!("phone:{id}:{may:?}"), on, enabled, switch_left, cy, now, pressed);
+                    if usable && enabled {
                         self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                     }
                 }
@@ -9179,8 +9184,9 @@ impl Ui {
                         PcMay::Control => pc.control_me,
                         PcMay::Files => pc.files,
                     });
-                    // (Control dimmed and still while it may not view this PC: it controls nothing then.)
-                    let enabled = may != PcMay::Control || self.paired_pc(&fingerprint).is_some_and(|pc| pc.view_me);
+                    // (Control dimmed and still while it may not view this PC, or remote control is not allowed: it
+                    // controls nothing then.)
+                    let enabled = may != PcMay::Control || (self.remote && self.paired_pc(&fingerprint).is_some_and(|pc| pc.view_me));
                     let switch_left = left + width - ROW_SIDE - 40.0;
                     let cy = y + row_height / 2.0;
                     let colors = if enabled { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
@@ -10203,7 +10209,7 @@ impl Ui {
         fill(frame, Color::hex(0xFFFFFF, 1.0), square.x, square.y, square.w, square.h, 8.0);
         stroke_inside(frame, square, 8.0, palette.card_stroke);
         let (code, missing) = match self.stage_shows {
-            CodeFor::Pairing if !running => (None, pick(lang, "请先开启“手机遥控”或“附近传输”，再添加手机", "Turn on Phone remote or Nearby sharing first, then add a phone")),
+            CodeFor::Pairing if !running => (None, pick(lang, "请先开启“允许遥控本机”或“接收附近设备的文件”，再添加手机", "Turn on Allow remote control or Receive files from nearby devices first, then add a phone")),
             CodeFor::Pairing if self.offer_failed => (None, pick(lang, "未能生成配对码", "Couldn't create the pairing code")),
             CodeFor::Pairing => (self.offer.as_ref().map(|(offer, _)| &offer.code), pick(lang, "正在生成配对码", "Creating the pairing code")),
             CodeFor::App => match &self.app_code {

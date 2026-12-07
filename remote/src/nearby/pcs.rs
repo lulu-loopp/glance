@@ -47,6 +47,9 @@ const LOOK_FOR: Duration = Duration::from_secs(5);
 const DISK_FOR: Duration = Duration::from_secs(15);
 /// How long a sound ask or set waits for Glance (the outputs and programs read, or one set and read again).
 const SOUND_FOR: Duration = Duration::from_secs(3);
+/// How long the lights, as read, serve the answers asked meanwhile (several PCs viewing, each asking every interval:
+/// OpenRGB is asked each time they are read).
+const LIGHTS_SERVE: Duration = Duration::from_secs(2);
 /// The most programs a sound ask may say it has the pictures of, and the longest program key or output id taken.
 const MOST_PICTURED: usize = 256;
 const MOST_SOUND_KEY: usize = 1024;
@@ -250,6 +253,64 @@ pub const MOST_PLAYING_TEXT: usize = 256;
 const MOST_TIME: u64 = 253_402_300_799_999;
 /// The farthest into a track a control may move it (seconds: a day).
 const MOST_SEEK: f64 = 86_400.0;
+
+// ---- The PC viewed: its lights, read and set ----
+
+/// This PC's lights, as the helper sets them for phones: how they are, as a PC viewing this one is told them, and set
+/// as one controlling it asks.
+pub trait Lighting: Send + Sync {
+    /// Whether they are on (none: not known), whether their colour can be chosen, their colour (RRGGBB) and effect, the
+    /// colours to choose from, and whether they can follow how warm this PC is: none where there are none to set.
+    fn told(&self) -> Option<Value>;
+    /// Set as asked: whether it was.
+    fn set(&self, asked: &LightsAsked) -> Result<(), String>;
+}
+
+/// The helper's lights, once it is there.
+pub static LIGHTING: std::sync::OnceLock<Box<dyn Lighting>> = std::sync::OnceLock::new();
+
+/// What a PC controlling this one asks of its lights: on or out; or lit in a colour (RRGGBB, upper case), or doing an
+/// effect.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LightsAsked {
+    On(bool),
+    Color(String),
+    Effect(crate::config::Effect),
+}
+
+/// What a lights' set says (as `/lights` takes it, and nothing else): `on`, `color` or `effect`. Else none.
+pub fn lights_asked(body: &Value) -> Option<LightsAsked> {
+    let asked = body.as_object().filter(|asked| asked.len() == 1)?;
+    let (name, value) = asked.iter().next()?;
+    match name.as_str() {
+        "on" => value.as_bool().map(LightsAsked::On),
+        "color" => value.as_str().filter(|color| color.len() == 6 && color.bytes().all(|b| b.is_ascii_hexdigit())).map(|color| LightsAsked::Color(color.to_ascii_uppercase())),
+        "effect" => serde_json::from_value(value.clone()).ok().map(LightsAsked::Effect),
+        _ => None,
+    }
+}
+
+/// The lights as last read, serving the answers asked within `LIGHTS_SERVE`.
+#[derive(Default)]
+pub struct Lit(Mutex<Option<(Instant, Option<Value>)>>);
+
+impl Lit {
+    /// How the lights are (see `Lighting::told`): none where there are none, or no helper to tell.
+    pub fn told(&self) -> Option<Value> {
+        let mut last = self.0.lock().unwrap();
+        if let Some((_, told)) = last.as_ref().filter(|(at, _)| at.elapsed() < LIGHTS_SERVE) {
+            return told.clone();
+        }
+        let told = LIGHTING.get().and_then(|lighting| lighting.told());
+        *last = Some((Instant::now(), told.clone()));
+        told
+    }
+
+    /// The lights set: read anew as they are next told.
+    pub fn forget(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
 
 /// What plays on this PC and how loud, as the helper reads it: its title, artist, album and program (each empty where
 /// it is not said; all, with nothing playing), whether it plays, how far into its track it is and how long that is
@@ -680,6 +741,7 @@ impl Receiver {
                 let generation = self.mirror.wanted(&*self.told).ok_or((503, "not running"))?;
                 let mut answer = self.mirror.panel(generation).ok_or((503, "not running"))?;
                 answer["playing"] = self.playing_for(&paired.fingerprint);
+                answer["lights"] = self.lights_for(&paired.fingerprint);
                 // (A switch turned off while it waited, or what plays was read: not answered.)
                 if !viewing(&paired.fingerprint) {
                     return Err((403, "not allowed"));
@@ -694,6 +756,7 @@ impl Receiver {
                 let (Some(generation), Some(from)) = (number("generation"), number("from")) else { return Err((400, "no cursor")) };
                 let mut answer = self.mirror.next(generation, from, number("folders")).ok_or((409, "start again"))?;
                 answer["playing"] = self.playing_for(&paired.fingerprint);
+                answer["lights"] = self.lights_for(&paired.fingerprint);
                 if !viewing(&paired.fingerprint) {
                     return Err((403, "not allowed"));
                 }
@@ -701,12 +764,12 @@ impl Receiver {
                 Ok(Some((200, answer.to_string())))
             }
             ("POST", "/control") => {
-                if !paired.controls_me() {
+                if !(self.kept)().controlled_by(&paired.fingerprint) {
                     return Err((403, "not allowed"));
                 }
                 let control = control_asked(&json()?).ok_or((400, "not understood"))?;
                 // (Its switches looked at again as its turn comes: one turned off meanwhile, it is not done.)
-                let allowed = || (self.kept)().paired_with(&paired.fingerprint).is_some_and(super::Paired::controls_me);
+                let allowed = || (self.kept)().controlled_by(&paired.fingerprint);
                 let (taken, heard) = self.player.control(&control, &allowed)?;
                 // (What plays now told only to a PC still let view this one.)
                 if !viewing(&paired.fingerprint) {
@@ -752,6 +815,26 @@ impl Receiver {
                 let reply = self.replied(&question, DISK_FOR, &paired.fingerprint)?;
                 Ok(Some((200, reply.to_string())))
             }
+            ("POST", "/lights") => {
+                if !(self.kept)().controlled_by(&paired.fingerprint) {
+                    return Err((403, "not allowed"));
+                }
+                let asked = lights_asked(&json()?).ok_or((400, "not understood"))?;
+                let lighting = LIGHTING.get().ok_or((404, "no lights"))?;
+                // (A switch turned off while it waited for the body: not done.)
+                if !(self.kept)().controlled_by(&paired.fingerprint) {
+                    return Err((403, "not allowed"));
+                }
+                let set = lighting.set(&asked);
+                self.lit.forget();
+                if let Err(why) = &set {
+                    crate::journal::note(format!("nearby: the lights {} asked were not set ({why})", paired.alias));
+                }
+                if !viewing(&paired.fingerprint) {
+                    return Err((403, "not allowed"));
+                }
+                Ok(Some((200, json!({ "set": set.is_ok(), "lights": self.lights_for(&paired.fingerprint) }).to_string())))
+            }
             ("POST", "/sound") => {
                 if !paired.view_me {
                     return Err((403, "not allowed"));
@@ -759,11 +842,11 @@ impl Receiver {
                 let question = json!({ "sound": sound_asked(&json()?).ok_or((400, "not understood"))? });
                 self.viewed_by(paired);
                 let mut reply = self.replied(&question, SOUND_FOR, &paired.fingerprint)?;
-                reply["control"] = json!((self.kept)().paired_with(&paired.fingerprint).is_some_and(super::Paired::controls_me));
+                reply["control"] = json!((self.kept)().controlled_by(&paired.fingerprint));
                 Ok(Some((200, reply.to_string())))
             }
             ("POST", "/sound/set") => {
-                let allowed = || (self.kept)().paired_with(&paired.fingerprint).is_some_and(super::Paired::controls_me);
+                let allowed = || (self.kept)().controlled_by(&paired.fingerprint);
                 if !allowed() {
                     return Err((403, "not allowed"));
                 }
@@ -806,9 +889,17 @@ impl Receiver {
         Ok((file, length, written, paired.fingerprint))
     }
 
+    /// The lights here, for the paired PC of `fingerprint` (see `Lighting::told`), with whether it may set them as its
+    /// switches are now: none where there are none.
+    fn lights_for(&self, fingerprint: &str) -> Value {
+        let Some(mut told) = self.lit.told() else { return Value::Null };
+        told["control"] = json!((self.kept)().controlled_by(fingerprint));
+        told
+    }
+
     /// What plays here and how loud, for the paired PC of `fingerprint` (see `played`), as its switches are now.
     fn playing_for(&self, fingerprint: &str) -> Value {
-        let controls = (self.kept)().paired_with(fingerprint).is_some_and(super::Paired::controls_me);
+        let controls = (self.kept)().controlled_by(fingerprint);
         played(&self.player.heard(), controls)
     }
 
@@ -1186,6 +1277,18 @@ fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
                 stop.unless_stopped(|| told.tell(Event::Playing { pc: pc.to_string(), playing }));
             }
         };
+        // (Its lights, told with each answer: Glance told them where they changed.)
+        let mut lights_told: Option<Value> = None;
+        let tell_lights = |answer: &Value, lights_told: &mut Option<Value>| {
+            let Some(lights) = answer.get("lights").filter(|lights| lights.is_object() || lights.is_null()) else { return };
+            if lights_told.as_ref() != Some(lights) {
+                let event = Event::Lights { pc: pc.to_string(), lights: lights.clone() };
+                if serde_json::to_string(&event).is_ok_and(|line| line.len() <= MOST_LINE) {
+                    stop.unless_stopped(|| told.tell(event));
+                }
+                *lights_told = Some(lights.clone());
+            }
+        };
         // (Its folders, told with an answer where they changed: the revision of those told, asked with the next.)
         let mut folders_told = None;
         let tell_folders = |answer: &Value, folders_told: &mut Option<u64>| {
@@ -1202,6 +1305,7 @@ fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
             tell_samples(told, pc, samples, skew);
         });
         tell_folders(&panel, &mut folders_told);
+        tell_lights(&panel, &mut lights_told);
         tell_playing(&panel, came);
         state(Viewing::Reached);
         // Then what comes after, till it is begun again (its generation over, its hardware told again) or fails.
@@ -1220,6 +1324,7 @@ fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
                         stop.unless_stopped(|| tell_samples(told, pc, samples, skew));
                     }
                     tell_folders(&more, &mut folders_told);
+                    tell_lights(&more, &mut lights_told);
                     tell_playing(&more, came);
                 }
                 Answered::Read(_) | Answered::Again => break,

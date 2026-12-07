@@ -39,6 +39,11 @@ const LINE: f32 = 16.0;
 /// The sound and what plays: the room over each, and how tall what is pressed there is.
 pub(crate) const MEDIA_GAP: f32 = 8.0;
 pub(crate) const MEDIA_ROW: f32 = 24.0;
+/// Between another PC's lights' colours and what they do (see `Block::Lights`); how wide each colour is, and the room
+/// between two.
+const LIGHTS_GAP: f32 = 4.0;
+const LIGHT_DOT: f32 = 14.0;
+const LIGHT_DOT_GAP: f32 = 10.0;
 /// The sound's output named before its track (see `Block::Sound`): how far its plate reaches before the name, and how
 /// large its arrow is.
 const OUTPUT_PAD: f32 = 8.0;
@@ -325,6 +330,8 @@ pub enum Hit {
     VolumeUp,
     /// The track of what is followed, pressed (and dragged along) where in it it is to play from.
     Seek(crate::playing::Follow),
+    /// Another PC's lights (see `Block::Lights`): put on or out, lit in one of their colours, or doing an effect.
+    Lights(LightsHit),
     /// A drive's row in the storage lane: the drive opened, by its letter (not its place among the drives seen: a
     /// drive put in or taken out between the drawing and the press would move another into it).
     Drive(char),
@@ -1097,13 +1104,15 @@ pub struct Pcs {
     pub playing: Option<PlayedThere>,
     /// The folders another PC shown tells the sizes of, as it told them (see `pcs::folders_told`).
     pub folders: Arc<Vec<crate::folders::Folder>>,
+    /// Another PC's lights, as they are shown (see `pcs::lights`), where it has some its helper sets.
+    pub lights: Option<crate::pcs::lights::Lights>,
 }
 
 // (How lit its readings are is not drawn in them: they are drawn as they are, and shown through a layer as lit.)
 impl std::hash::Hash for Pcs {
     fn hash<H: std::hash::Hasher>(&self, key: &mut H) {
-        let Pcs { dots, shown, status, tall, wide, lit: _, playing, folders } = self;
-        (dots, shown, status, tall, wide, playing, folders).hash(key);
+        let Pcs { dots, shown, status, tall, wide, lit: _, playing, folders, lights } = self;
+        (dots, shown, status, tall, wide, playing, folders, lights).hash(key);
     }
 }
 
@@ -1126,6 +1135,27 @@ impl std::hash::Hash for PlayedThere {
         let timeline = timeline.map(|timeline| (timeline.at as u32, timeline.length as u32, timeline.seekable));
         (title, artist, album, app, playing, volume, muted, timeline, players).hash(key);
         (clock, offset_min, output, control).hash(key);
+    }
+}
+
+/// What of another PC's lights a press is on: what puts them on or out; a colour, by its place among those told; an
+/// effect, by its place among `pcs::lights::Effect::ALL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LightsHit {
+    Power,
+    Colour(u8),
+    Effect(u8),
+}
+
+impl LightsHit {
+    /// What it asks of `lights` as they are shown: none where it asks nothing (a colour or an effect not among them).
+    pub fn set(self, lights: &crate::pcs::lights::Lights) -> Option<crate::pcs::lights::Set> {
+        use crate::pcs::lights::{Effect, Set};
+        match self {
+            LightsHit::Power => Some(Set::On(lights.on == Some(false))),
+            LightsHit::Colour(at) => lights.colours.get(usize::from(at)).map(|colour| Set::Color(colour.clone())),
+            LightsHit::Effect(at) => Effect::ALL.get(usize::from(at)).map(|effect| Set::Effect(*effect)),
+        }
     }
 }
 
@@ -1175,6 +1205,12 @@ impl Pcs {
     /// Whether it shows another PC than this one.
     pub fn remote(&self) -> bool {
         self.shown != 0
+    }
+
+    /// Whether another PC shown lets this PC control it, as what plays there or its lights tell (both by the same
+    /// switches of it).
+    pub fn controlled(&self) -> bool {
+        self.remote() && (self.playing.as_ref().is_some_and(|there| there.control) || self.lights.as_ref().is_some_and(|lights| lights.control))
     }
 
     /// What the PC shown is called.
@@ -1328,6 +1364,9 @@ enum Block {
     /// mutes it; named by the output it plays on, where that is known (pressed, the outputs and the programs' sound
     /// open beside: see `beside::Page::Sound`), and whether those are open.
     Sound { level: u8, muted: bool, output: Option<String>, open: bool },
+    /// Another PC's lights (see `pcs::lights`): put on or out at the end of their row, where they can be coloured
+    /// the colours to light them in and, under those, what they do.
+    Lights(crate::pcs::lights::Lights),
     /// What plays (and, under it, by whom and where), with what pauses,
     /// plays and skips it.
     /// `players`: how many tell Windows what they play (the line under the title switches between them).
@@ -3512,6 +3551,7 @@ impl Block {
             Block::Devices { devices, rings: true, .. } => DEVICE_RINGS_TOP + rings_tall(devices.len()),
             Block::Devices { devices, rings: false, .. } => devices.len() as f32 * (DEVICE_ROW_GAP + DEVICE_ROW),
             Block::Sound { .. } => MEDIA_GAP + MEDIA_ROW,
+            Block::Lights(lights) => MEDIA_GAP + MEDIA_ROW + if lights.coloured { LIGHTS_GAP + MEDIA_ROW } else { 0.0 },
             Block::Playing { .. } => MEDIA_GAP + 2.0 * LINE,
             Block::Progress { .. } => MEDIA_ROW,
             Block::Lyric { .. } => MEDIA_GAP + 2.0 * LINE,
@@ -3557,6 +3597,7 @@ impl Hash for Block {
             Block::Columns { rows, gap } => (rows, gap.to_bits()).hash(state),
             Block::Devices { devices, rings, full } => (devices, rings, full).hash(state),
             Block::Sound { level, muted, output, open } => (level, muted, output, open).hash(state),
+            Block::Lights(lights) => lights.hash(state),
             Block::Playing { title, about, playing, players } => (title, about, playing, players).hash(state),
             Block::Progress { at, length, seekable } => (at, length, seekable).hash(state),
             Block::Lyric { line, under, said, glide } => (line, under, said, glide).hash(state),
@@ -4922,6 +4963,10 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
                     });
                 }
             }
+            // Another PC's lights, where it has some its helper sets.
+            if let Some(lights) = scene.pcs.filter(|pcs| pcs.remote()).and_then(|pcs| pcs.lights.clone()) {
+                blocks.push(Block::Lights(lights));
+            }
             // The music's line, while what plays is it (a video playing meanwhile has none); none where none were found.
             // (Another PC's lines are not shown: its music is not followed here.)
             if on("lyrics") && seen.lyric && there.is_none() {
@@ -5548,6 +5593,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             Block::Columns { .. } => "columns",
             Block::Devices { .. } => "devices",
             Block::Sound { .. } => "sound",
+            Block::Lights(_) => "lights",
             Block::Playing { .. } => "playing",
             Block::Progress { .. } => "progress",
             Block::Lyric { .. } => "lyric",
@@ -5838,6 +5884,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 let hit = Hit::Media(crate::playing::Key::Mute, crate::playing::Follow::Any);
                 pressed(frame, scene, hits, hit, if *muted { Icon::Muted } else { Icon::Volume }, mute, row, *muted);
             }
+            (Block::Lights(lights), Pass::Content) => paint_lights(frame, scene, lights, (left, y, width), plot_left, &part, hits),
             (Block::Progress { at, length, seekable }, Pass::Content) => {
                 // How far in it is where a meter's name is; the track, with a knob where it is dragged along; how
                 // long it is at the end.
@@ -7948,6 +7995,94 @@ pub(crate) fn filled_part(frame: &dyn Canvas, whole: (f32, f32, f32, f32), fract
 /// Something pressed, as the bar's are: its glyph in a square from (`left`,
 /// `top`), on a plate while the pointer is over it or it is `lit`.
 #[allow(clippy::too_many_arguments)]
+/// Another PC's `lights` (see `Block::Lights`), from (`left`, `top`), `width` across, their colours from `plot_left`
+/// (where a meter's track begins): as the sound's row is laid out, their name, the colours (the one they are lit in
+/// ringed, as many as there is room for), and what puts them on or out at its end; under that, what they do, the one
+/// they do chosen as a page's tab is. Out, the colours and the effects are fainter: one pressed lights them so. Doing
+/// every colour in turn, the colour is not theirs to choose.
+fn paint_lights(frame: &dyn Canvas, scene: &Scene, lights: &crate::pcs::lights::Lights, (left, top, width): (f32, f32, f32), plot_left: f32, part: &dyn Fn(&str), hits: &mut Vec<HitBox>) {
+    use crate::pcs::lights::Effect;
+    let theme = scene.theme;
+    let lang = scene.lang;
+    let (row, middle) = (top + MEDIA_GAP, top + MEDIA_GAP + MEDIA_ROW / 2.0);
+    let on = lights.on != Some(false);
+    part("label");
+    frame.text(lang.pick("灯光", "Lights"), theme.small, theme.text2, left, frame.line_top(theme.small, middle), LABEL, Align::Start);
+    let power = left + width - MEDIA_ROW;
+    part("power");
+    pressed(frame, scene, hits, Hit::Lights(LightsHit::Power), if on { Icon::Lightbulb } else { Icon::LightbulbOff }, power, row, false);
+    if !lights.coloured {
+        return;
+    }
+    let faint = if on { 1.0 } else { 0.45 };
+    let rainbow = lights.effect == Effect::Rainbow;
+    let step = LIGHT_DOT + LIGHT_DOT_GAP;
+    let fits = ((power - 6.0 - plot_left + LIGHT_DOT_GAP) / step).floor().max(0.0) as usize;
+    for (at, colour) in lights.colours.iter().take(fits).enumerate() {
+        let hit = Hit::Lights(LightsHit::Colour(at as u8));
+        let x = plot_left + at as f32 * step;
+        let centre = Point { x: x + LIGHT_DOT / 2.0, y: middle };
+        part(&format!("colour{at}"));
+        let rgb = u32::from_str_radix(colour, 16).unwrap_or(0xFFFFFF);
+        frame.fill_circle(Color::hex(rgb, if rainbow { 0.3 } else { faint }), centre, LIGHT_DOT / 2.0);
+        // (Edged, so that white shows on a light sheet.)
+        frame.stroke_rounded(Fill::Solid(theme.rule), x, middle - LIGHT_DOT / 2.0, LIGHT_DOT, LIGHT_DOT, LIGHT_DOT / 2.0, 1.0);
+        let chosen = !rainbow && *colour == lights.color;
+        let pointed = !rainbow && scene.hover == Some(hit);
+        if chosen || pointed {
+            let ring = LIGHT_DOT + 6.0;
+            let ink = if chosen { theme.text.alpha(faint) } else { theme.text3 };
+            frame.stroke_rounded(Fill::Solid(ink), centre.x - ring / 2.0, middle - ring / 2.0, ring, ring, ring / 2.0, 1.5);
+        }
+        if !rainbow {
+            hits.push((x - LIGHT_DOT_GAP / 2.0, row, step, MEDIA_ROW, hit));
+        }
+    }
+    // What they do: by how warm the PC is only where its Glance tells that (or where they do so already).
+    let font = theme.small;
+    let chips = TAB_PAD - 2.0;
+    let offered: Vec<(usize, Effect)> = Effect::ALL.into_iter().enumerate().filter(|(_, effect)| *effect != Effect::Heat || lights.heat || lights.effect == Effect::Heat).collect();
+    let named = |effect: Effect| match effect {
+        Effect::Steady => lang.pick("常亮", "Steady"),
+        Effect::Breathing => lang.pick("呼吸", "Breathing"),
+        Effect::Rainbow => lang.pick("彩虹", "Rainbow"),
+        Effect::Heat => lang.pick("跟随温度", "By heat"),
+    };
+    let widths: Vec<f32> = offered.iter().map(|(_, effect)| 2.0 * chips + frame.measure(named(*effect), font)).collect();
+    let gap = 2.0;
+    let whole = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+    // (Under the colours where they fit there; else from the row's start.)
+    let start = if plot_left - chips + whole <= left + width { plot_left - chips } else { left - chips };
+    let pill = top + MEDIA_GAP + MEDIA_ROW + LIGHTS_GAP;
+    let mut x = start;
+    let boxes: Vec<(f32, f32)> = widths
+        .iter()
+        .map(|wide| {
+            let at = x;
+            x += wide + gap;
+            (at, *wide)
+        })
+        .collect();
+    let chosen = offered.iter().position(|(_, effect)| *effect == lights.effect).unwrap_or(0);
+    let hovered = offered.iter().position(|(at, _)| scene.hover == Some(Hit::Lights(LightsHit::Effect(*at as u8))));
+    part("effects");
+    if theme.skin == Skin::Glass {
+        glass_choice(frame, theme, (pill, MEDIA_ROW), &boxes, chosen, None, hovered);
+    } else {
+        if let Some(&(x, w)) = hovered.filter(|at| *at != chosen).and_then(|at| boxes.get(at)) {
+            frame.fill_rounded(theme.hover.alpha(0.6), x, pill, w, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
+        }
+        choice_mark(frame, theme, &boxes, chosen, None, pill + MEDIA_ROW - 3.0, 12.0, chips);
+    }
+    let line = frame.line_in(font, pill, MEDIA_ROW);
+    for (place, ((at, effect), (x, wide))) in offered.iter().zip(&boxes).enumerate() {
+        let lit = place == chosen || hovered == Some(place);
+        let words = if lit { theme.text } else { theme.text3 };
+        frame.text(named(*effect), font, words.alpha(if place == chosen { faint } else { 1.0 }), x + chips, line, wide - 2.0 * chips + 1.0, Align::Start);
+        hits.push((*x, pill, *wide, MEDIA_ROW, Hit::Lights(LightsHit::Effect(*at as u8))));
+    }
+}
+
 fn pressed(frame: &dyn Canvas, scene: &Scene, hits: &mut Vec<HitBox>, hit: Hit, icon: Icon, left: f32, top: f32, lit: bool) {
     let theme = scene.theme;
     let hovered = scene.hover == Some(hit);
@@ -9566,7 +9701,7 @@ otepad.exe", "Notepad"),
         let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
         let dot = |name: &str| PcDot { pc: (name != "DESKTOP-7K2QM").then(|| name.into()), name: name.into(), reached: true };
-        let pcs = |status: PcStatus| Pcs { dots: vec![dot("DESKTOP-7K2QM"), dot("WORKSTATION")], shown: 1, status, tall: 0, wide: 0, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None, folders: Default::default() };
+        let pcs = |status: PcStatus| Pcs { dots: vec![dot("DESKTOP-7K2QM"), dot("WORKSTATION")], shown: 1, status, tall: 0, wide: 0, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None, folders: Default::default(), lights: None };
         let (current, lost) = (pcs(PcStatus::Current), pcs(PcStatus::Lost));
         for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
             for dark in [false, true] {
@@ -11962,7 +12097,7 @@ otepad.exe", "Notepad"),
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["storage".to_string()]));
         let seen = Seen::of(history);
         let dot = |name: &str| PcDot { pc: Some(name.into()), name: name.into(), reached: true };
-        let there = Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Arc::new(told[1..].to_vec()) };
+        let there = Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Arc::new(told[1..].to_vec()), lights: None };
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(&there) };
         let blocks = lane(&scene, "storage", Detail::Full).unwrap();
         let rows = blocks.iter().find_map(|block| if let Block::Folders { rows, .. } = block { Some(format!("{rows:?}")) } else { None }).unwrap();
@@ -14352,7 +14487,7 @@ seven".into()));
         // (03:04 UTC on 2026-11-30: 12:04 where it is, nine hours east.)
         let now = crate::playing::Now { title: "Song".into(), artist: "Singer".into(), app: "Player".into(), playing: true, volume: Some(30), timeline: Some(crate::playing::Timeline { at: 61.0, length: 200.0, seekable: true }), players: 2, ..Default::default() };
         let there = |control| PlayedThere { now: now.clone(), clock: 1_796_007_840_000, offset_min: 540, output: Some("Headphones".into()), control };
-        let pcs = |playing| Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing, folders: Default::default() };
+        let pcs = |playing| Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing, folders: Default::default(), lights: None };
         let shown = |pcs: &Pcs| {
             let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(pcs) };
             (shown_ids(&scene), lane(&scene, "time", Detail::Full).unwrap_or_default())
@@ -14368,6 +14503,59 @@ seven".into()));
         assert!(!blocks.iter().any(|block| matches!(block, Block::Lyric { .. })));
     }
 
+    /// Another PC's lights show in its time's lane where it has some: what puts them on or out, the colours that fit
+    /// before it (none to press while they do every colour in turn) and what they do under them (by how warm it is only
+    /// where its Glance tells that), all of it in the lane, in every skin and both languages; and what each asks.
+    #[test]
+    fn another_pcs_lights_are_shown_and_asked_of() {
+        use crate::pcs::lights::{Effect, Lights, Set};
+        let _device = crate::ui::gfx::held().unwrap();
+        let _pretending = crate::pretending();
+        let ids = ["time".to_string()];
+        let (info, mut prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &ids));
+        prefs.modules.iter_mut().for_each(|entry| entry.on = true);
+        let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
+        let seen = Seen::of(history);
+        let gfx = crate::ui::gfx::Gfx::new().expect("graphics");
+        let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
+        let colours: Vec<String> = ["FF7B4A", "FFFFFF", "70B3FF", "59C98A", "C68CFF", "FF5E7E", "123456", "654321", "ABCDEF", "FEDCBA"].map(String::from).to_vec();
+        let lights = Lights { on: Some(true), coloured: true, color: "70B3FF".into(), effect: Effect::Steady, colours, heat: false, control: true };
+        let there = PlayedThere { now: Default::default(), clock: 1_796_007_840_000, offset_min: 540, output: None, control: true };
+        let hits_of = |lights: &Lights, skin: Skin, lang: Lang| {
+            let theme = Theme::new(skin, false);
+            let pcs = Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing: Some(there.clone()), folders: Default::default(), lights: Some(lights.clone()) };
+            let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(&pcs) };
+            let lane = Lane { id: "time".into(), blocks: lane(&scene, "time", Detail::Full).unwrap(), ink: theme.ink("time") };
+            assert!(lane.blocks.iter().any(|block| matches!(block, Block::Lights(_))));
+            let (width, tall) = (COLUMN_WIDTH, lane.height(&theme));
+            let mut hits = Vec::new();
+            gfx.draw_offscreen((width as u32, tall.ceil() as u32), 1.0, |frame| paint_lane(frame, &scene, &lane, Rect { x: 0.0, y: 0.0, w: width, h: tall }, (0.0, 0.0, 0.0), Pass::Content, &mut hits)).expect("drawn");
+            let lit: Vec<HitBox> = hits.into_iter().filter(|hit| matches!(hit.4, Hit::Lights(_))).collect();
+            assert!(lit.iter().all(|hit| hit.0 >= -TAB_PAD && hit.0 + hit.2 <= width && hit.1 + hit.3 <= tall + 0.01), "{skin:?} {} {lit:?}", lang.pick("zh", "en"));
+            lit.into_iter().map(|hit| hit.4).collect::<Vec<_>>()
+        };
+        for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
+            for lang in [Lang::Zh, Lang::En] {
+                let hits = hits_of(&lights, skin, lang);
+                let count = |kind: fn(&LightsHit) -> bool| hits.iter().filter(|hit| matches!(hit, Hit::Lights(one) if kind(one))).count();
+                assert_eq!(count(|hit| *hit == LightsHit::Power), 1);
+                let shown = count(|hit| matches!(hit, LightsHit::Colour(_)));
+                assert!((5..10).contains(&shown), "{skin:?} {} {shown}", lang.pick("zh", "en"));
+                assert_eq!(count(|hit| matches!(hit, LightsHit::Effect(_))), 3, "no heat to follow");
+                assert_eq!(hits_of(&Lights { heat: true, ..lights.clone() }, skin, lang).iter().filter(|hit| matches!(hit, Hit::Lights(LightsHit::Effect(_)))).count(), 4);
+                let rainbow = hits_of(&Lights { effect: Effect::Rainbow, ..lights.clone() }, skin, lang);
+                assert!(!rainbow.iter().any(|hit| matches!(hit, Hit::Lights(LightsHit::Colour(_)))));
+            }
+        }
+        // No colours to choose: what puts them on or out alone.
+        assert_eq!(hits_of(&Lights { coloured: false, ..lights.clone() }, Skin::Glass, Lang::Zh), [Hit::Lights(LightsHit::Power)]);
+        assert_eq!(LightsHit::Power.set(&lights), Some(Set::On(false)));
+        assert_eq!(LightsHit::Power.set(&Lights { on: Some(false), ..lights.clone() }), Some(Set::On(true)));
+        assert_eq!(LightsHit::Colour(2).set(&lights), Some(Set::Color("70B3FF".into())));
+        assert_eq!(LightsHit::Effect(3).set(&lights), Some(Set::Effect(Effect::Heat)));
+        assert_eq!(LightsHit::Colour(40).set(&lights), None);
+    }
+
     /// By this PC's time of day, a button opens its hidden icons, in a panel's lane and a workbench's of every shape, in
     /// every skin; by another PC's, none.
     #[test]
@@ -14380,7 +14568,7 @@ seven".into()));
         let seen = Seen::of(history);
         let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
         let there = PlayedThere { now: Default::default(), clock: 1_796_007_840_000, offset_min: 540, output: None, control: false };
-        let other = Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing: Some(there), folders: Default::default() };
+        let other = Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status: PcStatus::Current, tall: 0, wide: 0, lit: 1.0, playing: Some(there), folders: Default::default(), lights: None };
         for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
             let theme = Theme::new(skin, false);
             for pcs in [None, Some(&other)] {
@@ -14491,7 +14679,7 @@ seven".into()));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
         let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
-        let pcs = |status| Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default() };
+        let pcs = |status| Pcs { dots: vec![dot("HERE"), dot("LAB")], shown: 1, status, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default(), lights: None };
         let (current, lost) = (pcs(PcStatus::Current), pcs(PcStatus::Lost));
         let inside = |hit: &HitBox, band: Rect| {
             let (x, y) = (hit.0 + hit.2 / 2.0, hit.1 + hit.3 / 2.0);
@@ -14605,7 +14793,7 @@ seven".into()));
         let seen = Seen::of(history);
         let theme = Theme::new(Skin::Fluent, false);
         let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
-        let pcs = Pcs { dots: vec![dot("HERE"), dot("LAPTOP-5QH8T3N")], shown: 1, status: PcStatus::Unreached, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default() };
+        let pcs = Pcs { dots: vec![dot("HERE"), dot("LAPTOP-5QH8T3N")], shown: 1, status: PcStatus::Unreached, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default(), lights: None };
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: false, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: Some(&pcs) };
         let buttons = |area: Rect| {
             let mut hits = Vec::new();
@@ -14640,7 +14828,7 @@ seven".into()));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
         let dot = |name: &str| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached: true };
-        let pcs = |shown, status| Pcs { dots: vec![dot("HERE"), dot("LAB"), dot("STUDY")], shown, status, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default() };
+        let pcs = |shown, status| Pcs { dots: vec![dot("HERE"), dot("LAB"), dot("STUDY")], shown, status, tall: 0, wide: 0, lit: 1.0, playing: None, folders: Default::default(), lights: None };
         for skin in [Skin::Fluent, Skin::Paper, Skin::Glass] {
             let plain = Theme::new(skin, false);
             let mut theme = Theme::new(skin, false);
@@ -14679,7 +14867,7 @@ seven".into()));
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
         let seen = Seen::of(history);
         let dot = |name: &str, reached| PcDot { pc: (name != "HERE").then(|| name.into()), name: name.into(), reached };
-        let pcs = |shown, status| Pcs { dots: vec![dot("HERE", true), dot("LAB", false), dot("STUDY", true)], shown, status, tall: 240, wide: 700, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None, folders: Default::default() };
+        let pcs = |shown, status| Pcs { dots: vec![dot("HERE", true), dot("LAB", false), dot("STUDY", true)], shown, status, tall: 240, wide: 700, lit: if status.dim() { crate::ui::render::DIMMED } else { 1.0 }, playing: None, folders: Default::default(), lights: None };
         let (here, there, page) = (pcs(0, PcStatus::Here), pcs(2, PcStatus::Current), pcs(1, PcStatus::Unreached));
         let scene = |pcs: Option<&Pcs>| -> Vec<(Vec<String>, Vec<Hit>)> {
             let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs };

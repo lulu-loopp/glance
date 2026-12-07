@@ -932,6 +932,53 @@ impl pcs::Playback for Stub {
     }
 }
 
+/// The lights set by a PC's control, kept for the test that sets them.
+static LIGHTS_SET: Mutex<Vec<pcs::LightsAsked>> = Mutex::new(Vec::new());
+
+/// Lights that are on, steady and orange, and take whatever is asked.
+struct Lamp;
+
+impl pcs::Lighting for Lamp {
+    fn told(&self) -> Option<Value> {
+        Some(json!({ "on": true, "coloured": true, "color": "FF7B4A", "effect": "steady", "colours": ["FF7B4A"], "heat": false }))
+    }
+
+    fn set(&self, asked: &pcs::LightsAsked) -> Result<(), String> {
+        LIGHTS_SET.lock().unwrap().push(asked.clone());
+        Ok(())
+    }
+}
+
+/// Only a PC paired that may view this one and control it, with the remote on, sets the lights here: each as `/lights`
+/// takes it, answered with the lights after it and whether it may set them.
+#[test]
+fn the_lights_are_set_only_by_a_pc_that_may_control_this_one_with_the_remote_on() {
+    let both = both("pcs-lights", None, Kept::default());
+    assert!(pcs::LIGHTING.set(Box::new(Lamp)).is_ok(), "set once, here");
+    let set = |body: &str| asked_as(&both, "POST", "/lights", body.as_bytes(), true);
+    assert_eq!(set(r#"{"on":false}"#), (403, json!({ "message": "not paired" })));
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
+    for (view, controls, remote_off) in [(false, true, false), (true, false, false), (true, true, true)] {
+        {
+            let mut kept = both.kept.lock().unwrap();
+            kept.paired[0].view_me = view;
+            kept.paired[0].control_me = controls;
+            kept.remote_off = remote_off;
+        }
+        assert_eq!(set(r#"{"on":false}"#), (403, json!({ "message": "not allowed" })), "{view} {controls} {remote_off}");
+    }
+    assert!(LIGHTS_SET.lock().unwrap().is_empty());
+    both.kept.lock().unwrap().remote_off = false;
+    for wrong in [r#"{"on":"no"}"#, r#"{"color":"FF7B4"}"#, r#"{"color":"GG7B4A"}"#, r#"{"effect":"strobe"}"#, r#"{"on":true,"color":"FFFFFF"}"#, r#"{}"#] {
+        assert_eq!(set(wrong).0, 400, "{wrong}");
+    }
+    let (status, answer) = set(r#"{"color":"70b3ff"}"#);
+    assert_eq!((status, answer["set"].as_bool(), answer["lights"]["color"].as_str(), answer["lights"]["control"].as_bool()), (200, Some(true), Some("FF7B4A"), Some(true)));
+    assert_eq!(set(r#"{"effect":"breathing"}"#).0, 200);
+    assert_eq!(set(r#"{"on":false}"#).0, 200);
+    assert_eq!(*LIGHTS_SET.lock().unwrap(), [pcs::LightsAsked::Color("70B3FF".into()), pcs::LightsAsked::Effect(crate::config::Effect::Breathing), pcs::LightsAsked::On(false)]);
+}
+
 /// Only a PC paired that may view this one and control it controls what plays here: each control as `/control`
 /// takes it, answered once what plays shows it (a pause shown a while after it was asked), with what plays then.
 #[test]
