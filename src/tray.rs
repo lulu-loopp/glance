@@ -126,7 +126,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         NOTIFY => {
             // Version 4: the event in the low word.
             match (lparam.0 & 0xFFFF) as u32 {
-                WM_LBUTTONUP => crate::app().controller.open_from_tray(),
+                // Clicked, or chosen from the keyboard (Win+B, then Enter or Space): the panel opened, as its menu no
+                // longer offers. (Enter may come twice: the panel opened already stays as it is.)
+                WM_LBUTTONUP | NIN_KEYSELECT => crate::app().controller.open_from_tray(),
                 // Version 4: where to put the menu, in the WPARAM.
                 WM_CONTEXTMENU => menu(hwnd, (wparam.0 & 0xFFFF) as u16 as i16 as i32, ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32),
                 // A notification of ours clicked: the settings, at what it was about, poured out of the icon.
@@ -426,8 +428,11 @@ fn menu(_hwnd: HWND, x: i32, y: i32) {
     crate::app().controller.tray_menu(x, y);
 }
 
-/// What the choices of the icon's menu are (see `open_menu`).
-const OPEN: usize = 1;
+/// The icon chosen from the keyboard, as Windows tells it (NIN_SELECT | NINF_KEY, WM_USER + 1).
+const NIN_KEYSELECT: u32 = 0x0401;
+
+/// What the choices of the icon's menu are (see `open_menu`). (The panel is not one: the icon clicked, or chosen from
+/// the keyboard, opens it.)
 const SETTINGS: usize = 2;
 const CHECK: usize = 3;
 const QUIT: usize = 4;
@@ -443,7 +448,7 @@ pub fn open_menu(x: i32, y: i32, over_the_panel: bool) -> Option<(crate::ui::men
     let recall = crate::app().controller.widget_put_away();
     // Each choice, its icon, and whether a rule sets it off; no widget to
     // bring back, no choice for it.
-    let mut choices = vec![(OPEN, if zh { "打开面板" } else { "Open panel" }, Icon::Panel, false)];
+    let mut choices = Vec::new();
     if recall {
         choices.push((RECALL, if zh { "召回小组件" } else { "Bring the widget back" }, Icon::Restore, false));
     }
@@ -481,7 +486,6 @@ pub fn chosen(choice: Option<usize>, choices: &[usize]) {
     MENU_UP.store(false, Ordering::Relaxed);
     show_tip(true);
     match choice.map_or(0, |i| choices[i]) {
-        OPEN => crate::app().controller.open_from_tray(),
         RECALL => crate::app().controller.recall_widget(),
         SETTINGS => crate::show_settings(icon_place()),
         CHECK => crate::update::check_now(crate::update::Asker::Tray),

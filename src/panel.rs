@@ -6374,7 +6374,10 @@ impl<'a> Panel<'a> {
 pub(crate) fn pc_list(lang: Lang, own: Option<String>, shown: Option<&str>, paired: &[crate::pcs::Paired]) -> (Vec<crate::ui::menu::Item<'static>>, Vec<Option<String>>) {
     use crate::ui::icons::Icon;
     use crate::ui::menu::{Item, Mark};
-    let mut items = vec![Item { detail: own.map(Into::into), ..Item::new(crate::pcs::own_name(), Some(Mark::Icon(Icon::Monitor)), shown.is_none(), false) }];
+    // (This PC said to be this one, before how busy it is: listed by its name alone among the others, it was not told
+    // from them.)
+    let own = std::iter::once(lang.pick("本机", "This PC").to_string()).chain(own).collect::<Vec<_>>().join(" · ");
+    let mut items = vec![Item { detail: Some(own.into()), ..Item::new(crate::pcs::own_name(), Some(Mark::Icon(Icon::Monitor)), shown.is_none(), false) }];
     let mut choices = vec![None];
     for paired in paired {
         let chosen = shown.is_some_and(|pc| pc.eq_ignore_ascii_case(&paired.fingerprint));

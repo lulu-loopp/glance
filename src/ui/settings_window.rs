@@ -1657,11 +1657,11 @@ struct PairDialog {
     confirmed: bool,
 }
 
-/// What a row that leads to the devices' page counts: the phones paired, or every device whose files are taken
-/// without asking.
+/// What a row that leads to the devices' page counts: the phones and PCs paired (each may control this PC as remote
+/// control is allowed), or every device whose files are taken without asking.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Managed {
-    Phones,
+    Paired,
     Trusted,
 }
 
@@ -3020,6 +3020,21 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
 /// this thread's stack (a message sent while handling another).
 /// How many devices send files that are taken without asking: the phones and PCs paired whose files are, and the
 /// devices trusted that are no paired phone's nor PC's.
+/// How many phones and PCs are paired, said: those of each kind there are (none: that none is).
+fn paired_said(phones: usize, pcs: usize, lang: Lang) -> String {
+    let en = |count: usize, one: &str, many: &str| format!("{count} {}", if count == 1 { one } else { many });
+    match (lang, phones, pcs) {
+        (Lang::Zh, 0, 0) => "还没有配对的设备".into(),
+        (Lang::Zh, phones, 0) => format!("已配对 {phones} 部手机"),
+        (Lang::Zh, 0, pcs) => format!("已配对 {pcs} 台电脑"),
+        (Lang::Zh, phones, pcs) => format!("已配对 {phones} 部手机和 {pcs} 台电脑"),
+        (Lang::En, 0, 0) => "No paired devices".into(),
+        (Lang::En, phones, 0) => format!("{} paired", en(phones, "phone", "phones")),
+        (Lang::En, 0, pcs) => format!("{} paired", en(pcs, "PC", "PCs")),
+        (Lang::En, phones, pcs) => format!("{} and {} paired", en(phones, "phone", "phones"), en(pcs, "PC", "PCs")),
+    }
+}
+
 fn trusted_count(phones: &[crate::phone::Phone], nearby: Option<&crate::phone::Nearby>) -> usize {
     let phones = phones.iter().filter(|phone| phone.files).count();
     let Some(nearby) = nearby else { return phones };
@@ -4153,14 +4168,13 @@ impl Ui {
         }
     }
 
-    /// The phone's rows: the remote on or off, and while it is, what it does and the phones paired with it.
-    /// The phone remote's rows: on or off; what it sets of this PC; and how many phones are paired, with the way to the
-    /// devices' page (where they are added and unpaired).
+    /// The phone remote's rows: remote control allowed or not, what it sets of this PC, and how many phones and PCs
+    /// are paired, with the way to the devices' page (where they are added and unpaired).
     fn remote_rows(&self, rows: &mut Vec<Row>) {
         rows.push(Row::Switch(Switch::Remote));
         if self.remote {
             rows.extend(remote_switches(self.remote_lights, self.laptop).into_iter().map(Row::Switch));
-            rows.push(Row::Manage(Managed::Phones));
+            rows.push(Row::Manage(Managed::Paired));
         }
     }
 
@@ -5192,17 +5206,16 @@ impl Ui {
                 vec![(p("卸载", "Uninstall"), Target::Uninstall, Button::Plain)],
             ),
             Row::Manage(managed) => {
-                let (count, title, detail) = match managed {
-                    Managed::Phones => (self.phones.len(), (("已配对 ", " 部手机"), ("", " paired phones")), String::new()),
+                let (name, detail) = match managed {
+                    Managed::Paired => (paired_said(self.phones.len(), self.paired_pcs().len(), lang), String::new()),
                     Managed::Trusted => {
                         let count = trusted_count(&self.phones, self.nearby.as_ref());
-                        (count, (("已信任 ", " 台设备"), ("", " trusted devices")), p("已配对的手机和电脑自动信任", "Paired phones and PCs are trusted"))
+                        let name = match lang {
+                            Lang::Zh => format!("已信任 {count} 台设备"),
+                            Lang::En => format!("{count} trusted {}", if count == 1 { "device" } else { "devices" }),
+                        };
+                        (name, p("已配对的手机和电脑自动信任", "Paired phones and PCs are trusted"))
                     }
-                };
-                let ((zh_before, zh_after), (en_before, en_after)) = title;
-                let name = match lang {
-                    Lang::Zh => format!("{zh_before}{count}{zh_after}"),
-                    Lang::En => format!("{en_before}{count}{en_after}"),
                 };
                 (name, detail, vec![(p("管理设备", "Manage devices"), Target::Manage, Button::Plain)])
             }
@@ -13125,6 +13138,16 @@ mod tests {
 
     /// The devices counted trusted are those whose files are taken without asking: phones and PCs paired (each
     /// while its switch is on) as well as the devices trusted, a paired one counted once.
+    #[test]
+    fn the_paired_row_counts_phones_and_pcs() {
+        assert_eq!(paired_said(3, 1, Lang::Zh), "已配对 3 部手机和 1 台电脑");
+        assert_eq!(paired_said(3, 0, Lang::Zh), "已配对 3 部手机");
+        assert_eq!(paired_said(0, 2, Lang::Zh), "已配对 2 台电脑");
+        assert_eq!(paired_said(0, 0, Lang::Zh), "还没有配对的设备");
+        assert_eq!(paired_said(1, 1, Lang::En), "1 phone and 1 PC paired");
+        assert_eq!(paired_said(2, 0, Lang::En), "2 phones paired");
+    }
+
     #[test]
     fn the_devices_trusted_count_paired_pcs_as_phones() {
         let phone = |files| crate::phone::Phone { id: "p".into(), name: "Pixel".into(), control: true, files, web: false };
