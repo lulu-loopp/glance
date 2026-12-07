@@ -915,6 +915,15 @@ impl Controller {
                         panel.window.yield_to(give_way);
                     }
                 }
+                // The PC lit in a list of the PCs up reached already, as it may be chosen (see `pcs::warm`).
+                crate::pcs::warm(
+                    menu.as_ref()
+                        .and_then(|(open, of)| match of {
+                            MenuFor::Pcs(choices) | MenuFor::WidgetPcs(_, choices) => choices.get(open.lit()?).cloned().flatten(),
+                            _ => None,
+                        })
+                        .as_deref(),
+                );
                 let mut wait: Option<Duration> = None;
                 for (at, panel) in panels.iter_mut().enumerate() {
                     // A capture of the desktop behind the panel come back, up or

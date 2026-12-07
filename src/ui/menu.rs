@@ -403,6 +403,11 @@ pub struct Menu {
 }
 
 impl Menu {
+    /// The row of its own choices lit (under the pointer, or by the keys), where one is.
+    pub fn lit(&self) -> Option<usize> {
+        self.lit
+    }
+
     /// Shows `items` at the pointer, light or `dark`.
     pub fn open(items: Vec<Item<'static>>, look: Look, with_the_panel: bool) -> Option<Menu> {
         let mut cursor = POINT::default();

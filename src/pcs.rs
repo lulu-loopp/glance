@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::panel::History;
 
 pub mod disk;
+mod kept;
 pub mod page;
 pub mod playback;
 pub mod seek;
@@ -173,7 +174,12 @@ pub fn pretend_paired(paired: Option<Vec<Paired>>) {
 
 /// What is known of PCs no longer `paired` let go of (removed here or by them), their histories with it.
 fn forget_unlisted(paired: &[Paired]) {
-    MACHINES.lock().unwrap().retain(|pc, _| paired.iter().any(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
+    let mut machines = MACHINES.lock().unwrap();
+    let known = machines.len();
+    machines.retain(|pc, _| paired.iter().any(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
+    if machines.len() != known {
+        kept::changed();
+    }
 }
 
 /// What this PC is called, as nearby transfer tells the others.
@@ -231,6 +237,7 @@ pub fn unpair(fingerprint: &str) -> bool {
         viewed.retain(|_, pc| !pc.eq_ignore_ascii_case(fingerprint));
     }
     MACHINES.lock().unwrap().retain(|pc, _| !pc.eq_ignore_ascii_case(fingerprint));
+    kept::changed();
     tell_viewed();
     crate::nearby::command(&json!({ "kind": "unpair", "fingerprint": fingerprint }))
 }
@@ -452,8 +459,14 @@ pub fn reached(machine: Option<&Machine>) -> bool {
     })
 }
 
-/// The paired PCs this PC knows, each by its fingerprint (as the helper names it).
-static MACHINES: std::sync::LazyLock<Mutex<HashMap<String, Machine>>> = std::sync::LazyLock::new(Mutex::default);
+/// The paired PCs this PC knows, each by its fingerprint (as the helper names it): first, as they were known as Glance
+/// last ran (see `kept`), kept as they change from then on. (Those no longer paired go as the PCs paired are read.)
+static MACHINES: std::sync::LazyLock<Mutex<HashMap<String, Machine>>> = std::sync::LazyLock::new(|| {
+    let dir = crate::settings::local_dir();
+    let known = kept::load(&dir);
+    let _ = std::thread::Builder::new().name("glance: paired PCs kept".into()).spawn(move || kept::keep(&dir));
+    Mutex::new(known)
+});
 
 /// What is known of the paired PC `pc` now, as `look` sees it (none known: nothing looked at).
 pub fn machine<T>(pc: &str, look: impl FnOnce(&Machine) -> T) -> Option<T> {
@@ -473,10 +486,13 @@ fn changing(pc: &str, change: impl FnOnce(&mut Machine)) {
 /// The helper told a PC viewed's hardware and interval (`info`, as that PC's Glance serializes it).
 pub fn machine_told(pc: &str, info: Value, interval_ms: u64) {
     match serde_json::from_value::<StaticInfo>(info) {
-        Ok(info) => changing(pc, |machine| {
-            machine.info = Some(Arc::new(info));
-            machine.interval_ms = interval_ms;
-        }),
+        Ok(info) => {
+            changing(pc, |machine| {
+                machine.info = Some(Arc::new(info));
+                machine.interval_ms = interval_ms;
+            });
+            kept::changed();
+        }
         Err(error) => crate::journal::note(format!("pcs: the hardware {pc} told is not understood ({error})")),
     }
 }
@@ -498,6 +514,7 @@ pub fn samples_told(pc: &str, samples: Vec<Value>) {
         }
         machine.came = Some(Instant::now());
     });
+    kept::changed();
 }
 
 /// The helper told the folders a PC viewed tells of (as its Glance serializes them): kept, as many as one tells of at
@@ -507,6 +524,7 @@ pub fn folders_told(pc: &str, folders: Value) {
         Ok(mut folders) => {
             folders.truncate(crate::folders::MOST);
             changing(pc, |machine| machine.folders = Arc::new(folders));
+            kept::changed();
         }
         Err(error) => crate::journal::note(format!("pcs: the folders {pc} told are not understood ({error})")),
     }
@@ -517,6 +535,7 @@ pub fn viewing_told(pc: &str, state: Viewing) {
     // (Refused as not paired, the helper removed it: so is what this PC knew of it.)
     if matches!(&state, Viewing::Refused { why } if why == "not paired") {
         MACHINES.lock().unwrap().retain(|known, _| !known.eq_ignore_ascii_case(pc));
+        kept::changed();
         VIEWED.lock().unwrap().retain(|_, viewed| !viewed.eq_ignore_ascii_case(pc));
         tell_viewed();
         crate::nearby::told();
@@ -564,6 +583,15 @@ pub fn show(panel: usize, pc: Option<&str>) {
         });
     }
     tell_viewed();
+}
+
+/// What stands for a list of the PCs in `VIEWED` (see `warm`).
+const WARMED: usize = usize::MAX;
+
+/// The PC lit in a list of the PCs up (none: none lit, this PC lit, or no list up), viewed as if shown: chosen, it shows
+/// its readings coming, reached already as the pointer rested on it.
+pub fn warm(pc: Option<&str>) {
+    show(WARMED, pc);
 }
 
 /// The helper told the PCs viewed now (again as it comes: see `nearby::serve`).
