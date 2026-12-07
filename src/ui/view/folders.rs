@@ -23,8 +23,8 @@ const PICTURE: f32 = 15.0;
 const PICTURE_GAP: f32 = 8.0;
 
 /// A folder's row: the number a press on it names it by, its name, the folder it is in where another bears its name,
-/// how large what it holds is (said, where that is not known), and whether a press opens it (this PC's: another PC's
-/// is told of, its card shown, but not opened here).
+/// and how large what it holds is (said, where that is not known). (Another PC's is lit as this PC's, its card shown
+/// as the pointer rests on it, though a press does not open it here.)
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(super) struct Row {
     number: u64,
@@ -34,7 +34,6 @@ pub(super) struct Row {
     known: bool,
     /// The card tells of it (see `card`): its name whole there.
     told: bool,
-    opens: bool,
 }
 
 /// The folders told of on the PC `scene` shows: this one's, or another's as it told them.
@@ -47,7 +46,7 @@ fn told(scene: &Scene) -> Arc<Vec<Folder>> {
 
 /// The rows, as the folders on the PC `scene` shows are told now.
 pub(super) fn rows(scene: &Scene) -> Vec<Row> {
-    let (lang, opens) = (scene.lang, !scene.remote());
+    let lang = scene.lang;
     let folders = told(scene);
     folders
         .iter()
@@ -60,7 +59,7 @@ pub(super) fn rows(scene: &Scene) -> Vec<Row> {
                 (Some(held), false) => (text::bytes(held.bytes as f64), true),
                 (None, false) => (lang.pick("正在统计", "Counting").into(), false),
             };
-            Row { number: crate::folders::number_of(&folder.path), name: folder.name.clone(), within, value, known, told: folder.held.is_some() || folder.away, opens }
+            Row { number: crate::folders::number_of(&folder.path), name: folder.name.clone(), within, value, known, told: folder.held.is_some() || folder.away }
         })
         .collect()
 }
@@ -108,7 +107,7 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32,
         let hit = Hit::Folder(row.number);
         let lit = scene.hover == Some(hit);
         frame.key(&format!("storage.folder.{}", row.number));
-        if lit && row.opens {
+        if lit {
             frame.fill_rounded(theme.hover, left - REACH, y, width + 2.0 * REACH, ROW, plate_round(theme, GLASS_ROW_ROUND, 0.0));
         }
         let middle = y + ROW / 2.0;

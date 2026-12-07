@@ -198,8 +198,9 @@ impl Searches {
 /// the answer may be (its programs' pictures in base64 among it).
 const SOUND_FOR: Duration = Duration::from_secs(4);
 const MOST_SOUND: usize = 2 << 20;
-/// How long the lights set are waited for (OpenRGB may take a while to set every device).
-const LIGHTS_FOR: Duration = Duration::from_secs(8);
+/// How long the phone's page of a paired PC is waited for (OpenRGB may take a while to set every device, night to put
+/// out the screens and the lights).
+const PAGE_FOR: Duration = Duration::from_secs(10);
 
 /// What is asked of a paired PC where only the newest ask is waited for: what its disk organizer shows (`/disk`, told
 /// as `Event::DiskRead`, `DiskUnread`), its sound's outputs and programs (`/sound`, told as `Event::SoundRead`,
@@ -324,7 +325,7 @@ const MOST_CONTROLS_WAITING: usize = 8;
 pub enum Acting {
     Play,
     Sound,
-    Lights,
+    Page,
 }
 
 impl Acting {
@@ -333,7 +334,7 @@ impl Acting {
         match self {
             Acting::Play => Event::Controlled { job, pc, playing: None, taken: false },
             Acting::Sound => Event::SoundUnread { job, pc, why: "refused".into() },
-            Acting::Lights => Event::LightsSet { job, pc, set: false, lights: None },
+            Acting::Page => Event::Paged { job, pc, answer: None },
         }
     }
 }
@@ -352,8 +353,8 @@ fn replaced_by_newer(acting: Acting, act: &Value) -> Option<String> {
         Acting::Play => matches!(name, "volume" | "seek").then(|| name.to_string()),
         Acting::Sound if act.get("level").is_some() => act.get("app").and_then(Value::as_str).map(|app| format!("level {app}")),
         Acting::Sound => act.get("output").is_some().then(|| "output".to_string()),
-        // (On or out, a colour, an effect: each a place to be.)
-        Acting::Lights => Some(name.to_string()),
+        // (How the PC is, asked again: the newer ask answers it. What is done there is each done.)
+        Acting::Page => (act.get("method").and_then(Value::as_str) == Some("GET")).then(|| "state".to_string()),
     }
 }
 
@@ -371,10 +372,10 @@ impl Controls {
         self.queued(receiver, Acting::Sound, job, pc, set);
     }
 
-    /// Lights set `job` (`set` as `/lights` takes it) of the paired PC `pc`, in turn with its controls: Glance told
-    /// whether it was set and how its lights are after it (`Event::LightsSet`), at once for one replaced or turned away.
-    pub fn set_lights(self: &Arc<Self>, receiver: &Arc<Receiver>, job: u64, pc: String, set: Value) {
-        self.queued(receiver, Acting::Lights, job, pc, set);
+    /// The phone's page of the paired PC `pc` asked (`ask` as `/page` takes it) as `job`, in turn with its controls:
+    /// Glance told what it answered (`Event::Paged`), at once for one replaced or turned away.
+    pub fn page(self: &Arc<Self>, receiver: &Arc<Receiver>, job: u64, pc: String, ask: Value) {
+        self.queued(receiver, Acting::Page, job, pc, ask);
     }
 
     fn queued(self: &Arc<Self>, receiver: &Arc<Receiver>, acting: Acting, job: u64, pc: String, act: Value) {
@@ -434,12 +435,12 @@ impl Controls {
                 });
                 continue;
             }
-            if acting == Acting::Lights {
-                let asked = ask(receiver, pc, "POST", "/lights", &act, MOST_CONTROL, Instant::now() + LIGHTS_FOR, &Breakable::default(), true);
+            if acting == Acting::Page {
+                let asked = ask(receiver, pc, "POST", "/page", &act, MOST_CONTROL, Instant::now() + PAGE_FOR, &Breakable::default(), true);
                 receiver.told.tell(match asked {
-                    Asked::Answered(200, answer) => Event::LightsSet { job, pc: pc.to_string(), set: answer.get("set").and_then(Value::as_bool).unwrap_or(false), lights: answer.get("lights").filter(|lights| lights.is_object()).cloned() },
+                    Asked::Answered(200, answer) if answer.is_object() => Event::Paged { job, pc: pc.to_string(), answer: Some(answer) },
                     _ => {
-                        crate::journal::note(format!("nearby: {} lights not set", &pc[..pc.len().min(8)]));
+                        crate::journal::note(format!("nearby: {} page not answered", &pc[..pc.len().min(8)]));
                         acting.not_done(job, pc.to_string())
                     }
                 });

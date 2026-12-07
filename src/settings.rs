@@ -1025,6 +1025,10 @@ pub struct Settings {
     /// Whether an edge that opens what plays opens it only while music plays (see `panel::edge_opens`).
     #[serde(default)]
     pub music_when_playing: bool,
+    /// The PCs paired in the order the user put them (by their fingerprints: see `pcs::follow_settings`), each list of
+    /// them in that order. Those not in it follow, in the order they were paired.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pcs_order: Vec<String>,
     /// The calendars whose events are not shown, by their keys (see `calendar::store`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calendars_hidden: Vec<String>,
@@ -1276,6 +1280,7 @@ impl Default for Settings {
             event_lead: Some(5),
             event_all_day: false,
             music_when_playing: false,
+            pcs_order: Vec::new(),
             calendars_hidden: Vec::new(),
             calendar_home: None,
             calendar_subscriptions: Vec::new(),

@@ -932,51 +932,61 @@ impl pcs::Playback for Stub {
     }
 }
 
-/// The lights set by a PC's control, kept for the test that sets them.
-static LIGHTS_SET: Mutex<Vec<pcs::LightsAsked>> = Mutex::new(Vec::new());
+/// What the phone's page here was asked by a paired PC, kept for the test that asks it.
+static PAGED: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
 
-/// Lights that are on, steady and orange, and take whatever is asked.
-struct Lamp;
-
-impl pcs::Lighting for Lamp {
-    fn told(&self) -> Option<Value> {
-        Some(json!({ "on": true, "coloured": true, "color": "FF7B4A", "effect": "steady", "colours": ["FF7B4A"], "heat": false }))
-    }
-
-    fn set(&self, asked: &pcs::LightsAsked) -> Result<(), String> {
-        LIGHTS_SET.lock().unwrap().push(asked.clone());
-        Ok(())
-    }
-}
-
-/// Only a PC paired that may view this one and control it, with the remote on, sets the lights here: each as `/lights`
-/// takes it, answered with the lights after it and whether it may set them.
+/// Only a PC paired that may view this one asks the phone's page here how this PC is, and only one let control it,
+/// with the remote on, does what a phone controlling it does: each as the page takes it, nothing else of the page,
+/// answered as the page answers (where else it is reached and nearby transfer left out) with whether it may control
+/// this PC.
 #[test]
-fn the_lights_are_set_only_by_a_pc_that_may_control_this_one_with_the_remote_on() {
-    let both = both("pcs-lights", None, Kept::default());
-    assert!(pcs::LIGHTING.set(Box::new(Lamp)).is_ok(), "set once, here");
-    let set = |body: &str| asked_as(&both, "POST", "/lights", body.as_bytes(), true);
-    assert_eq!(set(r#"{"on":false}"#), (403, json!({ "message": "not paired" })));
+fn the_phone_page_is_asked_only_by_a_pc_that_may_view_this_one_and_done_only_by_one_that_may_control_it() {
+    let both = both("pcs-page", None, Kept::default());
+    let page: pcs::Page = Box::new(|method, path, body| {
+        PAGED.lock().unwrap().push((method.to_string(), path.to_string(), String::from_utf8_lossy(body).into_owned()));
+        Ok(json!({ "name": "Study", "lights": true, "nearby": { "port": 1 }, "addresses": ["10.0.0.2"] }))
+    });
+    assert!(pcs::PAGE.set(page).is_ok(), "set once, here");
+    let ask = |body: Value| asked_as(&both, "POST", "/page", body.to_string().as_bytes(), true);
+    let state = || ask(json!({ "method": "GET", "path": "/v1/state" }));
+    let lights = || ask(json!({ "method": "POST", "path": "/v1/lights", "body": { "on": false } }));
+    assert_eq!(state(), (403, json!({ "message": "not paired" })));
     both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
+    let switched = |view: bool, controls: bool, remote_off: bool| {
+        let mut kept = both.kept.lock().unwrap();
+        kept.paired[0].view_me = view;
+        kept.paired[0].control_me = controls;
+        kept.remote_off = remote_off;
+    };
+    switched(false, true, false);
+    assert_eq!(state(), (403, json!({ "message": "not allowed" })));
     for (view, controls, remote_off) in [(false, true, false), (true, false, false), (true, true, true)] {
-        {
-            let mut kept = both.kept.lock().unwrap();
-            kept.paired[0].view_me = view;
-            kept.paired[0].control_me = controls;
-            kept.remote_off = remote_off;
-        }
-        assert_eq!(set(r#"{"on":false}"#), (403, json!({ "message": "not allowed" })), "{view} {controls} {remote_off}");
+        switched(view, controls, remote_off);
+        assert_eq!(lights(), (403, json!({ "message": "not allowed" })), "{view} {controls} {remote_off}");
     }
-    assert!(LIGHTS_SET.lock().unwrap().is_empty());
-    both.kept.lock().unwrap().remote_off = false;
-    for wrong in [r#"{"on":"no"}"#, r#"{"color":"FF7B4"}"#, r#"{"color":"GG7B4A"}"#, r#"{"effect":"strobe"}"#, r#"{"on":true,"color":"FFFFFF"}"#, r#"{}"#] {
-        assert_eq!(set(wrong).0, 400, "{wrong}");
+    assert!(PAGED.lock().unwrap().is_empty());
+    // (Let view it alone: how it is told, with no control.)
+    switched(true, false, false);
+    let (status, answer) = state();
+    assert_eq!((status, answer["name"].as_str(), answer["control"].as_bool()), (200, Some("Study"), Some(false)));
+    assert!(answer.get("nearby").is_none() && answer.get("addresses").is_none());
+    switched(true, true, false);
+    for wrong in [
+        json!({ "method": "POST", "path": "/v1/unpair", "body": {} }),
+        json!({ "method": "POST", "path": "/v1/nearby/trust", "body": {} }),
+        json!({ "method": "POST", "path": "/v1/send/offer", "body": {} }),
+        json!({ "method": "GET", "path": "/v1/take/held" }),
+        json!({ "method": "GET", "path": "/v1/state", "body": {} }),
+        json!({ "method": "POST", "path": "/v1/lights" }),
+        json!({ "method": "POST", "path": "/v1/lights", "body": [1] }),
+        json!({ "method": "PUT", "path": "/v1/lights", "body": {} }),
+        json!({ "path": "/v1/state" }),
+    ] {
+        assert_eq!(ask(wrong.clone()).0, 400, "{wrong}");
     }
-    let (status, answer) = set(r#"{"color":"70b3ff"}"#);
-    assert_eq!((status, answer["set"].as_bool(), answer["lights"]["color"].as_str(), answer["lights"]["control"].as_bool()), (200, Some(true), Some("FF7B4A"), Some(true)));
-    assert_eq!(set(r#"{"effect":"breathing"}"#).0, 200);
-    assert_eq!(set(r#"{"on":false}"#).0, 200);
-    assert_eq!(*LIGHTS_SET.lock().unwrap(), [pcs::LightsAsked::Color("70B3FF".into()), pcs::LightsAsked::Effect(crate::config::Effect::Breathing), pcs::LightsAsked::On(false)]);
+    let (status, answer) = lights();
+    assert_eq!((status, answer["lights"].as_bool(), answer["control"].as_bool()), (200, Some(true), Some(true)));
+    assert_eq!(*PAGED.lock().unwrap(), [("GET".to_string(), "/v1/state".to_string(), String::new()), ("POST".to_string(), "/v1/lights".to_string(), r#"{"on":false}"#.to_string())]);
 }
 
 /// Only a PC paired that may view this one and control it controls what plays here: each control as `/control`

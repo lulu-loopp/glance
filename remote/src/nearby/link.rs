@@ -79,9 +79,9 @@ pub enum Command {
     /// Control what plays on the paired PC `pc` or its volume (`act` as `/control` takes it), as `job` (told as
     /// `Event::Controlled`).
     Control { job: u64, pc: String, act: serde_json::Value },
-    /// Set the lights of the paired PC `pc` (`set` as `/lights` takes it), as `job`, in turn with its controls (told as
-    /// `Event::LightsSet`).
-    Lights { job: u64, pc: String, set: serde_json::Value },
+    /// Ask the phone's page of the paired PC `pc` (`ask` as `/page` takes it), as `job`, in turn with its controls
+    /// (told as `Event::Paged`).
+    Page { job: u64, pc: String, ask: serde_json::Value },
     /// Ask the paired PC `pc` its sound's outputs and programs (`ask` as `/sound` takes it), as `job` (told as
     /// `Event::SoundRead`, `SoundUnread`).
     Sound { job: u64, pc: String, ask: serde_json::Value },

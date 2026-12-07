@@ -273,9 +273,9 @@ impl Running {
                 Some(_) => self.controls.control(&self.receiver, job, pc, act),
                 None => self.told.tell(Event::Controlled { job, pc, playing: None, taken: false }),
             },
-            Command::Lights { job, pc, set } => match pcs::lights_asked(&set) {
-                Some(_) => self.controls.set_lights(&self.receiver, job, pc, set),
-                None => self.told.tell(Event::LightsSet { job, pc, set: false, lights: None }),
+            Command::Page { job, pc, ask } => match pcs::page_asked(&ask) {
+                Some(_) => self.controls.page(&self.receiver, job, pc, ask),
+                None => self.told.tell(Event::Paged { job, pc, answer: None }),
             },
             Command::FetchGo { job } => self.fetches.decide(job, true),
             Command::StopFetch { job } => self.fetches.decide(job, false),

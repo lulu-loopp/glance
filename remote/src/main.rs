@@ -110,35 +110,6 @@ fn shown(light: &Light) -> [u8; 3] {
 
 /// Whether there are lights here the phone can set: the light under the keys, a cooler's display, or devices OpenRGB
 /// sets (as many as it had as it last set them; not set yet, some, as far as is known: it is not started to be asked).
-/// The colours a phone starts with to choose from (as the app has them), told a PC viewing this one where this PC keeps
-/// none.
-const GIVEN_COLOURS: [&str; 6] = ["FF7B4A", "FFFFFF", "70B3FF", "59C98A", "C68CFF", "FF5E7E"];
-
-/// This helper's lights, as a paired PC controlling this one sets them (see `nearby::pcs::Lighting`).
-struct Lamps(Arc<Helper>);
-
-impl nearby::pcs::Lighting for Lamps {
-    fn told(&self) -> Option<Value> {
-        self.0.lights_told()
-    }
-
-    /// As a phone's `/v1/lights` sets them: a colour or an effect alone lights them so.
-    fn set(&self, asked: &nearby::pcs::LightsAsked) -> Result<(), String> {
-        use nearby::pcs::LightsAsked;
-        match asked {
-            LightsAsked::On(on) => self.0.lights(*on),
-            LightsAsked::Color(color) => {
-                self.0.choose(Some(color), None, None);
-                self.0.lights(true)
-            }
-            LightsAsked::Effect(effect) => {
-                self.0.choose(None, Some(*effect), None);
-                self.0.lights(true)
-            }
-        }
-    }
-}
-
 fn lights_there(keys: bool, cooler: bool, openrgb: bool, devices: Option<usize>) -> bool {
     keys || cooler || (openrgb && devices != Some(0))
 }
@@ -517,18 +488,6 @@ impl Helper {
         let there = lights_there(keys::there(), cooler::there(), lights::program(&self.config).is_some(), known.map(|devices| devices.len()).or(devices));
         let coloured = if lights_are_keys() { keys::coloured() } else { lights::program(&self.config).is_some() };
         (lit, there, coloured)
-    }
-
-    /// The lights as a paired PC viewing this one is told them (see `nearby::pcs::Lighting`): none where there are none.
-    fn lights_told(&self) -> Option<Value> {
-        let (lit, there, coloured) = self.lit_now();
-        if !there {
-            return None;
-        }
-        let light = self.light.lock().unwrap().clone();
-        // (The colours this PC keeps, as every phone shows them; none kept, those a phone starts with.)
-        let colours = self.colours.lock().unwrap().clone().unwrap_or_else(|| GIVEN_COLOURS.iter().map(|colour| colour.to_string()).collect());
-        Some(json!({ "on": lit, "coloured": coloured, "color": light.color, "effect": light.effect, "colours": colours, "heat": reads::read().is_some() }))
     }
 
     fn state(&self) -> Value {
@@ -1466,8 +1425,9 @@ fn main() -> std::io::Result<()> {
     // (A media key pressed for a paired PC's control: as for a phone's.)
     let pressing = helper.clone();
     let _ = nearby::pcs::KEY_PRESSED.set(Box::new(move || pressing.key_pressed()));
-    // (Its lights, for a paired PC's control: as a phone's are set.)
-    let _ = nearby::pcs::LIGHTING.set(Box::new(Lamps(helper.clone())));
+    // (The phone's page, for a paired PC: answered as this PC itself is, its switches looked at in `nearby::pcs`.)
+    let paging = helper.clone();
+    let _ = nearby::pcs::PAGE.set(Box::new(move |method, path, body| paging.act(method, path, body, "", std::net::Ipv4Addr::LOCALHOST.into())));
     // Night a helper before this one put on and did not end (it was ended first): ended now, as the monitors it kept
     // dark are put on again (above), the power plan, the sound and the lights as they were before it.
     if let Some(left) = helper.config.night.clone() {

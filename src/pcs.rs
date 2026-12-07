@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use crate::panel::History;
 
 pub mod disk;
-pub mod lights;
+pub mod page;
 pub mod playback;
 pub mod seek;
 pub mod served;
@@ -115,25 +115,48 @@ pub fn paired() -> Vec<Paired> {
     paired_of(config.as_ref())
 }
 
-/// The PCs paired, as `paired` reads them, read again only where the helper wrote what it keeps since they were last
-/// read (each panel's bar asks for them as it is drawn).
+/// The PCs paired, as `paired` reads them in the order the user put them (see `ordered`), read again only where the
+/// helper wrote what it keeps since they were last read, or the order changed (each panel's bar asks for them as it is
+/// drawn).
 pub fn listed() -> Arc<Vec<Paired>> {
     #[cfg(test)]
     if let Some(paired) = PRETENDED.lock().unwrap().clone() {
         return paired;
     }
-    static LISTED: Mutex<Option<(Option<SystemTime>, Arc<Vec<Paired>>)>> = Mutex::new(None);
+    static LISTED: Mutex<Option<(Option<SystemTime>, Vec<String>, Arc<Vec<Paired>>)>> = Mutex::new(None);
     let written = crate::phone::phones_written();
+    let order = ORDER.lock().unwrap().clone();
     let mut listed = LISTED.lock().unwrap();
     match &*listed {
-        Some((read, paired)) if *read == written => paired.clone(),
+        Some((read, read_in, paired)) if *read == written && *read_in == order => paired.clone(),
         _ => {
-            let paired = Arc::new(paired());
+            let mut paired = paired();
+            ordered(&mut paired, &order);
+            let paired = Arc::new(paired);
             forget_unlisted(&paired);
-            *listed = Some((written, paired.clone()));
+            *listed = Some((written, order, paired.clone()));
             paired
         }
     }
+}
+
+/// The order the user put the PCs paired in, by their fingerprints (see `Settings::pcs_order`).
+static ORDER: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The PCs paired listed from now in the order `settings` keep.
+pub fn follow_settings(settings: &crate::settings::Settings) {
+    *ORDER.lock().unwrap() = settings.pcs_order.clone();
+}
+
+/// `paired` put in the order of `order` (fingerprints, case aside): those in it first as it has them, the rest after
+/// in the order they were.
+pub fn ordered(paired: &mut [Paired], order: &[String]) {
+    paired.sort_by_key(|pc| order.iter().position(|at| at.eq_ignore_ascii_case(&pc.fingerprint)).unwrap_or(usize::MAX));
+}
+
+/// The PCs paired in the order the user put them, as kept now.
+pub fn order() -> Vec<String> {
+    ORDER.lock().unwrap().clone()
 }
 
 /// The PCs paired taken to be these (see `pretend_paired`).
@@ -356,8 +379,7 @@ pub struct Hello {
 
 /// A paired PC as this PC knows it: its hardware and interval (once it told them), its samples of the longest chart
 /// span (this PC's clock), what they have shown, how viewing it goes and when its last sample came, how it last
-/// answered its hello, what plays there (see `playback`), the folders its storage component tells of, and its lights
-/// (see `lights`).
+/// answered its hello, what plays there (see `playback`), and the folders its storage component tells of.
 #[derive(Default)]
 pub struct Machine {
     pub info: Option<Arc<StaticInfo>>,
@@ -369,7 +391,6 @@ pub struct Machine {
     pub hello: Option<Hello>,
     pub playback: playback::Playback,
     pub folders: Arc<Vec<crate::folders::Folder>>,
-    pub lights: lights::Kept,
 }
 
 impl Machine {
@@ -554,6 +575,15 @@ pub fn tell_viewed() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The PCs paired are listed in the order the user put them (case aside), those not in it after, as they were.
+    #[test]
+    fn the_pcs_paired_are_listed_in_the_order_put() {
+        let pc = |fingerprint: &str| Paired { fingerprint: fingerprint.into(), ..Default::default() };
+        let mut paired = vec![pc("AA"), pc("BB"), pc("CC"), pc("DD")];
+        ordered(&mut paired, &["cc".into(), "GONE".into(), "AA".into()]);
+        assert_eq!(paired.iter().map(|pc| pc.fingerprint.as_str()).collect::<Vec<_>>(), ["CC", "AA", "BB", "DD"]);
+    }
 
     /// A PC whose viewing failed after its hello said it was reached is taken for not reached; a hello after that, as
     /// it says.

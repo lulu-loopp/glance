@@ -278,6 +278,7 @@ impl App {
             agent::follow(&held);
             search::follow_settings(&held);
             calendar::store::follow_settings(&held);
+            pcs::follow_settings(&held);
             calendar::subscribe::follow_settings(&held);
             calendar::account::follow_settings(&held);
             weather::follow_settings(&held);
@@ -739,6 +740,8 @@ pub fn run() {
     todo::start(|| app().controller.wake());
     // The calendars, read and written on a thread of their own (see `calendar::store`), those the user hid not shown.
     calendar::store::follow_settings(&app().settings.lock().unwrap());
+    // The PCs paired, listed in the order the user put them.
+    pcs::follow_settings(&app().settings.lock().unwrap());
     calendar::store::start(|| app().controller.calendar_changed());
     // The calendars subscribed to, read on a thread of their own (see `calendar::subscribe`).
     calendar::subscribe::follow_settings(&app().settings.lock().unwrap());
