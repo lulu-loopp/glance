@@ -10056,6 +10056,7 @@ otepad.exe", "Notepad"),
         };
         let limit = |tool, plan: Option<&str>, windows, balance| Limit { tool, id: if tool == Tool::Codex { "codex".into() } else if tool == Tool::Claude { "claude".into() } else { String::new() }, name: None, plan: plan.map(String::from), windows, balance, told: now - 60_000 };
         crate::ai::Usage {
+            recorded: true,
             now,
             today,
             spent_today: vec![
@@ -10259,7 +10260,7 @@ otepad.exe", "Notepad"),
         let told: Vec<String> = blocks.iter().map(told_ai).collect();
         assert_eq!(told, ["head AI 用量", "today", "apart", "Claude 10 万 Some(false)", "apart", "ChatGPT 10 万 Some(true)", "windows", "models", "pairs", "sessions", "at work 1 of 3"]);
         let shaped = ai::together(&held, Lang::Zh, Some(&usage), now, Detail::Shape(Shape::Least), |_| false, &theme).unwrap();
-        assert!(matches!(shaped.as_slice(), [Block::Ai(ai::AiBlock::Shaped { shape: Shape::Least, dock, .. })] if dock.slots.len() == 2 && dock.working == 1));
+        assert!(matches!(shaped.as_slice(), [Block::Ai(ai::AiBlock::Shaped { shape: Shape::Least, dock, .. })] if dock.slots.len() == 2 && dock.working == Some(1)));
         // (None of its modules on: no lane.)
         assert!(ai::together(&Prefs::default(), Lang::Zh, Some(&usage), now, Detail::Full, |_| false, &theme).is_none());
     }
@@ -10347,7 +10348,7 @@ otepad.exe", "Notepad"),
         let prefs = Prefs::default();
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let slot = |source| ai::Slot { flag: None, faint: false, left: false, source, used: Some(0.4), figure: "40%".into(), label: String::new(), resets: String::new(), windows: Vec::new() };
-        let dock = ai::Dock { today: Some("20 万".into()), slots: vec![slot(ai::Source::Claude), slot(ai::Source::Codex)], at_work: vec![ai::Source::Codex], working: 1 };
+        let dock = ai::Dock { today: Some("20 万".into()), slots: vec![slot(ai::Source::Claude), slot(ai::Source::Codex)], at_work: vec![ai::Source::Codex], working: Some(1) };
         let rich = ai::Rich::default();
         use ai::{Source, Spot};
         let every = [Spot::Today, Spot::Ring(Source::Claude), Spot::Ring(Source::Codex), Spot::Sessions].map(Hit::AiSlot).to_vec();
@@ -10584,7 +10585,7 @@ otepad.exe", "Notepad"),
         let sessions: Vec<&str> = rich.sessions.iter().map(|row| row.0.as_str()).collect();
         assert!(!models.is_empty() && !sessions.is_empty());
         // (Sessions at work, as the owner's were.)
-        let mut dock = ai::Dock { working: 2, ..dock.clone() };
+        let mut dock = ai::Dock { working: Some(2), ..dock.clone() };
         // (And a source with a balance, as the owner's three were.)
         dock.slots.push(ai::Slot { flag: None, faint: false, left: false, source: ai::Source::DeepSeek, used: None, figure: "$4.3".into(), label: "余额".into(), resets: String::new(), windows: Vec::new() });
         let dock = &dock;
@@ -11255,7 +11256,7 @@ otepad.exe", "Notepad"),
         let seen = Seen::of(history);
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let slot = |source| ai::Slot { flag: None, faint: false, left: false, source, used: Some(0.4), figure: "40%".into(), label: String::new(), resets: String::new(), windows: Vec::new() };
-        let dock = ai::Dock { today: Some("20 万".into()), slots: vec![slot(ai::Source::Claude), slot(ai::Source::Codex)], at_work: vec![ai::Source::Codex], working: 1 };
+        let dock = ai::Dock { today: Some("20 万".into()), slots: vec![slot(ai::Source::Claude), slot(ai::Source::Codex)], at_work: vec![ai::Source::Codex], working: Some(1) };
         let spots = |hits: Vec<HitBox>| hits.into_iter().map(|(x, y, w, h, hit)| (hit, (x, y, w, h))).collect::<Vec<_>>();
         use ai::{Source, Spot};
         let (w, h) = ai::dock_size(true, 2, true);

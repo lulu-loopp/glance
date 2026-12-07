@@ -318,6 +318,9 @@ pub struct Ledger {
     /// kept from one run to the next).
     failed: BTreeMap<Tool, Failed>,
     unkeyed: std::collections::BTreeSet<Tool>,
+    /// Whether every record was read since Glance started (see `refresh`): till then, what was spent is as it was kept
+    /// as Glance last ran, today's not known (not kept).
+    recorded: bool,
 }
 
 /// What was spent as it stood at `now`, as what shows it needs it: today's by tool and model, each of the last seven
@@ -338,6 +341,9 @@ pub struct Usage {
     /// The providers whose accounts could not be read when last asked, and why, and those whose keys are not set.
     pub failed: Vec<(Tool, Failed)>,
     pub unkeyed: Vec<Tool>,
+    /// Whether the records were read since Glance started: till then, what was spent today and the sessions are not
+    /// known (what was kept of them as Glance last ran is of an earlier time), the limits and the days before are.
+    pub recorded: bool,
 }
 
 /// The sessions told of (at most).
@@ -405,6 +411,11 @@ impl Ledger {
     }
 
     /// Whether anything was ever read into it: records, or a provider's account.
+    /// Whether every record was read since Glance started (see `refresh`).
+    pub fn recorded(&self) -> bool {
+        self.recorded
+    }
+
     pub fn read_before(&self) -> bool {
         !self.files.is_empty() || !self.paid.is_empty() || !self.limits.is_empty()
     }
@@ -417,7 +428,7 @@ impl Ledger {
 
     /// Every record under `roots` read as far as it has grown since it was last read, at `now` (ms since 1970): files
     /// not written to within the days kept are not read, and what was spent before them is let go of. Whether
-    /// anything new was read.
+    /// anything new was read (what was spent today known from then on, see `recorded`).
     pub fn refresh(&mut self, roots: &[(Tool, PathBuf)], now: u64) -> bool {
         let from = now.saturating_sub(KEPT_DAYS * DAY_MS);
         let mut changed = self.forget_before(from);
@@ -431,6 +442,7 @@ impl Ledger {
                 changed |= self.read_file(*tool, &path, len, modified, from);
             }
         }
+        self.recorded = true;
         changed
     }
 
@@ -748,7 +760,7 @@ impl Ledger {
         let sessions = self.sessions_since(now.saturating_sub(DAY_MS)).into_iter().take(SESSIONS).cloned().collect();
         let failed = self.failed.iter().map(|(tool, failed)| (*tool, *failed)).collect();
         let unkeyed = self.unkeyed.iter().copied().collect();
-        Usage { now, today, spent_today: self.spent_between(today, now), days, quarters, sessions, limits: self.limits.clone(), failed, unkeyed }
+        Usage { now, today, spent_today: self.spent_between(today, now), days, quarters, sessions, limits: self.limits.clone(), failed, unkeyed, recorded: self.recorded }
     }
 
     /// The records at `paths` of `tool` (each a file, or a folder of them) read as far as they have grown, at `now`
@@ -834,6 +846,7 @@ impl Ledger {
             paid: kept.paid,
             failed: BTreeMap::new(),
             unkeyed: Default::default(),
+            recorded: false,
         })
     }
 }

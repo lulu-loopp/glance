@@ -935,6 +935,7 @@ fn made_up_usage(now: u64, lang: Lang) -> crate::ai::Usage {
         ],
         failed: Vec::new(),
         unkeyed: Vec::new(),
+        recorded: true,
     }
 }
 

@@ -729,7 +729,7 @@ pub(super) fn together(prefs: &Prefs, lang: Lang, usage: Option<&crate::ai::Usag
         return None;
     }
     if let Detail::Shape(shape) = detail {
-        let mounted = usage.map_or(Vec::new(), mounted);
+        let mounted = of_today(usage).map_or(Vec::new(), mounted);
         let rich = Box::new(rich(prefs, &ids, lang, usage, now));
         return Some(vec![Block::Ai(AiBlock::Shaped { shape, dock: dock_of(prefs, lang, usage, now), mounted, rich })]);
     }
@@ -819,7 +819,7 @@ fn opened_order(block: &Block) -> usize {
 
 /// What every source spent today, under its head: the figure and how it mounted (or that it is being read).
 fn spent_today(lang: Lang, usage: Option<&crate::ai::Usage>) -> Vec<Block> {
-    vec![head(lang.pick("AI 用量", "AI usage"), "", lang.pick("今日", "Today"), false), usage.map_or_else(|| reading(lang), |usage| today_block(usage, lang))]
+    vec![head(lang.pick("AI 用量", "AI usage"), "", lang.pick("今日", "Today"), false), of_today(usage).map_or_else(|| reading(lang), |usage| today_block(usage, lang))]
 }
 
 /// What the component tells in a widget roomy enough for more than its dock tells (see `Rich`), of `ids` (the modules
@@ -851,14 +851,14 @@ fn rich(prefs: &Prefs, ids: &[&str], lang: Lang, usage: Option<&crate::ai::Usage
         Block::Ai(working) => Some(working),
         _ => None,
     });
-    let sessions = usage.map_or(Vec::new(), |usage| docked_sessions(prefs, lang, usage, now).0);
+    let sessions = of_today(usage).map_or(Vec::new(), |usage| docked_sessions(prefs, lang, usage, now).0);
     Rich { parts, working, sessions }
 }
 
 /// The sessions of the sources shown (see `docked`): how many are at work, and of today; none where there are none.
 fn working(prefs: &Prefs, usage: Option<&crate::ai::Usage>, now: u64) -> Option<Block> {
     let tools: Vec<crate::ai::Tool> = docked(prefs).into_iter().map(tool_of).collect();
-    let usage = usage.filter(|_| !tools.is_empty())?;
+    let usage = of_today(usage).filter(|_| !tools.is_empty())?;
     let today = usage.sessions.iter().filter(|session| tools.contains(&session.tool) && session.spent_between(usage.today, usage.now) > 0).count();
     let at_work = usage.sessions.iter().filter(|session| tools.contains(&session.tool) && now.saturating_sub(session.last) < AT_WORK_MS).count();
     (today > 0 || at_work > 0).then_some(Block::Ai(AiBlock::Working { at_work, today: today.max(at_work) }))
@@ -881,7 +881,7 @@ pub fn card(scene: &Scene, spot: Spot) -> Option<Lane> {
 /// day, each source's share (the most first), and the whole by kind.
 pub(super) fn today_card(lang: Lang, usage: Option<&crate::ai::Usage>) -> Vec<Block> {
     let head = head(lang.pick("今日用量", "Today's usage"), "", "", false);
-    let Some(usage) = usage else { return vec![head, reading(lang)] };
+    let Some(usage) = of_today(usage) else { return vec![head, reading(lang)] };
     let mut blocks = vec![head, today_block(usage, lang)];
     let mut by: Vec<(Source, u64)> = Vec::new();
     let mut whole = crate::ai::Tokens::default();
@@ -908,7 +908,7 @@ pub(super) fn today_card(lang: Lang, usage: Option<&crate::ai::Usage>) -> Vec<Bl
 /// The sessions of the sources docked, as the card beside the dock's 会话 tells them: those at work (how many in its
 /// head), the latest first, then the others of today, each with its source's mark.
 pub(super) fn sessions_card(prefs: &Prefs, lang: Lang, usage: Option<&crate::ai::Usage>, now: u64) -> Vec<Block> {
-    let Some(usage) = usage else { return vec![head(lang.pick("会话", "Sessions"), "", "", false), reading(lang)] };
+    let Some(usage) = of_today(usage) else { return vec![head(lang.pick("会话", "Sessions"), "", "", false), reading(lang)] };
     let (sessions, working) = docked_sessions(prefs, lang, usage, now);
     let aside = match lang {
         Lang::Zh => format!("{working} 个进行中"),
@@ -996,6 +996,12 @@ fn reading(lang: Lang) -> Block {
     Block::Facts { rows: vec![(lang.pick("今日用量", "Today").into(), lang.pick("正在读取", "Reading").into(), false)], gap: GAP, presses: Vec::new() }
 }
 
+/// `usage` where what was spent today is known: none where it was not read yet, or only what was kept as Glance last
+/// ran stands (its limits and the days before are shown with it, today's and the sessions are being read).
+fn of_today(usage: Option<&crate::ai::Usage>) -> Option<&crate::ai::Usage> {
+    usage.filter(|usage| usage.recorded)
+}
+
 /// The limits `tool` last told, shown together as its account's: Codex's own alone ("codex": its others are some
 /// models' own), else all it told (Google's, one for each group of its models; Grok's plan and its API's balance).
 #[cfg(windows)]
@@ -1051,7 +1057,8 @@ fn windows_of(limits: &[&crate::ai::Limit], now: u64, lang: Lang, told_left: boo
 /// What `tool` spent today, by model, the most first, and all of it together.
 #[cfg(windows)]
 fn spent_by(usage: &crate::ai::Usage, tool: crate::ai::Tool) -> (Vec<&(crate::ai::Tool, String, crate::ai::Tokens)>, crate::ai::Tokens) {
-    let spent: Vec<&(crate::ai::Tool, String, crate::ai::Tokens)> = usage.spent_today.iter().filter(|(of, _, _)| *of == tool).collect();
+    // (Not known yet, as the records are read: nothing told of it, see `of_today`.)
+    let spent: Vec<&(crate::ai::Tool, String, crate::ai::Tokens)> = usage.spent_today.iter().filter(|(of, _, _)| usage.recorded && *of == tool).collect();
     let mut total = crate::ai::Tokens::default();
     for (_, _, tokens) in &spent {
         total.add(*tokens);
@@ -1066,7 +1073,7 @@ pub(super) fn lane_of(id: &str, prefs: &Prefs, lang: Lang, usage: Option<&crate:
     let reading = || reading(lang);
     if id == "ai:today" {
         let head = head(lang.pick("AI 用量", "AI usage"), "", lang.pick("今日", "Today"), false);
-        let Some(usage) = usage else { return Some(vec![head, reading()]) };
+        let Some(usage) = of_today(usage) else { return Some(vec![head, reading()]) };
         let mut blocks = vec![head, today_block(usage, lang)];
         // Each tool's share, where there are more than one.
         let tools: Vec<(crate::ai::Tool, u64)> = usage.days.iter().map(|(tool, days)| (*tool, days[6])).filter(|(_, spent)| *spent > 0).collect();
@@ -1082,7 +1089,7 @@ pub(super) fn lane_of(id: &str, prefs: &Prefs, lang: Lang, usage: Option<&crate:
     let Some(usage) = usage else { return Some(vec![head(source.tool_name().into(), String::new(), None, None), reading()]) };
     let limits = limits_of(usage, tool);
     let limit = limits.first().copied();
-    let sessions: Vec<&crate::ai::Session> = usage.sessions.iter().filter(|session| session.tool == tool && session.spent_between(usage.today, usage.now) > 0).collect();
+    let sessions: Vec<&crate::ai::Session> = usage.sessions.iter().filter(|session| usage.recorded && session.tool == tool && session.spent_between(usage.today, usage.now) > 0).collect();
     // When it was last heard of: its limits told, else its last session's spending.
     let heard = limits.iter().map(|limit| limit.told).chain(sessions.first().map(|session| session.last)).max();
     let device = limits.iter().find_map(|limit| limit.plan.as_deref()).map_or(source.tool_name().to_string(), plan_name);
@@ -1124,6 +1131,10 @@ pub(super) fn lane_of(id: &str, prefs: &Prefs, lang: Lang, usage: Option<&crate:
         let spent = total.total();
         let today = open.is_none() && (spent == 0 || if source.keyed() { !shown_limit } else { limit.is_none() });
         if today {
+            if !usage.recorded {
+                blocks.push(reading());
+                return Some(blocks);
+            }
             let told = if spent == 0 { lang.pick("暂无", "None").to_string() } else { short(spent, lang) };
             blocks.push(Block::Facts { rows: vec![(lang.pick("今日用量", "Today").into(), told, false)], gap: GAP, presses: Vec::new() });
         }
@@ -1462,7 +1473,7 @@ pub(super) fn paint_strip(frame: &dyn Canvas, scene: &Scene, dock: &Dock, (x, y,
     let (figure, under) = slot_fonts(theme);
     let today_said = lang.pick("今日", "Today");
     let today_w = dock.today.as_deref().map_or(0.0, |today| frame.measure(today_said, label).max(frame.measure(today, big)) + 2.0 * STRIP_END);
-    let sessions = (lang.pick("会话", "Sessions"), dock.working.to_string());
+    let sessions = (lang.pick("会话", "Sessions"), dock.working.map_or_else(|| "—".to_string(), |working| working.to_string()));
     let count_w = frame.measure(&sessions.1, big);
     let marks_w = if dock.at_work.is_empty() { 0.0 } else { dock.at_work.len() as f32 * 15.0 + 2.0 };
     let sessions_w = frame.measure(sessions.0, label).max(count_w + marks_w) + 2.0 * STRIP_END;
@@ -1972,7 +1983,7 @@ pub(super) fn paint_least(frame: &dyn Canvas, scene: &Scene, ink: Ink, (dock, mo
     let count = dock.slots.len();
     let (roomy, resets, foot) = [(true, true, true), (true, false, true), (true, false, false), (false, false, false)][plan];
     let told_resets = dock.slots.iter().any(|slot| !slot.resets.is_empty());
-    if count == 0 || (roomy && (w < LEAST_ROOMY.0 || h < LEAST_ROOMY.1)) || (resets && !told_resets) || (foot && dock.working == 0) || (listing && !roomy) {
+    if count == 0 || (roomy && (w < LEAST_ROOMY.0 || h < LEAST_ROOMY.1)) || (resets && !told_resets) || (foot && dock.working.unwrap_or(0) == 0) || (listing && !roomy) {
         return None;
     }
     // (Its inset across by its width, down by its height: down by its width, it had less room down the wider it was.)
@@ -2128,8 +2139,8 @@ pub(super) fn paint_least(frame: &dyn Canvas, scene: &Scene, ink: Ink, (dock, mo
         frame.key("ai:dock.at_work");
         frame.fill_circle(ink.trace, Point { x: left + 3.5, y: row_y + LINE / 2.0 }, 3.5);
         let said = match lang {
-            Lang::Zh => format!("{} 个会话进行中", dock.working),
-            Lang::En => format!("{} active", dock.working),
+            Lang::Zh => format!("{} 个会话进行中", dock.working.unwrap_or(0)),
+            Lang::En => format!("{} active", dock.working.unwrap_or(0)),
         };
         frame.text(&said, theme.small, theme.text2, left + 15.0, row_y, width - 15.0, Align::Start);
     }
@@ -2291,7 +2302,8 @@ pub struct Dock {
     pub today: Option<String>,
     pub slots: Vec<Slot>,
     pub at_work: Vec<Source>,
-    pub working: usize,
+    /// How many sessions are at work (none: not known yet, the records being read).
+    pub working: Option<usize>,
 }
 
 /// The dock down a side: how wide it is, the room at its top and foot, today's figure, a source's slot (its ring, its
@@ -2340,9 +2352,12 @@ pub(super) fn dock_of(prefs: &Prefs, lang: Lang, usage: Option<&crate::ai::Usage
     let sources = docked(prefs);
     let Some(usage) = usage else {
         let slots = sources.into_iter().map(|source| Slot { flag: None, faint: false, left: false, source, used: None, figure: "—".into(), label: lang.pick("正在读取", "Reading").into(), resets: String::new(), windows: Vec::new() }).collect();
-        return Dock { today: shows_today(prefs).then(|| "—".into()), slots, at_work: Vec::new(), working: 0 };
+        return Dock { today: shows_today(prefs).then(|| "—".into()), slots, at_work: Vec::new(), working: None };
     };
-    let today = shows_today(prefs).then(|| short(usage.spent_today.iter().map(|(_, _, tokens)| tokens.total()).sum(), lang));
+    let today = shows_today(prefs).then(|| match of_today(Some(usage)) {
+        Some(usage) => short(usage.spent_today.iter().map(|(_, _, tokens)| tokens.total()).sum(), lang),
+        None => "—".into(),
+    });
     let slots = sources
         .iter()
         .map(|&source| {
@@ -2390,15 +2405,15 @@ pub(super) fn dock_of(prefs: &Prefs, lang: Lang, usage: Option<&crate::ai::Usage
                         resets: if spent > 0 { format!("{} {}", lang.pick("今日", "Today"), short(spent, lang)) } else { String::new() },
                         windows: Vec::new(),
                     },
-                    None if source.keyed() && spent == 0 && !usage.unkeyed.contains(&tool) => none(lang.pick("正在读取", "Reading")),
+                    None if !usage.recorded || (source.keyed() && spent == 0 && !usage.unkeyed.contains(&tool)) => none(lang.pick("正在读取", "Reading")),
                     None => Slot { flag, faint: false, left: false, source, used: None, figure: short(spent, lang), label: lang.pick("今日", "Today").into(), resets: String::new(), windows: Vec::new() },
                 },
             }
         })
         .collect();
-    let working: Vec<&crate::ai::Session> = usage.sessions.iter().filter(|session| now.saturating_sub(session.last) < AT_WORK_MS && sources.iter().any(|&source| tool_of(source) == session.tool)).collect();
+    let working: Vec<&crate::ai::Session> = usage.sessions.iter().filter(|session| usage.recorded && now.saturating_sub(session.last) < AT_WORK_MS && sources.iter().any(|&source| tool_of(source) == session.tool)).collect();
     let at_work = sources.into_iter().filter(|&source| working.iter().any(|session| session.tool == tool_of(source))).collect();
-    Dock { today, slots, at_work, working: working.len() }
+    Dock { today, slots, at_work, working: usage.recorded.then_some(working.len()) }
 }
 
 /// Draws the dock filling `size` (down a side, or `across` a top edge), its corner at the frame's origin: what every
@@ -2461,7 +2476,7 @@ pub(super) fn draw_dock(frame: &dyn Canvas, scene: &Scene, dock: &Dock, across: 
         }
         hits.borrow_mut().push((x, y, w, h, Hit::AiSlot(spot)));
     };
-    let sessions = (lang.pick("会话", "Sessions"), dock.working.to_string());
+    let sessions = (lang.pick("会话", "Sessions"), dock.working.map_or_else(|| "—".to_string(), |working| working.to_string()));
     // The sessions at work: their sources' marks in a row, its middle at `centre`.
     let marks = |centre: f32, y: f32| {
         const MARK: f32 = 12.0;
@@ -2851,6 +2866,7 @@ pub(super) mod tests {
             crate::ai::Usage {
                 failed: Vec::new(),
                 unkeyed: Vec::new(),
+                recorded: true,
                 now: NOON,
                 today: TODAY,
                 spent_today: vec![
@@ -3067,14 +3083,14 @@ pub(super) mod tests {
             assert_eq!(dock.today.as_deref(), Some("20 万"));
             let slots: Vec<(Source, Option<f32>, &str, &str)> = dock.slots.iter().map(|slot| (slot.source, slot.used, slot.figure.as_str(), slot.label.as_str())).collect();
             assert_eq!(slots, [(Source::Claude, None, "10 万", "今日"), (Source::Codex, Some(0.95), "95%", "每周")]);
-            assert_eq!((dock.at_work.as_slice(), dock.working), ([Source::Codex].as_slice(), 1));
+            assert_eq!((dock.at_work.as_slice(), dock.working), ([Source::Codex].as_slice(), Some(1)));
             // Two sessions of one source at work: two sessions, one source's mark.
             let mut usage = usage;
             let mut second = usage.sessions.iter().find(|session| NOON.saturating_sub(session.last) < AT_WORK_MS).unwrap().clone();
             second.id = "second".into();
             usage.sessions.push(second);
             let dock = dock_of(&Prefs::resolve(&super::found_here(), &[]).holding(crate::settings::Part::Ai), Lang::Zh, Some(&usage), NOON);
-            assert_eq!((dock.at_work.as_slice(), dock.working), ([Source::Codex].as_slice(), 2));
+            assert_eq!((dock.at_work.as_slice(), dock.working), ([Source::Codex].as_slice(), Some(2)));
             // (Not read yet: each source says so.)
             let dock = dock_of(&Prefs::resolve(&super::found_here(), &[]).holding(crate::settings::Part::Ai), Lang::Zh, None, NOON);
             assert!(dock.slots.len() == 2 && dock.slots.iter().all(|slot| slot.used.is_none() && slot.label == "正在读取"));

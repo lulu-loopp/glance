@@ -454,8 +454,9 @@ pub fn ai_usage(args: &Args, call: &super::server::Call) -> Result<Value, Failur
     if first {
         crate::ai::look_now();
     }
+    // (What was kept as Glance last ran, shown till the records are read again, is of an earlier day's spending: not told.)
     let usage = loop {
-        if let Some(usage) = crate::ai::usage() {
+        if let Some(usage) = crate::ai::usage().filter(|usage| usage.recorded) {
             break usage;
         }
         call.going()?;
@@ -539,7 +540,7 @@ mod tests {
             let noon = crate::ui::text::Local::at(1_795_780_800_000);
             1_795_780_800_000 - u64::from(noon.hour) * 3_600_000 - u64::from(noon.minute) * 60_000
         };
-        let usage = crate::ai::Usage { now: today + 3_600_000, today, spent_today: Vec::new(), days: vec![(crate::ai::Tool::Claude, [1, 2, 3, 4, 5, 6, 7])], quarters: Vec::new(), sessions: Vec::new(), limits: Vec::new(), failed: Vec::new(), unkeyed: Vec::new() };
+        let usage = crate::ai::Usage { now: today + 3_600_000, today, spent_today: Vec::new(), days: vec![(crate::ai::Tool::Claude, [1, 2, 3, 4, 5, 6, 7])], quarters: Vec::new(), sessions: Vec::new(), limits: Vec::new(), failed: Vec::new(), unkeyed: Vec::new(), recorded: true };
         let told = usage_of(&usage, 3);
         let at = |ms: u64| {
             let day = crate::ui::text::Local::at(ms);
