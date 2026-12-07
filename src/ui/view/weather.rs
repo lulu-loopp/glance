@@ -88,13 +88,13 @@ pub(super) fn paint_chip(frame: &dyn Canvas, scene: &Scene, (right, middle): (f3
     if scene.hover == Some(Hit::Weather) || crate::ui::hover_card::showing() == Some(Hit::Weather) {
         frame.fill_rounded(theme.hover, left, top, wide, tall, theme.control_radius);
     }
-    let (shape, colour) = match chip.now {
+    let sky = match chip.now {
         Some((sky, day, _)) => icon_of(sky, day, theme),
-        None if chip.no_place => (Icon::MapPin, theme.text2),
-        None => (Icon::Cloud, theme.text2),
+        None if chip.no_place => ((Icon::MapPin, theme.text2), None),
+        None => ((Icon::Cloud, theme.text2), None),
     };
     frame.key("time.weather");
-    frame.icon(shape, Point { x: left + CHIP_PAD + icon / 2.0, y: middle }, icon, colour);
+    draw_sky(frame, sky, Point { x: left + CHIP_PAD + icon / 2.0, y: middle }, icon);
     if let Some((_, _, temp)) = chip.now {
         let font = chip_font(theme, figure);
         let words = format!("{temp}°");
@@ -178,20 +178,46 @@ pub(super) fn told(lane: &WeatherLane) -> f32 {
     lane.shown.forecast.as_ref().map_or(0.0, |forecast| hours_tall() + days_tall(forecast))
 }
 
-/// The icon of `sky`, by day or not, and its colour: the sun yellow, what falls blue, the rest as text.
-fn icon_of(sky: Sky, day: bool, theme: &Theme) -> (Icon, Color) {
-    let (sun, rain) = (Color::hex(0xf7c948, 1.0), Color::hex(0x5ab0f5, 1.0));
+/// The sun's yellow and the moon's on a dark ground (the moon's paler), the deeper amber both are on a light one (a
+/// pale yellow does not show on it), and the blue of what falls.
+const SUN: u32 = 0xf7c948;
+const MOON: u32 = 0xf3d77e;
+const AMBER: u32 = 0xd18f00;
+const FALLS: u32 = 0x5ab0f5;
+
+/// The sun's colour and the moon's, on `theme`'s ground.
+fn lights_of(theme: &Theme) -> (Color, Color) {
+    if theme.dark {
+        (Color::hex(SUN, 1.0), Color::hex(MOON, 1.0))
+    } else {
+        (Color::hex(AMBER, 1.0), Color::hex(AMBER, 1.0))
+    }
+}
+
+/// How `sky` is drawn, by day or not: its icon and colour, and where it is partly cloudy, the cloud drawn over it. The
+/// sun and the moon yellow (wherever they show, behind a cloud too), what falls blue, clouds and fog grey.
+fn icon_of(sky: Sky, day: bool, theme: &Theme) -> ((Icon, Color), Option<(Icon, Color)>) {
+    let ((sun, moon), falls, cloud) = (lights_of(theme), Color::hex(FALLS, 1.0), theme.text2);
+    let alone = |icon: Icon, colour: Color| ((icon, colour), None);
     match sky {
-        Sky::Clear if day => (Icon::Sun, sun),
-        Sky::Clear => (Icon::Moon, theme.text),
-        Sky::Partly if day => (Icon::CloudSun, theme.text),
-        Sky::Partly => (Icon::CloudMoon, theme.text),
-        Sky::Overcast => (Icon::Cloud, theme.text),
-        Sky::Fog => (Icon::CloudFog, theme.text),
-        Sky::Drizzle => (Icon::CloudDrizzle, rain),
-        Sky::Rain => (Icon::CloudRain, rain),
-        Sky::Snow => (Icon::CloudSnow, rain),
-        Sky::Storm => (Icon::CloudLightning, rain),
+        Sky::Clear if day => alone(Icon::Sun, sun),
+        Sky::Clear => alone(Icon::Moon, moon),
+        Sky::Partly if day => ((Icon::SunBehind, sun), Some((Icon::CloudBefore, cloud))),
+        Sky::Partly => ((Icon::MoonBehind, moon), Some((Icon::CloudBefore, cloud))),
+        Sky::Overcast => alone(Icon::Cloud, cloud),
+        Sky::Fog => alone(Icon::CloudFog, cloud),
+        Sky::Drizzle => alone(Icon::CloudDrizzle, falls),
+        Sky::Rain => alone(Icon::CloudRain, falls),
+        Sky::Snow => alone(Icon::CloudSnow, falls),
+        Sky::Storm => alone(Icon::CloudLightning, falls),
+    }
+}
+
+/// Draws a sky as `icon_of` has it, `size` across about `centre`: what is behind first.
+fn draw_sky(frame: &dyn Canvas, ((icon, colour), over): ((Icon, Color), Option<(Icon, Color)>), centre: Point, size: f32) {
+    frame.icon(icon, centre, size, colour);
+    if let Some((icon, colour)) = over {
+        frame.icon(icon, centre, size, colour);
     }
 }
 
@@ -293,12 +319,12 @@ fn paint_hours(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), fo
         let (over, under) = hour_words(hour, lane.zh, lane.fahrenheit);
         let lead = if hour.kind == HourKind::Now { theme.text } else { theme.text2 };
         centred(frame, &over, theme.small, lead, left, frame.line_in(theme.small, top, 18.0), cell);
-        let (icon, colour) = match hour.kind {
-            HourKind::Sunrise => (Icon::Sunrise, Color::hex(0xf7c948, 1.0)),
-            HourKind::Sunset => (Icon::Sunset, Color::hex(0xf7c948, 1.0)),
+        let sky = match hour.kind {
+            HourKind::Sunrise => ((Icon::Sunrise, lights_of(theme).0), None),
+            HourKind::Sunset => ((Icon::Sunset, lights_of(theme).0), None),
             _ => icon_of(hour.sky, hour.day, theme),
         };
-        frame.icon(icon, Point { x: left + cell / 2.0, y: top + 18.0 + 15.0 }, 20.0, colour);
+        draw_sky(frame, sky, Point { x: left + cell / 2.0, y: top + 18.0 + 15.0 }, 20.0);
         centred(frame, &under, theme.body, theme.text, left, frame.line_in(theme.body, top + 48.0, 18.0), cell);
     }
 }
@@ -313,7 +339,7 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), for
     // (Narrow, the weekday and the sky keep their room, the bar gives way.)
     let bar_left = left + WEEKDAY + SKY + DEGREES + 6.0;
     let bar_right = right - DEGREES - 6.0;
-    let rain = Color::hex(0x5ab0f5, 1.0);
+    let rain = Color::hex(FALLS, 1.0);
     for (at, day) in forecast.days.iter().enumerate() {
         let top = y + CARD_PAD + at as f32 * DAY_ROW;
         if at > 0 {
@@ -322,10 +348,10 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), for
         let middle = top + DAY_ROW / 2.0;
         let today = at == 0;
         frame.text(weekday_name(day, today, lane.zh), theme.body, theme.text, left, frame.line_top(theme.body, middle), WEEKDAY, Align::Start);
-        let (icon, colour) = icon_of(day.sky, true, theme);
+        let sky = icon_of(day.sky, true, theme);
         let telling = day.sky.wet() && day.rain >= 30;
         let icon_y = if telling { middle - 5.0 } else { middle };
-        frame.icon(icon, Point { x: left + WEEKDAY + 12.0, y: icon_y }, 18.0, colour);
+        draw_sky(frame, sky, Point { x: left + WEEKDAY + 12.0, y: icon_y }, 18.0);
         if telling {
             let small = Font { size: theme.small.size - 1.0, ..theme.small };
             centred(frame, &format!("{}%", day.rain), small, rain, left + WEEKDAY - 8.0, middle + 4.0, 40.0);
