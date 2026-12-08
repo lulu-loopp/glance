@@ -148,6 +148,22 @@ pub fn all() -> Vec<Tool> {
             weight: Weight::Heavy,
         },
         Tool {
+            name: "get_past_processes",
+            title: "Busiest programs in the past",
+            description: "The busiest programs History kept for each 5 seconds of the last day, while it records: those of the 5 seconds holding at_ms, else averaged over from_ms till to_ms (each 5 seconds alike). A program's cpu_percent, io_bytes_per_s and gpu_percent are its averages over the time (a program not among a 5 seconds' busiest counted as idle then), memory_bytes its mean where it was kept. Up to 10 a 5 seconds: the busiest 6 by CPU, 2 by GPU, 1 by I/O and 1 by memory, the rest by CPU. Pair with get_history or get_restarts to see what ran as a reading rose.",
+            input: arguments(
+                json!({
+                    "at_ms": { "type": "integer", "minimum": 0, "description": "A moment, ms since 1970: the 5 seconds holding it." },
+                    "from_ms": { "type": "integer", "minimum": 0, "description": "The start of a range, ms since 1970 (with to_ms)." },
+                    "to_ms": { "type": "integer", "minimum": 0, "description": "The end of the range, ms since 1970." },
+                    "limit": int("How many.", 1, 10, Some(10))
+                }),
+                &[],
+            ),
+            output: answer(json!({ "from_ms": { "type": "integer" }, "to_ms": { "type": "integer" }, "kept": { "type": "integer" }, "processes": { "type": "array" } })),
+            weight: Weight::Light,
+        },
+        Tool {
             name: "top_processes",
             title: "Busiest programs",
             description: "The busiest programs in the latest sample, by one measure. A program is every process sharing an executable name, added together. Glance samples the top 40 by each measure: a program not listed is not necessarily idle.",

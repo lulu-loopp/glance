@@ -33,7 +33,7 @@ The path is the installed folder's. Glance puts nothing on PATH. In Claude Code 
   version in `_meta`, `server/discover`, no handshake) and the versions before it with an `initialize` handshake
   (2025-11-25, 2025-06-18, 2025-03-26). Standard output carries nothing but MCP. It ends when standard input ends.
 - `glance-cli.exe query <command> [path or words] [--argument value ...]`: one call, its answer written as JSON.
-  Commands: `status`, `hardware`, `readings`, `history`, `restarts`, `processes`, `drives`, `folder-size`, `list`,
+  Commands: `status`, `hardware`, `readings`, `history`, `restarts`, `past-processes`, `processes`, `drives`, `folder-size`, `list`,
   `largest-files`, `breakdown`, `search`, `ai-usage` (or a tool's own name). Arguments are the tool's, `_` written
   `-`. A list is `a,b`. A switch stands alone (`--reversed`). `glance-cli.exe --help` lists them.
   Exit codes: 0 done, 1 Glance not running, 2 arguments not read, 3 interface off, 4 the call failed,
@@ -55,6 +55,7 @@ is a result with `isError` and `{ error: { code, message } }`.
 | `get_readings` | The latest sample, by parts (cpu, gpu, memory, network, disk, volumes, sensors, battery, game, devices, wsl, docker, system) |
 | `get_history` | Series over up to 24 hours: every sample for the last minutes, each second History kept before (where it records and keeps every series asked), one-minute averages before or else (kept only while the interface is on). With a step, each bucket's most too |
 | `get_restarts` | Each unexpected restart Windows logged: its blue screen and stop code, the hardware errors about it, the last readings History kept before it |
+| `get_past_processes` | The busiest programs History kept for each 5 seconds of the last day: at a moment, or averaged over a range |
 | `top_processes` | The busiest programs by CPU, memory, I/O or GPU |
 | `list_drives` | Indexed drives with space and index state, physical drives with temperature and rates |
 | `folder_size` | A folder's size with everything in it, and its largest children |

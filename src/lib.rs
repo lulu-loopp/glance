@@ -22,6 +22,8 @@ mod push;
 mod handoff;
 #[cfg(windows)]
 mod history;
+#[cfg(windows)]
+mod busiest;
 mod frames;
 #[cfg(windows)]
 mod clipboard;
@@ -857,6 +859,7 @@ pub fn run() {
                 #[cfg(windows)]
                 if app().settings.lock().unwrap().history {
                     history::sampled(&sample, &app().info(), Duration::from_millis(want.interval_ms as u64));
+                    busiest::sampled(&sample);
                 }
                 controller.record(sample);
             }

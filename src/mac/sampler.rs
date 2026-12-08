@@ -204,6 +204,8 @@ impl Sampler {
             disk_active: None,
             volumes: volumes(),
             processes,
+            // (Read afresh with every sample here.)
+            processes_t: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
             system: SystemSample { uptime_s: uptime(), processes: counted, threads: 0, handles: 0 },
             battery: battery(),
             cpu_sensors: (chip.is_some() || report.cpu_power.is_some()).then(|| CpuSensors { temp: chip, ccds: Vec::new(), power: report.cpu_power, graphics_power: None, limit: None }),

@@ -360,6 +360,7 @@ pub fn sample_of(second: Option<&Second>, at_ms: u64, info: &StaticInfo) -> Samp
         disk_active: None,
         volumes: Vec::new(),
         processes: Vec::new(),
+        processes_t: 0,
         system: SystemSample { uptime_s: 0, processes: 0, threads: 0, handles: 0 },
         battery: None,
         cpu_sensors: second.map(|_| CpuSensors { temp: get(Field::CpuTemp), power: get(Field::CpuPower), ..CpuSensors::default() }),

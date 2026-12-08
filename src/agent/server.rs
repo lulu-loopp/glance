@@ -452,6 +452,7 @@ fn run(call: &Call, name: &str, args: &Value) -> Result<Value, Failure> {
         "get_readings" => super::readings::readings(&args),
         "get_history" => super::readings::history(&args),
         "get_restarts" => super::readings::restarts(&args),
+        "get_past_processes" => super::readings::past_processes(&args),
         "top_processes" => super::readings::processes(&args),
         "ai_usage" => super::readings::ai_usage(&args, call),
         "list_drives" => super::files::drives(),

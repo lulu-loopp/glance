@@ -15,6 +15,7 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+use crate::busiest::{Moment, Program, PERIOD};
 use crate::disk::map::Rect;
 use crate::history::{stops_of, Field, HardwareError, Limit, Part, Restart, Second, Stop, FIELDS, SECONDS};
 use crate::ui::canvas::{Align, Canvas, Color, Family, Fill, Font, Point};
@@ -56,6 +57,16 @@ const STRIP_GRAB: f32 = 8.0;
 const SHORTEST: u32 = 10;
 /// How long before a stop the range before it shows.
 const BEFORE: u32 = 600;
+/// The busiest programs' card under the chart: its title's row, its table's head, a row, the rows it has at least and
+/// at most, and how tall the chart's card is kept as long as it holds more than the fewest.
+const PROGRAMS_TOP: f32 = 46.0;
+const PROGRAMS_HEAD: f32 = 22.0;
+const PROGRAMS_ROW: f32 = 26.0;
+const PROGRAMS_SHOWN: usize = 8;
+const PROGRAMS_SEEN: usize = 3;
+const CHARTS_KEPT: f32 = 520.0;
+/// How far a notch of the wheel scrolls the page.
+const NOTCH: f32 = 64.0;
 /// How often what was kept since is read while the page shows.
 const READ_EVERY: Duration = Duration::from_secs(1);
 
@@ -110,6 +121,8 @@ enum Target {
     Stop(u32),
     /// The way to the present, the range as long as it is.
     Now,
+    /// The busiest programs told of the moment chosen (false) or over the range shown (true).
+    Programs(bool),
     /// A reading's row in the list: its line laid over the chart or taken off.
     Row(Field),
     /// The list's scroll thumb.
@@ -209,6 +222,13 @@ pub struct Viewer {
     next_frame: Instant,
     /// The seconds kept, in order, and when they were last read.
     seconds: Vec<Second>,
+    /// The busiest programs of each five seconds kept, in order (read as the seconds are).
+    moments: Vec<Moment>,
+    /// The second clicked on the chart, whose five seconds' busiest programs are told (none: the latest in the range),
+    /// whether the busiest over the range shown are told instead, and those last told, with what they were told of.
+    picked: Option<u32>,
+    over_range: bool,
+    programs: Option<((u32, u32, bool, usize, u32), Vec<Program>)>,
     read_at: Option<Instant>,
     /// What Windows logged, read on a thread of its own as the page opens.
     reading_log: Option<JoinHandle<(Vec<Restart>, Vec<HardwareError>)>>,
@@ -243,6 +263,9 @@ pub struct Viewer {
     list: Rect,
     list_most: f32,
     scroll: f32,
+    /// How far the page is scrolled (where the window is too short for all of it) and how far it can be.
+    page_scroll: f32,
+    page_most: f32,
     thumb_held: Option<f32>,
 }
 
@@ -255,6 +278,10 @@ impl Viewer {
             palette: Palette::new(dark),
             next_frame: Instant::now(),
             seconds: Vec::new(),
+            moments: Vec::new(),
+            picked: None,
+            over_range: false,
+            programs: None,
             read_at: None,
             reading_log: None,
             logged: (Vec::new(), Vec::new()),
@@ -277,6 +304,8 @@ impl Viewer {
             list: Rect::default(),
             list_most: 0.0,
             scroll: 0.0,
+            page_scroll: 0.0,
+            page_most: 0.0,
             thumb_held: None,
         };
         viewer.opened();
@@ -341,7 +370,14 @@ impl Viewer {
             let from = if self.read_at.is_none() { at.saturating_sub(SECONDS) } else { self.seconds.last().map_or(at.saturating_sub(SECONDS), |last| last.at + 1) };
             if self.read_at.is_none() {
                 self.seconds.clear();
+                self.moments.clear();
             }
+            let moments_from = self.moments.last().map_or(at.saturating_sub(SECONDS), |last| last.at + PERIOD);
+            let moments = crate::busiest::read(moments_from, at + 1);
+            changed |= !moments.is_empty();
+            self.moments.extend(moments);
+            let gone = self.moments.partition_point(|moment| moment.at < at.saturating_sub(SECONDS));
+            self.moments.drain(..gone);
             let more = crate::history::read(from, at + 1);
             changed |= !more.is_empty() || self.read_at.is_none();
             self.seconds.extend(more);
@@ -388,16 +424,37 @@ impl Viewer {
         let page_w = (width - PAGE_X - 36.0).max(480.0);
         let hot = self.hot();
         let title_font = Font::new(Family::SegoeDisplay, 28.0, 600.0);
-        frame.text(lang.pick("历史记录", "History"), title_font, p.text, PAGE_X, frame.line_in(title_font, TITLE_Y, 44.0), page_w, Align::Start);
-        let mut y = CARDS_Y;
+        let scrolled = self.page_scroll;
+        frame.text(lang.pick("历史记录", "History"), title_font, p.text, PAGE_X, frame.line_in(title_font, TITLE_Y - scrolled, 44.0), page_w, Align::Start);
+        let mut y = CARDS_Y - scrolled;
         self.paint_switch(frame, &p, Rect { x: PAGE_X, y, w: page_w, h: SWITCH_H }, on, hot);
         y += SWITCH_H + GAP;
         for stop in self.stops.clone().iter().rev().take(STOPS_SHOWN) {
             self.paint_stop(frame, &p, theme, Rect { x: PAGE_X, y, w: page_w, h: STOP_H }, stop, hot);
             y += STOP_H + GAP;
         }
-        let card = Rect { x: PAGE_X, y, w: page_w, h: (height - y - 28.0).max(200.0) };
+        // The chart's card down to the window's foot, the busiest programs' under it: the chart kept at least so tall,
+        // the first rows of programs in view where the window allows, the page scrolled to the rest.
+        let room = height - (y + scrolled) - 28.0;
+        let programs_top = PROGRAMS_TOP + PROGRAMS_HEAD + 12.0;
+        let programs_h = programs_top + PROGRAMS_SHOWN as f32 * PROGRAMS_ROW;
+        let charts_h = if on { (room - GAP - programs_top - PROGRAMS_SEEN as f32 * PROGRAMS_ROW).max(CHARTS_KEPT) } else { room.max(200.0) };
+        let card = Rect { x: PAGE_X, y, w: page_w, h: charts_h };
         self.paint_charts(frame, &p, theme, card, at, part, on, hot);
+        let mut bottom = card.y + card.h;
+        if on {
+            self.paint_programs(frame, &p, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN, hot);
+            bottom += GAP + programs_h;
+        }
+        self.page_most = (bottom + scrolled + 28.0 - height).max(0.0);
+        self.page_scroll = self.page_scroll.min(self.page_most);
+        // A thin bar along the window's edge where the page scrolls, as far down as it is.
+        if self.page_most > 0.5 {
+            let whole = height + self.page_most;
+            let h = (height * height / whole).max(32.0);
+            let y = 4.0 + (self.page_scroll / self.page_most) * (height - 8.0 - h);
+            fill(frame, p.rule, width - 8.0, y, 4.0, h, 2.0);
+        }
         // (Next as what was kept is read again, or as the chart following the present has moved by a quarter of a pixel,
         // sooner as the pointer moves: see `moved`.)
         let read = if self.reading_log.is_some() { Duration::from_millis(100) } else { READ_EVERY };
@@ -427,8 +484,8 @@ impl Viewer {
         frame.text(lang.pick("记录历史读数", "Record readings"), font, p.text, r.x + 18.0, frame.line_in(font, r.y + 14.0, 20.0), r.w - 120.0, Align::Start);
         frame.text(
             lang.pick(
-                "每秒记录一次温度、功耗、频率、占用、风扇转速以及网络和磁盘速率，保留最近 24 小时，约占 8 MB，仅保存在本机",
-                "Records temperatures, power, clocks, load, fan speeds, and network and disk rates every second for the last 24 hours, about 8 MB, kept on this PC only",
+                "每秒记录一次温度、功耗、频率、占用、风扇转速以及网络和磁盘速率，每 5 秒记录一次最忙的程序，保留最近 24 小时，约占 18 MB，仅保存在本机",
+                "Records temperatures, power, clocks, load, fan speeds, and network and disk rates every second, and the busiest programs every 5 seconds, for the last 24 hours, about 18 MB, kept on this PC only",
             ),
             note,
             p.text2,
@@ -759,6 +816,12 @@ impl Viewer {
             }
             frame.fill_circle(theme.signal, Point { x: x0, y: top - 2.0 }, 4.0);
         }
+        // The second clicked, whose busiest programs are told under the chart.
+        if let Some(picked) = self.picked.filter(|picked| (from..till).contains(picked)) {
+            let x = x_of((picked - from) as f32 + 0.5);
+            frame.fill(p.accent, x - 0.75, top, 1.5, chart_h);
+            frame.fill_circle(p.accent, Point { x, y: top }, 3.5);
+        }
         frame.unclip();
         // The drag, and the line under the pointer with what each line reads there.
         if let Some(pick) = self.pick {
@@ -799,7 +862,7 @@ impl Viewer {
         let strip_y = axis_y + 16.0 + 6.0;
         // (Under the list, beside the day's strip.)
         let hints = [
-            lang.pick("在曲线上拖动可放大，滚轮缩放，双击回到最近 10 分钟", "Drag over the chart to zoom in, scroll to zoom, double-click for the last 10 minutes"),
+            lang.pick("单击曲线查看当时最忙的程序，拖动可放大，双击回到最近 10 分钟", "Click the chart for the busiest programs, drag to zoom in"),
             lang.pick("拖动缩略条上的框可移动范围，拖动框的两边可改变范围", "Drag the box below the chart to move the range, its edges to resize it"),
         ];
         for (row, hint) in hints.iter().enumerate() {
@@ -873,6 +936,108 @@ impl Viewer {
         if w >= 16.0 {
             fill(frame, p.accent, a - 1.0, r.y + r.h / 2.0 - 9.0, 4.0, 18.0, 2.0);
             fill(frame, p.accent, a + w - 3.0, r.y + r.h / 2.0 - 9.0, 4.0, 18.0, 2.0);
+        }
+    }
+
+    /// The busiest programs' card in `r`, `rows` of them: those of the five seconds clicked on the chart (else the latest
+    /// in the range shown), or over the range shown, as its switch chooses, each with what it used of the processor,
+    /// memory, disk and graphics, it being `at`.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_programs(&mut self, frame: &Frame, p: &Palette, r: Rect, at: u32, rows: usize, hot: Option<Target>) {
+        let lang = self.lang;
+        Self::card(frame, p, r);
+        let inner = Rect { x: r.x + 18.0, y: r.y, w: r.w - 36.0, h: r.h };
+        let (from, till) = self.bounds(at);
+        // What is told: the moment's five seconds (the one clicked where it is in the range, else the latest kept in it),
+        // or the range's.
+        let shown = &self.moments[self.moments.partition_point(|moment| moment.at + PERIOD <= from)..self.moments.partition_point(|moment| moment.at < till)];
+        let told = match self.picked.filter(|picked| (from..till).contains(picked)) {
+            Some(picked) => shown.iter().find(|moment| moment.at == picked / PERIOD * PERIOD),
+            None => shown.last(),
+        };
+        let key = (from / PERIOD, till.div_ceil(PERIOD), self.over_range, shown.len(), if self.over_range { shown.last() } else { told }.map_or(0, |moment| moment.at));
+        if self.programs.as_ref().is_none_or(|(was, _)| *was != key) {
+            let programs = if self.over_range { crate::busiest::over(shown) } else { told.map(|moment| moment.programs.clone()).unwrap_or_default() };
+            self.programs = Some((key, programs));
+        }
+        let title_font = body(14.0, 600.0);
+        let font = body(13.0, 400.0);
+        let small = body(12.0, 400.0);
+        let tiny = body(11.0, 400.0);
+        let title = lang.pick("最忙的程序", "Busiest programs");
+        let title_w = frame.measure(title, title_font) + 2.0;
+        frame.text(title, title_font, p.text, inner.x, frame.line_in(title_font, r.y + 12.0, 24.0), title_w, Align::Start);
+        let when = if self.over_range {
+            match lang {
+                Lang::Zh => format!("{} 至 {} 的平均", moment(from, from, till, lang), moment(till, from, till, lang)),
+                Lang::En => format!("Average from {} to {}", moment(from, from, till, lang), moment(till, from, till, lang)),
+            }
+        } else {
+            match (told, self.picked.filter(|picked| (from..till).contains(picked))) {
+                (Some(moment), _) => match lang {
+                    Lang::Zh => format!("{} 起 5 秒的平均", clock(moment.at, true)),
+                    Lang::En => format!("Average of the 5 seconds from {}", clock(moment.at, true)),
+                },
+                (None, Some(picked)) => match lang {
+                    Lang::Zh => format!("{} 没有记录", clock(picked, true)),
+                    Lang::En => format!("Nothing recorded at {}", clock(picked, true)),
+                },
+                (None, None) => String::new(),
+            }
+        };
+        frame.text(&when, font, p.text2, inner.x + title_w + 12.0, frame.line_in(font, r.y + 12.0, 24.0), inner.w / 2.0, Align::Start);
+        // The switch between the moment and the range, as two segments.
+        let labels = [(false, lang.pick("此刻", "Moment")), (true, lang.pick("所显示的范围", "Range shown"))];
+        let widths: Vec<f32> = labels.iter().map(|(_, label)| frame.measure(label, small) + 20.0).collect();
+        let whole = Rect { x: inner.x + inner.w - widths.iter().sum::<f32>() - 4.0, y: r.y + 12.0, w: widths.iter().sum::<f32>() + 4.0, h: 26.0 };
+        fill(frame, p.ground, whole.x, whole.y, whole.w, whole.h, 6.0);
+        let mut x = whole.x + 2.0;
+        for ((over, label), w) in labels.iter().zip(&widths) {
+            let b = Rect { x, y: whole.y + 2.0, w: *w, h: whole.h - 4.0 };
+            let chosen = self.over_range == *over;
+            if chosen {
+                fill(frame, p.card, b.x, b.y, b.w, b.h, 5.0);
+            } else if hot == Some(Target::Programs(*over)) {
+                fill(frame, p.hover, b.x, b.y, b.w, b.h, 5.0);
+            }
+            centred(frame, label, small, if chosen { p.text } else { p.text2 }, b.x, frame.line_in(small, b.y, b.h), b.w);
+            if !chosen {
+                self.spot(b, Target::Programs(*over));
+            }
+            x += w;
+        }
+        // The table: each program's name, then what it used, right-aligned.
+        let head_y = r.y + PROGRAMS_TOP;
+        let right = inner.x + inner.w;
+        let columns: [(&str, f32); 4] = [("CPU", 70.0), (lang.pick("内存", "Memory"), 90.0), (lang.pick("读写", "Disk"), 100.0), (lang.pick("显卡", "GPU"), 70.0)];
+        let mut column_x = Vec::new();
+        let mut x = right;
+        for (_, w) in columns.iter().rev() {
+            x -= w;
+            column_x.push(x);
+        }
+        column_x.reverse();
+        frame.text(lang.pick("程序", "Program"), tiny, p.text3, inner.x, frame.line_in(tiny, head_y, PROGRAMS_HEAD), 120.0, Align::Start);
+        for ((said, w), x) in columns.iter().zip(&column_x) {
+            frame.text(said, tiny, p.text3, *x, frame.line_in(tiny, head_y, PROGRAMS_HEAD), *w, Align::End);
+        }
+        let programs = &self.programs.as_ref().unwrap().1;
+        let rows_y = head_y + PROGRAMS_HEAD;
+        if programs.is_empty() {
+            let said = if self.moments.is_empty() { lang.pick("尚无记录。Glance 运行时会每 5 秒记录一次。", "Nothing recorded yet. Glance records every 5 seconds while it runs.") } else { lang.pick("此范围内没有记录。", "Nothing recorded in this range.") };
+            frame.text(said, font, p.text2, inner.x, frame.line_in(font, rows_y, PROGRAMS_ROW), inner.w, Align::Start);
+            return;
+        }
+        for (row, program) in programs.iter().take(rows).enumerate() {
+            let y = rows_y + row as f32 * PROGRAMS_ROW;
+            if row > 0 {
+                frame.fill(p.rule, inner.x, y, inner.w, 1.0);
+            }
+            frame.text(&program.name, font, p.text, inner.x, frame.line_in(font, y, PROGRAMS_ROW), column_x[0] - inner.x - 12.0, Align::Start);
+            let values = [format!("{:.1}%", program.cpu), bytes_said(program.mem as f64), format!("{}/s", bytes_said(program.io as f64)), program.gpu.map_or("—".to_string(), |gpu| format!("{gpu:.0}%"))];
+            for ((value, (_, w)), x) in values.iter().zip(&columns).zip(&column_x) {
+                frame.text(value, font, p.text, *x, frame.line_in(font, y, PROGRAMS_ROW), *w, Align::End);
+            }
         }
     }
 
@@ -1005,7 +1170,12 @@ impl Viewer {
         }
         if let Some(pick) = self.pick.take() {
             // (A press let go of where it was is no drag.)
-            if (pick.to - pick.from).abs() * self.plot.w >= 4.0 {
+            if (pick.to - pick.from).abs() * self.plot.w < 4.0 {
+                // A click: the busiest programs of the second under it told.
+                let (from, till) = self.bounds(now);
+                self.picked = Some((from + (pick.to * (till - from) as f32) as u32).min(till - 1));
+                self.over_range = false;
+            } else {
                 let (from, till) = self.bounds(now);
                 let span = (till - from) as f32;
                 let a = from + (pick.from.min(pick.to) * span).floor() as u32;
@@ -1023,6 +1193,7 @@ impl Viewer {
         }
         match pressed.unwrap() {
             Target::Switch => self.flip = true,
+            Target::Programs(over) => self.over_range = over,
             Target::Stop(last) => self.look(View::before(last)),
             Target::Now => {
                 let (from, till) = self.bounds(now);
@@ -1043,13 +1214,24 @@ impl Viewer {
 
     /// The wheel turned `delta` over the charts: closer for each notch up, about the second under the pointer.
     pub fn wheel(&mut self, delta: i16) {
-        // (Over the list: the list scrolled, two rows a notch.)
+        // (Over the list: the list scrolled, two rows a notch, the page once the list is at its end that way.)
         if let Some((_, _)) = self.pointer.filter(|(x, y)| *x >= self.list.x && *x < self.list.x + self.list.w && *y >= self.list.y && *y < self.list.y + self.list.h) {
-            self.scroll = (self.scroll - delta as f32 / 120.0 * ROW_H * 2.0).clamp(0.0, self.list_most);
+            let scroll = (self.scroll - delta as f32 / 120.0 * ROW_H * 2.0).clamp(0.0, self.list_most);
+            if scroll != self.scroll {
+                self.scroll = scroll;
+                self.next_frame = Instant::now();
+                return;
+            }
+            self.page_scroll = (self.page_scroll - delta as f32 / 120.0 * NOTCH).clamp(0.0, self.page_most);
             self.next_frame = Instant::now();
             return;
         }
-        let Some((x, _)) = self.pointer.filter(|(x, y)| self.over_plot(*x, *y)) else { return };
+        let Some((x, _)) = self.pointer.filter(|(x, y)| self.over_plot(*x, *y)) else {
+            // (Elsewhere: the page scrolled, where it is taller than the window.)
+            self.page_scroll = (self.page_scroll - delta as f32 / 120.0 * NOTCH).clamp(0.0, self.page_most);
+            self.next_frame = Instant::now();
+            return;
+        };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
         let (from, till) = self.bounds(now);
         let span = (till - from) as f64;
@@ -1083,6 +1265,20 @@ impl Viewer {
         self.view = self.stops.iter().rev().find_map(|stop| stop.last).map_or(View::LAST, View::before);
         self.pick = None;
         self.chosen = false;
+    }
+
+    /// Made-up busiest programs, and the second clicked (for pictures).
+    #[cfg(test)]
+    pub fn pretend_programs(&mut self, moments: Vec<Moment>, picked: Option<u32>) {
+        self.moments = moments;
+        self.picked = picked;
+        self.programs = None;
+    }
+
+    /// Scrolled to the page's foot (for pictures).
+    #[cfg(test)]
+    pub fn pretend_scrolled(&mut self) {
+        self.page_scroll = 1e6;
     }
 
     /// Zoomed to `view`, the pointer at (`x`, `y`) (for pictures).
@@ -1126,6 +1322,21 @@ pub enum Cursor {
     Hand,
     /// A two-way arrow, left and right.
     Resize,
+}
+
+/// `bytes` told in the unit that suits it (as the panel tells sizes: KB, MB, GB, by 1024), a decimal where it is under
+/// a hundred of more than a kilobyte.
+fn bytes_said(bytes: f64) -> String {
+    const K: f64 = 1024.0;
+    if bytes >= K * K * K {
+        format!("{:.1} GB", bytes / (K * K * K))
+    } else if bytes >= 100.0 * K * K {
+        format!("{:.0} MB", bytes / (K * K))
+    } else if bytes >= K * K {
+        format!("{:.1} MB", bytes / (K * K))
+    } else {
+        format!("{:.0} KB", bytes / K)
+    }
 }
 
 /// How long `span` seconds are, as the row over the chart tells it.

@@ -11947,6 +11947,27 @@ mod pictures {
 /// A made-up day of readings, `at` its last second: a PC busy in the evening, its CPU held back by its heat and its
     /// card by its power before it stopped three minutes past five hours ago (and a minute after, it was back), and a
     /// start Windows logged for it with three hardware errors of the processor before it.
+    /// The busiest programs of each five seconds of a made-up day before `at`, a game running hot in the ten minutes
+    /// before the stop at `stop`.
+    fn made_up_programs(at: u32, stop: u32) -> Vec<crate::busiest::Moment> {
+        use crate::busiest::{Moment, Program, PERIOD};
+        let names = [("Cyberpunk2077.exe", 38.0, 9.1e9, 2e6, Some(97.0)), ("chrome.exe", 6.0, 2.4e9, 4e5, Some(3.0)), ("Code.exe", 3.0, 1.3e9, 1e5, None), ("MsMpEng.exe", 2.0, 3.1e8, 6e6, None), ("dwm.exe", 1.5, 1.9e8, 0.0, Some(8.0)), ("OneDrive.exe", 0.8, 1.6e8, 2.5e6, None), ("Discord.exe", 0.9, 4.2e8, 3e4, Some(1.0)), ("glance.exe", 0.6, 1.1e8, 2e4, Some(0.5)), ("explorer.exe", 0.4, 2.2e8, 1e4, None), ("steam.exe", 0.3, 3.3e8, 5e4, None)];
+        let day = at + 1 - crate::history::SECONDS;
+        (day / PERIOD * PERIOD + PERIOD..=at - PERIOD)
+            .step_by(PERIOD as usize)
+            .map(|moment| {
+                let gaming = moment + 600 >= stop && moment < stop;
+                let wave = ((moment as f32 / 37.0).sin() + 1.0) / 2.0;
+                let programs = names
+                    .iter()
+                    .filter(|(name, ..)| gaming || !name.starts_with("Cyberpunk"))
+                    .map(|(name, cpu, mem, io, gpu)| Program { name: name.to_string(), cpu: cpu * (0.6 + 0.8 * wave), mem: *mem, io: io * wave, gpu: *gpu })
+                    .collect();
+                Moment { at: moment, programs: crate::busiest::busiest(programs) }
+            })
+            .collect()
+    }
+
     fn made_up_day(at: u32) -> (Vec<crate::history::Second>, Vec<crate::history::Restart>, Vec<crate::history::HardwareError>) {
         use crate::history::{Field, HardwareError, Limit, Part, Restart, Second, FIELDS};
         let stop = at - 5 * 3600 + 180;
@@ -12034,6 +12055,8 @@ mod pictures {
             (Lang::En, false, "before", "glass"),
             (Lang::Zh, false, "zoomed", "glass"),
             (Lang::Zh, false, "day", "glass"),
+            (Lang::Zh, false, "programs", "glass"),
+            (Lang::En, true, "programs", "glass"),
             (Lang::Zh, false, "before", "paper"),
         ] {
             with_ui(|ui| {
@@ -12047,9 +12070,11 @@ mod pictures {
                 let history = ui.history.as_mut().unwrap();
                 history.restyle(dark, lang);
                 history.pretend(seconds.clone(), restarts.clone(), errors.clone(), at);
+                history.pretend_programs(made_up_programs(at, stop), Some(stop - 100));
                 match looking {
                     "zoomed" => history.pretend_looking(Some((stop - 50, stop + 10)), Some((900.0, 560.0))),
                     "day" => history.pretend_looking(Some((at + 1 - crate::history::SECONDS, at + 1)), Some((700.0, 600.0))),
+                    "programs" => history.pretend_scrolled(),
                     _ => {}
                 }
             });

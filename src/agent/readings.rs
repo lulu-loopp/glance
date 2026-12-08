@@ -317,6 +317,38 @@ pub fn processes(args: &Args) -> Result<Value, Failure> {
     Ok(processes_of(&sample, &by, limit, name.as_deref()))
 }
 
+/// The busiest programs History kept: of the five seconds holding `at_ms`, else over `from_ms` till `to_ms`.
+pub fn past_processes(args: &Args) -> Result<Value, Failure> {
+    let limit = args.int("limit")?.unwrap_or(10) as usize;
+    let (at, from, to) = (args.int("at_ms")?, args.int("from_ms")?, args.int("to_ms")?);
+    let (from, to) = match (at, from, to) {
+        (Some(at), None, None) => {
+            let second = (at / 1000) as u32 / crate::busiest::PERIOD * crate::busiest::PERIOD;
+            (second, second + crate::busiest::PERIOD)
+        }
+        (None, Some(from), Some(to)) if from < to => ((from / 1000) as u32, (to as u64).div_ceil(1000) as u32),
+        _ => return Err(Failure::invalid("Give at_ms alone, or from_ms and to_ms with from_ms before to_ms.")),
+    };
+    Ok(past_processes_of(&crate::busiest::read(from, to), from, to, limit))
+}
+
+fn past_processes_of(moments: &[crate::busiest::Moment], from: u32, to: u32, limit: usize) -> Value {
+    let mut programs = crate::busiest::over(moments);
+    programs.truncate(limit);
+    json!({
+        "from_ms": from as u64 * 1000,
+        "to_ms": to as u64 * 1000,
+        "kept": moments.len(),
+        "processes": programs.iter().map(|program| json!({
+            "name": program.name,
+            "cpu_percent": num(program.cpu),
+            "memory_bytes": program.mem.round() as u64,
+            "io_bytes_per_s": program.io.round() as u64,
+            "gpu_percent": maybe(program.gpu),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 /// The `limit` busiest programs of `sample` by `by`, those whose names hold `name` (folded) alone where it is given.
 fn processes_of(sample: &Sample, by: &str, limit: usize, name: Option<&str>) -> Value {
     let measure = |program: &crate::reading::ProcessSample| -> Option<f64> {
@@ -761,6 +793,21 @@ mod tests {
         let told = history_of(&samples, Some(&minutes), Some(&kept), &[Series::CpuPercent, Series::GameFps], 3600, None, 1000);
         assert_eq!(told["seconds_kept"], Value::Null);
         assert_eq!(told["t_ms"], json!([600_000, 660_000, 730_000, 731_000, 732_000]));
+    }
+
+    #[test]
+    fn past_processes_are_averaged_over_the_moments() {
+        use crate::busiest::{Moment, Program};
+        let program = |name: &str, cpu: f32| Program { name: name.into(), cpu, mem: 2e9, io: 1000.0, gpu: None };
+        let moments = [Moment { at: 100, programs: vec![program("a", 10.0), program("b", 4.0)] }, Moment { at: 105, programs: vec![program("a", 30.0)] }];
+        let told = past_processes_of(&moments, 100, 110, 10);
+        assert_eq!(told["kept"], json!(2));
+        assert_eq!(told["processes"][0]["name"], json!("a"));
+        assert_eq!(told["processes"][0]["cpu_percent"], json!(20.0));
+        // (Missing from a five seconds' busiest: idle then.)
+        assert_eq!(told["processes"][1]["cpu_percent"], json!(2.0));
+        assert_eq!(told["processes"][1]["memory_bytes"], json!(2_000_000_000u64));
+        assert_eq!(past_processes_of(&moments, 100, 110, 1)["processes"].as_array().unwrap().len(), 1);
     }
 
     /// A restart is told newest first with its stop code, the errors about it and the last readings kept before it,

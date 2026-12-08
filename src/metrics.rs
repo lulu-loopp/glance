@@ -79,6 +79,8 @@ struct Adapter {
 #[derive(Default)]
 struct Slow {
     processes: Vec<ProcessSample>,
+    /// When `processes` was read (milliseconds since the Unix epoch).
+    processes_t: u64,
     network: Option<NetworkInfo>,
 }
 
@@ -532,6 +534,7 @@ impl Sampler {
         if refresh_slow {
             // A process's share of every processor there is now.
             self.slow.processes = self.processes.sample(processors, self.gpu_by_pid.as_ref());
+            self.slow.processes_t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
             self.slow.network = default_interface();
         }
 
@@ -593,6 +596,7 @@ impl Sampler {
             disk_active: counter(self.disk_idle).and_then(|c| read_scalar(c, PDH_FMT_DOUBLE)).map(|idle| (100.0 - idle).clamp(0.0, 100.0) as f32),
             volumes: self.spaces.take(),
             processes: self.slow.processes.clone(),
+            processes_t: self.slow.processes_t,
             system: SystemSample {
                 uptime_s: self.started.uptime_s(),
                 processes: perf.ProcessCount,

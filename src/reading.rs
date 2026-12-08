@@ -129,6 +129,10 @@ pub struct Sample {
     /// The busiest programs by CPU, and by memory.
     /// The busiest programs by each measure, together (see `ProcessTable`).
     pub processes: Vec<ProcessSample>,
+    /// When `processes` was read (milliseconds since the Unix epoch): it is read afresh less often than the rest while
+    /// nothing shows it, the list read last told again meanwhile. None (0) where it never was.
+    #[serde(default)]
+    pub processes_t: u64,
     pub system: SystemSample,
     pub battery: Option<BatterySample>,
     /// The CPU's own temperatures and power, read through the driver.
