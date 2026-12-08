@@ -6123,6 +6123,7 @@ impl<'a> Panel<'a> {
                 crate::ui::calendar::Act::Problem => crate::show_calendar_settings(self.on_screen(Hit::Calendar(view::calendar::CalendarHit::Problem))),
             },
             Some(Hit::Ai(source)) => view::ai::toggle(source),
+            Some(Hit::PortServices) => view::ports::toggle_services(),
             Some(Hit::Pc(at)) => {
                 let shown = self.pcs_shown.as_ref().map_or(0, |pcs| pcs.shown);
                 self.show_dot(at as usize, at as usize > shown);

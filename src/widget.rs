@@ -5127,6 +5127,7 @@ impl Widget {
                                     crate::ui::calendar::Act::Problem => crate::show_calendar_settings(self.box_on_screen(view::Hit::Calendar(view::calendar::CalendarHit::Problem))),
                                 },
                                 Some(view::Hit::Ai(source)) => view::ai::toggle(source),
+                                Some(view::Hit::PortServices) => view::ports::toggle_services(),
                                 Some(view::Hit::Media(key, follow)) => match &self.there {
                                     Some(there) => crate::pcs::playback::act(&there.pc, crate::playing::Act::Key(key)),
                                     None => crate::playing::act_on(follow, crate::playing::Act::Key(key)),

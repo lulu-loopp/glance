@@ -6,7 +6,10 @@
 use super::super::canvas::{fitted, Align, Canvas, Font};
 use super::super::text::Lang;
 use super::{plate_round, scroll_bar, Block, Hit, HitBox, Lane, List, Scene, FACT_GAP, GLASS_ROW_ROUND, HEAD, LINE};
+use super::super::canvas::Point;
+use super::super::icons::Icon;
 use crate::reading::{PortSample, Reach};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A row's height, and how far its plate reaches past the lane's words at each end.
 pub(super) const ROW: f32 = 24.0;
@@ -22,14 +25,25 @@ pub fn key_of(port: &PortSample) -> u64 {
     (port.port as u64) << 33 | (port.udp as u64) << 32 | port.pid as u64
 }
 
-/// A row: the port as it is keyed (see `key_of`), its number, its protocol, the program, and its connections said.
+/// A row: a port's (as it is keyed, see `key_of`: its number, its protocol, the program, and its connections said), or
+/// the one the services' ports are folded under (what it says, how many it says there are, and whether they show).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(super) struct Row {
-    key: u64,
-    port: String,
-    protocol: &'static str,
-    name: String,
-    connections: String,
+pub(super) enum Row {
+    Port { key: u64, port: String, protocol: &'static str, name: String, connections: String },
+    Services { said: String, count: String, shown: bool },
+}
+
+/// Whether the services' ports show under their row, in every window alike (folded as Glance starts).
+static SERVICES_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// The services' ports shown under their row, or folded again.
+pub fn toggle_services() {
+    SERVICES_SHOWN.fetch_xor(true, Ordering::Relaxed);
+}
+
+/// How many rows `ports` have folded: a row for each program's port, and one for the services' together.
+pub fn listed(ports: &[PortSample]) -> usize {
+    ports.iter().filter(|port| !port.service).count() + ports.iter().any(|port| port.service) as usize
 }
 
 /// A program's name as a row shows it: its file's without `.exe`, or its process's number where it has none.
@@ -53,12 +67,25 @@ fn connections_said(count: u16, lang: Lang) -> String {
     }
 }
 
-/// The rows of `ports`.
+/// The rows of `ports`: the programs' first, the services' after (as a service's are of no program the user runs: the
+/// system's own, and those started with it), folded under a row of their own unless it was pressed to show them.
 pub(super) fn rows(ports: &[PortSample], lang: Lang) -> Vec<Row> {
-    ports
-        .iter()
-        .map(|port| Row { key: key_of(port), port: port.port.to_string(), protocol: if port.udp { "UDP" } else { "TCP" }, name: named(port, lang), connections: connections_said(port.connections, lang) })
-        .collect()
+    let row = |port: &PortSample| Row::Port { key: key_of(port), port: port.port.to_string(), protocol: if port.udp { "UDP" } else { "TCP" }, name: named(port, lang), connections: connections_said(port.connections, lang) };
+    let mut rows: Vec<Row> = ports.iter().filter(|port| !port.service).map(row).collect();
+    let services: Vec<&PortSample> = ports.iter().filter(|port| port.service).collect();
+    if !services.is_empty() {
+        let shown = SERVICES_SHOWN.load(Ordering::Relaxed);
+        let count = match lang {
+            Lang::Zh => format!("{} 个端口", services.len()),
+            Lang::En if services.len() == 1 => "1 port".into(),
+            Lang::En => format!("{} ports", services.len()),
+        };
+        rows.push(Row::Services { said: lang.pick("服务", "Services").into(), count, shown });
+        if shown {
+            rows.extend(services.into_iter().map(row));
+        }
+    }
+    rows
 }
 
 /// What the lane's head says at its end: how many ports are listened on.
@@ -85,24 +112,45 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32,
         if y + ROW < top || y > top + tall {
             continue;
         }
-        let hit = Hit::Port(row.key);
+        let hit = match row {
+            Row::Port { key, .. } => Hit::Port(*key),
+            Row::Services { .. } => Hit::PortServices,
+        };
         let lit = scene.hover == Some(hit);
-        frame.key(&format!("ports.{}", row.key));
         if lit {
             frame.fill_rounded(theme.hover, left - REACH, y, width + 2.0 * REACH, ROW, plate_round(theme, GLASS_ROW_ROUND, 0.0));
         }
-        frame.text(&row.port, bold, theme.text, left, frame.line_in(bold, y, ROW), PORT_W, Align::Start);
-        frame.text(row.protocol, tiny, theme.text3, left + PORT_W, frame.line_in(tiny, y, ROW), PROTOCOL_W, Align::Start);
-        let said_w = if row.connections.is_empty() { 0.0 } else { frame.measure(&row.connections, tiny) + 10.0 };
-        frame.text(&row.connections, tiny, theme.text2, left, frame.line_in(tiny, y, ROW), width, Align::End);
-        let name_left = left + PORT_W + PROTOCOL_W;
-        let room = (width - PORT_W - PROTOCOL_W - said_w).max(0.0);
-        frame.text(&fitted(frame, &row.name, theme.small, room), theme.small, if lit { theme.text } else { theme.text2 }, name_left, frame.line_in(theme.small, y, ROW), room, Align::Start);
         // (Its part in view alone: the rest is under the lane's edge. Not past the words' end, where the bar is pressed.)
         let (from, till) = (y.max(top), (y + ROW).min(top + tall));
         if till > from {
             hits.push((left - REACH, from, width + REACH, till - from, hit));
         }
+        // (All on the line of the program's name, centred in the row: each font's words on its foot, not each centred
+        // apart, which put words of different faces and sizes a little above or below one another.)
+        let foot = frame.line_in(theme.small, y, ROW) + frame.baseline(theme.small).0;
+        let on_foot = |font: Font| foot - frame.baseline(font).0;
+        let (port, protocol, name, connections) = match row {
+            Row::Port { key, port, protocol, name, connections } => {
+                frame.key(&format!("ports.{key}"));
+                (port, *protocol, name, connections)
+            }
+            // The services' row: a chevron where the ports' numbers are, saying they are folded or not, what they are, and
+            // how many.
+            Row::Services { said, count, shown } => {
+                frame.key("ports.services");
+                frame.icon(if *shown { Icon::ChevronDown } else { Icon::ChevronRight }, Point { x: left + 6.0, y: y + ROW / 2.0 }, 12.0, theme.text3);
+                frame.text(said, theme.small, if lit { theme.text } else { theme.text2 }, left + 18.0, on_foot(theme.small), width - 18.0, Align::Start);
+                frame.text(count, tiny, theme.text3, left, on_foot(tiny), width, Align::End);
+                continue;
+            }
+        };
+        frame.text(port, bold, theme.text, left, on_foot(bold), PORT_W, Align::Start);
+        frame.text(protocol, tiny, theme.text3, left + PORT_W, on_foot(tiny), PROTOCOL_W, Align::Start);
+        let said_w = if connections.is_empty() { 0.0 } else { frame.measure(connections, tiny) + 10.0 };
+        frame.text(connections, tiny, theme.text2, left, on_foot(tiny), width, Align::End);
+        let name_left = left + PORT_W + PROTOCOL_W;
+        let room = (width - PORT_W - PROTOCOL_W - said_w).max(0.0);
+        frame.text(&fitted(frame, name, theme.small, room), theme.small, if lit { theme.text } else { theme.text2 }, name_left, on_foot(theme.small), room, Align::Start);
     }
     frame.unclip();
     if most > 0.0 {
@@ -209,15 +257,25 @@ mod tests {
     use super::*;
 
     fn port(port: u16, udp: bool, pid: u32, name: &str, connections: u16) -> PortSample {
-        PortSample { port, udp, pid, name: name.into(), reach: Reach::Everywhere, connections }
+        PortSample { port, udp, pid, name: name.into(), reach: Reach::Everywhere, connections, service: pid == 4 }
     }
 
     #[test]
     fn a_port_s_row_and_card_say_what_listens() {
-        let rows = rows(&[port(3000, false, 9, "node.exe", 2), port(5353, true, 7, "", 0), port(445, false, 4, "", 1)], Lang::Zh);
-        assert_eq!((rows[0].port.as_str(), rows[0].protocol, rows[0].name.as_str(), rows[0].connections.as_str()), ("3000", "TCP", "node", "2 个连接"));
-        assert_eq!((rows[1].protocol, rows[1].name.as_str(), rows[1].connections.as_str()), ("UDP", "进程 7", ""));
-        assert_eq!(rows[2].name, "System");
+        // (The programs' ports first, in their order, the services' after, folded under a row of their own; pressed, shown
+        // under it.)
+        let ports = [port(445, false, 4, "", 1), port(3000, false, 9, "node.exe", 2), port(5353, true, 7, "", 0)];
+        let said = |row: &Row| match row {
+            Row::Port { port, protocol, name, connections, .. } => format!("{port} {protocol} {name} {connections}"),
+            Row::Services { said, count, shown } => format!("{said} {count} {shown}"),
+        };
+        let folded: Vec<String> = rows(&ports, Lang::Zh).iter().map(said).collect();
+        assert_eq!(folded, ["3000 TCP node 2 个连接", "5353 UDP 进程 7 ", "服务 1 个端口 false"]);
+        assert_eq!(listed(&ports), 3);
+        toggle_services();
+        let shown: Vec<String> = rows(&ports, Lang::Zh).iter().map(said).collect();
+        toggle_services();
+        assert_eq!(shown, ["3000 TCP node 2 个连接", "5353 UDP 进程 7 ", "服务 1 个端口 true", "445 TCP System 1 个连接"]);
         let open: Vec<(String, bool)> = (0..10).map(|at| (format!("10.0.0.{at}:5000"), at % 2 == 0)).collect();
         let card = card_of(&port(3000, false, 9, "node.exe", 10), r"C:\node.exe".into(), &open, Lang::Zh);
         assert_eq!(card.facts[1], ("TCP 端口 3000".to_string(), "监听所有地址".to_string()));

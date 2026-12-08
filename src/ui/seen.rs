@@ -28,7 +28,7 @@ pub struct Seen {
     pub dimms: usize,
     /// The most containers Docker has run at once.
     pub containers: usize,
-    /// The most ports listened on at once.
+    /// The most rows the ports listened on at once have had, the services' folded (see `ports::listed`).
     pub ports: usize,
     /// The disks' busy time (which macOS does not keep).
     pub disk_active: bool,
@@ -121,7 +121,7 @@ impl Seen {
             self.containers = self.containers.max(containers.len());
         }
         if let Some(ports) = &s.ports {
-            self.ports = self.ports.max(ports.len());
+            self.ports = self.ports.max(crate::ui::view::ports::listed(ports));
         }
         self.wsl = matches!(s.wsl, Some(crate::reading::WslSample::Running { .. }));
         self.docker = matches!(s.docker, Some(crate::reading::DockerSample::Running { .. }));

@@ -420,6 +420,9 @@ pub enum Hit {
     /// A spot of the AI component's dock (what every source spent today, a source's ring, the sessions at work): its
     /// card shown beside the dock as the pointer rests there (see `ai::paint_dock`).
     AiSlot(ai::Spot),
+    /// The row the services' ports are folded under in the ports' lane: pressed, they show under it, or are folded
+    /// again (see `ports::toggle_services`).
+    PortServices,
     /// The mark on this PC's charts of where it stopped without shutting down before Glance started (see
     /// `history::stopped`): rested on, its card tells of it, pressed, the history's page opens at it.
     Stop,
@@ -9689,7 +9692,7 @@ otepad.exe", "Notepad"),
         std::fs::create_dir_all(&out).unwrap();
         let made: Vec<crate::reading::PortSample> = [(80, false, 4120, "nginx.exe", 3), (135, false, 1240, "svchost.exe", 0), (445, false, 4, "", 1), (3000, false, 23108, "node.exe", 2), (5173, false, 23544, "node.exe", 1), (5353, true, 9932, "msedge.exe", 0), (8080, false, 17760, "java.exe", 14), (11434, false, 30212, "ollama.exe", 1), (27036, false, 8812, "steam.exe", 2), (53317, false, 6620, "a-program-with-a-rather-long-name.exe", 0)]
             .into_iter()
-            .map(|(port, udp, pid, name, connections)| crate::reading::PortSample { port, udp, pid, name: name.into(), reach: if port == 11434 { crate::reading::Reach::ThisPc } else { crate::reading::Reach::Everywhere }, connections })
+            .map(|(port, udp, pid, name, connections)| crate::reading::PortSample { port, udp, pid, name: name.into(), reach: if port == 11434 { crate::reading::Reach::ThisPc } else { crate::reading::Reach::Everywhere }, connections, service: matches!(name, "svchost.exe" | "") })
             .collect();
         let mut s = sample(Some(4200.0), None, None);
         s.ports = Some(made.clone());
@@ -15947,7 +15950,7 @@ seven".into()));
         calendar::paint(&Nothing, &scene, room, &lane, calendar::height(&lane), &mut hits);
         lists.push(("the calendar's day".to_string(), List::Events, hits));
         // The ports listened on, more than the rows in view.
-        let made: Vec<crate::reading::PortSample> = (0..40).map(|at| crate::reading::PortSample { port: 1000 + at, udp: false, pid: at as u32, name: format!("p{at}"), reach: crate::reading::Reach::Everywhere, connections: 0 }).collect();
+        let made: Vec<crate::reading::PortSample> = (0..40).map(|at| crate::reading::PortSample { port: 1000 + at, udp: false, pid: at as u32, name: format!("p{at}"), reach: crate::reading::Reach::Everywhere, connections: 0, service: false }).collect();
         let mut hits = Vec::new();
         ports::paint(&Nothing, &scene, room, &ports::rows(&made, Lang::En), 8, &mut hits);
         lists.push(("ports".to_string(), List::Ports, hits));

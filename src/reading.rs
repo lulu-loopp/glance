@@ -249,6 +249,10 @@ pub struct PortSample {
     pub name: String,
     pub reach: Reach,
     pub connections: u16,
+    /// Whether its process is a service's (of the services' session, as the system's own are): listed after the
+    /// rest, folded.
+    #[serde(default)]
+    pub service: bool,
 }
 
 /// Where a port is reached from: anywhere (it listens on every address), this PC alone (its loopback), or the one

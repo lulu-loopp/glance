@@ -612,7 +612,7 @@ impl Sampler {
             wsl: self.wsl.as_mut().map(|wsl| wsl.read(self.gpu_by_pid.as_ref(), &self.processes.names)),
             docker: self.docker.as_ref().and_then(crate::docker::Docker::read),
             // (Each named as the processes listed last name it: see `ports`.)
-            ports: ports.then(|| crate::ports::listening(&crate::ports::sockets(), |pid| self.processes.name_of(pid as usize))),
+            ports: ports.then(|| crate::ports::listening(&crate::ports::sockets(), |pid| self.processes.name_of(pid as usize).map(|name| (name, self.processes.is_service(pid as usize))))),
             game: self.game(collected),
             // (Read in Glance's own process, as each sample comes to it: see `lib`.)
             devices: Vec::new(),
@@ -1426,6 +1426,8 @@ struct ProcessTable {
     totals: HashMap<(usize, i64), (i64, i64)>,
     /// Each process's name, by id, as of the last look.
     names: HashMap<usize, String>,
+    /// The processes of the services' session (0) at the last look, by id.
+    services: std::collections::HashSet<usize>,
     /// Each process's share of every processor (percent) and private
     /// memory, by id, as of the last look.
     usage: HashMap<usize, (f32, u64)>,
@@ -1437,6 +1439,11 @@ impl ProcessTable {
     /// The name of process `pid` at the last look, if it was there.
     fn name_of(&self, pid: usize) -> Option<String> {
         self.names.get(&pid).cloned()
+    }
+
+    /// Whether process `pid` was of the services' session at the last look.
+    fn is_service(&self, pid: usize) -> bool {
+        self.services.contains(&pid)
     }
 
     /// The share of every processor (percent) and the private memory of
@@ -1473,6 +1480,7 @@ impl ProcessTable {
         let interval = self.at.map(|at| now.duration_since(at).as_secs_f64() * 1e7);
         let mut totals = HashMap::with_capacity(self.totals.len());
         let mut names = HashMap::with_capacity(self.names.len());
+        let mut services = std::collections::HashSet::with_capacity(self.services.len());
         let mut usage = HashMap::with_capacity(self.usage.len());
         // CPU time, as a share of every processor over the interval.
         let share = |time: f64| interval.map(|interval| (time / (interval * processors as f64) * 100.0) as f32);
@@ -1498,6 +1506,9 @@ impl ProcessTable {
                 };
                 let name = name.trim_end_matches(".exe").to_string();
                 names.insert(record.process_id, name.clone());
+                if record.session_id == 0 {
+                    services.insert(record.process_id);
+                }
                 if let Some(cpu) = share((time - time_before) as f64) {
                     usage.insert(record.process_id, (cpu, record.working_set_private as u64));
                 }
@@ -1523,6 +1534,7 @@ impl ProcessTable {
         }
         self.totals = totals;
         self.names = names;
+        self.services = services;
         self.usage = usage;
         self.at = Some(now);
 

@@ -28,6 +28,11 @@ pub struct Socket {
     pub pid: u32,
 }
 
+/// The first of the ports Windows gives out itself to a socket bound to none in particular (its dynamic range, IANA's,
+/// RFC 6335). A UDP socket bound there is one a program sends from, its port chosen by no one and listened on by no one
+/// who asks for it: not listed.
+const DYNAMIC_FIRST: u16 = 49152;
+
 /// A port as IP Helper writes it: in network order, in the low two bytes.
 fn port_of(written: u32) -> u16 {
     u16::from_be(written as u16)
@@ -84,16 +89,17 @@ pub fn sockets() -> Vec<Socket> {
 }
 
 /// The ports listened on among `sockets`: a row for each program's port of a protocol, its sockets on several addresses
-/// together, named by `name_of` (a process's executable's name), in order of port.
-pub fn listening(sockets: &[Socket], name_of: impl Fn(u32) -> Option<String>) -> Vec<PortSample> {
+/// together, named by `name_of` (a process's executable's name, and whether it is a service's: of the services' session),
+/// in order of port. A UDP port Windows gave out itself is not one (see `DYNAMIC_FIRST`).
+pub fn listening(sockets: &[Socket], name_of: impl Fn(u32) -> Option<(String, bool)>) -> Vec<PortSample> {
     let mut ports: Vec<(PortSample, Vec<std::net::IpAddr>)> = Vec::new();
-    for socket in sockets.iter().filter(|socket| socket.udp || socket.state == Some(MIB_TCP_STATE_LISTEN)) {
+    for socket in sockets.iter().filter(|socket| if socket.udp { socket.port < DYNAMIC_FIRST } else { socket.state == Some(MIB_TCP_STATE_LISTEN) }) {
         match ports.iter_mut().find(|(port, _)| port.port == socket.port && port.udp == socket.udp && port.pid == socket.pid) {
             Some((_, addresses)) => addresses.push(socket.local),
-            None => ports.push((
-                PortSample { port: socket.port, udp: socket.udp, pid: socket.pid, name: name_of(socket.pid).unwrap_or_default(), reach: Reach::Everywhere, connections: 0 },
-                vec![socket.local],
-            )),
+            None => {
+                let (name, service) = name_of(socket.pid).unwrap_or_default();
+                ports.push((PortSample { port: socket.port, udp: socket.udp, pid: socket.pid, name, reach: Reach::Everywhere, connections: 0, service }, vec![socket.local]));
+            }
         }
     }
     for (port, addresses) in &mut ports {
@@ -168,10 +174,13 @@ mod tests {
             socket(false, "127.0.0.1", 11434, Some(MIB_TCP_STATE_LISTEN), 7),
             socket(true, "0.0.0.0", 5353, None, 7),
             socket(false, "192.168.1.9", 80, Some(MIB_TCP_STATE_LISTEN), 7),
+            // (A UDP port Windows gave out: none. A TCP one listened on there: one.)
+            socket(true, "0.0.0.0", 61234, None, 9),
+            socket(false, "0.0.0.0", 49670, Some(MIB_TCP_STATE_LISTEN), 4),
         ];
-        let ports = listening(&sockets, |pid| Some(format!("p{pid}")));
-        let said: Vec<(u16, bool, &str, u16)> = ports.iter().map(|port| (port.port, port.udp, port.name.as_str(), port.connections)).collect();
-        assert_eq!(said, [(80, false, "p7", 0), (3000, false, "p9", 2), (5353, true, "p7", 0), (11434, false, "p7", 0)]);
+        let ports = listening(&sockets, |pid| Some((format!("p{pid}"), pid == 4)));
+        let said: Vec<(u16, bool, &str, u16, bool)> = ports.iter().map(|port| (port.port, port.udp, port.name.as_str(), port.connections, port.service)).collect();
+        assert_eq!(said, [(80, false, "p7", 0, false), (3000, false, "p9", 2, false), (5353, true, "p7", 0, false), (11434, false, "p7", 0, false), (49670, false, "p4", 0, true)]);
         assert_eq!(ports[0].reach, Reach::Address("192.168.1.9".into()));
         assert_eq!(ports[1].reach, Reach::Everywhere);
         assert_eq!(ports[3].reach, Reach::ThisPc);
