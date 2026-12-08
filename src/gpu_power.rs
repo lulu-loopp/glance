@@ -151,7 +151,7 @@ impl GpuPower {
                 let fan_rpm = nvml.fans_still(index, awake).filter(|still| *still).map(|_| 0);
                 let nvapi = self.nvapi();
                 let hot_spot = nvapi.and_then(|nvapi| nvapi.hot_spot(at, awake));
-                Some(More { hot_spot, memory_temp: nvapi.and_then(|nvapi| nvapi.memory_temp(at, awake)), fan_rpm, ..More::default() })
+                Some(More { hot_spot, memory_temp: nvapi.and_then(|nvapi| nvapi.memory_temp(at, awake)), fan_rpm, clock_mhz: nvml.clock(index, awake), ..More::default() })
             }
             Reader::Amd(index) => self.adl()?.more(index, awake),
         }
@@ -207,6 +207,8 @@ fn system_library(name: PCWSTR) -> Option<HMODULE> {
 // ---- NVIDIA: NVML (nvml.h) ----
 
 const NVML_SUCCESS: i32 = 0;
+/// The graphics engine's clock, among NVML's kinds of clock (`nvmlClockType_t`).
+const NVML_CLOCK_GRAPHICS: u32 = 0;
 
 // The reasons NVML gives for a clock below the most it may run at
 // (nvmlClocksEventReason*): the power limit, the GPU's own temperature and
@@ -245,6 +247,8 @@ struct Nvml {
     /// How many fans a card has, and each one's speed (a share of its most); absent from drivers before NVML had
     /// them.
     fans: Option<(unsafe extern "C" fn(NvmlDevice, *mut u32) -> i32, unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32)>,
+    /// A clock of a card now (MHz), by its kind (`NVML_CLOCK_GRAPHICS`, the graphics engine's).
+    clock: Option<unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32>,
     shutdown: unsafe extern "C" fn() -> i32,
     /// The cards found, by where each sits.
     devices: Vec<(PciAddress, NvmlDevice)>,
@@ -269,11 +273,12 @@ impl Nvml {
         let clock_reasons = unsafe { export(library, s!("nvmlDeviceGetCurrentClocksEventReasons")) }
             .or_else(|| unsafe { export(library, s!("nvmlDeviceGetCurrentClocksThrottleReasons")) });
         let fans = unsafe { export(library, s!("nvmlDeviceGetNumFans")) }.zip(unsafe { export(library, s!("nvmlDeviceGetFanSpeed_v2")) });
+        let clock = unsafe { export(library, s!("nvmlDeviceGetClockInfo")) };
         // (Which starts no card up, as NVIDIA documents it: each is, as it is found.)
         if unsafe { init() } != NVML_SUCCESS {
             return None;
         }
-        Some(Nvml { library, by_bus_id, power_usage, clock_reasons, fans, shutdown, devices: Vec::new() })
+        Some(Nvml { library, by_bus_id, power_usage, clock_reasons, fans, clock, shutdown, devices: Vec::new() })
     }
 
     /// The card at `at`, by its index among those found: found the first time it is asked for.
@@ -319,6 +324,17 @@ impl Nvml {
             still &= share == 0;
         }
         Some(still)
+    }
+
+    /// The clock of the card's graphics engine now (MHz), as the card itself has it (nvidia-smi's): Windows' account of
+    /// its first engine's, from the driver, stood at 330 MHz on a laptop's RTX 5070 Ti running at 2.4 GHz.
+    fn clock(&self, index: usize, awake: &mut dyn FnMut() -> bool) -> Option<f32> {
+        let (clock_of, device) = (self.clock?, self.devices.get(index)?.1);
+        if !awake() {
+            return None;
+        }
+        let mut mhz = 0u32;
+        (unsafe { clock_of(device, NVML_CLOCK_GRAPHICS, &mut mhz) } == NVML_SUCCESS).then_some(mhz as f32)
     }
 
     fn limit(&self, index: usize, awake: &mut dyn FnMut() -> bool) -> Option<GpuLimit> {
@@ -1286,6 +1302,11 @@ mod tests {
         asked("NVML: fan speed");
         NVML_SUCCESS
     }
+    unsafe extern "C" fn nvml_clock(_: NvmlDevice, _: u32, mhz: *mut u32) -> i32 {
+        asked("NVML: clock");
+        unsafe { *mhz = 2422 };
+        NVML_SUCCESS
+    }
     unsafe extern "C" fn nvml_reasons(_: NvmlDevice, _: *mut u64) -> i32 {
         asked("NVML: reasons");
         NVML_SUCCESS
@@ -1308,6 +1329,7 @@ mod tests {
             power_usage: nvml_power_meanwhile,
             clock_reasons: Some(nvml_reasons),
             fans: Some((nvml_fans_meanwhile, nvml_fan_speed)),
+            clock: Some(nvml_clock),
             shutdown: nvml_shutdown,
             devices: vec![(at, 1 as NvmlDevice)],
         };
@@ -1324,8 +1346,9 @@ mod tests {
         assert_eq!(taken(), ["NVML: fans"]);
         NVIDIA_ASLEEP.set(false);
         power.limit(card, &mut awake);
-        power.more(card, &mut || true);
-        assert_eq!(taken(), ["NVML: reasons", "NVML: fans", "NVML: fan speed", "NVAPI: sensors"]);
+        let more = power.more(card, &mut || true);
+        assert_eq!(taken(), ["NVML: reasons", "NVML: fans", "NVML: fan speed", "NVAPI: sensors", "NVML: clock"]);
+        assert_eq!(more.and_then(|more| more.clock_mhz), Some(2422.0));
         // (Its libraries stand in for the makers' and have none to close.)
         std::mem::forget(power);
     }
@@ -1337,7 +1360,7 @@ mod tests {
     /// another maker waits for none.
     #[test]
     fn asks_each_library_only_as_its_makers_cards_are_awake() {
-        let nvml = Nvml { library: HMODULE::default(), by_bus_id: nvml_by_bus_id, power_usage: nvml_power, clock_reasons: None, fans: None, shutdown: nvml_shutdown, devices: Vec::new() };
+        let nvml = Nvml { library: HMODULE::default(), by_bus_id: nvml_by_bus_id, power_usage: nvml_power, clock_reasons: None, fans: None, clock: None, shutdown: nvml_shutdown, devices: Vec::new() };
         let nvapi = Nvapi { sensors: nvapi_sensors, registers: None, bus: nvapi_bus, slot: nvapi_slot, architecture: nvapi_architecture, ram_type: None, cards: vec![std::ptr::dangling_mut::<c_void>()], devices: Vec::new() };
         let mut power = GpuPower { nvml: Some(Some(nvml)), nvapi: Some(Some(nvapi)), adl: None, igcl: None };
         let at = (2, 0, 0);

@@ -771,7 +771,9 @@ fn from_driver(libraries: Option<gpu_libraries::Read>, integrated: bool, graphic
         hot_spot: more.hot_spot,
         memory_temp: more.memory_temp,
         fan_rpm: perf.and_then(|p| (p.FanRPM != 0).then_some(p.FanRPM)).or(more.fan_rpm),
-        clock_mhz: graphics_clock(adapter.kmt_handle).or(more.clock_mhz),
+        // (The clock as its maker's library has it, where it has it, before Windows' account of the first engine's: an
+        // NVIDIA laptop driver left that at its idle clock under load.)
+        clock_mhz: more.clock_mhz.or_else(|| graphics_clock(adapter.kmt_handle)),
         // Intel's graphics built into the CPU: what the CPU counts its graphics' plane drew, where it counts it (its
         // library said, of older ones, what the whole CPU drew), else what the library says.
         power: graphics_power.filter(|_| integrated).or_else(|| libraries.and_then(|read| read.power)),

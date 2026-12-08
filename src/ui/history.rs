@@ -682,7 +682,14 @@ impl Viewer {
         let small = body(12.0, 400.0);
         let tiny = body(11.0, 400.0);
         let cols = table_columns(table);
-        let head = [lang.pick("读数", "Reading"), lang.pick("当前", "Now"), lang.pick("最低", "Min"), lang.pick("平均", "Avg"), lang.pick("最高", "Max")];
+        // (The values' column headed by the second they are of: "now" only where they are the present's, else its time,
+        // the second under the pointer or a range's last before the present. Headed "now" there, a range of the past
+        // looked as if what it told had stopped changing.)
+        let of_when = match told_at {
+            Some(second) if under.is_some() || till <= at => clock(second, true),
+            _ => lang.pick("当前", "Now").to_string(),
+        };
+        let head = [lang.pick("读数", "Reading"), of_when.as_str(), lang.pick("最低", "Min"), lang.pick("平均", "Avg"), lang.pick("最高", "Max")];
         frame.text(head[0], tiny, p.text3, cols.name, frame.line_in(tiny, table.y, HEAD_H), 80.0, Align::Start);
         for (at, said) in head[1..].iter().enumerate() {
             let (x, w) = cols.numbers[at];
