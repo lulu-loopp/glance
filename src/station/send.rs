@@ -101,6 +101,11 @@ const FROM_MENU: u64 = 1 << 63;
 /// The drag from another program over a station now (its number, see `FROM_MENU`), while it goes on.
 static FOREIGN: Mutex<Option<u64>> = Mutex::new(None);
 
+/// Whether a drag from another program is over a station now (see `foreign`).
+pub fn foreign_now() -> bool {
+    FOREIGN.lock().unwrap().is_some()
+}
+
 /// A drag from another program over a station (`over`), or no drag from one any more: the strip rises for it, as
 /// for one off a station, and the devices nearby are looked for (see `nearby::want_to_send`).
 pub fn foreign(over: bool) {

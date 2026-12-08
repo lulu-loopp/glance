@@ -81,7 +81,7 @@ fn wanted() -> Vec<Wanted> {
 
 /// What is wanted in the order the catchers are made, the devices nearby last (the rest as they were).
 fn devices_last(wanted: &mut [Wanted]) {
-    wanted.sort_by_key(|(.., lands, _)| matches!(lands, Lands::Device(_)));
+    wanted.sort_by_key(|(.., lands, _)| matches!(lands, Lands::Device(_) | Lands::InUse));
 }
 
 /// A strip along each edge of each screen that holds the workbench (as `places` says).
@@ -326,6 +326,7 @@ fn make(rect: RECT, parts: Vec<RECT>, edge: Option<Edge>, lands: Lands, over: Op
         let target = match lands {
             Lands::Apps | Lands::Send => Target::new(told),
             Lands::Folders => Target::folders(told),
+            Lands::InUse => Target::files(told),
             Lands::Pages(page) if page != crate::ui::view::Tab::default() => Target::refusing(told),
             Lands::Device(key) => super::send::ToDevice::over(key, rect),
             _ => Target::not_own(told),

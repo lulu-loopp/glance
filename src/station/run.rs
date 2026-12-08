@@ -321,6 +321,21 @@ pub enum Lands {
     Send,
     /// On the storage component: a folder's size told of there from then on (see `folders`).
     Folders,
+    /// On "查看占用" at the station's foot: the programs holding the file shown (see `ui::held`).
+    InUse,
+}
+
+/// Whether what is dragged is over "查看占用" at the station's foot (lit there).
+static IN_USE_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether what is dragged is over "查看占用" now.
+pub fn in_use_over() -> bool {
+    IN_USE_OVER.load(Ordering::Relaxed)
+}
+
+/// Whether "查看占用" is offered at the station's foot: files from another program dragged over a station now.
+pub fn offers_in_use() -> bool {
+    super::send::foreign_now() && super::drop::files_dragged() && !super::drag::under_way()
 }
 
 /// Posted to a window (the panel's, a widget's) as something dragged comes over where a page of its workbench is
@@ -335,6 +350,24 @@ pub fn caught(dragged: Dragged, edge: Option<crate::settings::Edge>, lands: Land
     if lands == Lands::Send {
         if let Some(window) = window {
             crate::ui::settings_window::dragged_in(window, dragged);
+        }
+        return;
+    }
+    if lands == Lands::InUse {
+        let over = matches!(dragged, Dragged::Over(_));
+        if IN_USE_OVER.swap(over, Ordering::Relaxed) != over {
+            crate::app().controller.wake();
+        }
+        // The first file of a drive of this PC let go there: what holds it, beside where it was let go.
+        if let Dragged::Dropped(given) = dragged {
+            let at = areas().into_iter().find(|(of, _, lands)| *lands == Lands::InUse && Some(*of) == window).map(|(_, area, _)| area);
+            let paths: Vec<std::path::PathBuf> = given.into_iter().flat_map(|content| if let Content::Files(paths) = content { paths } else { Vec::new() }).collect();
+            // (Looked at on a thread of its own: a path on a drive slow to answer would else hold the station's thread.)
+            std::thread::spawn(move || {
+                if let (Some(file), Some(at)) = (paths.into_iter().find(|path| super::a_local_file(path)), at) {
+                    crate::ui::held::show(file, crate::ui::held::Beside::Rect(at));
+                }
+            });
         }
         return;
     }

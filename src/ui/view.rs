@@ -11,7 +11,7 @@ use super::seen::Seen;
 use super::text::{self, Lang};
 use super::theme::{Ink, Skin, Theme};
 use crate::settings::ShelfView;
-use crate::reading::{DeviceKind, DeviceSample, DeviceVia, GpuLimit, PortSample, ProcessSample, Sample, StaticInfo};
+use crate::reading::{DeviceKind, DeviceSample, DeviceVia, GpuLimit, ProcessSample, Sample, StaticInfo};
 
 pub mod ai;
 pub mod calendar;
@@ -337,6 +337,9 @@ pub enum Hit {
     /// A port's row in the ports' lane, as `ports::key_of` names it: its card shown beside the lane's window as the
     /// pointer rests there. A press does nothing.
     Port(u64),
+    /// "查看占用" at the station's foot, while files from another program are dragged over it: where one let go has
+    /// the programs holding it shown (see `ui::held`).
+    InUse,
     /// A line of the lyrics turned to by the wheel (by its place among them): played from its start.
     Line(u16),
     /// A thing on the station, by its number (see `station::shelf::Item`); something copied lately, by its.
@@ -460,6 +463,7 @@ impl Hit {
     pub fn lands(self) -> Option<crate::station::run::Lands> {
         match self {
             Hit::Station => Some(crate::station::run::Lands::Station),
+            Hit::InUse => Some(crate::station::run::Lands::InUse),
             Hit::AppsArea => Some(crate::station::run::Lands::Apps),
             Hit::FoldersArea => Some(crate::station::run::Lands::Folders),
             Hit::Tab(page) => Some(crate::station::run::Lands::Pages(page.page())),
@@ -3607,6 +3611,8 @@ impl Hash for Block {
             Block::Shelf { tiles, page, shows, tall, said, over } => {
                 (tiles, page, shows, tall.to_bits(), said, over).hash(state);
                 (crate::station::thumbs::changes(), crate::station::send::changes()).hash(state);
+                // ("查看占用" at its foot as files are dragged over it, lit as they are over it: see `paint_in_use`.)
+                (crate::station::run::offers_in_use(), crate::station::run::in_use_over()).hash(state);
             }
             Block::Copies { tiles, page, tall } => {
                 (tiles, page, tall.to_bits()).hash(state);
@@ -6119,8 +6125,38 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             let boxes = paint_strip(frame, scene, ink, area, &strip);
             hits.splice(first..first, boxes);
         }
+        // Files from another program dragged over it: "查看占用" at its foot, over the devices nearby where they are up.
+        if lane.blocks.iter().any(|block| matches!(block, Block::Shelf { .. })) && crate::station::run::offers_in_use() {
+            let strip_top = crate::station::send::shown().filter(|strip| strip.up > 0.0).map(|strip| strip_places(area, strip.chips.len(), chip_tall(scene.theme)).0 .1);
+            let boxes = paint_in_use(frame, scene, ink, area, strip_top);
+            hits.splice(first..first, boxes);
+        }
     }
     frame.unscope();
+}
+
+/// How tall "查看占用" at the station's foot is (see `paint_in_use`).
+const IN_USE_TALL: f32 = 40.0;
+
+/// "查看占用" at the foot of a station's lane `area`, over the devices nearby where they stand from `above`: lit while
+/// what is dragged is over it. Where it is (see `Hit::InUse`).
+fn paint_in_use(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, area: Rect, above: Option<f32>) -> Vec<HitBox> {
+    let theme = scene.theme;
+    let (x, w) = (area.x + STRIP_INSET, area.w - 2.0 * STRIP_INSET);
+    let bottom = above.map_or(area.y + area.h - STRIP_INSET, |top| top - STRIP_GAP);
+    let y = bottom - IN_USE_TALL;
+    let plate = super::menu::plate_seen(frame, super::menu::Look::of(theme.skin, theme.dark), (x, y, w, IN_USE_TALL), 1.0);
+    if crate::station::run::in_use_over() {
+        frame.fill_rounded(ink.trace.alpha(0.22), x, y, w, IN_USE_TALL, plate.radius);
+    }
+    let says = scene.lang.pick("查看占用", "What's using this file");
+    let font = Font { weight: 600.0, ..theme.small };
+    let (mark, gap) = (14.0, 6.0);
+    let wide = mark + gap + frame.measure(says, font);
+    let left = x + (w - wide) / 2.0;
+    frame.icon(Icon::Lock, Point { x: left + mark / 2.0, y: y + IN_USE_TALL / 2.0 }, mark, theme.text);
+    frame.text(says, font, theme.text, left + mark + gap, frame.line_in(font, y, IN_USE_TALL), wide, Align::Start);
+    vec![(x, y, w, IN_USE_TALL, Hit::InUse)]
 }
 
 /// Its room round the devices, the line naming what it is, and each device's (DIPs: see `paint_strip`): how narrow
@@ -9633,9 +9669,9 @@ otepad.exe", "Notepad"),
         let gfx = crate::ui::gfx::Gfx::new().expect("graphics");
         let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
-        let made: Vec<PortSample> = [(80, false, 4120, "nginx.exe", 3), (135, false, 1240, "svchost.exe", 0), (445, false, 4, "", 1), (3000, false, 23108, "node.exe", 2), (5173, false, 23544, "node.exe", 1), (5353, true, 9932, "msedge.exe", 0), (8080, false, 17760, "java.exe", 14), (11434, false, 30212, "ollama.exe", 1), (27036, false, 8812, "steam.exe", 2), (53317, false, 6620, "a-program-with-a-rather-long-name.exe", 0)]
+        let made: Vec<crate::reading::PortSample> = [(80, false, 4120, "nginx.exe", 3), (135, false, 1240, "svchost.exe", 0), (445, false, 4, "", 1), (3000, false, 23108, "node.exe", 2), (5173, false, 23544, "node.exe", 1), (5353, true, 9932, "msedge.exe", 0), (8080, false, 17760, "java.exe", 14), (11434, false, 30212, "ollama.exe", 1), (27036, false, 8812, "steam.exe", 2), (53317, false, 6620, "a-program-with-a-rather-long-name.exe", 0)]
             .into_iter()
-            .map(|(port, udp, pid, name, connections)| PortSample { port, udp, pid, name: name.into(), reach: if port == 11434 { crate::reading::Reach::ThisPc } else { crate::reading::Reach::Everywhere }, connections })
+            .map(|(port, udp, pid, name, connections)| crate::reading::PortSample { port, udp, pid, name: name.into(), reach: if port == 11434 { crate::reading::Reach::ThisPc } else { crate::reading::Reach::Everywhere }, connections })
             .collect();
         let mut s = sample(Some(4200.0), None, None);
         s.ports = Some(made.clone());
@@ -15881,7 +15917,7 @@ seven".into()));
         calendar::paint(&Nothing, &scene, room, &lane, calendar::height(&lane), &mut hits);
         lists.push(("the calendar's day".to_string(), List::Events, hits));
         // The ports listened on, more than the rows in view.
-        let made: Vec<PortSample> = (0..40).map(|at| PortSample { port: 1000 + at, udp: false, pid: at as u32, name: format!("p{at}"), reach: crate::reading::Reach::Everywhere, connections: 0 }).collect();
+        let made: Vec<crate::reading::PortSample> = (0..40).map(|at| crate::reading::PortSample { port: 1000 + at, udp: false, pid: at as u32, name: format!("p{at}"), reach: crate::reading::Reach::Everywhere, connections: 0 }).collect();
         let mut hits = Vec::new();
         ports::paint(&Nothing, &scene, room, &ports::rows(&made, Lang::En), 8, &mut hits);
         lists.push(("ports".to_string(), List::Ports, hits));

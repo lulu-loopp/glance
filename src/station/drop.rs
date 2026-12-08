@@ -43,34 +43,59 @@ pub struct Target {
     own: bool,
     refuses: bool,
     folders: bool,
+    /// Whether it takes files alone (with their paths).
+    files: bool,
     /// What came over it is something it takes.
     takes: std::cell::Cell<bool>,
 }
 
 impl Target {
     pub fn new(told: impl Fn(Dragged) + 'static) -> IDropTarget {
-        Target { told: Box::new(told), own: true, refuses: false, folders: false, takes: std::cell::Cell::new(false) }.into()
+        Target { told: Box::new(told), own: true, refuses: false, folders: false, files: false, takes: std::cell::Cell::new(false) }.into()
     }
 
     /// One that takes nothing dragged off the station (see `Target`).
     pub fn not_own(told: impl Fn(Dragged) + 'static) -> IDropTarget {
-        Target { told: Box::new(told), own: false, refuses: false, folders: false, takes: std::cell::Cell::new(false) }.into()
+        Target { told: Box::new(told), own: false, refuses: false, folders: false, files: false, takes: std::cell::Cell::new(false) }.into()
     }
 
     /// One that takes folders alone (see `Target`).
     pub fn folders(told: impl Fn(Dragged) + 'static) -> IDropTarget {
-        Target { told: Box::new(told), own: true, refuses: false, folders: true, takes: std::cell::Cell::new(false) }.into()
+        Target { told: Box::new(told), own: true, refuses: false, folders: true, files: false, takes: std::cell::Cell::new(false) }.into()
     }
 
     /// One that takes nothing, only told what comes over it (see `Target`).
     pub fn refusing(told: impl Fn(Dragged) + 'static) -> IDropTarget {
-        Target { told: Box::new(told), own: true, refuses: true, folders: false, takes: std::cell::Cell::new(false) }.into()
+        Target { told: Box::new(told), own: true, refuses: true, folders: false, files: false, takes: std::cell::Cell::new(false) }.into()
     }
+
+    /// One that takes files alone, from another program (see `Target`).
+    pub fn files(told: impl Fn(Dragged) + 'static) -> IDropTarget {
+        Target { told: Box::new(told), own: false, refuses: false, folders: false, files: true, takes: std::cell::Cell::new(false) }.into()
+    }
+}
+
+/// Whether what was last dragged over a station's window holds files with paths (see `files_dragged`).
+static FILES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether what is dragged over a station now, as it came over it, holds files with paths.
+pub fn files_dragged() -> bool {
+    FILES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `data` holds files with their paths.
+fn holds_files(data: &IDataObject) -> bool {
+    memory(data, formats().files, -1).is_some_and(|bytes| !paths_of(&bytes).is_empty())
 }
 
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let takes = !self.refuses && data.as_ref().is_some_and(if self.folders { holds_folder } else { takes }) && (self.own || !super::drag::under_way());
+        // (What it holds, told as it comes over a station: files, where the station's foot offers what holds them.)
+        if !self.files && !self.folders {
+            FILES.store(data.as_ref().is_some_and(holds_files), std::sync::atomic::Ordering::Relaxed);
+        }
+        let taken: fn(&IDataObject) -> bool = if self.folders { holds_folder } else if self.files { holds_files } else { takes };
+        let takes = !self.refuses && data.as_ref().is_some_and(taken) && (self.own || !super::drag::under_way());
         self.takes.set(takes);
         self.answer(at, effect);
         Ok(())

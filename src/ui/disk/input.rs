@@ -54,7 +54,7 @@ impl Organizer {
         self.next_frame = Instant::now();
         let target = self.hot();
         // A press off a menu or a card closes it (and does nothing else).
-        if (self.menu.is_some() || self.plate.is_some()) && !matches!(target, Some(Target::Over | Target::MenuSize(_) | Target::MenuCrumb(_) | Target::MenuDrive(_) | Target::MenuUngather(_) | Target::PlateAct(_) | Target::MenuPc(_) | Target::MenuFetch | Target::MenuCopyPath)) {
+        if (self.menu.is_some() || self.plate.is_some()) && !matches!(target, Some(Target::Over | Target::MenuSize(_) | Target::MenuCrumb(_) | Target::MenuDrive(_) | Target::MenuUngather(_) | Target::PlateAct(_) | Target::MenuPc(_) | Target::MenuFetch | Target::MenuCopyPath | Target::MenuInUse)) {
             self.menu = None;
             self.plate = None;
             return;
@@ -131,13 +131,15 @@ impl Organizer {
     }
 
     /// A right-click at (`x`, `y`): of a paired PC's file (a block, or a row of the largest files), the menu fetching
-    /// it or copying its path; of its folder, the menu copying its path. (This PC's own have none.)
+    /// it or copying its path; of this PC's, the menu showing what holds it open or copying its path; of a folder, the
+    /// menu copying its path.
     pub fn right_clicked(&mut self, x: f32, y: f32) {
         self.pointer = Some((x, y));
         self.next_frame = Instant::now();
-        if !self.viewing() || self.press.is_some() || self.drag.is_some() {
+        if self.press.is_some() || self.drag.is_some() {
             return;
         }
+        let own = !self.viewing();
         self.plate = None;
         self.menu = None;
         let about = match self.hot() {
@@ -147,12 +149,13 @@ impl Organizer {
         };
         let Some(about) = about.filter(|about| about.many_in.is_none()) else { return };
         let file = match about.what {
+            Some(What::File { .. }) if own => true,
             Some(What::File { system }) => !system && about.info.is_none(),
             Some(What::Folder(_)) => false,
             _ => return,
         };
         self.hover = None;
-        let item = ItemMenu { path: about.path, name: about.name, file, shut: about.shut };
+        let item = ItemMenu { path: about.path, name: about.name, file, shut: about.shut, own };
         self.menu = Some(Menu { of: MenuOf::Item(item), under: Rect { x, y, w: 0.0, h: 0.0 }, above: false });
         self.menu_scroll = 0.0;
     }
@@ -486,6 +489,10 @@ impl Organizer {
                     let job = crate::pcs::seek::fetch(&pc, &item.path.to_string_lossy(), false, crate::pcs::seek::Then::Keep, crate::pcs::seek::By::DiskOrganizer);
                     self.fetching = Some((job, item.name, None));
                 }
+            }
+            Target::MenuInUse => {
+                let Some(Menu { of: MenuOf::Item(item), .. }) = self.menu.take() else { return };
+                crate::ui::held::show(item.path, crate::ui::held::Beside::at_pointer_beside(self.hwnd));
             }
             Target::MenuCopyPath => {
                 let Some(Menu { of: MenuOf::Item(item), .. }) = self.menu.take() else { return };

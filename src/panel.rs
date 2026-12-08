@@ -2570,6 +2570,11 @@ impl Controller {
                 None => {}
             },
             MenuFor::Station(id, choices, on) => match (choice.and_then(|row| choices.get(row)), on) {
+                (Some(crate::station::Choice::InUse), on) => {
+                    if let Some(file) = crate::station::in_use_file(id, None) {
+                        crate::ui::held::show(file, in_use_beside(on.or_else(|| menu_panel.and_then(|at| panels.get(at)).map(|panel| panel.window.hwnd)), place));
+                    }
+                }
                 // Looked at larger where it was chosen: on the widget, or on the panel.
                 (Some(crate::station::Choice::Preview), on) => {
                     let window = on.or_else(|| menu_panel.and_then(|at| panels.get(at)).map(|panel| panel.window.hwnd));
@@ -2593,6 +2598,11 @@ impl Controller {
                 (None, _) => {}
             },
             MenuFor::Part(id, part, choices, on) => match choice.and_then(|row| choices.get(row)) {
+                Some(crate::station::PartChoice::InUse) => {
+                    if let Some(file) = crate::station::in_use_file(id, Some(part)) {
+                        crate::ui::held::show(file, in_use_beside(on.or_else(|| menu_panel.and_then(|at| panels.get(at)).map(|panel| panel.window.hwnd)), place));
+                    }
+                }
                 // Looked at larger where it was chosen: on the widget, or on the panel.
                 Some(crate::station::PartChoice::Preview) => {
                     if let Some(window) = on.or_else(|| menu_panel.and_then(|at| panels.get(at)).map(|panel| panel.window.hwnd)) {
@@ -2642,6 +2652,15 @@ impl Controller {
                 None => {}
             },
             MenuFor::Recent(file, choices) => match choice.and_then(|row| choices.get(row)) {
+                Some(crate::station::RecentChoice::InUse) => {
+                    if let Some(path) = crate::station::recent_in_use_file(file) {
+                        let on = match menu_on {
+                            Some(MenuOn::Widget(hwnd)) => Some(hwnd),
+                            _ => menu_panel.and_then(|at| panels.get(at)).map(|panel| panel.window.hwnd),
+                        };
+                        crate::ui::held::show(path, in_use_beside(on, place));
+                    }
+                }
                 Some(crate::station::RecentChoice::NewTag) => name(crate::station::new_tag(&[crate::station::Thing::Recent(file)]), panels, widgets),
                 Some(crate::station::RecentChoice::Rename) => {
                     if let Some(naming) = crate::station::renaming(crate::station::Thing::Recent(file)) {
@@ -2832,6 +2851,18 @@ fn own_window_in_front(panels: &[Panel], widgets: &crate::widget::Widgets) -> bo
 /// they show now (scrolled to, of another list). `among_chosen`, with things chosen together there (see
 /// `station::select`): those alone had by the arrows, in their list's order, from it where it is among them, else from
 /// the first of them.
+/// Where a file's card is put (see `ui::held`), chosen in a menu up on `window` (the panel's, a widget's), its row at
+/// `place` on the screen: beside the window, level with the row (with neither, at the pointer).
+fn in_use_beside(window: Option<HWND>, place: Option<RECT>) -> crate::ui::held::Beside {
+    let mut around = RECT::default();
+    let at = place.map(|row| row.top).or_else(|| cursor_position().map(|at| at.y)).unwrap_or_default();
+    if window.is_some_and(|window| unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(window, &mut around) }.is_ok()) {
+        return crate::ui::held::Beside::Rect(RECT { top: at, bottom: at + 1, ..around });
+    }
+    let at = cursor_position().unwrap_or_default();
+    crate::ui::held::Beside::Rect(RECT { left: at.x, top: at.y, right: at.x + 1, bottom: at.y + 1 })
+}
+
 fn look_at(panels: &[Panel], widgets: &crate::widget::Widgets, window: HWND, hit: Hit, among_chosen: bool) {
     let (looks, beside, look) = match panels.iter().find(|panel| panel.window.hwnd == window) {
         Some(panel) => (panel.looks(), panel.placement.as_ref().map(|placement| placement.panel), panel.menu_look()),

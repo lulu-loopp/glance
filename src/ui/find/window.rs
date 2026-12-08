@@ -396,6 +396,8 @@ enum Act {
     Fetch,
     /// Looked at larger (see `ui::look`).
     Look,
+    /// The programs holding the file shown, beside the window (see `ui::held`).
+    InUse,
 }
 
 /// What a menu up is for: a name's (what can be done with it, and its place among those shown), the order, or the
@@ -2170,6 +2172,10 @@ impl Finder {
                     choices.push((Act::Copy, lang.pick("复制", "Copy"), Icon::Copy));
                 }
                 choices.push((Act::CopyPath, lang.pick("复制路径", "Copy path"), Icon::Clipboard));
+                // (Of a file on a drive of this PC: none on the network asked of as the menu opens.)
+                if picked.kind != Kind::Folder && crate::search::local(path) {
+                    choices.push((Act::InUse, lang.pick("查看占用", "What's using this file"), Icon::Lock));
+                }
             }
             What::Item(_) => choices.push((Act::Copy, lang.pick("复制", "Copy"), Icon::Copy)),
             What::Url(_) => choices.push((Act::Copy, lang.pick("复制网址", "Copy the address"), Icon::Copy)),
@@ -2505,6 +2511,7 @@ impl Finder {
             (What::Path(path), Act::Open) => run::ask(Ask::Files(vec![path.clone()], FilesAct::Open)),
             (What::Path(path), Act::Admin) if runs_as_admin(&row) => shell("runas", &path.display().to_string(), ""),
             (What::Path(path), Act::Show) => run::ask(Ask::Files(vec![path.clone()], FilesAct::Show)),
+            (What::Path(path), Act::InUse) => crate::ui::held::show(path.clone(), crate::ui::held::Beside::Rect(self.sheet_on_screen())),
             (What::Path(path), Act::Copy) if row.kind != Kind::Folder => {
                 run::ask(Ask::Files(vec![path.clone()], FilesAct::Copy(None)));
                 self.tell(lang.pick("已复制文件", "File copied"));

@@ -134,6 +134,7 @@ features = [
     "Win32_System_Diagnostics_Etw",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_RestartManager",
     "Win32_System_RemoteDesktop",
     "Win32_System_Rpc",
     "Win32_System_SystemInformation",

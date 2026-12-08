@@ -557,6 +557,8 @@ struct ItemMenu {
     name: String,
     file: bool,
     shut: bool,
+    /// Of this PC (not a paired one's): its file's programs holding it may be looked at (see `ui::held`).
+    own: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -655,6 +657,8 @@ enum Target {
     /// A paired PC's file fetched to the station, a path copied (see `ItemMenu`).
     MenuFetch,
     MenuCopyPath,
+    /// This PC's file's programs holding it shown, beside the window (see `ui::held`).
+    MenuInUse,
     /// The fetch told in the foot stopped.
     StopFetch,
     /// A paired PC that did not answer asked again, or this PC shown.

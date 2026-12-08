@@ -26,6 +26,8 @@ mod history;
 mod busiest;
 #[cfg(windows)]
 mod ports;
+#[cfg(windows)]
+mod holders;
 mod frames;
 #[cfg(windows)]
 mod clipboard;
@@ -872,6 +874,9 @@ pub fn run() {
     // is ready as it is called up, and a drive's journal read on while Glance runs does not go past what was kept (that
     // drive then listed again).
     search::start();
+    // File Explorer's "文件正在使用" dialogs watched for, the programs holding the file shown beside one (see
+    // `ui::held`).
+    ui::held::start();
     // The desktops the settings' preview shows, read once Glance has settled: the settings open on them.
     thread::Builder::new()
         .name("glance: desktops read for the settings".into())

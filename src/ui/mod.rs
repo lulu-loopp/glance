@@ -39,6 +39,7 @@ pub mod keys;
 pub mod menu;
 #[cfg(windows)]
 pub mod peek;
+pub mod held;
 pub mod morph;
 pub mod motion;
 pub mod overlay;

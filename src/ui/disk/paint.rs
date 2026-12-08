@@ -2153,7 +2153,9 @@ impl Organizer {
             }
             MenuOf::Item(item) => {
                 let mut items = Vec::new();
-                if item.file && !item.shut {
+                if item.file && item.own {
+                    items.push((Some(Icon::Lock), lang.pick("查看占用", "What's using this file").to_string(), None, Target::MenuInUse, false));
+                } else if item.file && !item.shut {
                     items.push((Some(Icon::Download), lang.pick("取回到中转站", "Fetch to Station").to_string(), None, Target::MenuFetch, false));
                 }
                 items.push((Some(Icon::Clipboard), lang.pick("复制路径", "Copy path").to_string(), None, Target::MenuCopyPath, false));
