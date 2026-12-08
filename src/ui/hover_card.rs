@@ -3,7 +3,7 @@
 //! today by model and by kind, its sessions), what every source spent today, or the sessions at work (see
 //! `view::ai::card`); of a folder in the storage lane, what it holds (see `view::folders::card`). On a sheet of its skin
 //! as a menu opened there is (glass's a piece of the glass, frosted as what it is of is), beside it (a folder's beside
-//! its lane, see `beside`), its middle by that spot's, on its screen. A window of its own, one for this thread, that goes as the window it is beside is hidden or
+//! its lane, see `beside`), its middle by that spot's (the weather's kept by the panel, see `along`), on its screen. A window of its own, one for this thread, that goes as the window it is beside is hidden or
 //! destroyed. A dock's takes the pointer on its sheet alone, and stays while the pointer is on the spot, on the card or
 //! on its way between them (see `holds`); a folder's lets the pointer through, and goes as it leaves the folder's row.
 //! The weather's is kept so too, and held as its spot is pressed (see `hold`): up wherever the pointer goes, till a
@@ -331,10 +331,29 @@ pub fn beside(hit: Hit, whole: RECT, lane: Option<RECT>, side: Side) -> RECT {
     }
 }
 
-/// Where the card of the spot at `about` in `by` stands: beside `by` on `side` (see `placed`), or, where the screen has no
-/// room for it there, by the spot itself, under it, else over it, all of it in `work`.
-fn stood(by: RECT, about: RECT, side: Side, plate: (i32, i32), gap: i32, work: RECT, clear: Option<RECT>) -> RECT {
-    let sheet = placed(by, middle(about), side, plate, gap, work, clear);
+/// Where along `by` the middle of `hit`'s card `plate` large goes, beside it on `side`: by its spot's (at `about`),
+/// but the weather's kept by `by` as far as it may be, all of it along `by` where it is no longer than that, else from
+/// `by`'s top (or its left, over or under it). Its spot high in the time module, the weather's tall forecast stood by
+/// its middle stood half of it out past the panel's top, by nothing on the screen.
+fn along(hit: Hit, by: RECT, about: RECT, side: Side, (plate_w, plate_h): (i32, i32)) -> POINT {
+    let at = middle(about);
+    if hit != Hit::Weather {
+        return at;
+    }
+    let within = |middle: i32, length: i32, low: i32, high: i32| {
+        let first = low + length / 2;
+        middle.clamp(first, (high - length + length / 2).max(first))
+    };
+    match side {
+        Side::Left | Side::Right => POINT { y: within(at.y, plate_h, by.top, by.bottom), ..at },
+        Side::Below | Side::Above => POINT { x: within(at.x, plate_w, by.left, by.right), ..at },
+    }
+}
+
+/// Where the card of `hit`, the spot at `about` in `by`, stands: beside `by` on `side` (see `placed`, `along`), or,
+/// where the screen has no room for it there, by the spot itself, under it, else over it, all of it in `work`.
+fn stood(hit: Hit, by: RECT, about: RECT, side: Side, plate: (i32, i32), gap: i32, work: RECT, clear: Option<RECT>) -> RECT {
+    let sheet = placed(by, along(hit, by, about, side, plate), side, plate, gap, work, clear);
     let room = match side {
         Side::Left => sheet.left >= work.left,
         Side::Right => sheet.right <= work.right,
@@ -523,7 +542,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
     let px = |dips: f32| (dips * scale).round() as i32;
     let (plate_w, plate_h, gap) = (px(plate.0), px(plate.1), px(GAP));
     // Beside it; along it, its middle by the spot's, all of it in the work area.
-    let sheet = stood(by, about, side, (plate_w, plate_h), gap, work, clear);
+    let sheet = stood(of.hit, by, about, side, (plate_w, plate_h), gap, work, clear);
     let (left, top) = (sheet.left, glided(before, of.hit, sheet.top, Instant::now()));
     let holds = reached(of.hit).then_some((about, sheet));
     // (On the device for the screen it shows on: see `gfx::on_screen`.)
@@ -572,7 +591,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
                 if card.reach.is_none_or(|reach| !within_area(sheet, reach)) {
                     let sheets = spots.iter().filter(|(spot, _)| reached(*spot) == reached(of.hit)).filter_map(|&(spot, about)| {
                         let (plate, _) = sheet_of(of.theme, laid(&told(&scene, spot, of.there.as_deref())?).lanes()[0]);
-                        Some(stood(by, about, side, (px(plate.0), px(plate.1)), gap, work, clear))
+                        Some(stood(spot, by, about, side, (px(plate.0), px(plate.1)), gap, work, clear))
                     });
                     card.reach = reach(sheets.chain([sheet]));
                 }
@@ -1017,14 +1036,42 @@ mod tests {
         let row = |top: i32| RECT { left: 120, top, right: 600, bottom: top + 40 };
         let inside = |sheet: RECT| within_area(sheet, work);
         for side in [Side::Left, Side::Right, Side::Below, Side::Above] {
-            let under = stood(wide, row(100), side, plate, gap, work, None);
+            let under = stood(Hit::Folder(1), wide, row(100), side, plate, gap, work, None);
             assert!(inside(under) && under.top == 140 + gap, "{side:?} {under:?}");
-            let over = stood(wide, row(900), side, plate, gap, work, None);
+            let over = stood(Hit::Folder(1), wide, row(900), side, plate, gap, work, None);
             assert!(inside(over) && over.bottom == 900 - gap, "{side:?} {over:?}");
         }
         // With room there, beside it as ever.
         let narrow = RECT { left: 100, top: 40, right: 800, bottom: 1000 };
-        assert_eq!(stood(narrow, row(100), Side::Right, plate, gap, work, None), placed(narrow, middle(row(100)), Side::Right, plate, gap, work, None));
+        assert_eq!(stood(Hit::Folder(1), narrow, row(100), Side::Right, plate, gap, work, None), placed(narrow, middle(row(100)), Side::Right, plate, gap, work, None));
+    }
+
+    /// The weather's card stands by the panel's top, not half past it, its spot high in the time module; all of it by
+    /// the panel where it is no taller, from its top where it is; along the top edge, by the panel's left. Every
+    /// other card stands by its spot's middle as ever.
+    #[test]
+    fn the_weather_s_card_stands_by_the_panel() {
+        let (work, gap, plate) = (RECT { left: 0, top: 0, right: 2560, bottom: 1400 }, 8, (350, 500));
+        let panel = RECT { left: 1840, top: 260, right: 2560, bottom: 1180 };
+        let spot = RECT { left: 2110, top: 310, right: 2180, bottom: 345 };
+        let sheet = stood(Hit::Weather, panel, spot, Side::Left, plate, gap, work, None);
+        assert_eq!((sheet.top, sheet.right), (panel.top, panel.left - gap));
+        // (Low in a tall panel, still by its spot; by the panel's foot past that.)
+        let low = RECT { top: 700, bottom: 735, ..spot };
+        assert_eq!(stood(Hit::Weather, panel, low, Side::Left, plate, gap, work, None).top, 717 - plate.1 / 2);
+        let lowest = RECT { top: 1150, bottom: 1175, ..spot };
+        assert_eq!(stood(Hit::Weather, panel, lowest, Side::Left, plate, gap, work, None).bottom, panel.bottom);
+        // (A widget shorter than the card: from its top.)
+        let widget = RECT { left: 1840, top: 600, right: 2200, bottom: 800 };
+        let on_it = RECT { top: 640, bottom: 675, ..spot };
+        assert_eq!(stood(Hit::Weather, widget, on_it, Side::Left, plate, gap, work, None).top, widget.top);
+        // (Along the top edge, by the panel's left where the spot is near it.)
+        let bar = RECT { left: 300, top: 0, right: 1800, bottom: 400 };
+        let near = RECT { left: 330, top: 40, right: 400, bottom: 75 };
+        assert_eq!(stood(Hit::Weather, bar, near, Side::Below, plate, gap, work, None).left, bar.left);
+        // (Every other card by its spot's middle.)
+        let ai = stood(Hit::AiSlot(view::ai::Spot::Today), panel, spot, Side::Left, plate, gap, work, None);
+        assert_eq!(ai, placed(panel, middle(spot), Side::Left, plate, gap, work, None));
     }
 
     /// A folder's card stands beside the lane it is in where columns lie between that and the panel's edge, past the
@@ -1036,7 +1083,7 @@ mod tests {
         let whole = RECT { left: 1180, top: 20, right: 2540, bottom: 1300 };
         let lane = |column: i32| RECT { left: 1192 + column * 448, top: 600, right: 1192 + column * 448 + 438, bottom: 820 };
         let row = |column: i32| RECT { left: lane(column).left + 12, top: 780, right: lane(column).right - 12, bottom: 808 };
-        let card = |column, side| stood(beside(Hit::Folder(1), whole, Some(lane(column)), side), row(column), side, plate, gap, work, None);
+        let card = |column, side| stood(Hit::Folder(1), beside(Hit::Folder(1), whole, Some(lane(column)), side), row(column), side, plate, gap, work, None);
         for column in [1, 2] {
             let sheet = card(column, Side::Left);
             assert_eq!(sheet.right, lane(column).left - gap);
