@@ -245,6 +245,9 @@ pub struct AmdCpu {
 pub struct RyzenTable {
     module: Module,
     layout: Layout,
+    /// Whether its table has been found and its limits read as such (`laid_out_as_limits`): not yet, so, or laid out
+    /// otherwise (never read again).
+    found: Option<bool>,
 }
 
 /// Where a Ryzen's table keeps each limit (the index of the limit, its value next): package power (PPT, W), sustained
@@ -276,18 +279,30 @@ impl Layout {
 const TABLE_WORDS: usize = 6;
 
 impl RyzenTable {
-    /// Its table, if RyzenSMU names the CPU one whose `Layout` is known and its limits read as limits do (a table laid
-    /// out otherwise is not taken for one). Opened under the PCI lock.
+    /// Its module, if RyzenSMU names the CPU one whose `Layout` is known. Its table is found as it is first read (see
+    /// `limit`), under the PCI lock then held for the temperatures: another program holding the bus as Glance starts
+    /// leaves it unread for that reading alone.
     fn open() -> Option<Self> {
         let module = Module::load(RYZEN_SMU).ok()?;
         let mut code = [0u64; 1];
         module.call("ioctl_get_code_name", &[], &mut code).ok()?;
         let layout = Layout::of(code[0])?;
-        let _lock = NamedLock::acquire(PCI_LOCK, LOCK_WAIT)?;
-        module.call("ioctl_resolve_pm_table", &[], &mut [0u64; 2]).ok()?;
-        let table = RyzenTable { module, layout };
-        table.values().filter(|values| laid_out_as_limits(values, layout))?;
-        Some(table)
+        Some(RyzenTable { module, layout, found: None })
+    }
+
+    /// What holds the CPU back now (the PCI lock held), its table found the first time it is read, and taken for one
+    /// only where its limits read as such (a table laid out otherwise is not read again). None where it cannot be read.
+    fn limit(&mut self) -> Option<CpuLimit> {
+        match self.found {
+            Some(false) => return None,
+            None => {
+                self.module.call("ioctl_resolve_pm_table", &[], &mut [0u64; 2]).ok()?;
+            }
+            Some(true) => {}
+        }
+        let values = self.values()?;
+        let found = *self.found.get_or_insert_with(|| laid_out_as_limits(&values, self.layout));
+        found.then(|| ryzen_limit(&values, self.layout))
     }
 
     /// The table's first values as the SMU has them now (under the PCI lock: it is asked through the bus).
@@ -305,10 +320,12 @@ impl RyzenTable {
 }
 
 /// Whether a table's `values` read as limits where `layout` puts them: each within what a desktop Ryzen is set to
-/// (power 15 to 1000 W, currents 10 to 2000 A, temperature 50 to 115 °C), each value finite and not below none.
+/// (power 15 to 10000 W, currents 10 to 10000 A, temperature 50 to 115 °C), each value finite and not below none. (A
+/// board that lifts the power and current limits sets them high, a 9950X's ASUS board to 1000 W and A, read as
+/// 1000.00006.)
 fn laid_out_as_limits(values: &[f32; TABLE_WORDS * 2], layout: Layout) -> bool {
     let within = |at: usize, least: f32, most: f32| values[at].is_finite() && values[at] >= least && values[at] <= most && values[at + 1].is_finite() && values[at + 1] >= 0.0;
-    within(layout.ppt, 15.0, 1000.0) && within(layout.tdc, 10.0, 2000.0) && within(layout.thm, 50.0, 115.0) && layout.edc.is_none_or(|edc| within(edc, 10.0, 2000.0))
+    within(layout.ppt, 15.0, 10000.0) && within(layout.tdc, 10.0, 10000.0) && within(layout.thm, 50.0, 115.0) && layout.edc.is_none_or(|edc| within(edc, 10.0, 10000.0))
 }
 
 /// What holds a desktop Ryzen back, of its table's `values` laid out as `layout`: a limit its value has reached (the
@@ -400,7 +417,7 @@ impl AmdCpu {
             }
             self.last = (temp, ccds, Instant::now());
             if limits {
-                sensors.limit = self.table.as_ref().and_then(|table| table.values().map(|values| ryzen_limit(&values, table.layout)));
+                sensors.limit = self.table.as_mut().and_then(RyzenTable::limit);
             }
         }
         // (Read too long ago, none: they would show a temperature frozen as if live.)
@@ -743,10 +760,10 @@ mod tests {
         assert_eq!(ryzen_limit(&vermeer(130.0, 80.0, 88.0, 100.0), zen3), CpuLimit::Free);
         // A 9950X's as read (Granite Ridge: its board's 1000 W and 1000 A, 95 °C), busy.
         let zen5 = Layout::of(17).unwrap();
-        let read = [0.0, 0.0, 1000.0, 179.58, 0.0, 0.0, 0.0, 0.0, 1000.0, 106.34, 95.0, 75.04];
+        let read = [0.0, 0.0, 1000.00006, 154.60182, 0.0, 0.0, 0.0, 0.0, 1000.00006, 88.50824, 95.0, 74.972885];
         assert!(laid_out_as_limits(&read, zen5));
         assert_eq!(ryzen_limit(&read, zen5), CpuLimit::Free);
-        assert_eq!(ryzen_limit(&[0.0, 0.0, 1000.0, 179.58, 0.0, 0.0, 0.0, 0.0, 1000.0, 106.34, 95.0, 95.0], zen5), CpuLimit::Thermal);
+        assert_eq!(ryzen_limit(&[0.0, 0.0, 1000.00006, 179.58, 0.0, 0.0, 0.0, 0.0, 1000.00006, 106.34, 95.0, 95.0], zen5), CpuLimit::Thermal);
         // Laid out as the other: not taken for limits.
         assert!(!laid_out_as_limits(&read, zen3));
         assert!(!laid_out_as_limits(&[0.0; TABLE_WORDS * 2], zen5));
@@ -849,7 +866,11 @@ mod tests {
         cpu.read(true);
         std::thread::sleep(std::time::Duration::from_millis(500));
         println!("{:?}", cpu.read(true));
-        println!("power table read: {}", cpu.table.is_some());
+        println!("power table found: {:?}", cpu.table.as_ref().map(|table| table.found));
+        if let Some(table) = &cpu.table {
+            let _lock = NamedLock::acquire(PCI_LOCK, 1000);
+            println!("its first values {:?}", table.values());
+        }
     }
 }
 
