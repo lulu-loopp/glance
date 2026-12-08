@@ -239,38 +239,58 @@ pub struct AmdCpu {
     table: Option<RyzenTable>,
 }
 
-/// A desktop Ryzen's power table, kept by its SMU and read through PawnIO's RyzenSMU module: its first values, each
-/// limit the SMU holds the CPU to and what it reads against it now, as ZenStates and ryzen_monitor lay out the tables
-/// of Matisse, Vermeer, Raphael and Granite Ridge (single floats): package power (PPT, W), sustained current (TDC, A),
-/// temperature (THM, °C), a reliability limit (FIT), peak current (EDC, A).
+/// A desktop Ryzen's power table, kept by its SMU and read through PawnIO's RyzenSMU module: the limits the SMU holds
+/// the CPU to, each with what it reads against it now (single floats, the limit then its value), where its layout puts
+/// them (see `Layout`).
 pub struct RyzenTable {
     module: Module,
+    layout: Layout,
 }
 
-/// The code names RyzenSMU gives the desktop Ryzens laid out so (its `CodeName`): Matisse, Vermeer, Raphael, Granite
-/// Ridge.
-const RYZEN_DESKTOP: [u64; 4] = [3, 11, 16, 17];
-/// How many words of the table are read: the limits' ten values, two to a word.
-const TABLE_WORDS: usize = 5;
+/// Where a Ryzen's table keeps each limit (the index of the limit, its value next): package power (PPT, W), sustained
+/// current (TDC, A), temperature (THM, °C), and peak current (EDC, A) where it is known.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    ppt: usize,
+    tdc: usize,
+    thm: usize,
+    edc: Option<usize>,
+}
+
+impl Layout {
+    /// The layout of the CPUs RyzenSMU names `code` (its `CodeName`): Matisse's and Vermeer's tables (Zen 2 and 3)
+    /// begin with the limits and their values in pairs, as ryzen_monitor names them and LibreHardwareMonitor reads
+    /// them; Granite Ridge's (Zen 5) keep power at 2, current at 8 and temperature at 10, as linux-corecycler reads
+    /// them and as a 9950X's reads (its peak current's value not found in it). Raphael's (Zen 4) is not known well
+    /// enough, nor any other's: none.
+    fn of(code: u64) -> Option<Layout> {
+        match code {
+            3 | 11 => Some(Layout { ppt: 0, tdc: 2, thm: 4, edc: Some(8) }),
+            17 => Some(Layout { ppt: 2, tdc: 8, thm: 10, edc: None }),
+            _ => None,
+        }
+    }
+}
+
+/// How many words of the table are read: up to the limits' last value, two to a word.
+const TABLE_WORDS: usize = 6;
 
 impl RyzenTable {
-    /// Its table, if the CPU is one of `RYZEN_DESKTOP` and what it holds reads as limits do (a table laid out
-    /// otherwise is not taken for one). Opened under the PCI lock.
+    /// Its table, if RyzenSMU names the CPU one whose `Layout` is known and its limits read as limits do (a table laid
+    /// out otherwise is not taken for one). Opened under the PCI lock.
     fn open() -> Option<Self> {
         let module = Module::load(RYZEN_SMU).ok()?;
-        let mut name = [0u64; 1];
-        module.call("ioctl_get_code_name", &[], &mut name).ok()?;
-        if !RYZEN_DESKTOP.contains(&name[0]) {
-            return None;
-        }
+        let mut code = [0u64; 1];
+        module.call("ioctl_get_code_name", &[], &mut code).ok()?;
+        let layout = Layout::of(code[0])?;
         let _lock = NamedLock::acquire(PCI_LOCK, LOCK_WAIT)?;
         module.call("ioctl_resolve_pm_table", &[], &mut [0u64; 2]).ok()?;
-        let table = RyzenTable { module };
-        table.values().filter(|values| laid_out_as_limits(values))?;
+        let table = RyzenTable { module, layout };
+        table.values().filter(|values| laid_out_as_limits(values, layout))?;
         Some(table)
     }
 
-    /// The table's limits and values as the SMU has them now (under the PCI lock: it is asked through the bus).
+    /// The table's first values as the SMU has them now (under the PCI lock: it is asked through the bus).
     fn values(&self) -> Option<[f32; TABLE_WORDS * 2]> {
         self.module.call("ioctl_update_pm_table", &[], &mut []).ok()?;
         let mut words = [0u64; TABLE_WORDS];
@@ -284,23 +304,23 @@ impl RyzenTable {
     }
 }
 
-/// Whether a table's first values read as a desktop Ryzen's limits: each limit within what such a CPU is set to (power
-/// 15 to 1000 W, currents 10 to 1000 A, temperature 50 to 115 °C), each value finite and not below none.
-fn laid_out_as_limits(values: &[f32; TABLE_WORDS * 2]) -> bool {
+/// Whether a table's `values` read as limits where `layout` puts them: each within what a desktop Ryzen is set to
+/// (power 15 to 1000 W, currents 10 to 2000 A, temperature 50 to 115 °C), each value finite and not below none.
+fn laid_out_as_limits(values: &[f32; TABLE_WORDS * 2], layout: Layout) -> bool {
     let within = |at: usize, least: f32, most: f32| values[at].is_finite() && values[at] >= least && values[at] <= most && values[at + 1].is_finite() && values[at + 1] >= 0.0;
-    within(0, 15.0, 1000.0) && within(2, 10.0, 1000.0) && within(4, 50.0, 115.0) && within(8, 10.0, 1000.0)
+    within(layout.ppt, 15.0, 1000.0) && within(layout.tdc, 10.0, 2000.0) && within(layout.thm, 50.0, 115.0) && layout.edc.is_none_or(|edc| within(edc, 10.0, 2000.0))
 }
 
-/// What holds a desktop Ryzen back, of its table's `values`: a limit its value has reached (the SMU holds the CPU at
-/// it, its value kept within a hundredth under it while it does), the strongest where several have: heat, then
-/// current (sustained or peak), then power.
-fn ryzen_limit(values: &[f32; TABLE_WORDS * 2]) -> CpuLimit {
+/// What holds a desktop Ryzen back, of its table's `values` laid out as `layout`: a limit its value has reached (the
+/// SMU holds the CPU at it, its value kept within a hundredth under it while it does), the strongest where several
+/// have: heat, then current (sustained or peak), then power.
+fn ryzen_limit(values: &[f32; TABLE_WORDS * 2], layout: Layout) -> CpuLimit {
     let reached = |at: usize| values[at + 1] >= values[at] * 0.99;
-    if reached(4) {
+    if reached(layout.thm) {
         CpuLimit::Thermal
-    } else if reached(2) || reached(8) {
+    } else if reached(layout.tdc) || layout.edc.is_some_and(reached) {
         CpuLimit::Current
-    } else if reached(0) {
+    } else if reached(layout.ppt) {
         CpuLimit::Power
     } else {
         CpuLimit::Free
@@ -380,7 +400,7 @@ impl AmdCpu {
             }
             self.last = (temp, ccds, Instant::now());
             if limits {
-                sensors.limit = self.table.as_ref().and_then(RyzenTable::values).map(|values| ryzen_limit(&values));
+                sensors.limit = self.table.as_ref().and_then(|table| table.values().map(|values| ryzen_limit(&values, table.layout)));
             }
         }
         // (Read too long ago, none: they would show a temperature frozen as if live.)
@@ -675,21 +695,62 @@ mod tests {
         }
     }
 
-    /// A desktop Ryzen's table is taken for one where its limits read as such, and what holds the CPU back is the
-    /// strongest limit its value has reached (within a hundredth under it).
+    /// What the cores woken for their current limit cost an idle Intel CPU: its package power (RAPL) read once a
+    /// second, in turns of a minute without the cores' limits read and a minute with them, `GLANCE_ROUNDS` turns each
+    /// (5 where not given), each turn's mean printed, then each way's.
+    #[test]
+    #[ignore = "reads this PC's CPU registers through PawnIO for minutes, run elevated on an idle Intel PC"]
+    fn what_waking_the_cores_costs() {
+        let mut cpu = IntelCpu::open().expect("an Intel CPU, and PawnIO installed");
+        let rounds: usize = std::env::var("GLANCE_ROUNDS").ok().and_then(|rounds| rounds.parse().ok()).unwrap_or(5);
+        println!("cores read for current {}", cpu.current_cores.len());
+        cpu.read(false);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let mut means = [Vec::new(), Vec::new()];
+        for round in 0..rounds * 2 {
+            let limits = round % 2 == 1;
+            let mut watts = Vec::new();
+            for _ in 0..60 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                watts.extend(cpu.read(limits).power);
+            }
+            // The first second of a turn holds the other way's last read: left out.
+            let kept = &watts[1..];
+            let mean = kept.iter().sum::<f32>() / kept.len() as f32;
+            println!("turn {round} limits {limits} mean {mean:.3} W");
+            means[limits as usize].push(mean);
+        }
+        for (limits, of) in means.iter().enumerate() {
+            let mean = of.iter().sum::<f32>() / of.len() as f32;
+            let spread = (of.iter().map(|m| (m - mean).powi(2)).sum::<f32>() / (of.len() - 1).max(1) as f32).sqrt();
+            println!("limits {} mean {mean:.3} W sd of turns {spread:.3} W", limits == 1);
+        }
+    }
+
+    /// A Ryzen's table is taken for one where its limits read as such where its layout puts them, and what holds the
+    /// CPU back is the strongest limit its value has reached (within a hundredth under it).
     #[test]
     fn what_holds_a_ryzen_back_is_a_limit_reached() {
-        // (A 9950X's: 200 W, 160 A, 95 °C, its FIT, 225 A.)
-        let table = |ppt: f32, tdc: f32, thm: f32, edc: f32| [200.0, ppt, 160.0, tdc, 95.0, thm, 1.0, 0.5, 225.0, edc];
-        assert!(laid_out_as_limits(&table(40.0, 20.0, 45.0, 60.0)));
-        assert!(!laid_out_as_limits(&[0.0; TABLE_WORDS * 2]));
-        assert!(!laid_out_as_limits(&[1.5, 3.0, 400.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), "another layout");
-        assert_eq!(ryzen_limit(&table(40.0, 20.0, 45.0, 60.0)), CpuLimit::Free);
-        assert_eq!(ryzen_limit(&table(199.2, 150.0, 80.0, 200.0)), CpuLimit::Power);
-        assert_eq!(ryzen_limit(&table(195.0, 159.0, 80.0, 200.0)), CpuLimit::Current);
-        assert_eq!(ryzen_limit(&table(195.0, 120.0, 80.0, 224.0)), CpuLimit::Current);
-        assert_eq!(ryzen_limit(&table(199.9, 159.9, 95.0, 224.0)), CpuLimit::Thermal);
-        assert_eq!(ryzen_limit(&table(190.0, 150.0, 93.0, 200.0)), CpuLimit::Free);
+        // A 5950X's (Vermeer: 142 W, 95 A, 90 °C, its FIT, 140 A).
+        let zen3 = Layout::of(11).unwrap();
+        let vermeer = |ppt: f32, tdc: f32, thm: f32, edc: f32| [142.0, ppt, 95.0, tdc, 90.0, thm, 1.0, 0.5, 140.0, edc, 0.0, 0.0];
+        assert!(laid_out_as_limits(&vermeer(40.0, 20.0, 45.0, 60.0), zen3));
+        assert_eq!(ryzen_limit(&vermeer(40.0, 20.0, 45.0, 60.0), zen3), CpuLimit::Free);
+        assert_eq!(ryzen_limit(&vermeer(141.9, 80.0, 80.0, 100.0), zen3), CpuLimit::Power);
+        assert_eq!(ryzen_limit(&vermeer(130.0, 94.5, 80.0, 100.0), zen3), CpuLimit::Current);
+        assert_eq!(ryzen_limit(&vermeer(130.0, 80.0, 80.0, 139.0), zen3), CpuLimit::Current);
+        assert_eq!(ryzen_limit(&vermeer(141.9, 94.5, 90.0, 139.0), zen3), CpuLimit::Thermal);
+        assert_eq!(ryzen_limit(&vermeer(130.0, 80.0, 88.0, 100.0), zen3), CpuLimit::Free);
+        // A 9950X's as read (Granite Ridge: its board's 1000 W and 1000 A, 95 °C), busy.
+        let zen5 = Layout::of(17).unwrap();
+        let read = [0.0, 0.0, 1000.0, 179.58, 0.0, 0.0, 0.0, 0.0, 1000.0, 106.34, 95.0, 75.04];
+        assert!(laid_out_as_limits(&read, zen5));
+        assert_eq!(ryzen_limit(&read, zen5), CpuLimit::Free);
+        assert_eq!(ryzen_limit(&[0.0, 0.0, 1000.0, 179.58, 0.0, 0.0, 0.0, 0.0, 1000.0, 106.34, 95.0, 95.0], zen5), CpuLimit::Thermal);
+        // Laid out as the other: not taken for limits.
+        assert!(!laid_out_as_limits(&read, zen3));
+        assert!(!laid_out_as_limits(&[0.0; TABLE_WORDS * 2], zen5));
+        assert_eq!(Layout::of(16), None, "Raphael's not known well enough");
     }
 
     /// What holds an Intel CPU back is read from the status bits of its thermal registers, all read together, the
