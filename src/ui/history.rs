@@ -1,9 +1,12 @@
 //! The history page of the settings window (see `settings_window`, `Page::History`): the readings kept of the last day
 //! (see `crate::history`) listed on the left with what each read at the pointer and its least, mean and most in the
 //! range, those chosen from the list laid over one chart on the right (each over its own range, in the window's accent
-//! and the disk organizer's colours), what held the processors back as lanes under it; above them each start after a
-//! stop Windows logged, with what it logged of it and what was read last before it. A range is chosen by its buttons, or dragged over the charts to be looked at closer (down to
-//! ten seconds), the wheel turned over them to zoom about the pointer; a double-click shows the range chosen again.
+//! and the disk organizer's colours), what held the processors back as lanes under it, and under those the whole day
+//! drawn small with a box over the range shown; above them each start after a stop Windows logged, with what it logged
+//! of it and what was read last before it. The range is the last ten minutes as the page opens (or the ten before the
+//! latest stop), moved or stretched by its box on the day's strip, dragged over the charts to be looked at closer (down
+//! to ten seconds), the wheel turned over them to zoom about the pointer. "Now" takes it to the present as long as it
+//! is, a double-click back to the last ten minutes.
 
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,9 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use crate::disk::map::Rect;
 use crate::history::{stops_of, Field, HardwareError, Limit, Part, Restart, Second, Stop, FIELDS, SECONDS};
 use crate::ui::canvas::{Align, Canvas, Color, Family, Fill, Font, Point};
-use crate::ui::disk::{button, fill, Mark, Palette};
+use crate::ui::disk::{button, fill, Palette};
 use crate::ui::gfx::Frame;
-use crate::ui::motion::{Easing, Transition};
+use crate::ui::icons::Icon;
 use crate::ui::text::Lang;
 use crate::ui::theme::Theme;
 
@@ -43,10 +46,12 @@ const LANE_LABEL: f32 = 16.0;
 const LANE_TRACK: f32 = 8.0;
 const LANE_ROOM: f32 = 10.0;
 const LANE_H: f32 = LANE_LABEL + 4.0 + LANE_TRACK + LANE_ROOM;
-/// How tall the ranges' tabs are, the mark under the one shown just below.
-const TABS_H: f32 = 32.0;
-/// How the mark under the ranges' tabs comes and goes as a range is zoomed to and let go of.
-const MARK_FADE: (Duration, Easing) = (Duration::from_millis(160), Easing(0.16, 1.0, 0.3, 1.0));
+/// How tall the row over the chart is (how long the range is, where it is, the way to the present).
+const BAR_H: f32 = 32.0;
+/// The day's strip under the chart: how tall it is, its corners, how near an end of its box takes that end.
+const STRIP_H: f32 = 40.0;
+const STRIP_RADIUS: f32 = 6.0;
+const STRIP_GRAB: f32 = 8.0;
 /// The shortest range looked at.
 const SHORTEST: u32 = 10;
 /// How long before a stop the range before it shows.
@@ -98,32 +103,20 @@ fn named(field: Field, lang: Lang) -> (&'static str, &'static str, usize) {
 }
 
 
-/// What range of the day is looked at, as its buttons choose it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Range {
-    /// The ten minutes before the stop of this second (its last kept).
-    Before(u32),
-    /// The last ten minutes: the shortest, its line sliding on as the panel's do.
-    Ten,
-    Hour,
-    Six,
-    Day,
-}
-
 /// What the pointer may be over.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Target {
     Switch,
-    Range(Range),
     Stop(u32),
-    Reset,
+    /// The way to the present, the range as long as it is.
+    Now,
     /// A reading's row in the list: its line laid over the chart or taken off.
     Row(Field),
     /// The list's scroll thumb.
     Thumb,
 }
 
-/// A range zoomed to, seconds since the Unix epoch (from, till before), and whether it ends at the present: so, it
+/// The range looked at, seconds since the Unix epoch (from, till before), and whether it ends at the present: so, it
 /// follows it, as long as it was.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct View {
@@ -133,10 +126,72 @@ struct View {
 }
 
 impl View {
+    /// The last ten minutes: as the page opens, its line sliding on as the panel's do.
+    const LAST: View = View { from: 0, till: BEFORE, live: true };
+
     /// The range from `from` till before `till`, it being `now`: following the present where it reaches it (within the
     /// second it is being read in).
     fn of((from, till): (u32, u32), now: u32) -> View {
         View { from, till, live: till + 1 >= now + 1 }
+    }
+
+    /// The ten minutes before the stop whose last second kept is `last`.
+    fn before(last: u32) -> View {
+        View { from: last + 1 - BEFORE, till: last + 1, live: false }
+    }
+
+    /// Its range (from, till before), it being `at`.
+    fn bounds(self, at: u32) -> (u32, u32) {
+        if self.live { (at + 1 - (self.till - self.from), at + 1) } else { (self.from, self.till) }
+    }
+}
+
+/// What of the box on the day's strip is held: its left end, its right, or all of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Grip {
+    From,
+    Till,
+    Whole,
+}
+
+/// The box on the day's strip held: by what, where the pointer took it (px), and the range it was then.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    grip: Grip,
+    x: f32,
+    from: u32,
+    till: u32,
+}
+
+/// The day drawn small on the strip: one reading's mean in each column of whole seconds (counted from 1970, as the
+/// chart's are), from the column `first`, and its least and most; what it was summed up from, to be summed up again
+/// as that changes.
+struct DayLine {
+    key: (Field, u32, usize, u32),
+    first: u32,
+    bucket_s: u32,
+    means: Vec<Option<f32>>,
+    least: f32,
+    most: f32,
+}
+
+impl DayLine {
+    fn of(seconds: &[Second], field: Field, from: u32, bucket_s: u32, key: (Field, u32, usize, u32)) -> DayLine {
+        let first = from / bucket_s;
+        let mut sums: Vec<(f32, u32)> = Vec::new();
+        for second in &seconds[seconds.partition_point(|second| second.at < from)..] {
+            let Some(value) = second.get(field) else { continue };
+            let at = (second.at / bucket_s - first) as usize;
+            if sums.len() <= at {
+                sums.resize(at + 1, (0.0, 0));
+            }
+            sums[at].0 += value;
+            sums[at].1 += 1;
+        }
+        let means: Vec<Option<f32>> = sums.iter().map(|(sum, count)| (*count > 0).then(|| sum / *count as f32)).collect();
+        let least = means.iter().flatten().copied().fold(f32::INFINITY, f32::min);
+        let most = means.iter().flatten().copied().fold(f32::NEG_INFINITY, f32::max);
+        DayLine { key, first, bucket_s, means, least, most }
     }
 }
 
@@ -159,13 +214,12 @@ pub struct Viewer {
     reading_log: Option<JoinHandle<(Vec<Restart>, Vec<HardwareError>)>>,
     logged: (Vec<Restart>, Vec<HardwareError>),
     stops: Vec<Stop>,
-    range: Range,
-    /// The range zoomed to: none, the range chosen.
-    view: Option<View>,
-    /// The mark under the range's tab shown, sliding to another chosen, and how far it shows (none while a range is
-    /// zoomed to).
-    range_mark: Option<Mark>,
-    mark_shown: Transition,
+    /// The range looked at.
+    view: View,
+    /// Where the day's strip is drawn, as last drawn, its box held while it is, and the day drawn on it.
+    strip: Rect,
+    held: Option<Held>,
+    day_line: Option<DayLine>,
     /// How soon the chart has moved by half a pixel, where it follows the present: drawn again then.
     moves_every: Option<Duration>,
     pointer: Option<(f32, f32)>,
@@ -205,10 +259,10 @@ impl Viewer {
             reading_log: None,
             logged: (Vec::new(), Vec::new()),
             stops: Vec::new(),
-            range: Range::Ten,
-            view: None,
-            range_mark: None,
-            mark_shown: Transition::settled(1.0),
+            view: View::LAST,
+            strip: Rect::default(),
+            held: None,
+            day_line: None,
             moves_every: None,
             pointer: None,
             pick: None,
@@ -241,8 +295,7 @@ impl Viewer {
     /// The ten minutes before the stop whose last second kept is `last` looked at, as though chosen: from its mark on
     /// the panel's charts.
     pub fn look_before(&mut self, last: u32) {
-        self.range = Range::Before(last);
-        self.view = None;
+        self.view = View::before(last);
         self.chosen = true;
         self.next_frame = Instant::now();
     }
@@ -304,24 +357,20 @@ impl Viewer {
             self.stops = stops_of(&self.seconds, &self.logged.0, &self.logged.1).into_iter().filter(|stop| stop.logged + SECONDS > at).collect();
             // Till a range is chosen: before the latest stop that has readings, else the last ten minutes.
             if !self.chosen {
-                self.range = self.stops.iter().rev().find_map(|stop| stop.last).map_or(Range::Ten, Range::Before);
+                self.view = self.stops.iter().rev().find_map(|stop| stop.last).map_or(View::LAST, View::before);
             }
         }
     }
 
     /// The range looked at (seconds since the Unix epoch, from, till before), it being `at` now.
     fn bounds(&self, at: u32) -> (u32, u32) {
-        if let Some(view) = self.view {
-            let span = view.till - view.from;
-            return if view.live { (at + 1 - span, at + 1) } else { (view.from, view.till) };
-        }
-        match self.range {
-            Range::Before(last) => (last + 1 - BEFORE, last + 1),
-            Range::Ten => (at + 1 - BEFORE, at + 1),
-            Range::Hour => (at + 1 - 3600, at + 1),
-            Range::Six => (at + 1 - 6 * 3600, at + 1),
-            Range::Day => (at + 1 - SECONDS, at + 1),
-        }
+        self.view.bounds(at)
+    }
+
+    /// The range shown as `view`, chosen (no longer the one before the latest stop as it is found).
+    fn look(&mut self, view: View) {
+        self.view = view;
+        self.chosen = true;
     }
 
     /// Drawn on `frame` as it is now, the recording `on` or not, in the colours of `theme` (the skin chosen): whether
@@ -348,12 +397,12 @@ impl Viewer {
             y += STOP_H + GAP;
         }
         let card = Rect { x: PAGE_X, y, w: page_w, h: (height - y - 28.0).max(200.0) };
-        let moving = self.paint_charts(frame, &p, theme, card, now, at, part, on, hot);
-        // (Next as what was kept is read again, or as the chart following the present has moved by half a pixel, at once
-        // while the tabs' mark moves, sooner as the pointer moves: see `moved`.)
+        self.paint_charts(frame, &p, theme, card, at, part, on, hot);
+        // (Next as what was kept is read again, or as the chart following the present has moved by a quarter of a pixel,
+        // sooner as the pointer moves: see `moved`.)
         let read = if self.reading_log.is_some() { Duration::from_millis(100) } else { READ_EVERY };
-        self.next_frame = if moving { now } else { now + self.moves_every.map_or(read, |every| every.min(read)) };
-        moving
+        self.next_frame = now + self.moves_every.map_or(read, |every| every.min(read));
+        false
     }
 
     fn spot(&mut self, r: Rect, target: Target) {
@@ -420,7 +469,7 @@ impl Viewer {
             let label_font = body(13.0, 400.0);
             let w = frame.measure(label, label_font) + 28.0;
             let b = Rect { x: r.x + r.w - 18.0 - w, y: r.y + (r.h - 32.0) / 2.0, w, h: 32.0 };
-            let shown = self.range == Range::Before(last) && self.view.is_none();
+            let shown = self.view == View::before(last);
             let lit = if hot == Some(Target::Stop(last)) { 1.0 } else { 0.0 };
             button(frame, p, b, 4.0, if shown { 1.0 } else { 0.0 }, 1.0, lit);
             centred(frame, label, label_font, if shown { p.on_accent } else { p.text }, b.x, frame.line_in(label_font, b.y, b.h), b.w);
@@ -428,78 +477,40 @@ impl Viewer {
         }
     }
 
+    /// The chart's card, it being `at` and `part` of the next second.
     #[allow(clippy::too_many_arguments)]
-    /// The chart's card, it being `at` and `part` of the next second (since `now`): whether the tabs' mark moves still.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_charts(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, now: Instant, at: u32, part: f32, on: bool, hot: Option<Target>) -> bool {
+    fn paint_charts(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, at: u32, part: f32, on: bool, hot: Option<Target>) {
         let lang = self.lang;
         Self::card(frame, p, r);
         let inner = Rect { x: r.x + 18.0, y: r.y + 14.0, w: r.w - 36.0, h: r.h - 26.0 };
-        // The ranges' tabs, the mark under the one shown sliding to another chosen, as the disk organizer's do (gone
-        // while a range is zoomed to).
-        let font = body(13.0, 600.0);
-        let mut ranges: Vec<(Range, &str)> = Vec::new();
-        if let Some(last) = self.stops.iter().rev().find_map(|stop| stop.last) {
-            ranges.push((Range::Before(last), lang.pick("重启前 10 分钟", "10 min before restart")));
-        }
-        ranges.extend([(Range::Ten, lang.pick("10 分钟", "10 min")), (Range::Hour, lang.pick("1 小时", "1 hour")), (Range::Six, lang.pick("6 小时", "6 hours")), (Range::Day, lang.pick("24 小时", "24 hours"))]);
-        let mut x = inner.x - 12.0;
-        let mut middle = None;
-        for (range, label) in &ranges {
-            let w = frame.measure(label, font) + 24.0;
-            let b = Rect { x, y: inner.y, w, h: TABS_H };
-            let chosen = self.view.is_none() && match (self.range, *range) {
-                (Range::Before(_), Range::Before(_)) => self.stops.iter().rev().find_map(|stop| stop.last).is_some_and(|last| self.range == Range::Before(last)),
-                (a, b) => a == b,
-            };
-            if !chosen && hot == Some(Target::Range(*range)) {
-                fill(frame, p.hover, b.x, b.y, b.w, b.h, 6.0);
-            }
-            frame.text(label, font, if chosen { p.text } else { p.text2 }, b.x + 12.0, frame.line_in(font, b.y, b.h), w, Align::Start);
-            if chosen {
-                middle = Some(b.x + b.w / 2.0);
-            }
-            self.spot(b, Target::Range(*range));
-            x += w + 2.0;
-        }
-        let bar = Rect { x: inner.x - 12.0, y: inner.y, w: x - 2.0 - (inner.x - 12.0), h: TABS_H };
-        let shows = if middle.is_some() { 1.0 } else { 0.0 };
-        if self.mark_shown.target() != shows {
-            self.mark_shown.retarget(shows, MARK_FADE.0, MARK_FADE.1, now);
-        }
-        let mut moving = !self.mark_shown.done(now);
-        if let Some(middle) = middle {
-            // (Coming back where it had gone: there at once, not sliding from where it was.)
-            let mark = match self.range_mark.as_mut() {
-                Some(mark) if self.mark_shown.value(now) > 0.01 => mark,
-                _ => self.range_mark.insert(Mark::new(middle)),
-            };
-            mark.go(middle, now);
-        }
-        if let Some(mark) = &self.range_mark {
-            moving |= mark.moving(now);
-            let (left, right) = mark.at(now);
-            fill(frame, p.accent.alpha(self.mark_shown.value(now)), left, bar.y + bar.h + 1.0, right - left, 3.0, 1.5);
-        }
+        // Over the chart: how long the range is and where (up to now, else its ends), the way to the present.
+        let bar = Rect { x: inner.x, y: inner.y, w: inner.w, h: BAR_H };
         let (from, till) = self.bounds(at);
         let span = (till - from).max(1);
-        // The range zoomed to, and the way back.
-        if self.view.is_some() {
-            let font = body(13.0, 400.0);
-            let label = lang.pick("还原", "Reset");
-            let w = frame.measure(label, font) + 24.0;
-            let b = Rect { x: bar.x + bar.w + 14.0, y: bar.y, w, h: bar.h };
-            let said = format!("{} {} {}", moment(from, from, till, lang), lang.pick("至", "to"), moment(till, from, till, lang));
-            let said_w = frame.measure(&said, font) + 4.0;
-            frame.text(&said, font, p.text, b.x, frame.line_in(font, b.y, b.h), said_w, Align::Start);
-            let b = Rect { x: b.x + said_w + 10.0, ..b };
-            button(frame, p, b, 4.0, 0.0, 1.0, if hot == Some(Target::Reset) { 1.0 } else { 0.0 });
-            centred(frame, label, font, p.text, b.x, frame.line_in(font, b.y, b.h), b.w);
-            self.spot(b, Target::Reset);
+        let live = self.view.live;
+        let long = body(14.0, 600.0);
+        let font = body(13.0, 400.0);
+        let lasts = span_said(span, lang);
+        let lasts_w = frame.measure(&lasts, long) + 2.0;
+        frame.text(&lasts, long, p.text, bar.x, frame.line_in(long, bar.y, bar.h), lasts_w, Align::Start);
+        let place = if live { lang.pick("截至现在", "Up to now").to_string() } else { format!("{} {} {}", moment(from, from, till, lang), lang.pick("至", "to"), moment(till, from, till, lang)) };
+        frame.text(&place, font, p.text2, bar.x + lasts_w + 10.0, frame.line_in(font, bar.y, bar.h), (bar.w / 2.0 - lasts_w).max(0.0), Align::Start);
+        let label = lang.pick("现在", "Now");
+        let now_w = frame.measure(label, font) + 24.0 + 20.0;
+        let b = Rect { x: bar.x + bar.w - now_w, y: bar.y, w: now_w, h: bar.h };
+        // (Where the range ends now already, there to be seen and not to be pressed.)
+        button(frame, p, b, 4.0, 0.0, 1.0, if !live && hot == Some(Target::Now) { 1.0 } else { 0.0 });
+        let ink = if live { p.text3 } else { p.text };
+        frame.text(label, font, ink, b.x + 12.0, frame.line_in(font, b.y, b.h), now_w, Align::Start);
+        frame.icon(Icon::ArrowRightToLine, Point { x: b.x + b.w - 12.0 - 7.0, y: b.y + b.h / 2.0 }, 14.0, ink);
+        if !live {
+            self.spot(b, Target::Now);
         }
+        let told_right = b.x - 14.0;
         // The list on the left, the chart on the right.
         let top = bar.y + bar.h + 16.0;
-        let foot = 16.0 + 6.0 + 18.0;
+        // (Under it the time along it, and the day's strip.)
+        let foot = 4.0 + 16.0 + 6.0 + STRIP_H;
         let area_h = (inner.y + inner.h - foot - top).max(120.0);
         let table = Rect { x: inner.x, y: top, w: TABLE_W.min(inner.w * 0.5), h: area_h };
         let plot_x = table.x + table.w + 18.0;
@@ -513,7 +524,8 @@ impl Viewer {
             let said = if on { lang.pick("尚无记录。Glance 运行时会每秒记录一次。", "Nothing recorded yet. Glance records every second while it runs.") } else { lang.pick("记录已关闭。", "Recording is off.") };
             frame.text(said, body(13.0, 400.0), p.text2, inner.x, frame.line_in(body(13.0, 400.0), top + 8.0, 20.0), inner.w, Align::Start);
             self.moves_every = None;
-            return moving;
+            self.strip = Rect::default();
+            return;
         }
         // (Taken out while drawn, given back at the end: the targets are spotted as the rows are drawn.)
         let seconds = std::mem::take(&mut self.seconds);
@@ -535,7 +547,7 @@ impl Viewer {
         let summary = self.summary.take().unwrap();
         let shown = &seconds[first..last];
         // The second the values are told of: under the pointer, else the range's last.
-        let under = self.pointer.filter(|(x, y)| self.pick.is_none() && *x >= plot_x && *x < plot_x + plot_w && *y >= top && *y < top + area_h).map(|(x, _)| (from + (((x - plot_x) / plot_w) * span as f32 + shift) as u32).min(till - 1));
+        let under = self.pointer.filter(|(x, y)| self.pick.is_none() && self.held.is_none() && *x >= plot_x && *x < plot_x + plot_w && *y >= top && *y < top + area_h).map(|(x, _)| (from + (((x - plot_x) / plot_w) * span as f32 + shift) as u32).min(till - 1));
         let told = match under {
             Some(second) => shown[..shown.partition_point(|s| s.at <= second)].last(),
             None => shown.last(),
@@ -549,7 +561,7 @@ impl Viewer {
             };
             let font = body(13.0, 400.0);
             let w = frame.measure(&said, font) + 2.0;
-            frame.text(&said, font, p.text2, inner.x + inner.w - w, frame.line_in(font, bar.y, bar.h), w, Align::Start);
+            frame.text(&said, font, p.text2, told_right - w, frame.line_in(font, bar.y, bar.h), w, Align::Start);
         }
         let colours = line_colours(p);
         let lines: Vec<Field> = self.lines.iter().copied().filter(|field| kept.contains(field)).collect();
@@ -784,13 +796,129 @@ impl Viewer {
         frame.text(&clock(from, fine), small, p.text2, plot_x, frame.line_in(small, axis_y, 16.0), plot_w / 3.0, Align::Start);
         centred(frame, &clock(from + span / 2, fine), small, p.text2, plot_x + plot_w / 3.0, frame.line_in(small, axis_y, 16.0), plot_w / 3.0);
         frame.text(&end, small, p.text2, plot_x + plot_w * 2.0 / 3.0, frame.line_in(small, axis_y, 16.0), plot_w / 3.0, Align::End);
-        let legend_y = axis_y + 22.0;
-        // (Under the list, beside the time along the chart.)
-        let hint = lang.pick("在曲线上拖动可放大，滚轮缩放，双击还原", "Drag over the chart to zoom in, double-click to reset");
-        frame.text(hint, small, p.text3, cols.name - 20.0, frame.line_in(small, legend_y, 16.0), table.w, Align::Start);
+        let strip_y = axis_y + 16.0 + 6.0;
+        // (Under the list, beside the day's strip.)
+        let hints = [
+            lang.pick("在曲线上拖动可放大，滚轮缩放，双击回到最近 10 分钟", "Drag over the chart to zoom in, scroll to zoom, double-click for the last 10 minutes"),
+            lang.pick("拖动缩略条上的框可移动范围，拖动框的两边可改变范围", "Drag the box below the chart to move the range, its edges to resize it"),
+        ];
+        for (row, hint) in hints.iter().enumerate() {
+            frame.text(hint, small, p.text3, cols.name - 20.0, frame.line_in(small, strip_y + 2.0 + row as f32 * 18.0, 16.0), table.w, Align::Start);
+        }
+        let field = lines.first().copied().or_else(|| kept.contains(&Field::CpuLoad).then_some(Field::CpuLoad)).unwrap_or(kept[0]);
+        self.paint_strip(frame, p, theme, Rect { x: plot_x, y: strip_y, w: plot_w, h: STRIP_H }, &seconds, field, at, part, (from, till));
         self.summary = Some(summary);
         self.seconds = seconds;
-        moving
+    }
+
+    /// The day's strip in `r`: the reading `field` drawn small over the whole day before `at` (sliding on by `part` of
+    /// the next second), the time of day every six hours, a line at each stop, and the box over the range shown
+    /// (`from`, till before `till`), the rest of the day dimmed.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_strip(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, seconds: &[Second], field: Field, at: u32, part: f32, (from, till): (u32, u32)) {
+        self.strip = r;
+        fill(frame, p.ground, r.x, r.y, r.w, r.h, STRIP_RADIUS);
+        let day_from = at + 1 - SECONDS;
+        let x_of = |second: u32| r.x + ((second as f32 - day_from as f32) - part) / SECONDS as f32 * r.w;
+        // (A point every two pixels, its seconds counted from 1970 as the chart's columns are: as the day moves on, the
+        // line slides along, not drawn anew.)
+        let bucket_s = ((SECONDS as f32 / (r.w / 2.0).max(1.0)).ceil() as u32).max(1);
+        let key = (field, bucket_s, seconds.len(), seconds.last().map_or(0, |second| second.at));
+        if self.day_line.as_ref().is_none_or(|line| line.key != key) {
+            self.day_line = Some(DayLine::of(seconds, field, day_from, bucket_s, key));
+        }
+        frame.clip(r.x, r.y, r.w, r.h);
+        if let Some(line) = self.day_line.as_ref().filter(|line| line.least.is_finite()) {
+            let spread = (line.most - line.least).max(1e-3);
+            let y_of = |value: f32| r.y + r.h - 5.0 - (value - line.least) / spread * (r.h - 18.0);
+            let mut run: Vec<Point> = Vec::new();
+            for (at, mean) in line.means.iter().enumerate() {
+                match mean {
+                    Some(value) => run.push(Point { x: x_of((line.first + at as u32) * line.bucket_s + line.bucket_s / 2), y: y_of(*value) }),
+                    None if run.len() > 1 => frame.stroke(&std::mem::take(&mut run), p.text3, 1.0),
+                    None => run.clear(),
+                }
+            }
+            if run.len() > 1 {
+                frame.stroke(&run, p.text3, 1.0);
+            }
+        }
+        // The time of day at each sixth hour (by this PC's clock, whatever its zone is off by).
+        let tiny = body(10.0, 400.0);
+        let start = local_time(day_from);
+        let mut hour = day_from + 3600 - (start.wMinute as u32 * 60 + start.wSecond as u32);
+        let mut of_day = (start.wHour as u32 + 1) % 24;
+        while hour < at {
+            let x = x_of(hour);
+            if of_day % 6 == 0 && x > r.x + 4.0 && x < r.x + r.w - 40.0 {
+                frame.text(&clock(hour, false), tiny, p.text3, x + 3.0, frame.line_in(tiny, r.y + 2.0, 14.0), 40.0, Align::Start);
+            }
+            hour += 3600;
+            of_day = (of_day + 1) % 24;
+        }
+        for stop in &self.stops {
+            let Some(last) = stop.last.filter(|last| *last + 1 >= day_from) else { continue };
+            frame.fill(theme.signal, x_of(last + 1) - 0.75, r.y + 2.0, 1.5, r.h - 4.0);
+        }
+        // The box over the range shown, at least so wide that it is seen and held; the rest dimmed.
+        let (a, b) = (x_of(from).max(r.x), x_of(till).min(r.x + r.w));
+        let w = (b - a).max(6.0);
+        let a = a.min(r.x + r.w - w);
+        frame.fill(p.card.alpha(0.55), r.x, r.y, a - r.x, r.h);
+        frame.fill(p.card.alpha(0.55), a + w, r.y, r.x + r.w - a - w, r.h);
+        frame.unclip();
+        fill(frame, p.accent.alpha(0.10), a, r.y, w, r.h, STRIP_RADIUS - 1.0);
+        frame.stroke_rounded(Fill::Solid(p.accent), a + 0.75, r.y + 0.75, w - 1.5, r.h - 1.5, STRIP_RADIUS - 1.0, 1.5);
+        // (Its ends' handles where it is wide enough for two: on a narrower box they would run into one.)
+        if w >= 16.0 {
+            fill(frame, p.accent, a - 1.0, r.y + r.h / 2.0 - 9.0, 4.0, 18.0, 2.0);
+            fill(frame, p.accent, a + w - 3.0, r.y + r.h / 2.0 - 9.0, 4.0, 18.0, 2.0);
+        }
+    }
+
+    /// The day's strip's box's ends (px), as it is drawn, it being `at`.
+    fn box_ends(&self, at: u32) -> (f32, f32) {
+        let (from, till) = self.bounds(at);
+        let r = self.strip;
+        let day_from = at + 1 - SECONDS;
+        let x_of = |second: u32| r.x + (second as f32 - day_from as f32) / SECONDS as f32 * r.w;
+        let (a, b) = (x_of(from).max(r.x), x_of(till).min(r.x + r.w));
+        let w = (b - a).max(6.0);
+        let a = a.min(r.x + r.w - w);
+        (a, a + w)
+    }
+
+    fn over_strip(&self, x: f32, y: f32) -> bool {
+        let r = self.strip;
+        r.w > 0.0 && x >= r.x - STRIP_GRAB && x < r.x + r.w + STRIP_GRAB && y >= r.y && y < r.y + r.h
+    }
+
+    /// What the pointer would take hold of on the day's strip, at (`x`, `y`): an end of its box, the box, or the day
+    /// about it (the box brought there).
+    fn grip_at(&self, x: f32, y: f32, at: u32) -> Option<Option<Grip>> {
+        if !self.over_strip(x, y) {
+            return None;
+        }
+        let (a, b) = self.box_ends(at);
+        Some(if (x - a).abs() < STRIP_GRAB && (x - a).abs() <= (x - b).abs() {
+            Some(Grip::From)
+        } else if (x - b).abs() < STRIP_GRAB {
+            Some(Grip::Till)
+        } else if x > a && x < b {
+            Some(Grip::Whole)
+        } else {
+            None
+        })
+    }
+
+    /// The pointer's shape on the page: a two-way arrow at an end of the day's strip's box, a hand over the strip.
+    pub fn cursor(&self) -> Option<Cursor> {
+        let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
+        let grip = match self.held {
+            Some(held) => Some(held.grip),
+            None => self.grip_at(self.pointer?.0, self.pointer?.1, at)?,
+        };
+        Some(if matches!(grip, Some(Grip::From | Grip::Till)) { Cursor::Resize } else { Cursor::Hand })
     }
 
     /// The list's scroll thumb, as it is scrolled now: none where it all shows.
@@ -807,6 +935,13 @@ impl Viewer {
 
     pub fn moved(&mut self, x: f32, y: f32) {
         self.pointer = Some((x, y));
+        // The strip's box held: moved, or an end of it, as far as the pointer went (within the day, and at least the
+        // shortest range long).
+        if let Some(held) = self.held {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
+            let moved = ((x - held.x) / self.strip.w.max(1.0) * SECONDS as f32).round() as i64;
+            self.look(View::of(dragged(held, moved, now), now));
+        }
         // The list's thumb held: the list scrolled as far as it is dragged.
         if let (Some(held), Some(thumb)) = (self.thumb_held, self.thumb()) {
             self.scroll = ((y - held - self.list.y) / (self.list.h - thumb.h).max(1.0)).clamp(0.0, 1.0) * self.list_most;
@@ -829,9 +964,25 @@ impl Viewer {
     pub fn pressed(&mut self, x: f32, y: f32, double: bool) {
         self.pointer = Some((x, y));
         self.next_frame = Instant::now();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
+        if let Some(grip) = self.grip_at(x, y, now) {
+            // (Pressed on the day beside the box: the box brought there, its middle under the pointer, and held.)
+            let grip = grip.unwrap_or_else(|| {
+                let (from, till) = self.bounds(now);
+                let span = till - from;
+                let day_from = now + 1 - SECONDS;
+                let middle = day_from as f32 + ((x - self.strip.x) / self.strip.w).clamp(0.0, 1.0) * SECONDS as f32;
+                let till = (middle as u32 + span / 2).clamp(day_from + span, now + 1);
+                self.look(View::of((till - span, till), now));
+                Grip::Whole
+            });
+            let (from, till) = self.bounds(now);
+            self.held = Some(Held { grip, x, from, till });
+            return;
+        }
         if self.over_plot(x, y) {
             if double {
-                self.view = None;
+                self.look(View::LAST);
                 self.pick = None;
             } else {
                 let at = ((x - self.plot.x) / self.plot.w).clamp(0.0, 1.0);
@@ -849,6 +1000,9 @@ impl Viewer {
         self.pointer = Some((x, y));
         self.next_frame = Instant::now();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
+        if self.held.take().is_some() {
+            return;
+        }
         if let Some(pick) = self.pick.take() {
             // (A press let go of where it was is no drag.)
             if (pick.to - pick.from).abs() * self.plot.w >= 4.0 {
@@ -856,7 +1010,7 @@ impl Viewer {
                 let span = (till - from) as f32;
                 let a = from + (pick.from.min(pick.to) * span).floor() as u32;
                 let b = from + (pick.from.max(pick.to) * span).ceil() as u32;
-                self.view = Some(View::of(widened(a, b, now), now));
+                self.look(View::of(widened(a, b, now), now));
             }
             return;
         }
@@ -869,17 +1023,11 @@ impl Viewer {
         }
         match pressed.unwrap() {
             Target::Switch => self.flip = true,
-            Target::Range(range) => {
-                self.range = range;
-                self.view = None;
-                self.chosen = true;
+            Target::Stop(last) => self.look(View::before(last)),
+            Target::Now => {
+                let (from, till) = self.bounds(now);
+                self.look(View { from: 0, till: till - from, live: true });
             }
-            Target::Stop(last) => {
-                self.range = Range::Before(last);
-                self.view = None;
-                self.chosen = true;
-            }
-            Target::Reset => self.view = None,
             Target::Row(field) => {
                 match self.lines.iter().position(|one| *one == field) {
                     Some(at) => {
@@ -909,14 +1057,19 @@ impl Viewer {
         let about = from as f64 + share * span;
         let to_span = (span * 0.8f64.powf(delta as f64 / 120.0)).clamp(SHORTEST as f64, SECONDS as f64);
         let a = (about - share * to_span).round().max(0.0) as u32;
-        self.view = Some(View::of(widened(a, a + to_span.round() as u32, now), now));
+        self.look(View::of(widened(a, a + to_span.round() as u32, now), now));
         self.next_frame = Instant::now();
     }
 
-    /// Esc: the range zoomed to let go of, where one is (whether it was).
+    /// Esc: back to the last ten minutes, where another range is shown (whether it was).
     pub fn escape(&mut self) -> bool {
         self.pick = None;
-        self.view.take().is_some()
+        self.held = None;
+        if self.view == View::LAST {
+            return false;
+        }
+        self.look(View::LAST);
+        true
     }
 
     /// Shown with made-up `seconds` and what Windows is said to have logged, not what was kept (for pictures).
@@ -927,8 +1080,7 @@ impl Viewer {
         self.logged = (restarts, errors);
         self.read_at = Some(Instant::now() + Duration::from_secs(3600));
         self.stops = stops_of(&self.seconds, &self.logged.0, &self.logged.1).into_iter().filter(|stop| stop.logged + SECONDS > at).collect();
-        self.range = self.stops.iter().rev().find_map(|stop| stop.last).map_or(Range::Ten, Range::Before);
-        self.view = None;
+        self.view = self.stops.iter().rev().find_map(|stop| stop.last).map_or(View::LAST, View::before);
         self.pick = None;
         self.chosen = false;
     }
@@ -936,15 +1088,58 @@ impl Viewer {
     /// Zoomed to `view`, the pointer at (`x`, `y`) (for pictures).
     #[cfg(test)]
     pub fn pretend_looking(&mut self, view: Option<(u32, u32)>, pointer: Option<(f32, f32)>) {
-        self.view = view.map(|(from, till)| View { from, till, live: false });
+        if let Some((from, till)) = view {
+            self.view = View { from, till, live: false };
+        }
         self.pointer = pointer;
     }
 
     pub fn pointer_lost(&mut self) {
         self.pick = None;
+        self.held = None;
         self.pressed = None;
         self.thumb_held = None;
         self.next_frame = Instant::now();
+    }
+}
+
+/// The range the day's strip's box `held` is taken to, the pointer `moved` by as many seconds since, it being `now`:
+/// within the day, at least the shortest range long, moved whole as long as it was.
+fn dragged(held: Held, moved: i64, now: u32) -> (u32, u32) {
+    let (from, till) = (held.from as i64, held.till as i64);
+    let (day_from, end) = ((now + 1 - SECONDS) as i64, now as i64 + 1);
+    let shortest = SHORTEST as i64;
+    let (from, till) = match held.grip {
+        Grip::Whole => {
+            let till = (till + moved).clamp(day_from + (till - from), end);
+            (till - (held.till - held.from) as i64, till)
+        }
+        Grip::From => ((from + moved).clamp(day_from, till - shortest), till),
+        Grip::Till => (from, (till + moved).clamp(from + shortest, end)),
+    };
+    (from as u32, till as u32)
+}
+
+/// The pointer's shape wanted over the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cursor {
+    Hand,
+    /// A two-way arrow, left and right.
+    Resize,
+}
+
+/// How long `span` seconds are, as the row over the chart tells it.
+fn span_said(span: u32, lang: Lang) -> String {
+    let minutes = (span + 30) / 60;
+    match (span, lang) {
+        (..60, Lang::Zh) => format!("{span} 秒"),
+        (..60, Lang::En) => format!("{span} sec"),
+        (..3600, Lang::Zh) => format!("{minutes} 分钟"),
+        (..3600, Lang::En) => format!("{minutes} min"),
+        (_, Lang::Zh) if minutes % 60 == 0 => format!("{} 小时", minutes / 60),
+        (_, Lang::En) if minutes % 60 == 0 => format!("{} hr", minutes / 60),
+        (_, Lang::Zh) => format!("{} 小时 {} 分钟", minutes / 60, minutes % 60),
+        (_, Lang::En) => format!("{} hr {} min", minutes / 60, minutes % 60),
     }
 }
 
@@ -1293,6 +1488,31 @@ mod tests {
 
     /// As a range moves on by a second, its columns hold the seconds they held: the line slides along, not drawn anew
     /// (its columns' means told of the same seconds), as a range of the same length does wherever it starts.
+    #[test]
+    fn the_strips_box_stays_in_the_day() {
+        let now = 1_800_000_000;
+        let held = |grip, from, till| Held { grip, x: 0.0, from, till };
+        // Moved whole: as long as it was, not past now nor before the day.
+        assert_eq!(dragged(held(Grip::Whole, now - 1000, now - 400), 300, now), (now - 700, now - 100));
+        assert_eq!(dragged(held(Grip::Whole, now - 1000, now - 400), 5000, now), (now + 1 - 600, now + 1));
+        assert_eq!(dragged(held(Grip::Whole, now - 1000, now - 400), -(SECONDS as i64), now), (now + 1 - SECONDS, now + 1 - SECONDS + 600));
+        // An end: not past the other within the shortest range, nor out of the day.
+        assert_eq!(dragged(held(Grip::From, now - 1000, now - 400), 2000, now), (now - 400 - SHORTEST, now - 400));
+        assert_eq!(dragged(held(Grip::Till, now - 1000, now - 400), 9000, now), (now - 1000, now + 1));
+        assert_eq!(dragged(held(Grip::From, now - 1000, now - 400), -(SECONDS as i64), now), (now + 1 - SECONDS, now - 400));
+        // Taken to the present: following it.
+        assert!(View::of(dragged(held(Grip::Whole, now - 1000, now - 400), 5000, now), now).live);
+    }
+
+    #[test]
+    fn a_span_is_told_in_its_units() {
+        assert_eq!(span_said(10, Lang::Zh), "10 秒");
+        assert_eq!(span_said(600, Lang::Zh), "10 分钟");
+        assert_eq!(span_said(3600, Lang::Zh), "1 小时");
+        assert_eq!(span_said(5400, Lang::En), "1 hr 30 min");
+        assert_eq!(span_said(SECONDS, Lang::Zh), "24 小时");
+    }
+
     #[test]
     fn a_range_moving_on_keeps_its_columns() {
         let seconds: Vec<Second> = (1_000..5_000).map(|at| Second { values: [Some((at % 17) as f32); FIELDS], ..second(at) }).collect();

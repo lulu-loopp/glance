@@ -3501,6 +3501,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == 1 => {
+            // On the history's page: a two-way arrow at an end of the day's strip's box, a hand over the strip.
+            if let Some(shape) = with_ui(|ui| ui.history.as_ref().filter(|_| ui.page == Page::History).and_then(|history| history.cursor())).flatten() {
+                let shape = match shape {
+                    crate::ui::history::Cursor::Hand => IDC_HAND,
+                    crate::ui::history::Cursor::Resize => windows::Win32::UI::WindowsAndMessaging::IDC_SIZEWE,
+                };
+                unsafe { SetCursor(LoadCursorW(None, shape).ok()) };
+                return LRESULT(1);
+            }
             // Over the client area: a hand on what can be dragged.
             let grip = with_ui(|ui| matches!(ui.hovered(), Some(Target::Grip(_) | Target::Library(_) | Target::Chip(..))) || ui.drag.is_some() || ui.carry.as_ref().is_some_and(|carry| carry.moved)).unwrap_or(false);
             if grip {
