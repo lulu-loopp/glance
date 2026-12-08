@@ -17,6 +17,7 @@ use crate::pawnio::Module;
 
 /// The modules, compiled by the PawnIO project and shipped beside the program.
 const AMD_FAMILY_17: &[u8] = include_bytes!("../pawnio-modules/AMDFamily17.bin");
+const RYZEN_SMU: &[u8] = include_bytes!("../pawnio-modules/RyzenSMU.bin");
 
 // AMD Zen register map (families 17h, 19h, 1Ah).
 /// Tctl, the control temperature: CUR_TEMP in bits 31–21, in eighths of a
@@ -234,6 +235,76 @@ pub struct AmdCpu {
     /// How far above the die's own temperature its control temperature (Tctl) reads, on the CPUs that read so
     /// (see `tctl_offset`).
     tctl_offset: f32,
+    /// Its SMU's power table, where it is a desktop Ryzen whose table is laid out as `RyzenTable` reads it.
+    table: Option<RyzenTable>,
+}
+
+/// A desktop Ryzen's power table, kept by its SMU and read through PawnIO's RyzenSMU module: its first values, each
+/// limit the SMU holds the CPU to and what it reads against it now, as ZenStates and ryzen_monitor lay out the tables
+/// of Matisse, Vermeer, Raphael and Granite Ridge (single floats): package power (PPT, W), sustained current (TDC, A),
+/// temperature (THM, °C), a reliability limit (FIT), peak current (EDC, A).
+pub struct RyzenTable {
+    module: Module,
+}
+
+/// The code names RyzenSMU gives the desktop Ryzens laid out so (its `CodeName`): Matisse, Vermeer, Raphael, Granite
+/// Ridge.
+const RYZEN_DESKTOP: [u64; 4] = [3, 11, 16, 17];
+/// How many words of the table are read: the limits' ten values, two to a word.
+const TABLE_WORDS: usize = 5;
+
+impl RyzenTable {
+    /// Its table, if the CPU is one of `RYZEN_DESKTOP` and what it holds reads as limits do (a table laid out
+    /// otherwise is not taken for one). Opened under the PCI lock.
+    fn open() -> Option<Self> {
+        let module = Module::load(RYZEN_SMU).ok()?;
+        let mut name = [0u64; 1];
+        module.call("ioctl_get_code_name", &[], &mut name).ok()?;
+        if !RYZEN_DESKTOP.contains(&name[0]) {
+            return None;
+        }
+        let _lock = NamedLock::acquire(PCI_LOCK, LOCK_WAIT)?;
+        module.call("ioctl_resolve_pm_table", &[], &mut [0u64; 2]).ok()?;
+        let table = RyzenTable { module };
+        table.values().filter(|values| laid_out_as_limits(values))?;
+        Some(table)
+    }
+
+    /// The table's limits and values as the SMU has them now (under the PCI lock: it is asked through the bus).
+    fn values(&self) -> Option<[f32; TABLE_WORDS * 2]> {
+        self.module.call("ioctl_update_pm_table", &[], &mut []).ok()?;
+        let mut words = [0u64; TABLE_WORDS];
+        self.module.call("ioctl_read_pm_table", &[], &mut words).ok()?;
+        let mut values = [0f32; TABLE_WORDS * 2];
+        for (at, word) in words.iter().enumerate() {
+            values[at * 2] = f32::from_bits(*word as u32);
+            values[at * 2 + 1] = f32::from_bits((*word >> 32) as u32);
+        }
+        Some(values)
+    }
+}
+
+/// Whether a table's first values read as a desktop Ryzen's limits: each limit within what such a CPU is set to (power
+/// 15 to 1000 W, currents 10 to 1000 A, temperature 50 to 115 °C), each value finite and not below none.
+fn laid_out_as_limits(values: &[f32; TABLE_WORDS * 2]) -> bool {
+    let within = |at: usize, least: f32, most: f32| values[at].is_finite() && values[at] >= least && values[at] <= most && values[at + 1].is_finite() && values[at + 1] >= 0.0;
+    within(0, 15.0, 1000.0) && within(2, 10.0, 1000.0) && within(4, 50.0, 115.0) && within(8, 10.0, 1000.0)
+}
+
+/// What holds a desktop Ryzen back, of its table's `values`: a limit its value has reached (the SMU holds the CPU at
+/// it, its value kept within a hundredth under it while it does), the strongest where several have: heat, then
+/// current (sustained or peak), then power.
+fn ryzen_limit(values: &[f32; TABLE_WORDS * 2]) -> CpuLimit {
+    let reached = |at: usize| values[at + 1] >= values[at] * 0.99;
+    if reached(4) {
+        CpuLimit::Thermal
+    } else if reached(2) || reached(8) {
+        CpuLimit::Current
+    } else if reached(0) {
+        CpuLimit::Power
+    } else {
+        CpuLimit::Free
+    }
 }
 
 /// How far above the die's temperature an AMD CPU's control temperature (Tctl) reads (degrees), from its family and
@@ -274,7 +345,7 @@ impl AmdCpu {
         let units = module.read("ioctl_read_msr", MSR_PWR_UNIT).ok()?;
         let unit = 1.0 / (1u64 << ((units >> 8) & 0x1F)) as f64;
         let packages = topology(RelationProcessorPackage).into_iter().map(|p| (p, EnergyCounter::new(unit))).collect();
-        Some(AmdCpu { module, ccds, packages, last: (None, Vec::new(), Instant::now()), tctl_offset: tctl_offset(family, &cpu_name()) })
+        Some(AmdCpu { module, ccds, packages, last: (None, Vec::new(), Instant::now()), tctl_offset: tctl_offset(family, &cpu_name()), table: RyzenTable::open() })
     }
 
     /// One SMN register. Reached through an index and a data register on
@@ -283,7 +354,9 @@ impl AmdCpu {
         self.module.read("ioctl_read_smn", address).ok()
     }
 
-    pub fn read(&mut self) -> CpuSensors {
+    /// Its temperatures and power read now, and what holds it back where `limits` (its SMU asked for its table
+    /// afresh then, so only while History keeps it).
+    pub fn read(&mut self, limits: bool) -> CpuSensors {
         let mut sensors = CpuSensors::default();
         // The temperatures are the first socket's: the module reaches SMN
         // through the PCI root at 0/0/0 only, whichever processor asks
@@ -306,6 +379,9 @@ impl AmdCpu {
                 }
             }
             self.last = (temp, ccds, Instant::now());
+            if limits {
+                sensors.limit = self.table.as_ref().and_then(RyzenTable::values).map(|values| ryzen_limit(&values));
+            }
         }
         // (Read too long ago, none: they would show a temperature frozen as if live.)
         let (temp, ccds, at) = &self.last;
@@ -492,7 +568,7 @@ impl CpuReader {
     /// Its sensors read now, what holds it back with them where `limits` (see `link::Want`).
     pub fn read(&mut self, limits: bool) -> CpuSensors {
         match self {
-            CpuReader::Amd(cpu) => cpu.read(),
+            CpuReader::Amd(cpu) => cpu.read(limits),
             CpuReader::Intel(cpu) => cpu.read(limits),
         }
     }
@@ -530,6 +606,28 @@ fn cpu_family_model_intel() -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SMU's power table of this PC's Ryzen, as RyzenSMU reads it: its code name, the table's version, its first
+    /// values as single floats (two to each word), read twice a second apart.
+    #[test]
+    #[ignore = "reads this PC's SMU through PawnIO, run elevated on a Ryzen PC"]
+    fn reads_this_ryzens_power_table() {
+        let module = Module::load(include_bytes!("../pawnio-modules/RyzenSMU.bin")).expect("PawnIO, elevated");
+        let mut name = [0u64; 1];
+        module.call("ioctl_get_code_name", &[], &mut name).unwrap();
+        let _lock = NamedLock::acquire(PCI_LOCK, 1000).unwrap();
+        let mut resolved = [0u64; 2];
+        module.call("ioctl_resolve_pm_table", &[], &mut resolved).unwrap();
+        println!("code name {} table version {:#x} base {:#x}", name[0] as i64, resolved[0], resolved[1]);
+        for _ in 0..2 {
+            module.call("ioctl_update_pm_table", &[], &mut []).unwrap();
+            let mut words = [0u64; 12];
+            module.call("ioctl_read_pm_table", &[], &mut words).unwrap();
+            let floats: Vec<f32> = words.iter().flat_map(|word| [f32::from_bits(*word as u32), f32::from_bits((*word >> 32) as u32)]).collect();
+            println!("{:.2?}", floats);
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
+    }
 
     /// What holds this PC's Intel CPU back, read twice a second for ten seconds idle, then ten with every logical
     /// processor kept busy: printed, to be compared with what HWiNFO tells.
@@ -575,6 +673,23 @@ mod tests {
         for thread in busy {
             let _ = thread.join();
         }
+    }
+
+    /// A desktop Ryzen's table is taken for one where its limits read as such, and what holds the CPU back is the
+    /// strongest limit its value has reached (within a hundredth under it).
+    #[test]
+    fn what_holds_a_ryzen_back_is_a_limit_reached() {
+        // (A 9950X's: 200 W, 160 A, 95 °C, its FIT, 225 A.)
+        let table = |ppt: f32, tdc: f32, thm: f32, edc: f32| [200.0, ppt, 160.0, tdc, 95.0, thm, 1.0, 0.5, 225.0, edc];
+        assert!(laid_out_as_limits(&table(40.0, 20.0, 45.0, 60.0)));
+        assert!(!laid_out_as_limits(&[0.0; TABLE_WORDS * 2]));
+        assert!(!laid_out_as_limits(&[1.5, 3.0, 400.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]), "another layout");
+        assert_eq!(ryzen_limit(&table(40.0, 20.0, 45.0, 60.0)), CpuLimit::Free);
+        assert_eq!(ryzen_limit(&table(199.2, 150.0, 80.0, 200.0)), CpuLimit::Power);
+        assert_eq!(ryzen_limit(&table(195.0, 159.0, 80.0, 200.0)), CpuLimit::Current);
+        assert_eq!(ryzen_limit(&table(195.0, 120.0, 80.0, 224.0)), CpuLimit::Current);
+        assert_eq!(ryzen_limit(&table(199.9, 159.9, 95.0, 224.0)), CpuLimit::Thermal);
+        assert_eq!(ryzen_limit(&table(190.0, 150.0, 93.0, 200.0)), CpuLimit::Free);
     }
 
     /// What holds an Intel CPU back is read from the status bits of its thermal registers, all read together, the
@@ -670,9 +785,10 @@ mod tests {
     fn reads_this_cpu() {
         println!("family/model {:x?}", cpu_family_model());
         let mut cpu = AmdCpu::open().expect("PawnIO and an AMD Zen CPU, elevated");
-        cpu.read();
+        cpu.read(true);
         std::thread::sleep(std::time::Duration::from_millis(500));
-        println!("{:?}", cpu.read());
+        println!("{:?}", cpu.read(true));
+        println!("power table read: {}", cpu.table.is_some());
     }
 }
 
