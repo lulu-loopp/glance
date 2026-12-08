@@ -360,12 +360,13 @@ pub fn caught(dragged: Dragged, edge: Option<crate::settings::Edge>, lands: Land
         }
         // The first file of a drive of this PC let go there: what holds it, beside where it was let go.
         if let Dragged::Dropped(given) = dragged {
-            let at = areas().into_iter().find(|(of, _, lands)| *lands == Lands::InUse && Some(*of) == window).map(|(_, area, _)| area);
+            // (Beside the panel, level with where it was let go: not over the panel.)
+            let at = areas().into_iter().find(|(of, _, lands)| *lands == Lands::InUse && Some(*of) == window).map(|(of, area, _)| crate::ui::held::Beside::window(Some(of), Some(area.top)));
             let paths: Vec<std::path::PathBuf> = given.into_iter().flat_map(|content| if let Content::Files(paths) = content { paths } else { Vec::new() }).collect();
             // (Looked at on a thread of its own: a path on a drive slow to answer would else hold the station's thread.)
             std::thread::spawn(move || {
                 if let (Some(file), Some(at)) = (paths.into_iter().find(|path| super::a_local_file(path)), at) {
-                    crate::ui::held::show(file, crate::ui::held::Beside::Rect(at));
+                    crate::ui::held::show(file, at);
                 }
             });
         }

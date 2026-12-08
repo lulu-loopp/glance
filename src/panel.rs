@@ -2572,7 +2572,7 @@ impl Controller {
             MenuFor::Station(id, choices, on) => match (choice.and_then(|row| choices.get(row)), on) {
                 (Some(crate::station::Choice::InUse), on) => {
                     if let Some(file) = crate::station::in_use_file(id, None) {
-                        crate::ui::held::show(file, in_use_beside(on.or_else(|| menu_panel.and_then(|at| panels.get(at)).map(|panel| panel.window.hwnd)), place));
+                        crate::ui::held::show(file, crate::ui::held::Beside::window(on.or_else(|| menu_panel.and_then(|at| panels.get(at)).map(|panel| panel.window.hwnd)), place.map(|row| row.top)));
                     }
                 }
                 // Looked at larger where it was chosen: on the widget, or on the panel.
@@ -2600,7 +2600,7 @@ impl Controller {
             MenuFor::Part(id, part, choices, on) => match choice.and_then(|row| choices.get(row)) {
                 Some(crate::station::PartChoice::InUse) => {
                     if let Some(file) = crate::station::in_use_file(id, Some(part)) {
-                        crate::ui::held::show(file, in_use_beside(on.or_else(|| menu_panel.and_then(|at| panels.get(at)).map(|panel| panel.window.hwnd)), place));
+                        crate::ui::held::show(file, crate::ui::held::Beside::window(on.or_else(|| menu_panel.and_then(|at| panels.get(at)).map(|panel| panel.window.hwnd)), place.map(|row| row.top)));
                     }
                 }
                 // Looked at larger where it was chosen: on the widget, or on the panel.
@@ -2658,7 +2658,7 @@ impl Controller {
                             Some(MenuOn::Widget(hwnd)) => Some(hwnd),
                             _ => menu_panel.and_then(|at| panels.get(at)).map(|panel| panel.window.hwnd),
                         };
-                        crate::ui::held::show(path, in_use_beside(on, place));
+                        crate::ui::held::show(path, crate::ui::held::Beside::window(on, place.map(|row| row.top)));
                     }
                 }
                 Some(crate::station::RecentChoice::NewTag) => name(crate::station::new_tag(&[crate::station::Thing::Recent(file)]), panels, widgets),
@@ -2851,18 +2851,6 @@ fn own_window_in_front(panels: &[Panel], widgets: &crate::widget::Widgets) -> bo
 /// they show now (scrolled to, of another list). `among_chosen`, with things chosen together there (see
 /// `station::select`): those alone had by the arrows, in their list's order, from it where it is among them, else from
 /// the first of them.
-/// Where a file's card is put (see `ui::held`), chosen in a menu up on `window` (the panel's, a widget's), its row at
-/// `place` on the screen: beside the window, level with the row (with neither, at the pointer).
-fn in_use_beside(window: Option<HWND>, place: Option<RECT>) -> crate::ui::held::Beside {
-    let mut around = RECT::default();
-    let at = place.map(|row| row.top).or_else(|| cursor_position().map(|at| at.y)).unwrap_or_default();
-    if window.is_some_and(|window| unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(window, &mut around) }.is_ok()) {
-        return crate::ui::held::Beside::Rect(RECT { top: at, bottom: at + 1, ..around });
-    }
-    let at = cursor_position().unwrap_or_default();
-    crate::ui::held::Beside::Rect(RECT { left: at.x, top: at.y, right: at.x + 1, bottom: at.y + 1 })
-}
-
 fn look_at(panels: &[Panel], widgets: &crate::widget::Widgets, window: HWND, hit: Hit, among_chosen: bool) {
     let (looks, beside, look) = match panels.iter().find(|panel| panel.window.hwnd == window) {
         Some(panel) => (panel.looks(), panel.placement.as_ref().map(|placement| placement.panel), panel.menu_look()),
@@ -5829,6 +5817,8 @@ impl<'a> Panel<'a> {
         // (Another PC's storage lane takes no folder: those told of there are its own.)
         let lands = |hit: &Hit| hit.lands().filter(|lands| self.pc.is_none() || !matches!(lands, crate::station::run::Lands::Folders));
         crate::station::run::shows_at(self.window.hwnd, on_screen.iter().filter_map(|(rect, hit)| Some((*rect, lands(hit)?))).collect());
+        // (Its window the whole screen: what is opened from it, a file's card, put beside the panel.)
+        crate::ui::held::shows_in(self.window.hwnd, self.placement.as_ref().map(|placement| placement.panel));
         crate::ui::look::tiles(self.window.hwnd, looks_in(&on_screen).into_iter().map(|(hit, rect)| (hit.key(), rect)).collect());
     }
 

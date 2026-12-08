@@ -492,7 +492,7 @@ impl Organizer {
             }
             Target::MenuInUse => {
                 let Some(Menu { of: MenuOf::Item(item), .. }) = self.menu.take() else { return };
-                crate::ui::held::show(item.path, crate::ui::held::Beside::at_pointer_beside(self.hwnd));
+                crate::ui::held::show(item.path, crate::ui::held::Beside::window(Some(self.hwnd), None));
             }
             Target::MenuCopyPath => {
                 let Some(Menu { of: MenuOf::Item(item), .. }) = self.menu.take() else { return };
