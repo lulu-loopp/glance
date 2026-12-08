@@ -84,24 +84,45 @@ fn devices_last(wanted: &mut [Wanted]) {
     wanted.sort_by_key(|(.., lands, _)| matches!(lands, Lands::Device(_) | Lands::InUse));
 }
 
-/// A strip along each edge of each screen that holds the workbench (as `places` says).
+/// A strip along each edge of each screen that holds the workbench (as `places` says), where the edge stops the
+/// pointer. Where it passes on to another screen (a seam) there is none: what is dragged there opens the station as the
+/// pointer rests on the seam, as it does with nothing dragged (see `panel::seam_contact`), and only passing on to the
+/// other screen it does not.
 fn edges(places: &crate::settings::Places) -> Vec<Wanted> {
+    let monitors = crate::screens::monitors();
+    let eased = crate::screens::eased();
     let mut strips = Vec::new();
-    for monitor in crate::screens::monitors() {
+    for (index, &monitor) in monitors.iter().enumerate() {
         let Some(id) = crate::screens::id_of(monitor) else { continue };
         for edge in [Edge::Left, Edge::Right, Edge::Top] {
             if places.part(&id, edge) != Some(Part::Workbench) {
                 continue;
             }
-            let strip = match edge {
-                Edge::Left => RECT { right: monitor.left + STRIP, ..monitor },
-                Edge::Right => RECT { left: monitor.right - STRIP, ..monitor },
-                Edge::Top => RECT { bottom: monitor.top + STRIP, ..monitor },
-            };
-            strips.push((strip, vec![strip], Some(edge), Lands::Station, None));
+            for (from, to, seam) in crate::screens::stretches(&monitors, index, edge, eased) {
+                if seam {
+                    continue;
+                }
+                let strip = match edge {
+                    Edge::Left => RECT { right: monitor.left + STRIP, top: from, bottom: to, ..monitor },
+                    Edge::Right => RECT { left: monitor.right - STRIP, top: from, bottom: to, ..monitor },
+                    Edge::Top => RECT { bottom: monitor.top + STRIP, left: from, right: to, ..monitor },
+                };
+                strips.push((strip, vec![strip], Some(edge), Lands::Station, None));
+            }
         }
     }
     strips
+}
+
+/// Whether something another program drags is to open the station at `edge` of the screen at `monitor`: it drags
+/// with OLE, the edge holds the workbench and the workbench shows a station.
+pub fn opens_station(monitor: RECT, edge: Edge) -> bool {
+    if !dragging() {
+        return false;
+    }
+    let Some(id) = crate::screens::id_of(monitor) else { return false };
+    let settings = crate::app().settings.lock().unwrap();
+    settings.places().part(&id, edge) == Some(Part::Workbench) && crate::ui::prefs::module_on_in(&settings.view, "workbench", "station")
 }
 
 /// What of `area` (screen px) of `window` shows: it less each window over it that the pointer meets (shown, neither

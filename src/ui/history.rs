@@ -61,7 +61,7 @@ const BEFORE: u32 = 600;
 /// at most, and how tall the chart's card is kept as long as it holds more than the fewest.
 const PROGRAMS_TOP: f32 = 46.0;
 const PROGRAMS_HEAD: f32 = 22.0;
-const PROGRAMS_ROW: f32 = 26.0;
+const PROGRAMS_ROW: f32 = 34.0;
 const PROGRAMS_SHOWN: usize = 8;
 const PROGRAMS_SEEN: usize = 3;
 const CHARTS_KEPT: f32 = 520.0;
@@ -113,6 +113,19 @@ fn named(field: Field, lang: Lang) -> (&'static str, &'static str, usize) {
     }
 }
 
+/// The range each of `lines` is drawn over, from each one's least and most (`range_of`; none where it read nothing):
+/// those of one unit over the range of them all, so that one reading more than another is drawn above it (a GPU's hot
+/// spot over its temperature), those of different units each over their own.
+fn shared_ranges(lines: &[Field], range_of: impl Fn(Field) -> Option<(f32, f32)>) -> Vec<Option<(f32, f32)>> {
+    let unit = |field: Field| named(field, Lang::En).1;
+    lines
+        .iter()
+        .map(|&field| {
+            range_of(field)?;
+            lines.iter().filter(|&&other| unit(other) == unit(field)).filter_map(|&other| range_of(other)).reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+        })
+        .collect()
+}
 
 /// What the pointer may be over.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -484,7 +497,7 @@ impl Viewer {
         self.paint_charts(frame, &p, theme, card, at, part, on, hot);
         let mut bottom = card.y + card.h;
         if on {
-            self.paint_programs(frame, &p, theme, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN, hot);
+            self.paint_programs(frame, &p, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN, hot);
             bottom += GAP + programs_h;
         }
         self.page_most = (bottom + scrolled + 28.0 - height).max(0.0);
@@ -750,8 +763,8 @@ impl Viewer {
             self.spot(Rect { x: thumb.x - 3.0, w: thumb.w + 6.0, ..thumb }, Target::Thumb);
         }
 
-        // The chart: a few rules across it, each line chosen over its own range in the time shown (their shapes compared,
-        // not their sizes), the first washed under.
+        // The chart: a few rules across it, each line chosen over its range in the time shown (lines of one unit over
+        // the range of them all, see `shared_ranges`), the first washed under.
         for rule in 1..4 {
             frame.fill(p.rule, plot_x, top + chart_h * rule as f32 / 4.0, plot_w, 1.0);
         }
@@ -761,11 +774,12 @@ impl Viewer {
         let x_of = |since: f32| plot_x + (since - shift) / span as f32 * plot_w;
         let bucket_at = |bucket: usize| ((summary.first + bucket as u32) as i64 * bucket_s as i64 - from as i64) as f32;
         frame.clip(plot_x, top - 6.0, plot_w, area_h + 6.0);
+        let ranges = shared_ranges(&lines, |field| summary.stats[field as usize].map(|stat| (stat.least, stat.most)));
         for (order, field) in lines.iter().enumerate().rev() {
             let colour = colours[order % colours.len()];
-            let Some(stat) = summary.stats[*field as usize] else { continue };
-            let pad = ((stat.most - stat.least) * 0.12).max(stat.most.abs() * 0.02).max(1e-3);
-            let (least, most) = (stat.least - pad, stat.most + pad);
+            let Some((least, most)) = ranges[order] else { continue };
+            let pad = ((most - least) * 0.12).max(most.abs() * 0.02).max(1e-3);
+            let (least, most) = (least - pad, most + pad);
             let y_of = |value: f32| top + 3.0 + (1.0 - ((value - least) / (most - least)).clamp(0.0, 1.0)) * (chart_h - 7.0);
             let mut run: Vec<Point> = Vec::new();
             let mut was: Option<(f32, u32)> = None;
@@ -937,11 +951,14 @@ impl Viewer {
             self.day_lines = keys.iter().map(|key| DayLine::of(seconds, key.0, day_from, bucket_s, *key)).collect();
         }
         frame.clip(r.x, r.y, r.w, r.h);
-        // (Each scaled to its own least and most, as on the chart.)
-        for (line, (_, colour)) in self.day_lines.iter().zip(drawn).filter(|(line, _)| line.least.is_finite()) {
+        // (Each over its range in the day, lines of one unit over the range of them all, as on the chart.)
+        let fields: Vec<Field> = drawn.iter().map(|(field, _)| *field).collect();
+        let ranges = shared_ranges(&fields, |field| self.day_lines.iter().find(|line| line.key.0 == field).filter(|line| line.least.is_finite()).map(|line| (line.least, line.most)));
+        for ((line, (_, colour)), range) in self.day_lines.iter().zip(drawn).zip(ranges) {
+            let Some((least, most)) = range else { continue };
             let colour = *colour;
-            let spread = (line.most - line.least).max(1e-3);
-            let y_of = |value: f32| r.y + r.h - 5.0 - (value - line.least) / spread * (r.h - 18.0);
+            let spread = (most - least).max(1e-3);
+            let y_of = |value: f32| r.y + r.h - 5.0 - (value - least) / spread * (r.h - 18.0);
             let mut run: Vec<Point> = Vec::new();
             for (at, mean) in line.means.iter().enumerate() {
                 match mean {
@@ -991,7 +1008,7 @@ impl Viewer {
     /// in the range shown), or over the range shown, as its switch chooses, each with what it used of the processor,
     /// memory, disk and graphics, it being `at`.
     #[allow(clippy::too_many_arguments)]
-    fn paint_programs(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, at: u32, rows: usize, hot: Option<Target>) {
+    fn paint_programs(&mut self, frame: &Frame, p: &Palette, r: Rect, at: u32, rows: usize, hot: Option<Target>) {
         let lang = self.lang;
         Self::card(frame, p, r);
         let inner = Rect { x: r.x + 18.0, y: r.y, w: r.w - 36.0, h: r.h };
@@ -1096,13 +1113,20 @@ impl Viewer {
             if row > 0 {
                 frame.fill(p.rule, inner.x, y, inner.w, 1.0);
             }
-            // Its program's picture, as File Explorer shows it (where it was found while it ran), then its name.
-            let side = 16.0;
+            // Its program's picture, as File Explorer shows it (where it was found while it ran; nothing till it is made),
+            // then its name. One with no program of its own on the disk (the system's own: System, Registry), a window's
+            // mark, as Task Manager shows them.
+            let side = 18.0;
+            let picture_y = y + (PROGRAMS_ROW - side) / 2.0;
             match crate::busiest::path_of(&program.name) {
-                Some(path) => crate::ui::view::paint_app(frame, theme, &program.name, &path, inner.x, y + (PROGRAMS_ROW - side) / 2.0, side, false),
-                None => fill(frame, p.ground, inner.x, y + (PROGRAMS_ROW - side) / 2.0, side, side, 4.0),
+                Some(path) => {
+                    if let Some(picture) = crate::station::thumbs::icon(std::path::Path::new(&path), crate::ui::view::APP_PIXELS) {
+                        frame.picture(&picture, inner.x, picture_y, side, side, 0.0, 1.0);
+                    }
+                }
+                None => frame.icon(Icon::AppWindow, Point { x: inner.x + side / 2.0, y: picture_y + side / 2.0 }, side - 2.0, p.text3),
             }
-            let name_x = inner.x + side + 8.0;
+            let name_x = inner.x + side + 10.0;
             frame.text(&program.name, font, p.text, name_x, frame.line_in(font, y, PROGRAMS_ROW), column_x[0] - name_x - 12.0, Align::Start);
             let values = [format!("{:.1}%", program.cpu), bytes_said(program.mem as f64), format!("{}/s", bytes_said(program.io as f64)), program.gpu.map_or("—".to_string(), |gpu| format!("{gpu:.0}%"))];
             for ((value, (_, w)), x) in values.iter().zip(&columns).zip(&column_x) {

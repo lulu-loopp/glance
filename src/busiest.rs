@@ -272,12 +272,16 @@ fn learn(programs: &[Program], pids: &HashMap<String, u32>) {
     let mut known = PATHS_KNOWN.lock().unwrap();
     let mut found = false;
     for program in programs {
-        if known.contains_key(&program.name) {
-            continue;
+        if !known.contains_key(&program.name) {
+            if let Some(path) = pids.get(&program.name).and_then(|pid| crate::ports::path_of(*pid)) {
+                known.insert(program.name.clone(), path);
+                found = true;
+            }
         }
-        if let Some(path) = pids.get(&program.name).and_then(|pid| crate::ports::path_of(*pid)) {
-            known.insert(program.name.clone(), path);
-            found = true;
+        // (Its picture asked for as it is among the busiest, not first as the table shows it: made by then, it does not
+        // come in after the row.)
+        if let Some(path) = known.get(&program.name) {
+            let _ = crate::station::thumbs::icon(std::path::Path::new(path), crate::ui::view::APP_PIXELS);
         }
     }
     if found {

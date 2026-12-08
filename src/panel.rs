@@ -7180,8 +7180,9 @@ impl Approach {
 /// `edge` meets another screen: within a few pixels of that line, on
 /// either side of it (further past it, on the other screen, when it has
 /// just come across from `came_from`, the edge's screen: it overshot),
-/// clear of the line's ends, visible, no button held. The screen whose
-/// edge it is.
+/// clear of the line's ends, visible, no button held (or one held as
+/// another program drags what that edge's station takes: see
+/// `catch::opens_station`). The screen whose edge it is.
 fn seam_contact(cursor: POINT, edge: Edge, came_from: Option<RECT>) -> Option<Contact> {
     let here = monitor_at(cursor)?;
     let m = here.monitor;
@@ -7217,7 +7218,8 @@ fn seam_contact(cursor: POINT, edge: Edge, came_from: Option<RECT>) -> Option<Co
         Edge::Left | Edge::Right => (t.top + corner..t.bottom - corner).contains(&cursor.y),
         Edge::Top => (t.left + corner..t.right - corner).contains(&cursor.x),
     };
-    (clear && !buttons_down() && cursor_showing()).then_some(target)
+    // (A button held, only as another program drags what the station there takes.)
+    (clear && cursor_showing() && (!buttons_down() || crate::station::catch::opens_station(t, edge))).then_some(target)
 }
 
 /// Whether a mouse move told to a window being dragged says the button it is dragged by is up: what the window is
