@@ -103,6 +103,8 @@ fn named(field: Field, lang: Lang) -> (&'static str, &'static str, usize) {
 enum Range {
     /// The ten minutes before the stop of this second (its last kept).
     Before(u32),
+    /// The last ten minutes: the shortest, its line sliding on as the panel's do.
+    Ten,
     Hour,
     Six,
     Day,
@@ -203,7 +205,7 @@ impl Viewer {
             reading_log: None,
             logged: (Vec::new(), Vec::new()),
             stops: Vec::new(),
-            range: Range::Hour,
+            range: Range::Ten,
             view: None,
             range_mark: None,
             mark_shown: Transition::settled(1.0),
@@ -300,9 +302,9 @@ impl Viewer {
         }
         if changed {
             self.stops = stops_of(&self.seconds, &self.logged.0, &self.logged.1).into_iter().filter(|stop| stop.logged + SECONDS > at).collect();
-            // Till a range is chosen: before the latest stop that has readings, else the last hour.
+            // Till a range is chosen: before the latest stop that has readings, else the last ten minutes.
             if !self.chosen {
-                self.range = self.stops.iter().rev().find_map(|stop| stop.last).map_or(Range::Hour, Range::Before);
+                self.range = self.stops.iter().rev().find_map(|stop| stop.last).map_or(Range::Ten, Range::Before);
             }
         }
     }
@@ -315,6 +317,7 @@ impl Viewer {
         }
         match self.range {
             Range::Before(last) => (last + 1 - BEFORE, last + 1),
+            Range::Ten => (at + 1 - BEFORE, at + 1),
             Range::Hour => (at + 1 - 3600, at + 1),
             Range::Six => (at + 1 - 6 * 3600, at + 1),
             Range::Day => (at + 1 - SECONDS, at + 1),
@@ -439,7 +442,7 @@ impl Viewer {
         if let Some(last) = self.stops.iter().rev().find_map(|stop| stop.last) {
             ranges.push((Range::Before(last), lang.pick("重启前 10 分钟", "10 min before restart")));
         }
-        ranges.extend([(Range::Hour, lang.pick("1 小时", "1 hour")), (Range::Six, lang.pick("6 小时", "6 hours")), (Range::Day, lang.pick("24 小时", "24 hours"))]);
+        ranges.extend([(Range::Ten, lang.pick("10 分钟", "10 min")), (Range::Hour, lang.pick("1 小时", "1 hour")), (Range::Six, lang.pick("6 小时", "6 hours")), (Range::Day, lang.pick("24 小时", "24 hours"))]);
         let mut x = inner.x - 12.0;
         let mut middle = None;
         for (range, label) in &ranges {
@@ -523,12 +526,12 @@ impl Viewer {
         if self.summary.as_ref().is_none_or(|summary| summary.key != key) {
             self.summary = Some(Summary::of(&seconds[first..last], key));
         }
-        // (A range that ends now slides on as the second goes, by half a pixel a frame at most: drawn again as soon as
-        // it has moved so far, where that is within the second it is read in.)
+        // (A range that ends now slides on as the second goes, by a quarter of a pixel a frame at most, as the panel's
+        // charts creep: drawn again as soon as it has moved so far, where that is within the second it is read in.)
         let live = till > at;
         let shift = if live { part } else { 0.0 };
-        let half_pixel = span as f32 / plot_w / 2.0;
-        self.moves_every = (live && half_pixel < 1.0).then(|| Duration::from_secs_f32(half_pixel));
+        let quarter_pixel = span as f32 / plot_w / 4.0;
+        self.moves_every = (live && quarter_pixel < 1.0).then(|| Duration::from_secs_f32(quarter_pixel));
         let summary = self.summary.take().unwrap();
         let shown = &seconds[first..last];
         // The second the values are told of: under the pointer, else the range's last.
@@ -923,7 +926,7 @@ impl Viewer {
         self.logged = (restarts, errors);
         self.read_at = Some(Instant::now() + Duration::from_secs(3600));
         self.stops = stops_of(&self.seconds, &self.logged.0, &self.logged.1).into_iter().filter(|stop| stop.logged + SECONDS > at).collect();
-        self.range = self.stops.iter().rev().find_map(|stop| stop.last).map_or(Range::Hour, Range::Before);
+        self.range = self.stops.iter().rev().find_map(|stop| stop.last).map_or(Range::Ten, Range::Before);
         self.view = None;
         self.pick = None;
         self.chosen = false;
