@@ -1,6 +1,7 @@
 package dev.weiyi.glance.remote
 
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -237,5 +238,24 @@ private fun Picker(from: String, changed: (String) -> Unit, settled: (String) ->
                 Text(stringResource(R.string.use_colour), color = Color.Black, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             }
         }
+    }
+}
+
+/** One turn of a rainbow round its hues, and one breath of lights breathing, in the picture (ms). */
+private const val RAINBOW_TURN = 6000
+private const val BREATH = 4000
+
+/** The colour [light] is shown in now: a rainbow round its hues, breathing from dim to its colour and back, else its colour (the one following the heat is in now, where told). */
+@Composable
+fun shownLight(light: Light): Color {
+    val clock = rememberInfiniteTransition(label = "light")
+    return when (light.effect) {
+        "rainbow" -> Color.hsv(clock.animateFloat(0f, 360f, infiniteRepeatable(tween(RAINBOW_TURN, easing = LinearEasing)), label = "hue").value, 1f, 1f)
+        "breathing" -> {
+            val much by clock.animateFloat(0.25f, 1f, infiniteRepeatable(tween(BREATH / 2, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "breath")
+            val color = colour(light.color)
+            Color(color.red * much, color.green * much, color.blue * much)
+        }
+        else -> colour(light.shown ?: light.color)
     }
 }

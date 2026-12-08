@@ -357,10 +357,10 @@ private inline fun DrawScope.faded(alpha: Float, draw: DrawScope.() -> Unit) {
  * [light] is the lights' colour while they are on, which the whole inside
  * of the case takes; at [night] it is dim and still. A part pressed is
  * [choose]n. Whatever of this changes, the picture goes over to it, not at
- * once. A [laptop] is drawn as one.
+ * once, save lights that change all the time ([lightMoves]: a rainbow, breathing), drawn as they are. A [laptop] is drawn as one.
  */
 @Composable
-fun Rig(reads: Reads?, notes: Notes?, light: Color?, night: Boolean, chosen: Part, modifier: Modifier = Modifier, laptop: Boolean = false, choose: (Part) -> Unit) {
+fun Rig(reads: Reads?, notes: Notes?, light: Color?, night: Boolean, chosen: Part, modifier: Modifier = Modifier, laptop: Boolean = false, lightMoves: Boolean = false, choose: (Part) -> Unit) {
     val asLaptop by rememberUpdatedState(laptop)
     val picked by rememberUpdatedState(choose)
     // How far each kind of fan has turned (the case's, the processor's), in degrees.
@@ -392,7 +392,9 @@ fun Rig(reads: Reads?, notes: Notes?, light: Color?, night: Boolean, chosen: Par
     val lit = light.takeUnless { night }
     val last = remember { arrayOf(STEEL) }
     lit?.let { last[0] = it }
-    val glow by animateColorAsState(last[0], tween(TURNING), label = "glow")
+    // (Lights changing all the time, a rainbow or breathing, drawn as they are: eased only from one colour to another.)
+    val eased by animateColorAsState(last[0], tween(TURNING), label = "glow")
+    val glow = if (lightMoves) last[0] else eased
     val shine by animateFloatAsState(if (lit != null) 1f else 0f, tween(TURNING), label = "shine")
     // What is said beside it, kept while it fades away.
     val said = remember { arrayOfNulls<Notes>(1) }

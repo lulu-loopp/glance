@@ -145,7 +145,8 @@ object Pcs {
 data class Monitor(val name: String, val x: Int, val y: Int, val width: Int, val height: Int, val on: Boolean?, val brightness: Int?)
 
 /** How the lights are when they are on: their colour (RRGGBB), what they do ("steady", "breathing", "rainbow", "heat"), and how bright they are (percent). */
-data class Light(val color: String, val effect: String, val brightness: Int = 100)
+/** The lights when on: their colour, what they do, how bright, and the colour they are in now where that is not their own (following the heat). */
+data class Light(val color: String, val effect: String, val brightness: Int = 100, val shown: String? = null)
 
 /** One of the PC's power plans: what the PC knows it by, its name there, and whether it is the one in use. */
 data class Plan(val id: String, val name: String, val on: Boolean)
@@ -198,7 +199,7 @@ data class PcState(
 ) {
     companion object {
         fun from(json: JSONObject) = PcState(
-            light = json.optJSONObject("light")?.let { Light(it.optString("color", "FFFFFF"), it.optString("effect", "steady"), it.optInt("brightness", 100)) } ?: Light("FFFFFF", "steady"),
+            light = json.optJSONObject("light")?.let { Light(it.optString("color", "FFFFFF"), it.optString("effect", "steady"), it.optInt("brightness", 100), it.optString("shown").takeIf { shown -> shown.length == 6 }) } ?: Light("FFFFFF", "steady"),
             power = json.optJSONArray("power")?.let { list -> (0 until list.length()).map { at -> list.getJSONObject(at).let { Plan(it.optString("id"), it.optString("name"), it.optBoolean("on")) } } } ?: emptyList(),
             lightsThere = json.optBoolean("lights_there", true),
             coloursThere = json.optBoolean("colours_there", true),

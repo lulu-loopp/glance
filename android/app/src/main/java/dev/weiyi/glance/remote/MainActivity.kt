@@ -534,7 +534,8 @@ private fun Control(pc: Pc, shown: Map<String, Boolean>, colours: List<String>, 
     val away = animateFloatAsState(if (asleep) 1f else 0f, tween(WAKING), label = "away")
     val breathing by remember { derivedStateOf { away.value > 0f } }
     val breath = if (breathing) rememberInfiniteTransition(label = "asleep").animateFloat(0.6f, 1f, infiniteRepeatable(tween(2600, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "breath") else remember { mutableFloatStateOf(1f) }
-    val light = now?.light?.let { if (making != null) it.copy(color = making!!) else it }
+    val light = now?.light?.let { if (making != null) it.copy(color = making!!, effect = "steady", shown = null) else it }
+    val lit = light?.let { shownLight(it) }
     val working = stringResource(R.string.working)
 
     val rig: @Composable (Modifier, Boolean) -> Unit = { modifier, fill ->
@@ -553,9 +554,9 @@ private fun Control(pc: Pc, shown: Map<String, Boolean>, colours: List<String>, 
             // (A laptop's light is the one under its keys: in its colour where it takes one, else white.)
             val keysAlone = now?.laptop == true && now.keys != null
             Rig(
-                reads, notes, light?.takeIf { now?.lights == true && !asleep }?.let { if (keysAlone && now?.coloursThere != true) Ink else colour(it.color) }, night || asleep, part,
+                reads, notes, lit?.takeIf { now?.lights == true && !asleep }?.let { if (keysAlone && now?.coloursThere != true) Ink else it }, night || asleep, part,
                 (if (fill) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth().aspectRatio(320f / 254f)).graphicsLayer { alpha = 1f - away.value * (1f - breath.value) },
-                laptop = now?.laptop == true,
+                laptop = now?.laptop == true, lightMoves = light?.effect == "rainbow" || light?.effect == "breathing",
             ) { part = it }
             if (!asleep && reads == null && now?.remote != false) Text(stringResource(R.string.no_reads), color = Faint, fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(horizontal = 8.dp))
             // (Asleep, the places of its figures with none in them: where they will be.)

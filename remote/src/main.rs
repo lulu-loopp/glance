@@ -493,6 +493,13 @@ impl Helper {
     fn state(&self) -> Value {
         let (lights, there, coloured) = self.lit_now();
         let light = self.light.lock().unwrap().clone();
+        // (The colour they are in now, where that is not their own: following the heat, how warm the PC is.)
+        let reads = reads::read();
+        let shown = (light.effect == Effect::Heat).then(|| reads.as_ref().and_then(reads::hottest).map(heat)).flatten();
+        let mut light = serde_json::to_value(&light).unwrap();
+        if let Some(shown) = shown {
+            light["shown"] = json!(shown);
+        }
         let playing = media::playing();
         let state = self.state.lock().unwrap();
         let sound = actions::volume();
@@ -509,7 +516,7 @@ impl Helper {
             "laptop": actions::laptop(),
             "light": light,
             "colours": *self.colours.lock().unwrap(),
-            "reads": reads::read(),
+            "reads": reads,
             // A laptop's keys: how bright their light is set to be with the lights on (not known till chosen), of how bright it goes.
             "keys": keys::there().then(|| json!({ "level": *self.keys.lock().unwrap(), "most": keys::MOST })),
             "media": playing.map(|media| json!({ "title": media.title, "artist": media.artist, "app": media.app, "playing": media.playing })),

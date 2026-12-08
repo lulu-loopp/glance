@@ -11993,6 +11993,7 @@ otepad.exe", "Notepad"),
             held: size.map(|size| Held { bytes: gb(size), files: 412_880, largest: vec![("target".into(), gb(size * 0.6)), ("素材".into(), gb(size * 0.2)), ("一个名称很长的归档文件夹，包含以前各年的项目文件.zip".into(), gb(size * 0.1))] }),
             away: false,
             days: days.iter().enumerate().map(|(at, size)| (today - (days.len() - 1 - at) as i64, gb(*size))).collect(),
+            today: Some(today),
         };
         let folders = || vec![
             folder(r"C:\Users\示例\Downloads", Some(38.2), &[36.6, 36.6, 37.1, 37.1, 36.2, 37.8, 38.2, 38.2]),
