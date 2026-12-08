@@ -18,6 +18,9 @@ const UNDER: f32 = 22.0;
 /// The gap between the parts, and round what is in a card.
 const GAP: f32 = 10.0;
 const CARD_PAD: f32 = 10.0;
+/// The days' card over its first row and under its last: a row's own room round its words is most of it, so as much
+/// is left there as round the hours' words.
+const DAYS_EDGE: f32 = 2.0;
 /// The hours' row: a cell across, and its lines (the time, the sky, the temperature).
 const HOUR_CELL: f32 = 50.0;
 const HOUR_TALL: f32 = 18.0 + 30.0 + 18.0;
@@ -183,7 +186,7 @@ pub(super) fn hours_tall(forecast: &Forecast) -> f32 {
 }
 
 fn days_tall(forecast: &Forecast) -> f32 {
-    if forecast.days.is_empty() { 0.0 } else { GAP + forecast.days.len() as f32 * DAY_ROW + 2.0 * CARD_PAD }
+    if forecast.days.is_empty() { 0.0 } else { GAP + forecast.days.len() as f32 * DAY_ROW + 2.0 * DAYS_EDGE }
 }
 
 pub(super) fn height(lane: &WeatherLane) -> f32 {
@@ -370,7 +373,7 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), for
     if forecast.days.is_empty() {
         return;
     }
-    let tall = forecast.days.len() as f32 * DAY_ROW + 2.0 * CARD_PAD;
+    let tall = forecast.days.len() as f32 * DAY_ROW + 2.0 * DAYS_EDGE;
     ground(frame, theme, (x, y, w, tall));
     let week = forecast.days.iter().fold((i32::MAX, i32::MIN), |(low, high), day| (low.min(day.low), high.max(day.high)));
     let (left, right) = (x + CARD_PAD + 4.0, x + w - CARD_PAD - 4.0);
@@ -379,7 +382,7 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), for
     let bar_right = right - DEGREES - 6.0;
     let rain = Color::hex(FALLS, 1.0);
     for (at, day) in forecast.days.iter().enumerate() {
-        let top = y + CARD_PAD + at as f32 * DAY_ROW;
+        let top = y + DAYS_EDGE + at as f32 * DAY_ROW;
         if at > 0 {
             frame.fill(theme.rule, left, top, right - left, 1.0);
         }
