@@ -6125,38 +6125,56 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             let boxes = paint_strip(frame, scene, ink, area, &strip);
             hits.splice(first..first, boxes);
         }
-        // Files from another program dragged over it: "查看占用" at its foot, over the devices nearby where they are up.
+        // Files from another program dragged over it: "查看占用" on the devices nearby's title line where they are up,
+        // else at its foot.
         if lane.blocks.iter().any(|block| matches!(block, Block::Shelf { .. })) && crate::station::run::offers_in_use() {
-            let strip_top = crate::station::send::shown().filter(|strip| strip.up > 0.0).map(|strip| strip_places(area, strip.chips.len(), chip_tall(scene.theme)).0 .1);
-            let boxes = paint_in_use(frame, scene, ink, area, strip_top);
+            let boxes = paint_in_use(frame, scene, ink, area, crate::station::send::shown().as_ref());
             hits.splice(first..first, boxes);
         }
     }
     frame.unscope();
 }
 
-/// How tall "查看占用" at the station's foot is (see `paint_in_use`).
-const IN_USE_TALL: f32 = 40.0;
+/// How tall "查看占用" is: alone at the station's foot, and on the line of the devices nearby's title (see
+/// `paint_in_use`).
+const IN_USE_TALL: f32 = 32.0;
+const IN_USE_ON_TITLE: f32 = 24.0;
 
-/// "查看占用" at the foot of a station's lane `area`, over the devices nearby where they stand from `above`: lit while
-/// what is dragged is over it. Where it is (see `Hit::InUse`).
-fn paint_in_use(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, area: Rect, above: Option<f32>) -> Vec<HitBox> {
+/// "查看占用" in a station's lane `area`: where the devices nearby are up at its foot (`strip`), at the right of their
+/// title's line, taking no room of the station's; else a bar at its foot. Lit while what is dragged is over it.
+/// Where it is (see `Hit::InUse`).
+fn paint_in_use(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, area: Rect, strip: Option<&crate::station::send::Shown>) -> Vec<HitBox> {
     let theme = scene.theme;
-    let (x, w) = (area.x + STRIP_INSET, area.w - 2.0 * STRIP_INSET);
-    let bottom = above.map_or(area.y + area.h - STRIP_INSET, |top| top - STRIP_GAP);
-    let y = bottom - IN_USE_TALL;
-    let plate = super::menu::plate_seen(frame, super::menu::Look::of(theme.skin, theme.dark), (x, y, w, IN_USE_TALL), 1.0);
-    if crate::station::run::in_use_over() {
-        frame.fill_rounded(ink.trace.alpha(0.22), x, y, w, IN_USE_TALL, plate.radius);
-    }
     let says = scene.lang.pick("查看占用", "What's using this file");
     let font = Font { weight: 600.0, ..theme.small };
     let (mark, gap) = (14.0, 6.0);
     let wide = mark + gap + frame.measure(says, font);
+    let lit = crate::station::run::in_use_over();
+    let (x, y, w, h, up) = match strip.filter(|strip| strip.up > 0.0) {
+        Some(strip) => {
+            let ((sx, sy, sw, _), _) = strip_places(area, strip.chips.len(), chip_tall(theme));
+            let up = strip.up.clamp(0.0, 1.0);
+            let drop = (1.0 - up) * STRIP_RISES;
+            let w = wide + 2.0 * 10.0;
+            let (x, y) = (sx + sw - STRIP_PAD.0 + 4.0 - w, sy + drop + STRIP_PAD.1 + STRIP_SAYS / 2.0 - IN_USE_ON_TITLE / 2.0);
+            let ground = if lit { ink.trace.alpha(0.22) } else { theme.text.alpha(if theme.dark { 0.12 } else { 0.07 }) };
+            frame.fill_rounded(ground.alpha(up), x, y, w, IN_USE_ON_TITLE, IN_USE_ON_TITLE / 2.0);
+            (x, y, w, IN_USE_ON_TITLE, up)
+        }
+        None => {
+            let (x, w) = (area.x + STRIP_INSET, area.w - 2.0 * STRIP_INSET);
+            let y = area.y + area.h - STRIP_INSET - IN_USE_TALL;
+            let plate = super::menu::plate_seen(frame, super::menu::Look::of(theme.skin, theme.dark), (x, y, w, IN_USE_TALL), 1.0);
+            if lit {
+                frame.fill_rounded(ink.trace.alpha(0.22), x, y, w, IN_USE_TALL, plate.radius);
+            }
+            (x, y, w, IN_USE_TALL, 1.0)
+        }
+    };
     let left = x + (w - wide) / 2.0;
-    frame.icon(Icon::Lock, Point { x: left + mark / 2.0, y: y + IN_USE_TALL / 2.0 }, mark, theme.text);
-    frame.text(says, font, theme.text, left + mark + gap, frame.line_in(font, y, IN_USE_TALL), wide, Align::Start);
-    vec![(x, y, w, IN_USE_TALL, Hit::InUse)]
+    frame.icon(Icon::Lock, Point { x: left + mark / 2.0, y: y + h / 2.0 }, mark, theme.text.alpha(up));
+    frame.text(says, font, theme.text.alpha(up), left + mark + gap, frame.line_in(font, y, h), wide, Align::Start);
+    vec![(x, y, w, h, Hit::InUse)]
 }
 
 /// Its room round the devices, the line naming what it is, and each device's (DIPs: see `paint_strip`): how narrow
@@ -11899,7 +11917,17 @@ otepad.exe", "Notepad"),
             // (Under the pointer as it waits: to be cancelled. Asking for a PIN.)
             Shown { up: 1.0, open: false, stays_here: false, chips: three(false, Some((Sending::Waiting, 0.0))) },
             Shown { up: 1.0, open: false, stays_here: false, chips: three(false, Some((Sending::Pin { tried: 0 }, 0.0))) },
+            // (Files dragged from another program: "查看占用" on the title's line, lit as they are over it, and alone at
+            // the station's foot where no device is up.)
+            Shown { up: 1.0, open: true, stays_here: false, chips: three(false, None) },
+            Shown { up: 1.0, open: true, stays_here: false, chips: three(false, None) },
+            Shown { up: 0.0, open: true, stays_here: false, chips: Vec::new() },
         ];
+        let in_use = |column: usize| match column {
+            9 => Some((true, false)),
+            10 | 11 => Some((true, true)),
+            _ => None,
+        };
         let hovered = |column: usize| (column == 7).then(|| Hit::SendTo(crate::station::send::key_of("Galaxy Z Fold6")));
         let (lane_w, lane_h) = (COLUMN_WIDTH, 360.0);
         let rows = [(Skin::Glass, false), (Skin::Glass, true), (Skin::Fluent, false), (Skin::Fluent, true), (Skin::Paper, false), (Skin::Paper, true)];
@@ -11913,6 +11941,7 @@ otepad.exe", "Notepad"),
                     let (x, y) = (column as f32 * (lane_w + 12.0) + 6.0, row as f32 * (lane_h + 12.0) + 6.0);
                     crate::station::run::pretend(items(), ShelfView::Cards);
                     crate::station::send::pretend(Some(state.clone()));
+                    crate::station::run::pretend_in_use(in_use(column));
                     let ground = match skin {
                         Skin::Paper => theme.paper,
                         Skin::Fluent => if *dark { Color::hex(0x24262A, 1.0) } else { Color::hex(0xF3F5F8, 1.0) },
@@ -11934,6 +11963,7 @@ otepad.exe", "Notepad"),
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let pixels = draw();
         crate::station::send::pretend(None);
+        crate::station::run::pretend_in_use(None);
         crate::studio::save_png(&std::path::PathBuf::from(format!("{}/target/send-strip.png", env!("CARGO_MANIFEST_DIR"))), (w * 2.0) as u32, (h * 2.0) as u32, &pixels).unwrap();
     }
 
@@ -15879,7 +15909,7 @@ seven".into()));
     pub(crate) fn lists_with_bars(scroll: f32) -> Vec<(String, List, Vec<HitBox>)> {
         let theme = Theme::new(Skin::Fluent, false);
         let mut busy = sample(None, None, None);
-        busy.processes = (0..40).map(|at| ProcessSample { name: format!("p{at}"), cpu: at as f32, mem: 1 << 20, io: 0.0, gpu: None }).collect();
+        busy.processes = (0..40).map(|at| ProcessSample { name: format!("p{at}"), pid: 0, cpu: at as f32, mem: 1 << 20, io: 0.0, gpu: None }).collect();
         let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(busy)]));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["processes".to_string(), "station".to_string()]));
         let seen = Seen::of(history);

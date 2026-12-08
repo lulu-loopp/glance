@@ -193,6 +193,8 @@ pub struct Gathering {
     last_t: u64,
     used: HashMap<String, Used>,
     stands_for: f64,
+    /// A process of each program gathered (see `ProcessSample::pid`).
+    pids: HashMap<String, u32>,
 }
 
 impl Gathering {
@@ -209,6 +211,7 @@ impl Gathering {
         let done = (slot != self.slot).then(|| self.finished()).flatten();
         self.slot = slot;
         for program in programs {
+            self.pids.insert(program.name.clone(), program.pid);
             let used = self.used.entry(program.name.clone()).or_default();
             used.cpu += program.cpu as f64 * stands_for;
             used.io += program.io * stands_for;
@@ -227,6 +230,7 @@ impl Gathering {
     fn finished(&mut self) -> Option<Moment> {
         let used = std::mem::take(&mut self.used);
         let stands_for = std::mem::take(&mut self.stands_for);
+        let pids = std::mem::take(&mut self.pids);
         if used.is_empty() || stands_for <= 0.0 {
             return None;
         }
@@ -240,7 +244,50 @@ impl Gathering {
                 gpu: (used.gpu_for > 0.0).then(|| (used.gpu / stands_for) as f32),
             })
             .collect();
-        Some(Moment { at: self.slot, programs: busiest(programs) })
+        let programs = busiest(programs);
+        learn(&programs, &pids);
+        Some(Moment { at: self.slot, programs })
+    }
+}
+
+/// The file where each program among the busiest is on the disk, by its name (see `path_of`).
+const PATHS: &str = "program-paths.json";
+
+/// Where each program among the busiest is on the disk, by its name, as it was found while it ran: read from the file
+/// the first time asked.
+static PATHS_KNOWN: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| {
+    let read = std::fs::read(crate::settings::local_dir().join(PATHS)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    Mutex::new(read.unwrap_or_default())
+});
+
+/// Where the program `name` among the busiest is on the disk, as it was found while it ran (none: not found, a
+/// system process): its picture is drawn beside it, also after it has ended.
+pub fn path_of(name: &str) -> Option<String> {
+    PATHS_KNOWN.lock().unwrap().get(name).cloned()
+}
+
+/// Where each of `programs` not yet known is on the disk, read from its process in `pids` (not opened: see
+/// `ports::path_of`), kept, and the file written anew where any was found.
+fn learn(programs: &[Program], pids: &HashMap<String, u32>) {
+    let mut known = PATHS_KNOWN.lock().unwrap();
+    let mut found = false;
+    for program in programs {
+        if known.contains_key(&program.name) {
+            continue;
+        }
+        if let Some(path) = pids.get(&program.name).and_then(|pid| crate::ports::path_of(*pid)) {
+            known.insert(program.name.clone(), path);
+            found = true;
+        }
+    }
+    if found {
+        // (Written whole beside it, then put in its place: a file cut short as the PC stopped is never read.)
+        let dir = crate::settings::local_dir();
+        let Ok(bytes) = serde_json::to_vec(&*known) else { return };
+        let fresh = dir.join(format!("{PATHS}.new"));
+        if std::fs::write(&fresh, bytes).is_ok() {
+            let _ = std::fs::rename(&fresh, dir.join(PATHS));
+        }
     }
 }
 
@@ -381,7 +428,7 @@ mod tests {
 
     #[test]
     fn the_lists_of_five_seconds_are_weighed_by_what_they_stand_for() {
-        let list = |cpu: f32| vec![ProcessSample { name: "a".into(), cpu, mem: 100, io: 0.0, gpu: None }];
+        let list = |cpu: f32| vec![ProcessSample { name: "a".into(), pid: 0, cpu, mem: 100, io: 0.0, gpu: None }];
         let mut gathering = Gathering::default();
         assert_eq!(gathering.take(&list(10.0), 1_800_000_000_000), None);
         // (The same list again, not read afresh: not taken twice.)

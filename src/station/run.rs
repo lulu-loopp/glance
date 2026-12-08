@@ -330,12 +330,31 @@ static IN_USE_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 /// Whether what is dragged is over "查看占用" now.
 pub fn in_use_over() -> bool {
+    #[cfg(any(test, feature = "studio"))]
+    if let Some((_, over)) = IN_USE_PRETENDED.get() {
+        return over;
+    }
     IN_USE_OVER.load(Ordering::Relaxed)
 }
 
 /// Whether "查看占用" is offered at the station's foot: files from another program dragged over a station now.
 pub fn offers_in_use() -> bool {
+    #[cfg(any(test, feature = "studio"))]
+    if let Some((offered, _)) = IN_USE_PRETENDED.get() {
+        return offered;
+    }
     super::send::foreign_now() && super::drop::files_dragged() && !super::drag::under_way()
+}
+
+#[cfg(any(test, feature = "studio"))]
+thread_local! {
+    static IN_USE_PRETENDED: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// "查看占用" offered (and what is dragged over it) as a picture of it says, on this thread (none: as it is).
+#[cfg(any(test, feature = "studio"))]
+pub fn pretend_in_use(pretended: Option<(bool, bool)>) {
+    IN_USE_PRETENDED.set(pretended);
 }
 
 /// Posted to a window (the panel's, a widget's) as something dragged comes over where a page of its workbench is

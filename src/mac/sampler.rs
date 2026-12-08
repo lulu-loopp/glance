@@ -267,7 +267,7 @@ impl Sampler {
                 ),
                 None => (0.0, 0.0),
             };
-            let program = programs.entry(name.clone()).or_insert(ProcessSample { name, cpu: 0.0, mem: 0, io: 0.0, gpu: None });
+            let program = programs.entry(name.clone()).or_insert(ProcessSample { name, pid: *pid as u32, cpu: 0.0, mem: 0, io: 0.0, gpu: None });
             program.cpu += cpu as f32;
             program.mem += memory;
             program.io += io;

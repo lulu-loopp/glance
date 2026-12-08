@@ -123,10 +123,48 @@ enum Target {
     Now,
     /// The busiest programs told of the moment chosen (false) or over the range shown (true).
     Programs(bool),
+    /// A column's head in the busiest programs' table: the table ordered by it, the other way where it already is.
+    ProgramsBy(By),
     /// A reading's row in the list: its line laid over the chart or taken off.
     Row(Field),
     /// The list's scroll thumb.
     Thumb,
+}
+
+/// What the busiest programs' table is ordered by: a column, and whether from the least (as a name is, from A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    Name,
+    Cpu,
+    Memory,
+    Disk,
+    Gpu,
+}
+
+impl By {
+    const COLUMNS: [By; 4] = [By::Cpu, By::Memory, By::Disk, By::Gpu];
+
+    /// Which way it is ordered as first chosen: names from A, what was used from the most.
+    fn rising_first(self) -> bool {
+        self == By::Name
+    }
+
+    /// `programs` in its order, rising or not.
+    fn order(self, programs: &mut [Program], rising: bool) {
+        let used = |program: &Program| match self {
+            By::Name => 0.0,
+            By::Cpu => program.cpu,
+            By::Memory => program.mem,
+            By::Disk => program.io,
+            By::Gpu => program.gpu.unwrap_or(-1.0),
+        };
+        programs.sort_by(|a, b| {
+            let order = if self == By::Name { a.name.to_lowercase().cmp(&b.name.to_lowercase()) } else { used(a).total_cmp(&used(b)) };
+            let order = if rising { order } else { order.reverse() };
+            // (Even, by processor and then name: as they are told by default.)
+            order.then_with(|| b.cpu.total_cmp(&a.cpu)).then_with(|| a.name.cmp(&b.name))
+        });
+    }
 }
 
 /// The range looked at, seconds since the Unix epoch (from, till before), and whether it ends at the present: so, it
@@ -229,6 +267,8 @@ pub struct Viewer {
     picked: Option<u32>,
     over_range: bool,
     programs: Option<((u32, u32, bool, usize, u32), Vec<Program>)>,
+    /// What the busiest programs' table is ordered by, and whether rising.
+    programs_by: (By, bool),
     read_at: Option<Instant>,
     /// What Windows logged, read on a thread of its own as the page opens.
     reading_log: Option<JoinHandle<(Vec<Restart>, Vec<HardwareError>)>>,
@@ -239,7 +279,7 @@ pub struct Viewer {
     /// Where the day's strip is drawn, as last drawn, its box held while it is, and the day drawn on it.
     strip: Rect,
     held: Option<Held>,
-    day_line: Option<DayLine>,
+    day_lines: Vec<DayLine>,
     /// How soon the chart has moved by half a pixel, where it follows the present: drawn again then.
     moves_every: Option<Duration>,
     pointer: Option<(f32, f32)>,
@@ -282,6 +322,7 @@ impl Viewer {
             picked: None,
             over_range: false,
             programs: None,
+            programs_by: (By::Cpu, false),
             read_at: None,
             reading_log: None,
             logged: (Vec::new(), Vec::new()),
@@ -289,7 +330,7 @@ impl Viewer {
             view: View::LAST,
             strip: Rect::default(),
             held: None,
-            day_line: None,
+            day_lines: Vec::new(),
             moves_every: None,
             pointer: None,
             pick: None,
@@ -443,7 +484,7 @@ impl Viewer {
         self.paint_charts(frame, &p, theme, card, at, part, on, hot);
         let mut bottom = card.y + card.h;
         if on {
-            self.paint_programs(frame, &p, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN, hot);
+            self.paint_programs(frame, &p, theme, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN, hot);
             bottom += GAP + programs_h;
         }
         self.page_most = (bottom + scrolled + 28.0 - height).max(0.0);
@@ -868,8 +909,13 @@ impl Viewer {
         for (row, hint) in hints.iter().enumerate() {
             frame.text(hint, small, p.text3, cols.name - 20.0, frame.line_in(small, strip_y + 2.0 + row as f32 * 18.0, 16.0), table.w, Align::Start);
         }
-        let field = lines.first().copied().or_else(|| kept.contains(&Field::CpuLoad).then_some(Field::CpuLoad)).unwrap_or(kept[0]);
-        self.paint_strip(frame, p, theme, Rect { x: plot_x, y: strip_y, w: plot_w, h: STRIP_H }, &seconds, field, at, part, (from, till));
+        // (On the day's strip the lines laid over the chart, each in its colour, else the processor's use, faint.)
+        let drawn: Vec<(Field, Color)> = if lines.is_empty() {
+            vec![(if kept.contains(&Field::CpuLoad) { Field::CpuLoad } else { kept[0] }, p.text3)]
+        } else {
+            lines.iter().filter_map(|field| Some((*field, colour_of(*field)?))).collect()
+        };
+        self.paint_strip(frame, p, theme, Rect { x: plot_x, y: strip_y, w: plot_w, h: STRIP_H }, &seconds, &drawn, at, part, (from, till));
         self.summary = Some(summary);
         self.seconds = seconds;
     }
@@ -878,7 +924,7 @@ impl Viewer {
     /// the next second), the time of day every six hours, a line at each stop, and the box over the range shown
     /// (`from`, till before `till`), the rest of the day dimmed.
     #[allow(clippy::too_many_arguments)]
-    fn paint_strip(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, seconds: &[Second], field: Field, at: u32, part: f32, (from, till): (u32, u32)) {
+    fn paint_strip(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, seconds: &[Second], drawn: &[(Field, Color)], at: u32, part: f32, (from, till): (u32, u32)) {
         self.strip = r;
         fill(frame, p.ground, r.x, r.y, r.w, r.h, STRIP_RADIUS);
         let day_from = at + 1 - SECONDS;
@@ -886,24 +932,26 @@ impl Viewer {
         // (A point every two pixels, its seconds counted from 1970 as the chart's columns are: as the day moves on, the
         // line slides along, not drawn anew.)
         let bucket_s = ((SECONDS as f32 / (r.w / 2.0).max(1.0)).ceil() as u32).max(1);
-        let key = (field, bucket_s, seconds.len(), seconds.last().map_or(0, |second| second.at));
-        if self.day_line.as_ref().is_none_or(|line| line.key != key) {
-            self.day_line = Some(DayLine::of(seconds, field, day_from, bucket_s, key));
+        let keys: Vec<_> = drawn.iter().map(|(field, _)| (*field, bucket_s, seconds.len(), seconds.last().map_or(0, |second| second.at))).collect();
+        if self.day_lines.iter().map(|line| line.key).ne(keys.iter().copied()) {
+            self.day_lines = keys.iter().map(|key| DayLine::of(seconds, key.0, day_from, bucket_s, *key)).collect();
         }
         frame.clip(r.x, r.y, r.w, r.h);
-        if let Some(line) = self.day_line.as_ref().filter(|line| line.least.is_finite()) {
+        // (Each scaled to its own least and most, as on the chart.)
+        for (line, (_, colour)) in self.day_lines.iter().zip(drawn).filter(|(line, _)| line.least.is_finite()) {
+            let colour = *colour;
             let spread = (line.most - line.least).max(1e-3);
             let y_of = |value: f32| r.y + r.h - 5.0 - (value - line.least) / spread * (r.h - 18.0);
             let mut run: Vec<Point> = Vec::new();
             for (at, mean) in line.means.iter().enumerate() {
                 match mean {
                     Some(value) => run.push(Point { x: x_of((line.first + at as u32) * line.bucket_s + line.bucket_s / 2), y: y_of(*value) }),
-                    None if run.len() > 1 => frame.stroke(&std::mem::take(&mut run), p.text3, 1.0),
+                    None if run.len() > 1 => frame.stroke(&std::mem::take(&mut run), colour, 1.0),
                     None => run.clear(),
                 }
             }
             if run.len() > 1 {
-                frame.stroke(&run, p.text3, 1.0);
+                frame.stroke(&run, colour, 1.0);
             }
         }
         // The time of day at each sixth hour (by this PC's clock, whatever its zone is off by).
@@ -943,7 +991,7 @@ impl Viewer {
     /// in the range shown), or over the range shown, as its switch chooses, each with what it used of the processor,
     /// memory, disk and graphics, it being `at`.
     #[allow(clippy::too_many_arguments)]
-    fn paint_programs(&mut self, frame: &Frame, p: &Palette, r: Rect, at: u32, rows: usize, hot: Option<Target>) {
+    fn paint_programs(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, at: u32, rows: usize, hot: Option<Target>) {
         let lang = self.lang;
         Self::card(frame, p, r);
         let inner = Rect { x: r.x + 18.0, y: r.y, w: r.w - 36.0, h: r.h };
@@ -1017,11 +1065,26 @@ impl Viewer {
             column_x.push(x);
         }
         column_x.reverse();
-        frame.text(lang.pick("程序", "Program"), tiny, p.text3, inner.x, frame.line_in(tiny, head_y, PROGRAMS_HEAD), 120.0, Align::Start);
-        for ((said, w), x) in columns.iter().zip(&column_x) {
-            frame.text(said, tiny, p.text3, *x, frame.line_in(tiny, head_y, PROGRAMS_HEAD), *w, Align::End);
+        // Each column's head: the table ordered by it as it is pressed, the one it is ordered by told by its mark.
+        let (by, rising) = self.programs_by;
+        let heads = std::iter::once((By::Name, lang.pick("程序", "Program"), inner.x, 120.0, false)).chain(By::COLUMNS.iter().zip(columns.iter().zip(&column_x)).map(|(by, ((said, w), x))| (*by, *said, *x, *w, true)));
+        for (column, said, x, w, right) in heads {
+            let chosen = column == by;
+            let said_w = frame.measure(said, tiny);
+            let mark = if chosen { 12.0 } else { 0.0 };
+            let (text_x, mark_x) = if right { (x + w - said_w, x + w - said_w - mark) } else { (x, x + said_w + 2.0) };
+            let spot = Rect { x: text_x.min(mark_x) - 6.0, y: head_y, w: said_w + mark + 12.0, h: PROGRAMS_HEAD };
+            if hot == Some(Target::ProgramsBy(column)) {
+                fill(frame, p.hover, spot.x, spot.y, spot.w, spot.h, 4.0);
+            }
+            frame.text(said, tiny, if chosen { p.text } else { p.text3 }, text_x, frame.line_in(tiny, head_y, PROGRAMS_HEAD), said_w + 1.0, Align::Start);
+            if chosen {
+                frame.icon(if rising { Icon::ChevronUp } else { Icon::ChevronDown }, Point { x: mark_x + mark / 2.0, y: head_y + PROGRAMS_HEAD / 2.0 }, 10.0, p.text2);
+            }
+            self.spot(spot, Target::ProgramsBy(column));
         }
-        let programs = &self.programs.as_ref().unwrap().1;
+        let mut programs = self.programs.as_ref().unwrap().1.clone();
+        by.order(&mut programs, rising);
         let rows_y = head_y + PROGRAMS_HEAD;
         if programs.is_empty() {
             let said = if self.moments.is_empty() { lang.pick("尚无记录。Glance 运行时会每 5 秒记录一次。", "Nothing recorded yet. Glance records every 5 seconds while it runs.") } else { lang.pick("此范围内没有记录。", "Nothing recorded in this range.") };
@@ -1033,7 +1096,14 @@ impl Viewer {
             if row > 0 {
                 frame.fill(p.rule, inner.x, y, inner.w, 1.0);
             }
-            frame.text(&program.name, font, p.text, inner.x, frame.line_in(font, y, PROGRAMS_ROW), column_x[0] - inner.x - 12.0, Align::Start);
+            // Its program's picture, as File Explorer shows it (where it was found while it ran), then its name.
+            let side = 16.0;
+            match crate::busiest::path_of(&program.name) {
+                Some(path) => crate::ui::view::paint_app(frame, theme, &program.name, &path, inner.x, y + (PROGRAMS_ROW - side) / 2.0, side, false),
+                None => fill(frame, p.ground, inner.x, y + (PROGRAMS_ROW - side) / 2.0, side, side, 4.0),
+            }
+            let name_x = inner.x + side + 8.0;
+            frame.text(&program.name, font, p.text, name_x, frame.line_in(font, y, PROGRAMS_ROW), column_x[0] - name_x - 12.0, Align::Start);
             let values = [format!("{:.1}%", program.cpu), bytes_said(program.mem as f64), format!("{}/s", bytes_said(program.io as f64)), program.gpu.map_or("—".to_string(), |gpu| format!("{gpu:.0}%"))];
             for ((value, (_, w)), x) in values.iter().zip(&columns).zip(&column_x) {
                 frame.text(value, font, p.text, *x, frame.line_in(font, y, PROGRAMS_ROW), *w, Align::End);
@@ -1194,6 +1264,10 @@ impl Viewer {
         match pressed.unwrap() {
             Target::Switch => self.flip = true,
             Target::Programs(over) => self.over_range = over,
+            Target::ProgramsBy(by) => {
+                let (was, rising) = self.programs_by;
+                self.programs_by = (by, if was == by { !rising } else { by.rising_first() });
+            }
             Target::Stop(last) => self.look(View::before(last)),
             Target::Now => {
                 let (from, till) = self.bounds(now);

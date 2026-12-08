@@ -1504,6 +1504,7 @@ impl ProcessTable {
                 *moved.entry(name.clone()).or_default() += bytes - bytes_before;
                 let program = programs.entry(name.clone()).or_insert_with(|| ProcessSample {
                     name,
+                    pid: record.process_id as u32,
                     cpu: 0.0,
                     mem: 0,
                     io: 0.0,

@@ -421,6 +421,10 @@ pub struct GpuSample {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProcessSample {
     pub name: String,
+    /// One of its processes (the first listed): where its program is on the disk is read from it (see
+    /// `busiest::path_of`). None from a PC that does not tell it.
+    #[serde(default)]
+    pub pid: u32,
     /// Percent of the whole machine.
     pub cpu: f32,
     pub mem: u64,
