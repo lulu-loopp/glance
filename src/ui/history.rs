@@ -622,7 +622,8 @@ impl Viewer {
                         }
                     }
                     Row::Limit(cpu) => {
-                        frame.text(if cpu { "CPU" } else { lang.pick("显卡", "GPU") }, small, p.text, cols.name, frame.line_in(small, y, h - 2.0), 120.0, Align::Start);
+                        // (No box to tick before it: from where its group's name begins, not after a box's room.)
+                        frame.text(if cpu { "CPU" } else { lang.pick("显卡", "GPU") }, small, p.text, cols.name - 22.0, frame.line_in(small, y, h - 2.0), 120.0, Align::Start);
                         let now_limit = told.and_then(|second| if cpu { second.cpu_limit } else { second.gpu_limit });
                         let (now_x, now_w) = cols.numbers[0];
                         frame.text(limit_said(now_limit, lang), value_font, now_limit.and_then(|limit| limit_colours(p, limit).map(|(hue, _)| hue)).unwrap_or(p.text2), now_x, frame.line_in(value_font, y, h - 2.0), now_w - UNIT_W, Align::End);
