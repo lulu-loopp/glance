@@ -1386,6 +1386,7 @@ mod tests {
             }),
             wsl: None,
             docker: None,
+            ports: None,
             devices: Vec::new(),
         }
     }

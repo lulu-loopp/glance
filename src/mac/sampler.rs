@@ -221,6 +221,7 @@ impl Sampler {
             game: None,
             wsl: None,
             docker: None,
+            ports: None,
             devices: Vec::new(),
         };
         self.previous = Previous {

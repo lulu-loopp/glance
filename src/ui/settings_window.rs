@@ -2035,7 +2035,7 @@ enum NetEaseWork {
 }
 
 /// Modules for developers: listed under "More" while off, out of the way.
-const MORE: [&str; 2] = ["wsl", "docker"];
+const MORE: [&str; 3] = ["wsl", "docker", "ports"];
 
 enum Row {
     /// The page's name.
@@ -6759,6 +6759,7 @@ impl Ui {
             "devices" => (p("设备", "Devices"), Some(p("蓝牙、罗技、2.4G 接收器与 Xbox 设备的电量，有设备连接时显示", "Battery of Bluetooth, Logitech, 2.4 GHz receiver and Xbox devices, shown while one is connected"))),
             "game" => (p("游戏", "Game"), Some(p("全屏游戏的帧率与资源占用", "A fullscreen game's frame rate and resource use"))),
             "docker" => ("Docker".into(), Some(p("仅在 Docker 运行时显示", "Shown only while Docker runs"))),
+            "ports" => (p("端口", "Ports"), Some(p("正在监听的端口及其程序", "Listening ports and the programs that own them"))),
             "wsl" => ("WSL".into(), Some(p("仅在 WSL 运行时显示，不会启动或唤醒发行版", "Shown only while WSL runs, without starting or waking a distribution"))),
             "time" => (p("时间与媒体", "Time and media"), None),
             "station" => (p("中转站", "Station"), Some(p("临时存放拖入的内容与最近复制的内容", "Holds what you drop in for a while, and what you copied lately"))),

@@ -482,7 +482,7 @@ impl Sampler {
     /// interval (it reports that for a tick now and then, e.g. after resume).
     /// A sample now; `refresh_slow`, with what is read less often read
     /// again; `wsl` and `docker`, with those watched (their modules on); samples taken every `interval`.
-    pub fn sample(&mut self, refresh_slow: bool, wsl: bool, docker: bool, limits: bool, interval: Duration) -> Option<Sample> {
+    pub fn sample(&mut self, refresh_slow: bool, wsl: bool, docker: bool, limits: bool, ports: bool, interval: Duration) -> Option<Sample> {
         // Watched only while asked for: nothing is read for them otherwise.
         if wsl != self.wsl.is_some() {
             self.wsl = wsl.then(crate::wsl::Wsl::new);
@@ -611,6 +611,8 @@ impl Sampler {
             mic_muted: self.mic.as_ref().and_then(Microphone::muted),
             wsl: self.wsl.as_mut().map(|wsl| wsl.read(self.gpu_by_pid.as_ref(), &self.processes.names)),
             docker: self.docker.as_ref().and_then(crate::docker::Docker::read),
+            // (Each named as the processes listed last name it: see `ports`.)
+            ports: ports.then(|| crate::ports::listening(&crate::ports::sockets(), |pid| self.processes.name_of(pid as usize))),
             game: self.game(collected),
             // (Read in Glance's own process, as each sample comes to it: see `lib`.)
             devices: Vec::new(),
@@ -2428,7 +2430,7 @@ mod tests {
     fn samples_this_machine() {
         let mut sampler = Sampler::new();
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        let sample = sampler.sample(true, true, false, true, std::time::Duration::from_secs(1)).expect("a valid sample after one interval");
+        let sample = sampler.sample(true, true, false, true, true, std::time::Duration::from_secs(1)).expect("a valid sample after one interval");
         println!("{}", serde_json::to_string_pretty(&sampler.info).unwrap());
         println!("{}", serde_json::to_string_pretty(&sample).unwrap());
         assert_eq!(sample.threads.len(), sampler.info.threads);
@@ -2490,7 +2492,7 @@ mod tests {
     fn reads_the_clock_as_its_processors_run() {
         let mut sampler = Sampler::meanwhile();
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        let sample = sampler.sample(false, false, false, true, std::time::Duration::from_secs(1)).expect("a valid sample after one interval");
+        let sample = sampler.sample(false, false, false, true, false, std::time::Duration::from_secs(1)).expect("a valid sample after one interval");
         let ghz = sample.ghz.expect("the clock read");
         // The whole processor's clock among its logical processors' own (each its nominal clock times its share of
         // it, read apart from the whole's): not above the fastest of them, and near their average.
@@ -2526,7 +2528,7 @@ mod tests {
         let mut unread = Vec::new();
         for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            let sample = sampler.sample(false, false, false, true, std::time::Duration::from_secs(1)).expect("a sample");
+            let sample = sampler.sample(false, false, false, true, false, std::time::Duration::from_secs(1)).expect("a sample");
             assert!(!sample.threads.is_empty(), "the processors' loads read");
             assert!(sample.threads.iter().flatten().all(|load| (0.0..=100.0).contains(load)), "{:?}", sample.threads);
             unread.extend(sample.threads.iter().enumerate().filter(|(_, load)| load.is_none()).map(|(at, _)| at));

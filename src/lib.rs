@@ -24,6 +24,8 @@ mod handoff;
 mod history;
 #[cfg(windows)]
 mod busiest;
+#[cfg(windows)]
+mod ports;
 mod frames;
 #[cfg(windows)]
 mod clipboard;
@@ -835,6 +837,7 @@ pub fn run() {
                     wsl: ui::prefs::module_on(&settings.view, "wsl") || alone(&settings, "wsl"),
                     docker: ui::prefs::module_on(&settings.view, "docker") || alone(&settings, "docker"),
                     limits: settings.history,
+                    ports: ui::prefs::module_on(&settings.view, "ports") || alone(&settings, "ports"),
                 }
             };
             if let Some(mut sample) = source.next(want, controller.edges()) {

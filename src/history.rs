@@ -371,6 +371,7 @@ pub fn sample_of(second: Option<&Second>, at_ms: u64, info: &StaticInfo) -> Samp
         game: None,
         wsl: None,
         docker: None,
+        ports: None,
         devices: Vec::new(),
     }
 }

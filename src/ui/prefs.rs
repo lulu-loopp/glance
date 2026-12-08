@@ -481,7 +481,7 @@ pub fn set_item_in(entries: &mut [ModuleEntry], id: &str, name: &str, on: bool) 
 }
 
 /// Modules off until chosen.
-const DEFAULT_OFF: [&str; 5] = ["system", "time", "lyrics", "wsl", "docker"];
+const DEFAULT_OFF: [&str; 6] = ["system", "time", "lyrics", "wsl", "docker", "ports"];
 
 /// Whether module `id` is on in the stored preferences `stored` (as kept,
 /// before they are resolved: off unless listed on).

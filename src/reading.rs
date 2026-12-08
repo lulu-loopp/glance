@@ -152,6 +152,9 @@ pub struct Sample {
     pub wsl: Option<WslSample>,
     /// Docker, while its module is on and once its engine was first asked.
     pub docker: Option<DockerSample>,
+    /// The ports programs listen on, while their module is on (none: not watched), in order of port.
+    #[serde(default)]
+    pub ports: Option<Vec<PortSample>>,
     /// The wireless devices connected now whose charge is known, while their module is on: Bluetooth's, a Logitech
     /// receiver's, Xbox controllers (see `wireless`), in a lasting order.
     #[serde(default)]
@@ -234,6 +237,28 @@ impl DeviceSample {
 
 /// The charge (percent) at and below which a device is running low: its ring drawn in the signal colour.
 pub const LOW_CHARGE: u8 = 20;
+
+/// A port a program listens on (a TCP socket listening, a UDP socket bound), its sockets on several addresses together
+/// (see `ports`): its number, whether it is UDP's, its process and that process's name, where it is reached from, and
+/// how many connections it has open now (TCP's).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PortSample {
+    pub port: u16,
+    pub udp: bool,
+    pub pid: u32,
+    pub name: String,
+    pub reach: Reach,
+    pub connections: u16,
+}
+
+/// Where a port is reached from: anywhere (it listens on every address), this PC alone (its loopback), or the one
+/// address it listens on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reach {
+    Everywhere,
+    ThisPc,
+    Address(String),
+}
 
 /// Docker's engine, as the CLI's current context reaches it.
 #[derive(Clone, Serialize, Deserialize)]

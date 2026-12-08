@@ -952,7 +952,7 @@ fn film(gfx: &Gfx, script: &Script, shot: &Shot, info: &StaticInfo, desktop: &cr
     let (sw, sh) = (script.width as f32 / px, script.height as f32 / px);
     let mut known = vec!["game".to_string(), "cpu".to_string()];
     known.extend(info.gpu_modules());
-    known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "wsl", "docker"].map(String::from));
+    known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "wsl", "docker", "ports"].map(String::from));
     if shot.workbench {
         known.extend(["station", "notes", "todo", "apps"].map(String::from));
         pretend_workbench(lang, &folder.join("props"))?;
@@ -1493,6 +1493,12 @@ pub(crate) fn made_up(info: &StaticInfo, t_ms: f64, seed: u64, load: f32, game: 
                 })
                 .collect(),
         }),
+        ports: Some(
+            [(80, false, 4120, "nginx.exe", 3), (135, false, 1240, "svchost.exe", 0), (445, false, 4, "System", 1), (3000, false, 23108, "node.exe", 2), (5173, false, 23544, "node.exe", 1), (5353, true, 9932, "msedge.exe", 0), (8080, false, 17760, "java.exe", 4), (11434, false, 30212, "ollama.exe", 1), (27036, false, 8812, "steam.exe", 2), (53317, false, 6620, "glance-remote.exe", 0)]
+                .into_iter()
+                .map(|(port, udp, pid, name, connections)| crate::reading::PortSample { port, udp, pid, name: name.into(), reach: if port == 11434 { crate::reading::Reach::ThisPc } else { crate::reading::Reach::Everywhere }, connections })
+                .collect(),
+        ),
         // (A shot's own, where it has them: see `Shot::devices`.)
         devices: Vec::new(),
     }
@@ -1540,7 +1546,7 @@ pub fn frames(wallpaper: &str) -> Result<(), String> {
     let desktop = wallpaper::picture(wallpaper, width, height).map_err(|e| format!("{wallpaper}: {e}"))?;
     let mut known = vec!["game".to_string(), "cpu".to_string()];
     known.extend(info.gpu_modules());
-    known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "wsl", "docker"].map(String::from));
+    known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "wsl", "docker", "ports"].map(String::from));
     let prefs = Prefs::resolve(&serde_json::Value::Null, &known);
     let history: Vec<Arc<Sample>> = (0..400).map(|i| Arc::new(made_up(&info, 1_760_000_000_000.0 + i as f64 * 1000.0, i as u64, 0.4, None))).collect();
     let theme = Theme::new(Skin::Glass, true);
@@ -1842,7 +1848,7 @@ fn panel_memory(gfx: &Gfx, surface: &mut crate::ui::gfx::Surface, window: window
     let info = crate::metrics::Sampler::new().info.clone();
     let mut known = vec!["game".to_string(), "cpu".to_string()];
     known.extend(info.gpu_modules());
-    known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "wsl", "docker"].map(String::from));
+    known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "wsl", "docker", "ports"].map(String::from));
     let prefs = Prefs::resolve(&serde_json::Value::Null, &known);
     let history: Vec<Arc<Sample>> = (0..400).map(|i| Arc::new(made_up(&info, 1_760_000_000_000.0 + i as f64 * 1000.0, i as u64, 0.4, None))).collect();
     let theme = Theme::new(skin, true);

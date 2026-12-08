@@ -320,7 +320,7 @@ fn placed(by: RECT, at: POINT, side: Side, (plate_w, plate_h): (i32, i32), gap: 
 /// that and the edge of `whole` on that side (the card stood past all of them, columns away from its row), and the edge
 /// itself with none.
 pub fn beside(hit: Hit, whole: RECT, lane: Option<RECT>, side: Side) -> RECT {
-    let Some(lane) = lane.filter(|_| matches!(hit, Hit::Folder(_))) else { return whole };
+    let Some(lane) = lane.filter(|_| matches!(hit, Hit::Folder(_) | Hit::Port(_))) else { return whole };
     // (A lane lies there where there is room for another such as it.)
     let (across, down) = (lane.right - lane.left, lane.bottom - lane.top);
     match side {
@@ -383,6 +383,7 @@ fn told(scene: &Scene, hit: Hit, there: Option<&Vec<crate::folders::Folder>>) ->
             Some(there) => view::folders::card(scene, there, number),
             None => view::folders::card(scene, &crate::folders::shown(), number),
         },
+        Hit::Port(key) => view::ports::card(scene, key),
         Hit::Calendar(view::calendar::CalendarHit::Event(key)) => view::calendar::card(scene, key),
         Hit::Calendar(view::calendar::CalendarHit::Problem) => view::calendar::problem_card(scene),
         Hit::Calendar(view::calendar::CalendarHit::Day(number)) => view::calendar::day_card(scene, number),

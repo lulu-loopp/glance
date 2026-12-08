@@ -28,6 +28,8 @@ pub struct Seen {
     pub dimms: usize,
     /// The most containers Docker has run at once.
     pub containers: usize,
+    /// The most ports listened on at once.
+    pub ports: usize,
     /// The disks' busy time (which macOS does not keep).
     pub disk_active: bool,
     pub address: bool,
@@ -118,6 +120,9 @@ impl Seen {
         if let Some(crate::reading::DockerSample::Running { containers, .. }) = &s.docker {
             self.containers = self.containers.max(containers.len());
         }
+        if let Some(ports) = &s.ports {
+            self.ports = self.ports.max(ports.len());
+        }
         self.wsl = matches!(s.wsl, Some(crate::reading::WslSample::Running { .. }));
         self.docker = matches!(s.docker, Some(crate::reading::DockerSample::Running { .. }));
         self.disk_active |= s.disk_active.is_some();
@@ -184,6 +189,8 @@ impl Seen {
                 news.extend((self.containers + 1..=other.containers).map(Item::Containers));
             }
             "wsl" => flag(self.wsl, other.wsl, Item::Wsl),
+            // A port's row at a time.
+            "ports" => news.extend((self.ports + 1..=other.ports).map(Item::Ports)),
             "network" => {
                 flag(self.address, other.address, Item::Address);
                 flag(self.ipv6, other.ipv6, Item::Ipv6);
@@ -247,7 +254,7 @@ impl Seen {
     /// While the devices' lane is there, it keeps the devices it held.
     pub fn join(&self, other: &Seen, info: &StaticInfo) -> Seen {
         let mut joined = self.clone();
-        let mut lanes: Vec<String> = ["time", "game", "cpu", "memory", "network", "disk", "storage", "board", "battery", "devices", "docker", "wsl"].map(String::from).to_vec();
+        let mut lanes: Vec<String> = ["time", "game", "cpu", "memory", "network", "disk", "storage", "board", "battery", "devices", "docker", "wsl", "ports"].map(String::from).to_vec();
         lanes.extend(info.gpu_modules());
         for id in &lanes {
             for item in joined.news(other, id, info) {
@@ -281,6 +288,7 @@ impl Seen {
             Item::Ccd(ccd) => add(&mut seen.ccds, &other.ccds, |key| key == ccd, |a, b| a == b),
             Item::Dimms(count) => seen.dimms = *count,
             Item::Containers(count) => seen.containers = *count,
+            Item::Ports(count) => seen.ports = *count,
             Item::Address => seen.address = true,
             Item::Ipv6 => seen.ipv6 = true,
             Item::Gateway => seen.gateway = true,
@@ -351,6 +359,8 @@ pub enum Item {
     Dimms(usize),
     /// Docker's containers, this many (one more).
     Containers(usize),
+    /// Ports listened on, this many (one more).
+    Ports(usize),
     Address,
     Ipv6,
     Gateway,

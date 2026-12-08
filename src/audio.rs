@@ -501,7 +501,7 @@ fn file_name(path: &str) -> Option<String> {
 
 /// The file process `id` runs, from the device up (`\Device\HarddiskVolume4\App\x.exe`), as Windows lists its
 /// processes: nothing of the process opened (a game's never is: its anti-cheat watches what opens it).
-fn image_of(id: u32) -> Option<String> {
+pub(crate) fn image_of(id: u32) -> Option<String> {
     #[repr(C)]
     struct Named {
         process: usize,

@@ -131,6 +131,8 @@ pub struct Want {
     pub docker: bool,
     #[serde(default)]
     pub limits: bool,
+    #[serde(default)]
+    pub ports: bool,
 }
 
 impl Want {
@@ -544,7 +546,7 @@ mod tests {
 
     #[test]
     fn a_want_is_kept_within_what_is_offered() {
-        let want = Want { interval_ms: 5, refresh_slow: true, wsl: false, docker: true, limits: false }.checked();
+        let want = Want { interval_ms: 5, refresh_slow: true, wsl: false, docker: true, limits: false, ports: false }.checked();
         assert_eq!(want.interval_ms, 250);
         assert_eq!(Want { interval_ms: 60_000, ..want }.checked().interval_ms, 10_000);
     }
@@ -555,7 +557,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("glance-link-{}", std::process::id()));
         {
             let mut out = File::create(&path).unwrap();
-            assert!(send(&mut out, &Asked::Want(Want { interval_ms: 1000, refresh_slow: false, wsl: true, docker: false, limits: true })));
+            assert!(send(&mut out, &Asked::Want(Want { interval_ms: 1000, refresh_slow: false, wsl: true, docker: false, limits: true, ports: false })));
             assert!(send(&mut out, &Asked::GameMode(GameModeSent::On)));
         }
         let mut back = File::open(&path).unwrap();

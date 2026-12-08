@@ -11,11 +11,12 @@ use super::seen::Seen;
 use super::text::{self, Lang};
 use super::theme::{Ink, Skin, Theme};
 use crate::settings::ShelfView;
-use crate::reading::{DeviceKind, DeviceSample, DeviceVia, GpuLimit, ProcessSample, Sample, StaticInfo};
+use crate::reading::{DeviceKind, DeviceSample, DeviceVia, GpuLimit, PortSample, ProcessSample, Sample, StaticInfo};
 
 pub mod ai;
 pub mod calendar;
 pub mod folders;
+pub mod ports;
 pub mod naming;
 pub mod todo;
 pub mod weather;
@@ -333,6 +334,9 @@ pub enum Hit {
     /// lane.
     Folder(u64),
     FoldersArea,
+    /// A port's row in the ports' lane, as `ports::key_of` names it: its card shown beside the lane's window as the
+    /// pointer rests there. A press does nothing.
+    Port(u64),
     /// A line of the lyrics turned to by the wheel (by its place among them): played from its start.
     Line(u16),
     /// A thing on the station, by its number (see `station::shelf::Item`); something copied lately, by its.
@@ -422,7 +426,7 @@ impl Hit {
     /// Whether a press on it does something of its own (and so moves nothing): the process list and the threads'
     /// cells only scroll and show, under the wheel and the pointer.
     pub fn takes_press(self) -> bool {
-        !matches!(self, Hit::List(..) | Hit::Thread(_) | Hit::Station | Hit::AppsArea | Hit::FoldersArea | Hit::Shortened | Hit::Pictured | Hit::AppSlot(_) | Hit::Todo(TodoHit::Row(..)) | Hit::AiSlot(_) | Hit::AiPages(..) | Hit::Choice(..) | Hit::PcNamed)
+        !matches!(self, Hit::List(..) | Hit::Thread(_) | Hit::Port(_) | Hit::Station | Hit::AppsArea | Hit::FoldersArea | Hit::Shortened | Hit::Pictured | Hit::AppSlot(_) | Hit::Todo(TodoHit::Row(..)) | Hit::AiSlot(_) | Hit::AiPages(..) | Hit::Choice(..) | Hit::PcNamed)
     }
 
     /// Whether it is lit as the pointer is over it, in a panel and in a widget alike: all but a list's rows and its bar,
@@ -433,7 +437,7 @@ impl Hit {
 
     /// Whether a card tells of it beside the window it is drawn in as the pointer rests on it (see `ui::hover_card`).
     pub fn carded(self) -> bool {
-        matches!(self, Hit::AiSlot(_) | Hit::Folder(_) | Hit::Weather | Hit::Stop | Hit::Calendar(calendar::CalendarHit::Event(_) | calendar::CalendarHit::Problem | calendar::CalendarHit::Day(_)))
+        matches!(self, Hit::AiSlot(_) | Hit::Folder(_) | Hit::Port(_) | Hit::Weather | Hit::Stop | Hit::Calendar(calendar::CalendarHit::Event(_) | calendar::CalendarHit::Problem | calendar::CalendarHit::Day(_)))
     }
 
     /// The track it is, where it is one dragged along.
@@ -541,6 +545,8 @@ impl Hit {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum List {
     Processes,
+    /// The ports' lane's rows.
+    Ports,
     /// What is on the station, what was copied lately, the files come lately, quick launch's rail, and the notes.
     Shelf,
     Copies,
@@ -1395,6 +1401,9 @@ enum Block {
     /// dragged over the lane, to be let go there. And what the card of one of them tells.
     Folders { rows: Vec<folders::Row>, divided: bool, over: bool },
     Folder(folders::Card),
+    /// The ports listened on, `visible` rows of them in view (see `ports`), and the card of one.
+    Ports { rows: Vec<ports::Row>, visible: usize },
+    PortCard(ports::Card),
     /// Parts of a lane side by side, in rows, each drawn as a lane is (its padding outside the room it is given), as
     /// wide as the lane's width shares out among the most a row holds, its row as tall as its tallest part (see
     /// `paint_across`): the AI component laid out across a top edge.
@@ -3534,6 +3543,8 @@ impl Block {
             Block::Ai(block) => block.height(),
             Block::Folders { rows, divided, .. } => folders::height(rows, *divided),
             Block::Folder(card) => card.height(),
+            Block::Ports { visible, .. } => *visible as f32 * ports::ROW,
+            Block::PortCard(card) => card.height(),
             Block::Across(rows) => rows.iter().map(|row| across_tall(row)).sum::<f32>() + rows.len().saturating_sub(1) as f32 * ACROSS_ROW_GAP,
             Block::Shelf { tall, .. } | Block::Copies { tall, .. } | Block::Recent { tall, .. } | Block::Notes { tall, .. } => SHELF_GAP + tall,
             Block::Apps { rows, named, .. } => SHELF_GAP + apps_tall(*rows, *named),
@@ -3580,6 +3591,8 @@ impl Hash for Block {
             Block::Ai(block) => block.hash(state),
             Block::Folders { rows, divided, over } => (rows, divided, over).hash(state),
             Block::Folder(card) => card.hash(state),
+            Block::Ports { rows, visible } => (rows, visible).hash(state),
+            Block::PortCard(card) => card.hash(state),
             Block::Across(rows) => rows.iter().for_each(|row| row.iter().for_each(|lane| (&lane.id, lane).hash(state))),
             Block::StuckNote(note) => note.hash(state),
             Block::Apps { apps, rows, named, over } => {
@@ -4804,6 +4817,16 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
                 Block::Facts { rows: vec![(if context.is_empty() { "Docker".into() } else { context }, state, false)], gap: 6.0, presses: Vec::new() },
             ]
         }
+        "ports" => {
+            // (A row for each of the most there have been at once, as many as the processes' list shows at most: the
+            // rest scrolled to.)
+            let ports = s.ports.as_ref();
+            let most = if full { prefs.processes.count } else { prefs.processes.count.min(COMPACT_PROCESSES) };
+            vec![
+                head(lang.pick("端口", "Ports"), "", ports::counted(ports, lang), false),
+                Block::Ports { rows: ports::rows(ports.map_or(&[][..], |ports| ports.as_slice()), lang), visible: scene.seen.ports.clamp(1, most.max(1)) },
+            ]
+        }
         "devices" => {
             // Only while one is connected (see `Seen::devices`).
             if scene.seen.devices.is_empty() {
@@ -5575,6 +5598,8 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             Block::Ai(_) => "ai",
             Block::Folders { .. } => "folders",
             Block::Folder(_) => "folder",
+            Block::Ports { .. } => "ports",
+            Block::PortCard(_) => "port card",
             Block::Across(_) => "across",
         };
         match block {
@@ -5631,6 +5656,8 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             (Block::Ai(block), Pass::Content) => ai::paint(frame, scene, ink, block, (left, y, width), &part, hits),
             (Block::Folders { rows, divided, over }, Pass::Content) => folders::paint(frame, scene, (left, y, width), area, rows, (*divided, *over), hits),
             (Block::Folder(card), Pass::Content) => card.paint(frame, scene, ink, (left, y, width)),
+            (Block::Ports { rows, visible }, Pass::Content) => ports::paint(frame, scene, (left, y, width), rows, *visible, hits),
+            (Block::PortCard(card), Pass::Content) => card.paint(frame, scene, (left, y, width)),
             (Block::Head { title, device, .. }, Pass::Content) if lane.id == "notes" => {
                 let title_width = frame.measure(title, theme.title);
                 let row = y + (HEAD - theme.title.size) / 2.0 - 1.0;
@@ -9590,6 +9617,67 @@ otepad.exe", "Notepad"),
         }
     }
 
+    /// The ports' lane, its rows hovered over and scrolled, and a port's card, in each skin, light and dark
+    /// (`cargo test --features studio --lib -- --ignored ports_looks` writes `target/looks/ports-<skin>-<light|dark>.png`).
+    #[test]
+    #[ignore = "writes pictures to look at"]
+    #[cfg(feature = "studio")]
+    fn ports_looks() {
+        let _device = crate::ui::gfx::held().unwrap();
+        use super::*;
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let (width, height, px) = (1240u32, 520u32, 1.5f32);
+        let desktop = crate::ui::wallpaper::picture(r"C:\Windows\Web\Wallpaper\Windows\img19.jpg", (width as f32 * px) as u32, (height as f32 * px) as u32).expect("wallpaper");
+        let gfx = crate::ui::gfx::Gfx::new().expect("graphics");
+        let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        let made: Vec<PortSample> = [(80, false, 4120, "nginx.exe", 3), (135, false, 1240, "svchost.exe", 0), (445, false, 4, "", 1), (3000, false, 23108, "node.exe", 2), (5173, false, 23544, "node.exe", 1), (5353, true, 9932, "msedge.exe", 0), (8080, false, 17760, "java.exe", 14), (11434, false, 30212, "ollama.exe", 1), (27036, false, 8812, "steam.exe", 2), (53317, false, 6620, "a-program-with-a-rather-long-name.exe", 0)]
+            .into_iter()
+            .map(|(port, udp, pid, name, connections)| PortSample { port, udp, pid, name: name.into(), reach: if port == 11434 { crate::reading::Reach::ThisPc } else { crate::reading::Reach::Everywhere }, connections })
+            .collect();
+        let mut s = sample(Some(4200.0), None, None);
+        s.ports = Some(made.clone());
+        let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(s)]));
+        let open: Vec<(String, bool)> = (0..11).map(|at| (format!("192.168.1.{}:{}", 20 + at, 52000 + at * 7), at != 3)).collect();
+        for skin in [Skin::Glass, Skin::Fluent, Skin::Paper] {
+            for dark in [false, true] {
+                let theme = Theme::new(skin, dark);
+                let info = info();
+                let prefs = Prefs::resolve(&serde_json::json!({ "modules": [{ "id": "ports", "on": true }] }), &["ports".to_string()]);
+                let seen = Seen::of(history);
+                let mut scrolls = Scrolls::default();
+                let scene_of = |hover, scrolls| Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: history[0].t as f64, scrolls, tab: Tab::default(), hover, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+                let rest = scene_of(None, Scrolls::default());
+                let hovered = scene_of(Some(Hit::Port(ports::key_of(&made[3]))), Scrolls::default());
+                scrolls.set(List::Ports, 1e6);
+                let scrolled = scene_of(None, scrolls);
+                let lane_of = |scene: &Scene| vec![Lane { id: "ports".into(), blocks: lane(scene, "ports", Detail::Full).unwrap(), ink: theme.ink("ports") }];
+                let card = vec![Lane { id: "ports".into(), blocks: vec![Block::PortCard(ports::card_of(&made[6], r"C:\Program Files\Java\jdk-21\bin\java.exe".into(), &open, Lang::Zh))], ink: theme.ink("ports") }];
+                let laid = |lanes: &[Lane]| Layout::with_columns(vec![lanes[0].height(&theme)], 1, &theme);
+                let (a, b, c) = (lane_of(&rest), lane_of(&hovered), lane_of(&scrolled));
+                let x2 = 30.0 + laid(&a).width() + 20.0;
+                let x3 = x2 + laid(&b).width() + 20.0;
+                let pictures: Vec<(&Vec<Lane>, Layout, (f32, f32), &Scene)> = vec![(&a, laid(&a), (30.0, 30.0), &rest), (&b, laid(&b), (x2, 30.0), &hovered), (&card, laid(&card), (x3, 30.0), &rest), (&c, laid(&c), (30.0, 280.0), &scrolled)];
+                let pixels = gfx.draw_offscreen(((width as f32 * px) as u32, (height as f32 * px) as u32), px, |frame| {
+                    if let Ok(bitmap) = desktop.bitmap(&frame.dc, px) {
+                        unsafe { frame.dc.DrawBitmap(&bitmap, None, 1.0, windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
+                    }
+                    let behind = desktop.bitmap(&frame.dc, px).ok();
+                    for (lanes, layout, at, scene) in &pictures {
+                        let backdrop = behind.as_ref().map(|bitmap| (bitmap, windows_numerics::Vector2 { X: at.0, Y: at.1 }, desktop.digest, px));
+                        let picture = crate::ui::render::Picture { scene, lanes, layout, small: None, size: (layout.width(), layout.height()), at: (0.0, 0.0), edge: None, backdrop, frost: 0.4, rough: false };
+                        let mut layers = crate::ui::render::PanelLayers::default();
+                        let _ = layers.draw(frame, &picture, windows_numerics::Matrix3x2::translation(at.0, at.1), px);
+                    }
+                }).expect("drawn");
+                let name = format!("ports-{}-{}.png", match skin { Skin::Glass => "glass", Skin::Fluent => "fluent", Skin::Paper => "paper" }, if dark { "dark" } else { "light" });
+                crate::studio::save_png(&out.join(name), (width as f32 * px) as u32, (height as f32 * px) as u32, &pixels).unwrap();
+            }
+        }
+    }
+
     /// Widgets showing another PC beside one of this PC, on a wallpaper: its readings laid out in a column, and as tiles,
     /// a strip, a rail and a micro, each with its readings coming and with them stopped (dimmed, a red dot by its name),
     /// in each skin, light and dark
@@ -12855,6 +12943,7 @@ otepad.exe", "Notepad"),
             game: None,
             wsl: None,
             docker: None,
+            ports: None,
             devices: Vec::new(),
         }
     }
@@ -15759,7 +15848,7 @@ seven".into()));
         let (info, prefs) = (info(), Prefs::resolve(&serde_json::Value::Null, &["processes".to_string(), "station".to_string()]));
         let seen = Seen::of(history);
         let mut scrolls = Scrolls::default();
-        for list in [List::Processes, List::Shelf, List::Copies, List::Recent, List::Apps, List::Events] {
+        for list in [List::Processes, List::Ports, List::Shelf, List::Copies, List::Recent, List::Apps, List::Events] {
             scrolls.set(list, scroll);
         }
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls, tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
@@ -15791,6 +15880,11 @@ seven".into()));
         let mut hits = Vec::new();
         calendar::paint(&Nothing, &scene, room, &lane, calendar::height(&lane), &mut hits);
         lists.push(("the calendar's day".to_string(), List::Events, hits));
+        // The ports listened on, more than the rows in view.
+        let made: Vec<PortSample> = (0..40).map(|at| PortSample { port: 1000 + at, udp: false, pid: at as u32, name: format!("p{at}"), reach: crate::reading::Reach::Everywhere, connections: 0 }).collect();
+        let mut hits = Vec::new();
+        ports::paint(&Nothing, &scene, room, &ports::rows(&made, Lang::En), 8, &mut hits);
+        lists.push(("ports".to_string(), List::Ports, hits));
         lists
     }
 
