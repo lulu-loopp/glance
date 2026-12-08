@@ -1336,6 +1336,13 @@ impl Viewer {
         let share = ((x - self.plot.x) / self.plot.w).clamp(0.0, 1.0) as f64;
         let about = from as f64 + share * span;
         let to_span = (span * 0.8f64.powf(delta as f64 / 120.0)).clamp(SHORTEST as f64, SECONDS as f64);
+        // (A range that follows the present goes on following it, made shorter or longer up to it: what is under the
+        // pointer slides on in any case. One that does not, about what is under the pointer.)
+        if self.view.live {
+            self.look(View { from: 0, till: to_span.round() as u32, live: true });
+            self.next_frame = Instant::now();
+            return;
+        }
         let a = (about - share * to_span).round().max(0.0) as u32;
         self.look(View::of(widened(a, a + to_span.round() as u32, now), now));
         self.next_frame = Instant::now();
@@ -1868,6 +1875,25 @@ mod tests {
         viewer_view.till -= 1;
         assert!(View::of((viewer_view.from, viewer_view.till), now).live, "within the second being read");
         assert!(!View::of((now - 900, now - 300), now).live);
+    }
+
+    /// The wheel over a chart that follows the present makes its range shorter or longer up to the present, following it
+    /// still, wherever the pointer is (zoomed about the pointer, it ended seconds before the present and stood still);
+    /// over one that does not, about the pointer, as it was.
+    #[test]
+    fn the_wheel_keeps_a_range_that_follows_the_present_following_it() {
+        let mut viewer = Viewer::new(HWND::default(), false, Lang::Zh, &[]);
+        viewer.plot = Rect { x: 0.0, y: 0.0, w: 600.0, h: 300.0 };
+        viewer.pointer = Some((420.0, 150.0));
+        viewer.wheel(120);
+        assert!(viewer.view.live);
+        assert_eq!(viewer.view.till - viewer.view.from, 480);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32;
+        let (from, till) = (now - 3600, now - 3000);
+        viewer.view = View { from, till, live: false };
+        viewer.wheel(120);
+        assert!(!viewer.view.live);
+        assert!(viewer.view.from > from && viewer.view.till < till, "{:?}", viewer.view);
     }
 
     #[test]

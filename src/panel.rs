@@ -686,6 +686,7 @@ impl Controller {
         let mut known = vec!["game".to_string(), "cpu".to_string()];
         known.extend(self.info().gpu_modules());
         known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "lyrics", "wsl", "docker", "ports"].map(String::from));
+        known.retain(|id| !crate::ui::prefs::HELD_BACK.contains(&id.as_str()));
         known
     }
 

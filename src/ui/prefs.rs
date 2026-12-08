@@ -480,6 +480,10 @@ pub fn set_item_in(entries: &mut [ModuleEntry], id: &str, name: &str, on: bool) 
     }
 }
 
+/// Modules made but not offered yet: not among a machine's (see `Controller::known_modules`), so neither listed in the
+/// settings nor drawn, and what they show not read.
+pub const HELD_BACK: [&str; 1] = ["ports"];
+
 /// Modules off until chosen.
 const DEFAULT_OFF: [&str; 6] = ["system", "time", "lyrics", "wsl", "docker", "ports"];
 
