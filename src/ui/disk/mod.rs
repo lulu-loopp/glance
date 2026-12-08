@@ -98,14 +98,14 @@ impl Tween {
 /// The bar under the tab shown, going to another chosen as the settings' own tabs' does: its end toward it first,
 /// stretching it, its other end after, drawing it in again.
 #[derive(Clone, Copy)]
-struct Mark {
+pub(crate) struct Mark {
     left: Tween,
     right: Tween,
 }
 
 impl Mark {
     /// Under the middle `middle`.
-    fn new(middle: f32) -> Mark {
+    pub(crate) fn new(middle: f32) -> Mark {
         let (left, right) = Mark::ends(middle);
         Mark { left: Tween::new(left, 1.0, EASE), right: Tween::new(right, 1.0, EASE) }
     }
@@ -116,7 +116,7 @@ impl Mark {
     }
 
     /// Going under the middle `middle` (there at once, with less motion asked for).
-    fn go(&mut self, middle: f32, now: Instant) {
+    pub(crate) fn go(&mut self, middle: f32, now: Instant) {
         let (left, right) = Mark::ends(middle);
         if crate::panel::reduced_motion() {
             self.left.set(left);
@@ -139,11 +139,11 @@ impl Mark {
     }
 
     /// Where its ends are now.
-    fn at(&self, now: Instant) -> (f32, f32) {
+    pub(crate) fn at(&self, now: Instant) -> (f32, f32) {
         (self.left.at(now) as f32, self.right.at(now) as f32)
     }
 
-    fn moving(&self, now: Instant) -> bool {
+    pub(crate) fn moving(&self, now: Instant) -> bool {
         self.left.moving(now) || self.right.moving(now)
     }
 }

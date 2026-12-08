@@ -15,8 +15,9 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use crate::disk::map::Rect;
 use crate::history::{stops_of, Field, HardwareError, Limit, Part, Restart, Second, Stop, FIELDS, SECONDS};
 use crate::ui::canvas::{Align, Canvas, Color, Family, Fill, Font, Point};
-use crate::ui::disk::{button, fill, Palette};
+use crate::ui::disk::{button, fill, Mark, Palette};
 use crate::ui::gfx::Frame;
+use crate::ui::motion::{Easing, Transition};
 use crate::ui::text::Lang;
 use crate::ui::theme::Theme;
 
@@ -36,8 +37,16 @@ const HEAD_H: f32 = 22.0;
 const ROW_H: f32 = 26.0;
 const GROUP_H: f32 = 24.0;
 const UNIT_W: f32 = 34.0;
-/// A limit's lane, its name over its band.
-const LANE_H: f32 = 26.0;
+/// A limit's lane under the chart: its name and what held the part back in the range told over its track, and as much
+/// room again after it as there is above the first.
+const LANE_LABEL: f32 = 16.0;
+const LANE_TRACK: f32 = 8.0;
+const LANE_ROOM: f32 = 10.0;
+const LANE_H: f32 = LANE_LABEL + 4.0 + LANE_TRACK + LANE_ROOM;
+/// How tall the ranges' tabs are, the mark under the one shown just below.
+const TABS_H: f32 = 32.0;
+/// How the mark under the ranges' tabs comes and goes as a range is zoomed to and let go of.
+const MARK_FADE: (Duration, Easing) = (Duration::from_millis(160), Easing(0.16, 1.0, 0.3, 1.0));
 /// The shortest range looked at.
 const SHORTEST: u32 = 10;
 /// How long before a stop the range before it shows.
@@ -112,6 +121,23 @@ enum Target {
     Thumb,
 }
 
+/// A range zoomed to, seconds since the Unix epoch (from, till before), and whether it ends at the present: so, it
+/// follows it, as long as it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct View {
+    from: u32,
+    till: u32,
+    live: bool,
+}
+
+impl View {
+    /// The range from `from` till before `till`, it being `now`: following the present where it reaches it (within the
+    /// second it is being read in).
+    fn of((from, till): (u32, u32), now: u32) -> View {
+        View { from, till, live: till + 1 >= now + 1 }
+    }
+}
+
 /// A drag over the charts: where it began and where it is now, as shares of the charts' width.
 #[derive(Clone, Copy, Debug)]
 struct Pick {
@@ -132,8 +158,14 @@ pub struct Viewer {
     logged: (Vec<Restart>, Vec<HardwareError>),
     stops: Vec<Stop>,
     range: Range,
-    /// The range zoomed to, seconds since the Unix epoch (from, till before): none, the range chosen.
-    view: Option<(u32, u32)>,
+    /// The range zoomed to: none, the range chosen.
+    view: Option<View>,
+    /// The mark under the range's tab shown, sliding to another chosen, and how far it shows (none while a range is
+    /// zoomed to).
+    range_mark: Option<Mark>,
+    mark_shown: Transition,
+    /// How soon the chart has moved by half a pixel, where it follows the present: drawn again then.
+    moves_every: Option<Duration>,
     pointer: Option<(f32, f32)>,
     pick: Option<Pick>,
     pressed: Option<Target>,
@@ -173,6 +205,9 @@ impl Viewer {
             stops: Vec::new(),
             range: Range::Hour,
             view: None,
+            range_mark: None,
+            mark_shown: Transition::settled(1.0),
+            moves_every: None,
             pointer: None,
             pick: None,
             pressed: None,
@@ -275,7 +310,8 @@ impl Viewer {
     /// The range looked at (seconds since the Unix epoch, from, till before), it being `at` now.
     fn bounds(&self, at: u32) -> (u32, u32) {
         if let Some(view) = self.view {
-            return view;
+            let span = view.till - view.from;
+            return if view.live { (at + 1 - span, at + 1) } else { (view.from, view.till) };
         }
         match self.range {
             Range::Before(last) => (last + 1 - BEFORE, last + 1),
@@ -288,7 +324,10 @@ impl Viewer {
     /// Drawn on `frame` as it is now, the recording `on` or not, in the colours of `theme` (the skin chosen): whether
     /// anything moves still.
     pub fn draw(&mut self, frame: &Frame, now: Instant, on: bool, theme: &Theme) -> bool {
-        let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let at = since.as_secs() as u32;
+        // (How far into this second it is: a chart that follows the present slides on by as much.)
+        let part = since.subsec_nanos() as f32 / 1e9;
         self.read(now, at);
         self.targets.clear();
         let p = self.palette.clone();
@@ -306,10 +345,12 @@ impl Viewer {
             y += STOP_H + GAP;
         }
         let card = Rect { x: PAGE_X, y, w: page_w, h: (height - y - 28.0).max(200.0) };
-        self.paint_charts(frame, &p, theme, card, at, on, hot);
-        // (Next as what was kept is read again, sooner as the pointer moves: see `moved`.)
-        self.next_frame = now + if self.reading_log.is_some() { Duration::from_millis(100) } else { READ_EVERY };
-        false
+        let moving = self.paint_charts(frame, &p, theme, card, now, at, part, on, hot);
+        // (Next as what was kept is read again, or as the chart following the present has moved by half a pixel, at once
+        // while the tabs' mark moves, sooner as the pointer moves: see `moved`.)
+        let read = if self.reading_log.is_some() { Duration::from_millis(100) } else { READ_EVERY };
+        self.next_frame = if moving { now } else { now + self.moves_every.map_or(read, |every| every.min(read)) };
+        moving
     }
 
     fn spot(&mut self, r: Rect, target: Target) {
@@ -385,41 +426,63 @@ impl Viewer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_charts(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, at: u32, on: bool, hot: Option<Target>) {
+    /// The chart's card, it being `at` and `part` of the next second (since `now`): whether the tabs' mark moves still.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_charts(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, now: Instant, at: u32, part: f32, on: bool, hot: Option<Target>) -> bool {
         let lang = self.lang;
         Self::card(frame, p, r);
         let inner = Rect { x: r.x + 18.0, y: r.y + 14.0, w: r.w - 36.0, h: r.h - 26.0 };
-        // The ranges' buttons.
-        let font = body(13.0, 400.0);
+        // The ranges' tabs, the mark under the one shown sliding to another chosen, as the disk organizer's do (gone
+        // while a range is zoomed to).
+        let font = body(13.0, 600.0);
         let mut ranges: Vec<(Range, &str)> = Vec::new();
         if let Some(last) = self.stops.iter().rev().find_map(|stop| stop.last) {
             ranges.push((Range::Before(last), lang.pick("重启前 10 分钟", "10 min before restart")));
         }
         ranges.extend([(Range::Hour, lang.pick("1 小时", "1 hour")), (Range::Six, lang.pick("6 小时", "6 hours")), (Range::Day, lang.pick("24 小时", "24 hours"))]);
-        let widths: Vec<f32> = ranges.iter().map(|(_, label)| frame.measure(label, font) + 24.0).collect();
-        let bar = Rect { x: inner.x, y: inner.y, w: widths.iter().sum::<f32>() + 4.0 * (ranges.len() as f32 + 1.0), h: 32.0 };
-        fill(frame, p.ground, bar.x, bar.y, bar.w, bar.h, 6.0);
-        let mut x = bar.x + 4.0;
-        for ((range, label), w) in ranges.iter().zip(&widths) {
-            let b = Rect { x, y: bar.y + 3.0, w: *w, h: bar.h - 6.0 };
+        let mut x = inner.x - 12.0;
+        let mut middle = None;
+        for (range, label) in &ranges {
+            let w = frame.measure(label, font) + 24.0;
+            let b = Rect { x, y: inner.y, w, h: TABS_H };
             let chosen = self.view.is_none() && match (self.range, *range) {
                 (Range::Before(_), Range::Before(_)) => self.stops.iter().rev().find_map(|stop| stop.last).is_some_and(|last| self.range == Range::Before(last)),
                 (a, b) => a == b,
             };
-            if chosen {
-                fill(frame, p.card_stroke, b.x - 0.5, b.y - 0.5, b.w + 1.0, b.h + 1.0, 4.5);
-                fill(frame, p.fly, b.x, b.y, b.w, b.h, 4.0);
-            } else if hot == Some(Target::Range(*range)) {
-                fill(frame, p.hover, b.x, b.y, b.w, b.h, 4.0);
+            if !chosen && hot == Some(Target::Range(*range)) {
+                fill(frame, p.hover, b.x, b.y, b.w, b.h, 6.0);
             }
-            centred(frame, label, if chosen { body(13.0, 600.0) } else { font }, p.text, b.x, frame.line_in(font, b.y, b.h), b.w);
+            frame.text(label, font, if chosen { p.text } else { p.text2 }, b.x + 12.0, frame.line_in(font, b.y, b.h), w, Align::Start);
+            if chosen {
+                middle = Some(b.x + b.w / 2.0);
+            }
             self.spot(b, Target::Range(*range));
-            x += w + 4.0;
+            x += w + 2.0;
+        }
+        let bar = Rect { x: inner.x - 12.0, y: inner.y, w: x - 2.0 - (inner.x - 12.0), h: TABS_H };
+        let shows = if middle.is_some() { 1.0 } else { 0.0 };
+        if self.mark_shown.target() != shows {
+            self.mark_shown.retarget(shows, MARK_FADE.0, MARK_FADE.1, now);
+        }
+        let mut moving = !self.mark_shown.done(now);
+        if let Some(middle) = middle {
+            // (Coming back where it had gone: there at once, not sliding from where it was.)
+            let mark = match self.range_mark.as_mut() {
+                Some(mark) if self.mark_shown.value(now) > 0.01 => mark,
+                _ => self.range_mark.insert(Mark::new(middle)),
+            };
+            mark.go(middle, now);
+        }
+        if let Some(mark) = &self.range_mark {
+            moving |= mark.moving(now);
+            let (left, right) = mark.at(now);
+            fill(frame, p.accent.alpha(self.mark_shown.value(now)), left, bar.y + bar.h + 1.0, right - left, 3.0, 1.5);
         }
         let (from, till) = self.bounds(at);
         let span = (till - from).max(1);
         // The range zoomed to, and the way back.
         if self.view.is_some() {
+            let font = body(13.0, 400.0);
             let label = lang.pick("还原", "Reset");
             let w = frame.measure(label, font) + 24.0;
             let b = Rect { x: bar.x + bar.w + 14.0, y: bar.y, w, h: bar.h };
@@ -432,7 +495,7 @@ impl Viewer {
             self.spot(b, Target::Reset);
         }
         // The list on the left, the chart on the right.
-        let top = bar.y + bar.h + 12.0;
+        let top = bar.y + bar.h + 16.0;
         let foot = 16.0 + 6.0 + 18.0;
         let area_h = (inner.y + inner.h - foot - top).max(120.0);
         let table = Rect { x: inner.x, y: top, w: TABLE_W.min(inner.w * 0.5), h: area_h };
@@ -440,27 +503,36 @@ impl Viewer {
         let plot_w = (inner.x + inner.w - plot_x).max(60.0);
         // The limits' lanes kept, under the chart.
         let lanes: Vec<bool> = [true, false].into_iter().filter(|cpu| self.seconds.iter().any(|second| if *cpu { second.cpu_limit.is_some() } else { second.gpu_limit.is_some() })).collect();
-        let chart_h = (area_h - lanes.len() as f32 * LANE_H - if lanes.is_empty() { 0.0 } else { 8.0 }).max(60.0);
+        let chart_h = (area_h - lanes.len() as f32 * LANE_H).max(60.0);
         self.plot = Rect { x: plot_x, y: top, w: plot_w, h: area_h };
         let kept: Vec<Field> = Field::ALL.into_iter().filter(|field| self.seconds.iter().any(|second| second.get(*field).is_some())).collect();
         if !on && self.seconds.is_empty() || kept.is_empty() {
             let said = if on { lang.pick("尚无记录。Glance 运行时会每秒记录一次。", "Nothing recorded yet. Glance records every second while it runs.") } else { lang.pick("记录已关闭。", "Recording is off.") };
             frame.text(said, body(13.0, 400.0), p.text2, inner.x, frame.line_in(body(13.0, 400.0), top + 8.0, 20.0), inner.w, Align::Start);
-            return;
+            self.moves_every = None;
+            return moving;
         }
         // (Taken out while drawn, given back at the end: the targets are spotted as the rows are drawn.)
         let seconds = std::mem::take(&mut self.seconds);
         let first = seconds.partition_point(|second| second.at < from);
         let last = seconds.partition_point(|second| second.at < till);
-        let buckets = (plot_w.floor() as u32).clamp(1, span);
-        let key = (from, till, buckets, seconds.len(), seconds.last().map_or(0, |second| second.at));
+        // (A column of the chart holds as many whole seconds as fit a pixel, counted from 1970: as the range moves on, the
+        // seconds in each stay together, the line sliding along, not drawn anew.)
+        let bucket_s = ((span as f32 / plot_w).ceil() as u32).max(1);
+        let key = (from, till, bucket_s, seconds.len(), seconds.last().map_or(0, |second| second.at));
         if self.summary.as_ref().is_none_or(|summary| summary.key != key) {
-            self.summary = Some(Summary::of(&seconds[first..last], from, buckets, key));
+            self.summary = Some(Summary::of(&seconds[first..last], key));
         }
+        // (A range that ends now slides on as the second goes, by half a pixel a frame at most: drawn again as soon as
+        // it has moved so far, where that is within the second it is read in.)
+        let live = till > at;
+        let shift = if live { part } else { 0.0 };
+        let half_pixel = span as f32 / plot_w / 2.0;
+        self.moves_every = (live && half_pixel < 1.0).then(|| Duration::from_secs_f32(half_pixel));
         let summary = self.summary.take().unwrap();
         let shown = &seconds[first..last];
         // The second the values are told of: under the pointer, else the range's last.
-        let under = self.pointer.filter(|(x, y)| self.pick.is_none() && *x >= plot_x && *x < plot_x + plot_w && *y >= top && *y < top + area_h).map(|(x, _)| from + (((x - plot_x) / plot_w) * span as f32) as u32);
+        let under = self.pointer.filter(|(x, y)| self.pick.is_none() && *x >= plot_x && *x < plot_x + plot_w && *y >= top && *y < top + area_h).map(|(x, _)| (from + (((x - plot_x) / plot_w) * span as f32 + shift) as u32).min(till - 1));
         let told = match under {
             Some(second) => shown[..shown.partition_point(|s| s.at <= second)].last(),
             None => shown.last(),
@@ -472,6 +544,7 @@ impl Viewer {
                 None if self.stops.iter().any(|stop| stop.last == Some(second)) => format!("{} {}", lang.pick("重启前最后一次读数", "Last readings before the restart"), clock(second, true)),
                 _ => clock(second, true),
             };
+            let font = body(13.0, 400.0);
             let w = frame.measure(&said, font) + 2.0;
             frame.text(&said, font, p.text2, inner.x + inner.w - w, frame.line_in(font, bar.y, bar.h), w, Align::Start);
         }
@@ -569,9 +642,11 @@ impl Viewer {
             frame.fill(p.rule, plot_x, top + chart_h * rule as f32 / 4.0, plot_w, 1.0);
         }
         frame.fill(p.rule, plot_x, top + chart_h - 1.0, plot_w, 1.0);
-        // (Seconds told from the range's first: as many since 1970 are more than an `f32` holds to the second.)
-        let x_of = |since: f32| plot_x + since / span as f32 * plot_w;
-        let bucket_s = span as f32 / buckets as f32;
+        // (Seconds told from the range's first: as many since 1970 are more than an `f32` holds to the second. What slid
+        // past the chart's left is cut off.)
+        let x_of = |since: f32| plot_x + (since - shift) / span as f32 * plot_w;
+        let bucket_at = |bucket: usize| ((summary.first + bucket as u32) as i64 * bucket_s as i64 - from as i64) as f32;
+        frame.clip(plot_x, top - 6.0, plot_w, area_h + 6.0);
         for (order, field) in lines.iter().enumerate().rev() {
             let colour = colours[order % colours.len()];
             let Some(stat) = summary.stats[*field as usize] else { continue };
@@ -596,11 +671,11 @@ impl Viewer {
             };
             for (bucket, point) in summary.columns[*field as usize].iter().enumerate() {
                 let Some((value, latest)) = *point else { continue };
-                let second = (bucket as f32 + 0.5) * bucket_s;
+                let second = bucket_at(bucket) + bucket_s as f32 / 2.0;
                 // (Joined where the seconds were not further apart than they were taken.)
                 if let Some((before, before_latest)) = was {
                     let interval = interval_at(shown, latest);
-                    if second - before > bucket_s.max(interval) * 1.5 + 1.0 && latest - before_latest > (interval * 1.5) as u32 + 1 {
+                    if second - before > (bucket_s as f32).max(interval) * 1.5 + 1.0 && latest - before_latest > (interval * 1.5) as u32 + 1 {
                         draw(&mut run);
                     }
                 }
@@ -613,20 +688,37 @@ impl Viewer {
             let said = lang.pick("单击左侧的读数，将其曲线加入图中对比", "Click a reading on the left to compare its line here");
             centred(frame, said, small, p.text2, plot_x, frame.line_in(small, top, chart_h), plot_w);
         }
-        // The limits' lanes: each bucket's strongest limit, named over its band.
+        // The limits' lanes: each named over its track, with how long each limit held the part back in the range (in its
+        // colour, as on the track), the track filled where one did (each column with its strongest).
+        let small_bold = body(12.0, 600.0);
         for (row, cpu) in lanes.iter().enumerate() {
-            let y = top + chart_h + 8.0 + row as f32 * LANE_H;
-            frame.text(if *cpu { lang.pick("CPU 限制", "CPU limit") } else { lang.pick("显卡限制", "GPU limit") }, tiny, p.text3, plot_x, frame.line_in(tiny, y, 14.0), 120.0, Align::Start);
-            frame.fill(p.rule, plot_x, y + LANE_H - 1.0, plot_w, 1.0);
-            let column = &summary.limits[if *cpu { 0 } else { 1 }];
-            let bucket_w = plot_w / buckets as f32;
+            let lane = *cpu as usize ^ 1;
+            let y = top + chart_h + LANE_ROOM + row as f32 * LANE_H;
+            frame.text(if *cpu { lang.pick("CPU 限制", "CPU limit") } else { lang.pick("显卡限制", "GPU limit") }, small_bold, p.text2, plot_x, frame.line_in(small_bold, y, LANE_LABEL), 120.0, Align::Start);
+            let held: Vec<(Color, String)> = summary.held[lane].iter().filter_map(|(limit, seconds)| limit_colours(p, *limit).map(|(_, area)| (area, format!("{} {}", limit_said(Some(*limit), lang), lasted(*seconds, lang))))).collect();
+            let said_x = plot_x + plot_w;
+            if held.is_empty() {
+                let said = if summary.read[lane] { lang.pick("未受限", "Not limited") } else { lang.pick("无读数", "Not read") };
+                frame.text(said, small, p.text3, said_x - 200.0, frame.line_in(small, y, LANE_LABEL), 200.0, Align::End);
+            } else {
+                let widths: Vec<f32> = held.iter().map(|(_, said)| frame.measure(said, small) + 2.0).collect();
+                let mut x = said_x - widths.iter().map(|w| 14.0 + w).sum::<f32>() - 14.0 * (held.len() - 1) as f32;
+                for ((area, said), w) in held.iter().zip(&widths) {
+                    fill(frame, *area, x, y + (LANE_LABEL - 8.0) / 2.0, 8.0, 8.0, 2.0);
+                    frame.text(said, small, p.text2, x + 14.0, frame.line_in(small, y, LANE_LABEL), *w, Align::Start);
+                    x += 14.0 + w + 14.0;
+                }
+            }
+            let track = y + LANE_LABEL + 4.0;
+            fill(frame, p.ground, plot_x, track, plot_w, LANE_TRACK, LANE_TRACK / 2.0);
+            let column = &summary.limits[lane];
             let mut open: Option<(f32, Color)> = None;
             for bucket in 0..=column.len() {
                 let colour = column.get(bucket).copied().flatten().and_then(|limit| limit_colours(p, limit)).map(|(_, area)| area);
-                let x = plot_x + bucket as f32 * bucket_w;
+                let x = x_of(bucket_at(bucket));
                 if open.is_some_and(|(_, was)| Some(was) != colour) {
                     let (start, was) = open.take().unwrap();
-                    fill(frame, was, start, y + 15.0, (x - start).max(1.5), LANE_H - 19.0, 2.0);
+                    fill(frame, was, start, track, (x - start).max(1.5), LANE_TRACK, 2.0);
                 }
                 if let (Some(colour), None) = (colour, open) {
                     open = Some((x, colour));
@@ -643,9 +735,15 @@ impl Viewer {
             let back = stop.back.unwrap_or(till).min(till);
             let (x0, x1) = (x_of((stopped - from) as f32), x_of((back - from) as f32));
             frame.fill(theme.signal.alpha(0.08), x0, top, (x1 - x0).max(0.0), chart_h);
-            frame.stroke_dashed(&[Point { x: x0, y: top - 2.0 }, Point { x: x0, y: top + area_h }], theme.signal, 1.5);
+            // (Over the chart and across each lane's track, not over the lanes' words.)
+            frame.stroke_dashed(&[Point { x: x0, y: top - 2.0 }, Point { x: x0, y: top + chart_h }], theme.signal, 1.5);
+            for row in 0..lanes.len() {
+                let track = top + chart_h + LANE_ROOM + row as f32 * LANE_H + LANE_LABEL + 4.0;
+                frame.fill(theme.signal, x0 - 0.75, track - 2.0, 1.5, LANE_TRACK + 4.0);
+            }
             frame.fill_circle(theme.signal, Point { x: x0, y: top - 2.0 }, 4.0);
         }
+        frame.unclip();
         // The drag, and the line under the pointer with what each line reads there.
         if let Some(pick) = self.pick {
             let (a, b) = (pick.from.min(pick.to), pick.from.max(pick.to));
@@ -683,25 +781,12 @@ impl Viewer {
         centred(frame, &clock(from + span / 2, fine), small, p.text2, plot_x + plot_w / 3.0, frame.line_in(small, axis_y, 16.0), plot_w / 3.0);
         frame.text(&end, small, p.text2, plot_x + plot_w * 2.0 / 3.0, frame.line_in(small, axis_y, 16.0), plot_w / 3.0, Align::End);
         let legend_y = axis_y + 22.0;
-        let seen = |limit: Limit| summary.limits.iter().any(|column| column.contains(&Some(limit)));
-        let mut x = plot_x;
-        for (limit, said) in [
-            (Limit::Thermal, lang.pick("受温度限制", "Thermal limit")),
-            (Limit::Power, lang.pick("受功耗限制", "Power limit")),
-            (Limit::Current, lang.pick("受电流或电压限制", "Current or voltage limit")),
-            (Limit::Hardware, lang.pick("主板降频", "Board slowdown")),
-        ] {
-            let Some((_, area)) = limit_colours(p, limit).filter(|_| seen(limit)) else { continue };
-            fill(frame, area, x, legend_y + 3.0, 14.0, 10.0, 2.0);
-            let w = frame.measure(said, small) + 2.0;
-            frame.text(said, small, p.text2, x + 20.0, frame.line_in(small, legend_y, 16.0), w, Align::Start);
-            x += 20.0 + w + 16.0;
-        }
-        // (Under the list, where the legend leaves it room whatever the language.)
+        // (Under the list, beside the time along the chart.)
         let hint = lang.pick("在曲线上拖动可放大，滚轮缩放，双击还原", "Drag over the chart to zoom in, double-click to reset");
         frame.text(hint, small, p.text3, cols.name - 20.0, frame.line_in(small, legend_y, 16.0), table.w, Align::Start);
         self.summary = Some(summary);
         self.seconds = seconds;
+        moving
     }
 
     /// The list's scroll thumb, as it is scrolled now: none where it all shows.
@@ -767,7 +852,7 @@ impl Viewer {
                 let span = (till - from) as f32;
                 let a = from + (pick.from.min(pick.to) * span).floor() as u32;
                 let b = from + (pick.from.max(pick.to) * span).ceil() as u32;
-                self.view = Some(widened(a, b, now));
+                self.view = Some(View::of(widened(a, b, now), now));
             }
             return;
         }
@@ -820,7 +905,7 @@ impl Viewer {
         let about = from as f64 + share * span;
         let to_span = (span * 0.8f64.powf(delta as f64 / 120.0)).clamp(SHORTEST as f64, SECONDS as f64);
         let a = (about - share * to_span).round().max(0.0) as u32;
-        self.view = Some(widened(a, a + to_span.round() as u32, now));
+        self.view = Some(View::of(widened(a, a + to_span.round() as u32, now), now));
         self.next_frame = Instant::now();
     }
 
@@ -847,7 +932,7 @@ impl Viewer {
     /// Zoomed to `view`, the pointer at (`x`, `y`) (for pictures).
     #[cfg(test)]
     pub fn pretend_looking(&mut self, view: Option<(u32, u32)>, pointer: Option<(f32, f32)>) {
-        self.view = view;
+        self.view = view.map(|(from, till)| View { from, till, live: false });
         self.pointer = pointer;
     }
 
@@ -904,24 +989,34 @@ struct Stat {
 }
 
 /// What a range holds, summed up once for as long as it and what was kept stay as they were: each reading's `Stat`,
-/// its mean in each of the chart's columns with the latest second in it, and each column's strongest limit of the CPU
-/// and of the card.
+/// its mean in each of the chart's columns with the latest second in it, each column's strongest limit of the CPU and
+/// of the card, and for each how long each limit held it back, and whether its limits were read at all.
 struct Summary {
+    /// The range (from, till before), the seconds a column holds, how many seconds were kept and the last's.
     key: (u32, u32, u32, usize, u32),
+    /// The first column's number, counted from 1970 in columns.
+    first: u32,
     stats: [Option<Stat>; FIELDS],
     columns: Vec<Vec<Option<(f32, u32)>>>,
     limits: [Vec<Option<Limit>>; 2],
+    /// The CPU's and the card's: each limit that held it back, the strongest first, with how many seconds it did.
+    held: [Vec<(Limit, u32)>; 2],
+    read: [bool; 2],
 }
 
 impl Summary {
-    /// Of the seconds `shown` (in order, from `from` on), in `buckets` columns over the range of `key`.
-    fn of(shown: &[Second], from: u32, buckets: u32, key: (u32, u32, u32, usize, u32)) -> Summary {
-        let span = (key.1 - from).max(1) as u64;
+    /// Of the seconds `shown` (in order, within the range of `key`), in columns of as many seconds as it says.
+    fn of(shown: &[Second], key: (u32, u32, u32, usize, u32)) -> Summary {
+        let (from, till, bucket_s, ..) = key;
+        let first = from / bucket_s;
+        let buckets = ((till.max(from + 1) - 1) / bucket_s - first + 1) as usize;
         let mut stats = [None; FIELDS];
-        let mut sums = vec![vec![(0.0f64, 0u32, 0u32); buckets as usize]; FIELDS];
-        let mut limits = [vec![None; buckets as usize], vec![None; buckets as usize]];
+        let mut sums = vec![vec![(0.0f64, 0u32, 0u32); buckets]; FIELDS];
+        let mut limits = [vec![None; buckets], vec![None; buckets]];
+        let mut lasted = [[0f32; 5], [0f32; 5]];
+        let mut read = [false; 2];
         for second in shown {
-            let bucket = (((second.at - from) as u64 * buckets as u64 / span) as usize).min(buckets as usize - 1);
+            let bucket = ((second.at / bucket_s - first) as usize).min(buckets - 1);
             for field in Field::ALL {
                 let Some(value) = second.get(field) else { continue };
                 let stat: &mut Option<Stat> = &mut stats[field as usize];
@@ -934,14 +1029,36 @@ impl Summary {
             }
             for (at, limit) in [second.cpu_limit, second.gpu_limit].into_iter().enumerate() {
                 let Some(limit) = limit else { continue };
+                read[at] = true;
+                // (Each reading stands for as long as readings were being taken apart.)
+                lasted[at][strength(limit) as usize] += second.interval_ms as f32 / 1000.0;
                 let strongest = &mut limits[at][bucket];
                 if strongest.is_none_or(|was| strength(limit) > strength(was)) {
                     *strongest = Some(limit);
                 }
             }
         }
+        let held = lasted.map(|lasted| {
+            [Limit::Thermal, Limit::Current, Limit::Power, Limit::Hardware].into_iter().filter_map(|limit| Some((limit, lasted[strength(limit) as usize].round() as u32)).filter(|(_, seconds)| *seconds > 0)).collect()
+        });
         let columns = sums.into_iter().map(|column| column.into_iter().map(|(sum, n, latest)| (n > 0).then(|| ((sum / n as f64) as f32, latest))).collect()).collect();
-        Summary { key, stats, columns, limits }
+        Summary { key, first, stats, columns, limits, held, read }
+    }
+}
+
+/// How long `seconds` lasted, as a limit's time is told: in seconds under a minute, minutes under an hour, else hours and
+/// minutes.
+fn lasted(seconds: u32, lang: Lang) -> String {
+    match seconds {
+        0..60 => format!("{seconds} {}", lang.pick("秒", "s")),
+        60..3600 => format!("{} {}", (seconds + 30) / 60, lang.pick("分钟", "min")),
+        _ => {
+            let minutes = (seconds + 30) / 60;
+            match minutes % 60 {
+                0 => format!("{} {}", minutes / 60, lang.pick("小时", "h")),
+                rest => format!("{} {} {rest} {}", minutes / 60, lang.pick("小时", "h"), lang.pick("分钟", "min")),
+            }
+        }
     }
 }
 
@@ -1168,6 +1285,56 @@ mod tests {
         assert_eq!(widened(100, 400, now), (now + 1 - SECONDS, now + 301 - SECONDS));
         assert_eq!(widened(now - 5, now + 50, now), (now + 1 - 55, now + 1));
         assert_eq!(widened(0, now, now), (now + 1 - SECONDS, now + 1));
+    }
+
+    /// As a range moves on by a second, its columns hold the seconds they held: the line slides along, not drawn anew
+    /// (its columns' means told of the same seconds), as a range of the same length does wherever it starts.
+    #[test]
+    fn a_range_moving_on_keeps_its_columns() {
+        let seconds: Vec<Second> = (1_000..5_000).map(|at| Second { values: [Some((at % 17) as f32); FIELDS], ..second(at) }).collect();
+        let of = |from: u32| {
+            let shown: Vec<Second> = seconds.iter().filter(|second| second.at >= from && second.at < from + 3600).cloned().collect();
+            Summary::of(&shown, (from, from + 3600, 5, shown.len(), shown.last().unwrap().at))
+        };
+        let (a, b) = (of(1_200), of(1_201));
+        assert_eq!((a.first, b.first), (240, 240));
+        // (Every column but the first, which lost a second, and the last, which took one in.)
+        let column = |summary: &Summary| summary.columns[Field::CpuTemp as usize].clone();
+        assert_eq!(column(&a)[1..720], column(&b)[1..720]);
+        let (a, b) = (of(1_204), of(1_205));
+        assert_eq!(b.first, a.first + 1);
+        assert_eq!(column(&a)[2..column(&a).len() - 1], column(&b)[1..column(&b).len() - 1]);
+    }
+
+    /// How long each limit held a part back in a range is told by each reading's interval, the strongest first, and
+    /// a part whose limits were read but never held it back is told so.
+    #[test]
+    fn how_long_each_limit_held_a_part_back_is_told() {
+        let mut seconds: Vec<Second> = (0..200).map(|at| Second { cpu_limit: Some(Limit::Free), ..second(1_000 + at) }).collect();
+        for second in &mut seconds[10..40] {
+            second.cpu_limit = Some(Limit::Power);
+        }
+        for second in &mut seconds[100..190] {
+            second.cpu_limit = Some(Limit::Thermal);
+            second.interval_ms = 2000;
+        }
+        let summary = Summary::of(&seconds, (1_000, 1_200, 1, 200, 1_199));
+        assert_eq!(summary.held[0], vec![(Limit::Thermal, 180), (Limit::Power, 30)]);
+        assert_eq!((summary.read, summary.held[1].clone()), ([true, false], Vec::new()));
+        let summary = Summary::of(&seconds[50..90], (1_050, 1_090, 1, 40, 1_089));
+        assert!(summary.read[0] && summary.held[0].is_empty());
+        assert_eq!([lasted(45, Lang::Zh), lasted(150, Lang::Zh), lasted(3600, Lang::En), lasted(5000, Lang::Zh)], ["45 秒", "3 分钟", "1 h", "1 小时 23 分钟"]);
+    }
+
+    /// A range zoomed to that reaches the present follows it, as long as it was; one that does not stays where it is.
+    #[test]
+    fn a_range_zoomed_to_the_present_follows_it() {
+        let now = 520_000;
+        let mut viewer_view = View::of((now - 599, now + 1), now);
+        assert!(viewer_view.live);
+        viewer_view.till -= 1;
+        assert!(View::of((viewer_view.from, viewer_view.till), now).live, "within the second being read");
+        assert!(!View::of((now - 900, now - 300), now).live);
     }
 
     #[test]
