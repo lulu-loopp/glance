@@ -12059,6 +12059,8 @@ mod pictures {
             (Lang::Zh, false, "programs", "glass"),
             (Lang::En, true, "programs", "glass"),
             (Lang::Zh, false, "before", "paper"),
+            (Lang::Zh, false, "full", "glass"),
+            (Lang::Zh, true, "full", "glass"),
         ] {
             with_ui(|ui| {
                 ui.lang = lang;
@@ -12076,6 +12078,8 @@ mod pictures {
                     "zoomed" => history.pretend_looking(Some((stop - 50, stop + 10)), Some((900.0, 560.0))),
                     "day" => history.pretend_looking(Some((at + 1 - crate::history::SECONDS, at + 1)), Some((700.0, 600.0))),
                     "programs" => history.pretend_scrolled(),
+                    // (All eight places taken: the rest not to be chosen.)
+                    "full" => history.pretend_chosen(&crate::history::Field::ALL[..8]),
                     _ => {}
                 }
             });

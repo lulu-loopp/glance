@@ -305,9 +305,10 @@ pub struct Viewer {
     flip: bool,
     /// Whether a range was chosen yet: till one is, the latest stop's is shown as it is found.
     chosen: bool,
-    /// The readings whose lines are laid over the chart, in the order chosen, and whether that changed since the
-    /// window last asked (see `take_lines`).
-    lines: Vec<Field>,
+    /// The readings whose lines are laid over the chart, each in the place it took as it was chosen (its colour's: see
+    /// `line_colours`), the first free one, kept as others are taken off: and whether that changed since the window
+    /// last asked (see `take_lines`).
+    lines: [Option<Field>; LINES_MOST],
     lines_changed: bool,
     /// What the range holds, as last summed up (see `Summary`).
     summary: Option<Summary>,
@@ -352,7 +353,13 @@ impl Viewer {
             plot: Rect::default(),
             flip: false,
             chosen: false,
-            lines: lines.iter().filter_map(|key| Field::of_key(key)).collect(),
+            lines: {
+                let mut places = [None; LINES_MOST];
+                for (place, field) in places.iter_mut().zip(lines.iter().filter_map(|key| Field::of_key(key))) {
+                    *place = Some(field);
+                }
+                places
+            },
             lines_changed: false,
             summary: None,
             list: Rect::default(),
@@ -403,7 +410,7 @@ impl Viewer {
     /// The readings whose lines are laid over the chart (by `Field::key`), where they changed since this was last asked:
     /// the window keeps them in the settings.
     pub fn take_lines(&mut self) -> Option<Vec<String>> {
-        std::mem::take(&mut self.lines_changed).then(|| self.lines.iter().map(|field| field.key().to_string()).collect())
+        std::mem::take(&mut self.lines_changed).then(|| self.lines.iter().flatten().map(|field| field.key().to_string()).collect())
     }
 
     fn client(&self) -> (f32, f32) {
@@ -675,8 +682,12 @@ impl Viewer {
             frame.text(&said, font, p.text2, told_right - w, frame.line_in(font, bar.y, bar.h), w, Align::Start);
         }
         let colours = line_colours(p);
-        let lines: Vec<Field> = self.lines.iter().copied().filter(|field| kept.contains(field)).collect();
-        let colour_of = |field: Field| lines.iter().position(|one| *one == field).map(|at| colours[at % colours.len()]);
+        // (Each with its place's colour, those the range kept readings of.)
+        let laid: Vec<(Field, Color)> = self.lines.iter().zip(colours).filter_map(|(field, colour)| field.filter(|field| kept.contains(field)).map(|field| (field, colour))).collect();
+        let lines: Vec<Field> = laid.iter().map(|(field, _)| *field).collect();
+        let colour_of = |field: Field| laid.iter().find(|(one, _)| *one == field).map(|(_, colour)| *colour);
+        // (All the places taken: no other reading may be chosen till one is taken off.)
+        let full = self.lines.iter().all(Option::is_some);
 
         // The list: a head, then each group's readings kept, the limits after.
         let small = body(12.0, 400.0);
@@ -724,15 +735,17 @@ impl Viewer {
                     Row::Reading(field) => {
                         let b = Rect { x: table.x, y, w: table.w - 10.0, h: h - 2.0 };
                         let colour = colour_of(field);
+                        // (Not to be chosen while all the places are taken: its box faint, the row not lit nor pressed.)
+                        let choosable = colour.is_some() || !full;
                         // (Its mark tells it is on the chart: the row is lit under the pointer alone.)
-                        if hot == Some(Target::Row(field)) {
+                        if choosable && hot == Some(Target::Row(field)) {
                             fill(frame, p.hover, b.x, b.y, b.w, b.h, 4.0);
                         }
                         // Its mark: filled in its line's colour where it is on the chart, an empty box where not.
                         let m = Rect { x: table.x + 8.0, y: y + (h - 12.0) / 2.0 - 1.0, w: 12.0, h: 12.0 };
                         match colour {
                             Some(colour) => fill(frame, colour, m.x, m.y, m.w, m.h, 3.0),
-                            None => frame.stroke_rounded(Fill::Solid(p.text3), m.x + 0.75, m.y + 0.75, m.w - 1.5, m.h - 1.5, 2.5, 1.5),
+                            None => frame.stroke_rounded(Fill::Solid(if choosable { p.text3 } else { p.text3.alpha(0.35) }), m.x + 0.75, m.y + 0.75, m.w - 1.5, m.h - 1.5, 2.5, 1.5),
                         }
                         let (name, unit, decimals, per) = chart_of(field, lang);
                         frame.text(name, small, p.text, cols.name, frame.line_in(small, y, h - 2.0), cols.numbers[0].0 - cols.name - 4.0, Align::Start);
@@ -747,7 +760,7 @@ impl Viewer {
                             frame.text(&said(value), small, p.text2, x, frame.line_in(small, y, h - 2.0), w, Align::End);
                         }
                         let visible = Rect { x: b.x, y: b.y.max(list.y), w: b.w, h: (b.y + b.h).min(list.y + list.h) - b.y.max(list.y) };
-                        if visible.h > 0.0 {
+                        if visible.h > 0.0 && choosable {
                             self.spot(visible, Target::Row(field));
                         }
                     }
@@ -782,8 +795,8 @@ impl Viewer {
         let bucket_at = |bucket: usize| ((summary.first + bucket as u32) as i64 * bucket_s as i64 - from as i64) as f32;
         frame.clip(plot_x, top - 6.0, plot_w, area_h + 6.0);
         let ranges = shared_ranges(&lines, |field| summary.stats[field as usize].map(|stat| (stat.least, stat.most)));
-        for (order, field) in lines.iter().enumerate().rev() {
-            let colour = colours[order % colours.len()];
+        for (order, (field, colour)) in laid.iter().enumerate().rev() {
+            let colour = *colour;
             let Some((least, most)) = ranges[order] else { continue };
             let pad = ((most - least) * 0.12).max(most.abs() * 0.02).max(1e-3);
             let (least, most) = (least - pad, most + pad);
@@ -898,7 +911,7 @@ impl Viewer {
                     .enumerate()
                     .map(|(order, field)| {
                         let (name, unit, decimals, per) = chart_of(*field, lang);
-                        (colours[order % colours.len()], format!("{name} {} {unit}", told.get(*field).map_or("—".to_string(), |value| format!("{:.decimals$}", value / per))))
+                        (laid[order].1, format!("{name} {} {unit}", told.get(*field).map_or("—".to_string(), |value| format!("{:.decimals$}", value / per))))
                     })
                     .collect();
                 let w = said.iter().map(|(_, line)| frame.measure(line, small)).fold(frame.measure(&clock(told.at, true), tiny), f32::max) + 40.0;
@@ -1304,16 +1317,19 @@ impl Viewer {
                 let (from, till) = self.bounds(now);
                 self.look(View { from: 0, till: till - from, live: true });
             }
-            Target::Row(field) => {
-                match self.lines.iter().position(|one| *one == field) {
-                    Some(at) => {
-                        self.lines.remove(at);
-                    }
-                    None => self.lines.push(field),
-                }
-                self.lines_changed = true;
-            }
+            Target::Row(field) => self.choose(field),
             Target::Thumb => {}
+        }
+    }
+
+    /// A reading's line laid over the chart, or taken off where it is: taken off, its place left free (the others keep
+    /// theirs, and their colours: a line taken off before them changed them all), else put in the first free place,
+    /// none while all are taken.
+    fn choose(&mut self, field: Field) {
+        let place = self.lines.iter().position(|one| *one == Some(field)).or_else(|| self.lines.iter().position(Option::is_none));
+        if let Some(place) = place {
+            self.lines[place] = if self.lines[place] == Some(field) { None } else { Some(field) };
+            self.lines_changed = true;
         }
     }
 
@@ -1385,6 +1401,15 @@ impl Viewer {
         self.moments = moments;
         self.picked = picked;
         self.programs = None;
+    }
+
+    /// The readings `fields` chosen in turn (for pictures).
+    #[cfg(test)]
+    pub fn pretend_chosen(&mut self, fields: &[Field]) {
+        self.lines = [None; LINES_MOST];
+        for field in fields {
+            self.choose(*field);
+        }
     }
 
     /// Scrolled to the page's foot (for pictures).
@@ -1600,10 +1625,55 @@ fn interval_at(shown: &[Second], at: u32) -> f32 {
     shown[..shown.partition_point(|second| second.at <= at)].last().map_or(1.0, |second| second.interval_ms as f32 / 1000.0)
 }
 
-/// The lines' colours in the order they were chosen: the window's accent, then the disk organizer's coral, teal, green
-/// and slate.
-fn line_colours(p: &Palette) -> [Color; 5] {
-    [p.accent, p.hue[2], p.hue[5], p.hue[6], p.hue[3]]
+/// How many lines may be laid over the chart at once: as many as there are colours told apart (more on one chart are
+/// not told apart either way).
+const LINES_MOST: usize = 8;
+
+/// The lines' colours, by the place each line took as it was chosen: the window's accent, then seven of the disk
+/// organizer's coral, teal, green, purple, amber, blue and grey and a rose, the one whose hue is nearest the accent's
+/// left out (the grey where the accent is as grey). A slate beside a blue accent, and five colours gone round again
+/// from the sixth line, were not told apart.
+fn line_colours(p: &Palette) -> [Color; LINES_MOST] {
+    let rose = if p.dark { Color::hex(0xF08ABF, 1.0) } else { Color::hex(0xC94C8C, 1.0) };
+    let others = [p.hue[2], p.hue[5], p.hue[6], p.hue[0], p.hue[4], rose, p.hue[1], p.hue[7]];
+    let nearest = others.iter().enumerate().min_by(|(_, a), (_, b)| hue_apart(**a, p.accent).total_cmp(&hue_apart(**b, p.accent))).map_or(0, |(at, _)| at);
+    let mut colours = [p.accent; LINES_MOST];
+    for (place, colour) in others.iter().enumerate().filter(|(at, _)| *at != nearest).map(|(_, colour)| *colour).enumerate() {
+        colours[place + 1] = colour;
+    }
+    colours
+}
+
+/// How far apart two colours' hues are, as a share of the way round (0 to 0.5), a grey's (no hue) as far from every
+/// hue as the other's colour is strong, and nothing from another grey.
+fn hue_apart(a: Color, b: Color) -> f32 {
+    // (Its hue as a share of the way round, and how strong its colour is.)
+    let hue = |c: Color| {
+        let (most, least) = (c.r.max(c.g).max(c.b), c.r.min(c.g).min(c.b));
+        let chroma = most - least;
+        let sixth = if chroma <= 1e-4 {
+            0.0
+        } else if most == c.r {
+            ((c.g - c.b) / chroma).rem_euclid(6.0)
+        } else if most == c.g {
+            (c.b - c.r) / chroma + 2.0
+        } else {
+            (c.r - c.g) / chroma + 4.0
+        };
+        (sixth / 6.0, chroma)
+    };
+    let ((ha, ca), (hb, cb)) = (hue(a), hue(b));
+    // (Below this a colour reads as grey.)
+    const GREY: f32 = 0.12;
+    match (ca < GREY, cb < GREY) {
+        (true, true) => 0.0,
+        (true, false) => cb.min(0.5),
+        (false, true) => ca.min(0.5),
+        (false, false) => {
+            let apart = (ha - hb).abs();
+            apart.min(1.0 - apart)
+        }
+    }
 }
 
 /// A limit's colour as words are written in it, and as its band is filled (the disk organizer's, as its kinds'
@@ -1901,6 +1971,46 @@ mod tests {
         viewer.wheel(120);
         assert!(!viewer.view.live);
         assert!(viewer.view.from > from && viewer.view.till < till, "{:?}", viewer.view);
+    }
+
+    /// Lines chosen take the first free place, and its colour: one taken off leaves the others' colours as they were,
+    /// the next chosen taking its place; with all eight places taken another reading is not laid over the chart. Kept
+    /// in the settings in their places' order.
+    #[test]
+    fn a_line_keeps_its_colour_and_no_more_than_eight_are_chosen() {
+        let fields: Vec<Field> = Field::ALL.iter().copied().take(LINES_MOST + 1).collect();
+        let mut viewer = Viewer::new(HWND::default(), false, Lang::Zh, &[]);
+        for field in &fields {
+            viewer.choose(*field);
+        }
+        assert_eq!(viewer.lines, std::array::from_fn(|at| Some(fields[at])), "the ninth not laid over the chart");
+        viewer.choose(fields[1]);
+        assert_eq!(viewer.lines[1], None);
+        assert_eq!(viewer.lines[2], Some(fields[2]), "the others keep their places");
+        viewer.choose(fields[LINES_MOST]);
+        assert_eq!(viewer.lines[1], Some(fields[LINES_MOST]), "the next chosen takes the place left");
+        let kept = viewer.take_lines().unwrap();
+        assert_eq!(kept.len(), LINES_MOST);
+        assert_eq!(Viewer::new(HWND::default(), false, Lang::Zh, &kept).lines, viewer.lines);
+    }
+
+    /// The eight colours are told apart whatever the window's accent: no two within 20 degrees of hue of each other (the
+    /// nearest, as Windows' accents go, 22 to 26 degrees apart: a blue's and a teal's, an orange accent's and the
+    /// amber's), the grey's from a grey accent left out (a slate beside a blue accent was not told apart).
+    #[test]
+    fn the_lines_colours_are_told_apart_from_the_accent() {
+        for dark in [false, true] {
+            for accent in [0x0078D4, 0x107C10, 0x8764B8, 0xCA5010, 0xE81123, 0x038387, 0x767676] {
+                let mut palette = Palette::new(dark);
+                palette.accent = Color::hex(accent, 1.0);
+                let colours = line_colours(&palette);
+                for (at, a) in colours.iter().enumerate() {
+                    for b in &colours[at + 1..] {
+                        assert!(hue_apart(*a, *b) * 360.0 >= 20.0, "{accent:06X} dark {dark}: {a:?} and {b:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
