@@ -4012,9 +4012,12 @@ impl<'a> Panel<'a> {
             self.hover_again();
             self.next_frame = self.next_frame.min(due.max(now + std::time::Duration::from_millis(16)));
         }
-        self.follow_sound(cursor, client, on_panel, now);
-        self.follow_tray(cursor, client, on_panel, now);
-        self.follow_pc_name(cursor, on_panel, now);
+        // (What opens as the pointer rests on it, only where the pointer is on the panel, not on a window over it: see
+        // `window::covered_at`.)
+        let pointed = on_panel && !crate::ui::window::covered_at(self.window.hwnd, cursor);
+        self.follow_sound(cursor, client, pointed, now);
+        self.follow_tray(cursor, client, pointed, now);
+        self.follow_pc_name(cursor, pointed, now);
         // Around the panel the window is only shadow; clicks there belong
         // to whatever is underneath.
         self.window.set_click_through(!on_panel);

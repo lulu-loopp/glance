@@ -5873,10 +5873,12 @@ impl Widget {
         }
         // The sound's page opened as the pointer rests on the output's name, closed as it has left it, the page and
         // their way between (see `outputs::Rest`).
+        // (Only where the pointer is on it, not on a window over it: see `window::covered_at`.)
+        let pointed = hovered && !cursor.is_some_and(|c| crate::ui::window::covered_at(self.window.hwnd, c));
         let sound_up = crate::ui::beside::sound_up_for(self.window.hwnd);
         let sound_holds = sound_up && cursor.is_some_and(crate::ui::beside::sound_holds);
         // (On the name where the pointer is now, as the PCs' name is: see below.)
-        let on_outputs = hovered && cursor.is_some_and(|c| self.hits_on_screen().iter().any(|(rect, hit)| *hit == view::Hit::Outputs && c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom));
+        let on_outputs = pointed && cursor.is_some_and(|c| self.hits_on_screen().iter().any(|(rect, hit)| *hit == view::Hit::Outputs && c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom));
         match self.sound_rest.follow(on_outputs, sound_holds, sound_up, now) {
             crate::ui::outputs::Act::Open => self.open_sound(),
             crate::ui::outputs::Act::Close => crate::ui::beside::close(),
@@ -5886,7 +5888,7 @@ impl Widget {
         // (On the button by where it is on the screen, not by what the pointer's moves last lit: the flyout taking the
         // front, what they lit was let go of while the pointer stayed on the button, and the flyout closed as it came.)
         let tray_holds = cursor.is_some_and(crate::ui::hidden_icons::holds);
-        let on_button = hovered && cursor.is_some_and(|c| self.hits_on_screen().iter().any(|(rect, hit)| *hit == view::Hit::Time && c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom));
+        let on_button = pointed && cursor.is_some_and(|c| self.hits_on_screen().iter().any(|(rect, hit)| *hit == view::Hit::Time && c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom));
         let tray_up = crate::ui::hidden_icons::up_from(self.window.hwnd);
         match self.tray_rest.follow(on_button, tray_holds, tray_up, now) {
             crate::ui::outputs::Act::Open => self.open_tray(),
@@ -5895,7 +5897,7 @@ impl Widget {
         }
         // So is the list of the PCs, as the pointer rests on the name of the one shown and leaves it (and the list).
         let name = self.hits_on_screen().into_iter().find(|(_, hit)| *hit == view::Hit::PcName).map(|(rect, _)| rect);
-        let on_name = hovered && cursor.zip(name).is_some_and(|(c, rect)| c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom);
+        let on_name = pointed && cursor.zip(name).is_some_and(|(c, rect)| c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom);
         // (On the list, or on the way to it from the name: see `outputs::on_way`.)
         if self.pcs_up.is_none() {
             self.pcs_way = Default::default();
