@@ -12059,8 +12059,8 @@ mod pictures {
             (Lang::Zh, false, "programs", "glass"),
             (Lang::En, true, "programs", "glass"),
             (Lang::Zh, false, "before", "paper"),
-            (Lang::Zh, false, "full", "glass"),
-            (Lang::Zh, true, "full", "glass"),
+            (Lang::Zh, false, "panes", "glass"),
+            (Lang::Zh, true, "panes", "glass"),
         ] {
             with_ui(|ui| {
                 ui.lang = lang;
@@ -12077,9 +12077,14 @@ mod pictures {
                 match looking {
                     "zoomed" => history.pretend_looking(Some((stop - 50, stop + 10)), Some((900.0, 560.0))),
                     "day" => history.pretend_looking(Some((at + 1 - crate::history::SECONDS, at + 1)), Some((700.0, 600.0))),
-                    "programs" => history.pretend_scrolled(),
-                    // (All eight places taken: the rest not to be chosen.)
-                    "full" => history.pretend_chosen(&crate::history::Field::ALL[..8]),
+                    "programs" => history.pretend_scrolled(true),
+                    // (Lines of each group, each group's on its own chart, the pointer over the graphics card's.)
+                    "panes" => {
+                        use crate::history::Field;
+                        history.pretend_chosen(&[Field::CpuTemp, Field::CpuPower, Field::CpuLoad, Field::GpuTemp, Field::GpuHotSpot, Field::GpuPower, Field::MemoryLoad, Field::NetDown]);
+                        history.pretend_scrolled(false);
+                        history.pretend_looking(None, Some((1000.0, 470.0)));
+                    }
                     _ => {}
                 }
             });

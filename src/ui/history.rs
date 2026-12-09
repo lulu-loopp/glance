@@ -81,6 +81,32 @@ const GROUPS: [(&str, &str, &[Field]); 3] = [
     ("其他", "Other", &[Field::MemoryLoad, Field::BoardTemp, Field::DriveTemp, Field::NetDown, Field::NetUp, Field::DiskRead, Field::DiskWrite]),
 ];
 
+/// The room over each chart for its name, where there are more than one (DIPs), and between one chart and the next.
+const PANE_SAYS: f32 = 18.0;
+const PANE_GAP: f32 = 14.0;
+
+/// Where each of `count` charts is in the chart's room from `top`, `tall` (DIPs): its top and height, as tall as each
+/// other, `PANE_GAP` apart.
+fn pane_rooms(top: f32, tall: f32, count: usize) -> Vec<(f32, f32)> {
+    let each = (tall - (count - 1) as f32 * PANE_GAP) / count as f32;
+    (0..count).map(|at| (top + at as f32 * (each + PANE_GAP), each)).collect()
+}
+
+/// Where a reading is in its group (see `GROUPS`): its line's colour's place (see `line_colours`).
+fn place_in_group(field: Field) -> usize {
+    GROUPS.iter().find_map(|(.., fields)| fields.iter().position(|one| *one == field)).unwrap_or(0)
+}
+
+/// The charts the lines chosen are drawn on, top to bottom (see `GROUPS`): one for each group with a line chosen, its
+/// name, and its lines in the list's order. None with none chosen.
+fn panes(lines: &[Field], lang: Lang) -> Vec<(&'static str, Vec<Field>)> {
+    GROUPS
+        .iter()
+        .map(|(zh, en, fields)| (lang.pick(zh, en), fields.iter().copied().filter(|field| lines.contains(field)).collect::<Vec<_>>()))
+        .filter(|(_, fields)| !fields.is_empty())
+        .collect()
+}
+
 /// A chart's name, its unit and how many decimals its values are told with, and what a value kept is divided by for
 /// that unit (rates are kept in bytes a second).
 fn chart_of(field: Field, lang: Lang) -> (&'static str, &'static str, usize, f32) {
@@ -305,10 +331,9 @@ pub struct Viewer {
     flip: bool,
     /// Whether a range was chosen yet: till one is, the latest stop's is shown as it is found.
     chosen: bool,
-    /// The readings whose lines are laid over the chart, each in the place it took as it was chosen (its colour's: see
-    /// `line_colours`), the first free one, kept as others are taken off: and whether that changed since the window
-    /// last asked (see `take_lines`).
-    lines: [Option<Field>; LINES_MOST],
+    /// The readings whose lines are laid over the charts, in the order chosen, and whether that changed since the
+    /// window last asked (see `take_lines`).
+    lines: Vec<Field>,
     lines_changed: bool,
     /// What the range holds, as last summed up (see `Summary`).
     summary: Option<Summary>,
@@ -353,13 +378,7 @@ impl Viewer {
             plot: Rect::default(),
             flip: false,
             chosen: false,
-            lines: {
-                let mut places = [None; LINES_MOST];
-                for (place, field) in places.iter_mut().zip(lines.iter().filter_map(|key| Field::of_key(key))) {
-                    *place = Some(field);
-                }
-                places
-            },
+            lines: lines.iter().filter_map(|key| Field::of_key(key)).collect(),
             lines_changed: false,
             summary: None,
             list: Rect::default(),
@@ -410,7 +429,7 @@ impl Viewer {
     /// The readings whose lines are laid over the chart (by `Field::key`), where they changed since this was last asked:
     /// the window keeps them in the settings.
     pub fn take_lines(&mut self) -> Option<Vec<String>> {
-        std::mem::take(&mut self.lines_changed).then(|| self.lines.iter().flatten().map(|field| field.key().to_string()).collect())
+        std::mem::take(&mut self.lines_changed).then(|| self.lines.iter().map(|field| field.key().to_string()).collect())
     }
 
     fn client(&self) -> (f32, f32) {
@@ -682,12 +701,9 @@ impl Viewer {
             frame.text(&said, font, p.text2, told_right - w, frame.line_in(font, bar.y, bar.h), w, Align::Start);
         }
         let colours = line_colours(p);
-        // (Each with its place's colour, those the range kept readings of.)
-        let laid: Vec<(Field, Color)> = self.lines.iter().zip(colours).filter_map(|(field, colour)| field.filter(|field| kept.contains(field)).map(|field| (field, colour))).collect();
-        let lines: Vec<Field> = laid.iter().map(|(field, _)| *field).collect();
-        let colour_of = |field: Field| laid.iter().find(|(one, _)| *one == field).map(|(_, colour)| *colour);
-        // (All the places taken: no other reading may be chosen till one is taken off.)
-        let full = self.lines.iter().all(Option::is_some);
+        // (Those chosen the range kept readings of, in the list's order.)
+        let lines: Vec<Field> = GROUPS.iter().flat_map(|(.., fields)| fields.iter().copied()).filter(|field| self.lines.contains(field) && kept.contains(field)).collect();
+        let colour_of = |field: Field| lines.contains(&field).then(|| colours[place_in_group(field)]);
 
         // The list: a head, then each group's readings kept, the limits after.
         let small = body(12.0, 400.0);
@@ -735,17 +751,15 @@ impl Viewer {
                     Row::Reading(field) => {
                         let b = Rect { x: table.x, y, w: table.w - 10.0, h: h - 2.0 };
                         let colour = colour_of(field);
-                        // (Not to be chosen while all the places are taken: its box faint, the row not lit nor pressed.)
-                        let choosable = colour.is_some() || !full;
                         // (Its mark tells it is on the chart: the row is lit under the pointer alone.)
-                        if choosable && hot == Some(Target::Row(field)) {
+                        if hot == Some(Target::Row(field)) {
                             fill(frame, p.hover, b.x, b.y, b.w, b.h, 4.0);
                         }
                         // Its mark: filled in its line's colour where it is on the chart, an empty box where not.
                         let m = Rect { x: table.x + 8.0, y: y + (h - 12.0) / 2.0 - 1.0, w: 12.0, h: 12.0 };
                         match colour {
                             Some(colour) => fill(frame, colour, m.x, m.y, m.w, m.h, 3.0),
-                            None => frame.stroke_rounded(Fill::Solid(if choosable { p.text3 } else { p.text3.alpha(0.35) }), m.x + 0.75, m.y + 0.75, m.w - 1.5, m.h - 1.5, 2.5, 1.5),
+                            None => frame.stroke_rounded(Fill::Solid(p.text3), m.x + 0.75, m.y + 0.75, m.w - 1.5, m.h - 1.5, 2.5, 1.5),
                         }
                         let (name, unit, decimals, per) = chart_of(field, lang);
                         frame.text(name, small, p.text, cols.name, frame.line_in(small, y, h - 2.0), cols.numbers[0].0 - cols.name - 4.0, Align::Start);
@@ -760,7 +774,7 @@ impl Viewer {
                             frame.text(&said(value), small, p.text2, x, frame.line_in(small, y, h - 2.0), w, Align::End);
                         }
                         let visible = Rect { x: b.x, y: b.y.max(list.y), w: b.w, h: (b.y + b.h).min(list.y + list.h) - b.y.max(list.y) };
-                        if visible.h > 0.0 && choosable {
+                        if visible.h > 0.0 {
                             self.spot(visible, Target::Row(field));
                         }
                     }
@@ -783,54 +797,67 @@ impl Viewer {
             self.spot(Rect { x: thumb.x - 3.0, w: thumb.w + 6.0, ..thumb }, Target::Thumb);
         }
 
-        // The chart: a few rules across it, each line chosen over its range in the time shown (lines of one unit over
-        // the range of them all, see `shared_ranges`), the first washed under.
-        for rule in 1..4 {
-            frame.fill(p.rule, plot_x, top + chart_h * rule as f32 / 4.0, plot_w, 1.0);
-        }
-        frame.fill(p.rule, plot_x, top + chart_h - 1.0, plot_w, 1.0);
+        // The charts, one for each group with a line chosen (see `panes`), one over another in the chart's height, all
+        // along the same time: a few rules across each, each line over its range in the time shown (lines of one unit
+        // over the range of them all, see `shared_ranges`), its first washed under; each named where there are more.
+        let panes = panes(&lines, lang);
+        let rooms = pane_rooms(top, chart_h, panes.len().max(1));
+        let named_panes = panes.len() > 1;
         // (Seconds told from the range's first: as many since 1970 are more than an `f32` holds to the second. What slid
         // past the chart's left is cut off.)
         let x_of = |since: f32| plot_x + (since - shift) / span as f32 * plot_w;
         let bucket_at = |bucket: usize| ((summary.first + bucket as u32) as i64 * bucket_s as i64 - from as i64) as f32;
-        frame.clip(plot_x, top - 6.0, plot_w, area_h + 6.0);
-        let ranges = shared_ranges(&lines, |field| summary.stats[field as usize].map(|stat| (stat.least, stat.most)));
-        for (order, (field, colour)) in laid.iter().enumerate().rev() {
-            let colour = *colour;
-            let Some((least, most)) = ranges[order] else { continue };
-            let pad = ((most - least) * 0.12).max(most.abs() * 0.02).max(1e-3);
-            let (least, most) = (least - pad, most + pad);
-            let y_of = |value: f32| top + 3.0 + (1.0 - ((value - least) / (most - least)).clamp(0.0, 1.0)) * (chart_h - 7.0);
-            let mut run: Vec<Point> = Vec::new();
-            let mut was: Option<(f32, u32)> = None;
-            let draw = |run: &mut Vec<Point>| {
-                if run.len() > 1 {
-                    if order == 0 {
-                        let mut area = run.clone();
-                        area.push(Point { x: run[run.len() - 1].x, y: top + chart_h - 1.0 });
-                        area.push(Point { x: run[0].x, y: top + chart_h - 1.0 });
-                        frame.fill_shape(&area, Fill::Solid(colour.alpha(if p.dark { 0.16 } else { 0.10 })));
-                    }
-                    frame.stroke(run, colour, if order == 0 { 2.0 } else { 1.5 });
-                } else if run.len() == 1 {
-                    frame.fill_circle(colour, run[0], 1.5);
-                }
-                run.clear();
-            };
-            for (bucket, point) in summary.columns[*field as usize].iter().enumerate() {
-                let Some((value, latest)) = *point else { continue };
-                let second = bucket_at(bucket) + bucket_s as f32 / 2.0;
-                // (Joined where the seconds were not further apart than they were taken.)
-                if let Some((before, before_latest)) = was {
-                    let interval = interval_at(shown, latest);
-                    if second - before > (bucket_s as f32).max(interval) * 1.5 + 1.0 && latest - before_latest > (interval * 1.5) as u32 + 1 {
-                        draw(&mut run);
-                    }
-                }
-                run.push(Point { x: x_of(second), y: y_of(value) });
-                was = Some((second, latest));
+        for &(pane_top, pane_h) in &rooms {
+            for rule in 1..4 {
+                frame.fill(p.rule, plot_x, pane_top + pane_h * rule as f32 / 4.0, plot_w, 1.0);
             }
-            draw(&mut run);
+            frame.fill(p.rule, plot_x, pane_top + pane_h - 1.0, plot_w, 1.0);
+        }
+        frame.clip(plot_x, top - 6.0, plot_w, area_h + 6.0);
+        for ((name, fields), &(pane_top, pane_h)) in panes.iter().zip(&rooms) {
+            // (Its lines under its name, where it is named.)
+            let (lines_top, lines_h) = if named_panes { (pane_top + PANE_SAYS, pane_h - PANE_SAYS) } else { (pane_top, pane_h) };
+            let ranges = shared_ranges(fields, |field| summary.stats[field as usize].map(|stat| (stat.least, stat.most)));
+            for (order, field) in fields.iter().enumerate().rev() {
+                let colour = colours[place_in_group(*field)];
+                let Some((least, most)) = ranges[order] else { continue };
+                let pad = ((most - least) * 0.12).max(most.abs() * 0.02).max(1e-3);
+                let (least, most) = (least - pad, most + pad);
+                let y_of = |value: f32| lines_top + 3.0 + (1.0 - ((value - least) / (most - least)).clamp(0.0, 1.0)) * (lines_h - 7.0);
+                let mut run: Vec<Point> = Vec::new();
+                let mut was: Option<(f32, u32)> = None;
+                let draw = |run: &mut Vec<Point>| {
+                    if run.len() > 1 {
+                        if order == 0 {
+                            let mut area = run.clone();
+                            area.push(Point { x: run[run.len() - 1].x, y: pane_top + pane_h - 1.0 });
+                            area.push(Point { x: run[0].x, y: pane_top + pane_h - 1.0 });
+                            frame.fill_shape(&area, Fill::Solid(colour.alpha(if p.dark { 0.16 } else { 0.10 })));
+                        }
+                        frame.stroke(run, colour, if order == 0 { 2.0 } else { 1.5 });
+                    } else if run.len() == 1 {
+                        frame.fill_circle(colour, run[0], 1.5);
+                    }
+                    run.clear();
+                };
+                for (bucket, point) in summary.columns[*field as usize].iter().enumerate() {
+                    let Some((value, latest)) = *point else { continue };
+                    let second = bucket_at(bucket) + bucket_s as f32 / 2.0;
+                    // (Joined where the seconds were not further apart than they were taken.)
+                    if let Some((before, before_latest)) = was {
+                        let interval = interval_at(shown, latest);
+                        if second - before > (bucket_s as f32).max(interval) * 1.5 + 1.0 && latest - before_latest > (interval * 1.5) as u32 + 1 {
+                            draw(&mut run);
+                        }
+                    }
+                    run.push(Point { x: x_of(second), y: y_of(value) });
+                    was = Some((second, latest));
+                }
+                draw(&mut run);
+            }
+            if named_panes {
+                frame.text(name, tiny, p.text2, plot_x + 6.0, frame.line_in(tiny, pane_top + 1.0, PANE_SAYS), plot_w / 2.0, Align::Start);
+            }
         }
         if lines.is_empty() {
             let said = lang.pick("单击左侧的读数，将其曲线加入图中对比", "Click a reading on the left to compare its line here");
@@ -905,13 +932,15 @@ impl Viewer {
         } else if let Some(second) = under {
             let line_x = x_of((second - from) as f32 + 0.5);
             frame.fill(p.text.alpha(0.45), line_x, top, 1.0, area_h);
-            if let (Some(told), false) = (told, lines.is_empty()) {
-                let said: Vec<(Color, String)> = lines
+            // (What the chart under the pointer reads there, beside its top.)
+            let pointed = self.pointer.and_then(|(_, y)| rooms.iter().position(|&(pane_top, pane_h)| y < pane_top + pane_h + PANE_GAP)).unwrap_or(rooms.len() - 1);
+            if let (Some(told), Some((_, fields))) = (told, panes.get(pointed)) {
+                let top = rooms[pointed].0;
+                let said: Vec<(Color, String)> = fields
                     .iter()
-                    .enumerate()
-                    .map(|(order, field)| {
+                    .map(|field| {
                         let (name, unit, decimals, per) = chart_of(*field, lang);
-                        (laid[order].1, format!("{name} {} {unit}", told.get(*field).map_or("—".to_string(), |value| format!("{:.decimals$}", value / per))))
+                        (colours[place_in_group(*field)], format!("{name} {} {unit}", told.get(*field).map_or("—".to_string(), |value| format!("{:.decimals$}", value / per))))
                     })
                     .collect();
                 let w = said.iter().map(|(_, line)| frame.measure(line, small)).fold(frame.measure(&clock(told.at, true), tiny), f32::max) + 40.0;
@@ -1322,15 +1351,15 @@ impl Viewer {
         }
     }
 
-    /// A reading's line laid over the chart, or taken off where it is: taken off, its place left free (the others keep
-    /// theirs, and their colours: a line taken off before them changed them all), else put in the first free place,
-    /// none while all are taken.
+    /// A reading's line laid over its group's chart, or taken off where it is.
     fn choose(&mut self, field: Field) {
-        let place = self.lines.iter().position(|one| *one == Some(field)).or_else(|| self.lines.iter().position(Option::is_none));
-        if let Some(place) = place {
-            self.lines[place] = if self.lines[place] == Some(field) { None } else { Some(field) };
-            self.lines_changed = true;
+        match self.lines.iter().position(|one| *one == field) {
+            Some(at) => {
+                self.lines.remove(at);
+            }
+            None => self.lines.push(field),
         }
+        self.lines_changed = true;
     }
 
     /// The wheel turned `delta` over the charts: closer for each notch up, about the second under the pointer.
@@ -1406,16 +1435,16 @@ impl Viewer {
     /// The readings `fields` chosen in turn (for pictures).
     #[cfg(test)]
     pub fn pretend_chosen(&mut self, fields: &[Field]) {
-        self.lines = [None; LINES_MOST];
+        self.lines.clear();
         for field in fields {
             self.choose(*field);
         }
     }
 
-    /// Scrolled to the page's foot (for pictures).
+    /// Scrolled to the page's foot, or its top (for pictures).
     #[cfg(test)]
-    pub fn pretend_scrolled(&mut self) {
-        self.page_scroll = 1e6;
+    pub fn pretend_scrolled(&mut self, to_foot: bool) {
+        self.page_scroll = if to_foot { 1e6 } else { 0.0 };
     }
 
     /// Zoomed to `view`, the pointer at (`x`, `y`) (for pictures).
@@ -1625,19 +1654,18 @@ fn interval_at(shown: &[Second], at: u32) -> f32 {
     shown[..shown.partition_point(|second| second.at <= at)].last().map_or(1.0, |second| second.interval_ms as f32 / 1000.0)
 }
 
-/// How many lines may be laid over the chart at once: as many as there are colours told apart (more on one chart are
-/// not told apart either way).
-const LINES_MOST: usize = 8;
+/// How many colours the lines are drawn in: one for each reading of the largest group, and one over.
+const COLOURS: usize = 8;
 
-/// The lines' colours, by the place each line took as it was chosen: the window's accent, then seven of the disk
-/// organizer's coral, teal, green, purple, amber, blue and grey and a rose, the one whose hue is nearest the accent's
-/// left out (the grey where the accent is as grey). A slate beside a blue accent, and five colours gone round again
-/// from the sixth line, were not told apart.
-fn line_colours(p: &Palette) -> [Color; LINES_MOST] {
+/// The lines' colours, each reading's by its place in its group (each group drawn on a chart of its own: see `panes`):
+/// the window's accent, then seven of the disk organizer's coral, teal, green, purple, amber, blue and grey and a rose,
+/// the one whose hue is nearest the accent's left out (the grey where the accent is as grey). A slate beside a blue
+/// accent, and five colours gone round again from the sixth line, were not told apart.
+fn line_colours(p: &Palette) -> [Color; COLOURS] {
     let rose = if p.dark { Color::hex(0xF08ABF, 1.0) } else { Color::hex(0xC94C8C, 1.0) };
     let others = [p.hue[2], p.hue[5], p.hue[6], p.hue[0], p.hue[4], rose, p.hue[1], p.hue[7]];
     let nearest = others.iter().enumerate().min_by(|(_, a), (_, b)| hue_apart(**a, p.accent).total_cmp(&hue_apart(**b, p.accent))).map_or(0, |(at, _)| at);
-    let mut colours = [p.accent; LINES_MOST];
+    let mut colours = [p.accent; COLOURS];
     for (place, colour) in others.iter().enumerate().filter(|(at, _)| *at != nearest).map(|(_, colour)| *colour).enumerate() {
         colours[place + 1] = colour;
     }
@@ -1973,25 +2001,26 @@ mod tests {
         assert!(viewer.view.from > from && viewer.view.till < till, "{:?}", viewer.view);
     }
 
-    /// Lines chosen take the first free place, and its colour: one taken off leaves the others' colours as they were,
-    /// the next chosen taking its place; with all eight places taken another reading is not laid over the chart. Kept
-    /// in the settings in their places' order.
+    /// The lines chosen are drawn on a chart for each group they are of, in the list's groups' order whatever order they
+    /// were chosen in, each in the colour of its place in its group (the first of each in the accent): one group's
+    /// lines, one chart, all the room. Kept in the settings in the order chosen.
     #[test]
-    fn a_line_keeps_its_colour_and_no_more_than_eight_are_chosen() {
-        let fields: Vec<Field> = Field::ALL.iter().copied().take(LINES_MOST + 1).collect();
+    fn each_group_chosen_has_a_chart_and_each_reading_its_colour() {
         let mut viewer = Viewer::new(HWND::default(), false, Lang::Zh, &[]);
-        for field in &fields {
-            viewer.choose(*field);
+        for field in [Field::NetUp, Field::CpuPower, Field::GpuTemp, Field::CpuTemp] {
+            viewer.choose(field);
         }
-        assert_eq!(viewer.lines, std::array::from_fn(|at| Some(fields[at])), "the ninth not laid over the chart");
-        viewer.choose(fields[1]);
-        assert_eq!(viewer.lines[1], None);
-        assert_eq!(viewer.lines[2], Some(fields[2]), "the others keep their places");
-        viewer.choose(fields[LINES_MOST]);
-        assert_eq!(viewer.lines[1], Some(fields[LINES_MOST]), "the next chosen takes the place left");
-        let kept = viewer.take_lines().unwrap();
-        assert_eq!(kept.len(), LINES_MOST);
-        assert_eq!(Viewer::new(HWND::default(), false, Lang::Zh, &kept).lines, viewer.lines);
+        let panes = panes(&viewer.lines, Lang::Zh);
+        assert_eq!(panes, [("CPU", vec![Field::CpuTemp, Field::CpuPower]), ("显卡", vec![Field::GpuTemp]), ("其他", vec![Field::NetUp])]);
+        assert_eq!([Field::CpuTemp, Field::GpuTemp, Field::MemoryLoad].map(place_in_group), [0; 3]);
+        assert_eq!([Field::CpuPower, Field::NetUp, Field::GpuFan].map(place_in_group), [1, 4, 6]);
+        assert!(GROUPS.iter().all(|(.., fields)| fields.len() <= COLOURS), "no colour twice on a chart");
+        viewer.choose(Field::CpuPower);
+        assert_eq!(viewer.take_lines().unwrap(), [Field::NetUp, Field::GpuTemp, Field::CpuTemp].map(|field| field.key().to_string()));
+        let rooms = pane_rooms(100.0, 300.0, 3);
+        assert_eq!(rooms.len(), 3);
+        assert!((rooms[2].0 + rooms[2].1 - 400.0).abs() < 1e-3 && (rooms[1].0 - rooms[0].0 - rooms[0].1 - PANE_GAP).abs() < 1e-3);
+        assert_eq!(pane_rooms(100.0, 300.0, 1), [(100.0, 300.0)]);
     }
 
     /// The eight colours are told apart whatever the window's accent: no two within 20 degrees of hue of each other (the
