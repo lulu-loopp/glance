@@ -154,6 +154,10 @@ const SOUND_TICK_MS: u32 = 33;
 /// (see `Beside::going`), drawn each frame till it is gone.
 const APPEARING: usize = 8;
 const GOING: usize = 9;
+/// Its timer while it says something dragged over it may be added: looked at whether anything is dragged still (see
+/// `catch::nothing_dragged`), and how often.
+const DRAG_LEFT: usize = 10;
+const DRAG_LEFT_MS: u32 = 100;
 
 /// The page's window while one is up (0 while none is): what a page's going asked for later is for (see `go_soon`).
 static PAGE: AtomicIsize = AtomicIsize::new(0);
@@ -884,7 +888,7 @@ fn going_on() {
 /// (none: not its, the page's own, its own timers among them, or the system's to answer as well). The page's own part is
 /// done then too, or as soon as the page is free.
 fn write(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Option<LRESULT>> {
-    if message == WM_TIMER && matches!(wparam.0, BLINK | AGAIN | KEEP | FOLLOW | SHOW | SLIDING | SOUND_TICK | APPEARING | GOING) {
+    if message == WM_TIMER && matches!(wparam.0, BLINK | AGAIN | KEEP | FOLLOW | SHOW | SLIDING | SOUND_TICK | APPEARING | GOING | DRAG_LEFT) {
         return None;
     }
     let answer = ANSWER.with(|held| held.borrow().clone())?;
@@ -923,6 +927,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 beside.redraw();
                 // (Drawn again once what was dropped is kept.)
                 let _ = unsafe { SetTimer(Some(hwnd), AGAIN, 300, None) };
+                // (Saying so, it looks at whether anything is dragged still: its word that it went may be lost, sent
+                // while the page was busy.)
+                if beside.dropping {
+                    let _ = unsafe { SetTimer(Some(hwnd), DRAG_LEFT, DRAG_LEFT_MS, None) };
+                }
             });
         }
         WM_LBUTTONDOWN => {
@@ -1059,6 +1068,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     APPEARING => {
                         beside.redraw();
                         return;
+                    }
+                    // Nothing dragged any more: it no longer says what is let go is added, told it went or not.
+                    DRAG_LEFT => {
+                        if !crate::station::catch::nothing_dragged() {
+                            return;
+                        }
+                        let _ = unsafe { KillTimer(Some(hwnd), DRAG_LEFT) };
+                        beside.dropping = false;
                     }
                     SHOW => {
                         let _ = unsafe { KillTimer(Some(hwnd), SHOW) };

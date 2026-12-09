@@ -80,6 +80,12 @@ pub fn dragging() -> bool {
     })
 }
 
+/// Whether nothing is dragged now: by another program, or off a station (see `drag::under_way`). What says something
+/// dragged is over it says so no longer once nothing is, whatever it was told.
+pub fn nothing_dragged() -> bool {
+    !dragging() && !super::drag::under_way()
+}
+
 /// Where drops are caught now (and the parts of each): each station and quick launch shown, and where a station's page
 /// is chosen, as much of it as no other window covers, and each edge of each screen that holds the workbench while it
 /// shows a station, as a strip. The devices nearby on a station's strip last (see `send`): made last, they are over
@@ -284,7 +290,7 @@ impl Catchers {
     /// Up where drops are wanted while something is dragged (by another program, or off the station: see
     /// `drag::under_way`); none else. What each sees goes to `run::caught`, or (a device nearby's) is sent there.
     pub fn follow(&mut self) {
-        let dragged = dragging() || super::drag::under_way();
+        let dragged = !nothing_dragged();
         // No drag at all: nothing dragged over anything. What was told something came over it and was never told
         // it went is told so now: a drag over a catcher whose window was taken down left it lit long after, the
         // station saying it would take what was let go with nothing in hand. (None from another program over a
