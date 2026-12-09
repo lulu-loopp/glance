@@ -472,6 +472,7 @@ impl Hit {
             Hit::Tab(page) => Some(crate::station::run::Lands::Pages(page.page())),
             Hit::StationPages => Some(crate::station::run::Lands::Pages(Tab::default())),
             Hit::SendTo(key) => Some(crate::station::run::Lands::Device(key)),
+            Hit::Strip => Some(crate::station::run::Lands::Strip),
             _ => None,
         }
     }

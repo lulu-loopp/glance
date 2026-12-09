@@ -323,6 +323,9 @@ pub enum Lands {
     Folders,
     /// On "查看占用" at the station's foot: the programs holding the file shown (see `ui::held`).
     InUse,
+    /// On the devices nearby's strip, off its devices: nothing taken, the station under it neither lit nor given what is
+    /// let go there (the pointer is on the strip over it).
+    Strip,
 }
 
 /// Whether what is dragged is over "查看占用" at the station's foot (lit there).
@@ -366,6 +369,9 @@ pub const SHOW_PAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 20;
 /// told it by message): a drag over a strip along `edge` opens the station there, as a push into the edge does; one
 /// over where a page is chosen in `window` shows that page there.
 pub fn caught(dragged: Dragged, edge: Option<crate::settings::Edge>, lands: Lands, window: Option<HWND>) {
+    if lands == Lands::Strip {
+        return;
+    }
     if lands == Lands::Send {
         if let Some(window) = window {
             crate::ui::settings_window::dragged_in(window, dragged);

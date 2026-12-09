@@ -86,9 +86,14 @@ fn wanted() -> Vec<Wanted> {
     wanted
 }
 
-/// What is wanted in the order the catchers are made, the devices nearby last (the rest as they were).
+/// What is wanted in the order the catchers are made: the devices nearby's strip over the station it rises on, its
+/// devices (and "查看占用") last, over it (the rest as they were).
 fn devices_last(wanted: &mut [Wanted]) {
-    wanted.sort_by_key(|(.., lands, _)| matches!(lands, Lands::Device(_) | Lands::InUse));
+    wanted.sort_by_key(|(.., lands, _)| match lands {
+        Lands::Device(_) | Lands::InUse => 2,
+        Lands::Strip => 1,
+        _ => 0,
+    });
 }
 
 /// A strip along each edge of each screen that holds the workbench (as `places` says), where the edge stops the
@@ -356,6 +361,7 @@ fn make(rect: RECT, parts: Vec<RECT>, edge: Option<Edge>, lands: Lands, over: Op
             Lands::Folders => Target::folders(told),
             Lands::InUse => Target::files(told),
             Lands::Pages(page) if page != crate::ui::view::Tab::default() => Target::refusing(told),
+            Lands::Strip => Target::refusing(told),
             Lands::Device(key) => super::send::ToDevice::over(key, rect),
             _ => Target::not_own(told),
         };
@@ -433,17 +439,20 @@ mod tests {
         }
     }
 
-    /// The devices nearby are made last, over a screen's edge where they reach it as over the station they are on.
+    /// The devices nearby are made last, over a screen's edge where they reach it as over the station they are on, and
+    /// their strip after the station and before them: between them, the pointer is on the strip, not the station under
+    /// it (which lit as it passed there).
     #[test]
     fn devices_are_made_after_the_screens_edges() {
         let strip = rect(0, 0, 6, 100);
         let mut wanted: Vec<Wanted> = vec![
             (rect(0, 0, 50, 50), vec![rect(0, 0, 50, 50)], None, Lands::Station, None),
             (rect(0, 40, 30, 60), vec![rect(0, 40, 30, 60)], None, Lands::Device(7), None),
+            (rect(0, 35, 50, 65), vec![rect(0, 35, 50, 65)], None, Lands::Strip, None),
             (strip, vec![strip], Some(Edge::Left), Lands::Station, None),
         ];
         devices_last(&mut wanted);
-        assert_eq!(wanted.iter().map(|(.., lands, _)| *lands).collect::<Vec<_>>(), [Lands::Station, Lands::Station, Lands::Device(7)]);
+        assert_eq!(wanted.iter().map(|(.., lands, _)| *lands).collect::<Vec<_>>(), [Lands::Station, Lands::Station, Lands::Strip, Lands::Device(7)]);
         assert_eq!(wanted[1].2, Some(Edge::Left));
     }
 
