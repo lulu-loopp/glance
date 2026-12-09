@@ -47,31 +47,44 @@ pub struct Target {
     files: bool,
     /// What came over it is something it takes.
     takes: std::cell::Cell<bool>,
+    /// Something dragged is over it: come, and neither gone nor let go.
+    inside: std::cell::Cell<bool>,
+}
+
+impl Drop for Target {
+    /// Gone with something dragged over it (its window taken down under the pointer, as the catchers are made again
+    /// while the panel opens under it): told that is gone, as it would be told by OLE. Not told, the station it caught
+    /// for stayed lit as taking what was dragged long after the drag had ended.
+    fn drop(&mut self) {
+        if self.inside.get() {
+            (self.told)(Dragged::Gone);
+        }
+    }
 }
 
 impl Target {
     pub fn new(told: impl Fn(Dragged) + 'static) -> IDropTarget {
-        Target { told: Box::new(told), own: true, refuses: false, folders: false, files: false, takes: std::cell::Cell::new(false) }.into()
+        Target { told: Box::new(told), own: true, refuses: false, folders: false, files: false, takes: std::cell::Cell::new(false), inside: std::cell::Cell::new(false) }.into()
     }
 
     /// One that takes nothing dragged off the station (see `Target`).
     pub fn not_own(told: impl Fn(Dragged) + 'static) -> IDropTarget {
-        Target { told: Box::new(told), own: false, refuses: false, folders: false, files: false, takes: std::cell::Cell::new(false) }.into()
+        Target { told: Box::new(told), own: false, refuses: false, folders: false, files: false, takes: std::cell::Cell::new(false), inside: std::cell::Cell::new(false) }.into()
     }
 
     /// One that takes folders alone (see `Target`).
     pub fn folders(told: impl Fn(Dragged) + 'static) -> IDropTarget {
-        Target { told: Box::new(told), own: true, refuses: false, folders: true, files: false, takes: std::cell::Cell::new(false) }.into()
+        Target { told: Box::new(told), own: true, refuses: false, folders: true, files: false, takes: std::cell::Cell::new(false), inside: std::cell::Cell::new(false) }.into()
     }
 
     /// One that takes nothing, only told what comes over it (see `Target`).
     pub fn refusing(told: impl Fn(Dragged) + 'static) -> IDropTarget {
-        Target { told: Box::new(told), own: true, refuses: true, folders: false, files: false, takes: std::cell::Cell::new(false) }.into()
+        Target { told: Box::new(told), own: true, refuses: true, folders: false, files: false, takes: std::cell::Cell::new(false), inside: std::cell::Cell::new(false) }.into()
     }
 
     /// One that takes files alone, from another program (see `Target`).
     pub fn files(told: impl Fn(Dragged) + 'static) -> IDropTarget {
-        Target { told: Box::new(told), own: false, refuses: false, folders: false, files: true, takes: std::cell::Cell::new(false) }.into()
+        Target { told: Box::new(told), own: false, refuses: false, folders: false, files: true, takes: std::cell::Cell::new(false), inside: std::cell::Cell::new(false) }.into()
     }
 }
 
@@ -97,6 +110,7 @@ impl IDropTarget_Impl for Target_Impl {
         let taken: fn(&IDataObject) -> bool = if self.folders { holds_folder } else if self.files { holds_files } else { takes };
         let takes = !self.refuses && data.as_ref().is_some_and(taken) && (self.own || !super::drag::under_way());
         self.takes.set(takes);
+        self.inside.set(true);
         self.answer(at, effect);
         Ok(())
     }
@@ -107,6 +121,7 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
+        self.inside.set(false);
         (self.told)(Dragged::Gone);
         Ok(())
     }
@@ -116,6 +131,7 @@ impl IDropTarget_Impl for Target_Impl {
         let given = data.as_ref().filter(|_| self.takes.get() && offered.0 & DROPEFFECT_COPY.0 != 0).map(read).unwrap_or_default();
         unsafe { *effect = if given.is_empty() { DROPEFFECT_NONE } else { DROPEFFECT_COPY } };
         let _ = at;
+        self.inside.set(false);
         (self.told)(if given.is_empty() { Dragged::Gone } else { Dragged::Dropped(given) });
         Ok(())
     }
@@ -305,6 +321,31 @@ fn utf16_text(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A catcher's target taken down with something dragged over it says it is gone, once; one left or let go first
+    /// says nothing more as it goes, nor one nothing came over. (Its station stayed lit as taking what was dragged
+    /// where a catcher was taken down under the pointer: OLE told it nothing.)
+    #[test]
+    fn a_target_gone_with_a_drag_over_it_says_the_drag_is_gone() {
+        use std::{cell::RefCell, rc::Rc};
+        let told = |heard: &Rc<RefCell<Vec<bool>>>| {
+            let heard = heard.clone();
+            Target::new(move |dragged| heard.borrow_mut().push(matches!(dragged, Dragged::Gone)))
+        };
+        let (at, mut effect) = (POINTL { x: 0, y: 0 }, DROPEFFECT_COPY);
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let target = told(&heard);
+        unsafe { target.DragEnter(None, MODIFIERKEYS_FLAGS(0), at, &mut effect) }.unwrap();
+        drop(target);
+        assert_eq!(*heard.borrow(), [true], "gone with a drag over it");
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let target = told(&heard);
+        unsafe { target.DragEnter(None, MODIFIERKEYS_FLAGS(0), at, &mut effect) }.unwrap();
+        unsafe { target.DragLeave() }.unwrap();
+        drop(target);
+        drop(told(&heard));
+        assert_eq!(*heard.borrow(), [true], "told once, as the drag left");
+    }
 
     /// Files dragged are read as they are put on the clipboard (the same `DROPFILES`).
     #[test]

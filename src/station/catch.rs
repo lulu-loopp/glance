@@ -40,20 +40,27 @@ pub struct Catchers {
     up: Vec<Catcher>,
 }
 
-/// Whether a program is dragging something with OLE now: its thread (the one in front's) holding the pointer with
-/// OLE's window.
+/// Whether a program is dragging something with OLE now: a thread of it holding the pointer with OLE's window, which
+/// OLE gives every thread it runs on and drags by. Whichever program's thread that is, in front or not: one whose window
+/// is not in front as it drags (another program's stayed there) was not seen dragging, and its file dragged to an
+/// edge holding the workbench opened nothing there.
 pub fn dragging() -> bool {
-    unsafe {
-        let front = GetForegroundWindow();
-        let thread = GetWindowThreadProcessId(front, None);
+    let holds = |window: HWND| unsafe {
+        let thread = GetWindowThreadProcessId(window, None);
         let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        if thread == 0 || GetGUIThreadInfo(thread, &mut info).is_err() || info.hwndCapture.is_invalid() {
-            return false;
+        thread != 0 && GetGUIThreadInfo(thread, &mut info).is_ok() && info.hwndCapture == window
+    };
+    // (OLE's windows are made for messages alone, and none is shown: looked for among both.)
+    [Some(HWND_MESSAGE), None].into_iter().any(|parent| {
+        let mut after = None;
+        while let Ok(window) = unsafe { FindWindowExW(parent, after, w!("CLIPBRDWNDCLASS"), None) } {
+            if holds(window) {
+                return true;
+            }
+            after = Some(window);
         }
-        let mut class = [0u16; 32];
-        let length = GetClassNameW(info.hwndCapture, &mut class) as usize;
-        String::from_utf16_lossy(&class[..length]) == "CLIPBRDWNDCLASS"
-    }
+        false
+    })
 }
 
 /// Where drops are caught now (and the parts of each): each station and quick launch shown, and where a station's page
