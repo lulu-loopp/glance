@@ -18,11 +18,17 @@ const UNDER: f32 = 22.0;
 /// The gap between the parts, and round what is in a card.
 const GAP: f32 = 10.0;
 const CARD_PAD: f32 = 10.0;
+/// The days' card over its first row and under its last: a row's own room round its words is most of it, so as much
+/// is left there as round the hours' words.
+const DAYS_EDGE: f32 = 2.0;
 /// The hours' row: a cell across, and its lines (the time, the sky, the temperature).
 const HOUR_CELL: f32 = 50.0;
 const HOUR_TALL: f32 = 18.0 + 30.0 + 18.0;
 /// A day's row, and the room taken by its weekday, its sky, and each of its temperatures.
-const DAY_ROW: f32 = 34.0;
+const DAY_ROW: f32 = 40.0;
+/// A day's sky, and how far under it its chance of rain is said.
+const SKY_ICON: f32 = 18.0;
+const RAIN_GAP: f32 = 1.0;
 const WEEKDAY: f32 = 52.0;
 const SKY: f32 = 44.0;
 const DEGREES: f32 = 38.0;
@@ -180,7 +186,7 @@ pub(super) fn hours_tall(forecast: &Forecast) -> f32 {
 }
 
 fn days_tall(forecast: &Forecast) -> f32 {
-    if forecast.days.is_empty() { 0.0 } else { GAP + forecast.days.len() as f32 * DAY_ROW + 2.0 * CARD_PAD }
+    if forecast.days.is_empty() { 0.0 } else { GAP + forecast.days.len() as f32 * DAY_ROW + 2.0 * DAYS_EDGE }
 }
 
 pub(super) fn height(lane: &WeatherLane) -> f32 {
@@ -312,9 +318,11 @@ fn paint_top(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), fore
     // (As heavy as the panel's own large figures, in every skin.)
     let big = Font { size: 52.0, ..theme.figure };
     let now = degrees(forecast.temp, fahrenheit);
-    // (The degree sign hangs past the middle, as iPhone's: the figure alone is centred.)
-    let figure_w = frame.measure(&now.to_string(), big);
-    frame.text(&format!("{now}°"), big, theme.text, x + (w - figure_w) / 2.0, y + PLACE + (NOW - big.size * 1.2) / 2.0, w, Align::Start);
+    // (Centred with its degree sign, as the place and the line under it are: a figure alone centred, its sign hanging
+    // past, sits right of them, the more so with a minus before it.)
+    let said = format!("{now}°");
+    let figure_w = frame.measure(&said, big);
+    frame.text(&said, big, theme.text, x + (w - figure_w) / 2.0, y + PLACE + (NOW - big.size * 1.2) / 2.0, w, Align::Start);
     // (Today's highest and lowest, where the forecast still has today.)
     let sky = forecast.sky.name(zh);
     let under = match forecast.days.iter().find(|day| day.date == lane.today) {
@@ -365,7 +373,7 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), for
     if forecast.days.is_empty() {
         return;
     }
-    let tall = forecast.days.len() as f32 * DAY_ROW + 2.0 * CARD_PAD;
+    let tall = forecast.days.len() as f32 * DAY_ROW + 2.0 * DAYS_EDGE;
     ground(frame, theme, (x, y, w, tall));
     let week = forecast.days.iter().fold((i32::MAX, i32::MIN), |(low, high), day| (low.min(day.low), high.max(day.high)));
     let (left, right) = (x + CARD_PAD + 4.0, x + w - CARD_PAD - 4.0);
@@ -374,7 +382,7 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), for
     let bar_right = right - DEGREES - 6.0;
     let rain = Color::hex(FALLS, 1.0);
     for (at, day) in forecast.days.iter().enumerate() {
-        let top = y + CARD_PAD + at as f32 * DAY_ROW;
+        let top = y + DAYS_EDGE + at as f32 * DAY_ROW;
         if at > 0 {
             frame.fill(theme.rule, left, top, right - left, 1.0);
         }
@@ -383,11 +391,14 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w): (f32, f32, f32), for
         frame.text(weekday_name(day, today, lane.zh), theme.body, theme.text, left, frame.line_top(theme.body, middle), WEEKDAY, Align::Start);
         let sky = icon_of(day.sky, true, theme);
         let telling = day.sky.wet() && day.rain >= 30;
-        let icon_y = if telling { middle - 5.0 } else { middle };
-        draw_sky(frame, sky, Point { x: left + WEEKDAY + 12.0, y: icon_y }, 18.0);
+        // (The chance of rain under its sky: the two together centred in the row, as much room above as below.)
+        let small = Font { size: theme.small.size - 1.0, ..theme.small };
+        let chance_h = small.size * 1.2;
+        let stack_top = middle - (SKY_ICON + RAIN_GAP + chance_h) / 2.0;
+        let icon_y = if telling { stack_top + SKY_ICON / 2.0 } else { middle };
+        draw_sky(frame, sky, Point { x: left + WEEKDAY + 12.0, y: icon_y }, SKY_ICON);
         if telling {
-            let small = Font { size: theme.small.size - 1.0, ..theme.small };
-            centred(frame, &format!("{}%", day.rain), small, rain, left + WEEKDAY - 8.0, middle + 4.0, 40.0);
+            centred(frame, &format!("{}%", day.rain), small, rain, left + WEEKDAY - 8.0, stack_top + SKY_ICON + RAIN_GAP, 40.0);
         }
         frame.text(&format!("{}°", degrees(day.low, fahrenheit)), theme.body, theme.text3, left + WEEKDAY + SKY, frame.line_top(theme.body, middle), DEGREES, Align::End);
         frame.text(&format!("{}°", degrees(day.high, fahrenheit)), theme.body, theme.text, bar_right + 6.0, frame.line_top(theme.body, middle), DEGREES, Align::End);

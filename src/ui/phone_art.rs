@@ -567,6 +567,25 @@ fn hued(hue: f32, depth: f32) -> Color {
     Color { r: part(5.0), g: part(3.0), b: part(1.0), a: 1.0 }
 }
 
+/// One turn of a rainbow round its hues, and one breath of lights breathing, in the picture (seconds).
+const RAINBOW_TURN: f32 = 6.0;
+const BREATH: f32 = 4.0;
+
+/// The colour lights set as `light` says (a remote's `light`: its colour, what they do, and the colour they are
+/// shown in now where that is not their own, as lights following the heat are) show `seconds` in: a rainbow round
+/// its hues, breathing from dim to their colour and back, else that colour.
+fn shown_light(light: &Value, seconds: f32) -> Option<Color> {
+    let hex = |key: &str| light[key].as_str().filter(|color| color.len() == 6).map(colour);
+    match light["effect"].as_str() {
+        Some("rainbow") => Some(hued((seconds / RAINBOW_TURN).fract() * 360.0, 1.0)),
+        Some("breathing") => hex("color").map(|color| {
+            let much = 0.25 + 0.75 * (0.5 - 0.5 * (seconds / BREATH * std::f32::consts::TAU).cos());
+            Color { r: color.r * much, g: color.g * much, b: color.b * much, a: color.a }
+        }),
+        _ => hex("shown").or_else(|| hex("color")),
+    }
+}
+
 /// What was drawn: where each thing to press or slide is (in the window's
 /// measure; a slider's is its track), and how tall the page is (the
 /// screen's measure), for scrolling it.
@@ -817,7 +836,7 @@ pub fn paint(frame: &Frame, at: Rect, lang: Lang, name: &str, row: Option<&Row>,
     let lit = state.filter(|state| state["lights"].as_bool() == Some(true) && state["night"].as_bool() != Some(true) && state["colours_there"].as_bool() != Some(false));
     let light = lit.and_then(|state| match making {
         Some(making) => Some(hued(held.filter(|(held, _)| **held == Part::Hue).map_or(making.hue, |(_, at)| at * 360.0), held.filter(|(held, _)| **held == Part::Depth).map_or(making.depth, |(_, at)| at))),
-        None => state["light"]["color"].as_str().filter(|color| color.len() == 6).map(colour),
+        None => shown_light(&state["light"], seconds),
     });
     // (A laptop is drawn as one; its light is the one under its keys, which has no colour to say: the lights' own.)
     if state.is_some_and(|state| state["laptop"].as_bool() == Some(true)) {
