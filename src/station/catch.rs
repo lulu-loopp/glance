@@ -40,6 +40,23 @@ pub struct Catchers {
     up: Vec<Catcher>,
 }
 
+thread_local! {
+    /// Where something dragged was told to have come over and not to have gone (what each catcher was for, and the
+    /// window it caught for): told it is gone as no drag is left (see `Catchers::follow`).
+    static LIT: std::cell::RefCell<Vec<(Lands, Option<HWND>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What a catcher for `lands` over `over` was told: kept where something came over it, till it is told that went.
+fn told_of(lands: Lands, over: Option<HWND>, dragged: &Dragged) {
+    LIT.with(|lit| {
+        let mut lit = lit.borrow_mut();
+        lit.retain(|was| *was != (lands, over));
+        if matches!(dragged, Dragged::Over(_)) {
+            lit.push((lands, over));
+        }
+    });
+}
+
 /// Whether a program is dragging something with OLE now: a thread of it holding the pointer with OLE's window, which
 /// OLE gives every thread it runs on and drags by. Whichever program's thread that is, in front or not: one whose window
 /// is not in front as it drags (another program's stayed there) was not seen dragging, and its file dragged to an
@@ -61,6 +78,12 @@ pub fn dragging() -> bool {
         }
         false
     })
+}
+
+/// Whether nothing is dragged now: by another program, or off a station (see `drag::under_way`). What says something
+/// dragged is over it says so no longer once nothing is, whatever it was told.
+pub fn nothing_dragged() -> bool {
+    !dragging() && !super::drag::under_way()
 }
 
 /// Where drops are caught now (and the parts of each): each station and quick launch shown, and where a station's page
@@ -267,10 +290,17 @@ impl Catchers {
     /// Up where drops are wanted while something is dragged (by another program, or off the station: see
     /// `drag::under_way`); none else. What each sees goes to `run::caught`, or (a device nearby's) is sent there.
     pub fn follow(&mut self) {
-        let dragged = dragging() || super::drag::under_way();
-        // (No drag at all: none from another program over a station either, see `send::foreign`.)
+        let dragged = !nothing_dragged();
+        // No drag at all: nothing dragged over anything. What was told something came over it and was never told
+        // it went is told so now: a drag over a catcher whose window was taken down left it lit long after, the
+        // station saying it would take what was let go with nothing in hand. (None from another program over a
+        // station either, see `send::foreign`, and no device nearby has anything held over it.)
         if !dragged {
             super::send::foreign(false);
+            super::send::none_over();
+            for (lands, over) in LIT.with(|lit| std::mem::take(&mut *lit.borrow_mut())) {
+                super::run::caught(Dragged::Gone, None, lands, over);
+            }
         }
         let wanted = if dragged { wanted() } else { Vec::new() };
         let same = wanted.len() == self.up.len() && wanted.iter().zip(&self.up).all(|((rect, parts, edge, lands, over), up)| *rect == up.rect && *parts == up.parts && *edge == up.edge && *lands == up.lands && *over == up.over);
@@ -353,7 +383,10 @@ fn make(rect: RECT, parts: Vec<RECT>, edge: Option<Edge>, lands: Lands, over: Op
         }
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-        let told = move |dragged: Dragged| super::run::caught(dragged, edge, lands, over);
+        let told = move |dragged: Dragged| {
+            told_of(lands, over, &dragged);
+            super::run::caught(dragged, edge, lands, over)
+        };
         // (What is kept at hand may be given a file off the station; the station, none of its own again; a page other
         // than the station's, nothing, only told it comes; a device nearby, what is dragged off the station, sent.)
         let target = match lands {
@@ -376,6 +409,24 @@ fn make(rect: RECT, parts: Vec<RECT>, edge: Option<Edge>, lands: Lands, over: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What came over a catcher is kept till it is told gone or let go, once however often it was told it is over,
+    /// each place it was over apart: those left as no drag is left are told it went.
+    #[test]
+    fn what_came_over_is_kept_till_told_it_went() {
+        use windows::Win32::Foundation::POINT;
+        let at = || Dragged::Over(POINT { x: 0, y: 0 });
+        let panel = Some(HWND(1 as *mut _));
+        let lit = || LIT.with(|lit| lit.borrow().clone());
+        told_of(Lands::Station, panel, &at());
+        told_of(Lands::Station, panel, &at());
+        told_of(Lands::Apps, panel, &at());
+        assert_eq!(lit(), vec![(Lands::Station, panel), (Lands::Apps, panel)]);
+        told_of(Lands::Station, panel, &Dragged::Gone);
+        assert_eq!(lit(), vec![(Lands::Apps, panel)]);
+        told_of(Lands::Apps, panel, &Dragged::Dropped(Vec::new()));
+        assert!(lit().is_empty());
+    }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }

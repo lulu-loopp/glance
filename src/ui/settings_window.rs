@@ -12592,6 +12592,75 @@ mod pictures {
         }
     }
 
+    /// Pictures of the history's page for a post about it, into `target/studio/xhs-history`: the made-up day of
+    /// `draws_the_history`, its stop a blue screen (0x124, a fatal processor error among those logged), the window 1180
+    /// by 760 DIPs pictured at three times its size, light and dark, named `<theme>-<shot>.png`: `stop` (the page's
+    /// top, the ten minutes before the stop shown with the CPU's and the card's lines), `pointer` (the pointer over the
+    /// card's chart), `programs` (a second clicked, the page scrolled to its busiest programs) and `day` (the whole day).
+    #[test]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn history_post() {
+        use crate::history::Field;
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        crate::pictured(info, Vec::new());
+        let gfx = gfx::held().unwrap();
+        let hwnd = make(gfx.clone(), None, None).unwrap();
+        let _gone = Made(hwnd);
+        let out = std::path::PathBuf::from(format!("{}/target/studio/xhs-history", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+        let (seconds, mut restarts, mut errors) = made_up_day(at);
+        restarts[0].bug_check = Some(0x124);
+        errors[0].fatal = true;
+        let stop = seconds.iter().rev().find(|second| second.at < (restarts[0].logged / 1000) as u32).unwrap().at;
+        let (w, h) = (1180.0, 760.0);
+        let on_screen = with_ui(|ui| ui.scale).unwrap();
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, (w * on_screen) as i32, (h * on_screen) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let scale = 3.0;
+        for dark in [false, true] {
+            for shot in ["stop", "pointer", "programs", "day"] {
+                with_ui(|ui| {
+                    ui.lang = Lang::Zh;
+                    ui.dark = dark;
+                    ui.palette = Palette::new(dark);
+                    ui.settings.history = true;
+                    ui.settings.skin = "glass".into();
+                    ui.turn_to(Page::History);
+                    ui.page = Page::History;
+                    let history = ui.history.as_mut().unwrap();
+                    history.restyle(dark, Lang::Zh);
+                    history.pretend(seconds.clone(), restarts.clone(), errors.clone(), at);
+                    history.pretend_programs(made_up_programs(at, stop), (shot == "programs").then_some(stop - 100));
+                    history.pretend_chosen(&[Field::CpuTemp, Field::CpuPower, Field::GpuTemp, Field::GpuPower]);
+                    history.pretend_scrolled(shot == "programs");
+                    match shot {
+                        "pointer" => history.pretend_looking(None, Some((860.0, 470.0))),
+                        "day" => history.pretend_looking(Some((at + 1 - crate::history::SECONDS, at + 1)), None),
+                        _ => history.pretend_looking(None, None),
+                    }
+                });
+                let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
+                let size = ((cw * scale).round() as u32, (ch * scale).round() as u32);
+                let paint = |frame: &Frame| {
+                    with_ui(|ui| {
+                        fill(frame, ui.palette.window, 0.0, 0.0, cw, ch, 0.0);
+                        ui.paint(frame, Instant::now() + Duration::from_secs(5))
+                    });
+                };
+                // (Drawn twice: the pointer's targets are as the first drew them.)
+                gfx.draw_offscreen(size, scale, paint).unwrap();
+                let pixels = gfx.draw_offscreen(size, scale, paint).unwrap();
+                crate::studio::save_png(&out.join(format!("{}-{shot}.png", if dark { "dark" } else { "light" })), size.0, size.1, &pixels).unwrap();
+            }
+        }
+    }
+
     #[test]
     #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
     fn draws_drives_not_read() {

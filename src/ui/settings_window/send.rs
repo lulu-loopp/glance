@@ -316,6 +316,12 @@ impl Ui {
     /// while the pane shows (or a sending of its goes on). Whether it changed.
     pub(super) fn send_tick(&mut self, now: Instant) -> bool {
         let mut changed = self.send.take_sizes();
+        // Nothing dragged any more: the pane no longer says it takes what is let go, told it went or not (its word
+        // lost as the window was busy, see `with_ui`).
+        if self.send.over && crate::station::catch::nothing_dragged() {
+            self.send.over = false;
+            changed = true;
+        }
         let dropped = std::mem::take(&mut *DROPPED.lock().unwrap());
         if !dropped.is_empty() {
             self.send.add_given(dropped, self.lang);
@@ -360,9 +366,9 @@ impl Ui {
     }
 
     /// Whether the window looks at the pane again soon (see `WATCH_EVERY`): it shows, a chooser of its is up, a folder
-    /// chosen is measured, or a sending of its goes on.
+    /// chosen is measured, a sending of its goes on, or it says something dragged is over it.
     pub(super) fn send_watching(&self) -> bool {
-        self.page == Page::Nearby || self.send.choosing.is_some() || self.send.measuring() || !self.send.jobs.is_empty()
+        self.page == Page::Nearby || self.send.over || self.send.choosing.is_some() || self.send.measuring() || !self.send.jobs.is_empty()
     }
 
     /// How the adding under way went, once the helper told (see `nearby::add`): added, the box closed and the device's

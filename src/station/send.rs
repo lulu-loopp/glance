@@ -364,6 +364,14 @@ pub fn pretend(shown: Option<Shown>) {
     changed();
 }
 
+/// No device on the strip with anything held over it (no drag left: see `catch::Catchers::follow`).
+pub(super) fn none_over() {
+    let held = STRIP.lock().unwrap().as_ref().and_then(|strip| strip.over.map(|(key, ..)| key));
+    if let Some(key) = held {
+        over(key, false, Instant::now());
+    }
+}
+
 /// The pointer over the device `key` on the strip as something is dragged (none: off it, where it was over `key`).
 fn over(key: u64, on: bool, now: Instant) {
     let mut held = STRIP.lock().unwrap();
