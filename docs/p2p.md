@@ -21,6 +21,15 @@ A punch between a phone on T-Mobile data and the 9950X at home went through ever
 Xiaomi, Bilibili, Mango TV, Douyu (230 to 280 ms). Tencent's (`stun.qq.com`) never answered. Not measured yet: mobile
 data in China, campus and company networks, where a new outside port for each destination is likelier.
 
+End to end through the deployed introducer (`p2p/examples/meet.rs`: knock, punch, QUIC tunnel, HTTP through it),
+the 270KP at home owning its room:
+
+| Knocker | Path | Knock to tunnel up | Through the tunnel |
+| --- | --- | --- | --- |
+| the 9950X, same network | IPv6 | 280 to 460 ms | 26 MB/s (QUIC on Windows, no GSO) |
+| the OPPO on T-Mobile data | IPv6 | 570 to 960 ms | first request 50 to 70 ms, 1.4 to 8.4 MB/s |
+| the OPPO on T-Mobile data, IPv4 alone | IPv4, both behind NAT | 640 to 870 ms | the same, 2.1 to 4.3 MB/s |
+
 ## The parts
 
 1. **The introducer** (`meet`, a Cloudflare Worker with a Durable Object per room, beside the site). Knows rooms by a
