@@ -1,0 +1,14 @@
+[package]
+name = "glance-natprobe"
+version = "0.1.0"
+edition = "2021"
+description = "Measures what kind of NAT a network puts a device behind, for Glance's connections across networks"
+license = "MIT"
+publish = false
+
+[dependencies]
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[profile.release]
+opt-level = "s"
+strip = true
