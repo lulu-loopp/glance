@@ -39,8 +39,11 @@ pub struct Identity {
 #[derive(Clone)]
 pub enum Key {
     Pkcs8(Vec<u8>),
-    Held(Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>),
+    Held(Signs),
 }
+
+/// What signs as a key held elsewhere (see `Key::Held`): the signature, or none where it did not sign.
+pub type Signs = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
 
 /// A certificate's fingerprint as devices are paired by it: SHA-256 of its DER, 64 capital hex digits.
 pub fn fingerprint(certificate: &[u8]) -> String {
@@ -222,7 +225,7 @@ fn certified(me: &Identity) -> io::Result<CertifiedKey> {
 
 /// A key held elsewhere (see `Key::Held`): it signs with ECDSA on P-256 over SHA-256 alone.
 #[derive(Clone)]
-struct Held(Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>);
+struct Held(Signs);
 
 impl std::fmt::Debug for Held {
     fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
