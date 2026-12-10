@@ -21,6 +21,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # its SHA-256 (see `nearby`).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+# Paired devices reached across networks: the introducer's client, the punch and the tunnel (see docs/p2p.md).
+glance-p2p = { path = "../p2p" }
 # Announcing and hearing devices on every network this PC is on (LocalSend's multicast group, shared with a LocalSend
 # app on this PC).
 socket2 = { version = "0.5", features = ["all"] }

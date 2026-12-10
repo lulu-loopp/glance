@@ -148,12 +148,17 @@ impl Tunnel {
                         return;
                     }
                     let Some(port) = ports(service[0]) else { return };
-                    let Ok(mut tcp) = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await else { return };
+                    let Ok(mut tcp) = from_across(port).await else { return };
                     let mut stream = tokio::io::join(receive, send);
                     let _ = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await;
                 });
             }
         });
+    }
+
+    /// Whether the tunnel is still open.
+    pub fn is_open(&self) -> bool {
+        self.connection.close_reason().is_none()
     }
 
     /// Wait till the tunnel is closed, by either side or by the path going quiet.
@@ -166,6 +171,17 @@ impl Tunnel {
         let endpoint = self.endpoint.clone();
         runtime().block_on(async move { tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await.ok() });
     }
+}
+
+/// The address the owner's side connects to its services from, `127.0.0.2`: a service tells what came across from what
+/// this device asks of itself (from `127.0.0.1`), and trusts it no more than any other address.
+pub const ACROSS: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
+/// A connection to the service at `port` on `127.0.0.1`, from `ACROSS`.
+async fn from_across(port: u16) -> io::Result<tokio::net::TcpStream> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from((ACROSS, 0)))?;
+    socket.connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await
 }
 
 impl Drop for Tunnel {

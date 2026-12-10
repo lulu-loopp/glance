@@ -85,7 +85,9 @@ fn thinking_on(name: &str, answer: Option<Answer>, thinks: Duration, kept: Kept,
     let port = listener.local_addr().unwrap().port();
     let info = Info { alias: "Glance PC".into(), device_model: Some("Windows".into()), device_type: Some("desktop".into()), port: Some(port), protocol: Some("https".into()), machine: Some(super::pair::machine_of(name)), ..Info::default() };
     let told: Arc<dyn Told> = heard.clone();
-    let receiver = Arc::new(Receiver::new(tls::Own::in_folder(&dir.join("receiver")).unwrap(), info, dir.join("inbox"), told, move || reading.lock().unwrap().clone(), move |change| change(&mut keeping.lock().unwrap())).unwrap());
+    let own = tls::Own::in_folder(&dir.join("receiver")).unwrap();
+    let across = across::Across::in_folder(&dir.join("receiver"), own.identity());
+    let receiver = Arc::new(Receiver::new(own, across, info, dir.join("inbox"), told, move || reading.lock().unwrap().clone(), move |change| change(&mut keeping.lock().unwrap())).unwrap());
     let serving = receiver.clone();
     std::thread::spawn(move || serving.serve(listener));
     let sender_folder = dir.join("sender");

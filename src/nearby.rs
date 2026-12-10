@@ -233,6 +233,10 @@ enum Told {
         view: bool,
         #[serde(default)]
         loads: Option<crate::pcs::Loads>,
+        /// Where it was not reached across networks, why (`blocked`: the two networks let no direct connection
+        /// through; else it is off, or a network is down).
+        #[serde(default)]
+        why: Option<String>,
     },
     /// A paired PC asks this one's search, quick look, disk organizer or sound (see `pcs::served`): answered with a
     /// `reply` by `until_ms` (ms since 1970 by this PC's clock, which the helper shares), let go of after it.
@@ -772,7 +776,7 @@ fn heard(told: Told) {
         Told::Folders { pc, folders } => crate::pcs::folders_told(&pc, folders),
         Told::Paged { job, pc, answer, why } => crate::pcs::page::answered(job, &pc, answer.ok_or_else(|| crate::pcs::page::Why::said(why.as_deref()))),
         Told::Viewing { pc, state } => crate::pcs::viewing_told(&pc, state),
-        Told::Hello { pc, reached, view, loads } => crate::pcs::hello_told(&pc, crate::pcs::Hello { reached, view, loads }),
+        Told::Hello { pc, reached, view, loads, why } => crate::pcs::hello_told(&pc, crate::pcs::Hello { reached, view, loads, blocked: !reached && why.as_deref() == Some("blocked") }),
         Told::Question { id, question, until_ms } => crate::pcs::served::asked(id, question, std::time::Duration::from_millis(until_ms.saturating_sub(crate::pcs::served::now_ms()))),
         Told::Found { job, pc, hits, total, folders } => crate::pcs::seek::answered(job, &pc, crate::pcs::seek::Answer::Found { hits, total, folders }),
         Told::Unsearched { job, pc, why } => crate::pcs::seek::answered(job, &pc, crate::pcs::seek::Answer::Unsearched(why)),

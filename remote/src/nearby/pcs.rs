@@ -699,7 +699,7 @@ impl Receiver {
             }
             ("GET", "/hello") => {
                 let loads = paired.view_me.then(crate::reads::read).flatten().map(|figures| json!({ "cpu": figures.pointer("/cpu/load"), "gpu": figures.pointer("/gpu/load") }));
-                Ok(Some((200, json!({ "alias": self.me().alias, "pair": pair::VERSION, "view": paired.view_me, "addresses": self.me().addresses, "loads": loads, "machine": self.me().machine }).to_string())))
+                Ok(Some((200, json!({ "alias": self.me().alias, "pair": pair::VERSION, "view": paired.view_me, "addresses": self.me().addresses, "loads": loads, "machine": self.me().machine, "meet": self.across.room }).to_string())))
             }
             ("GET", "/panel") => {
                 if !paired.view_me {
@@ -909,9 +909,22 @@ impl Receiver {
         });
     }
 
-    /// Where the Glance PC of `fingerprint` is reached over HTTPS: the addresses it was last reached at as paired (the
-    /// one that last answered first), then where it is found nearby, then where it was added by its address.
+    /// Where the Glance PC of `fingerprint` is reached over HTTPS: through the tunnel made to it across networks, where
+    /// one is open, then its addresses (see `addresses_of`).
     pub fn reached_at(&self, fingerprint: &str) -> Vec<SocketAddr> {
+        self.across.way_to(fingerprint).into_iter().chain(self.addresses_of(fingerprint)).collect()
+    }
+
+    /// Where the paired PC of `fingerprint` is asked across networks (see `across::Across::reach`), where it told its
+    /// room: why not, where it is not.
+    pub fn reached_across(&self, fingerprint: &str) -> Result<SocketAddr, super::across::Why> {
+        let room = (self.kept)().paired_with(fingerprint).and_then(|paired| paired.meet.clone()).ok_or(super::across::Why::Absent)?;
+        self.across.reach(fingerprint, &room)
+    }
+
+    /// The addresses of the Glance PC of `fingerprint`: those it was last reached at as paired (the one that last
+    /// answered first), then where it is found nearby, then where it was added by its address.
+    pub(super) fn addresses_of(&self, fingerprint: &str) -> Vec<SocketAddr> {
         let kept = (self.kept)();
         let mut at: Vec<SocketAddr> = kept.paired_with(fingerprint).map(|paired| paired.addresses.clone()).unwrap_or_default();
         let found = self.devices_now().into_iter().filter(|device| device.fingerprint.eq_ignore_ascii_case(fingerprint) && device.https).map(|device| SocketAddr::new(device.address, device.port));
@@ -924,8 +937,9 @@ impl Receiver {
         at
     }
 
-    /// The paired PC of `fingerprint` reached at `at`, telling of `others`, called `alias`: kept so (where it changed).
-    fn answered_at(&self, fingerprint: &str, at: SocketAddr, others: &[SocketAddr], alias: Option<&str>, machine: Option<String>) {
+    /// The paired PC of `fingerprint` reached at `at` (none: through a tunnel across networks, whose port is not kept),
+    /// telling of `others`, called `alias`, its room `meet`: kept so (where it changed).
+    fn answered_at(&self, fingerprint: &str, at: Option<SocketAddr>, others: &[SocketAddr], alias: Option<&str>, machine: Option<String>, meet: Option<glance_p2p::meet::Room>) {
         let alias = alias.map(super::shown_name);
         let changed = AtomicBool::new(false);
         (self.keep)(&|kept| {
@@ -939,6 +953,10 @@ impl Receiver {
             // there, it is taken for the same PC.)
             if machine.is_some() && machine != paired.machine {
                 paired.machine = machine.clone();
+                moved = true;
+            }
+            if meet.is_some() && meet != paired.meet {
+                paired.meet = meet.clone();
                 moved = true;
             }
             if moved {
@@ -958,6 +976,7 @@ impl Receiver {
             return false;
         }
         (self.keep)(&|kept| kept.paired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(fingerprint)));
+        self.across.let_go(fingerprint);
         crate::journal::note(format!("nearby: {} no longer has this PC paired; removed", paired.alias));
         self.tell_devices();
         true
@@ -973,6 +992,7 @@ impl Receiver {
             kept.unpaired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(fingerprint));
             kept.unpaired.push(super::Unpaired { fingerprint: paired.fingerprint.clone(), addresses: at.clone(), at: super::seconds(), later: Default::default() });
         });
+        self.across.let_go(fingerprint);
         crate::journal::note(format!("nearby: {} removed", paired.alias));
         self.tell_devices();
         self.tell_unpaired();
@@ -994,19 +1014,39 @@ impl Receiver {
         }
     }
 
-    /// Each paired PC said hello (Glance told how each answered, see `Event::Hello`), and those removed told so.
+    /// Each paired PC said hello (Glance told how each answered, see `Event::Hello`), and those removed told so. A PC
+    /// is asked at its addresses first: where none answers, through the tunnel made to it across networks (made now if
+    /// none is open). One that answers at its addresses again has its tunnel let go of.
     pub fn hello_all(&self) {
+        let hello = |at: SocketAddr, fingerprint: &str| send::ask_pinned(&self.own, at, fingerprint, "GET", &format!("{API}/hello"), b"", QUIET, QUIET, 1 << 16).ok().map(|answer| (at, answer));
         for paired in (self.kept)().paired {
-            let answer = self.reached_at(&paired.fingerprint).into_iter().find_map(|at| send::ask_pinned(&self.own, at, &paired.fingerprint, "GET", &format!("{API}/hello"), b"", QUIET, QUIET, 1 << 16).ok().map(|answer| (at, answer)));
+            let fingerprint = &paired.fingerprint;
+            let mut why = None;
+            let direct = self.addresses_of(fingerprint).into_iter().find_map(|at| hello(at, fingerprint));
+            let across = direct.is_none();
+            let answer = match direct {
+                Some((at, answer)) => {
+                    self.across.let_go(fingerprint);
+                    Some((Some(at), answer))
+                }
+                None => match self.reached_across(fingerprint) {
+                    Ok(at) => hello(at, fingerprint).map(|(_, answer)| (None, answer)),
+                    Err(not) => {
+                        why = Some(not.said());
+                        None
+                    }
+                },
+            };
             let (reached, view, loads) = match answer {
                 Some((at, (200, body))) => {
                     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
                     let others: Vec<SocketAddr> = body.get("addresses").and_then(|addresses| serde_json::from_value(addresses.clone()).ok()).unwrap_or_default();
-                    self.answered_at(&paired.fingerprint, at, &others, body.get("alias").and_then(Value::as_str), pair::told_machine(body.get("machine")));
+                    let meet = body.get("meet").and_then(|meet| serde_json::from_value(meet.clone()).ok());
+                    self.answered_at(fingerprint, at, &others, body.get("alias").and_then(Value::as_str), pair::told_machine(body.get("machine")), meet);
                     (true, body.get("view").and_then(Value::as_bool).unwrap_or(false), body.get("loads").cloned().filter(|loads| !loads.is_null()))
                 }
                 Some((_, (403, body))) if said(&serde_json::from_slice(&body).unwrap_or_default(), "message") == "not paired" => {
-                    if self.not_paired_by(&paired.fingerprint) {
+                    if self.not_paired_by(fingerprint) {
                         continue;
                     }
                     (true, false, None)
@@ -1014,7 +1054,7 @@ impl Receiver {
                 Some(_) => (true, false, None),
                 None => (false, false, None),
             };
-            self.told.tell(Event::Hello { pc: paired.fingerprint.clone(), reached, view, loads });
+            self.told.tell(Event::Hello { pc: fingerprint.clone(), reached, view, loads, across: reached && across, why: why.map(str::to_string) });
         }
         self.tell_unpaired();
     }
@@ -1185,7 +1225,7 @@ fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
     state(Viewing::Reaching);
     while !stop.stopped() {
         // The first answer, at the first address that gives one.
-        let first = receiver.reached_at(pc).into_iter().find_map(|at| {
+        let first = receiver.reached_at(pc).into_iter().chain(std::iter::from_fn(|| receiver.reached_across(pc).ok()).take(1)).find_map(|at| {
             let began = now_ms();
             ask(at, "/panel").ok().map(|answer| (at, began, answer))
         });
@@ -1228,7 +1268,7 @@ fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
             continue;
         }
         reached_once = true;
-        receiver.answered_at(pc, at, &[], None, None);
+        receiver.answered_at(pc, (receiver.across.way_to(pc) != Some(at)).then_some(at), &[], None, None, None);
         // How far its clock is behind this one's, as it answered (half the way there and back).
         let came = now_ms();
         let offset = |answer: &Value| answer.get("now").and_then(Value::as_u64).map_or(0, |now| (began + came) as i64 / 2 - now as i64);

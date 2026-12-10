@@ -87,7 +87,8 @@ pub fn start(name: &str) -> std::io::Result<()> {
         },
     );
     let told: Arc<dyn Told> = link.clone();
-    let receiver = Arc::new(Receiver::new(own, info, local_folder().join("inbox"), told, || kept_of(&Config::load()), |change| {
+    let across = super::across::Across::in_folder(&crate::config::folder(), own.identity());
+    let receiver = Arc::new(Receiver::new(own, across, info, local_folder().join("inbox"), told, || kept_of(&Config::load()), |change| {
         let _ = Config::change(|config| change(&mut config.nearby));
     })?);
     let discovery = Discovery::start(receiver.clone())?;
@@ -97,6 +98,10 @@ pub fn start(name: &str) -> std::io::Result<()> {
     crate::journal::note(format!("nearby: on, as \"{}\" on port {port}, fingerprint {}", receiver.me().alias, receiver.info.fingerprint));
     let serving = receiver.clone();
     std::thread::spawn(move || serving.serve(listener));
+    // (This PC's room kept while nearby transfer runs: a paired PC reaches its nearby channel through it, and nothing
+    // else.)
+    let asked = receiver.clone();
+    receiver.across.own(move |fingerprint, service| (service == super::across::NEARBY && (asked.kept)().paired_with(fingerprint).is_some()).then_some(port));
     std::thread::spawn(move || loop {
         std::thread::sleep(EXPIRE_EVERY);
         receiver.expire();

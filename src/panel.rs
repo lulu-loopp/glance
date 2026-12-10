@@ -6472,6 +6472,7 @@ fn loads_said(cpu: Option<f32>, gpu: Option<f32>) -> Option<String> {
 /// it, nothing said, and taken for reached.
 pub(crate) fn paired_said(pc: &str, lang: Lang) -> Option<(String, bool)> {
     match crate::pcs::machine(pc, |machine| machine.hello).flatten() {
+        Some(hello) if !hello.reached && hello.blocked => Some((lang.pick("无法直接连接", "No direct connection").to_string(), false)),
         Some(hello) if !hello.reached => Some((lang.pick("未连接", "Not connected").to_string(), false)),
         Some(hello) => hello.loads.filter(|_| hello.view).and_then(|told| loads_said(told.cpu, told.gpu)).map(|said| (said, true)),
         None => None,

@@ -7,6 +7,7 @@
 //! What Glance is told and asked goes by `Told` (a pipe of Glance's: see `link`); with no Glance to ask, a device not
 //! trusted is turned away and a trusted one's files are taken, and left for Glance to take in when it runs.
 
+pub mod across;
 pub mod discover;
 pub mod fetch;
 pub mod http;
@@ -216,8 +217,18 @@ pub enum Event {
     Paged { job: u64, pc: String, answer: Option<Value>, why: Option<&'static str> },
     /// How viewing it goes.
     Viewing { pc: String, state: pcs::Viewing },
-    /// How a paired PC answered its hello: reached or not, whether it lets this PC view it, its loads where it does.
-    Hello { pc: String, reached: bool, view: bool, loads: Option<Value> },
+    /// How a paired PC answered its hello: reached or not (`across`: through a tunnel across networks), whether it lets
+    /// this PC view it, its loads where it does, and where it was not reached across networks, why (see
+    /// `across::Why`).
+    Hello {
+        pc: String,
+        reached: bool,
+        view: bool,
+        loads: Option<Value>,
+        across: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
     /// What a paired PC found for search `job` (`link::Command::Search`), as it answered.
     Found { job: u64, pc: String, hits: Vec<Value>, total: u64, folders: u64 },
     /// A paired PC searched for `job` that did not answer, and why (`not_reached`, `late`, `refused`, `not_running`,
@@ -363,6 +374,10 @@ pub struct Paired {
     /// showed one of them (a widget, a panel) shows this one now.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub was: Vec<String>,
+    /// Its room on the introducer, as its hellos tell it: where it is knocked at when none of its addresses answers
+    /// (see `across`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meet: Option<glance_p2p::meet::Room>,
     /// What a newer helper kept here that this one does not know of, written back as it was read (see `Kept::later`).
     #[serde(flatten)]
     pub later: serde_json::Map<String, serde_json::Value>,
@@ -370,7 +385,7 @@ pub struct Paired {
 
 impl Default for Paired {
     fn default() -> Self {
-        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, control_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new(), machine: None, was: Vec::new(), later: Default::default() }
+        Paired { fingerprint: String::new(), alias: String::new(), view_me: true, control_me: true, files: true, since: 0, viewed: 0, addresses: Vec::new(), machine: None, was: Vec::new(), meet: None, later: Default::default() }
     }
 }
 
@@ -428,10 +443,16 @@ pub struct Added {
 const MOST_ADDRESSES: usize = 8;
 
 /// `addresses` as a device reached at `first` (it answered there), and told of `others`, keeps them: `first` first,
-/// then the others, then those known before, each once, `MOST_ADDRESSES` at most. Whether they changed.
-fn reached_first(addresses: &mut Vec<SocketAddr>, first: SocketAddr, others: &[SocketAddr]) -> bool {
-    let mut now = vec![first];
-    for address in others.iter().chain(addresses.iter()) {
+/// then the others, then those known before, each once, `MOST_ADDRESSES` at most (no `first`: those known before
+/// first, then the others). Whether they changed.
+fn reached_first(addresses: &mut Vec<SocketAddr>, first: Option<SocketAddr>, others: &[SocketAddr]) -> bool {
+    let known = addresses.clone();
+    let mut now = Vec::new();
+    let order: Vec<&SocketAddr> = match &first {
+        Some(first) => std::iter::once(first).chain(others).chain(&known).collect(),
+        None => known.iter().chain(others).collect(),
+    };
+    for address in order {
         if !now.contains(address) {
             now.push(*address);
         }
@@ -446,7 +467,7 @@ impl Added {
     /// Reached at `first` (it answered there), and told at `others` too: `first` first, then the others, then those
     /// known before, each once, `MOST_ADDRESSES` at most. Whether that changed what is kept.
     pub fn reached_at(&mut self, first: SocketAddr, others: &[SocketAddr]) -> bool {
-        reached_first(&mut self.addresses, first, others)
+        reached_first(&mut self.addresses, Some(first), others)
     }
 }
 
@@ -510,10 +531,10 @@ impl Kept {
         let kept = was.or(latest).unwrap_or_default();
         let mut paired = Paired { fingerprint: fingerprint.to_ascii_uppercase(), alias: alias.to_string(), since: seconds(), machine: machine.map(str::to_string).or(kept.machine.clone()), was: certificates, ..kept };
         if let Some(added) = added.filter(|added| !added.addresses.is_empty()) {
-            paired.reached_at(added.addresses[0], &added.addresses[1..]);
+            paired.reached_at(Some(added.addresses[0]), &added.addresses[1..]);
         }
         if let Some((first, others)) = at.split_first() {
-            paired.reached_at(*first, others);
+            paired.reached_at(Some(*first), others);
         }
         self.paired.push(paired);
     }
@@ -521,8 +542,9 @@ impl Kept {
 
 impl Paired {
     /// Reached at `first`, and told of `others`: kept as a device added by its address keeps them (see
-    /// `Added::reached_at`). Whether that changed what is kept.
-    pub fn reached_at(&mut self, first: SocketAddr, others: &[SocketAddr]) -> bool {
+    /// `Added::reached_at`). Reached through a tunnel across networks (no `first`: none of its addresses answered),
+    /// those it told are kept after those known. Whether that changed what is kept.
+    pub fn reached_at(&mut self, first: Option<SocketAddr>, others: &[SocketAddr]) -> bool {
         reached_first(&mut self.addresses, first, others)
     }
 }
@@ -690,6 +712,8 @@ pub struct Receiver {
     pub listings: pcs::Listings,
     /// The room the receiving and the fetches going take on the inbox's drive.
     pub room: Room,
+    /// This PC across networks: its room on the introducer, the tunnels to and from paired PCs (see `across`).
+    pub across: Arc<across::Across>,
 }
 
 /// What goes wrong with a request: its status, and what is said of it.
@@ -764,7 +788,7 @@ impl Drop for Taken {
 impl Receiver {
     /// A receiver as `own` (its certificate) and `info` (what it says of itself), writing into `inbox`, telling
     /// `told`, reading what it keeps by `kept` and changing it by `keep`.
-    pub fn new(own: tls::Own, mut info: Info, inbox: PathBuf, told: Arc<dyn Told>, kept: impl Fn() -> Kept + Send + Sync + 'static, keep: impl Fn(&dyn Fn(&mut Kept)) + Send + Sync + 'static) -> std::io::Result<Receiver> {
+    pub fn new(own: tls::Own, across: across::Across, mut info: Info, inbox: PathBuf, told: Arc<dyn Told>, kept: impl Fn() -> Kept + Send + Sync + 'static, keep: impl Fn(&dyn Fn(&mut Kept)) + Send + Sync + 'static) -> std::io::Result<Receiver> {
         let tls = own.server().map_err(std::io::Error::other)?;
         info.fingerprint = own.fingerprint.clone();
         info.version = VERSION.into();
@@ -782,7 +806,7 @@ impl Receiver {
                 }
             }
         }
-        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), player: pcs::Player::default(), listings: pcs::Listings::default(), room: Room::default() })
+        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), player: pcs::Player::default(), listings: pcs::Listings::default(), room: Room::default(), across: Arc::new(across) })
     }
 
     /// Serves what comes to `listener`, a thread to each, for as long as it listens.

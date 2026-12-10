@@ -378,12 +378,14 @@ pub struct Loads {
     pub gpu: Option<f32>,
 }
 
-/// How a paired PC last answered its hello: reached or not, whether it lets this PC view it, how busy it is.
+/// How a paired PC last answered its hello: reached or not, whether it lets this PC view it, how busy it is, and, not
+/// reached, whether that is because the two networks let no direct connection through (see `docs/p2p.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Hello {
     pub reached: bool,
     pub view: bool,
     pub loads: Option<Loads>,
+    pub blocked: bool,
 }
 
 /// A paired PC as this PC knows it: its hardware and interval (once it told them), its samples of the longest chart
@@ -440,6 +442,7 @@ pub fn status(machine: Option<&Machine>, since: Instant, now: Instant) -> crate:
         return PcStatus::Lost;
     }
     match (waited || machine.viewing == Viewing::Unreached, readings) {
+        (true, _) if machine.hello.is_some_and(|hello| hello.blocked) => PcStatus::Blocked,
         (true, _) => PcStatus::Unreached,
         (false, true) => PcStatus::Stale,
         (false, false) => PcStatus::Connecting,
@@ -737,6 +740,10 @@ mod tests {
         machine.viewing = Viewing::Unreached;
         assert_eq!(status(Some(&machine), shown, shown), PcStatus::Unreached);
         assert!(!reached(Some(&machine)));
+        // (Not reached because the two networks let no direct connection through, as its hello said: its page says so.)
+        machine.hello = Some(Hello { blocked: true, ..Hello::default() });
+        assert_eq!(status(Some(&machine), shown, shown), PcStatus::Blocked);
+        machine.hello = None;
         // (Its readings come: current, and reached.)
         machine.info = Some(Arc::new(crate::ui::view::tests::info()));
         machine.history.push(base.clone(), 10);
@@ -756,9 +763,9 @@ mod tests {
         machine.viewing = Viewing::NotRunning;
         assert_eq!(status(Some(&machine), again, again), PcStatus::NotRunning);
         // (Its hello said: as it said, while its readings do not come.)
-        machine.hello = Some(Hello { reached: true, view: false, loads: None });
+        machine.hello = Some(Hello { reached: true, view: false, ..Hello::default() });
         assert!(!reached(Some(&machine)));
-        machine.hello = Some(Hello { reached: true, view: true, loads: None });
+        machine.hello = Some(Hello { reached: true, view: true, ..Hello::default() });
         assert!(reached(Some(&machine)));
         assert!(reached(None));
     }

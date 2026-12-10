@@ -713,7 +713,7 @@ fn fetched(receiver: &Receiver, fetch: &Fetch, job: u64, pc: &str, path: &Path) 
     }
     let kept = (receiver.kept)();
     let alias = kept.paired_with(pc).map(|paired| paired.alias.clone()).unwrap_or_default();
-    let address = receiver.reached_at(pc).first().map_or(std::net::IpAddr::from([0, 0, 0, 0]), SocketAddr::ip);
+    let address = receiver.addresses_of(pc).first().map_or(std::net::IpAddr::from([0, 0, 0, 0]), SocketAddr::ip);
     let from = Sender { alias, model: None, kind: Some("desktop".into()), fingerprint: pc.to_string(), verified: true, address, glance: true };
     let session = super::random(16);
     let receipt = Receipt { session: session.clone(), from, files: came.clone(), words: Vec::new(), at: super::seconds(), fetched: Some(Fetched { job, pc: pc.to_string() }) };

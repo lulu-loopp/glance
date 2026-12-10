@@ -6,18 +6,16 @@
 //!                                            fingerprint, carry service 1 to a small HTTP server of this program's
 //!     meet knock ROOM KEY DIR OWNER [BASE]   knock, punch, tunnel to OWNER's fingerprint, fetch through the tunnel
 //!
-//! BASE is the introducer (https://glancepc.com). With GLANCE_P2P_V4 set, a knocker says and tries IPv4 alone (as a
-//! network with no IPv6 would).
+//! BASE is the introducer (https://glancepc.com).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use glance_p2p::candidates::{gather, socket};
-use glance_p2p::meet::{self, Answer, Knock, Knocked, Room, Secret, INTRODUCER};
-use glance_p2p::punch::{punch, token, PUNCH_FOR};
-use glance_p2p::tunnel::{fingerprint, Identity, Tunnel};
+use glance_p2p::meet::{self, Answer, Knock, Room, Secret, INTRODUCER};
+use glance_p2p::tunnel::{fingerprint, Identity};
+use glance_p2p::way::{reach, take};
 
 /// How much `/big` sends.
 const BIG: usize = 32 << 20;
@@ -57,35 +55,28 @@ fn own(secret: &str, dir: &str, knocker: &str, base: &str) {
     println!("room {} key {}", room.room, room.key);
     println!("fingerprint {}", fingerprint(&me.certificate));
     let http = serve_http();
-    let key: [u8; 32] = unhex(&room.key).try_into().unwrap();
     let stop = AtomicBool::new(false);
     let knocker = knocker.to_ascii_uppercase();
     let owned = meet::own(base, &secret, &stop, |knock: Knock| {
         let began = Instant::now();
         println!("knock {} from {} at {:?}", knock.id, knock.from, knock.candidates);
         if knock.from != knocker {
-            return Answer { v: meet::VERSION, id: knock.id, candidates: vec![], refused: Some("not paired".into()) };
+            return Answer::refusing(&knock, "not paired");
         }
-        let socket = socket().expect("a socket");
-        let gathered = gather(&socket);
-        println!("  gathered {:?} varies {} in {} ms", gathered.candidates, gathered.varies, began.elapsed().as_millis());
-        let (token, peers, me, knocker) = (token(&key, &knock.id), knock.candidates.iter().filter_map(|at| at.parse().ok()).collect::<Vec<_>>(), me.clone(), knocker.clone());
-        std::thread::spawn(move || {
-            let Some(path) = punch(&socket, &token, &peers, PUNCH_FOR + Duration::from_secs(3)) else {
-                println!("  punch: not through");
-                return;
-            };
-            println!("  punched to {path} in {} ms", began.elapsed().as_millis());
-            match Tunnel::accept(socket, &me, &knocker) {
-                Ok(tunnel) => {
-                    println!("  tunnel from {} in {} ms", tunnel.peer(), began.elapsed().as_millis());
-                    tunnel.serve(move |service| (service == 1).then_some(http));
-                    println!("  tunnel closed");
-                }
-                Err(error) => println!("  tunnel: {error}"),
+        let (answer, taking) = match take(&knock, &room, &me) {
+            Ok(taken) => taken,
+            Err(error) => return Answer::refusing(&knock, &error.to_string()),
+        };
+        println!("  gathered {:?} varies {} in {} ms", answer.candidates, answer.varies, began.elapsed().as_millis());
+        std::thread::spawn(move || match taking.tunnel() {
+            Some(tunnel) => {
+                println!("  tunnel from {} in {} ms", tunnel.peer(), began.elapsed().as_millis());
+                tunnel.serve(move |service| (service == 1).then_some(http));
+                println!("  tunnel closed");
             }
+            None => println!("  not through"),
         });
-        Answer { v: meet::VERSION, id: knock.id, candidates: gathered.candidates.iter().map(ToString::to_string).collect(), refused: None }
+        answer
     });
     println!("own: {owned:?}");
 }
@@ -93,40 +84,15 @@ fn own(secret: &str, dir: &str, knocker: &str, base: &str) {
 fn knock(room: Room, dir: &str, owner: &str, base: &str) {
     let me = identity(dir);
     let began = Instant::now();
-    let socket = socket().expect("a socket");
-    let mut gathered = gather(&socket);
-    let v4 = std::env::var_os("GLANCE_P2P_V4").is_some();
-    if v4 {
-        gathered.candidates.retain(|at| at.is_ipv4());
-    }
-    println!("gathered {:?} varies {} in {} ms", gathered.candidates, gathered.varies, began.elapsed().as_millis());
-    let knock = Knock::new(&fingerprint(&me.certificate), gathered.candidates.iter().map(ToString::to_string).collect());
-    let answer = match meet::knock(base, &room, &knock) {
-        Knocked::Answered(answer) => answer,
-        other => {
-            println!("knock: {other:?}");
+    let reached = match reach(base, &room, &me, owner) {
+        Ok(reached) => reached,
+        Err(why) => {
+            println!("not reached in {} ms: {why:?}", began.elapsed().as_millis());
             return;
         }
     };
-    println!("answered {:?} {:?} in {} ms", answer.candidates, answer.refused, began.elapsed().as_millis());
-    if answer.refused.is_some() {
-        return;
-    }
-    let key: [u8; 32] = unhex(&room.key).try_into().unwrap();
-    let peers: Vec<std::net::SocketAddr> = answer.candidates.iter().filter_map(|at| at.parse().ok()).filter(|at: &std::net::SocketAddr| !v4 || at.is_ipv4()).collect();
-    let Some(path) = punch(&socket, &token(&key, &knock.id), &peers, PUNCH_FOR) else {
-        println!("punch: not through in {} ms", began.elapsed().as_millis());
-        return;
-    };
-    println!("punched to {path} in {} ms", began.elapsed().as_millis());
-    let tunnel = match Tunnel::connect(socket, path, &me, owner) {
-        Ok(tunnel) => tunnel,
-        Err(error) => {
-            println!("tunnel: {error}");
-            return;
-        }
-    };
-    println!("tunnel to {} in {} ms", tunnel.peer(), began.elapsed().as_millis());
+    let tunnel = reached.tunnel;
+    println!("tunnel to {} ({:?}) in {} ms", tunnel.peer(), reached.through, began.elapsed().as_millis());
     let port = tunnel.forward(1).expect("a forwarded port");
     let asked = Instant::now();
     let hello = get(port, "/hello");
@@ -173,6 +139,3 @@ fn serve_http() -> u16 {
     port
 }
 
-fn unhex(text: &str) -> Vec<u8> {
-    (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap()).collect()
-}

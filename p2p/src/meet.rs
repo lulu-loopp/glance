@@ -102,6 +102,24 @@ pub struct Answer {
     /// Why the knock was not taken (not paired), where it was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// The owner's STUN servers saw its socket at different ports (see `candidates::Gathered::varies`): told so that
+    /// the knocker counts how the punch went with what both NATs do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub varies: bool,
+}
+
+impl Room {
+    /// The room's key as bytes, where it is one.
+    pub fn key_bytes(&self) -> Option<[u8; 32]> {
+        key_of(self)
+    }
+}
+
+impl Answer {
+    /// `knock` refused, saying `why`.
+    pub fn refusing(knock: &Knock, why: &str) -> Answer {
+        Answer { v: VERSION, id: knock.id.clone(), candidates: Vec::new(), refused: Some(why.to_string()), varies: false }
+    }
 }
 
 impl Knock {
@@ -143,6 +161,14 @@ pub fn knock(base: &str, room: &Room, knock: &Knock) -> Knocked {
         Some(answer) if answer.v == VERSION && answer.id == knock.id => Knocked::Answered(answer),
         _ => Knocked::Unreadable,
     }
+}
+
+/// How a reach went (`"v6"`, `"v4"` or `"none"`, and how many of the two NATs give a new port for each destination),
+/// told to the introducer at `base` to be counted, with no room, device or address (see `docs/p2p.md`, "Not reached").
+pub fn count(base: &str, how: &str, varies: u8) {
+    let said = serde_json::json!({ "v": VERSION, "how": how, "varies": varies }).to_string();
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+    let _ = agent.post(&format!("{base}/meet/v1/count")).set("Content-Type", "application/json").send_string(&said);
 }
 
 /// Keep this device's room on the introducer at `base` till `stop`, answering each knock with what `answer` says of it.

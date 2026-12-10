@@ -778,7 +778,7 @@ impl Helper {
             return Ok(());
         }
         let nonce = header("x-glance-nonce");
-        let here = peer(&stream).is_some_and(|from| from.is_loopback());
+        let here = peer(&stream).is_some_and(from_here);
         let browser = header("x-glance-browser") == "1";
         macro_rules! request {
             ($body:expr) => {
@@ -937,6 +937,12 @@ fn sealing(key: &str) -> Result<[u8; 32], (u16, String)> {
 /// The phone paired by `key`, as kept.
 fn paired(key: &str) -> Result<Phone, (u16, String)> {
     Config::load().phones.into_iter().find(|phone| !key.is_empty() && phone.key == key).ok_or((403, "not a paired phone".to_string()))
+}
+
+/// Whether a connection from `from` is this PC's own: from `127.0.0.1` or `::1`, not another address of the loopback
+/// (what comes through a tunnel across networks comes from `127.0.0.2`, see `glance_p2p::tunnel::ACROSS`).
+fn from_here(from: std::net::IpAddr) -> bool {
+    from == std::net::Ipv4Addr::LOCALHOST || from == std::net::Ipv6Addr::LOCALHOST
 }
 
 /// Where a connection comes from (an address of IPv4 as itself, not as the IPv6 socket that took it holds it).

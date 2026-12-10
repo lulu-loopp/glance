@@ -46,8 +46,9 @@ the 270KP at home owning its room:
 
 ### Rooms and what a device tells its paired devices
 
-Each device draws a meet secret `S` (32 random bytes) once and keeps it in the helper's configuration (the app's on a
-phone). From it:
+Each device draws a meet secret `S` (32 random bytes) once and keeps it beside the certificate it is paired by (the
+helper's `meet-secret`, the app's own on a phone): lost with it, a new one is drawn, and paired devices learn the new
+room with their next hello. From it:
 
 - `T = HMAC-SHA256(S, "glance-meet-1 owner")`: the room's owner token, never told to anyone but the introducer.
 - `R = hex(SHA-256(T))`: the room. The introducer knows a room by it and checks an owner by `SHA-256(T) == R`.
@@ -55,7 +56,8 @@ phone). From it:
 
 A device tells `R` and `K` (never `S` or `T`) to the devices paired with it, over the channels already authenticated:
 a PC in its `hello` answer (`meet: {room, key}`), the helper to a phone in its signed state answers. So a paired
-device can knock at the room but not take it, and the introducer can route what is said but not read it.
+device can knock at the room but not take it, and the introducer can route what is said but not read it. A phone is
+to be told them sealed by the key it is paired by, as what is held for it is (step 4).
 
 ### The owner's socket
 
@@ -104,7 +106,8 @@ destination), the other side sends to the ports around the one seen as well, and
 QUIC (`quinn`, MIT/Apache) over the socket the punch went through: the knocker connects, the owner accepts. Each side
 presents the certificate it is paired by (a PC its nearby certificate, the phone the app's client certificate), and
 each takes only the other's pinned fingerprint. Keep-alive every 15 s (mobile networks drop a UDP mapping after 30 s
-of nothing). Closed after 120 s with no stream open.
+of nothing). A PC keeps the tunnel it made while its hellos go through it, and lets it go once a hello reaches the
+other PC at one of its addresses (or the pairing is removed). An owner keeps one tunnel from each device, the newest.
 
 A stream begins with one byte, the service: 1 the nearby channel (the helper's HTTPS listener, `/api/glance/v1` and
 LocalSend), 2 the phone channel. The owner connects to that service on `127.0.0.1` and copies both ways. The knocker
@@ -112,15 +115,22 @@ listens on `127.0.0.1`, an ephemeral port per service, and opens a stream for ea
 client asks that port in place of the device's address, over HTTPS pinned as before, so the TLS inside the tunnel is
 the same as on one network.
 
-The services see such connections from `127.0.0.1`. Nothing in them trusts the loopback more than another address:
-every route of the nearby channel takes the certificate presented, every phone request its signature. The counts per
-caller (16 at once) count the tunnel as one caller.
+The owner connects to its services from `127.0.0.2`, so they tell what came across from what the device asks of
+itself (from `127.0.0.1`, where the phone channel takes Glance's own key). Nothing in them trusts `127.0.0.2` more than
+another address: every route of the nearby channel takes the certificate presented, every phone request its
+signature. The counts per caller (16 at once) count everything across as one caller. Which service a device may reach
+is asked again for each stream: a PC reaches the nearby channel alone, and one no longer paired reaches nothing.
 
 ## Using it
 
-- **Paired PCs.** A hello not answered at any of the PC's addresses knocks at its room, and once the tunnel is up the
-  PC is reached through it (the dot, the readings, search, the disk organizer, sound) till a hello reaches it directly
-  again.
+- **Paired PCs** (`remote/src/nearby/across.rs`). The helper keeps its room while nearby transfer runs, and tells it
+  in each hello's answer. A hello not answered at any of the PC's addresses knocks at its room, and once the tunnel is
+  up the PC is asked through it first (the dot, the readings, search, the disk organizer, sound, fetching) till a hello
+  reaches it at an address again. Viewing a PC not reached at its addresses knocks too. One knock at a time for each
+  PC, and one not reached is knocked at again no sooner than 50 s after. The tunnel's port is never kept among the
+  PC's addresses. Glance is told why a PC was not reached across networks: `blocked` (no punch went through, or the
+  tunnel was not made), `absent`, `refused` or `offline`. Blocked, its page says the two networks do not allow a
+  direct connection, and the list of PCs says so under its name.
 - **The phone app.** A PC not reached at its addresses or nearby is knocked at, and the app's requests go to the
   tunnel's port. The crate is built for Android (`aarch64-linux-android`, `armv7`, `x86_64`) and called through JNI.
 - **The PC reaching a phone** (a sending held for it) needs nothing new: the phone asks for what is held over the
@@ -129,15 +139,18 @@ caller (16 at once) count the tunnel as one caller.
 ## Not reached
 
 Both behind NATs that give a new outside port for each destination, no punch goes through. The device then shows as
-not connected, the hover card saying the two networks cannot be connected directly. Each knock's outcome (went through
-by IPv6, by IPv4, or not) is counted by the existing anonymous statistics (`/api/e`), no address or room in it, to
-learn how many fail before deciding on a relay.
+not connected, its page saying the two networks do not allow a direct connection. How each reach went (through by
+IPv6, by IPv4, or not, and how many of the two NATs give a new port for each destination, the owner telling its own in
+its answer) is told to `POST /meet/v1/count` and counted by day in the site's database (`meets`, see
+`glance-private/migrations/0003_meets.sql`), with no room, device or address: each PC's each outcome once a run of
+the helper, however often its hellos knock. It tells how many fail before deciding on a relay.
 
 ## Order of work
 
 1. The introducer: the Worker, tested locally (`wrangler dev`), and the `p2p` crate's client of it. Deployed on the
    owner's go.
 2. Candidates, the punch and the tunnel, tested between the 9950X, the 270KP and the OPPO on mobile data.
-3. The helper: meet secrets, `meet` in hellos and the phone's state, knocking for paired PCs.
+3. The helper: meet secrets, `meet` in hellos, knocking for paired PCs, the outcome counted. (The phone's state and
+   the phone channel across come with step 4.)
 4. The phone app through JNI.
 5. Ports guessed for a NAT giving a new port per destination.

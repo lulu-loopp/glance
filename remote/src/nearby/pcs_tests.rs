@@ -759,7 +759,9 @@ fn what_no_receipt_names_is_gone_at_start() {
     Receipt { session: "s1".into(), from, files: vec![came], words: Vec::new(), at: 0, fetched: None }.write(&both.receiver.receipts).unwrap();
     let info = Info { alias: "Glance PC".into(), ..Info::default() };
     let told: Arc<dyn Told> = both.heard.clone();
-    let _again = Receiver::new(tls::Own::in_folder(&both.sender_folder).unwrap(), info, inbox.clone(), told, Kept::default, |_| {}).unwrap();
+    let own = tls::Own::in_folder(&both.sender_folder).unwrap();
+    let across = across::Across::in_folder(&both.sender_folder, own.identity());
+    let _again = Receiver::new(own, across, info, inbox.clone(), told, Kept::default, |_| {}).unwrap();
     assert_eq!(inbox_files(&inbox), ["kept.jpg"]);
 }
 
@@ -1314,4 +1316,89 @@ fn an_ask_not_answered_in_time_is_told_late() {
     assert_eq!(late.as_deref(), Some("late"));
     assert!(took >= Duration::from_millis(3900) && took < Duration::from_millis(6000), "{took:?}");
     drop(silent);
+}
+
+/// Across networks, through the introducer that is live (`cargo test -- --ignored across`): a paired PC's room is learnt
+/// from its hello. Reached at none of its addresses, it is knocked at and said hello through the tunnel made to it, the
+/// tunnel's port not kept among its addresses. Reached at an address again, its tunnel is let go of.
+#[test]
+#[ignore]
+fn a_paired_pc_reached_at_none_of_its_addresses_is_reached_across_networks() {
+    let (a, b) = paired_pair("across");
+    let (pc, b_at) = (b.receiver.own.fingerprint.clone(), SocketAddr::new(b.device.address, b.device.port));
+    let (port, kept) = (b.device.port, b.kept.clone());
+    b.receiver.across.own(move |fingerprint, service| (service == across::NEARBY && kept.lock().unwrap().paired_with(fingerprint).is_some()).then_some(port));
+    a.receiver.hello_all();
+    assert_eq!(a.kept.lock().unwrap().paired_with(&pc).unwrap().meet, Some(b.receiver.across.room.clone()));
+    // (Where nothing answers: a port let go of.)
+    let gone = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+    let moved = |addresses: Vec<SocketAddr>| a.kept.lock().unwrap().paired.iter_mut().filter(|paired| paired.fingerprint == pc).for_each(|paired| paired.addresses = addresses.clone());
+    moved(vec![gone]);
+    // (B's socket on the introducer by now.)
+    std::thread::sleep(Duration::from_secs(2));
+    a.heard.events.lock().unwrap().clear();
+    a.receiver.hello_all();
+    let hello = |heard: &Heard| told_that(heard, |event| match event { Event::Hello { pc: of, reached, view, across, why, .. } if *of == pc => Some((*reached, *view, *across, why.clone())), _ => None });
+    assert_eq!(hello(&a.heard), Some((true, true, true, None)));
+    let way = a.receiver.across.way_to(&pc).expect("a tunnel to B");
+    assert!(way.ip().is_loopback() && way != gone);
+    let kept = a.kept.lock().unwrap().paired_with(&pc).unwrap().addresses.clone();
+    assert_eq!(kept.first(), Some(&gone));
+    assert!(!kept.contains(&way), "{kept:?}");
+    // What else is asked of B goes through the tunnel too.
+    assert_eq!(a.receiver.reached_at(&pc).first(), Some(&way));
+    // At its address again: said hello there, the tunnel let go of.
+    moved(vec![b_at]);
+    a.heard.events.lock().unwrap().clear();
+    a.receiver.hello_all();
+    assert_eq!(hello(&a.heard), Some((true, true, false, None)));
+    assert!(a.receiver.across.way_to(&pc).is_none());
+}
+
+/// The same between two machines, each half run on its own (`cargo test -- --ignored across_between`): the owner
+/// (`GLANCE_ACROSS_KNOCKER` the knocker's fingerprint, which it pairs) prints `OWNER fingerprint room key` and keeps its
+/// room for 120 s. The knocker prints `KNOCKER fingerprint`, waits for that line in the file `GLANCE_ACROSS`, then is
+/// reached at none of the owner's addresses: said hello through the tunnel, and asked again through it, each timed.
+#[test]
+#[ignore]
+fn across_between_machines_owner() {
+    let Ok(knocker) = std::env::var("GLANCE_ACROSS_KNOCKER") else { return };
+    let b = both("across-owner", None, Kept::default());
+    b.kept.lock().unwrap().pair(&knocker, "Study", &[], None);
+    let (port, kept) = (b.device.port, b.kept.clone());
+    b.receiver.across.own(move |fingerprint, service| (service == across::NEARBY && kept.lock().unwrap().paired_with(fingerprint).is_some()).then_some(port));
+    println!("OWNER {} {} {}", b.receiver.own.fingerprint, b.receiver.across.room.room, b.receiver.across.room.key);
+    std::thread::sleep(Duration::from_secs(120));
+}
+
+#[test]
+#[ignore]
+fn across_between_machines_knocker() {
+    let Ok(file) = std::env::var("GLANCE_ACROSS") else { return };
+    let a = both("across-knocker", None, Kept::default());
+    println!("KNOCKER {}", a.receiver.own.fingerprint);
+    let until = Instant::now() + Duration::from_secs(120);
+    let said = loop {
+        let said = std::fs::read_to_string(&file).unwrap_or_default();
+        if let Some(line) = said.lines().find(|line| line.starts_with("OWNER ")) {
+            break line.split_whitespace().skip(1).map(str::to_string).collect::<Vec<_>>();
+        }
+        assert!(Instant::now() < until, "no owner said");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let pc = said[0].clone();
+    let gone = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+    a.kept.lock().unwrap().pair(&pc, "Lab", &[gone], None);
+    a.kept.lock().unwrap().paired.iter_mut().for_each(|paired| paired.meet = Some(glance_p2p::meet::Room { room: said[1].clone(), key: said[2].clone() }));
+    let began = Instant::now();
+    a.receiver.hello_all();
+    let hello = told_that(&a.heard, |event| match event { Event::Hello { pc: of, reached, across, why, .. } if *of == pc => Some((*reached, *across, why.clone())), _ => None });
+    println!("hello across: {hello:?} in {} ms", began.elapsed().as_millis());
+    assert_eq!(hello, Some((true, true, None)));
+    let way = a.receiver.across.way_to(&pc).expect("a tunnel");
+    for _ in 0..5 {
+        let asked = Instant::now();
+        let (status, _) = send::ask_pinned(&a.receiver.own, way, &pc, "GET", &format!("{}/hello", pair::API), b"", Duration::from_secs(10), Duration::from_secs(10), 1 << 16).unwrap();
+        println!("hello again: {status} in {} ms", asked.elapsed().as_millis());
+    }
 }

@@ -1170,6 +1170,8 @@ pub enum PcStatus {
     Connecting,
     /// Another that does not answer: its page says so.
     Unreached,
+    /// Another not reached because its network and this PC's let no direct connection through: its page says so.
+    Blocked,
     /// Another that answers but does not let this PC view it.
     Refused,
     /// Another where Glance does not run.
@@ -1179,7 +1181,7 @@ pub enum PcStatus {
 impl PcStatus {
     /// Whether a page saying how it is shows in place of its readings.
     pub fn page(self) -> bool {
-        matches!(self, PcStatus::Connecting | PcStatus::Unreached | PcStatus::Refused | PcStatus::NotRunning)
+        matches!(self, PcStatus::Connecting | PcStatus::Unreached | PcStatus::Blocked | PcStatus::Refused | PcStatus::NotRunning)
     }
 
     /// Whether its readings are dimmed: not current (see `Pcs::lit`).
@@ -8250,6 +8252,8 @@ pub fn pc_said(status: PcStatus, name: &str, lang: Lang) -> Option<String> {
         (PcStatus::Connecting, Lang::En) => format!("Connecting to {name}"),
         (PcStatus::Unreached, Lang::Zh) => format!("无法连接 {name}"),
         (PcStatus::Unreached, Lang::En) => format!("Can't reach {name}"),
+        (PcStatus::Blocked, Lang::Zh) => format!("无法连接 {name}，两台电脑所在的网络不允许直接连接"),
+        (PcStatus::Blocked, Lang::En) => format!("Can't reach {name}. The two networks don't allow a direct connection."),
         (PcStatus::Refused, Lang::Zh) => format!("{name} 不允许本机查看"),
         (PcStatus::Refused, Lang::En) => format!("{name} doesn't allow this PC to view it"),
         (PcStatus::NotRunning, Lang::Zh) => format!("{name} 上的 Glance 未运行"),
@@ -14798,7 +14802,7 @@ seven".into()));
             }
         }
         // (Not over a PC's page, which names the PC itself: its readings stopped coming, named still.)
-        for status in [PcStatus::Connecting, PcStatus::Unreached, PcStatus::Refused, PcStatus::NotRunning] {
+        for status in [PcStatus::Connecting, PcStatus::Unreached, PcStatus::Blocked, PcStatus::Refused, PcStatus::NotRunning] {
             assert_eq!(named_width(status, 50.0), 0.0, "{status:?}");
         }
         for status in [PcStatus::Current, PcStatus::Stale, PcStatus::Lost] {
@@ -14809,6 +14813,7 @@ seven".into()));
         // (What keeps another PC's readings, said over its name or on its page.)
         assert_eq!(pc_said(PcStatus::Lost, "LAB", Lang::Zh).as_deref(), Some("与 LAB 的连接已断开，正在重试"));
         assert_eq!(pc_said(PcStatus::Refused, "LAB", Lang::Zh).as_deref(), Some("LAB 不允许本机查看"));
+        assert_eq!(pc_said(PcStatus::Blocked, "LAB", Lang::Zh).as_deref(), Some("无法连接 LAB，两台电脑所在的网络不允许直接连接"));
         assert_eq!(pc_said(PcStatus::Current, "LAB", Lang::Zh), None);
     }
 

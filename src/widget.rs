@@ -1023,10 +1023,10 @@ fn widget_status(status: view::PcStatus, readings: bool) -> view::PcStatus {
         (PcStatus::Here, _) => PcStatus::Here,
         (PcStatus::Current, true) => PcStatus::Current,
         (PcStatus::Stale | PcStatus::Connecting, true) => PcStatus::Stale,
-        (PcStatus::Lost | PcStatus::Unreached | PcStatus::Refused | PcStatus::NotRunning, true) => PcStatus::Lost,
+        (PcStatus::Lost | PcStatus::Unreached | PcStatus::Blocked | PcStatus::Refused | PcStatus::NotRunning, true) => PcStatus::Lost,
         (PcStatus::Current | PcStatus::Stale | PcStatus::Connecting, false) => PcStatus::Connecting,
         (PcStatus::Lost | PcStatus::Unreached, false) => PcStatus::Unreached,
-        (PcStatus::Refused | PcStatus::NotRunning, false) => status,
+        (PcStatus::Blocked | PcStatus::Refused | PcStatus::NotRunning, false) => status,
     }
 }
 
@@ -7053,7 +7053,7 @@ mod tests {
         assert!(!menu_choices(true, false).contains(&WidgetChoice::Pcs));
         let paired: Vec<crate::pcs::Paired> = serde_json::from_value(serde_json::json!([{ "fingerprint": "widget-lab-pc", "alias": "LAB" }, { "fingerprint": "widget-study-pc", "alias": "STUDY" }])).unwrap();
         crate::pcs::hello_told("widget-study-pc", crate::pcs::Hello { reached: false, ..Default::default() });
-        crate::pcs::hello_told("widget-lab-pc", crate::pcs::Hello { reached: true, view: true, loads: Some(serde_json::from_value(serde_json::json!({ "cpu": 8.0, "gpu": 85.0 })).unwrap()) });
+        crate::pcs::hello_told("widget-lab-pc", crate::pcs::Hello { reached: true, view: true, loads: Some(serde_json::from_value(serde_json::json!({ "cpu": 8.0, "gpu": 85.0 })).unwrap()), blocked: false });
         let (rows, choices) = crate::panel::pc_list(Lang::Zh, None, Some("WIDGET-LAB-PC"), &paired);
         let said: Vec<(&str, bool, bool, Option<&str>)> = rows.iter().map(|row| (row.label.as_ref(), row.checked, row.dimmed, row.detail.as_deref())).collect();
         let own = crate::pcs::own_name();
