@@ -8,7 +8,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::candidates::{gather, socket};
+use crate::candidates::{gather, guessed, socket};
 use crate::meet::{self, Answer, Knock, Knocked, Room};
 use crate::punch::{punch, token, PUNCH_FOR};
 use crate::tunnel::{fingerprint, Identity, Tunnel};
@@ -24,10 +24,12 @@ pub enum Through {
     V4,
 }
 
-/// A paired device reached: the tunnel to it, and how.
+/// A paired device reached: the tunnel to it, how, and how many of the two NATs give a new port for each
+/// destination.
 pub struct Reached {
     pub tunnel: Tunnel,
     pub through: Through,
+    pub varies: u8,
 }
 
 /// Why a paired device was not reached.
@@ -162,7 +164,7 @@ impl Ways {
             Ok((reached, ports)) => {
                 let how = if reached.through == Through::V6 { "v6" } else { "v4" };
                 (self.note)(format!("reached {short} over {how} in {} ms", began.elapsed().as_millis()));
-                self.count(&pin, how, 0);
+                self.count(&pin, how, reached.varies);
                 self.ways.lock().unwrap().insert(pin.clone(), Way { tunnel: reached.tunnel, ports: ports.clone() });
                 Ok(ports)
             }
@@ -207,7 +209,7 @@ pub fn reach(base: &str, room: &Room, me: &Identity, pin: &str) -> Result<Reache
     let key = room.key_bytes().ok_or(NotReached::Unreadable)?;
     let socket = socket().map_err(|error| NotReached::Unreached(error.to_string()))?;
     let gathered = gather(&socket);
-    let knock = Knock::new(&fingerprint(&me.certificate), gathered.candidates.iter().map(ToString::to_string).collect());
+    let knock = Knock::new(&fingerprint(&me.certificate), gathered.candidates.iter().map(ToString::to_string).collect(), gathered.ports.clone());
     let answer = match meet::knock(base, room, &knock) {
         Knocked::Answered(answer) => answer,
         Knocked::Absent => return Err(NotReached::Absent),
@@ -218,10 +220,11 @@ pub fn reach(base: &str, room: &Room, me: &Identity, pin: &str) -> Result<Reache
     if let Some(why) = answer.refused {
         return Err(NotReached::Refused(why));
     }
-    let peers = parsed(&answer.candidates);
-    let path = punch(&socket, &token(&key, &knock.id), &peers, PUNCH_FOR).ok_or(NotReached::NotThrough { varies: gathered.varies as u8 + answer.varies as u8 })?;
+    let peers = with_guesses(parsed(&answer.candidates), &answer.ports);
+    let varies = gathered.varies as u8 + answer.varies as u8;
+    let path = punch(&socket, &token(&key, &knock.id), &peers, PUNCH_FOR).ok_or(NotReached::NotThrough { varies })?;
     let tunnel = Tunnel::connect(socket, path, me, pin).map_err(|error| NotReached::Tunnel(error.to_string()))?;
-    Ok(Reached { tunnel, through: if path.is_ipv6() { Through::V6 } else { Through::V4 } })
+    Ok(Reached { tunnel, through: if path.is_ipv6() { Through::V6 } else { Through::V4 }, varies })
 }
 
 /// A knock taken by its room's owner, answered: the punch and the tunnel still to come (`Taking::tunnel`).
@@ -239,8 +242,8 @@ pub fn take(knock: &Knock, room: &Room, me: &Identity) -> io::Result<(Answer, Ta
     let key = room.key_bytes().ok_or_else(|| io::Error::other("not a room's key"))?;
     let socket = socket()?;
     let gathered = gather(&socket);
-    let answer = Answer { v: meet::VERSION, id: knock.id.clone(), candidates: gathered.candidates.iter().map(ToString::to_string).collect(), refused: None, varies: gathered.varies };
-    let taking = Taking { socket, token: token(&key, &knock.id), peers: parsed(&knock.candidates), me: me.clone(), pin: knock.from.clone() };
+    let answer = Answer { v: meet::VERSION, id: knock.id.clone(), candidates: gathered.candidates.iter().map(ToString::to_string).collect(), refused: None, varies: gathered.varies, ports: gathered.ports };
+    let taking = Taking { socket, token: token(&key, &knock.id), peers: with_guesses(parsed(&knock.candidates), &knock.ports), me: me.clone(), pin: knock.from.clone() };
     Ok((answer, taking))
 }
 
@@ -250,6 +253,14 @@ impl Taking {
         punch(&self.socket, &self.token, &self.peers, PUNCH_FOR + OWNER_LATER)?;
         Tunnel::accept(self.socket, &self.me, &self.pin).ok()
     }
+}
+
+/// A peer's candidates, and where its NAT gives a new port for each destination (it told the `ports` its STUN servers
+/// saw it at), the ports guessed for it after them (see `candidates::guessed`).
+fn with_guesses(mut peers: Vec<SocketAddr>, ports: &[u16]) -> Vec<SocketAddr> {
+    let guesses = guessed(&peers, ports);
+    peers.extend(guesses);
+    peers
 }
 
 /// The candidates said, those that are addresses.

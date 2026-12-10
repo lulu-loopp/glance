@@ -90,6 +90,10 @@ pub struct Knock {
     pub from: String,
     /// Where the knocker may be reached, best first.
     pub candidates: Vec<String>,
+    /// Where its NAT gives a new port for each destination, the IPv4 ports its STUN servers saw it at (see
+    /// `candidates::Gathered::ports`): the owner guesses from them. None otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
 }
 
 /// What the owner answers a knock, sealed.
@@ -106,6 +110,9 @@ pub struct Answer {
     /// the knocker counts how the punch went with what both NATs do.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub varies: bool,
+    /// Where it varies, the IPv4 ports the owner's STUN servers saw it at: the knocker guesses from them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
 }
 
 impl Room {
@@ -118,16 +125,16 @@ impl Room {
 impl Answer {
     /// `knock` refused, saying `why`.
     pub fn refusing(knock: &Knock, why: &str) -> Answer {
-        Answer { v: VERSION, id: knock.id.clone(), candidates: Vec::new(), refused: Some(why.to_string()), varies: false }
+        Answer { v: VERSION, id: knock.id.clone(), candidates: Vec::new(), refused: Some(why.to_string()), varies: false, ports: Vec::new() }
     }
 }
 
 impl Knock {
     /// A knock said now from `from`, with a new id.
-    pub fn new(from: &str, candidates: Vec<String>) -> Knock {
+    pub fn new(from: &str, candidates: Vec<String>, ports: Vec<u16>) -> Knock {
         let mut id = [0u8; 16];
         getrandom::getrandom(&mut id).expect("random bytes");
-        Knock { v: VERSION, id: hex(&id), at: now_ms(), from: from.to_ascii_uppercase(), candidates }
+        Knock { v: VERSION, id: hex(&id), at: now_ms(), from: from.to_ascii_uppercase(), candidates, ports }
     }
 }
 

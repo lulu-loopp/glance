@@ -58,8 +58,33 @@ pub struct Gathered {
     /// Best first: global IPv6, IPv4 as STUN saw it, LAN IPv4.
     pub candidates: Vec<SocketAddr>,
     /// Two STUN servers saw the socket at different IPv4 ports: the NAT gives a new port for each destination, and the
-    /// port seen is not the one a peer reaches (see `docs/p2p.md`, later).
+    /// port seen is not the one a peer reaches (see `docs/p2p.md`, "Candidates and the punch").
     pub varies: bool,
+    /// Where it varies, the IPv4 ports the STUN servers saw, as they answered: told to the peer, which guesses from
+    /// them the port it will be reached from (see `guessed`).
+    pub ports: Vec<u16>,
+}
+
+/// How many ports are guessed for a peer whose NAT gives a new port for each destination.
+pub const GUESSED: u16 = 32;
+
+/// Where a peer whose NAT gives a new outside port for each destination may be reached from, beyond `candidates`: at
+/// the IPv4 address its STUN servers saw it at (the candidate at one of `ports`), the ports that come after the
+/// highest of `ports`, by the smallest step between them (a NAT handing out ports in turn gives the socket's mapping
+/// toward this side one of those, its next ones taken meanwhile by whatever else was sent). None where `ports` tells
+/// no IPv4 candidate.
+pub fn guessed(candidates: &[SocketAddr], ports: &[u16]) -> Vec<SocketAddr> {
+    let Some(ip) = candidates.iter().find(|at| at.is_ipv4() && ports.contains(&at.port())).map(SocketAddr::ip) else { return Vec::new() };
+    let mut sorted: Vec<u16> = ports.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let highest = *sorted.last().expect("a candidate's port among them");
+    let step = sorted.windows(2).map(|two| two[1] - two[0]).min().unwrap_or(1);
+    (1..=GUESSED)
+        .filter_map(|k| highest.checked_add(step.checked_mul(k)?))
+        .map(|port| SocketAddr::new(ip, port))
+        .filter(|at| !candidates.contains(at))
+        .collect()
 }
 
 /// Where `socket` may be reached. Its read timeout is left changed.
@@ -76,6 +101,9 @@ pub fn gather(socket: &UdpSocket) -> Gathered {
     gathered.candidates.extend(six.filter(|_| dual));
     let fours: Vec<SocketAddr> = seen.iter().map(|(_, at)| *at).filter(SocketAddr::is_ipv4).collect();
     gathered.varies = fours.windows(2).any(|pair| pair[0] != pair[1]);
+    if gathered.varies {
+        gathered.ports = fours.iter().filter(|at| at.ip() == fours[0].ip()).map(SocketAddr::port).collect();
+    }
     gathered.candidates.extend(fours.first());
     if let Some(lan) = source(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))) {
         gathered.candidates.push(SocketAddr::new(lan, port));
@@ -237,6 +265,24 @@ fn address(value: &[u8], xor: Option<&[u8; 12]>) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ports are guessed after the highest seen, by the smallest step between those seen, at the address they were
+    /// seen at, none of them a candidate already, and none past the last port. Nothing is guessed without an IPv4
+    /// candidate at a port seen.
+    #[test]
+    fn ports_are_guessed_after_those_seen() {
+        let at = |text: &str| -> SocketAddr { text.parse().unwrap() };
+        let candidates = [at("[2001:db8::1]:4000"), at("203.0.113.7:40000"), at("192.168.1.5:4000")];
+        let guesses = guessed(&candidates, &[40000, 40004, 40002]);
+        assert_eq!(guesses.len(), GUESSED as usize);
+        assert_eq!(guesses[0], at("203.0.113.7:40006"));
+        assert_eq!(guesses[1], at("203.0.113.7:40008"));
+        assert_eq!(*guesses.last().unwrap(), at("203.0.113.7:40068"));
+        assert_eq!(guessed(&[at("203.0.113.7:40000"), at("203.0.113.7:40001")], &[40000, 40000])[0], at("203.0.113.7:40002"), "one port seen twice steps by one, past a candidate");
+        assert_eq!(guessed(&[at("203.0.113.7:65530")], &[65530, 65532]), [at("203.0.113.7:65534")]);
+        assert!(guessed(&candidates, &[50000, 50001]).is_empty());
+        assert!(guessed(&candidates, &[]).is_empty());
+    }
 
     /// RFC 5769's IPv4 sample response reads back as 192.0.2.1 port 32853, and only for its own transaction.
     #[test]

@@ -33,16 +33,16 @@ fn a_knock_is_taken_once_while_fresh() {
     let room = Secret::draw().room();
     let key = key_of(&room).unwrap();
     let mut seen = HashMap::new();
-    let knock = Knock::new("ab", vec!["10.0.0.2:5000".into()]);
+    let knock = Knock::new("ab", vec!["10.0.0.2:5000".into()], vec![]);
     assert_eq!(knock.from, "AB");
     let sealed = seal(&key, &room.room, &serde_json::to_vec(&knock).unwrap());
     assert_eq!(taken(&key, &room, &sealed, &mut seen), Some(knock.clone()));
     assert_eq!(taken(&key, &room, &sealed, &mut seen), None, "the same knock again");
-    let old = Knock { at: knock.at - 61_000, ..Knock::new("ab", vec![]) };
+    let old = Knock { at: knock.at - 61_000, ..Knock::new("ab", vec![], vec![]) };
     assert_eq!(taken(&key, &room, &seal(&key, &room.room, &serde_json::to_vec(&old).unwrap()), &mut seen), None, "said 61 s ago");
-    let ahead = Knock { at: knock.at + 61_000, ..Knock::new("ab", vec![]) };
+    let ahead = Knock { at: knock.at + 61_000, ..Knock::new("ab", vec![], vec![]) };
     assert_eq!(taken(&key, &room, &seal(&key, &room.room, &serde_json::to_vec(&ahead).unwrap()), &mut seen), None, "said 61 s ahead");
-    let later = Knock { v: 2, ..Knock::new("ab", vec![]) };
+    let later = Knock { v: 2, ..Knock::new("ab", vec![], vec![]) };
     assert_eq!(taken(&key, &room, &seal(&key, &room.room, &serde_json::to_vec(&later).unwrap()), &mut seen), None, "another version");
 }
 
@@ -55,31 +55,31 @@ fn knocked_at_through_the_introducer() {
     let base = std::env::var("GLANCE_MEET").expect("GLANCE_MEET");
     let secret = Secret::draw();
     let room = secret.room();
-    assert_eq!(knock(&base, &room, &Knock::new("AB", vec![])), Knocked::Absent);
+    assert_eq!(knock(&base, &room, &Knock::new("AB", vec![], vec![])), Knocked::Absent);
 
     let stop = Arc::new(AtomicBool::new(false));
     let owner = {
         let (base, secret, stop) = (base.clone(), secret.clone(), stop.clone());
         std::thread::spawn(move || {
-            own(&base, &secret, &stop, |knock| Answer { v: VERSION, id: knock.id, candidates: vec![format!("answered {}", knock.candidates[0])], refused: None, varies: false })
+            own(&base, &secret, &stop, |knock| Answer { v: VERSION, id: knock.id, candidates: vec![format!("answered {}", knock.candidates[0])], refused: None, varies: false, ports: Vec::new() })
         })
     };
     std::thread::sleep(Duration::from_secs(2));
-    let asked = Knock::new("AB", vec!["[2001:db8::1]:4000".into()]);
+    let asked = Knock::new("AB", vec!["[2001:db8::1]:4000".into()], vec![]);
     match knock(&base, &room, &asked) {
         Knocked::Answered(answer) => assert_eq!(answer.candidates, vec!["answered [2001:db8::1]:4000".to_string()]),
         other => panic!("{other:?}"),
     }
     let wrong = Room { room: room.room.clone(), key: Secret::draw().room().key };
-    assert_eq!(knock(&base, &wrong, &Knock::new("AB", vec![])), Knocked::NotAnswered, "a knock sealed by another key gets no answer");
+    assert_eq!(knock(&base, &wrong, &Knock::new("AB", vec![], vec![])), Knocked::NotAnswered, "a knock sealed by another key gets no answer");
 
     let second_stop = Arc::new(AtomicBool::new(false));
     let second = {
         let (base, secret, stop) = (base.clone(), secret.clone(), second_stop.clone());
-        std::thread::spawn(move || own(&base, &secret, &stop, |knock| Answer { v: VERSION, id: knock.id, candidates: vec!["second".into()], refused: None, varies: false }))
+        std::thread::spawn(move || own(&base, &secret, &stop, |knock| Answer { v: VERSION, id: knock.id, candidates: vec!["second".into()], refused: None, varies: false, ports: Vec::new() }))
     };
     assert_eq!(owner.join().unwrap(), Owned::Replaced);
-    match knock(&base, &room, &Knock::new("AB", vec![])) {
+    match knock(&base, &room, &Knock::new("AB", vec![], vec![])) {
         Knocked::Answered(answer) => assert_eq!(answer.candidates, vec!["second".to_string()]),
         other => panic!("{other:?}"),
     }

@@ -94,13 +94,18 @@ Each side opens one UDP socket for the punch (dual-stack where it can) and gathe
 - its LAN IPv4 addresses with the socket's port (two devices on one network).
 
 The knocker gathers before it knocks, the owner as it takes the knock. Both then send a punch to each of the other's
-candidates every 50 ms for 5 s: 16 bytes, `HMAC-SHA256(K, "glance-punch" ‖ knock id)` cut to 16 (a packet that is not
-it is not taken). A side that receives a punch sends one back to where it came from. The first candidate pair a punch
+candidates every 50 ms for 5 s: `HMAC-SHA256(K, "glance-punch" ‖ knock id)` cut to 16 bytes (a packet that does not
+begin with it is not taken), a byte saying whether the sender has heard the peer yet, and 4 random bytes the sender drew
+for this punch (a packet with a side's own is its own come back to it, and is not taken). A side that receives a punch sends one back to where it came from. The first candidate pair a punch
 comes back through is the path, IPv6 first where both went through at once. The STUN servers asked are Cloudflare's,
 Google's, Xiaomi's and Bilibili's, the first to answer taken.
 
-Later (not in the first version): where a side's STUN servers see one socket at different ports (a new port for each
-destination), the other side sends to the ports around the one seen as well, and where both do, neither is reached.
+Where a side's STUN servers see its socket at different IPv4 ports (its NAT gives a new outside port for each
+destination), it tells the ports they saw (`ports` in its knock or answer), and the other side sends to 32 more ports
+as well: those after the highest seen, by the smallest step between them, at the address they were seen at. A NAT
+handing out ports in turn gives the socket's mapping toward the other side one of them, its next ones taken meanwhile
+by whatever else was sent. One handing them out at random is not reached so, nor are two such NATs together: how often
+each happens is counted (see "Not reached").
 
 ## The tunnel
 
@@ -167,4 +172,5 @@ the helper, however often its hellos knock. It tells how many fail before decidi
    the phone channel across come with step 4.)
 4. The phone app through JNI: the helper's room kept for phones, its room told to them sealed, knocks by a phone's
    app certificate taken for the nearby channel and the phone channel.
-5. Ports guessed for a NAT giving a new port per destination.
+5. Ports guessed for a NAT giving a new port per destination (not measured live: none of the networks at hand gives
+   one).
