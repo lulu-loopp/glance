@@ -10,16 +10,17 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * The PC paired with: where it is, the key shared with it, its name, and the other addresses it said it may be reached
- * at (as from another network: tried where [host] answers no more, see [find]).
+ * The PC paired with: where it is, the key shared with it, its name, the other addresses it said it may be reached at
+ * (as from another network: tried where [host] answers no more, see [find]), and where it may be reached across
+ * networks, where it told it ([Across]).
  */
-data class Pc(val host: String, val port: Int, val key: String, val name: String, val addresses: List<String> = emptyList()) {
+data class Pc(val host: String, val port: Int, val key: String, val name: String, val addresses: List<String> = emptyList(), val meet: Meet? = null) {
     companion object {
         /** A pairing link, as the PC's QR code holds it (see [Lan.pairing]). */
         fun fromLink(link: String): Pc? = Lan.pairing(link)
     }
 
-    fun toJson(): JSONObject = JSONObject().put("host", host).put("port", port).put("key", key).put("name", name).put("addresses", JSONArray(addresses))
+    fun toJson(): JSONObject = JSONObject().put("host", host).put("port", port).put("key", key).put("name", name).put("addresses", JSONArray(addresses)).put("meet", meet?.toJson() ?: JSONObject.NULL)
 }
 
 /**
@@ -53,7 +54,8 @@ object Pcs {
         return (0 until list.length()).mapNotNull { at ->
             val one = list.optJSONObject(at) ?: return@mapNotNull null
             val addresses = one.optJSONArray("addresses")?.let { list -> (0 until list.length()).map { list.optString(it) }.filter(Lan::isAddress) }.orEmpty()
-            Pc(one.optString("host"), one.optInt("port"), one.optString("key"), one.optString("name"), addresses).takeIf { it.host.isNotBlank() && it.key.length == 64 }
+            Pc(one.optString("host"), one.optInt("port"), one.optString("key"), one.optString("name"), addresses, Meet.from(one.optJSONObject("meet"))).takeIf { it.host.isNotBlank() && it.key.length == 64 }
+                ?.also { pc -> pc.meet?.let { Across.know(pc.key, it) } }
         }
     }
 
@@ -102,6 +104,14 @@ object Pcs {
         if (others != pc.addresses) keep(context, list.map { if (it.key == key) it.copy(addresses = others) else it }, chosen(context))
     }
 
+    /** The PC with that key said where it may be reached across networks (see [Meet]). */
+    @Synchronized
+    fun knowMeet(context: Context, key: String, meet: Meet) {
+        Across.know(key, meet)
+        val list = all(context)
+        if (list.any { it.key == key && it.meet != meet }) keep(context, list.map { if (it.key == key) it.copy(meet = meet) else it }, chosen(context))
+    }
+
     @Synchronized
     fun remove(context: Context, at: Int) {
         val list = all(context).toMutableList()
@@ -109,6 +119,7 @@ object Pcs {
         if (at in list.indices) list.removeAt(at)
         keep(context, list, (at - 1).coerceAtLeast(0))
         if (gone != null) {
+            Across.letGo(gone)
             val left = fingerprints(context).also { it.remove(gone.key) }
             kept(context).edit().putString("nearby", JSONObject(left.toMap()).toString()).remove("control_${gone.key.take(16)}").apply()
         }
@@ -196,6 +207,8 @@ data class PcState(
     val remote: Boolean = true,
     /** Where else the PC says it may be reached (see [Pc.addresses]). */
     val addresses: List<String> = emptyList(),
+    /** Where it says it may be reached across networks, sealed (see [Meet.opened]): none from an older PC. */
+    val meet: String? = null,
 ) {
     companion object {
         fun from(json: JSONObject) = PcState(
@@ -213,6 +226,7 @@ data class PcState(
             reads = json.optJSONObject("reads")?.let { Reads(it.read("cpu"), it.read("gpu"), it.read("ram"), it.read("disk"), it.int("cpu_fan"), it.int("case_fan")) },
             name = json.optString("name"),
             addresses = json.optJSONArray("addresses")?.let { list -> (0 until list.length()).map { list.optString(it) } }.orEmpty(),
+            meet = json.optString("meet").takeIf { it.isNotEmpty() },
             lights = if (json.isNull("lights")) null else json.optBoolean("lights"),
             night = json.optBoolean("night"),
             screen = if (json.isNull("screen")) null else json.optBoolean("screen"),
@@ -271,9 +285,12 @@ fun Pc.ask(path: String, body: JSONObject? = null): PcState = PcState.from(said(
 /** What the PC answers [path] (see [ask]), as it says it. */
 fun Pc.said(path: String, body: JSONObject? = null): JSONObject = said(path, body, again = true)
 
-/** The same, waited for [waits] ms at most once connected (where it is only asked whether the PC is there). */
-private fun Pc.said(path: String, body: JSONObject?, again: Boolean, waits: Int = 60000): JSONObject =
-    runCatching { JSONObject(answered(path, body, again, waits, MOST).decodeToString()) }.getOrElse { if (it is Failure) throw it else JSONObject() }
+/**
+ * The same, waited for [waits] ms at most once connected (where it is only asked whether the PC is there). [direct]:
+ * asked at its address, not through a tunnel to it across networks (see [Across]).
+ */
+private fun Pc.said(path: String, body: JSONObject?, again: Boolean, waits: Int = 60000, direct: Boolean = false): JSONObject =
+    runCatching { JSONObject(answered(path, body, again, waits, MOST, direct).decodeToString()) }.getOrElse { if (it is Failure) throw it else JSONObject() }
 
 /**
  * The most of what a PC holds for this phone that is read as it is listed (see [held]): the helper's
@@ -291,8 +308,11 @@ private const val MOST_PIECE = 512 * 1024 + Seal.NONCE
 /** The bytes the PC answers [path] with (see [ask]): a piece of what it holds for this phone to take, sealed. */
 fun Pc.fetched(path: String, body: JSONObject): ByteArray = answered(path, body, again = true, waits = 60000, most = MOST_PIECE)
 
-/** What the PC answers [path] with, signed as its own, where it does (see [ask]): [most] bytes at most. */
-private fun Pc.answered(path: String, body: JSONObject?, again: Boolean, waits: Int, most: Int): ByteArray {
+/**
+ * What the PC answers [path] with, signed as its own, where it does (see [ask]): [most] bytes at most. Asked through
+ * the tunnel made to it across networks while one is open (see [Across]), unless [direct].
+ */
+private fun Pc.answered(path: String, body: JSONObject?, again: Boolean, waits: Int, most: Int, direct: Boolean = false): ByteArray {
     val secret = unhex(key)
     val method = if (body == null) "GET" else "POST"
     val sent = body?.toString()?.toByteArray() ?: ByteArray(0)
@@ -301,9 +321,10 @@ private fun Pc.answered(path: String, body: JSONObject?, again: Boolean, waits: 
     val nonce = hex(ByteArray(8).also { SecureRandom().nextBytes(it) })
     val name = java.net.URLEncoder.encode(Phone.name, "UTF-8").replace("+", "%20")
     val sign = mac(secret, listOf(method, path, time, nonce, Phone.id, name, session), sent)
+    val (to, at) = Across.way(this)?.takeIf { !direct }?.let { "127.0.0.1" to it.phone } ?: (host to port)
     val connection = try {
         // (An address of IPv6 in brackets, as a URL takes it.)
-        (URL("http://${if (host.contains(':')) "[$host]" else host}:$port$path").openConnection() as HttpURLConnection).apply {
+        (URL("http://${if (to.contains(':')) "[$to]" else to}:$at$path").openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 2500
             readTimeout = waits
@@ -352,7 +373,7 @@ private fun Pc.answered(path: String, body: JSONObject?, again: Boolean, waits: 
             // Not of now, as the PC has it: asked again, for the run it says it is and by its clock.
             status == 401 && json.optString("error") == "stale" && again -> {
                 told[key] = json.optString("session") to (json.optLong("time") - System.currentTimeMillis() / 1000)
-                answered(path, body, again = false, waits, most)
+                answered(path, body, again = false, waits, most, direct)
             }
             status == 401 -> throw Failure.Refused
             else -> throw Failure.Failed(json.optString("error", status.toString()))
@@ -390,6 +411,12 @@ fun Pc.near(): Boolean? {
 fun Pc.find(others: List<String> = addresses): String? = findNearby() ?: reachAt(others.filter { it != host })
 
 /**
+ * Where the PC answers at an address of its own, while it is asked through a tunnel across networks: on the network
+ * the phone is on now, at the address it is kept at, or at another it said. None where it answers at none of them.
+ */
+fun Pc.direct(): String? = findNearby() ?: reachAt(listOf(host) + addresses.filter { it != host })
+
+/**
  * The first of [addresses] (each tried at once) where the PC itself answers: asked there as it is anywhere, signed, and
  * answered signed (an answer refusing what was asked is signed too, by the key). Another machine there, or one that
  * does not know the key, is not taken for it, and the others are still waited for. Within 3 s.
@@ -398,7 +425,7 @@ private fun Pc.reachAt(addresses: List<String>): String? = firstProven(addresses
     // (Each asking ends within its own time too: none is left waiting on an address that took the connection and
     // says nothing.)
     try {
-        copy(host = address).said("/v1/nearby", null, again = true, waits = 3000)
+        copy(host = address).said("/v1/nearby", null, again = true, waits = 3000, direct = true)
         true
     } catch (failed: Failure.Failed) {
         true

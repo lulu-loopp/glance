@@ -55,9 +55,10 @@ room with their next hello. From it:
 - `K = HMAC-SHA256(S, "glance-meet-1 seal")`: the room's key, sealing what is said through the room.
 
 A device tells `R` and `K` (never `S` or `T`) to the devices paired with it, over the channels already authenticated:
-a PC in its `hello` answer (`meet: {room, key}`), the helper to a phone in its signed state answers. So a paired
-device can knock at the room but not take it, and the introducer can route what is said but not read it. A phone is
-to be told them sealed by the key it is paired by, as what is held for it is (step 4).
+a PC in its `hello` answer (`meet: {room, key}`), the helper to a paired phone's app in each of its signed answers
+(`meet`: `{room, key, fingerprint}` sealed by the key it is paired by, as what is held for it is, in hex: the phone
+channel is plain HTTP, and `fingerprint` is the certificate the PC presents across networks, its nearby one). So a
+paired device can knock at the room but not take it, and the introducer can route what is said but not read it.
 
 ### The owner's socket
 
@@ -112,14 +113,15 @@ other PC at one of its addresses (or the pairing is removed). An owner keeps one
 A stream begins with one byte, the service: 1 the nearby channel (the helper's HTTPS listener, `/api/glance/v1` and
 LocalSend), 2 the phone channel. The owner connects to that service on `127.0.0.1` and copies both ways. The knocker
 listens on `127.0.0.1`, an ephemeral port per service, and opens a stream for each connection accepted: its existing
-client asks that port in place of the device's address, over HTTPS pinned as before, so the TLS inside the tunnel is
-the same as on one network.
+client asks that port in place of the device's address as before (over HTTPS pinned, or the phone channel's requests
+signed), so what is inside the tunnel is the same as on one network.
 
 The owner connects to its services from `127.0.0.2`, so they tell what came across from what the device asks of
 itself (from `127.0.0.1`, where the phone channel takes Glance's own key). Nothing in them trusts `127.0.0.2` more than
 another address: every route of the nearby channel takes the certificate presented, every phone request its
 signature. The counts per caller (16 at once) count everything across as one caller. Which service a device may reach
-is asked again for each stream: a PC reaches the nearby channel alone, and one no longer paired reaches nothing.
+is asked again for each stream: a PC reaches the nearby channel alone, a paired phone's app both, and a device no
+longer paired nothing.
 
 ## Using it
 
@@ -131,8 +133,19 @@ is asked again for each stream: a PC reaches the nearby channel alone, and one n
   PC's addresses. Glance is told why a PC was not reached across networks: `blocked` (no punch went through, or the
   tunnel was not made), `absent`, `refused` or `offline`. Blocked, its page says the two networks do not allow a
   direct connection, and the list of PCs says so under its name.
-- **The phone app.** A PC not reached at its addresses or nearby is knocked at, and the app's requests go to the
-  tunnel's port. The crate is built for Android (`aarch64-linux-android`, `armv7`, `x86_64`) and called through JNI.
+- **The phone app** (`android/.../Across.kt`, the crate's JNI side in `p2p/android`). The helper keeps its room from
+  its start where nearby transfer runs or a phone's app is paired, and from the first request of a phone's app
+  otherwise. Its page's look at the PC, not answered at its address nor found on the network the phone is on, knocks
+  at the PC's room, and so does sending to it (by itself too) where it is not reached. The tunnel carries the phone
+  channel and the nearby channel: the app's requests go to their ports on `127.0.0.1` while it is open, signed and
+  pinned as ever. Answering through it, the PC is looked for at its own addresses once a minute, and the tunnel let go
+  of once it answers at one. A paired phone's app knocks by the certificate it told the PC (`/v1/nearby/trust`), whose
+  key never leaves the system's key store: the tunnel's handshake is signed by asking the app (`tunnel::Key::Held`,
+  ECDSA P-256 over SHA-256). The page says why the PC was not reached: the two networks allow no direct connection,
+  or it may be off, asleep or offline. The crate is built by the app's Gradle build for `arm64-v8a`, `armeabi-v7a`
+  and `x86_64` (cargo with the NDK's clang, Rust's Android targets needed).
+- **Knocking** is the crate's alike for both (`way::Ways`): one knock at a time for each device, one not reached
+  knocked at again no sooner than 50 s after, each outcome counted once a run.
 - **The PC reaching a phone** (a sending held for it) needs nothing new: the phone asks for what is held over the
   tunnel it made.
 
@@ -152,5 +165,6 @@ the helper, however often its hellos knock. It tells how many fail before decidi
 2. Candidates, the punch and the tunnel, tested between the 9950X, the 270KP and the OPPO on mobile data.
 3. The helper: meet secrets, `meet` in hellos, knocking for paired PCs, the outcome counted. (The phone's state and
    the phone channel across come with step 4.)
-4. The phone app through JNI.
+4. The phone app through JNI: the helper's room kept for phones, its room told to them sealed, knocks by a phone's
+   app certificate taken for the nearby channel and the phone channel.
 5. Ports guessed for a NAT giving a new port per destination.

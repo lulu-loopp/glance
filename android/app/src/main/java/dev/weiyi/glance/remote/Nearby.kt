@@ -41,17 +41,20 @@ object Nearby {
         val on get() = said.optBoolean("on") && port in 1..65535 && fingerprint.length == 64
         val port get() = said.optInt("port")
         val fingerprint: String get() = if (said.isNull("fingerprint")) "" else said.optString("fingerprint")
+        /** Where it says it may be reached across networks (see [Meet]). */
+        val meet get() = said.optString("meet").takeIf { it.isNotEmpty() }?.let { Meet.opened(pc.key, it) }
         /** The most one file may be, all of one sending (none said: no more than any), and how many files one holds. */
         val mostFile get() = said.optLong("most_file")
         val mostSending get() = if (said.isNull("most_sending")) Long.MAX_VALUE else said.optLong("most_sending")
         val mostFiles get() = said.optInt("most_files").coerceAtLeast(1)
-        val at get() = At(pc.host, port, true, fingerprint, glance = true)
+        /** (Through the tunnel made to it across networks, while one is open: see [Across].) */
+        val at get() = Across.way(pc)?.let { At("127.0.0.1", it.nearby, true, fingerprint, glance = true) } ?: At(pc.host, port, true, fingerprint, glance = true)
     }
 
     /**
      * Where [pc] receives, as it says over the signed channel: looked for on the network where it is not at its address
-     * (and kept where it is found). None where it is not reached, or says nothing of it (an older Glance). The
-     * fingerprint it says is kept: what it sends is taken by that certificate.
+     * (and kept where it is found), then across networks (see [Across]). None where it is not reached, or says nothing
+     * of it (an older Glance). The fingerprint it says is kept: what it sends is taken by that certificate.
      */
     fun reach(context: Context, pc: Pc): Receiving? {
         val said = try {
@@ -60,13 +63,17 @@ object Nearby {
             return null
         } catch (failure: Failure) {
             // Not answered, or answered by one that does not know this phone's key (another machine at its old
-            // address): the PC itself is looked for.
-            val host = pc.find(Pcs.addressesOf(context, pc.key))?.takeIf { it != pc.host } ?: return null
-            Pcs.move(context, pc.key, host)
-            val moved = pc.copy(host = host)
+            // address): the PC itself is looked for, and else knocked at across networks.
+            val found = pc.find(Pcs.addressesOf(context, pc.key))
+            val moved = when {
+                found != null && found != pc.host -> pc.copy(host = found).also { Pcs.move(context, pc.key, found) }
+                found == null && Across.reach(pc) != null -> pc
+                else -> return null
+            }
             try { Receiving(moved, moved.said("/v1/nearby")) } catch (failure: Failure) { return null }
         }
         if (said.fingerprint.length == 64) Pcs.know(context, pc.key, said.fingerprint.uppercase())
+        said.meet?.let { Pcs.knowMeet(context, pc.key, it) }
         return said
     }
 

@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 
 fn identity() -> Identity {
     let made = rcgen::generate_simple_self_signed(vec!["glance".into()]).unwrap();
-    Identity { certificate: made.cert.der().to_vec(), key: made.key_pair.serialize_der() }
+    Identity { certificate: made.cert.der().to_vec(), key: Key::Pkcs8(made.key_pair.serialize_der()) }
 }
 
 /// A service on this machine sending back whatever comes.
@@ -103,4 +103,35 @@ fn only_the_pinned_certificates_connect() {
         let _ = Tunnel::accept(owner_socket, &owner_id, &knocker_pin);
     });
     assert!(Tunnel::connect(knocker_socket, at, &knocker_id, &fingerprint(&identity().certificate)).is_err(), "the knocker takes no certificate but the one pinned");
+}
+
+/// A knocker whose key never leaves what holds it (a phone's key store) connects by asking it to sign, and one whose
+/// holder does not sign is not taken.
+#[test]
+fn a_key_held_elsewhere_signs_the_handshake() {
+    fn held(signs: bool) -> Identity {
+        let made = rcgen::generate_simple_self_signed(vec!["glance".into()]).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pair = ring::signature::EcdsaKeyPair::from_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &made.key_pair.serialize_der(), &rng).unwrap();
+        let sign = move |message: &[u8]| signs.then(|| pair.sign(&rng, message).unwrap().as_ref().to_vec());
+        Identity { certificate: made.cert.der().to_vec(), key: Key::Held(Arc::new(sign)) }
+    }
+    for signs in [true, false] {
+        let (owner_id, knocker_id) = (identity(), held(signs));
+        let (owner_pin, knocker_pin) = (fingerprint(&owner_id.certificate), fingerprint(&knocker_id.certificate));
+        let (owner_socket, knocker_socket, at) = sockets();
+        let service = echo();
+        let owner = std::thread::spawn(move || Tunnel::accept(owner_socket, &owner_id, &knocker_pin));
+        let knocker = Tunnel::connect(knocker_socket, at, &knocker_id, &owner_pin);
+        let owner = owner.join().unwrap();
+        if signs {
+            let owner = Arc::new(owner.expect("the owner takes a handshake the held key signed"));
+            std::thread::spawn(move || owner.serve(move |asked| (asked == 1).then_some(service)));
+            let knocker = knocker.expect("the knocker connects by its held key");
+            let port = knocker.forward(1).unwrap();
+            assert_eq!(round_trip(port, b"across"), b"across");
+        } else {
+            assert!(owner.is_err(), "a handshake not signed is not taken");
+        }
+    }
 }

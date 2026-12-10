@@ -7,6 +7,8 @@ plugins {
 android {
     namespace = "dev.weiyi.glance.remote"
     compileSdk = 35
+    // (Its clang links the p2p crate: see below.)
+    ndkVersion = "30.0.16248370"
 
     defaultConfig {
         applicationId = "dev.weiyi.glance.remote"
@@ -37,7 +39,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = published
         }
     }
@@ -53,6 +55,47 @@ android {
         buildConfig = true
     }
 }
+
+// The p2p crate as the app calls it (`p2p/android`, see `Across`): built by cargo for each ABI the app is for, the NDK's
+// clang its linker, and put with the app's own libraries. Building the app needs Rust with these targets (`rustup target
+// add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`).
+val p2pCrate = rootDir.resolve("../p2p")
+val p2pLibraries = layout.buildDirectory.dir("p2p")
+val p2pBuilds = listOf(
+    Triple("arm64-v8a", "aarch64-linux-android", "aarch64-linux-android"),
+    Triple("armeabi-v7a", "armv7-linux-androideabi", "armv7a-linux-androideabi"),
+    Triple("x86_64", "x86_64-linux-android", "x86_64-linux-android"),
+).map { (abi, target, clang) ->
+    tasks.register<Exec>("p2p-$abi") {
+        val windows = System.getProperty("os.name").startsWith("Windows")
+        val host = when {
+            windows -> "windows-x86_64"
+            System.getProperty("os.name").startsWith("Mac") -> "darwin-x86_64"
+            else -> "linux-x86_64"
+        }
+        val bin = android.ndkDirectory.resolve("toolchains/llvm/prebuilt/$host/bin")
+        val linker = bin.resolve("${clang}${android.defaultConfig.minSdk}-clang${if (windows) ".cmd" else ""}")
+        val named = target.replace('-', '_')
+        val built = (System.getenv("CARGO_TARGET_DIR")?.let(::File) ?: p2pCrate.resolve("android/target")).resolve("$target/release/libglance_p2p.so")
+        workingDir = p2pCrate.resolve("android")
+        environment("CARGO_TARGET_${named.uppercase()}_LINKER", linker)
+        environment("CC_$named", linker)
+        environment("AR_$named", bin.resolve("llvm-ar${if (windows) ".exe" else ""}"))
+        commandLine("cargo", "build", "--release", "--target", target)
+        inputs.dir(p2pCrate.resolve("src"))
+        inputs.dir(p2pCrate.resolve("android/src"))
+        inputs.files(p2pCrate.resolve("Cargo.toml"), p2pCrate.resolve("android/Cargo.toml"))
+        outputs.file(p2pLibraries.map { it.file("$abi/libglance_p2p.so") })
+        doLast {
+            project.copy {
+                from(built)
+                into(p2pLibraries.get().dir(abi))
+            }
+        }
+    }
+}
+android.sourceSets.getByName("main").jniLibs.srcDir(p2pLibraries)
+tasks.named("preBuild") { dependsOn(p2pBuilds) }
 
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))

@@ -1,0 +1,21 @@
+[package]
+name = "glance-p2p-android"
+version = "0.1.0"
+edition = "2021"
+description = "The p2p crate as the phone app calls it through JNI (see docs/p2p.md, \"Using it\")"
+license = "MIT"
+publish = false
+
+[lib]
+name = "glance_p2p"
+crate-type = ["cdylib"]
+
+[dependencies]
+glance-p2p = { path = ".." }
+jni = "0.21"
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

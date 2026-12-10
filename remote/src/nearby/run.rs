@@ -52,8 +52,7 @@ pub static RUNNING: OnceLock<Arc<Running>> = OnceLock::new();
 /// Starts nearby transfer, as this PC called `name` unless its configuration says otherwise (as it says each time: see
 /// `Receiver::me`): its receiver on the first of its own ports free (another, where all of them are taken: reached
 /// then from the local network alone, as the firewall lets it), finding devices, and Glance told and asked.
-pub fn start(name: &str) -> std::io::Result<()> {
-    let own = tls::Own::in_folder(&crate::config::folder())?;
+pub fn start(name: &str, own: tls::Own, across: Arc<super::across::Across>) -> std::io::Result<()> {
     let listener = super::OWN_PORTS.map(listening).find_map(Result::ok).map_or_else(|| listening(0), Ok)?;
     let port = listener.local_addr()?.port();
     let info = Info {
@@ -87,7 +86,6 @@ pub fn start(name: &str) -> std::io::Result<()> {
         },
     );
     let told: Arc<dyn Told> = link.clone();
-    let across = super::across::Across::in_folder(&crate::config::folder(), own.identity());
     let receiver = Arc::new(Receiver::new(own, across, info, local_folder().join("inbox"), told, || kept_of(&Config::load()), |change| {
         let _ = Config::change(|config| change(&mut config.nearby));
     })?);
@@ -98,10 +96,6 @@ pub fn start(name: &str) -> std::io::Result<()> {
     crate::journal::note(format!("nearby: on, as \"{}\" on port {port}, fingerprint {}", receiver.me().alias, receiver.info.fingerprint));
     let serving = receiver.clone();
     std::thread::spawn(move || serving.serve(listener));
-    // (This PC's room kept while nearby transfer runs: a paired PC reaches its nearby channel through it, and nothing
-    // else.)
-    let asked = receiver.clone();
-    receiver.across.own(move |fingerprint, service| (service == super::across::NEARBY && (asked.kept)().paired_with(fingerprint).is_some()).then_some(port));
     std::thread::spawn(move || loop {
         std::thread::sleep(EXPIRE_EVERY);
         receiver.expire();
@@ -421,6 +415,23 @@ pub fn kept_of(config: &Config) -> Kept {
     kept
 }
 
+/// Where a device knocking across networks by the certificate of `fingerprint` may reach `service` on this PC (see
+/// `across::Across::own`): the nearby channel, while nearby transfer runs, for a paired PC and a paired phone's app,
+/// and the phone channel (on `phones`, the helper's port) for a paired phone's app alone. Asked as kept now.
+pub fn across_allowed(fingerprint: &str, service: u8, phones: u16) -> Option<u16> {
+    allowed_in(&Config::load(), fingerprint, service, RUNNING.get().and_then(|running| running.receiver.info.port), phones)
+}
+
+/// `across_allowed` as `config` has it, nearby transfer receiving on `nearby` (none: not running).
+pub fn allowed_in(config: &Config, fingerprint: &str, service: u8, nearby: Option<u16>, phones: u16) -> Option<u16> {
+    let app = app_of(config, fingerprint).is_some();
+    match service {
+        super::across::NEARBY => nearby.filter(|_| app || kept_of(config).paired_with(fingerprint).is_some()),
+        super::across::PHONE => app.then_some(phones),
+        _ => None,
+    }
+}
+
 /// The paired phone (its id) whose app told the certificate of `fingerprint` (see `phone_trusted`), as `config` keeps
 /// it: what this PC sends it where it does not reach it is held for it to take (see `page::Pages::hold`).
 pub fn app_of(config: &Config, fingerprint: &str) -> Option<String> {
@@ -628,6 +639,36 @@ mod tests {
         ];
         let kept: Vec<String> = kept_of(&config).trusted.into_iter().map(|trusted| trusted.fingerprint).collect();
         assert_eq!(kept, ["AA", "BB"]);
+    }
+
+    /// Across networks, a paired PC reaches the nearby channel alone, and that while nearby transfer runs. A paired
+    /// phone's app, by the certificate it told, reaches the nearby channel and the phone channel. A phone's browser,
+    /// a pairing not taken, a phone's certificate once it is unpaired and anyone else reach nothing.
+    #[test]
+    fn across_a_paired_pc_reaches_nearby_and_a_phones_app_both() {
+        use super::super::across::{NEARBY, PHONE};
+        let trusted = |fingerprint: &str, phone: &str| super::super::Trusted { fingerprint: fingerprint.into(), phone: Some(phone.into()), ..Default::default() };
+        let mut config = Config::default();
+        config.nearby.paired = vec![super::super::Paired { fingerprint: "PC".into(), ..Default::default() }];
+        config.nearby.trusted = vec![trusted("APP", "app"), trusted("WEB", "web"), trusted("OFFERED", "offered"), trusted("GONE", "gone")];
+        config.phones = vec![
+            Phone { id: "app".into(), device: Some("phone".into()), ..Default::default() },
+            Phone { id: "web".into(), device: Some("browser".into()), web: true, ..Default::default() },
+            Phone { id: "offered".into(), offered_till: Some(u64::MAX), ..Default::default() },
+        ];
+        let reach = |fingerprint: &str, service: u8, nearby: Option<u16>| allowed_in(&config, fingerprint, service, nearby, 47631);
+        assert_eq!(reach("PC", NEARBY, Some(53320)), Some(53320));
+        assert_eq!(reach("pc", NEARBY, Some(53320)), Some(53320));
+        assert_eq!(reach("PC", PHONE, Some(53320)), None);
+        assert_eq!(reach("PC", NEARBY, None), None);
+        assert_eq!(reach("APP", NEARBY, Some(53320)), Some(53320));
+        assert_eq!(reach("APP", PHONE, None), Some(47631));
+        for other in ["WEB", "OFFERED", "GONE", "ELSE"] {
+            for service in [NEARBY, PHONE, 3] {
+                assert_eq!(reach(other, service, Some(53320)), None, "{other} {service}");
+            }
+        }
+        assert_eq!(reach("APP", 3, Some(53320)), None);
     }
 
     /// An address is read as typed: IPv4 or IPv6, with a port or not, in brackets or not, spaces around it aside; an

@@ -788,7 +788,7 @@ impl Drop for Taken {
 impl Receiver {
     /// A receiver as `own` (its certificate) and `info` (what it says of itself), writing into `inbox`, telling
     /// `told`, reading what it keeps by `kept` and changing it by `keep`.
-    pub fn new(own: tls::Own, across: across::Across, mut info: Info, inbox: PathBuf, told: Arc<dyn Told>, kept: impl Fn() -> Kept + Send + Sync + 'static, keep: impl Fn(&dyn Fn(&mut Kept)) + Send + Sync + 'static) -> std::io::Result<Receiver> {
+    pub fn new(own: tls::Own, across: Arc<across::Across>, mut info: Info, inbox: PathBuf, told: Arc<dyn Told>, kept: impl Fn() -> Kept + Send + Sync + 'static, keep: impl Fn(&dyn Fn(&mut Kept)) + Send + Sync + 'static) -> std::io::Result<Receiver> {
         let tls = own.server().map_err(std::io::Error::other)?;
         info.fingerprint = own.fingerprint.clone();
         info.version = VERSION.into();
@@ -806,7 +806,7 @@ impl Receiver {
                 }
             }
         }
-        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), player: pcs::Player::default(), listings: pcs::Listings::default(), room: Room::default(), across: Arc::new(across) })
+        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), player: pcs::Player::default(), listings: pcs::Listings::default(), room: Room::default(), across })
     }
 
     /// Serves what comes to `listener`, a thread to each, for as long as it listens.

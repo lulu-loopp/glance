@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use glance_p2p::meet::{self, Answer, Knock, Room, Secret, INTRODUCER};
-use glance_p2p::tunnel::{fingerprint, Identity};
+use glance_p2p::tunnel::{fingerprint, Identity, Key};
 use glance_p2p::way::{reach, take};
 
 /// How much `/big` sends.
@@ -45,7 +45,7 @@ fn cert(dir: &str) {
 }
 
 fn identity(dir: &str) -> Identity {
-    Identity { certificate: std::fs::read(format!("{dir}/cert.der")).expect("cert.der"), key: std::fs::read(format!("{dir}/key.der")).expect("key.der") }
+    Identity { certificate: std::fs::read(format!("{dir}/cert.der")).expect("cert.der"), key: Key::Pkcs8(std::fs::read(format!("{dir}/key.der")).expect("key.der")) }
 }
 
 fn own(secret: &str, dir: &str, knocker: &str, base: &str) {

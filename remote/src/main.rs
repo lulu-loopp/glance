@@ -163,6 +163,8 @@ struct Helper {
     session: String,
     /// The addresses being answered now, and how many requests of each.
     callers: Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+    /// This PC across networks (see `nearby::across`), where its certificate could be had.
+    across: Option<Arc<nearby::across::Across>>,
 }
 
 /// A request being answered: counted for its address till it is done.
@@ -398,6 +400,33 @@ impl Helper {
         Ok(Admitted { key, secret })
     }
 
+    /// This PC's room kept on the introducer (see `nearby::across`), where it is not already: a paired PC knocking at it
+    /// reaches the nearby channel, a paired phone's app the nearby channel and the phone channel (see
+    /// `nearby::run::across_allowed`).
+    fn keep_room(&self) {
+        if let Some(across) = &self.across {
+            let port = self.config.port;
+            across.own(move |fingerprint, service| nearby::run::across_allowed(fingerprint, service, port));
+        }
+    }
+
+    /// The room a paired phone's app (by its `key`) knocks at across networks, and the certificate this PC presents
+    /// there, sealed by its key (see `seal`) as hex: none for a phone's browser, which does not knock. The room is kept
+    /// from then on.
+    fn meet_for(&self, key: &str) -> Option<String> {
+        let sealed = sealed_meet(self.across.as_ref()?, &Config::load().phones, key)?;
+        self.keep_room();
+        Some(sealed)
+    }
+
+    /// `answer` to the phone of `key`, with where its app may reach this PC across networks (see `meet_for`).
+    fn with_meet(&self, mut answer: Value, key: &str) -> Value {
+        if let Some(meet) = self.meet_for(key) {
+            answer["meet"] = json!(meet);
+        }
+        answer
+    }
+
     /// A media key pressed for want of a program taking what was asked (see `media::Asked::Pressed`): a touch of the
     /// keyboard, at which night would end and the screens wake. It is none of the user's, so night goes on and the
     /// screens are put out again.
@@ -630,7 +659,9 @@ impl Helper {
                 return Ok(json!({}));
             }
             // Where and as whom this PC receives nearby (its certificate's fingerprint, for the phone to pin).
-            ("GET", "/v1/nearby") => return Ok(nearby::run::told_to_phones()),
+            // (With where it may reach this PC across networks, as every answer to it: an app sending by itself asks this
+            // alone.)
+            ("GET", "/v1/nearby") => return Ok(self.with_meet(nearby::run::told_to_phones(), key)),
             // The certificate the asking phone sends nearby by: trusted while the phone is paired (it told it signed
             // with its key, which only it has), its files taken without asking.
             ("POST", "/v1/nearby/trust") => {
@@ -639,7 +670,7 @@ impl Helper {
                 if !nearby::run::phone_trusted(&phone, said("fingerprint"), said("alias")).map_err(|error| failed(error.to_string()))? {
                     return Err((400, "not a certificate's fingerprint, or another phone's".into()));
                 }
-                return Ok(nearby::run::told_to_phones());
+                return Ok(self.with_meet(nearby::run::told_to_phones(), key));
             }
             ("POST", "/v1/screen") => {
                 if on()? {
@@ -740,7 +771,7 @@ impl Helper {
         }
         // (Where else it may reach this PC: the app keeps them, to try where the address it asks by answers no more.)
         answer["addresses"] = json!(addresses_now().iter().map(|address| address.to_string()).collect::<Vec<_>>());
-        Ok(answer)
+        Ok(self.with_meet(answer, key))
     }
 
     /// Reads one request from `stream`, checks it is the paired phone's,
@@ -932,6 +963,14 @@ fn unescaped(text: &str) -> String {
 /// The key what the page paired by `key` sends and fetches is sealed with (see `seal`).
 fn sealing(key: &str) -> Result<[u8; 32], (u16, String)> {
     sign::key(key).map(|key| seal::key(&key)).ok_or((403, "not a paired phone".to_string()))
+}
+
+/// The room of `across` and the certificate this PC presents there, sealed for the app of the phone paired by `key`
+/// among `phones` (see `Helper::meet_for`): none where `key` pairs no phone's app (a phone's browser does not knock).
+fn sealed_meet(across: &nearby::across::Across, phones: &[Phone], key: &str) -> Option<String> {
+    phones.iter().find(|phone| !key.is_empty() && phone.key == key && phone.device.is_some() && !phone.web)?;
+    let said = json!({ "room": across.room.room, "key": across.room.key, "fingerprint": across.fingerprint() });
+    Some(sign::hex(&seal::seal(&sealing(key).ok()?, said.to_string().as_bytes())))
 }
 
 /// The phone paired by `key`, as kept.
@@ -1427,14 +1466,21 @@ fn main() -> std::io::Result<()> {
     let session = sign::hex(&session);
     // (Kept once as this version keeps it: each phone with what it is told from the others by.)
     let _ = Config::change(|_| {});
+    // This PC across networks (see `nearby::across`), as its nearby certificate.
+    let own = nearby::tls::Own::in_folder(&config::folder());
+    let across = own.as_ref().ok().map(|own| Arc::new(nearby::across::Across::in_folder(&config::folder(), own.identity())));
     // (Receiving, wanted to send alone, or PCs paired: see `Kept::runs`.)
     if config.nearby.runs() {
-        if let Err(error) = nearby::run::start(&config.name) {
+        if let Err(error) = own.and_then(|own| nearby::run::start(&config.name, own, across.clone().expect("this PC across networks, as its certificate is had"))) {
             journal::note(format!("nearby transfer could not start: {error}"));
         }
     }
     let state = State { lights: lit_at_start(config.lights_raised, config.lit, lights::lit), ..State::default() };
-    let helper = Arc::new(Helper { light: Mutex::new(config.light.clone()), colours: Mutex::new(config.colours.clone()), keys: Mutex::new(config.keys), phones: Mutex::new((None, Vec::new())), config, state: Mutex::new(state), lighting: Mutex::new(()), stale: std::sync::atomic::AtomicBool::new(false), nighting: Mutex::new(()), session, callers: Mutex::default() });
+    let helper = Arc::new(Helper { light: Mutex::new(config.light.clone()), colours: Mutex::new(config.colours.clone()), keys: Mutex::new(config.keys), phones: Mutex::new((None, Vec::new())), config, state: Mutex::new(state), lighting: Mutex::new(()), stale: std::sync::atomic::AtomicBool::new(false), nighting: Mutex::new(()), session, callers: Mutex::default(), across });
+    // (The room kept from the start where a paired PC or a phone's app may knock at it: see `keep_room`.)
+    if helper.config.nearby.runs() || helper.config.phones.iter().any(|phone| phone.device.is_some() && !phone.web) {
+        helper.keep_room();
+    }
     // (A media key pressed for a paired PC's control: as for a phone's.)
     let pressing = helper.clone();
     let _ = nearby::pcs::KEY_PRESSED.set(Box::new(move || pressing.key_pressed()));
@@ -1521,7 +1567,7 @@ mod tests {
     /// A helper of `config`, as `main` makes one (nothing started with it).
     fn helper(config: super::Config) -> std::sync::Arc<super::Helper> {
         use std::sync::Mutex;
-        std::sync::Arc::new(super::Helper { light: Mutex::new(config.light.clone()), colours: Mutex::new(None), keys: Mutex::new(None), phones: Mutex::new((None, Vec::new())), config, state: Mutex::default(), lighting: Mutex::new(()), stale: std::sync::atomic::AtomicBool::new(false), nighting: Mutex::new(()), session: "s".into(), callers: Mutex::default() })
+        std::sync::Arc::new(super::Helper { light: Mutex::new(config.light.clone()), colours: Mutex::new(None), keys: Mutex::new(None), phones: Mutex::new((None, Vec::new())), config, state: Mutex::default(), lighting: Mutex::new(()), stale: std::sync::atomic::AtomicBool::new(false), nighting: Mutex::new(()), session: "s".into(), callers: Mutex::default(), across: None })
     }
 
     /// What `helper` answers `request`, sent to it over the loopback as it came.
@@ -1537,6 +1583,33 @@ mod tests {
         asking.read_to_end(&mut answer).unwrap();
         done.join().unwrap().unwrap();
         answer
+    }
+
+    /// A paired phone's app is told this PC's room and the certificate it presents across networks, sealed by the key
+    /// it is paired by. A phone's browser, a pairing not yet taken and anyone else are told nothing.
+    #[test]
+    fn a_phones_app_is_told_the_room_sealed() {
+        let folder = std::env::temp_dir().join(format!("glance-meet-told-{}", std::process::id()));
+        let own = super::nearby::tls::Own::in_folder(&folder).unwrap();
+        let across = super::nearby::across::Across::in_folder(&folder, own.identity());
+        let (app, web, offered) = ("11".repeat(32), "22".repeat(32), "33".repeat(32));
+        let phones = vec![
+            super::Phone { key: app.clone(), device: Some("app".into()), ..Default::default() },
+            super::Phone { key: web.clone(), device: Some("web".into()), web: true, ..Default::default() },
+            super::Phone { key: offered.clone(), offered_till: Some(u64::MAX), ..Default::default() },
+        ];
+        let sealed = super::sealed_meet(&across, &phones, &app).expect("told to the app");
+        let bytes: Vec<u8> = (0..sealed.len()).step_by(2).map(|at| u8::from_str_radix(&sealed[at..at + 2], 16).unwrap()).collect();
+        let opened = super::seal::open(&super::sealing(&app).unwrap(), &bytes).expect("sealed by its key");
+        let said: serde_json::Value = serde_json::from_slice(&opened).unwrap();
+        assert_eq!(said["room"], across.room.room);
+        assert_eq!(said["key"], across.room.key);
+        assert_eq!(said["fingerprint"], own.fingerprint);
+        assert!(super::seal::open(&super::sealing(&web).unwrap(), &bytes).is_none_or(|other| other != opened));
+        for key in [&web, &offered, &"44".repeat(32), &String::new()] {
+            assert_eq!(super::sealed_meet(&across, &phones, key), None, "{key}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// The night key's answer is HTTP as any other: its head's lines ended by CR LF, then a blank line, then the body.

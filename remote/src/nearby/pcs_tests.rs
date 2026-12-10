@@ -760,7 +760,7 @@ fn what_no_receipt_names_is_gone_at_start() {
     let info = Info { alias: "Glance PC".into(), ..Info::default() };
     let told: Arc<dyn Told> = both.heard.clone();
     let own = tls::Own::in_folder(&both.sender_folder).unwrap();
-    let across = across::Across::in_folder(&both.sender_folder, own.identity());
+    let across = Arc::new(across::Across::in_folder(&both.sender_folder, own.identity()));
     let _again = Receiver::new(own, across, info, inbox.clone(), told, Kept::default, |_| {}).unwrap();
     assert_eq!(inbox_files(&inbox), ["kept.jpg"]);
 }

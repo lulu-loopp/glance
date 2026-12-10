@@ -12,7 +12,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
+use rustls::{DigitallySignedStruct, DistinguishedName, SignatureAlgorithm, SignatureScheme};
 use sha2::{Digest, Sha256};
 
 use crate::candidates::toward;
@@ -26,11 +27,19 @@ const IDLE: Duration = Duration::from_secs(40);
 /// How long a handshake is given.
 const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
 
-/// The certificate a device is paired by and its key (PKCS#8), as DER.
+/// The certificate a device is paired by (DER) and how it signs as it.
 #[derive(Clone)]
 pub struct Identity {
     pub certificate: Vec<u8>,
-    pub key: Vec<u8>,
+    pub key: Key,
+}
+
+/// How a device signs as its certificate: with the key itself (PKCS#8, as DER), or by asking what holds a key that
+/// never leaves it (a phone's key store) to sign, ECDSA on P-256 over SHA-256, the signature as DER (none: it did not).
+#[derive(Clone)]
+pub enum Key {
+    Pkcs8(Vec<u8>),
+    Held(Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>),
 }
 
 /// A certificate's fingerprint as devices are paired by it: SHA-256 of its DER, 64 capital hex digits.
@@ -66,8 +75,7 @@ impl Tunnel {
             .map_err(other)?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Pinned::new(pin)))
-            .with_client_auth_cert(vec![CertificateDer::from(me.certificate.clone())], key(me))
-            .map_err(other)?;
+            .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(certified(me)?)));
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(other)?));
         client.transport_config(transport());
@@ -88,8 +96,7 @@ impl Tunnel {
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(other)?
             .with_client_cert_verifier(Arc::new(Pinned::new(pin)))
-            .with_single_cert(vec![CertificateDer::from(me.certificate.clone())], key(me))
-            .map_err(other)?;
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified(me)?)));
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).map_err(other)?));
         server.transport_config(transport());
@@ -204,8 +211,43 @@ fn transport() -> Arc<quinn::TransportConfig> {
     Arc::new(transport)
 }
 
-fn key(me: &Identity) -> PrivateKeyDer<'static> {
-    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(me.key.clone()))
+/// `me`'s certificate with what signs as it.
+fn certified(me: &Identity) -> io::Result<CertifiedKey> {
+    let key: Arc<dyn SigningKey> = match &me.key {
+        Key::Pkcs8(der) => provider().key_provider.load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.clone()))).map_err(other)?,
+        Key::Held(sign) => Arc::new(Held(sign.clone())),
+    };
+    Ok(CertifiedKey::new(vec![CertificateDer::from(me.certificate.clone())], key))
+}
+
+/// A key held elsewhere (see `Key::Held`): it signs with ECDSA on P-256 over SHA-256 alone.
+#[derive(Clone)]
+struct Held(Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>);
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("Held")
+    }
+}
+
+impl SigningKey for Held {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        offered.contains(&SignatureScheme::ECDSA_NISTP256_SHA256).then(|| Box::new(self.clone()) as Box<dyn Signer>)
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        SignatureAlgorithm::ECDSA
+    }
+}
+
+impl Signer for Held {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        (self.0)(message).ok_or_else(|| rustls::Error::General("the key did not sign".into()))
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::ECDSA_NISTP256_SHA256
+    }
 }
 
 fn other(error: impl std::fmt::Display) -> io::Error {

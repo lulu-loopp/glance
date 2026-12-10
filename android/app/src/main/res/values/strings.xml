@@ -46,6 +46,8 @@
     <string name="failed_short">Not completed</string>
     <string name="unreachable">It may be off, asleep, or on a different network from the phone.</string>
     <string name="unreachable_near">It may be off or asleep. If it\'s on, this network may block devices from reaching each other (campus, hotel and guest Wi-Fi often do). Turn on the PC\'s mobile hotspot, connect the phone to it, and try again.</string>
+    <string name="unreachable_blocked">The phone\'s and the PC\'s networks don\'t allow a direct connection.</string>
+    <string name="unreachable_absent">It may be off, asleep, or offline.</string>
     <string name="unreachable_far">The phone isn\'t on the PC\'s network (it may be on mobile data or another Wi-Fi). Connect to the PC\'s network and try again.</string>
     <string name="away_title">%1$s isn\'t responding</string>
     <string name="away_refused_title">%1$s no longer trusts this phone</string>

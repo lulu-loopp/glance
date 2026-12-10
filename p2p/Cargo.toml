@@ -23,3 +23,4 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+ring = "0.17"

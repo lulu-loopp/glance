@@ -58,7 +58,7 @@ impl Own {
 
     /// The certificate and its key as a tunnel across networks presents them (see `across`).
     pub fn identity(&self) -> glance_p2p::tunnel::Identity {
-        glance_p2p::tunnel::Identity { certificate: self.cert.to_vec(), key: self.key.clone() }
+        glance_p2p::tunnel::Identity { certificate: self.cert.to_vec(), key: glance_p2p::tunnel::Key::Pkcs8(self.key.clone()) }
     }
 
     fn key(&self) -> PrivateKeyDer<'static> {

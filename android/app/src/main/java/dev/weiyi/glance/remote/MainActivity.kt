@@ -409,6 +409,9 @@ private fun SettingsPage(
 /** How long a PC may go without answering before it is said to be away (ms). */
 private const val PATIENCE = 4000L
 
+/** How often a PC answering across networks is looked for at its own addresses (ms). */
+private const val HOME_EVERY = 60_000L
+
 /** How long the page takes to go from a PC not heard from to one that is, and back (ms). */
 private const val WAKING = 600
 
@@ -426,6 +429,8 @@ private fun Control(pc: Pc, shown: Map<String, Boolean>, colours: List<String>, 
     var failure by remember { mutableStateOf<Failure?>(null) }
     // Whether, unanswered, the phone is on the PC's network (see `Pc.near`): what it may be told differs.
     var near by remember { mutableStateOf<Boolean?>(null) }
+    // Why, unanswered, it was not reached across networks either (see `Across.why`), where it was knocked at.
+    var why by remember { mutableStateOf<String?>(null) }
     // Since when the PC has not answered a look (none: it answered the last): it is not said to be away till that has gone on a while.
     var silent by remember { mutableStateOf<Long?>(null) }
     var busy by remember { mutableStateOf<String?>(null) }
@@ -459,6 +464,7 @@ private fun Control(pc: Pc, shown: Map<String, Boolean>, colours: List<String>, 
             return
         }
         silent = null
+        why = null
         if (body == null && asked[0] != before) return
         state = answer
         failure = null
@@ -466,6 +472,11 @@ private fun Control(pc: Pc, shown: Map<String, Boolean>, colours: List<String>, 
         Pcs.knowControl(context, pc.key, answer.control)
         // And where else it may be reached, to look for it there should it answer no more where it is.
         if (answer.addresses.isNotEmpty()) Pcs.knowAddresses(context, pc.key, answer.addresses)
+        // And where it may be reached across networks (see `Across`).
+        answer.meet?.let { Meet.opened(pc.key, it) }?.let {
+            Pcs.knowMeet(context, pc.key, it)
+            withContext(Dispatchers.IO) { Across.tell(context, pc) }
+        }
         if (!sliding) answer.volume?.let { level = it.toFloat() }
     }
 
@@ -504,10 +515,25 @@ private fun Control(pc: Pc, shown: Map<String, Boolean>, colours: List<String>, 
 
     // How it is, asked while this is on screen.
     LaunchedEffect(pc) {
+        // When the PC was last looked for at its own addresses while it answered across networks.
+        var lookedHome = 0L
         while (true) {
             if (busy == null) ask("/v1/state")
-            // Not answering where it was: looked for on the network, in case its address has changed.
-            if (silent != null) withContext(Dispatchers.IO) { pc.find(Pcs.addressesOf(context, pc.key)) }?.takeIf { it != pc.host }?.let(moved)
+            if (silent != null) {
+                // Not answering where it was: looked for on the network, in case its address has changed, else across
+                // networks (see `Across`: knocked at no more often than its wait allows).
+                val found = withContext(Dispatchers.IO) { pc.find(Pcs.addressesOf(context, pc.key)) }
+                if (found == null) withContext(Dispatchers.IO) { Across.reach(pc) } else if (found != pc.host) moved(found)
+                why = Across.why(pc)
+            } else if (Across.way(pc) != null && SystemClock.elapsedRealtime() - lookedHome > HOME_EVERY) {
+                // Answering across networks: once in a while looked for at its own addresses, and asked there again
+                // (the tunnel let go of) once it answers at one.
+                lookedHome = SystemClock.elapsedRealtime()
+                withContext(Dispatchers.IO) { pc.direct() }?.let { home ->
+                    Across.letGo(pc)
+                    if (home != pc.host) moved(home)
+                }
+            }
             // (Sooner while it is not yet said to be away.)
             delay(if (silent != null && failure == null) 400 else 1500)
         }
@@ -565,11 +591,11 @@ private fun Control(pc: Pc, shown: Map<String, Boolean>, colours: List<String>, 
     }
 
     val cards: @Composable () -> Unit = cards@{
-        when (val why = failure) {
+        when (val failed = failure) {
             null -> {}
-            is Failure.Failed -> Panel { Text(why.why, color = Dim, fontSize = 14.sp, lineHeight = 21.sp) }
+            is Failure.Failed -> Panel { Text(failed.why, color = Dim, fontSize = 14.sp, lineHeight = 21.sp) }
             Failure.Refused -> Panel { Text(stringResource(R.string.refused), color = Dim, fontSize = 14.sp, lineHeight = 21.sp) }
-            else -> Panel { Text(unreachable(near), color = Dim, fontSize = 14.sp, lineHeight = 21.sp) }
+            else -> Panel { Text(unreachable(near, why), color = Dim, fontSize = 14.sp, lineHeight = 21.sp) }
         }
         if (now == null) return@cards
         // With the picture turned off, the readings alone.
@@ -758,7 +784,7 @@ private fun Control(pc: Pc, shown: Map<String, Boolean>, colours: List<String>, 
             // Under the picture, what the PC may be asked; asleep, why that may be. The one comes up over the other as it goes.
             val rest: @Composable () -> Unit = {
                 AnimatedContent(asleep, transitionSpec = { (fadeIn(tween(WAKING)) + slideInVertically(tween(WAKING)) { rise }) togetherWith fadeOut(tween(WAKING / 3)) }, label = "rest") { sleeping ->
-                    if (sleeping) Away(pc.name, failure, near) else Column(Modifier.fillMaxWidth(), verticalArrangement = gap) { cards() }
+                    if (sleeping) Away(pc.name, failure, near, why) else Column(Modifier.fillMaxWidth(), verticalArrangement = gap) { cards() }
                 }
             }
             if (maxWidth >= WIDE && pictured) {
@@ -813,21 +839,30 @@ private fun Brightness(monitor: Monitor, enabled: Boolean, dim: (Int) -> Unit) {
 }
 
 /**
- * What may keep a PC from answering: with the phone on its network, it is off or asleep, or the network keeps its
- * devices apart (as campus, hotel and guest networks do), which the PC's own hotspot gets round; with the phone on
- * another, that; and where that cannot be told, either.
+ * What may keep a PC from answering: knocked at across networks ([why], see `Across`), that the two networks let no
+ * direct connection through, or that the PC is not connected to Glance's server. Else, with the phone on its network,
+ * it is off or asleep, or the network keeps its devices apart (as campus, hotel and guest networks do), which the PC's
+ * own hotspot gets round; with the phone on another, that; and where that cannot be told, either.
  */
 @Composable
-private fun unreachable(near: Boolean?) = stringResource(when (near) { true -> R.string.unreachable_near; false -> R.string.unreachable_far; null -> R.string.unreachable })
+private fun unreachable(near: Boolean?, why: String?) = stringResource(
+    when {
+        why == "blocked" -> R.string.unreachable_blocked
+        why == "absent" -> R.string.unreachable_absent
+        near == true -> R.string.unreachable_near
+        near == false -> R.string.unreachable_far
+        else -> R.string.unreachable
+    },
+)
 
 /** Of a PC that has not answered, what may be the matter (nothing yet: it is still being asked). */
 @Composable
-private fun Away(name: String, failure: Failure?, near: Boolean?) {
+private fun Away(name: String, failure: Failure?, near: Boolean?, why: String?) {
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         if (failure != null) {
             Column(Modifier.widthIn(max = 420.dp).padding(top = 8.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(stringResource(if (failure == Failure.Refused) R.string.away_refused_title else R.string.away_title, name), color = Ink, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
-                val what = when (failure) { Failure.Refused -> stringResource(R.string.refused); is Failure.Failed -> failure.why; else -> unreachable(near) }
+                val what = when (failure) { Failure.Refused -> stringResource(R.string.refused); is Failure.Failed -> failure.why; else -> unreachable(near, why) }
                 Text(what, color = Dim, fontSize = 14.sp, lineHeight = 22.sp, textAlign = TextAlign.Center)
                 if (failure == Failure.Unreachable) Text(stringResource(R.string.away_retry), color = Faint, fontSize = 12.5.sp, textAlign = TextAlign.Center)
             }
