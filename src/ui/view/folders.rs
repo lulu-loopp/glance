@@ -10,6 +10,7 @@ use super::super::theme::{Ink, Skin, Theme};
 use super::{fitted, name_shown, plate_round, rounded_outline, text_on_line, Block, Hit, HitBox, Lane, Rect, Scene, FACT_GAP, GLASS_ROW_ROUND, HEAD, LINE, PLOT};
 use crate::folders::{Change, Folder};
 use crate::todo::Day;
+use std::sync::Arc;
 
 /// A row's height.
 const ROW: f32 = 26.0;
@@ -22,7 +23,8 @@ const PICTURE: f32 = 15.0;
 const PICTURE_GAP: f32 = 8.0;
 
 /// A folder's row: the number a press on it names it by, its name, the folder it is in where another bears its name,
-/// and how large what it holds is (said, where that is not known).
+/// and how large what it holds is (said, where that is not known). (Another PC's is lit as this PC's, its card shown
+/// as the pointer rests on it, though a press does not open it here.)
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(super) struct Row {
     number: u64,
@@ -34,9 +36,18 @@ pub(super) struct Row {
     told: bool,
 }
 
-/// The rows, as the folders are told now.
-pub(super) fn rows(lang: Lang) -> Vec<Row> {
-    let folders = crate::folders::shown();
+/// The folders told of on the PC `scene` shows: this one's, or another's as it told them.
+fn told(scene: &Scene) -> Arc<Vec<Folder>> {
+    match scene.pcs.filter(|pcs| pcs.remote()) {
+        Some(pcs) => pcs.folders.clone(),
+        None => crate::folders::shown(),
+    }
+}
+
+/// The rows, as the folders on the PC `scene` shows are told now.
+pub(super) fn rows(scene: &Scene) -> Vec<Row> {
+    let lang = scene.lang;
+    let folders = told(scene);
     folders
         .iter()
         .map(|folder| {
@@ -168,9 +179,10 @@ impl std::hash::Hash for Card {
 }
 
 /// The card of the folder `number` stands for: none where it is told of no more, or not counted yet.
-pub fn card(scene: &Scene, number: u64) -> Option<Lane> {
-    let folder = crate::folders::numbered(number)?;
-    let card = card_of(&folder, crate::folders::today(), scene.lang)?;
+pub fn card(scene: &Scene, folders: &[Folder], number: u64) -> Option<Lane> {
+    let folder = folders.iter().find(|folder| crate::folders::number_of(&folder.path) == number)?;
+    // (Another PC's: by the day it is there.)
+    let card = card_of(folder, folder.today.unwrap_or_else(crate::folders::today), scene.lang)?;
     Some(Lane { id: "storage".into(), blocks: vec![Block::Folder(card)], ink: scene.theme.ink("storage") })
 }
 
@@ -328,7 +340,7 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn folder(bytes: u64, days: &[(i64, u64)]) -> Folder {
-        Folder { path: r"D:\a".into(), name: "a".into(), held: Some(Held { bytes, files: 2914, largest: vec![("b".into(), GB)] }), away: false, days: days.to_vec() }
+        Folder { path: r"D:\a".into(), name: "a".into(), held: Some(Held { bytes, files: 2914, largest: vec![("b".into(), GB)] }), away: false, days: days.to_vec(), today: None }
     }
 
     /// A folder's change is said: up or down by how much in the week (not changed: so), since when where that is less

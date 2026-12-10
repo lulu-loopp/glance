@@ -133,6 +133,8 @@ const AI: &str = "ai:";
 /// A row inside a module's open card (its name alone: as tall as Windows' own settings make such a row), and how far
 /// in from the card's edge its label starts: under the module's name, past the grip.
 const ITEM_ROW: f32 = 52.0;
+/// The line saying whose the weather's places found are.
+const WEATHER_CREDIT: f32 = 30.0;
 const ITEM_INSET: f32 = 12.0 + 20.0 + 12.0;
 /// Room at the right of a module's row for its chevron, after its switch.
 const CHEVRON_ROOM: f32 = 28.0;
@@ -374,6 +376,8 @@ const TO_DEVICES: u32 = WM_APP + 55;
 const TO_AI_KEY: u32 = WM_APP + 56;
 /// Asked to turn to the calendar's page: from the red dot of a calendar not read.
 const TO_CALENDAR: u32 = WM_APP + 57;
+/// Asked to turn to the history's page, at the stop marked on the panel's charts (see `open_at_history`).
+const TO_HISTORY: u32 = WM_APP + 58;
 const GUIDE_TOLD: u32 = WM_APP + 47;
 /// What the window of a report's thread tells it (see `ask::thread::open`): the user sent what they wrote there,
 /// closed the report or opened it again, or closed the window. Kept as told (`THREAD_SEND`, `THREAD_TURN`,
@@ -472,6 +476,12 @@ pub fn open_at_devices(place: Option<RECT>) {
     open_at(Asked { to: Some(To::Devices), place });
 }
 
+/// Opens the window (as `open`) at the history's page, the ten minutes before the stop the panel's charts mark shown:
+/// from that mark, pressed.
+pub fn open_at_history(place: Option<RECT>) {
+    open_at(Asked { to: Some(To::History), place });
+}
+
 /// The AI provider whose key was asked for (by its lane's id), till the window takes it (see `To::AiKey`).
 static AI_KEY_ASKED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -516,6 +526,8 @@ enum To {
     AiKey,
     /// The calendar's page (see `open_at_calendar`).
     Calendar,
+    /// The history's page, at the stop the panel's charts mark (see `open_at_history`).
+    History,
 }
 
 impl Asked {
@@ -540,6 +552,7 @@ impl To {
             Some(To::Devices) => 8,
             Some(To::AiKey) => 9,
             Some(To::Calendar) => 10,
+            Some(To::History) => 11,
         }
     }
 
@@ -555,6 +568,7 @@ impl To {
             8 => Some(To::Devices),
             9 => Some(To::AiKey),
             10 => Some(To::Calendar),
+            11 => Some(To::History),
             _ => None,
         }
     }
@@ -575,6 +589,7 @@ fn open_at(asked: Asked) {
             Some(To::Devices) => Some(TO_DEVICES),
             Some(To::AiKey) => Some(TO_AI_KEY),
             Some(To::Calendar) => Some(TO_CALENDAR),
+            Some(To::History) => Some(TO_HISTORY),
             None => None,
         };
         if let Some(message) = message {
@@ -952,6 +967,10 @@ fn tick(now: Instant) -> Option<Duration> {
                 ui.next_frame = ui.next_frame.min(disk.next_frame());
             }
         }
+        // (And the history's.)
+        if let Some(history) = ui.history.as_ref().filter(|_| ui.page == Page::History) {
+            ui.next_frame = ui.next_frame.min(history.next_frame());
+        }
         let held = ui.guide_holds_window();
         if now >= ui.next_frame && !held {
             ui.draw(now);
@@ -1318,6 +1337,8 @@ enum Page {
     Nearby,
     /// The disk organizer (see `ui::disk`): what a drive holds, as a map, and what is to go from it.
     Disk,
+    /// The readings kept of the last day, and the stops Windows logged (see `ui::history`).
+    History,
     General,
     /// The reports this PC sent, as threads: a page of General's, opened from it (see `Row::MyReports`).
     Reports,
@@ -1355,7 +1376,7 @@ enum NavItem {
     Rule,
 }
 
-const NAV_ITEMS: [NavItem; 13] = [
+const NAV_ITEMS: [NavItem; 14] = [
     NavItem::Page(Page::Layout),
     NavItem::Page(Page::Look),
     NavItem::Components,
@@ -1365,6 +1386,7 @@ const NAV_ITEMS: [NavItem; 13] = [
     NavItem::Page(Page::Ai),
     NavItem::Rule,
     NavItem::Page(Page::Disk),
+    NavItem::Page(Page::History),
     NavItem::Page(Page::Devices),
     NavItem::Page(Page::Phone),
     NavItem::Page(Page::Nearby),
@@ -1386,6 +1408,7 @@ impl NavItem {
             NavItem::Page(Page::Phone) => pick(lang, "手机遥控", "Phone remote"),
             NavItem::Page(Page::Nearby) => pick(lang, "附近传输", "Nearby sharing"),
             NavItem::Page(Page::Disk) => pick(lang, "磁盘整理", "Disk Organizer"),
+            NavItem::Page(Page::History) => pick(lang, "历史记录", "History"),
             NavItem::Page(Page::General | Page::Reports) => pick(lang, "通用", "General"),
         }
     }
@@ -1405,6 +1428,7 @@ impl Page {
             Page::Phone => Icon::Smartphone,
             Page::Nearby => Icon::Share,
             Page::Disk => Icon::Disk,
+            Page::History => Icon::History,
             Page::General | Page::Reports => Icon::Settings,
         }
     }
@@ -1733,11 +1757,11 @@ struct PairDialog {
     confirmed: bool,
 }
 
-/// What a row that leads to the devices' page counts: the phones paired, or every device whose files are taken
-/// without asking.
+/// What a row that leads to the devices' page counts: the phones and PCs paired (each may control this PC as remote
+/// control is allowed), or every device whose files are taken without asking.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Managed {
-    Phones,
+    Paired,
     Trusted,
 }
 
@@ -1767,6 +1791,9 @@ enum Named {
     Address,
     /// The address of a calendar to subscribe to (see `Subscribing`): on one line, kept as it is left.
     Subscription,
+    /// The city the weather is shown for (see `WeatherSearch`): on one line, searched for as the keys pause, the places
+    /// found listed under it to be chosen.
+    WeatherPlace,
 }
 
 /// The calendar being subscribed to (see `Row::Subscribe`): its address as last written, its reading under way, and
@@ -1777,6 +1804,40 @@ struct Subscribing {
     job: Option<std::thread::JoinHandle<Result<crate::settings::CalendarSubscription, crate::calendar::subscribe::Why>>>,
     said: Option<crate::calendar::subscribe::Why>,
 }
+
+/// What is listed under the weather's city as it is written (see `Ui::weather_choices`): where Windows says
+/// this PC is, or a place found (by its place among them).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Choice {
+    Automatic,
+    Found(usize),
+}
+
+/// The city the weather is shown for, being searched for (see `Row::WeatherPlace`): in the card of which time module
+/// (the workbench's, the readings'), as last written; what is written as last seen, and when that is to be asked for
+/// (the keys paused: see `advance`); the places found for what was asked (`asked`), and the one lit among them; the
+/// search under way, and for what; and why the last found nothing.
+#[derive(Default)]
+struct WeatherSearch {
+    card: String,
+    written: String,
+    typed: String,
+    due: Option<Instant>,
+    asked: String,
+    found: Vec<crate::weather::Found>,
+    lit: usize,
+    /// The place found the pointer was last on (see `Row::WeatherFound`): lit as it came onto it, the arrows lighting
+    /// others meanwhile.
+    pointed: Option<usize>,
+    job: Option<(String, std::thread::JoinHandle<Result<Vec<crate::weather::Found>, crate::weather::SearchWhy>>)>,
+    said: Option<crate::weather::SearchWhy>,
+}
+
+/// How long the keys pause before what is written is searched for.
+const WEATHER_ASK_AFTER: Duration = Duration::from_millis(350);
+
+/// The most a city's name is written in (UTF-16 units).
+const WEATHER_PLACE_MOST: usize = 120;
 
 /// An account being connected for its calendars (see `Row::Connect`): of which provider, what cancels its sign-in, the
 /// sign-in page's address (to be opened again), the sign-in under way, and why the last came to nothing. The sign-in
@@ -1920,6 +1981,10 @@ enum Target {
     /// The box a calendar's address is written in, and the button that subscribes to it (see `Row::Subscribe`).
     SubscribeField,
     Subscribe,
+    /// The box the weather's city is written in (in the card of that time module: see `Row::WeatherPlace`); one of the
+    /// choices listed under it, by its place in the list (see `Row::WeatherFound`).
+    WeatherField(String),
+    WeatherFound(usize),
     /// Opens or closes the card of the account of that key (see `account_card`): its calendars in it.
     OpenAccount(String),
     /// An account's buttons (see `Row::Account`): signed in to again, disconnected.
@@ -2048,7 +2113,7 @@ enum NetEaseWork {
 }
 
 /// Modules for developers: listed under "More" while off, out of the way.
-const MORE: [&str; 2] = ["wsl", "docker"];
+const MORE: [&str; 3] = ["wsl", "docker", "ports"];
 
 #[derive(Clone, Debug)]
 enum Row {
@@ -2063,6 +2128,12 @@ enum Row {
     Calendar(String),
     /// The box a calendar's address is written in to subscribe to it, and its button.
     Subscribe,
+    /// In a time module's card (by its id), where it shows the weather: where that is shown for (Windows' location, or a
+    /// city), the box a city is written in, and the button setting it back to Windows' location; while a city is
+    /// written there, each place found for it (by its place in the list), and whose those places are.
+    WeatherPlace(String),
+    WeatherFound(String, usize),
+    WeatherCredit(String),
     /// An account connected for its calendars, by its key: whose, how it is, signed in to again, disconnected. It heads
     /// a card that opens (see `account_card`) on its calendars.
     Account(String),
@@ -2152,6 +2223,7 @@ impl Row {
             Row::Device(Known::Phone(id)) => Some((phone_card(id), true)),
             Row::Device(Known::Pc(fingerprint)) => Some((pc_card(fingerprint), true)),
             Row::Item(id, _) | Row::ModuleChoice(id, _) | Row::AiKey(id, _) => Some((id.clone(), false)),
+            Row::WeatherPlace(id) | Row::WeatherFound(id, _) | Row::WeatherCredit(id) => Some((id.clone(), false)),
             Row::AddFolder | Row::Folder(_) => Some((STORAGE.into(), false)),
             Row::PhoneMay(id, _) | Row::Unpair(id) => Some((phone_card(id), false)),
             Row::PcMay(fingerprint, _) | Row::PcRemove(fingerprint) => Some((pc_card(fingerprint), false)),
@@ -2462,11 +2534,76 @@ struct PhonePage {
     /// whether they are being.
     held_since: Instant,
     removing: bool,
-    link: Option<(std::sync::mpsc::Sender<(String, String, String)>, std::sync::mpsc::Receiver<Option<serde_json::Value>>)>,
-    /// When the remote was last asked how the PC is, and how many askings are unanswered.
-    asked: Instant,
+    /// The PC paired the page shows, by its fingerprint (none: this PC).
+    pc: Option<String>,
+    /// How far the row of PCs atop is moved along, and how far it can be at most (see `phone_art::Row`).
+    row_shift: f32,
+    row_most: f32,
+    /// Where that row is in the window, each chip's place in it (by its place in the row), and where its PCs paired
+    /// start in the window with the row not moved along: as last drawn.
+    row: Rect,
+    chips: Vec<Rect>,
+    row_start: f32,
+    /// A press held on the page, and when it was last drawn (the row moves along by itself under a chip lifted to
+    /// either end, by the time between).
+    grip: Option<Grip>,
+    painted: Instant,
+    /// Why another PC shown did not answer how it is, as it was last asked.
+    why: Option<crate::pcs::page::Why>,
+    /// Where each PC paired's chip is in the window from the row's start, the row not moved along (by its fingerprint:
+    /// a chip whose place changed glides there, see `phone_pc_glide`), and the PC let go of that settles into its
+    /// place, raised over the others till it has.
+    slots: HashMap<String, f32>,
+    raised: Option<String>,
+    /// Where the remote's answers come back: of which showing of a PC (see `shown`), of which PC (none: this one),
+    /// whether it was asked how that PC is, and what it answered. Each PC is asked on a thread of its own, in the
+    /// order it is asked (two changes one after the other done in that order), the others not waiting on it.
+    link: Option<(std::sync::mpsc::Sender<Answered>, std::sync::mpsc::Receiver<Answered>)>,
+    askers: HashMap<Option<String>, std::sync::mpsc::Sender<Asking>>,
+    /// How many times a PC was shown: what was asked of one shown before is not answered to it (shown again since).
+    shown: u64,
+    /// When the remote was last asked how the PC shown is (none: not yet since it is shown), and how many askings
+    /// are unanswered.
+    asked: Option<Instant>,
     waiting: usize,
 }
+
+/// A press held on the phone's page.
+struct Grip {
+    /// Where it began in the window, and how far the page and the row of PCs atop were moved along then.
+    from: (f32, f32),
+    scroll: f32,
+    shift: f32,
+    /// Whether it began on that row, and the PC paired whose chip it began on there (none: on none, or this PC's).
+    on_row: bool,
+    chip_pc: Option<String>,
+    how: Gripped,
+}
+
+/// What a press held on the phone's page became.
+enum Gripped {
+    /// Not yet moved, nor held long on a PC's chip.
+    Pressed,
+    /// Moved: the page, or the row of PCs where it began there, follows the pointer (as a phone's is swiped).
+    Moving,
+    /// Held long on the chip of a PC paired: that PC (by its fingerprint) lifted, put elsewhere in the row as it is
+    /// moved along it (held where it was pressed, `grab` from its left edge).
+    Lifted { pc: String, grab: f32 },
+}
+
+/// How long a PC's chip takes to be raised as it is lifted (as the app's grows), and the motion it is raised by.
+const PHONE_LIFT: Duration = crate::ui::motion::QUICK;
+const PHONE_RAISED: &str = "phone-raised";
+
+/// The motion a PC's chip in the phone's row glides to its place by (see `PhonePage::slots`).
+fn phone_pc_glide(pc: &str) -> String {
+    format!("phone-pc:{}", pc.to_ascii_uppercase())
+}
+
+/// What the remote answered the phone's page (see `PhonePage::link`).
+type Answered = (u64, Option<String>, bool, Result<serde_json::Value, Option<crate::pcs::page::Why>>);
+/// What a PC's remote is asked: for which showing of it (see `PhonePage::shown`), the method, path and body.
+type Asking = (u64, String, String, String);
 
 /// How often the remote is asked how the PC is, while its page shows.
 const PHONE_ASKED_EVERY: Duration = Duration::from_millis(1500);
@@ -2495,6 +2632,9 @@ struct Ui {
     /// The disk organizer, made as its page is first shown, kept while the window is; whether a press on it is held.
     disk: Option<crate::ui::disk::Organizer>,
     disk_pressed: bool,
+    /// The history page (see `ui::history`), made as it is first shown; whether a press on it is held.
+    history: Option<crate::ui::history::Viewer>,
+    history_pressed: bool,
     /// The players music can be followed from, as the music page offers them (as Windows identifies each, and its
     /// name): those playing music now, and the one chosen, playing or not; taken anew each frame.
     sources: Vec<(String, String)>,
@@ -2658,6 +2798,7 @@ struct Ui {
     /// A board's sensor being named, in its row.
     renaming: Option<Renaming>,
     subscribing: Subscribing,
+    weather_search: WeatherSearch,
     connecting: Connecting,
     pointer: Option<(f32, f32)>,
     pressed: Option<Target>,
@@ -2929,6 +3070,8 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             page: Page::Layout,
             disk: None,
             disk_pressed: false,
+            history: None,
+            history_pressed: false,
             tab: Tab::Shown,
             sources: Vec::new(),
             music: super::music::Music::default(),
@@ -3003,7 +3146,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             added: None,
             thread: None,
             phone_from: Instant::now(),
-            phone: PhonePage { state: None, parts: Vec::new(), at: None, scroll: 0.0, most: 0.0, slid: None, pressed: None, making: None, held_since: Instant::now(), removing: false, link: None, asked: Instant::now(), waiting: 0 },
+            phone: PhonePage { state: None, parts: Vec::new(), at: None, scroll: 0.0, most: 0.0, slid: None, pressed: None, making: None, held_since: Instant::now(), removing: false, pc: None, row_shift: 0.0, row_most: 0.0, row: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, chips: Vec::new(), row_start: 0.0, grip: None, painted: Instant::now(), why: None, slots: HashMap::new(), raised: None, link: None, askers: HashMap::new(), shown: 0, asked: None, waiting: 0 },
             uninstaller: std::env::current_exe().ok().and_then(|exe| elevation::trusted(&exe.with_file_name("uninstall.exe"))),
             scroll: 0.0,
             scroll_target: 0.0,
@@ -3015,6 +3158,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             needs_modifier: false,
             renaming: None,
             subscribing: Subscribing::default(),
+            weather_search: WeatherSearch::default(),
             connecting: Connecting::default(),
             pointer: None,
             pressed: None,
@@ -3120,6 +3264,21 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
 /// this thread's stack (a message sent while handling another).
 /// How many devices send files that are taken without asking: the phones and PCs paired whose files are, and the
 /// devices trusted that are no paired phone's nor PC's.
+/// How many phones and PCs are paired, said: those of each kind there are (none: that none is).
+fn paired_said(phones: usize, pcs: usize, lang: Lang) -> String {
+    let en = |count: usize, one: &str, many: &str| format!("{count} {}", if count == 1 { one } else { many });
+    match (lang, phones, pcs) {
+        (Lang::Zh, 0, 0) => "还没有配对的设备".into(),
+        (Lang::Zh, phones, 0) => format!("已配对 {phones} 部手机"),
+        (Lang::Zh, 0, pcs) => format!("已配对 {pcs} 台电脑"),
+        (Lang::Zh, phones, pcs) => format!("已配对 {phones} 部手机和 {pcs} 台电脑"),
+        (Lang::En, 0, 0) => "No paired devices".into(),
+        (Lang::En, phones, 0) => format!("{} paired", en(phones, "phone", "phones")),
+        (Lang::En, 0, pcs) => format!("{} paired", en(pcs, "PC", "PCs")),
+        (Lang::En, phones, pcs) => format!("{} and {} paired", en(phones, "phone", "phones"), en(pcs, "PC", "PCs")),
+    }
+}
+
 fn trusted_count(phones: &[crate::phone::Phone], nearby: Option<&crate::phone::Nearby>) -> usize {
     let phones = phones.iter().filter(|phone| phone.files).count();
     let Some(nearby) = nearby else { return phones };
@@ -3250,6 +3409,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         TO_CALENDAR => {
             with_ui(|ui| ui.turn_as_asked(To::Calendar));
+            LRESULT(0)
+        }
+        TO_HISTORY => {
+            with_ui(|ui| ui.turn_as_asked(To::History));
             LRESULT(0)
         }
         TO_AI_KEY => {
@@ -3394,6 +3557,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 if let Some(disk) = ui.disk.as_mut().filter(|_| ui.page == Page::Disk) {
                     disk.left();
                 }
+                if let Some(history) = ui.history.as_mut().filter(|_| ui.page == Page::History) {
+                    history.left();
+                }
             });
             LRESULT(0)
         }
@@ -3402,7 +3568,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             let (x, y) = point(lparam);
             with_ui(|ui| {
                 let (x, y) = (x as f32 / ui.scale, y as f32 / ui.scale);
-                if !ui.press_disk(x, y, message == WM_LBUTTONDBLCLK) {
+                if !ui.press_disk(x, y, message == WM_LBUTTONDBLCLK) && !ui.press_history(x, y, message == WM_LBUTTONDBLCLK) {
                     ui.press(x, y);
                 }
             });
@@ -3432,6 +3598,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 if std::mem::take(&mut ui.disk_pressed) {
                     if let Some(disk) = ui.disk.as_mut() {
                         disk.pointer_lost();
+                    }
+                }
+                if std::mem::take(&mut ui.history_pressed) {
+                    if let Some(history) = ui.history.as_mut() {
+                        history.pointer_lost();
                     }
                 }
             });
@@ -3482,6 +3653,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == 1 => {
+            // On the history's page: a two-way arrow at an end of the day's strip's box, a hand over the strip.
+            if let Some(shape) = with_ui(|ui| ui.history.as_ref().filter(|_| ui.page == Page::History).and_then(|history| history.cursor())).flatten() {
+                let shape = match shape {
+                    crate::ui::history::Cursor::Hand => IDC_HAND,
+                    crate::ui::history::Cursor::Resize => windows::Win32::UI::WindowsAndMessaging::IDC_SIZEWE,
+                };
+                unsafe { SetCursor(LoadCursorW(None, shape).ok()) };
+                return LRESULT(1);
+            }
             // Over the client area: a hand on what can be dragged.
             let grip = with_ui(|ui| matches!(ui.hovered(), Some(Target::Grip(_) | Target::Library(_) | Target::Chip(..))) || ui.drag.is_some() || ui.carry.as_ref().is_some_and(|carry| carry.moved)).unwrap_or(false);
             if grip {
@@ -3643,6 +3823,9 @@ impl Ui {
         self.palette = Palette::new(self.dark);
         if let Some(disk) = self.disk.as_mut() {
             disk.restyle(self.dark, self.lang);
+        }
+        if let Some(history) = self.history.as_mut() {
+            history.restyle(self.dark, self.lang);
         }
         unsafe {
             let dark = BOOL::from(self.dark);
@@ -3890,6 +4073,109 @@ impl Ui {
         self.settings.calendar_subscriptions.iter().any(|subscription| subscription.key == key)
     }
 
+    /// What the weather's place row says under its name: how the search goes, why the last found nothing, else where the
+    /// city chosen lies, or that the place is Windows' (none chosen), and what it found.
+    fn weather_said(&self) -> String {
+        let lang = self.lang;
+        let search = &self.weather_search;
+        let typing = self.weather_typed_in(&search.card);
+        match (&search.job, search.said, &self.settings.weather_place) {
+            (Some(_), _, _) if typing && search.found.is_empty() => pick(lang, "正在搜索", "Searching").to_string(),
+            (_, Some(why), _) if typing => why.said(lang == Lang::Zh).to_string(),
+            // (Its name in the box beside: where it lies.)
+            (_, _, Some(place)) => place.within.split(" · ").next().unwrap_or_default().to_string(),
+            // (Where Windows says this PC is, named, where it is.)
+            (_, _, None) => match crate::weather::shown().forecast.filter(|forecast| forecast.automatic && !forecast.place.is_empty()) {
+                Some(forecast) => format!("{} · {}", pick(lang, "自动定位", "Automatic"), forecast.place),
+                None => pick(lang, "自动定位", "Automatic").to_string(),
+            },
+        }
+    }
+
+    /// Whether the weather's city is being written in the card of time module `id`.
+    fn weather_typed_in(&self, id: &str) -> bool {
+        self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) && self.weather_search.card == id
+    }
+
+    /// What is listed under the city's box as it is written in, in order: with nothing written there and a city chosen,
+    /// where Windows says this PC is, to go back to; else the places found for what is written.
+    fn weather_choices(&self) -> Vec<Choice> {
+        let Some(renaming) = self.renaming.as_ref().filter(|renaming| renaming.of == Named::WeatherPlace) else { return Vec::new() };
+        if renaming.typing.string().trim().is_empty() {
+            return if self.settings.weather_place.is_some() { vec![Choice::Automatic] } else { Vec::new() };
+        }
+        (0..self.weather_search.found.len()).map(Choice::Found).collect()
+    }
+
+    /// How far the list of `choices` under the city's box has faded in (0 to 1), at `now`: from nothing as another
+    /// list comes (another place found for what is written, or automatic offered).
+    fn weather_list_shown(&mut self, choices: &[Choice], now: Instant) -> f32 {
+        let key = format!("weather:list:{}:{choices:?}", self.weather_search.asked);
+        if !self.motion.contains_key(&key) {
+            // (The lists before let go of: one fades in at a time.)
+            self.motion.retain(|kept, _| !kept.starts_with("weather:list:"));
+            let mut fade = Transition::settled(0.0);
+            fade.retarget(1.0, FLIP.0, FLIP.1, now);
+            self.motion.insert(key.clone(), fade);
+        }
+        self.motion[&key].value(now)
+    }
+
+    /// The choice at `at` (see `weather_choices`) kept as where the weather is shown for (its city written no more):
+    /// automatic, or a place found.
+    fn choose_place(&mut self, at: usize) {
+        let place = match self.weather_choices().get(at) {
+            Some(Choice::Automatic) => None,
+            Some(&Choice::Found(found)) => {
+                let Some(found) = self.weather_search.found.get(found).cloned() else { return };
+                Some(crate::settings::WeatherPlace { name: found.name, within: found.within, latitude: found.latitude, longitude: found.longitude })
+            }
+            None => return,
+        };
+        if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) {
+            self.end_rename(false);
+        }
+        self.forget_search();
+        self.settings.weather_place = place;
+        self.save();
+        // (The focus, on the place chosen, back on the box it was written in, which is there still.)
+        if matches!(self.focus, Some(Target::WeatherFound(_))) {
+            self.focus = Some(Target::WeatherField(self.weather_search.card.clone()));
+        }
+    }
+
+    /// What was written for the city and found for it let go: in the card it was written in still, and a search under
+    /// way kept as one (its answer, for what is no longer written, not taken: see `advance`), not to be overlapped.
+    fn forget_search(&mut self) {
+        let search = std::mem::take(&mut self.weather_search);
+        self.weather_search = WeatherSearch { card: search.card, job: search.job, ..Default::default() };
+    }
+
+    /// Whether the places found are for what is written for the city now (not for what it was a moment ago).
+    fn found_fresh(&self) -> bool {
+        self.renaming.as_ref().filter(|renaming| renaming.of == Named::WeatherPlace).is_some_and(|renaming| renaming.typing.string().trim() == self.weather_search.asked)
+    }
+
+    /// The weather's rows in the card of time module `id` (the workbench's or the readings'), where it shows the
+    /// weather: where it is shown for, and, while a city is written there, the places found for it and whose they are.
+    fn weather_rows(&self, id: &str, rows: &mut Vec<Row>) {
+        let (list, bare) = match id.strip_prefix(WORKBENCH) {
+            Some(bare) => (&self.prefs.workbench, bare),
+            None => (&self.prefs.modules, id),
+        };
+        if bare != "time" || !prefs::shows_in(list, "time", "weather") {
+            return;
+        }
+        rows.push(Row::WeatherPlace(id.to_string()));
+        if self.weather_typed_in(id) {
+            let choices = self.weather_choices();
+            rows.extend((0..choices.len()).map(|at| Row::WeatherFound(id.to_string(), at)));
+            if choices.iter().any(|choice| matches!(choice, Choice::Found(_))) {
+                rows.push(Row::WeatherCredit(id.to_string()));
+            }
+        }
+    }
+
     /// The calendar whose address is written read on a thread of its own, to be subscribed to as it is (see
     /// `advance`), unless one is being read (nothing written: written in).
     fn subscribe(&mut self) {
@@ -3956,6 +4242,7 @@ impl Ui {
                     if self.opened(&id) > 0.0 && leads_to(&id).is_none() {
                         rows.extend(self.items_here(&id).into_iter().map(|name| Row::Item(id.clone(), name)));
                         rows.extend(self.fields_here(&entry.id).map(|field| Row::ModuleChoice(id.clone(), field)));
+                        self.weather_rows(&id, &mut rows);
                     }
                 }
                 if self.settings.station.recent {
@@ -4000,7 +4287,7 @@ impl Ui {
             (Page::Phone, _) => self.remote_rows(&mut rows),
             (Page::Nearby, _) => self.nearby_rows(&mut rows),
             // (The organizer draws its page itself: see `paint`.)
-            (Page::Disk, _) => {}
+            (Page::Disk | Page::History, _) => {}
             (Page::Reports, _) => {
                 rows.extend(self.followed.iter().map(|report| Row::Report(report.id.clone())));
                 rows.push(Row::Note(pick(
@@ -4056,6 +4343,7 @@ impl Ui {
                     if self.opened(id) > 0.0 {
                         rows.extend(self.items_here(id).into_iter().map(|name| Row::Item(id.to_string(), name)));
                         rows.extend(self.fields_here(id).map(|field| Row::ModuleChoice(id.to_string(), field)));
+                        self.weather_rows(id, rows);
                         if id == STORAGE {
                             rows.push(Row::AddFolder);
                             rows.extend(self.settings.storage_folders.iter().cloned().map(Row::Folder));
@@ -4171,14 +4459,13 @@ impl Ui {
         }
     }
 
-    /// The phone's rows: the remote on or off, and while it is, what it does and the phones paired with it.
-    /// The phone remote's rows: on or off; what it sets of this PC; and how many phones are paired, with the way to the
-    /// devices' page (where they are added and unpaired).
+    /// The phone remote's rows: remote control allowed or not, what it sets of this PC, and how many phones and PCs
+    /// are paired, with the way to the devices' page (where they are added and unpaired).
     fn remote_rows(&self, rows: &mut Vec<Row>) {
         rows.push(Row::Switch(Switch::Remote));
         if self.remote {
             rows.extend(remote_switches(self.remote_lights, self.laptop).into_iter().map(Row::Switch));
-            rows.push(Row::Manage(Managed::Phones));
+            rows.push(Row::Manage(Managed::Paired));
         }
     }
 
@@ -4275,7 +4562,7 @@ impl Ui {
                 pick(lang, "可以查看本机", "Can view this PC"),
                 pick(lang, "它可以查看本机的监控读数、搜索和取回文件、查看磁盘", "It can view this PC's readings, search and fetch its files and look at its drives"),
             ),
-            PcMay::Control => (pick(lang, "可以控制播放和音量", "Can control playback and volume"), pick(lang, "关闭后，它只能查看本机的播放和音量", "When off, it can only see what's playing on this PC and its volume")),
+            PcMay::Control => (pick(lang, "控制本机", "Control this PC"), pick(lang, "关闭后，该设备仅能查看", "When off, this device can only view")),
             PcMay::Files => (pick(lang, "直接接收文件", "Accept files automatically"), pick(lang, "关闭后，这台电脑发来的文件每次询问", "When off, you are asked each time this PC sends files")),
         }
     }
@@ -4289,10 +4576,7 @@ impl Ui {
     fn phone_may_words(&self, may: crate::phone::May) -> (&'static str, &'static str) {
         let lang = self.lang;
         match may {
-            crate::phone::May::Control => (
-                pick(lang, "控制本机", "Control this PC"),
-                pick(lang, "屏幕、灯光、音量、亮度与电源模式。关闭后，手机仅能查看状态", "Screens, lights, volume, brightness and power mode. When off, the phone can only view status"),
-            ),
+            crate::phone::May::Control => (pick(lang, "控制本机", "Control this PC"), pick(lang, "关闭后，该设备仅能查看", "When off, this device can only view")),
             crate::phone::May::Files => (pick(lang, "直接接收文件", "Accept files automatically"), pick(lang, "关闭后，该手机发来的文件每次询问", "When off, you are asked each time this phone sends files")),
         }
     }
@@ -4358,6 +4642,12 @@ impl Ui {
             To::Disk => self.turn_to(Page::Disk),
             To::Devices => self.turn_to(Page::Devices),
             To::Calendar => self.turn_to(Page::Calendar),
+            To::History => {
+                self.turn_to(Page::History);
+                if let (Some(history), Some(stopped)) = (self.history.as_mut(), crate::history::stopped()) {
+                    history.look_before(stopped.last.at);
+                }
+            }
             // The provider's card opened, its first key not set (else its first) being written and marked a moment.
             To::AiKey => {
                 let Some(id) = AI_KEY_ASKED.lock().unwrap().take() else { return };
@@ -4417,6 +4707,14 @@ impl Ui {
             let asked = crate::ui::disk::take_asked().unwrap_or_default();
             let (hwnd, dark, lang) = (self.hwnd, self.dark, self.lang);
             self.disk.get_or_insert_with(|| crate::ui::disk::Organizer::new(hwnd, dark, lang)).turn(&asked);
+        }
+        // The history made as its page is first shown, and read afresh each time it is.
+        if page == Page::History {
+            let (hwnd, dark, lang) = (self.hwnd, self.dark, self.lang);
+            match self.history.as_mut() {
+                Some(history) => history.opened(),
+                None => self.history = Some(crate::ui::history::Viewer::new(hwnd, dark, lang, &self.settings.history_lines)),
+            }
         }
         self.next_frame = Instant::now();
     }
@@ -4518,6 +4816,10 @@ impl Ui {
                     let words = self.words_height(&row);
                     (0.0, if words > 0.0 { words.max(ROW) } else { ITEM_ROW })
                 }
+                // (In its module's card, as its items are.)
+                Row::WeatherPlace(_) => (0.0, ROW),
+                Row::WeatherFound(..) => (0.0, ITEM_ROW),
+                Row::WeatherCredit(_) => (0.0, WEATHER_CREDIT),
                 // (In its module's card, as its items are.)
                 // (Its box on its name's line, its words across the row under them: see `paint_list`.)
                 Row::AiKey(id, field) => (0.0, self.words_height(&row) + KEY_TALLER + if self.offers_key_page(id, *field) { 2.0 * KEY_PAGE_GAP } else { 0.0 }),
@@ -5259,17 +5561,16 @@ impl Ui {
                 vec![(p("卸载", "Uninstall"), Target::Uninstall, Button::Plain)],
             ),
             Row::Manage(managed) => {
-                let (count, title, detail) = match managed {
-                    Managed::Phones => (self.phones.len(), (("已配对 ", " 部手机"), ("", " paired phones")), String::new()),
+                let (name, detail) = match managed {
+                    Managed::Paired => (paired_said(self.phones.len(), self.paired_pcs().len(), lang), String::new()),
                     Managed::Trusted => {
                         let count = trusted_count(&self.phones, self.nearby.as_ref());
-                        (count, (("已信任 ", " 台设备"), ("", " trusted devices")), p("已配对的手机和电脑自动信任", "Paired phones and PCs are trusted"))
+                        let name = match lang {
+                            Lang::Zh => format!("已信任 {count} 台设备"),
+                            Lang::En => format!("{count} trusted {}", if count == 1 { "device" } else { "devices" }),
+                        };
+                        (name, p("已配对的手机和电脑自动信任", "Paired phones and PCs are trusted"))
                     }
-                };
-                let ((zh_before, zh_after), (en_before, en_after)) = title;
-                let name = match lang {
-                    Lang::Zh => format!("{zh_before}{count}{zh_after}"),
-                    Lang::En => format!("{en_before}{count}{en_after}"),
                 };
                 (name, detail, vec![(p("管理设备", "Manage devices"), Target::Manage, Button::Plain)])
             }
@@ -5279,7 +5580,8 @@ impl Ui {
                 let phone = self.phone_of(id)?;
                 let name = if phone.name.is_empty() { p("未命名的手机", "Unnamed phone") } else { phone.name.clone() };
                 let mut said = vec![if phone.web { pick(lang, "网页", "Web page") } else { pick(lang, "Glance 手机", "Glance phone") }];
-                said.push(if phone.control { pick(lang, "可控制本机", "Can control this PC") } else { pick(lang, "仅查看状态", "View status only") });
+                // (What it may do now: with remote control not allowed, no device controls this PC.)
+                said.push(if phone.control && self.remote { pick(lang, "可控制本机", "Can control this PC") } else { pick(lang, "仅查看状态", "View status only") });
                 if phone.files {
                     said.push(pick(lang, "直接接收文件", "Accepts files automatically"));
                 }
@@ -5293,8 +5595,8 @@ impl Ui {
                 if pc.view_me {
                     said.push(pick(lang, "可查看本机", "Can view this PC"));
                 }
-                if pc.view_me && pc.control_me {
-                    said.push(pick(lang, "可控制播放", "Can control playback"));
+                if pc.view_me && pc.control_me && self.remote {
+                    said.push(pick(lang, "可控制本机", "Can control this PC"));
                 }
                 if pc.files {
                     said.push(pick(lang, "直接接收文件", "Accepts files automatically"));
@@ -5785,6 +6087,10 @@ impl Ui {
                 self.subscribing.written = written;
                 return;
             }
+            Named::WeatherPlace => {
+                self.weather_search.written = written;
+                return;
+            }
             Named::Sensor(_, name) => name,
         };
         let Some((group, sensor)) = sensor_of(&name) else { return };
@@ -5807,6 +6113,24 @@ impl Ui {
             VK_RETURN if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Subscription) => {
                 self.end_rename(true);
                 self.subscribe();
+            }
+            // (A city: the place lit among those found chosen, none taken while none is found; the arrows go from place to
+            // place; Esc leaves it as it was, the places found let go.)
+            VK_RETURN if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) => {
+                if self.found_fresh() {
+                    self.choose_place(self.weather_search.lit);
+                }
+            }
+            VK_UP | VK_DOWN if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) && !self.weather_choices().is_empty() => {
+                let count = self.weather_choices().len();
+                let lit = self.weather_search.lit;
+                self.weather_search.lit = if key == VK_DOWN { (lit + 1) % count } else { (lit + count - 1) % count };
+                self.reveal(&Target::WeatherFound(self.weather_search.lit));
+                self.next_frame = Instant::now();
+            }
+            VK_ESCAPE if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::WeatherPlace) => {
+                self.end_rename(false);
+                self.forget_search();
             }
             VK_RETURN => self.end_rename(true),
             VK_ESCAPE if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Address) => self.close_adder(),
@@ -6206,13 +6530,14 @@ impl Ui {
                 )),
                 self.remote_screens,
             ),
+            // (Every device paired, phones and PCs alike: each one's own switch turns it to viewing alone.)
             Switch::Remote => {
                 let hint = if self.remote_there {
-                    p("通过手机关闭屏幕与灯光，调节音量与亮度。仅在本地网络中可用", "Control screens, lights, volume and brightness from a phone, on the local network only")
+                    p("已配对的手机和电脑可控制本机", "Paired phones and PCs can control this PC")
                 } else {
                     p("此版本的 Glance 未包含手机遥控程序", "This version of Glance doesn't include Phone remote")
                 };
-                return (p("开启手机遥控", "Phone remote"), Some(Cow::Borrowed(hint)), self.remote);
+                return (p("允许遥控本机", "Allow remote control"), Some(Cow::Borrowed(hint)), self.remote);
             }
             // (With what the devices nearby see this PC as: its name is changed on the devices' page.)
             Switch::Nearby => {
@@ -6659,6 +6984,7 @@ impl Ui {
             "devices" => (p("设备", "Devices"), Some(p("蓝牙、罗技、2.4G 接收器与 Xbox 设备的电量，有设备连接时显示", "Battery of Bluetooth, Logitech, 2.4 GHz receiver and Xbox devices, shown while one is connected"))),
             "game" => (p("游戏", "Game"), Some(p("全屏游戏的帧率与资源占用", "A fullscreen game's frame rate and resource use"))),
             "docker" => ("Docker".into(), Some(p("仅在 Docker 运行时显示", "Shown only while Docker runs"))),
+            "ports" => (p("端口", "Ports"), Some(p("正在监听的端口及其程序", "Listening ports and the programs that own them"))),
             "wsl" => ("WSL".into(), Some(p("仅在 WSL 运行时显示，不会启动或唤醒发行版", "Shown only while WSL runs, without starting or waking a distribution"))),
             "time" => (p("时间与媒体", "Time and media"), None),
             "station" => (p("中转站", "Station"), Some(p("临时存放拖入的内容与最近复制的内容", "Holds what you drop in for a while, and what you copied lately"))),
@@ -6780,8 +7106,21 @@ impl Ui {
     /// The items of module `id` this machine has shown it can read: only
     /// those are listed.
     fn items_here(&self, id: &str) -> Vec<String> {
+        // (The time module's °F with its weather alone, as that module of the workbench, or of the readings, has it.)
+        let (list, bare) = match id.strip_prefix(WORKBENCH) {
+            Some(bare) => (&self.prefs.workbench, bare),
+            None => (&self.prefs.modules, id),
+        };
+        if bare == "time" && !prefs::shows_in(list, "time", "weather") {
+            return self.items_of(id).into_iter().filter(|name| name != "fahrenheit").collect();
+        }
+        self.items_of(id)
+    }
+
+    /// As `items_here`, whatever the others are switched to.
+    fn items_of(&self, id: &str) -> Vec<String> {
         if let Some(bare) = id.strip_prefix(WORKBENCH) {
-            return self.items_here(bare);
+            return self.items_of(bare);
         }
         if id.starts_with(AI) {
             return prefs::items(id).iter().map(|item| item.name.to_string()).collect();
@@ -7005,6 +7344,8 @@ impl Ui {
             ("apps", "names") => (p("始终显示名称", "Always show names"), Some(p("图标下方显示名称，不再显示角标", "Show names under icons instead of tags"))),
             ("todo", "remind") => (p("到时提醒", "Remind when due"), Some(p("通过 Windows 通知提醒设了日期的待办，Glance 运行时有效", "Windows notifications remind you of dated to-dos while Glance runs"))),
             ("time", "lunar") => (p("农历", "Lunar date"), Some(p("日期后显示农历日、节气与传统节日", "Shows the lunar day, solar term and festival after the date"))),
+            ("time", "weather") => (p("天气", "Weather"), Some(p("天气来自 Open-Meteo，城市与地名来自 OpenStreetMap，开启后会发送本机的大致位置", "Weather from Open-Meteo, cities and place names from OpenStreetMap. When on, this PC's approximate location is sent"))),
+            ("time", "fahrenheit") => (p("华氏度", "Fahrenheit"), Some(p("温度以 °F 显示", "Temperatures in °F"))),
             ("calendar", "lunar") => (p("农历", "Lunar calendar"), Some(p("在日期下方显示农历日、节气与传统节日", "Shows the lunar day, solar term and festival under each date"))),
             ("calendar", "holidays") => (p("节假日安排", "Holidays in China"), Some(p("标出法定节假日与调休上班日", "Marks public holidays and make-up workdays in China"))),
             ("calendar", "todos") => (p("待办", "To-dos"), Some(p("有日期的待办显示在对应的日期上", "To-dos with a date show on that day"))),
@@ -7094,11 +7435,14 @@ impl Ui {
         if let Some(disk) = self.disk.as_mut().filter(|_| self.page == Page::Disk) {
             disk.moved(x, y);
         }
+        if let Some(history) = self.history.as_mut().filter(|_| self.page == Page::History) {
+            history.moved(x, y);
+        }
         // Drawn again only where the pointer changes what shows: what it is over (lit), what it has in hand (a
         // slider, a row, a component carried: they follow it), or where what is drawn follows it. Moved over the
         // same, nothing changes: a frame drawn at every move had the window drawn whole as often as the mouse
         // reports, the preview with it.
-        let held = self.phone.slid.is_some() || self.sliding.is_some() || self.drag.is_some() || self.carry.is_some();
+        let held = self.phone.slid.is_some() || self.phone_moved(x, y) || self.sliding.is_some() || self.drag.is_some() || self.carry.is_some();
         if let Some((part, track, at)) = &mut self.phone.slid {
             *at = part.along(*track, x, y);
         }
@@ -7126,6 +7470,17 @@ impl Ui {
         true
     }
 
+    /// A press at (`x`, `y`) on the history's page, the second of a double-click where `double`, taken by it (held till
+    /// it is let go of, wherever): whether it was.
+    fn press_history(&mut self, x: f32, y: f32, double: bool) -> bool {
+        let Some(history) = self.history.as_mut().filter(|_| self.page == Page::History && x >= NAV) else { return false };
+        self.pointer = Some((x, y));
+        unsafe { SetCapture(self.hwnd) };
+        history.pressed(x, y, double);
+        self.history_pressed = true;
+        true
+    }
+
     /// Whether the pointer is where what is drawn follows it (see `follows_pointer`).
     fn over_followed(&self) -> bool {
         self.pointer.is_some_and(|(x, y)| self.follows_pointer.iter().any(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h))
@@ -7147,7 +7502,8 @@ impl Ui {
                 self.next_frame = Instant::now();
                 return;
             }
-            if !self.naming_held() {
+            // (A place found for the city written pressed: chosen as it is let go, the list there till then.)
+            if !self.naming_held() && !matches!(self.hovered(), Some(Target::WeatherFound(_))) {
                 self.end_rename(true);
             }
         }
@@ -7227,8 +7583,20 @@ impl Ui {
             self.pressed = None;
         }
         // The phone's slider held is let go where it was, nothing sent (left, it followed the pointer, and the
-        // next press anywhere sent its value).
+        // next press anywhere sent its value). A press held on it is let go of too, nothing done (a PC lifted put back
+        // as the helper lists them).
         self.phone.slid = None;
+        if let Some(Grip { how: Gripped::Lifted { pc, .. }, .. }) = self.phone.grip.take() {
+            // (The PCs back in the order kept, the chip settling into its place there, lowered.)
+            if let Some(nearby) = self.nearby.as_mut() {
+                crate::pcs::ordered(&mut nearby.paired, &self.settings.pcs_order);
+            }
+            if let Some(raised) = self.motion.get_mut(PHONE_RAISED) {
+                raised.retarget(0.0, SETTLE.0, SETTLE.1, Instant::now());
+            }
+            self.phone.raised = Some(pc);
+            self.next_frame = Instant::now();
+        }
         // Shown live as it slid.
         if let Some((field, _)) = self.sliding.take() {
             self.pressed = None;
@@ -7254,6 +7622,25 @@ impl Ui {
                 disk.released(x, y);
             }
             super::window::let_go_of_capture(self.hwnd);
+            return;
+        }
+        // (The history's: its switch pressed turns the recording on or off here, as the settings' switches do.)
+        if std::mem::take(&mut self.history_pressed) {
+            let (flipped, lines) = self.history.as_mut().map_or((false, None), |history| {
+                history.released(x, y);
+                (history.take_flip(), history.take_lines())
+            });
+            super::window::let_go_of_capture(self.hwnd);
+            if flipped {
+                self.settings.history ^= true;
+            }
+            let chosen = lines.is_some();
+            if let Some(lines) = lines {
+                self.settings.history_lines = lines;
+            }
+            if flipped || chosen {
+                self.save();
+            }
             return;
         }
         if self.release_phone(x, y) {
@@ -7321,6 +7708,12 @@ impl Ui {
             }
             Target::SubscribeField => {}
             Target::Subscribe => self.subscribe(),
+            Target::WeatherField(card) => {
+                let written = self.weather_search.written.clone();
+                self.weather_search.card = card;
+                self.begin_naming(Named::WeatherPlace, &written, WEATHER_PLACE_MOST);
+            }
+            Target::WeatherFound(at) => self.choose_place(at),
             Target::Connect(provider) => self.connect(provider),
             Target::SignInAgain(key) => {
                 if let Some(provider) = self.settings.calendar_accounts.iter().find(|account| account.key == key).map(|account| account.provider) {
@@ -7522,8 +7915,8 @@ impl Ui {
                         pc.view_me ^= true;
                         ("view", pc.view_me)
                     }
-                    // (Not while it may not view this PC: dimmed then, see `paint`.)
-                    PcMay::Control if !pc.view_me => return,
+                    // (Not while it may not view this PC, or remote control is not allowed: dimmed then, see `paint`.)
+                    PcMay::Control if !pc.view_me || !self.remote => return,
                     PcMay::Control => {
                         pc.control_me ^= true;
                         ("control", pc.control_me)
@@ -7581,6 +7974,10 @@ impl Ui {
             // not taken), and the phones read again as it answers.
             Target::PhoneMay(id, may) => {
                 if self.remote_asked.as_ref().is_some_and(|asked| !asked.is_finished()) {
+                    return;
+                }
+                // (Not while remote control is not allowed: dimmed then, see `paint`.)
+                if may == crate::phone::May::Control && !self.remote {
                     return;
                 }
                 let Some(phone) = self.phones.iter_mut().find(|phone| phone.id == id) else { return };
@@ -7711,6 +8108,10 @@ impl Ui {
                     None => vec![],
                 },
                 Row::AiKey(..) => vec![],
+                Row::WeatherPlace(id) if !self.expanded.contains(&id) || !self.module_on(&id) => vec![],
+                Row::WeatherPlace(id) => vec![Target::WeatherField(id)],
+                Row::WeatherFound(id, at) if self.expanded.contains(&id) && self.found_fresh() => vec![Target::WeatherFound(at)],
+                Row::WeatherFound(..) | Row::WeatherCredit(_) => vec![],
                 Row::AddFolder if self.may_add_folder() && self.expanded.contains(STORAGE) => vec![Target::AddFolder],
                 Row::Folder(path) if self.module_on(STORAGE) && self.expanded.contains(STORAGE) => {
                     let first = self.settings.storage_folders.first() == Some(&path);
@@ -7818,6 +8219,12 @@ impl Ui {
         }
         // On the organizer's page: Esc closes a menu or a card it has up, else shows the folder above, and at a drive's
         // root closes the window as anywhere; Backspace shows the folder above.
+        if let Some(history) = self.history.as_mut().filter(|_| self.page == Page::History && !alt && key == VK_ESCAPE) {
+            if history.escape() {
+                self.next_frame = Instant::now();
+                return true;
+            }
+        }
         if let Some(disk) = self.disk.as_mut().filter(|_| self.page == Page::Disk && !alt) {
             match key {
                 VK_ESCAPE if !disk.escape() => return true,
@@ -7940,8 +8347,14 @@ impl Ui {
 
     /// Scrolls the list so the focused control is in view.
     fn reveal_focus(&mut self) {
-        let Some(focus) = self.focus.clone() else { return };
-        let row = self.layout().into_iter().find(|(row, ..)| match (row, &focus) {
+        if let Some(focus) = self.focus.clone() {
+            self.reveal(&focus);
+        }
+    }
+
+    /// Scrolls the list so control `focus` is in view.
+    fn reveal(&mut self, focus: &Target) {
+        let row = self.layout().into_iter().find(|(row, ..)| match (row, focus) {
             (Row::Skins, Target::Skin(_)) | (Row::Update, Target::Update | Target::Download) | (Row::Notice, Target::NoticeRead | Target::NoticeLink) | (Row::Diagnostics, Target::Diagnostics | Target::SendReport) | (Row::Uninstall, Target::Uninstall) | (Row::Quit, Target::Quit) | (Row::Guide, Target::Guide) | (Row::AgentConfig, Target::AgentConfig) => true,
             (Row::Version, Target::CheckNow) => true,
             (Row::Shortcut(a), Target::Shortcut(b) | Target::ClearShortcut(b)) => a == b,
@@ -7966,6 +8379,8 @@ impl Ui {
             (Row::Element(m, a), Target::Element(n, b)) => m == n && a == b,
             (Row::Calendar(a), Target::Calendar(b) | Target::CalendarRemove(b)) => a == b,
             (Row::Subscribe, Target::SubscribeField | Target::Subscribe) => true,
+            (Row::WeatherPlace(a), Target::WeatherField(b)) => a == b,
+            (Row::WeatherFound(_, a), Target::WeatherFound(b)) => a == b,
             (Row::Account(a), Target::SignInAgain(b) | Target::Disconnect(b) | Target::OpenAccount(b)) => a == b,
             (Row::AccountCalendar(_, a), Target::Calendar(b)) => a == b,
             (Row::Connect, Target::Connect(_) | Target::ConnectCancel | Target::ConnectReopen) => true,
@@ -7998,9 +8413,18 @@ impl Ui {
             disk.wheel(delta);
             return;
         }
+        if let Some(history) = self.history.as_mut().filter(|_| self.page == Page::History && x >= NAV) {
+            history.wheel(delta);
+            return;
+        }
         // Over the phone's screen, its page is what moves.
-        if let Some((_, k)) = self.phone.at.filter(|(at, _)| self.page == Page::Phone && x >= at.x && x < at.x + at.w && y >= at.y && y < at.y + at.h) {
-            self.phone.scroll = (self.phone.scroll - delta as f32 / 120.0 * WHEEL / k).clamp(0.0, self.phone.most);
+        // (Over the row of PCs atop it, that row, along: as the app's is swiped.)
+        if let Some((at, k)) = self.phone.at.filter(|(at, _)| self.page == Page::Phone && x >= at.x && x < at.x + at.w && y >= at.y && y < at.y + at.h) {
+            if y < at.y + super::phone_art::PCS_ROW * k {
+                self.phone.row_shift = (self.phone.row_shift - delta as f32 / 120.0 * WHEEL / k).clamp(0.0, self.phone.row_most);
+            } else {
+                self.phone.scroll = (self.phone.scroll - delta as f32 / 120.0 * WHEEL / k).clamp(0.0, self.phone.most);
+            }
             self.next_frame = Instant::now();
             return;
         }
@@ -8261,6 +8685,8 @@ impl Ui {
             // (The organizer's page: when it asks for its next frame, just drawn, else now and then for the pages'
             // list.)
             self.disk.as_ref().map_or(now + Duration::from_secs(1), |disk| disk.next_frame().min(now + Duration::from_secs(1)))
+        } else if self.page == Page::History {
+            self.history.as_ref().map_or(now + Duration::from_secs(1), |history| history.next_frame().min(now + Duration::from_secs(1)))
         } else {
             // Otherwise as often as the preview's charts creep a quarter pixel.
             now + creeping(creep).min(Duration::from_millis(250))
@@ -8269,6 +8695,13 @@ impl Ui {
         if let Some(renaming) = &self.renaming {
             let blinks = (now.duration_since(renaming.blink_from).as_millis() / BLINK.as_millis()) as u32;
             self.next_frame = self.next_frame.min(renaming.blink_from + BLINK * (blinks + 1));
+        }
+        // (And as the city being written is due to be asked for, or its search answered: see `advance`.)
+        if let Some(due) = self.weather_search.due {
+            self.next_frame = self.next_frame.min(due);
+        }
+        if self.weather_search.job.is_some() {
+            self.next_frame = self.next_frame.min(now + Duration::from_millis(100));
         }
         // (The desktops wanted as it was drawn read together, those taken in before it was too: see `take_in`.)
         self.read_wanted();
@@ -8297,6 +8730,47 @@ impl Ui {
         if self.subscribing.job.is_some() {
             self.next_frame = now + Duration::from_millis(300);
         }
+        // The weather's city being written: asked for as the keys pause (nothing written, nothing found), on a thread
+        // of its own, one search at a time; the places found kept where they are for what is written now (else asked
+        // again, as written now).
+        let search = &mut self.weather_search;
+        if let Some(renaming) = self.renaming.as_ref().filter(|renaming| renaming.of == Named::WeatherPlace) {
+            let typed = renaming.typing.string().trim().to_string();
+            if typed != search.typed {
+                search.due = (!typed.is_empty()).then_some(now + WEATHER_ASK_AFTER);
+                if typed.is_empty() {
+                    (search.asked, search.found, search.said, search.lit, search.pointed) = (String::new(), Vec::new(), None, 0, None);
+                }
+                search.typed = typed;
+            }
+        }
+        let mut came = false;
+        if search.job.as_ref().is_some_and(|(_, job)| job.is_finished()) {
+            let (asked, job) = search.job.take().unwrap();
+            if asked == search.typed {
+                came = true;
+                let answer = job.join().unwrap_or(Err(crate::weather::SearchWhy::Unreached));
+                search.said = answer.as_ref().err().copied();
+                // (Not reached, it is asked again as it is written next, though as it was.)
+                let reached = search.said != Some(crate::weather::SearchWhy::Unreached);
+                (search.asked, search.found, search.lit, search.pointed) = (if reached { asked } else { String::new() }, answer.unwrap_or_default(), 0, None);
+            }
+        }
+        if search.job.is_none() && search.due.is_some_and(|due| now >= due) {
+            search.due = None;
+            if search.typed != search.asked {
+                let (written, zh) = (search.typed.clone(), self.lang == Lang::Zh);
+                search.job = Some((written.clone(), std::thread::spawn(move || crate::weather::search(&written, zh))));
+            }
+        }
+        // (The places found brought into sight under the box, as many as fit.)
+        if let Some(last) = self.weather_search.found.len().checked_sub(1).filter(|_| came) {
+            self.reveal(&Target::WeatherFound(last));
+            if let Some(field) = self.renaming.as_ref().map(|_| Target::WeatherField(self.weather_search.card.clone())) {
+                self.reveal(&field);
+            }
+        }
+
         // An account signed in to: connected (added to the settings, read from then on), or why not said.
         if self.connecting.job.as_ref().is_some_and(|job| job.is_finished()) {
             use crate::calendar::oauth::Why;
@@ -8438,8 +8912,14 @@ impl Ui {
             }
             if let Some(answer) = said.filter(|_| self.nearby_waiting == 0) {
                 // (Not answered: as it was last said.)
-                if answer.is_some() {
-                    self.nearby = answer;
+                if let Some(mut nearby) = answer {
+                    // (In the order the user put them: a PC lifted in the phone's row, as the row has them now.)
+                    let order = match &self.phone.grip {
+                        Some(Grip { how: Gripped::Lifted { .. }, .. }) => self.paired_pcs().iter().map(|pc| pc.fingerprint.clone()).collect(),
+                        _ => self.settings.pcs_order.clone(),
+                    };
+                    crate::pcs::ordered(&mut nearby.paired, &order);
+                    self.nearby = Some(nearby);
                 }
                 self.next_frame = now;
             }
@@ -8617,6 +9097,20 @@ impl Ui {
                 frame.faded(shows, || {
                     if let Some(disk) = self.disk.as_mut() {
                         disk.draw(frame, now);
+                    }
+                });
+            }
+            self.paint_played_pointer(frame);
+            return None;
+        }
+        if self.page == Page::History {
+            if shows > 0.0 {
+                let _moved = frame.moved(Matrix3x2::translation(dx, dy));
+                frame.faded(shows, || {
+                    let theme = Theme::new(Skin::named(&self.settings.skin), self.dark);
+                    let on = self.settings.history;
+                    if let Some(history) = self.history.as_mut() {
+                        history.draw(frame, now, on, &theme);
                     }
                 });
             }
@@ -9267,13 +9761,16 @@ impl Ui {
                         crate::phone::May::Control => phone.control,
                         crate::phone::May::Files => phone.files,
                     });
+                    // (Control dimmed and still while remote control is not allowed: no device controls this PC then.)
+                    let enabled = may != crate::phone::May::Control || self.remote;
                     let switch_left = left + width - ROW_SIDE - 40.0;
                     let cy = y + row_height / 2.0;
-                    field_label(frame, palette, name, Some(word), label, hint, left + ITEM_INSET, cy, switch_left - 16.0 - left - ITEM_INSET);
+                    let colors = if enabled { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
+                    field_label_in(frame, colors, name, Some(word), label, hint, left + ITEM_INSET, cy, switch_left - 16.0 - left - ITEM_INSET);
                     let target = Target::PhoneMay(id.clone(), may);
                     let pressed = self.pressed == Some(target.clone());
-                    self.toggle(frame, palette, format!("phone:{id}:{may:?}"), on, true, switch_left, cy, now, (pressed, self.lit(&target)));
-                    if usable {
+                    self.toggle(frame, palette, format!("phone:{id}:{may:?}"), on, enabled, switch_left, cy, now, (pressed, self.lit(&target)));
+                    if usable && enabled {
                         self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                     }
                 }
@@ -9285,8 +9782,9 @@ impl Ui {
                         PcMay::Control => pc.control_me,
                         PcMay::Files => pc.files,
                     });
-                    // (Control dimmed and still while it may not view this PC: it controls nothing then.)
-                    let enabled = may != PcMay::Control || self.paired_pc(&fingerprint).is_some_and(|pc| pc.view_me);
+                    // (Control dimmed and still while it may not view this PC, or remote control is not allowed: it
+                    // controls nothing then.)
+                    let enabled = may != PcMay::Control || (self.remote && self.paired_pc(&fingerprint).is_some_and(|pc| pc.view_me));
                     let switch_left = left + width - ROW_SIDE - 40.0;
                     let cy = y + row_height / 2.0;
                     let colors = if enabled { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
@@ -9438,6 +9936,87 @@ impl Ui {
                     }
                     let words_left = left + ITEM_INSET + FOLDER_PICTURE;
                     field_label_in(frame, colors, &crate::folders::called(&path), Some(&path), label, hint, words_left, cy, right - 2.0 * FOLDER_BUTTON - 12.0 - words_left);
+                }
+                // Where the weather is shown for: its words, and the box a city is written in (showing the city chosen;
+                // written in, the choices are listed under it, automatic among them: see `weather_choices`).
+                Row::WeatherPlace(id) => {
+                    let y = y + self.motion.get(&format!("row:{id}")).map_or(0.0, |t| t.value(now));
+                    fill(frame, palette.rule, left + 1.0, y, width - 2.0, 1.0, 0.0);
+                    let cy = y + row_height / 2.0;
+                    let active = self.module_on(&id);
+                    let typing = self.weather_typed_in(&id);
+                    let boxed = Rect { x: left + width - ROW_SIDE - CHEVRON_ROOM - KEY_FIELD, y: cy - 14.0, w: KEY_FIELD, h: 28.0 };
+                    let words_right = boxed.x - 12.0;
+                    // (The pointer off the places found: the next it comes onto lit.)
+                    if !matches!(hovered, Some(Target::WeatherFound(_))) {
+                        self.weather_search.pointed = None;
+                    }
+                    let said = self.weather_said();
+                    let colors = if active { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
+                    field_label_in(frame, colors, pick(lang, "位置", "Location"), Some(&said), label, hint, left + ITEM_INSET, cy, words_right - left - ITEM_INSET);
+                    let placeholder = pick(lang, "搜索城市", "Search for a city");
+                    if typing {
+                        self.paint_rename(frame, palette, label, boxed.x + 8.0, cy, boxed.w - 8.0, now);
+                        if self.renaming.as_ref().is_some_and(|renaming| renaming.typing.text.is_empty() && !renaming.composing) {
+                            text_centred(frame, placeholder, label, palette.text3, boxed.x + 10.0, cy, boxed.w - 18.0, Align::Start);
+                        }
+                    } else {
+                        let target = Target::WeatherField(id.clone());
+                        let lit = active && hovered.as_ref() == Some(&target);
+                        fill(frame, if lit { palette.hover } else { palette.control }, boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
+                        stroke_inside(frame, boxed, 6.0, palette.rule);
+                        let (shown, color) = match &self.settings.weather_place {
+                            Some(place) => (place.name.as_str(), if active { palette.text } else { palette.text3 }),
+                            None => (placeholder, palette.text3),
+                        };
+                        frame.clip(boxed.x + 8.0, boxed.y, boxed.w - 16.0, boxed.h);
+                        text_centred(frame, shown, label, color, boxed.x + 8.0, cy, boxed.w - 16.0, Align::Start);
+                        frame.unclip();
+                        if active && usable {
+                            self.targets.push((boxed, target));
+                        }
+                    }
+                }
+                // One of the places found for the city written: its name and the regions it lies in, lit as the arrows
+                // or the pointer are on it.
+                Row::WeatherFound(id, at) => {
+                    let y = y + self.motion.get(&format!("row:{id}")).map_or(0.0, |t| t.value(now));
+                    let choices = self.weather_choices();
+                    let Some(choice) = choices.get(at).copied() else { continue };
+                    let (name, within, fresh) = match choice {
+                        Choice::Automatic => (pick(lang, "自动定位", "Automatic").to_string(), pick(lang, "使用 Windows 的定位服务", "Uses Windows' location").to_string(), true),
+                        Choice::Found(found) => {
+                            let Some(found) = self.weather_search.found.get(found) else { continue };
+                            // (Found for what was written a moment ago: dimmed, not to be chosen.)
+                            (found.name.clone(), found.within.clone(), self.found_fresh())
+                        }
+                    };
+                    let target = Target::WeatherFound(at);
+                    let row = Rect { x: left + ITEM_INSET - 8.0, y: y + 4.0, w: width - ITEM_INSET - ROW_SIDE - CHEVRON_ROOM + 8.0, h: row_height - 8.0 };
+                    // (The one the pointer is on is the one lit, Enter taking it, as in a menu.)
+                    if fresh && hovered.as_ref() == Some(&target) && self.weather_search.pointed != Some(at) {
+                        (self.weather_search.lit, self.weather_search.pointed) = (at, Some(at));
+                    }
+                    // The list fades in as it comes (each list anew: another written, another found), and what is lit
+                    // in it is marked by one plate gliding from choice to choice, drawn under the first.
+                    let shown = self.weather_list_shown(&choices, now);
+                    if at == 0 && fresh {
+                        let lit = self.weather_search.lit.min(choices.len() - 1) as f32;
+                        let along = self.animate("weather:lit".into(), lit, FLIP, now, shown < 1.0);
+                        fill(frame, palette.hover.alpha(shown), row.x, row.y + along * row_height, row.w, row.h, 6.0);
+                    }
+                    let within = (!within.is_empty()).then_some(within);
+                    let colors = if fresh { (palette.text, palette.text2) } else { (palette.text3, palette.text3) };
+                    field_label_in(frame, (colors.0.alpha(shown), colors.1.alpha(shown)), &name, within.as_deref(), label, hint, left + ITEM_INSET, y + row_height / 2.0, row.x + row.w - 8.0 - left - ITEM_INSET);
+                    if usable && fresh {
+                        self.targets.push((row, target));
+                    }
+                }
+                // Whose the places found are.
+                Row::WeatherCredit(id) => {
+                    let y = y + self.motion.get(&format!("row:{id}")).map_or(0.0, |t| t.value(now));
+                    let words = pick(lang, "地点数据来自 OpenStreetMap 与 GeoNames", "Places from OpenStreetMap and GeoNames");
+                    text_centred(frame, words, hint, palette.text3, left + ITEM_INSET, y + row_height / 2.0, width - ITEM_INSET - ROW_SIDE, Align::Start);
                 }
                 // One of an AI provider's keys: what it is and where it is taken from, its box (pressed, it is written
                 // there, unseen), and the removal of one given.
@@ -9839,8 +10418,40 @@ impl Ui {
     /// middle of `area`: as tall as the room, in a phone's dark outline.
     /// Whether anything in it moves.
     fn paint_phone(&mut self, frame: &Frame, area: Rect) -> bool {
-        let app = crate::app();
-        let reads = app.controller.history.latest().map_or(serde_json::Value::Null, |sample| crate::remote::figures(&sample, &app.info()));
+        // The PC shown: one paired with no longer, this PC again.
+        if self.phone.pc.as_ref().is_some_and(|pc| self.paired_pc(pc).is_none()) {
+            self.show_phone_pc(0);
+        }
+        // A PC's chip held, or lifted, whose PC is paired with no longer: let go of, nothing done.
+        if self.phone.grip.as_ref().and_then(|grip| grip.chip_pc.as_ref()).is_some_and(|pc| self.paired_pc(pc).is_none()) {
+            (self.phone.grip, self.phone.pressed) = (None, None);
+            super::window::let_go_of_capture(self.hwnd);
+        }
+        // A PC's chip held a while, not moved: lifted, to be put elsewhere in the row (not this PC's, always first).
+        let lift = self.phone.grip.as_ref().filter(|grip| matches!(grip.how, Gripped::Pressed) && self.phone.held_since.elapsed() >= super::buttons::LINGER).and_then(|grip| {
+            let pc = grip.chip_pc.clone()?;
+            let at = self.paired_pcs().iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(&pc))?;
+            Some((pc, grip.from.0 - self.phone.chips.get(at + 1)?.x))
+        });
+        if let (Some((pc, grab)), Some(grip)) = (lift, self.phone.grip.as_mut()) {
+            grip.how = Gripped::Lifted { pc, grab };
+            // (The one let go of before and still settling is lowered at once: this one is raised.)
+            (self.phone.pressed, self.phone.raised) = (None, None);
+            // (Raised as it is lifted, as the app's grows.)
+            let mut raising = Transition::settled(0.0);
+            raising.retarget(1.0, PHONE_LIFT, SETTLE.1, Instant::now());
+            self.motion.insert(PHONE_RAISED.into(), raising);
+        }
+        // Held toward either end of the row, it moves along by itself, the chip put where it comes to.
+        let since = std::mem::replace(&mut self.phone.painted, Instant::now()).elapsed().as_secs_f32().min(0.1);
+        if let (Some(Grip { how: Gripped::Lifted { .. }, .. }), Some((x, _)), Some((_, k))) = (&self.phone.grip, self.pointer, self.phone.at) {
+            let (row, edge) = (self.phone.row, 32.0 * k);
+            let toward = if x < row.x + edge { -1.0 } else if x > row.x + row.w - edge { 1.0 } else { 0.0 };
+            if toward != 0.0 {
+                self.phone.row_shift = (self.phone.row_shift + toward * 320.0 * since).clamp(0.0, self.phone.row_most);
+                self.lifted_to(x);
+            }
+        }
         // The outline round it; the whole no taller or wider than the room, nor larger than a phone is.
         let (bezel, margin) = (10.0, 24.0);
         let (wide, tall) = super::phone_art::SCREEN;
@@ -9851,10 +10462,31 @@ impl Ui {
         let (w, h) = (wide * k, tall * k);
         let (x, y) = (area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0);
         fill(frame, Color::hex(0x15181D, 1.0), x - bezel, y - bezel, w + 2.0 * bezel, h + 2.0 * bezel, 26.0 * k + bezel);
-        let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+        let own = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
         self.hear_phone();
         let held = self.phone.slid.as_ref().map(|(part, _, at)| (part, *at));
-        let state = self.phone.state.as_ref().filter(|_| self.remote);
+        // How it is, as its remote answers (this PC's, with its remote on; another's, with its remote on there: else it
+        // says it is off), and what a phone would be told of it (this PC's as Glance reads it now; another's as its
+        // remote tells it).
+        let off = match &self.phone.pc {
+            None => !self.remote,
+            Some(_) => self.phone.state.as_ref().is_some_and(|state| state["remote"].as_bool() == Some(false)),
+        };
+        let unanswered = match (off, self.phone.why) {
+            (true, _) => super::phone_art::Unanswered::Off,
+            (false, None) => super::phone_art::Unanswered::Asking,
+            (false, Some(crate::pcs::page::Why::Unreached)) => super::phone_art::Unanswered::Unreached,
+            (false, Some(crate::pcs::page::Why::Outdated)) => super::phone_art::Unanswered::Outdated,
+            (false, Some(crate::pcs::page::Why::Refused)) => super::phone_art::Unanswered::Refused,
+        };
+        let state = self.phone.state.as_ref().filter(|_| !off);
+        let reads = match &self.phone.pc {
+            None => {
+                let app = crate::app();
+                app.controller.history.latest().map_or(serde_json::Value::Null, |sample| crate::remote::figures(&sample, &app.info()))
+            }
+            Some(_) => state.and_then(|state| state.get("reads")).cloned().unwrap_or(serde_json::Value::Null),
+        };
         // (The ring is shut with the lights' card: where they are off, or the remote does not answer.)
         if !state.is_some_and(|state| state["lights"].as_bool() == Some(true) && state["night"].as_bool() != Some(true)) {
             self.phone.making = None;
@@ -9866,51 +10498,111 @@ impl Ui {
             self.phone.making = None;
             self.phone.removing = true;
         }
-        let painted = super::phone_art::paint(frame, Rect { x, y, w, h }, self.lang, &name, &reads, state, !self.remote, self.phone_from.elapsed().as_secs_f32(), self.phone.scroll, held, self.phone.making.as_ref(), self.phone.removing);
+        let others: Vec<String> = self.paired_pcs().iter().map(|pc| if pc.alias.is_empty() { pick(self.lang, "未命名的电脑", "Unnamed PC").to_string() } else { pc.alias.clone() }).collect();
+        let chosen = self.phone.pc.as_ref().and_then(|pc| self.paired_pcs().iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(pc))).map_or(0, |at| at + 1);
+        let name = if chosen > 0 { others[chosen - 1].clone() } else { own.clone() };
+        let lifted = match &self.phone.grip {
+            Some(Grip { how: Gripped::Lifted { pc, grab }, .. }) => self.paired_pcs().iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)).zip(self.pointer).map(|(at, (x, _))| (at + 1, x - grab)),
+            _ => None,
+        };
+        // (Each chip gliding to its place, from where it was drawn; one raised over the others: lifted, or settling.)
+        let now = Instant::now();
+        // Where each chip comes to in the row, from its start, as it is laid out now: one put elsewhere (another put in
+        // its place, or the row's PCs changed) glides there from where it was, from this frame on (the one lifted
+        // follows the pointer).
+        let lifted_pc = match &self.phone.grip {
+            Some(Grip { how: Gripped::Lifted { pc, .. }, .. }) => Some(pc.clone()),
+            _ => None,
+        };
+        let widths = super::phone_art::chip_widths(frame, &super::phone_art::chip_names(self.lang, &own, &others), chosen);
+        let mut slots = Vec::new();
+        let mut from = widths.first().map_or(0.0, |wide| wide + 8.0);
+        for (pc, wide) in self.paired_pcs().iter().zip(widths.iter().skip(1)) {
+            slots.push((pc.fingerprint.clone(), from * k));
+            from += wide + 8.0;
+        }
+        for (pc, slot) in &slots {
+            let was = self.phone.slots.insert(pc.clone(), *slot);
+            if let Some(was) = was.filter(|was| (was - slot).abs() > 0.5 && lifted_pc.as_deref() != Some(pc.as_str())) {
+                let key = phone_pc_glide(pc);
+                let from = was - slot + self.motion.get(&key).map_or(0.0, |glide| glide.value(now));
+                let mut glide = Transition::settled(from);
+                glide.retarget(0.0, SETTLE.0, SETTLE.1, now);
+                self.motion.insert(key, glide);
+            }
+        }
+        self.phone.slots.retain(|pc, _| slots.iter().any(|(slot_pc, _)| slot_pc == pc));
+        let offsets: Vec<f32> = std::iter::once(0.0).chain(self.paired_pcs().iter().map(|pc| self.motion.get(&phone_pc_glide(&pc.fingerprint)).map_or(0.0, |glide| glide.value(now)) / k)).collect();
+        let up = self.motion.get(PHONE_RAISED).map_or(0.0, |raised| raised.value(now));
+        let raised_pc = match &self.phone.grip {
+            Some(Grip { how: Gripped::Lifted { pc, .. }, .. }) => Some(pc.clone()),
+            _ => self.phone.raised.clone().filter(|_| up > 0.0),
+        };
+        let raised = raised_pc.and_then(|raised| self.paired_pcs().iter().position(|pc| pc.fingerprint.eq_ignore_ascii_case(&raised))).map(|at| (at + 1, up));
+        let row = super::phone_art::Row { own: &own, others: &others, chosen, shift: self.phone.row_shift, lifted, offsets: &offsets, raised };
+        let painted = super::phone_art::paint(frame, Rect { x, y, w, h }, self.lang, &name, Some(&row), &reads, state, unanswered, self.phone_from.elapsed().as_secs_f32(), self.phone.scroll, held, self.phone.making.as_ref(), self.phone.removing);
         self.phone.at = Some((Rect { x, y, w, h }, k));
         self.phone.most = (painted.tall - tall).max(0.0);
         self.phone.scroll = self.phone.scroll.min(self.phone.most);
+        self.phone.row_most = painted.row_most;
+        self.phone.row_shift = self.phone.row_shift.min(painted.row_most);
+        self.phone.row_start = painted.chips.get(1).map_or(0.0, |chip| chip.x + row.shift.min(painted.row_most) * k);
+        (self.phone.row, self.phone.chips) = (painted.row, painted.chips);
         self.phone.parts = painted.parts;
         // (Drawn again soon whether or not its fans turn: how the PC is, is asked meanwhile.)
         true
     }
 
-    /// Asks the remote, on a thread of its own (it answers when it has done it: the window goes on meanwhile).
+    /// Asks the remote of the PC the page shows, on a thread of its own (it answers when it has done it: the window goes
+    /// on meanwhile): this PC's own, or another's through this PC's helper as a phone asks it (see `pcs::page`).
     fn ask_phone(&mut self, method: &str, path: &str, body: String) {
-        let link = self.phone.link.get_or_insert_with(|| {
-            let (ask, asked) = std::sync::mpsc::channel::<(String, String, String)>();
-            let (answer, answered) = std::sync::mpsc::channel();
+        let answers = self.phone.link.get_or_insert_with(std::sync::mpsc::channel).0.clone();
+        let pc = self.phone.pc.clone();
+        let asker = self.phone.askers.entry(pc.clone()).or_insert_with(|| {
+            let (ask, asked) = std::sync::mpsc::channel::<Asking>();
             std::thread::spawn(move || {
-                for (method, path, body) in asked {
-                    if answer.send(crate::phone::said(&method, &path, &body)).is_err() {
+                // (Till the window goes.)
+                for (shown, method, path, body) in asked {
+                    let said = match &pc {
+                        Some(pc) => crate::pcs::page::ask(pc, &method, &path, &body).map_err(Some),
+                        None => crate::phone::said(&method, &path, &body).ok_or(None),
+                    };
+                    if answers.send((shown, pc.clone(), method == "GET", said)).is_err() {
                         break;
                     }
                 }
             });
-            (ask, answered)
+            ask
         });
-        if link.0.send((method.to_string(), path.to_string(), body)).is_ok() {
-            self.phone.waiting += 1;
-            self.phone.asked = Instant::now();
-        }
+        let _ = asker.send((self.phone.shown, method.to_string(), path.to_string(), body));
+        self.phone.waiting += 1;
+        self.phone.asked = Some(Instant::now());
     }
 
     /// Takes what the remote has answered, and asks it again how the PC is once that is due.
     fn hear_phone(&mut self) {
-        if !self.remote {
+        if self.phone.pc.is_none() && !self.remote {
             self.phone.state = None;
             return;
         }
-        while let Some(answer) = self.phone.link.as_ref().and_then(|(_, answered)| answered.try_recv().ok()) {
+        while let Some((shown, pc, looked, answer)) = self.phone.link.as_ref().and_then(|(_, answered)| answered.try_recv().ok()) {
+            // (Of a PC the page no longer shows, or showed before: not how it is now.)
+            if shown != self.phone.shown || pc != self.phone.pc {
+                continue;
+            }
             self.phone.waiting = self.phone.waiting.saturating_sub(1);
             // (What a look answers while something else was asked since is not how it is now: the last answer stands.)
             if self.phone.waiting == 0 && self.phone.slid.is_none() {
-                if let Some(state) = answer {
-                    self.phone.state = Some(state);
+                match answer {
+                    Ok(state) => (self.phone.state, self.phone.why) = (Some(state), None),
+                    // Another PC not answering how it is: why, till it answers as it is asked again.
+                    Err(why) if looked && pc.is_some() => (self.phone.state, self.phone.why) = (None, why),
+                    Err(_) => {}
                 }
             }
         }
-        if self.phone.waiting == 0 && (self.phone.state.is_none() || self.phone.asked.elapsed() >= PHONE_ASKED_EVERY) {
+        // (Asked at once as it is shown, then no more often than that, whatever it answered.)
+        if self.phone.waiting == 0 && self.phone.asked.is_none_or(|asked| asked.elapsed() >= PHONE_ASKED_EVERY) {
             self.ask_phone("GET", "/v1/state", String::new());
         }
     }
@@ -9921,24 +10613,117 @@ impl Ui {
     }
 
     /// A press on the phone's page: a slider follows the pointer from there; anything else is done when it is let go on it.
+    /// A press on the phone's page: a slider follows the pointer from there. Anything else is held: moved, the page (or
+    /// the row of PCs atop, pressed there) follows the pointer, held a while on a PC's chip, that PC is lifted to be put
+    /// elsewhere in the row, and let go of still, what was pressed is done.
     fn press_phone(&mut self, x: f32, y: f32) -> bool {
-        let Some((track, part)) = self.phone_part(x, y) else { return false };
-        if part.slides() {
+        let within = |r: &Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        if !self.phone.at.is_some_and(|(at, _)| within(&at)) {
+            return false;
+        }
+        unsafe { SetCapture(self.hwnd) };
+        self.next_frame = Instant::now();
+        let part = self.phone_part(x, y);
+        if let Some((track, part)) = part.clone().filter(|(_, part)| part.slides()) {
             let at = part.along(track, x, y);
             self.phone.slid = Some((part, track, at));
-            unsafe { SetCapture(self.hwnd) };
-        } else {
-            self.phone.pressed = Some(part);
-            self.phone.held_since = Instant::now();
+            return true;
         }
-        self.next_frame = Instant::now();
+        let on_row = within(&self.phone.row);
+        let chip = self.phone.chips.iter().position(|chip| on_row && within(chip));
+        let chip_pc = chip.and_then(|place| place.checked_sub(1)).and_then(|at| self.paired_pcs().get(at)).map(|pc| pc.fingerprint.clone());
+        self.phone.grip = Some(Grip { from: (x, y), scroll: self.phone.scroll, shift: self.phone.row_shift, on_row, chip_pc, how: Gripped::Pressed });
+        self.phone.pressed = part.map(|(_, part)| part);
+        self.phone.held_since = Instant::now();
         true
+    }
+
+    /// The pointer moved with a press held on the phone's page (see `press_phone`): whether one is.
+    fn phone_moved(&mut self, x: f32, y: f32) -> bool {
+        let (Some(grip), Some((_, k))) = (self.phone.grip.as_mut(), self.phone.at) else { return false };
+        if matches!(grip.how, Gripped::Pressed) {
+            const DRAG_FROM: f32 = 4.0;
+            if (x - grip.from.0).hypot(y - grip.from.1) <= DRAG_FROM {
+                return true;
+            }
+            // (What was pressed is not done: the page was moved.)
+            grip.how = Gripped::Moving;
+            self.phone.pressed = None;
+        }
+        match &grip.how {
+            Gripped::Moving if grip.on_row => self.phone.row_shift = (grip.shift - (x - grip.from.0) / k).clamp(0.0, self.phone.row_most),
+            Gripped::Moving => self.phone.scroll = (grip.scroll - (y - grip.from.1) / k).clamp(0.0, self.phone.most),
+            _ => self.lifted_to(x),
+        }
+        true
+    }
+
+    /// The PC lifted in the row of PCs atop the phone's page put where it is held (the pointer at `x` in the window):
+    /// at the place in the row its left edge is nearest to, the others laid out without it (each list of the PCs
+    /// paired in that order once it is let go).
+    fn lifted_to(&mut self, x: f32) {
+        let (Some(Grip { how: Gripped::Lifted { pc, grab }, .. }), Some((_, k))) = (&self.phone.grip, self.phone.at) else { return };
+        let Some(nearby) = self.nearby.as_mut() else { return };
+        let Some(from) = nearby.paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)) else { return };
+        // (Each chip's width as last drawn, by its place: the own chip first.)
+        let widths: Vec<f32> = (0..nearby.paired.len()).map(|at| self.phone.chips.get(at + 1).map_or(0.0, |chip| chip.w)).collect();
+        let left = x - grab;
+        let mut slot = self.phone.row_start - self.phone.row_shift * k;
+        let (mut best, mut nearest) = (0, f32::MAX);
+        let mut place = 0;
+        for at in (0..widths.len()).filter(|at| *at != from).chain(std::iter::once(usize::MAX)) {
+            if (slot - left).abs() < nearest {
+                (best, nearest) = (place, (slot - left).abs());
+            }
+            if at == usize::MAX {
+                break;
+            }
+            slot += widths[at] + 8.0 * k;
+            place += 1;
+        }
+        if best != from {
+            let moved = nearby.paired.remove(from);
+            nearby.paired.insert(best, moved);
+            // (The chips' places follow: their widths are read by place till the row is drawn again.)
+            if from + 1 < self.phone.chips.len() && best + 1 < self.phone.chips.len() {
+                let chip = self.phone.chips.remove(from + 1);
+                self.phone.chips.insert(best + 1, chip);
+            }
+        }
     }
 
     /// The phone's page let go of at a point: what was slid is asked for as it was left, what was pressed is done.
     fn release_phone(&mut self, x: f32, y: f32) -> bool {
         use super::phone_art::Part;
         use serde_json::json;
+        let mut pressed_pc = None;
+        if let Some(grip) = self.phone.grip.take() {
+            pressed_pc = grip.chip_pc.clone();
+            super::window::let_go_of_capture(self.hwnd);
+            self.next_frame = Instant::now();
+            match grip.how {
+                // The PCs paired listed from now in the order the row has them. The chip settles into its place from
+                // where it was let go, lowered as it does.
+                Gripped::Lifted { pc, grab } => {
+                    let now = Instant::now();
+                    if let Some(slot) = self.paired_pcs().iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(&pc)).and_then(|at| self.phone.chips.get(at + 1)) {
+                        let mut glide = Transition::settled(x - grab - slot.x);
+                        glide.retarget(0.0, SETTLE.0, SETTLE.1, now);
+                        self.motion.insert(phone_pc_glide(&pc), glide);
+                    }
+                    if let Some(raised) = self.motion.get_mut(PHONE_RAISED) {
+                        raised.retarget(0.0, SETTLE.0, SETTLE.1, now);
+                    }
+                    self.phone.raised = Some(pc);
+                    self.settings.pcs_order = self.paired_pcs().iter().map(|pc| pc.fingerprint.clone()).collect();
+                    self.save();
+                    return true;
+                }
+                Gripped::Moving => return true,
+                Gripped::Pressed if self.phone.pressed.is_none() => return true,
+                Gripped::Pressed => {}
+            }
+        }
         let state = self.phone.state.clone().unwrap_or(serde_json::Value::Null);
         let flag = |name: &str| state.get(name).and_then(serde_json::Value::as_bool);
         if let Some((part, _, at)) = self.phone.slid.take() {
@@ -9979,6 +10764,18 @@ impl Ui {
             return true;
         }
         let (path, body) = match &part {
+            // (The phone's PCs are this PC's devices: a PC added, or its settings, there.)
+            Part::Add | Part::Settings => {
+                self.turn_to(Page::Devices);
+                return true;
+            }
+            // (The PC pressed: another put in its place since, nothing.)
+            Part::Pc(place) => {
+                if *place == 0 || self.paired_pcs().get(place - 1).is_some_and(|pc| pressed_pc.as_ref().is_some_and(|pressed| pressed.eq_ignore_ascii_case(&pc.fingerprint))) {
+                    self.show_phone_pc(*place);
+                }
+                return true;
+            }
             Part::Night => ("/v1/night", json!({ "on": flag("night") != Some(true) })),
             Part::Screen => ("/v1/screen", json!({ "on": flag("screen") == Some(false) })),
             Part::Lights => ("/v1/lights", json!({ "on": flag("lights") == Some(false) })),
@@ -10080,6 +10877,24 @@ impl Ui {
         self.ask_phone("POST", path, body.to_string());
         self.next_frame = Instant::now();
         true
+    }
+
+    /// The PC at `place` in the phone's row of PCs shown on its page (0: this PC; else the one paired at `place` - 1):
+    /// asked how it is anew, the page atop, nothing in hand.
+    fn show_phone_pc(&mut self, place: usize) {
+        self.phone.pc = place.checked_sub(1).and_then(|at| self.paired_pcs().get(at)).map(|pc| pc.fingerprint.clone());
+        (self.phone.state, self.phone.waiting, self.phone.why) = (None, 0, None);
+        (self.phone.shown, self.phone.asked) = (self.phone.shown + 1, None);
+        // (What was in hand was of the PC shown before: let go of, nothing done.)
+        let held = self.phone.slid.take().is_some() | self.phone.grip.take().is_some();
+        self.phone.pressed = None;
+        if held {
+            super::window::let_go_of_capture(self.hwnd);
+        }
+        self.phone.making = None;
+        self.phone.removing = false;
+        self.phone.scroll = 0.0;
+        self.next_frame = Instant::now();
     }
 
     fn paint_overlay_preview(&mut self, frame: &Frame, area: Rect) {
@@ -10285,7 +11100,7 @@ impl Ui {
         fill(frame, Color::hex(0xFFFFFF, 1.0), square.x, square.y, square.w, square.h, 8.0);
         stroke_inside(frame, square, 8.0, palette.card_stroke);
         let (code, missing) = match self.stage_shows {
-            CodeFor::Pairing if !running => (None, pick(lang, "请先开启“手机遥控”或“附近传输”，再添加手机", "Turn on Phone remote or Nearby sharing first, then add a phone")),
+            CodeFor::Pairing if !running => (None, pick(lang, "请先开启“允许遥控本机”或“接收附近设备的文件”，再添加手机", "Turn on Allow remote control or Receive files from nearby devices first, then add a phone")),
             CodeFor::Pairing if self.offer_failed => (None, pick(lang, "未能生成配对码", "Couldn't create the pairing code")),
             CodeFor::Pairing => (self.offer.as_ref().map(|(offer, _)| &offer.code), pick(lang, "正在生成配对码", "Creating the pairing code")),
             CodeFor::App => match &self.app_code {
@@ -11615,6 +12430,165 @@ mod pictures {
                 })
                 .unwrap();
             crate::studio::save_png(&out.join(format!("turn-{share}.png")), size.0, size.1, &pixels).unwrap();
+        }
+    }
+
+/// A made-up day of readings, `at` its last second: a PC busy in the evening, its CPU held back by its heat and its
+    /// card by its power before it stopped three minutes past five hours ago (and a minute after, it was back), and a
+    /// start Windows logged for it with three hardware errors of the processor before it.
+    /// The busiest programs of each five seconds of a made-up day before `at`, a game running hot in the ten minutes
+    /// before the stop at `stop`.
+    fn made_up_programs(at: u32, stop: u32) -> Vec<crate::busiest::Moment> {
+        use crate::busiest::{Moment, Program, PERIOD};
+        let names = [("Cyberpunk2077.exe", 38.0, 9.1e9, 2e6, Some(97.0)), ("chrome.exe", 6.0, 2.4e9, 4e5, Some(3.0)), ("Code.exe", 3.0, 1.3e9, 1e5, None), ("MsMpEng.exe", 2.0, 3.1e8, 6e6, None), ("dwm.exe", 1.5, 1.9e8, 0.0, Some(8.0)), ("OneDrive.exe", 0.8, 1.6e8, 2.5e6, None), ("Discord.exe", 0.9, 4.2e8, 3e4, Some(1.0)), ("glance.exe", 0.6, 1.1e8, 2e4, Some(0.5)), ("explorer.exe", 0.4, 2.2e8, 1e4, None), ("steam.exe", 0.3, 3.3e8, 5e4, None)];
+        let day = at + 1 - crate::history::SECONDS;
+        (day / PERIOD * PERIOD + PERIOD..=at - PERIOD)
+            .step_by(PERIOD as usize)
+            .map(|moment| {
+                let gaming = moment + 600 >= stop && moment < stop;
+                let wave = ((moment as f32 / 37.0).sin() + 1.0) / 2.0;
+                let programs = names
+                    .iter()
+                    .filter(|(name, ..)| gaming || !name.starts_with("Cyberpunk"))
+                    .map(|(name, cpu, mem, io, gpu)| Program { name: name.to_string(), cpu: cpu * (0.6 + 0.8 * wave), mem: *mem, io: io * wave, gpu: *gpu })
+                    .collect();
+                Moment { at: moment, programs: crate::busiest::busiest(programs) }
+            })
+            .collect()
+    }
+
+    fn made_up_day(at: u32) -> (Vec<crate::history::Second>, Vec<crate::history::Restart>, Vec<crate::history::HardwareError>) {
+        use crate::history::{Field, HardwareError, Limit, Part, Restart, Second, FIELDS};
+        let stop = at - 5 * 3600 + 180;
+        let back = stop + 150;
+        let mut seed = 7u32;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 1000) as f32 / 1000.0
+        };
+        let mut seconds = Vec::new();
+        for second in at + 1 - crate::history::SECONDS..=at {
+            if second > stop && second < back {
+                continue;
+            }
+            let hours = ((second % 86_400) as f32 / 3600.0 + 8.0) % 24.0;
+            let busy = if second > stop - 3000 && second <= stop {
+                0.85 + 0.15 * (second - (stop - 3000)) as f32 / 3000.0
+            } else if second >= back {
+                0.08
+            } else if (20.0..23.0).contains(&hours) {
+                0.6
+            } else if (9.0..12.0).contains(&hours) {
+                0.35
+            } else {
+                0.07
+            };
+            let heat = if second <= stop && second + 600 > stop { (600 - (stop - second)) as f32 / 100.0 } else { 0.0 };
+            let mut values = [None; FIELDS];
+            let mut put = |field: Field, value: f32| values[field as usize] = Some(value);
+            let cpu_temp = 34.0 + 54.0 * busy + heat + noise() * 2.5;
+            let gpu_power = 14.0 + 296.0 * busy + noise() * 18.0;
+            put(Field::CpuTemp, cpu_temp);
+            put(Field::CpuPower, 22.0 + 200.0 * busy + noise() * 14.0);
+            put(Field::CpuGhz, 3.2 + 2.2 * busy + noise() * 0.2 - if cpu_temp >= 95.0 { 0.5 } else { 0.0 });
+            put(Field::CpuLoad, 3.0 + 86.0 * busy + noise() * 6.0);
+            put(Field::GpuTemp, 33.0 + 46.0 * busy + heat * 0.5 + noise() * 2.0);
+            put(Field::GpuHotSpot, 43.0 + 56.0 * busy + heat * 0.5 + noise() * 2.0);
+            put(Field::GpuMemoryTemp, 40.0 + 40.0 * busy + noise() * 2.0);
+            put(Field::GpuPower, gpu_power);
+            put(Field::GpuMhz, 210.0 + 2550.0 * busy + noise() * 60.0);
+            put(Field::GpuLoad, 2.0 + 96.0 * busy);
+            put(Field::GpuFan, 900.0 * busy + 600.0);
+            put(Field::CpuFan, 540.0 + 1500.0 * busy + noise() * 40.0);
+            put(Field::MemoryLoad, 40.0 + 30.0 * busy);
+            put(Field::BoardTemp, 30.0 + 20.0 * busy);
+            put(Field::DriveTemp, 36.0 + 8.0 * busy);
+            let cpu_limit = Some(if cpu_temp >= 95.0 { Limit::Thermal } else { Limit::Free });
+            let gpu_limit = Some(if gpu_power >= 300.0 { Limit::Power } else { Limit::Free });
+            seconds.push(Second { at: second, interval_ms: 1000, cpu_limit, gpu_limit, values });
+        }
+        let restarts = vec![Restart { logged: (back as u64 - 40) * 1000, bug_check: None }];
+        let errors = (1..=3).map(|n| HardwareError { logged: (stop as u64 - 200 * n) * 1000, part: Part::Processor, fatal: false }).collect();
+        (seconds, restarts, errors)
+    }
+
+    /// The history's page with a made-up day: light and dark, in Chinese and in English; the ten minutes before the
+    /// stop, and a minute of them zoomed to, the pointer over the charts: `target/settings/history-*.png`.
+    #[test]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn draws_the_history() {
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        crate::pictured(info, Vec::new());
+        let gfx = gfx::held().unwrap();
+        let hwnd = make(gfx.clone(), None, None).unwrap();
+        let _gone = Made(hwnd);
+        let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        let scale = with_ui(|ui| ui.scale).unwrap();
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+        let (seconds, restarts, errors) = made_up_day(at);
+        let stop = seconds.iter().rev().find(|second| second.at < (restarts[0].logged / 1000) as u32).unwrap().at;
+        let (w, h) = SIZE;
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, (w * scale) as i32, (h * scale) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        for (lang, dark, looking, skin) in [
+            (Lang::Zh, false, "before", "glass"),
+            (Lang::Zh, true, "before", "glass"),
+            (Lang::En, false, "before", "glass"),
+            (Lang::Zh, false, "zoomed", "glass"),
+            (Lang::Zh, false, "day", "glass"),
+            (Lang::Zh, false, "programs", "glass"),
+            (Lang::En, true, "programs", "glass"),
+            (Lang::Zh, false, "before", "paper"),
+            (Lang::Zh, false, "panes", "glass"),
+            (Lang::Zh, true, "panes", "glass"),
+        ] {
+            with_ui(|ui| {
+                ui.lang = lang;
+                ui.dark = dark;
+                ui.palette = Palette::new(dark);
+                ui.settings.history = true;
+                ui.settings.skin = skin.into();
+                ui.turn_to(Page::History);
+                ui.page = Page::History;
+                let history = ui.history.as_mut().unwrap();
+                history.restyle(dark, lang);
+                history.pretend(seconds.clone(), restarts.clone(), errors.clone(), at);
+                history.pretend_programs(made_up_programs(at, stop), Some(stop - 100));
+                match looking {
+                    "zoomed" => history.pretend_looking(Some((stop - 50, stop + 10)), Some((900.0, 560.0))),
+                    "day" => history.pretend_looking(Some((at + 1 - crate::history::SECONDS, at + 1)), Some((700.0, 600.0))),
+                    "programs" => history.pretend_scrolled(true),
+                    // (Lines of each group, each group's on its own chart, the pointer over the graphics card's.)
+                    "panes" => {
+                        use crate::history::Field;
+                        history.pretend_chosen(&[Field::CpuTemp, Field::CpuPower, Field::CpuLoad, Field::GpuTemp, Field::GpuHotSpot, Field::GpuPower, Field::MemoryLoad, Field::NetDown]);
+                        history.pretend_scrolled(false);
+                        history.pretend_looking(None, Some((1000.0, 470.0)));
+                    }
+                    _ => {}
+                }
+            });
+            let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
+            let size = ((cw * scale).round() as u32, (ch * scale).round() as u32);
+            let paint = |frame: &Frame| {
+                with_ui(|ui| {
+                    fill(frame, ui.palette.window, 0.0, 0.0, cw, ch, 0.0);
+                    ui.paint(frame, Instant::now() + Duration::from_secs(5))
+                });
+            };
+            // (Drawn twice: the pointer's targets are as the first drew them.)
+            gfx.draw_offscreen(size, scale, paint).unwrap();
+            let pixels = gfx.draw_offscreen(size, scale, paint).unwrap();
+            let theme = if dark { "dark" } else { "light" };
+            crate::studio::save_png(&out.join(format!("history-{looking}-{}-{theme}-{skin}.png", lang.pick("zh", "en"))), size.0, size.1, &pixels).unwrap();
         }
     }
 
@@ -13264,6 +14238,16 @@ mod tests {
 
     /// The devices counted trusted are those whose files are taken without asking: phones and PCs paired (each
     /// while its switch is on) as well as the devices trusted, a paired one counted once.
+    #[test]
+    fn the_paired_row_counts_phones_and_pcs() {
+        assert_eq!(paired_said(3, 1, Lang::Zh), "已配对 3 部手机和 1 台电脑");
+        assert_eq!(paired_said(3, 0, Lang::Zh), "已配对 3 部手机");
+        assert_eq!(paired_said(0, 2, Lang::Zh), "已配对 2 台电脑");
+        assert_eq!(paired_said(0, 0, Lang::Zh), "还没有配对的设备");
+        assert_eq!(paired_said(1, 1, Lang::En), "1 phone and 1 PC paired");
+        assert_eq!(paired_said(2, 0, Lang::En), "2 phones paired");
+    }
+
     #[test]
     fn the_devices_trusted_count_paired_pcs_as_phones() {
         let phone = |files| crate::phone::Phone { id: "p".into(), name: "Pixel".into(), control: true, files, web: false };

@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{Interface, GUID, HSTRING, PWSTR};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HGDIOBJ};
+mod disk;
+
 use windows::Win32::UI::Shell::{AssocQueryStringW, IShellItemImageFactory, IThumbnailProvider, SHCreateItemFromParsingName, ASSOCF_INIT_DEFAULTTOSTAR, ASSOCF_NOTRUNCATE, ASSOCSTR_SHELLEXTENSION, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT};
 
 /// A picture: its pixels (BGRA, premultiplied, top row first) and how many across and down.
@@ -48,6 +50,12 @@ const KEPT_MOST: usize = 256;
 
 struct Kept {
     made: Used<Key, Picture>,
+    /// The last made of each file at each side and made so: what stands for it till it is made anew (its file not
+    /// looked at yet since Glance started, or written since), not its kind's mark.
+    last: HashMap<(PathBuf, u32, Made), Key>,
+    /// Those read back as Glance started (see `disk`) whose files were not looked at since: each made anew as its file
+    /// is found written since, before it is next drawn.
+    unchecked: HashMap<PathBuf, Vec<Key>>,
     /// Those being made.
     asked: HashSet<Key>,
     /// Those the shell could not make, made again a while after (see `Failed`).
@@ -157,18 +165,78 @@ pub fn changes() -> u64 {
     CHANGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Starts the pictures' thread; `told` is called as each is made.
+/// Whether a picture was made since those made were last kept on disk (see `disk`).
+static UNSAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the pictures' thread, which first reads back those kept as Glance last ran (see `disk`), and the thread that
+/// keeps them; `told` is called as each is made.
 pub fn start(told: impl Fn() + Send + Sync + 'static) {
     let _ = TOLD.set(Box::new(told));
     let (sender, asks) = std::sync::mpsc::channel();
     if ASKS.set(Mutex::new(sender)).is_err() {
         return;
     }
-    *KEPT.lock().unwrap() = Some(Kept { made: Used::new(KEPT_MOST, DRAWN_STILL), asked: HashSet::new(), failed: HashMap::new(), looked: Used::new(LOOKED_MOST, LOOK_AGAIN), looking: HashSet::new() });
-    std::thread::Builder::new().name("glance: station pictures".into()).spawn(move || make(asks)).expect("a thread started");
     let (sender, looks) = std::sync::mpsc::channel();
     let _ = LOOKS.set(Mutex::new(sender));
+    *KEPT.lock().unwrap() = Some(Kept { made: Used::new(KEPT_MOST, DRAWN_STILL), last: HashMap::new(), unchecked: HashMap::new(), asked: HashSet::new(), failed: HashMap::new(), looked: Used::new(LOOKED_MOST, LOOK_AGAIN), looking: HashSet::new() });
+    std::thread::Builder::new()
+        .name("glance: station pictures".into())
+        .spawn(move || {
+            read_back(&crate::settings::local_dir());
+            make(asks);
+        })
+        .expect("a thread started");
     std::thread::Builder::new().name("glance: station files".into()).spawn(move || look(looks)).expect("a thread started");
+    std::thread::Builder::new().name("glance: station pictures kept".into()).spawn(|| keep_made(&crate::settings::local_dir())).expect("a thread started");
+}
+
+/// The pictures kept in `dir` as Glance last ran taken as made, those of files to be looked at again (see `unchecked`),
+/// and what draws them told.
+fn read_back(dir: &Path) {
+    let read = disk::load(dir);
+    if read.is_empty() {
+        return;
+    }
+    let mut paths = Vec::new();
+    {
+        let mut kept = KEPT.lock().unwrap();
+        let Some(kept) = kept.as_mut() else { return };
+        // (The last asked for taken last: asked for latest as they were.)
+        for (key, picture) in read.into_iter().rev() {
+            if key.path.is_absolute() {
+                let unchecked = kept.unchecked.entry(key.path.clone()).or_default();
+                if unchecked.is_empty() {
+                    paths.push(key.path.clone());
+                }
+                unchecked.push(key.clone());
+            }
+            kept.last.insert((key.path.clone(), key.side, key.made), key.clone());
+            kept.made.insert(key, picture);
+        }
+    }
+    // (Each file looked at again now, not as it is first drawn: one written since made anew before then.)
+    for path in paths {
+        let _ = looked(&path);
+    }
+    tell();
+}
+
+/// Those made kept in `dir` a while after each is made, as long as Glance runs.
+fn keep_made(dir: &Path) {
+    loop {
+        std::thread::sleep(disk::SAVE_EVERY);
+        if !UNSAVED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        let made: Vec<(u64, Key, Picture)> = {
+            let kept = KEPT.lock().unwrap();
+            let Some(kept) = kept.as_ref() else { continue };
+            kept.made.kept.iter().map(|(key, (picture, when, _))| (*when, key.clone(), picture.clone())).collect()
+        };
+        if let Err(error) = disk::save(dir, &disk::chosen(made, KEPT_MOST)) {
+            crate::journal::note(format!("station: its pictures not kept ({error})"));
+        }
+    }
 }
 
 /// What the path `path` is, as last looked at (none yet: asked, and told when it is); looked at again where that was
@@ -198,6 +266,21 @@ fn look(looks: Receiver<PathBuf>) {
             let Some(kept) = kept.as_mut() else { continue };
             kept.looking.remove(&path);
             let changed = kept.looked.get(&path).is_none_or(|(_, was)| *was != found);
+            // (Those read back as Glance started of a file written since made anew now: drawn as made, not as kept.)
+            for read in kept.unchecked.remove(&path).unwrap_or_default() {
+                let written = match found {
+                    Looked::File(written) => written,
+                    Looked::Folder => None,
+                    Looked::Gone => continue,
+                };
+                let key = Key { written, ..read };
+                if kept.made.kept.contains_key(&key) || kept.failed.contains_key(&key) || !kept.asked.insert(key.clone()) {
+                    continue;
+                }
+                if let Some(asks) = ASKS.get() {
+                    let _ = asks.lock().unwrap().send(key);
+                }
+            }
             kept.looked.insert(path, (std::time::Instant::now(), found));
             changed
         };
@@ -260,12 +343,14 @@ pub fn icon(path: &Path, side: u32) -> Option<Picture> {
 }
 
 fn asked(path: &Path, side: u32, made: Made) -> Option<Picture> {
-    // (Pictured as it was last written: a file written again pictured again. Not yet looked at, none yet. A name
-    // that is not a path, a Store app's, is pictured as it is.)
+    // (Pictured as it was last written: a file written again pictured again. Not yet looked at, as it was last made
+    // (kept as Glance last ran, see `disk`), else none yet. A name that is not a path, a Store app's, is pictured as
+    // it is.)
     let written = if path.is_absolute() {
-        match looked(path)? {
-            Looked::File(written) => written,
-            Looked::Folder | Looked::Gone => None,
+        match looked(path) {
+            Some(Looked::File(written)) => written,
+            Some(Looked::Folder | Looked::Gone) => None,
+            None => return KEPT.lock().unwrap().as_mut().and_then(|kept| kept.last_made(path, side, made)),
         }
     } else {
         None
@@ -276,17 +361,35 @@ fn asked(path: &Path, side: u32, made: Made) -> Option<Picture> {
     if let Some(made) = kept.made.get(&key) {
         return Some(made.clone());
     }
-    // (One that could not be made is tried again in its time, as it is still asked for.)
+    // (Till it is made, or while it cannot be, as it was last made: a file written since shows what it showed, not its
+    // kind's mark. One that could not be made is tried again in its time, as it is still asked for.)
     if let Some(failed) = kept.failed.get_mut(&key) {
         failed.asked = true;
-        return None;
+        return kept.last_made(path, side, made);
     }
     if kept.asked.insert(key.clone()) {
         if let Some(asks) = ASKS.get() {
             let _ = asks.lock().unwrap().send(key);
         }
     }
-    None
+    kept.last_made(path, side, made)
+}
+
+impl Kept {
+    /// The picture last made of the file at `path`, at `side`, made so, while it is kept.
+    fn last_made(&mut self, path: &Path, side: u32, made: Made) -> Option<Picture> {
+        let last = self.last.get(&(path.to_path_buf(), side, made))?.clone();
+        self.made.get(&last).cloned()
+    }
+}
+
+/// The number a picture asked for as `key` is known by (see `Picture::key`): the same from one run to the next, as it is
+/// kept on disk (see `disk`).
+fn numbered(key: &Key) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn make(asks: Receiver<Key>) {
@@ -345,12 +448,7 @@ fn failed_again(before: Option<&Failed>, now: std::time::Instant) -> Failed {
 /// The picture asked for as `key` made, kept, and told; one the shell could not make, kept as failed (see `Failed`),
 /// told too: what drew it draws again, asking for it, which keeps it tried.
 fn make_one(key: Key) {
-    let number = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut hasher);
-        hasher.finish()
-    };
+    let number = numbered(&key);
     let made = picture(&key.path, key.side, key.made).map(|thumb| framed(&thumb, key.side, key.made, number));
     {
         let mut kept = KEPT.lock().unwrap();
@@ -359,7 +457,12 @@ fn make_one(key: Key) {
         match made {
             Ok(made) => {
                 kept.failed.remove(&key);
+                kept.last.insert((key.path.clone(), key.side, key.made), key.clone());
                 kept.made.insert(key, made);
+                // (What stands for one let go of let go of with it.)
+                let made = &kept.made.kept;
+                kept.last.retain(|_, last| made.contains_key(last));
+                UNSAVED.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             Err(error) => {
                 let before = kept.failed.get(&key);

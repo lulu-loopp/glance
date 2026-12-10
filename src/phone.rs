@@ -466,6 +466,11 @@ pub fn on() -> bool {
     running() && kept_flags().0
 }
 
+/// Whether paired devices may control this PC, phones and PCs alike, as the helper keeps its switch now.
+pub fn control_allowed() -> bool {
+    kept_flags().0
+}
+
 /// Whether nearby transfer is on: the helper started at sign-in, by this account's task, for devices nearby.
 pub fn nearby_on() -> bool {
     running() && kept_flags().1

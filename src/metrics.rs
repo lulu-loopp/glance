@@ -79,6 +79,8 @@ struct Adapter {
 #[derive(Default)]
 struct Slow {
     processes: Vec<ProcessSample>,
+    /// When `processes` was read (milliseconds since the Unix epoch).
+    processes_t: u64,
     network: Option<NetworkInfo>,
 }
 
@@ -480,7 +482,7 @@ impl Sampler {
     /// interval (it reports that for a tick now and then, e.g. after resume).
     /// A sample now; `refresh_slow`, with what is read less often read
     /// again; `wsl` and `docker`, with those watched (their modules on); samples taken every `interval`.
-    pub fn sample(&mut self, refresh_slow: bool, wsl: bool, docker: bool, interval: Duration) -> Option<Sample> {
+    pub fn sample(&mut self, refresh_slow: bool, wsl: bool, docker: bool, limits: bool, ports: bool, interval: Duration) -> Option<Sample> {
         // Watched only while asked for: nothing is read for them otherwise.
         if wsl != self.wsl.is_some() {
             self.wsl = wsl.then(crate::wsl::Wsl::new);
@@ -525,13 +527,14 @@ impl Sampler {
             self.driver_arrived();
         }
         // (Read before the GPUs: Intel's graphics built into the CPU take their power from it.)
-        let cpu_sensors = self.cpu_sensors.as_mut().map(CpuReader::read);
+        let cpu_sensors = self.cpu_sensors.as_mut().map(|cpu| cpu.read(limits));
         self.graphics_power = cpu_sensors.as_ref().and_then(|sensors| sensors.graphics_power);
         let gpus = self.sample_gpus(collected, interval);
 
         if refresh_slow {
             // A process's share of every processor there is now.
             self.slow.processes = self.processes.sample(processors, self.gpu_by_pid.as_ref());
+            self.slow.processes_t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
             self.slow.network = default_interface();
         }
 
@@ -593,6 +596,7 @@ impl Sampler {
             disk_active: counter(self.disk_idle).and_then(|c| read_scalar(c, PDH_FMT_DOUBLE)).map(|idle| (100.0 - idle).clamp(0.0, 100.0) as f32),
             volumes: self.spaces.take(),
             processes: self.slow.processes.clone(),
+            processes_t: self.slow.processes_t,
             system: SystemSample {
                 uptime_s: self.started.uptime_s(),
                 processes: perf.ProcessCount,
@@ -607,6 +611,8 @@ impl Sampler {
             mic_muted: self.mic.as_ref().and_then(Microphone::muted),
             wsl: self.wsl.as_mut().map(|wsl| wsl.read(self.gpu_by_pid.as_ref(), &self.processes.names)),
             docker: self.docker.as_ref().and_then(crate::docker::Docker::read),
+            // (Each named as the processes listed last name it: see `ports`.)
+            ports: ports.then(|| crate::ports::listening(&crate::ports::sockets(), |pid| self.processes.name_of(pid as usize).map(|name| (name, self.processes.is_service(pid as usize))))),
             game: self.game(collected),
             // (Read in Glance's own process, as each sample comes to it: see `lib`.)
             devices: Vec::new(),
@@ -681,6 +687,7 @@ impl Sampler {
                 fan_rpm: None,
                 clock_mhz: None,
                 power: None,
+                limit: None,
                 asleep: adapter.asleep,
             };
             let libraries = from_libraries.get(at).copied().flatten();
@@ -764,10 +771,13 @@ fn from_driver(libraries: Option<gpu_libraries::Read>, integrated: bool, graphic
         hot_spot: more.hot_spot,
         memory_temp: more.memory_temp,
         fan_rpm: perf.and_then(|p| (p.FanRPM != 0).then_some(p.FanRPM)).or(more.fan_rpm),
-        clock_mhz: graphics_clock(adapter.kmt_handle).or(more.clock_mhz),
+        // (The clock as its maker's library has it, where it has it, before Windows' account of the first engine's: an
+        // NVIDIA laptop driver left that at its idle clock under load.)
+        clock_mhz: more.clock_mhz.or_else(|| graphics_clock(adapter.kmt_handle)),
         // Intel's graphics built into the CPU: what the CPU counts its graphics' plane drew, where it counts it (its
         // library said, of older ones, what the whole CPU drew), else what the library says.
         power: graphics_power.filter(|_| integrated).or_else(|| libraries.and_then(|read| read.power)),
+        limit: libraries.and_then(|read| read.limit),
         ..gpu
     }
 }
@@ -1418,6 +1428,8 @@ struct ProcessTable {
     totals: HashMap<(usize, i64), (i64, i64)>,
     /// Each process's name, by id, as of the last look.
     names: HashMap<usize, String>,
+    /// The processes of the services' session (0) at the last look, by id.
+    services: std::collections::HashSet<usize>,
     /// Each process's share of every processor (percent) and private
     /// memory, by id, as of the last look.
     usage: HashMap<usize, (f32, u64)>,
@@ -1429,6 +1441,11 @@ impl ProcessTable {
     /// The name of process `pid` at the last look, if it was there.
     fn name_of(&self, pid: usize) -> Option<String> {
         self.names.get(&pid).cloned()
+    }
+
+    /// Whether process `pid` was of the services' session at the last look.
+    fn is_service(&self, pid: usize) -> bool {
+        self.services.contains(&pid)
     }
 
     /// The share of every processor (percent) and the private memory of
@@ -1465,6 +1482,7 @@ impl ProcessTable {
         let interval = self.at.map(|at| now.duration_since(at).as_secs_f64() * 1e7);
         let mut totals = HashMap::with_capacity(self.totals.len());
         let mut names = HashMap::with_capacity(self.names.len());
+        let mut services = std::collections::HashSet::with_capacity(self.services.len());
         let mut usage = HashMap::with_capacity(self.usage.len());
         // CPU time, as a share of every processor over the interval.
         let share = |time: f64| interval.map(|interval| (time / (interval * processors as f64) * 100.0) as f32);
@@ -1490,12 +1508,16 @@ impl ProcessTable {
                 };
                 let name = name.trim_end_matches(".exe").to_string();
                 names.insert(record.process_id, name.clone());
+                if record.session_id == 0 {
+                    services.insert(record.process_id);
+                }
                 if let Some(cpu) = share((time - time_before) as f64) {
                     usage.insert(record.process_id, (cpu, record.working_set_private as u64));
                 }
                 *moved.entry(name.clone()).or_default() += bytes - bytes_before;
                 let program = programs.entry(name.clone()).or_insert_with(|| ProcessSample {
                     name,
+                    pid: record.process_id as u32,
                     cpu: 0.0,
                     mem: 0,
                     io: 0.0,
@@ -1514,6 +1536,7 @@ impl ProcessTable {
         }
         self.totals = totals;
         self.names = names;
+        self.services = services;
         self.usage = usage;
         self.at = Some(now);
 
@@ -2422,7 +2445,7 @@ mod tests {
     fn samples_this_machine() {
         let mut sampler = Sampler::new();
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        let sample = sampler.sample(true, true, false, std::time::Duration::from_secs(1)).expect("a valid sample after one interval");
+        let sample = sampler.sample(true, true, false, true, true, std::time::Duration::from_secs(1)).expect("a valid sample after one interval");
         println!("{}", serde_json::to_string_pretty(&sampler.info).unwrap());
         println!("{}", serde_json::to_string_pretty(&sample).unwrap());
         assert_eq!(sample.threads.len(), sampler.info.threads);
@@ -2484,7 +2507,7 @@ mod tests {
     fn reads_the_clock_as_its_processors_run() {
         let mut sampler = Sampler::meanwhile();
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        let sample = sampler.sample(false, false, false, std::time::Duration::from_secs(1)).expect("a valid sample after one interval");
+        let sample = sampler.sample(false, false, false, true, false, std::time::Duration::from_secs(1)).expect("a valid sample after one interval");
         let ghz = sample.ghz.expect("the clock read");
         // The whole processor's clock among its logical processors' own (each its nominal clock times its share of
         // it, read apart from the whole's): not above the fastest of them, and near their average.
@@ -2520,7 +2543,7 @@ mod tests {
         let mut unread = Vec::new();
         for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            let sample = sampler.sample(false, false, false, std::time::Duration::from_secs(1)).expect("a sample");
+            let sample = sampler.sample(false, false, false, true, false, std::time::Duration::from_secs(1)).expect("a sample");
             assert!(!sample.threads.is_empty(), "the processors' loads read");
             assert!(sample.threads.iter().flatten().all(|load| (0.0..=100.0).contains(load)), "{:?}", sample.threads);
             unread.extend(sample.threads.iter().enumerate().filter(|(_, load)| load.is_none()).map(|(at, _)| at));

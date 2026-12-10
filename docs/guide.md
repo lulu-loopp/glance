@@ -41,7 +41,17 @@ blocks out for the room.
 - **Quick launch**: programs, files, folders and web links side by side, a
   click away, picked from every program in the Start menu, from what you used
   lately, or dragged in.
-- **Time and media**: the time and the date, and what is playing.
+- **Time and media**: the time and the date, and what is playing. Right of
+  the time, the weather now: hover over it for the forecast (the place, the
+  temperature now, the next hours and the next 7 days), click it to keep the
+  forecast up till you click elsewhere or press Esc. A taller widget shows the
+  next hours under the time, then the next 7 days. Read from Open-Meteo every
+  30 minutes. The place is Windows' location service's (allow desktop apps to
+  use your location in Windows Settings > Privacy & security > Location), or a
+  city searched for under Location in the module's card in the settings and
+  picked from the places listed, each with the regions it lies in. The card
+  also turns the weather off or switches it to °F. Offline, the last weather
+  read shows, with a red dot by the time and the reason in the forecast.
 
 - **Search**: a box that opens search where it is pressed (see [Search and quick look](#search-and-quick-look)).
 

@@ -291,7 +291,9 @@ impl Window {
     }
 
     /// Placed at `rect`, above all, or just below `above` (another window
-    /// above all) while there is one, or the window it gives way to.
+    /// above all) while there is one, or the window it gives way to while that one is above all still (see `stand`).
+    /// (A menu gone, which a panel never opened gave way to, was no window by the time the tray's choice in it opened
+    /// that panel: placed after it, the panel was not placed at all, shown as it was made, a pixel.)
     pub fn place_under(&self, rect: RECT, above: Option<HWND>) {
         if self.low() {
             unsafe {
@@ -303,7 +305,7 @@ impl Window {
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
-                Some(above.or(self.under.get()).unwrap_or(HWND_TOPMOST)),
+                Some(above.or(self.under.get()).filter(|after| above_all(*after)).unwrap_or(HWND_TOPMOST)),
                 rect.left,
                 rect.top,
                 rect.right - rect.left,
@@ -586,9 +588,50 @@ pub fn desktop_window() -> Option<HWND> {
     }
 }
 
+/// Whether another window is over `window` where the pointer is at `at` (screen px): the one the pointer meets there is
+/// another, above `window`. Not where the pointer meets `window`, or passes through it to one under it (where it lets
+/// clicks through, or takes the pointer only within part of it). What `window` shows under a window over it is not
+/// pointed at: the tray's hidden icons opened over a widget had the pointer on them rest on the widget's output's
+/// name under them, and the sound's page opened, closing them.
+pub fn covered_at(window: HWND, at: POINT) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindow, WindowFromPoint, GA_ROOT, GW_HWNDPREV};
+    let under = unsafe { GetAncestor(WindowFromPoint(at), GA_ROOT) };
+    if under.is_invalid() || under == window {
+        return false;
+    }
+    let mut above = unsafe { GetWindow(window, GW_HWNDPREV) }.ok();
+    while let Some(one) = above {
+        if one == under {
+            return true;
+        }
+        above = unsafe { GetWindow(one, GW_HWNDPREV) }.ok();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window is covered where another is over it that the pointer meets there, not where the pointer meets it, nor
+    /// where the one over it lets the pointer through to it: as the tray's hidden icons over a widget are, and are not.
+    #[test]
+    fn a_window_is_covered_only_where_the_pointer_meets_another_over_it() {
+        let (under, over) = (Window::new().unwrap(), Window::new().unwrap());
+        under.place(RECT { left: 300, top: 300, right: 500, bottom: 400 });
+        over.place(RECT { left: 300, top: 300, right: 500, bottom: 500 });
+        under.show();
+        over.show();
+        over.take_pointer_within(Some(RECT { left: 300, top: 380, right: 500, bottom: 500 }));
+        let covered = |window: &Window, x: i32, y: i32| covered_at(window.hwnd, POINT { x, y });
+        let seen = (covered(&under, 400, 390), covered(&under, 400, 340), covered(&over, 400, 390));
+        over.take_pointer_within(None);
+        let all = covered(&under, 400, 340);
+        over.destroy();
+        under.destroy();
+        assert_eq!(seen, (true, false, false), "covered where the one over it takes the pointer, not where it lets it through, and never by itself");
+        assert!(all, "covered all over once the one over it takes the pointer all over");
+    }
 
     /// A window taking the pointer only within an area of it lets this thread's window under it take it elsewhere: the
     /// pointer there is that window's, as if the one over it were not there, and within the area its own. Let take it
@@ -745,5 +788,24 @@ mod tests {
         assert!(below);
         assert!(stays);
         assert!(over);
+    }
+
+    /// A window giving way to one gone since (a menu, closed by its choice, which opens the panel before it is told
+    /// to give way no more) is placed where it is asked to be all the same, above all.
+    #[test]
+    fn a_window_giving_way_to_one_gone_is_placed_all_the_same() {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let (panel, menu) = (Window::new().unwrap(), Window::new().unwrap());
+        menu.show();
+        panel.yield_to(Some(menu.hwnd));
+        menu.destroy();
+        let rect = RECT { left: 200, top: 150, right: 520, bottom: 430 };
+        panel.place(rect);
+        let mut placed = RECT::default();
+        let _ = unsafe { GetWindowRect(panel.hwnd, &mut placed) };
+        let topmost = above_all(panel.hwnd);
+        panel.destroy();
+        assert_eq!((placed.left, placed.top, placed.right, placed.bottom), (rect.left, rect.top, rect.right, rect.bottom));
+        assert!(topmost);
     }
 }

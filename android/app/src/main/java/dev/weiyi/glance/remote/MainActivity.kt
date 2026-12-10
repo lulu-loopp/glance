@@ -231,7 +231,7 @@ private fun App(opened: String?, toSettings: Boolean, taken: () -> Unit, shownSe
                         }.padding(horizontal = 14.dp, vertical = 9.dp),
                 )
             }
-            Computers(pcs, chosen, choose = { at -> Pcs.choose(context, at); chosen = at }, add = { wrong = false; page = Page.Pairing }, settings = { page = Page.Settings })
+            Computers(pcs, chosen, choose = { at -> Pcs.choose(context, at); chosen = at }, reorder = { from, to -> Pcs.reorder(context, from, to); pcs = Pcs.all(context); chosen = Pcs.chosen(context) }, add = { wrong = false; page = Page.Pairing }, settings = { page = Page.Settings })
             val pc = pcs.getOrNull(chosen)
             if (pc == null) {
                 Empty(scan) { wrong = false; page = Page.Pairing }
@@ -276,18 +276,6 @@ private fun App(opened: String?, toSettings: Boolean, taken: () -> Unit, shownSe
             if (still >= 0) Pcs.choose(context, still)
             chosen = Pcs.chosen(context)
         }
-    }
-}
-
-/** The PCs paired with, in a row: the one looked at lit; one more to add; and the settings. */
-@Composable
-private fun Computers(pcs: List<Pc>, chosen: Int, choose: (Int) -> Unit, add: () -> Unit, settings: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, top = 8.dp).heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            pcs.forEachIndexed { at, pc -> Chip(pc.name, at == chosen, ground = Card, lit = Accent) { choose(at) } }
-            Chip(stringResource(R.string.add), false, ground = Card, press = add)
-        }
-        SignButton(Sign.GEAR, stringResource(R.string.settings), press = settings)
     }
 }
 
@@ -546,7 +534,8 @@ private fun Control(pc: Pc, shown: Map<String, Boolean>, colours: List<String>, 
     val away = animateFloatAsState(if (asleep) 1f else 0f, tween(WAKING), label = "away")
     val breathing by remember { derivedStateOf { away.value > 0f } }
     val breath = if (breathing) rememberInfiniteTransition(label = "asleep").animateFloat(0.6f, 1f, infiniteRepeatable(tween(2600, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "breath") else remember { mutableFloatStateOf(1f) }
-    val light = now?.light?.let { if (making != null) it.copy(color = making!!) else it }
+    val light = now?.light?.let { if (making != null) it.copy(color = making!!, effect = "steady", shown = null) else it }
+    val lit = light?.let { shownLight(it) }
     val working = stringResource(R.string.working)
 
     val rig: @Composable (Modifier, Boolean) -> Unit = { modifier, fill ->
@@ -565,9 +554,9 @@ private fun Control(pc: Pc, shown: Map<String, Boolean>, colours: List<String>, 
             // (A laptop's light is the one under its keys: in its colour where it takes one, else white.)
             val keysAlone = now?.laptop == true && now.keys != null
             Rig(
-                reads, notes, light?.takeIf { now?.lights == true && !asleep }?.let { if (keysAlone && now?.coloursThere != true) Ink else colour(it.color) }, night || asleep, part,
+                reads, notes, lit?.takeIf { now?.lights == true && !asleep }?.let { if (keysAlone && now?.coloursThere != true) Ink else it }, night || asleep, part,
                 (if (fill) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth().aspectRatio(320f / 254f)).graphicsLayer { alpha = 1f - away.value * (1f - breath.value) },
-                laptop = now?.laptop == true,
+                laptop = now?.laptop == true, lightMoves = light?.effect == "rainbow" || light?.effect == "breathing",
             ) { part = it }
             if (!asleep && reads == null && now?.remote != false) Text(stringResource(R.string.no_reads), color = Faint, fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(horizontal = 8.dp))
             // (Asleep, the places of its figures with none in them: where they will be.)

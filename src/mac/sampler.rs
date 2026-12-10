@@ -204,9 +204,11 @@ impl Sampler {
             disk_active: None,
             volumes: volumes(),
             processes,
+            // (Read afresh with every sample here.)
+            processes_t: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
             system: SystemSample { uptime_s: uptime(), processes: counted, threads: 0, handles: 0 },
             battery: battery(),
-            cpu_sensors: (chip.is_some() || report.cpu_power.is_some()).then(|| CpuSensors { temp: chip, ccds: Vec::new(), power: report.cpu_power, graphics_power: None }),
+            cpu_sensors: (chip.is_some() || report.cpu_power.is_some()).then(|| CpuSensors { temp: chip, ccds: Vec::new(), power: report.cpu_power, graphics_power: None, limit: None }),
             // A Mac's fans, where it has any.
             board: self.smc.as_ref().map(Smc::fans).filter(|fans| !fans.is_empty()).map(|fans| BoardSensors { temps: Vec::new(), fans }),
             // The internal SSD's, by its NAND channels' sensors.
@@ -219,6 +221,7 @@ impl Sampler {
             game: None,
             wsl: None,
             docker: None,
+            ports: None,
             devices: Vec::new(),
         };
         self.previous = Previous {
@@ -264,7 +267,7 @@ impl Sampler {
                 ),
                 None => (0.0, 0.0),
             };
-            let program = programs.entry(name.clone()).or_insert(ProcessSample { name, cpu: 0.0, mem: 0, io: 0.0, gpu: None });
+            let program = programs.entry(name.clone()).or_insert(ProcessSample { name, pid: *pid as u32, cpu: 0.0, mem: 0, io: 0.0, gpu: None });
             program.cpu += cpu as f32;
             program.mem += memory;
             program.io += io;

@@ -258,8 +258,8 @@ function draw() {
   // The remote off on the PC (it runs for nearby sharing alone): nothing of it to show or press, files still sent.
   if (state.remote === false) {
     document.getElementById("rig").hidden = true;
-    const c = card(t("手机遥控已关闭", "Phone remote is off"));
-    c.append(el("span", "note", t("电脑已关闭手机遥控，仍可在此与电脑互传文件。", "Phone remote is off on the PC. Files can still be sent here.")));
+    const c = card(t("该电脑未允许遥控", "Remote control is off"));
+    c.append(el("span", "note", t("仍可在此与该电脑互传文件。", "Files can still be sent to and from this PC here.")));
     main.append(c);
     return;
   }

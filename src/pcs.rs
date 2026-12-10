@@ -16,6 +16,8 @@ use serde_json::{json, Value};
 use crate::panel::History;
 
 pub mod disk;
+mod kept;
+pub mod page;
 pub mod playback;
 pub mod seek;
 pub mod served;
@@ -114,25 +116,50 @@ pub fn paired() -> Vec<Paired> {
     paired_of(config.as_ref())
 }
 
-/// The PCs paired, as `paired` reads them, read again only where the helper wrote what it keeps since they were last
-/// read (each panel's bar asks for them as it is drawn).
+/// The PCs paired, as `paired` reads them in the order the user put them (see `ordered`), read again only where the
+/// helper wrote what it keeps since they were last read, or the order changed (each panel's bar asks for them as it is
+/// drawn).
 pub fn listed() -> Arc<Vec<Paired>> {
     #[cfg(test)]
     if let Some(paired) = PRETENDED.lock().unwrap().clone() {
         return paired;
     }
-    static LISTED: Mutex<Option<(Option<SystemTime>, Arc<Vec<Paired>>)>> = Mutex::new(None);
+    static LISTED: Mutex<Option<(Option<SystemTime>, Vec<String>, Arc<Vec<Paired>>)>> = Mutex::new(None);
     let written = crate::phone::phones_written();
+    let order = ORDER.lock().unwrap().clone();
     let mut listed = LISTED.lock().unwrap();
     match &*listed {
-        Some((read, paired)) if *read == written => paired.clone(),
+        Some((read, read_in, paired)) if *read == written && *read_in == order => paired.clone(),
         _ => {
-            let paired = Arc::new(paired());
+            let mut paired = paired();
+            ordered(&mut paired, &order);
+            let paired = Arc::new(paired);
             forget_unlisted(&paired);
-            *listed = Some((written, paired.clone()));
+            *listed = Some((written, order, paired.clone()));
             paired
         }
     }
+}
+
+/// The order the user put the PCs paired in, by their fingerprints (see `Settings::pcs_order`).
+static ORDER: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The PCs paired listed from now in the order `settings` keep.
+pub fn follow_settings(settings: &crate::settings::Settings) {
+    *ORDER.lock().unwrap() = settings.pcs_order.clone();
+}
+
+/// `paired` put in the order of `order` (fingerprints, case aside): those in it first as it has them, the rest after
+/// in the order they were. A PC paired anew since Glance was installed anew on it keeps the place its certificate before
+/// had (see `Paired::was`).
+pub fn ordered(paired: &mut [Paired], order: &[String]) {
+    let place = |fingerprint: &str| order.iter().position(|at| at.eq_ignore_ascii_case(fingerprint));
+    paired.sort_by_key(|pc| place(&pc.fingerprint).or_else(|| pc.was.iter().filter_map(|was| place(was)).min()).unwrap_or(usize::MAX));
+}
+
+/// The PCs paired in the order the user put them, as kept now.
+pub fn order() -> Vec<String> {
+    ORDER.lock().unwrap().clone()
 }
 
 /// The PCs paired taken to be these (see `pretend_paired`).
@@ -147,7 +174,12 @@ pub fn pretend_paired(paired: Option<Vec<Paired>>) {
 
 /// What is known of PCs no longer `paired` let go of (removed here or by them), their histories with it.
 fn forget_unlisted(paired: &[Paired]) {
-    MACHINES.lock().unwrap().retain(|pc, _| paired.iter().any(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
+    let mut machines = MACHINES.lock().unwrap();
+    let known = machines.len();
+    machines.retain(|pc, _| paired.iter().any(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)));
+    if machines.len() != known {
+        kept::changed();
+    }
 }
 
 /// What this PC is called, as nearby transfer tells the others.
@@ -205,6 +237,7 @@ pub fn unpair(fingerprint: &str) -> bool {
         viewed.retain(|_, pc| !pc.eq_ignore_ascii_case(fingerprint));
     }
     MACHINES.lock().unwrap().retain(|pc, _| !pc.eq_ignore_ascii_case(fingerprint));
+    kept::changed();
     tell_viewed();
     crate::nearby::command(&json!({ "kind": "unpair", "fingerprint": fingerprint }))
 }
@@ -217,10 +250,11 @@ pub fn hello() -> bool {
 // ---- This PC viewed ----
 
 /// What the helper was last told of this PC while it is watched: its interval and hardware (as JSON), sent again
-/// where either changed.
+/// where either changed, and its folders (see `folders_line`).
 struct Telling {
     interval_ms: u64,
     info: String,
+    folders: Value,
 }
 
 /// While a paired PC views this one: what was told of it. Held while a sample is told, so that the history is told
@@ -253,8 +287,17 @@ pub fn watch(on: bool) {
     for line in sample_lines(history.iter().map(|sample| &**sample)) {
         crate::nearby::command(&line);
     }
+    // (Its folders before its history is whole: the first answer has them.)
+    let folders = folders_line();
+    crate::nearby::command(&folders);
     crate::nearby::command(&json!({ "kind": "history_done" }));
-    *watched = Some(Telling { interval_ms, info });
+    *watched = Some(Telling { interval_ms, info, folders });
+}
+
+/// What this PC's storage component tells of the folders it is told of, as the helper is told it (see
+/// `crate::folders::shown`).
+fn folders_line() -> Value {
+    json!({ "kind": "folders", "folders": crate::folders::told_today(&crate::folders::shown()) })
 }
 
 fn machine_line(info: &str, interval_ms: u64) -> Value {
@@ -284,14 +327,20 @@ fn sample_lines<'a>(samples: impl Iterator<Item = &'a Sample>) -> Vec<Value> {
 }
 
 /// A sample this PC read (`sample`, as `info` and `interval_ms` read it), told to the helper while this PC is watched:
-/// its interval and hardware told again first where either changed.
+/// its interval and hardware told again first where either changed, and its folders where they changed.
 pub fn sampled(sample: &Sample, info: &StaticInfo, interval_ms: u64) {
     let mut watched = WATCHED.lock().unwrap();
     let Some(telling) = watched.as_mut() else { return };
     let info = serde_json::to_string(info).expect("the hardware is told");
     if telling.interval_ms != interval_ms || telling.info != info {
         crate::nearby::command(&machine_line(&info, interval_ms));
-        *telling = Telling { interval_ms, info };
+        telling.interval_ms = interval_ms;
+        telling.info = info;
+    }
+    let folders = folders_line();
+    if telling.folders != folders {
+        crate::nearby::command(&folders);
+        telling.folders = folders;
     }
     for line in sample_lines(std::iter::once(sample)) {
         crate::nearby::command(&line);
@@ -339,7 +388,7 @@ pub struct Hello {
 
 /// A paired PC as this PC knows it: its hardware and interval (once it told them), its samples of the longest chart
 /// span (this PC's clock), what they have shown, how viewing it goes and when its last sample came, how it last
-/// answered its hello, and what plays there (see `playback`).
+/// answered its hello, what plays there (see `playback`), and the folders its storage component tells of.
 #[derive(Default)]
 pub struct Machine {
     pub info: Option<Arc<StaticInfo>>,
@@ -350,6 +399,7 @@ pub struct Machine {
     pub came: Option<Instant>,
     pub hello: Option<Hello>,
     pub playback: playback::Playback,
+    pub folders: Arc<Vec<crate::folders::Folder>>,
 }
 
 impl Machine {
@@ -409,8 +459,14 @@ pub fn reached(machine: Option<&Machine>) -> bool {
     })
 }
 
-/// The paired PCs this PC knows, each by its fingerprint (as the helper names it).
-static MACHINES: std::sync::LazyLock<Mutex<HashMap<String, Machine>>> = std::sync::LazyLock::new(Mutex::default);
+/// The paired PCs this PC knows, each by its fingerprint (as the helper names it): first, as they were known as Glance
+/// last ran (see `kept`), kept as they change from then on. (Those no longer paired go as the PCs paired are read.)
+static MACHINES: std::sync::LazyLock<Mutex<HashMap<String, Machine>>> = std::sync::LazyLock::new(|| {
+    let dir = crate::settings::local_dir();
+    let known = kept::load(&dir);
+    let _ = std::thread::Builder::new().name("glance: paired PCs kept".into()).spawn(move || kept::keep(&dir));
+    Mutex::new(known)
+});
 
 /// What is known of the paired PC `pc` now, as `look` sees it (none known: nothing looked at).
 pub fn machine<T>(pc: &str, look: impl FnOnce(&Machine) -> T) -> Option<T> {
@@ -430,10 +486,13 @@ fn changing(pc: &str, change: impl FnOnce(&mut Machine)) {
 /// The helper told a PC viewed's hardware and interval (`info`, as that PC's Glance serializes it).
 pub fn machine_told(pc: &str, info: Value, interval_ms: u64) {
     match serde_json::from_value::<StaticInfo>(info) {
-        Ok(info) => changing(pc, |machine| {
-            machine.info = Some(Arc::new(info));
-            machine.interval_ms = interval_ms;
-        }),
+        Ok(info) => {
+            changing(pc, |machine| {
+                machine.info = Some(Arc::new(info));
+                machine.interval_ms = interval_ms;
+            });
+            kept::changed();
+        }
         Err(error) => crate::journal::note(format!("pcs: the hardware {pc} told is not understood ({error})")),
     }
 }
@@ -455,6 +514,20 @@ pub fn samples_told(pc: &str, samples: Vec<Value>) {
         }
         machine.came = Some(Instant::now());
     });
+    kept::changed();
+}
+
+/// The helper told the folders a PC viewed tells of (as its Glance serializes them): kept, as many as one tells of at
+/// most.
+pub fn folders_told(pc: &str, folders: Value) {
+    match serde_json::from_value::<Vec<crate::folders::Folder>>(folders) {
+        Ok(mut folders) => {
+            folders.truncate(crate::folders::MOST);
+            changing(pc, |machine| machine.folders = Arc::new(folders));
+            kept::changed();
+        }
+        Err(error) => crate::journal::note(format!("pcs: the folders {pc} told are not understood ({error})")),
+    }
 }
 
 /// The helper told how viewing a PC goes.
@@ -462,6 +535,7 @@ pub fn viewing_told(pc: &str, state: Viewing) {
     // (Refused as not paired, the helper removed it: so is what this PC knew of it.)
     if matches!(&state, Viewing::Refused { why } if why == "not paired") {
         MACHINES.lock().unwrap().retain(|known, _| !known.eq_ignore_ascii_case(pc));
+        kept::changed();
         VIEWED.lock().unwrap().retain(|_, viewed| !viewed.eq_ignore_ascii_case(pc));
         tell_viewed();
         crate::nearby::told();
@@ -511,6 +585,15 @@ pub fn show(panel: usize, pc: Option<&str>) {
     tell_viewed();
 }
 
+/// What stands for a list of the PCs in `VIEWED` (see `warm`).
+const WARMED: usize = usize::MAX;
+
+/// The PC lit in a list of the PCs up (none: none lit, this PC lit, or no list up), viewed as if shown: chosen, it shows
+/// its readings coming, reached already as the pointer rested on it.
+pub fn warm(pc: Option<&str>) {
+    show(WARMED, pc);
+}
+
 /// The helper told the PCs viewed now (again as it comes: see `nearby::serve`).
 pub fn tell_viewed() {
     let mut pcs: Vec<String> = VIEWED.lock().unwrap().values().cloned().collect();
@@ -522,6 +605,19 @@ pub fn tell_viewed() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The PCs paired are listed in the order the user put them (case aside), those not in it after, as they were.
+    #[test]
+    fn the_pcs_paired_are_listed_in_the_order_put() {
+        let pc = |fingerprint: &str| Paired { fingerprint: fingerprint.into(), ..Default::default() };
+        let mut paired = vec![pc("AA"), pc("BB"), pc("CC"), pc("DD")];
+        ordered(&mut paired, &["cc".into(), "GONE".into(), "AA".into()]);
+        assert_eq!(paired.iter().map(|pc| pc.fingerprint.as_str()).collect::<Vec<_>>(), ["CC", "AA", "BB", "DD"]);
+        // (Paired anew by another certificate: in the place of the one before.)
+        let mut paired = vec![pc("BB"), Paired { fingerprint: "A2".into(), was: vec!["aa".into()], ..Default::default() }];
+        ordered(&mut paired, &["AA".into(), "BB".into()]);
+        assert_eq!(paired.iter().map(|pc| pc.fingerprint.as_str()).collect::<Vec<_>>(), ["A2", "BB"]);
+    }
 
     /// A PC whose viewing failed after its hello said it was reached is taken for not reached; a hello after that, as
     /// it says.

@@ -400,6 +400,8 @@ enum Act {
     Fetch,
     /// Looked at larger (see `ui::look`).
     Look,
+    /// The programs holding the file shown, beside the window (see `ui::held`).
+    InUse,
 }
 
 /// What a menu up is for: a name's (what can be done with it, and its place among those shown), the order, or the
@@ -1388,7 +1390,12 @@ impl Finder {
     /// `hit`'s button at `r`: its hover's ground (`ground`, rounded `round`) as lit as it is, `face` drawn on it, the
     /// whole as large as it is pressed.
     fn button(&self, frame: &Frame, (r, round): (Rect, f32), ground: Color, hit: Hit, face: impl FnOnce(&Frame)) {
-        let lit = self.lit(hit);
+        self.button_lit(frame, (r, round), ground, hit, self.over == Some(hit), face);
+    }
+
+    /// `hit`'s button at `r`, as `button` draws one, lit toward `under` (the pointer over it).
+    fn button_lit(&self, frame: &Frame, (r, round): (Rect, f32), ground: Color, hit: Hit, under: bool, face: impl FnOnce(&Frame)) {
+        let lit = self.lights.lit(&hit, under);
         frame.scaled(r.x + r.w / 2.0, r.y + r.h / 2.0, self.lights.pressed(&hit), |frame| {
             if lit > 0.0 {
                 frame.fill_rounded(ground.alpha(lit), r.x, r.y, r.w, r.h, round);
@@ -1698,7 +1705,8 @@ impl Finder {
     fn paint_fetch(&mut self, frame: &Frame, ink: &Inks, r: Rect, at: usize, fetch: Option<&seek::Fetch>) {
         let centre = Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 };
         let mut turning = false;
-        self.button(frame, (r, 7.0), ink.hover, Hit::Fetch(at), |frame| match fetch.map(|fetch| fetch.state) {
+        // (Lit under the pointer: found where it is drawn now, not among what was there as it was last drawn.)
+        self.button_lit(frame, (r, 7.0), ink.hover, Hit::Fetch(at), self.pointer_within(r), |frame| match fetch.map(|fetch| fetch.state) {
             Some(seek::State::Came { .. }) => frame.icon(Icon::Check, centre, 16.0, ink.accent),
             Some(seek::State::Coming { done, of }) => {
                 frame.arc(centre, 7.0, 0.0, std::f32::consts::TAU, ink.text3.alpha(0.35), 2.0);
@@ -1763,7 +1771,7 @@ impl Finder {
                 if at == self.pick || under {
                     let r = Rect { x: WIDTH - INSET - 4.0 - FETCH, y: y + (tall - FETCH) / 2.0, w: FETCH, h: FETCH };
                     if r.y >= list.y && r.y + r.h <= list.y + list.h {
-                        self.button(frame, (r, 7.0), ink.hover, Hit::Reveal(at), |frame| frame.icon(Icon::FolderOpen, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 16.0, ink.text2));
+                        self.button_lit(frame, (r, 7.0), ink.hover, Hit::Reveal(at), self.pointer_within(r), |frame| frame.icon(Icon::FolderOpen, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 16.0, ink.text2));
                         self.hits.push((r, Hit::Reveal(at)));
                     }
                     FETCH_ROOM
@@ -1943,6 +1951,13 @@ impl Finder {
     }
 
     /// What the pointer is on (nothing, off the window).
+    /// Whether the pointer is on the window, over `r` on its sheet (a button being drawn there now, with what is
+    /// pressed where not yet found again).
+    fn pointer_within(&self, r: Rect) -> bool {
+        let (x, y) = self.on_sheet(self.pointer);
+        self.pointer_on && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+    }
+
     fn hovered(&self) -> Option<Hit> {
         if !self.pointer_on {
             return None;
@@ -2220,6 +2235,10 @@ impl Finder {
                     choices.push((Act::Copy, lang.pick("复制", "Copy"), Icon::Copy));
                 }
                 choices.push((Act::CopyPath, lang.pick("复制路径", "Copy path"), Icon::Clipboard));
+                // (Of a file on a drive of this PC: none on the network asked of as the menu opens.)
+                if picked.kind != Kind::Folder && crate::search::local(path) {
+                    choices.push((Act::InUse, lang.pick("查看占用", "What's using this file"), Icon::Lock));
+                }
             }
             What::Item(_) => choices.push((Act::Copy, lang.pick("复制", "Copy"), Icon::Copy)),
             What::Url(_) => choices.push((Act::Copy, lang.pick("复制网址", "Copy the address"), Icon::Copy)),
@@ -2555,6 +2574,7 @@ impl Finder {
             (What::Path(path), Act::Open) => run::ask(Ask::Files(vec![path.clone()], FilesAct::Open)),
             (What::Path(path), Act::Admin) if runs_as_admin(&row) => shell("runas", &path.display().to_string(), ""),
             (What::Path(path), Act::Show) => run::ask(Ask::Files(vec![path.clone()], FilesAct::Show)),
+            (What::Path(path), Act::InUse) => crate::ui::held::show(path.clone(), crate::ui::held::Beside::Rect(self.sheet_on_screen())),
             (What::Path(path), Act::Copy) if row.kind != Kind::Folder => {
                 run::ask(Ask::Files(vec![path.clone()], FilesAct::Copy(None)));
                 self.tell(lang.pick("已复制文件", "File copied"));

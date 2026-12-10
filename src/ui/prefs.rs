@@ -131,8 +131,9 @@ const BATTERY: [Item; 3] = [item("chart", true), item("power", true), item("heal
 const WSL: [Item; 4] = [item("chart", true), item("memory", true), item("gpu", true), item("distros", true)];
 /// The wireless devices': a notification as one runs low (see `devices`), off till asked for.
 const DEVICES: [Item; 1] = [item("notice", false)];
-/// (The lunar date's as the language has it: see `lunar`.)
-const TIME: [Item; 4] = [chinese_item("lunar"), item("sound", true), item("media", true), item("lyrics", false)];
+/// (The lunar date's as the language has it: see `lunar`. The weather beside the clock, its temperatures in °F or not:
+/// see `weather`.)
+const TIME: [Item; 6] = [chinese_item("lunar"), item("sound", true), item("media", true), item("lyrics", false), item("weather", true), item("fahrenheit", false)];
 /// What plays, as the music widgets show it (see `music::Shows`): the translation under the line sung now, else the
 /// next line; the cover, what plays, the lines round the one sung now, the spectrum, the controls kept showing. (What
 /// they are drawn on is a choice of its own: see `MusicGround`.)
@@ -479,8 +480,12 @@ pub fn set_item_in(entries: &mut [ModuleEntry], id: &str, name: &str, on: bool) 
     }
 }
 
+/// Modules made but not offered yet: not among a machine's (see `Controller::known_modules`), so neither listed in the
+/// settings nor drawn, and what they show not read.
+pub const HELD_BACK: [&str; 1] = ["ports"];
+
 /// Modules off until chosen.
-const DEFAULT_OFF: [&str; 5] = ["system", "time", "lyrics", "wsl", "docker"];
+const DEFAULT_OFF: [&str; 6] = ["system", "time", "lyrics", "wsl", "docker", "ports"];
 
 /// Whether module `id` is on in the stored preferences `stored` (as kept,
 /// before they are resolved: off unless listed on).

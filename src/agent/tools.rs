@@ -123,7 +123,7 @@ pub fn all() -> Vec<Tool> {
         Tool {
             name: "get_history",
             title: "Readings over time",
-            description: "Readings over the last seconds to hours, for trends. The last few minutes are every sample Glance read. Older points (up to 24 hours, kept while this interface is on) are one-minute averages, said by minutes_until_ms. Series: cpu.percent, cpu.celsius, cpu.watts, cpu.ghz, gpu<N>.percent, gpu<N>.celsius, gpu<N>.watts, gpu<N>.memory_used_bytes, memory.used_bytes, memory.committed_bytes, network.down_bytes_per_s, network.up_bytes_per_s, network.ping_ms, disk.read_bytes_per_s, disk.write_bytes_per_s, disk.active_percent, drive<N>.read_bytes_per_s, drive<N>.write_bytes_per_s, drive<N>.celsius, battery.percent, battery.watts, game.fps, board.<sensor name>.celsius, fan.<fan name>.rpm, program.<exe name>.cpu_percent, program.<exe name>.memory_bytes. A value is null where it was not read (a program null where it was not among the sampled programs). Series with no value in the time asked are listed in unknown.",
+            description: "Readings over the last seconds to hours, for trends. The last few minutes are every sample Glance read. Older points are each second Glance kept, where its History records (Settings, History) and keeps every series asked, said by seconds_kept: the CPU's (its limit too), the discrete GPU's (all but memory_used_bytes), memory.used_bytes, and the network and disk rates. Older still, or for other series, points are one-minute averages kept while this interface is on (up to 24 hours), said by minutes_until_ms. With step_ms, max holds each bucket's most. Series: cpu.percent, cpu.celsius, cpu.watts, cpu.ghz, cpu.limit (what held it back, on Intel CPUs and desktop Ryzens while History records: told as gpu<N>.limit is), gpu<N>.percent, gpu<N>.celsius, gpu<N>.watts, gpu<N>.memory_used_bytes, gpu<N>.hot_spot_celsius, gpu<N>.memory_celsius, gpu<N>.mhz, gpu<N>.fan_rpm, gpu<N>.limit (what held its clock back: none, power, thermal, current or board, the strongest in a bucket, not kept in minutes), memory.used_bytes, memory.committed_bytes, network.down_bytes_per_s, network.up_bytes_per_s, network.ping_ms, disk.read_bytes_per_s, disk.write_bytes_per_s, disk.active_percent, drive<N>.read_bytes_per_s, drive<N>.write_bytes_per_s, drive<N>.celsius, battery.percent, battery.watts, game.fps, board.<sensor name>.celsius, fan.<fan name>.rpm, program.<exe name>.cpu_percent, program.<exe name>.memory_bytes. A value is null where it was not read (a program null where it was not among the sampled programs). Series with no value in the time asked are listed in unknown.",
             input: arguments(
                 json!({
                     "series": { "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": { "type": "string" }, "description": "The series wanted, as named above." },
@@ -134,8 +134,33 @@ pub fn all() -> Vec<Tool> {
             ),
             output: answer(json!({
                 "interval_ms": { "type": "integer" }, "covered": { "type": "object" }, "minutes_until_ms": maybe("integer"),
+                "seconds_kept": maybe("object"), "max": { "type": "object" },
                 "t_ms": { "type": "array", "items": { "type": "integer" } }, "series": { "type": "object" }, "unknown": { "type": "array", "items": { "type": "string" } }
             })),
+            weight: Weight::Light,
+        },
+        Tool {
+            name: "get_restarts",
+            title: "Unexpected restarts",
+            description: "Each time this PC stopped without shutting down (power lost, a hang, a blue screen) and started again, as Windows logged it, newest first. With it: whether a blue screen stopped it and its stop code, the hardware errors Windows logged within 10 minutes of it (WHEA: processor, memory, PCIe or other, fatal or corrected), and the last readings Glance's History kept before it, where it recorded then (last_kept_ms, by get_history's series names, board.celsius and drive.celsius the warmest sensor and drive, memory.percent the share of memory used). Ask get_history around last_kept_ms for the minutes before it.",
+            input: arguments(json!({ "hours": int("How far back.", 1, 720, Some(24)) }), &[]),
+            output: answer(json!({ "restarts": { "type": "array" } })),
+            weight: Weight::Heavy,
+        },
+        Tool {
+            name: "get_past_processes",
+            title: "Busiest programs in the past",
+            description: "The busiest programs History kept for each 5 seconds of the last day, while it records: those of the 5 seconds holding at_ms, else averaged over from_ms till to_ms (each 5 seconds alike). A program's cpu_percent, io_bytes_per_s and gpu_percent are its averages over the time (a program not among a 5 seconds' busiest counted as idle then), memory_bytes its mean where it was kept. Up to 10 a 5 seconds: the busiest 6 by CPU, 2 by GPU, 1 by I/O and 1 by memory, the rest by CPU. Pair with get_history or get_restarts to see what ran as a reading rose.",
+            input: arguments(
+                json!({
+                    "at_ms": { "type": "integer", "minimum": 0, "description": "A moment, ms since 1970: the 5 seconds holding it." },
+                    "from_ms": { "type": "integer", "minimum": 0, "description": "The start of a range, ms since 1970 (with to_ms)." },
+                    "to_ms": { "type": "integer", "minimum": 0, "description": "The end of the range, ms since 1970." },
+                    "limit": int("How many.", 1, 10, Some(10))
+                }),
+                &[],
+            ),
+            output: answer(json!({ "from_ms": { "type": "integer" }, "to_ms": { "type": "integer" }, "kept": { "type": "integer" }, "processes": { "type": "array" } })),
             weight: Weight::Light,
         },
         Tool {

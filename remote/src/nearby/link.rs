@@ -58,6 +58,9 @@ pub enum Command {
     Machine { info: serde_json::Value, interval_ms: u64 },
     Samples { samples: Vec<serde_json::Value> },
     HistoryDone,
+    /// While this PC is watched: the folders its storage component tells the sizes of, as Glance tells them (told
+    /// again as they change).
+    Folders { folders: serde_json::Value },
     /// Search the paired PCs `pcs` (their fingerprints) for `search` (as `/search` takes it), as search `job`: every
     /// older search given up (told as `Event::Found`, `Unsearched`).
     Search { job: u64, pcs: Vec<String>, search: serde_json::Value },
@@ -76,6 +79,9 @@ pub enum Command {
     /// Control what plays on the paired PC `pc` or its volume (`act` as `/control` takes it), as `job` (told as
     /// `Event::Controlled`).
     Control { job: u64, pc: String, act: serde_json::Value },
+    /// Ask the phone's page of the paired PC `pc` (`ask` as `/page` takes it), as `job`, in turn with its controls
+    /// (told as `Event::Paged`).
+    Page { job: u64, pc: String, ask: serde_json::Value },
     /// Ask the paired PC `pc` its sound's outputs and programs (`ask` as `/sound` takes it), as `job` (told as
     /// `Event::SoundRead`, `SoundUnread`).
     Sound { job: u64, pc: String, ask: serde_json::Value },

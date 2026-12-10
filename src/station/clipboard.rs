@@ -24,7 +24,7 @@ use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetH
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, STREAM_SEEK_END};
 use std::os::windows::ffi::OsStrExt;
 use windows::Win32::Graphics::Imaging::WICDecodeMetadataCacheOnDemand;
-use windows::Win32::System::DataExchange::{GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW};
+use windows::Win32::System::DataExchange::{CountClipboardFormats, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW};
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
@@ -88,6 +88,11 @@ pub fn judged(marks: Marks, why: Why) -> Option<bool> {
 /// The clipboard's sequence number now.
 pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Whether the clipboard holds nothing, asked without opening it.
+pub fn empty() -> bool {
+    unsafe { CountClipboardFormats() == 0 }
 }
 
 /// The clipboard held by another program just now (to be read again in a moment).

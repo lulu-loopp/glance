@@ -10,7 +10,9 @@
     <string name="pair">配对</string>
     <string name="not_a_code">此二维码不是 Glance 的配对码</string>
     <string name="back">返回</string>
-    <string name="add">+ 添加</string>
+    <string name="add">添加</string>
+    <string name="move_earlier">前移</string>
+    <string name="move_later">后移</string>
     <string name="add_pc">+ 添加电脑</string>
     <string name="settings">设置</string>
     <string name="looking_at">当前查看</string>
@@ -136,7 +138,7 @@
     <string name="auto_send_videos">新视频自动发到该电脑</string>
     <string name="auto_send_what">拍照后几秒内发出，无需打开本应用。只在与电脑处于同一网络时发送。</string>
     <string name="auto_send_elsewhere">目前发到 %1$s。开启后改为发到该电脑。</string>
-    <string name="auto_screenshots">包括截图</string>
+    <string name="auto_screenshots">包括截图和录屏</string>
     <string name="auto_notice">发送后显示提示</string>
     <string name="auto_sent">已发到 %1$s</string>
     <plurals name="auto_sent_many">
@@ -245,7 +247,7 @@
     <string name="hand_failed_to">未能全部发送到 %1$s</string>
     <string name="hand_failed_open">打开 Glance 以重试</string>
     <!-- 接收附近设备的文件，以及发给它们（见 docs/nearby.md 的“Both ways”）。 -->
-    <string name="remote_off">该电脑未开启手机遥控。可在该电脑的 Glance 设置中，于「手机遥控」页面开启。</string>
+    <string name="remote_off">该电脑未允许遥控。可在该电脑的 Glance 设置中，于「手机遥控」页面开启「允许遥控本机」。</string>
     <string name="read_only">电脑已将此手机设为仅查看状态。</string>
     <string name="devices">设备</string>
     <string name="device_paired">已配对 · 可控制该电脑、直接接收文件</string>

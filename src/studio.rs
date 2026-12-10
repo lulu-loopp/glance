@@ -935,6 +935,7 @@ fn made_up_usage(now: u64, lang: Lang) -> crate::ai::Usage {
         ],
         failed: Vec::new(),
         unkeyed: Vec::new(),
+        recorded: true,
     }
 }
 
@@ -951,7 +952,7 @@ fn film(gfx: &Gfx, script: &Script, shot: &Shot, info: &StaticInfo, desktop: &cr
     let (sw, sh) = (script.width as f32 / px, script.height as f32 / px);
     let mut known = vec!["game".to_string(), "cpu".to_string()];
     known.extend(info.gpu_modules());
-    known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "wsl", "docker"].map(String::from));
+    known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "wsl", "docker", "ports"].map(String::from));
     if shot.workbench {
         known.extend(["station", "notes", "todo", "apps"].map(String::from));
         pretend_workbench(lang, &folder.join("props"))?;
@@ -1363,6 +1364,7 @@ pub(crate) fn made_up(info: &StaticInfo, t_ms: f64, seed: u64, load: f32, game: 
                 // keeps its rows through a shot.
                 fan_rpm: Some((780.0 + 1100.0 * g) as u32),
                 power: (i == 0).then_some(18.0 + 255.0 * g + 12.0 * wave(4.0, 0.7) * g + 2.0 * noise()),
+                limit: None,
                 asleep: false,
             }
         })
@@ -1377,6 +1379,7 @@ pub(crate) fn made_up(info: &StaticInfo, t_ms: f64, seed: u64, load: f32, game: 
             let share = 1.0 / (i as f32 + 1.5);
             ProcessSample {
                 name: name.to_string(),
+                pid: 0,
                 cpu: cpu * share * (0.8 + 0.4 * noise()),
                 mem: ((0.5 + 3.0 * share) * gb as f32) as u64,
                 io: (2.0e6 * share * (0.5 + noise())) as f64,
@@ -1448,9 +1451,10 @@ pub(crate) fn made_up(info: &StaticInfo, t_ms: f64, seed: u64, load: f32, game: 
             VolumeSample { name: "D:".into(), used: 268 * gb, total: 1262 * gb },
         ],
         processes,
+        processes_t: 0,
         system: SystemSample { uptime_s: 3 * 3600 + 25 * 60 + seed, processes: 312, threads: 4810, handles: 168_000 },
         battery: None::<BatterySample>,
-        cpu_sensors: Some(CpuSensors { temp: Some(package), ccds: vec![(0, package + 2.0), (1, package - 14.0)], power: Some(cpu_power), graphics_power: None }),
+        cpu_sensors: Some(CpuSensors { temp: Some(package), ccds: vec![(0, package + 2.0), (1, package - 14.0)], power: Some(cpu_power), graphics_power: None, limit: None }),
         board: Some(BoardSensors {
             temps: vec![
                 ("system".into(), 33.0 + 3.0 * busy),
@@ -1490,6 +1494,12 @@ pub(crate) fn made_up(info: &StaticInfo, t_ms: f64, seed: u64, load: f32, game: 
                 })
                 .collect(),
         }),
+        ports: Some(
+            [(80, false, 4120, "nginx.exe", 3), (135, false, 1240, "svchost.exe", 0), (445, false, 4, "System", 1), (3000, false, 23108, "node.exe", 2), (5173, false, 23544, "node.exe", 1), (5353, true, 9932, "msedge.exe", 0), (8080, false, 17760, "java.exe", 4), (11434, false, 30212, "ollama.exe", 1), (27036, false, 8812, "steam.exe", 2), (53317, false, 6620, "glance-remote.exe", 0)]
+                .into_iter()
+                .map(|(port, udp, pid, name, connections)| crate::reading::PortSample { port, udp, pid, name: name.into(), reach: if port == 11434 { crate::reading::Reach::ThisPc } else { crate::reading::Reach::Everywhere }, connections, service: matches!(name, "svchost.exe" | "System") })
+                .collect(),
+        ),
         // (A shot's own, where it has them: see `Shot::devices`.)
         devices: Vec::new(),
     }
@@ -1537,7 +1547,7 @@ pub fn frames(wallpaper: &str) -> Result<(), String> {
     let desktop = wallpaper::picture(wallpaper, width, height).map_err(|e| format!("{wallpaper}: {e}"))?;
     let mut known = vec!["game".to_string(), "cpu".to_string()];
     known.extend(info.gpu_modules());
-    known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "wsl", "docker"].map(String::from));
+    known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "wsl", "docker", "ports"].map(String::from));
     let prefs = Prefs::resolve(&serde_json::Value::Null, &known);
     let history: Vec<Arc<Sample>> = (0..400).map(|i| Arc::new(made_up(&info, 1_760_000_000_000.0 + i as f64 * 1000.0, i as u64, 0.4, None))).collect();
     let theme = Theme::new(Skin::Glass, true);
@@ -1668,7 +1678,7 @@ pub fn phone_page(out: &Path) -> Result<(), String> {
             let state = if name == "laptop" { &laptop } else { &state };
             let pixels = gfx
                 .draw_offscreen((w, h), px, |frame| {
-                    phone_art::paint(frame, view::Rect { x: 0.0, y: 0.0, w: SCREEN.0, h: SCREEN.1 }, lang, "DESKTOP", &reads, Some(state), false, 3.0, scroll, None, making, name == "ring-top");
+                    phone_art::paint(frame, view::Rect { x: 0.0, y: 0.0, w: SCREEN.0, h: SCREEN.1 }, lang, "DESKTOP", None, &reads, Some(state), phone_art::Unanswered::Asking, 3.0, scroll, None, making, name == "ring-top");
                 })
                 .map_err(|e| e.to_string())?;
             save_png(&out.join(format!("{name}{suffix}.png")), w, h, &pixels).map_err(|e| e.to_string())?;
@@ -1839,7 +1849,7 @@ fn panel_memory(gfx: &Gfx, surface: &mut crate::ui::gfx::Surface, window: window
     let info = crate::metrics::Sampler::new().info.clone();
     let mut known = vec!["game".to_string(), "cpu".to_string()];
     known.extend(info.gpu_modules());
-    known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "wsl", "docker"].map(String::from));
+    known.extend(["memory", "network", "disk", "processes", "storage", "board", "battery", "devices", "system", "time", "wsl", "docker", "ports"].map(String::from));
     let prefs = Prefs::resolve(&serde_json::Value::Null, &known);
     let history: Vec<Arc<Sample>> = (0..400).map(|i| Arc::new(made_up(&info, 1_760_000_000_000.0 + i as f64 * 1000.0, i as u64, 0.4, None))).collect();
     let theme = Theme::new(skin, true);

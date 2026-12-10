@@ -40,20 +40,27 @@ pub struct Catchers {
     up: Vec<Catcher>,
 }
 
-/// Whether a program is dragging something with OLE now: its thread (the one in front's) holding the pointer with
-/// OLE's window.
+/// Whether a program is dragging something with OLE now: a thread of it holding the pointer with OLE's window, which
+/// OLE gives every thread it runs on and drags by. Whichever program's thread that is, in front or not: one whose window
+/// is not in front as it drags (another program's stayed there) was not seen dragging, and its file dragged to an
+/// edge holding the workbench opened nothing there.
 pub fn dragging() -> bool {
-    unsafe {
-        let front = GetForegroundWindow();
-        let thread = GetWindowThreadProcessId(front, None);
+    let holds = |window: HWND| unsafe {
+        let thread = GetWindowThreadProcessId(window, None);
         let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        if thread == 0 || GetGUIThreadInfo(thread, &mut info).is_err() || info.hwndCapture.is_invalid() {
-            return false;
+        thread != 0 && GetGUIThreadInfo(thread, &mut info).is_ok() && info.hwndCapture == window
+    };
+    // (OLE's windows are made for messages alone, and none is shown: looked for among both.)
+    [Some(HWND_MESSAGE), None].into_iter().any(|parent| {
+        let mut after = None;
+        while let Ok(window) = unsafe { FindWindowExW(parent, after, w!("CLIPBRDWNDCLASS"), None) } {
+            if holds(window) {
+                return true;
+            }
+            after = Some(window);
         }
-        let mut class = [0u16; 32];
-        let length = GetClassNameW(info.hwndCapture, &mut class) as usize;
-        String::from_utf16_lossy(&class[..length]) == "CLIPBRDWNDCLASS"
-    }
+        false
+    })
 }
 
 /// Where drops are caught now (and the parts of each): each station and quick launch shown, and where a station's page
@@ -79,29 +86,55 @@ fn wanted() -> Vec<Wanted> {
     wanted
 }
 
-/// What is wanted in the order the catchers are made, the devices nearby last (the rest as they were).
+/// What is wanted in the order the catchers are made: the devices nearby's strip over the station it rises on, its
+/// devices (and "查看占用") last, over it (the rest as they were).
 fn devices_last(wanted: &mut [Wanted]) {
-    wanted.sort_by_key(|(.., lands, _)| matches!(lands, Lands::Device(_)));
+    wanted.sort_by_key(|(.., lands, _)| match lands {
+        Lands::Device(_) | Lands::InUse => 2,
+        Lands::Strip => 1,
+        _ => 0,
+    });
 }
 
-/// A strip along each edge of each screen that holds the workbench (as `places` says).
+/// A strip along each edge of each screen that holds the workbench (as `places` says), where the edge stops the
+/// pointer. Where it passes on to another screen (a seam) there is none: what is dragged there opens the station as the
+/// pointer rests on the seam, as it does with nothing dragged (see `panel::seam_contact`), and only passing on to the
+/// other screen it does not.
 fn edges(places: &crate::settings::Places) -> Vec<Wanted> {
+    let monitors = crate::screens::monitors();
+    let eased = crate::screens::eased();
     let mut strips = Vec::new();
-    for monitor in crate::screens::monitors() {
+    for (index, &monitor) in monitors.iter().enumerate() {
         let Some(id) = crate::screens::id_of(monitor) else { continue };
         for edge in [Edge::Left, Edge::Right, Edge::Top] {
             if places.part(&id, edge) != Some(Part::Workbench) {
                 continue;
             }
-            let strip = match edge {
-                Edge::Left => RECT { right: monitor.left + STRIP, ..monitor },
-                Edge::Right => RECT { left: monitor.right - STRIP, ..monitor },
-                Edge::Top => RECT { bottom: monitor.top + STRIP, ..monitor },
-            };
-            strips.push((strip, vec![strip], Some(edge), Lands::Station, None));
+            for (from, to, seam) in crate::screens::stretches(&monitors, index, edge, eased) {
+                if seam {
+                    continue;
+                }
+                let strip = match edge {
+                    Edge::Left => RECT { right: monitor.left + STRIP, top: from, bottom: to, ..monitor },
+                    Edge::Right => RECT { left: monitor.right - STRIP, top: from, bottom: to, ..monitor },
+                    Edge::Top => RECT { bottom: monitor.top + STRIP, left: from, right: to, ..monitor },
+                };
+                strips.push((strip, vec![strip], Some(edge), Lands::Station, None));
+            }
         }
     }
     strips
+}
+
+/// Whether something another program drags is to open the station at `edge` of the screen at `monitor`: it drags
+/// with OLE, the edge holds the workbench and the workbench shows a station.
+pub fn opens_station(monitor: RECT, edge: Edge) -> bool {
+    if !dragging() {
+        return false;
+    }
+    let Some(id) = crate::screens::id_of(monitor) else { return false };
+    let settings = crate::app().settings.lock().unwrap();
+    settings.places().part(&id, edge) == Some(Part::Workbench) && crate::ui::prefs::module_on_in(&settings.view, "workbench", "station")
 }
 
 /// What of `area` (screen px) of `window` shows: it less each window over it that the pointer meets (shown, neither
@@ -326,7 +359,9 @@ fn make(rect: RECT, parts: Vec<RECT>, edge: Option<Edge>, lands: Lands, over: Op
         let target = match lands {
             Lands::Apps | Lands::Send => Target::new(told),
             Lands::Folders => Target::folders(told),
+            Lands::InUse => Target::files(told),
             Lands::Pages(page) if page != crate::ui::view::Tab::default() => Target::refusing(told),
+            Lands::Strip => Target::refusing(told),
             Lands::Device(key) => super::send::ToDevice::over(key, rect),
             _ => Target::not_own(told),
         };
@@ -404,17 +439,20 @@ mod tests {
         }
     }
 
-    /// The devices nearby are made last, over a screen's edge where they reach it as over the station they are on.
+    /// The devices nearby are made last, over a screen's edge where they reach it as over the station they are on, and
+    /// their strip after the station and before them: between them, the pointer is on the strip, not the station under
+    /// it (which lit as it passed there).
     #[test]
     fn devices_are_made_after_the_screens_edges() {
         let strip = rect(0, 0, 6, 100);
         let mut wanted: Vec<Wanted> = vec![
             (rect(0, 0, 50, 50), vec![rect(0, 0, 50, 50)], None, Lands::Station, None),
             (rect(0, 40, 30, 60), vec![rect(0, 40, 30, 60)], None, Lands::Device(7), None),
+            (rect(0, 35, 50, 65), vec![rect(0, 35, 50, 65)], None, Lands::Strip, None),
             (strip, vec![strip], Some(Edge::Left), Lands::Station, None),
         ];
         devices_last(&mut wanted);
-        assert_eq!(wanted.iter().map(|(.., lands, _)| *lands).collect::<Vec<_>>(), [Lands::Station, Lands::Station, Lands::Device(7)]);
+        assert_eq!(wanted.iter().map(|(.., lands, _)| *lands).collect::<Vec<_>>(), [Lands::Station, Lands::Station, Lands::Strip, Lands::Device(7)]);
         assert_eq!(wanted[1].2, Some(Edge::Left));
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "glance"
-version = "0.5.2-preview"
+version = "0.5.4-preview"
 license = "MIT"
 edition = "2021"
 # `cargo run` runs Glance itself; its sensors (src/bin/glance-sensors.rs) are started by it.
@@ -56,8 +56,11 @@ features = [
     "Wdk_System_Threading",
     "Foundation",
     "Foundation_Metadata",
+    "Services_Maps",
     "Devices_Bluetooth",
     "Devices_Enumeration",
+    # (Where this PC is, and what that place is called: the weather's, see `weather`.)
+    "Devices_Geolocation",
     "Devices_Power",
     "Gaming_Input",
     "System_Power",
@@ -131,6 +134,7 @@ features = [
     "Win32_System_Diagnostics_Etw",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_RestartManager",
     "Win32_System_RemoteDesktop",
     "Win32_System_Rpc",
     "Win32_System_SystemInformation",

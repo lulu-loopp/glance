@@ -129,6 +129,10 @@ pub struct Sample {
     /// The busiest programs by CPU, and by memory.
     /// The busiest programs by each measure, together (see `ProcessTable`).
     pub processes: Vec<ProcessSample>,
+    /// When `processes` was read (milliseconds since the Unix epoch): it is read afresh less often than the rest while
+    /// nothing shows it, the list read last told again meanwhile. None (0) where it never was.
+    #[serde(default)]
+    pub processes_t: u64,
     pub system: SystemSample,
     pub battery: Option<BatterySample>,
     /// The CPU's own temperatures and power, read through the driver.
@@ -148,6 +152,9 @@ pub struct Sample {
     pub wsl: Option<WslSample>,
     /// Docker, while its module is on and once its engine was first asked.
     pub docker: Option<DockerSample>,
+    /// The ports programs listen on, while their module is on (none: not watched), in order of port.
+    #[serde(default)]
+    pub ports: Option<Vec<PortSample>>,
     /// The wireless devices connected now whose charge is known, while their module is on: Bluetooth's, a Logitech
     /// receiver's, Xbox controllers (see `wireless`), in a lasting order.
     #[serde(default)]
@@ -230,6 +237,32 @@ impl DeviceSample {
 
 /// The charge (percent) at and below which a device is running low: its ring drawn in the signal colour.
 pub const LOW_CHARGE: u8 = 20;
+
+/// A port a program listens on (a TCP socket listening, a UDP socket bound), its sockets on several addresses together
+/// (see `ports`): its number, whether it is UDP's, its process and that process's name, where it is reached from, and
+/// how many connections it has open now (TCP's).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PortSample {
+    pub port: u16,
+    pub udp: bool,
+    pub pid: u32,
+    pub name: String,
+    pub reach: Reach,
+    pub connections: u16,
+    /// Whether its process is a service's (of the services' session, as the system's own are): listed after the
+    /// rest, folded.
+    #[serde(default)]
+    pub service: bool,
+}
+
+/// Where a port is reached from: anywhere (it listens on every address), this PC alone (its loopback), or the one
+/// address it listens on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reach {
+    Everywhere,
+    ThisPc,
+    Address(String),
+}
 
 /// Docker's engine, as the CLI's current context reaches it.
 #[derive(Clone, Serialize, Deserialize)]
@@ -320,6 +353,21 @@ pub struct GameSample {
     pub by_hand: bool,
 }
 
+/// What holds a CPU's clock below what it is asked to run at, as its thermal status registers tell it now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum CpuLimit {
+    /// Nothing: it runs as fast as it is asked to.
+    Free,
+    /// A power limit of its package.
+    Power,
+    /// Its temperature, at the point it slows itself.
+    Thermal,
+    /// What its power delivery can carry (the current or voltage it is designed for).
+    Current,
+    /// The board asking it to slow (PROCHOT#), for its power delivery's heat or another part's.
+    Hardware,
+}
+
 /// What holds a GPU's clock below what it could run at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum GpuLimit {
@@ -364,6 +412,9 @@ pub struct GpuSample {
     pub fan_rpm: Option<u32>,
     /// Watts, as a discrete card's driver reports them.
     pub power: Option<f32>,
+    /// What holds its clock back, as its maker's library tells (NVIDIA's): none where that is not read.
+    #[serde(default)]
+    pub limit: Option<GpuLimit>,
     /// Whether it sleeps (powered down, as a laptop's discrete GPU is while nothing draws on it): its driver is not
     /// asked anything then, and it has no readings but its use and its memory, as Windows counts them.
     #[serde(default)]
@@ -374,6 +425,10 @@ pub struct GpuSample {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProcessSample {
     pub name: String,
+    /// One of its processes (the first listed): where its program is on the disk is read from it (see
+    /// `busiest::path_of`). None from a PC that does not tell it.
+    #[serde(default)]
+    pub pid: u32,
     /// Percent of the whole machine.
     pub cpu: f32,
     pub mem: u64,
@@ -450,6 +505,9 @@ pub struct CpuSensors {
     /// shown as theirs (see `metrics::Sampler::from_driver`), not with the CPU.
     #[serde(default)]
     pub graphics_power: Option<f32>,
+    /// What holds it back now, where its registers tell it (Intel's).
+    #[serde(default)]
+    pub limit: Option<CpuLimit>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

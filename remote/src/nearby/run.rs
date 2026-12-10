@@ -273,6 +273,10 @@ impl Running {
                 Some(_) => self.controls.control(&self.receiver, job, pc, act),
                 None => self.told.tell(Event::Controlled { job, pc, playing: None, taken: false }),
             },
+            Command::Page { job, pc, ask } => match pcs::page_asked(&ask) {
+                Some(_) => self.controls.page(&self.receiver, job, pc, ask),
+                None => self.told.tell(Event::Paged { job, pc, answer: None, why: None }),
+            },
             Command::FetchGo { job } => self.fetches.decide(job, true),
             Command::StopFetch { job } => self.fetches.decide(job, false),
             Command::Hello => {
@@ -282,6 +286,7 @@ impl Running {
             Command::Machine { info, interval_ms } => self.receiver.mirror.machine(info, interval_ms),
             Command::Samples { samples } => self.receiver.mirror.samples(samples),
             Command::HistoryDone => self.receiver.mirror.history_done(),
+            Command::Folders { folders } => self.receiver.mirror.folders(folders),
             Command::Pin { job, pin } => {
                 if let Some(going) = self.jobs.lock().unwrap().get(&job) {
                     going.give_pin(pin);
@@ -406,6 +411,7 @@ impl Receiver {
 pub fn kept_of(config: &Config) -> Kept {
     let mut kept = config.nearby.clone();
     kept.name = config.name.clone();
+    kept.remote_off = !config.remote;
     kept.trusted.retain(|trusted| trusted.phone.as_ref().is_none_or(|id| config.phones.iter().any(|phone| &phone.id == id && phone.device.is_some() && phone.files)));
     kept
 }

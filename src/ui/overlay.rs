@@ -1358,6 +1358,7 @@ mod tests {
             disk_active: None,
             volumes: Vec::new(),
             processes: Vec::new(),
+            processes_t: 0,
             system: SystemSample { uptime_s: 0, processes: 0, threads: 0, handles: 0 },
             battery: None,
             cpu_sensors: None,
@@ -1385,6 +1386,7 @@ mod tests {
             }),
             wsl: None,
             docker: None,
+            ports: None,
             devices: Vec::new(),
         }
     }

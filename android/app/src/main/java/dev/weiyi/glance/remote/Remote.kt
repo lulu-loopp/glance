@@ -40,6 +40,11 @@ object Phone {
 }
 
 /** The PCs paired with, and the one being looked at: kept in the app's own storage. */
+/**
+ * The PCs paired, kept on the phone. Each change of the list, or of the one looked at, reads and writes the whole of
+ * it: each is made under this object's lock, so that two made at once (a PC moved in the row while auto-send finds
+ * another at a new address) are both kept, and the one looked at stays the same PC.
+ */
 object Pcs {
     private fun kept(context: Context) = context.getSharedPreferences("pcs", Context.MODE_PRIVATE).also { Phone.know(context) }
 
@@ -58,9 +63,20 @@ object Pcs {
     /** The one being looked at, as its place among them (0 when there is none). */
     fun chosen(context: Context): Int = kept(context).getInt("chosen", 0).coerceIn(0, (all(context).size - 1).coerceAtLeast(0))
 
+    @Synchronized
     fun choose(context: Context, at: Int) = keep(context, all(context), at)
 
+    /** The PC at [from] put at [to] among them (the others moving up or down for it), the one looked at kept. */
+    @Synchronized
+    fun reorder(context: Context, from: Int, to: Int) {
+        val list = all(context)
+        val looked = list.getOrNull(chosen(context))?.key
+        val ordered = reordered(list, from, to)
+        keep(context, ordered, ordered.indexOfFirst { it.key == looked }.coerceAtLeast(0))
+    }
+
     /** Pairs with [pc] (a PC paired before, by its key, is paired anew in its place) and looks at it. */
+    @Synchronized
     fun add(context: Context, pc: Pc) {
         val list = all(context).toMutableList()
         val at = list.indexOfFirst { it.key == pc.key }
@@ -69,6 +85,7 @@ object Pcs {
     }
 
     /** The PC with that key is at [host] now (the address it was at kept among its others). */
+    @Synchronized
     fun move(context: Context, key: String, host: String) {
         keep(context, all(context).map { if (it.key == key) it.copy(host = host, addresses = (listOf(it.host) + it.addresses).filter { other -> other != host }.distinct().take(Lan.MOST_ADDRESSES)) else it }, chosen(context))
     }
@@ -77,15 +94,15 @@ object Pcs {
     fun addressesOf(context: Context, key: String): List<String> = all(context).firstOrNull { it.key == key }?.addresses.orEmpty()
 
     /** The PC with that key said it may be reached at [addresses] (the one it is asked at left out). */
+    @Synchronized
     fun knowAddresses(context: Context, key: String, addresses: List<String>) {
-        synchronized(this) {
-            val list = all(context)
-            val pc = list.firstOrNull { it.key == key } ?: return
-            val others = addresses.filter { Lan.isAddress(it) && it != pc.host }.distinct().take(Lan.MOST_ADDRESSES)
-            if (others != pc.addresses) keep(context, list.map { if (it.key == key) it.copy(addresses = others) else it }, chosen(context))
-        }
+        val list = all(context)
+        val pc = list.firstOrNull { it.key == key } ?: return
+        val others = addresses.filter { Lan.isAddress(it) && it != pc.host }.distinct().take(Lan.MOST_ADDRESSES)
+        if (others != pc.addresses) keep(context, list.map { if (it.key == key) it.copy(addresses = others) else it }, chosen(context))
     }
 
+    @Synchronized
     fun remove(context: Context, at: Int) {
         val list = all(context).toMutableList()
         val gone = list.getOrNull(at)
@@ -109,18 +126,18 @@ object Pcs {
     /** Whether the PC with that key let this phone control it, as it last said (see [PcState.control]). */
     fun controls(context: Context, key: String): Boolean = kept(context).getBoolean("control_${key.take(16)}", true)
 
+    @Synchronized
     fun knowControl(context: Context, key: String, control: Boolean) {
         if (controls(context, key) != control) kept(context).edit().putBoolean("control_${key.take(16)}", control).apply()
     }
 
     /** The PC with that key said it receives and sends by the certificate of [fingerprint]. */
+    @Synchronized
     fun know(context: Context, key: String, fingerprint: String) {
-        synchronized(this) {
-            val all = fingerprints(context)
-            if (all[key] == fingerprint) return
-            all[key] = fingerprint
-            kept(context).edit().putString("nearby", JSONObject(all.toMap()).toString()).apply()
-        }
+        val all = fingerprints(context)
+        if (all[key] == fingerprint) return
+        all[key] = fingerprint
+        kept(context).edit().putString("nearby", JSONObject(all.toMap()).toString()).apply()
     }
 }
 
@@ -128,7 +145,8 @@ object Pcs {
 data class Monitor(val name: String, val x: Int, val y: Int, val width: Int, val height: Int, val on: Boolean?, val brightness: Int?)
 
 /** How the lights are when they are on: their colour (RRGGBB), what they do ("steady", "breathing", "rainbow", "heat"), and how bright they are (percent). */
-data class Light(val color: String, val effect: String, val brightness: Int = 100)
+/** The lights when on: their colour, what they do, how bright, and the colour they are in now where that is not their own (following the heat). */
+data class Light(val color: String, val effect: String, val brightness: Int = 100, val shown: String? = null)
 
 /** One of the PC's power plans: what the PC knows it by, its name there, and whether it is the one in use. */
 data class Plan(val id: String, val name: String, val on: Boolean)
@@ -181,7 +199,7 @@ data class PcState(
 ) {
     companion object {
         fun from(json: JSONObject) = PcState(
-            light = json.optJSONObject("light")?.let { Light(it.optString("color", "FFFFFF"), it.optString("effect", "steady"), it.optInt("brightness", 100)) } ?: Light("FFFFFF", "steady"),
+            light = json.optJSONObject("light")?.let { Light(it.optString("color", "FFFFFF"), it.optString("effect", "steady"), it.optInt("brightness", 100), it.optString("shown").takeIf { shown -> shown.length == 6 }) } ?: Light("FFFFFF", "steady"),
             power = json.optJSONArray("power")?.let { list -> (0 until list.length()).map { at -> list.getJSONObject(at).let { Plan(it.optString("id"), it.optString("name"), it.optBoolean("on")) } } } ?: emptyList(),
             lightsThere = json.optBoolean("lights_there", true),
             coloursThere = json.optBoolean("colours_there", true),

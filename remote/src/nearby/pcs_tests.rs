@@ -282,6 +282,47 @@ fn a_pc_viewed_answers_from_what_its_glance_tells() {
     assert!(!both.heard.events.lock().unwrap().iter().any(|event| matches!(event, Event::Watched { on: false })), "asked lately");
 }
 
+/// A PC viewed tells the folders its Glance told with its first answer, and again with a later one only where they
+/// changed since the revision the viewer has.
+#[test]
+fn a_pc_viewed_tells_its_folders_where_they_changed() {
+    let both = both("pcs-folders", None, Kept::default());
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
+    let receiver = both.receiver.clone();
+    let heard = both.heard.clone();
+    let folders = json!([{ "path": r"D:\Projects", "name": "Projects", "held": null, "away": false, "days": [] }]);
+    let told = folders.clone();
+    let glance = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !heard.events.lock().unwrap().iter().any(|event| matches!(event, Event::Watched { on: true })) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        receiver.mirror.machine(json!({ "cpu_name": "Ryzen" }), 1000);
+        receiver.mirror.samples(vec![sample(1_000)]);
+        receiver.mirror.folders(told);
+        receiver.mirror.history_done();
+    });
+    let (status, panel) = asked_as(&both, "GET", "/panel", b"", true);
+    glance.join().unwrap();
+    assert_eq!((status, &panel["folders"], panel["folders_revision"].as_u64()), (200, &folders, Some(1)));
+    let generation = panel["generation"].as_u64().unwrap();
+    let next = |known: &str| {
+        both.receiver.mirror.samples(vec![sample(2_000 + 1_000 * both.receiver.mirror.testing_span().2)]);
+        let (_, next) = asked_as(&both, "GET", &format!("/panel/next?generation={generation}&from={}{known}", both.receiver.mirror.testing_span().2 - 1), b"", true);
+        next
+    };
+    // Known already: not told again. Told alike: no other revision.
+    both.receiver.mirror.folders(folders.clone());
+    let same = next("&folders=1");
+    assert_eq!((same.get("folders"), same["folders_revision"].as_u64()), (None, Some(1)));
+    // Changed, or asked without the revision known: told.
+    let changed = json!([]);
+    both.receiver.mirror.folders(changed.clone());
+    let more = next("&folders=1");
+    assert_eq!((&more["folders"], more["folders_revision"].as_u64()), (&changed, Some(2)));
+    assert_eq!(next("")["folders"], changed);
+}
+
 /// The mirror keeps the last 300 s of samples by their times, numbered as they came, none older than the last.
 #[test]
 fn the_mirror_keeps_the_longest_chart() {
@@ -889,6 +930,63 @@ impl pcs::Playback for Stub {
         *self.due.lock().unwrap() = Some((Instant::now() + self.shows, after));
         true
     }
+}
+
+/// What the phone's page here was asked by a paired PC, kept for the test that asks it.
+static PAGED: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+
+/// Only a PC paired that may view this one asks the phone's page here how this PC is, and only one let control it,
+/// with the remote on, does what a phone controlling it does: each as the page takes it, nothing else of the page,
+/// answered as the page answers (where else it is reached and nearby transfer left out) with whether it may control
+/// this PC.
+#[test]
+fn the_phone_page_is_asked_only_by_a_pc_that_may_view_this_one_and_done_only_by_one_that_may_control_it() {
+    let both = both("pcs-page", None, Kept::default());
+    let page: pcs::Page = Box::new(|method, path, body| {
+        PAGED.lock().unwrap().push((method.to_string(), path.to_string(), String::from_utf8_lossy(body).into_owned()));
+        Ok(json!({ "name": "Study", "lights": true, "nearby": { "port": 1 }, "addresses": ["10.0.0.2"] }))
+    });
+    assert!(pcs::PAGE.set(page).is_ok(), "set once, here");
+    let ask = |body: Value| asked_as(&both, "POST", "/page", body.to_string().as_bytes(), true);
+    let state = || ask(json!({ "method": "GET", "path": "/v1/state" }));
+    let lights = || ask(json!({ "method": "POST", "path": "/v1/lights", "body": { "on": false } }));
+    assert_eq!(state(), (403, json!({ "message": "not paired" })));
+    both.kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
+    let switched = |view: bool, controls: bool, remote_off: bool| {
+        let mut kept = both.kept.lock().unwrap();
+        kept.paired[0].view_me = view;
+        kept.paired[0].control_me = controls;
+        kept.remote_off = remote_off;
+    };
+    switched(false, true, false);
+    assert_eq!(state(), (403, json!({ "message": "not allowed" })));
+    for (view, controls, remote_off) in [(false, true, false), (true, false, false), (true, true, true)] {
+        switched(view, controls, remote_off);
+        assert_eq!(lights(), (403, json!({ "message": "not allowed" })), "{view} {controls} {remote_off}");
+    }
+    assert!(PAGED.lock().unwrap().is_empty());
+    // (Let view it alone: how it is told, with no control.)
+    switched(true, false, false);
+    let (status, answer) = state();
+    assert_eq!((status, answer["name"].as_str(), answer["control"].as_bool()), (200, Some("Study"), Some(false)));
+    assert!(answer.get("nearby").is_none() && answer.get("addresses").is_none());
+    switched(true, true, false);
+    for wrong in [
+        json!({ "method": "POST", "path": "/v1/unpair", "body": {} }),
+        json!({ "method": "POST", "path": "/v1/nearby/trust", "body": {} }),
+        json!({ "method": "POST", "path": "/v1/send/offer", "body": {} }),
+        json!({ "method": "GET", "path": "/v1/take/held" }),
+        json!({ "method": "GET", "path": "/v1/state", "body": {} }),
+        json!({ "method": "POST", "path": "/v1/lights" }),
+        json!({ "method": "POST", "path": "/v1/lights", "body": [1] }),
+        json!({ "method": "PUT", "path": "/v1/lights", "body": {} }),
+        json!({ "path": "/v1/state" }),
+    ] {
+        assert_eq!(ask(wrong.clone()).0, 400, "{wrong}");
+    }
+    let (status, answer) = lights();
+    assert_eq!((status, answer["lights"].as_bool(), answer["control"].as_bool()), (200, Some(true), Some(true)));
+    assert_eq!(*PAGED.lock().unwrap(), [("GET".to_string(), "/v1/state".to_string(), String::new()), ("POST".to_string(), "/v1/lights".to_string(), r#"{"on":false}"#.to_string())]);
 }
 
 /// Only a PC paired that may view this one and control it controls what plays here: each control as `/control`

@@ -330,6 +330,21 @@ fn backing_at(letter: char, depth: usize) -> Backing {
     }
 }
 
+/// `path` as the kernel writes it, from a volume's device (`\Device\HarddiskVolume4\App\x.exe`), by the drive letter
+/// Windows gives that device (`D:\App\x.exe`): none where no letter leads to it.
+pub fn dos_path(path: &str) -> Option<String> {
+    let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (0..26u8).filter(|at| mask & (1 << at) != 0).find_map(|at| {
+        let letter = (b'A' + at) as char;
+        let mut target = [0u16; 1024];
+        let written = unsafe { windows::Win32::Storage::FileSystem::QueryDosDeviceW(&windows::core::HSTRING::from(format!("{letter}:")), Some(&mut target)) };
+        let device = String::from_utf16_lossy(&target[..target.iter().position(|&c| c == 0).unwrap_or(written as usize)]);
+        let start = path.get(..device.len()).filter(|start| !device.is_empty() && start.eq_ignore_ascii_case(&device))?;
+        let rest = &path[start.len()..];
+        (rest.is_empty() || rest.starts_with('\\')).then(|| format!("{letter}:{rest}"))
+    })
+}
+
 /// Where a letter given to a folder leads (see `leads_to`).
 #[derive(Debug, PartialEq, Eq)]
 enum Leads {

@@ -19,6 +19,8 @@ pub mod note;
 #[cfg(windows)]
 pub mod disk;
 #[cfg(windows)]
+pub mod history;
+#[cfg(windows)]
 pub mod genie;
 pub mod gfx;
 pub mod life;
@@ -37,6 +39,7 @@ pub mod keys;
 pub mod menu;
 #[cfg(windows)]
 pub mod peek;
+pub mod held;
 pub mod morph;
 pub mod motion;
 pub mod overlay;

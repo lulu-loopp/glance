@@ -239,6 +239,8 @@ pub enum Choice {
     /// All it holds together each a thing of its own (see `keep::Keep::split`).
     Split,
     Remove,
+    /// The programs holding its file shown (see `ui::held`), beside what its menu was opened on.
+    InUse,
 }
 
 /// What the menu of part of what a thing holds together does (see `part_menu`): put it on the clipboard, open it, look at
@@ -250,6 +252,7 @@ pub enum PartChoice {
     Open,
     Preview,
     Show,
+    InUse,
     Rename,
     Send,
     SendTo(u64),
@@ -457,6 +460,32 @@ fn rename_there(path: &std::path::Path, name: &str, lang: crate::ui::text::Lang)
     }
 }
 
+/// The file a thing on the station is, `id` itself (where it holds one file) or its part `part`, where the programs
+/// holding it may be looked at (see `ui::held`): a file put on it from a drive of this PC (the station's own copies
+/// and folders not, nor a drive on the network, not asked of as a menu opens).
+pub fn in_use_file(id: u64, part: Option<usize>) -> Option<std::path::PathBuf> {
+    let shown = run::shown();
+    let item = shown.items.iter().find(|item| item.id == id)?;
+    let shelf::What::Files { paths, .. } = &item.what else { return None };
+    let path = match part {
+        Some(at) => paths.get(at)?,
+        None if paths.len() == 1 => &paths[0],
+        None => return None,
+    };
+    a_local_file(path).then(|| path.clone())
+}
+
+/// Whether `path` is a file on a drive of this PC (asked of no drive on the network: see `search::local`).
+pub fn a_local_file(path: &std::path::Path) -> bool {
+    crate::search::local(path) && path.is_file()
+}
+
+/// The file come lately `entry` is, where the programs holding it may be looked at (see `in_use_file`).
+pub fn recent_in_use_file(entry: recent::Entry) -> Option<std::path::PathBuf> {
+    let recent::Entry::File(_) = entry else { return None };
+    recent::paths_of(entry)?.into_iter().next().filter(|path| a_local_file(path))
+}
+
 /// The menu of the thing `id` on the station (a right click on it), at `at` on the screen (`over_the_panel`: as
 /// `Menu::open_at` says): up, with what its rows do.
 pub fn menu(id: u64, at: windows::Win32::Foundation::POINT, over_the_panel: bool, look: crate::ui::menu::Look) -> Option<(crate::ui::menu::Menu, Vec<Choice>)> {
@@ -477,6 +506,9 @@ pub fn menu(id: u64, at: windows::Win32::Foundation::POINT, over_the_panel: bool
     rows.push((Choice::Preview, lang.pick("预览", "Preview"), Icon::Image, false));
     if in_explorer {
         rows.push((Choice::Show, lang.pick("在文件资源管理器中显示", "Show in File Explorer"), Icon::Panel, false));
+    }
+    if in_use_file(id, None).is_some() {
+        rows.push((Choice::InUse, lang.pick("查看占用", "What's using this file"), Icon::Lock, false));
     }
     if item.what.renamed_by().is_some() {
         rows.push((Choice::Rename, lang.pick("重命名", "Rename"), Icon::SquarePen, false));
@@ -518,6 +550,9 @@ pub fn part_menu(id: u64, part: usize, at: windows::Win32::Foundation::POINT, ov
         (PartChoice::Preview, lang.pick("预览", "Preview"), Icon::Image, false),
         (PartChoice::Show, lang.pick("在文件资源管理器中显示", "Show in File Explorer"), Icon::Panel, false),
     ];
+    if in_use_file(id, Some(part)).is_some() {
+        rows.push((PartChoice::InUse, lang.pick("查看占用", "What's using this file"), Icon::Lock, false));
+    }
     if item.what.part_renamed_by(part).is_some() {
         rows.push((PartChoice::Rename, lang.pick("重命名", "Rename"), Icon::SquarePen, false));
     }
@@ -604,7 +639,7 @@ pub fn part_chose(id: u64, part: usize, choice: PartChoice) {
         PartChoice::Remove => run::Ask::Part(id, part, PartAct::Remove),
         PartChoice::SendTo(key) => run::Ask::SendTo(vec![run::Given::Part(id, part)], key),
         // (Looked at, and renamed where it shows, by what the menu was up on: see `Controller::end_menu`.)
-        PartChoice::Preview | PartChoice::Rename | PartChoice::Send => return,
+        PartChoice::Preview | PartChoice::Rename | PartChoice::Send | PartChoice::InUse => return,
     });
 }
 
@@ -615,7 +650,7 @@ pub fn chose(id: u64, choice: Choice) {
         Choice::Copy => run::Ask::Copy(id),
         Choice::Open => run::Ask::Open(id),
         // (Opened beside what it was chosen on, by that: see `Controller::end_menu`.)
-        Choice::Preview => return,
+        Choice::Preview | Choice::InUse => return,
         Choice::Show => run::Ask::Show(id),
         Choice::Pin => return pin(&[thing], !marks(&[thing]).0),
         // (A new one named in its box first, and it renamed in its own, opened by the thread the menu was up on: see
@@ -781,6 +816,7 @@ pub fn many_chose(hits: &[crate::ui::view::Hit], choice: ManyChoice) {
 pub enum RecentChoice {
     Open,
     Show,
+    InUse,
     Station,
     CopyPath,
     Rename,
@@ -805,6 +841,7 @@ pub fn recent_menu(entry: recent::Entry, at: windows::Win32::Foundation::POINT, 
         recent::Entry::File(_) => vec![
             (RecentChoice::Open, lang.pick("打开", "Open"), Icon::File, false),
             (RecentChoice::Show, lang.pick("在文件资源管理器中显示", "Show in File Explorer"), Icon::Panel, false),
+            (RecentChoice::InUse, lang.pick("查看占用", "What's using this file"), Icon::Lock, false),
             (RecentChoice::Station, lang.pick("放入中转站", "Add to Station"), Icon::Inbox, false),
             (RecentChoice::CopyPath, lang.pick("复制路径", "Copy path"), Icon::Clipboard, false),
             (RecentChoice::Rename, lang.pick("重命名", "Rename"), Icon::SquarePen, false),
@@ -846,6 +883,8 @@ pub fn recent_chose(entry: recent::Entry, choice: RecentChoice) {
         RecentChoice::Tag(tag) => turn_tag(&[thing], tag),
         // (A new one named in its box first, opened by the thread the menu was up on: see `ui::rename`.)
         RecentChoice::Tags | RecentChoice::NewTag | RecentChoice::Rename | RecentChoice::Send => {}
+        // (Shown beside what the menu was up on, by that: see `Controller::end_menu`.)
+        RecentChoice::InUse => {}
         RecentChoice::SendTo(key) => run::ask(run::Ask::SendTo(vec![run::Given::Files(paths)], key)),
         RecentChoice::CopyPath => {
             let copied = match entry {

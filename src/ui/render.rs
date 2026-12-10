@@ -47,6 +47,9 @@ pub struct Picture<'a> {
 /// drawn again, and whether the skin's surface was.
 pub struct Drawn {
     pub hits: Option<Vec<HitBox>>,
+    /// Where clicks land on what moves with the charts' paper, where it is this frame (see `Hit::Stop`), drawn afresh
+    /// every frame as the charts are: kept apart from `hits`, which are only drawn again with the readings.
+    pub moving: Vec<HitBox>,
     pub grounded: bool,
 }
 
@@ -224,6 +227,7 @@ impl PanelLayers {
         }
         let content_layer = &mut self.content;
         let mut hits = None;
+        let mut moving = Vec::new();
         frame.faded(seen, || -> Result<()> {
             if dim {
                 let _content = frame.moved(content);
@@ -239,7 +243,7 @@ impl PanelLayers {
             // The lanes' charts, drawn afresh every frame.
             if picture.small.is_none() {
                 let _content = frame.moved(content);
-                view::paint(frame, scene, picture.lanes, layout, Pass::Plots);
+                moving = view::paint(frame, scene, picture.lanes, layout, Pass::Plots);
             }
             if dim {
                 unsafe { frame.dc.PopLayer() };
@@ -262,7 +266,7 @@ impl PanelLayers {
             }
             Ok(())
         })?;
-        Ok(Drawn { hits, grounded })
+        Ok(Drawn { hits, moving, grounded })
     }
 
     pub fn release(&mut self) {
@@ -411,7 +415,7 @@ impl Slide {
             Ok(())
         })?;
         self.drawn = parts;
-        Ok(Drawn { hits: None, grounded })
+        Ok(Drawn { hits: None, moving: Vec::new(), grounded })
     }
 }
 
@@ -551,7 +555,7 @@ impl Turn {
             Ok(())
         })?;
         self.turned = parts;
-        Ok(Drawn { hits: None, grounded })
+        Ok(Drawn { hits: None, moving: Vec::new(), grounded })
     }
 }
 

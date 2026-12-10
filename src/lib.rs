@@ -20,6 +20,14 @@ mod detector;
 mod push;
 #[cfg(windows)]
 mod handoff;
+#[cfg(windows)]
+mod history;
+#[cfg(windows)]
+mod busiest;
+#[cfg(windows)]
+mod ports;
+#[cfg(windows)]
+mod holders;
 mod frames;
 #[cfg(windows)]
 mod clipboard;
@@ -156,6 +164,8 @@ mod notes;
 #[cfg(windows)]
 mod secret;
 mod todo;
+#[cfg(windows)]
+mod weather;
 mod remind;
 #[cfg(windows)]
 mod toast;
@@ -278,8 +288,10 @@ impl App {
             agent::follow(&held);
             search::follow_settings(&held);
             calendar::store::follow_settings(&held);
+            pcs::follow_settings(&held);
             calendar::subscribe::follow_settings(&held);
             calendar::account::follow_settings(&held);
+            weather::follow_settings(&held);
         }
         // The tray reads the shortcut's setting from here: told once it is in.
         tray::follow_settings();
@@ -457,6 +469,13 @@ pub(crate) fn show_ai_key(id: &str, place: Option<windows::Win32::Foundation::RE
 pub(crate) fn show_calendar_settings(place: Option<windows::Win32::Foundation::RECT>) {
     app().controller.dismiss();
     ui::settings_window::open_at_calendar(place);
+}
+
+/// The settings shown at the history's page, at the stop the charts mark, poured out of `place`: from that mark.
+#[cfg(windows)]
+pub(crate) fn show_history(place: Option<windows::Win32::Foundation::RECT>) {
+    app().controller.dismiss();
+    ui::settings_window::open_at_history(place);
 }
 
 /// The settings shown at the workbench's page (the station's choices are there), poured out of `place`.
@@ -738,11 +757,16 @@ pub fn run() {
     todo::start(|| app().controller.wake());
     // The calendars, read and written on a thread of their own (see `calendar::store`), those the user hid not shown.
     calendar::store::follow_settings(&app().settings.lock().unwrap());
+    // The PCs paired, listed in the order the user put them.
+    pcs::follow_settings(&app().settings.lock().unwrap());
     calendar::store::start(|| app().controller.calendar_changed());
     // The calendars subscribed to, read on a thread of their own (see `calendar::subscribe`).
     calendar::subscribe::follow_settings(&app().settings.lock().unwrap());
     calendar::subscribe::start(|| app().controller.calendar_changed());
     calendar::account::start(|| app().controller.calendar_changed());
+    // The weather, read on a thread of its own while its module is on (see `weather`).
+    weather::follow_settings(&app().settings.lock().unwrap());
+    weather::start(|| app().controller.calendar_changed());
     // The to-dos told of by Windows' notifications as they come due (see `remind`).
     remind::start();
     // The phone remote, if it is on: running from now, whatever stopped it.
@@ -763,6 +787,17 @@ pub fn run() {
     );
     // Sound after silence: the spectrum that shows it drawn at once (see `ui::music`), as a line of the lyrics is.
     sound::wake_with(|| app().controller.lyric_changed());
+    // The charts go on from what was kept before Glance last stopped, where that was in their span, and mark the PC's
+    // stop where Windows logged one since (see `history`).
+    #[cfg(windows)]
+    if app().settings.lock().unwrap().history {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
+        let (restored, last) = history::restored(&app().info(), panel::LONGEST_SPAN, now);
+        if let Some(last) = last {
+            history::look_for_a_stop(last);
+        }
+        controller.restore(restored);
+    }
     thread::Builder::new().name("glance: samples".into()).spawn(move || {
         // What plays and how loud, while the module that shows them is on and something that can show it is on the
         // screen (the panel, a widget, the settings). The lyrics too, while either shows them.
@@ -807,6 +842,8 @@ pub fn run() {
                     refresh_slow: controller.is_shown() || controller.widget_processes() || ui::settings_window::is_seen() || pcs::watched(),
                     wsl: ui::prefs::module_on(&settings.view, "wsl") || alone(&settings, "wsl"),
                     docker: ui::prefs::module_on(&settings.view, "docker") || alone(&settings, "docker"),
+                    limits: settings.history,
+                    ports: !ui::prefs::HELD_BACK.contains(&"ports") && (ui::prefs::module_on(&settings.view, "ports") || alone(&settings, "ports")),
                 }
             };
             if let Some(mut sample) = source.next(want, controller.edges()) {
@@ -827,6 +864,12 @@ pub fn run() {
                     told.tell(&sample, &app().info());
                 }
                 pcs::sampled(&sample, &app().info(), want.interval_ms as u64);
+                // (Kept on disk, a day of it, while that is on: see `history`.)
+                #[cfg(windows)]
+                if app().settings.lock().unwrap().history {
+                    history::sampled(&sample, &app().info(), Duration::from_millis(want.interval_ms as u64));
+                    busiest::sampled(&sample);
+                }
                 controller.record(sample);
             }
         }
@@ -835,6 +878,9 @@ pub fn run() {
     // is ready as it is called up, and a drive's journal read on while Glance runs does not go past what was kept (that
     // drive then listed again).
     search::start();
+    // File Explorer's "文件正在使用" dialogs watched for, the programs holding the file shown beside one (see
+    // `ui::held`).
+    ui::held::start();
     // The desktops the settings' preview shows, read once Glance has settled: the settings open on them.
     thread::Builder::new()
         .name("glance: desktops read for the settings".into())

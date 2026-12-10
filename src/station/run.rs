@@ -262,7 +262,8 @@ pub fn as_was<T>(was: Arc<Shown>, draw: impl FnOnce() -> T) -> T {
 /// Its window's messages: asked something (see `ask`), where stations are shown changed (see `shows_at`).
 const ASKED: u32 = WM_APP + 1;
 const SHOWN_AT: u32 = WM_APP + 2;
-/// Its timers: the clipboard read again (held by another program as it changed), what has stayed its days taken off,
+/// Its timers: the clipboard read (once it has stayed as it is a moment, and again where another program held it),
+/// what has stayed its days taken off,
 /// what is dragged looked for, what was used listed so (see `Station::used`).
 const AGAIN: usize = 1;
 const EXPIRE: usize = 2;
@@ -270,6 +271,10 @@ const WATCH: usize = 3;
 const USED: usize = 4;
 /// How often it looks whether something is dragged (see `catch`, ms).
 const WATCH_EVERY_MS: u32 = 100;
+/// How long the clipboard stays as it is before it is read: a program copying often empties it, lets it go, and opens
+/// it again to write what it copies (Illustrator does), and held by Glance just then, it found it held and wrote
+/// nothing, the copy lost.
+const SETTLED_MS: u32 = 150;
 /// How soon the clipboard is read again, and how many times at most.
 const AGAIN_AFTER_MS: u32 = 60;
 const AGAIN_MOST: u32 = 8;
@@ -321,6 +326,43 @@ pub enum Lands {
     Send,
     /// On the storage component: a folder's size told of there from then on (see `folders`).
     Folders,
+    /// On "查看占用" at the station's foot: the programs holding the file shown (see `ui::held`).
+    InUse,
+    /// On the devices nearby's strip, off its devices: nothing taken, the station under it neither lit nor given what is
+    /// let go there (the pointer is on the strip over it).
+    Strip,
+}
+
+/// Whether what is dragged is over "查看占用" at the station's foot (lit there).
+static IN_USE_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether what is dragged is over "查看占用" now.
+pub fn in_use_over() -> bool {
+    #[cfg(any(test, feature = "studio"))]
+    if let Some((_, over)) = IN_USE_PRETENDED.get() {
+        return over;
+    }
+    IN_USE_OVER.load(Ordering::Relaxed)
+}
+
+/// Whether "查看占用" is offered at the station's foot: files from another program dragged over a station now.
+pub fn offers_in_use() -> bool {
+    #[cfg(any(test, feature = "studio"))]
+    if let Some((offered, _)) = IN_USE_PRETENDED.get() {
+        return offered;
+    }
+    super::send::foreign_now() && super::drop::files_dragged() && !super::drag::under_way()
+}
+
+#[cfg(any(test, feature = "studio"))]
+thread_local! {
+    static IN_USE_PRETENDED: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// "查看占用" offered (and what is dragged over it) as a picture of it says, on this thread (none: as it is).
+#[cfg(any(test, feature = "studio"))]
+pub fn pretend_in_use(pretended: Option<(bool, bool)>) {
+    IN_USE_PRETENDED.set(pretended);
 }
 
 /// Posted to a window (the panel's, a widget's) as something dragged comes over where a page of its workbench is
@@ -332,9 +374,31 @@ pub const SHOW_PAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 20;
 /// told it by message): a drag over a strip along `edge` opens the station there, as a push into the edge does; one
 /// over where a page is chosen in `window` shows that page there.
 pub fn caught(dragged: Dragged, edge: Option<crate::settings::Edge>, lands: Lands, window: Option<HWND>) {
+    if lands == Lands::Strip {
+        return;
+    }
     if lands == Lands::Send {
         if let Some(window) = window {
             crate::ui::settings_window::dragged_in(window, dragged);
+        }
+        return;
+    }
+    if lands == Lands::InUse {
+        let over = matches!(dragged, Dragged::Over(_));
+        if IN_USE_OVER.swap(over, Ordering::Relaxed) != over {
+            crate::app().controller.wake();
+        }
+        // The first file of a drive of this PC let go there: what holds it, beside where it was let go.
+        if let Dragged::Dropped(given) = dragged {
+            // (Beside the panel, level with where it was let go: not over the panel.)
+            let at = areas().into_iter().find(|(of, _, lands)| *lands == Lands::InUse && Some(*of) == window).map(|(of, area, _)| crate::ui::held::Beside::window(Some(of), Some(area.top)));
+            let paths: Vec<std::path::PathBuf> = given.into_iter().flat_map(|content| if let Content::Files(paths) = content { paths } else { Vec::new() }).collect();
+            // (Looked at on a thread of its own: a path on a drive slow to answer would else hold the station's thread.)
+            std::thread::spawn(move || {
+                if let (Some(file), Some(at)) = (paths.into_iter().find(|path| super::a_local_file(path)), at) {
+                    crate::ui::held::show(file, at);
+                }
+            });
         }
         return;
     }
@@ -785,8 +849,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 ASKED => station.answer(),
                 SHOWN_AT => station.catchers.follow(),
                 WM_CLIPBOARDUPDATE => {
+                    // (Read once it has stayed so: another change sets the timer again.)
                     station.tries = 0;
-                    station.copied();
+                    let _ = unsafe { SetTimer(Some(window), AGAIN, SETTLED_MS, None) };
                 }
                 _ if wparam.0 == AGAIN => {
                     let _ = unsafe { KillTimer(Some(window), AGAIN) };
@@ -1198,7 +1263,8 @@ impl Station {
             return;
         }
         let sequence = clipboard::sequence();
-        if sequence == self.taken || sequence == self.ours {
+        // (Emptied, it is not opened: what is to be put on it is put by its copier, who may be about to.)
+        if sequence == self.taken || sequence == self.ours || clipboard::empty() {
             return;
         }
         match clipboard::read(self.window, Why::Changed) {

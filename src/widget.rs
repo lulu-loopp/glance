@@ -241,7 +241,9 @@ pub(crate) fn laid_out(scene: &view::Scene, theme: &Theme, lanes: crate::setting
     // The calendar alone likewise: laid out as it fits, all of it (see `view::calendar::paint_shaped`).
     let by_size = lanes == crate::settings::Part::Ai || alone;
     let (detail, layout) = if !by_size && size.0 >= least.0 && size.1 >= least.1 {
-        (view::Detail::Full, designed.fitted(size))
+        // (Made taller, its lanes that tell more given the room to first: see `view::Layout::telling`.)
+        let tells = heights.iter().map(|(_, heights)| (heights[2] - heights[0]).max(0.0)).collect();
+        (view::Detail::Full, designed.fitted(size).telling(tells))
     } else {
         let shape = view::Shape::of(size);
         let detail = view::Detail::Shape(shape);
@@ -324,6 +326,14 @@ fn behind_changed() {
 /// What is behind the widgets may have changed unseen (see `unseen`): taken again as they are next drawn.
 pub fn behind_may_have_changed() {
     behind_changed();
+}
+
+/// An event's card opened from the widget of `hwnd` put away, the widget hidden or gone: no longer beside what it was
+/// opened from, it would stay on the screen over what is there.
+fn card_gone_with(hwnd: HWND) {
+    if crate::ui::calendar::edit::up_for(hwnd) {
+        crate::ui::calendar::edit::close(false);
+    }
 }
 
 /// One of Glance's own windows (the panel) came or went at `rect`: the
@@ -912,6 +922,8 @@ struct Widget {
     /// The card beside it shown, of what the pointer rests on (see `follow_card`), and what that is.
     carding: bool,
     resting: crate::ui::hover_card::Resting,
+    /// What the card to be held as it shows is of (see `hover_card::hold`): the weather's, its spot pressed.
+    holding: Option<view::Hit>,
     /// The event whose card was last up from it as the pointer rested on its row (see `follow_event`): put away while
     /// the pointer stays there, not shown again till it has left.
     eventing: Option<u64>,
@@ -1669,7 +1681,7 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
         Some((_, Before::Shown(old))) => Some((view::lanes_at(scene, |_| old.detail), placed(old), old.clone())),
         _ => None,
     };
-    let (layers, before, drawn, morph_layer) = (&mut readings.layers, readings.morph.as_mut().map(|(_, before)| before), &mut readings.drawn, &mut readings.morph_layer);
+    let (layers, before, drawn, morph_layer, (content, moving)) = (&mut readings.layers, readings.morph.as_mut().map(|(_, before)| before), &mut readings.drawn, &mut readings.morph_layer, (&mut readings.content, &mut readings.moving));
     match (turning, before) {
         (Some(t), Some(before)) => {
             // Turning: the skin's ground as it is now, and over it each
@@ -1702,8 +1714,17 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
             (None, whole)
         }
         _ => match layers.draw_on(frame, picture, local, px, others) {
-            // (Its readings drawn again: where each thing to press now is.)
-            Ok(drawn) => (drawn.hits, whole),
+            // (Its readings drawn again: where each thing to press now is. Or what moves with its charts moved: where
+            // that is now, the rest where it was.)
+            Ok(drawn) => {
+                let anew = drawn.hits.is_some();
+                if let Some(hits) = drawn.hits {
+                    *content = hits;
+                }
+                let moved = drawn.moving != *moving;
+                *moving = drawn.moving;
+                ((anew || moved).then(|| moving.iter().chain(content.iter()).copied().collect()), whole)
+            }
             Err(error) => {
                 note(format!("widget: not drawn: {error}"));
                 (None, false)
@@ -1781,6 +1802,10 @@ struct Readings {
     /// Where a press finds what it shows, as it was last drawn anew (DIPs from its corner): merged, given with what
     /// plays' again each frame it is drawn from its layers as it was (see `draw_merged`).
     hits: Vec<view::HitBox>,
+    /// Where clicks land on its readings as they were last drawn anew, and on what moves with its charts' paper as it
+    /// was drawn last frame (see `render::Drawn::moving`): this frame's are both, those first.
+    content: Vec<view::HitBox>,
+    moving: Vec<view::HitBox>,
 }
 
 impl Readings {
@@ -1790,7 +1815,7 @@ impl Readings {
     }
 
     fn new(choice: Choice) -> Self {
-        Readings { layers: PanelLayers::default(), choice, last: None, morph: None, drawn: Vec::new(), morph_layer: Layer::default(), arranged: None, away: render::Away::default(), station_was: None, taken: None, scrolls: view::Scrolls::default(), tab: view::Tab::default(), laid: Vec::new(), lanes: crate::settings::Part::Monitor, only: None, note_shown: view::NoteShown::default(), source_shown: view::SourceShown::default(), choice_shown: view::ChoiceShown::default(), hits: Vec::new() }
+        Readings { layers: PanelLayers::default(), choice, last: None, morph: None, drawn: Vec::new(), morph_layer: Layer::default(), arranged: None, away: render::Away::default(), station_was: None, taken: None, scrolls: view::Scrolls::default(), tab: view::Tab::default(), laid: Vec::new(), lanes: crate::settings::Part::Monitor, only: None, note_shown: view::NoteShown::default(), source_shown: view::SourceShown::default(), choice_shown: view::ChoiceShown::default(), hits: Vec::new(), content: Vec::new(), moving: Vec::new() }
     }
 
     /// Where a press finds what it shows, as it was drawn this frame: anew (where `drawn` says), or from its layers as
@@ -2250,6 +2275,7 @@ impl Widgets {
         match part {
             None => {
                 let mut widget = self.list.remove(index);
+                card_gone_with(widget.window.hwnd);
                 widget.gone();
                 widget.window.destroy();
             }
@@ -2615,7 +2641,8 @@ impl Widgets {
             // (What the card shows of, where the pointer passed over other days on its way to a day's.)
             (hit, Some(kept)) if kept.carded() && over.is_none() && widget.carding && cursor_position().is_some_and(crate::ui::hover_card::holds) => Some(crate::ui::hover_card::showing().unwrap_or(kept)),
             // (So on the way from an event's row to its card, looked at: that row still, its card up.)
-            (hit, Some(kept @ view::Hit::Calendar(view::calendar::CalendarHit::Event(_)))) if over.is_none() && cursor_position().is_some_and(|at| crate::ui::calendar::edit::keeps(widget.window.hwnd, at)) => Some(kept),
+            // (Over another event's row, only as it heads on over it to the card.)
+            (hit, Some(kept @ view::Hit::Calendar(view::calendar::CalendarHit::Event(_)))) if over.is_none() && cursor_position().is_some_and(|at| crate::ui::calendar::edit::keeps_over(widget.window.hwnd, at, matches!(hit, Some(view::Hit::Calendar(view::calendar::CalendarHit::Event(other))) if Some(other) != crate::ui::calendar::edit::shown_for(widget.window.hwnd)))) => Some(kept),
             // (On the way from the output's name to the sound's page beside it, or on the page: the name still.)
             (hit, Some(view::Hit::Outputs)) if hit != Some(view::Hit::Outputs) && !hit.is_some_and(|hit| hit.slider().is_some() || matches!(hit, view::Hit::Media(crate::playing::Key::Mute, _))) && crate::ui::beside::sound_up_for(widget.window.hwnd) && cursor_position().is_some_and(crate::ui::beside::sound_holds) => Some(view::Hit::Outputs),
             (hit, _) => hit,
@@ -3384,6 +3411,7 @@ impl Widgets {
             }
             if hidden {
                 widget.window.hide();
+                card_gone_with(widget.window.hwnd);
                 // (Nothing behind it looked at meanwhile: as it shows again, again.)
                 widget.hidden();
                 continue;
@@ -3517,6 +3545,7 @@ impl Widgets {
             if back {
                 let mut widget = self.list.remove(index);
                 note("widget: a note pulled off the panel gone back to it, not stuck");
+                card_gone_with(widget.window.hwnd);
                 widget.gone();
                 widget.window.destroy();
             } else {
@@ -3570,6 +3599,7 @@ impl Widgets {
         let (Some(guest), Some(_)) = (self.list.iter().position(|w| w.window.hwnd.0 as isize == drop.guest), self.list.iter().position(|w| w.window.hwnd.0 as isize == drop.target)) else { return };
         let mut guest = self.list.remove(guest);
         crate::ui::window::let_go_of_capture(guest.window.hwnd);
+        card_gone_with(guest.window.hwnd);
         guest.drop_hint();
         if guest.tip.take().is_some() | std::mem::take(&mut guest.saying) {
             crate::ui::tip::hide();
@@ -3646,6 +3676,7 @@ impl Widgets {
     /// under the pointer gone with it (the pointer, no longer over it, would never take it away).
     fn put_away_at(&mut self, index: usize) {
         let widget = self.list.remove(index);
+        card_gone_with(widget.window.hwnd);
         if widget.tip.is_some() || widget.saying {
             crate::ui::tip::hide();
         }
@@ -4166,6 +4197,7 @@ impl Widget {
             saying: false,
             said: None,
             carding: false,
+            holding: None,
             eventing: None,
             grid: Default::default(),
             resting: Default::default(),
@@ -4401,7 +4433,9 @@ impl Widget {
     /// may be looked at larger is, told to the look at one of them up (see `ui::look::tiles`).
     fn show_stations(&self) {
         let on_screen = self.hits_on_screen();
-        crate::station::run::shows_at(self.window.hwnd, on_screen.iter().filter_map(|(rect, hit)| Some((*rect, hit.lands()?))).collect());
+        // (Another PC's storage lane takes no folder: those told of there are its own.)
+        let lands = |hit: &view::Hit| hit.lands().filter(|lands| self.there.is_none() || !matches!(lands, crate::station::run::Lands::Folders));
+        crate::station::run::shows_at(self.window.hwnd, on_screen.iter().filter_map(|(rect, hit)| Some((*rect, lands(hit)?))).collect());
         crate::ui::look::tiles(self.window.hwnd, crate::panel::looks_in(&on_screen).into_iter().map(|(hit, rect)| (hit.key(), rect)).collect());
     }
 
@@ -4856,12 +4890,32 @@ impl Widget {
     /// folder, one of a list down its lane, as on a panel; for the dock's spots, under or over a widget laid across, as
     /// they are laid along it.)
     fn follow_card(&mut self, theme: &Theme, prefs: &crate::ui::prefs::Prefs, lang: crate::ui::text::Lang) {
-        if self.follow_event(lang) {
-            return;
+        // Held (see `hover_card::hold`): up wherever the pointer goes, of what it was held for, shown on only as it
+        // comes; beside another window, none of this one's meanwhile.
+        let held = match crate::ui::hover_card::held() {
+            Some(owner) if owner != self.window.hwnd => return,
+            Some(_) => crate::ui::hover_card::showing(),
+            None => None,
+        };
+        // (Come in and held: as what it tells changes, drawn so, while what it is of shows here. Else as it is.)
+        let settled = held.is_some() && !crate::ui::hover_card::gliding();
+        if held.is_none() {
+            // (Let go, it stays away while the pointer stays where it was: see `hover_card::kept_away`.)
+            if crate::ui::hover_card::kept_away(self.window.hwnd, self.hit_hover) {
+                self.resting.off();
+                self.carding = false;
+                return;
+            }
+            if self.follow_event(lang) {
+                return;
+            }
         }
-        // (None while a card or a picker it opened is up over it: that is what the pointer is about.)
-        let hit = match self.hit_hover {
-            Some(hit) if hit.carded() && !crate::ui::calendar::edit::up_for(self.window.hwnd) && !crate::ui::pick::up_for(self.window.hwnd) => hit,
+        // (None while a card or a picker it opened is up over it: that is what the pointer is about. One to be held, of
+        // what was pressed, at once, wherever the pointer went since.)
+        let forced = held.or(self.holding);
+        let hit = match (forced, self.hit_hover) {
+            (Some(hit), _) => hit,
+            (None, Some(hit)) if hit.carded() && !crate::ui::calendar::edit::up_for(self.window.hwnd) && !crate::ui::pick::up_for(self.window.hwnd) => hit,
             _ => {
                 self.resting.off();
                 if std::mem::take(&mut self.carding) {
@@ -4871,12 +4925,15 @@ impl Widget {
             }
         };
         let now = Instant::now();
-        if self.resting.on(hit, self.carding, now) > now {
+        if forced.is_none() && self.resting.on(hit, self.carding, now) > now {
             return;
         }
         // (Every spot that has one: what is behind each one's card is taken with this one's, see `hover_card::show`.)
         let on_screen = self.hits_on_screen();
         let spots: Vec<_> = on_screen.iter().filter(|(_, hit)| hit.carded()).map(|&(rect, hit)| (hit, rect)).collect();
+        if settled && !spots.iter().any(|(spot, _)| Some(*spot) == held) {
+            return;
+        }
         let (by, screen) = (self.rect(), self.contact.monitor);
         let side = side_of(hit, by, screen);
         let look = self.menu_look();
@@ -4889,9 +4946,14 @@ impl Widget {
         });
         let lane = on_screen.iter().find(|(_, hit)| *hit == view::Hit::FoldersArea).map(|(rect, _)| *rect);
         let (whole, by) = (by, crate::ui::hover_card::beside(hit, by, lane, side));
+        // (Another PC shown: the folders it told of, none known yet where it told none.)
+        let there = self.there.as_ref().map(|there| crate::pcs::machine(&there.pc, |machine| machine.folders.clone()).unwrap_or_default());
         self.resting.shown();
-        crate::ui::hover_card::show(self.window.hwnd, crate::ui::hover_card::Of { hit, theme, prefs, lang, look, whole }, by, &spots, side, clear);
+        crate::ui::hover_card::show(self.window.hwnd, crate::ui::hover_card::Of { hit, theme, prefs, lang, look, whole, there }, by, &spots, side, clear);
         self.carding = true;
+        if self.holding.take().is_some() {
+            crate::ui::hover_card::hold();
+        }
     }
 
     /// The card of the event whose row the pointer rests on, looked at (see `calendar::edit`): shown after its rest, at
@@ -5269,6 +5331,16 @@ impl Widget {
                                         crate::ui::naming::press(&self.window, &self.gfx, into);
                                     }
                                 }
+                                // (No place known and nothing read: a city chosen. Else its card, up at once as it is
+                                // drawn next, held.)
+                                // (Unless the press let its card go: put away so.)
+                                Some(view::Hit::Weather) if crate::ui::hover_card::press_let_go() => {}
+                                Some(view::Hit::Weather) if view::weather::wants_place() => crate::show_workbench_settings(self.box_on_screen(view::Hit::Weather)),
+                                Some(view::Hit::Weather) => {
+                                    crate::ui::hover_card::ask_again();
+                                    self.holding = Some(view::Hit::Weather);
+                                    self.next_frame = Instant::now();
+                                }
                                 Some(view::Hit::Calendar(hit)) => match crate::ui::calendar::pressed(hit) {
                                     crate::ui::calendar::Act::Nothing => {}
                                     // (Its card held: in front, where it is changed.)
@@ -5288,6 +5360,7 @@ impl Widget {
                                     crate::ui::calendar::Act::Problem => crate::show_calendar_settings(self.box_on_screen(view::Hit::Calendar(view::calendar::CalendarHit::Problem))),
                                 },
                                 Some(view::Hit::Ai(source)) => view::ai::toggle(source),
+                                Some(view::Hit::PortServices) => view::ports::toggle_services(),
                                 Some(view::Hit::Media(key, follow)) => match &self.there {
                                     Some(there) => crate::pcs::playback::act(&there.pc, crate::playing::Act::Key(key)),
                                     None => crate::playing::act_on(follow, crate::playing::Act::Key(key)),
@@ -5295,13 +5368,15 @@ impl Widget {
                                 // Another PC's page: reached again, or this PC shown.
                                 Some(view::Hit::PcRetry) => self.retry_pc(),
                                 Some(view::Hit::PcHome) => self.show_pc(None),
-                                Some(view::Hit::Drive(letter)) => crate::panel::open_drive(letter),
-                                Some(view::Hit::Folder(number)) => crate::panel::open_folder(number),
+                                // (Another PC's are not opened here: see `view::folders::Row`.)
+                                Some(view::Hit::Drive(letter)) if self.there.is_none() => crate::panel::open_drive(letter),
+                                Some(view::Hit::Folder(number)) if self.there.is_none() => crate::panel::open_folder(number),
                                 Some(view::Hit::Address(address)) => {
                                     crate::panel::copy_address(address, self.window.hwnd);
                                     self.next_frame = Instant::now();
                                 }
                                 Some(view::Hit::AiKey(source)) => crate::show_ai_key(source.id(), self.box_on_screen(view::Hit::AiKey(source))),
+                                Some(view::Hit::Stop) => crate::show_history(self.box_on_screen(view::Hit::Stop)),
                                 // Its process list sorted by the header clicked, as a panel's is (the sort is one for
                                 // all: kept, every one shows it as it restyles).
                                 Some(view::Hit::Sort(sort)) => {
@@ -5854,6 +5929,7 @@ impl Widget {
             wide: 0,
             lit: 1.0,
             playing: None,
+            folders: Default::default(),
         });
         let pcs = there.as_ref().map(|there| &there.pcs).or(here.as_ref());
         let (info, history, seen, prefs, interval) = match there.as_ref().and_then(|there| there.readings.as_ref()) {
@@ -6125,10 +6201,12 @@ impl Widget {
         }
         // The sound's page opened as the pointer rests on the output's name, closed as it has left it, the page and
         // their way between (see `outputs::Rest`).
+        // (Only where the pointer is on it, not on a window over it: see `window::covered_at`.)
+        let pointed = hovered && !cursor.is_some_and(|c| crate::ui::window::covered_at(self.window.hwnd, c));
         let sound_up = crate::ui::beside::sound_up_for(self.window.hwnd);
         let sound_holds = sound_up && cursor.is_some_and(crate::ui::beside::sound_holds);
         // (On the name where the pointer is now, as the PCs' name is: see below.)
-        let on_outputs = hovered && cursor.is_some_and(|c| self.hits_on_screen().iter().any(|(rect, hit)| *hit == view::Hit::Outputs && c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom));
+        let on_outputs = pointed && cursor.is_some_and(|c| self.hits_on_screen().iter().any(|(rect, hit)| *hit == view::Hit::Outputs && c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom));
         match self.sound_rest.follow(on_outputs, sound_holds, sound_up, now) {
             crate::ui::outputs::Act::Open => self.open_sound(),
             crate::ui::outputs::Act::Close => crate::ui::beside::close(),
@@ -6138,7 +6216,7 @@ impl Widget {
         // (On the button by where it is on the screen, not by what the pointer's moves last lit: the flyout taking the
         // front, what they lit was let go of while the pointer stayed on the button, and the flyout closed as it came.)
         let tray_holds = cursor.is_some_and(crate::ui::hidden_icons::holds);
-        let on_button = hovered && cursor.is_some_and(|c| self.hits_on_screen().iter().any(|(rect, hit)| *hit == view::Hit::Time && c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom));
+        let on_button = pointed && cursor.is_some_and(|c| self.hits_on_screen().iter().any(|(rect, hit)| *hit == view::Hit::Time && c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom));
         let tray_up = crate::ui::hidden_icons::up_from(self.window.hwnd);
         match self.tray_rest.follow(on_button, tray_holds, tray_up, now) {
             crate::ui::outputs::Act::Open => self.open_tray(),
@@ -6147,7 +6225,7 @@ impl Widget {
         }
         // So is the list of the PCs, as the pointer rests on the name of the one shown and leaves it (and the list).
         let name = self.hits_on_screen().into_iter().find(|(_, hit)| *hit == view::Hit::PcName).map(|(rect, _)| rect);
-        let on_name = hovered && cursor.zip(name).is_some_and(|(c, rect)| c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom);
+        let on_name = pointed && cursor.zip(name).is_some_and(|(c, rect)| c.x >= rect.left && c.x < rect.right && c.y >= rect.top && c.y < rect.bottom);
         // (On the list, or on the way to it from the name: see `outputs::on_way`.)
         if self.pcs_up.is_none() {
             self.pcs_way = Default::default();
@@ -7009,14 +7087,15 @@ impl Widget {
         use view::PcStatus;
         let there = self.there.as_mut()?;
         let since = there.since;
-        let known = crate::pcs::machine(&there.pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown()));
+        let known = crate::pcs::machine(&there.pc, |machine| (crate::pcs::status(Some(machine), since, now), machine.info.clone(), machine.history.samples(), machine.seen.clone(), machine.interval_ms, machine.playback.shown(), machine.folders.clone()));
         let status = known.as_ref().map_or_else(|| crate::pcs::status(None, since, now), |known| known.0);
+        let folders = known.as_ref().map(|known| known.6.clone()).unwrap_or_default();
         // (Its controls act on it only while its readings are current: not on what was last heard of it.)
         let playing = known.as_ref().and_then(|known| known.5.as_ref()).map(|played| crate::pcs::playback::there(played, crate::pcs::playback::now_ms(), status == PcStatus::Current));
         // (Its readings there to show only where it shows some of what they are: its time only once what plays there is
         // known, its GPUs' only where it has some.)
         let alone = self.content.only().is_some();
-        let readings = known.and_then(|(_, info, samples, seen, interval_ms, _)| {
+        let readings = known.and_then(|(_, info, samples, seen, interval_ms, _, _)| {
             let info = info?;
             let prefs = crate::panel::remote_prefs(prefs, &info, alone);
             let shows = !samples.is_empty() && !view::remote_ids(&prefs, playing.is_some()).is_empty();
@@ -7044,7 +7123,7 @@ impl Widget {
             }
         };
         self.hits_moved |= told_otherwise;
-        let pcs = view::Pcs { dots, shown: at, status: shown, tall: self.pc_room.0, wide: self.pc_room.1, lit, playing };
+        let pcs = view::Pcs { dots, shown: at, status: shown, tall: self.pc_room.0, wide: self.pc_room.1, lit, playing, folders };
         Some(ThereNow { readings, pcs, fading: lit != lit_to })
     }
 
@@ -7862,6 +7941,36 @@ mod tests {
                 assert_eq!(page(&shown.drawn_at(size, false)), page(&shown.layout), "{skin:?} {size:?}");
             }
         }
+    }
+
+    /// A time widget sized by hand taller than its lane tells the forecast in the room (the next hours, then the days
+    /// too), as one laid out so when it is made does: laid out again for the hand's size, it was given none, and its
+    /// lane stood over an empty widget (the owner saw it so).
+    #[test]
+    fn a_time_widget_made_taller_by_hand_tells_the_forecast() {
+        let _pretending = crate::pretending();
+        crate::weather::pretend(crate::weather::Shown { forecast: Some(crate::weather::made_up(true)), why: None });
+        let theme = Theme::new(Skin::Glass, false);
+        let info = view::tests::info();
+        let workbench: Vec<_> = crate::ui::prefs::WORKBENCH.iter().map(|id| serde_json::json!({ "id": id, "on": *id == "time" })).collect();
+        let prefs = Prefs::resolve(&serde_json::json!({ "workbench": workbench }), &[]).holding(crate::settings::Part::Workbench);
+        let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(view::tests::sample(None, None, None))]));
+        let seen = Seen::of(history);
+        let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: view::Scrolls::default(), tab: view::Tab::default(), hover: None, thumbs: &view::RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+        let [(_, heights)] = view::heights(&scene).try_into().expect("the time lane alone");
+        assert!(heights[2] > heights[0], "{heights:?}");
+        let choice = Choice { form: Form::Lanes { detail: view::Detail::Full, columns: 1 }, scale: 1.0, extra: (0.0, 0.0) };
+        let told_at = |tall: f32| {
+            let (_, layout, detail) = laid_out(&scene, &theme, crate::settings::Part::Workbench, choice, false, Some((340.0, tall)), (1920.0, 1080.0));
+            assert_eq!(detail, view::Detail::Full);
+            layout.told()[0]
+        };
+        let natural = view::Layout::with_columns(vec![heights[0]], 1, &theme).height();
+        assert_eq!(told_at(natural), 0.0);
+        let more = heights[2] - heights[0];
+        assert!((told_at(natural + more + 40.0) - more).abs() < 0.5, "all of it told, the rest left over");
+        let some = told_at(natural + more / 2.0);
+        assert!(some > 0.0 && some < more, "{some}");
     }
 
     /// The AI component's widget sized by hand across where it is laid out otherwise (low and wide, its rings in a strip,

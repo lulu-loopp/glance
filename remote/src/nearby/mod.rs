@@ -208,6 +208,12 @@ pub enum Event {
     Machine { pc: String, info: Value, interval_ms: u64 },
     /// Its samples, oldest first, their times as this PC's clock has them.
     Samples { pc: String, samples: Vec<Value> },
+    /// The folders its storage component tells the sizes of, as it told them (told again as they change).
+    Folders { pc: String, folders: Value },
+    /// What the phone's page of a paired PC answered `job` (`link::Command::Page`): none where it did not, and why where
+    /// it was asked ("unreached": it was not reached; "outdated": its Glance has no such page for a PC; "refused": it
+    /// does not let this PC view it, or do that).
+    Paged { job: u64, pc: String, answer: Option<Value>, why: Option<&'static str> },
     /// How viewing it goes.
     Viewing { pc: String, state: pcs::Viewing },
     /// How a paired PC answered its hello: reached or not, whether it lets this PC view it, its loads where it does.
@@ -297,6 +303,10 @@ pub struct Kept {
     /// What this PC is called, to others as to phones (`Config::name`, put here by `run::kept_of`: not kept here).
     #[serde(skip)]
     pub name: String,
+    /// No paired device may control this PC, phone or PC: the remote is off (`Config::remote`, put here by
+    /// `run::kept_of`: not kept here).
+    #[serde(skip)]
+    pub remote_off: bool,
     pub trusted: Vec<Trusted>,
     /// Devices not trusted are turned away, not asked about.
     pub others_refused: bool,
@@ -456,6 +466,12 @@ impl Kept {
     /// The PC paired with this one by the certificate of `fingerprint`, if it is.
     pub fn paired_with(&self, fingerprint: &str) -> Option<&Paired> {
         self.paired.iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint))
+    }
+
+    /// Whether the PC of `fingerprint` may control this one: paired, let do so (see `Paired::controls_me`), and the
+    /// remote on.
+    pub fn controlled_by(&self, fingerprint: &str) -> bool {
+        !self.remote_off && self.paired_with(fingerprint).is_some_and(Paired::controls_me)
     }
 
     /// The PC of `fingerprint`, called `alias`, reached at `at` (the first where it answered, the others where it is

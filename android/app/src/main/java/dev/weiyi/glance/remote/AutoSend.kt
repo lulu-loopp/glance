@@ -253,11 +253,19 @@ object AutoSend {
         val (sent, since) = if (kind == 'v') "videos" to "videos_since" else "photos" to "photos_since"
         synchronized(lock) {
             val edit = kept(context).edit().putBoolean(sent, on).putLong(since, now())
-            // (Turned off, what of it waits is not sent.)
-            if (!on) edit.putString("queue", JSONArray(queue(context).filter { it.kind != kind }.map { it.name }).toString())
+            // Turned off, what of it waits is not sent: taken from the queue, and the run sending now (which holds what
+            // it took of it) stopped, what is left sent by a run of its own.
+            val left = queue(context).filter { it.kind != kind }
+            if (!on) edit.putString("queue", JSONArray(left.map { it.name }).toString())
             edit.commit()
+            if (!on && sender != null) {
+                sender?.stop()
+                sender = null
+                context.getSystemService(JobScheduler::class.java).cancel(SEND)
+                if (left.isNotEmpty()) send(context)
+            }
+            arm(context)
         }
-        if (to(context) != null) arm(context)
     }
 
     /**
@@ -271,8 +279,13 @@ object AutoSend {
         look(context)
     }
 
-    /** What is taken of what is sent is noticed (again: as the phone starts, and after each time it was). */
-    fun arm(context: Context) {
+    /**
+     * What is taken of what is sent is noticed (again: as the phone starts, and after each time it was), as the kinds
+     * sent are now: read and registered together under [lock], so that one registered from what was chosen before
+     * cannot replace one of what is chosen since. Sending to no PC, nothing is.
+     */
+    fun arm(context: Context): Unit = synchronized(lock) {
+        if (to(context) == null) return
         val watch = JobInfo.Builder(WATCH, ComponentName(context, PhotoWatch::class.java))
             // (A burst of photos is told as one: sent together.)
             .setTriggerContentUpdateDelay(1500)
@@ -478,7 +491,7 @@ class PhotoWatch : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         thread(name = "auto-send-look") {
             AutoSend.look(this)
-            if (AutoSend.to(this) != null) AutoSend.arm(this)
+            AutoSend.arm(this)
             jobFinished(params, false)
         }
         return true

@@ -1025,6 +1025,10 @@ pub struct Settings {
     /// Whether an edge that opens what plays opens it only while music plays (see `panel::edge_opens`).
     #[serde(default)]
     pub music_when_playing: bool,
+    /// The PCs paired in the order the user put them (by their fingerprints: see `pcs::follow_settings`), each list of
+    /// them in that order. Those not in it follow, in the order they were paired.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pcs_order: Vec<String>,
     /// The calendars whose events are not shown, by their keys (see `calendar::store`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calendars_hidden: Vec<String>,
@@ -1038,6 +1042,10 @@ pub struct Settings {
     /// `calendar::account`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calendar_accounts: Vec<CalendarAccount>,
+    /// The city the weather is shown for, where the user chose one (none: where Windows' location service says this PC
+    /// is, see `weather`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_place: Option<WeatherPlace>,
     /// Whether what a device nearby sends is told at the screen's edge while the panel is put away (see `ui::peek`): a
     /// device asking to send is asked about there either way.
     pub nearby_notice: bool,
@@ -1051,6 +1059,11 @@ pub struct Settings {
     /// organizer, the storage panel's folders and AI tools' file tools read. Off, no drive is listed or kept current
     /// (what was kept of each stays on disk, read on from as it is turned on again).
     pub file_index: bool,
+    /// Whether the readings of the last day are kept on disk as they are taken (see `history`).
+    pub history: bool,
+    /// The readings whose lines the history's page lays over its chart, in the order they were chosen (by
+    /// `history::Field::key`).
+    pub history_lines: Vec<String>,
     pub view: serde_json::Value,
 }
 
@@ -1272,14 +1285,18 @@ impl Default for Settings {
             event_lead: Some(5),
             event_all_day: false,
             music_when_playing: false,
+            pcs_order: Vec::new(),
             calendars_hidden: Vec::new(),
             calendar_home: None,
             calendar_subscriptions: Vec::new(),
             calendar_accounts: Vec::new(),
+            weather_place: None,
             nearby_notice: true,
             nearby_folder: None,
             agent_interface: false,
             file_index: true,
+            history: true,
+            history_lines: ["cpu.celsius", "cpu.watts", "cpu.ghz"].map(String::from).to_vec(),
             view: serde_json::Value::Null,
         }
     }
@@ -1348,6 +1365,17 @@ pub struct CalendarSubscription {
     pub name: String,
     pub colour: u32,
     pub site: String,
+}
+
+/// A city the weather is shown for (see `weather::search`): its name as shown, where it lies (its city or province: see
+/// `weather::Found`), and where it is.
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+pub struct WeatherPlace {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub within: String,
+    pub latitude: f64,
+    pub longitude: f64,
 }
 
 /// A Google or Outlook account connected for its calendars (see `calendar::account`): what it is known by, whose it is
@@ -1961,6 +1989,8 @@ mod tests {
     #[test]
     fn the_file_index_is_on_unless_turned_off() {
         assert!(Settings::default().file_index);
+        assert!(Settings::default().history);
+        assert!(serde_json::from_str::<Settings>(r#"{"agent_interface":true}"#).unwrap().history);
         let before: Settings = serde_json::from_str(r#"{"agent_interface":true}"#).unwrap();
         assert!(before.file_index, "settings kept before it was a setting");
         let off: Settings = serde_json::from_str(r#"{"file_index":false}"#).unwrap();

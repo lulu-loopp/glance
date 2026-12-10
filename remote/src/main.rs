@@ -473,14 +473,33 @@ impl Helper {
         }
     }
 
-    fn state(&self) -> Value {
-        // As OpenRGB has them; while it is not running, as this helper last
-        // set them. A laptop whose lights are its keys' is never asked of
-        // OpenRGB (see `lights`): as set here, whatever OpenRGB last had.
-        let kept = self.state.lock().unwrap().lights;
+    /// Whether the lights are on: as OpenRGB has them; while it is not running, as this helper last set them (none: not
+    /// known). A laptop whose lights are its keys' is never asked of OpenRGB (see `lights`): as set here, whatever
+    /// OpenRGB last had. Whether there is the program the lights are set by at all; and whether, of those, there is the
+    /// program that sets a board's and a card's lights and their colours (not asked on a laptop whose lights are its
+    /// keys').
+    fn lit_now(&self) -> (Option<bool>, bool, bool) {
+        let (kept, devices) = {
+            let state = self.state.lock().unwrap();
+            (state.lights, state.devices)
+        };
         let known = if lights_are_keys() { None } else { lights::known() };
-        let lights = known.as_ref().map(|devices| devices.iter().any(lights::Device::lit)).or(kept);
+        let lit = known.as_ref().map(|devices| devices.iter().any(lights::Device::lit)).or(kept);
+        let there = lights_there(keys::there(), cooler::there(), lights::program(&self.config).is_some(), known.map(|devices| devices.len()).or(devices));
+        let coloured = if lights_are_keys() { keys::coloured() } else { lights::program(&self.config).is_some() };
+        (lit, there, coloured)
+    }
+
+    fn state(&self) -> Value {
+        let (lights, there, coloured) = self.lit_now();
         let light = self.light.lock().unwrap().clone();
+        // (The colour they are in now, where that is not their own: following the heat, how warm the PC is.)
+        let reads = reads::read();
+        let shown = (light.effect == Effect::Heat).then(|| reads.as_ref().and_then(reads::hottest).map(heat)).flatten();
+        let mut light = serde_json::to_value(&light).unwrap();
+        if let Some(shown) = shown {
+            light["shown"] = json!(shown);
+        }
         let playing = media::playing();
         let state = self.state.lock().unwrap();
         let sound = actions::volume();
@@ -490,15 +509,14 @@ impl Helper {
             "version": env!("CARGO_PKG_VERSION"),
             "lights": lights,
             // Whether there is the program the lights are set by at all (none: the phone has no lights to show).
-            "lights_there": lights_there(keys::there(), cooler::there(), lights::program(&self.config).is_some(), known.map(|devices| devices.len()).or(state.devices)),
-            // And whether, of those, there is the program that sets a board's and a card's lights and their colours
-            // (not asked on a laptop whose lights are its keys': see `lights`).
-            "colours_there": if lights_are_keys() { keys::coloured() } else { lights::program(&self.config).is_some() },
+            "lights_there": there,
+            // And whether, of those, there is the program that sets their colours.
+            "colours_there": coloured,
             // A laptop is drawn as one, and its lights are called what they are.
             "laptop": actions::laptop(),
             "light": light,
             "colours": *self.colours.lock().unwrap(),
-            "reads": reads::read(),
+            "reads": reads,
             // A laptop's keys: how bright their light is set to be with the lights on (not known till chosen), of how bright it goes.
             "keys": keys::there().then(|| json!({ "level": *self.keys.lock().unwrap(), "most": keys::MOST })),
             "media": playing.map(|media| json!({ "title": media.title, "artist": media.artist, "app": media.app, "playing": media.playing })),
@@ -1414,6 +1432,9 @@ fn main() -> std::io::Result<()> {
     // (A media key pressed for a paired PC's control: as for a phone's.)
     let pressing = helper.clone();
     let _ = nearby::pcs::KEY_PRESSED.set(Box::new(move || pressing.key_pressed()));
+    // (The phone's page, for a paired PC: answered as this PC itself is, its switches looked at in `nearby::pcs`.)
+    let paging = helper.clone();
+    let _ = nearby::pcs::PAGE.set(Box::new(move |method, path, body| paging.act(method, path, body, "", std::net::Ipv4Addr::LOCALHOST.into())));
     // Night a helper before this one put on and did not end (it was ended first): ended now, as the monitors it kept
     // dark are put on again (above), the power plan, the sound and the lights as they were before it.
     if let Some(left) = helper.config.night.clone() {

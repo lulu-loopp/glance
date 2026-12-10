@@ -6,15 +6,19 @@
 //! its lane, see `beside`), its middle by that spot's, on its screen. A window of its own, one for this thread, that goes as the window it is beside is hidden or
 //! destroyed. A dock's takes the pointer on its sheet alone, and stays while the pointer is on the spot, on the card or
 //! on its way between them (see `holds`); a folder's lets the pointer through, and goes as it leaves the folder's row.
+//! The weather's is kept so too, and held as its spot is pressed (see `hold`): up wherever the pointer goes, till a
+//! press away from it, Esc, or the window it is of going.
 
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
 use super::gfx::{self, Gfx};
 use super::life::{Lives, Showing};
@@ -138,6 +142,14 @@ thread_local! {
     static CAME: Cell<Option<(Instant, f32)>> = const { Cell::new(None) };
     /// Since when it is going back the way it came, hidden (see `going_on`), and from how far in, till it is gone.
     static GOING: Cell<Option<(Instant, f32)>> = const { Cell::new(None) };
+    /// Held (see `hold`): the window that was in front before it, given the front back as Esc lets it go.
+    static HELD: Cell<Option<HWND>> = const { Cell::new(None) };
+    /// Let go (see `let_go`): beside which window, and of what, kept away while the pointer stays there.
+    static LET_GO: Cell<Option<(HWND, Hit)>> = const { Cell::new(None) };
+    /// The window last in front as it was held (none of its own: see `hold`).
+    static FRONT: Cell<Option<HWND>> = const { Cell::new(None) };
+    /// The press under way let it go (see `pressed`).
+    static PRESS_LET_GO: Cell<bool> = const { Cell::new(false) };
 }
 
 /// How far in it is now (0 to 1: see `appear`): coming, going, or in.
@@ -328,7 +340,7 @@ fn placed(by: RECT, at: POINT, side: Side, (plate_w, plate_h): (i32, i32), gap: 
 /// that and the edge of `whole` on that side (the card stood past all of them, columns away from its row), and the edge
 /// itself with none.
 pub fn beside(hit: Hit, whole: RECT, lane: Option<RECT>, side: Side) -> RECT {
-    let Some(lane) = lane.filter(|_| matches!(hit, Hit::Folder(_))) else { return whole };
+    let Some(lane) = lane.filter(|_| matches!(hit, Hit::Folder(_) | Hit::Port(_))) else { return whole };
     // (A lane lies there where there is room for another such as it.)
     let (across, down) = (lane.right - lane.left, lane.bottom - lane.top);
     match side {
@@ -380,11 +392,18 @@ fn within_area(inner: RECT, outer: RECT) -> bool {
     inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right && inner.bottom <= outer.bottom
 }
 
-/// What the card of `hit` tells, laid out as a lane: none where it has none now (a folder not counted yet).
-fn told(scene: &Scene, hit: Hit) -> Option<view::Lane> {
+/// What the card of `hit` tells, laid out as a lane: none where it has none now (a folder not counted yet). A folder's
+/// is of those another PC told of (`there`), or this one's.
+fn told(scene: &Scene, hit: Hit, there: Option<&Vec<crate::folders::Folder>>) -> Option<view::Lane> {
     match hit {
+        Hit::Weather => view::weather::card(scene),
+        Hit::Stop => view::stop_card(scene),
         Hit::AiSlot(spot) => view::ai::card(scene, spot),
-        Hit::Folder(number) => view::folders::card(scene, number),
+        Hit::Folder(number) => match there {
+            Some(there) => view::folders::card(scene, there, number),
+            None => view::folders::card(scene, &crate::folders::shown(), number),
+        },
+        Hit::Port(key) => view::ports::card(scene, key),
         Hit::Calendar(view::calendar::CalendarHit::Event(key)) => view::calendar::card(scene, key),
         Hit::Calendar(view::calendar::CalendarHit::Problem) => view::calendar::problem_card(scene),
         Hit::Calendar(view::calendar::CalendarHit::Day(number)) => view::calendar::day_card(scene, number),
@@ -395,7 +414,7 @@ fn told(scene: &Scene, hit: Hit) -> Option<view::Lane> {
 /// Whether the pointer may go from `hit` onto its card (a dock's: see `holds`). A day's is not: it is glanced at beside
 /// the panel as the pointer goes from day to day, its events scrolled by the wheel over the day.
 fn reached(hit: Hit) -> bool {
-    matches!(hit, Hit::AiSlot(_))
+    matches!(hit, Hit::AiSlot(_) | Hit::Weather)
 }
 
 /// How long the pointer rests on `hit` before its card shows, with none up: on a day less than on a folder or an event
@@ -449,7 +468,7 @@ pub fn showing() -> Option<Hit> {
 
 /// What the card shows of: `hit`, in `theme`, as `prefs` show the components (their modules held: see
 /// `Prefs::holding`), in `lang`, on a sheet that looks as a menu opened there does (`look`), in `whole` of a panel or a
-/// widget (on the screen).
+/// widget (on the screen), of another PC the panel shows (`there`: the folders it told of) or of this one (none).
 pub struct Of<'a> {
     pub hit: Hit,
     pub theme: &'a Theme,
@@ -457,6 +476,7 @@ pub struct Of<'a> {
     pub lang: Lang,
     pub look: Look,
     pub whole: RECT,
+    pub there: Option<Arc<Vec<crate::folders::Folder>>>,
 }
 
 /// Shows `of`'s card beside `by` (what it is drawn in, on the screen) on `side`, its middle by its spot's (among `spots`,
@@ -498,7 +518,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         music_apart: false,
         naming: None, pcs: None,
     };
-    let Some(lane) = told(&scene, of.hit) else { return hide() };
+    let Some(lane) = told(&scene, of.hit, of.there.as_deref()) else { return hide() };
     // Its list as far as it was scrolled while it showed this, else at its top.
     let most = lane.card_scrolls();
     let scrolled = match SCROLLED.get() {
@@ -582,7 +602,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
             super::theme::Skin::Glass => {
                 if card.reach.is_none_or(|reach| !within_area(sheet, reach)) {
                     let sheets = spots.iter().filter(|(spot, _)| reached(*spot) == reached(of.hit)).filter_map(|&(spot, about)| {
-                        let (plate, _) = sheet_of(of.theme, laid(&told(&scene, spot)?).lanes()[0]);
+                        let (plate, _) = sheet_of(of.theme, laid(&told(&scene, spot, of.there.as_deref())?).lanes()[0]);
                         Some(stood(by, about, side, (px(plate.0), px(plate.1)), gap, work, clear))
                     });
                     card.reach = reach(sheets.chain([sheet]));
@@ -649,6 +669,95 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         card.window.show();
         card.shown = Some(drawn_key);
     });
+}
+
+/// Held, as its spot was pressed (the weather's: see `Hit::Weather`), where it shows: in front with the keys, kept up
+/// wherever the pointer goes (what it is of not putting it away: see `held_for`), till something else comes in front
+/// (a press away from it, see `left`), Esc (see `let_go`), or the window it is of going. Whether it is (not let to the
+/// front, it is not).
+pub fn hold() -> bool {
+    CARD.with(|kept| {
+        let kept = kept.borrow();
+        let Some(card) = kept.as_ref().filter(|card| card.shown.is_some()) else { return false };
+        let hwnd = card.window.hwnd;
+        // (Itself in front, held again as it went: the window in front before it was held the first time.)
+        let before = Some(unsafe { GetForegroundWindow() }).filter(|&before| before != hwnd).or(FRONT.get()).unwrap_or_default();
+        card.window.take_keys(true);
+        if unsafe { GetForegroundWindow() } != hwnd && !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+            crate::journal::note("hover card: not let to the front; not held");
+            card.window.take_keys(false);
+            return false;
+        }
+        HELD.set(Some(before));
+        FRONT.set(Some(before));
+        true
+    })
+}
+
+/// The window it is held beside (see `hold`), where it is held.
+pub fn held() -> Option<HWND> {
+    HELD.get().map(|_| OWNER.get())
+}
+
+/// Whether it is held (see `hold`), beside the window `owner`.
+pub fn held_for(owner: HWND) -> bool {
+    held() == Some(owner)
+}
+
+/// A press begun on window `on` of this thread: held, it is let go by one on any but its own, the front given back
+/// (Glance's windows take no front as they are pressed). Whether this press did is kept till the next (see
+/// `press_let_go`).
+pub fn pressed(on: HWND) {
+    let away = HELD.get().is_some() && !owns(on);
+    PRESS_LET_GO.set(away);
+    if away {
+        let_go(true);
+    }
+}
+
+/// Whether the press under way let it go (see `pressed`): its spot pressed so, it is not to be opened again as that
+/// press ends. Asked once.
+pub fn press_let_go() -> bool {
+    PRESS_LET_GO.take()
+}
+
+/// Whether it is held and something else came in front of it since (a press away from it): to be let go.
+pub fn left() -> bool {
+    HELD.get().is_some() && CARD.with(|kept| kept.borrow().as_ref().is_some_and(|card| unsafe { GetForegroundWindow() } != card.window.hwnd))
+}
+
+/// Whether the card beside `owner` was let go (see `let_go`) of what the pointer is still `on` there: not to be shown
+/// again till the pointer has been on something else.
+pub fn kept_away(owner: HWND, on: Option<Hit>) -> bool {
+    match LET_GO.get() {
+        Some((of, hit)) if of == owner && on == Some(hit) => true,
+        Some((of, _)) if of == owner => {
+            LET_GO.set(None);
+            false
+        }
+        _ => false,
+    }
+}
+
+/// What was let go (see `let_go`) asked for again (its spot pressed): no longer kept away.
+pub fn ask_again() {
+    LET_GO.set(None);
+}
+
+/// Whether `hwnd` is its window.
+pub fn owns(hwnd: HWND) -> bool {
+    CARD.with(|kept| kept.borrow().as_ref().is_some_and(|card| card.window.hwnd == hwnd))
+}
+
+/// Held, let go of and put away: the window in front before it given the front back where it was let go by Esc
+/// (`give_back`), not where something else came in front.
+pub fn let_go(give_back: bool) {
+    let Some(before) = HELD.get() else { return };
+    LET_GO.set(showing().map(|hit| (OWNER.get(), hit)));
+    hide();
+    if give_back && !before.is_invalid() {
+        let _ = unsafe { SetForegroundWindow(before) };
+    }
 }
 
 /// A window of this thread hidden or destroyed (told by `Window`): the one the dock is drawn in, the card goes with it.
@@ -722,6 +831,11 @@ pub fn holds(at: POINT) -> bool {
 /// through meanwhile.
 pub fn hide() {
     CARD.with(|kept| {
+        if HELD.take().is_some() {
+            if let Some(card) = kept.borrow().as_ref() {
+                card.window.take_keys(false);
+            }
+        }
         if let Some(card) = kept.borrow_mut().as_mut().filter(|card| card.shown.is_some()) {
             if card.last.is_some() && card.surface.is_some() {
                 let now = Instant::now();
@@ -837,7 +951,7 @@ mod tests {
         let card = Card { window, gfx: gfx::for_main_screen().expect("graphics"), surface: None, words: gfx::Layer::default(), holds: None, way: Default::default(), reach: None, seen: None, behind: None, asked: None, frost: 1.0, showing: None, shown: Some(7), plain_words: gfx::Layer::default(), last: None };
         CARD.with(|kept| *kept.borrow_mut() = Some(card));
         let (theme, prefs) = (Theme::new(super::super::theme::Skin::Paper, false), Prefs::default());
-        let of = Of { hit: Hit::AiSlot(view::ai::Spot::Today), theme: &theme, prefs: &prefs, lang: Lang::En, look: Look::system(), whole: RECT::default() };
+        let of = Of { hit: Hit::AiSlot(view::ai::Spot::Today), theme: &theme, prefs: &prefs, lang: Lang::En, look: Look::system(), whole: RECT::default(), there: None };
         show(HWND::default(), of, RECT::default(), &[(Hit::AiSlot(view::ai::Spot::Sessions), RECT::default())], Side::Below, None);
         let card = CARD.with(|kept| kept.borrow_mut().take()).unwrap();
         assert_eq!(card.shown, None);

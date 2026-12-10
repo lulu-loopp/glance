@@ -68,7 +68,8 @@ pub(super) fn now_ms() -> u64 {
 
 /// What Glance told of its readings while viewed: of one generation (a first request after none begins another), its
 /// hardware and interval (`revision` counting how often they were told), its samples numbered as they came (the
-/// cursor), and whether its history was told whole yet.
+/// cursor), whether its history was told whole yet, and its folders (`folders_revision` counting how often they
+/// changed).
 #[derive(Default)]
 struct Mirrored {
     generation: u64,
@@ -82,6 +83,8 @@ struct Mirrored {
     asked: Option<Instant>,
     /// When Glance was told it is watched, this generation.
     told: Option<Instant>,
+    folders: Option<Value>,
+    folders_revision: u64,
 }
 
 impl Mirrored {
@@ -147,6 +150,15 @@ impl Mirror {
         self.came.notify_all();
     }
 
+    /// Glance told its folders: kept, where they changed, as another revision of them.
+    pub fn folders(&self, folders: Value) {
+        let mut kept = self.kept.lock().unwrap();
+        if kept.watched && kept.folders.as_ref() != Some(&folders) {
+            kept.folders = Some(folders);
+            kept.folders_revision += 1;
+        }
+    }
+
     /// Glance's history told whole.
     pub fn history_done(&self) {
         let mut kept = self.kept.lock().unwrap();
@@ -163,12 +175,13 @@ impl Mirror {
             return None;
         }
         let samples: Vec<&Value> = kept.samples.iter().map(|(_, _, sample)| sample).collect();
-        Some(json!({ "generation": generation, "revision": kept.revision, "next": kept.next, "now": now_ms(), "info": kept.info, "interval_ms": kept.interval_ms, "samples": samples }))
+        Some(json!({ "generation": generation, "revision": kept.revision, "next": kept.next, "now": now_ms(), "info": kept.info, "interval_ms": kept.interval_ms, "samples": samples, "folders": kept.folders, "folders_revision": kept.folders_revision }))
     }
 
-    /// The samples of `generation` from cursor `from` on, waited for up to `NEXT_WAITS` (none came: none): none at all
-    /// where the generation is over (another, or none, now).
-    fn next(&self, generation: u64, from: u64) -> Option<Value> {
+    /// The samples of `generation` from cursor `from` on, waited for up to `NEXT_WAITS` (none came: none), and its
+    /// folders where they are of another revision than `folders` (that of those the asker has): none at all where the
+    /// generation is over (another, or none, now).
+    fn next(&self, generation: u64, from: u64, folders: Option<u64>) -> Option<Value> {
         let mut kept = self.kept.lock().unwrap();
         kept.asked = Some(Instant::now());
         let (kept, _) = self.came.wait_timeout_while(kept, NEXT_WAITS, |kept| kept.watched && kept.generation == generation && kept.next <= from).unwrap();
@@ -176,7 +189,11 @@ impl Mirror {
             return None;
         }
         let samples: Vec<&Value> = kept.samples.iter().filter(|(cursor, _, _)| *cursor >= from).map(|(_, _, sample)| sample).collect();
-        Some(json!({ "revision": kept.revision, "next": kept.next, "now": now_ms(), "samples": samples }))
+        let mut answer = json!({ "revision": kept.revision, "next": kept.next, "now": now_ms(), "samples": samples, "folders_revision": kept.folders_revision });
+        if folders != Some(kept.folders_revision) {
+            answer["folders"] = kept.folders.clone().unwrap_or(Value::Null);
+        }
+        Some(answer)
     }
 
     /// No request for `UNWATCHED_AFTER`: let go of, Glance told (looked at now and then).
@@ -233,6 +250,35 @@ pub const MOST_PLAYING_TEXT: usize = 256;
 const MOST_TIME: u64 = 253_402_300_799_999;
 /// The farthest into a track a control may move it (seconds: a day).
 const MOST_SEEK: f64 = 86_400.0;
+
+// ---- The PC viewed: its remote's page, asked as a phone asks it ----
+
+/// The helper's remote answering a request of the phone's page (`method`, `path`, `body`) as this PC itself asks it
+/// (see its `act`): its answer, or why not (with the status).
+pub type Page = Box<dyn Fn(&str, &str, &[u8]) -> Result<Value, (u16, String)> + Send + Sync>;
+
+/// The helper's remote, once it is there.
+pub static PAGE: std::sync::OnceLock<Page> = std::sync::OnceLock::new();
+
+/// What a phone controlling this PC does on the phone's page, each `POST`ed as the page takes it: its screens, a
+/// monitor, its lights and their colours, a laptop's keys, what plays, its power plan, night, its sound, sleep.
+const PAGE_CONTROLS: [&str; 10] = ["/v1/screen", "/v1/monitor", "/v1/lights", "/v1/colours", "/v1/keys", "/v1/media", "/v1/power", "/v1/night", "/v1/volume", "/v1/sleep"];
+
+/// What a paired PC asks of the phone's page here (as `/page` takes it: `{ "method", "path", "body" }`): how this PC is
+/// (`GET /v1/state`, no body), or one of what a phone controlling it does (`PAGE_CONTROLS`, its body an object), as
+/// the method, the path and the body's bytes. Nothing else of the page (pairing, nearby transfer, what a browser sends):
+/// none.
+pub fn page_asked(body: &Value) -> Option<(String, String, Vec<u8>)> {
+    let said = |name: &str| body.get(name).and_then(Value::as_str);
+    let (method, path) = (said("method")?, said("path")?);
+    let asked = body.get("body").filter(|asked| !asked.is_null());
+    let bytes = match (method, asked) {
+        ("GET", None) if path == "/v1/state" => Vec::new(),
+        ("POST", Some(asked)) if asked.is_object() && PAGE_CONTROLS.contains(&path) => asked.to_string().into_bytes(),
+        _ => return None,
+    };
+    Some((method.to_string(), path.to_string(), bytes))
+}
 
 /// What plays on this PC and how loud, as the helper reads it: its title, artist, album and program (each empty where
 /// it is not said; all, with nothing playing), whether it plays, how far into its track it is and how long that is
@@ -675,7 +721,7 @@ impl Receiver {
                 }
                 let number = |name: &str| head.query(name).and_then(|value| value.parse::<u64>().ok());
                 let (Some(generation), Some(from)) = (number("generation"), number("from")) else { return Err((400, "no cursor")) };
-                let mut answer = self.mirror.next(generation, from).ok_or((409, "start again"))?;
+                let mut answer = self.mirror.next(generation, from, number("folders")).ok_or((409, "start again"))?;
                 answer["playing"] = self.playing_for(&paired.fingerprint);
                 if !viewing(&paired.fingerprint) {
                     return Err((403, "not allowed"));
@@ -684,12 +730,12 @@ impl Receiver {
                 Ok(Some((200, answer.to_string())))
             }
             ("POST", "/control") => {
-                if !paired.controls_me() {
+                if !(self.kept)().controlled_by(&paired.fingerprint) {
                     return Err((403, "not allowed"));
                 }
                 let control = control_asked(&json()?).ok_or((400, "not understood"))?;
                 // (Its switches looked at again as its turn comes: one turned off meanwhile, it is not done.)
-                let allowed = || (self.kept)().paired_with(&paired.fingerprint).is_some_and(super::Paired::controls_me);
+                let allowed = || (self.kept)().controlled_by(&paired.fingerprint);
                 let (taken, heard) = self.player.control(&control, &allowed)?;
                 // (What plays now told only to a PC still let view this one.)
                 if !viewing(&paired.fingerprint) {
@@ -735,6 +781,34 @@ impl Receiver {
                 let reply = self.replied(&question, DISK_FOR, &paired.fingerprint)?;
                 Ok(Some((200, reply.to_string())))
             }
+            // The phone's page here, as a phone paired with this PC asks it (see `page_asked`): how this PC is, for a PC
+            // let view it; what it does, for one let control it. Answered as the page answers a phone (where else it is
+            // reached, and nearby transfer, left out), with whether it may control this PC.
+            ("POST", "/page") => {
+                let (method, path, asked) = page_asked(&json()?).ok_or((400, "not understood"))?;
+                let controls = method != "GET";
+                let allowed = || viewing(&paired.fingerprint) && (!controls || (self.kept)().controlled_by(&paired.fingerprint));
+                if !allowed() {
+                    return Err((403, "not allowed"));
+                }
+                let page = PAGE.get().ok_or((503, "not running"))?;
+                self.viewed_by(paired);
+                let answered = page(&method, &path, &asked);
+                if let Err((_, why)) = &answered {
+                    crate::journal::note(format!("nearby: {path} {} asked was not done ({why})", paired.alias));
+                }
+                let mut answer = answered.map_err(|(status, _)| (status, "not done"))?;
+                // (A switch turned off while it was done: not answered.)
+                if !viewing(&paired.fingerprint) {
+                    return Err((403, "not allowed"));
+                }
+                if let Some(answer) = answer.as_object_mut() {
+                    answer.remove("nearby");
+                    answer.remove("addresses");
+                }
+                answer["control"] = json!((self.kept)().controlled_by(&paired.fingerprint));
+                Ok(Some((200, answer.to_string())))
+            }
             ("POST", "/sound") => {
                 if !paired.view_me {
                     return Err((403, "not allowed"));
@@ -742,11 +816,11 @@ impl Receiver {
                 let question = json!({ "sound": sound_asked(&json()?).ok_or((400, "not understood"))? });
                 self.viewed_by(paired);
                 let mut reply = self.replied(&question, SOUND_FOR, &paired.fingerprint)?;
-                reply["control"] = json!((self.kept)().paired_with(&paired.fingerprint).is_some_and(super::Paired::controls_me));
+                reply["control"] = json!((self.kept)().controlled_by(&paired.fingerprint));
                 Ok(Some((200, reply.to_string())))
             }
             ("POST", "/sound/set") => {
-                let allowed = || (self.kept)().paired_with(&paired.fingerprint).is_some_and(super::Paired::controls_me);
+                let allowed = || (self.kept)().controlled_by(&paired.fingerprint);
                 if !allowed() {
                     return Err((403, "not allowed"));
                 }
@@ -791,7 +865,7 @@ impl Receiver {
 
     /// What plays here and how loud, for the paired PC of `fingerprint` (see `played`), as its switches are now.
     fn playing_for(&self, fingerprint: &str) -> Value {
-        let controls = (self.kept)().paired_with(fingerprint).is_some_and(super::Paired::controls_me);
+        let controls = (self.kept)().controlled_by(fingerprint);
         played(&self.player.heard(), controls)
     }
 
@@ -1169,16 +1243,29 @@ fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
                 stop.unless_stopped(|| told.tell(Event::Playing { pc: pc.to_string(), playing }));
             }
         };
+        // (Its folders, told with an answer where they changed: the revision of those told, asked with the next.)
+        let mut folders_told = None;
+        let tell_folders = |answer: &Value, folders_told: &mut Option<u64>| {
+            let (Some(folders), Some(revision)) = (answer.get("folders").filter(|folders| folders.is_array()), answer.get("folders_revision").and_then(Value::as_u64)) else { return };
+            let event = Event::Folders { pc: pc.to_string(), folders: folders.clone() };
+            // (Too long to tell Glance in a line: not told.)
+            if serde_json::to_string(&event).is_ok_and(|line| line.len() <= MOST_LINE) {
+                stop.unless_stopped(|| told.tell(event));
+            }
+            *folders_told = Some(revision);
+        };
         stop.unless_stopped(|| {
             told.tell(machine);
             tell_samples(told, pc, samples, skew);
         });
+        tell_folders(&panel, &mut folders_told);
         tell_playing(&panel, came);
         state(Viewing::Reached);
         // Then what comes after, till it is begun again (its generation over, its hardware told again) or fails.
         while !stop.stopped() {
             let began = now_ms();
-            match answered(ask(at, &format!("/panel/next?generation={generation}&from={next}"))) {
+            let known = folders_told.map_or(String::new(), |revision| format!("&folders={revision}"));
+            match answered(ask(at, &format!("/panel/next?generation={generation}&from={next}{known}"))) {
                 Answered::Read(more) if number(&more, "revision") == revision => {
                     let came = now_ms();
                     if let Some(now) = more.get("now").and_then(Value::as_u64) {
@@ -1189,6 +1276,7 @@ fn view(receiver: &Receiver, pc: &str, stop: &Stop) {
                     if !samples.is_empty() {
                         stop.unless_stopped(|| tell_samples(told, pc, samples, skew));
                     }
+                    tell_folders(&more, &mut folders_told);
                     tell_playing(&more, came);
                 }
                 Answered::Read(_) | Answered::Again => break,
