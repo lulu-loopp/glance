@@ -6289,6 +6289,12 @@ impl Ui {
                     if wanted { p("正在开启…", "Turning on…") } else { p("正在关闭…", "Turning off…") }
                 } else if let Some(wanted) = self.raise_failed {
                     if wanted { p("未能开启内存灯光控制", "Couldn't turn on memory lighting") } else { p("未能关闭内存灯光控制", "Couldn't turn off memory lighting") }
+                } else if crate::source::memory_bus_silent() {
+                    // (Whatever OpenRGB is run with, it finds no module on a bus that answers nothing.)
+                    p(
+                        "主板的 SMBus 无响应，无法访问内存条，因此无法控制内存灯光",
+                        "The motherboard's SMBus isn't responding, so the memory modules and their lights can't be reached",
+                    )
                 } else {
                     p(
                         "内存灯光须由具有管理员权限的 OpenRGB 控制。开启后，OpenRGB 将随 Glance 以管理员权限运行。其他厂商的灯光软件可能覆盖此处的设置",

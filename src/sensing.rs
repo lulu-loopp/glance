@@ -248,6 +248,11 @@ pub fn run() {
                     break;
                 }
             }
+            if let Some(silent) = sampler.memory_bus_anew() {
+                if !tell(&Told::MemoryBus { silent }) {
+                    break;
+                }
+            }
         }
         // Gone: the pipes let go (which ends the listener's reading), for the rest to come again; no edge watched
         // till it says again which.

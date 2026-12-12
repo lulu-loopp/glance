@@ -36,6 +36,9 @@ pub enum Told {
     Found(Vec<String>),
     /// What they read, each time they read.
     Sample(Box<Sample>),
+    /// Whether the SMBus the memory modules are on does not answer (see `dimm::Missing::Silent`): as they start, and
+    /// as it changes.
+    MemoryBus { silent: bool },
     /// The games presenting frames, as they are seen now, and whether a game shows (as set by hand, or as it
     /// came back to by itself).
     Presenting { games: Vec<crate::presents::Presenting>, mode: GameModeSent },

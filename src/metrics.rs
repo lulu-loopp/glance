@@ -147,6 +147,10 @@ pub struct Sampler {
     /// The modules' sensors were not looked at as Glance started, another program having the bus: looked for again
     /// every so often, since when.
     dimms_awaited: Option<Instant>,
+    /// Whether the SMBus the modules are on does not answer (see `dimm::Missing::Silent`), as last read, and as last
+    /// told (see `memory_bus_anew`).
+    memory_bus_silent: bool,
+    memory_bus_told: Option<bool>,
     mic: Option<Microphone>,
     /// Each process's GPU use at the last sample, by process id.
     /// Each process's use of the GPUs (unread where an instance of its
@@ -355,9 +359,11 @@ impl Sampler {
             cpu_sensors,
             graphics_power: None,
             super_io_awaited: super_io.as_ref().and_then(|found| found.as_ref().err()).filter(|why| crate::superio::waits_for_the_bus(why)).map(|_| Instant::now()),
-            dimms_awaited: (dimms.as_ref().and_then(|found| found.as_ref().err()) == Some(&crate::dimm::Missing::BusHeld)).then(Instant::now),
+            dimms_awaited: dimms.as_ref().and_then(|found| found.as_ref().err()).is_some_and(|why| why.looked_for_again()).then(Instant::now),
             super_io: super_io.and_then(Result::ok).map(crate::superio::Watched::new),
             laptop_fans: laptop_fans.and_then(Result::ok),
+            memory_bus_silent: dimms.as_ref().and_then(|found| found.as_ref().err()) == Some(&crate::dimm::Missing::Silent),
+            memory_bus_told: None,
             dimms: dimms.and_then(Result::ok),
             mic,
             gpu_by_pid: None,
@@ -607,7 +613,7 @@ impl Sampler {
             cpu_sensors,
             board: self.board(),
             drive_temps: if self.hardware { crate::drives::temperatures() } else { Vec::new() },
-            dimm_temps: self.dimms().map(Dimms::read).unwrap_or_default(),
+            dimm_temps: self.dimm_temps(),
             mic_muted: self.mic.as_ref().and_then(Microphone::muted),
             wsl: self.wsl.as_mut().map(|wsl| wsl.read(self.gpu_by_pid.as_ref(), &self.processes.names)),
             docker: self.docker.as_ref().and_then(crate::docker::Docker::read),
@@ -2032,12 +2038,43 @@ const SUPER_IO_AGAIN: Duration = Duration::from_secs(30);
 
 impl Sampler {
     /// The modules' sensors; looked for again, every half minute, while another program had the bus as Glance
-    /// started (and till it is free).
+    /// started or the bus did not answer (and till it is free and answers).
     fn dimms(&mut self) -> Option<&mut Dimms> {
         if self.dimms_awaited.is_some_and(|since| since.elapsed() >= SUPER_IO_AGAIN) {
             self.open_dimms();
         }
         self.dimms.as_mut()
+    }
+
+    /// Each module's temperature, and whether the bus they are on answers, as read now.
+    fn dimm_temps(&mut self) -> Vec<f32> {
+        let Some(dimms) = self.dimms() else { return Vec::new() };
+        let read = dimms.read();
+        let silent = dimms.silent();
+        if silent != self.memory_bus_silent {
+            crate::journal::note(if silent { "memory sensors: the SMBus no longer answers (every transfer timed out)" } else { "memory sensors: the SMBus answers again" });
+            self.bus_answers(!silent);
+        }
+        read
+    }
+
+    /// The SMBus the modules are on found answering, or not: where it answers again, OpenRGB, run with the sensors'
+    /// rights, is started afresh, having found no module on it as it started.
+    fn bus_answers(&mut self, answers: bool) {
+        let again = self.memory_bus_silent && answers;
+        self.memory_bus_silent = !answers;
+        if again {
+            crate::openrgb::look_again();
+        }
+    }
+
+    /// Whether the SMBus the modules are on does not answer, if that has changed since it was last asked (the first
+    /// time, as it is).
+    pub fn memory_bus_anew(&mut self) -> Option<bool> {
+        (self.memory_bus_told != Some(self.memory_bus_silent)).then(|| {
+            self.memory_bus_told = Some(self.memory_bus_silent);
+            self.memory_bus_silent
+        })
     }
 
     /// The modules' sensors looked for again (and again later, while another program has the bus).
@@ -2047,9 +2084,16 @@ impl Sampler {
                 crate::journal::note(format!("memory sensors, looked for again: {}", found.describe()));
                 self.dimms = Some(found);
                 self.dimms_awaited = None;
+                self.bus_answers(true);
             }
-            Err(crate::dimm::Missing::BusHeld) => self.dimms_awaited = Some(Instant::now()),
+            Err(why) if why.looked_for_again() => {
+                self.dimms_awaited = Some(Instant::now());
+                if why == crate::dimm::Missing::Silent {
+                    self.bus_answers(false);
+                }
+            }
             Err(why) => {
+                self.bus_answers(true);
                 crate::journal::note(format!("memory sensors, looked for again: {}", why.describe()));
                 self.dimms_awaited = None;
             }
