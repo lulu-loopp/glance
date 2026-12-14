@@ -577,12 +577,14 @@ mod tests {
     /// not known till the records are read (it was shown as nothing spent).
     #[test]
     fn claude_limits_are_taken_while_the_records_wait() {
+        // (Moments of a day as a clock tells them: one of the first of 1970 is of no day west of Greenwich.)
+        const NOW: u64 = 1_795_003_200_000;
         let (ear, heard) = channel();
         let mut ledger = Ledger::default();
         let written = std::cell::Cell::new(0u64);
         let limits = |ledger: &mut Ledger| {
             written.set(written.get() + 1);
-            ledger.told_limit(crate::ai::Limit { tool: Tool::Claude, id: super::super::statusline::ID.into(), name: None, plan: None, windows: vec![crate::ai::Window { minutes: 10080, used: 10.0 + written.get() as f32, resets: None }], balance: None, told: written.get() })
+            ledger.told_limit(crate::ai::Limit { tool: Tool::Claude, id: super::super::statusline::ID.into(), name: None, plan: None, windows: vec![crate::ai::Window { minutes: 10080, used: 10.0 + written.get() as f32, resets: None }], balance: None, told: NOW + written.get() })
         };
         ear.send(Heard::Told).unwrap();
         let looks = std::cell::Cell::new(0);
@@ -595,11 +597,11 @@ mod tests {
         assert_eq!(written.get(), 2, "read at once, and as written");
         assert_eq!(kept.get(), 2);
         assert!(told.get() >= 1, "shown");
-        let usage = ledger.usage(10);
+        let usage = ledger.usage(NOW);
         assert_eq!(usage.limits[0].windows[0].used, 12.0);
         assert!(!usage.recorded, "today's spending not known till the records are read");
-        ledger.refresh(&[], 10);
-        assert!(ledger.usage(10).recorded);
+        ledger.refresh(&[], NOW);
+        assert!(ledger.usage(NOW).recorded);
     }
 
     /// What was spent told anew changes the stamp what shows it is drawn again by (the dock reads it as it is drawn,
