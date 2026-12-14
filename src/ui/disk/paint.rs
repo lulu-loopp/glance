@@ -302,7 +302,7 @@ impl Organizer {
     /// up from none; whether it is on is as it is where the spot is first drawn.
     fn fade(&mut self, target: &Target, look: Look, on: bool, lasts: f32) -> f32 {
         let to = if on { 1.0 } else { 0.0 };
-        if crate::panel::reduced_motion() {
+        if crate::ui::motion::reduced() {
             return to as f32;
         }
         let now = self.now;
@@ -314,11 +314,11 @@ impl Organizer {
                 tween.at(now) as f32
             }
             None if look == Look::On => {
-                self.fades.push((target.clone(), look, Tween::new(to, lasts, EASE), true));
+                self.fades.push((target.clone(), look, Tween::new(to, lasts, MOVE), true));
                 to as f32
             }
             None if on => {
-                let mut tween = Tween::new(0.0, lasts, EASE);
+                let mut tween = Tween::new(0.0, lasts, MOVE);
                 tween.go(1.0, now);
                 self.fades.push((target.clone(), look, tween, true));
                 self.fading = true;
@@ -412,7 +412,7 @@ impl Organizer {
             let name_w = frame.measure(&name, font).min(180.0);
             let r = Rect { x: PAGE_X + frame.measure(title, title_font) + 16.0, y: TITLE_Y + 6.0, w: 12.0 + 16.0 + 8.0 + name_w + 8.0 + 12.0 + 10.0, h: BUTTON_H };
             let target = Target::Pcs;
-            let lit = self.fade(&target, Look::Hot, hot == Some(target.clone()), 0.12);
+            let lit = self.fade(&target, Look::Hot, hot == Some(target.clone()), HOVER);
             button(frame, p, r, 6.0, 0.0, 1.08, lit);
             frame.icon(Icon::Monitor, Point { x: r.x + 12.0 + 8.0, y: r.y + r.h / 2.0 }, 16.0, p.text2);
             frame.text(&name, font, p.text, r.x + 12.0 + 16.0 + 8.0, frame.line_in(font, r.y, r.h), name_w + 2.0, Align::Start);
@@ -426,7 +426,7 @@ impl Organizer {
         let pick: u64 = self.gathered.iter().map(|item| item.bytes).sum::<u64>() + self.pending.as_ref().map_or(0, |pending| pending.items.iter().map(|item| item.bytes).sum());
         // The meter's parts: what is used but for the Recycle Bin (what is gathered at its end), the Recycle Bin's.
         let parts = [used.saturating_sub(bin), pick, bin];
-        if self.meter_of != drive.root || crate::panel::reduced_motion() {
+        if self.meter_of != drive.root || crate::ui::motion::reduced() {
             self.meter_of = drive.root.clone();
             self.used_told.set(used as f64);
             for (tween, part) in self.meter.iter_mut().zip(parts) {
@@ -518,7 +518,7 @@ impl Organizer {
             let is_shown = Some(at) == chosen;
             let target = Target::Drive(at);
             let r = Rect { x: x - 12.0, y: TABS_Y, w: widths[at] + 24.0, h };
-            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()) && !is_shown, 0.12);
+            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()) && !is_shown, HOVER);
             if lit > 0.0 {
                 fill(frame, p.hover.alpha(lit), r.x, r.y + 4.0, r.w, r.h - 8.0, 6.0);
             }
@@ -537,7 +537,7 @@ impl Organizer {
         if !hidden.is_empty() {
             let r = Rect { x: x - 12.0, y: TABS_Y + 4.0, w: MORE, h: h - 8.0 };
             let target = Target::DriveMore(hidden.clone());
-            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
+            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
             if lit > 0.0 {
                 fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
             }
@@ -587,15 +587,15 @@ impl Organizer {
         let tools_left = x;
         for (r, target, icon, label, on, menu) in placed.into_iter().rev() {
             let usable = !(not_read && matches!(target, Target::FilterOld | Target::FilterSize | Target::FilterPreset));
-            let lit = self.fade(&target, Look::Hot, usable && *hot == Some(target.clone()), 0.12);
-            let pressed = self.fade(&target, Look::On, on, 0.12);
+            let lit = self.fade(&target, Look::Hot, usable && *hot == Some(target.clone()), HOVER);
+            let pressed = self.fade(&target, Look::On, on, QUICK);
             let _faint = if usable { None } else { faint(frame, 0.4) };
             button(frame, p, r, 6.0, pressed, 1.06, lit);
-            let ink = mix(p.text, p.on_accent, pressed);
+            let ink = p.text.mix(p.on_accent, pressed);
             frame.icon(icon, Point { x: r.x + 11.0 + 7.0, y: r.y + r.h / 2.0 }, 14.0, ink);
             frame.text(&label, font, ink, r.x + 11.0 + 14.0 + 8.0, frame.line_in(font, r.y, r.h), r.w, Align::Start);
             if menu {
-                frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 11.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, mix(p.text2, p.on_accent, pressed));
+                frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 11.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, p.text2.mix(p.on_accent, pressed));
             }
             if usable {
                 self.spot(r, target);
@@ -604,8 +604,8 @@ impl Organizer {
         // Back (faint where there is no folder above), then the path.
         let back = Rect { x: PAGE_X, y: top, w: 32.0, h: 32.0 };
         let can_go_up = !self.at_root();
-        let usable = self.fade(&Target::Back, Look::On, can_go_up, 0.2);
-        let lit = self.fade(&Target::Back, Look::Hot, can_go_up && *hot == Some(Target::Back), 0.12);
+        let usable = self.fade(&Target::Back, Look::On, can_go_up, STANDARD);
+        let lit = self.fade(&Target::Back, Look::Hot, can_go_up && *hot == Some(Target::Back), HOVER);
         if lit > 0.0 {
             fill(frame, p.hover.alpha(lit), back.x, back.y, back.w, back.h, 6.0);
         }
@@ -651,12 +651,12 @@ impl Organizer {
             let w = width_shown(at);
             let r = Rect { x, y: top, w, h: 32.0 };
             let target = Target::Crumb(crumbs[at].1.clone());
-            let lit = self.fade(&target, Look::Hot, !last && *hot == Some(target.clone()), 0.12);
+            let lit = self.fade(&target, Look::Hot, !last && *hot == Some(target.clone()), HOVER);
             if lit > 0.0 {
                 fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
             }
             let font = crumb_font(last);
-            frame.text(&crumbs[at].0, font, if last { p.text } else { mix(p.text2, p.text, lit) }, r.x + 6.0, frame.line_in(font, r.y, r.h), r.w - 12.0, Align::Start);
+            frame.text(&crumbs[at].0, font, if last { p.text } else { p.text2.mix(p.text, lit) }, r.x + 6.0, frame.line_in(font, r.y, r.h), r.w - 12.0, Align::Start);
             if !last {
                 self.spot(r, target);
             }
@@ -670,11 +670,11 @@ impl Organizer {
                 let between: Vec<(String, Step)> = crumbs[1..1 + hidden].iter().rev().cloned().collect();
                 let r = Rect { x, y: top, w: MORE, h: 32.0 };
                 let target = Target::CrumbMore(between);
-                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
+                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
                 if lit > 0.0 {
                     fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
                 }
-                frame.icon(Icon::Ellipsis, Point { x: r.x + 16.0, y: r.y + 16.0 }, 16.0, mix(p.text2, p.text, lit));
+                frame.icon(Icon::Ellipsis, Point { x: r.x + 16.0, y: r.y + 16.0 }, 16.0, p.text2.mix(p.text, lit));
                 self.spot(r, target);
                 x += MORE;
                 frame.icon(Icon::ChevronRight, Point { x: x + SEPARATOR / 2.0, y: top + 16.0 }, 12.0, p.text3);
@@ -702,7 +702,7 @@ impl Organizer {
             self.hover = None;
             return false;
         }
-        let gone = super::EASE.at(self.reading);
+        let gone = MOVE.at(self.reading);
         if gone > 0.0 {
             let _faint = faint(frame, gone);
             // (Its files being found: how many so far, or that it does not answer, as a server on the network may not.)
@@ -783,7 +783,7 @@ impl Organizer {
         let mut x = middle - (widths.iter().sum::<f32>() + 8.0) / 2.0;
         for ((label, target, primary), w) in buttons.into_iter().zip(widths) {
             let r = Rect { x, y, w, h: BUTTON_H };
-            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
+            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
             button(frame, p, r, 6.0, if primary { 1.0 } else { 0.0 }, 1.08, lit);
             centred(frame, label, font, if primary { p.on_accent } else { p.text }, r.x, frame.line_in(font, r.y, r.h), r.w);
             self.spot(r, target);
@@ -850,7 +850,7 @@ impl Organizer {
         }
         y += 16.0;
         let r = Rect { x: middle - button_w / 2.0, y, w: button_w, h: BUTTON_H };
-        let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
+        let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
         button(frame, p, r, 6.0, 1.0, 1.08, lit);
         centred(frame, label, words_font, p.on_accent, r.x, frame.line_in(words_font, r.y, r.h), r.w);
         self.spot(r, target);
@@ -889,8 +889,8 @@ impl Organizer {
             for (kind, name, value, w) in line {
                 let r = Rect { x, y, w, h: CHIP_H };
                 let target = Target::Legend(kind);
-                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
-                let pressed = self.fade(&target, Look::On, self.light == Some(Light::Kind(kind)), 0.12);
+                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
+                let pressed = self.fade(&target, Look::On, self.light == Some(Light::Kind(kind)), QUICK);
                 button(frame, p, r, 4.0, pressed, 1.0, lit);
                 let swatch = Rect { x: r.x + 8.0, y: r.y + 7.0, w: 10.0, h: 10.0 };
                 fill(frame, p.fill[kind.at()], swatch.x, swatch.y, swatch.w, swatch.h, 3.0);
@@ -902,8 +902,8 @@ impl Organizer {
                 }
                 let name_w = frame.measure(&name, chip_font);
                 let line_y = frame.line_in(chip_font, r.y, r.h);
-                frame.text(&name, chip_font, mix(p.text, p.on_accent, pressed), r.x + 24.0, line_y, name_w + 2.0, Align::Start);
-                frame.text(&value, chip_font, mix(p.text2, p.on_accent, pressed), r.x + 24.0 + name_w + 6.0, line_y, r.w, Align::Start);
+                frame.text(&name, chip_font, p.text.mix(p.on_accent, pressed), r.x + 24.0, line_y, name_w + 2.0, Align::Start);
+                frame.text(&value, chip_font, p.text2.mix(p.on_accent, pressed), r.x + 24.0 + name_w + 6.0, line_y, r.w, Align::Start);
                 self.spot(r, target);
                 x += w + 2.0;
             }
@@ -945,13 +945,15 @@ impl Organizer {
         }
         let radius = crate::disk::map::RADIUS;
         let lights = self.filter.on() || lighting.is_some();
-        let k = 1.0 - (-dt * 1000.0 / 70.0).exp();
+        // (Dimmed and lit as colours change: nineteen parts in twenty of the way in a hover's time; with motion reduced,
+        // at once.)
+        let k = if crate::ui::motion::reduced() { 1.0 } else { 1.0 - (-dt * 3.0 / HOVER).exp() };
         let mut dims_moving = false;
         frame.clip(map.x - 2.0, map.y - 2.0, map.w + 4.0, map.h + 4.0);
         let hover_key = self.hover.and_then(|at| self.laid.get(at)).map(|placed| placed.key).filter(|_| !animating);
         let any_gathered = !self.gathered.is_empty() || !self.going.is_empty() || self.pending.is_some();
         // The tools up on a block (coming or going), how far they are seen: a ground's size gives way to its plus.
-        let tools_up = self.tools_shown.as_ref().and_then(|shown| self.laid.get(shown.what.at).map(|placed| (placed.key, shown.shown(now, 0.12, EASE), shown.what)));
+        let tools_up = self.tools_shown.as_ref().and_then(|shown| self.laid.get(shown.what.at).map(|placed| (placed.key, shown.shown(now, STANDARD, ENTER), shown.what)));
         for seen in blocks {
             let Seen { placed, at, alpha, ground, was } = seen;
             let r = Rect { x: map.x + at.x, y: map.y + at.y, w: at.w, h: at.h };
@@ -980,7 +982,9 @@ impl Organizer {
                 let to = if lights && !self.lit(shown, &piece.item, lighting) { 1.0 } else { 0.0 };
                 piece_dims.push(eased(&mut self.dims, piece_key(shown, item, &piece.item), to, k, &mut dims_moving));
             }
-            let hovered = hover_key == Some(placed.key);
+            // (Lit as the pointer comes onto it, from unlit; going out as it leaves.)
+            self.hots.entry(placed.key).or_insert(0.0);
+            let hot = eased(&mut self.hots, placed.key, if hover_key == Some(placed.key) { 1.0 } else { 0.0 }, k, &mut dims_moving);
             let as_block = alpha * (1.0 - ground);
             if as_block > 0.01 {
                 let about = self.about(shown, item);
@@ -1013,16 +1017,15 @@ impl Organizer {
                 let seen_as = 1.0 - dim * DIMS;
                 within(frame, r, radius, as_block, || {
                     if pieces.is_empty() {
-                        let fills = if hovered { &p.fill_hot } else { &p.fill };
-                        fill(frame, fills[kind.at()].alpha(seen_as), r.x, r.y, r.w, r.h, 0.0);
+                        fill(frame, p.fill[kind.at()].mix(p.fill_hot[kind.at()], hot).alpha(seen_as), r.x, r.y, r.w, r.h, 0.0);
                     } else {
                         fill(frame, p.ring, r.x, r.y, r.w, r.h, 0.0);
                         for (piece, piece_dim) in pieces.iter().zip(&piece_dims) {
                             let pr = piece_rect(&piece.at);
                             fill(frame, p.fill[piece.item.kind(tree).at()].alpha(1.0 - piece_dim * DIMS), pr.x, pr.y, pr.w, pr.h, 0.0);
                         }
-                        if hovered {
-                            fill(frame, p.hover, r.x, r.y, r.w, r.h, 0.0);
+                        if hot > 0.0 {
+                            fill(frame, p.hover.alpha(hot), r.x, r.y, r.w, r.h, 0.0);
                         }
                     }
                     if gathered {
@@ -1057,8 +1060,8 @@ impl Organizer {
                 // not up), quiet under the pointer.
                 let about = self.about(&placed.shown, &placed.block.item);
                 fill(frame, p.ground.alpha(as_ground), r.x, r.y, r.w, r.h, radius);
-                if hovered {
-                    fill(frame, p.hover.alpha(as_ground), r.x, r.y, r.w, r.h, radius);
+                if hot > 0.0 {
+                    fill(frame, p.hover.alpha(as_ground * hot), r.x, r.y, r.w, r.h, radius);
                 }
                 if r.h >= 20.0 && r.w >= 40.0 {
                     let font = body(12.0, 600.0);
@@ -1124,6 +1127,7 @@ impl Organizer {
                 keys.extend(placed.block.pieces.iter().map(|piece| piece_key(&placed.shown, &placed.block.item, &piece.item)));
             }
             self.dims.retain(|key, _| keys.contains(key));
+            self.hots.retain(|key, hot| keys.contains(key) && *hot > 0.0);
         }
         animating || dims_moving
     }
@@ -1182,10 +1186,10 @@ impl Organizer {
     /// The tools of the block under the pointer, popping up as they come (and not again as the pointer goes from one
     /// block to the next), and going as they came. Whether they move still.
     fn paint_block_tools(&mut self, frame: &Frame, p: &Palette, now: Instant, tools: Option<&BlockTools>, hot: &Option<Target>) -> bool {
-        let moving = keep(&mut self.tools_shown, tools, |_, _| true, now, 0.16);
+        let moving = keep(&mut self.tools_shown, tools, |_, _| true, now, STANDARD);
         let Some(shown) = self.tools_shown.clone() else { return moving };
-        let opacity = shown.shown(now, 0.12, EASE);
-        let scale = 0.8 + 0.2 * shown.shown(now, 0.16, SLIDE);
+        let opacity = shown.shown(now, STANDARD, ENTER);
+        let scale = 0.8 + 0.2 * opacity;
         let live = shown.went.is_none();
         let tools = shown.what;
         if let Some(r) = tools.release {
@@ -1283,7 +1287,7 @@ impl Organizer {
             let r = Rect { x, y: side.y + 6.0, w, h: TABS_H - 12.0 };
             let target = Target::Tab(tab);
             let on = self.tab == tab;
-            let lit = self.fade(&target, Look::Hot, !on && *hot == Some(target.clone()), 0.12);
+            let lit = self.fade(&target, Look::Hot, !on && *hot == Some(target.clone()), HOVER);
             if lit > 0.0 {
                 fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
             }
@@ -1301,7 +1305,7 @@ impl Organizer {
             let (from, to) = mark.at(now);
             fill(frame, p.accent, from, side.y + TABS_H - 5.0, to - from, 3.0, 1.5);
         }
-        let gone = super::EASE.at(self.reading);
+        let gone = MOVE.at(self.reading);
         let Some(shown) = self.shown.clone().filter(|_| gone < 1.0) else { return moving };
         let spots = self.targets.len();
         let faded = faint(frame, 1.0 - gone);
@@ -1349,7 +1353,7 @@ impl Organizer {
             let link_font = body(13.0, 400.0);
             let content = 12.0 + 4.0 + frame.measure(label, link_font);
             let r = Rect { x: side.x + side.w - 16.0 - content - 4.0, y: side.y + TABS_H + 3.0, w: content + 8.0, h: SUM_H - 6.0 };
-            let lit = self.fade(&Target::AddAll, Look::Hot, *hot == Some(Target::AddAll), 0.12);
+            let lit = self.fade(&Target::AddAll, Look::Hot, *hot == Some(Target::AddAll), HOVER);
             if lit > 0.0 {
                 fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 4.0);
             }
@@ -1364,7 +1368,8 @@ impl Organizer {
         let count = self.list_count();
         let most_scroll = (count as f32 * row_h - area.h).max(0.0);
         self.scroll_to = self.scroll_to.clamp(0.0, most_scroll);
-        let k = 1.0 - (-dt * 1000.0 / 50.0).exp();
+        // (As every list scrolls: see `panel::SCROLL_EASE`; with motion reduced, there at once.)
+        let k = if crate::ui::motion::reduced() { 1.0 } else { 1.0 - (-dt / crate::panel::SCROLL_EASE).exp() };
         self.scroll += (self.scroll_to - self.scroll) * k;
         if (self.scroll_to - self.scroll).abs() > 0.3 {
             moving = true;
@@ -1419,9 +1424,9 @@ impl Organizer {
                 }
             };
             let row_hot = *hot == Some(target.clone()) || matches!(hot, Some(Target::RowAdd(n) | Target::RowRelease(n)) if *n == at && self.tab == Tab::Largest);
-            let lit = self.fade(&target, Look::Hot, row_hot || from_map == Some(at), 0.12);
+            let lit = self.fade(&target, Look::Hot, row_hot || from_map == Some(at), HOVER);
             let has_tools = add || release;
-            let tools = if has_tools { self.fade(&target, Look::Tools, row_hot, 0.12) } else { 0.0 };
+            let tools = if has_tools { self.fade(&target, Look::Tools, row_hot, HOVER) } else { 0.0 };
             let add_r = Rect { x: r.x + r.w - 8.0 - 24.0, y: r.y + 10.0, w: 24.0, h: 24.0 };
             let release_r = Rect { x: if add { r.x + r.w - 36.0 - 24.0 } else { add_r.x }, ..add_r };
             {
@@ -1477,8 +1482,8 @@ impl Organizer {
         // A thin scroll thumb, as the mockup's list has (held and dragged to scroll).
         if let Some((thumb, _)) = self.thumb(area, count) {
             let held = matches!(self.press, Some(Press { on: Pressed::Thumb(_), .. }));
-            let lit = self.fade(&Target::Thumb, Look::Hot, held || *hot == Some(Target::Thumb), 0.12);
-            fill(frame, mix(p.rule, p.text3, lit), thumb.x, thumb.y, thumb.w, thumb.h, 2.0);
+            let lit = self.fade(&Target::Thumb, Look::Hot, held || *hot == Some(Target::Thumb), HOVER);
+            fill(frame, p.rule.mix(p.text3, lit), thumb.x, thumb.y, thumb.w, thumb.h, 2.0);
             self.spot(Rect { x: thumb.x - 2.0, w: thumb.w + 4.0, ..thumb }, Target::Thumb);
         }
         moving
@@ -1526,10 +1531,10 @@ impl Organizer {
             self.foot_seen = (seen, now);
         }
         let since = now.saturating_duration_since(self.foot_seen.1).as_secs_f32();
-        let flash = if crate::panel::reduced_motion() { 1.0 } else { 0.3 + 0.7 * EASE_OUT.at(since / 0.18) };
+        let flash = if crate::ui::motion::reduced() { 1.0 } else { 0.3 + 0.7 * MOVE.at(since / STANDARD) };
         let moving = flash < 1.0;
         let ready_now = self.drag.as_ref().is_some_and(|drag| drag.why_not.is_none() && self.pending.is_none() && self.over_foot(drag.at.0, drag.at.1));
-        let ready = self.fade(&Target::Foot, Look::Hot, ready_now, 0.16);
+        let ready = self.fade(&Target::Foot, Look::Hot, ready_now, HOVER);
         let _faint = faint(frame, flash);
         let title_font = body(13.0, 400.0);
         let sub_font = body(12.0, 400.0);
@@ -1546,7 +1551,7 @@ impl Organizer {
             if ready > 0.0 {
                 Canvas::stroke_rounded(frame, Fill::Solid(p.accent.alpha(ready)), foot.x, foot.y, foot.w, foot.h, CARD_RADIUS, 2.0);
             }
-            frame.icon(Icon::Inbox, mark, 18.0, mix(p.text2, p.accent, ready));
+            frame.icon(Icon::Inbox, mark, 18.0, p.text2.mix(p.accent, ready));
             let middle = frame.line_in(title_font, foot.y, foot.h);
             frame.text(lang.pick("拖入文件或文件夹，集中移至回收站", "Drag files or folders here to move them to the Recycle Bin together"), title_font, p.text, words_x, middle, foot.w - 64.0, Align::Start);
             return moving;
@@ -1677,7 +1682,7 @@ impl Organizer {
         let content = icon.map_or(0.0, |_| 14.0 + 8.0) + frame.measure(label, font);
         let w = (content + 24.0).max(96.0);
         let r = Rect { x: right - w, y, w, h: BUTTON_H };
-        let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
+        let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
         button(frame, p, r, 6.0, if primary { 1.0 } else { 0.0 }, 1.08, lit);
         let ink = if primary { p.on_accent } else { p.text };
         let mut x = r.x + (w - content) / 2.0;
@@ -1734,11 +1739,11 @@ impl Organizer {
             if live {
                 let close = Rect { x: r.x + r.w - 4.0 - 24.0, y: r.y + 4.0, w: 24.0, h: 24.0 };
                 let target = Target::Ungather(at);
-                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
+                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
                 if lit > 0.0 {
                     fill(frame, p.hover.alpha(lit), close.x, close.y, close.w, close.h, 4.0);
                 }
-                frame.icon(Icon::Close, Point { x: close.x + 12.0, y: close.y + 12.0 }, 12.0, mix(p.text2, p.text, lit));
+                frame.icon(Icon::Close, Point { x: close.x + 12.0, y: close.y + 12.0 }, 12.0, p.text2.mix(p.text, lit));
                 self.spot(close, target);
             }
             x += w + 6.0;
@@ -1750,8 +1755,8 @@ impl Organizer {
             let label = more_label(hidden.len());
             if live {
                 let target = Target::GatheredMore(hidden.clone());
-                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
-                fill(frame, mix(p.control, p.rule, lit), r.x, r.y, r.w, r.h, 6.0);
+                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
+                fill(frame, p.control.mix(p.rule, lit), r.x, r.y, r.w, r.h, 6.0);
                 frame.text(&label, name_font, p.text, r.x + 12.0, frame.line_in(name_font, r.y, r.h), r.w, Align::Start);
                 self.spot(r, target);
                 // (One taken out of its menu: the menu again, of those not shown now.)
@@ -1784,16 +1789,17 @@ impl Organizer {
     fn paint_over(&mut self, frame: &Frame, p: &Palette, g: Geo, now: Instant, hot: &Option<Target>) -> bool {
         let mut moving = false;
         let ghost = self.drag.as_ref().and_then(|drag| self.ghost_of(drag));
-        moving |= keep(&mut self.ghost, ghost.as_ref(), |_, _| true, now, 0.16);
+        moving |= keep(&mut self.ghost, ghost.as_ref(), |_, _| true, now, STANDARD);
         if let Some(shown) = self.ghost.clone() {
-            paint_ghost(frame, p, &shown.what, shown.shown(now, 0.12, EASE), 0.92 + 0.08 * shown.shown(now, 0.16, SLIDE));
+            let came = shown.shown(now, STANDARD, ENTER);
+            paint_ghost(frame, p, &shown.what, came, 0.92 + 0.08 * came);
         }
         // A block's tag, while the map is still, nothing is held, and no card or menu is up.
         let quiet = self.drag.is_none() && self.plate.is_none() && self.menu.is_none() && self.press.is_none() && self.anim.is_none();
         let tag = self.hover.filter(|_| quiet && matches!(hot, Some(Target::Map | Target::AddTool(_) | Target::ReleaseTool(_)))).zip(self.pointer);
-        moving |= keep(&mut self.tag_shown, tag.as_ref(), |_, _| true, now, 0.1);
+        moving |= keep(&mut self.tag_shown, tag.as_ref(), |_, _| true, now, QUICK);
         if let Some(shown) = self.tag_shown.clone() {
-            let _faint = faint(frame, shown.shown(now, 0.1, EASE));
+            let _faint = faint(frame, shown.shown(now, QUICK, MOVE));
             self.paint_tag(frame, p, g, shown.what.0, shown.what.1);
         }
         // A drive's, nearly out of space, under its tab.
@@ -1801,27 +1807,28 @@ impl Organizer {
             Some(Target::Drive(at)) if quiet && self.drives.get(*at).is_some_and(|drive| drive.low()) => Some(*at),
             _ => None,
         };
-        moving |= keep(&mut self.drive_tag, drive_tag.as_ref(), |_, _| true, now, 0.1);
+        moving |= keep(&mut self.drive_tag, drive_tag.as_ref(), |_, _| true, now, QUICK);
         if let Some(shown) = self.drive_tag.clone() {
-            let _faint = faint(frame, shown.shown(now, 0.1, EASE));
+            let _faint = faint(frame, shown.shown(now, QUICK, MOVE));
             self.paint_drive_tag(frame, p, shown.what);
         }
-        moving |= keep(&mut self.plate_shown, self.plate.as_ref(), |_, _| true, now, 0.22);
+        moving |= keep(&mut self.plate_shown, self.plate.as_ref(), |_, _| true, now, STANDARD);
         if let Some(shown) = self.plate_shown.clone() {
-            let _faint = faint(frame, shown.shown(now, 0.14, EASE));
-            let _moved = shifted(frame, 0.0, 6.0 * (1.0 - shown.shown(now, 0.22, SETTLE)), None);
+            let _faint = faint(frame, shown.shown(now, STANDARD, ENTER));
+            let _moved = shifted(frame, 0.0, 6.0 * (1.0 - shown.shown(now, STANDARD, ENTER)), None);
             self.paint_plate(frame, p, g, &shown.what, shown.went.is_none(), hot);
         }
-        moving |= keep(&mut self.menu_shown, self.menu.as_ref(), |_, _| true, now, 0.2);
+        moving |= keep(&mut self.menu_shown, self.menu.as_ref(), |_, _| true, now, STANDARD);
         if let Some(shown) = self.menu_shown.clone() {
-            let _faint = faint(frame, shown.shown(now, 0.12, EASE));
-            let _moved = shifted(frame, 0.0, -6.0 * (1.0 - shown.shown(now, 0.2, SETTLE)), None);
+            let came = shown.shown(now, STANDARD, ENTER);
+            let _faint = faint(frame, came);
+            let _moved = shifted(frame, 0.0, -6.0 * (1.0 - came), None);
             self.paint_menu(frame, p, g, &shown.what, shown.went.is_none(), hot);
         }
-        moving |= keep(&mut self.said_shown, self.said.as_ref(), |_, _| true, now, 0.22);
+        moving |= keep(&mut self.said_shown, self.said.as_ref(), |_, _| true, now, STANDARD);
         if let Some(shown) = self.said_shown.clone() {
-            let _faint = faint(frame, shown.shown(now, 0.16, EASE));
-            let _moved = shifted(frame, 0.0, 8.0 * (1.0 - shown.shown(now, 0.22, SETTLE)), None);
+            let _faint = faint(frame, shown.shown(now, STANDARD, ENTER));
+            let _moved = shifted(frame, 0.0, 8.0 * (1.0 - shown.shown(now, STANDARD, ENTER)), None);
             let said = &shown.what;
             let font = body(13.0, 400.0);
             let w = 12.0 + 16.0 + 10.0 + frame.measure(&said.words, font) + 16.0;
@@ -2102,7 +2109,7 @@ impl Organizer {
                 x -= w;
                 let br = Rect { x, y, w, h: BUTTON_H };
                 let target = Target::PlateAct(act);
-                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), 0.12);
+                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
                 button(frame, p, br, 6.0, if primary { 1.0 } else { 0.0 }, 1.08, lit);
                 centred(frame, &label, body_font, if primary { p.on_accent } else { p.text }, br.x, frame.line_in(body_font, br.y, br.h), br.w);
                 if live {
@@ -2185,7 +2192,7 @@ impl Organizer {
         if most > 0.0 {
             let h = (inside.h * inside.h / all).max(24.0);
             let y = inside.y + (inside.h - h) * scroll / most;
-            fill(frame, mix(p.rule, p.text3, 0.5), r.x + r.w - 5.0, y, 2.0, h, 1.0);
+            fill(frame, p.rule.mix(p.text3, 0.5), r.x + r.w - 5.0, y, 2.0, h, 1.0);
         }
         let _clip = frame.clipped(inside.x, inside.y, inside.w, inside.h);
         for (n, ((icon, label, size, target, on), (label_x, label_w))) in items.into_iter().zip(laid.labels).enumerate() {
@@ -2332,7 +2339,7 @@ fn flyout(frame: &Frame, p: &Palette, r: Rect) {
 /// as much under the pointer as `hover` says (the accent's then lifted `lift` times as bright).
 pub(crate) fn button(frame: &Frame, p: &Palette, r: Rect, radius: f32, pressed: f32, lift: f32, hover: f32) {
     let accent = bright(p.accent, 1.0 + (lift - 1.0) * hover);
-    fill(frame, mix(p.button, accent, pressed), r.x, r.y, r.w, r.h, radius);
+    fill(frame, p.button.mix(accent, pressed), r.x, r.y, r.w, r.h, radius);
     // (Under the pointer, a layer over it: a colour of its own would come out as the card under it does.)
     if pressed < 1.0 && hover > 0.0 {
         fill(frame, p.button_hover.alpha(hover * (1.0 - pressed)), r.x, r.y, r.w, r.h, radius);
@@ -2352,12 +2359,6 @@ fn row_button(frame: &Frame, p: &Palette, r: Rect, icon: Icon, hot: bool) {
 /// How wide a block's button freeing it to the cloud is: its icon and words.
 fn release_width(frame: &Frame, lang: Lang) -> f32 {
     6.0 + 14.0 + 6.0 + frame.measure(lang.pick("释放空间", "Free up space"), body(12.0, 400.0)) + 8.0
-}
-
-/// `a` going to `b`, as far as `t` says (0 to 1).
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    let t = t.clamp(0.0, 1.0);
-    Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
 }
 
 /// `c` `k` times as bright, as CSS's brightness() makes it.

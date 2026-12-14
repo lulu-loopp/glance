@@ -20,8 +20,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use super::gfx::{Frame, Gfx, Surface};
 use super::window::Window;
 
-/// How long the window takes to pour out of its place, or back into it.
-pub const LASTS: Duration = Duration::from_millis(320);
+/// How long the window takes to pour out of its place (as a window opens), or back into it (as it leaves).
+pub const LASTS: Duration = crate::ui::motion::LARGE;
+const BACK: Duration = crate::ui::motion::leaving(LASTS);
 
 /// Of the way from the whole window (0) into its place (1): how far its sides have bent into the funnel by then
 /// (over the first half of the way), and how far it has slid along it (from the start, together with the bending).
@@ -246,7 +247,7 @@ fn lines(way: &Way, size: (u32, u32), p: f32) -> Vec<(D2D_RECT_F, D2D_RECT_U)> {
 
 /// Whether a window asked from `place` pours out of it: there is a place, and Windows' animations are on.
 pub fn wanted(place: Option<RECT>) -> Option<RECT> {
-    place.filter(|place| place.right > place.left && place.bottom > place.top && !crate::panel::reduced_motion())
+    place.filter(|place| place.right > place.left && place.bottom > place.top && !crate::ui::motion::reduced())
 }
 
 /// `place` as it is told in a message (see `of_told`): each side in 16 bits (the screens' corners lie well within
@@ -378,8 +379,23 @@ fn screens() -> Vec<RECT> {
     screens
 }
 
+/// Glance's windows that hold more of their screen than they draw on (the panel's holds its screen, the snap hint's
+/// too), each with what of it is drawn on (physical px): see `glance_shows_at`.
+static DRAWN_ON: std::sync::Mutex<Vec<(isize, RECT)>> = std::sync::Mutex::new(Vec::new());
+
+/// `window`, one of Glance's, draws only on `part` of its window from now on (physical px, on the screen). None: on all
+/// of it, as it is, or it is gone.
+pub fn draws_on(window: HWND, part: Option<RECT>) {
+    let mut drawn = DRAWN_ON.lock().unwrap();
+    drawn.retain(|(hwnd, _)| *hwnd != window.0 as isize);
+    if let Some(part) = part {
+        drawn.push((window.0 as isize, part));
+    }
+}
+
 /// Whether one of Glance's own windows is what shows at the middle of `place` on the screen, `window` left out: the first
-/// window there from the top, shown and not cloaked, is this process's.
+/// window there from the top, shown and not cloaked, is this process's. (One of Glance's that does not draw there, but
+/// holds it, is seen through: see `draws_on`.)
 fn glance_shows_at(window: HWND, place: RECT) -> bool {
     use windows::Win32::Foundation::{LPARAM, POINT};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -399,6 +415,10 @@ fn glance_shows_at(window: HWND, place: RECT) -> bool {
         let _ = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4) };
         let mut rect = RECT::default();
         if cloaked != 0 || unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() || !unsafe { PtInRect(&rect, looking.middle) }.as_bool() {
+            return true.into();
+        }
+        let drawn = DRAWN_ON.lock().unwrap().iter().find(|(of, _)| *of == hwnd.0 as isize).map(|(_, part)| *part);
+        if drawn.is_some_and(|part| !unsafe { PtInRect(&part, looking.middle) }.as_bool()) {
             return true.into();
         }
         looking.found = Some(hwnd);
@@ -497,7 +517,7 @@ impl Genie {
     /// it for each of the screen's): whether it is still going (done, its last frame drawn, the window whole where it
     /// is, or gone into its place).
     pub fn draw(&mut self, now: Instant) -> bool {
-        let t = (now.duration_since(self.began).as_secs_f32() / LASTS.as_secs_f32()).min(1.0);
+        let t = (now.duration_since(self.began).as_secs_f32() / if self.opening { LASTS } else { BACK }.as_secs_f32()).min(1.0);
         let p = if self.opening { 1.0 - t } else { t };
         let began = Instant::now();
         let going = self.draw_at(p) && t < 1.0;
@@ -507,6 +527,27 @@ impl Genie {
         }
         crate::perf::mark(|| format!("genie frame {p:.3} drawn {:.1} ms, waited {:.1} ms{}", drawn.as_secs_f32() * 1000.0, (began.elapsed() - drawn).as_secs_f32() * 1000.0, if going { "" } else { " done" }));
         going
+    }
+
+    /// Pouring out of its place still, poured back into it from as far out as it has come at `now`, never from whole:
+    /// `window`, the one it pictures (hidden still, waiting to be shown), hidden for good, and `told` the window it pours
+    /// on, as `closing` tells it.
+    pub fn turn_back(&mut self, now: Instant, window: HWND, told: impl FnOnce(HWND)) {
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        if !self.opening {
+            return;
+        }
+        // (As far into its place as it is, `p`, it pours back from there, at the pace it pours back whole.)
+        let p = 1.0 - (now.saturating_duration_since(self.began).as_secs_f32() / LASTS.as_secs_f32()).min(1.0);
+        self.opening = false;
+        self.began = now.checked_sub(BACK.mul_f32(p)).unwrap_or(now);
+        told(self.window.hwnd);
+        let off = windows::core::BOOL::from(true);
+        unsafe {
+            let _ = DwmSetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as *const _, 4);
+            let _ = ShowWindow(window, SW_HIDE);
+        }
     }
 
     /// Whether it is pouring out of its place (not into it).

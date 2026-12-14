@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::panel::{CLOSE, OPEN, OPEN_FADE, PEN_LAG_MS};
+use crate::panel::{CLOSE, OPEN, PEN_LAG_MS};
 use crate::reading::{
     BatterySample, BoardSensors, CpuSensors, DriveTemperature, GameSample, GpuLimit, GpuSample, MemorySample, NetworkInfo, ProcessSample,
     Sample, StaticInfo, SystemSample, VolumeSample,
@@ -628,7 +628,7 @@ impl Filming {
                 if k >= 1.0 {
                     self.settle = None;
                 }
-                let eased = morph::ease(k);
+                let eased = crate::ui::motion::MOVE.at(k);
                 (from.0 + (shown.size.0 - from.0) * eased, from.1 + (shown.size.1 - from.1) * eased)
             }
             _ => shown.size,
@@ -648,14 +648,14 @@ impl Filming {
         let small = shown.small.map(|small| (small, shown.size));
         let picture = render::Picture { scene, lanes: &lanes, layout: &shown.layout, small, size, at: (0.0, 0.0), edge: None, backdrop, frost, rough };
         let local = Matrix3x2::scale(zoom, zoom) * Matrix3x2::translation(at.0, at.1);
-        let turning = self.morph.as_ref().map(|(since, _)| morph::ease((t - since) / MORPH.as_secs_f32()));
+        let turning = self.morph.as_ref().map(|(since, _)| crate::ui::motion::MOVE.at((t - since) / MORPH.as_secs_f32()));
         match (turning, self.morph.as_mut().map(|(_, before)| before)) {
             (Some(k), Some(before)) => {
                 let _ = self.layers.draw_ground(frame, &picture, local, px * zoom);
                 if let Before::Shown(old) = before {
                     let old_lanes = view::lanes_at(scene, |_| old.detail);
                     let scale = old.zoom / zoom;
-                    *before = Before::Drawn(render::record(frame, scene, &old_lanes, &old.layout, old.small.map(|small| (small, old.size)), scale, (0.0, 0.0)));
+                    *before = Before::Drawn(crate::ui::view::as_was(|| render::record(frame, scene, &old_lanes, &old.layout, old.small.map(|small| (small, old.size)), scale, (0.0, 0.0))));
                 }
                 let now_drawn = render::record(frame, scene, &lanes, &shown.layout, small, 1.0, (0.0, 0.0));
                 let Before::Drawn(from) = before else { return };
@@ -826,7 +826,7 @@ fn film_ai(gfx: &Gfx, script: &Script, shot: &Shot, ai: &AiShot, info: &StaticIn
         // In the middle of the desktop, toned by what is behind it there.
         let at = (((sw - w) / 2.0).round(), ((sh - h) / 2.0).round());
         let behind = RECT { left: (at.0 * px) as i32, top: (at.1 * px) as i32, right: ((at.0 + w) * px) as i32, bottom: ((at.1 + h) * px) as i32 };
-        let tone = desktop.luminance(behind, px);
+        let tone = desktop.luminance(behind, px).expect("a picture in memory, weighed");
         let dark = match shot.theme.as_str() {
             "light" => false,
             "dark" => true,
@@ -1050,7 +1050,7 @@ fn film(gfx: &Gfx, script: &Script, shot: &Shot, info: &StaticInfo, desktop: &cr
         right: ((rest.0 + pw) * px) as i32,
         bottom: ((rest.1 + ph) * px) as i32,
     };
-    let tone = desktop.luminance(behind, px);
+    let tone = desktop.luminance(behind, px).expect("a picture in memory, weighed");
     let dark = match shot.theme.as_str() {
         "light" => false,
         "dark" => true,
@@ -1212,7 +1212,7 @@ fn film(gfx: &Gfx, script: &Script, shot: &Shot, info: &StaticInfo, desktop: &cr
                     let hole = RECT { left: whole(INSET), top: whole(INSET), right: whole(INSET + w), bottom: whole(INSET + h) };
                     let ring = RECT { left: 0, top: 0, right: whole(INSET + w + MARGIN + 16.0), bottom: whole(INSET + h + MARGIN + 16.0) };
                     let presence = 1.0 - shot.overlay_clear.clamp(0.0, 1.0);
-                    let glass = overlay::Glass { presence, ..overlay::glass(&mut desktop.luminances(ring, hole, 1), None, None).0 };
+                    let glass = overlay::Glass { presence, ..overlay::glass(&mut desktop.luminances(ring, hole, 1).expect("a picture in memory, weighed"), None, None).0 };
                     let at = Matrix3x2::translation(INSET, INSET);
                     frame.place(at);
                     frame.crisp_text();
@@ -1312,7 +1312,7 @@ fn motion(shot: &Shot, t: f32) -> (f32, f32) {
         Some(at) if t < at => (1.0, 0.0),
         Some(at) => {
             let into = (t - at) / slow;
-            (1.0 - OPEN.1.at((into / OPEN.0.as_secs_f32()).min(1.0)), (into / OPEN_FADE.as_secs_f32()).min(1.0))
+            (1.0 - OPEN.1.at((into / OPEN.0.as_secs_f32()).min(1.0)), (into / crate::panel::OPEN_FADE.as_secs_f32()).min(1.0))
         }
         None => (0.0, 1.0),
     };
@@ -1751,7 +1751,7 @@ pub fn surface_memory(way: &str) -> Result<(), String> {
                 scene.arrange(area, window);
                 let arranged = arranging.elapsed();
                 let began = Instant::now();
-                scene.want();
+                scene.want(true);
                 while began.elapsed() < Duration::from_millis(600) && scene.ready().is_none() {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -1782,7 +1782,7 @@ pub fn surface_memory(way: &str) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(150));
                 continue;
             }
-            scene.want();
+            scene.want(true);
             while began.elapsed() < Duration::from_millis(600) {
                 if let Some(capture) = scene.ready() {
                     taken += 1;

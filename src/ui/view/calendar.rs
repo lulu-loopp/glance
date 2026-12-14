@@ -8,6 +8,8 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use crate::ui::motion::Pages;
+
 use super::*;
 use crate::calendar::events::When;
 use crate::calendar::holidays::Holiday;
@@ -127,17 +129,70 @@ pub struct CalendarLane {
     undo: Option<String>,
     /// The form to add an event or a to-do, where it is up (see `write_in`).
     pub form: Option<Form>,
-    /// Its grid turning in from another month (see `turning`), another day just chosen (see `choosing`), and when it was
-    /// made while either does or a day's box fades in (drawn again).
-    turned: Option<(Instant, i8)>,
-    chose: Option<(Instant, Day, i8)>,
+    /// Another day of the month shown just chosen: since when, and the one chosen before, while the box glides from it
+    /// (see `choosing`).
+    glide: Option<(Instant, Day)>,
+    /// Where the month shown is as the months slide (see `MONTHS`): how far from its place, in pages, and how clear, as
+    /// bits, none while it is not yet in view (the row passing months on its way). The other months in view.
+    month_at: Option<(u32, u32)>,
+    months: Vec<MonthPage>,
+    /// Where the day chosen is as the days chosen slide (see `DAYS`), and the other days in view.
+    day_at: Option<(u32, u32)>,
+    days: Vec<DayPage>,
+    /// Where each of its rows is drawn as rows come and go (see `ROWS_PLACED`), by its place among them: how far down,
+    /// in rows, and how clear, as bits. The rows taken away, each fading where it was.
+    rows_at: Vec<(u32, u32)>,
+    rows_going: Vec<(EventRow, u32, u32)>,
+    /// When it was made while any of these move (drawn again).
     moving: u64,
+}
+
+/// A month in view beside the month shown as the months slide: how far from its place, in pages, and how clear, as
+/// bits, the day chosen in it, and its cells.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct MonthPage {
+    off: u32,
+    opacity: u32,
+    chosen: Day,
+    cells: Vec<MonthCell>,
+}
+
+/// A day in view beside the day chosen as the days chosen slide: how far from its place, in pages, and how clear, as
+/// bits, its line (and lunar day), its rows, and the days listed from it (where they are: see `Shaped`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct DayPage {
+    off: u32,
+    opacity: u32,
+    said: (String, String),
+    rows: Vec<EventRow>,
+    listed: Vec<DayRows>,
+}
+
+/// A month as the months slide: its year and month, and the day chosen in it.
+type MonthKey = ((i32, u32), Day);
+
+/// Where a page is in place, whole.
+const IN_PLACE: (u32, u32) = (0, 0x3F80_0000);
+
+/// How far apart pages side by side are, the months' and the days' (as cards in a row: see `motion::Pages`).
+const PAGE_GAP: f32 = 16.0;
+
+/// `draw` drawn as clear as `opacity`.
+fn faded(frame: &dyn Canvas, opacity: f32, draw: impl FnOnce()) {
+    if opacity < 1.0 {
+        frame.fade(opacity);
+        draw();
+        frame.unfade();
+    } else {
+        draw();
+    }
 }
 
 /// The form to add an event or a to-do on the day chosen, as it shows (see `ui::calendar::add`): whether it is written
 /// in, what it adds (an event, else a to-do), its words (UTF-16), the caret and where the selection began, whether the
 /// caret shows now, its time as its chip says it, an event's calendar (its colour and name), since when what it adds
-/// was switched and its time changed, and, while either moves, when it was made (its motion drawn again).
+/// was switched and where its thumb is (0 on an event, 1 on a to-do, as bits), when its time changed, and, while either
+/// moves, when it was made (its motion drawn again).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Form {
     writing: bool,
@@ -148,14 +203,15 @@ pub struct Form {
     caret_on: bool,
     when: String,
     calendar: Option<(u32, String)>,
-    switched: Option<Instant>,
+    thumb: u32,
     timed: Option<Instant>,
     moving: u64,
 }
 
-/// How long the form's thumb slides to what it adds, and its time's chip pops as the time changes.
-const SWITCH: Duration = Duration::from_millis(260);
-const POP: Duration = Duration::from_millis(380);
+/// How long the form's thumb slides to what it adds (see `add::SWITCH`), and its time's chip swells and settles as the
+/// time changes (as a layout changes).
+const SWITCH: Duration = crate::ui::calendar::add::SWITCH;
+const POP: Duration = crate::ui::motion::LARGE;
 
 impl Form {
     /// The form `adding` as it shows on `today` at `now` in `lang`: written in where `writing`, its caret shown where
@@ -164,7 +220,7 @@ impl Form {
         let snapshot = store::snapshot();
         let calendar = adding.calendar.as_deref().and_then(|key| snapshot.calendars.iter().find(|c| c.key == key)).map(|c| (c.colour, c.name.clone()));
         let within = |since: Option<Instant>, long: Duration| since.is_some_and(|since| now.saturating_duration_since(since) < long);
-        let moving = if within(adding.switched, SWITCH) || within(adding.timed, POP) { crate::station::now_ms() } else { 0 };
+        let moving = if within(adding.switched.map(|(since, _)| since), SWITCH) || within(adding.timed, POP) { crate::station::now_ms() } else { 0 };
         Form {
             writing,
             event: adding.event,
@@ -174,7 +230,7 @@ impl Form {
             caret_on,
             when: adding.when_said(today, lang),
             calendar,
-            switched: adding.switched,
+            thumb: adding.thumb(now).to_bits(),
             timed: adding.timed,
             moving,
         }
@@ -196,19 +252,73 @@ thread_local! {
     static PROBLEMS: Cell<usize> = const { Cell::new(0) };
     /// The month shown (its year and month) and the day chosen, none, this month and today.
     static SHOWN: Cell<Option<((i32, u32), Day)>> = const { Cell::new(None) };
-    /// When the month shown last turned to another, and from which side the new one came in (1: from the right, a
-    /// later month, -1: from the left).
-    static TURNED: Cell<Option<(Instant, i8)>> = const { Cell::new(None) };
-    /// When another day of the month shown was last chosen, the one chosen before, and on which side of it the new one
-    /// is (1: later): the box glides from the one to the other, the day's list comes in from that side (see `choosing`).
-    static CHOSE: Cell<Option<(Instant, Day, i8)>> = const { Cell::new(None) };
-    /// The day last lit by the pointer over the month (its number) and since when: its box fades in (see `LIT_FADE`).
-    /// (Not put back as the pointer leaves: a window drawn with none lit is not the one the pointer is over.)
-    static LIT: Cell<Option<(i64, Instant)>> = const { Cell::new(None) };
+    /// The months as they slide, each the day chosen in it, the month shown turned to last (see `motion::Pages`).
+    static MONTHS: std::cell::RefCell<Option<Pages<MonthKey>>> = const { std::cell::RefCell::new(None) };
+    /// The days chosen as they slide, the day chosen chosen last: the day's line and rows with them.
+    static DAYS: std::cell::RefCell<Option<Pages<Day>>> = const { std::cell::RefCell::new(None) };
+    /// When another day of the month shown was last chosen, and the one chosen before: the box glides from the one to
+    /// the other (see `choosing`).
+    static CHOSE: Cell<Option<(Instant, Day)>> = const { Cell::new(None) };
+    /// Where the box of the day chosen was drawn last, in cells from the grid's corner (see `paint_month`), and, as it
+    /// glides, where it glides from (by when it began: see `CHOSE`).
+    static BOX_DRAWN: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+    static BOX_GLIDE: Cell<Option<(Instant, (f32, f32))>> = const { Cell::new(None) };
     /// The rows the lane was last made with (see `drawn`).
     static DRAWN: std::cell::RefCell<Vec<EventRow>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The day chosen's rows as drawn, for that day (see `rows_placed`): each row with its place (in rows, gliding as
+    /// rows before it come and go) and how much of it shows (coming in as it is added, going as it is taken away).
+    static ROWS_PLACED: std::cell::RefCell<Option<(Day, Vec<(EventRow, crate::ui::motion::Transition, crate::ui::motion::Transition)>)>> = const { std::cell::RefCell::new(None) };
     /// The event just taken away: what puts it back, its title, till when it may be.
     static DELETED: std::cell::RefCell<Option<(store::Before, String, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where the rows `rows` of the day `day` are drawn at `now` (see `ROWS_PLACED`): each listed's place and how clear (in
+/// its order), the rows no longer listed fading where they were, and whether any is on its way. Another day chosen,
+/// each in its place at once (the days slide as pages: see `DAYS`).
+fn rows_placed(day: Day, rows: &[EventRow], now: Instant) -> (Vec<(u32, u32)>, Vec<(EventRow, u32, u32)>, bool) {
+    use crate::ui::motion::Transition;
+    let (rise, fall) = crate::ui::motion::opening();
+    let reduced = crate::ui::motion::reduced();
+    ROWS_PLACED.with_borrow_mut(|placed| {
+        let kept = placed.get_or_insert_with(|| (day, Vec::new()));
+        if kept.0 != day {
+            *kept = (day, Vec::new());
+        }
+        let first = kept.1.is_empty();
+        let mut moving = false;
+        for (row, _, seen) in &mut kept.1 {
+            if !rows.iter().any(|now| now.key == row.key) {
+                moving |= seen.toward(0.0, now, rise, fall);
+            }
+        }
+        for (at, row) in rows.iter().enumerate() {
+            let place = at as f32;
+            match kept.1.iter_mut().find(|(each, ..)| each.key == row.key) {
+                Some((each, way, seen)) => {
+                    each.clone_from(row);
+                    if reduced {
+                        way.jump(place);
+                    } else {
+                        moving |= way.toward(place, now, rise, rise);
+                    }
+                    moving |= seen.toward(1.0, now, rise, fall);
+                }
+                None => {
+                    let mut seen = Transition::settled(if first { 1.0 } else { 0.0 });
+                    moving |= seen.toward(1.0, now, rise, fall);
+                    kept.1.push((row.clone(), Transition::settled(place), seen));
+                }
+            }
+        }
+        kept.1.retain(|(row, _, seen)| rows.iter().any(|now| now.key == row.key) || seen.value(now) > 0.0);
+        let bits = |way: &Transition, seen: &Transition| (way.value(now).to_bits(), seen.value(now).to_bits());
+        let listed = rows.iter().map(|row| kept.1.iter().find(|(each, ..)| each.key == row.key).map_or((0, 0), |(_, way, seen)| bits(way, seen))).collect();
+        let going = kept.1.iter().filter(|(row, ..)| !rows.iter().any(|now| now.key == row.key)).map(|(row, way, seen)| {
+            let (at, clear) = bits(way, seen);
+            (row.clone(), at, clear)
+        });
+        (listed, going.collect(), moving)
+    })
 }
 
 /// How long an event taken away may be put back.
@@ -234,6 +344,24 @@ pub fn undo() {
 }
 
 /// The title of the event just taken away, while it may be put back.
+/// Whether the line that puts back an event just taken away shows (see `undoable`).
+pub fn undo_shown() -> bool {
+    undoable().is_some()
+}
+
+/// What the line that puts back an event just taken away said last, for it to fade with it as it goes.
+fn undo_said(now: Option<&String>) -> Option<String> {
+    thread_local! {
+        static SAID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+    SAID.with_borrow_mut(|said| {
+        if let Some(now) = now {
+            *said = Some(now.clone());
+        }
+        said.clone()
+    })
+}
+
 fn undoable() -> Option<String> {
     DELETED.with_borrow_mut(|deleted| {
         if deleted.as_ref().is_some_and(|(_, _, until)| std::time::Instant::now() >= *until) {
@@ -254,68 +382,39 @@ pub fn choose(day: Day) {
     show(Some(((day.year, day.month), day)));
 }
 
-/// `month` (none: this month, today chosen) shown, its grid turned in from the side its month is on where it is another
-/// month than was shown (and motion is not reduced).
+/// `month` (none: this month, today chosen) shown: another month slid in from its side, joined to the month it takes
+/// the place of, as a page turned (see `MONTHS`), and another day's line and rows slid in so beside the other's (see
+/// `DAYS`), the box gliding to it where it is of the same month.
 fn show(month: Option<((i32, u32), Day)>) {
     let (was, was_chosen) = shown();
     SHOWN.with(|shown| shown.set(month));
     let (now, chosen) = shown();
-    if crate::panel::reduced_motion() {
-        return;
-    }
+    let at = Instant::now();
     if now != was {
-        TURNED.with(|turned| turned.set(Some((Instant::now(), if now > was { 1 } else { -1 }))));
-    } else if chosen != was_chosen {
-        CHOSE.set(Some((Instant::now(), was_chosen, if chosen.number() > was_chosen.number() { 1 } else { -1 })));
+        MONTHS.with_borrow_mut(|months| *months = Some(Pages::after(months.as_ref(), (was, was_chosen), (now, chosen), now > was, at, MONTH_TURN, |a, b| a.0 == b.0)));
+    }
+    if chosen != was_chosen {
+        DAYS.with_borrow_mut(|days| *days = Some(Pages::after(days.as_ref(), was_chosen, chosen, chosen.number() > was_chosen.number(), at, DAY_SWITCH, |a, b| a == b)));
+        // (The box moves where it stays in view: with Windows' animation effects off, at once.)
+        CHOSE.set((now == was && !crate::ui::motion::reduced()).then_some((at, was_chosen)));
     }
 }
 
-/// How long the box of the day chosen glides from the one chosen before, and the day's list comes in; how far across
-/// that comes from.
-const DAY_SWITCH: Duration = Duration::from_millis(220);
-const DAY_SLIDE: f32 = 16.0;
+/// How long the box of the day chosen glides from where it was (as a mark chosen), and the day's line and rows slide in.
+const DAY_SWITCH: Duration = crate::ui::motion::STANDARD;
 
-/// How long a day's box takes to fade in as the pointer comes onto the day.
-const LIT_FADE: Duration = Duration::from_millis(120);
-
-/// Another day of the month just chosen: when, the one chosen before, the side it is on (see `CHOSE`), while it glides.
-fn choosing(now: Instant) -> Option<(Instant, Day, i8)> {
-    CHOSE.get().filter(|(since, _, _)| now.saturating_duration_since(*since) < DAY_SWITCH)
+/// Another day of the month just chosen: when, and the one chosen before (see `CHOSE`), while the box glides.
+fn choosing(now: Instant) -> Option<(Instant, Day)> {
+    CHOSE.get().filter(|(since, _)| now.saturating_duration_since(*since) < DAY_SWITCH)
 }
 
-/// How far the box of the day of `number`, lit, has faded in (0 to 1), lit now: since it was first lit (see `LIT`).
-fn lit_shown(number: i64, now: Instant) -> f32 {
-    let since = match LIT.get() {
-        Some((lit, since)) if lit == number => since,
-        _ => {
-            LIT.set(Some((number, now)));
-            now
-        }
-    };
-    if crate::panel::reduced_motion() {
-        return 1.0;
-    }
-    (now.saturating_duration_since(since).as_secs_f32() / LIT_FADE.as_secs_f32()).min(1.0)
-}
-
-/// Whether the box of a day lit is still fading in.
-fn lit_fading(now: Instant) -> bool {
-    LIT.get().is_some_and(|(_, since)| now.saturating_duration_since(since) < LIT_FADE)
-}
-
-/// Eased out: quick at first, slowing to its end (`t` 0 to 1).
+/// How a thing moves where it is (see `motion::MOVE`), `t` of the way (0 to 1).
 fn eased(t: f32) -> f32 {
-    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+    crate::ui::motion::MOVE.at(t)
 }
 
-/// How long a month's grid takes to turn in, and how far across it comes from.
-const MONTH_TURN: Duration = Duration::from_millis(300);
-const MONTH_SLIDE: f32 = 28.0;
-
-/// The month's grid turning in now: when it began and from which side (see `TURNED`), while it does.
-fn turning(now: Instant) -> Option<(Instant, i8)> {
-    TURNED.with(Cell::get).filter(|(since, _)| now.saturating_duration_since(*since) < MONTH_TURN)
-}
+/// How long the months take to slide to another (as a page turns).
+const MONTH_TURN: Duration = crate::ui::motion::LARGE;
 
 /// The month `by` months after the one shown (before, negative), the day chosen in it the same day of the month (or
 /// its last), today where it is this month.
@@ -482,17 +581,38 @@ pub(super) fn paint_shaped(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32
         Look::Month => {
             paint_head(frame, scene, (x, y, w), &shaped.title, Some(lane), hits);
             let top = paint_grid(frame, scene, (x, y + HEAD_BAND, w), lane, hits);
-            paint_days(frame, scene, (x, top, w, y + h - top), &shaped.from_chosen, Some(lane), hits);
+            paint_chosen_days(frame, scene, (x, top, w, y + h - top), shaped, hits);
         }
         Look::Beside => {
             let month = ((w - BESIDE_GAP) / 2.0).clamp(MONTH_LEAST, MONTH_MOST);
             paint_head(frame, scene, (x, y, month), &shaped.title, Some(lane), hits);
             paint_grid(frame, scene, (x, y + HEAD_BAND, month), lane, hits);
             let list = x + month + BESIDE_GAP;
-            paint_days(frame, scene, (list, y, x + w - list, h), &shaped.from_chosen, Some(lane), hits);
+            paint_chosen_days(frame, scene, (list, y, x + w - list, h), shaped, hits);
         }
     }
     frame.unclip();
+}
+
+/// The days listed from the day chosen in `room`: another just chosen, slid in from its side, joined to those from the
+/// one it takes the place of (see `DAYS`).
+fn paint_chosen_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f32), shaped: &Shaped, hits: &mut Vec<HitBox>) {
+    let lane = &shaped.lane;
+    let page = w + PAGE_GAP;
+    let sliding = !lane.days.is_empty() || lane.day_at != Some(IN_PLACE);
+    if sliding {
+        frame.clip(x - 4.0, y, w + 8.0, h);
+    }
+    for other in &lane.days {
+        let (off, opacity) = (f32::from_bits(other.off), f32::from_bits(other.opacity));
+        faded(frame, opacity, || paint_days(frame, scene, (x + off * page, y, w, h), &other.listed, Some((lane, false)), &mut Vec::new()));
+    }
+    if let Some((off, opacity)) = lane.day_at.map(|(off, opacity)| (f32::from_bits(off), f32::from_bits(opacity))) {
+        faded(frame, opacity, || paint_days(frame, scene, (x + off * page, y, w, h), &shaped.from_chosen, Some((lane, true)), hits));
+    }
+    if sliding {
+        frame.unclip();
+    }
 }
 
 /// What comes next on one line: its colour's bar, its title over when it is, its meeting's join button, and what comes
@@ -522,10 +642,11 @@ fn paint_strip(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, 
         }
     }
     if let Some(soon) = row.join {
-        right = paint_join(frame, (scene.theme, scene.lang, scene.hover), (right, middle), row.key, soon, hits) - 10.0;
+        right = paint_join(frame, (scene.theme, scene.lang, &|hit| scene.lit(hit), &|hit| scene.pressed(hit)), (right, middle), row.key, soon, hits) - 10.0;
     }
-    if scene.hover == Some(hit) {
-        frame.fill_rounded(theme.hover, x - 4.0, middle - ROW / 2.0 + 2.0, right - x + 8.0, ROW - 4.0, theme.control_radius.min(10.0));
+    let lit = scene.lit(hit);
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), x - 4.0, middle - ROW / 2.0 + 2.0, right - x + 8.0, ROW - 4.0, theme.control_radius.min(10.0));
     }
     let bar = if row.colour == 0 { theme.text2 } else { Color::hex(row.colour, 1.0) };
     frame.fill_rounded(bar, x, middle - 17.0, BAR, 34.0, BAR / 2.0);
@@ -538,20 +659,26 @@ fn paint_strip(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, 
 }
 
 /// The days `days` listed down `room`, each its line (and lunar day) over its rows, as many as fit, none where they
-/// are empty but the first (the day chosen: "没有日程" under it). Under the first day's line the add form, where `lane`
-/// (the lane's: the days from the day chosen) has it up, and at the foot the line putting back an event just taken away.
-fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f32), days: &[DayRows], lane: Option<&CalendarLane>, hits: &mut Vec<HitBox>) {
+/// are empty but the first (the day chosen: "没有日程" under it). Where `lane` is the lane's (the days from a day chosen)
+/// and they are its own (from the day chosen, not one sliding out), under the first day's line the add form, where it
+/// is up, and at the foot the line putting back an event just taken away.
+fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f32), days: &[DayRows], lane: Option<(&CalendarLane, bool)>, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let small = theme.small;
     let bold = Font { weight: 600.0, ..small };
-    let undo = lane.and_then(|lane| lane.undo.as_ref());
+    let own = lane.filter(|(_, own)| *own).map(|(lane, _)| lane);
+    let lane = lane.map(|(lane, _)| lane);
+    // (The line coming and going: see `undo_said`.)
+    let undo_on = if own.is_some() { scene.on(Hit::Calendar(CalendarHit::Undo), own.is_some_and(|lane| lane.undo.is_some())) } else { 0.0 };
+    let undo = if undo_on > 0.0 { undo_said(own.and_then(|lane| lane.undo.as_ref())) } else { None };
     let foot = y + h - if undo.is_some() { ROW } else { 0.0 };
     let mut top = y;
     if days.is_empty() {
         frame.text(scene.lang.pick("近期没有日程", "Nothing coming up"), small, theme.text3, x + 4.0, frame.line_in(small, top, ROW), w, Align::Start);
     }
     // (Today chosen with nothing left on it, the days after it alone, unless it is being added to.)
-    let form = lane.and_then(|lane| lane.form.as_ref());
+    let form = own.and_then(|lane| lane.form.as_ref());
+    let (opened, form_room) = form_opened(scene, form);
     let skipped = usize::from(days.first().is_some_and(|day| day.rows.is_empty() && lane.is_some_and(|lane| day.day == lane.today) && form.is_none()));
     let days = &days[skipped..];
     if days.is_empty() && skipped == 1 {
@@ -571,7 +698,7 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f
     };
     'days: for (n, day) in days.iter().enumerate() {
         // (A day's line only with room for a row after it.)
-        let first = if n == 0 { form.map_or(0.0, |_| FORM) } else { 0.0 };
+        let first = if n == 0 { form_room } else { 0.0 };
         while top + DAY_HEAD + first + ROW > foot {
             column += 1.0;
             top = y;
@@ -582,9 +709,9 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f
         let left = x + column * (wide + LIST_GAP);
         line(frame, day, left, top);
         top += DAY_HEAD;
-        if let Some(form) = form.filter(|_| n == 0) {
-            paint_form(frame, scene, (left - 4.0, top + FORM_TOP, wide + 8.0), form, hits);
-            top += FORM;
+        if n == 0 {
+            paint_form_opening(frame, scene, (left - 4.0, top, wide + 8.0), form, opened, hits);
+            top += form_room;
         }
         if day.rows.is_empty() {
             frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), wide, Align::Start);
@@ -604,9 +731,32 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f
             top += ROW;
         }
     }
-    if let Some(title) = undo {
+    if let Some(title) = &undo {
+        frame.fade(undo_on);
         paint_undo(frame, scene, (x, foot, w.min(LIST_COLUMN.max(w / 2.0))), title, hits);
+        frame.unfade();
     }
+}
+
+/// How open the add form is drawn (0 to 1: the room made for it as it opens, taken back as it closes, see
+/// `todo::switched`), and how tall that room is.
+fn form_opened(scene: &Scene, form: Option<&Form>) -> (f32, f32) {
+    let opened = scene.on(Hit::Calendar(CalendarHit::Add), form.is_some());
+    (opened, FORM * opened)
+}
+
+/// The add form at (`x`, `y`), `width` across, in the room made for it as it opens (see `form_opened`): clipped to it,
+/// fading in with it. (Closed, it is no longer there to draw: its room closes up.)
+fn paint_form_opening(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32), form: Option<&Form>, opened: f32, hits: &mut Vec<HitBox>) {
+    let Some(form) = form else { return };
+    if opened >= 1.0 {
+        return paint_form(frame, scene, (x, y + FORM_TOP, width), form, hits);
+    }
+    frame.clip(x - 4.0, y, width + 8.0, FORM * opened);
+    frame.fade(opened);
+    paint_form(frame, scene, (x, y + FORM_TOP, width), form, hits);
+    frame.unfade();
+    frame.unclip();
 }
 
 /// The calendar's lane: whole (`full`), the head, the month and the day chosen, small, the head and what comes next.
@@ -624,45 +774,67 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
     let here = crate::calendar::zone::windows_zones::this_pc();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let snapshot = store::snapshot();
-    // The cells: from the first day of the week the 1st is in, whole weeks to the month's last day.
     let week_start = crate::ui::calendar::grid(prefs, lang).week_start;
-    let first = Day { year, month, day: 1 };
-    let start = first.week_from(week_start);
-    let last = Day { year, month, day: Day::month_days(year, month) };
-    let weeks = ((last.number() - start.number()) / 7 + 1) as usize;
-    let end = start.plus(weeks as i64 * 7);
-    let days = store::project(&snapshot, start, end, here.as_ref());
     let lunar_on = crate::ui::calendar::shows(prefs, "lunar", lang);
     let holidays = crate::ui::calendar::holidays(prefs, lang);
     let todos_on = crate::ui::calendar::shows(prefs, "todos", lang);
     let list = crate::todo::list();
     let items = list.items();
-    let todo_days: Vec<Day> = if todos_on { items.iter().filter(|item| !item.done).filter_map(|item| item.due.map(|due| due.day)).collect() } else { Vec::new() };
-    let cells: Vec<MonthCell> = (0..weeks * 7)
-        .map(|n| {
-            let day = start.plus(n as i64);
-            let mut dots: Vec<u32> = days.days[n].iter().map(|shown| shown.colour).take(DOTS).collect();
-            if dots.len() < DOTS && todo_days.contains(&day) {
-                dots.push(0);
-            }
-            MonthCell {
-                day,
-                inside: day.month == month,
-                lunar: under_number(day, lunar_on, holidays.us, lang),
-                mark: if holidays.china { crate::calendar::holidays::mark(day) } else { None },
-                dots,
-            }
-        })
-        .collect();
-    // The day chosen: its events (of the cells', where it is among them) and the to-dos due that day.
-    let chosen_days = if chosen.number() >= start.number() && chosen.number() < end.number() {
-        days.days[(chosen.number() - start.number()) as usize].clone()
-    } else {
-        store::project(&snapshot, chosen, chosen.plus(1), here.as_ref()).days.remove(0)
-    };
     let made = Made { snapshot: &snapshot, here: here.as_ref(), now, items: &items, todos_on, lunar_on, holidays, lang, today };
+    let (days, cells) = made.month((year, month), week_start);
+    // The day chosen: its events (of the cells', where it is among them) and the to-dos due that day.
+    let chosen_days = match cells.iter().position(|cell| cell.day == chosen) {
+        Some(n) => days.days[n].clone(),
+        None => made.day(chosen),
+    };
     let rows = made.rows(&chosen_days, chosen);
+    // The months and the days chosen in view as they slide (see `MONTHS`, `DAYS`): the other months' cells, the other
+    // days' lines and rows.
+    let at = Instant::now();
+    fn place<K>(page: &crate::ui::motion::Page<K>) -> (u32, u32) {
+        (page.off.to_bits(), page.opacity.to_bits())
+    }
+    let (mut month_at, mut months) = (Some(IN_PLACE), Vec::new());
+    let (mut day_at, mut other_days) = (Some(IN_PLACE), Vec::new());
+    let mut moving = choosing(at).is_some();
+    if full {
+        if let Some(pages) = MONTHS.with_borrow(|pages| pages.as_ref().map(|pages| (pages.shown(at), pages.settled(at)))) {
+            moving |= !pages.1;
+            month_at = None;
+            for page in pages.0 {
+                if page.key.0 == (year, month) {
+                    month_at = Some(place(&page));
+                } else {
+                    let (off, opacity) = place(&page);
+                    months.push(MonthPage { off, opacity, chosen: page.key.1, cells: made.month(page.key.0, week_start).1 });
+                }
+            }
+        }
+        if let Some(pages) = DAYS.with_borrow(|pages| pages.as_ref().map(|pages| (pages.shown(at), pages.settled(at)))) {
+            moving |= !pages.1;
+            day_at = None;
+            for page in pages.0 {
+                if page.key == chosen {
+                    day_at = Some(place(&page));
+                } else {
+                    let (off, opacity) = place(&page);
+                    let day = page.key;
+                    let said = (day_said(day, today, lang), day_noted(day, lunar_on, holidays, lang));
+                    let listed = if listed { made.days_from(day, true) } else { Vec::new() };
+                    other_days.push(DayPage { off, opacity, said, rows: made.rows(&made.day(day), day), listed });
+                }
+            }
+        }
+    }
     DRAWN.with_borrow_mut(|drawn| drawn.clone_from(&rows));
+    // (The day's rows as they come and go: whole, its rows' list shows.)
+    let (rows_at, rows_going) = if full {
+        let (at, going, rows_moving) = rows_placed(chosen, &rows, at);
+        moving |= rows_moving;
+        (at, going)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     PROBLEMS.set(days.problems.len());
     let problem = !days.problems.is_empty() || snapshot.calendars.iter().any(|c| c.shown && matches!(c.state, store::State::Stale(_) | store::State::Problem(_)));
     let said_day = day_said(chosen, today, lang);
@@ -688,9 +860,14 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
         cell: if lunar_on || holidays.us { CELL as u32 } else { CELL_PLAIN as u32 },
         undo: undoable(),
         form: None,
-        turned: turning(Instant::now()),
-        chose: choosing(Instant::now()),
-        moving: if turning(Instant::now()).is_some() || choosing(Instant::now()).is_some() || lit_fading(Instant::now()) { crate::station::now_ms() } else { 0 },
+        glide: choosing(at),
+        month_at,
+        months,
+        day_at,
+        days: other_days,
+        rows_at,
+        rows_going,
+        moving: if moving { crate::station::now_ms() } else { 0 },
     };
     (title, lane, lists)
 }
@@ -710,6 +887,38 @@ struct Made<'a> {
 }
 
 impl Made<'_> {
+    /// The month `(year, month)` as its grid shows it, its weeks starting on `week_start`: the events of its cells, and
+    /// the cells, from the first day of the week its 1st is in, whole weeks to its last day.
+    fn month(&self, (year, month): (i32, u32), week_start: u32) -> (store::Days, Vec<MonthCell>) {
+        let start = Day { year, month, day: 1 }.week_from(week_start);
+        let last = Day { year, month, day: Day::month_days(year, month) };
+        let weeks = ((last.number() - start.number()) / 7 + 1) as usize;
+        let days = store::project(self.snapshot, start, start.plus(weeks as i64 * 7), self.here);
+        let due = |day: Day| self.todos_on && self.items.iter().any(|item| !item.done && item.due.is_some_and(|due| due.day == day));
+        let cells = (0..weeks * 7)
+            .map(|n| {
+                let day = start.plus(n as i64);
+                let mut dots: Vec<u32> = days.days[n].iter().map(|shown| shown.colour).take(DOTS).collect();
+                if dots.len() < DOTS && due(day) {
+                    dots.push(0);
+                }
+                MonthCell {
+                    day,
+                    inside: day.month == month,
+                    lunar: under_number(day, self.lunar_on, self.holidays.us, self.lang),
+                    mark: if self.holidays.china { crate::calendar::holidays::mark(day) } else { None },
+                    dots,
+                }
+            })
+            .collect();
+        (days, cells)
+    }
+
+    /// The events of `day` as they show.
+    fn day(&self, day: Day) -> Vec<Shown> {
+        store::project(self.snapshot, day, day.plus(1), self.here).days.remove(0)
+    }
+
     /// The rows of `day`, whose events are `shown`: its events and the to-dos due that day, those of the whole day first
     /// (as calendars put them, over the day's hours), then the timed in order.
     fn rows(&self, shown: &[Shown], day: Day) -> Vec<EventRow> {
@@ -1208,9 +1417,11 @@ pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f
             let small = theme.small;
             let wide = frame.measure(&says, small) + 16.0;
             let hit = Hit::Calendar(CalendarHit::Back);
-            let lit = scene.hover == Some(hit);
-            frame.fill_rounded(if lit { theme.hover } else { theme.track }, x, button + 2.0, wide, MEDIA_ROW - 4.0, (MEDIA_ROW - 4.0) / 2.0);
-            frame.text(&says, small, theme.text, x + 8.0, frame.line_in(small, button, MEDIA_ROW), wide, Align::Start);
+            let lit = scene.lit(hit);
+            frame.zoomed(x + wide / 2.0, button + MEDIA_ROW / 2.0, scene.pressed(hit), &mut || {
+                frame.fill_rounded(theme.track.mix(theme.hover, lit), x, button + 2.0, wide, MEDIA_ROW - 4.0, (MEDIA_ROW - 4.0) / 2.0);
+                frame.text(&says, small, theme.text, x + 8.0, frame.line_in(small, button, MEDIA_ROW), wide, Align::Start);
+            });
             hits.push((x, button, wide, MEDIA_ROW, hit));
         }
     }
@@ -1228,33 +1439,38 @@ pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f
     }
 }
 
+/// What the join button is drawn by: the theme, the language, and how lit and how pressed a thing is (see `Scene::lit`).
+type JoinLooks<'a> = (&'a Theme, Lang, &'a dyn Fn(Hit) -> f32, &'a dyn Fn(Hit) -> f32);
+
 /// The join button of the meeting of the event `key`, its right edge at `right`, centred on `middle`, in the list's own
 /// tones (a solid accent pill stood out of the rows round it): the accent's ink on a tint of it where it begins `soon`
 /// or has begun, else grey on the grey a button under the pointer has. Where its left edge is.
-fn paint_join(frame: &dyn Canvas, (theme, lang, hover): (&Theme, Lang, Option<Hit>), (right, middle): (f32, f32), key: u64, soon: bool, hits: &mut Vec<HitBox>) -> f32 {
+fn paint_join(frame: &dyn Canvas, (theme, lang, lit, pressed): JoinLooks, (right, middle): (f32, f32), key: u64, soon: bool, hits: &mut Vec<HitBox>) -> f32 {
     let says = lang.pick("加入", "Join");
     let font = Font { weight: 600.0, ..theme.small };
     let (wide, tall) = (frame.measure(says, font) + 38.0, 26.0);
     let at = right - wide;
     let hit = Hit::Calendar(CalendarHit::Join(key));
-    let lit = hover == Some(hit);
+    let lit = lit(hit);
     let (fill, ink) = if soon {
         tinted(theme, lit)
     } else {
-        (theme.text.alpha(if lit { 0.12 } else { 0.06 }), theme.text2)
+        (theme.text.alpha(0.06 + 0.06 * lit), theme.text2)
     };
-    frame.fill_rounded(fill, at, middle - tall / 2.0, wide, tall, tall / 2.0);
-    frame.icon(Icon::Video, Point { x: at + 16.0, y: middle }, 14.0, ink);
-    frame.text(says, font, ink, at + 28.0, frame.line_top(font, middle), wide - 28.0, Align::Start);
+    frame.zoomed(at + wide / 2.0, middle, pressed(hit), &mut || {
+        frame.fill_rounded(fill, at, middle - tall / 2.0, wide, tall, tall / 2.0);
+        frame.icon(Icon::Video, Point { x: at + 16.0, y: middle }, 14.0, ink);
+        frame.text(says, font, ink, at + 28.0, frame.line_top(font, middle), wide - 28.0, Align::Start);
+    });
     hits.push((at, middle - tall / 2.0, wide, tall, hit));
     at
 }
 
 /// A join button's ground and ink in the accent, `lit` under the pointer: the accent's ink on a tint of it, as the
 /// rows and the cards round it are (a solid accent ground stood out of them, its words dark on it).
-pub(crate) fn tinted(theme: &Theme, lit: bool) -> (Color, Color) {
+pub(crate) fn tinted(theme: &Theme, lit: f32) -> (Color, Color) {
     let accent = accent(theme);
-    (accent.alpha(if lit { 0.24 } else { 0.14 }), accent)
+    (accent.alpha(0.14 + 0.10 * lit), accent)
 }
 
 /// The colour that marks what is chosen and today's number: Glance's accent.
@@ -1275,65 +1491,99 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
         return;
     }
     top = paint_grid(frame, scene, (left, top, width), lane, hits);
-    // The day chosen: its line, then its rows (another day just chosen: they come in from its side, fading in).
-    let switched = lane.chose.map(|(since, _, side)| (eased(Instant::now().saturating_duration_since(since).as_secs_f32() / DAY_SWITCH.as_secs_f32()), side));
-    if let Some((shown, _)) = switched {
-        GLIDING.with(|gliding| gliding.set(true));
-        frame.fade(shown);
+    // The day chosen, its line over its rows: another just chosen, slid in from its side, joined to the one it takes
+    // the place of (see `DAYS`).
+    let room = (tall - (top - y)).max(0.0);
+    let page = width + PAGE_GAP;
+    let sliding = !lane.days.is_empty() || lane.day_at != Some(IN_PLACE);
+    if sliding {
+        // (Wide enough for the list's scroll bar.)
+        frame.clip(left - 4.0, top, width + 12.0, room);
     }
-    let left = left + switched.map_or(0.0, |(shown, side)| f32::from(side) * DAY_SLIDE * (1.0 - shown));
+    for other in &lane.days {
+        let (off, opacity) = (f32::from_bits(other.off), f32::from_bits(other.opacity));
+        faded(frame, opacity, || paint_day(frame, scene, (left + off * page, top, width, room), (&other.said, &other.rows), None, &mut Vec::new()));
+    }
+    if let Some((off, opacity)) = lane.day_at.map(|(off, opacity)| (f32::from_bits(off), f32::from_bits(opacity))) {
+        faded(frame, opacity, || paint_day(frame, scene, (left + off * page, top, width, room), (&lane.day_said, &lane.rows), Some(lane), hits));
+    }
+    if sliding {
+        frame.unclip();
+    }
+}
+
+/// A day's line over its rows, from (`left`, `top`), `width` across, in room `tall` high: the day chosen's where `own`
+/// is the lane (its add form under its line, its rows scrolled, the line that puts back an event just taken away at
+/// their foot).
+fn paint_day(frame: &dyn Canvas, scene: &Scene, (left, y, width, tall): (f32, f32, f32, f32), (said, rows): (&(String, String), &[EventRow]), own: Option<&CalendarLane>, hits: &mut Vec<HitBox>) {
+    let theme = scene.theme;
     let small = theme.small;
     let bold = Font { weight: 600.0, ..small };
-    let said = &lane.day_said.0;
     let said_x = left + 4.0;
-    frame.text(said, bold, theme.text, said_x, frame.line_in(bold, top, DAY_HEAD), width, Align::Start);
-    if !lane.day_said.1.is_empty() {
-        let after = said_x + frame.measure(said, bold) + 8.0;
-        frame.text(&lane.day_said.1, small, theme.text2, after, frame.line_in(small, top, DAY_HEAD), width, Align::Start);
+    let mut top = y;
+    frame.text(&said.0, bold, theme.text, said_x, frame.line_in(bold, top, DAY_HEAD), width, Align::Start);
+    if !said.1.is_empty() {
+        let after = said_x + frame.measure(&said.0, bold) + 8.0;
+        frame.text(&said.1, small, theme.text2, after, frame.line_in(small, top, DAY_HEAD), width, Align::Start);
     }
     top += DAY_HEAD;
     // The form to add, under the day's line: what of the list there is room for after it.
-    if let Some(form) = &lane.form {
-        paint_form(frame, scene, (left - 4.0, top + FORM_TOP, width + 8.0), form, hits);
-        top += FORM;
+    if own.is_some() {
+        let form = own.and_then(|lane| lane.form.as_ref());
+        let (opened, form_room) = form_opened(scene, form);
+        paint_form_opening(frame, scene, (left - 4.0, top, width + 8.0), form, opened, hits);
+        top += form_room;
     }
     let room = (tall - (top - y)).max(0.0);
-    // (The last row's room the line that puts back the event just taken away, while it shows.)
-    let list = if lane.undo.is_some() { ((room / ROW).floor() - 1.0).max(1.0) * ROW } else { room };
+    // (The last row's room the line that puts back the event just taken away, while it shows, coming and going: see
+    // `undo_said`.)
+    let undo_on = if own.is_some() { scene.on(Hit::Calendar(CalendarHit::Undo), own.is_some_and(|lane| lane.undo.is_some())) } else { 0.0 };
+    let undo = if undo_on > 0.0 { undo_said(own.and_then(|lane| lane.undo.as_ref())) } else { None };
+    let list = if undo.is_some() { ((room / ROW).floor() - 1.0).max(1.0) * ROW } else { room };
     frame.clip(left - 4.0, top, width + 8.0, room);
-    if lane.rows.is_empty() {
-        frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), width, Align::Start);
+    // (That there are none, coming in as the last goes.)
+    if rows.is_empty() {
+        let going = own.map_or(&[][..], |lane| &lane.rows_going[..]).iter().map(|(.., clear)| f32::from_bits(*clear)).fold(0.0, f32::max);
+        faded(frame, 1.0 - going, || frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), width, Align::Start));
     }
     // The rows, scrolled where they are more than their room holds (each taking presses only where it shows).
-    let most = (lane.rows.len() as f32 * ROW - list).max(0.0);
-    let scroll = scene.scrolls.at(List::Events).clamp(0.0, most);
+    let most = (rows.len() as f32 * ROW - list).max(0.0);
+    let scroll = if own.is_some() { scene.scrolls.at(List::Events).clamp(0.0, most) } else { 0.0 };
     let seen = (left - 4.0, top, width + 8.0, list);
     frame.clip(seen.0, seen.1, seen.2, seen.3);
-    for (at, row) in lane.rows.iter().enumerate() {
-        let row_top = top + at as f32 * ROW - scroll;
-        if row_top + ROW <= top || row_top >= top + list {
+    // (The day chosen's rows where they are drawn as rows come and go, those taken away fading where they were and
+    // pressed nowhere: see `rows_placed`. Another day's in their places.)
+    let placed = |at: usize| own.and_then(|lane| lane.rows_at.get(at)).map_or((at as f32, 1.0), |(place, clear)| (f32::from_bits(*place), f32::from_bits(*clear)));
+    let going = own.map_or(&[][..], |lane| &lane.rows_going[..]).iter().map(|(row, place, clear)| (row, f32::from_bits(*place), f32::from_bits(*clear), false));
+    for (row, place, clear, listed) in rows.iter().enumerate().map(|(at, row)| (row, placed(at).0, placed(at).1, true)).chain(going) {
+        let row_top = top + place * ROW - scroll;
+        if row_top + ROW <= top || row_top >= top + list || clear <= 0.0 {
             continue;
         }
-        let mut own = Vec::new();
-        paint_row(frame, scene, (left, row_top, width), row, &mut own);
-        hits.extend(own.into_iter().filter_map(|hit| shown_in(hit, seen)));
+        let mut drawn = Vec::new();
+        faded(frame, clear, || paint_row(frame, scene, (left, row_top, width), row, &mut drawn));
+        if listed {
+            hits.extend(drawn.into_iter().filter_map(|hit| shown_in(hit, seen)));
+        }
     }
     frame.unclip();
     // (After its rows: a press finds a row before the list they are on.)
-    if most > 0.0 {
+    if most > 0.0 && own.is_some() {
         hits.push((left, top, width, list, Hit::List(List::Events, most.to_bits())));
     }
-    if let Some(title) = &lane.undo {
+    if let Some(title) = &undo {
+        frame.fade(undo_on);
         paint_undo(frame, scene, (left, (top + list).min(y + tall - ROW), width), title, hits);
-    }
-    frame.unclip();
-    if switched.is_some() {
         frame.unfade();
     }
-    scroll_bar(frame, theme, List::Events, (left, top, width, list), scroll, most, hits);
+    frame.unclip();
+    if own.is_some() {
+        scroll_bar(frame, theme, List::Events, (left, top, width, list), scroll, most, hits);
+    }
 }
 
-/// The month's weekdays and cells from `top` down, `width` across: where they end.
+/// The month's weekdays and cells from `top` down, `width` across: where they end. Another month just turned to slides
+/// in from its side, joined to the one it takes the place of, the cells taking presses where they rest (see `MONTHS`).
 fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f32, f32), lane: &CalendarLane, hits: &mut Vec<HitBox>) -> f32 {
     let theme = scene.theme;
     let column = width / 7.0;
@@ -1342,21 +1592,40 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f
         centred(frame, name, small, theme.text3, left + n as f32 * column, frame.line_in(small, top, WEEKDAYS), column);
     }
     top += WEEKDAYS;
+    if lane.moving != 0 {
+        GLIDING.with(|gliding| gliding.set(true));
+    }
     let cell_tall = lane.cell as f32;
-    // (A month turned to comes in from its side, fading in.)
-    let (shift, shown) = match lane.turned {
-        Some((since, side)) => {
-            let t = (Instant::now().saturating_duration_since(since).as_secs_f32() / MONTH_TURN.as_secs_f32()).min(1.0);
-            let eased = 1.0 - (1.0 - t).powi(3);
-            GLIDING.with(|gliding| gliding.set(true));
-            (f32::from(side) * MONTH_SLIDE * (1.0 - eased), eased)
-        }
-        None => (0.0, 1.0),
-    };
     let grid_tall = (lane.cells.len() / 7) as f32 * cell_tall;
-    if shift != 0.0 {
+    let page = width + PAGE_GAP;
+    let sliding = !lane.months.is_empty() || lane.month_at != Some(IN_PLACE);
+    if sliding {
         frame.clip(left, top, width, grid_tall);
     }
+    for other in &lane.months {
+        let (off, opacity) = (f32::from_bits(other.off), f32::from_bits(other.opacity));
+        faded(frame, opacity, || paint_month(frame, scene, (left + off * page, top, width), lane, (&other.cells, other.chosen), (false, false)));
+    }
+    if let Some((off, opacity)) = lane.month_at.map(|(off, opacity)| (f32::from_bits(off), f32::from_bits(opacity))) {
+        faded(frame, opacity, || paint_month(frame, scene, (left + off * page, top, width), lane, (&lane.cells, lane.chosen), (true, !sliding)));
+    }
+    if sliding {
+        frame.unclip();
+    }
+    for (n, cell) in lane.cells.iter().enumerate() {
+        hits.push((left + (n % 7) as f32 * column, top + (n / 7) as f32 * cell_tall, column, cell_tall, Hit::Calendar(CalendarHit::Day(cell.day.number()))));
+    }
+    top + grid_tall
+}
+
+/// A month's cells `cells`, the day `chosen` in its box, from (`left`, `top`), `width` across: the month shown's where
+/// `own` (its box gliding from the day chosen before: see `choosing`), its days lit under the pointer where `lighting`
+/// (in place).
+fn paint_month(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32, f32), lane: &CalendarLane, (cells, chosen): (&[MonthCell], Day), (own, lighting): (bool, bool)) {
+    let theme = scene.theme;
+    let column = width / 7.0;
+    let small = theme.small;
+    let cell_tall = lane.cell as f32;
     let number = Font { weight: 600.0, ..theme.body };
     let tiny = Font { size: (small.size - 2.0).max(9.0), ..small };
     let tiny_bold = Font { weight: 700.0, ..tiny };
@@ -1364,42 +1633,55 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f
     let now = Instant::now();
     let round = theme.control_radius.min(10.0);
     let inset = CELL_INSET;
-    let box_of = |n: usize| (left + (n % 7) as f32 * column + shift + inset, top + (n / 7) as f32 * cell_tall + inset);
-    // The box of the day chosen: gliding from the one chosen before, just after another was.
-    let to = lane.cells.iter().position(|cell| cell.day == lane.chosen);
-    let gliding = lane.chose.and_then(|(since, from, _)| Some((since, lane.cells.iter().position(|cell| cell.day == from)?)));
+    let box_of = |n: usize| (left + (n % 7) as f32 * column + inset, top + (n / 7) as f32 * cell_tall + inset);
+    // The box of the day chosen: gliding from where it was drawn (on its way still from one chosen before: from there),
+    // just after another was. (Where, in cells, as any size of the lane draws it.)
+    let to = cells.iter().position(|cell| cell.day == chosen);
+    let gliding = lane.glide.filter(|_| own).and_then(|(since, from)| Some((since, cells.iter().position(|cell| cell.day == from)?)));
+    let in_cells = |(x, y): (f32, f32)| ((x - left - inset) / column, (y - top - inset) / cell_tall);
+    let of_cells = |(across, down): (f32, f32)| (left + inset + across * column, top + inset + down * cell_tall);
     if let Some(to) = to {
         let ((bx, by), along) = match gliding {
             Some((since, from)) => {
+                let start = match BOX_GLIDE.get() {
+                    Some((began, start)) if began == since => start,
+                    _ => {
+                        let start = BOX_DRAWN.get().unwrap_or_else(|| in_cells(box_of(from)));
+                        BOX_GLIDE.set(Some((since, start)));
+                        start
+                    }
+                };
                 let along = eased(now.saturating_duration_since(since).as_secs_f32() / DAY_SWITCH.as_secs_f32());
-                let ((fx, fy), (tx, ty)) = (box_of(from), box_of(to));
+                let ((fx, fy), (tx, ty)) = (of_cells(start), box_of(to));
                 ((fx + (tx - fx) * along, fy + (ty - fy) * along), along)
             }
             None => (box_of(to), 1.0),
         };
+        if own {
+            BOX_DRAWN.set(Some(in_cells((bx, by))));
+        }
         if along < 1.0 {
             GLIDING.with(|gliding| gliding.set(true));
         }
         let (bw, bh) = (column - 2.0 * inset, cell_tall - 2.0 * inset);
-        frame.fill_rounded(mark.alpha((if theme.dark { 0.22 } else { 0.16 }) * shown), bx, by, bw, bh, round);
-        frame.stroke_rounded(Fill::Solid(mark.alpha(0.35 * shown)), bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, round, 1.0);
+        frame.fill_rounded(mark.alpha(if theme.dark { 0.22 } else { 0.16 }), bx, by, bw, bh, round);
+        frame.stroke_rounded(Fill::Solid(mark.alpha(0.35)), bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, round, 1.0);
+    } else if own {
+        // (None drawn: a glide after starts from the day it leaves.)
+        BOX_DRAWN.set(None);
     }
-    for (n, cell) in lane.cells.iter().enumerate() {
-        let (at, cy) = (left + (n % 7) as f32 * column, top + (n / 7) as f32 * cell_tall);
-        let x = at + shift;
+    for (n, cell) in cells.iter().enumerate() {
+        let (x, cy) = (left + (n % 7) as f32 * column, top + (n / 7) as f32 * cell_tall);
         let hit = Hit::Calendar(CalendarHit::Day(cell.day.number()));
-        let chosen = cell.day == lane.chosen;
+        let chosen = cell.day == chosen;
         // (The box of the day lit as far in from the cell's top and bottom as from its sides: those of two days one over
-        // the other apart as those side by side are. Fading in as the pointer comes onto it.)
-        if !chosen && scene.hover == Some(hit) && shift == 0.0 {
-            let lit = lit_shown(cell.day.number(), now);
-            if lit < 1.0 {
-                GLIDING.with(|gliding| gliding.set(true));
-            }
+        // the other apart as those side by side are. Fading in as the pointer comes onto it, and out as it leaves.)
+        let lit = if !chosen && lighting { scene.lit(hit) } else { 0.0 };
+        if lit > 0.0 {
             frame.fill_rounded(theme.hover.alpha(lit), x + inset, cy + inset, column - 2.0 * inset, cell_tall - 2.0 * inset, round);
         }
         let today = cell.day == lane.today;
-        let fade = (if cell.inside { 1.0 } else { 0.4 }) * shown;
+        let fade = if cell.inside { 1.0 } else { 0.4 };
         let ink = if today && !chosen { accent(theme) } else { theme.text };
         centred(frame, &cell.day.day.to_string(), number, ink.alpha(fade), x, cy + 5.0, column);
         if let Some((lunar, strong)) = &cell.lunar {
@@ -1432,12 +1714,7 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f
             // (Inside the box of the day chosen or lit, clear of its edge.)
             frame.fill_circle(ink.alpha(fade), Point { x: first + at as f32 * gap, y: cy + cell_tall - CELL_INSET - 6.0 }, 2.0);
         }
-        hits.push((at, cy, column, cell_tall, hit));
     }
-    if shift != 0.0 {
-        frame.unclip();
-    }
-    top + grid_tall
 }
 
 /// How tall (and, round one character, how wide) a day's holiday mark is.
@@ -1453,8 +1730,10 @@ fn paint_undo(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f3
     let button_w = frame.measure(label, small) + 24.0;
     let (bx, by, bh) = (x + w - button_w - 5.0, top + 5.0, h - 10.0);
     let hit = Hit::Calendar(CalendarHit::Undo);
-    frame.fill_rounded(if scene.hover == Some(hit) { theme.hover } else { theme.track }, bx, by, button_w, bh, theme.control_radius.min(8.0));
-    centred(frame, label, small, theme.text, bx, frame.line_in(small, by, bh), button_w);
+    frame.zoomed(bx + button_w / 2.0, by + bh / 2.0, scene.pressed(hit), &mut || {
+        frame.fill_rounded(theme.track.mix(theme.hover, scene.lit(hit)), bx, by, button_w, bh, theme.control_radius.min(8.0));
+        centred(frame, label, small, theme.text, bx, frame.line_in(small, by, bh), button_w);
+    });
     hits.push((bx, by, button_w, bh, hit));
     let room = bx - x - 22.0;
     let quoted = |title: &str| if scene.lang == Lang::Zh { format!("已删除「{title}」") } else { format!("Deleted “{title}”") };
@@ -1479,8 +1758,9 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     let now = Instant::now();
     let tall = FORM - FORM_TOP - FORM_BOTTOM;
     let round = theme.control_radius.min(14.0);
-    let lit = scene.hover == Some(Hit::Calendar(CalendarHit::Field)) && !form.writing;
-    crate::ui::view::paint_ground(frame, theme, (x, y, width, tall), round, lit, form.writing);
+    let ring = scene.on(Hit::Calendar(CalendarHit::Field), form.writing);
+    let lit = scene.lit(Hit::Calendar(CalendarHit::Field)) * (1.0 - ring);
+    crate::ui::view::paint_ground(frame, theme, (x, y, width, tall), round, lit, ring);
     let small = theme.small;
     // The segments, on their track: as wide as their words, the thumb under the one chosen.
     let row = y + FORM_PAD;
@@ -1492,19 +1772,20 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     frame.fill_rounded(theme.track, inner, row, track, FORM_ROW, 10.0);
     let span = |i: usize| (inner + pad + wide[..i].iter().sum::<f32>(), wide[i]);
     let chosen = usize::from(!form.event);
-    let (to_x, to_w) = span(chosen);
-    let (from_x, from_w) = span(1 - chosen);
-    let t = form.switched.map_or(1.0, |since| (now.saturating_duration_since(since).as_secs_f32() / SWITCH.as_secs_f32()).min(1.0));
-    let eased = 1.0 - (1.0 - t).powi(3);
-    let (thumb_x, thumb_w) = (from_x + (to_x - from_x) * eased, from_w + (to_w - from_w) * eased);
-    crate::ui::pick::thumb(frame, theme, (thumb_x, row + pad, thumb_w, FORM_ROW - 2.0 * pad), 8.0, false);
+    // (Where its thumb is, 0 on what adds an event, 1 on what adds a to-do: see `add::Adding::thumb`.)
+    let (event_x, event_w) = span(0);
+    let (todo_x, todo_w) = span(1);
+    let at = f32::from_bits(form.thumb);
+    let (thumb_x, thumb_w) = (event_x + (todo_x - event_x) * at, event_w + (todo_w - event_w) * at);
+    crate::ui::pick::thumb(frame, theme, (thumb_x, row + pad, thumb_w, FORM_ROW - 2.0 * pad), 8.0, 0.0);
     for (i, (event, words)) in says.iter().enumerate() {
         let (bx, bw) = span(i);
         let hit = Hit::Calendar(CalendarHit::Kind(*event));
-        if scene.hover == Some(hit) && i != chosen {
-            frame.fill_rounded(theme.hover, bx, row + pad, bw, FORM_ROW - 2.0 * pad, 8.0);
+        let lit = if i != chosen { scene.lit(hit) } else { 0.0 };
+        if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), bx, row + pad, bw, FORM_ROW - 2.0 * pad, 8.0);
         }
-        let ink = if i == chosen { theme.text } else { theme.text2 };
+        let ink = if i == chosen { theme.text } else { theme.text2.mix(theme.text, lit) };
         centred(frame, words, small, ink, bx, frame.line_in(small, row, FORM_ROW), bw);
         hits.push((bx, row, bw, FORM_ROW, hit));
     }
@@ -1540,11 +1821,13 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     // The chips: its time (popping as it changes: larger a moment, and back), and an event's calendar.
     let chips = row + FORM_ROW + FORM_GAP;
     let mut chip = |at: f32, wide: f32, hit: Hit, scale: f32, inside: &dyn Fn(f32, f32)| {
-        let lit = scene.hover == Some(hit);
+        let lit = scene.lit(hit);
         let (cx, cy) = (at + wide / 2.0, chips + CHIP / 2.0);
         let (w, h) = (wide * scale, CHIP * scale);
-        frame.fill_rounded(if lit { theme.hover } else { theme.track }, cx - w / 2.0, cy - h / 2.0, w, h, 8.0 * scale);
-        inside(cx - w / 2.0, scale);
+        frame.zoomed(cx, cy, scene.pressed(hit), &mut || {
+            frame.fill_rounded(theme.track.mix(theme.hover, lit), cx - w / 2.0, cy - h / 2.0, w, h, 8.0 * scale);
+            inside(cx - w / 2.0, scale);
+        });
         hits.push((at, chips, wide, CHIP, hit));
     };
     let pop = form.timed.map_or(0.0, |since| (now.saturating_duration_since(since).as_secs_f32() / POP.as_secs_f32()).min(1.0));
@@ -1585,8 +1868,9 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
         RowOf::Event { .. } => Hit::Calendar(CalendarHit::Event(row.key)),
         RowOf::Todo { n, key, .. } => Hit::Calendar(CalendarHit::Todo(n, key)),
     };
-    if scene.hover == Some(row_hit) {
-        frame.fill_rounded(theme.hover, left - 4.0, y + 2.0, width + 8.0, ROW - 4.0, theme.control_radius.min(10.0));
+    let lit = scene.lit(row_hit);
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), left - 4.0, y + 2.0, width + 8.0, ROW - 4.0, theme.control_radius.min(10.0));
     }
     let bold = Font { weight: 600.0, ..small };
     let tiny = Font { size: (small.size - 1.0).max(9.0), ..small };
@@ -1609,8 +1893,8 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
                 frame.fill_rounded(mark.alpha(fade), bx, by, BOX, BOX, BOX / 2.0);
                 frame.icon(Icon::Check, Point { x: bx + BOX / 2.0, y: middle }, BOX * 0.72, on_mark);
             } else {
-                let edge = if scene.hover == Some(hit) { mark } else { theme.text2 };
-                frame.stroke_rounded(Fill::Solid(edge), bx + 0.8, by + 0.8, BOX - 1.6, BOX - 1.6, BOX / 2.0, 1.6);
+                let edge = theme.text2.mix(mark, scene.lit(hit));
+                frame.zoomed(bx + BOX / 2.0, middle, scene.pressed(hit), &mut || frame.stroke_rounded(Fill::Solid(edge), bx + 0.8, by + 0.8, BOX - 1.6, BOX - 1.6, BOX / 2.0, 1.6));
             }
             hits.push((bx - 6.0, y, BOX + 12.0, ROW, hit));
         }
@@ -1618,7 +1902,7 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
     let words = mark_x + BAR + BAR_GAP;
     let mut right = left + width;
     if let Some(soon) = row.join {
-        right = paint_join(frame, (scene.theme, scene.lang, scene.hover), (right, middle), row.key, soon, hits) - 8.0;
+        right = paint_join(frame, (scene.theme, scene.lang, &|hit| scene.lit(hit), &|hit| scene.pressed(hit)), (right, middle), row.key, soon, hits) - 8.0;
     }
     let room = (right - words).max(0.0);
     let title_font = Font { weight: 600.0, ..theme.body };
@@ -1690,8 +1974,8 @@ mod tests {
                     frame.text("Group Meeting", title, theme.text, 12.0, frame.line_top(title, y + 30.0), 140.0, Align::Start);
                     let mut right = w - 12.0;
                     for (key, soon, hover) in [(1u64, true, true), (2, true, false), (3, false, true), (4, false, false)] {
-                        let hovered = hover.then_some(Hit::Calendar(CalendarHit::Join(key)));
-                        right = paint_join(frame, (&theme, Lang::Zh, hovered), (right, y + 30.0), key, soon, &mut Vec::new()) - 8.0;
+                        let lit = move |_: Hit| if hover { 1.0 } else { 0.0 };
+                        right = paint_join(frame, (&theme, Lang::Zh, &lit, &|_| 1.0), (right, y + 30.0), key, soon, &mut Vec::new()) - 8.0;
                     }
                 }
             })
@@ -1802,20 +2086,33 @@ END:VCALENDAR
         }
     }
 
-    /// A month turned to comes in from its side (a later one from the right), and the month shown again is not turned
-    /// to where it is the one shown.
+    /// A month turned to slides in from its side (a later one from the right), joined to the month it takes the place
+    /// of, which keeps its day chosen as it goes, and the month shown again is not turned to where it is the one shown.
+    /// The lane made meanwhile has both months, the month shown's cells its own.
     #[test]
     fn a_month_turned_to_comes_in_from_its_side() {
+        let pages = || MONTHS.with_borrow(|months| months.as_ref().map(|months| months.shown(Instant::now())).unwrap_or_default());
         back();
-        TURNED.with(|turned| turned.set(None));
+        MONTHS.set(None);
+        let (this, today) = shown();
         turn(1);
-        assert_eq!(turning(Instant::now()).map(|(_, side)| side), Some(1));
-        turn(-1);
-        assert_eq!(turning(Instant::now()).map(|(_, side)| side), Some(-1));
-        TURNED.with(|turned| turned.set(None));
+        let (next, _) = shown();
+        let shown = pages();
+        if !crate::ui::motion::reduced() {
+            assert_eq!(shown.iter().map(|page| page.key).collect::<Vec<_>>(), [(this, today), shown[1].key]);
+            assert_eq!(shown[1].key.0, next);
+            assert!(shown[1].off > 0.0 && (shown[1].off - shown[0].off - 1.0).abs() < 1e-4);
+            let prefs = Prefs::resolve(&serde_json::Value::Null, &[]).holding(crate::settings::Part::Workbench);
+            let Some(Block::Calendar(lane)) = calendar_lane(true, &prefs, Lang::Zh).pop() else { panic!("no calendar") };
+            assert_eq!(lane.months.iter().map(|month| month.chosen).collect::<Vec<_>>(), [today]);
+            assert!(lane.months[0].cells.iter().any(|cell| cell.day == today));
+            assert!(lane.cells.iter().all(|cell| cell.day.month == next.1 || !cell.inside));
+            assert_ne!(lane.moving, 0);
+        }
         back();
-        assert!(turning(Instant::now()).is_none());
-        assert!(turning(Instant::now() + MONTH_TURN).is_none());
+        MONTHS.set(None);
+        back();
+        assert!(pages().is_empty());
     }
 
     /// A day's card of a holiday that holds nothing is its head alone, as much room under its words as over them; one
@@ -1827,37 +2124,40 @@ END:VCALENDAR
         assert_eq!(empty.most(), 0.0);
     }
 
-    /// Another day of the month shown chosen: its box glides from the one chosen before, and the day's list comes in
-    /// from its side (a later day from the right), for `DAY_SWITCH`. A day of another month turns the month instead. A
-    /// day lit fades in from when it was first lit, the same day lit on not again.
+    /// Another day of the month shown chosen: its box glides from the one chosen before, for `DAY_SWITCH`, and the
+    /// day's line and rows slide in from its side (a later day from the right), joined to the other's. A day of another
+    /// month turns the month, the box going with it, not gliding.
     #[test]
     fn another_day_chosen_glides_to_it() {
         let today = Day::today();
         let day = |n: u32| Day { year: today.year, month: today.month, day: n };
-        CHOSE.set(None);
+        let days = || DAYS.with_borrow(|days| days.as_ref().map(|days| days.shown(Instant::now()).iter().map(|page| (page.key, page.off)).collect::<Vec<_>>()).unwrap_or_default());
+        let animated = !crate::ui::motion::reduced();
         choose(day(10));
         CHOSE.set(None);
+        DAYS.set(None);
         choose(day(12));
-        let (since, from, side) = choosing(Instant::now()).unwrap();
-        assert_eq!((from, side), (day(10), 1));
+        let (since, from) = choosing(Instant::now()).unwrap_or((Instant::now(), day(10)));
+        assert_eq!(from, day(10));
+        assert_eq!(choosing(Instant::now()).is_some(), animated);
         assert!(choosing(since + DAY_SWITCH).is_none());
+        if animated {
+            let shown = days();
+            assert_eq!(shown.iter().map(|(day, _)| *day).collect::<Vec<_>>(), [day(10), day(12)]);
+            assert!(shown[1].1 > 0.0);
+        }
         choose(day(5));
-        assert_eq!(choosing(Instant::now()).map(|(_, from, side)| (from, side)), Some((day(12), -1)));
+        assert_eq!(choosing(Instant::now()).map(|(_, from)| from), animated.then_some(day(12)));
+        // (Day 5 earlier than those in view: put before them.)
+        assert_eq!(DAYS.with_borrow(|days| days.as_ref().and_then(|days| days.row().first().copied())), Some(day(5)));
         CHOSE.set(None);
-        TURNED.with(|turned| turned.set(None));
+        MONTHS.set(None);
         choose(day(5).plus(40));
         assert!(choosing(Instant::now()).is_none());
-        assert!(turning(Instant::now()).is_some());
-        TURNED.with(|turned| turned.set(None));
+        assert!(MONTHS.with_borrow(|months| months.as_ref().is_some_and(|months| !months.settled(Instant::now()))));
+        MONTHS.set(None);
+        DAYS.set(None);
         back();
-        let now = Instant::now();
-        assert_eq!(lit_shown(1, now), 0.0);
-        assert!(lit_fading(now));
-        assert_eq!(lit_shown(1, now + LIT_FADE / 2), 0.5);
-        assert_eq!(lit_shown(1, now + LIT_FADE), 1.0);
-        assert!(!lit_fading(now + LIT_FADE));
-        assert_eq!(lit_shown(2, now + LIT_FADE), 0.0);
-        LIT.set(None);
     }
 
     /// The countries' holidays as chosen: the United States' named under their numbers (before a lunar day, after a

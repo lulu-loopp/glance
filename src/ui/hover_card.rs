@@ -135,12 +135,13 @@ thread_local! {
     static SCROLLED: Cell<(Option<Hit>, f32, f32)> = const { Cell::new((None, 0.0, 0.0)) };
     /// Where its sheet's top was last put on the screen (px), while it shows; and, moving to another spot's, since when
     /// it glides from where it was to where that one's is (see `GLIDE`).
-    static PLACED: Cell<Option<i32>> = const { Cell::new(None) };
-    static GLIDING: Cell<Option<(Instant, i32, i32)>> = const { Cell::new(None) };
-    /// Since when it is coming in, first shown (see `appear`), till it is in.
-    static CAME: Cell<Option<Instant>> = const { Cell::new(None) };
-    /// Since when it is going back the way it came, hidden (see `going_on`), till it is gone.
-    static GOING: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PLACED: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    static GLIDING: Cell<Option<(Instant, (i32, i32), (i32, i32))>> = const { Cell::new(None) };
+    /// Since when it is coming in, first shown (see `appear`), and from how far in (shown again as it went), till it is
+    /// in.
+    static CAME: Cell<Option<(Instant, f32)>> = const { Cell::new(None) };
+    /// Since when it is going back the way it came, hidden (see `going_on`), and from how far in, till it is gone.
+    static GOING: Cell<Option<(Instant, f32)>> = const { Cell::new(None) };
     /// Held (see `hold`): the window that was in front before it, given the front back as Esc lets it go.
     static HELD: Cell<Option<HWND>> = const { Cell::new(None) };
     /// Let go (see `let_go`): beside which window, and of what, kept away while the pointer stays there.
@@ -151,8 +152,17 @@ thread_local! {
     static PRESS_LET_GO: Cell<bool> = const { Cell::new(false) };
 }
 
-/// How long it glides from one spot's place to another's, shown of one and then of the other.
-const GLIDE: Duration = Duration::from_millis(140);
+/// How far in it is now (0 to 1: see `appear`): coming, going, or in.
+fn how_far_in(now: Instant) -> f32 {
+    match (GOING.get(), CAME.get()) {
+        (Some((went, had)), _) => super::appear::going(had, now.saturating_duration_since(went)),
+        (None, Some((came, from))) => super::appear::coming(from, now.saturating_duration_since(came)),
+        (None, None) => 1.0,
+    }
+}
+
+/// How long it glides from one spot's place to another's, shown of one and then of the other (as a small move).
+const GLIDE: Duration = crate::ui::motion::STANDARD;
 
 /// Whether it is gliding to another spot's place now, or coming in (what it is beside shows it again every frame till it
 /// is there).
@@ -171,19 +181,20 @@ fn toward_of(side: Side) -> super::appear::Toward {
     }
 }
 
-/// The top its sheet is put at now, its place's `to` (px), shown before of `before` and now of `hit` (motion not
-/// reduced): gliding there from where it was put, shown of another; there at once, first shown, or shown of the same.
-fn glided(before: Option<Hit>, hit: Hit, to: i32, now: Instant) -> i32 {
+/// The top its sheet is put at now and how tall it is, its place's `to` (px), shown before of `before` and now of `hit`
+/// (motion not reduced): gliding there from where it was put and growing or shrinking to its height, shown of another,
+/// what it shows of that coming in over it (see `content_in`); there at once, first shown, or shown of the same.
+fn glided(before: Option<Hit>, hit: Hit, to: (i32, i32), now: Instant) -> (i32, i32) {
     let placed = PLACED.get();
     match (before, placed) {
-        (Some(before), Some(from)) if before != hit && from != to && !crate::panel::reduced_motion() => GLIDING.set(Some((now, from, to))),
+        (Some(before), Some(from)) if before != hit && from != to && !crate::ui::motion::reduced() => GLIDING.set(Some((now, from, to))),
         _ => {}
     }
     let at = match GLIDING.get() {
         Some((since, from, end)) if end == to && now.saturating_duration_since(since) < GLIDE => {
-            let t = now.saturating_duration_since(since).as_secs_f32() / GLIDE.as_secs_f32();
-            let eased = 1.0 - (1.0 - t).powi(3);
-            from + ((to - from) as f32 * eased).round() as i32
+            let eased = crate::ui::motion::MOVE.at(now.saturating_duration_since(since).as_secs_f32() / GLIDE.as_secs_f32());
+            let between = |a: i32, b: i32| a + ((b - a) as f32 * eased).round() as i32;
+            (between(from.0, to.0), between(from.1, to.1))
         }
         _ => {
             GLIDING.set(None);
@@ -192,6 +203,15 @@ fn glided(before: Option<Hit>, hit: Hit, to: i32, now: Instant) -> i32 {
     };
     PLACED.set(Some(at));
     at
+}
+
+/// How clear what it shows is at `now`, gliding to another spot's place (see `glided`): coming in over its sheet as
+/// content chosen in place of other does (see `motion::SWAP_IN`).
+fn content_in(now: Instant) -> f32 {
+    match GLIDING.get() {
+        Some((since, ..)) => crate::ui::motion::ENTER.at((now.saturating_duration_since(since).as_secs_f32() / crate::ui::motion::SWAP_IN.as_secs_f32()).min(1.0)),
+        None => 1.0,
+    }
 }
 
 /// The wheel turned `delta` (`across` or not) over `under` (what is under the pointer, the topmost first): where that is
@@ -240,7 +260,7 @@ impl Card {
             if let Some(scene) = &mut self.behind {
                 let arranged = scene.arrange(reach, self.window.hwnd);
                 if arranged || self.asked.is_none_or(|at| at.elapsed() >= LOOK_AGAIN) {
-                    scene.want();
+                    scene.want(true);
                     self.asked = Some(Instant::now());
                 }
                 if let Some(capture) = scene.ready() {
@@ -248,7 +268,7 @@ impl Card {
                 }
             }
         }
-        let tone = self.seen.as_ref().filter(|_| holds(&self.seen)).map(|seen| seen.luminance(sheet, px));
+        let tone = self.seen.as_ref().filter(|_| holds(&self.seen)).and_then(|seen| seen.luminance(sheet, px));
         self.frost = frost_over(tone, dark, self.frost);
         self.frost
     }
@@ -526,8 +546,14 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
     let (plate_w, plate_h, gap) = (px(plate.0), px(plate.1), px(GAP));
     // Beside it; along it, its middle by the spot's, all of it in the work area.
     let sheet = stood(by, about, side, (plate_w, plate_h), gap, work, clear);
-    let (left, top) = (sheet.left, glided(before, of.hit, sheet.top, Instant::now()));
-    let holds = reached(of.hit).then_some((about, sheet));
+    // (Gliding from another spot's place, as tall as it is on the way.)
+    let (top, tall) = glided(before, of.hit, (sheet.top, plate_h), Instant::now());
+    let left = sheet.left;
+    let (plate_h, plate) = if tall == plate_h { (plate_h, plate) } else { (tall, (plate.0, tall as f32 / scale)) };
+    // (Where it is drawn on its way, which takes the pointer. It is kept by the pointer there or where it is going.)
+    let drawn = RECT { left, top, right: left + plate_w, bottom: top + plate_h };
+    let kept_by = RECT { left: sheet.left.min(drawn.left), top: sheet.top.min(drawn.top), right: sheet.right.max(drawn.right), bottom: sheet.bottom.max(drawn.bottom) };
+    let holds = reached(of.hit).then_some((about, kept_by));
     // (On the device for the screen it shows on: see `gfx::on_screen`.)
     let Ok(gfx) = gfx::for_area(sheet) else { return };
     CARD.with(|kept| {
@@ -539,25 +565,28 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
             *kept = Some(Card { window, gfx: gfx.clone(), surface: None, words: gfx::Layer::default(), holds: None, way: Default::default(), reach: None, seen: None, behind: None, asked: None, frost: 1.0, showing: None, shown: None, plain_words: gfx::Layer::default(), last: None });
         }
         let card = kept.as_mut().unwrap();
-        // (Going as it is shown again: it comes in again, from where it went.)
-        GOING.set(None);
+        // (Going as it is shown again: it comes in again, from as far as it had gone.)
+        let now = Instant::now();
+        let going = GOING.take().map(|(went, had)| super::appear::going(had, now.saturating_duration_since(went)));
         // (Opened: the accounts' limits read again now where they were read a while ago, as the card shows them. It
         // comes in, as the sound's page does: see `appear`.)
         if card.shown.is_none() {
             crate::ai::refresh();
-            CAME.set((!crate::panel::reduced_motion()).then(Instant::now));
+            CAME.set(Some((now, going.unwrap_or(0.0))));
         }
         // (From the middle of what it is of: see `appear`.)
         let along = match side {
             Side::Left | Side::Right => (at.y - top) as f32 / scale,
             Side::Above | Side::Below => (at.x - left) as f32 / scale,
         };
-        let appear = super::appear::Appear::at(CAME.get().map(|came| came.elapsed()), toward_of(side), plate, along);
+        let appear = super::appear::Appear { content: content_in(now), ..super::appear::Appear::shown(how_far_in(now), toward_of(side), plate, along) };
         if appear.done() {
             CAME.set(None);
         }
         OWNER.set(owner);
         card.moved_to(&gfx);
+        // (Its readings going to what was read last as they go on it alone: see `view::drawing_for`.)
+        let _drawing = super::view::drawing_for(card.window.hwnd.0 as isize);
         // (Of another spot, or shown anew, the way to it begins again; its spot drawn a little elsewhere, it goes on.)
         if before != Some(of.hit) || card.shown.is_none() {
             card.way = Default::default();
@@ -566,7 +595,7 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
         // (The room round the sheet for its shadows is over the dock: the pointer there is the dock's. A card not
         // reached lets the pointer through, all of it.)
         card.window.set_click_through(!reached(of.hit));
-        card.window.take_pointer_within(Some(sheet));
+        card.window.take_pointer_within(Some(drawn));
         // Glass frosted as what is behind the card asks (see `Card::frost`), what is behind every spot's card taken
         // (where they show found again as the dock or what a card tells moves this one out of it).
         let look = match of.theme.skin {
@@ -583,12 +612,15 @@ pub fn show(owner: HWND, of: Of, by: RECT, spots: &[(Hit, RECT)], side: Side, cl
             }
             _ => of.look,
         };
+        // (What is written on it drawn anew while a reading on it goes to what was read last, as it is: see
+        // `view::eased`.)
+        let easing = super::view::easing().then(Instant::now);
         let mut key = std::hash::DefaultHasher::new();
-        (&lane, scrolled.to_bits(), of.theme.skin, of.theme.dark, look.frost.to_bits(), look.zoom.to_bits(), left, top, plate_w, plate_h).hash(&mut key);
+        (&lane, scrolled.to_bits(), of.theme.skin, of.theme.dark, look.frost.to_bits(), look.zoom.to_bits(), left, top, plate_w, plate_h, easing).hash(&mut key);
         let key = key.finish();
         // (Drawn again as it comes in; what is written on it is kept by what it shows alone.)
         let mut drawn_key = std::hash::DefaultHasher::new();
-        (key, appear.opacity.to_bits(), appear.size.to_bits(), appear.by.0.to_bits(), appear.by.1.to_bits()).hash(&mut drawn_key);
+        (key, appear.opacity.to_bits(), appear.size.to_bits(), appear.by.0.to_bits(), appear.by.1.to_bits(), appear.content.to_bits()).hash(&mut drawn_key);
         let drawn_key = drawn_key.finish();
         if card.drawn_as(drawn_key) {
             return;
@@ -805,8 +837,9 @@ pub fn hide() {
             }
         }
         if let Some(card) = kept.borrow_mut().as_mut().filter(|card| card.shown.is_some()) {
-            if card.last.is_some() && card.surface.is_some() && !crate::panel::reduced_motion() {
-                GOING.set(Some(Instant::now()));
+            if card.last.is_some() && card.surface.is_some() {
+                let now = Instant::now();
+                GOING.set(Some((now, how_far_in(now))));
                 card.window.set_click_through(true);
             } else {
                 card.window.hide();
@@ -832,15 +865,16 @@ pub fn hide() {
 /// The card going back the way it came (see `hide`), a frame on: gone once it has gone back as far as it came. When
 /// to be asked again, while it is going.
 pub fn going_on() -> Option<Duration> {
-    let since = GOING.get()?;
-    let left = super::appear::SETTLE.saturating_sub(since.elapsed());
+    let (since, _) = GOING.get()?;
+    let left = super::appear::takes_out().saturating_sub(since.elapsed());
+    let shown = how_far_in(Instant::now());
     let drawn = (!left.is_zero()).then(|| {
         CARD.with(|kept| {
             let mut kept = kept.borrow_mut();
             let card = kept.as_mut()?;
             let last = card.last?;
             let (surface, look) = card.surface.as_mut()?;
-            let appear = super::appear::Appear::at(Some(left), last.toward, last.plate, last.along);
+            let appear = super::appear::Appear::shown(shown, last.toward, last.plate, last.along);
             let plain_words = &mut card.plain_words;
             // (What is written on it drawn from what was kept: what it showed may be gone.)
             surface
@@ -856,7 +890,7 @@ pub fn going_on() -> Option<Duration> {
         gone_now();
         return None;
     }
-    Some(Duration::from_millis(8))
+    Some(crate::ui::motion::until_refresh())
 }
 
 /// The card gone back the way it came (see `going_on`), or at once: not shown, what it draws with let go of.
@@ -1095,8 +1129,9 @@ mod tests {
         SCROLLED.set((None, 0.0, 0.0));
     }
 
-    /// Shown of another spot, the card glides from where it was put to that one's place, eased, for `GLIDE`; first shown,
-    /// or shown again of the same, it is there at once.
+    /// Shown of another spot, the card glides from where it was put to that one's place, growing or shrinking to its
+    /// height, eased, for `GLIDE`, what it shows coming in over it. First shown, or shown again of the same, it is there
+    /// at once.
     #[test]
     fn the_card_glides_to_another_spot_s_place() {
         use view::calendar::CalendarHit::Day;
@@ -1104,13 +1139,14 @@ mod tests {
         let now = Instant::now();
         PLACED.set(None);
         GLIDING.set(None);
-        assert_eq!(glided(None, one, 100, now), 100);
-        assert_eq!(glided(Some(one), one, 100, now), 100);
-        assert_eq!(glided(Some(one), two, 200, now), 100);
+        assert_eq!(glided(None, one, (100, 300), now), (100, 300));
+        assert_eq!(glided(Some(one), one, (100, 300), now), (100, 300));
+        assert_eq!(glided(Some(one), two, (200, 500), now), (100, 300));
         assert!(gliding());
-        let halfway = glided(Some(two), two, 200, now + GLIDE / 2);
-        assert!(halfway > 150 && halfway < 200, "{halfway}");
-        assert_eq!(glided(Some(two), two, 200, now + GLIDE), 200);
+        assert_eq!(content_in(now), 0.0);
+        let halfway = glided(Some(two), two, (200, 500), now + GLIDE / 2);
+        assert!(halfway.0 > 150 && halfway.0 < 200 && halfway.1 > 400 && halfway.1 < 500, "{halfway:?}");
+        assert_eq!(glided(Some(two), two, (200, 500), now + GLIDE), (200, 500));
         PLACED.set(None);
         GLIDING.set(None);
     }

@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::*;
 use crate::settings::Places;
-use crate::ui::motion::{Easing, LINEAR};
+use crate::ui::motion::{Easing, ENTER, LEAVE, MOVE, POP};
 
 /// The dialog: its width, the room round what is in it, the small desktop's height, its footer, a button's height and
 /// the least width of one, and a shortcut's row; the room round it in its window for its shadow (and for it to grow
@@ -50,8 +50,7 @@ const TIP_PAD: f32 = 16.0;
 const BEAK: f32 = 10.0;
 const SHADOW: f32 = 24.0;
 const TIP_OFF: f32 = 6.0;
-/// How soon it is drawn again while anything in it plays, and how long it is left without it.
-const FRAME: Duration = Duration::from_millis(15);
+/// How long it is left undrawn while nothing in it plays (playing, it is drawn with each of the screen's frames).
 const IDLE: Duration = Duration::from_secs(3600);
 
 const TITLE: Font = Font::new(Family::Segoe, 20.0, 600.0);
@@ -60,38 +59,73 @@ const BODY: Font = Font::new(Family::Segoe, 14.0, 400.0);
 const SMALL: Font = Font::new(Family::Segoe, 12.0, 400.0);
 const STATE: Font = Font::new(Family::Segoe, 13.0, 400.0);
 
-/// How the pointer glides in the plays, and how the panel slides out and the look grows, as Glance's own do.
+/// How the pointer glides in the plays (as a hand moves), and how the panel slides out and in, and the search window
+/// and the look come and go, as Glance's own do (see `ui::motion`, ms).
 const GLIDE: Easing = Easing(0.45, 0.05, 0.3, 1.0);
-const SLIDE_OUT: Easing = Easing(0.2, 0.9, 0.25, 1.04);
-const GROW: Easing = Easing(0.2, 0.9, 0.25, 1.05);
+const SLIDE_OUT: (f32, Easing) = (ms_of(crate::ui::motion::LARGE), ENTER);
+const SLIDE_IN: (f32, Easing) = (ms_of(crate::ui::motion::leaving(crate::ui::motion::LARGE)), LEAVE);
+const SEARCH_IN: (f32, Easing) = (ms_of(crate::ui::motion::STANDARD), ENTER);
+const SEARCH_OUT: (f32, Easing) = (ms_of(crate::ui::motion::leaving(crate::ui::motion::STANDARD)), LEAVE);
+const LOOK_IN: (f32, Easing) = (ms_of(crate::ui::motion::LARGE), POP);
+const LOOK_OUT: (f32, Easing) = (ms_of(crate::ui::motion::leaving(crate::ui::motion::LARGE)), LEAVE);
 
-/// How the guide changes from one step to the next (ms), as Windows 11 has its own dialogs come and go: the dialog
-/// coming from a little larger and going a little larger, fading; its content sliding out the way it is left and the
-/// next one in from the other side, the dialog growing or shrinking to it meanwhile; between the dialog and the tip, its
-/// plate carried at once to where the other stands and made it, what it showed fading out on it as it starts and what
-/// the other shows fading in on it after (never both at once); the cover over the window coming and going with the
-/// dialog. Shown by the guide, the window opens first, as Windows has it, and
-/// the dialog comes after.
-const DIALOG_IN: f32 = 260.0;
-const DIALOG_END: f32 = 160.0;
-const CONTENT_OUT: f32 = 120.0;
-const CONTENT_IN: f32 = 300.0;
-const CONTENT_IN_AFTER: f32 = 40.0;
-const GROWS: f32 = 320.0;
-const CARRIED: f32 = 500.0;
-const CARRIED_OUT: f32 = 150.0;
-const COVER_IN: f32 = 200.0;
-const COVER_OUT: f32 = 200.0;
+/// `lasts` in milliseconds.
+const fn ms_of(lasts: Duration) -> f32 {
+    lasts.as_millis() as f32
+}
+
+/// How the guide changes from one step to the next (ms), on Glance's three times and curves (see `ui::motion`): the
+/// dialog coming from a little larger and going a little larger, fading, as a window opens and leaves; its content
+/// going in the time a thing parallel to the next goes and the next sliding in from the other side as a small thing
+/// comes, the dialog growing or shrinking to it as a layout changes; between the dialog and the tip, its plate carried
+/// to where the other stands and made it as a large thing moves, what it showed going as it starts and what the other
+/// shows coming after (never both at once); the cover over the window coming and going with the dialog, on the curve
+/// of a thing moving where it comes (the whole window darkening, steeper reads as a jump). Shown by the guide, the
+/// window opens first, as Windows has it, and the dialog comes after. See `Times` for these with Windows' animation
+/// effects off.
+const DIALOG_IN: f32 = ms_of(crate::ui::motion::LARGE);
+const DIALOG_END: f32 = ms_of(crate::ui::motion::leaving(crate::ui::motion::LARGE));
+const CONTENT_OUT: f32 = ms_of(crate::ui::motion::SWAP_OUT);
+const CONTENT_IN: f32 = ms_of(crate::ui::motion::SWAP_IN);
+const GROWS: f32 = ms_of(crate::ui::motion::LARGE);
+const CARRIED: f32 = ms_of(crate::ui::motion::LARGE);
 const WINDOW_LEAD: f32 = 200.0;
 /// How dark the cover over the window is at its darkest (black's opacity), as Windows 11's smoke under a dialog.
 const COVER: f32 = 0.3;
 /// How far the content slides (DIPs).
-const SLIDE: f32 = 28.0;
-/// The curves for what comes (slowing to rest, as Windows 11's), what goes (gathering speed, never so fast at its end
-/// that it leaps out of sight) and what moves.
-const DECELERATE: Easing = Easing(0.1, 0.9, 0.2, 1.0);
-const ACCELERATE: Easing = Easing(0.7, 0.0, 0.84, 0.0);
-const MOVE: Easing = Easing(0.3, 0.0, 0.12, 1.0);
+const SLIDE: f32 = crate::ui::motion::SWAP_SHIFT;
+
+/// How long each part of a change takes (ms), and how far the content slides and the dialog grows as it comes and
+/// goes: as above, or with Windows' animation effects off (`quick`), each fading where it is over `motion::REDUCED`
+/// (two thirds of it, going), the dialog as tall as it goes at once and the plate where it goes once what it showed is
+/// gone.
+#[derive(Clone, Copy, Debug)]
+struct Times {
+    dialog_in: f32,
+    dialog_end: f32,
+    content_out: f32,
+    content_in: f32,
+    grows: f32,
+    /// When the plate sets off to the tip's place or back, and how long it takes there.
+    carried_from: f32,
+    carried: f32,
+    /// How long the content takes to go off the plate, and from when to when the other's comes on it.
+    emptied: f32,
+    filled: (f32, f32),
+    slide: f32,
+    larger: f32,
+}
+
+impl Times {
+    fn of(quick: bool) -> Times {
+        if quick {
+            let (comes, goes) = (ms_of(crate::ui::motion::REDUCED), ms_of(crate::ui::motion::leaving(crate::ui::motion::REDUCED)));
+            Times { dialog_in: comes, dialog_end: goes, content_out: goes, content_in: comes, grows: 0.0, carried_from: goes, carried: 0.0, emptied: goes, filled: (goes, goes + comes), slide: 0.0, larger: 0.0 }
+        } else {
+            Times { dialog_in: DIALOG_IN, dialog_end: DIALOG_END, content_out: CONTENT_OUT, content_in: CONTENT_IN, grows: GROWS, carried_from: 0.0, carried: CARRIED, emptied: CONTENT_OUT, filled: (CONTENT_OUT, CARRIED), slide: SLIDE, larger: 0.05 }
+        }
+    }
+}
 
 /// The first step's play (ms): the pointer at rest, gliding to the edge, the panel sliding out as it is pushed, the
 /// pointer back where it began, the panel put away as it leaves it.
@@ -124,6 +158,13 @@ const SIZE_EASE: Easing = Easing(0.4, 0.0, 0.2, 1.0);
 
 /// The third step's play (ms).
 const TEAR_LOOP: u64 = 9200;
+
+/// How long the third step's widgets take to go as its play ends, as things leave (ms).
+const WIDGETS_GO: f32 = 500.0;
+
+/// Where each of the first three steps' plays stands with Windows' animation effects off: the panel slid out at the
+/// edge pushed, the panel made larger by its corner, a lane torn off into a widget of its own.
+const STILL: [Duration; 3] = [Duration::from_millis(3000), Duration::from_millis(2600), Duration::from_millis(2400)];
 
 /// What a step asks, done elsewhere: a panel opened by a push into an edge, search called up, something looked at
 /// larger, a panel made larger or smaller by hand, a widget torn off a panel.
@@ -226,6 +267,9 @@ struct Popup {
     hits_from: (f32, f32),
     pointer: Option<(f32, f32)>,
     pressed: Option<Hit>,
+    /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn (see
+    /// `motion::Lights`): lit as it is drawn.
+    lights: crate::ui::motion::Lights<Hit>,
     /// Its plate in it (DIPs), and the tip's beak: the side it is on and how far down that side it is; none where it
     /// stands over the window, pointing at nothing.
     plate: Rect,
@@ -236,6 +280,11 @@ impl Popup {
     fn hovered(&self) -> Option<Hit> {
         let (x, y) = self.pointer?;
         self.hits.iter().find(|(r, _)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).map(|(_, hit)| *hit)
+    }
+
+    /// How lit `hit` is (0 to 1), as it was last lit (see `lights`).
+    fn lit(&self, hit: Hit) -> f32 {
+        self.lights.lit(&hit, self.hovered() == Some(hit))
     }
 }
 
@@ -360,8 +409,12 @@ fn played_part(held: Option<Part>) -> Part {
     [Part::Music, Part::Monitor, Part::Workbench].into_iter().find(|&part| Some(part) != held).unwrap_or(Part::Music)
 }
 
-/// How far along `ms` is of what begins at `from` and lasts `length` (0 before, 1 after), eased by `easing`.
+/// How far along `ms` is of what begins at `from` and lasts `length` (0 before, 1 after: at once where it takes no
+/// time), eased by `easing`.
 fn eased(ms: f32, from: f32, length: f32, easing: Easing) -> f32 {
+    if length <= 0.0 {
+        return if ms >= from { 1.0 } else { 0.0 };
+    }
     easing.at(((ms - from) / length).clamp(0.0, 1.0))
 }
 
@@ -370,7 +423,7 @@ fn eased(ms: f32, from: f32, length: f32, easing: Easing) -> f32 {
 fn pushing(t: Duration) -> (f32, f32) {
     let ms = (t.as_millis() as u64 % PUSH_LOOP) as f32;
     let along = eased(ms, 500.0, 1100.0, GLIDE) - eased(ms, 3800.0, 1000.0, GLIDE);
-    let out = eased(ms, 1800.0, 420.0, SLIDE_OUT) - eased(ms, 4150.0, 420.0, SLIDE_OUT);
+    let out = eased(ms, 1800.0, SLIDE_OUT.0, SLIDE_OUT.1) - eased(ms, 4150.0, SLIDE_IN.0, SLIDE_IN.1);
     (along, out)
 }
 
@@ -491,7 +544,7 @@ struct Tearing {
 /// and round.
 fn tearing(t: Duration) -> Tearing {
     let ms = (t.as_millis() as u64 % TEAR_LOOP) as f32;
-    let fade = 1.0 - eased(ms, 7000.0, 500.0, LINEAR);
+    let fade = 1.0 - eased(ms, 7000.0, WIDGETS_GO, LEAVE);
     let mut play = Tearing { out: 1.0, hand: Hand::at(TearMark::Inside), held: false, lane: None, whole: None };
     if ms < 300.0 {
     } else if ms < 1100.0 {
@@ -515,7 +568,7 @@ fn tearing(t: Duration) -> Tearing {
         } else if ms < 3400.0 {
             play.hand = Hand::gliding(TearMark::LaneDrop, TearMark::Edge, eased(ms, 2500.0, 900.0, GLIDE));
         } else if ms < 3900.0 {
-            (play.hand, play.out) = (Hand::at(TearMark::Edge), eased(ms, 3450.0, 420.0, SLIDE_OUT));
+            (play.hand, play.out) = (Hand::at(TearMark::Edge), eased(ms, 3450.0, SLIDE_OUT.0, SLIDE_OUT.1));
         } else if ms < 4800.0 {
             (play.hand, play.out) = (Hand::gliding(TearMark::Edge, TearMark::Foot, eased(ms, 3900.0, 900.0, GLIDE)), 1.0);
         } else if ms < 5000.0 {
@@ -529,7 +582,7 @@ fn tearing(t: Duration) -> Tearing {
         } else {
             play.whole = Some((Hand::at(TearMark::WholeDrop), fade));
             if ms >= 7000.0 {
-                (play.hand, play.out) = (Hand::gliding(TearMark::WholeDrop, TearMark::Inside, eased(ms, 7000.0, 1200.0, GLIDE)), eased(ms, 7400.0, 420.0, SLIDE_OUT));
+                (play.hand, play.out) = (Hand::gliding(TearMark::WholeDrop, TearMark::Inside, eased(ms, 7000.0, 1200.0, GLIDE)), eased(ms, 7400.0, SLIDE_OUT.0, SLIDE_OUT.1));
             } else {
                 play.hand = Hand::at(TearMark::WholeDrop);
             }
@@ -573,8 +626,8 @@ impl Keying {
         let search_first = self.search_on - self.keys.0 as f32 * KEY_APART;
         let look_first = self.look_on - self.keys.1 as f32 * KEY_APART;
         let caps = [down(search_first, self.keys.0, self.search_on + KEY_HELD), down(look_first, self.keys.1, self.look_on + KEY_HELD)];
-        let search = eased(ms, self.search_on, 200.0, LINEAR) - eased(ms, self.search_off, 200.0, LINEAR);
-        let look = eased(ms, self.look_on, 320.0, GROW) - eased(ms, self.look_off, 180.0, LINEAR);
+        let search = eased(ms, self.search_on, SEARCH_IN.0, SEARCH_IN.1) - eased(ms, self.search_off, SEARCH_OUT.0, SEARCH_OUT.1);
+        let look = eased(ms, self.look_on, LOOK_IN.0, LOOK_IN.1) - eased(ms, self.look_off, LOOK_OUT.0, LOOK_OUT.1);
         (caps, search, look)
     }
 }
@@ -599,7 +652,7 @@ struct Change {
     /// the layout's play changed put back), after which it is left as it is till it is over (see
     /// `guide_holds_window`).
     window_drawn: bool,
-    /// Done at once (Windows' animations off).
+    /// Faded where it is (Windows' animations off: see `Times`).
     quick: bool,
 }
 
@@ -616,7 +669,7 @@ enum Kind {
 
 impl Change {
     fn new(kind: Kind, from: Step, to: Step, from_since: Instant, heights: (f32, f32)) -> Change {
-        Change { kind, from, began: None, back: from.before() == Some(to), from_since, heights, lead: 0.0, window_drawn: false, quick: crate::panel::reduced_motion() }
+        Change { kind, from, began: None, back: from.before() == Some(to), from_since, heights, lead: 0.0, window_drawn: false, quick: crate::ui::motion::reduced() }
     }
 
     /// The change of step from `from` to `to`.
@@ -633,21 +686,18 @@ impl Change {
 
     /// How long it lasts (ms).
     fn length(&self) -> f32 {
+        let times = Times::of(self.quick);
         match self.kind {
-            Kind::Opening => self.lead + DIALOG_IN.max(COVER_IN),
-            Kind::Ending => DIALOG_END.max(COVER_OUT),
-            Kind::Swap => (CONTENT_OUT + GROWS).max(CONTENT_OUT + CONTENT_IN_AFTER + CONTENT_IN),
-            Kind::ToTip | Kind::FromTip => CARRIED,
+            Kind::Opening => self.lead + times.dialog_in,
+            Kind::Ending => times.dialog_end,
+            Kind::Swap => times.content_out + times.grows.max(times.content_in),
+            Kind::ToTip | Kind::FromTip => (times.carried_from + times.carried).max(times.filled.1),
         }
     }
 
-    /// How far into it `now` is (ms): done at once, all of it.
+    /// How far into it `now` is (ms).
     fn ms(&self, now: Instant) -> f32 {
-        if self.quick {
-            f32::INFINITY
-        } else {
-            self.began.map_or(0.0, |began| now.saturating_duration_since(began).as_secs_f32() * 1000.0)
-        }
+        self.began.map_or(0.0, |began| now.saturating_duration_since(began).as_secs_f32() * 1000.0)
     }
 
 }
@@ -675,19 +725,20 @@ struct DialogLook {
 fn dialog_look(change: Option<(&Change, f32)>, step: Step, height: f32) -> Option<DialogLook> {
     let rest = DialogLook { opacity: 1.0, scale: 1.0, height, old: false, slide: 0.0, content: 1.0, footer: 1.0, buttons: 1.0, carried: 0.0, tip: 0.0 };
     let Some((change, ms)) = change else { return (step != Step::Layout).then_some(rest) };
-    // (Between the dialog and the tip: the plate carried all along, what it shows going evenly as it starts (no later
-    // than the plate shrinks under it), what the other shows coming after.)
-    let carried = eased(ms, 0.0, CARRIED, MOVE);
-    let emptied = eased(ms, 0.0, CARRIED_OUT, LINEAR);
-    let filled = eased(ms, CARRIED_OUT, CARRIED - CARRIED_OUT, DECELERATE);
+    let times = Times::of(change.quick);
+    // (Between the dialog and the tip: the plate carried all along, what it shows going as it starts (no later than the
+    // plate shrinks under it), what the other shows coming after.)
+    let carried = eased(ms, times.carried_from, times.carried, MOVE);
+    let emptied = eased(ms, 0.0, times.emptied, LEAVE);
+    let filled = eased(ms, times.filled.0, times.filled.1 - times.filled.0, ENTER);
     match change.kind {
         Kind::Opening => (ms >= change.lead).then(|| {
-            let t = eased(ms, change.lead, DIALOG_IN, DECELERATE);
-            DialogLook { opacity: t, scale: 1.0 + 0.05 * (1.0 - t), ..rest }
+            let t = eased(ms, change.lead, times.dialog_in, ENTER);
+            DialogLook { opacity: t, scale: 1.0 + times.larger * (1.0 - t), ..rest }
         }),
         Kind::Ending => {
-            let t = eased(ms, 0.0, DIALOG_END, ACCELERATE);
-            Some(DialogLook { opacity: 1.0 - t, scale: 1.0 + 0.05 * t, ..rest })
+            let t = eased(ms, 0.0, times.dialog_end, LEAVE);
+            Some(DialogLook { opacity: 1.0 - t, scale: 1.0 + times.larger * t, ..rest })
         }
         Kind::ToTip => Some(DialogLook { height: change.heights.0, old: true, content: 1.0 - emptied, footer: 1.0 - emptied, buttons: 1.0 - emptied, carried, tip: filled, ..rest }),
         Kind::FromTip => Some(DialogLook { content: filled, footer: filled, buttons: filled, carried: 1.0 - carried, tip: 1.0 - emptied, ..rest }),
@@ -696,13 +747,14 @@ fn dialog_look(change: Option<(&Change, f32)>, step: Step, height: f32) -> Optio
             let (from, to) = change.heights;
             // (The buttons changed with the content where the steps have others, else left as they are.)
             let same = buttons(change.from, Lang::En) == buttons(step, Lang::En);
-            Some(if ms < CONTENT_OUT {
-                let out = eased(ms, 0.0, CONTENT_OUT, ACCELERATE);
-                DialogLook { height: from, old: true, slide: -SLIDE * way * out, content: 1.0 - out, buttons: if same { 1.0 } else { 1.0 - out }, ..rest }
+            // (What goes fades where it is; what comes slides in from the side it is gone to.)
+            Some(if ms < times.content_out {
+                let out = eased(ms, 0.0, times.content_out, LEAVE);
+                DialogLook { height: from, old: true, content: 1.0 - out, buttons: if same { 1.0 } else { 1.0 - out }, ..rest }
             } else {
-                let grown = eased(ms, CONTENT_OUT, GROWS, MOVE);
-                let come = eased(ms, CONTENT_OUT + CONTENT_IN_AFTER, CONTENT_IN, DECELERATE);
-                DialogLook { height: from + (to - from) * grown, slide: SLIDE * way * (1.0 - come), content: come, buttons: if same { 1.0 } else { come }, ..rest }
+                let grown = eased(ms, times.content_out, times.grows, MOVE);
+                let come = eased(ms, times.content_out, times.content_in, ENTER);
+                DialogLook { height: from + (to - from) * grown, slide: times.slide * way * (1.0 - come), content: come, buttons: if same { 1.0 } else { come }, ..rest }
             })
         }
     }
@@ -731,17 +783,19 @@ fn start_clock(guide: &mut Guide) {
 }
 
 /// How covered the window is `ms` into `change` (none: at rest), on `step` (0, not at all, to 1, at its darkest): as
-/// long as the dialog is over it. Evenly darkened and lightened: all the window darkening at once, any steeper reads as
-/// a jump.
+/// long as the dialog is over it, on the curve of a thing moving where it is (all the window darkening at once,
+/// steeper reads as a jump).
 fn cover_look(change: Option<(&Change, f32)>, step: Step) -> f32 {
     let Some((change, ms)) = change else { return if step == Step::Layout { 0.0 } else { 1.0 } };
+    let times = Times::of(change.quick);
+    let carried = times.carried_from + times.carried.max(times.filled.1 - times.carried_from);
     match change.kind {
-        Kind::Opening => eased(ms, change.lead, COVER_IN, LINEAR),
-        Kind::Ending => 1.0 - eased(ms, 0.0, COVER_OUT, LINEAR),
+        Kind::Opening => eased(ms, change.lead, times.dialog_in, MOVE),
+        Kind::Ending => 1.0 - eased(ms, 0.0, times.dialog_end, MOVE),
         Kind::Swap => 1.0,
         // (Going as the plate is carried to the tip, coming as it is carried back.)
-        Kind::ToTip => 1.0 - eased(ms, 0.0, CARRIED, LINEAR),
-        Kind::FromTip => eased(ms, 0.0, CARRIED, LINEAR),
+        Kind::ToTip => 1.0 - eased(ms, 0.0, carried, MOVE),
+        Kind::FromTip => eased(ms, 0.0, carried, MOVE),
     }
 }
 
@@ -1094,16 +1148,18 @@ fn centred(frame: &Frame, text: &str, font: Font, color: Color, r: Rect) {
 /// the pointer, darker held down.
 #[allow(clippy::too_many_arguments)]
 fn button(frame: &Frame, palette: &Palette, grounds: &Grounds, popup: &mut Popup, r: Rect, text: &str, hit: Hit, accent: bool) {
-    let hover = popup.hovered() == Some(hit);
-    let down = hover && popup.pressed == Some(hit);
-    if accent {
-        fill(frame, palette.switch_on.alpha(if down { 0.8 } else if hover { 0.9 } else { 1.0 }), r.x, r.y, r.w, r.h, 4.0);
-        centred(frame, text, BODY, Color::hex(0xFFFFFF, 1.0), r);
-    } else {
-        fill(frame, if hover { grounds.button_hover } else { grounds.button }, r.x, r.y, r.w, r.h, 4.0);
-        stroke_inside(frame, r, 4.0, grounds.button_stroke);
-        centred(frame, text, BODY, if down { palette.text2 } else { palette.text }, r);
-    }
+    let lit = popup.lit(hit);
+    let down = popup.hovered() == Some(hit) && popup.pressed == Some(hit);
+    frame.scaled(r.x + r.w / 2.0, r.y + r.h / 2.0, popup.lights.pressed(&hit), |frame| {
+        if accent {
+            fill(frame, palette.switch_on.alpha(if down { 0.8 } else { 1.0 - 0.1 * lit }), r.x, r.y, r.w, r.h, 4.0);
+            centred(frame, text, BODY, Color::hex(0xFFFFFF, 1.0), r);
+        } else {
+            fill(frame, grounds.button.mix(grounds.button_hover, lit), r.x, r.y, r.w, r.h, 4.0);
+            stroke_inside(frame, r, 4.0, grounds.button_stroke);
+            centred(frame, text, BODY, if down { palette.text2 } else { palette.text }, r);
+        }
+    });
     popup.hits.push((r, hit));
 }
 
@@ -1355,7 +1411,7 @@ impl Ui {
             let surface = Surface::new(&self.gfx, hwnd).ok();
             let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             let plate = Rect { x: ROOM, y: ROOM, w: WIDE, h: DESK };
-            Some(Popup { hwnd, surface, scale, size, hits: Vec::new(), hits_from: (ROOM, ROOM), pointer: None, pressed: None, plate, beak: None })
+            Some(Popup { hwnd, surface, scale, size, hits: Vec::new(), hits_from: (ROOM, ROOM), pointer: None, pressed: None, lights: crate::ui::motion::Lights::new(), plate, beak: None })
         }
     }
 
@@ -1365,7 +1421,7 @@ impl Ui {
             let module = GetModuleHandleW(None).ok()?;
             let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW, CLASS, w!(""), WS_POPUP, 0, 0, 1, 1, Some(self.hwnd), None, Some(module.into()), None).ok()?;
             let surface = Surface::new(&self.gfx, hwnd).ok();
-            Some(Popup { hwnd, surface, scale: self.scale, size: (0.0, 0.0), hits: Vec::new(), hits_from: (0.0, 0.0), pointer: None, pressed: None, plate: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, beak: None })
+            Some(Popup { hwnd, surface, scale: self.scale, size: (0.0, 0.0), hits: Vec::new(), hits_from: (0.0, 0.0), pointer: None, pressed: None, lights: crate::ui::motion::Lights::new(), plate: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, beak: None })
         }
     }
 
@@ -1518,9 +1574,10 @@ impl Ui {
         // Drawn again as anything of it plays; the window too while its own page plays the layout's step.
         let plays = guide.drag.is_some() && rests;
         self.guide = Some(guide);
-        self.guide_frame = now + FRAME;
+        // (The screen's next frame: see `tick`.)
+        self.guide_frame = now;
         if plays {
-            self.next_frame = self.next_frame.min(now + FRAME);
+            self.next_frame = self.next_frame.min(now);
         }
     }
 
@@ -1630,6 +1687,10 @@ impl Ui {
         }
         let size = ((client.right - client.left).max(1) as u32, (client.bottom - client.top).max(1) as u32);
         let scale = popup.scale;
+        // (Lit as it is now: it is drawn at every frame of the screen while the guide shows, so whatever is on its way
+        // goes on.)
+        let over = popup.hovered();
+        popup.lights.light(Instant::now(), over.as_ref(), popup.pressed.filter(|held| over == Some(*held)).as_ref());
         let window_scale = std::mem::replace(&mut self.scale, scale);
         let drawn = surface.draw(gfx, size, scale, |frame| {
             frame.origin(0.0, 0.0);
@@ -1663,7 +1724,7 @@ impl Ui {
         faded(frame, whole, look.opacity, || {
             frame.within(about, |frame| {
                 frame.shadow(grounds.shadow, p.x, p.y, p.w, p.h, 8.0, 14.0, 8.0);
-                fill(frame, mix(grounds.dialog, grounds.flyout, look.carried), p.x, p.y, p.w, p.h, 8.0);
+                fill(frame, grounds.dialog.mix(grounds.flyout, look.carried), p.x, p.y, p.w, p.h, 8.0);
                 // (The footer the plate's foot, in its own ground.)
                 faded(frame, p, look.footer, || {
                     unsafe { frame.dc.PushAxisAlignedClip(&rect(p.x, footer, p.w, FOOTER), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
@@ -1708,6 +1769,16 @@ impl Ui {
         let mut down = [0, 0];
         let area = Rect { x: PAD, y, w: inner, h: DESK };
         fill(frame, palette.card, area.x, area.y, area.w, area.h, 8.0);
+        // (With Windows' animation effects off, nothing loops: each play stands at the moment that shows what it
+        // teaches, see `STILL`.)
+        let since = match (crate::ui::motion::reduced(), step) {
+            (true, Step::Push | Step::Size | Step::Tear) => now.checked_sub(STILL[step as usize - Step::Push as usize]).unwrap_or(now),
+            (true, Step::Keys) => {
+                let keys = (caps(self.settings.search_shortcut, self.lang).len(), caps(self.settings.preview_shortcut, self.lang).len());
+                now.checked_sub(Duration::from_millis((Keying::new(keys).look_on + KEY_HELD + LOOK_IN.0) as u64)).unwrap_or(now)
+            }
+            _ => since,
+        };
         match step {
             Step::Push => self.play_push(frame, guide, area, since, now),
             Step::Size => self.play_size(frame, guide, area, since, now),
@@ -1750,10 +1821,9 @@ impl Ui {
             (Hit::Search, p("搜索", "Search"), p("应用、文件与便签", "Apps, files and notes"), self.settings.search_shortcut),
             (Hit::Look, p("预览", "Preview"), p("选中的文件或卡片", "The file or card picked"), self.settings.preview_shortcut),
         ];
-        let hovered = popup.hovered();
         for (at, (hit, name, about, shortcut)) in rows.into_iter().enumerate() {
             let row = Rect { x: r.x, y: r.y + at as f32 * (KEY_ROW + 8.0), w: r.w, h: KEY_ROW };
-            fill(frame, if hovered == Some(hit) { palette.control_on } else { palette.control }, row.x, row.y, row.w, row.h, 4.0);
+            fill(frame, palette.control.mix(palette.control_on, popup.lit(hit)), row.x, row.y, row.w, row.h, 4.0);
             stroke_inside(frame, row, 4.0, palette.card_stroke);
             frame.text(name, BODY, palette.text, row.x + 14.0, row.y + 8.0, row.w / 2.0, Align::Start);
             frame.text(about, SMALL, palette.text2, row.x + 14.0, row.y + 28.0, row.w / 2.0, Align::Start);
@@ -1790,7 +1860,7 @@ impl Ui {
         let (along, out) = pushing(now.saturating_duration_since(since));
         let (edge, part) = guide.edge;
         let screen = match part {
-            Some(Part::Music) => self.music_on_stage(frame, area, edge, out).1,
+            Some(Part::Music) => self.music_on_stage(frame, area, edge, out, 1.0).1,
             Some(part) => {
                 let prefs = self.prefs.clone().holding(part);
                 self.stage_panel(frame, area, Some((edge, &prefs, part)), Staging { out, shown: Shown::Guide, ..Staging::default() }).screen
@@ -2199,6 +2269,11 @@ fn paint_look(frame: &Frame, theme: &Theme, example: &Example, size: (f32, f32))
 mod tests {
     use super::*;
 
+    /// How far `easing` goes in a millisecond at most over `lasts` ms (as steep as it is at its steepest).
+    fn steepest(easing: Easing, lasts: f32) -> f32 {
+        (0..1000).map(|i| (easing.at((i + 1) as f32 / 1000.0) - easing.at(i as f32 / 1000.0)) * 1000.0).fold(0.0f32, f32::max) / lasts
+    }
+
     /// The first step's play runs on round with nothing jumping: the pointer and the panel move a little from one
     /// frame to the next, across where it begins again too; the pointer reaches the edge, the panel slides all the way
     /// out, and both are back where they began.
@@ -2209,7 +2284,8 @@ mod tests {
         assert_eq!(was, (0.0, 0.0));
         for ms in (8..=2 * PUSH_LOOP).step_by(8) {
             let now = pushing(Duration::from_millis(ms));
-            assert!((now.0 - was.0).abs() < 0.05 && (now.1 - was.1).abs() < 0.12, "{ms} ms: {was:?} to {now:?}");
+            // (The panel slides out as Glance's does, no steeper.)
+            assert!((now.0 - was.0).abs() < 0.05 && (now.1 - was.1).abs() < steepest(SLIDE_OUT.1, SLIDE_OUT.0) * 8.0 + 1e-3, "{ms} ms: {was:?} to {now:?}");
             (along_most, out_most) = (along_most.max(now.0), out_most.max(now.1));
             was = now;
         }
@@ -2338,19 +2414,19 @@ mod tests {
                     (Some((a, a_shown)), Some((b, b_shown))) => {
                         let (a, b) = (a.point(place), b.point(place));
                         assert!((a.0 - b.0).abs() < 0.03 && (a.1 - b.1).abs() < 0.03, "{ms} ms: the {name} from {a:?} to {b:?}");
-                        assert!((a_shown - b_shown).abs() < 0.02, "{ms} ms: the {name} from {a_shown} to {b_shown} opaque");
+                        assert!((a_shown - b_shown).abs() < steepest(LEAVE, WIDGETS_GO) * 5.0 + 1e-3, "{ms} ms: the {name} from {a_shown} to {b_shown} opaque");
                     }
                     (None, Some((hand, _))) => {
                         let (at, from) = (hand.point(place), place(taken));
                         assert!(now.held && (at.0 - from.0).abs() < 0.01 && (at.1 - from.1).abs() < 0.01, "{ms} ms: the {name} came at {at:?}");
                         if name == "lane" { lanes += 1 } else { wholes += 1 }
                     }
-                    (Some((_, shown)), None) => assert!(shown < 0.02, "{ms} ms: the {name} went at {shown}"),
+                    (Some((_, shown)), None) => assert!(shown < steepest(LEAVE, WIDGETS_GO) * 5.0 + 1e-3, "{ms} ms: the {name} went at {shown}"),
                     (None, None) => {}
                 }
             }
             let in_hand = |play: &Tearing| play.held && (play.lane.is_some_and(|(hand, _)| hand.from != hand.to) || play.whole.is_some_and(|(hand, _)| hand.from != hand.to));
-            assert!((now.out - was.out).abs() < 0.12 || (in_hand(&was) && in_hand(&now) && now.out == 0.0), "{ms} ms: the panel from {} to {}", was.out, now.out);
+            assert!((now.out - was.out).abs() < (steepest(SLIDE_OUT.1, SLIDE_OUT.0) * 5.0 + 1e-3).max(0.12) || (in_hand(&was) && in_hand(&now) && now.out == 0.0), "{ms} ms: the panel from {} to {}", was.out, now.out);
             was = now;
         }
         assert_eq!((lanes, wholes), (2, 2), "each torn off once a round");
@@ -2417,7 +2493,8 @@ mod tests {
             (Kind::ToTip, Step::Push, Step::Layout, 0.0),
             (Kind::FromTip, Step::Layout, Step::Keys, 0.0),
         ];
-        let steepest_cover = 1.0 / COVER_IN.min(COVER_OUT).min(CARRIED) + 1e-4;
+        // (As steep as the cover's curve is at its steepest, over the shortest it takes: no steeper.)
+        let steepest_cover = steepest(MOVE, DIALOG_IN.min(DIALOG_END).min(CARRIED)) + 1e-4;
         for (kind, from, to, lead) in changes {
             let change = Change { kind, from, began: Some(now), back: from.before() == Some(to), from_since: now, heights, lead, window_drawn: false, quick: false };
             let at_rest = if kind == Kind::Swap { heights.1 } else { heights.0 };
@@ -2440,7 +2517,7 @@ mod tests {
                     (Some(a), Some(b)) => {
                         assert!((a.opacity - b.opacity).abs() < 0.08 && (a.scale - b.scale).abs() < 0.005 && (a.height - b.height).abs() < 3.0, "{kind:?} {ms} ms: {a:?} to {b:?}");
                         assert!((a.content - b.content).abs() < 0.08 && (a.footer - b.footer).abs() < 0.08 && (a.buttons - b.buttons).abs() < 0.08 && (a.tip - b.tip).abs() < 0.08, "{kind:?} {ms} ms: {a:?} to {b:?}");
-                        assert!((a.carried - b.carried).abs() < 0.01, "{kind:?} {ms} ms: carried {a:?} to {b:?}");
+                        assert!((a.carried - b.carried).abs() <= steepest(MOVE, CARRIED) + 1e-4, "{kind:?} {ms} ms: carried {a:?} to {b:?}");
                         assert!(a.old == b.old || a.content.max(b.content).max(a.buttons).max(b.buttons) < 0.08, "{kind:?} {ms} ms: changed while shown");
                         assert!((a.slide - b.slide).abs() < 2.0 || a.content.max(b.content) < 0.08, "{kind:?} {ms} ms: {a:?} to {b:?}");
                         // (Never the dialog's content and the tip's on the plate at once.)

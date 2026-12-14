@@ -3,9 +3,10 @@
 //! pointer and smaller while it is held, easing between (the settings', and
 //! the panel's and the widgets' in the Windows 11 look).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::canvas::{Canvas, Color, Point};
+use super::motion;
 
 /// The face's radius with its edge, and its dot's at rest (DIPs): Windows 11's own, measured pixel by pixel on a
 /// 150% screen (its face 28.5 pixels across, its dot 13.5).
@@ -15,8 +16,8 @@ const DOT: f32 = 4.5 / FACE;
 pub const OVER: f32 = 1.4;
 pub const HELD: f32 = 0.85;
 /// How quickly the dot goes toward its size: each moment, this much of the way left a second, as an exponent (fast
-/// at first, slowing as it comes; most of the way in about a tenth of a second, all of it in about a sixth).
-const EASE: f32 = 25.0;
+/// at first, slowing as it comes; nineteen parts in twenty of the way in a hover's time: see `motion::HOVER_IN`).
+const EASE: f32 = 3.0 / motion::HOVER_IN.0.as_secs_f32();
 /// Close enough to its size to be there.
 const THERE: f32 = 0.004;
 
@@ -36,15 +37,27 @@ pub fn draw(frame: &dyn Canvas, centre: Point, face: f32, dot: f32, colour: Colo
 pub struct Dots<K> {
     now: Vec<(K, f32)>,
     at: Option<Instant>,
+    /// Whether a dot was on its way as they were last stepped (see `motion::step`).
+    moving: bool,
     slides: Vec<Slide<K>>,
+    /// What each choice shows giving way to what is chosen anew (see `motion::Swap`): of which choice, the swap, and
+    /// how the two show as they were last chosen (none once it is over).
+    swaps: Vec<(usize, motion::Swap<K>, Option<motion::Swapping<K>>)>,
     /// What is kept at hand, as it moves among itself: see `apps`.
     apps: Apps,
     /// What was just copied, marked so (see `copied`): by the keys it shows as, and how clear the mark is.
     copied: Option<(Vec<K>, f32)>,
     /// What just came from a device nearby, coming in (see `arrived`): by the keys it shows as, and how far through.
     arrived: Option<(Vec<K>, f32)>,
-    /// What is chosen together, marked so (see `chosen`), by the keys it shows as.
+    /// What is chosen together, marked so (see `chosen`), by the keys it shows as; and how far each chosen, or no longer
+    /// chosen, is marked, its mark coming and going as a hover's ground does (see `choose_together`).
     chosen: Vec<K>,
+    together: Vec<(K, motion::Transition, f32)>,
+    /// How lit each thing under the pointer, or just left by it, is, and how large the one held down is drawn.
+    lights: motion::Lights<K>,
+    /// What is switched on or off (a button lit while what it does is on): how far on each is, going there as a
+    /// hover's ground comes and goes, and how far it was as they were last switched (see `switch`).
+    switches: Vec<(K, motion::Transition, f32)>,
 }
 
 /// What is kept at hand moving among itself (one dragged along the others, or their order changed): the order they
@@ -87,12 +100,12 @@ struct Move {
     done: f32,
 }
 
-/// Of the time a copied thing is marked so: the share its mark takes to come on, and to fade out at the end.
-const COPIED_IN: f32 = 0.1;
-const COPIED_OUT: f32 = 0.25;
+/// How long a copied thing's mark takes to come on (as a small thing appears), and to fade out at its end.
+const COPIED_IN: Duration = motion::STANDARD;
+const COPIED_OUT: Duration = motion::leaving(COPIED_IN);
 
-/// How long a thing kept at hand takes to its new place.
-const SHIFT: f32 = 0.2;
+/// How long a thing kept at hand takes to its new place: as a list is reordered.
+const SHIFT: Duration = motion::STANDARD;
 
 impl Move {
     /// Where it is now.
@@ -117,9 +130,9 @@ struct Slide<K> {
     done: f32,
 }
 
-/// How long a choice's mark takes to slide from one to another, slowing as it comes (macOS's: it stops where it is
-/// to be, at the time it is to, with no spring past it).
-const SLIDE: f32 = 0.22;
+/// How long a choice's mark takes to slide from one to another, slowing as it comes (`motion::MOVE`: it stops where it
+/// is to be, at the time it is to, with no spring past it).
+const SLIDE: Duration = motion::STANDARD;
 
 /// Where a choice's mark slides from: the one chosen before, or (`mid`) where it was on its way from that to another,
 /// so far.
@@ -131,13 +144,87 @@ pub struct Slid<K> {
 
 impl<K: Copy + PartialEq> Dots<K> {
     pub const fn new() -> Self {
-        Dots { now: Vec::new(), at: None, slides: Vec::new(), apps: Apps { order: Vec::new(), moves: Vec::new(), held: None }, copied: None, arrived: None, chosen: Vec::new() }
+        Dots {
+            now: Vec::new(),
+            at: None,
+            moving: false,
+            slides: Vec::new(),
+            swaps: Vec::new(),
+            apps: Apps { order: Vec::new(), moves: Vec::new(), held: None },
+            copied: None,
+            arrived: None,
+            chosen: Vec::new(),
+            together: Vec::new(),
+            lights: motion::Lights::new(),
+            switches: Vec::new(),
+        }
+    }
+
+    /// `key` switched `on` or off at `now`, going there (as it is, the first time it is told). Whether it is on its
+    /// way still (more frames wanted).
+    pub fn switch(&mut self, now: Instant, key: K, on: bool) -> bool {
+        self.switch_by(now, key, on, motion::HOVERING)
+    }
+
+    /// Switched as `switch` does, going on and off the `ways` given.
+    pub fn switch_by(&mut self, now: Instant, key: K, on: bool, (rising, falling): motion::Ways) -> bool {
+        let to = if on { 1.0 } else { 0.0 };
+        let at = match self.switches.iter().position(|(one, ..)| *one == key) {
+            Some(at) => at,
+            None => {
+                self.switches.push((key, motion::Transition::settled(to), to));
+                self.switches.len() - 1
+            }
+        };
+        let (_, way, shown) = &mut self.switches[at];
+        let moving = way.toward(to, now, rising, falling);
+        *shown = way.value(now);
+        moving
+    }
+
+    /// How far on `key` is (0 to 1), as they were last switched: none where it was never told (see `switch`).
+    pub fn on(&self, key: K) -> Option<f32> {
+        self.switches.iter().find(|(one, ..)| *one == key).map(|(.., shown)| *shown)
+    }
+
+    /// Lit on to `now` (see `motion::Lights::light`). Whether any is on its way still (more frames wanted).
+    pub fn light(&mut self, now: Instant, over: Option<K>, pressed: Option<K>) -> bool {
+        self.lights.light(now, over.as_ref(), pressed.as_ref())
+    }
+
+    /// How lit `key`'s hover's ground is (0 to 1), as they were last lit: none where they have not lit it.
+    pub fn lit(&self, key: K) -> Option<f32> {
+        self.lights.of(&key)
+    }
+
+    /// How large `key` is drawn as it is pressed, of its size (1, not pressed).
+    pub fn pressed(&self, key: K) -> f32 {
+        self.lights.pressed(&key)
     }
 
     /// What is chosen together now (see `station::select`), by the keys it shows as: each marked so as it is drawn.
     /// (What is drawn at rest, as `view::RESTING` has it, nothing.)
     pub fn mark_chosen(&mut self, chosen: Vec<K>) {
         self.chosen = chosen;
+        self.together.clear();
+    }
+
+    /// What is chosen together as of `now`, each marked as it is chosen and unmarked as it is no longer, the mark coming
+    /// and going as a hover's ground does. Whether any is on its way still (more frames wanted).
+    pub fn choose_together(&mut self, now: Instant, chosen: Vec<K>) -> bool {
+        for key in &chosen {
+            if !self.together.iter().any(|(one, ..)| one == key) {
+                self.together.push((*key, motion::Transition::settled(0.0), 0.0));
+            }
+        }
+        let mut moving = false;
+        for (key, way, shown) in &mut self.together {
+            moving |= way.toward(if chosen.contains(key) { 1.0 } else { 0.0 }, now, motion::HOVER_IN, motion::HOVER_OUT);
+            *shown = way.value(now);
+        }
+        self.together.retain(|(_, way, shown)| *shown > 0.0 || way.target() > 0.0);
+        self.chosen = chosen;
+        moving
     }
 
     /// These at rest (as `view::RESTING` is), only what is chosen together marked: how what is chosen is drawn with
@@ -146,18 +233,17 @@ impl<K: Copy + PartialEq> Dots<K> {
         Dots { chosen: self.chosen.clone(), ..Dots::new() }
     }
 
-    /// Whether `key` is chosen together with others (see `mark_chosen`).
-    pub fn chosen(&self, key: K) -> bool {
-        self.chosen.contains(&key)
+    /// How far `key` is marked chosen together with others (0 to 1: see `choose_together`, `mark_chosen`).
+    pub fn chosen(&self, key: K) -> f32 {
+        self.together.iter().find(|(one, ..)| *one == key).map_or(if self.chosen.contains(&key) { 1.0 } else { 0.0 }, |(.., shown)| *shown)
     }
 
     /// What was just copied as of `now` (`copied`: when, and the keys it shows as), marked so for `lasts`: the mark
-    /// coming on at once, held, and fading out over its last part. Whether it is still marked (more frames wanted).
-    pub fn mark_copied(&mut self, now: Instant, copied: Option<(Instant, Vec<K>)>, lasts: std::time::Duration) -> bool {
+    /// coming on (see `motion::shown`), held, and fading out at its end. Whether it is still marked (more frames wanted).
+    pub fn mark_copied(&mut self, now: Instant, copied: Option<(Instant, Vec<K>)>, lasts: Duration) -> bool {
         self.copied = copied.and_then(|(at, keys)| {
-            let since = now.saturating_duration_since(at).as_secs_f32() / lasts.as_secs_f32();
-            let clear = (since / COPIED_IN).min(1.0).min((1.0 - since) / COPIED_OUT);
-            (since < 1.0).then_some((keys, clear.max(0.0)))
+            let since = now.saturating_duration_since(at);
+            (since < lasts).then(|| (keys, motion::shown(since, lasts, COPIED_IN, COPIED_OUT)))
         });
         self.copied.is_some()
     }
@@ -194,6 +280,13 @@ impl<K: Copy + PartialEq> Dots<K> {
                         Some(was) => Slid { from: was.from, mid: Some((slide.to, slide.done)) },
                         None => Slid { from: slide.to, mid: None },
                     };
+                    // (What it shows giving way, from where that was on its way.)
+                    let at = self.swaps.iter().position(|(one, ..)| *one == of);
+                    let swap = motion::Swap::after(at.map(|at| &self.swaps[at].1), slide.to, to, now);
+                    match at {
+                        Some(at) => self.swaps[at] = (of, swap, None),
+                        None => self.swaps.push((of, swap, None)),
+                    }
                     *slide = Slide { of, from: Some(from), to, start: now, done: 0.0 };
                 }
                 Some(_) => {}
@@ -201,12 +294,24 @@ impl<K: Copy + PartialEq> Dots<K> {
             }
         }
         let mut moving = false;
+        // (With motion reduced, there at once.)
+        let reduced = motion::reduced();
         for slide in &mut self.slides {
-            let t = (now.saturating_duration_since(slide.start).as_secs_f32() / SLIDE).min(1.0);
-            slide.done = if slide.from.is_none() { 1.0 } else { 1.0 - (1.0 - t).powi(3) };
+            let t = now.saturating_duration_since(slide.start).as_secs_f32() / SLIDE.as_secs_f32();
+            slide.done = if slide.from.is_none() || reduced { 1.0 } else { motion::MOVE.at(t) };
             moving |= slide.done < 1.0;
         }
-        moving
+        for (_, swap, shows) in &mut self.swaps {
+            *shows = swap.at(now);
+        }
+        self.swaps.retain(|(.., shows)| shows.is_some());
+        moving || !self.swaps.is_empty()
+    }
+
+    /// How what the choice `of` shows, `to` chosen, gives way to it (see `motion::Swap`), as they were last chosen:
+    /// none where it is whole in its place.
+    pub fn swapping(&self, of: usize, to: K) -> Option<motion::Swapping<K>> {
+        self.swaps.iter().find(|(one, swap, _)| *one == of && swap.to() == to).and_then(|(.., shows)| *shows)
     }
 
     /// What is kept at hand now (`order`: each by what opens it), one held and dragged (`held`: its place in `order`, the
@@ -267,9 +372,11 @@ impl<K: Copy + PartialEq> Dots<K> {
         // (Held still, nothing moves: frames are asked for as the pointer moves it.)
         let mut moving = false;
         self.apps.held = held_now;
+        // (With motion reduced, there at once.)
+        let reduced = motion::reduced();
         for one in &mut self.apps.moves {
-            let t = (now.saturating_duration_since(one.start).as_secs_f32() / SHIFT).min(1.0);
-            one.done = 1.0 - (1.0 - t).powi(3);
+            let t = now.saturating_duration_since(one.start).as_secs_f32() / SHIFT.as_secs_f32();
+            one.done = if reduced { 1.0 } else { motion::MOVE.at(t) };
             moving |= one.done < 1.0;
         }
         self.apps.moves.retain(|one| one.done < 1.0);
@@ -308,9 +415,11 @@ impl<K: Copy + PartialEq> Dots<K> {
     /// Eased on to `now`, toward each dot's size: `over` the one under the pointer, `held` the one held. Whether any
     /// is still on its way (more frames wanted).
     pub fn step(&mut self, now: Instant, over: Option<K>, held: Option<K>) -> bool {
-        // (A first step, or one after a long rest, no longer than a frame's: not all the way at once.)
-        let step = self.at.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32()).min(1.0 / 30.0);
-        let toward = 1.0 - (-EASE * step).exp();
+        // (A first step, or one after a rest, a frame's: not all the way at once. On its way, as long as the frame
+        // took, however long: not slower than it is timed on a busy PC.)
+        let step = motion::step(self.at, self.moving, now);
+        // (With motion reduced, there at once.)
+        let toward = if motion::reduced() { 1.0 } else { 1.0 - (-EASE * step).exp() };
         self.at = Some(now);
         for key in [over, held].into_iter().flatten() {
             if !self.now.iter().any(|(k, _)| *k == key) {
@@ -328,6 +437,7 @@ impl<K: Copy + PartialEq> Dots<K> {
             moving |= *dot != to;
         }
         self.now.retain(|(key, dot)| *dot != 1.0 || over == Some(*key) || held == Some(*key));
+        self.moving = moving;
         moving
     }
 }
@@ -343,6 +453,14 @@ impl<K: std::hash::Hash> std::hash::Hash for Dots<K> {
             slide.to.hash(state);
             slide.done.to_bits().hash(state);
         }
+        for (of, _, shows) in &self.swaps {
+            of.hash(state);
+            match shows {
+                Some(motion::Swapping::Out { from, opacity }) => (0u8, from, opacity.to_bits()).hash(state),
+                Some(motion::Swapping::In { from, opacity, shift }) => (1u8, from, opacity.to_bits(), shift.to_bits()).hash(state),
+                None => 2u8.hash(state),
+            }
+        }
         for one in &self.apps.moves {
             one.target.hash(state);
             one.done.to_bits().hash(state);
@@ -353,6 +471,13 @@ impl<K: std::hash::Hash> std::hash::Hash for Dots<K> {
         }
         if let Some((keys, clear)) = &self.copied {
             (keys, clear.to_bits()).hash(state);
+        }
+        self.lights.hash(state);
+        for (key, _, shown) in &self.switches {
+            (key, shown.to_bits()).hash(state);
+        }
+        for (key, _, shown) in &self.together {
+            (key, shown.to_bits()).hash(state);
         }
     }
 }
@@ -418,16 +543,18 @@ mod tests {
         assert!(!marks.choose(start, &[(0, 1)]));
         assert_eq!(marks.slid(0, 1), None);
         assert!(marks.choose(start, &[(0, 2)]));
-        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
-        assert!(marks.choose(at(55), &[(0, 2)]));
+        let at = |share: u32| start + SLIDE * share / 4;
+        assert!(marks.choose(at(1), &[(0, 2)]));
         let quarter = marks.slid(0, 2).unwrap();
         assert_eq!(quarter.0, Slid { from: 1, mid: None });
-        assert!(marks.choose(at(165), &[(0, 2)]));
+        assert!(marks.choose(at(3), &[(0, 2)]));
         let most = marks.slid(0, 2).unwrap().1;
         // (Eased: more than a quarter of the way at a quarter of the time, the last quarter the least of it.)
         assert!(quarter.1 > 0.25 && most > 0.9 && most < 1.0, "{quarter:?} {most}");
-        assert!(!marks.choose(at(230), &[(0, 2)]));
+        // (There, the content chosen still coming in after it: see `motion::Swap`.)
+        assert!(marks.choose(at(4), &[(0, 2)]));
         assert_eq!(marks.slid(0, 2), None);
+        assert!(!marks.choose(start + motion::SWAP_OUT + motion::SWAP_IN.max(motion::REDUCED), &[(0, 2)]));
     }
 
     /// One kept at hand dragged along the others: those between where it was and where it would go make room for it
@@ -548,6 +675,19 @@ mod tests {
         }
         assert_eq!(dots.of(1), 1.0);
         assert!(dots.now.is_empty());
+    }
+
+    /// A dot that starts to grow after a long rest grows a frame's step in its first frame, not the time it rested
+    /// (capped at a thirtieth of a second, it was taken in two frames' steps at once).
+    #[test]
+    fn a_dot_starts_from_rest_by_one_frame() {
+        let mut dots: Dots<u8> = Dots::new();
+        let start = Instant::now();
+        assert!(!dots.step(start, None, None));
+        assert!(dots.step(start + std::time::Duration::from_secs(1), Some(1), None));
+        let frame = crate::ui::motion::frame().as_secs_f32();
+        let one_frame = (OVER - 1.0) * (1.0 - (-EASE * frame).exp());
+        assert!((dots.of(1) - 1.0 - one_frame).abs() < 1e-4, "{} against {one_frame}", dots.of(1) - 1.0);
     }
 
     /// The face and its dot are one about the other wherever the thumb is, a pixel's fraction off the grid or not.

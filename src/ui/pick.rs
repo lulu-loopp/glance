@@ -30,7 +30,7 @@ use crate::ui::canvas::{fitted, Align, Canvas, Color, Fill, Font, Point};
 use crate::ui::gfx::{self, Frame};
 use crate::ui::icons::Icon;
 use crate::ui::menu::{self, Look};
-use crate::ui::motion::{Easing, Transition};
+use crate::ui::motion::{reduced, Easing, Transition, ENTER, LARGE, MOVE, QUICK, REDUCED, STANDARD};
 use crate::ui::text::Lang;
 use crate::ui::theme::{Skin, Theme};
 use crate::ui::todo::PickFor;
@@ -77,22 +77,33 @@ const LENGTHS: [u32; 4] = [30, 60, 90, 120];
 /// How often the month changes as the wheel turns over the days, at most.
 const WHEEL_MONTHS: Duration = Duration::from_millis(280);
 
-/// The curves its parts move along, and for how long (as the agreed design times them).
-const SPRING_DISC: (u64, Easing) = (440, Easing(0.3, 1.4, 0.5, 1.0));
-const SPRING_THUMB: (u64, Easing) = (400, Easing(0.3, 1.35, 0.5, 1.0));
-const SLIDE: (u64, Easing) = (420, Easing(0.2, 0.85, 0.25, 1.0));
-const GROW: (u64, Easing) = (300, Easing(0.2, 0.8, 0.2, 1.0));
-const GLIDE: (u64, Easing) = (460, Easing(0.2, 0.9, 0.25, 1.0));
-const ROLL: (u64, Easing) = (300, Easing(0.2, 0.9, 0.3, 1.0));
-const TICK: (u64, Easing) = (140, Easing(0.0, 0.0, 0.58, 1.0));
-const RANGE_IN: (u64, Easing) = (320, Easing(0.2, 1.1, 0.35, 1.0));
-const FADE: (u64, Easing) = (200, Easing(0.25, 0.1, 0.25, 1.0));
-const CHIP_IN: (u64, Easing) = (420, Easing(0.3, 1.5, 0.5, 1.0));
+/// The curves its parts move along, and for how long (milliseconds), on Glance's three times and curves (see
+/// `ui::motion`): the chosen day's disc and a choice's thumb moving to another (a mark chosen), a month sliding in, the
+/// grid growing to its weeks, the ruler gliding (a page's move), a figure rolling in as it changes, a minute ticking
+/// over, an event's days washed in, a mark coming or going, a time kept growing in, a lit time growing wider, the way
+/// back to the chosen month coming.
+const fn ms(lasts: Duration) -> u64 {
+    lasts.as_millis() as u64
+}
+const SPRING_DISC: (u64, Easing) = (ms(STANDARD), MOVE);
+const SPRING_THUMB: (u64, Easing) = (ms(STANDARD), MOVE);
+const SLIDE: (u64, Easing) = (ms(LARGE), MOVE);
+const GROW: (u64, Easing) = (ms(LARGE), MOVE);
+const GLIDE: (u64, Easing) = (ms(LARGE), MOVE);
+const ROLL: (u64, Easing) = (ms(STANDARD), MOVE);
+const TICK: (u64, Easing) = (ms(QUICK), MOVE);
+const RANGE_IN: (u64, Easing) = (ms(STANDARD), ENTER);
+const FADE: (u64, Easing) = (ms(STANDARD), MOVE);
+const CHIP_IN: (u64, Easing) = (ms(STANDARD), ENTER);
+const LIT_WIDER: (u64, Easing) = (ms(QUICK), MOVE);
+const BACK_IN: (u64, Easing) = (ms(STANDARD), MOVE);
+/// How long a to-do's needle stretches as an hour is reached (not with Windows' animation effects off).
 const NUDGE: Duration = Duration::from_millis(240);
-/// The rows coming in as it opens: each a little after the one above, rising as it shows.
+/// The rows coming in as it opens: each a little after the one above, rising as it shows (as a page opens; faded in
+/// where they are with Windows' animation effects off).
 const ROW_IN: Duration = Duration::from_millis(25);
-const ROW_FADE: (u64, Easing) = (220, Easing(0.25, 0.1, 0.25, 1.0));
-const ROW_RISE: (u64, Easing) = (340, Easing(0.2, 0.9, 0.3, 1.0));
+const ROW_FADE: (u64, Easing) = (ms(LARGE), ENTER);
+const ROW_RISE: (u64, Easing) = ROW_FADE;
 
 /// A box on it: across, down, wide, tall (DIPs from its plate's corner).
 type Area = (f32, f32, f32, f32);
@@ -244,8 +255,15 @@ pub struct Picker {
     scale: f32,
     rect: RECT,
     work: RECT,
-    /// Whether it is above the button it was opened by (its bottom kept by it, as tall as it is at once).
+    /// Whether it is above the button it was opened by: its window as tall as it can be, its bottom by the button, its
+    /// sheet at the bottom of it, growing and shrinking up (see `lifted`).
     above: bool,
+    /// How far down its window its sheet was last drawn (DIPs): above its button, the room over it as the month shown
+    /// is shorter than the longest (see `above`).
+    lifted: std::cell::Cell<f32>,
+    /// How tall its month's grid was last drawn (DIPs), as it grows or shrinks to the month shown: where the ruler and
+    /// its foot are drawn and pressed (none, not drawn yet: as the month shown takes).
+    grid_tall: std::cell::Cell<Option<f32>>,
     owner: isize,
     of: For,
     mode: Mode,
@@ -272,6 +290,10 @@ pub struct Picker {
     hover: Option<Hit>,
     ruler_hover: Option<OnRuler>,
     pressed: Option<Hit>,
+    /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn; whether any is on
+    /// its way still (drawn each frame till they are there: see `tick`).
+    lights: crate::ui::motion::Lights<Hit>,
+    lighting: bool,
     hits: RefCell<Vec<(f32, f32, f32, f32, Hit)>>,
     before: HWND,
     /// How its parts move: each value moving to where it is drawn (see `animate`), the words that rolled in as they
@@ -387,7 +409,7 @@ pub fn tick(now: Instant) -> (Option<Duration>, bool) {
         if moving || set {
             picker.redraw();
         }
-        (moving.then(|| Duration::from_millis(8)), set)
+        (moving.then(crate::ui::motion::until_refresh), set)
     })
 }
 
@@ -434,10 +456,11 @@ fn value_of(when: When) -> (Value, bool) {
 }
 
 /// Where a picker opened by the button at `anchor` is placed on the screen whose work area is `work` (pixels, `scale` of
-/// them a DIP, with `room` DIPs round it for its shadow), as tall as its month makes it now and at most (`tall`, DIPs),
-/// and whether it is above the button. Below the button where it fits, else beside what holds it (`beside`, where it is
-/// opened beside that), else above where it fits, else as low as the screen lets it be (over the button).
-fn placed(anchor: RECT, beside: Option<RECT>, work: RECT, scale: f32, room: f32, (now, most): (f32, f32)) -> (RECT, bool) {
+/// them a DIP, with `room` DIPs round it for its shadow), as tall as its month can make it (`most`, DIPs), and whether
+/// it is above the button (its window that tall then too: see `Picker::above`). Below the button where it fits, else
+/// beside what holds it (`beside`, where it is opened beside that), else above where it fits, else as low as the screen
+/// lets it be (over the button).
+fn placed(anchor: RECT, beside: Option<RECT>, work: RECT, scale: f32, room: f32, most: f32) -> (RECT, bool) {
     let px = |dips: f32| (dips * scale).round() as i32;
     let (w, h) = (px(WIDTH + 2.0 * room), px(most + 2.0 * room));
     let below = anchor.bottom + px(APART) - px(room);
@@ -455,13 +478,12 @@ fn placed(anchor: RECT, beside: Option<RECT>, work: RECT, scale: f32, room: f32,
         ((across, below), false)
     } else if let Some(left) = beside {
         ((left, (anchor.top - px(90.0) - px(room)).clamp(work.top - px(room), (work.bottom - h + px(room)).max(work.top - px(room)))), false)
-    } else if anchor.top - px(APART) - px(now) >= work.top {
-        ((across, anchor.top - px(APART) + px(room) - px(now + 2.0 * room)), true)
+    } else if anchor.top - px(APART) - px(most) >= work.top {
+        ((across, anchor.top - px(APART) + px(room) - h), true)
     } else {
         ((across, (work.bottom - h + px(room)).max(work.top - px(room))), false)
     };
-    let tall = if above { px(now + 2.0 * room) } else { h };
-    (RECT { left, top, right: left + w, bottom: top + tall }, above)
+    (RECT { left, top, right: left + w, bottom: top + h }, above)
 }
 
 impl Picker {
@@ -485,7 +507,7 @@ impl Picker {
         picker.kept = kept_times();
         picker.scale = look.px(contact.scale);
         picker.work = contact.work;
-        let (rect, above) = placed(anchor, beside, contact.work, picker.scale, picker.room, (picker.height(), picker.height_of(6)));
+        let (rect, above) = placed(anchor, beside, contact.work, picker.scale, picker.room, picker.height_of(6));
         picker.rect = rect;
         picker.above = above;
         if !picker.draw() {
@@ -531,6 +553,8 @@ impl Picker {
             rect: RECT::default(),
             work: RECT::default(),
             above: false,
+            lifted: std::cell::Cell::new(0.0),
+            grid_tall: std::cell::Cell::new(None),
             owner: 0,
             of,
             mode,
@@ -549,6 +573,8 @@ impl Picker {
             wheeled: None,
             hover: None,
             ruler_hover: None,
+            lights: Default::default(),
+            lighting: false,
             pressed: None,
             hits: RefCell::new(Vec::new()),
             before: HWND::default(),
@@ -612,13 +638,14 @@ impl Picker {
         self.ruler_y(weeks as f32 * CELL) + RULER + FOOT
     }
 
-    fn height(&self) -> f32 {
-        self.height_of(self.weeks(self.month))
+    /// How tall the month's grid is drawn (DIPs): as last drawn, growing or shrinking to the month shown.
+    fn grid_drawn(&self) -> f32 {
+        self.grid_tall.get().unwrap_or(self.weeks(self.month) as f32 * CELL)
     }
 
-    /// Where the ruler is (DIPs), as the month shown takes its room.
+    /// Where the ruler is (DIPs), as the month's grid is drawn.
     fn ruler_area(&self) -> Area {
-        (PAD, self.ruler_y(self.weeks(self.month) as f32 * CELL), INNER, RULER)
+        (PAD, self.ruler_y(self.grid_drawn()), INNER, RULER)
     }
 
     // What is chosen, and how it changes (as the agreed design's picker has it).
@@ -644,7 +671,7 @@ impl Picker {
         self.raw = raw;
         let now = Instant::now();
         let mut shown = self.glide.borrow_mut();
-        if glide {
+        if glide && !reduced() {
             shown.retarget(raw, Duration::from_millis(GLIDE.0), GLIDE.1, now);
         } else {
             shown.jump(raw);
@@ -795,9 +822,6 @@ impl Picker {
         self.month = month;
         self.month_dir = dir;
         self.jump_disc.set(true);
-        if self.above {
-            self.fit();
-        }
     }
 
     fn shift_month(&mut self, by: i32) {
@@ -918,7 +942,7 @@ impl Picker {
 
     fn handle(&mut self, msg: &MSG) -> Handled {
         let (px, py) = ((msg.lParam.0 & 0xFFFF) as i16 as i32, ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32);
-        let at = (px as f32 / self.scale - self.room, py as f32 / self.scale - self.room);
+        let at = (px as f32 / self.scale - self.room, py as f32 / self.scale - self.room - self.lifted.get());
         match msg.message {
             WM_MOUSEMOVE => {
                 self.pointer = at;
@@ -965,7 +989,7 @@ impl Picker {
             }
             WM_MOUSEWHEEL => {
                 // (On the screen.)
-                let at = ((px - self.rect.left) as f32 / self.scale - self.room, (py - self.rect.top) as f32 / self.scale - self.room);
+                let at = ((px - self.rect.left) as f32 / self.scale - self.room, (py - self.rect.top) as f32 / self.scale - self.room - self.lifted.get());
                 let down = ((msg.wParam.0 >> 16) as u16 as i16) < 0;
                 let set = self.wheel(at, down);
                 self.redraw();
@@ -1239,6 +1263,11 @@ impl Picker {
     }
 
     /// Whether anything on it is moving at `now`.
+    /// How lit `hit` is (0 to 1): its hover's ground coming up as the pointer is on it, going as it leaves.
+    fn lit(&self, hit: Hit) -> f32 {
+        self.lights.lit(&hit, self.hover == Some(hit))
+    }
+
     fn is_moving(&self, now: Instant) -> bool {
         let edge = matches!(self.drag, Some(Drag::Whole { .. } | Drag::Grip(_))) && {
             let (rx, _, rw, _) = self.ruler_area();
@@ -1247,6 +1276,7 @@ impl Picker {
         let rolling = self.rolls.borrow().values().any(|(_, from, _)| from.is_some_and(|from| now.saturating_duration_since(from) < Duration::from_millis(ROLL.0)));
         let ranges = self.ranges.borrow().iter().any(|(.., from)| from.is_some_and(|from| now.saturating_duration_since(from) < Duration::from_millis(RANGE_IN.0)));
         self.fling.is_some()
+            || self.lighting
             || edge
             || rolling
             || ranges
@@ -1282,24 +1312,12 @@ impl Picker {
 
     // Where it is.
 
-    /// As tall as the month shown makes it, where it is above its button (its bottom kept by that).
-    fn fit(&mut self) {
-        let px = |dips: f32| (dips * self.scale).round() as i32;
-        let h = px(self.height() + 2.0 * self.room);
-        if self.rect.bottom - self.rect.top != h {
-            self.rect.top = self.rect.bottom - h;
-            let _ = self.draw();
-            self.window.place(self.rect);
-            crate::widget::own_window_changed(self.rect);
-        }
-    }
-
     fn redraw(&mut self) {
         let _ = self.draw();
     }
 
     fn inside(&self, (x, y): (f32, f32)) -> bool {
-        (0.0..=WIDTH).contains(&x) && (0.0..=self.height()).contains(&y)
+        (0.0..=WIDTH).contains(&x) && (0.0..=self.ruler_y(self.grid_drawn()) + RULER + FOOT).contains(&y)
     }
 
     fn hit_at(&self, (x, y): (f32, f32)) -> Option<Hit> {
@@ -1318,15 +1336,23 @@ impl Picker {
 
     fn draw(&mut self) -> bool {
         let now = Instant::now();
+        let held = self.pressed.filter(|&pressed| self.hover == Some(pressed));
+        self.lighting = self.lights.light(now, self.hover.as_ref(), held.as_ref());
         let weeks = self.weeks(self.month);
-        let grid = self.animate("grid", weeks as f32 * CELL, GROW, now, self.above);
+        let grid = self.animate("grid", weeks as f32 * CELL, GROW, now, reduced());
+        self.grid_tall.set(Some(grid));
         let tall = self.ruler_y(grid) + RULER + FOOT;
+        // (Above its button, its sheet at the bottom of its window: its top moving up as it grows, down as it shrinks,
+        // its window where it is, both in one frame of the compositor's.)
+        let lifted = if self.above { self.height_of(6) - tall } else { 0.0 };
+        self.lifted.set(lifted);
+        let appear = super::appear::Appear { by: (0.0, lifted), ..super::appear::Appear::IN };
         let size = ((self.rect.right - self.rect.left).max(1) as u32, (self.rect.bottom - self.rect.top).max(1) as u32);
         let Some(mut surface) = self.surface.take() else { return false };
         let mut words = std::mem::take(&mut self.words);
         self.drawn += 1;
         let mut hits = Vec::new();
-        let drawn = surface.draw(&self.gfx.clone(), size, self.scale, self.look, self.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.drawn, super::appear::Appear::IN, |_, _| {}, |frame, frosted| self.paint(frame, frosted, grid, now, &mut hits));
+        let drawn = surface.draw(&self.gfx.clone(), size, self.scale, self.look, self.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.drawn, appear, |_, _| {}, |frame, frosted| self.paint(frame, frosted, grid, now, &mut hits));
         (self.surface, self.words) = (Some(surface), words);
         *self.hits.borrow_mut() = hits;
         if let Err(error) = &drawn {
@@ -1354,8 +1380,9 @@ impl Picker {
     /// Row `row` of it (from its top, the summary 0, the ruler 5) drawn by `paint` as it comes in as it opens.
     fn coming(&self, frame: &Frame, row: u32, now: Instant, paint: impl FnOnce(&Frame)) {
         let since = now.saturating_duration_since(self.opened).saturating_sub(ROW_IN * row).as_secs_f32() * 1000.0;
-        let seen = ROW_FADE.1.at(since / ROW_FADE.0 as f32);
-        let rise = 8.0 * (1.0 - ROW_RISE.1.at(since / ROW_RISE.0 as f32));
+        let still = reduced();
+        let seen = ROW_FADE.1.at(since / if still { ms(REDUCED) } else { ROW_FADE.0 } as f32);
+        let rise = if still { 0.0 } else { 8.0 * (1.0 - ROW_RISE.1.at(since / ROW_RISE.0 as f32)) };
         let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
         frame.within(Matrix3x2::translation(0.0, rise), paint);
     }
@@ -1383,18 +1410,20 @@ impl Picker {
             (rolled.1, rolled.2)
         };
         let since = from.map_or(f32::MAX, |from| now.saturating_duration_since(from).as_secs_f32() * 1000.0);
+        // (Faded in where it is, with Windows' animation effects off.)
+        let moves = if reduced() { 0.0 } else { 1.0 };
         let (seen, dx, dy) = match how {
             Roll::Up => {
                 let t = ROLL.1.at(since / ROLL.0 as f32);
-                (t, 0.0, 0.45 * tall * (1.0 - t))
+                (t, 0.0, moves * 0.45 * tall * (1.0 - t))
             }
             Roll::Tick => {
                 let t = TICK.1.at(since / TICK.0 as f32);
-                (0.4 + 0.6 * t, 0.0, 0.2 * tall * (1.0 - t))
+                (0.4 + 0.6 * t, 0.0, moves * 0.2 * tall * (1.0 - t))
             }
             Roll::Across(dir) => {
                 let t = ROLL.1.at(since / ROLL.0 as f32);
-                (t, dir as f32 * 0.3 * frame.measure(text, font) * (1.0 - t), 0.0)
+                (t, moves * dir as f32 * 0.3 * frame.measure(text, font) * (1.0 - t), 0.0)
             }
         };
         let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
@@ -1478,7 +1507,7 @@ impl Picker {
         let was_seen = self.moving.borrow().get(&o).map_or(0.0, |seen| seen.value(now));
         let seen = self.animate(&o, if chosen.is_some() { 1.0 } else { 0.0 }, FADE, now, false);
         let at = match chosen.map(|i| spans[i]) {
-            Some((tx, _, tw, _)) => Some((self.animate(&ox, tx, SPRING_THUMB, now, was_seen < 0.01), self.animate(&ow, tw, SPRING_THUMB, now, was_seen < 0.01))),
+            Some((tx, _, tw, _)) => Some((self.animate(&ox, tx, SPRING_THUMB, now, was_seen < 0.01 || reduced()), self.animate(&ow, tw, SPRING_THUMB, now, was_seen < 0.01 || reduced()))),
             None => {
                 let moving = self.moving.borrow();
                 moving.get(&ox).zip(moving.get(&ow)).map(|(x, w)| (x.value(now), w.value(now)))
@@ -1486,15 +1515,16 @@ impl Picker {
         };
         if let Some((ax, aw)) = at.filter(|_| seen > 0.0) {
             let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
-            thumb(frame, theme, (ax, y + SEG_PAD, aw, h - 2.0 * SEG_PAD), 9.0, false);
+            thumb(frame, theme, (ax, y + SEG_PAD, aw, h - 2.0 * SEG_PAD), 9.0, 0.0);
         }
         for (i, (hit, words, strong)) in items.iter().enumerate() {
             let (bx, by, bw, bh) = spans[i];
             if bw <= 0.0 {
                 continue;
             }
-            if self.hover == Some(*hit) && chosen != Some(i) {
-                frame.fill_rounded(highlight, bx, by, bw, bh, 9.0);
+            let lit = self.lit(*hit);
+            if lit > 0.0 && chosen != Some(i) {
+                frame.fill_rounded(highlight.alpha(lit), bx, by, bw, bh, 9.0);
             }
             let measured = |font: Font, bold: Font| (frame.measure(words, font), if strong.is_empty() { 0.0 } else { frame.measure(strong, bold) + if words.is_empty() { 0.0 } else { 4.0 } });
             // (Smaller where it is wider than its button, as an end on another day with its time is, down to 11 px.)
@@ -1514,8 +1544,10 @@ impl Picker {
             if let Some((time, from)) = self.entered.filter(|(time, _)| *hit == Hit::Kept(*time)) {
                 let _ = time;
                 let t = CHIP_IN.1.at(now.saturating_duration_since(from).as_secs_f32() * 1000.0 / CHIP_IN.0 as f32);
-                shrink *= 0.4 + 0.6 * t;
-                fade = (now.saturating_duration_since(from).as_secs_f32() * 1000.0 / 200.0).min(1.0);
+                if !reduced() {
+                    shrink *= 0.4 + 0.6 * t;
+                }
+                fade = t;
             }
             let _fade = frame.seen_through(fade);
             frame.within(scaled_about(shrink, bx + bw / 2.0, by + bh / 2.0), |frame| {
@@ -1559,10 +1591,10 @@ impl Picker {
         let mut x = PAD + INNER - 2.0 * HEAD - 2.0;
         for (by, icon) in [(-1, Icon::ChevronLeft), (1, Icon::ChevronRight)] {
             let hit = Hit::Month(by);
-            if self.hover == Some(hit) {
-                frame.fill_rounded(highlight, x, HEAD_Y, HEAD, HEAD, 9.0);
+            if self.lit(hit) > 0.0 {
+                frame.fill_rounded(highlight.alpha(self.lit(hit)), x, HEAD_Y, HEAD, HEAD, 9.0);
             }
-            let shrink = if self.pressed == Some(hit) { 0.88 } else { 1.0 };
+            let shrink = self.lights.pressed(&hit);
             frame.within(scaled_about(shrink, x + HEAD / 2.0, HEAD_Y + HEAD / 2.0), |frame| frame.icon(icon, Point { x: x + HEAD / 2.0, y: HEAD_Y + HEAD / 2.0 }, 16.0, theme.text));
             hits.push((x, HEAD_Y, HEAD, HEAD, hit));
             x += HEAD + 2.0;
@@ -1570,7 +1602,7 @@ impl Picker {
         // Back to the month of the day chosen (this month, with none), growing in as another is shown.
         let home = self.home();
         let away = self.month != home;
-        let seen = self.animate("back", if away { 1.0 } else { 0.0 }, (300, Easing(0.3, 1.4, 0.5, 1.0)), now, false);
+        let seen = self.animate("back", if away { 1.0 } else { 0.0 }, BACK_IN, now, false);
         if seen > 0.01 {
             let font = Font { size: 12.5, weight: 400.0, ..theme.body };
             let said = match (self.value.day, zh) {
@@ -1583,7 +1615,7 @@ impl Picker {
             let (bx, by) = (PAD + INNER - 2.0 * HEAD - 2.0 - 6.0 - bw, HEAD_Y + (HEAD - bh) / 2.0);
             let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
             frame.within(scaled_about(0.7 + 0.3 * seen, bx + bw / 2.0, by + bh / 2.0), |frame| {
-                frame.fill_rounded(if self.hover == Some(Hit::Back) { highlight } else { theme.track }, bx, by, bw, bh, 8.0);
+                frame.fill_rounded(theme.track.mix(highlight, self.lit(Hit::Back)), bx, by, bw, bh, 8.0);
                 frame.text(&said, font, self.accent(), bx + 10.0, frame.line_in(font, by, bh), bw, Align::Start);
             });
             if away {
@@ -1628,18 +1660,19 @@ impl Picker {
     /// The month's days (`grid` tall as it grows to its weeks), the one before sliding out as it slides in.
     fn paint_month(&self, frame: &Frame, highlight: Color, grid: f32, now: Instant, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) {
         frame.clip(PAD - 4.0, GRID_Y, INNER + 8.0, grid);
-        let sliding = self.page.filter(|(from, ..)| now.saturating_duration_since(*from) < Duration::from_millis(SLIDE.0));
+        // (With Windows' animation effects off, the months fade where they are.)
+        let (slide, moves) = if reduced() { (ms(REDUCED), 0.0) } else { (SLIDE.0, 1.0) };
+        let sliding = self.page.filter(|(from, ..)| now.saturating_duration_since(*from) < Duration::from_millis(slide));
         match sliding {
             Some((from, dir, before)) => {
                 let since = now.saturating_duration_since(from).as_secs_f32() * 1000.0;
-                let t = SLIDE.1.at(since / SLIDE.0 as f32);
-                let seen = (since / 320.0).min(1.0);
+                let t = SLIDE.1.at(since / slide as f32);
                 {
-                    let _seen = frame.seen_through(1.0 - seen);
-                    frame.within(Matrix3x2::translation(-(dir as f32) * 0.55 * INNER * t, 0.0), |frame| self.paint_page(frame, before, highlight, now, false, &mut Vec::new()));
+                    let _seen = frame.seen_through(1.0 - t);
+                    frame.within(Matrix3x2::translation(-(dir as f32) * 0.55 * INNER * t * moves, 0.0), |frame| self.paint_page(frame, before, highlight, now, false, &mut Vec::new()));
                 }
-                let _seen = frame.seen_through(seen);
-                frame.within(Matrix3x2::translation(dir as f32 * INNER * (1.0 - t), 0.0), |frame| self.paint_page(frame, self.month, highlight, now, true, hits));
+                let _seen = frame.seen_through(t);
+                frame.within(Matrix3x2::translation(dir as f32 * INNER * (1.0 - t) * moves, 0.0), |frame| self.paint_page(frame, self.month, highlight, now, true, hits));
             }
             None => self.paint_page(frame, self.month, highlight, now, true, hits),
         }
@@ -1691,7 +1724,9 @@ impl Picker {
                 let t = grown.map_or(1.0, |grown| RANGE_IN.1.at(now.saturating_duration_since(grown).as_secs_f32() * 1000.0 / RANGE_IN.0 as f32));
                 let (left, right) = (if from != first { 5.0 } else { 12.0 }, if to != v.eday { 5.0 } else { 12.0 });
                 let _seen = frame.seen_through(t.clamp(0.0, 1.0));
-                frame.within(Matrix3x2 { M11: 0.6 + 0.4 * t, M12: 0.0, M21: 0.0, M22: 1.0, M31: x * (1.0 - (0.6 + 0.4 * t)), M32: 0.0 }, |frame| {
+                // (Growing across as it is washed in, not with Windows' animation effects off.)
+                let across = if reduced() { 1.0 } else { 0.6 + 0.4 * t };
+                frame.within(Matrix3x2 { M11: across, M12: 0.0, M21: 0.0, M22: 1.0, M31: x * (1.0 - across), M32: 0.0 }, |frame| {
                     let points = rounded(x, y, w, h, [left, right, right, left]);
                     frame.fill_shape(&points, Fill::Solid(wash));
                     let inner = rounded(x + 0.5, y + 0.5, w - 1.0, h - 1.0, [left - 0.5, right - 0.5, right - 0.5, left - 0.5]);
@@ -1714,11 +1749,11 @@ impl Picker {
             if let Some(n) = chosen {
                 let (cx, cy) = cell_at(n as usize);
                 let (tx, ty) = (cx + (COLUMN - 42.0) / 2.0, cy + (CELL - 36.0) / 2.0);
-                let jump = self.jump_disc.replace(false) || seen < 0.05;
+                let jump = self.jump_disc.replace(false) || seen < 0.05 || reduced();
                 let x = self.animate("disc-x", tx, SPRING_DISC, now, jump);
                 let y = self.animate("disc-y", ty, SPRING_DISC, now, jump);
                 let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
-                thumb(frame, theme, (x, y, 42.0, 36.0), 12.0, false);
+                thumb(frame, theme, (x, y, 42.0, 36.0), 12.0, 0.0);
             }
         }
         let font = Font { size: 14.0, weight: 500.0, ..theme.body };
@@ -1729,8 +1764,8 @@ impl Picker {
             let inside = day.month == month.1;
             let ranged = multi && day >= first && day <= v.eday;
             let chosen = !multi && v.day == Some(day);
-            if current && self.hover == Some(hit) && !chosen && !ranged {
-                frame.fill_rounded(highlight, x + 3.0, y + 2.0, COLUMN - 6.0, CELL - 4.0, 12.0);
+            if current && self.lit(hit) > 0.0 && !chosen && !ranged {
+                frame.fill_rounded(highlight.alpha(self.lit(hit)), x + 3.0, y + 2.0, COLUMN - 6.0, CELL - 4.0, 12.0);
             }
             let ink = if day == today {
                 self.accent()
@@ -1781,7 +1816,7 @@ impl Picker {
                     let said = written_time(*time);
                     // (Wider under the pointer, by the mark that takes it out.)
                     let lit = self.hover == Some(Hit::Kept(*time)) || self.hover == Some(Hit::Remove(*time));
-                    let grown = self.animate(&format!("kept-{time}"), if lit { 16.0 } else { 0.0 }, (180, Easing(0.25, 0.1, 0.25, 1.0)), now, false);
+                    let grown = self.animate(&format!("kept-{time}"), if lit { 16.0 } else { 0.0 }, LIT_WIDER, now, reduced());
                     widths.push(frame.measure(&said, font) + 22.0 + grown);
                     items.push((Hit::Kept(*time), said, String::new()));
                 }
@@ -1804,11 +1839,11 @@ impl Picker {
                     if grown > 0.5 {
                         let remove = Hit::Remove(*time);
                         let centre = Point { x: bx + bw - 11.0 - 8.0 + 8.0 * (grown / 16.0), y: by + bh / 2.0 };
-                        let over = self.hover == Some(remove);
-                        if over {
-                            frame.fill_circle(highlight, centre, 8.0);
+                        let lit = self.lit(remove);
+                        if lit > 0.0 {
+                            frame.fill_circle(highlight.alpha(lit), centre, 8.0);
                         }
-                        frame.icon(Icon::Close, centre, 11.0, theme.text.alpha(if over { 1.0 } else { 0.55 } * grown / 16.0));
+                        frame.icon(Icon::Close, centre, 11.0, theme.text.alpha((0.55 + 0.45 * lit) * grown / 16.0));
                         hits.push((centre.x - 8.0, by, 16.0, bh, remove));
                     }
                 }
@@ -1898,7 +1933,7 @@ impl Picker {
         // A to-do's needle, nudged as an hour is reached.
         if self.mode == Mode::Todo {
             let accent = self.accent();
-            let stretch = self.nudged.map_or(1.0, |from| {
+            let stretch = self.nudged.filter(|_| !reduced()).map_or(1.0, |from| {
                 let t = now.saturating_duration_since(from).as_secs_f32() / NUDGE.as_secs_f32();
                 if t >= 1.0 { 1.0 } else { 1.0 + 0.18 * (std::f32::consts::PI * t).sin() }
             });
@@ -1918,20 +1953,20 @@ fn kept_times() -> Vec<u32> {
 }
 
 /// The plate a thing chosen sits on among others on a track (a day, a button of a row): glass's pill on glass, else
-/// a raised plate as Windows' own rows of buttons have it, `lit` under the pointer.
-pub(crate) fn thumb(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): Area, radius: f32, lit: bool) {
+/// a raised plate as Windows' own rows of buttons have it, as `lit` (0 to 1) as it is under the pointer.
+pub(crate) fn thumb(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): Area, radius: f32, lit: f32) {
     match theme.skin {
         Skin::Glass => crate::ui::view::glass_pill(frame, theme, (x, y, w, h), radius, lit),
         _ if theme.dark => {
-            frame.fill_rounded(Color::hex(0xFFFFFF, if lit { 0.16 } else { 0.12 }), x, y, w, h, radius);
+            frame.fill_rounded(Color::hex(0xFFFFFF, 0.12 + 0.04 * lit), x, y, w, h, radius);
             frame.stroke_rounded(Fill::Solid(Color::hex(0xFFFFFF, 0.14)), x, y, w, h, radius, 1.0);
         }
         _ => {
             frame.shadow(Color::hex(0, 0.1), x, y, w, h, radius, 2.0, 1.0);
             frame.fill_rounded(Color::hex(0xFFFFFF, 1.0), x, y, w, h, radius);
             frame.stroke_rounded(Fill::Solid(Color::hex(0, 0.06)), x, y, w, h, radius, 1.0);
-            if lit {
-                frame.fill_rounded(theme.hover, x, y, w, h, radius);
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), x, y, w, h, radius);
             }
         }
     }
@@ -2125,7 +2160,7 @@ mod placing {
     use super::*;
 
     const WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
-    const TALL: (f32, f32) = (520.0, 560.0);
+    const TALL: f32 = 560.0;
 
     fn on_screen(rect: RECT, room: i32) -> bool {
         rect.left + room >= WORK.left && rect.top + room >= WORK.top && rect.right - room <= WORK.right && rect.bottom - room <= WORK.bottom

@@ -25,7 +25,7 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, KillTimer, SetTimer, IDC_ARROW};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, KillTimer, SetTimer, IDC_ARROW};
 
 
 use crate::reading::Sample;
@@ -134,9 +134,9 @@ pub struct Overlay {
     words: Option<overlay::Words>,
     /// The panel's theme, which holds its glass to a tone or has it follow what is behind it (see `overlay::held_to`).
     theme: crate::ui::prefs::ThemePref,
-    /// The tint its last look at the screen needed, and when it looked (see `look`).
+    /// The tint its last look at the screen needed, and the window in front as it looked (see `look`).
     needed: Option<f32>,
-    looked: Instant,
+    looked_over: HWND,
     /// Being dragged by the pointer: to move it, or by its edges, to size it.
     grab: Option<Grab>,
     /// The screen of the game played, kept while it presents no frames
@@ -185,8 +185,6 @@ const SLOW_FRAME: Duration = Duration::from_millis(33);
 /// tint the glass (DIPs): what is behind it, blurred, is much like what is
 /// around it.
 const AROUND: f32 = 16.0;
-/// How often it looks at what is behind it, the readings or not (see `watch`).
-const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// While it is dragged, the pointer is followed this often (ms) by a timer
 /// of this id: never in front, the overlay is told of the pointer only
@@ -304,7 +302,7 @@ impl Overlay {
             words: None,
             theme: crate::ui::prefs::ThemePref::default(),
             needed: None,
-            looked: Instant::now(),
+            looked_over: HWND::default(),
             grab: None,
             game_screen: None,
             beneath: None,
@@ -458,9 +456,9 @@ impl Overlay {
         // On its screen only: past the screen's edge is nothing.
         let area = RECT { left: (r.left - around).max(s.left), top: (r.top - around).max(s.top), right: (r.right + around).min(s.right), bottom: (r.bottom + around).min(s.bottom) };
         let seen = Capture::take(area);
-        let mut behind = seen.map(|capture| capture.luminances(area, r, self.dpi.round().max(1.0) as i32)).unwrap_or_default();
+        let mut behind = seen.and_then(|capture| capture.luminances(area, r, self.dpi.round().max(1.0) as i32)).unwrap_or_default();
         let (glass, needed) = overlay::glass(&mut behind, self.glass.zip(self.needed), overlay::held_to(self.theme));
-        (self.glass, self.needed, self.looked) = (Some(glass), Some(needed), Instant::now());
+        (self.glass, self.needed, self.looked_over) = (Some(glass), Some(needed), unsafe { GetForegroundWindow() });
         self.words = Some(overlay::words_kept(self.drawn_glass(), self.words));
     }
 
@@ -626,7 +624,7 @@ impl Overlay {
             for (place, button) in shows.iter().enumerate() {
                 let lit = (*button == Button::Pin && locked) || (*button == Button::Through && through) || (*button == Button::Game && game) || (*button == Button::Settings && settings);
                 let centre = Point { x: BAR_PAD + buttons::SIZE / 2.0 + place as f32 * (buttons::SIZE + buttons::GAP), y: BAR_PAD + buttons::SIZE / 2.0 };
-                buttons::paint(frame, centre, *button, lit, false, dark, rim, 1.0);
+                buttons::paint(frame, centre, *button, if lit { 1.0 } else { 0.0 }, 0.0, dark, rim, 1.0);
             }
         });
         self.bar_surface = Some((self.gfx.clone(), surface));
@@ -649,9 +647,10 @@ impl Overlay {
     /// stayed a while. Called as often as the pointer is looked at.
     pub fn watch(&mut self) {
         let now = Instant::now();
-        // What is behind looked at often, between the readings: tinted again soon after it changes (a game come up),
-        // drawn again only where the tint or its words' colours changed.
-        if self.shown && self.grab.is_none() && now.duration_since(self.looked) >= LOOK_EVERY {
+        // What is behind looked at again as another window comes to the front (a game come up), tinted for it, drawn
+        // again only where the tint or its words' colours changed. Not every so often: a look at the screen has the
+        // system compose a game under it, which holds the game to the screen's refresh rate and hitches it.
+        if self.shown && self.grab.is_none() && unsafe { GetForegroundWindow() } != self.looked_over {
             let was = (self.glass, self.words.map(|words| words.tone));
             self.look();
             let alike = match (was.0, self.glass) {

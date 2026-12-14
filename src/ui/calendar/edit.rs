@@ -27,6 +27,7 @@ use crate::calendar::edit::{Change, Field, Scope};
 use crate::calendar::events::{Slot, When};
 use crate::calendar::store::{self, Kind, COLOURS};
 use crate::ui::canvas::{fitted, Align, Canvas, Color, Fill, Font, Point};
+use crate::ui::appear::{Appear, Toward};
 use crate::ui::gfx;
 use crate::ui::hover_card::Side;
 use crate::ui::icons::Icon;
@@ -127,6 +128,58 @@ enum SubOf {
 struct Sub {
     of: SubOf,
     plate: Plate,
+    /// When it was opened, and how it comes in from the row it opened from (see `appear`): which way that is, how far
+    /// along its facing edge, how large it is (DIPs).
+    came: Instant,
+    toward: crate::ui::appear::Toward,
+    along: f32,
+    area: (f32, f32),
+}
+
+impl Sub {
+    /// How far in it is at `now`, coming in.
+    fn appear(&self, now: Instant) -> crate::ui::appear::Appear {
+        crate::ui::appear::Appear::at(Some(now.saturating_duration_since(self.came)), self.toward, self.area, self.along)
+    }
+
+    /// Closed: going back toward the row it opened from, from as far in as it came, drawn as it was last (see
+    /// `SUBS_GOING`), taking nothing meanwhile.
+    fn go(mut self, look: Look, scale: f32) {
+        let now = Instant::now();
+        let had = self.appear(now).opacity;
+        self.plate.window.set_click_through(true);
+        SUBS_GOING.with_borrow_mut(|going| going.push((self, look, scale, now, had)));
+    }
+}
+
+thread_local! {
+    /// Plates closed under a card (see `Sub::go`), each going back toward its row: how it was drawn (its look, its
+    /// scale), since when, from as far in as it had come.
+    static SUBS_GOING: RefCell<Vec<(Sub, Look, f32, Instant, f32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The plates closed under a card, a frame on as they go: each gone once it has gone back as far as it came. Whether
+/// any is going still.
+fn subs_going(now: Instant) -> bool {
+    let gone: Vec<Sub> = SUBS_GOING.with_borrow_mut(|going| {
+        let (gone, left): (Vec<_>, Vec<_>) = std::mem::take(going).into_iter().partition(|(_, _, _, since, _)| now.saturating_duration_since(*since) >= crate::ui::appear::takes_out());
+        *going = left;
+        let mut failed = Vec::new();
+        for (at, (sub, look, scale, since, had)) in going.iter_mut().enumerate() {
+            let appear = crate::ui::appear::Appear::shown(crate::ui::appear::going(*had, now.saturating_duration_since(*since)), sub.toward, sub.area, sub.along);
+            if !sub.plate.draw_as_it_was(*scale, *look, sub.area, appear) {
+                failed.push(at);
+            }
+        }
+        let failed: Vec<Sub> = failed.into_iter().rev().map(|at| going.remove(at).0).collect();
+        gone.into_iter().map(|(sub, ..)| sub).chain(failed).collect()
+    });
+    for sub in gone {
+        let rect = sub.plate.rect;
+        sub.plate.window.destroy();
+        crate::widget::own_window_changed(rect);
+    }
+    SUBS_GOING.with_borrow(|going| !going.is_empty())
 }
 
 /// A window drawn as a menu's sheet: its device, its window, what it shows (taken out while it is drawn on), the room
@@ -158,12 +211,22 @@ impl Plate {
     }
 
     /// Drawn `plate` large (DIPs) at `scale` in `look`, by `paint`. Whether it was.
-    fn draw(&mut self, scale: f32, look: Look, plate: (f32, f32), paint: impl FnOnce(&dyn Canvas, bool)) -> bool {
+    fn draw(&mut self, scale: f32, look: Look, plate: (f32, f32), appear: crate::ui::appear::Appear, paint: impl FnOnce(&dyn Canvas, bool)) -> bool {
+        self.drawn += 1;
+        self.drawn_as(scale, look, plate, appear, paint)
+    }
+
+    /// Drawn again as it was drawn last, as far in as `appear` says (going: see `Sub::go`).
+    fn draw_as_it_was(&mut self, scale: f32, look: Look, plate: (f32, f32), appear: crate::ui::appear::Appear) -> bool {
+        self.drawn_as(scale, look, plate, appear, |_, _| {})
+    }
+
+    /// Drawn as `appear` says, what is on it as `paint` draws it where that was not drawn yet (else as it was drawn).
+    fn drawn_as(&mut self, scale: f32, look: Look, plate: (f32, f32), appear: crate::ui::appear::Appear, paint: impl FnOnce(&dyn Canvas, bool)) -> bool {
         let size = ((self.rect.right - self.rect.left).max(1) as u32, (self.rect.bottom - self.rect.top).max(1) as u32);
         let Some(mut surface) = self.surface.take() else { return false };
         let mut words = std::mem::take(&mut self.words);
-        self.drawn += 1;
-        let drawn = surface.draw(&self.gfx.clone(), size, scale, look, self.room, plate, menu::sheet_radius(look, true, plate.1), &mut words, self.drawn, crate::ui::appear::Appear::IN, |_, _| {}, |frame, frosted| paint(frame, frosted));
+        let drawn = surface.draw(&self.gfx.clone(), size, scale, look, self.room, plate, menu::sheet_radius(look, true, plate.1), &mut words, self.drawn, appear, |_, _| {}, |frame, frosted| paint(frame, frosted));
         (self.surface, self.words) = (Some(surface), words);
         if let Err(error) = &drawn {
             gfx::failed("calendar card", &self.gfx, Some(error));
@@ -200,6 +263,10 @@ struct Card {
     pointed: Option<Option<u8>>,
     hover: Option<EditHit>,
     pressed: Option<EditHit>,
+    /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn (on it and on its
+    /// plate alike); whether any is on its way still (drawn each frame of the screen till they are there: see `tick`).
+    lights: crate::ui::motion::Lights<EditHit>,
+    lighting: bool,
     hits: Vec<(f32, f32, f32, f32, EditHit)>,
     sub_hits: Vec<(f32, f32, f32, f32, EditHit)>,
     /// When its caret is next drawn.
@@ -209,10 +276,31 @@ struct Card {
     /// the picker is put away: see `pick`).
     grid: crate::ui::calendar::Grid,
     picking: Option<When>,
+    /// Since when it is up, the side of it what it opened from is on, and how far along that edge the middle of the
+    /// event's row is (DIPs): it comes in from there as a page the pointer rests on does (see `appear`). Put away: since
+    /// when it goes, from as far in as it was.
+    came: Instant,
+    toward: Toward,
+    along: f32,
+    going: Option<(Instant, f32)>,
+    /// Where it glides (on the screen, its window): from where it was, to where it goes, since when, and what it shows
+    /// staying where it is laid out there meanwhile (none: it grew or shrank where it is, its title kept in its place,
+    /// see `redraw`) or coming in over it as it glides, since when (opened in place of the card of another row, looked
+    /// at alone, see `become_of`). Its window is where it is drawn (see `put`).
+    glide: Option<(RECT, RECT, Instant, Option<Instant>)>,
+    /// Where its window is put: moved there once drawn for there (see `redraw`).
+    put: RECT,
 }
+
+/// How long a card glides from the row it was of to the one the pointer moved on to (as a thing moves where it stays),
+/// and what it shows of the new row comes in (as content chosen in place of other), and how long it grows or shrinks
+/// to its height as what it shows changes.
+const GLIDE: Duration = crate::ui::motion::STANDARD;
 
 thread_local! {
     static CARD: RefCell<Option<Card>> = const { RefCell::new(None) };
+    /// Cards put away, going back toward what they opened from (see `close`).
+    static GOING: RefCell<Vec<Card>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The card of `of` opened from the window `owner`, beside `whole` (what it is drawn in, on the screen) on `side`, level
@@ -226,6 +314,17 @@ pub fn open(owner: HWND, of: Of, whole: RECT, row: RECT, side: Side, look: Look,
         _ => None,
     });
     if let Some(up) = up {
+        return up;
+    }
+    // Another row's card up from the same window, looked at alone: it becomes this one's, gliding from where it is (not
+    // that one going and this one coming, as the pointer goes down the rows). The same window: never a frame with
+    // neither, as a window shown and another taken away are not on the screen in the same frame.
+    let became = CARD.with_borrow_mut(|card| {
+        card.as_mut()
+            .filter(|card| card.owner == owner.0 as isize && !card.held && card.going.is_none() && card.sub.is_none() && card.writing.is_none())
+            .and_then(|card| card.become_of(&of, whole, row, side, look, lang, grid).then(|| !held || card.hold()))
+    });
+    if let Some(up) = became {
         return up;
     }
     close(false);
@@ -355,16 +454,42 @@ pub fn keys_left(wparam: WPARAM) -> bool {
     CARD.with_borrow_mut(|card| card.as_mut().is_some_and(|card| card.stop_writing(wparam.0 != 1)))
 }
 
-/// Its caret blinked as it is due by `now`: when it is due next (none where it is not up, or none blinks).
+/// Its caret blinked as it is due by `now`, and what the pointer is over or left lit on as it lights up or goes out:
+/// when it is due next (the screen's next frame, while they light; none where it is not up, or nothing changes).
 pub fn tick(now: Instant) -> Option<Duration> {
-    CARD.with_borrow_mut(|card| {
+    // Those put away drawn going, each gone once it is.
+    let going = GOING.with_borrow_mut(|going| {
+        for mut card in std::mem::take(going) {
+            let gone = card.going.is_some_and(|(since, _)| now.saturating_duration_since(since) >= crate::ui::appear::takes_out()) || !card.shown().is_some_and(|shown| card.draw(&shown));
+            if gone {
+                let rect = card.plate.rect;
+                card.plate.window.destroy();
+                crate::widget::own_window_changed(rect);
+            } else {
+                going.push(card);
+            }
+        }
+        !going.is_empty()
+    });
+    let subs = subs_going(now);
+    let up = CARD.with_borrow_mut(|card| {
         let card = card.as_mut()?;
-        let due = card.due?;
-        if due <= now {
+        let coming = !card.appear(now).done() || card.sub.as_ref().is_some_and(|sub| !sub.appear(now).done());
+        let gliding = card.glide(now);
+        if card.lighting || coming || gliding || card.due.is_some_and(|due| due <= now) {
             card.redraw();
         }
-        Some(card.due?.saturating_duration_since(now))
-    })
+        let blink = card.due.map(|due| due.saturating_duration_since(now));
+        let frame = (card.lighting || coming || gliding).then(crate::ui::motion::until_refresh);
+        match (blink, frame) {
+            (Some(blink), Some(frame)) => Some(blink.min(frame)),
+            (blink, frame) => blink.or(frame),
+        }
+    });
+    match (up, (going || subs).then(crate::ui::motion::until_refresh)) {
+        (Some(up), Some(frame)) => Some(up.min(frame)),
+        (up, frame) => up.or(frame),
+    }
 }
 
 /// Drawn again as the event is now (it changed: a calendar read again), or put away where it is no more.
@@ -384,13 +509,17 @@ pub fn close(_asked: bool) {
     crate::ui::window::let_go_of_capture(hwnd);
     crate::ui::tip::hide();
     if let Some(sub) = card.sub.take() {
-        let rect = sub.plate.rect;
-        sub.plate.window.destroy();
-        crate::widget::own_window_changed(rect);
+        sub.go(card.look, card.scale);
     }
-    let (rect, before) = (card.plate.rect, card.before);
-    card.plate.window.destroy();
-    crate::widget::own_window_changed(rect);
+    let before = card.before;
+    // (Going back toward what it opened from, from as far in as it came: see `tick`.)
+    let now = Instant::now();
+    card.going = Some((now, card.appear(now).opacity));
+    // (Going where it is, what it shows as it is: not still coming in.)
+    card.glide = None;
+    card.hover = None;
+    card.pressed = None;
+    GOING.with_borrow_mut(|going| going.push(card));
     if held && !before.is_invalid() {
         let _ = unsafe { SetForegroundWindow(before) };
     }
@@ -437,16 +566,76 @@ impl Card {
             pointed: None,
             hover: None,
             pressed: None,
+            lights: Default::default(),
+            lighting: false,
             hits: Vec::new(),
             sub_hits: Vec::new(),
             due: None,
             before: HWND::default(),
             grid,
             picking: None,
+            came: Instant::now(),
+            toward: Toward::Left,
+            along: 0.0,
+            going: None,
+            glide: None,
+            put: RECT::default(),
         };
         let shown = card.shown()?;
-        let tall = card.height(&shown);
-        card.title_y = card.title_at(&shown);
+        card.plate.rect = card.placed(&shown, whole, row, side);
+        card.came = Instant::now();
+        if !card.draw(&shown) {
+            card.plate.window.destroy();
+            return None;
+        }
+        card.plate.window.place(card.plate.rect);
+        card.put = card.plate.rect;
+        card.plate.window.show();
+        crate::widget::own_window_changed(card.plate.rect);
+        if held && !card.hold() {
+            card.plate.window.destroy();
+            return None;
+        }
+        Some(card)
+    }
+
+    /// Made the card of `of` (see `new`), where it can be in this window (its screen's device, scale and look the same):
+    /// gliding from where it is to where that one is put, as large as that one is on the way, come in as far as it was,
+    /// what it shows of `of` coming in over it (see `glide`, `content_shown`). Whether it was (not: as it was).
+    #[allow(clippy::too_many_arguments)]
+    fn become_of(&mut self, of: &Of, whole: RECT, row: RECT, side: Side, look: Look, lang: Lang, grid: crate::ui::calendar::Grid) -> bool {
+        let Some(contact) = crate::mouse::monitor_at(POINT { x: (row.left + row.right) / 2, y: (row.top + row.bottom) / 2 }) else { return false };
+        let look = look.over_what_opened_it();
+        let same = look == self.look && look.px(contact.scale) == self.scale && gfx::for_area(row).is_ok_and(|gfx| Rc::ptr_eq(&gfx, &self.plate.gfx));
+        if !same {
+            return false;
+        }
+        let was = std::mem::replace(&mut self.of, of.clone());
+        let Some(shown) = self.shown() else {
+            self.of = was;
+            return false;
+        };
+        (self.lang, self.grid, self.work, self.row) = (lang, grid, contact.work, row);
+        self.scope = Scope::One;
+        (self.pointed, self.hover, self.pressed, self.picking) = (None, None, None, None);
+        self.lights = Default::default();
+        self.lighting = false;
+        self.hits.clear();
+        self.way = Default::default();
+        let from = self.plate.rect;
+        let to = self.placed(&shown, whole, row, side);
+        let now = Instant::now();
+        self.glide = Some((from, to, now, Some(now)));
+        self.draw(&shown);
+        true
+    }
+
+    /// Where it is put for `shown`, beside `whole` (what it is opened from) on `side`, level with `row`: its title's
+    /// place, the side it comes in from and where along it kept.
+    fn placed(&mut self, shown: &Shown, whole: RECT, row: RECT, side: Side) -> RECT {
+        let card = self;
+        let tall = card.height(shown);
+        card.title_y = card.title_at(shown);
         // Beside what it is opened from, on the side away from the screen's edge (as a card of it is), its top a little
         // above the row's, all of it on the screen.
         let px = |dips: f32| (dips * card.scale).round() as i32;
@@ -465,24 +654,24 @@ impl Card {
         };
         let left = left.clamp(work.left - px(room), (work.right - w + px(room)).max(work.left - px(room)));
         let top = top.clamp(work.top - px(room), (work.bottom - h + px(room)).max(work.top - px(room)));
-        card.plate.rect = RECT { left, top, right: left + w, bottom: top + h };
-        if !card.draw(&shown) {
-            card.plate.window.destroy();
-            return None;
-        }
-        card.plate.window.place(card.plate.rect);
-        card.plate.window.show();
-        crate::widget::own_window_changed(card.plate.rect);
-        if held && !card.hold() {
-            card.plate.window.destroy();
-            return None;
-        }
-        Some(card)
+        // (Coming in from the side of what it opened from, about the point of that edge by the event's row.)
+        card.toward = match side {
+            Side::Right => Toward::Left,
+            Side::Left => Toward::Right,
+            Side::Below => Toward::Up,
+            Side::Above => Toward::Down,
+        };
+        card.along = match side {
+            Side::Right | Side::Left => ((row.top + row.bottom) / 2 - top - px(room)) as f32 / card.scale,
+            Side::Below | Side::Above => ((row.left + row.right) / 2 - left - px(room)) as f32 / card.scale,
+        };
+        RECT { left, top, right: left + w, bottom: top + h }
     }
 
     /// Held (see `held`): in front with the keys, the mouse its own, what had the front given it back as it goes.
     /// Whether it is (not let to the front, it is not).
     fn hold(&mut self) -> bool {
+        self.end_glide();
         let hwnd = self.plate.window.hwnd;
         self.before = unsafe { GetForegroundWindow() };
         self.plate.window.take_keys(true);
@@ -500,7 +689,17 @@ impl Card {
     /// Its sheet on the screen (its window less the room round it for its shadows).
     fn sheet(&self) -> RECT {
         let room = (self.plate.room * self.scale).round() as i32;
-        let rect = self.plate.rect;
+        // (Gliding: where it is drawn and where it goes, both, where the two meet (it grows, shrinks or moves a little),
+        // the pointer's way to it kept toward either: on what shows of it on its way, it is on it, as it is on where it
+        // goes. Apart, where it goes: the room between them is not of it.)
+        let rect = match self.glide {
+            Some((_, to, ..)) => {
+                let now = self.plate.rect;
+                let meet = now.left < to.right && to.left < now.right && now.top < to.bottom && to.top < now.bottom;
+                if meet { RECT { left: now.left.min(to.left), top: now.top.min(to.top), right: now.right.max(to.right), bottom: now.bottom.max(to.bottom) } } else { to }
+            }
+            None => self.plate.rect,
+        };
         RECT { left: rect.left + room, top: rect.top + room, right: rect.right - room, bottom: rect.bottom - room }
     }
 
@@ -642,7 +841,7 @@ impl Card {
         let (x, y) = ((msg.lParam.0 & 0xFFFF) as i16 as i32, ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32);
         // (On the screen: the plate under a row is a window of its own, the mouse the card's. Where the card was as the
         // message was sent.)
-        let mut at = POINT { x: self.plate.rect.left + x, y: self.plate.rect.top + y };
+        let mut at = POINT { x: self.put.left + x, y: self.put.top + y };
         // Looked at alone, a press on it holds it, and is its as held: on what it was pressed on, where on it, however
         // the card was laid out anew as it was held (what is shown only held come over it).
         if !self.held && matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
@@ -697,12 +896,22 @@ impl Card {
                         }
                     }
                 }
+                // (What it went down on drawn pressed.)
+                self.redraw();
                 Handled::Taken
             }
-            WM_LBUTTONUP => match self.pressed.take().filter(|pressed| self.hit_at(at).as_ref() == Some(pressed)) {
-                Some(hit) => self.press(hit),
-                None => Handled::Taken,
-            },
+            WM_LBUTTONUP => {
+                let pressed = self.pressed.take();
+                let handled = match pressed.filter(|pressed| self.hit_at(at).as_ref() == Some(pressed)) {
+                    Some(hit) => self.press(hit),
+                    None => Handled::Taken,
+                };
+                // (What was let go of springing back, where the card stays up.)
+                if pressed.is_some() && !matches!(handled, Handled::Done { .. }) {
+                    self.redraw();
+                }
+                handled
+            }
             WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONUP => Handled::Taken,
             WM_KEYDOWN if VIRTUAL_KEY(msg.wParam.0 as u16) == VK_ESCAPE => {
                 if self.sub.is_some() {
@@ -753,10 +962,11 @@ impl Card {
                 self.close_sub();
                 let Some(((x, y, w, h), _)) = self.shown().and_then(|shown| self.layout(&shown).0.into_iter().find(|(_, hit)| *hit == EditHit::When)) else { return Handled::Taken };
                 let px = |dips: f32| (dips * self.scale).round() as i32;
-                let (left, top) = (self.plate.rect.left + px(self.plate.room + x), self.plate.rect.top + px(self.plate.room + y));
+                let laid = self.laid();
+                let (left, top) = (laid.left + px(self.plate.room + x), laid.top + px(self.plate.room + y));
                 let anchor = RECT { left, top, right: left + px(w), bottom: top + px(h) };
                 let room = px(self.plate.room);
-                let card = RECT { left: self.plate.rect.left + room, top: self.plate.rect.top + room, right: self.plate.rect.right - room, bottom: self.plate.rect.bottom - room };
+                let card = RECT { left: laid.left + room, top: laid.top + room, right: laid.right - room, bottom: laid.bottom - room };
                 let when = self.picking.unwrap_or(self.of.when);
                 crate::ui::pick::open_event(self.plate.window.hwnd, when, anchor, card, self.look, self.lang, self.grid);
                 self.redraw();
@@ -897,9 +1107,7 @@ impl Card {
     fn close_sub(&mut self) {
         crate::ui::tip::hide();
         if let Some(sub) = self.sub.take() {
-            let rect = sub.plate.rect;
-            sub.plate.window.destroy();
-            crate::widget::own_window_changed(rect);
+            sub.go(self.look, self.scale);
         }
         self.sub_hits.clear();
         self.pointed = None;
@@ -907,9 +1115,10 @@ impl Card {
 
     /// The plate under the row of `of` opened, its left edge with the row's, under it where it fits, else over it.
     fn open_sub(&mut self, of: SubOf) {
+        self.end_glide();
         let Some(shown) = self.shown() else { return };
         let row = if of == SubOf::Calendars { EditHit::Calendars } else { EditHit::Colours };
-        let Some(&((x, y, _, h), _)) = self.layout(&shown).0.iter().find(|(_, hit)| *hit == row) else { return };
+        let Some(&((x, y, row_w, h), _)) = self.layout(&shown).0.iter().find(|(_, hit)| *hit == row) else { return };
         let tall = self.sub_height(of);
         let look = self.look;
         let Some(mut plate) = Plate::new(self.plate.rect, look, false) else { return };
@@ -924,7 +1133,9 @@ impl Card {
         // (Never part of what is behind a glass of Glance's, as a tip is not.)
         crate::ui::scene::leave_out(plate.window.hwnd, true);
         plate.window.set_click_through(true);
-        self.sub = Some(Sub { of, plate });
+        // (Coming in from its row, over it or under it.)
+        let toward = if top == below { crate::ui::appear::Toward::Up } else { crate::ui::appear::Toward::Down };
+        self.sub = Some(Sub { of, plate, came: Instant::now(), toward, along: (row_w / 2.0).min(SUB_W), area: (SUB_W, tall) });
         self.pointed = None;
     }
 
@@ -953,50 +1164,153 @@ impl Card {
     }
 
     fn hit_at(&self, at: POINT) -> Option<EditHit> {
-        let find = |plate: &Plate, hits: &[(f32, f32, f32, f32, EditHit)]| {
-            let (x, y) = ((at.x - plate.rect.left) as f32 / self.scale - plate.room, (at.y - plate.rect.top) as f32 / self.scale - plate.room);
+        // (Each where it is drawn as it comes in: moved and made smaller as far as it is still to come.)
+        let now = Instant::now();
+        // (What it shows, where it is laid out: see `laid`.)
+        let find = |plate: &Plate, appear: Appear, hits: &[(f32, f32, f32, f32, EditHit)], shift: f32| {
+            let (x, y) = appear.back(((at.x - plate.rect.left) as f32 / self.scale - plate.room, (at.y - plate.rect.top) as f32 / self.scale - plate.room));
+            let y = y - shift;
             hits.iter().find(|(hx, hy, w, h, _)| x >= *hx && x < hx + w && y >= *hy && y < hy + h).map(|hit| hit.4)
         };
         if let Some(sub) = self.sub.as_ref() {
-            if let Some(hit) = find(&sub.plate, &self.sub_hits) {
+            if let Some(hit) = find(&sub.plate, sub.appear(now), &self.sub_hits, 0.0) {
                 return Some(hit);
             }
         }
-        find(&self.plate, &self.hits)
+        find(&self.plate, self.appear(now), &self.hits, self.shift())
     }
 
     /// Drawn again as the event is now: whether it is still there.
     fn redraw(&mut self) -> bool {
         let Some(shown) = self.shown() else { return false };
+        let held = self.pressed.filter(|&pressed| self.hover == Some(pressed));
+        self.lighting = self.lights.light(Instant::now(), self.hover.as_ref(), held.as_ref());
         // (As tall as it is now: its title kept where it was, what is over it come or gone, all of it on the screen.)
         let px = |dips: f32| (dips * self.scale).round() as i32;
+        // (Growing or shrinking to it from where it is, as far as it is on its way to where it goes, gliding: at once
+        // with Windows' animation effects off.)
         let h = px(self.height(&shown) + 2.0 * self.plate.room);
         let title_y = self.title_at(&shown);
-        let top = (self.plate.rect.top - px(title_y - self.title_y)).max(self.work.top - px(self.plate.room));
+        let goal = self.glide.map_or(self.plate.rect, |(_, to, ..)| to);
+        let top = (goal.top - px(title_y - self.title_y)).max(self.work.top - px(self.plate.room));
         self.title_y = title_y;
-        let grew = self.plate.rect.bottom - self.plate.rect.top != h || self.plate.rect.top != top;
-        if grew {
-            self.plate.rect = RECT { top, bottom: top + h, ..self.plate.rect };
+        let grown = RECT { top, bottom: top + h, ..goal };
+        if grown != goal {
+            let now = Instant::now();
+            match &mut self.glide {
+                // (On its way already: on from where it is, not from where it set out, so as not to jump.)
+                Some(glide) => *glide = (self.plate.rect, grown, now, glide.3),
+                None if crate::ui::motion::reduced() => self.plate.rect = grown,
+                None => self.glide = Some((self.plate.rect, grown, now, None)),
+            }
         }
-        self.draw(&shown);
-        if grew {
-            self.plate.window.place(self.plate.rect);
-            crate::widget::own_window_changed(self.plate.rect);
+        // (Put where it was drawn for once it was: not drawn, it stays where it is.)
+        if self.draw(&shown) {
+            self.put_drawn();
         }
         self.draw_sub(&shown);
         true
     }
 
+    /// Its window put where it was drawn last, where it is not there yet. (Moved first and drawn on the next frame, it
+    /// showed what it drew for where it was, as large as that, for a frame.)
+    fn put_drawn(&mut self) {
+        if self.put != self.plate.rect {
+            let was = self.put;
+            self.plate.window.place(self.plate.rect);
+            self.put = self.plate.rect;
+            crate::widget::own_window_changed(was);
+            crate::widget::own_window_changed(self.plate.rect);
+        }
+    }
+
+    /// Where what it shows is laid out on the screen (its window, as it is there): where it goes, while it grows or
+    /// shrinks to its height there, what it shows kept in its place meanwhile (see `glide`). Else where it is.
+    fn laid(&self) -> RECT {
+        match self.glide {
+            Some((_, to, _, None)) => to,
+            _ => self.plate.rect,
+        }
+    }
+
+    /// How far down from its page's top what it shows is drawn (DIPs): as far as where it is laid out is from where
+    /// the page is now (see `laid`).
+    fn shift(&self) -> f32 {
+        (self.laid().top - self.plate.rect.top) as f32 / self.scale
+    }
+
+    /// How far in it is at `now`, coming in or going (see `came`, `going`), its page `tall` high.
+    fn appear(&self, now: Instant) -> Appear {
+        let area = (WIDTH, self.plate_tall());
+        match self.going {
+            Some((since, had)) => Appear::shown(crate::ui::appear::going(had, now.saturating_duration_since(since)), self.toward, area, self.along),
+            None => Appear::at(Some(now.saturating_duration_since(self.came)), self.toward, area, self.along),
+        }
+    }
+
+    /// Glided on to `now` (see `glide`), to be drawn there and its window put there after (see `redraw`): whether it is
+    /// on its way still. (With Windows' animation effects off, there at once.)
+    fn glide(&mut self, now: Instant) -> bool {
+        let Some((from, to, since, _)) = self.glide else { return false };
+        let t = now.saturating_duration_since(since).as_secs_f32() / GLIDE.as_secs_f32();
+        let along = if crate::ui::motion::reduced() || t >= 1.0 { 1.0 } else { crate::ui::motion::MOVE.at(t) };
+        let between = |a: i32, b: i32| a + ((b - a) as f32 * along).round() as i32;
+        self.plate.rect = RECT { left: between(from.left, to.left), top: between(from.top, to.top), right: between(from.right, to.right), bottom: between(from.bottom, to.bottom) };
+        // (Its last step too: drawn there, what it shows whole.)
+        if t >= 1.0 {
+            self.glide = None;
+        }
+        true
+    }
+
+    /// Where it glides at once, drawn there, held or a plate opened from it (both placed by where it is: see `hold`,
+    /// `open_sub`).
+    fn end_glide(&mut self) {
+        if let Some((_, to, ..)) = self.glide.take() {
+            self.plate.rect = to;
+            self.redraw();
+        }
+    }
+
+    /// How clear what it shows is at `now`: what it shows of the row it glides to comes in over it as content chosen in
+    /// place of other does (see `motion::SWAP_IN`), the card itself staying.
+    fn content_shown(&self, now: Instant) -> f32 {
+        let since = match self.glide {
+            Some((.., Some(came))) => now.saturating_duration_since(came),
+            _ => return 1.0,
+        };
+        let long = if crate::ui::motion::reduced() { crate::ui::motion::REDUCED } else { crate::ui::motion::SWAP_IN };
+        crate::ui::motion::ENTER.at((since.as_secs_f32() / long.as_secs_f32()).min(1.0))
+    }
+
+    /// How tall its page is now (DIPs).
+    fn plate_tall(&self) -> f32 {
+        (self.plate.rect.bottom - self.plate.rect.top) as f32 / self.scale - 2.0 * self.plate.room
+    }
+
     fn draw(&mut self, shown: &Shown) -> bool {
-        let (placed, tall) = self.layout(shown);
+        let (placed, _) = self.layout(shown);
         let mut hits = Vec::new();
         let now = Instant::now();
+        let appear = self.appear(now);
+        let content = self.content_shown(now);
+        // (Its page as tall as it is now, on its way to its height or there, what it shows laid out where it goes: cut
+        // at its page.)
+        let (tall, shift) = (self.plate_tall(), self.shift());
         let size = ((self.plate.rect.right - self.plate.rect.left).max(1) as u32, (self.plate.rect.bottom - self.plate.rect.top).max(1) as u32);
         let Some(mut surface) = self.plate.surface.take() else { return false };
         let mut words = std::mem::take(&mut self.plate.words);
         self.plate.drawn += 1;
-        let drawn = surface.draw(&self.plate.gfx.clone(), size, self.scale, self.look, self.plate.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.plate.drawn, crate::ui::appear::Appear::IN, |_, _| {}, |frame, frosted| {
-            self.paint(frame, shown, &placed, frosted, now, &mut hits)
+        let drawn = surface.draw(&self.plate.gfx.clone(), size, self.scale, self.look, self.plate.room, (WIDTH, tall), menu::sheet_radius(self.look, true, tall), &mut words, self.plate.drawn, appear, |_, _| {}, |frame, frosted| {
+            if content < 1.0 {
+                frame.fade(content);
+            }
+            let moved = frame.moved(windows_numerics::Matrix3x2::translation(0.0, shift));
+            self.paint(frame, shown, &placed, frosted, now, &mut hits);
+            drop(moved);
+            if content < 1.0 {
+                frame.unfade();
+            }
         });
         (self.plate.surface, self.plate.words) = (Some(surface), words);
         if let Err(error) = &drawn {
@@ -1014,7 +1328,8 @@ impl Card {
         let tall = self.sub_height(sub.of);
         let mut hits = Vec::new();
         let first = sub.plate.drawn == 0;
-        let drawn = sub.plate.draw(self.scale, self.look, (SUB_W, tall), |frame, frosted| self.paint_sub(frame, sub.of, shown, frosted, &mut hits));
+        let appear = sub.appear(Instant::now());
+        let drawn = sub.plate.draw(self.scale, self.look, (SUB_W, tall), appear, |frame, frosted| self.paint_sub(frame, sub.of, shown, frosted, &mut hits));
         self.sub_hits = hits;
         if drawn && first {
             sub.plate.window.place(sub.plate.rect);
@@ -1030,7 +1345,7 @@ impl Card {
         let (font, small, title_font) = (self.font(), self.small(), self.title_font());
         let highlight = menu::Colours::new(self.look, frosted).highlight;
         let round = 10.0;
-        let lit = |hit: EditHit| self.hover == Some(hit) || self.sub.as_ref().is_some_and(|sub| (sub.of == SubOf::Calendars && hit == EditHit::Calendars) || (sub.of == SubOf::Colours && hit == EditHit::Colours));
+        let lit = |hit: EditHit| if self.sub.as_ref().is_some_and(|sub| (sub.of == SubOf::Calendars && hit == EditHit::Calendars) || (sub.of == SubOf::Colours && hit == EditHit::Colours)) { 1.0 } else { self.lit(hit) };
         let inner = WIDTH - 2.0 * PAD;
         let fixed = shown.fixed.is_some();
         for &((x, y, w, h), hit) in placed {
@@ -1043,25 +1358,27 @@ impl Card {
                     let chosen = self.scope == scope;
                     // (The other under the pointer in the shape of the one chosen: glass's a pill, the rest's a plate.)
                     let radius = if theme.skin == Skin::Glass { h / 2.0 } else { 8.0 };
-                    if chosen {
-                        if theme.skin == Skin::Glass {
-                            crate::ui::view::glass_pill(frame, theme, (x, y, w, h), radius, lit(hit));
-                        } else {
-                            frame.fill_rounded(theme.track, x, y, w, h, radius);
+                    frame.zoomed(x + w / 2.0, y + h / 2.0, self.lights.pressed(&hit), &mut || {
+                        if chosen {
+                            if theme.skin == Skin::Glass {
+                                crate::ui::view::glass_pill(frame, theme, (x, y, w, h), radius, lit(hit));
+                            } else {
+                                frame.fill_rounded(theme.track, x, y, w, h, radius);
+                            }
+                        } else if lit(hit) > 0.0 {
+                            frame.fill_rounded(highlight.alpha(lit(hit)), x, y, w, h, radius);
                         }
-                    } else if lit(hit) {
-                        frame.fill_rounded(highlight, x, y, w, h, radius);
-                    }
-                    let wide = frame.measure(label, font);
-                    frame.text(label, font, if chosen { theme.text } else { theme.text2 }, x + (w - wide) / 2.0, frame.line_in(font, y, h), wide + 1.0, Align::Start);
+                        let wide = frame.measure(label, font);
+                        frame.text(label, font, if chosen { theme.text } else { theme.text2.mix(theme.text, lit(hit)) }, x + (w - wide) / 2.0, frame.line_in(font, y, h), wide + 1.0, Align::Start);
+                    });
                     hits.push((x, y, w, h, hit));
                 }
                 EditHit::Title => {
                     let writing = self.writing.as_ref().filter(|(writes, ..)| *writes == Writes::Title);
                     if writing.is_some() {
                         frame.fill_rounded(highlight, x, y, w, h, round);
-                    } else if lit(hit) && !fixed {
-                        frame.fill_rounded(highlight.alpha(0.6), x, y, w, h, round);
+                    } else if lit(hit) > 0.0 && !fixed {
+                        frame.fill_rounded(highlight.alpha(0.6 * lit(hit)), x, y, w, h, round);
                     }
                     let untitled = self.pick("（无标题）", "(No title)");
                     self.paint_field(frame, writing.map(|(_, typing, from)| (typing, *from)), &shown.title, untitled, title_font, (x + INSET, y, w - 2.0 * INSET, h), now);
@@ -1070,8 +1387,9 @@ impl Card {
                     }
                 }
                 EditHit::When => {
-                    if !fixed && (lit(hit) || crate::ui::pick::up_for(self.plate.window.hwnd)) {
-                        frame.fill_rounded(highlight, x, y, w, h, round);
+                    let lit = if crate::ui::pick::up_for(self.plate.window.hwnd) { 1.0 } else { lit(hit) };
+                    if !fixed && lit > 0.0 {
+                        frame.fill_rounded(highlight.alpha(lit), x, y, w, h, round);
                     }
                     let lines = self.when_lines(shown);
                     self.paint_row(frame, (x, y, w, ROW), Some(Icon::Clock), None, &lines[0]);
@@ -1084,15 +1402,15 @@ impl Card {
                     }
                 }
                 EditHit::Calendars => {
-                    if lit(hit) {
-                        frame.fill_rounded(highlight, x, y, w, h, round);
+                    if lit(hit) > 0.0 {
+                        frame.fill_rounded(highlight.alpha(lit(hit)), x, y, w, h, round);
                     }
                     self.paint_row(frame, (x, y, w, h), None, Some(shown.calendar_colour), &shown.calendar);
                     hits.push((x, y, w, h, hit));
                 }
                 EditHit::Colours => {
-                    if lit(hit) {
-                        frame.fill_rounded(highlight, x, y, w, h, round);
+                    if lit(hit) > 0.0 {
+                        frame.fill_rounded(highlight.alpha(lit(hit)), x, y, w, h, round);
                     }
                     let (colour, name) = colour_named(shown.colour, shown.calendar_colour, self.zh());
                     self.paint_row(frame, (x, y, w, h), Some(Icon::Palette), Some(colour), &name);
@@ -1102,8 +1420,8 @@ impl Card {
                     let writing = self.writing.as_ref().filter(|(writes, ..)| *writes == Writes::Place);
                     if writing.is_some() {
                         frame.fill_rounded(highlight, x, y, w, h, round);
-                    } else if lit(hit) {
-                        frame.fill_rounded(highlight.alpha(0.6), x, y, w, h, round);
+                    } else if lit(hit) > 0.0 {
+                        frame.fill_rounded(highlight.alpha(0.6 * lit(hit)), x, y, w, h, round);
                     }
                     frame.icon(Icon::MapPin, Point { x: x + INSET + ICON / 2.0, y: y + h / 2.0 }, ICON, theme.text2);
                     self.paint_field(frame, writing.map(|(_, typing, from)| (typing, *from)), &shown.place, self.pick("添加地点", "Add a place"), font, (x + WORDS, y, w - WORDS - INSET, h), now);
@@ -1119,10 +1437,12 @@ impl Card {
                     let label = self.pick("删除日程", "Delete event");
                     let wide = frame.measure(label, font) + 16.0;
                     let (bx, by, bh) = (x + w - wide, y + 8.0, h - 12.0);
-                    if lit(hit) {
-                        frame.fill_rounded(highlight, bx, by, wide, bh, 8.0);
-                    }
-                    frame.text(label, font, theme.signal, bx + 8.0, frame.line_in(font, by, bh), wide, Align::Start);
+                    frame.zoomed(bx + wide / 2.0, by + bh / 2.0, self.lights.pressed(&hit), &mut || {
+                        if lit(hit) > 0.0 {
+                            frame.fill_rounded(highlight.alpha(lit(hit)), bx, by, wide, bh, 8.0);
+                        }
+                        frame.text(label, font, theme.signal, bx + 8.0, frame.line_in(font, by, bh), wide, Align::Start);
+                    });
                     hits.push((bx, by, wide, bh, hit));
                 }
                 EditHit::Join => {
@@ -1132,9 +1452,11 @@ impl Card {
                     let wide = frame.measure(label, bold) + 40.0;
                     let (bx, by, bh) = (x + w - wide, y + 8.0, h - 12.0);
                     let (fill, ink) = crate::ui::view::calendar::tinted(theme, lit(hit));
-                    frame.fill_rounded(fill, bx, by, wide, bh, bh / 2.0);
-                    frame.icon(Icon::Video, Point { x: bx + 17.0, y: by + bh / 2.0 }, 14.0, ink);
-                    frame.text(label, bold, ink, bx + 30.0, frame.line_in(bold, by, bh), wide - 30.0, Align::Start);
+                    frame.zoomed(bx + wide / 2.0, by + bh / 2.0, self.lights.pressed(&hit), &mut || {
+                        frame.fill_rounded(fill, bx, by, wide, bh, bh / 2.0);
+                        frame.icon(Icon::Video, Point { x: bx + 17.0, y: by + bh / 2.0 }, 14.0, ink);
+                        frame.text(label, bold, ink, bx + 30.0, frame.line_in(bold, by, bh), wide - 30.0, Align::Start);
+                    });
                     hits.push((bx, by, wide, bh, hit));
                 }
                 EditHit::Calendar(_) | EditHit::Closed(_) | EditHit::Colour(_) => {}
@@ -1165,6 +1487,11 @@ impl Card {
                 y += 18.0;
             }
         }
+    }
+
+    /// How lit `hit` is (0 to 1): its hover's ground coming up as the pointer is on it, going as it leaves.
+    fn lit(&self, hit: EditHit) -> f32 {
+        self.lights.lit(&hit, self.hover == Some(hit))
     }
 
     /// A row: its icon, or a colour's square in its place (or both, the square after the icon), its words.
@@ -1241,8 +1568,8 @@ impl Card {
                     let open = current || movable.is_ok();
                     let why = movable.err().and_then(|why| why.said(self.lang)).filter(|_| !current);
                     let hit = EditHit::Calendar(n);
-                    if open && self.hover == Some(hit) {
-                        frame.fill_rounded(highlight, x, y, w, h, 8.0);
+                    if open && self.lit(hit) > 0.0 {
+                        frame.fill_rounded(highlight.alpha(self.lit(hit)), x, y, w, h, 8.0);
                     }
                     let fade = if open { 1.0 } else { 0.45 };
                     frame.fill_rounded(Color::hex(calendar.colour, fade), x + 10.0, y + h / 2.0 - 4.5, 9.0, 9.0, 3.0);
@@ -1280,10 +1607,10 @@ impl Card {
                     if chosen {
                         frame.fill_rounded(theme.hover, x, y, SWATCH, SWATCH, 9.0);
                         frame.stroke_rounded(Fill::Solid(theme.text3), x, y, SWATCH, SWATCH, 9.0, 1.0);
-                    } else if self.hover == Some(hit) {
-                        frame.fill_rounded(highlight, x, y, SWATCH, SWATCH, 9.0);
+                    } else if self.lit(hit) > 0.0 {
+                        frame.fill_rounded(highlight.alpha(self.lit(hit)), x, y, SWATCH, SWATCH, 9.0);
                     }
-                    let grow = if self.hover == Some(hit) { 1.0 } else { 0.0 };
+                    let grow = self.lit(hit);
                     let colour = option.and_then(store::colour_of).unwrap_or(shown.calendar_colour);
                     let (sx, sy, size) = (x + 5.0 - grow, y + 5.0 - grow, 16.0 + 2.0 * grow);
                     frame.fill_rounded(Color::hex(colour, 1.0), sx, sy, size, size, 5.0);
@@ -1452,12 +1779,21 @@ impl Card {
             pointed: None,
             hover: None,
             pressed: None,
+            lights: Default::default(),
+            lighting: false,
             hits: Vec::new(),
             sub_hits: Vec::new(),
             due: None,
             before: HWND::default(),
             grid: Default::default(),
             picking: None,
+            // (In place, shown whole.)
+            came: Instant::now().checked_sub(crate::ui::appear::IN).unwrap_or_else(Instant::now),
+            toward: Toward::Left,
+            along: 0.0,
+            going: None,
+            glide: None,
+            put: RECT::default(),
         }
     }
 }

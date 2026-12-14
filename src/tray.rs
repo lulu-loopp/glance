@@ -474,6 +474,12 @@ pub(crate) fn icon_place() -> Option<RECT> {
     (hwnd != 0).then(|| icon_on_screen(HWND(hwnd as *mut _)))?
 }
 
+/// Whether the icon's menu is up (Glance's own drawing, opened from the icon wherever it shows: in the tray's overflow
+/// too, see `hidden_icons`).
+pub fn menu_up() -> bool {
+    MENU_UP.load(Ordering::Relaxed)
+}
+
 fn icon_on_screen(hwnd: HWND) -> Option<RECT> {
     use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
     if hidden() {

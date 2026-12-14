@@ -62,6 +62,19 @@ impl Hash for Glide {
 thread_local! {
     /// Whether a line sung was drawn on this thread still gliding into its place (see `gliding_drawn`).
     static GLIDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Each reading drawn lately as a share (see `eased`), by what it is: from how far, to how far, since when, and
+    /// when it was last drawn.
+    static EASED: std::cell::RefCell<std::collections::HashMap<u64, (f32, f32, std::time::Instant, std::time::Instant)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// The windows a reading was drawn on its way in on this thread since each last asked (see `easing`).
+    static EASING: std::cell::RefCell<std::collections::HashSet<isize>> = std::cell::RefCell::new(std::collections::HashSet::new());
+    /// The window being drawn on this thread, while one is (see `drawing_for`).
+    static DRAWER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// Whether what is drawn now is drawn as it was (see `as_was`).
+    static AS_WAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The devices each devices' list drawn on this thread lately drew (by the list, see `paint_devices`): each as it
+    /// was drawn last, where (see `DevicePlace`), how much of it shows (coming as it is joined, going as it is gone),
+    /// and when it was last drawn.
+    static DEVICES_DRAWN: std::cell::RefCell<std::collections::HashMap<String, Vec<(DeviceSample, DevicePlace, crate::ui::motion::Transition, std::time::Instant)>>> = std::cell::RefCell::new(std::collections::HashMap::new());
     /// The notes stuck on the desktop written in where they are now, by their names (see `written_in_place`).
     static IN_PLACE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Where each thing on a station drawn on this thread lately has its face, by what it is pressed as (see `faces`).
@@ -102,15 +115,97 @@ pub fn gliding_drawn() -> bool {
     GLIDING.with(|gliding| gliding.replace(false))
 }
 
+/// What is drawn till this is dropped drawn for the window `window` (its handle): the readings going to what was read
+/// last and the devices coming and going in it go so in it alone, as it draws them, whatever another window of the
+/// thread draws of the same (a widget showing another PC, a list laid out otherwise). Then as before.
+pub struct Drawing(isize);
+
+pub fn drawing_for(window: isize) -> Drawing {
+    Drawing(DRAWER.replace(window))
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        DRAWER.set(self.0);
+    }
+}
+
+/// What `paint` draws drawn as it was (what a turn or a slide goes from: what was drawn before, laid out as it was):
+/// each reading where it was read, each device in its place, none of them going anywhere or followed as drawn.
+pub fn as_was<T>(paint: impl FnOnce() -> T) -> T {
+    let was = AS_WAS.replace(true);
+    let drawn = paint();
+    AS_WAS.set(was);
+    drawn
+}
+
+/// How far a reading drawn as a share of something (a bar's fill, a thread's cell, a charge's ring, a limit used) is
+/// drawn at the moment, going to `to` as it is read anew: from as far as it was drawn, over `motion::STANDARD` on the
+/// move curve (owner, 2026-12-05: readings' bars glide 160 ms, as they stepped once a second beside charts that
+/// creep), there at once where it is first drawn or with motion reduced. `key` tells it from the others drawn on the
+/// thread. One on its way has its window drawn again a frame on (see `gliding_drawn`), and what it is drawn in drawn
+/// anew though nothing read changed (see `easing`).
+pub(crate) fn eased(key: impl std::hash::Hash, to: f32) -> f32 {
+    use std::hash::Hasher;
+    const LONG: std::time::Duration = crate::ui::motion::STANDARD;
+    // (By the window it is drawn in too: see `drawing_for`.)
+    let key = {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (DRAWER.get(), key).hash(&mut hasher);
+        hasher.finish()
+    };
+    let now = std::time::Instant::now();
+    let at = |(from, to, since, _): &(f32, f32, std::time::Instant, std::time::Instant)| from + (to - from) * crate::ui::motion::MOVE.at(now.saturating_duration_since(*since).as_secs_f32() / LONG.as_secs_f32());
+    // (Drawn as it was: where it is drawn now, on its way or not, nothing set going: see `as_was`.)
+    if AS_WAS.get() {
+        return EASED.with_borrow(|eased| eased.get(&key).map_or(to, |kept| if now.saturating_duration_since(kept.2) >= LONG { kept.1 } else { at(kept) }));
+    }
+    let shown = EASED.with_borrow_mut(|eased| {
+        // (Those not drawn for a while let go of: a lane hidden, a device gone.)
+        if eased.len() > 512 {
+            eased.retain(|_, (.., drawn)| now.saturating_duration_since(*drawn) < std::time::Duration::from_secs(10));
+        }
+        let kept = eased.entry(key).or_insert((to, to, now, now));
+        if kept.1 != to {
+            *kept = (if crate::ui::motion::reduced() { to } else { at(kept) }, to, now, now);
+        }
+        kept.3 = now;
+        if now.saturating_duration_since(kept.2) >= LONG {
+            kept.0 = to;
+        }
+        at(kept)
+    });
+    if shown != to {
+        GLIDING.with(|gliding| gliding.set(true));
+        EASING.with_borrow_mut(|easing| easing.insert(DRAWER.get()));
+    }
+    shown
+}
+
+/// How far each reading was drawn on this thread forgotten: each drawn next where it is, as first drawn (a test's
+/// pictures each of a moment of their own).
+#[cfg(test)]
+pub(crate) fn eased_forgotten() {
+    EASED.with_borrow_mut(std::collections::HashMap::clear);
+}
+
+/// Whether a reading was drawn on its way in the window being drawn (see `drawing_for`) since this was last asked for
+/// it (see `eased`): what it is drawn in is to be drawn anew, though nothing read changed, as long as one is.
+pub(crate) fn easing() -> bool {
+    EASING.with_borrow_mut(|easing| easing.remove(&DRAWER.get()))
+}
+
+
 /// The glide to the line sung now, as far as it has gone (eased: quick, then settling).
 fn glide_of(heard: Option<&crate::playing::Now>) -> Glide {
     use crate::playing::Sung;
     let Some(Sung::Lines { lines, now: Some(now), since }) = heard.and_then(|heard| heard.sung.as_ref()) else {
         return Glide { done: 1.0, ..Default::default() };
     };
-    let t = (since.elapsed().as_secs_f32() / crate::playing::GLIDE.as_secs_f32()).min(1.0);
+    // (At once with Windows' animation effects off.)
+    let t = if crate::ui::motion::reduced() { 1.0 } else { (since.elapsed().as_secs_f32() / crate::playing::GLIDE.as_secs_f32()).min(1.0) };
     let text = |at: Option<usize>| at.and_then(|at| lines.get(at)).map_or(String::new(), |line| line.text.clone());
-    Glide { done: 1.0 - (1.0 - t).powi(3), was: text(now.checked_sub(1)) }
+    Glide { done: crate::ui::motion::MOVE.at(t), was: text(now.checked_sub(1)) }
 }
 
 /// What is said of what plays (`heard`): its title (else its player's name, else that nothing plays), and under it
@@ -187,23 +282,26 @@ const MIN_FRAME_SCALE: f64 = 10.0;
 /// accent (by the caller), as its links are; glass, already lit along its
 /// rims, leaves it bright and no more. And after it, a folder: what a press opens. The folder is
 /// centred on the name's ink, not its line (a name of capitals and a colon
-/// has no descender, and sits high in its line).
-fn opens_marked(frame: &dyn Canvas, theme: &Theme, label: &str, left: f32, top: f32) {
-    pressed_marked(frame, theme, label, left, top, Icon::Folder);
+/// has no descender, and sits high in its line). As clear as `lit` says (0 to 1: see `Scene::lit`).
+fn opens_marked(frame: &dyn Canvas, theme: &Theme, label: &str, left: f32, top: f32, lit: f32) {
+    pressed_marked(frame, theme, label, left, top, Icon::Folder, lit);
 }
 
 /// As `opens_marked`, `icon` after the label telling what a press does.
-fn pressed_marked(frame: &dyn Canvas, theme: &Theme, label: &str, left: f32, top: f32, icon: Icon) {
+fn pressed_marked(frame: &dyn Canvas, theme: &Theme, label: &str, left: f32, top: f32, icon: Icon, lit: f32) {
+    if lit <= 0.0 {
+        return;
+    }
     let font = theme.small;
     let (ink_top, ink_bottom) = frame.ink(label, font);
     let wide = frame.measure(label, font);
     match theme.skin {
-        Skin::Paper => frame.fill(theme.text, left, top + ink_bottom + 1.5, wide, 1.0),
+        Skin::Paper => frame.fill(theme.text.alpha(lit), left, top + ink_bottom + 1.5, wide, 1.0),
         Skin::Glass | Skin::Fluent => {}
     }
     let middle = top + (ink_top + ink_bottom) / 2.0;
     let ink = if theme.skin == Skin::Fluent { super::theme::accent(theme.dark) } else { theme.text2 };
-    frame.icon(icon, Point { x: left + wide + 5.0 + 6.0, y: middle }, 12.0, ink);
+    frame.icon(icon, Point { x: left + wide + 5.0 + 6.0, y: middle }, 12.0, ink.alpha(lit));
 }
 
 /// One of the addresses the network module tells, as a press on its row copies it.
@@ -215,15 +313,14 @@ pub enum Address {
 }
 
 /// How long a row says its address was copied, a press on it having copied it.
-pub const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
+pub const COPIED_FOR: std::time::Duration = super::motion::COPIED_FOR;
 
 /// The address copied last, and when (see `Address::copied`).
 static COPIED: std::sync::Mutex<Option<(Address, std::time::Instant)>> = std::sync::Mutex::new(None);
 
-/// How long a row's name gives way to its saying it was copied, and gives it back.
-pub const COPIED_FADE: std::time::Duration = std::time::Duration::from_millis(240);
-/// How often a row is drawn while it does.
-const COPIED_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+/// How long a row's name gives way to its saying it was copied (as a small thing appears), and gives it back.
+pub const COPIED_FADE: std::time::Duration = super::motion::STANDARD;
+const COPIED_BACK: std::time::Duration = super::motion::leaving(COPIED_FADE);
 /// How far (DIPs) a row's name and the word saying it was copied rise as one gives way to the other.
 const COPIED_RISE: f32 = 5.0;
 
@@ -231,11 +328,11 @@ const COPIED_RISE: f32 = 5.0;
 /// says so): each frame while its name gives way or comes back, else as it begins to come back.
 pub fn copied_due(now: std::time::Instant) -> Option<std::time::Instant> {
     let (_, at) = (*COPIED.lock().unwrap())?;
-    let (end, back) = (at + COPIED_FOR, at + COPIED_FOR - COPIED_FADE);
+    let (end, back) = (at + COPIED_FOR, at + COPIED_FOR - COPIED_BACK);
     if now >= end {
         return None;
     }
-    Some(if now < at + COPIED_FADE || now >= back { (now + COPIED_FRAME).min(end) } else { back })
+    Some(if now < at + COPIED_FADE || now >= back { (now + super::motion::frame()).min(end) } else { back })
 }
 
 impl Address {
@@ -245,16 +342,14 @@ impl Address {
     }
 
     /// How far its rows say it was copied at `now`, over their name (0 none, 255 whole): coming over it for
-    /// `COPIED_FADE`, then held, then giving it back as `COPIED_FOR` ends (eased as it is drawn, see `Block::Facts`).
+    /// `COPIED_FADE`, then held, then giving it back as `COPIED_FOR` ends, eased (see `motion::shown`).
     pub fn said(self, now: std::time::Instant) -> u8 {
         let Some((copied, at)) = *COPIED.lock().unwrap() else { return 0 };
         let since = now.saturating_duration_since(at);
         if copied != self || since >= COPIED_FOR {
             return 0;
         }
-        let fade = COPIED_FADE.as_secs_f32();
-        let shown = (since.as_secs_f32() / fade).min((COPIED_FOR - since).as_secs_f32() / fade).min(1.0);
-        (shown * 255.0).round() as u8
+        (super::motion::shown(since, COPIED_FOR, COPIED_FADE, COPIED_BACK) * 255.0).round() as u8
     }
 
     /// It, of the interface `network` (none where it has none).
@@ -388,6 +483,8 @@ pub enum Hit {
     /// The station's pages as one, where their names do not fit side by side: its menu of them.
     StationPages,
     StationView,
+    /// What the station's page shows its things as (never pressed: what a change of it is swapped by, see `choices`).
+    StationShows(ShelfView),
     /// Where a station is: what is dragged there may be dropped on it (see `station::run::shows_at`).
     Station,
     /// A device nearby on a station's strip (by its key, see `station::send::key_of`), what is dragged off the station
@@ -684,8 +781,10 @@ pub struct Scrolls {
     to: [f32; LISTS],
     /// Where each list turned by pages is turned to, before it comes to a page (see `turn_pages`).
     turning: [f32; LISTS],
-    /// What each shows (see `lists_show`), as it was scrolled for it.
+    /// What each shows (see `lists_show`), as it was scrolled for it, and how far it was scrolled for what it showed
+    /// before (drawn so as that goes: see `before`).
     shows: [u32; LISTS],
+    was: [f32; LISTS],
     /// The part of a notch the wheel turned the sound by, kept toward the next (see `playing::wheel_sound`).
     pub sound_wheeled: i32,
 }
@@ -798,10 +897,17 @@ impl Scrolls {
     pub fn follow(&mut self, shows: [u32; LISTS]) {
         for list in 0..shows.len() {
             if self.shows[list] != shows[list] {
+                self.was[list] = self.at[list];
                 (self.at[list], self.to[list], self.turning[list]) = (0.0, 0.0, 0.0);
             }
         }
         self.shows = shows;
+    }
+
+    /// As each was scrolled for what it showed before (see `follow`): what it showed then drawn so as it goes, not
+    /// back at its top for the moment it takes.
+    pub fn before(&self) -> Scrolls {
+        Scrolls { at: self.was, to: self.was, ..*self }
     }
 
     /// As each is scrolled, for what is drawn to tell one drawing from another.
@@ -1024,6 +1130,7 @@ pub static RESTING: super::thumb::Dots<Hit> = super::thumb::Dots::new();
 pub type HitBox = (f32, f32, f32, f32, Hit);
 
 /// What the readings are drawn with: the moment, the data, and the choices.
+#[derive(Clone, Copy)]
 pub struct Scene<'a> {
     pub info: &'a StaticInfo,
     pub prefs: &'a Prefs,
@@ -1087,6 +1194,23 @@ impl Scene<'_> {
 
     fn latest(&self) -> &Sample {
         self.history.last().unwrap()
+    }
+
+    /// How lit `hit`'s hover's ground is (0 to 1), as it comes up under the pointer and goes as it leaves (see
+    /// `thumb::Dots::light`); where nothing lights it as the pointer moves (a picture of it), lit where its hover is.
+    pub fn lit(&self, hit: Hit) -> f32 {
+        self.thumbs.lit(hit).unwrap_or(if self.hover == Some(hit) { 1.0 } else { 0.0 })
+    }
+
+    /// How far on `hit` is drawn (0 to 1), `on` or not: going there as it is switched, where the window drawing it
+    /// switches it (see `thumb::Dots::switch`), else as it is.
+    pub fn on(&self, hit: Hit, on: bool) -> f32 {
+        self.thumbs.on(hit).unwrap_or(if on { 1.0 } else { 0.0 })
+    }
+
+    /// How large `hit` is drawn as it is pressed, of its size (see `thumb::Dots::light`).
+    pub fn pressed(&self, hit: Hit) -> f32 {
+        self.thumbs.pressed(hit)
     }
 
     /// Whether it shows a PC paired with this one, not this PC (see `Pcs`): nothing in it acts on either.
@@ -1536,8 +1660,8 @@ pub enum Bench {
     Calendar(Box<calendar::Shaped>),
     /// The to-dos not done, the one lit or due soonest first: each one's words, time, whether it is due by today, its
     /// place among the note's, its key (see `todo::key_of`) and how lit it is (an `f32`'s bits); and the one written in
-    /// where it shows, where one is (see `todo::write_in`).
-    Todo(Vec<todo::BenchRow>, Option<todo::Editing>),
+    /// where it shows, where one is (see `todo::write_in`); while any moves, when they were made (drawn again).
+    Todo(Vec<todo::BenchRow>, Option<todo::Editing>, u64),
 }
 
 /// The most of a note's lines under its title a workbench lane in a shape shows (as many as its room takes).
@@ -1597,27 +1721,40 @@ pub struct NoteCard {
 }
 
 /// A note's card as it is held from the panel: pressed there (pulled off as the pointer goes far enough), drawn pressed
-/// in a little; or carried away, the room it left outlined till it is put down elsewhere or comes back to it.
+/// in a little, or carried away, the room it left outlined till it is put down elsewhere or comes back to it, as much
+/// of that outline showing as `room_shown` says (all of it, `ROOM_ALL`, while it is away, going as it comes back).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Held {
     #[default]
     Not,
     Pressed,
-    Away,
+    Away(u8),
+}
+
+/// All of a room left outlined (see `Held::Away`).
+pub const ROOM_ALL: u8 = u8::MAX;
+
+/// How much of the outline of a room left shows, what was carried off it `left` DIPs from it on its way back: all of
+/// it till it is near, going over the last of its way, none as it is about to land (it covers its room by then, and
+/// the outline does not go at once as it lands).
+pub fn room_shown(left: f32) -> u8 {
+    const FADES_OVER: (f32, f32) = (1.0, 32.0);
+    (((left - FADES_OVER.0) / (FADES_OVER.1 - FADES_OVER.0)).clamp(0.0, 1.0) * f32::from(ROOM_ALL)).round() as u8
 }
 
 /// The note pressed on the panel to be pulled off it, by its number (see `press_note`).
 static PRESSED_NOTE: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-/// The notes carried off the panel now, by their numbers (see `carry_notes`).
-static AWAY_NOTES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+/// The notes carried off the panel now, by their numbers, and how much of the rooms they left shows (see `carry_notes`).
+static AWAY_NOTES: std::sync::Mutex<Vec<(u64, u8)>> = std::sync::Mutex::new(Vec::new());
 
 /// The note pressed on the panel to be pulled off it (its number), or none; whether that changed.
 pub fn press_note(number: Option<u64>) -> bool {
     std::mem::replace(&mut *PRESSED_NOTE.lock().unwrap(), number) != number
 }
 
-/// The notes carried off the panel now (their numbers: in hand, or going back to it); whether they changed.
-pub fn carry_notes(numbers: Vec<u64>) -> bool {
+/// The notes carried off the panel now (their numbers: in hand, or going back to it), and how much of the rooms they
+/// left shows (see `room_shown`): whether they changed.
+pub fn carry_notes(numbers: Vec<(u64, u8)>) -> bool {
     let mut away = AWAY_NOTES.lock().unwrap();
     let changed = *away != numbers;
     *away = numbers;
@@ -1626,8 +1763,8 @@ pub fn carry_notes(numbers: Vec<u64>) -> bool {
 
 /// How the note numbered `number` is held from the panel.
 fn held(number: u64) -> Held {
-    if AWAY_NOTES.lock().unwrap().contains(&number) {
-        Held::Away
+    if let Some(&(_, shown)) = AWAY_NOTES.lock().unwrap().iter().find(|(away, _)| *away == number) {
+        Held::Away(shown)
     } else if *PRESSED_NOTE.lock().unwrap() == Some(number) {
         Held::Pressed
     } else {
@@ -1645,9 +1782,12 @@ pub(crate) fn held_room(frame: &dyn Canvas, theme: &Theme, held: Held, (x, y, w,
             let (dx, dy) = (w * (1.0 - PRESSED_IN) / 2.0, h * (1.0 - PRESSED_IN) / 2.0);
             Some((x + dx, y + dy, w - 2.0 * dx, h - 2.0 * dy))
         }
-        Held::Away => {
-            frame.fill_rounded(theme.text.alpha(0.03), x, y, w, h, radius);
-            frame.stroke_rounded_dashed(theme.text.alpha(0.22), x, y, w, h, radius, 1.5);
+        Held::Away(shown) => {
+            let shown = f32::from(shown) / f32::from(ROOM_ALL);
+            if shown > 0.0 {
+                frame.fill_rounded(theme.text.alpha(0.03 * shown), x, y, w, h, radius);
+                frame.stroke_rounded_dashed(theme.text.alpha(0.22 * shown), x, y, w, h, radius, 1.5);
+            }
             None
         }
     }
@@ -1661,18 +1801,18 @@ pub(crate) const PRESSED_IN: f32 = 0.97;
 /// pressed, one at a time, as the pointer holds one. Carried off it by Glance (see `carry`), with what is chosen with
 /// it: their rooms outlined. Put back in them: springing back to their size from a little smaller (since when).
 static PRESSED_TILE: std::sync::Mutex<Option<Hit>> = std::sync::Mutex::new(None);
-static AWAY_TILES: std::sync::Mutex<Vec<Hit>> = std::sync::Mutex::new(Vec::new());
+static AWAY_TILES: std::sync::Mutex<Vec<(Hit, u8)>> = std::sync::Mutex::new(Vec::new());
 static LANDED_TILES: std::sync::Mutex<Vec<(Hit, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
-/// How a thing put back in its room springs back to its size (stiffness, damping: see `Spring`; a little past it as
-/// it comes, about a third of a second), from how large, and how long it is drawn on for.
-const LANDING: (f32, f32) = (400.0, 16.0);
+/// How a thing put back in its room springs back to its size (stiffness: see `Spring`; about a third of a second), from
+/// how large, and how long it is drawn on for.
+const LANDING: f32 = 400.0;
 const LANDED_FROM: f32 = 0.94;
 pub(crate) const LANDED_FOR: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// How large a thing put back in its room `since` then is drawn, of its size, as it springs back to it.
 pub(crate) fn landed_size(since: std::time::Instant) -> f32 {
-    let mut spring = crate::ui::motion::Spring::at(LANDED_FROM, LANDING.0, LANDING.1);
+    let mut spring = crate::ui::motion::Spring::of(LANDED_FROM, LANDING);
     spring.target = 1.0;
     spring.step(since.elapsed().as_secs_f32());
     spring.value
@@ -1707,25 +1847,92 @@ pub fn press_tile(hit: Option<Hit>) -> bool {
 /// that changed.
 pub fn carry_tiles(hits: Vec<Hit>) -> bool {
     let mut away = AWAY_TILES.lock().unwrap();
+    let hits: Vec<(Hit, u8)> = hits.into_iter().map(|hit| (hit, ROOM_ALL)).collect();
     let changed = *away != hits;
     *away = hits;
     tile_changed(changed)
 }
 
+/// How much of the rooms things carried off a station's lane left shows (see `room_shown`), as they come back to them:
+/// drawn so.
+pub fn tiles_back(shown: &[(Hit, u8)]) {
+    let mut away = AWAY_TILES.lock().unwrap();
+    let mut changed = false;
+    for (hit, was) in away.iter_mut() {
+        if let Some(&(_, now)) = shown.iter().find(|(one, _)| one == hit) {
+            changed |= std::mem::replace(was, now) != now;
+        }
+    }
+    tile_changed(changed);
+}
+
+/// Whether what `hit` presses is carried off its room (a thing on a station's lane, a note's card): not lit there, as
+/// nothing of it is drawn there (lit once it is back, from unlit).
+pub fn carried_off(hit: Hit) -> bool {
+    match hit {
+        Hit::Note(number) => matches!(held(number), Held::Away(_)),
+        hit => matches!(tile_held(hit), Held::Away(_)),
+    }
+}
+
 /// Things carried off a station's lane put back in their rooms at `at` (each as it comes back, or all at once): no
 /// longer carried, springing back to their size, the others carried still.
 pub fn land_tiles(hits: Vec<Hit>, at: std::time::Instant) {
-    AWAY_TILES.lock().unwrap().retain(|away| !hits.contains(away));
+    AWAY_TILES.lock().unwrap().retain(|(away, _)| !hits.contains(away));
     let mut landed = LANDED_TILES.lock().unwrap();
     landed.retain(|(hit, when)| !hits.contains(hit) && when.elapsed() < LANDED_FOR);
     landed.extend(hits.into_iter().map(|hit| (hit, at)));
     tile_changed(true);
 }
 
+/// How many times things carried off have been put back in their rooms as they were drawn coming there (see
+/// `settle_tiles`), and the most of them each window that draws such rooms had seen as it last drew (by its window):
+/// what carried one draws it on till what it was lifted off has drawn it there (see `carry`), else neither drew it for
+/// a frame, and it flashed.
+static ROOMS_SETTLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ROOMS_DRAWN: std::sync::Mutex<Vec<(isize, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// A thing carried off put back in its room as it was drawn coming there (see `ROOMS_SETTLED`).
+pub fn room_settled() {
+    ROOMS_SETTLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many times things carried off have been put back in their rooms so (see `ROOMS_SETTLED`).
+pub fn rooms_settled() -> u64 {
+    ROOMS_SETTLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many times things carried off were put back in their rooms, as the window `window` last drew (see
+/// `drawing_rooms`).
+pub fn rooms_drawn_in(window: isize) -> u64 {
+    ROOMS_DRAWN.lock().unwrap().iter().find(|(one, _)| *one == window).map_or(0, |(_, drawn)| *drawn)
+}
+
+/// Held while the window `window` draws what is carried off it (the panel, a widget, the look, the notice at the edge):
+/// as it is let go, that window drew what things put back in their rooms till then.
+pub struct DrawingRooms(isize, u64);
+
+pub fn drawing_rooms(window: isize) -> DrawingRooms {
+    DrawingRooms(window, ROOMS_SETTLED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+impl Drop for DrawingRooms {
+    fn drop(&mut self) {
+        let mut drawn = ROOMS_DRAWN.lock().unwrap();
+        match drawn.iter_mut().find(|(one, _)| *one == self.0) {
+            Some((_, was)) => *was = (*was).max(self.1),
+            None => drawn.push((self.0, self.1)),
+        }
+    }
+}
+
 /// Things carried off a station's lane put back in their rooms as they were drawn coming there (each flown back, drawn
 /// as its room draws it): no longer carried, drawn full at once, the others carried still.
 pub fn settle_tiles(hits: &[Hit]) {
-    AWAY_TILES.lock().unwrap().retain(|away| !hits.contains(away));
+    if !hits.is_empty() {
+        room_settled();
+    }
+    AWAY_TILES.lock().unwrap().retain(|(away, _)| !hits.contains(away));
     LANDED_TILES.lock().unwrap().retain(|(hit, _)| !hits.contains(hit));
     tile_changed(true);
 }
@@ -1754,13 +1961,13 @@ pub static HOLDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The things carried off a station's lane, if any are.
 pub fn away_tiles() -> Vec<Hit> {
-    AWAY_TILES.lock().unwrap().clone()
+    AWAY_TILES.lock().unwrap().iter().map(|(hit, _)| *hit).collect()
 }
 
 /// How the thing on a station's lane pressed as `hit` is held to be dragged off it.
 fn tile_held(hit: Hit) -> Held {
-    if AWAY_TILES.lock().unwrap().contains(&hit) {
-        Held::Away
+    if let Some(&(_, shown)) = AWAY_TILES.lock().unwrap().iter().find(|(away, _)| *away == hit) {
+        Held::Away(shown)
     } else if *PRESSED_TILE.lock().unwrap() == Some(hit) {
         Held::Pressed
     } else {
@@ -1768,14 +1975,17 @@ fn tile_held(hit: Hit) -> Held {
     }
 }
 
-/// The box a thing on a station's lane (pressed as `hit`) draws its picture in, of `face`: pressed, drawn in a little;
-/// put back lately, as large as it has sprung back to by now, about its middle.
-fn tile_face(hit: Hit, face: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+/// The box a thing on a station's lane (pressed as `hit`) draws its picture in, of `face`: pressed (`pressed`, as the
+/// window's lights have it: see `Scene::pressed`), drawn in a little, going in and springing back as a button pressed
+/// does, as far in as `PRESSED_IN`; put back lately, as large as it has sprung back to by now, about its middle.
+fn tile_face(hit: Hit, pressed: f32, face: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
     let (x, y, w, h) = face;
+    let pressed_in = 1.0 - (1.0 - pressed) / (1.0 - super::motion::PRESSED) * (1.0 - PRESSED_IN);
     let k = match (tile_held(hit), tile_landed(hit)) {
-        (Held::Pressed, _) => PRESSED_IN,
+        (Held::Pressed, _) => pressed_in,
         (_, Some(at)) => landed_size(at),
-        _ => 1.0,
+        (Held::Away(_), None) => 1.0,
+        (Held::Not, None) => pressed_in,
     };
     let (dx, dy) = (w * (1.0 - k) / 2.0, h * (1.0 - k) / 2.0);
     (x + dx, y + dy, w - 2.0 * dx, h - 2.0 * dy)
@@ -2314,7 +2524,7 @@ pub(crate) fn paint_carried_card(frame: &dyn Canvas, scene: &Scene, number: u64,
     let shown = crate::notes::shown();
     let Some(note) = shown.iter().find(|note| crate::notes::number_of(&note.name) == number) else { return };
     let card = NoteCard { held: Held::Not, ..note_card(note, scene.lang, crate::station::now_ms(), NOTE_CARD_LINES) };
-    paint_note_card(frame, scene, &card, room, false);
+    paint_note_card(frame, scene, &card, room, 0.0);
 }
 
 /// A note stuck on the desktop (`name`, its file's): its page as it is written in (see `ui::note::paint_stuck`), so that
@@ -2416,13 +2626,13 @@ type Under<'a> = &'a dyn Fn(&dyn Canvas);
 /// Its shadow on the sheet, its ground of its colour (see `note_card_fill`), its rim (see `note_card_rim`). `plain`
 /// (under another in a deck), on glass its colour alone.
 #[allow(clippy::too_many_arguments)]
-fn note_card_ground(frame: &dyn Canvas, theme: &Theme, colour: crate::notes::Colour, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: bool, plain: bool, below: Option<Under>) {
+fn note_card_ground(frame: &dyn Canvas, theme: &Theme, colour: crate::notes::Colour, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: f32, plain: bool, below: Option<Under>) {
     let glass = theme.skin == Skin::Glass;
     if !plain {
         let shade = if theme.dark { 2.5 } else { 1.0 };
         match theme.skin {
             Skin::Glass => {
-                frame.shadow(Color::hex(0, (if lit { 0.06 } else { 0.035 }) * shade), x, y, w, h, radius, 12.0, 8.0);
+                frame.shadow(Color::hex(0, (0.035 + 0.025 * lit) * shade), x, y, w, h, radius, 12.0, 8.0);
                 frame.shadow(Color::hex(0, 0.045 * shade), x, y, w, h, radius, 3.0, 2.0);
             }
             // (A soft shadow under it, as Windows 11's cards on a sheet have, and as it needs stuck on the desktop.)
@@ -2486,23 +2696,19 @@ fn page_place(wide: f32, off: f32) -> (f32, f32, f32) {
 }
 
 /// A note's card's rim: glass's soft white, brighter under the pointer; Windows 11's a rule, the note's colour under
-/// the pointer; chart paper's ruled round in the sheet's ink, as chart paper's rules are (and lit all over).
-fn note_card_rim(frame: &dyn Canvas, theme: &Theme, colour: crate::notes::Colour, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: bool) {
+/// the pointer; chart paper's ruled round in the sheet's ink, as chart paper's rules are (and lit all over). As lit as
+/// `lit` says (0 to 1: see `Scene::lit`).
+fn note_card_rim(frame: &dyn Canvas, theme: &Theme, colour: crate::notes::Colour, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: f32) {
     match theme.skin {
         Skin::Glass => {
-            let rim = match (theme.dark, lit) {
-                (false, false) => 0.65,
-                (false, true) => 0.9,
-                (true, false) => 0.22,
-                (true, true) => 0.45,
-            };
+            let rim = if theme.dark { 0.22 + 0.23 * lit } else { 0.65 + 0.25 * lit };
             frame.stroke_rounded(Fill::Solid(Color::hex(0xFFFFFF, rim)), x, y, w, h, radius, 1.5);
         }
-        Skin::Fluent => frame.stroke_rounded(Fill::Solid(if lit { note_colour(colour).alpha(0.8) } else { theme.rule }), x, y, w, h, radius, if lit { 1.5 } else { 1.0 }),
+        Skin::Fluent => frame.stroke_rounded(Fill::Solid(theme.rule.mix(note_colour(colour).alpha(0.8), lit)), x, y, w, h, radius, 1.0 + 0.5 * lit),
         Skin::Paper => {
             frame.stroke_rounded(Fill::Solid(theme.stroke), x, y, w, h, radius, 1.0);
-            if lit {
-                frame.fill_rounded(theme.hover, x, y, w, h, radius);
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), x, y, w, h, radius);
             }
         }
     }
@@ -2573,7 +2779,7 @@ fn paint_notes(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32,
         centred(frame, lang.pick("还没有便签", "No notes yet"), theme.small, theme.text2, left, middle + 4.0, width);
         return;
     }
-    let lit = |at: usize| notes.get(at).is_some_and(|note| scene.hover == Some(Hit::Note(note.number)));
+    let lit = |at: usize| notes.get(at).map_or(0.0, |note| scene.lit(Hit::Note(note.number)));
     let bold = |font: Font, weight: f32| Font { weight, ..font };
     // (Chart paper's colour a dot by the title; glass's card is of it, Windows 11's banded in it.)
     let dotted = theme.skin == Skin::Paper;
@@ -2623,20 +2829,20 @@ fn paint_notes(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32,
                 // What it lies over: the strips before it, as they show.
                 let under = |frame: &dyn Canvas| {
                     frame.clip(left - side, top - 2.0, width + 2.0 * side, under_room);
-                    for below in (1..at).filter(|below| shows(*below) && notes[*below].held != Held::Away) {
+                    for below in (1..at).filter(|below| shows(*below) && !matches!(notes[*below].held, Held::Away(_))) {
                         let (x, w) = across(below);
-                        note_card_ground(frame, theme, notes[below].colour, (x, strip_y(below), w, NOTE_STRIP + foot), radius, false, true, None);
+                        note_card_ground(frame, theme, notes[below].colour, (x, strip_y(below), w, NOTE_STRIP + foot), radius, 0.0, true, None);
                     }
                     frame.unclip();
                 };
                 let (x, w) = across(at);
-                if note.held == Held::Away {
+                if let held @ Held::Away(_) = note.held {
                     if !plain {
-                        held_room(frame, theme, Held::Away, (x, y, w, NOTE_STRIP), radius);
+                        held_room(frame, theme, held, (x, y, w, NOTE_STRIP), radius);
                     }
                     return;
                 }
-                note_card_ground(frame, theme, note.colour, (x, y, w, NOTE_STRIP + foot), radius, !plain && lit(at), plain, (at > 1).then_some(&under as Under));
+                note_card_ground(frame, theme, note.colour, (x, y, w, NOTE_STRIP + foot), radius, if plain { 0.0 } else { lit(at) }, plain, (at > 1).then_some(&under as Under));
                 let (title_ink, _, faint) = note_inks(theme, note.colour);
                 let middle = y + NOTE_STRIP / 2.0 + banded;
                 let when_w = frame.measure(&note.when, theme.small);
@@ -2728,7 +2934,7 @@ fn paint_notes(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32,
 /// A note's card as the cards show it, in the box (`x`, `y`, `w`, `h`), `lit` under the pointer: its colour's ground,
 /// its title (after its colour's dot, on chart paper), as many of its lines as fit over when it was written, at its
 /// foot.
-fn paint_note_card(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32, f32, f32, f32), lit: bool) {
+fn paint_note_card(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32, f32, f32, f32), lit: f32) {
     let theme = scene.theme;
     let Some((x, y, w, h)) = held_room(frame, theme, note.held, room, note_radius(theme, true)) else { return };
     note_card_ground(frame, theme, note.colour, (x, y, w, h), note_radius(theme, true), lit, false, None);
@@ -2753,11 +2959,11 @@ fn paint_note_card(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f3
 
 /// A note's row as the list shows it, in the box (`left`, `y`, `width`, `h`), `lit` under the pointer: its colour
 /// (Windows 11's a band of it, the others' a dot), its title over its first line, when it was written at its end.
-fn paint_note_row(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32, f32, f32, f32), lit: bool) {
+fn paint_note_row(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32, f32, f32, f32), lit: f32) {
     let theme = scene.theme;
     let Some((left, y, width, h)) = held_room(frame, theme, note.held, room, plate_round(theme, GLASS_ROW_ROUND - 4.0, 4.0)) else { return };
-    if lit {
-        frame.fill_rounded(theme.hover, left - 4.0, y + 1.0, width + 8.0, h - 2.0, plate_round(theme, GLASS_ROW_ROUND - 4.0, 4.0));
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), left - 4.0, y + 1.0, width + 8.0, h - 2.0, plate_round(theme, GLASS_ROW_ROUND - 4.0, 4.0));
     }
     // (Its title over its first line; with none, in the row's middle, as when it was written is.)
     let title = Font { weight: 600.0, ..theme.body };
@@ -2785,7 +2991,7 @@ fn paint_note_row(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32
 /// The deck's last written note, whole, in the box (`x`, `y`, `w`, `h`), `lit` under the pointer, over what `below`
 /// draws (see `note_card_ground`): when it was written, its title, as many of its lines as fit.
 #[allow(clippy::too_many_arguments)]
-fn paint_front_note(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32, f32, f32, f32), lit: bool, below: Option<Under>, hits: &mut Vec<HitBox>) {
+fn paint_front_note(frame: &dyn Canvas, scene: &Scene, note: &NoteCard, room: (f32, f32, f32, f32), lit: f32, below: Option<Under>, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let Some((left, y, width, card)) = held_room(frame, theme, note.held, room, note_radius(theme, false)) else { return };
     note_card_ground(frame, theme, note.colour, (left, y, width, card), note_radius(theme, false), lit, false, below);
@@ -2973,10 +3179,10 @@ fn tag_of(name: &str) -> String {
 /// (`over`: something dragged over what is kept at hand: the place it goes to, in the accent, an arrow down in it.)
 fn paint_adder(frame: &dyn Canvas, scene: &Scene, x: f32, y: f32, side: f32, over: bool, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
-    let lit = scene.hover == Some(Hit::AddApp);
+    let lit = scene.lit(Hit::AddApp);
     let centre = Point { x: x + side / 2.0, y: y + side / 2.0 };
     let accent = if theme.skin == Skin::Paper { theme.text } else { super::theme::accent(theme.dark) };
-    let edge = if over { accent } else if lit { theme.text2 } else { theme.text3 };
+    let edge = if over { accent } else { theme.text3.mix(theme.text2, lit) };
     // Its ring dashed, its corners rounded as its skin rounds a small square (glass's the most).
     let (ring, round) = (side * 0.92, match theme.skin {
         Skin::Glass => side * 0.26,
@@ -2987,11 +3193,13 @@ fn paint_adder(frame: &dyn Canvas, scene: &Scene, x: f32, y: f32, side: f32, ove
     if over {
         frame.fill_rounded(accent.alpha(0.12), rx, ry, ring, ring, round);
     }
-    frame.stroke_dashed(&rounded_outline(rx, ry, ring, ring, round), edge, if over { 1.6 } else { 1.2 });
-    match over {
-        true => frame.icon(Icon::ArrowDown, centre, side * 0.45, accent),
-        false => frame.icon(Icon::Add, centre, side * 0.45, if lit { theme.text } else { theme.text2 }),
-    }
+    frame.zoomed(centre.x, centre.y, scene.pressed(Hit::AddApp), &mut || {
+        frame.stroke_dashed(&rounded_outline(rx, ry, ring, ring, round), edge, if over { 1.6 } else { 1.2 });
+        match over {
+            true => frame.icon(Icon::ArrowDown, centre, side * 0.45, accent),
+            false => frame.icon(Icon::Add, centre, side * 0.45, theme.text2.mix(theme.text, lit)),
+        }
+    });
     hits.push((x, y, side, side, Hit::AddApp));
 }
 
@@ -3055,11 +3263,14 @@ fn paint_apps(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32, 
         let hit = Hit::App(crate::station::apps::number_of(target));
         // (Its name written in where it shows, under it: drawn so, not lit.)
         let written = scene.naming.filter(|written| named && written.of.names(hit));
-        if scene.hover == Some(hit) && written.is_none() {
-            frame.fill_rounded(theme.hover, x - 2.0, y - 2.0, (if named { cell_w } else { APP_SIDE }) + 4.0, cell_h + 4.0, plate_round(theme, GLASS_ROW_ROUND, 2.0));
-        }
+        let (lit, plate_w) = (scene.lit(hit), (if named { cell_w } else { APP_SIDE }) + 4.0);
         frame.key(&format!("app.{target}"));
-        paint_app(frame, theme, name, target, px, y, APP_SIDE, named);
+        frame.zoomed(x - 2.0 + plate_w / 2.0, y + cell_h / 2.0, scene.pressed(hit), &mut || {
+            if lit > 0.0 && written.is_none() {
+                frame.fill_rounded(theme.hover.alpha(lit), x - 2.0, y - 2.0, plate_w, cell_h + 4.0, plate_round(theme, GLASS_ROW_ROUND, 2.0));
+            }
+            paint_app(frame, theme, name, target, px, y, APP_SIDE, named);
+        });
         // (Its name under it where it is named, shortened to the cell: its whole name said as the pointer comes over it
         // where it is shortened, or not shown.)
         let shown = if named { fitted(frame, name, theme.small, cell_w) } else { "".into() };
@@ -3151,7 +3362,6 @@ fn paint_rail(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, side: 
         let on = start + at as f32 * along;
         if across { (on, area.y + (area.h - cell_h) / 2.0) } else { (area.x + (area.w - cell_w) / 2.0, on) }
     };
-    let lit_on = |hit: Hit| scene.hover == Some(hit);
     // Its things, and the place to add more after them, scrolled along by the wheel where they are more than fit.
     let whole = (apps.len() + 1) as f32 * along;
     let most = (whole - length).max(0.0);
@@ -3183,10 +3393,13 @@ fn paint_rail(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, side: 
         let hit = Hit::App(crate::station::apps::number_of(target));
         // (Its name written in where it shows, under it: drawn so, not lit.)
         let written = scene.naming.filter(|written| named && written.of.names(hit));
-        if lit_on(hit) && written.is_none() {
-            frame.fill_rounded(theme.hover, x + 2.0, y + 2.0, cell_w - 4.0, cell_h - 4.0, plate_round(theme, GLASS_ROW_ROUND, (cell_w.min(cell_h) - 4.0 - RAIL_SIDE) / 2.0));
-        }
-        paint_app(frame, theme, name, target, x + picture_x, y + picture_y, RAIL_SIDE, named);
+        let lit = scene.lit(hit);
+        frame.zoomed(x + cell_w / 2.0, y + cell_h / 2.0, scene.pressed(hit), &mut || {
+            if lit > 0.0 && written.is_none() {
+                frame.fill_rounded(theme.hover.alpha(lit), x + 2.0, y + 2.0, cell_w - 4.0, cell_h - 4.0, plate_round(theme, GLASS_ROW_ROUND, (cell_w.min(cell_h) - 4.0 - RAIL_SIDE) / 2.0));
+            }
+            paint_app(frame, theme, name, target, x + picture_x, y + picture_y, RAIL_SIDE, named);
+        });
         // (As in the station's lane: its whole name said on hover where it is shortened or not shown.)
         let room = cell_w - 4.0;
         let shown = if named { fitted(frame, name, name_font, room) } else { "".into() };
@@ -3339,11 +3552,7 @@ fn station_lane(full: bool, tab: Tab, lang: Lang) -> Vec<Block> {
         return vec![head(lang.pick("中转站", "Station"), count, "", false), Block::Shelf { tiles, page: LanePage::default(), shows: Shows::Row, tall: TILE_H, said, over: shown.over }];
     }
     let tab = tab.there(&shown);
-    let view = match tab {
-        Tab::Shelf(_) => shown.view,
-        Tab::Copies(_) => shown.copies_view,
-        Tab::Recent(_) => shown.recent_view,
-    };
+    let view = shelf_view(tab, &shown);
     let folded = shown.folded.on(tab.station_page());
     let files = crate::station::recent::shown();
     let page = |groups: Groups| LanePage::of(tab, groups, view, &shown, &files, lang);
@@ -3985,53 +4194,140 @@ fn device_via(via: DeviceVia, lang: Lang) -> &'static str {
     }
 }
 
-/// The wireless devices from (`left`, `top`), `width` across, as `how` draws them (see `Devices`).
-fn paint_devices(frame: &dyn Canvas, scene: &Scene, ink: Ink, devices: &[DeviceSample], how: Devices, (left, top, width): (f32, f32, f32), part: &dyn Fn(&str)) {
+/// Where a device is drawn in its list, as `Devices` draws it: a ring across a share (its middle, its row's top, the
+/// share's width), or a row (its left, its top, its width).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DevicePlace {
+    Ring(f32, f32, f32),
+    Row(f32, f32, f32),
+}
+
+/// The wireless devices from (`left`, `top`), `width` across, as `how` draws them (see `Devices`), in the list `list`
+/// (what tells it from the others drawn on the thread). Each joined since comes in where it goes, each gone fades where
+/// it was, and the rest move to where they go now, as rows come and go (see `motion::opening`). The list drawn in
+/// another form, each is drawn in its place in it at once.
+fn paint_devices(frame: &dyn Canvas, scene: &Scene, ink: Ink, devices: &[DeviceSample], how: Devices, (left, top, width): (f32, f32, f32), list: &str, part: &dyn Fn(&str)) {
+    use crate::ui::motion::Transition;
     let theme = scene.theme;
     let percent = |device: &DeviceSample| device.level.map_or(UNREAD.to_string(), |level| format!("{level}%"));
-    match how {
-        Devices::Rings => {
-            let (size, ..) = DEVICE_RING;
-            for (row, devices) in devices.chunks(DEVICE_RINGS_ACROSS).enumerate() {
+    let (named, columns) = match how {
+        Devices::Named(columns) => (true, columns.max(1)),
+        _ => (false, 1),
+    };
+    let (tall, gap, ring) = if named { (DEVICE_NAMED, DEVICE_NAMED_GAP, DEVICE_NAMED_RING) } else { (DEVICE_ROW, DEVICE_ROW_GAP, DEVICE_ROW_RING) };
+    let figure = frame.measure("100%", theme.small);
+    let across = (width - DEVICE_NAMED_APART * (columns - 1) as f32) / columns as f32;
+    // Where each goes now.
+    let (size, ..) = DEVICE_RING;
+    let places: Vec<DevicePlace> = match how {
+        Devices::Rings => devices
+            .chunks(DEVICE_RINGS_ACROSS)
+            .enumerate()
+            .flat_map(|(row, those)| {
                 let row_top = top + DEVICE_RINGS_TOP + row as f32 * (size + DEVICE_RING_UNDER + LINE + DEVICE_RINGS_GAP);
                 // (Spread across as evenly as they go, each in the middle of its share.)
-                let share = width / devices.len() as f32;
-                for (i, device) in devices.iter().enumerate() {
-                    part(&device.key);
-                    let cx = left + share * (i as f32 + 0.5);
-                    device_ring(frame, theme, ink, device, Point { x: cx, y: row_top + size / 2.0 }, DEVICE_RING);
-                    let (said, font) = (percent(device), Font { weight: 600.0, ..theme.value });
-                    let wide = frame.measure(&said, font).min(share);
-                    frame.text(&said, font, theme.text, cx - wide / 2.0, row_top + size + DEVICE_RING_UNDER, wide + 1.0, Align::Start);
-                }
-            }
-        }
-        Devices::Rows | Devices::Named(_) => {
-            let (named, columns) = match how {
-                Devices::Named(columns) => (true, columns.max(1)),
-                _ => (false, 1),
-            };
-            let (tall, gap, ring) = if named { (DEVICE_NAMED, DEVICE_NAMED_GAP, DEVICE_NAMED_RING) } else { (DEVICE_ROW, DEVICE_ROW_GAP, DEVICE_ROW_RING) };
-            let figure = frame.measure("100%", theme.small);
-            let across = (width - DEVICE_NAMED_APART * (columns - 1) as f32) / columns as f32;
-            for (i, device) in devices.iter().enumerate() {
-                part(&device.key);
+                let share = width / those.len() as f32;
+                (0..those.len()).map(move |i| DevicePlace::Ring(left + share * (i as f32 + 0.5), row_top, share))
+            })
+            .collect(),
+        Devices::Rows | Devices::Named(_) => (0..devices.len())
+            .map(|i| {
                 let (row, column) = (i / columns, i % columns);
-                let row_top = top + gap + row as f32 * (gap + tall);
-                let (left, width) = (left + column as f32 * (across + DEVICE_NAMED_APART), across);
-                device_ring(frame, theme, ink, device, Point { x: left + ring.0 / 2.0, y: row_top + tall / 2.0 }, ring);
-                let words = left + ring.0 + if named { 12.0 } else { 10.0 };
-                let room = (left + width - figure - 8.0 - words).max(0.0);
-                if named {
-                    let lines = row_top + (tall - 2.0 * LINE) / 2.0;
-                    frame.text(&device.called(scene.lang == Lang::Zh), theme.body, theme.text, words, lines, room, Align::Start);
-                    frame.text(device_via(device.via, scene.lang), theme.small, theme.text3, words, lines + LINE, room, Align::Start);
-                } else {
-                    frame.text(&device.called(scene.lang == Lang::Zh), theme.small, theme.text, words, row_top + (tall - LINE) / 2.0, room, Align::Start);
-                }
-                frame.text(&percent(device), theme.small, theme.text2, left + width - figure, row_top + (tall - LINE) / 2.0, figure, Align::End);
+                DevicePlace::Row(left + column as f32 * (across + DEVICE_NAMED_APART), top + gap + row as f32 * (gap + tall), across)
+            })
+            .collect(),
+    };
+    let draw = |device: &DeviceSample, place: DevicePlace| match place {
+        DevicePlace::Ring(cx, row_top, share) => {
+            device_ring(frame, theme, ink, device, Point { x: cx, y: row_top + size / 2.0 }, DEVICE_RING);
+            let (said, font) = (percent(device), Font { weight: 600.0, ..theme.value });
+            let wide = frame.measure(&said, font).min(share);
+            frame.text(&said, font, theme.text, cx - wide / 2.0, row_top + size + DEVICE_RING_UNDER, wide + 1.0, Align::Start);
+        }
+        DevicePlace::Row(left, row_top, width) => {
+            device_ring(frame, theme, ink, device, Point { x: left + ring.0 / 2.0, y: row_top + tall / 2.0 }, ring);
+            let words = left + ring.0 + if named { 12.0 } else { 10.0 };
+            let room = (left + width - figure - 8.0 - words).max(0.0);
+            if named {
+                let lines = row_top + (tall - 2.0 * LINE) / 2.0;
+                frame.text(&device.called(scene.lang == Lang::Zh), theme.body, theme.text, words, lines, room, Align::Start);
+                frame.text(device_via(device.via, scene.lang), theme.small, theme.text3, words, lines + LINE, room, Align::Start);
+            } else {
+                frame.text(&device.called(scene.lang == Lang::Zh), theme.small, theme.text, words, row_top + (tall - LINE) / 2.0, room, Align::Start);
+            }
+            frame.text(&percent(device), theme.small, theme.text2, left + width - figure, row_top + (tall - LINE) / 2.0, figure, Align::End);
+        }
+    };
+    // Each where it is drawn: moving to its place from where it was in the same form, coming in where the list was
+    // drawn before without it, those gone fading where they were. (Forgotten once not drawn a while: hidden, the lane's
+    // devices are drawn in place as it shows again.)
+    // (Drawn as it was: each in its place, none of them followed as drawn, see `as_was`.)
+    if AS_WAS.get() {
+        for (device, place) in devices.iter().zip(&places) {
+            part(&device.key);
+            draw(device, *place);
+        }
+        return;
+    }
+    let now = std::time::Instant::now();
+    let (rise, fall) = crate::ui::motion::opening();
+    let reduced = crate::ui::motion::reduced();
+    let form = |place: &DevicePlace| std::mem::discriminant(place);
+    let mut moving = false;
+    // (By the window it is drawn in too: see `drawing_for`.)
+    let drawer = DRAWER.get();
+    let drawn: Vec<(DeviceSample, DevicePlace, f32, bool)> = DEVICES_DRAWN.with_borrow_mut(|lists| {
+        // (Those not drawn a while forgotten, in every window's lists: one closed, its lists go with them.)
+        for kept in lists.values_mut() {
+            kept.retain(|(.., last)| now.saturating_duration_since(*last) < std::time::Duration::from_secs(10));
+        }
+        lists.retain(|_, kept| !kept.is_empty());
+        let kept = lists.entry(format!("{drawer} {list}")).or_default();
+        let known = !kept.is_empty();
+        for (device, _, seen, _) in kept.iter_mut() {
+            if !devices.iter().any(|now| now.key == device.key) {
+                moving |= seen.toward(0.0, now, rise, fall);
             }
         }
+        for (device, place) in devices.iter().zip(&places) {
+            match kept.iter_mut().find(|(each, ..)| each.key == device.key) {
+                Some((each, at, seen, last)) => {
+                    each.clone_from(device);
+                    *at = *place;
+                    *last = now;
+                    moving |= seen.toward(1.0, now, rise, fall);
+                }
+                None => {
+                    let mut seen = Transition::settled(if known { 0.0 } else { 1.0 });
+                    moving |= seen.toward(1.0, now, rise, fall);
+                    kept.push((device.clone(), *place, seen, now));
+                }
+            }
+        }
+        kept.retain(|(device, _, seen, _)| devices.iter().any(|now| now.key == device.key) || seen.value(now) > 0.0);
+        kept.iter().map(|(device, place, seen, _)| (device.clone(), *place, seen.value(now), devices.iter().any(|now| now.key == device.key))).collect()
+    });
+    for (device, place, seen, listed) in drawn {
+        // (Moving to where it goes, from where it was drawn: see `eased`. In another form, there at once.)
+        let moved = |what: &str, to: f32| if reduced { to } else { eased(("device", list, &device.key, what, form(&place)), to) };
+        let place = match place {
+            DevicePlace::Ring(x, y, w) => DevicePlace::Ring(moved("x", x), moved("y", y), w),
+            DevicePlace::Row(x, y, w) => DevicePlace::Row(moved("x", x), moved("y", y), w),
+        };
+        if listed {
+            part(&device.key);
+        }
+        if seen < 1.0 {
+            frame.fade(seen);
+        }
+        draw(&device, place);
+        if seen < 1.0 {
+            frame.unfade();
+        }
+    }
+    if moving {
+        GLIDING.with(|gliding| gliding.set(true));
+        EASING.with_borrow_mut(|easing| easing.insert(DRAWER.get()));
     }
 }
 
@@ -4059,7 +4355,8 @@ pub(crate) fn device_charge(frame: &dyn Canvas, theme: &Theme, ink: Ink, device:
         frame.arc(centre, radius, 0.0, TAU, theme.track, line);
         return;
     };
-    let lit = (level as f32 / 100.0).clamp(0.001, 1.0) * run;
+    // (Going to each read: see `eased`.)
+    let lit = eased(("charge", &device.key), level as f32 / 100.0).clamp(0.001, 1.0) * run;
     let from = gap / 2.0 / radius;
     if gap > 0.0 {
         // (Its ends round, drawn as far in again as they reach past them: the gap as wide as it is meant.)
@@ -5694,8 +5991,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                         _ => None,
                     });
                     if theme.skin == Skin::Glass {
-                        let hovered = views.iter().position(|(view, _)| scene.hover == Some(Hit::NotesShow(*view)));
-                        glass_choice(frame, theme, (button, MEDIA_ROW), &boxes, at(shown).unwrap_or(0), slid, hovered);
+                        glass_choice(frame, theme, (button, MEDIA_ROW), &boxes, at(shown).unwrap_or(0), slid, &|at| scene.lit(Hit::NotesShow(views[at].0)));
                     } else {
                         choice_mark(frame, theme, &boxes, at(shown).unwrap_or(0), slid, button + MEDIA_ROW + 1.0, 14.0, 4.0);
                     }
@@ -5704,14 +6000,14 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                     let x = x0 + 2.0 + at as f32 * cell;
                     let hit = Hit::NotesShow(view);
                     let chosen = view == shown;
-                    match theme.skin {
-                        Skin::Glass => {}
-                        _ if chosen => {}
-                        _ if scene.hover == Some(hit) => frame.fill_rounded(theme.hover, x, button, cell, MEDIA_ROW, if theme.skin == Skin::Glass { MEDIA_ROW / 2.0 } else { round }),
-                        _ => {}
-                    }
-                    let ink = if chosen { theme.text } else { theme.text3 };
-                    frame.icon(icon, Point { x: x + cell / 2.0, y: button + MEDIA_ROW / 2.0 }, 16.0, ink);
+                    let lit = scene.lit(hit);
+                    frame.zoomed(x + cell / 2.0, button + MEDIA_ROW / 2.0, scene.pressed(hit), &mut || {
+                        if theme.skin != Skin::Glass && !chosen && lit > 0.0 {
+                            frame.fill_rounded(theme.hover.alpha(lit), x, button, cell, MEDIA_ROW, round);
+                        }
+                        let ink = if chosen { theme.text } else { theme.text3 };
+                        frame.icon(icon, Point { x: x + cell / 2.0, y: button + MEDIA_ROW / 2.0 }, 16.0, ink);
+                    });
                     hits.push((x, button, cell, MEDIA_ROW, hit));
                 }
             }
@@ -5802,13 +6098,14 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 let cell = (width - gap * (count - 1.0)) / count;
                 let radius = theme.thread_radius;
                 for (i, (load, hot, _)) in cells.iter().enumerate() {
-                    // A thread not read leaves its cell empty.
+                    // A thread not read leaves its cell empty. (Its load going to each read: see `eased`.)
                     let Some(load) = load else { continue };
+                    let load = &eased(("thread", id, i), *load);
                     let cx = left + i as f32 * (cell + gap);
                     let cy = y + 10.0;
                     // Its clock and load, in the CPU's facts, while the pointer is on it.
                     hits.push((cx - gap / 2.0, y, cell + gap, 24.0, Hit::Thread(i as u16)));
-                    let track = if scene.hover == Some(Hit::Thread(i as u16)) { theme.text3 } else { theme.track };
+                    let track = theme.track.mix(theme.text3, scene.lit(Hit::Thread(i as u16)));
                     let whole = frame.on_pixels(cx, cy, cell, 14.0);
                     let (bx, by, bw, bh) = whole;
                     frame.fill_rounded(track, bx, by, bw, bh, radius);
@@ -5851,19 +6148,21 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                     // while they are open. (The arrow as narrow as it is drawn: the name has the rest.)
                     Some(name) => {
                         let hit = Hit::Outputs;
-                        let lit = *open || scene.hover == Some(hit);
+                        let lit = if *open { 1.0 } else { scene.lit(hit) };
                         let (pad, arrow, gap) = (OUTPUT_PAD, OUTPUT_ARROW, 2.0);
                         let arrow_width = arrow / 2.0;
                         let plate_left = left - pad;
                         let most = LABEL - gap - arrow_width - 6.0;
                         let name_width = frame.measure(name, theme.small).min(most);
                         let plate_width = pad + name_width + gap + arrow_width + 6.0;
-                        if lit {
-                            frame.fill_rounded(theme.hover, plate_left, row, plate_width, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
-                        }
-                        let ink = if lit { theme.text } else { theme.text2 };
-                        frame.text(name, theme.small, ink, left, frame.line_top(theme.small, middle), name_width, Align::Start);
-                        frame.icon(Icon::ChevronRight, Point { x: left + name_width + gap + arrow_width / 2.0, y: middle }, arrow, ink);
+                        frame.zoomed(plate_left + plate_width / 2.0, middle, scene.pressed(hit), &mut || {
+                            if lit > 0.0 {
+                                frame.fill_rounded(theme.hover.alpha(lit), plate_left, row, plate_width, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
+                            }
+                            let ink = theme.text2.mix(theme.text, lit);
+                            frame.text(name, theme.small, ink, left, frame.line_top(theme.small, middle), name_width, Align::Start);
+                            frame.icon(Icon::ChevronRight, Point { x: left + name_width + gap + arrow_width / 2.0, y: middle }, arrow, ink);
+                        });
                         hits.push((plate_left, row, plate_width, MEDIA_ROW, hit));
                     }
                     None => frame.text(scene.lang.pick("音量", "Volume"), theme.small, theme.text2, left, frame.line_top(theme.small, middle), LABEL, Align::Start),
@@ -5912,8 +6211,8 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 // pointer; what a press does said under it).
                 let switches = *players > 1;
                 let switch = Hit::Media(crate::playing::Key::Player, crate::playing::Follow::Any);
-                let lit = switches && scene.hover == Some(switch);
-                frame.text(about, theme.small, if lit { theme.text } else { theme.text3 }, left, top + LINE, pressed_from - 8.0 - left, Align::Start);
+                let lit = if switches { scene.lit(switch) } else { 0.0 };
+                frame.text(about, theme.small, theme.text3.mix(theme.text, lit), left, top + LINE, pressed_from - 8.0 - left, Align::Start);
                 if switches {
                     hits.push((left, top + LINE, pressed_from - 8.0 - left, LINE, switch));
                 }
@@ -5950,12 +6249,10 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 // Under the pointer, a row that opens its drive says so, lightly (the rows are close, and a band
                 // across one would crowd them): its words in full ink, its name marked as its skin marks what opens,
                 // and a folder after it.
-                let hovered = opens.is_some_and(|drive| scene.hover == Some(Hit::Drive(drive)));
-                let words = if hovered { theme.text } else { theme.text2 };
-                let name = if hovered && theme.skin == Skin::Fluent { super::theme::accent(theme.dark) } else { words };
-                if hovered {
-                    opens_marked(frame, theme, label, left, row_y);
-                }
+                let hovered = opens.map_or(0.0, |drive| scene.lit(Hit::Drive(drive)));
+                let words = theme.text2.mix(theme.text, hovered);
+                let name = if theme.skin == Skin::Fluent { theme.text2.mix(super::theme::accent(theme.dark), hovered) } else { words };
+                opens_marked(frame, theme, label, left, row_y, hovered);
                 frame.text(label, theme.small, name, left, row_y, LABEL, Align::Start);
                 let value_width = frame.measure(value, theme.small);
                 frame.text(value, theme.small, words, left, row_y, width, Align::End);
@@ -5966,8 +6263,10 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 let whole = frame.on_pixels(plot_left, bar_y, bar_width, theme.meter_height);
                 let (bx, by, bw, bh) = whole;
                 frame.fill_rounded(theme.track, bx, by, bw, bh, radius);
-                if filled_part(frame, whole, *fraction, false).2 > 0.0 {
-                    frame.clip_part(plot_left, bar_y, bar_width, theme.meter_height, *fraction, false);
+                // (Going to each read: see `eased`.)
+                let fraction = eased(("meter", id, &kind, nth), *fraction);
+                if filled_part(frame, whole, fraction, false).2 > 0.0 {
+                    frame.clip_part(plot_left, bar_y, bar_width, theme.meter_height, fraction, false);
                     frame.fill_rounded(if *hot { theme.signal } else { ink.trace }, bx, by, bw, bh, radius);
                     frame.unclip();
                 }
@@ -5977,7 +6276,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 let room = height + (area.h - natural).max(0.0);
                 // (As wide as it was laid out, past what it is drawn wider: a widget made wider holds more across.)
                 let how = Devices::of(*rings, *full, devices.len(), height, room, width, width - wider);
-                paint_devices(frame, scene, ink, devices, how, (left, y, width), &part);
+                paint_devices(frame, scene, ink, devices, how, (left, y, width), id, &part);
             }
             (Block::Facts { rows, gap, presses }, Pass::Content) => {
                 for (i, (label, value, hot)) in rows.iter().enumerate() {
@@ -5991,19 +6290,16 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                     if let Some(hit) = pressed {
                         hits.push((left, row_y, width, LINE, hit));
                     }
-                    let hovered = pressed.is_some_and(|hit| scene.hover == Some(hit));
-                    let words = if hovered { theme.text } else { theme.text2 };
-                    let name = if hovered && theme.skin == Skin::Fluent { super::theme::accent(theme.dark) } else { words };
-                    if let Some(hit) = pressed.filter(|_| hovered) {
-                        pressed_marked(frame, theme, label, left, row_y, if matches!(hit, Hit::Address(_)) { Icon::Copy } else { Icon::ChevronRight });
+                    let hovered = pressed.map_or(0.0, |hit| scene.lit(hit));
+                    let words = theme.text2.mix(theme.text, hovered);
+                    let name = if theme.skin == Skin::Fluent { theme.text2.mix(super::theme::accent(theme.dark), hovered) } else { words };
+                    if let Some(hit) = pressed {
+                        pressed_marked(frame, theme, label, left, row_y, if matches!(hit, Hit::Address(_)) { Icon::Copy } else { Icon::ChevronRight }, hovered);
                     }
-                    // (Copied: its name rises and fades over the first half, the word saying so rises into its place
-                    // over the second, each eased in and out, neither over the other; back the same way as it goes.)
-                    let smooth = |t: f32| {
-                        let t = t.clamp(0.0, 1.0);
-                        t * t * (3.0 - 2.0 * t)
-                    };
-                    let (gone, come) = (smooth(said * 2.0), smooth(said * 2.0 - 1.0));
+                    // (Copied: its name rises and fades over the first half of the way, the word saying so rises into
+                    // its place over the second, neither over the other; back the same way as it goes. The way eased
+                    // as it is said, see `Address::said`.)
+                    let (gone, come) = ((said * 2.0).min(1.0), (said * 2.0 - 1.0).max(0.0));
                     if gone < 1.0 {
                         frame.text(label, theme.small, name.alpha(1.0 - gone), left, row_y - COPIED_RISE * gone, LABEL, Align::Start);
                     }
@@ -6053,8 +6349,8 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 for ((label, key), (cx, cw)) in headings.iter().zip(&columns[1..]) {
                     let chosen = key.is_some() && key == sort;
                     let font = if chosen { Font { weight: 650.0, ..theme.small } } else { theme.small };
-                    let lit = chosen || key.is_some_and(|key| scene.hover == Some(Hit::Sort(key)));
-                    frame.text(label, font, if lit { theme.text } else { theme.text2 }, *cx, centre - middle(label, font), *cw, Align::End);
+                    let lit = if chosen { 1.0 } else { key.map_or(0.0, |key| scene.lit(Hit::Sort(key))) };
+                    frame.text(label, font, theme.text2.mix(theme.text, lit), *cx, centre - middle(label, font), *cw, Align::End);
                     if let Some(key) = key {
                         hits.push((*cx, head_y, *cw, HEAD, Hit::Sort(*key)));
                     }
@@ -6089,9 +6385,6 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             }
             (Block::Search { keys }, Pass::Content) => paint_search(frame, scene, area, keys, hits),
             (Block::PcPage { name, status, .. }, Pass::Content) => paint_pc_page(frame, scene, area, name, *status, hits),
-            (Block::Notes { notes, view, tall }, Pass::Content) => {
-                paint_notes(frame, scene, (left, y + SHELF_GAP, width), notes, *view, *tall + spare, hits);
-            }
             // (All the room it is given, whatever its size. Written in where it is, drawn by what writes it. Not written
             // in, its words scrolled by the wheel as far as they reach past their box.)
             (Block::StuckNote(note), Pass::Content) => {
@@ -6111,14 +6404,8 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
             (Block::Apps { apps, rows, named, over }, Pass::Content) => {
                 paint_apps(frame, scene, (left, y + SHELF_GAP, width), apps, apps_tall(*rows, *named) + spare, *named, *over, hits);
             }
-            (Block::Recent { rows, page, tall, nowhere }, Pass::Content) => {
-                paint_recent(frame, scene, ink, (left, y + SHELF_GAP, width), rows, page, *tall + spare, *nowhere, hits);
-            }
-            (Block::Shelf { tiles, page, shows, tall, said, over }, Pass::Content) => {
-                paint_shelf(frame, scene, ink, (left, y + SHELF_GAP, width), tiles, page, *shows, *tall + spare, said.as_deref(), *over, hits);
-            }
-            (Block::Copies { tiles, page, tall }, Pass::Content) => {
-                paint_copies(frame, scene, ink, (left, y + SHELF_GAP, width), tiles, page, *tall + spare, hits);
+            (Block::Recent { .. } | Block::Shelf { .. } | Block::Copies { .. } | Block::Notes { .. }, Pass::Content) => {
+                paint_swapped(frame, scene, ink, block, (left, y + SHELF_GAP, width), spare, hits);
             }
         }
         frame.key("");
@@ -6263,7 +6550,8 @@ fn paint_strip(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, area: 
     if up <= 0.0 {
         return Vec::new();
     }
-    let drop = (1.0 - up) * STRIP_RISES;
+    // (With Windows' animation effects off, faded in where it is.)
+    let drop = if crate::ui::motion::reduced() { 0.0 } else { (1.0 - up) * STRIP_RISES };
     let seen = |color: Color, much: f32| color.alpha(up * much);
     let plate = super::menu::plate_seen(frame, super::menu::Look::of(theme.skin, theme.dark), (x, y + drop, w, h), up);
     // (A sending going on is cancelled from its device, nothing being dragged.)
@@ -6298,11 +6586,13 @@ fn paint_strip(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, area: 
     }
     for (chip, &(cx, cy, cw, ch)) in strip.chips.iter().zip(&chips) {
         let cy = cy + drop;
+        // (Under the pointer, one sending says a press cancels it: what it says changes at once, its ground comes up.)
         let cancelling = cancels(chip) && scene.hover == Some(Hit::SendTo(chip.key));
+        let cancel_lit = if cancels(chip) { scene.lit(Hit::SendTo(chip.key)) } else { 0.0 };
         if chip.lit {
             frame.fill_rounded(seen(ink.trace, 0.22), cx, cy, cw, ch, CHIP_ROUND);
-        } else if cancelling {
-            frame.fill_rounded(seen(plate.highlight, 1.0), cx, cy, cw, ch, CHIP_ROUND);
+        } else if cancel_lit > 0.0 {
+            frame.fill_rounded(seen(plate.highlight, cancel_lit), cx, cy, cw, ch, CHIP_ROUND);
         }
         // (Each in from its box's edge by the room inside it, all round.)
         let (inner_x, inner_w) = (cx + CHIP_INSET, cw - 2.0 * CHIP_INSET);
@@ -6390,16 +6680,16 @@ fn paint_tabs(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32, 
         let name_w = frame.measure(name, theme.title);
         let aside_w = if aside.is_empty() { 0.0 } else { frame.measure(&aside, small) + 5.0 };
         let wide = (pad + name_w + aside_w + 6.0 + 10.0 + pad).min(room);
-        let lit = scene.hover == Some(Hit::StationPages);
-        if lit {
-            frame.fill_rounded(theme.hover, start, row, wide, TAB_H, if glass { TAB_H / 2.0 } else { theme.control_radius.min(TAB_H / 2.0) });
+        let lit = scene.lit(Hit::StationPages);
+        if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), start, row, wide, TAB_H, if glass { TAB_H / 2.0 } else { theme.control_radius.min(TAB_H / 2.0) });
         }
         let name_top = top + (HEAD - theme.title.size) / 2.0 - 1.0;
         frame.text(&fitted(frame, name, theme.title, wide - 2.0 * pad - aside_w - 16.0), theme.title, theme.text, start + pad, name_top, name_w + 1.0, Align::Start);
         if !aside.is_empty() {
             frame.text(&aside, small, theme.text3, start + pad + name_w + 5.0, name_top + 2.0, aside_w, Align::Start);
         }
-        frame.icon(Icon::ChevronDown, Point { x: start + wide - pad - 5.0, y: row + TAB_H / 2.0 + 0.5 }, 10.0, if lit { theme.text } else { theme.text2 });
+        frame.icon(Icon::ChevronDown, Point { x: start + wide - pad - 5.0, y: row + TAB_H / 2.0 + 0.5 }, 10.0, theme.text2.mix(theme.text, lit));
         hits.push((start, row, wide, TAB_H, Hit::StationPages));
         paint_view_button(frame, scene, (left, top, width), view, hits);
         return;
@@ -6444,23 +6734,22 @@ fn paint_tabs(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32, 
             _ => None,
         });
         if glass {
-            let hovered = laid.iter().position(|tab| scene.hover == Some(Hit::Tab(tab.0)));
-            glass_choice(frame, theme, (row, TAB_H), &boxes, chosen, slid, hovered);
+            glass_choice(frame, theme, (row, TAB_H), &boxes, chosen, slid, &|at| scene.lit(Hit::Tab(laid[at].0)));
         } else {
             choice_mark(frame, theme, &boxes, chosen, slid, name_top + ink_bottom + 4.0, 16.0, 0.0);
         }
     }
     for (page, name, name_w, aside, aside_w, x, wide) in laid {
         let chosen = page == tab;
-        let hovered = scene.hover == Some(Hit::Tab(page));
-        if theme.skin == Skin::Fluent && hovered {
-            frame.fill_rounded(theme.hover.alpha(0.6), x, row, wide, TAB_H, theme.control_radius.min(TAB_H / 2.0));
+        let lit = scene.lit(Hit::Tab(page));
+        if theme.skin == Skin::Fluent && lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(0.6 * lit), x, row, wide, TAB_H, theme.control_radius.min(TAB_H / 2.0));
         }
         // (Glass's others a shade lighter than the chosen one's, none faint.)
-        let words = match (chosen || hovered, glass) {
+        let words = match (chosen, glass) {
             (true, _) => theme.text,
-            (false, true) => theme.text2,
-            (false, false) => theme.text3,
+            (false, true) => theme.text2.mix(theme.text, lit),
+            (false, false) => theme.text3.mix(theme.text, lit),
         };
         frame.text(&name, font, words, x + pad, name_top, name_w + 1.0, Align::Start);
         if aside_w > 0.0 {
@@ -6469,6 +6758,19 @@ fn paint_tabs(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32, 
         hits.push((x, row, wide, TAB_H, Hit::Tab(page)));
     }
     paint_view_button(frame, scene, (left, top, width), view, hits);
+}
+
+/// A button `hit` in the box `plate`: its hover's ground (`ground`, as round as `round`) as lit as it is, and what is on
+/// it drawn by `face` (told how lit it is, 0 to 1), all of it smaller about its middle while it is pressed (see
+/// `Scene::lit`, `Scene::pressed`).
+fn lit_button(frame: &dyn Canvas, scene: &Scene, hit: Hit, (x, y, w, h): (f32, f32, f32, f32), round: f32, ground: Color, face: &mut dyn FnMut(f32)) {
+    let lit = scene.lit(hit);
+    frame.zoomed(x + w / 2.0, y + h / 2.0, scene.pressed(hit), &mut || {
+        if lit > 0.0 {
+            frame.fill_rounded(ground.alpha(lit), x, y, w, h, round);
+        }
+        face(lit);
+    });
 }
 
 /// The station's head's menu button at its end (on the head row at `top`, from `left`, `width` across): how what is on
@@ -6483,18 +6785,16 @@ fn paint_view_button(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32
     {
         let wide = MEDIA_ROW + 12.0;
         let vx = left + width - wide;
-        let lit = scene.hover == Some(Hit::StationView);
-        if lit {
-            frame.fill_rounded(theme.hover, vx, row, wide, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
-        }
-        let color = if lit { theme.text } else { theme.text2 };
         let icon = match view {
             ShelfView::Cards => Icon::LayoutGrid,
             ShelfView::Large => Icon::Image,
             ShelfView::List => Icon::List,
         };
-        frame.icon(icon, Point { x: vx + MEDIA_ROW / 2.0, y: row + MEDIA_ROW / 2.0 }, 16.0, color);
-        frame.icon(Icon::ChevronDown, Point { x: vx + MEDIA_ROW + 3.0, y: row + MEDIA_ROW / 2.0 + 0.5 }, 10.0, color);
+        lit_button(frame, scene, Hit::StationView, (vx, row, wide, MEDIA_ROW), theme.control_radius.min(MEDIA_ROW / 2.0), theme.hover, &mut |lit| {
+            let color = theme.text2.mix(theme.text, lit);
+            frame.icon(icon, Point { x: vx + MEDIA_ROW / 2.0, y: row + MEDIA_ROW / 2.0 }, 16.0, color);
+            frame.icon(Icon::ChevronDown, Point { x: vx + MEDIA_ROW + 3.0, y: row + MEDIA_ROW / 2.0 + 0.5 }, 10.0, color);
+        });
         hits.push((vx, row, wide, MEDIA_ROW, Hit::StationView));
     }
 }
@@ -6502,15 +6802,19 @@ fn paint_view_button(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32
 /// Glass's choice of one of several, in the panel's own look: the chosen one (`chosen` of `boxes`, each its left and
 /// width, all `pills` (top, height) down) on a pill of the sheet's glass, as the lanes lie on it (whiter than what is
 /// round it, a rim lit along its top, fainter round its foot), `slid` from the one chosen before so far (eased: see
-/// `thumb::Dots::choose`); the one under the pointer, `hovered`, lit faintly. What each says is drawn over it after.
-pub(crate) fn glass_choice(frame: &dyn Canvas, theme: &Theme, pills: (f32, f32), boxes: &[(f32, f32)], chosen: usize, slid: Option<SlidAt>, hovered: Option<usize>) {
+/// `thumb::Dots::choose`); the others lit faintly as `lit` says each is (0 to 1, by its place: see `Scene::lit`). What
+/// each says is drawn over it after.
+pub(crate) fn glass_choice(frame: &dyn Canvas, theme: &Theme, pills: (f32, f32), boxes: &[(f32, f32)], chosen: usize, slid: Option<SlidAt>, lit: &dyn Fn(usize) -> f32) {
     let (py, ph) = pills;
     let dark = theme.dark;
-    if let Some(&(x, w)) = hovered.filter(|at| *at != chosen).and_then(|at| boxes.get(at)) {
-        frame.fill_rounded(if dark { Color::hex(0xFFFFFF, 0.06) } else { Color::hex(0xFFFFFF, 0.24) }, x, py, w, ph, ph / 2.0);
+    for (at, &(x, w)) in boxes.iter().enumerate().filter(|(at, _)| *at != chosen) {
+        let lit = lit(at);
+        if lit > 0.0 {
+            frame.fill_rounded(Color::hex(0xFFFFFF, if dark { 0.06 } else { 0.24 } * lit), x, py, w, ph, ph / 2.0);
+        }
     }
     let (x, w) = slid_box(boxes, chosen, slid);
-    glass_pill(frame, theme, (x, py, w, ph), ph / 2.0, false);
+    glass_pill(frame, theme, (x, py, w, ph), ph / 2.0, 0.0);
 }
 
 /// Where the mark of what is chosen (`chosen` of `boxes`, each its left and width) is: on it, or on its way to it from
@@ -6564,62 +6868,57 @@ pub(crate) fn choice_mark(frame: &dyn Canvas, theme: &Theme, boxes: &[(f32, f32)
 /// under the pointer takes, rounded by `radius`, `lit` as the pointer is over it: on glass its blue washed in under a
 /// hairline of it, as what was copied is marked, on chart paper its ink washed in faintly, ruled round in its pencil line (in
 /// ink under the pointer), on Windows 11 its accent washed in under a hairline of it, as Explorer marks what is chosen.
-pub(crate) fn chosen_plate(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: bool) {
+/// (`lit` 0 to 1: see `Scene::lit`.)
+pub(crate) fn chosen_plate(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), radius: f32, lit: f32) {
     match theme.skin {
         // (Glass's blue, as what was copied is marked, washed in and edged: glass's own white, as its pages' chosen
         // tab is drawn, was white on white as the plate under the pointer is, and what was chosen looked pointed at.)
         Skin::Glass => {
             let blue = theme.ink("station").trace;
-            let wash = match (theme.dark, lit) {
-                (true, false) => 0.22,
-                (true, true) => 0.28,
-                (false, false) => 0.14,
-                (false, true) => 0.19,
-            };
+            let wash = if theme.dark { 0.22 + 0.06 * lit } else { 0.14 + 0.05 * lit };
             frame.fill_rounded(blue.alpha(wash), x, y, w, h, radius);
             frame.stroke_rounded(Fill::Solid(blue.alpha(0.45)), x, y, w, h, radius, 1.0);
         }
         Skin::Paper => {
-            frame.fill_rounded(theme.text.alpha(if lit { 0.13 } else { 0.09 }), x, y, w, h, radius);
-            frame.stroke_rounded(Fill::Solid(if lit { theme.text } else { theme.text2 }), x, y, w, h, radius, 1.0);
+            frame.fill_rounded(theme.text.alpha(0.09 + 0.04 * lit), x, y, w, h, radius);
+            frame.stroke_rounded(Fill::Solid(theme.text2.mix(theme.text, lit)), x, y, w, h, radius, 1.0);
         }
         Skin::Fluent => {
             let accent = super::theme::accent(theme.dark);
-            frame.fill_rounded(accent.alpha(if lit { 0.18 } else { 0.13 }), x, y, w, h, radius);
+            frame.fill_rounded(accent.alpha(0.13 + 0.05 * lit), x, y, w, h, radius);
             frame.stroke_rounded(Fill::Solid(accent.alpha(0.42)), x, y, w, h, radius, 1.0);
         }
     }
 }
 
 /// Under a thing on a station's lane in the box `room`, rounded by `radius`: its mark chosen (see `chosen_plate`), else
-/// the plate under the pointer where it is `lit`, else nothing.
-fn tile_plate(frame: &dyn Canvas, theme: &Theme, room: (f32, f32, f32, f32), radius: f32, lit: bool, chosen: bool) {
-    if chosen {
+/// the plate under the pointer as `lit` as it is, each as far as it is (`chosen` 0 to 1, the one giving way to the other).
+fn tile_plate(frame: &dyn Canvas, theme: &Theme, room: (f32, f32, f32, f32), radius: f32, lit: f32, chosen: f32) {
+    if chosen < 1.0 && lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit * (1.0 - chosen)), room.0, room.1, room.2, room.3, radius);
+    }
+    if chosen > 0.0 {
+        frame.fade(chosen);
         chosen_plate(frame, theme, room, radius, lit);
-    } else if lit {
-        frame.fill_rounded(theme.hover, room.0, room.1, room.2, room.3, radius);
+        frame.unfade();
     }
 }
 
 /// A pill of glass's glass at (x, y, w, h), its corners `radius` round, as the lanes lie on the sheet (whiter than what
-/// is round it, a rim lit along its top, fainter round its foot): what is chosen, a button; `lit` under the pointer.
-pub(crate) fn glass_pill(frame: &dyn Canvas, theme: &Theme, (x, py, w, ph): (f32, f32, f32, f32), radius: f32, lit: bool) {
+/// is round it, a rim lit along its top, fainter round its foot): what is chosen, a button; as `lit` as the pointer
+/// makes it (0 to 1: see `Scene::lit`).
+pub(crate) fn glass_pill(frame: &dyn Canvas, theme: &Theme, (x, py, w, ph): (f32, f32, f32, f32), radius: f32, lit: f32) {
     let dark = theme.dark;
     // (On a light sheet, white on white: its shadow and a faint dark edge under its lit one tell it from what is round
     // it, as the lanes' tell them from the sheet.)
     if !dark {
         frame.shadow(Color::hex(0, 0.08), x, py, w, ph, radius, 3.0, 1.0);
     }
-    let fill = match (dark, lit) {
-        (true, false) => Color::hex(0xFFFFFF, 0.12),
-        (true, true) => Color::hex(0xFFFFFF, 0.18),
-        (false, false) => Color::hex(0xFFFFFF, 0.62),
-        (false, true) => Color::hex(0xFFFFFF, 0.85),
-    };
+    let fill = if dark { Color::hex(0xFFFFFF, 0.12 + 0.06 * lit) } else { Color::hex(0xFFFFFF, 0.62 + 0.23 * lit) };
     frame.fill_rounded(fill, x, py, w, ph, radius);
     // (Under the pointer, also as everything else on glass is: white on a white sheet, whiter only was not seen.)
-    if lit {
-        frame.fill_rounded(theme.hover, x, py, w, ph, radius);
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), x, py, w, ph, radius);
     }
     if !dark {
         frame.stroke_rounded(Fill::Solid(Color::hex(0, 0.07)), x, py, w, ph, radius, 1.0);
@@ -6633,6 +6932,7 @@ pub(crate) fn glass_pill(frame: &dyn Canvas, theme: &Theme, (x, py, w, ph): (f32
 pub const CHOICE_PAGE: usize = 0;
 pub const CHOICE_NOTES: usize = 1;
 pub const CHOICE_FILTER: usize = 2;
+pub const CHOICE_VIEW: usize = 3;
 
 /// What is chosen of the station's pages, of the notes' views and of the choices over the page shown, for their marks to
 /// slide (see `thumb::Dots::choose`).
@@ -6640,7 +6940,17 @@ pub fn choices(tab: Tab) -> Vec<(usize, Hit)> {
     let tab = tab.there(&crate::station::run::shown());
     let mut chosen = vec![(CHOICE_PAGE, Hit::Tab(tab.page())), (CHOICE_NOTES, Hit::NotesShow(crate::notes::view()))];
     chosen.push((CHOICE_FILTER, Hit::Tab(tab)));
+    chosen.push((CHOICE_VIEW, Hit::StationShows(shelf_view(tab, &crate::station::run::shown()))));
     chosen
+}
+
+/// What the station's page `tab` shows its things as, as `shown` has it.
+fn shelf_view(tab: Tab, shown: &crate::station::run::Shown) -> ShelfView {
+    match tab {
+        Tab::Shelf(_) => shown.view,
+        Tab::Copies(_) => shown.copies_view,
+        Tab::Recent(_) => shown.recent_view,
+    }
 }
 
 /// A count's mark: a pill `BADGE` tall, as wide as its figures and the room either side of them (see `badge_width`).
@@ -6696,15 +7006,21 @@ fn paint_count(frame: &dyn Canvas, theme: &Theme, count: usize, unfolded: bool, 
     (x, top, wide, tall)
 }
 
-/// The count on what holds things together drawn on its picture (`face`), in its corner, the pointer on it or not
-/// (`on`): its box, where the picture is large enough for it.
-fn count_on_face(frame: &dyn Canvas, theme: &Theme, count: usize, unfolded: bool, on: bool, (x, y, w, h): (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
+/// The count on what holds things together drawn on its picture (`face`), in its corner, pressed as `unfold` (lit and
+/// held as it is): its box, where the picture is large enough for it.
+fn count_on_face(frame: &dyn Canvas, scene: &Scene, count: usize, unfolded: bool, unfold: Hit, (x, y, w, h): (f32, f32, f32, f32)) -> Option<(f32, f32, f32, f32)> {
+    let theme = scene.theme;
     if w.min(h) < 40.0 {
         return None;
     }
-    let ground = if on { theme.text } else { theme.text2 };
+    let lit = scene.lit(unfold);
+    let ground = theme.text2.mix(theme.text, lit);
+    let ink = ink_on(theme.text2).mix(ink_on(theme.text), lit);
     let wide = count_width(frame, theme, count).min(w - 6.0);
-    Some(paint_count(frame, theme, count, unfolded, (ground, ink_on(ground)), x + w - 5.0 - wide, y + h - 5.0 - COUNT_FACE / 2.0, COUNT_FACE))
+    let (left, middle) = (x + w - 5.0 - wide, y + h - 5.0 - COUNT_FACE / 2.0);
+    let mut at = None;
+    frame.zoomed(left + wide / 2.0, middle, scene.pressed(unfold), &mut || at = Some(paint_count(frame, theme, count, unfolded, (ground, ink), left, middle, COUNT_FACE)));
+    at
 }
 
 /// What is written or drawn on a mark of `ground`: white on a dark one, near black on a light one (chart paper's dark
@@ -6820,8 +7136,9 @@ fn paint_heading(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (lef
     // (No rounder than its words, at its edge, stand clear of.)
     let round = theme.control_radius.min(6.0);
     let plate = |hit: Hit| {
-        if scene.hover == Some(hit) {
-            frame.fill_rounded(theme.hover, left - 4.0, top + 1.0, width + 8.0, HEADING - 2.0, round);
+        let lit = scene.lit(hit);
+        if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), left - 4.0, top + 1.0, width + 8.0, HEADING - 2.0, round);
         }
         (left - 4.0, top, width + 8.0, HEADING, hit)
     };
@@ -6837,7 +7154,7 @@ fn paint_heading(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (lef
         Heading::Pinned => {
             let head = Hit::PinsHead(page.tab.station_page());
             let hit = plate(head);
-            let words = if scene.hover == Some(head) { theme.text } else { theme.text3 };
+            let words = theme.text3.mix(theme.text, scene.lit(head));
             frame.text(&format!("{} {}", lang.pick("已固定", "Pinned"), groups.pinned), theme.small, words, left, line, width - 20.0, Align::Start);
             frame.icon(if groups.folded { Icon::ChevronRight } else { Icon::ChevronDown }, Point { x: left + width - 7.0, y: top + HEADING / 2.0 }, 11.0, words);
             Some(hit)
@@ -6996,7 +7313,7 @@ fn paint_face(frame: &dyn Canvas, theme: &Theme, ink: super::theme::Ink, tile: &
             frame.icon(badge, corner, 11.0, ink_on(ink.trace));
         }
         if tile.pinned {
-            paint_button(frame, theme, corner_button(tile, (x, y, w, h), 0), Icon::Pin, Some(ink.trace), false);
+            paint_button(frame, theme, corner_button(tile, (x, y, w, h), 0), Icon::Pin, Some(ink.trace), 0.0);
         }
     }
 }
@@ -7004,12 +7321,20 @@ fn paint_face(frame: &dyn Canvas, theme: &Theme, ink: super::theme::Ink, tile: &
 /// What came from a device nearby just now (see `station::run::Shown::arrived`), `t` of the way through coming in (none:
 /// not coming in): how much of its face shows (it fades in first), and how clear the glow round it is (after).
 fn arriving(t: Option<f32>) -> (f32, f32) {
-    /// The part of its coming in its face takes to fade in.
-    const FADES_IN: f32 = 0.3;
+    use super::motion;
+    /// How long its face takes to fade in (as what comes onto the screen), and its glow to come on after.
+    const FADES_IN: std::time::Duration = motion::LARGE;
+    const GLOWS: std::time::Duration = motion::STANDARD;
     let Some(t) = t else { return (1.0, 0.0) };
-    let shows = super::morph::ease((t / FADES_IN).min(1.0));
-    let after = ((t - FADES_IN) / (1.0 - FADES_IN)).clamp(0.0, 1.0);
-    let glow = if t < FADES_IN { 0.0 } else if after < 0.3 { after / 0.3 } else { (1.0 - after) / 0.7 };
+    let lasts = crate::station::run::ARRIVED_FOR;
+    let since = lasts.mul_f32(t.clamp(0.0, 1.0));
+    let shows = motion::ENTER.at(since.as_secs_f32() / FADES_IN.as_secs_f32());
+    // (The glow up as soon as the face is in, and going over the rest of the time.)
+    let glowing = lasts.saturating_sub(FADES_IN);
+    let glow = match since.checked_sub(FADES_IN) {
+        Some(after) => motion::shown(after, glowing, GLOWS, glowing.saturating_sub(GLOWS)),
+        None => 0.0,
+    };
     (shows, glow * 0.9)
 }
 
@@ -7152,6 +7477,81 @@ fn paint_none(frame: &dyn Canvas, theme: &Theme, (left, top, width): (f32, f32, 
     centred(frame, said, theme.small, theme.text2, left, middle + 4.0, width);
 }
 
+/// A page of the station's or the notes' (`block`) from (`left`, `top`), `width` across, `spare` past its height, as
+/// it gives way to another of its kind just chosen (see `motion::Swap`): the page shown before going first, drawn as it
+/// is now and pressed nowhere, then this one coming in from the side the one chosen lies on (its page further along,
+/// its choice further right, its view's button further right), pressed as it is drawn.
+#[allow(clippy::too_many_arguments)]
+fn paint_swapped(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, block: &Block, (left, top, width): (f32, f32, f32), spare: f32, hits: &mut Vec<HitBox>) {
+    use super::motion::{Swapping, SWAP_SHIFT};
+    let views = [crate::settings::NotesView::Deck, crate::settings::NotesView::Cards, crate::settings::NotesView::List];
+    // (Which choice gives way, on which side the one chosen lies, and while the page shown before goes, that page: made
+    // again as it is now, as it was chosen then.)
+    let swapping = match block {
+        Block::Notes { notes, view, tall } => scene.thumbs.swapping(CHOICE_NOTES, Hit::NotesShow(*view)).and_then(|swapping| {
+            let (Swapping::Out { from: Hit::NotesShow(from), .. } | Swapping::In { from: Hit::NotesShow(from), .. }) = swapping else { return None };
+            let at = |view| views.iter().position(|one| *one == view);
+            let before = matches!(swapping, Swapping::Out { .. }).then(|| Block::Notes { notes: notes.clone(), view: from, tall: *tall });
+            Some((swapping, at(*view) > at(from), before))
+        }),
+        Block::Recent { page, .. } | Block::Shelf { page, .. } | Block::Copies { page, .. } => {
+            let tab = page.tab;
+            let filtered = scene.thumbs.swapping(CHOICE_FILTER, Hit::Tab(tab)).and_then(|swapping| {
+                let (Swapping::Out { from: Hit::Tab(from), .. } | Swapping::In { from: Hit::Tab(from), .. }) = swapping else { return None };
+                let chosen = |tab: Tab| page.choices.iter().position(|choice| choice.tab == tab);
+                let ahead = if tab.page() != from.page() { tab.number() > from.number() } else { chosen(tab) > chosen(from) };
+                let before = match swapping {
+                    Swapping::Out { .. } => Some(station_lane(true, from, scene.lang).into_iter().find(|block| matches!(block, Block::Recent { .. } | Block::Shelf { .. } | Block::Copies { .. }))?),
+                    Swapping::In { .. } => None,
+                };
+                Some((swapping, ahead, before))
+            });
+            // Its things shown otherwise (cards, larger, a list): the page as it showed them giving way, the one
+            // chosen further along its button's turn coming in from the right.
+            let viewed = || {
+                scene.thumbs.swapping(CHOICE_VIEW, Hit::StationShows(page.view)).and_then(|swapping| {
+                    let (Swapping::Out { from: Hit::StationShows(from), .. } | Swapping::In { from: Hit::StationShows(from), .. }) = swapping else { return None };
+                    let at = |view| [ShelfView::Cards, ShelfView::Large, ShelfView::List].iter().position(|one| *one == view);
+                    let before = matches!(swapping, Swapping::Out { .. }).then(|| {
+                        let page = LanePage { view: from, ..page.clone() };
+                        match block.clone() {
+                            Block::Shelf { tiles, shows: Shows::View(_), tall, said, over, .. } => Block::Shelf { tiles, page, shows: Shows::View(from), tall, said, over },
+                            Block::Shelf { tiles, shows, tall, said, over, .. } => Block::Shelf { tiles, page, shows, tall, said, over },
+                            Block::Copies { tiles, tall, .. } => Block::Copies { tiles, page, tall },
+                            Block::Recent { rows, tall, nowhere, .. } => Block::Recent { rows, page, tall, nowhere },
+                            other => other,
+                        }
+                    });
+                    Some((swapping, at(page.view) > at(from), before))
+                })
+            };
+            filtered.or_else(viewed)
+        }
+        _ => None,
+    };
+    let page = |frame: &dyn Canvas, scene: &Scene, block: &Block, left: f32, hits: &mut Vec<HitBox>| match block {
+        Block::Notes { notes, view, tall } => paint_notes(frame, scene, (left, top, width), notes, *view, *tall + spare, hits),
+        Block::Recent { rows, page, tall, nowhere } => paint_recent(frame, scene, ink, (left, top, width), rows, page, *tall + spare, *nowhere, hits),
+        Block::Shelf { tiles, page, shows, tall, said, over } => paint_shelf(frame, scene, ink, (left, top, width), tiles, page, *shows, *tall + spare, said.as_deref(), *over, hits),
+        Block::Copies { tiles, page, tall } => paint_copies(frame, scene, ink, (left, top, width), tiles, page, *tall + spare, hits),
+        _ => {}
+    };
+    match swapping {
+        Some((Swapping::Out { opacity, .. }, _, Some(before))) => {
+            // (Scrolled as it was: back at its top, it jumped there as it went.)
+            frame.fade(opacity);
+            page(frame, &Scene { scrolls: scene.scrolls.before(), ..*scene }, &before, left, &mut Vec::new());
+            frame.unfade();
+        }
+        Some((Swapping::In { opacity, shift, .. }, ahead, _)) => {
+            frame.fade(opacity);
+            page(frame, scene, block, left + if ahead { 1.0 } else { -1.0 } * SWAP_SHIFT * shift, hits);
+            frame.unfade();
+        }
+        _ => page(frame, scene, block, left, hits),
+    }
+}
+
 /// What is on the station (see `Block::Shelf`) from (`left`, `top`), `width` across, in room `tall` high and scrolled
 /// through past it, as `shows` lays it out, under the choices over it where `page` has any.
 #[allow(clippy::too_many_arguments)]
@@ -7264,13 +7664,16 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
         let held = tile_held(pressed);
         // (Its name written in where it shows: drawn so, not lit, its buttons and the preview's shortcut put away.)
         let written = scene.naming.filter(|written| written.of.names(pressed));
-        let lit = (scene.hover == Some(pressed) || on_button) && held != Held::Away && written.is_none();
+        let shown = !matches!(held, Held::Away(_)) && written.is_none();
+        let on = (scene.hover == Some(pressed) || on_button) && shown;
+        // (How lit it is, coming and going: as it is, or as its buttons are, the pointer on one of them.)
+        let lit = if shown { buttons.iter().flatten().map(|(button, _)| scene.lit(*button)).chain(unfold.map(|unfold| scene.lit(unfold))).fold(scene.lit(pressed), f32::max) } else { 0.0 };
         let chosen = scene.thumbs.chosen(pressed);
-        let words = if lit || chosen { theme.text } else { theme.text2 };
+        let words = theme.text2.mix(theme.text, lit.max(chosen));
         let copied = scene.thumbs.copied(pressed);
         let arriving = arriving(scene.thumbs.arrived(pressed));
         // Carried off it: the room it left, outlined (its picture's, or as a row, the row's), nothing of it there.
-        if held == Held::Away {
+        if let Held::Away(_) = held {
             let left_room = match shows {
                 Shows::View(view @ (ShelfView::Cards | ShelfView::Large)) => {
                     let plate = if view == ShelfView::Large { large_plate(place.w, tall) } else { place.w * PLATE };
@@ -7279,7 +7682,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                 Shows::Row => (x + (TILE_W - TILE_PICTURE) / 2.0, y, TILE_PICTURE, TILE_PICTURE, face_round(theme, TILE_PICTURE)),
                 Shows::View(ShelfView::List) => (x - 4.0, y + 1.0, place.w + 8.0, place.h - 2.0, plate_round(theme, face_round(theme, LIST_PICTURE), 4.0)),
             };
-            held_room(frame, theme, Held::Away, (left_room.0, left_room.1, left_room.2, left_room.3), left_room.4);
+            held_room(frame, theme, held, (left_room.0, left_room.1, left_room.2, left_room.3), left_room.4);
             hits.extend(shown_in((x, y, place.w, place.h, pressed), room));
             continue;
         }
@@ -7287,7 +7690,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
         // count of what it holds together in its stead, where it has one).
         let on_face = |face: (f32, f32, f32, f32), hits: &mut Vec<HitBox>| {
             if let (Grouped::Holds { count, unfolded }, Some(unfold)) = (tile.group, unfold) {
-                if let Some(at) = count_on_face(frame, theme, count, unfolded, scene.hover == Some(unfold), face) {
+                if let Some(at) = count_on_face(frame, scene, count, unfolded, unfold, face) {
                     hits.extend(shown_in((at.0, at.1, at.2, at.3, unfold), room));
                 }
             } else if let Some((_, said, says)) = scene.hint.filter(|hint| hint.0 == pressed && copied <= 0.0 && written.is_none()) {
@@ -7295,14 +7698,25 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
             }
             for (at, (button, icon)) in buttons.iter().flatten().enumerate() {
                 let pin = *icon == Icon::Pin;
-                if !(lit || pin && tile.pinned) {
+                let kept = pin && tile.pinned;
+                if !(lit > 0.0 || kept) {
                     continue;
                 }
                 let at = corner_button(tile, face, at);
-                if lit {
-                    paint_button(frame, theme, at, *icon, (pin && tile.pinned).then_some(ink.trace), scene.hover == Some(*button));
+                if lit > 0.0 {
+                    // (Coming and going with the pointer, as the card is lit: a pinned one's pin stays.)
+                    let fading = !kept && lit < 1.0;
+                    if fading {
+                        frame.fade(lit);
+                    }
+                    frame.zoomed(at.0 + at.2 / 2.0, at.1 + at.3 / 2.0, scene.pressed(*button), &mut || paint_button(frame, theme, at, *icon, kept.then_some(ink.trace), scene.lit(*button)));
+                    if fading {
+                        frame.unfade();
+                    }
                 }
-                hits.extend(shown_in((at.0, at.1, at.2, at.3, *button), room));
+                if on || kept {
+                    hits.extend(shown_in((at.0, at.1, at.2, at.3, *button), room));
+                }
             }
         };
         let shown = match shows {
@@ -7310,7 +7724,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                 let plate = if view == ShelfView::Large { large_plate(place.w, tall) } else { place.w * PLATE };
                 let card = (x - CARD_PAD, y - CARD_PAD, place.w + 2.0 * CARD_PAD, place.h + 2.0 * CARD_PAD);
                 tile_plate(frame, theme, card, plate_round(theme, face_round(theme, place.w.min(plate)), CARD_PAD), lit, chosen);
-                let (fx, fy, fw, fh) = tile_face(pressed, (x, y, place.w, plate));
+                let (fx, fy, fw, fh) = tile_face(pressed, scene.pressed(pressed), (x, y, place.w, plate));
                 face_drawn(pressed, Rect { x: fx, y: fy, w: fw, h: fh });
                 paint_face(frame, theme, ink, tile, fx, fy, fw, fh, arriving.0);
                 arrival_glow(frame, theme, ink, arriving.1, (fx, fy, fw, fh));
@@ -7334,7 +7748,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
             }
             Shows::Row => {
                 tile_plate(frame, theme, (x - 2.0, y - 2.0, place.w + 4.0, place.h + 4.0), 8.0, lit, chosen);
-                let (fx, fy, fw, fh) = tile_face(pressed, (x + (TILE_W - TILE_PICTURE) / 2.0, y, TILE_PICTURE, TILE_PICTURE));
+                let (fx, fy, fw, fh) = tile_face(pressed, scene.pressed(pressed), (x + (TILE_W - TILE_PICTURE) / 2.0, y, TILE_PICTURE, TILE_PICTURE));
                 face_drawn(pressed, Rect { x: fx, y: fy, w: fw, h: fh });
                 paint_face(frame, theme, ink, tile, fx, fy, fw, fh, arriving.0);
                 arrival_glow(frame, theme, ink, arriving.1, (fx, fy, fw, fh));
@@ -7362,7 +7776,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                 tile_plate(frame, theme, (x - 4.0 + indent, y + 1.0, place.w + 8.0 - indent, place.h - 2.0), plate_round(theme, face_round(theme, LIST_PICTURE), 4.0), lit, chosen);
                 let x = x + indent;
                 let width = width - indent;
-                let (fx, fy, fw, fh) = tile_face(pressed, (x, y + (LIST_ROW - LIST_PICTURE) / 2.0, LIST_PICTURE, LIST_PICTURE));
+                let (fx, fy, fw, fh) = tile_face(pressed, scene.pressed(pressed), (x, y + (LIST_ROW - LIST_PICTURE) / 2.0, LIST_PICTURE, LIST_PICTURE));
                 face_drawn(pressed, Rect { x: fx, y: fy, w: fw, h: fh });
                 paint_face(frame, theme, ink, tile, fx, fy, fw, fh, arriving.0);
                 arrival_glow(frame, theme, ink, arriving.1, (fx, fy, fw, fh));
@@ -7373,26 +7787,35 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                 // come on the line or not: its buttons come before it), a button as they are: how many it holds is said
                 // under its name.
                 if let (Grouped::Holds { unfolded, .. }, Some(unfold)) = (tile.group, unfold) {
-                    let (bx, by, on) = (right - ROW_PIN, y + (LIST_ROW - ROW_PIN) / 2.0, scene.hover == Some(unfold));
-                    if on {
-                        frame.fill_rounded(theme.hover, bx, by, ROW_PIN, ROW_PIN, theme.control_radius.min(ROW_PIN / 2.0));
-                    }
-                    frame.icon(if unfolded { Icon::ChevronUp } else { Icon::ChevronDown }, Point { x: bx + ROW_PIN / 2.0, y: y + LIST_ROW / 2.0 }, 13.0, if on { theme.text } else { theme.text2 });
+                    let (bx, by) = (right - ROW_PIN, y + (LIST_ROW - ROW_PIN) / 2.0);
+                    lit_button(frame, scene, unfold, (bx, by, ROW_PIN, ROW_PIN), theme.control_radius.min(ROW_PIN / 2.0), theme.hover, &mut |on| {
+                        frame.icon(if unfolded { Icon::ChevronUp } else { Icon::ChevronDown }, Point { x: bx + ROW_PIN / 2.0, y: y + LIST_ROW / 2.0 }, 13.0, theme.text2.mix(theme.text, on));
+                    });
                     hits.extend(shown_in((bx, by, ROW_PIN, ROW_PIN, unfold), room));
                     right = bx;
                 }
                 for (button, icon) in buttons.iter().flatten() {
                     let pin = *icon == Icon::Pin;
-                    if !(lit || pin && tile.pinned) {
+                    let kept = pin && tile.pinned;
+                    if !(lit > 0.0 || kept) {
                         continue;
                     }
-                    let (bx, by, on) = (right - ROW_PIN, y + (LIST_ROW - ROW_PIN) / 2.0, scene.hover == Some(*button));
-                    if on {
-                        frame.fill_rounded(theme.hover, bx, by, ROW_PIN, ROW_PIN, theme.control_radius.min(ROW_PIN / 2.0));
+                    let (bx, by) = (right - ROW_PIN, y + (LIST_ROW - ROW_PIN) / 2.0);
+                    // (Coming and going with the pointer, as the line is lit: a pinned one's pin stays.)
+                    let fading = !kept && lit < 1.0;
+                    if fading {
+                        frame.fade(lit);
                     }
-                    let mark = if pin && tile.pinned { ink.trace } else if on { theme.text } else { theme.text2 };
-                    frame.icon(*icon, Point { x: bx + ROW_PIN / 2.0, y: y + LIST_ROW / 2.0 }, 13.0, mark);
-                    hits.extend(shown_in((bx, by, ROW_PIN, ROW_PIN, *button), room));
+                    lit_button(frame, scene, *button, (bx, by, ROW_PIN, ROW_PIN), theme.control_radius.min(ROW_PIN / 2.0), theme.hover, &mut |on| {
+                        let mark = if kept { ink.trace } else { theme.text2.mix(theme.text, on) };
+                        frame.icon(*icon, Point { x: bx + ROW_PIN / 2.0, y: y + LIST_ROW / 2.0 }, 13.0, mark);
+                    });
+                    if fading {
+                        frame.unfade();
+                    }
+                    if on || kept {
+                        hits.extend(shown_in((bx, by, ROW_PIN, ROW_PIN, *button), room));
+                    }
                     right -= ROW_PIN;
                 }
                 // Before them, the preview's shortcut, where the pointer has rested on it (its picture too small to hold
@@ -7403,7 +7826,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                     hint_plate(frame, theme, says, said, (right - gap - wide, y + (LIST_ROW - HINT_TALL) / 2.0));
                     right -= gap + wide;
                 }
-                if let Some(when) = tile.when.as_ref().filter(|_| !lit && written.is_none()) {
+                if let Some(when) = tile.when.as_ref().filter(|_| !on && written.is_none()) {
                     let wide = frame.measure(when, theme.small);
                     frame.text(when, theme.small, theme.text3, right - wide, frame.line_in(theme.small, y, LIST_ROW), wide + 1.0, Align::Start);
                     right -= wide;
@@ -7421,7 +7844,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                     Some(said) => naming::paint_said(frame, theme, said, x + LIST_PICTURE + 10.0, y + 4.0 + LINE, words_room),
                     None => paint_about(frame, theme, tile, x + LIST_PICTURE + 10.0, y + 4.0 + LINE, words_room),
                 }
-                copied_mark(frame, theme, scene.lang, ink.trace, copied, Mark::Right(if lit { right } else { x + width }, y + LIST_ROW / 2.0));
+                copied_mark(frame, theme, scene.lang, ink.trace, copied, Mark::Right(if on { right } else { x + width }, y + LIST_ROW / 2.0));
                 shown
             }
         };
@@ -7520,8 +7943,7 @@ fn paint_choices(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f3
         });
         let marked = place(chosen).unwrap_or(0);
         if theme.skin == Skin::Glass {
-            let hovered = choices.iter().position(|one| scene.hover == Some(Hit::Tab(one.tab)));
-            glass_choice(frame, theme, (top, CHIP_H), &boxes, marked, slid, hovered);
+            glass_choice(frame, theme, (top, CHIP_H), &boxes, marked, slid, &|at| scene.lit(Hit::Tab(choices[at].tab)));
         } else {
             let under = if theme.skin == Skin::Paper { top + CHIP_H - 2.0 } else { top + CHIP_H - 3.0 };
             choice_mark(frame, theme, &boxes, marked, slid, under, 14.0, 4.0);
@@ -7537,12 +7959,12 @@ fn paint_choices(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f3
         let is_chosen = choice.tab == chosen;
         let hit = Hit::Tab(choice.tab);
         let button = choice.tab.tag().filter(|_| more > 0.0).map(Hit::TagMore);
-        let on_button = button.is_some() && scene.hover == button;
-        let hovered = scene.hover == Some(hit) || on_button;
-        if hovered && !is_chosen && theme.skin != Skin::Glass {
-            frame.fill_rounded(theme.hover, x, top, wide, CHIP_H, theme.control_radius.min(CHIP_H / 2.0));
+        let on_button = button.map_or(0.0, |button| scene.lit(button));
+        let hovered = scene.lit(hit).max(on_button);
+        if hovered > 0.0 && !is_chosen && theme.skin != Skin::Glass {
+            frame.fill_rounded(theme.hover.alpha(hovered), x, top, wide, CHIP_H, theme.control_radius.min(CHIP_H / 2.0));
         }
-        let words = if is_chosen || hovered { theme.text } else { theme.text2 };
+        let words = if is_chosen { theme.text } else { theme.text2.mix(theme.text, hovered) };
         if choice.tag {
             frame.icon(Icon::Tag, Point { x: x + pad + CHOICE_MARK / 2.0, y: top + CHIP_H / 2.0 }, CHOICE_MARK, words.alpha(0.8));
         }
@@ -7557,10 +7979,12 @@ fn paint_choices(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f3
         // (The button of its menu, a press on it apart from its own.)
         if let Some(button) = button {
             let side = (x + wide - (CHIP_H - CHIP_MORE) / 2.0 - CHIP_MORE, top + (CHIP_H - CHIP_MORE) / 2.0);
-            if on_button {
-                frame.fill_rounded(theme.hover, side.0, side.1, CHIP_MORE, CHIP_MORE, theme.control_radius.min(CHIP_MORE / 2.0));
-            }
-            frame.icon(Icon::Ellipsis, Point { x: side.0 + CHIP_MORE / 2.0, y: top + CHIP_H / 2.0 }, 13.0, if on_button { theme.text } else { theme.text2 });
+            frame.zoomed(side.0 + CHIP_MORE / 2.0, top + CHIP_H / 2.0, scene.pressed(button), &mut || {
+                if on_button > 0.0 {
+                    frame.fill_rounded(theme.hover.alpha(on_button), side.0, side.1, CHIP_MORE, CHIP_MORE, theme.control_radius.min(CHIP_MORE / 2.0));
+                }
+                frame.icon(Icon::Ellipsis, Point { x: side.0 + CHIP_MORE / 2.0, y: top + CHIP_H / 2.0 }, 13.0, theme.text2.mix(theme.text, on_button));
+            });
             hits.extend(shown_in((side.0, side.1, CHIP_MORE, CHIP_MORE, button), room));
         }
         hits.extend(shown_in((x, top, wide, CHIP_H, hit), room));
@@ -7583,30 +8007,53 @@ enum Mark {
 /// How long the pointer rests on a thing that may be looked at larger before the preview's shortcut is said on it, and
 /// how long that takes to come in.
 const HINT_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
-const HINT_IN: std::time::Duration = std::time::Duration::from_millis(120);
+const HINT_IN: std::time::Duration = super::motion::QUICK;
+const HINT_OUT: std::time::Duration = super::motion::leaving(super::motion::QUICK);
 
 /// The preview's shortcut said on a thing that may be looked at larger (see `ui::look`), once the pointer has rested on
-/// it a moment: what it rests on, and since when.
+/// it a moment: what it rests on, and since when; and the one said before, going from as far in as it was, since when
+/// (as a small thing goes).
 #[derive(Clone, Copy, Default)]
 pub struct Hint {
     on: Option<(Hit, std::time::Instant)>,
+    going: Option<(Hit, f32, std::time::Instant)>,
 }
 
 impl Hint {
     /// Followed to `now`, the pointer on `over` (none where nothing it is on may be looked at, or the shortcut is not
-    /// to be said there): what it is said on, and how shown (0–1).
+    /// to be said there): what it is said on, and how shown (0–1), coming in or going.
     pub fn step(&mut self, over: Option<Hit>, now: std::time::Instant) -> Option<(Hit, f32)> {
         let over = over.filter(|hit| hit.looks());
         if self.on.map(|(hit, _)| hit) != over {
+            if let Some((hit, shown)) = self.on.and_then(|on| Self::coming(on, now)) {
+                self.going = Some((hit, shown, now));
+            }
             self.on = over.map(|hit| (hit, now));
         }
-        let (hit, since) = self.on?;
-        let shown = now.saturating_duration_since(since).saturating_sub(HINT_AFTER).as_secs_f32() / HINT_IN.as_secs_f32();
-        (shown > 0.0).then_some((hit, shown.min(1.0)))
+        if let Some(coming) = self.on.and_then(|on| Self::coming(on, now)) {
+            self.going = None;
+            return Some(coming);
+        }
+        let (hit, from, since) = self.going?;
+        let t = now.saturating_duration_since(since).as_secs_f32() / HINT_OUT.as_secs_f32();
+        if t >= 1.0 {
+            self.going = None;
+            return None;
+        }
+        Some((hit, from * (1.0 - super::motion::LEAVE.at(t))))
     }
 
-    /// When it is to be drawn again, as it comes in (none once it is in, or with nothing to say).
+    /// How far in what it rests on (`on`, since when) is said at `now`, once it is.
+    fn coming((hit, since): (Hit, std::time::Instant), now: std::time::Instant) -> Option<(Hit, f32)> {
+        let shown = now.saturating_duration_since(since).saturating_sub(HINT_AFTER).as_secs_f32() / HINT_IN.as_secs_f32();
+        (shown > 0.0).then_some((hit, super::motion::ENTER.at(shown)))
+    }
+
+    /// When it is to be drawn again, as it comes in or goes (none once it is in, or with nothing to say).
     pub fn due(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        if self.going.is_some() {
+            return Some(now);
+        }
         let (_, since) = self.on?;
         (now < since + HINT_AFTER + HINT_IN).then(|| (since + HINT_AFTER).max(now))
     }
@@ -7626,14 +8073,14 @@ fn corner_button(tile: &Tile, (x, y, w, h): (f32, f32, f32, f32), at: usize) -> 
 /// A button on a thing's picture, `icon` on a plate of the skin's menus' sheet as round as its buttons are (glass's a
 /// circle), with no edge drawn round it (as the lane's own buttons have none): in `ink` where it is on (its pin,
 /// pinned), lit with the pointer `on` it (where it is pressed).
-fn paint_button(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), icon: Icon, ink: Option<Color>, on: bool) {
+fn paint_button(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), icon: Icon, ink: Option<Color>, lit: f32) {
     let colours = super::menu::Colours::new(super::menu::Look::of(theme.skin, theme.dark), false);
     let radius = theme.control_radius.min(h / 2.0);
     frame.fill_rounded(colours.sheet, x, y, w, h, radius);
-    if on {
-        frame.fill_rounded(colours.text.alpha(0.08), x, y, w, h, radius);
+    if lit > 0.0 {
+        frame.fill_rounded(colours.text.alpha(0.08 * lit), x, y, w, h, radius);
     }
-    let mark = ink.unwrap_or(if on { colours.text } else { colours.text.alpha(0.75) });
+    let mark = ink.unwrap_or(colours.text.alpha(0.75).mix(colours.text, lit));
     frame.icon(icon, Point { x: x + w / 2.0, y: y + h / 2.0 }, (h * 0.6).min(13.0), mark);
 }
 
@@ -8090,11 +8537,14 @@ pub(crate) fn filled_part(frame: &dyn Canvas, whole: (f32, f32, f32, f32), fract
 #[allow(clippy::too_many_arguments)]
 fn pressed(frame: &dyn Canvas, scene: &Scene, hits: &mut Vec<HitBox>, hit: Hit, icon: Icon, left: f32, top: f32, lit: bool) {
     let theme = scene.theme;
-    let hovered = scene.hover == Some(hit);
-    if hovered || lit {
-        frame.fill_rounded(theme.hover, left, top, MEDIA_ROW, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
-    }
-    frame.icon(icon, Point { x: left + MEDIA_ROW / 2.0, y: top + MEDIA_ROW / 2.0 }, 15.0, if hovered || lit { theme.text } else { theme.text2 });
+    // (Held going on and off as it is switched: see `Scene::on`.)
+    let held = scene.on(hit, lit);
+    lit_button(frame, scene, hit, (left, top, MEDIA_ROW, MEDIA_ROW), theme.control_radius.min(MEDIA_ROW / 2.0), theme.hover.alpha(1.0 - held), &mut |on| {
+        if held > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(held), left, top, MEDIA_ROW, MEDIA_ROW, theme.control_radius.min(MEDIA_ROW / 2.0));
+        }
+        frame.icon(icon, Point { x: left + MEDIA_ROW / 2.0, y: top + MEDIA_ROW / 2.0 }, 15.0, theme.text2.mix(theme.text, on.max(held)));
+    });
     hits.push((left, top, MEDIA_ROW, MEDIA_ROW, hit));
 }
 
@@ -8215,8 +8665,7 @@ fn paint_pcs(frame: &dyn Canvas, scene: &Scene, pcs: &Pcs, bar: Rect, (left, rig
         let shown = at == pcs.shown;
         let wide = if shown { PC_DOT_SHOWN } else { PC_DOT };
         let hit = Hit::Pc(at as u8);
-        let lit = scene.hover == Some(hit);
-        let ink = if shown || lit { theme.text } else { theme.text3 };
+        let ink = if shown { theme.text } else { theme.text3.mix(theme.text, scene.lit(hit)) };
         if dot.reached || shown {
             frame.fill_rounded(ink, x, middle - PC_DOT / 2.0, wide, PC_DOT, PC_DOT / 2.0);
         } else {
@@ -8228,14 +8677,12 @@ fn paint_pcs(frame: &dyn Canvas, scene: &Scene, pcs: &Pcs, bar: Rect, (left, rig
     }
     let name_x = from + dots_w + PC_DOT_GAP * 2.0;
     let named_w = name_w + after;
-    let lit = scene.hover == Some(Hit::PcName);
     let plate = BUTTON.min(bar.h);
     frame.key(PC_NAME);
-    if lit {
-        frame.fill_rounded(theme.hover, name_x - PC_DOT_GAP, middle - plate / 2.0, named_w + 2.0 * PC_DOT_GAP, plate, theme.control_radius.min(plate / 2.0));
-    }
-    frame.text(&name, font, theme.text, name_x, frame.line_in(font, bar.y, bar.h), name_w + 1.0, Align::Start);
-    frame.icon(Icon::ChevronDown, Point { x: name_x + name_w + CHEVRON_GAP + CHEVRON / 2.0, y: middle }, CHEVRON, if lit { theme.text } else { theme.text2 });
+    lit_button(frame, scene, Hit::PcName, (name_x - PC_DOT_GAP, middle - plate / 2.0, named_w + 2.0 * PC_DOT_GAP, plate), theme.control_radius.min(plate / 2.0), theme.hover, &mut |lit| {
+        frame.text(&name, font, theme.text, name_x, frame.line_in(font, bar.y, bar.h), name_w + 1.0, Align::Start);
+        frame.icon(Icon::ChevronDown, Point { x: name_x + name_w + CHEVRON_GAP + CHEVRON / 2.0, y: middle }, CHEVRON, theme.text2.mix(theme.text, lit));
+    });
     if lost {
         frame.key("bar/lost");
         frame.fill_circle(theme.signal, Point { x: name_x + name_w + CHEVRON_GAP + CHEVRON + CHEVRON_GAP + PC_DOT / 2.0, y: middle }, PC_DOT / 2.0);
@@ -8452,14 +8899,16 @@ pub fn paint_pc_page(frame: &dyn Canvas, scene: &Scene, area: Rect, name: &str, 
     let accent = super::theme::accent(theme.dark);
     let round = theme.control_radius.max(6.0);
     for ((hit, said), wide) in buttons.into_iter().zip(widths) {
-        let lit = scene.hover == Some(hit);
+        let lit = scene.lit(hit);
         let (ground, words) = if hit == Hit::PcRetry { (accent, ink_on(accent)) } else { (theme.track, theme.text) };
-        frame.fill_rounded(if lit { ground.alpha(0.82) } else { ground }, x, y, wide, PC_BUTTON, round);
-        if lit && hit == Hit::PcHome {
-            frame.fill_rounded(theme.hover, x, y, wide, PC_BUTTON, round);
-        }
-        let said_w = frame.measure(said, font);
-        frame.text(said, font, words, x + (wide - said_w) / 2.0, frame.line_in(font, y, PC_BUTTON), said_w + 1.0, Align::Start);
+        frame.zoomed(x + wide / 2.0, y + PC_BUTTON / 2.0, scene.pressed(hit), &mut || {
+            frame.fill_rounded(ground.alpha(1.0 - 0.18 * lit), x, y, wide, PC_BUTTON, round);
+            if lit > 0.0 && hit == Hit::PcHome {
+                frame.fill_rounded(theme.hover.alpha(lit), x, y, wide, PC_BUTTON, round);
+            }
+            let said_w = frame.measure(said, font);
+            frame.text(said, font, words, x + (wide - said_w) / 2.0, frame.line_in(font, y, PC_BUTTON), said_w + 1.0, Align::Start);
+        });
         hits.push((x, y, wide, PC_BUTTON, hit));
         x += wide + 8.0;
     }
@@ -8479,24 +8928,117 @@ fn panel_button(frame: &dyn Canvas, scene: &Scene, hit: Hit, left: f32, top: f32
     };
     // Under the pointer, on a plate; on (pinned, the overlay up, the game shown), in the accent (chart paper's, its
     // ink and a line under it): on a plate both ways, which was which could not be told under the pointer.
-    let hovered = scene.hover == Some(hit);
-    if hovered {
-        frame.fill_rounded(theme.hover, left, top, BUTTON, BUTTON, theme.control_radius.min(BUTTON / 2.0));
-    }
-    let colour = match (on, theme.skin) {
-        (true, Skin::Paper) => theme.text,
-        (true, _) => super::theme::accent(theme.dark),
-        (false, _) if hovered => theme.text,
-        (false, _) => theme.text2,
-    };
-    frame.icon(icon, Point { x: left + BUTTON / 2.0, y: top + BUTTON / 2.0 }, 16.0 * grown, colour);
-    if on && theme.skin == Skin::Paper {
-        frame.fill(theme.text, left + BUTTON / 2.0 - 5.0, top + BUTTON - 3.0, 10.0, 1.5);
-    }
+    // (Switched on or off as a hover's ground comes and goes.)
+    let on = scene.on(hit, on);
+    lit_button(frame, scene, hit, (left, top, BUTTON, BUTTON), theme.control_radius.min(BUTTON / 2.0), theme.hover, &mut |lit| {
+        let lit_ink = if theme.skin == Skin::Paper { theme.text } else { super::theme::accent(theme.dark) };
+        let colour = theme.text2.mix(theme.text, lit).mix(lit_ink, on);
+        frame.icon(icon, Point { x: left + BUTTON / 2.0, y: top + BUTTON / 2.0 }, 16.0 * grown, colour);
+        if on > 0.0 && theme.skin == Skin::Paper {
+            frame.fill(theme.text.alpha(on), left + BUTTON / 2.0 - 5.0, top + BUTTON - 3.0, 10.0, 1.5);
+        }
+    });
     if hit == Hit::Settings && scene.newer {
         frame.fill_circle(super::theme::accent(theme.dark), Point { x: left + BUTTON - 7.0, y: top + 7.0 }, 3.0);
     }
     (left, top, BUTTON, BUTTON, hit)
+}
+
+/// The station's page in a workbench lane (`tiles`, of page `tab`) in `room`, as it gives way to another page just
+/// chosen (see `motion::Swap`): the page shown before going first, drawn as it is now and pressed nowhere, then this one
+/// coming in from the side the one chosen lies on (its page further along).
+fn paint_bench_station(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, room: (f32, f32, f32, f32), tiles: &[(Tile, Hit)], tab: Tab, hits: &mut Vec<HitBox>) {
+    use super::motion::{Swapping, SWAP_SHIFT};
+    match scene.thumbs.swapping(CHOICE_FILTER, Hit::Tab(tab)) {
+        Some(Swapping::Out { from: Hit::Tab(from), opacity }) => {
+            if let Some(Bench::Station { tiles, tab }) = bench(&Scene { tab: from, ..*scene }, "station") {
+                frame.fade(opacity);
+                paint_bench_station_page(frame, scene, ink, room, &tiles, tab, &mut Vec::new());
+                frame.unfade();
+            }
+        }
+        Some(Swapping::In { from: Hit::Tab(from), opacity, shift }) => {
+            let ahead = tab.page() == from.page() || tab.number() > from.number();
+            frame.fade(opacity);
+            let shifted = (room.0 + if ahead { 1.0 } else { -1.0 } * SWAP_SHIFT * shift, room.1, room.2, room.3);
+            paint_bench_station_page(frame, scene, ink, shifted, tiles, tab, hits);
+            frame.unfade();
+        }
+        _ => paint_bench_station_page(frame, scene, ink, room, tiles, tab, hits),
+    }
+}
+
+/// The station's page in a workbench lane: `tiles` (each with what a press on it finds) of page `tab`, in a grid in
+/// `room`, named under their pictures or at its foot as there is room.
+fn paint_bench_station_page(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, room: (f32, f32, f32, f32), tiles: &[(Tile, Hit)], tab: Tab, hits: &mut Vec<HitBox>) {
+    let theme = scene.theme;
+    let lit = |hit: Hit| scene.hover == Some(hit);
+    let grid = Grid::in_room(room, 60.0, true);
+    let list = match tab {
+        Tab::Shelf(_) => List::Shelf,
+        Tab::Copies(_) => List::Copies,
+        Tab::Recent(_) => List::Recent,
+    };
+    let (named, footed) = (grid.named, grid.foot > 0.0);
+    let draw = |hits: &mut Vec<HitBox>, at: usize, (cx, cy): (f32, f32), side: f32, current: bool| {
+        let (tile, hit) = &tiles[at];
+        // (Its name written in where it shows, under it: drawn so, not lit.)
+        let written = scene.naming.filter(|written| named && current && written.of.names(*hit));
+        if current {
+            frame.key(&tile_key(*hit));
+        }
+        let lit = if current && written.is_none() { scene.lit(*hit) } else { 0.0 };
+        let arriving = arriving(scene.thumbs.arrived(*hit));
+        frame.zoomed(cx + side / 2.0, cy + side / 2.0, if current { scene.pressed(*hit) } else { 1.0 }, &mut || {
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), cx - 3.0, cy - 3.0, side + 6.0, side + 6.0 + if named { GRID_NAME } else { 0.0 }, face_round(theme, side) + 3.0);
+            }
+            paint_face(frame, theme, ink, tile, cx, cy, side, side, arriving.0);
+        });
+        arrival_glow(frame, theme, ink, arriving.1, (cx, cy, side, side));
+        // (Copied by a press: marked so on its picture, as on the station's pages.)
+        if current {
+            copied_mark(frame, theme, scene.lang, ink.trace, scene.thumbs.copied(*hit), Mark::Centre(cx + side / 2.0, cy + side / 2.0, side));
+        }
+        // (Why its name written in, under it or at the foot, was refused: on its picture, no line under it.
+        // Drawn by its picture alone, its name is written in a box beside it, which says why itself.)
+        if let Some(said) = scene.naming.filter(|written| current && (named || footed) && written.of.names(*hit)).and_then(|written| written.said.as_deref()) {
+            naming::paint_said_on(frame, theme, said, (cx, cy, side, side));
+        }
+        let shown = if named { fitted(frame, &tile.label, theme.small, side + GRID_GAP - 2.0).to_string() } else { String::new() };
+        match written {
+            Some(written) => {
+                let field = naming::field_round_words(frame, theme.small, cx - GRID_GAP / 2.0 + naming::FIELD_OUT, cy + side + 2.0, side + GRID_GAP - 2.0 * naming::FIELD_OUT);
+                naming::paint_written(frame, theme, written, theme.small, field, naming::FIELD_OUT, true, true, room, hits);
+            }
+            None if named => centred(frame, &shown, theme.small, theme.text2, cx - GRID_GAP / 2.0, cy + side + 2.0, side + GRID_GAP),
+            None => {}
+        }
+        if current {
+            // (The count on what it holds together on its picture, pressed apart from it.)
+            if let (Grouped::Holds { count, unfolded }, Some(unfold)) = (tile.group, crate::station::Thing::of(*hit).map(Hit::Unfold)) {
+                if let Some(at) = count_on_face(frame, scene, count, unfolded, unfold, (cx, cy, side, side)) {
+                    hits.push((at.0, at.1, at.2, at.3, unfold));
+                }
+            }
+            frame.key("");
+            hits.push((cx, cy, side, side + if named { GRID_NAME } else { 0.0 }, *hit));
+            face_drawn(*hit, Rect { x: cx, y: cy, w: side, h: side });
+            // (Its whole name told as the pointer rests on it, where the foot does not say it.)
+            if named || !footed {
+                name_shown(hits, *hit, &tile.label, &shown);
+            }
+            // (Its name shown nowhere by it, under it nor at the foot: by its picture alone.)
+            if !named && !footed {
+                hits.push((cx, cy, side, side, Hit::Pictured));
+            }
+        }
+    };
+    let small = |at: usize, (cx, cy): (f32, f32), side: f32| paint_face(frame, theme, ink, &tiles[at].0, cx, cy, side, side, 1.0);
+    let hovered = tiles.iter().find(|(_, hit)| lit(*hit)).map(|(tile, _)| tile.label.as_str()).filter(|_| !named);
+    // (Its name written in where the foot says it, of one of them not named under it.)
+    let foot = scene.naming.filter(|written| !named && tiles.iter().any(|(_, hit)| written.of.names(*hit)));
+    paint_grid(frame, scene, hits, room, &grid, tiles.len(), list, &draw, &small, Foot { hovered, written: foot });
 }
 
 /// What workbench lane `id` holds, for a shape of it (see `Bench`): none for another.
@@ -8557,11 +9099,9 @@ fn paint_add(frame: &dyn Canvas, scene: &Scene, hits: &mut Vec<HitBox>, left: f3
 /// The same, on a ground its words are `ink` on (a note's).
 fn paint_add_on(frame: &dyn Canvas, scene: &Scene, hits: &mut Vec<HitBox>, left: f32, top: f32, side: f32, ink: Color) {
     let theme = scene.theme;
-    let lit = scene.hover == Some(Hit::NewNote);
-    if lit {
-        frame.fill_rounded(theme.hover, left, top, side, side, theme.control_radius.min(side / 2.0));
-    }
-    frame.icon(Icon::Add, Point { x: left + side / 2.0, y: top + side / 2.0 }, (side * 0.62).min(15.0), ink.alpha(if lit { 1.0 } else { 0.72 }));
+    lit_button(frame, scene, Hit::NewNote, (left, top, side, side), theme.control_radius.min(side / 2.0), theme.hover, &mut |lit| {
+        frame.icon(Icon::Add, Point { x: left + side / 2.0, y: top + side / 2.0 }, (side * 0.62).min(15.0), ink.alpha(0.72 + 0.28 * lit));
+    });
     hits.push((left, top, side, side, Hit::NewNote));
 }
 
@@ -8729,15 +9269,18 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, hits: &mut Vec<HitBox>, room: (
         let cx = cx + dx;
         let hit = Hit::NextPage(list, most.to_bits());
         let round = face_round(theme, cell);
-        frame.fill_rounded(theme.hover, cx, cy, cell, cell, round);
-        if current && scene.hover == Some(hit) {
+        let lit = if current { scene.lit(hit) } else { 0.0 };
+        frame.zoomed(cx + cell / 2.0, cy + cell / 2.0, if current { scene.pressed(hit) } else { 1.0 }, &mut || {
             frame.fill_rounded(theme.hover, cx, cy, cell, cell, round);
-        }
-        let inset = cell * 0.14;
-        let side = (cell - 2.0 * inset - inset * 0.6) / 2.0;
-        for k in 0..(count - next).min(4) {
-            small(next + k, (cx + inset + (k % 2) as f32 * (side + inset * 0.6), cy + inset + (k / 2) as f32 * (side + inset * 0.6)), side);
-        }
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), cx, cy, cell, cell, round);
+            }
+            let inset = cell * 0.14;
+            let side = (cell - 2.0 * inset - inset * 0.6) / 2.0;
+            for k in 0..(count - next).min(4) {
+                small(next + k, (cx + inset + (k % 2) as f32 * (side + inset * 0.6), cy + inset + (k / 2) as f32 * (side + inset * 0.6)), side);
+            }
+        });
         if grid.named {
             let more = scene.lang.pick("还有 {} 项", "{} more").replace("{}", &(count - next).to_string());
             centred(frame, &fitted(frame, &more, theme.small, cell + GRID_GAP), theme.small, theme.text2, cx - GRID_GAP / 2.0, cy + cell + 2.0, cell + GRID_GAP);
@@ -8865,79 +9408,16 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                 let name_w = frame.measure(name, theme.title).min(w - 40.0);
                 let count_w = frame.measure(&count, small);
                 let chip = (x - 4.0, y, (name_w + count_w + 30.0).min(w + 4.0), TAB_H);
-                if lit(Hit::StationPages) {
-                    frame.fill_rounded(theme.hover, chip.0, chip.1, chip.2, chip.3, TAB_H / 2.0);
-                }
-                let top = frame.line_in(theme.title, y, TAB_H);
-                frame.text(&fitted(frame, name, theme.title, name_w), theme.title, theme.text, x + 4.0, top, name_w + 1.0, Align::Start);
-                frame.text(&count, small, theme.text3, x + 4.0 + name_w + 5.0, top + 2.0, count_w + 1.0, Align::Start);
-                frame.icon(Icon::ChevronDown, Point { x: x + name_w + count_w + 18.0, y: y + TAB_H / 2.0 + 0.5 }, 9.0, theme.text2);
+                lit_button(frame, scene, Hit::StationPages, chip, TAB_H / 2.0, theme.hover, &mut |_| {
+                    let top = frame.line_in(theme.title, y, TAB_H);
+                    frame.text(&fitted(frame, name, theme.title, name_w), theme.title, theme.text, x + 4.0, top, name_w + 1.0, Align::Start);
+                    frame.text(&count, small, theme.text3, x + 4.0 + name_w + 5.0, top + 2.0, count_w + 1.0, Align::Start);
+                    frame.icon(Icon::ChevronDown, Point { x: x + name_w + count_w + 18.0, y: y + TAB_H / 2.0 + 0.5 }, 9.0, theme.text2);
+                });
                 hits.push((chip.0, chip.1, chip.2, chip.3, Hit::StationPages));
                 room = (x, y + TAB_H + 6.0, w, h - TAB_H - 6.0);
             }
-            let grid = Grid::in_room(room, 60.0, true);
-            let list = match tab {
-                Tab::Shelf(_) => List::Shelf,
-                Tab::Copies(_) => List::Copies,
-                Tab::Recent(_) => List::Recent,
-            };
-            let (named, footed) = (grid.named, grid.foot > 0.0);
-            let draw = |hits: &mut Vec<HitBox>, at: usize, (cx, cy): (f32, f32), side: f32, current: bool| {
-                let (tile, hit) = &tiles[at];
-                // (Its name written in where it shows, under it: drawn so, not lit.)
-                let written = scene.naming.filter(|written| named && current && written.of.names(*hit));
-                if current {
-                    frame.key(&tile_key(*hit));
-                    if lit(*hit) && written.is_none() {
-                        frame.fill_rounded(theme.hover, cx - 3.0, cy - 3.0, side + 6.0, side + 6.0 + if named { GRID_NAME } else { 0.0 }, face_round(theme, side) + 3.0);
-                    }
-                }
-                let arriving = arriving(scene.thumbs.arrived(*hit));
-                paint_face(frame, theme, ink, tile, cx, cy, side, side, arriving.0);
-                arrival_glow(frame, theme, ink, arriving.1, (cx, cy, side, side));
-                // (Copied by a press: marked so on its picture, as on the station's pages.)
-                if current {
-                    copied_mark(frame, theme, scene.lang, ink.trace, scene.thumbs.copied(*hit), Mark::Centre(cx + side / 2.0, cy + side / 2.0, side));
-                }
-                // (Why its name written in, under it or at the foot, was refused: on its picture, no line under it.
-                // Drawn by its picture alone, its name is written in a box beside it, which says why itself.)
-                if let Some(said) = scene.naming.filter(|written| current && (named || footed) && written.of.names(*hit)).and_then(|written| written.said.as_deref()) {
-                    naming::paint_said_on(frame, theme, said, (cx, cy, side, side));
-                }
-                let shown = if named { fitted(frame, &tile.label, theme.small, side + GRID_GAP - 2.0).to_string() } else { String::new() };
-                match written {
-                    Some(written) => {
-                        let field = naming::field_round_words(frame, theme.small, cx - GRID_GAP / 2.0 + naming::FIELD_OUT, cy + side + 2.0, side + GRID_GAP - 2.0 * naming::FIELD_OUT);
-                        naming::paint_written(frame, theme, written, theme.small, field, naming::FIELD_OUT, true, true, room, hits);
-                    }
-                    None if named => centred(frame, &shown, theme.small, theme.text2, cx - GRID_GAP / 2.0, cy + side + 2.0, side + GRID_GAP),
-                    None => {}
-                }
-                if current {
-                    // (The count on what it holds together on its picture, pressed apart from it.)
-                    if let (Grouped::Holds { count, unfolded }, Some(unfold)) = (tile.group, crate::station::Thing::of(*hit).map(Hit::Unfold)) {
-                        if let Some(at) = count_on_face(frame, theme, count, unfolded, lit(unfold), (cx, cy, side, side)) {
-                            hits.push((at.0, at.1, at.2, at.3, unfold));
-                        }
-                    }
-                    frame.key("");
-                    hits.push((cx, cy, side, side + if named { GRID_NAME } else { 0.0 }, *hit));
-                    face_drawn(*hit, Rect { x: cx, y: cy, w: side, h: side });
-                    // (Its whole name told as the pointer rests on it, where the foot does not say it.)
-                    if named || !footed {
-                        name_shown(hits, *hit, &tile.label, &shown);
-                    }
-                    // (Its name shown nowhere by it, under it nor at the foot: by its picture alone.)
-                    if !named && !footed {
-                        hits.push((cx, cy, side, side, Hit::Pictured));
-                    }
-                }
-            };
-            let small = |at: usize, (cx, cy): (f32, f32), side: f32| paint_face(frame, theme, ink, &tiles[at].0, cx, cy, side, side, 1.0);
-            let hovered = tiles.iter().find(|(_, hit)| lit(*hit)).map(|(tile, _)| tile.label.as_str()).filter(|_| !named);
-            // (Its name written in where the foot says it, of one of them not named under it.)
-            let foot = scene.naming.filter(|written| !named && tiles.iter().any(|(_, hit)| written.of.names(*hit)));
-            paint_grid(frame, scene, hits, room, &grid, tiles.len(), list, &draw, &small, Foot { hovered, written: foot });
+            paint_bench_station(frame, scene, ink, room, tiles, *tab, hits);
         }
         Bench::Apps(apps) => {
             // (Named under their pictures where they always are, as the station's tiles are named: see `apps::always_named`.)
@@ -8955,13 +9435,16 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                 let hit = Hit::App(crate::station::apps::number_of(target));
                 // (Its name written in where it shows, under it: drawn so, not lit.)
                 let written = scene.naming.filter(|written| named && current && written.of.names(hit));
+                let lit = if current && written.is_none() { scene.lit(hit) } else { 0.0 };
                 if current {
-                    if lit(hit) && written.is_none() {
-                        frame.fill_rounded(theme.hover, cx - 3.0, cy - 3.0, side + 6.0, side + 6.0 + if named { GRID_NAME } else { 0.0 }, plate_round(theme, GLASS_ROW_ROUND, 3.0));
-                    }
                     frame.key(&format!("app.{target}"));
                 }
-                paint_app(frame, theme, name, target, cx, cy, side, named);
+                frame.zoomed(cx + side / 2.0, cy + side / 2.0, if current { scene.pressed(hit) } else { 1.0 }, &mut || {
+                    if lit > 0.0 {
+                        frame.fill_rounded(theme.hover.alpha(lit), cx - 3.0, cy - 3.0, side + 6.0, side + 6.0 + if named { GRID_NAME } else { 0.0 }, plate_round(theme, GLASS_ROW_ROUND, 3.0));
+                    }
+                    paint_app(frame, theme, name, target, cx, cy, side, named);
+                });
                 let shown = if named { fitted(frame, name, theme.small, side + GRID_GAP - 2.0).to_string() } else { String::new() };
                 match written {
                     Some(written) => {
@@ -9112,7 +9595,7 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                 let page_frame = super::morph::Recorder::new(frame, scale, (left - lane.x * scale, top - lane.y * scale));
                 note_card_fill(&page_frame, theme, each.colour, (lane.x, lane.y, lane.w, lane.h), radius, None);
                 words_of(&page_frame, each);
-                note_card_rim(&page_frame, theme, each.colour, (lane.x, lane.y, lane.w, lane.h), radius, std::ptr::eq(each, note) && lit(Hit::Note(each.number)));
+                note_card_rim(&page_frame, theme, each.colour, (lane.x, lane.y, lane.w, lane.h), radius, if std::ptr::eq(each, note) { scene.lit(Hit::Note(each.number)) } else { 0.0 });
                 let parts: Vec<super::morph::Part> = page_frame.parts().iter().map(|part| part.faded(shows)).collect();
                 super::morph::draw(frame, &parts);
             }
@@ -9208,7 +9691,7 @@ fn paint_bench(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (x, y,
                 }
             }
         }
-        Bench::Todo(rows, edit) => todo::paint_bench(frame, scene, (x, y, w, h), rows, edit.as_ref(), hits),
+        Bench::Todo(rows, edit, _) => todo::paint_bench(frame, scene, (x, y, w, h), rows, edit.as_ref(), hits),
         Bench::Calendar(shaped) => calendar::paint_shaped(frame, scene, (x, y, w, h), shaped, hits),
         Bench::Search { keys } => {
             // The lane itself what is searched in, where its words fit across it; else its mark alone, a button.
@@ -9243,8 +9726,9 @@ fn paint_search(frame: &dyn Canvas, scene: &Scene, lane: Rect, keys: &str, hits:
     let theme = scene.theme;
     let Rect { x, y, w, h } = lane;
     let round = theme.radius.min(w.min(h) / 2.0);
-    if scene.hover == Some(Hit::Search) {
-        frame.fill_rounded(theme.hover, x, y, w, h, round);
+    let lit = scene.lit(Hit::Search);
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), x, y, w, h, round);
     }
     let inset = round.max(theme.pad_x);
     let middle = y + h / 2.0;
@@ -9280,16 +9764,16 @@ pub(crate) fn field_fit(theme: &Theme, corner: f32, pad: f32) -> (f32, f32) {
 /// A field to write in, `(x, y, w)` (`FIELD_TALL` high), `round`: its ground (lit under the pointer), and, written in,
 /// what marks it so (Windows 11's look its accent along its foot, the others a ring of it). Its icon, at
 /// `FIELD_ICON_AT`, and its words, from `FIELD_WORDS`, are the caller's.
-pub(crate) fn paint_field_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w): (f32, f32, f32), round: f32, lit: bool, writing: bool) {
-    paint_ground(frame, theme, (x, y, w, FIELD_TALL), round, lit, writing);
+pub(crate) fn paint_field_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w): (f32, f32, f32), round: f32, lit: f32, ring: f32) {
+    paint_ground(frame, theme, (x, y, w, FIELD_TALL), round, lit, ring);
 }
 
 /// The ground of what is written in, `(x, y, w, h)`, as a field's is (see `paint_field_ground`): a form of more than
-/// one line's.
-pub(crate) fn paint_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), round: f32, lit: bool, writing: bool) {
-    frame.fill_rounded(if lit { theme.hover } else { theme.track }, x, y, w, h, round);
-    if writing {
-        let (mark, _) = todo::mark(theme);
+/// one line's. Ringed as far as `ring` says (0 to 1: fading in as it is written in, out as it no longer is).
+pub(crate) fn paint_ground(frame: &dyn Canvas, theme: &Theme, (x, y, w, h): (f32, f32, f32, f32), round: f32, lit: f32, ring: f32) {
+    frame.fill_rounded(theme.track.mix(theme.hover, lit), x, y, w, h, round);
+    if ring > 0.0 {
+        let mark = todo::mark(theme).0.alpha(ring);
         match theme.skin {
             Skin::Fluent => {
                 frame.clip(x, y + h - 2.0, w, 2.0);
@@ -9477,16 +9961,22 @@ pub(crate) mod tests {
         assert_eq!(hint.step(Some(Hit::Shelf(1)), start + ms(200)), None);
         let (on, shown) = hint.step(Some(Hit::Shelf(1)), start + HINT_AFTER + HINT_IN / 2).unwrap();
         assert_eq!(on, Hit::Shelf(1));
-        assert!((shown - 0.5).abs() < 0.01, "{shown}");
+        // (Eased in, as what comes: more than half at half the time.)
+        assert!(shown > 0.5 && shown < 1.0, "{shown}");
         assert_eq!(hint.due(start + HINT_AFTER + HINT_IN / 2), Some(start + HINT_AFTER + HINT_IN / 2));
         assert_eq!(hint.step(Some(Hit::Shelf(1)), start + ms(2000)), Some((Hit::Shelf(1), 1.0)));
         assert_eq!(hint.due(start + ms(2000)), None);
-        // (Onto another: from the start again.)
-        assert_eq!(hint.step(Some(Hit::Copied(3)), start + ms(2010)), None);
-        assert_eq!(hint.due(start + ms(2010)), Some(start + ms(2010) + HINT_AFTER));
-        // (Onto what may not be looked at, or nothing: none, nothing due.)
-        assert_eq!(hint.step(Some(Hit::Settings), start + ms(3000)), None);
-        assert_eq!(hint.due(start + ms(3000)), None);
+        // (Onto another: the one said going, from as far in as it was, then from the start again.)
+        assert_eq!(hint.step(Some(Hit::Copied(3)), start + ms(2010)), Some((Hit::Shelf(1), 1.0)));
+        let (went, going) = hint.step(Some(Hit::Copied(3)), start + ms(2010) + HINT_OUT / 2).unwrap();
+        assert!(went == Hit::Shelf(1) && going < 1.0 && going > 0.0, "{going}");
+        assert_eq!(hint.due(start + ms(2010) + HINT_OUT / 2), Some(start + ms(2010) + HINT_OUT / 2));
+        assert_eq!(hint.step(Some(Hit::Copied(3)), start + ms(2010) + HINT_OUT), None);
+        assert_eq!(hint.due(start + ms(2010) + HINT_OUT), Some(start + ms(2010) + HINT_AFTER));
+        // (Onto what may not be looked at, or nothing: the one said going, then none, nothing due.)
+        assert_eq!(hint.step(Some(Hit::Settings), start + ms(3000)), Some((Hit::Copied(3), 1.0)));
+        assert_eq!(hint.step(Some(Hit::Settings), start + ms(3000) + HINT_OUT), None);
+        assert_eq!(hint.due(start + ms(3000) + HINT_OUT), None);
         assert_eq!(hint.step(None, start + ms(4000)), None);
     }
 
@@ -9845,7 +10335,7 @@ otepad.exe", "Notepad"),
                         let pill = crate::ui::pill::Pill::new(current.dots.clone(), 1, lost, name, barred.small, measure);
                         pill.paint(frame, (x, y), dark, barred.text3.alpha(0.5), barred.signal);
                         for (at, button) in crate::ui::buttons::ALL.iter().enumerate() {
-                            crate::ui::buttons::paint(frame, Point { x: x + 200.0 + at as f32 * 26.0, y: y + 11.0 }, *button, false, false, dark, barred.text3.alpha(0.5), 1.0);
+                            crate::ui::buttons::paint(frame, Point { x: x + 200.0 + at as f32 * 26.0, y: y + 11.0 }, *button, 0.0, 0.0, dark, barred.text3.alpha(0.5), 1.0);
                         }
                         y += 40.0;
                     }
@@ -11432,6 +11922,7 @@ otepad.exe", "Notepad"),
         assert!(texts.iter().any(|text| text == "62%") && !texts.iter().any(|text| text.contains("剩余")), "{texts:?}");
         // The dock: Codex's ring and figure, its week the tightest.
         let codex = |scene: &Scene| {
+            eased_forgotten();
             let dock = ai::dock_of(scene.prefs, Lang::Zh, Some(&usage), now);
             let slot = dock.slots.iter().find(|slot| slot.source == ai::Source::Codex).unwrap().clone();
             let said = Said::default();
@@ -11644,7 +12135,7 @@ otepad.exe", "Notepad"),
             let rows = Lane { id: "devices".into(), blocks: vec![head("设备", "", "", false), Block::Devices { devices: devices.to_vec(), rings: false, full: true }], ink };
             save(&rows, &|_, _| {}, 0.0, format!("rows-{count}"));
             let bare = Lane { id: "devices".into(), blocks: vec![head("设备", "", "", false)], ink };
-            let named = |frame: &dyn Canvas, top: f32| paint_devices(frame, &scene, ink, devices, Devices::Named(1), (theme.pad_x, top, width), &|_| {});
+            let named = |frame: &dyn Canvas, top: f32| paint_devices(frame, &scene, ink, devices, Devices::Named(1), (theme.pad_x, top, width), "devices", &|_| {});
             save(&bare, &named, count as f32 * (DEVICE_NAMED_GAP + DEVICE_NAMED), format!("named-{count}"));
             // (The rows of small rings drawn as close as the bars' rows: a smaller ring, its name up to its figure.)
             let close = |frame: &dyn Canvas, top: f32| {
@@ -12052,12 +12543,13 @@ otepad.exe", "Notepad"),
         Address::Gateway.noted_copied(now);
         let said = |at: std::time::Duration| Address::Gateway.said(now + at);
         assert_eq!((said(std::time::Duration::ZERO), said(COPIED_FADE), said(COPIED_FOR / 2), said(COPIED_FOR)), (0, 255, 255, 0));
-        assert!((1..255).contains(&said(COPIED_FADE / 2)) && (1..255).contains(&said(COPIED_FOR - COPIED_FADE / 2)));
-        assert!(said(COPIED_FADE / 4) < said(COPIED_FADE / 2) && said(COPIED_FOR - COPIED_FADE / 4) < said(COPIED_FOR - COPIED_FADE / 2));
+        assert!((1..255).contains(&said(COPIED_FADE / 2)) && (1..255).contains(&said(COPIED_FOR - COPIED_BACK / 2)));
+        assert!(said(COPIED_FADE / 4) < said(COPIED_FADE / 2) && said(COPIED_FOR - COPIED_BACK / 4) < said(COPIED_FOR - COPIED_BACK / 2));
         assert_eq!(Address::V4.said(now + COPIED_FADE), 0);
-        assert_eq!(copied_due(now), Some(now + COPIED_FRAME));
-        assert_eq!(copied_due(now + COPIED_FADE), Some(now + COPIED_FOR - COPIED_FADE));
-        assert_eq!(copied_due(now + COPIED_FOR - COPIED_FADE), Some(now + COPIED_FOR - COPIED_FADE + COPIED_FRAME));
+        let frame = super::super::motion::frame();
+        assert_eq!(copied_due(now), Some(now + frame));
+        assert_eq!(copied_due(now + COPIED_FADE), Some(now + COPIED_FOR - COPIED_BACK));
+        assert_eq!(copied_due(now + COPIED_FOR - COPIED_BACK), Some(now + COPIED_FOR - COPIED_BACK + frame));
         assert_eq!(copied_due(now + COPIED_FOR), None);
     }
 
@@ -13567,7 +14059,7 @@ seven".into()));
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: Box::leak(Box::new(Seen::of(history))), pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let devices = [device("a", DeviceKind::Headphones, 100, false), device("b", DeviceKind::Keyboard, 42, false), device("c", DeviceKind::Mouse, 40, false), device("d", DeviceKind::Gamepad, 70, false)];
         let recorder = Recorder::new(&Nothing, 1.0, (0.0, 0.0));
-        paint_devices(&recorder, &scene, theme.ink("devices"), &devices, Devices::Named(3), (10.0, 0.0, 648.0), &|_| {});
+        paint_devices(&recorder, &scene, theme.ink("devices"), &devices, Devices::Named(3), (10.0, 0.0, 648.0), "devices", &|_| {});
         let centres: Vec<Point> = recorder.parts().into_iter().flat_map(|part| part.ops).filter_map(|op| if let Op::Icon { centre, .. } = op { Some(centre) } else { None }).collect();
         let across = (648.0 - 2.0 * DEVICE_NAMED_APART) / 3.0;
         let (first, rows) = (10.0 + DEVICE_NAMED_RING.0 / 2.0, DEVICE_NAMED_GAP + DEVICE_NAMED);
@@ -13589,6 +14081,7 @@ seven".into()));
         let theme = Theme::new(Skin::Glass, true);
         let ink = theme.ink("devices");
         let drawn = |device: &DeviceSample| {
+            eased_forgotten();
             let recorder = Recorder::new(&Nothing, 1.0, (0.0, 0.0));
             device_ring(&recorder, &theme, ink, device, Point { x: 50.0, y: 50.0 }, DEVICE_RING);
             let ops: Vec<Op> = recorder.parts().into_iter().flat_map(|part| part.ops).collect();
@@ -13624,6 +14117,26 @@ seven".into()));
         assert!(!bolt && unread.len() == 1 && unread[0].2 == theme.track && unread[0].1 >= TAU);
         assert_eq!(icon, Some(theme.text3));
         assert!(!DeviceSample { level: None, ..device("a", DeviceKind::Headphones, 50, false) }.low());
+    }
+
+    /// A reading drawn as a share is drawn first where it is, then, read anew, goes there from as far as it was drawn,
+    /// keeping its window drawing and its picture drawn anew till it is there (with motion reduced, there at once).
+    #[test]
+    fn a_reading_read_anew_goes_there_from_where_it_was_drawn() {
+        eased_forgotten();
+        let _ = (gliding_drawn(), easing());
+        assert_eq!(eased("a share", 0.2), 0.2);
+        assert!(!gliding_drawn() && !easing(), "first drawn where it is");
+        let shown = eased("a share", 0.8);
+        if crate::ui::motion::reduced() {
+            assert_eq!(shown, 0.8);
+        } else {
+            assert!((0.2..0.8).contains(&shown), "{shown}");
+            assert!(gliding_drawn() && easing());
+            std::thread::sleep(crate::ui::motion::STANDARD);
+            assert_eq!(eased("a share", 0.8), 0.8);
+        }
+        assert!(!gliding_drawn() && !easing(), "there, nothing more to draw");
     }
 
     pub(crate) fn device(key: &str, kind: DeviceKind, level: u8, charging: bool) -> DeviceSample {
@@ -15261,14 +15774,14 @@ seven".into()));
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let card = |held| NoteCard { number: 1, title: "Title".into(), lines: vec!["line".into()], when: "now".into(), colour: Default::default(), held };
         let room = (10.0, 20.0, 170.0, 104.0);
-        type Paint = fn(&dyn Canvas, &Scene, &NoteCard, (f32, f32, f32, f32), bool);
+        type Paint = fn(&dyn Canvas, &Scene, &NoteCard, (f32, f32, f32, f32), f32);
         for (paint, what) in [(paint_note_card as Paint, "card"), (paint_note_row as Paint, "row")] {
             let drawn = |held| {
                 let reach = Reach::default();
-                paint(&reach, &scene, &card(held), room, false);
+                paint(&reach, &scene, &card(held), room, 0.0);
                 (reach.reach.get().unwrap(), reach.said.take())
             };
-            let (away, said) = drawn(Held::Away);
+            let (away, said) = drawn(Held::Away(ROOM_ALL));
             assert!(said.is_empty(), "{what}: {said:?}");
             assert!((away.0 - 10.0).abs() < 1.0 && (away.1 - 20.0).abs() < 1.0 && (away.2 - 180.0).abs() < 1.0 && (away.3 - 124.0).abs() < 1.0, "{what}: {away:?}");
             let ((pressed, said), (whole, _)) = (drawn(Held::Pressed), drawn(Held::Not));
@@ -15296,11 +15809,18 @@ seven".into()));
         let id = 0x5EED_0001;
         let hit = Hit::Shelf(id);
         let tiles = [Tile { id, label: "Held".into(), about: String::new(), face: Face::Link, pinned: false, when: None, tags: Vec::new(), badge: None, part: None, group: Grouped::Alone }];
-        let drawn = || {
+        // (Pressed: as the window's lights have it, held down a while.)
+        let mut held = crate::ui::thumb::Dots::new();
+        let since = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        held.light(since, None, Some(hit));
+        held.light(std::time::Instant::now(), None, Some(hit));
+        let held_scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::En, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &held, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
+        let drawn_in = |scene: &Scene| {
             let (reach, mut hits) = (Reach::default(), Vec::new());
-            paint_shelf(&reach, &scene, ink, (0.0, 0.0, 324.0), &tiles, &LanePage::default(), Shows::View(ShelfView::Cards), STATION_TALL, None, false, &mut hits);
+            paint_shelf(&reach, scene, ink, (0.0, 0.0, 324.0), &tiles, &LanePage::default(), Shows::View(ShelfView::Cards), STATION_TALL, None, false, &mut hits);
             (reach.reach.get().unwrap(), reach.said.take(), hits.iter().any(|one| one.4 == hit))
         };
+        let drawn = || drawn_in(&scene);
         let (whole, said, pressed_there) = drawn();
         assert!(said.contains(&"Held".to_string()) && pressed_there, "{said:?}");
         carry_tiles(vec![hit]);
@@ -15309,7 +15829,7 @@ seven".into()));
         assert!(!said.contains(&"Held".to_string()) && pressed_there, "{said:?}");
         assert!((away.0 - whole.0).abs() < 1.0 && (away.1 - whole.1).abs() < 1.0, "{away:?} of {whole:?}");
         press_tile(Some(hit));
-        let (pressed, ..) = drawn();
+        let (pressed, ..) = drawn_in(&held_scene);
         press_tile(None);
         let plate = (324.0 - SHELF_GAP * 2.0) / 3.0 * PLATE;
         assert!(pressed.1 > whole.1 + plate * (1.0 - PRESSED_IN) / 2.0 * 0.5 && pressed.0 > whole.0, "{pressed:?} of {whole:?}");
@@ -15524,9 +16044,9 @@ seven".into()));
                     Skin::Fluent => Some(super::super::theme::accent(dark)),
                     Skin::Paper => None,
                 };
-                let hovered = drawn(&|frame| tile_plate(frame, &theme, room, 8.0, true, false));
+                let hovered = drawn(&|frame| tile_plate(frame, &theme, room, 8.0, 1.0, 0.0));
                 for lit in [false, true] {
-                    let chosen = drawn(&|frame| tile_plate(frame, &theme, room, 8.0, lit, true));
+                    let chosen = drawn(&|frame| tile_plate(frame, &theme, room, 8.0, if lit { 1.0 } else { 0.0 }, 1.0));
                     assert!(chosen.iter().all(|op| !hovered.contains(op)), "{skin:?} {dark} {lit}: drawn as under the pointer");
                     match mark {
                         Some(mark) => {
@@ -15576,7 +16096,7 @@ seven".into()));
         carry_tiles(vec![one, two, three]);
         land_tiles(vec![two], std::time::Instant::now());
         assert!(matches!(tile_held(two), Held::Not) && tile_landed(two).is_some());
-        assert!(matches!(tile_held(one), Held::Away) && matches!(tile_held(three), Held::Away) && tile_landed(one).is_none());
+        assert!(matches!(tile_held(one), Held::Away(_)) && matches!(tile_held(three), Held::Away(_)) && tile_landed(one).is_none());
         assert_eq!(away_tiles(), [one, three]);
         land_tiles(vec![one, three], std::time::Instant::now());
         assert!(away_tiles().is_empty());
@@ -15596,13 +16116,13 @@ seven".into()));
         carry_tiles(vec![one, two]);
         settle_tiles(&[one]);
         assert!(matches!(tile_held(one), Held::Not) && tile_landed(one).is_none());
-        assert_eq!(tile_face(one, face), face);
-        assert!(matches!(tile_held(two), Held::Away));
+        assert_eq!(tile_face(one, 1.0, face), face);
+        assert!(matches!(tile_held(two), Held::Away(_)));
         // (Put back otherwise, it springs back from smaller.)
         land_tiles(vec![two], std::time::Instant::now());
-        assert_ne!(tile_face(two, face), face);
+        assert_ne!(tile_face(two, 1.0, face), face);
         settle_tiles(&[two]);
-        assert_eq!(tile_face(two, face), face);
+        assert_eq!(tile_face(two, 1.0, face), face);
     }
 
     /// A slider's knob, its filling all the way and the pointer on it, reaches past its track's end no further than
@@ -16108,6 +16628,36 @@ seven".into()));
         assert_eq!(shows(320.0, 600.0).0, calendar::Look::Month);
         assert_eq!(shows(640.0, 420.0).0, calendar::Look::Beside);
         crate::calendar::store::pretend(Vec::new());
+    }
+
+    /// The outline of a room left shows whole while what was carried off it is far, and goes as it comes near: none as
+    /// it is about to land, never more as it comes nearer.
+    #[test]
+    fn a_room_left_shows_less_as_what_left_it_comes_back() {
+        assert_eq!(room_shown(400.0), ROOM_ALL);
+        assert_eq!(room_shown(0.5), 0);
+        let mut was = ROOM_ALL;
+        for left in (0..=400).rev().map(|tenth| tenth as f32 / 10.0) {
+            let now = room_shown(left);
+            assert!(now <= was, "at {left}: {now} after {was}");
+            was = now;
+        }
+    }
+
+    /// A window that draws what is carried off it is known to have drawn the things put back in their rooms before it
+    /// began to draw: not those put back as it drew, nor after.
+    #[test]
+    fn a_window_has_drawn_what_was_put_back_before_it_drew() {
+        let window = 0x5eed;
+        room_settled();
+        let before = rooms_settled();
+        let drawing = drawing_rooms(window);
+        room_settled();
+        drop(drawing);
+        assert!(rooms_drawn_in(window) >= before);
+        assert!(rooms_drawn_in(window) < rooms_settled(), "put back as it drew: not drawn yet");
+        drop(drawing_rooms(window));
+        assert!(rooms_drawn_in(window) >= rooms_settled());
     }
 
 }

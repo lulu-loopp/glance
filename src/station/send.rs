@@ -27,16 +27,17 @@ use crate::ui::icons::Icon;
 use crate::ui::menu::{Item, Mark};
 use crate::ui::text::Lang;
 
-/// How long the strip takes to rise, and to go down.
-const RISE: Duration = Duration::from_millis(260);
-const FALL: Duration = Duration::from_millis(220);
-/// How long a device takes to grow as the pointer comes over it, and to shrink back as it leaves; how much larger it
-/// grows.
-const GROW: Duration = Duration::from_millis(220);
-const SHRINK: Duration = Duration::from_millis(180);
+/// How long the strip takes to rise (as a page opens: `ENTER`), and to go down (as it leaves: `LEAVE`), each from as
+/// far up as it is. With Windows' animation effects off, it fades where it is, over `REDUCED`.
+const RISE: Duration = crate::ui::motion::LARGE;
+const FALL: Duration = crate::ui::motion::leaving(RISE);
+/// How long a device takes to grow as the pointer comes over it, and to shrink back as it leaves (a small move, from
+/// as grown as it is: `MOVE`); how much larger it grows.
+const GROW: Duration = crate::ui::motion::STANDARD;
+const SHRINK: Duration = crate::ui::motion::leaving(GROW);
 pub const GROWN: f32 = 0.18;
-/// How long a device's tick takes to come, sent.
-const TICK: Duration = Duration::from_millis(300);
+/// How long a device's tick takes to come, sent (as a small thing appears: `ENTER`).
+const TICK: Duration = crate::ui::motion::STANDARD;
 /// How long what became of a sending is shown after it is over: sent, and not.
 const STAYS_SENT: Duration = Duration::from_millis(1100);
 const STAYS_NOT: Duration = Duration::from_millis(2400);
@@ -51,19 +52,20 @@ struct Chip {
     job: Option<(u64, Option<Instant>)>,
 }
 
-/// The strip: the drag it rose for (see `drag::announce`), when it rose (as far up as it was then, rising again as it
-/// went down), the devices on it, whether what is dragged may not leave this PC, the device the pointer is over and
-/// the one it left (each by its key, see `key_of`, and since when), when it began to go down, when the devices were
+/// The strip: the drag it rose for (see `drag::announce`), when it rose (and as far up as it was then, rising again as
+/// it went down), the devices on it, whether what is dragged may not leave this PC, the device the pointer is over and
+/// the one it left (each by its key, see `key_of`, since when, and how grown it was then), when it began to go down
+/// (and as far up as it was then), when the devices were
 /// asked to say themselves and how many times since, where on the screen what was let go on a device went (the drag,
 /// its mark's middle), and what it showed as it was last drawn.
 struct Strip {
     drag: u64,
-    rose: Instant,
+    rose: (Instant, f32),
     chips: Vec<Chip>,
     stays_here: bool,
-    over: Option<(u64, Instant)>,
-    left: Option<(u64, Instant)>,
-    falls: Option<Instant>,
+    over: Option<(u64, Instant, f32)>,
+    left: Option<(u64, Instant, f32)>,
+    falls: Option<(Instant, f32)>,
     asked: Instant,
     announced: usize,
     into: Option<(u64, POINT)>,
@@ -154,22 +156,23 @@ pub fn key_of(fingerprint: &str) -> u64 {
     hasher.finish()
 }
 
-/// How far `t` (0 to 1) of the way is eased out: fast, then slow.
-fn eased(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
-
-/// How far `t` (0 to 1) of the way is sprung: past where it goes, and back (as the mock-up's spring).
-fn sprung(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    let (c1, c3) = (1.70158, 2.70158);
-    1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
-}
-
-/// How far into `span` `since` is, at `now` (0 to 1).
-fn into(since: Instant, span: Duration, now: Instant) -> f32 {
+/// How far into `span` `since` is, at `now` (0 to 1): all of it at once with Windows' animation effects off, where
+/// what takes it moves (`moves`).
+fn into(since: Instant, span: Duration, now: Instant, moves: bool) -> f32 {
+    if moves && crate::ui::motion::reduced() {
+        return 1.0;
+    }
     (now.saturating_duration_since(since).as_secs_f32() / span.as_secs_f32()).clamp(0.0, 1.0)
+}
+
+/// How long the strip takes to rise or go down (`going`): faded where it is with Windows' animation effects off.
+fn rising(going: bool) -> Duration {
+    match (crate::ui::motion::reduced(), going) {
+        (true, false) => crate::ui::motion::REDUCED,
+        (true, true) => crate::ui::motion::leaving(crate::ui::motion::REDUCED),
+        (false, false) => RISE,
+        (false, true) => FALL,
+    }
 }
 
 /// How long what became of a sending is shown after it is over.
@@ -183,15 +186,28 @@ fn stays(state: &Sending) -> Duration {
 
 impl Strip {
     fn new(drag: u64, now: Instant) -> Strip {
-        Strip { drag, rose: now, chips: Vec::new(), stays_here: false, over: None, left: None, falls: None, asked: now, announced: 0, into: None, drawn: None }
+        Strip { drag, rose: (now, 0.0), chips: Vec::new(), stays_here: false, over: None, left: None, falls: None, asked: now, announced: 0, into: None, drawn: None }
     }
 
     /// Rising again at `now`, from as far up as it is (going down: no more).
     fn rise_again(&mut self, now: Instant) {
-        // (Risen `t` of its time, it is `1 - (1 - t)³` up: see `eased`.)
-        let up = self.up(now).clamp(0.0, 1.0);
-        self.rose = now.checked_sub(RISE.mul_f32(1.0 - (1.0 - up).cbrt())).unwrap_or(now);
+        self.rose = (now, self.up(now).clamp(0.0, 1.0));
         self.falls = None;
+    }
+
+    /// Going down from `now`, from as far up as it is.
+    fn fall(&mut self, now: Instant) {
+        self.falls = Some((now, self.up(now).clamp(0.0, 1.0)));
+    }
+
+    /// How grown the device `key` is at `now` (0 to 1).
+    fn grown(&self, key: u64, now: Instant) -> f32 {
+        use crate::ui::motion::MOVE;
+        match (self.over, self.left) {
+            (Some((over, since, from)), _) if over == key => from + (1.0 - from) * MOVE.at(into(since, GROW, now, true)),
+            (_, Some((left, since, from))) if left == key => from * (1.0 - MOVE.at(into(since, SHRINK, now, true))),
+            _ => 0.0,
+        }
     }
 
     /// Whether `chip` is being sent to (a sending of its not over: one not told of yet is waiting), as `sendings` say.
@@ -201,9 +217,10 @@ impl Strip {
 
     /// How far up it is at `now`.
     fn up(&self, now: Instant) -> f32 {
+        use crate::ui::motion::{ENTER, LEAVE};
         match self.falls {
-            Some(falls) => 1.0 - eased(into(falls, FALL, now)),
-            None => eased(into(self.rose, RISE, now)),
+            Some((falls, from)) => from * (1.0 - LEAVE.at(into(falls, rising(true), now, false))),
+            None => self.rose.1 + (1.0 - self.rose.1) * ENTER.at(into(self.rose.0, rising(false), now, false)),
         }
     }
 
@@ -219,16 +236,12 @@ impl Strip {
             .iter()
             .map(|chip| {
                 let key = key_of(&chip.device.fingerprint);
-                let grown = match (self.over, self.left) {
-                    (Some((over, since)), _) if over == key => sprung(into(since, GROW, now)),
-                    (_, Some((left, since))) if left == key => 1.0 - eased(into(since, SHRINK, now)),
-                    _ => 0.0,
-                };
+                let grown = self.grown(key, now);
                 let sending = Self::sending(chip, sendings).map(|state| {
-                    let ticked = chip.job.and_then(|(_, ended)| ended).filter(|_| state == Sending::Sent).map_or(0.0, |ended| sprung(into(ended, TICK, now)));
+                    let ticked = chip.job.and_then(|(_, ended)| ended).filter(|_| state == Sending::Sent).map_or(0.0, |ended| crate::ui::motion::ENTER.at(into(ended, TICK, now, true)));
                     (state, ticked)
                 });
-                ChipShown { key, alias: chip.device.alias.clone(), kind: chip.device.kind.clone(), grown, lit: open && !self.stays_here && self.over.is_some_and(|(over, _)| over == key), sending }
+                ChipShown { key, alias: chip.device.alias.clone(), kind: chip.device.kind.clone(), grown, lit: open && !self.stays_here && self.over.is_some_and(|(over, ..)| over == key), sending }
             })
             .collect();
         Shown { up: self.up(now), open: open && !self.stays_here, stays_here: open && self.stays_here, chips }
@@ -298,10 +311,10 @@ pub fn tick(now: Instant) -> (bool, Option<Duration>) {
         }
     }
     if !open && strip.falls.is_none() && lingered {
-        strip.falls = Some(now);
+        strip.fall(now);
     }
-    if let Some(falls) = strip.falls {
-        if now.saturating_duration_since(falls) >= FALL {
+    if let Some((falls, _)) = strip.falls {
+        if now.saturating_duration_since(falls) >= rising(true) {
             for (job, _) in strip.chips.iter().filter_map(|chip| chip.job) {
                 crate::nearby::forget(job);
             }
@@ -351,16 +364,25 @@ pub fn pretend(shown: Option<Shown>) {
     changed();
 }
 
+/// No device on the strip with anything held over it (no drag left: see `catch::Catchers::follow`).
+pub(super) fn none_over() {
+    let held = STRIP.lock().unwrap().as_ref().and_then(|strip| strip.over.map(|(key, ..)| key));
+    if let Some(key) = held {
+        over(key, false, Instant::now());
+    }
+}
+
 /// The pointer over the device `key` on the strip as something is dragged (none: off it, where it was over `key`).
 fn over(key: u64, on: bool, now: Instant) {
     let mut held = STRIP.lock().unwrap();
     let Some(strip) = held.as_mut() else { return };
-    let was = strip.over.map(|(over, _)| over);
+    let was = strip.over.map(|(over, ..)| over);
     if on && was != Some(key) {
-        strip.left = was.map(|was| (was, now));
-        strip.over = Some((key, now));
+        let from = strip.grown(key, now);
+        strip.left = was.map(|was| (was, now, strip.grown(was, now)));
+        strip.over = Some((key, now, from));
     } else if !on && was == Some(key) {
-        strip.left = Some((key, now));
+        strip.left = Some((key, now, strip.grown(key, now)));
         strip.over = None;
     }
     drop(held);
@@ -753,8 +775,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A device grows as the pointer comes over it (past its size, and back), and shrinks back as it leaves; it is
-    /// lit only where what is dragged may be let go there.
+    /// A device grows as the pointer comes over it, and shrinks back as it leaves, from as grown as it is; it is lit
+    /// only where what is dragged may be let go there.
     #[test]
     fn a_device_grows_under_the_pointer() {
         let now = Instant::now();
@@ -762,19 +784,22 @@ mod tests {
         let mut strip = Strip::new(1, now);
         strip.chips.push(Chip { device, job: None });
         let key = key_of("ab");
-        strip.over = Some((key, now));
+        strip.over = Some((key, now, 0.0));
         let sendings = std::collections::HashMap::new();
         let at = |after: u64, open: bool, strip: &Strip| strip.shown(now + Duration::from_millis(after), open, &sendings).chips[0].clone();
+        let grow = GROW.as_millis() as u64;
         assert_eq!(at(0, true, &strip).grown, 0.0);
-        assert!(at(150, true, &strip).grown > 1.0, "past its size as it springs");
-        assert!((at(400, true, &strip).grown - 1.0).abs() < 1e-4);
-        assert!(at(400, true, &strip).lit);
+        assert!(at(grow / 2, true, &strip).grown > 0.5 && at(grow / 2, true, &strip).grown < 1.0);
+        assert!((at(grow, true, &strip).grown - 1.0).abs() < 1e-4);
+        assert!(at(grow, true, &strip).lit);
         strip.stays_here = true;
-        assert!(!at(400, true, &strip).lit, "dimmed: what is dragged may not leave");
+        assert!(!at(grow, true, &strip).lit, "dimmed: what is dragged may not leave");
         assert!(strip.shown(now, true, &sendings).stays_here);
-        (strip.over, strip.left, strip.stays_here) = (None, Some((key, now)), false);
-        assert!(at(90, true, &strip).grown > 0.0 && at(90, true, &strip).grown < 1.0);
-        assert_eq!(at(200, true, &strip).grown, 0.0);
+        // (Left half grown: shrinking from there.)
+        (strip.over, strip.left, strip.stays_here) = (None, Some((key, now, 0.5)), false);
+        assert!((at(0, true, &strip).grown - 0.5).abs() < 1e-4);
+        assert!(at(30, true, &strip).grown > 0.0 && at(30, true, &strip).grown < 0.5);
+        assert_eq!(at(SHRINK.as_millis() as u64 + 1, true, &strip).grown, 0.0);
         assert!(!at(200, false, &strip).lit);
     }
 
@@ -832,19 +857,25 @@ mod tests {
         super::super::drag::ended(super::super::drag::Dragged::Not);
     }
 
-    /// The strip rises over its time and goes down over its; a sending to a device is shown waiting till it is told
-    /// of, and its tick comes as it is sent.
+    /// The strip rises over its time and goes down over its, each from as far up as it is; a sending to a device is
+    /// shown waiting till it is told of, and its tick comes as it is sent.
     #[test]
     fn the_strip_rises_and_shows_how_a_sending_goes() {
         let now = Instant::now();
         let mut strip = Strip::new(1, now);
         let up = |after: u64, strip: &Strip| strip.up(now + Duration::from_millis(after));
+        let (rise, fall) = (RISE.as_millis() as u64, FALL.as_millis() as u64);
         assert_eq!(up(0, &strip), 0.0);
-        assert!(up(130, &strip) > 0.5);
-        assert_eq!(up(260, &strip), 1.0);
-        strip.falls = Some(now + Duration::from_millis(300));
-        assert!(up(400, &strip) < 0.5);
-        assert_eq!(up(520, &strip), 0.0);
+        assert!(up(rise / 2, &strip) > 0.5);
+        assert_eq!(up(rise, &strip), 1.0);
+        strip.falls = Some((now + Duration::from_millis(rise + 40), 1.0));
+        assert!(up(rise + 40 + fall / 2, &strip) > 0.5, "slow off as it goes");
+        assert_eq!(up(rise + 40 + fall, &strip), 0.0);
+        // (Going down half way and risen again: from there.)
+        strip.falls = Some((now, 0.5));
+        strip.rise_again(now);
+        assert!((up(0, &strip) - 0.5).abs() < 1e-4);
+        assert_eq!(up(rise, &strip), 1.0);
         strip.falls = None;
         let device = Device { fingerprint: "AB".into(), alias: "Fold".into(), model: None, kind: None, glance: false, pairs: false };
         strip.chips.push(Chip { device, job: Some((9, None)) });

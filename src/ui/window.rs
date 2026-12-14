@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindowVisible, LoadCursorW, HWND_TOP, RegisterClassW, SetCursor, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA,
     MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_FRAMECHANGED, SW_HIDE, SW_SHOWNOACTIVATE,
-    PostMessageW, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    PostMessageW, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -51,6 +51,8 @@ impl Drop for Window {
         super::keys::give_back(self.hwnd);
         super::todo::went(self.hwnd);
         super::naming::went(self.hwnd);
+        // (Sent no more frames: its handle may come to be another window's.)
+        super::motion::frames::forget(self.hwnd);
         let _ = unsafe { DestroyWindow(self.hwnd) };
         // (At its thread's end, what this thread kept may be gone before it.)
         let _ = TAKES.try_with(|takes| takes.borrow_mut().retain(|(of, _)| *of != self.hwnd.0 as isize));
@@ -152,6 +154,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         WM_CLOSE => {
             let _ = unsafe { PostMessageW(Some(hwnd), CLOSE_ASKED, WPARAM(0), LPARAM(0)) };
+            LRESULT(0)
+        }
+        // A frame of a menu going (one up has its frames handed it by its owner first: see `menu::FRAME`).
+        WM_TIMER if wparam.0 == super::menu::FRAME => {
+            super::motion::frames::took(hwnd);
+            super::menu::going_on();
+            LRESULT(0)
+        }
+        // A frame of the tip coming in.
+        WM_TIMER if wparam.0 == super::tip::FRAME => {
+            super::motion::frames::took(hwnd);
+            super::tip::coming_on();
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },

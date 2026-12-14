@@ -44,7 +44,7 @@ use super::canvas::{Align, Canvas, Color, Family, Fill, Font, Picture, Point};
 use super::gfx::{self, Frame, Gfx, Surface};
 use super::icons::Icon;
 use super::menu::{Colours, Look};
-use super::motion::Easing;
+use super::motion::{ENTER, LEAVE, MOVE, POP};
 use super::text::Lang;
 use super::theme::{self, Skin, Theme};
 use super::morph::{Part, Recorder};
@@ -173,7 +173,7 @@ pub type Cell = (u64, usize);
 
 /// Files it shows carried off it by Glance (see `carry`): their places drawn as left; put back in them, springing back
 /// to their size (since when). (Gone into another folder meanwhile, the same place there is another file's.)
-static AWAY_CELLS: Mutex<Vec<Cell>> = Mutex::new(Vec::new());
+static AWAY_CELLS: Mutex<Vec<(Cell, u8)>> = Mutex::new(Vec::new());
 static LANDED_CELLS: Mutex<Vec<(Cell, Instant)>> = Mutex::new(Vec::new());
 
 /// The longer side at most of the file it shows by itself as it is carried off it (DIPs): its picture made as small.
@@ -190,29 +190,24 @@ const PLAYED: u32 = WM_APP + 4;
 const SCREENS: u32 = WM_APP + 6;
 /// How the files it shows are carried off it changed (see `carry_cells`).
 const CARRIED: u32 = WM_APP + 7;
-/// Its timers: each frame while it moves; a look at the buttons pressed elsewhere, and at what changed.
+/// Its timers: each frame while it moves (the screen's: see `motion::frames`); a look at the buttons pressed elsewhere,
+/// and at what changed.
 const FRAME: usize = 1;
-const FRAME_MS: u32 = 10;
 const WATCH: usize = 2;
 const WATCH_MS: u32 = 30;
 
-/// How it moves: out of its tile (and how long, and how clear it is as it begins, and when it is whole), from one
-/// thing to another (and the new thing's fading in), back into its tile (and how clear it is when, as it goes).
-const OPEN_FOR: Duration = Duration::from_millis(280);
-const OPEN_EASE: Easing = Easing(0.2, 0.9, 0.25, 1.06);
+/// How it moves: out of its tile (as a thing a press brings up: `POP`, and how clear it is as it begins, clearing on
+/// the same curve), from one thing to another (the new thing fading in as the sheet moves), back into its tile (as a
+/// thing leaves: `LEAVE`, fading on that curve). See `Motion::lasts`.
+const OPEN_FOR: Duration = super::motion::LARGE;
 const OPEN_CLEAR: f32 = 0.3;
-const OPEN_WHOLE_AT: f32 = 0.55;
-const MOVE_FOR: Duration = Duration::from_millis(180);
+const MOVE_FOR: Duration = super::motion::STANDARD;
 /// A file of a group grown out of its place to be looked at by itself, or shrunk back into it.
-const INTO_FOR: Duration = Duration::from_millis(300);
+const INTO_FOR: Duration = super::motion::LARGE;
 /// A folder gone into or left, and how far what it holds and what holds it slide as they come in and go out (DIPs).
-const SLIDE_FOR: Duration = Duration::from_millis(260);
+const SLIDE_FOR: Duration = super::motion::LARGE;
 const SLIDE_BY: f32 = 60.0;
-const MOVE_EASE: Easing = Easing(0.2, 0.8, 0.2, 1.0);
-const FADE_IN: Duration = Duration::from_millis(150);
-const CLOSE_FOR: Duration = Duration::from_millis(200);
-const CLOSE_EASE: Easing = Easing(0.4, 0.0, 0.7, 1.0);
-const CLOSE_STILL: (f32, f32) = (0.7, 0.85);
+const CLOSE_FOR: Duration = super::motion::leaving(OPEN_FOR);
 
 /// Its parts (DIPs): its buttons (the bar, and the room round its parts: see `bar`, `inset`); its least width for a picture; its sizes for
 /// words, and for what has no picture; how much of the screen it takes at most, and how far from the screen's edges and
@@ -254,11 +249,11 @@ const LOUDNESS_PARTS: usize = 400;
 const STRIP: f32 = 38.0;
 const STRIP_IN: f32 = 10.0;
 const CONTROLS_FOR: Duration = Duration::from_millis(2000);
-const CONTROLS_FADE: Duration = Duration::from_millis(250);
+const CONTROLS_FADE: Duration = super::motion::leaving(super::motion::STANDARD);
 const SLIDER: f32 = 64.0;
 /// How large the knob on a track or the volume's slider is.
 const KNOB: f32 = 10.0;
-const SLIDER_FOR: Duration = Duration::from_millis(180);
+const SLIDER_FOR: Duration = super::motion::STANDARD;
 const OTHER: (f32, f32) = (400.0, 290.0);
 /// What is said of what cannot be played here.
 const UNPLAYABLE: (&str, &str) = ("无法在此播放该文件，按 Enter 用默认程序打开", "Can't play this file here. Press Enter to open it in its default app");
@@ -324,7 +319,22 @@ pub fn tiles(owner: HWND, tiles: Vec<(u64, RECT)>) {
 
 /// The files it shows carried off it now (see `carry`), or none.
 pub fn carry_cells(cells: Vec<Cell>) {
+    let cells: Vec<(Cell, u8)> = cells.into_iter().map(|cell| (cell, super::view::ROOM_ALL)).collect();
     let changed = std::mem::replace(&mut *AWAY_CELLS.lock().unwrap(), cells.clone()) != cells;
+    if changed {
+        carried_changed();
+    }
+}
+
+/// How much of the places files carried off it left shows (see `view::room_shown`), as they come back to them: drawn
+/// so.
+pub fn cells_back(shown: &[(Cell, u8)]) {
+    let mut changed = false;
+    for (cell, was) in AWAY_CELLS.lock().unwrap().iter_mut() {
+        if let Some(&(_, now)) = shown.iter().find(|(one, _)| one == cell) {
+            changed |= std::mem::replace(was, now) != now;
+        }
+    }
     if changed {
         carried_changed();
     }
@@ -335,7 +345,7 @@ pub fn land_cells(cells: Vec<Cell>, at: Instant) {
     if cells.is_empty() {
         return;
     }
-    AWAY_CELLS.lock().unwrap().retain(|away| !cells.contains(away));
+    AWAY_CELLS.lock().unwrap().retain(|(away, _)| !cells.contains(away));
     let mut landed = LANDED_CELLS.lock().unwrap();
     landed.retain(|(cell, when)| !cells.contains(cell) && when.elapsed() < super::view::LANDED_FOR);
     landed.extend(cells.into_iter().map(|cell| (cell, at)));
@@ -348,7 +358,8 @@ pub fn settle_cells(cells: &[Cell]) {
     if cells.is_empty() {
         return;
     }
-    AWAY_CELLS.lock().unwrap().retain(|away| !cells.contains(away));
+    super::view::room_settled();
+    AWAY_CELLS.lock().unwrap().retain(|(away, _)| !cells.contains(away));
     LANDED_CELLS.lock().unwrap().retain(|(cell, _)| !cells.contains(cell));
     carried_changed();
 }
@@ -356,8 +367,8 @@ pub fn settle_cells(cells: &[Cell]) {
 /// How the file `cell` is held (carried off; else `pressed`, as it is to be dragged out; else not), and when it was
 /// put back in its place, while it springs back to its size.
 fn cell_held(cell: Cell, pressed: bool) -> (Held, Option<Instant>) {
-    let held = if AWAY_CELLS.lock().unwrap().contains(&cell) {
-        Held::Away
+    let held = if let Some(&(_, shown)) = AWAY_CELLS.lock().unwrap().iter().find(|(away, _)| *away == cell) {
+        Held::Away(shown)
     } else if pressed {
         Held::Pressed
     } else {
@@ -370,7 +381,7 @@ fn cell_held(cell: Cell, pressed: bool) -> (Held, Option<Instant>) {
 /// Whether the file `cell` is carried off it now.
 #[cfg(test)]
 pub fn carried_off(cell: Cell) -> bool {
-    matches!(cell_held(cell, false).0, Held::Away)
+    matches!(cell_held(cell, false).0, Held::Away(_))
 }
 
 /// Whether the file `cell` springs back into its place now, put back.
@@ -1214,8 +1225,40 @@ enum Motion {
     /// A folder of the files shown gone into (`deeper`), or left: what it holds coming in from the side it goes
     /// towards as what was shown (see `Looker::slid`) goes out the other way, the sheet from where it was.
     Sliding { deeper: bool, was: Rect, start: Instant },
-    Closing { was: Rect, to: Rect, start: Instant },
+    /// Going back into its tile (`to`) from where it was (`was`), and as clear as it was then (`seen`).
+    Closing { was: Rect, to: Rect, start: Instant, seen: f32 },
     Resting,
+}
+
+impl Motion {
+    /// How long it takes. With Windows' animation effects off: opening and closing fade where it is (as a thing comes
+    /// and leaves then), a move to another thing fades it in where it goes, a folder's contents fade without sliding,
+    /// and a file of a group is shown by itself or back in it at once.
+    fn lasts(&self) -> Duration {
+        let reduced = super::motion::reduced();
+        match self {
+            Motion::Opening { .. } if reduced => super::motion::REDUCED,
+            Motion::Opening { .. } => OPEN_FOR,
+            Motion::Moving { .. } if reduced => super::motion::REDUCED,
+            Motion::Moving { .. } => MOVE_FOR,
+            Motion::Into { .. } | Motion::OutOf { .. } if reduced => Duration::ZERO,
+            Motion::Into { .. } | Motion::OutOf { .. } => INTO_FOR,
+            Motion::Sliding { .. } if reduced => super::motion::REDUCED,
+            Motion::Sliding { .. } => SLIDE_FOR,
+            Motion::Closing { .. } if reduced => super::motion::leaving(super::motion::REDUCED),
+            Motion::Closing { .. } => CLOSE_FOR,
+            Motion::Resting => Duration::ZERO,
+        }
+    }
+
+    /// How far it has gone at `now`, since `start` (0 to 1, not eased).
+    fn part(&self, start: Instant, now: Instant) -> f32 {
+        let lasts = self.lasts();
+        if lasts.is_zero() {
+            return 1.0;
+        }
+        (now.duration_since(start).as_secs_f32() / lasts.as_secs_f32()).clamp(0.0, 1.0)
+    }
 }
 
 /// How it is drawn at a moment: where (DIPs on its window), laid out how large, how clear, its body how clear.
@@ -1328,6 +1371,10 @@ struct Looker {
     pointer: Option<(f32, f32)>,
     tracking: bool,
     pressed: Option<Hit>,
+    /// How lit what the pointer is over, or just left, is, and how large the button it holds down is drawn; whether any
+    /// is on its way still (drawn each frame till they are there).
+    lights: crate::ui::motion::Lights<Hit>,
+    lighting: bool,
     /// A file pressed on (one of those shown together, or the file shown), and where (on the window, px): dragged out
     /// as the pointer goes far enough from there (see `drag_out`).
     drag_from: Option<(Given, (i32, i32))>,
@@ -1407,6 +1454,8 @@ impl Looker {
             pointer: None,
             tracking: false,
             pressed: None,
+            lights: Default::default(),
+            lighting: false,
             drag_from: None,
             lifting: None,
             hits: Vec::new(),
@@ -1507,7 +1556,7 @@ impl Looker {
         // (Shown as it is drawn, once it takes clicks only where its sheet is: see `appear`.)
         self.draw();
         unsafe {
-            let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
+            crate::ui::motion::frames::every(self.hwnd, FRAME);
             let _ = SetTimer(Some(self.hwnd), WATCH, WATCH_MS, None);
         }
         crate::widget::own_window_changed(self.monitor);
@@ -1521,9 +1570,10 @@ impl Looker {
             return;
         }
         let now = Instant::now();
-        let was = self.shape(now).at;
+        let shape = self.shape(now);
+        let was = shape.at;
         let to = self.tile_of(self.at).unwrap_or_else(|| shrunk(was, 0.92));
-        self.motion = Motion::Closing { was, to, start: now };
+        self.motion = Motion::Closing { was, to, start: now, seen: shape.opacity };
         self.dragging = None;
         // (Still as it goes back: its frame then shrinks with it.)
         if let Some(player) = &self.player {
@@ -1538,15 +1588,13 @@ impl Looker {
             let _ = unsafe { PostMessageW(Some(HWND(self.owner as *mut _)), tell, WPARAM(usize::MAX), LPARAM(0)) };
         }
         crate::app().controller.wake();
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-        }
+        crate::ui::motion::frames::every(self.hwnd, FRAME);
     }
 
     /// Gone: its window hidden, what it draws with and what it read let go of.
     fn gone(&mut self) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), FRAME);
+            crate::ui::motion::frames::none(self.hwnd, FRAME);
             let _ = KillTimer(Some(self.hwnd), WATCH);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -1638,9 +1686,7 @@ impl Looker {
         self.read_around();
         self.motion = Motion::Moving { was, start: now, fade: true };
         self.told_owner(at);
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-        }
+        crate::ui::motion::frames::every(self.hwnd, FRAME);
         crate::app().controller.wake();
         self.draw();
     }
@@ -1934,9 +1980,7 @@ impl Looker {
 
     /// The sheet in motion: drawn every frame until it rests, and what called it up told (the keys it takes change).
     fn moving(&mut self) {
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-        }
+        crate::ui::motion::frames::every(self.hwnd, FRAME);
         crate::app().controller.wake();
         self.draw();
     }
@@ -1995,9 +2039,7 @@ impl Looker {
             let was = self.shape(now).at;
             if was != self.target() {
                 self.motion = Motion::Moving { was, start: now, fade: false };
-                unsafe {
-                    let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-                }
+                crate::ui::motion::frames::every(self.hwnd, FRAME);
             }
         }
     }
@@ -2270,30 +2312,34 @@ impl Looker {
     fn shape(&self, now: Instant) -> Shape {
         let target = self.target();
         let size = |r: Rect| (r.w, r.h);
-        let part = |start: Instant, of: Duration| (now.duration_since(start).as_secs_f32() / of.as_secs_f32()).clamp(0.0, 1.0);
+        // (With Windows' animation effects off, nothing moves: see `Motion::lasts`.)
+        let still = super::motion::reduced();
+        let motion = self.motion;
+        let part = |start: Instant| motion.part(start, now);
+        let moved = |was: Rect, p: f32| if still { target } else { between(was, target, p) };
         match self.motion {
             Motion::Opening { from, start } => {
-                let p = OPEN_EASE.at(part(start, OPEN_FOR));
-                let opacity = if p < OPEN_WHOLE_AT { OPEN_CLEAR + (1.0 - OPEN_CLEAR) * p / OPEN_WHOLE_AT } else { 1.0 };
-                Shape { at: between(from, target, p), size: size(target), opacity, body: 1.0 }
+                let p = if still { ENTER.at(part(start)) } else { POP.at(part(start)) };
+                let opacity = if still { p } else { OPEN_CLEAR + (1.0 - OPEN_CLEAR) * p.min(1.0) };
+                Shape { at: moved(from, p), size: size(target), opacity, body: 1.0 }
             }
             Motion::Moving { was, start, fade } => {
-                let at = between(was, target, MOVE_EASE.at(part(start, MOVE_FOR)));
-                Shape { at, size: size(at), opacity: 1.0, body: if fade { part(start, FADE_IN) } else { 1.0 } }
+                let p = MOVE.at(part(start));
+                let at = moved(was, p);
+                Shape { at, size: size(at), opacity: 1.0, body: if fade { p } else { 1.0 } }
             }
             Motion::Into { was, start, .. } | Motion::OutOf { was, start, .. } => {
-                let at = between(was, target, MOVE_EASE.at(part(start, INTO_FOR)));
+                let at = between(was, target, MOVE.at(part(start)));
                 Shape { at, size: size(at), opacity: 1.0, body: 1.0 }
             }
             Motion::Sliding { was, start, .. } => {
-                let at = between(was, target, MOVE_EASE.at(part(start, SLIDE_FOR)));
+                let at = moved(was, MOVE.at(part(start)));
                 Shape { at, size: size(at), opacity: 1.0, body: 1.0 }
             }
-            Motion::Closing { was, to, start } => {
-                let p = CLOSE_EASE.at(part(start, CLOSE_FOR));
-                let (still_at, still) = CLOSE_STILL;
-                let opacity = if p < still_at { 1.0 - (1.0 - still) * p / still_at } else { still * (1.0 - (p - still_at) / (1.0 - still_at)) };
-                Shape { at: between(was, to, p), size: size(was), opacity: opacity.max(0.0), body: 1.0 }
+            Motion::Closing { was, to, start, seen } => {
+                let p = LEAVE.at(part(start));
+                let at = if still { was } else { between(was, to, p) };
+                Shape { at, size: size(was), opacity: seen * (1.0 - p), body: 1.0 }
             }
             Motion::Resting => Shape { at: target, size: size(target), opacity: 1.0, body: 1.0 },
         }
@@ -2302,11 +2348,9 @@ impl Looker {
     /// Whether it has done moving by `now`: rests (gone, where it was closing).
     fn settle(&mut self, now: Instant) {
         let done = match self.motion {
-            Motion::Opening { start, .. } => now.duration_since(start) >= OPEN_FOR,
-            Motion::Moving { start, fade, .. } => now.duration_since(start) >= MOVE_FOR.max(if fade { FADE_IN } else { Duration::ZERO }),
-            Motion::Into { start, .. } | Motion::OutOf { start, .. } => now.duration_since(start) >= INTO_FOR,
-            Motion::Sliding { start, .. } => now.duration_since(start) >= SLIDE_FOR,
-            Motion::Closing { start, .. } => now.duration_since(start) >= CLOSE_FOR,
+            Motion::Opening { start, .. } | Motion::Moving { start, .. } | Motion::Into { start, .. } | Motion::OutOf { start, .. } | Motion::Sliding { start, .. } | Motion::Closing { start, .. } => {
+                now.duration_since(start) >= self.motion.lasts()
+            }
             Motion::Resting => true,
         };
         if !done {
@@ -2319,15 +2363,13 @@ impl Looker {
         self.motion = Motion::Resting;
         self.slid = None;
         if !self.frames_wanted(now) {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), FRAME);
-            }
+            crate::ui::motion::frames::none(self.hwnd, FRAME);
         }
     }
 
     /// Whether it is drawn each frame at rest: what plays moves on, or files put back spring back into their places.
     fn frames_wanted(&self, now: Instant) -> bool {
-        self.plays_on(now) || cells_landing()
+        self.plays_on(now) || cells_landing() || self.lighting
     }
 
     /// How the files it shows are carried off it changed (see `carry_cells`): drawn so where it is up, and each frame
@@ -2338,9 +2380,7 @@ impl Looker {
         }
         self.draw();
         if cells_landing() {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-            }
+            crate::ui::motion::frames::every(self.hwnd, FRAME);
         }
     }
 
@@ -2363,6 +2403,8 @@ impl Looker {
         if !self.up() {
             return;
         }
+        // (What is carried off it drawn back in its place as it draws: see `view::drawing_rooms`.)
+        let _rooms = super::view::drawing_rooms(self.hwnd.0 as isize);
         let now = Instant::now();
         self.settle(now);
         if !self.up() {
@@ -2514,9 +2556,7 @@ impl Looker {
                         // (Sized anew for what it shows now.)
                         let now = Instant::now();
                         self.motion = Motion::Moving { was: self.shape(now).at, start: now, fade: false };
-                        unsafe {
-                            let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-                        }
+                        crate::ui::motion::frames::every(self.hwnd, FRAME);
                     }
                 }
             }
@@ -2571,6 +2611,15 @@ impl Looker {
         let placed = Matrix3x2::scale(sx, sy) * Matrix3x2::translation(shape.at.x, shape.at.y);
         frame.place(placed);
         let _moving = frame.moving_while(!matches!(self.motion, Motion::Resting));
+        // (What the pointer is over lit, by where things were drawn last: none other while one is held down, nor a file
+        // carried off its place, nothing of it drawn there: lit once it is back, from unlit.)
+        let away = |hit: Hit| matches!(hit, Hit::Cell(at) if self.listing().is_some_and(|listing| matches!(cell_held((listing.key, at), false).0, Held::Away(_))));
+        let over = self.pointer.and_then(|on| self.hit_at(on)).filter(|&hit| self.pressed.is_none_or(|pressed| pressed == hit) && !away(hit));
+        let held = self.pressed.filter(|&pressed| over == Some(pressed));
+        self.lighting = self.lights.light(Instant::now(), over.as_ref(), held.as_ref());
+        if self.lighting {
+            crate::ui::motion::frames::every(self.hwnd, FRAME);
+        }
         self.hits.clear();
         faded(frame, shape.opacity, || {
             let c = self.colours(frosted);
@@ -2669,26 +2718,28 @@ impl Looker {
             let wide = (frame.measure(label, font) + 14.0 + 6.0 + 22.0).ceil();
             right -= wide;
             let at = Rect { x: right, y: pad + (NAME - BUTTON) / 2.0, w: wide, h: BUTTON };
-            let lit = self.pointer_on(at) && self.pressed.is_none_or(|pressed| pressed == hit);
-            // (Glass's each a pill of its glass, as its buttons on the panel are; Windows 11's main one in its accent and the
-            // other plain, as its own are; chart paper's main one in its ink.)
-            let ink = if self.skin == Skin::Glass {
-                super::view::glass_pill(frame, theme, (at.x, at.y, at.w, at.h), radius, lit);
-                theme.text
-            } else {
-                let (fill, ink) = if main { (accent, on_accent) } else { (theme.track, theme.text) };
-                frame.fill_rounded(fill, at.x, at.y, at.w, at.h, radius);
-                if lit {
-                    frame.fill_rounded(if main { Color::hex(0xFFFFFF, if self.dark { 0.12 } else { 0.16 }) } else { theme.hover }, at.x, at.y, at.w, at.h, radius);
-                }
-                if !main {
-                    frame.stroke_rounded(Fill::Solid(theme.rule), at.x, at.y, at.w, at.h, radius, 1.0);
-                }
-                ink
-            };
-            frame.icon(icon, Point { x: at.x + 11.0 + 7.0, y: at.y + BUTTON / 2.0 }, 14.0, ink);
-            let (ascent, descent) = frame.gfx.baseline(font);
-            frame.text(label, font, ink, at.x + 11.0 + 14.0 + 6.0, at.y + (BUTTON - ascent - descent) / 2.0, wide, Align::Start);
+            let lit = self.lights.lit(&hit, self.pointer_on(at) && self.pressed.is_none_or(|pressed| pressed == hit));
+            frame.scaled(at.x + at.w / 2.0, at.y + at.h / 2.0, self.lights.pressed(&hit), |frame| {
+                // (Glass's each a pill of its glass, as its buttons on the panel are; Windows 11's main one in its accent and
+                // the other plain, as its own are; chart paper's main one in its ink.)
+                let ink = if self.skin == Skin::Glass {
+                    super::view::glass_pill(frame, theme, (at.x, at.y, at.w, at.h), radius, lit);
+                    theme.text
+                } else {
+                    let (fill, ink) = if main { (accent, on_accent) } else { (theme.track, theme.text) };
+                    frame.fill_rounded(fill, at.x, at.y, at.w, at.h, radius);
+                    if lit > 0.0 {
+                        frame.fill_rounded(if main { Color::hex(0xFFFFFF, if self.dark { 0.12 } else { 0.16 }) } else { theme.hover }.alpha(lit), at.x, at.y, at.w, at.h, radius);
+                    }
+                    if !main {
+                        frame.stroke_rounded(Fill::Solid(theme.rule), at.x, at.y, at.w, at.h, radius, 1.0);
+                    }
+                    ink
+                };
+                frame.icon(icon, Point { x: at.x + 11.0 + 7.0, y: at.y + BUTTON / 2.0 }, 14.0, ink);
+                let (ascent, descent) = frame.gfx.baseline(font);
+                frame.text(label, font, ink, at.x + 11.0 + 14.0 + 6.0, at.y + (BUTTON - ascent - descent) / 2.0, wide, Align::Start);
+            });
             self.hits.push((at, hit));
             right -= 8.0;
         }
@@ -2715,14 +2766,16 @@ impl Looker {
         let mut left = pad;
         if self.deeper() {
             let at = Rect { x: pad, y: pad + (NAME - BUTTON) / 2.0, w: BUTTON, h: BUTTON };
-            let lit = self.pointer_on(at) && self.pressed.is_none_or(|pressed| pressed == Hit::Back);
-            if self.skin == Skin::Glass {
-                super::view::glass_pill(frame, theme, (at.x, at.y, at.w, at.h), radius, lit);
-            } else {
-                frame.fill_rounded(if lit { theme.hover } else { theme.track }, at.x, at.y, at.w, at.h, radius);
-                frame.stroke_rounded(Fill::Solid(theme.rule), at.x, at.y, at.w, at.h, radius, 1.0);
-            }
-            frame.icon(Icon::ChevronLeft, Point { x: at.x + BUTTON / 2.0, y: at.y + BUTTON / 2.0 }, 16.0, theme.text);
+            let lit = self.lights.lit(&Hit::Back, self.pointer_on(at) && self.pressed.is_none_or(|pressed| pressed == Hit::Back));
+            frame.scaled(at.x + at.w / 2.0, at.y + at.h / 2.0, self.lights.pressed(&Hit::Back), |frame| {
+                if self.skin == Skin::Glass {
+                    super::view::glass_pill(frame, theme, (at.x, at.y, at.w, at.h), radius, lit);
+                } else {
+                    frame.fill_rounded(theme.track.mix(theme.hover, lit), at.x, at.y, at.w, at.h, radius);
+                    frame.stroke_rounded(Fill::Solid(theme.rule), at.x, at.y, at.w, at.h, radius, 1.0);
+                }
+                frame.icon(Icon::ChevronLeft, Point { x: at.x + BUTTON / 2.0, y: at.y + BUTTON / 2.0 }, 16.0, theme.text);
+            });
             self.hits.push((at, Hit::Back));
             left += BUTTON + 10.0;
         }
@@ -2810,7 +2863,7 @@ impl Looker {
             if at.y + at.h + below < body.y || at.y > body.y + body.h || apart == Some(place) {
                 continue;
             }
-            let lit = resting && self.pointer_on(at) && self.pressed.is_none_or(|pressed| pressed == Hit::Cell(place));
+            let lit = if resting { self.lights.lit(&Hit::Cell(place), self.pointer_on(at) && self.pressed.is_none_or(|pressed| pressed == Hit::Cell(place))) } else { 0.0 };
             let picked = listing.picked == Some(place);
             // (Pressed to be dragged out, drawn in a little; carried off, its place drawn as left: see `carry`.)
             let (held, landed) = cell_held((listing.key, place), live && self.drag_from.is_some() && self.pressed == Some(Hit::Cell(place)));
@@ -2832,12 +2885,12 @@ impl Looker {
     /// its picture (see `paint_face`), ringed where it is picked or `lit`, else its place left outlined; its name under
     /// it.
     #[allow(clippy::too_many_arguments)]
-    fn paint_cell(&self, frame: &Frame, theme: &Theme, at: Rect, member: &Member, lit: bool, picked: bool, held: Held, landed: Option<Instant>) {
+    fn paint_cell(&self, frame: &Frame, theme: &Theme, at: Rect, member: &Member, lit: f32, picked: bool, held: Held, landed: Option<Instant>) {
         let radius = self.body_radius();
         if let Some((x, y, w, h)) = super::view::held_room(frame, theme, held, (at.x, at.y, at.w, at.h), radius) {
             let face = shrunk(Rect { x, y, w, h }, landed.map_or(1.0, super::view::landed_size));
             self.paint_face(frame, theme, face, &member.path, member.seen.is_some());
-            let ring = if picked { Some(theme::accent(self.dark)) } else { lit.then(|| theme.text.alpha(0.3)) };
+            let ring = if picked { Some(theme::accent(self.dark)) } else { (lit > 0.0).then(|| theme.text.alpha(0.3 * lit)) };
             if let Some(ring) = ring {
                 frame.stroke_rounded(Fill::Solid(ring), at.x - 2.0, at.y - 2.0, at.w + 4.0, at.h + 4.0, radius + 2.0, 2.0);
             }
@@ -2875,9 +2928,9 @@ impl Looker {
     /// marked where it is `picked`. Held as `held`: carried off, its place left outlined; pressed, or put back in its
     /// place `landed`, its picture drawn in a little (springing back to its size).
     #[allow(clippy::too_many_arguments)]
-    fn paint_row(&self, frame: &dyn Canvas, theme: &Theme, at: Rect, member: &Member, lit: bool, picked: bool, held: Held, landed: Option<Instant>) {
+    fn paint_row(&self, frame: &dyn Canvas, theme: &Theme, at: Rect, member: &Member, lit: f32, picked: bool, held: Held, landed: Option<Instant>) {
         let radius = self.body_radius().min(8.0);
-        if matches!(held, Held::Away) {
+        if matches!(held, Held::Away(_)) {
             super::view::held_room(frame, theme, held, (at.x, at.y, at.w, at.h), radius);
             return;
         }
@@ -2893,8 +2946,8 @@ impl Looker {
         if picked {
             frame.fill_rounded(accent.alpha(0.16), at.x, at.y, at.w, at.h, radius);
             frame.stroke_rounded(Fill::Solid(accent), at.x, at.y, at.w, at.h, radius, 1.5);
-        } else if lit {
-            frame.fill_rounded(theme.hover, at.x, at.y, at.w, at.h, radius);
+        } else if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), at.x, at.y, at.w, at.h, radius);
         }
         let pictured = !member.folder && matches!(kind_of(&member.path), Kind::Picture | Kind::Video);
         let icon = shrunk(row_icon(at, member.seen), k);
@@ -2942,8 +2995,9 @@ impl Looker {
     /// in, as what was shown goes out the other way, fading out.
     fn paint_slide(&mut self, frame: &Frame, theme: &Theme, body: Rect) {
         let Motion::Sliding { deeper, start, .. } = self.motion else { return };
-        let p = MOVE_EASE.at((start.elapsed().as_secs_f32() / SLIDE_FOR.as_secs_f32()).clamp(0.0, 1.0));
-        let way = if deeper { 1.0 } else { -1.0 };
+        let p = MOVE.at(self.motion.part(start, Instant::now()));
+        // (Faded where they are with Windows' animation effects off.)
+        let way = if super::motion::reduced() { 0.0 } else if deeper { 1.0 } else { -1.0 };
         let moved = |by: f32| Rect { x: body.x + by, ..body };
         frame.clip(body.x - 4.0, body.y, body.w + 8.0, body.h);
         if let Some(slid) = self.slid.clone() {
@@ -2960,7 +3014,8 @@ impl Looker {
     /// One without a picture shows as it is read, faded in or out over them.
     fn paint_morph(&mut self, frame: &Frame, theme: &Theme, body: Rect) {
         let now = Instant::now();
-        let part = |start: Instant| MOVE_EASE.at((now.duration_since(start).as_secs_f32() / INTO_FOR.as_secs_f32()).clamp(0.0, 1.0));
+        let motion = self.motion;
+        let part = |start: Instant| MOVE.at(motion.part(start, now));
         let (member, into, p, from, cell) = match self.motion {
             Motion::Into { member, cell, start, .. } => (member, true, part(start), None, cell),
             Motion::OutOf { member, from, cell, start, .. } => (member, false, part(start), Some(from), cell),
@@ -3158,12 +3213,16 @@ impl Looker {
         let start = toggle.x + toggle.w + 4.0 + clock_wide + 6.0;
         let track = Rect { x: start, y: mid - 9.0, w: (length_x - 6.0 - start).max(0.0), h: 18.0 };
         let part = length.map_or(0.0, |length| (at / length).clamp(0.0, 1.0)) as f32;
-        let lit = self.holding.is_some_and(|held| matches!(held, Holding::Track(_))) || self.pointer_on(track);
-        let thick = if lit { 6.0 } else { 4.0 };
+        let held = self.holding.is_some_and(|held| matches!(held, Holding::Track(_)));
+        let lit = if held { 1.0 } else { self.lights.lit(&Hit::Track, self.pointer_on(track)) };
+        let thick = 4.0 + 2.0 * lit;
         frame.fill_rounded(white.alpha(0.22), track.x, mid - thick / 2.0, track.w, thick, thick / 2.0);
         frame.fill_rounded(white, track.x, mid - thick / 2.0, track.w * part, thick, thick / 2.0);
-        if lit {
-            frame.fill_rounded(white, track.x + track.w * part - KNOB / 2.0, mid - KNOB / 2.0, KNOB, KNOB, KNOB / 2.0);
+        if lit > 0.0 {
+            let knob = KNOB * (0.5 + 0.5 * lit);
+            frame.fill_rounded(white.alpha(lit), track.x + track.w * part - knob / 2.0, mid - knob / 2.0, knob, knob, knob / 2.0);
+        }
+        if held || self.pointer_on(track) {
             self.paint_time_tip(frame, track, strip.y - 6.0, length);
         }
         self.track_at = Some(track);
@@ -3187,8 +3246,10 @@ impl Looker {
             let loud = long * if silent { 0.0 } else { self.volume };
             frame.fill_rounded(rail, start, mid - 2.0, long, 4.0, 2.0);
             frame.fill_rounded(ink, start, mid - 2.0, loud, 4.0, 2.0);
-            if self.holding == Some(Holding::Volume) || self.pointer_on(slider) {
-                frame.fill_rounded(ink, start + loud - KNOB / 2.0, mid - KNOB / 2.0, KNOB, KNOB, KNOB / 2.0);
+            let lit = if self.holding == Some(Holding::Volume) { 1.0 } else { self.lights.lit(&Hit::Volume, self.pointer_on(slider)) };
+            if lit > 0.0 {
+                let knob = KNOB * (0.5 + 0.5 * lit);
+                frame.fill_rounded(ink.alpha(lit), start + loud - knob / 2.0, mid - knob / 2.0, knob, knob, knob / 2.0);
             }
             frame.unclip();
             self.hits.push((slider, Hit::Volume));
@@ -3201,13 +3262,13 @@ impl Looker {
     /// A button at `at` with `icon` in `ink`, a little dimmer till the pointer is on it (played or paused: solid):
     /// `hit` as it is clicked.
     fn round_button(&mut self, frame: &Frame, at: Rect, icon: Icon, ink: Color, hit: Hit) {
-        let ink = ink.alpha(if self.pointer_on(at) { 1.0 } else { 0.78 });
+        let ink = ink.alpha(0.78 + 0.22 * self.lights.lit(&hit, self.pointer_on(at)));
         let centre = Point { x: at.x + at.w / 2.0, y: at.y + at.h / 2.0 };
-        match icon {
+        frame.scaled(centre.x, centre.y, self.lights.pressed(&hit), |frame| match icon {
             Icon::Play => frame.icon_solid(icon, Point { x: centre.x + 1.0, ..centre }, 13.0, ink),
             Icon::Pause => frame.icon_solid(icon, centre, 13.0, ink),
             _ => frame.icon(icon, centre, 16.0, ink),
-        }
+        });
         self.hits.push((at, hit));
     }
 
@@ -3298,10 +3359,12 @@ impl Looker {
         frame.text(&clock(at), font, theme.text2, x, below, wide, Align::Start);
         frame.text(&length.map_or_else(|| "--:--".into(), clock), font, theme.text2, x, below, wide, Align::End);
         let button = Rect { x, y: body.y + body.h - 40.0, w: 40.0, h: 40.0 };
-        let lit = self.pointer_on(button);
-        frame.fill_rounded(theme.text.alpha(if lit { 1.0 } else { 0.9 }), button.x, button.y, 40.0, 40.0, 20.0);
+        let lit = self.lights.lit(&Hit::Toggle, self.pointer_on(button));
         let ink = Color::hex(if self.dark { 0x14161A } else { 0xFFFFFF }, 1.0);
-        frame.icon_solid(if playing { Icon::Pause } else { Icon::Play }, Point { x: button.x + 20.0 + if playing { 0.0 } else { 1.5 }, y: button.y + 20.0 }, 15.0, ink);
+        frame.scaled(button.x + 20.0, button.y + 20.0, self.lights.pressed(&Hit::Toggle), |frame| {
+            frame.fill_rounded(theme.text.alpha(0.9 + 0.1 * lit), button.x, button.y, 40.0, 40.0, 20.0);
+            frame.icon_solid(if playing { Icon::Pause } else { Icon::Play }, Point { x: button.x + 20.0 + if playing { 0.0 } else { 1.5 }, y: button.y + 20.0 }, 15.0, ink);
+        });
         self.hits.push((button, Hit::Toggle));
         self.paint_volume(frame, button.x + 40.0 + 10.0, true, button.y + 20.0, theme.text, theme.text.alpha(0.18));
     }
@@ -3413,7 +3476,7 @@ impl Looker {
                 let member = listing.members.get(member)?;
                 let recorder = Recorder::new(frame, 1.0, (-at.x, -at.y));
                 if listing.rows {
-                    self.paint_row(&recorder, &theme, at, member, false, false, Held::Not, None);
+                    self.paint_row(&recorder, &theme, at, member, 0.0, false, Held::Not, None);
                 } else {
                     self.paint_face(&recorder, &theme, at, &member.path, member.seen.is_some());
                 }
@@ -3663,9 +3726,7 @@ impl Looker {
 
     /// Its frame timer running: what plays drawn as it goes (see `frame_due`).
     fn keep_drawing(&self) {
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), FRAME, FRAME_MS, None);
-        }
+        crate::ui::motion::frames::every(self.hwnd, FRAME);
     }
 
     /// Whether it is to be drawn on as time goes, at rest: what plays plays, or has its frame for now to be copied (a
@@ -3680,9 +3741,7 @@ impl Looker {
     /// show (its clock, its track by a pixel), or its controls or slider change. Its timer stopped once nothing does.
     fn frame_due(&mut self) {
         if !self.up() {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), FRAME);
-            }
+            crate::ui::motion::frames::none(self.hwnd, FRAME);
             return;
         }
         if !matches!(self.motion, Motion::Resting) {
@@ -3698,16 +3757,14 @@ impl Looker {
         let track = f64::from(self.track_at.map_or(0.0, |track| track.w * self.scale));
         let gone_on = at.floor() != drawn_at.floor() || (length > 0.0 && (at - drawn_at).abs() / length * track >= 0.5);
         // (Files put back in their places drawn as they spring back to their size: see `land_cells`.)
-        if fresh || gone_on || cells_landing() || self.controls_clear(now) != drawn_clear || self.slider_open_now(now) != drawn_open {
+        if fresh || gone_on || cells_landing() || self.lighting || self.controls_clear(now) != drawn_clear || self.slider_open_now(now) != drawn_open {
             self.draw();
         }
         if self.hides_pointer() {
             unsafe { SetCursor(None) };
         }
         if !self.frames_wanted(now) {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), FRAME);
-            }
+            crate::ui::motion::frames::none(self.hwnd, FRAME);
         }
     }
 
@@ -3728,19 +3785,20 @@ impl Looker {
         }
         match now.checked_duration_since(self.stirred + CONTROLS_FOR) {
             None => 1.0,
-            Some(past) => (1.0 - past.as_secs_f32() / CONTROLS_FADE.as_secs_f32()).max(0.0),
+            Some(past) => 1.0 - LEAVE.at(past.as_secs_f32() / CONTROLS_FADE.as_secs_f32()),
         }
     }
 
     /// How open the volume's slider is at `now` (0 shut, 1 open), and whether it is still opening or shutting.
     fn slider_open_now(&self, now: Instant) -> f32 {
         let (open, from, start) = self.slider_open;
-        let p = MOVE_EASE.at((now.duration_since(start).as_secs_f32() / SLIDER_FOR.as_secs_f32()).clamp(0.0, 1.0));
+        // (At once with Windows' animation effects off: it moves the strip's parts aside.)
+        let p = if super::motion::reduced() { 1.0 } else { MOVE.at((now.duration_since(start).as_secs_f32() / SLIDER_FOR.as_secs_f32()).clamp(0.0, 1.0)) };
         from + (f32::from(u8::from(open)) - from) * p
     }
 
     fn slider_moving(&self, now: Instant) -> bool {
-        now.duration_since(self.slider_open.2) < SLIDER_FOR
+        now.duration_since(self.slider_open.2) < SLIDER_FOR && !super::motion::reduced()
     }
 
     /// Whether the pointer is hidden: over a video playing with its controls gone, the pointer on its window.
@@ -4165,7 +4223,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         WM_TIMER => {
             match wparam.0 {
-                FRAME => with(Looker::frame_due),
+                FRAME => {
+                    crate::ui::motion::frames::took(hwnd);
+                    with(Looker::frame_due)
+                }
                 _ => with(Looker::watch),
             };
             LRESULT(0)
@@ -4709,7 +4770,7 @@ mod tests {
         looker.within[0] = Within { member: 1, picked: None, scroll: 0.0, member_read: vec![None, inner(), None], member_asked: vec![true; 3] };
         let second = looker.listing().unwrap().key;
         carry_cells(Vec::new());
-        assert_eq!(carried_there, Held::Away);
+        assert_eq!(carried_there, Held::Away(crate::ui::view::ROOM_ALL));
         assert_eq!(inside_first, Held::Not, "the first file in the folder gone into drawn as carried off");
         assert!(outside != first && first != second, "two folders' files known alike");
     }
@@ -4724,6 +4785,7 @@ mod tests {
         struct Made(HWND);
         impl Drop for Made {
             fn drop(&mut self) {
+                crate::ui::motion::frames::forget(self.0);
                 let _ = unsafe { DestroyWindow(self.0) };
             }
         }
@@ -4740,6 +4802,7 @@ mod tests {
             while unsafe { PeekMessageW(&mut message, Some(made.0), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() {
                 any |= message.wParam.0 == FRAME;
             }
+            crate::ui::motion::frames::took(made.0);
             any
         };
         let now = Instant::now();
@@ -4747,9 +4810,7 @@ mod tests {
         let springing = looker.frames_wanted(now);
         looker.carried();
         let ticked_carried = ticks();
-        unsafe {
-            let _ = SetTimer(Some(made.0), FRAME, 1, None);
-        }
+        crate::ui::motion::frames::every(made.0, FRAME);
         looker.frame_due();
         let ticked_due = ticks();
         settle_cells(&[(9, 0)]);

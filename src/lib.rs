@@ -147,6 +147,8 @@ mod own_signature;
 #[cfg(windows)]
 mod update;
 #[cfg(windows)]
+mod unseen;
+#[cfg(windows)]
 mod reports;
 #[cfg(windows)]
 mod station;
@@ -783,6 +785,8 @@ pub fn run() {
         |tool| ui::view::ai::module_of(tool).is_some_and(|id| ui::prefs::module_on_in(&app().settings.lock().unwrap().view, "ai", id)),
         || app().controller.ai_changed(),
     );
+    // Sound after silence: the spectrum that shows it drawn at once (see `ui::music`), as a line of the lyrics is.
+    sound::wake_with(|| app().controller.lyric_changed());
     // The charts go on from what was kept before Glance last stopped, where that was in their span, and mark the PC's
     // stop where Windows logged one since (see `history`).
     #[cfg(windows)]

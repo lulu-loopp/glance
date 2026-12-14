@@ -158,7 +158,7 @@ pub enum Copied {
 pub const ARRIVED_FOR: std::time::Duration = std::time::Duration::from_millis(1100);
 
 /// How long what was copied is marked so (see `Shown::copied`).
-pub const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1400);
+pub const COPIED_FOR: std::time::Duration = crate::ui::motion::COPIED_FOR;
 
 /// What the station is asked to give (dragged off, copied, shown together): a thing on it, by its number, or files
 /// not on it.

@@ -25,17 +25,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, RegisterClassW, WNDCLASSW};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_LAYER_PARAMETERS1};
-use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_ESCAPE};
 use windows::Win32::UI::Input::{RegisterRawInputDevices, HRAWINPUT, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, KillTimer, WaitMessage, MsgWaitForMultipleObjects,
-    PeekMessageW, PostMessageW, SetTimer, SystemParametersInfoW, HWND_MESSAGE, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, SetTimer, HWND_MESSAGE, MSG, PM_REMOVE,
     QS_ALLINPUT, WM_HOTKEY,
-    SPI_GETCLIENTAREAANIMATION, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_MOUSEMOVE, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_MOUSEMOVE, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT,
     WM_TIMER,
 };
 
@@ -49,7 +47,7 @@ use crate::ui::arrange::{self, Form, GAP};
 use crate::ui::seen::Seen;
 use crate::ui::life::Lives;
 use crate::ui::render::{self, PanelLayers};
-use crate::ui::motion::{Easing, Transition, LINEAR};
+use crate::ui::motion::{Easing, Transition};
 use crate::ui::prefs::Prefs;
 use crate::ui::skins;
 use crate::ui::text::Lang;
@@ -95,7 +93,9 @@ pub(crate) const WHEEL_ROWS: f32 = 3.0;
 /// How quickly the process list catches up with the wheel.
 pub(crate) const SCROLL_EASE: f32 = 0.06;
 
-/// The panel slides in from past the edge and fades up, and goes the same way.
+/// The panel slides in from past the edge, fading up over the first half of its way, and slides back out as it fades
+/// away, quicker as it goes. Not on the window tiers of `motion`: it comes and goes many times a day, at a push on an
+/// edge, and the owner found these, as 0.5.2 had them, easier on the eye than the tiers' (2026-12-06).
 pub(crate) const OPEN: (Duration, Easing) = (Duration::from_millis(260), Easing(0.16, 1.0, 0.3, 1.0));
 pub(crate) const OPEN_FADE: Duration = Duration::from_millis(140);
 pub(crate) const CLOSE: (Duration, Easing) = (Duration::from_millis(180), Easing(0.4, 0.0, 1.0, 1.0));
@@ -137,20 +137,21 @@ fn own_size(largest: f32) -> f32 {
     1.0f32.clamp(SIZES.0, largest.max(SIZES.0))
 }
 
-/// How large a panel going back from `from` to its own size `to` is `t` along the way (0 to 1): eased, in hundredths as
-/// a hand sizes it, and there at the end.
+/// How large a panel going back from `from` to its own size `to` is `t` along the way (0 to 1): eased, and there at the
+/// end. (Not in hundredths, as a hand sizes it: the curve's slow end then stood still for frames at a time and stepped.)
 pub(crate) fn restored(from: f32, to: f32, t: f32) -> f32 {
     if t >= 1.0 {
         to
     } else {
-        ((from + (to - from) * crate::ui::morph::ease(t.max(0.0))) * 100.0).round() / 100.0
+        from + (to - from) * crate::ui::motion::MOVE.at(t.max(0.0))
     }
 }
 
-/// How long a panel takes back to its own size, its edge double-clicked (see `restoring`).
-pub(crate) const RESTORE: Duration = Duration::from_millis(260);
-/// With animations turned off in Windows the panel only fades.
-const PLAIN_FADE: Duration = Duration::from_millis(120);
+/// How long a panel takes back to its own size, its edge double-clicked (see `restoring`): as a layout changes.
+pub(crate) const RESTORE: Duration = crate::ui::motion::LARGE;
+/// How long it glides from where it is let go to its place (against an edge, or wholly on its screen), as a widget let
+/// go glides to its own (see `widget::HOMING`).
+const HOMING: Duration = crate::ui::motion::STANDARD;
 /// While the pinned panel is dragged, the pointer is followed this often (ms).
 pub(crate) const FOLLOW_MS: u32 = 8;
 
@@ -183,6 +184,8 @@ const PUSHED: u32 = WM_APP + 14;
 const HEARING_CHANGED: u32 = WM_APP + 15;
 /// Something this thread looks at changed elsewhere (it takes it up as it wakes: see `Controller::wake`).
 const WAKE: u32 = WM_APP + 16;
+/// What Glance shows came to be seen by no one, or seen again (see `unseen`).
+const SEEN_CHANGED: u32 = WM_APP + 32;
 
 /// The panel thread's own hotkey: Escape, while the panel is open.
 const ESCAPE_HOTKEY: i32 = 1;
@@ -718,6 +721,8 @@ impl Controller {
             )
         }
         .expect("message window");
+        // Told here as nothing shown can be seen, and as it can again (see `unseen`).
+        crate::unseen::listen(sink);
         // The mouse heard here only while there is no sensors' process to watch the edges (see `push`).
         let mut own_input = !crate::source::linked() && hear_mouse(sink);
         // In the process's multithreaded apartment (see lib.rs).
@@ -747,6 +752,10 @@ impl Controller {
         // The notice at the edge for nearby transfer (see `ui::peek`).
         let mut peek = crate::ui::peek::Peek::default();
         let draw_overlay = |overlay: &mut Option<Overlay>, panels: &[Panel]| {
+            // (Seen by no one: drawn as it is seen again, see `SEEN_CHANGED`.)
+            if crate::unseen::unseen() {
+                return;
+            }
             let playing = self.playing();
             let wanted = self.overlay_wanted();
             if overlay.is_none() && wanted {
@@ -934,13 +943,18 @@ impl Controller {
                         .as_deref(),
                 );
                 let mut wait: Option<Duration> = None;
+                // Nothing shown seen by anyone (the session locked, the displays off): no panel nor widget drawn, till
+                // they are seen again (see `SEEN_CHANGED`).
+                let unseen = crate::unseen::unseen();
                 for (at, panel) in panels.iter_mut().enumerate() {
                     // A capture of the desktop behind the panel come back, up or
                     // not (see `collect_behind`).
-                    panel.collect_behind(now);
+                    if !unseen {
+                        panel.collect_behind(now);
+                    }
                     panel.menu_up = menu.is_some() && menu_of == Some(MenuOn::Panel(at));
                     panel.pcs_up = menu.as_ref().filter(|(_, of)| matches!(of, MenuFor::Pcs(_)) && menu_of == Some(MenuOn::Panel(at))).map(|(open, _)| open.sheet_on_screen());
-                    if panel.is_shown() {
+                    if panel.is_shown() && !unseen {
                         panel.tick(now);
                         if panel.is_shown() {
                             // The pointer is followed at least this often.
@@ -957,7 +971,7 @@ impl Controller {
                     let seen = self.seen.lock().unwrap().clone();
                     let samples = self.history.samples();
                     let samples = &samples[..];
-                    if !samples.is_empty() {
+                    if !samples.is_empty() && !unseen {
                         let look = crate::widget::Look { prefs: &panels[0].prefs, skin: panels[0].skin, lang: panels[0].lang, live: panels[0].live };
                         if let Some(due) = widgets.tick(now, &look, &kept, samples, &seen, self) {
                             wait = Some(wait.map_or(due, |wait: Duration| wait.min(due)));
@@ -1038,11 +1052,8 @@ impl Controller {
                     if let Some((open, of)) = menu.as_mut() {
                         of.devices_again(open);
                     }
-                    // (A list opened by the pointer resting on its button, coming in: see `Menu::come_in`. Gone as the pointer
-                    // has left it and its button, followed till then: see `Menu::pointer_left`.)
-                    if let Some(due) = menu.as_mut().and_then(|(open, _)| open.come_in()) {
-                        wait = Some(wait.map_or(due, |wait: Duration| wait.min(due)));
-                    }
+                    // (A list opened by the pointer resting on its button gone as the pointer has left it and its button,
+                    // followed till then: see `Menu::pointer_left`.)
                     match menu.as_mut().and_then(|(open, _)| open.pointer_left()) {
                         Some(true) => self.end_menu(&mut menu, None, &mut panels, &mut menu_of, &mut widgets, &mut overlay),
                         Some(false) => wait = Some(wait.map_or(Duration::from_millis(30), |wait: Duration| wait.min(Duration::from_millis(30)))),
@@ -1126,7 +1137,7 @@ impl Controller {
                     Some(wait) if wait.is_zero() => unsafe {
                         // From now, the frame drawn: the deadline and the
                         // timer for the same moment.
-                        let until = until_refresh();
+                        let until = crate::ui::motion::until_refresh();
                         frame_at = Some(Instant::now() + until);
                         let due = -((until.as_nanos() / 100) as i64).max(1);
                         let _ = SetWaitableTimer(refresh, &due, 0, None, None, false);
@@ -1440,6 +1451,21 @@ impl Controller {
                         peek.screens_changed();
                         continue;
                     }
+                    _ => {}
+                }
+            }
+            // A button of a panel pressed, as the pointer holds it (drawn smaller), or let go (springing back): whatever
+            // the press or the letting go then does.
+            if let Some(at) = owner {
+                match msg.message {
+                    WM_LBUTTONDOWN => panels[at].hold_down(lparam_point(msg.lParam), now),
+                    WM_LBUTTONUP | crate::ui::window::CAPTURE_LOST => panels[at].let_up(now),
+                    _ => {}
+                }
+            } else if widgets.owns(msg.hwnd) {
+                match msg.message {
+                    WM_LBUTTONDOWN => widgets.hold_down(msg.hwnd, lparam_point(msg.lParam)),
+                    WM_LBUTTONUP | crate::ui::window::CAPTURE_LOST => widgets.let_up(msg.hwnd),
                     _ => {}
                 }
             }
@@ -2052,6 +2078,24 @@ impl Controller {
                     let (edge, cursor) = pushed_from(msg.wParam, msg.lParam);
                     if let Some(contact) = monitor_at(cursor) {
                         open_pushed((cursor, contact, edge), &mut panels, &mut last_place);
+                    }
+                }
+                // Seen again (the session unlocked, the displays on): all drawn at once, as they are now, what is behind
+                // the widgets taken again (windows may have changed there meanwhile, unwatched). Seen by no one: the loop
+                // goes round, drawing nothing.
+                SEEN_CHANGED => {
+                    if crate::unseen::unseen() {
+                        for panel in panels.iter_mut() {
+                            panel.rest_unseen();
+                        }
+                        widgets.rest_unseen();
+                    } else {
+                        for panel in panels.iter_mut() {
+                            panel.next_frame = now;
+                        }
+                        crate::widget::behind_may_have_changed();
+                        widgets.draw_soon();
+                        draw_overlay(&mut overlay, &panels);
                     }
                 }
                 // Their process gone, or come: the edges are watched here while there is none.
@@ -2922,6 +2966,9 @@ struct Placement {
     /// Where the pointer opened it (a push into the edge, a rest on the seam): within its reach till it is moved
     /// away from the edge (see `place`); none, opened by hand (the shortcut, the tray), from anywhere.
     came_from: Option<POINT>,
+    /// Let go off where it is to be (against an edge, or partly off its screen): where its corner was let go (physical
+    /// px), and when, as it glides from there to its place (see `HOMING`, `place`).
+    homing: Option<(POINT, Instant)>,
 }
 
 /// A corner of the panel held where it is (physical px): its left or
@@ -3031,34 +3078,26 @@ struct Behind {
     /// The capture as drawn, and the physical pixels per DIP it was made
     /// for: made again when the zoom changes, or the device was lost.
     bitmap: Option<(ID2D1Bitmap1, f32)>,
-    /// The bitmap the capture before was drawn into: its memory written
-    /// again for this one (see `Capture::bitmap_into`).
-    former: Option<ID2D1Bitmap1>,
     taken: Instant,
 }
 
 impl Behind {
-    fn new(capture: Capture, placement: &Placement, now: Instant, former: Option<ID2D1Bitmap1>) -> Self {
-        let tone = capture.luminance(placement.panel, placement.px);
-        Behind { digest: capture.digest, tone, capture, bitmap: None, former, taken: now }
+    fn new(capture: Capture, tone: (f32, f32), now: Instant) -> Self {
+        Behind { digest: capture.digest, tone, capture, bitmap: None, taken: now }
     }
 
-    /// The capture as drawn at `px` physical pixels a DIP (made again at another zoom, from the same pixels; else made
-    /// into what the capture before was), placed so that the panel's corner, `corner` from the corner of what it is
+    /// The capture as drawn at `px` physical pixels a DIP (made again at another zoom, from the same pixels), placed
+    /// so that the panel's corner, `corner` from the corner of what it is
     /// painted in (`window`), is where the panel rests on screen (the window may have moved or grown since the capture
     /// was taken); as `render::Picture::backdrop` takes it.
     fn backdrop(&mut self, dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, px: f32, window: RECT, corner: (f32, f32)) -> Option<(&ID2D1Bitmap1, Vector2, u64, f32)> {
         if self.bitmap.as_ref().is_none_or(|(_, made_for)| *made_for != px) {
             self.bitmap = match self.bitmap.take() {
                 Some((made, _)) => self.capture.at_scale(dc, &made, px),
-                None => self.capture.bitmap_into(dc, px, self.former.take().as_ref()),
+                None => self.capture.bitmap(dc, px),
             }
             .ok()
             .map(|bitmap| (bitmap, px));
-            // (Copied: what it was taken in is the next capture's to be taken in.)
-            if self.bitmap.is_some() {
-                self.capture.forget_texture();
-            }
         }
         let from = self.capture.rect;
         let at = Vector2 { X: (window.left - from.left) as f32 / px + corner.0, Y: (window.top - from.top) as f32 / px + corner.1 };
@@ -3165,6 +3204,8 @@ struct Panel<'a> {
     /// Its station's page shown (see `view::Tab`).
     tab: view::Tab,
     hover: Option<Hit>,
+    /// What the pointer pressed on it and holds down (drawn smaller while the pointer is on it: see `hold_down`).
+    held_down: Option<Hit>,
     /// The preview's shortcut said on what the pointer rests on (see `view::Hint`).
     hint: view::Hint,
     /// What is under the pointer said under it (see `hover_at`): taken away as the pointer leaves it, the panel goes,
@@ -3282,6 +3323,11 @@ struct Panel<'a> {
     /// While it is sized by its edges: the size it is at, and the limit
     /// the pointer is past, if it is (shown on it as it is dragged).
     sizing: Option<(f32, Option<Limit>)>,
+    /// How much its buttons' row outside it shows, and its size said as it is sized (with what it said last, to say it
+    /// as it goes): each coming and going as a hover's ground does.
+    rack_seen: crate::ui::motion::Transition,
+    badge_seen: crate::ui::motion::Transition,
+    badge_last: Option<(f32, Option<Limit>)>,
     /// The presses on its edges, to tell a double click on them: the panel back to its own size (see `restore`).
     edge_clicks: crate::ui::keys::Clicks,
     /// Going back to its own size, an edge double-clicked: since when, from what size to what, the edges pressed (the
@@ -3336,7 +3382,8 @@ struct Panel<'a> {
     screens_missed: bool,
     /// A drag ended with the button already up (seen by the timer): the
     /// button's release, still to come, is the drag's, not a click.
-    last_frame: Instant,
+    /// The time its lists' scrolling is stepped by each frame (see `motion::Paced`).
+    paced: crate::ui::motion::Paced,
     /// When the panel is next drawn: at once while anything on it is in
     /// motion beyond the charts' creep.
     next_frame: Instant,
@@ -3385,6 +3432,7 @@ impl<'a> Panel<'a> {
             choice_shown: view::ChoiceShown::default(),
             tab: view::Tab::default(),
             hover: None,
+            held_down: None,
             hint: view::Hint::default(),
             saying: false,
             carding: false,
@@ -3439,6 +3487,9 @@ impl<'a> Panel<'a> {
             sizing: None,
             edge_clicks: crate::ui::keys::Clicks::default(),
             restoring: None,
+            rack_seen: crate::ui::motion::Transition::settled(0.0),
+            badge_seen: crate::ui::motion::Transition::settled(0.0),
+            badge_last: None,
             sized_room: None,
             music_settle: None,
             shelf_press: None,
@@ -3457,7 +3508,7 @@ impl<'a> Panel<'a> {
             failed_behind: None,
             backdrop: None,
             screens_missed: false,
-            last_frame: Instant::now(),
+            paced: Default::default(),
             next_frame: Instant::now(),
         };
         panel.restyle();
@@ -3661,6 +3712,7 @@ impl<'a> Panel<'a> {
                 floating,
                 held: None,
                 came_from: pushed.then_some(cursor),
+                homing: None,
             });
             self.window.place(window);
             self.scrolls.reset();
@@ -3683,7 +3735,10 @@ impl<'a> Panel<'a> {
                     (None, Edge::Top) => RECT { left: monitor.left, right: monitor.right, ..painted },
                 };
                 let taken = Instant::now();
-                self.behind = Capture::take(area).map(|capture| Behind::new(capture, placement, now, None));
+                self.behind = Capture::take(area).and_then(|capture| {
+                    let tone = capture.luminance(placement.panel, placement.px)?;
+                    Some(Behind::new(capture, tone, now))
+                });
                 taking = taken.elapsed();
                 // None readable (the lock screen): taken again once a second
                 // has passed.
@@ -3700,19 +3755,22 @@ impl<'a> Panel<'a> {
         self.forget_presses();
         self.controller.set_seen(&self.controller.shown, true);
         self.exclude();
-        // Away from the edge it has nowhere to slide from: it fades in.
-        if reduced_motion() || self.floating() {
+        // Away from the edge it has nowhere to slide from: it fades in. (With motion reduced, quickly.)
+        if crate::ui::motion::reduced() {
             self.shift.jump(0.0);
-            self.opacity.retarget(1.0, PLAIN_FADE, LINEAR, now);
+            self.opacity.retarget(1.0, crate::ui::motion::REDUCED, crate::ui::motion::LINEAR, now);
+        } else if self.floating() {
+            self.shift.jump(0.0);
+            self.opacity.retarget(1.0, OPEN_FADE, crate::ui::motion::LINEAR, now);
         } else {
             self.shift.retarget(0.0, OPEN.0, OPEN.1, now);
-            self.opacity.retarget(1.0, OPEN_FADE, LINEAR, now);
+            self.opacity.retarget(1.0, OPEN_FADE, crate::ui::motion::LINEAR, now);
         }
         // (Its window holds its screen: a click off the panel, as it shows, is for what is under it.)
         let off = self.placement.as_ref().zip(cursor_position()).is_none_or(|(placement, cursor)| !contains(&placement.panel, cursor));
         self.window.set_click_through(off);
         // The first frame is drawn before the window shows, so it never shows empty.
-        self.last_frame = now;
+        self.paced = Default::default();
         self.frame(now);
         self.window.show();
         crate::perf::mark(|| format!("panel shown {:.3} ms", began.elapsed().as_secs_f64() * 1000.0));
@@ -3743,11 +3801,13 @@ impl<'a> Panel<'a> {
             }
         }
         self.window.set_click_through(true);
-        if reduced_motion() || self.floating() {
-            self.opacity.retarget(0.0, PLAIN_FADE, LINEAR, now);
+        if crate::ui::motion::reduced() {
+            self.opacity.retarget(0.0, crate::ui::motion::leaving(crate::ui::motion::REDUCED), crate::ui::motion::LINEAR, now);
+        } else if self.floating() {
+            self.opacity.retarget(0.0, CLOSE.0, crate::ui::motion::LINEAR, now);
         } else {
             self.shift.retarget(1.0, CLOSE.0, CLOSE.1, now);
-            self.opacity.retarget(0.0, CLOSE.0, LINEAR, now);
+            self.opacity.retarget(0.0, CLOSE.0, crate::ui::motion::LINEAR, now);
         }
     }
 
@@ -4096,6 +4156,17 @@ impl<'a> Panel<'a> {
         self.take_behind(area, false);
     }
 
+    /// Seen by no one (see `unseen`): what is behind it no longer put together nor taken, till it is seen again; then
+    /// taken again, what is behind having changed meanwhile, unwatched.
+    fn rest_unseen(&mut self) {
+        if let Some(scene) = &mut self.backdrop {
+            scene.rest();
+        }
+        self.capturing = None;
+        self.look_again = None;
+        self.recapture |= self.behind.is_some();
+    }
+
     /// Takes the desktop behind the glass again where the panel now is
     /// (see `collect_behind`).
     fn recapture_behind(&mut self) {
@@ -4140,6 +4211,9 @@ impl<'a> Panel<'a> {
     /// be, and only the frost follows); the same desktop as before, the
     /// last stands.
     fn collect_behind(&mut self, now: Instant) {
+        // How light what comes is, read only where it is to be (see `scene::Scene::want`): on glass, frosted as it
+        // needs; where it is taken afresh, the theme following it; with nothing taken yet.
+        let weighed = self.theme.skin == Skin::Glass || self.behind.is_none() || self.capturing.as_ref().is_some_and(|request| request.afresh);
         let Some(scene) = &mut self.backdrop else { return };
         let Some(capture) = scene.ready() else {
             // Looked for again a while, and none came: what was taken stands, and the scene rests.
@@ -4150,7 +4224,7 @@ impl<'a> Panel<'a> {
             }
             // (Live, as often as it is looked at: see `refresh_behind`; each as it comes where they come no oftener.)
             if self.capturing.is_some() || (self.live && self.behind.as_ref().is_none_or(|behind| scene.paced() || now.duration_since(behind.taken) >= LIVE_INTERVAL)) {
-                scene.want();
+                scene.want(weighed);
             }
             return;
         };
@@ -4163,7 +4237,7 @@ impl<'a> Panel<'a> {
                 scene.rest();
             } else {
                 self.look_again = Some(now + crate::widget::LOOK_AGAIN);
-                scene.want();
+                scene.want(weighed);
             }
         }
         let capture = Some(capture);
@@ -4189,14 +4263,26 @@ impl<'a> Panel<'a> {
             }
             return;
         }
-        // (The one before's, or what it had from its own before, if it was not drawn.)
-        let former = self.behind.take().and_then(|behind| behind.bitmap.map(|(bitmap, _)| bitmap).or(behind.former));
-        let behind = Behind::new(capture, placement, now, former);
+        let tone = match capture.luminance(placement.panel, placement.px) {
+            Some(tone) => Some(tone),
+            // Not weighed (refreshed in place, its theme holding, on a skin with no frost): as it was.
+            None if !request.afresh => self.behind.as_ref().map(|behind| behind.tone),
+            None => None,
+        };
+        // (Wanted not weighed before it was to be: wanted again, weighed.)
+        let Some(tone) = tone else {
+            self.capturing = Some(request);
+            return;
+        };
+        let weighed = capture.weighed();
+        let behind = Behind::new(capture, tone, now);
         if request.afresh {
             self.behind = Some(behind);
             self.dress();
         } else {
-            self.frost = skins::frost(behind.tone.0, behind.tone.1, self.theme.dark);
+            if weighed {
+                self.frost = skins::frost(behind.tone.0, behind.tone.1, self.theme.dark);
+            }
             self.behind = Some(behind);
         }
         self.next_frame = now;
@@ -4444,6 +4530,20 @@ impl<'a> Panel<'a> {
     /// A press on the panel at `client` (physical px in the window), `keys` held: unless
     /// it is pinned, on its edges it begins to size it, elsewhere (see
     /// `grip_at`) to move it.
+    /// The pointer's button gone down at `client`: what it went down on held down, drawn smaller as long as it is (see
+    /// `thumb::Dots::light`).
+    fn hold_down(&mut self, client: POINT, now: Instant) {
+        self.held_down = self.on_panel(client).then(|| self.hit_at(client)).flatten();
+        self.next_frame = now;
+    }
+
+    /// The pointer's button gone up (or the pointer taken by another window): what was held down let go, springing back.
+    fn let_up(&mut self, now: Instant) {
+        if self.held_down.take().is_some() {
+            self.next_frame = now;
+        }
+    }
+
     fn press(&mut self, client: POINT, keys: crate::station::select::Keys) {
         // (Off the panel, in its window before it was told to let clicks through there: nothing of the panel's.)
         if !self.on_panel(client) {
@@ -4515,7 +4615,8 @@ impl<'a> Panel<'a> {
         let room = self.music_room();
         // (Settling after a drag before: taken in hand where it is.)
         self.music_settle = None;
-        let lane = (!edges.any()).then(|| self.head_at(client)).flatten();
+        // (Not while it turns into a new layout: the lanes are where they go only once it has.)
+        let lane = (!edges.any() && !self.turn.turning(Instant::now())).then(|| self.head_at(client)).flatten();
         self.drag = Some(PanelDrag { from, rect, size: self.size, room, edges, sized: false, lane });
         unsafe {
             windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(self.window.hwnd);
@@ -4793,11 +4894,12 @@ impl<'a> Panel<'a> {
         self.next_frame = now;
     }
 
-    /// Going back to its own size (see `restoring`): as large as it has come at `now`, laid out afresh as each
-    /// hundredth is passed, as it is sized by hand; there at once where `done` (the panel going), and kept once there.
+    /// Going back to its own size (see `restoring`): as large as it has come at `now`, laid out afresh each frame. There
+    /// at once where `done` (the panel going), and kept once there.
     fn step_restore(&mut self, now: Instant, done: bool) {
         let Some((since, from, to, edges, rect)) = self.restoring else { return };
-        let t = if done { 1.0 } else { (now.saturating_duration_since(since).as_secs_f32() / RESTORE.as_secs_f32()).min(1.0) };
+        // (With motion reduced, there at once.)
+        let t = if done || crate::ui::motion::reduced() { 1.0 } else { (now.saturating_duration_since(since).as_secs_f32() / RESTORE.as_secs_f32()).min(1.0) };
         let size = restored(from, to, t);
         if size != self.size {
             self.sized_to(size, edges, rect, now);
@@ -4960,6 +5062,8 @@ impl<'a> Panel<'a> {
             crate::screens::lit(&config.edges.places, contact.monitor)
         };
         let sized = drag.sized;
+        // (Gliding from where it was let go to its place, wherever that is: see `place`.)
+        placement.homing = (!crate::ui::motion::reduced()).then_some((POINT { x: panel.left, y: panel.top }, now));
         if let Some(edge) = lit.each().find(|edge| docks(*edge, contact, panel)) {
             self.edge = edge;
             let other = contact != placement.contact;
@@ -5066,6 +5170,8 @@ impl<'a> Panel<'a> {
         let placement = self.placement.as_mut().unwrap();
         let was = placement.reach;
         place(placement, self.edge, &self.theme, size, zoom, rack);
+        // (Its window holds its screen: what shows of Glance there is only what it draws on.)
+        crate::ui::genie::draws_on(self.window.hwnd, Some(placement.painted));
         if cursor_position().is_some_and(|cursor| went_from_under(&was, &placement.reach, cursor)) {
             self.not_yet_on();
         }
@@ -5221,7 +5327,10 @@ impl<'a> Panel<'a> {
         let had_scene = self.backdrop.is_some();
         // (A window has one composition target: the old one goes first.)
         self.gone();
-        self.behind = behind.map(|behind| Behind { bitmap: None, former: None, ..behind });
+        self.behind = behind.map(|mut behind| {
+            behind.capture.forget_texture();
+            Behind { bitmap: None, ..behind }
+        });
         let surface = match Surface::new(&current, self.window.hwnd) {
             Ok(surface) => surface.clipped(),
             Err(error) => {
@@ -5241,6 +5350,9 @@ impl<'a> Panel<'a> {
     /// Draws the panel as it is at `now` where it is laid out in its window, and finishes a closing that is done.
     fn frame(&mut self, now: Instant) {
         let began = Instant::now();
+        // (Its readings going to what was read last as they go in it alone: see `view::drawing_for`.)
+        let _drawing = view::drawing_for(self.window.hwnd.0 as isize);
+        let _rooms = view::drawing_rooms(self.window.hwnd.0 as isize);
         let _timed = crate::perf::Timed::start("panel frame", || format!("{} moving={}", match self.phase { Phase::Hidden => "hidden", Phase::Closing => "closing", _ => "open" }, !(self.shift.done(now) && self.opacity.done(now))));
         let by_hand = self.drag.is_some_and(|drag| drag.edges.any());
         let _sizing = gfx::sizing(by_hand);
@@ -5260,11 +5372,11 @@ impl<'a> Panel<'a> {
         if self.is_shown() {
             self.shown();
         }
-        let dt = now.duration_since(self.last_frame).as_secs_f32();
-        self.last_frame = now;
+        let dt = self.paced.step(now);
         // (Each list scrolled as far as it was for what it shows: another view, or filter, of it starts at its top.)
         self.scrolls.follow(view::lists_show(self.tab));
         let lists_moving = self.scrolls.ease(dt, SCROLL_EASE);
+        self.paced.moved(lists_moving);
 
         if self.part == Part::Music {
             self.frame_music(now);
@@ -5275,6 +5387,11 @@ impl<'a> Panel<'a> {
             return;
         }
         self.step_restore(now, false);
+        // Gliding to its place, placed on along its way.
+        let homing = self.placement.as_ref().is_some_and(|placement| placement.homing.is_some());
+        if homing {
+            self.arrange();
+        }
         self.follow_pcs();
         self.follow_lit(now);
         let followed = began.elapsed();
@@ -5286,8 +5403,10 @@ impl<'a> Panel<'a> {
         let (lanes, layout) = self.arrange_lanes(&readings);
         let laid_out = began.elapsed();
         let (zoom, small) = self.opening.as_ref().map_or((1.0, None), |opening| (opening.zoom, opening.small().map(|small| (small, opening.size))));
-        // Laid out in other columns (sized, or the readings grown): it turns into the new layout (see `render::Turn`).
-        let turn = self.turn.follow(0, &lanes, &layout, zoom, now, !reduced_motion());
+        // Laid out anew (sized, the readings grown or shrunk, a lane come or gone): it turns into the new layout (see
+        // `render::Turn`).
+        // (Not drawn as lanes, a small form of it in their place, there is none: see `render::Turn::draw`.)
+        let turn = self.turn.follow(0, &lanes, &layout, zoom, now, !crate::ui::motion::reduced() && small.is_none());
         let placement = self.placement.as_ref().unwrap();
         let px = placement.px;
         // Drawn in what it is painted in (the window, but while it is sized), placed in the window there.
@@ -5316,6 +5435,15 @@ impl<'a> Panel<'a> {
         // The knob under the pointer, and the one held (the slider in hand's).
         let held = self.sliding.and_then(|sliding| self.hits.iter().map(|hit| hit.4).find(|hit| hit.slider() == Some(sliding)));
         let thumbs_moving = self.thumbs.step(now, self.hover.filter(|hit| hit.eases()), held);
+        // (Its hovers' grounds coming and going, and what is held down, held while the pointer is on it. Not what is
+        // carried off its room, nothing of it drawn there: lit once it is back, from unlit.)
+        let lit = self.hover.filter(|hit| !view::carried_off(*hit));
+        let thumbs_moving = self.thumbs.light(now, lit, self.held_down.filter(|held| self.hover == Some(*held))) | thumbs_moving;
+        // (Its own buttons lit as what they do is on.)
+        let on = self.buttons_on(Some(&readings.samples));
+        let thumbs_moving = switch_buttons(&mut self.thumbs, now, &on) | thumbs_moving;
+        // (What it shows of what is written on its lanes, switched on and off: see `todo::switched`.)
+        let thumbs_moving = crate::ui::todo::switched(self.window.hwnd).into_iter().fold(thumbs_moving, |moving, (hit, on, ways)| self.thumbs.switch_by(now, hit, on, ways) | moving);
         // (What is chosen of several, its mark sliding to it as it changes: the station's page, the notes' view.)
         let thumbs_moving = self.thumbs.choose(now, &view::choices(self.tab)) | thumbs_moving;
         // (What was just copied from it, marked so a moment.)
@@ -5323,7 +5451,7 @@ impl<'a> Panel<'a> {
         // (What just came from a device nearby, coming in.)
         let thumbs_moving = self.thumbs.mark_arrived(now, view::arrived(), crate::station::run::ARRIVED_FOR) | thumbs_moving;
         // (What is chosen together on it, marked so.)
-        self.thumbs.mark_chosen(crate::station::select::marked(self.window.hwnd.0 as isize));
+        let thumbs_moving = self.thumbs.choose_together(now, crate::station::select::marked(self.window.hwnd.0 as isize)) | thumbs_moving;
         // What is kept at hand: the one held where it would go, the others making room; one let go, kept where it went
         // till the order comes so.
         let order: Vec<String> = crate::station::apps::shown().iter().map(|app| app.target.clone()).collect();
@@ -5357,11 +5485,21 @@ impl<'a> Panel<'a> {
             let (w, h) = DOCK_RACK;
             (width - w, if under { height } else { -h }, w, h)
         });
-        let (settings_lit, hover) = (self.settings_lit(), self.hover);
+        let settings_lit = self.settings_lit();
         let racked = rack.filter(|_| self.pointer.is_some_and(|pointer| self.on_panel(pointer)) || settings_lit.is_some());
+        // (Coming and going: pressed only while it is there.)
+        let rack_moving = self.rack_seen.toward(if racked.is_some() { 1.0 } else { 0.0 }, now, crate::ui::motion::HOVER_IN, crate::ui::motion::HOVER_OUT);
+        let rack_seen = self.rack_seen.value(now);
+        let rack_shown = rack.filter(|_| rack_seen > 0.0).map(|rack| (rack, racked.is_some()));
+        if self.sizing.is_some() {
+            self.badge_last = self.sizing;
+        }
+        let badge_moving = self.badge_seen.toward(if self.sizing.is_some() { 1.0 } else { 0.0 }, now, crate::ui::motion::HOVER_IN, crate::ui::motion::HOVER_OUT);
+        let badge_seen = self.badge_seen.value(now);
+        let badge = self.badge_last.filter(|_| badge_seen > 0.0);
         let turning = &mut self.turn;
         let (layers, behind, frost) = (&mut self.layers, &mut self.behind, self.frost);
-        let (sizing, lang, theme) = (self.sizing, self.lang, &self.theme);
+        let (lang, theme) = (self.lang, &self.theme);
         let mut rack_hits: Vec<view::HitBox> = Vec::new();
         let mut drawn = None;
         // A thing on its station dragged off it: lifted off its room, as it was drawn there (see `carry`).
@@ -5373,7 +5511,7 @@ impl<'a> Panel<'a> {
         let mut lifted = None;
         // What its station showed as last drawn, where it shows otherwise now (see `station_was`).
         let station_now = crate::station::Drawn::now();
-        let station_was = self.station_was.replace((station_now.clone(), lanes.clone(), layout.clone())).filter(|(was, ..)| station_now.moved_from(was) && !reduced_motion());
+        let station_was = self.station_was.replace((station_now.clone(), lanes.clone(), layout.clone())).filter(|(was, ..)| station_now.moved_from(was) && !crate::ui::motion::reduced());
         let away = &mut self.away;
         // Turned to another PC since it was last drawn: what showed then, drawn as it slides away (see `render::Slide`).
         let slide_from = self.slide_from.take();
@@ -5414,10 +5552,11 @@ impl<'a> Panel<'a> {
                 station_was.filter(|_| turn.is_none()).map(|(was, old_lanes, old)| {
                     let (old_w, old_h) = (old.width(), old.height());
                     let at = (if keeps_right { width - old_w } else if centred { (width - old_w) / 2.0 } else { 0.0 }, if keeps_bottom { height - old_h } else { 0.0 });
-                    was.as_was(|| render::record(frame, &scene, &old_lanes, &old, None, 1.0, at))
+                    was.as_was(|| view::as_was(|| render::record(frame, &scene, &old_lanes, &old, None, 1.0, at)))
                 })
             };
-            let turn = match gone_from.or_else(changed_from) {
+            // (With motion reduced, at once.)
+            let turn = match gone_from.or_else(changed_from).filter(|_| !crate::ui::motion::reduced() && small.is_none()) {
                 Some(from) => {
                     turning.begin(now, from);
                     Some(0.0)
@@ -5429,7 +5568,10 @@ impl<'a> Panel<'a> {
                 let (old_w, old_h) = (from.layout.width(), from.layout.height());
                 let at = (if keeps_right { width - old_w } else if centred { (width - old_w) / 2.0 } else { 0.0 }, if keeps_bottom { height - old_h } else { 0.0 });
                 let lit = render::lit_of(old_scene);
-                let parts = render::record(frame, old_scene, old_lanes, &from.layout, None, 1.0, at).into_iter().map(|part| if lit < 1.0 && !part.of_bar() { part.faded(lit) } else { part }).collect();
+                // (Turned again mid-slide: on from where that one got to.)
+                let parts = render::Slide::under_way(slide.take(), now).unwrap_or_else(|| {
+                    view::as_was(|| render::record(frame, old_scene, old_lanes, &from.layout, None, 1.0, at)).into_iter().map(|part| if lit < 1.0 && !part.of_bar() { part.faded(lit) } else { part }).collect()
+                });
                 *slide = Some(render::Slide::new(now, from.ahead, parts));
             }
             let sliding = slide.as_ref().and_then(|slide| slide.at(now));
@@ -5447,14 +5589,16 @@ impl<'a> Panel<'a> {
             if let Some(Err(error)) = &drawn {
                 frame.fail(error.clone());
             }
-            if let Some((rx, ry, rw, _)) = racked {
+            if let Some(((rx, ry, rw, _), there)) = rack_shown {
                 frame.origin(x, y);
-                paint_rack(frame, theme, (rx, ry, rw), scene.pinned, settings_lit, hover, &mut rack_hits);
+                let mut going_hits = Vec::new();
+                let hits = if there { &mut rack_hits } else { &mut going_hits };
+                frame.faded(rack_seen, || paint_rack(frame, theme, (rx, ry, rw), &|hit, on| scene.on(hit, on), scene.pinned, settings_lit, (&|hit| scene.lit(hit), &|hit| scene.pressed(hit)), hits));
                 frame.origin(0.0, 0.0);
             }
-            if let Some((size, limit)) = sizing {
+            if let Some((size, limit)) = badge {
                 frame.place(Matrix3x2::translation(x, y));
-                size_badge(frame, theme, size, limit, lang, (width, height));
+                frame.faded(badge_seen, || size_badge(frame, theme, size, limit, lang, (width, height)));
                 frame.origin(0.0, 0.0);
             }
             if opacity < 1.0 {
@@ -5520,6 +5664,13 @@ impl<'a> Panel<'a> {
             choices_moving = view::show_choice(&mut self.scrolls, &mut self.choice_shown, &self.hits, self.tab.there(&crate::station::run::shown()));
             self.follow_settings();
             self.hover_again();
+        } else if self.turn.turning(now) {
+            // Turning into its new layout: nothing on it is pressed where it was laid out before, nor anywhere till it
+            // is where it goes (see `render::Turn::draw`), but its buttons outside it. Turned, its readings are drawn
+            // anew, to be pressed where they are (laid out back as they were, they were otherwise drawn as kept).
+            self.hits = rack_hits;
+            self.layers.draw_anew();
+            self.hover_again();
         } else if moving != self.moving {
             // (Where they are now, the rest as they were: the pointer over one now, or no longer, is told.)
             self.hits.retain(|hit| !self.moving.contains(hit));
@@ -5540,7 +5691,7 @@ impl<'a> Panel<'a> {
         if !sliding {
             self.slide = None;
         }
-        let moving = thumbs_moving || settings_window::bounce(self.settings_from).is_some() || !self.shift.done(now) || !self.opacity.done(now) || lists_moving || choices_moving || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding()) || self.turn.turning(now) || self.restoring.is_some() || sliding || self.pc_lit.as_ref().is_some_and(|fade| fade.at(now) != fade.to);
+        let moving = thumbs_moving || settings_window::bounce(self.settings_from).is_some() || !self.shift.done(now) || !self.opacity.done(now) || lists_moving || choices_moving || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding()) || self.turn.turning(now) || self.restoring.is_some() || homing || rack_moving || badge_moving || sliding || self.pc_lit.as_ref().is_some_and(|fade| fade.at(now) != fade.to);
         self.next_frame = if moving {
             now
         } else {
@@ -5610,15 +5761,30 @@ impl<'a> Panel<'a> {
                 )
             });
         }
+        // (Its lanes as drawn, to be drawn where they were as it turns into others: see `render::Turn::keep`.)
+        self.turn.keep(lanes);
     }
 
     /// Draws what plays as it is at `now`, slid out by as much of the way as it has come (its frame's start is
     /// `frame`'s: a closing done is finished there, and the device followed).
+    /// Whether what its own buttons do is on: the pin, the settings, and (as `history` says, where it shows readings)
+    /// the overlay's and the game's.
+    fn buttons_on(&self, history: Option<&[Arc<Sample>]>) -> Vec<(Hit, bool)> {
+        let mut on = vec![(Hit::Pin, self.pinned), (Hit::Settings, self.settings_lit().is_some())];
+        if let Some(history) = history {
+            on.push((Hit::Overlay, self.controller.overlay_wanted()));
+            on.push((Hit::Game, view::game_shown(history.last().map(std::slice::from_ref).unwrap_or_default())));
+        }
+        on
+    }
+
     fn frame_music(&mut self, now: Instant) {
+        let on = self.buttons_on(None);
+        let switching = switch_buttons(&mut self.thumbs, now, &on);
         // Settling after it was sized (see `music_settle`): as a widget settles, from the hand's room to its layout's.
         if let Some((since, drag, from, to)) = self.music_settle {
             let t = (now.saturating_duration_since(since).as_secs_f32() / crate::widget::SETTLE.as_secs_f32()).min(1.0);
-            let eased = crate::ui::morph::ease(t);
+            let eased = crate::ui::motion::MOVE.at(t);
             let room = (from.0 + (to.0 - from.0) * eased, from.1 + (to.1 - from.1) * eased);
             self.music_sized_to(drag, room, now);
             if t >= 1.0 {
@@ -5672,6 +5838,7 @@ impl<'a> Panel<'a> {
         let family = self.theme.body.family;
         let ground = crate::ui::music::Ground::of(&shows, self.theme.dark);
         let (theme, frost, behind, skin_ground) = (&self.theme, self.frost, &mut self.behind, &mut self.music_ground);
+        let thumbs = &self.thumbs;
         let music = &mut self.music;
         let layer = &mut self.music_layer;
         self.music_frames += 1;
@@ -5683,6 +5850,8 @@ impl<'a> Panel<'a> {
         let mut buttons = Vec::new();
         let surface = self.surface.as_mut().unwrap();
         surface.offset(offset);
+        // (Its record's middle may be handed to the compositor to turn, shown wholly: see `music::Spun`.)
+        let hand = surface.spins() && opacity >= 1.0;
         let drawn = surface.draw(&self.gfx, surface_size, px, |frame| {
             if opacity < 1.0 {
                 let everything = D2D_RECT_F { left: -f32::MAX, top: -f32::MAX, right: f32::MAX, bottom: f32::MAX };
@@ -5700,12 +5869,17 @@ impl<'a> Panel<'a> {
             frame.origin(x, y);
             // (Round it, the room for its shadow.)
             let area = (-24.0, -24.0, size.0 + 48.0, size.1 + 48.0);
+            let in_pixels = frame.pixels_of(windows_numerics::Matrix3x2::identity());
+            let hand = hand && crate::ui::music::Spun::handable(&in_pixels);
             let drew = layer.draw(frame, key, windows_numerics::Matrix3x2::identity(), area, px, None, |frame| {
-                painted = Some(music.paint(frame, size, &shows, ground, family, px, pointer, now));
+                painted = Some(music.paint(frame, size, &shows, ground, family, px, pointer, now, hand));
                 Ok(())
             });
             if drew.is_err() {
                 painted = None;
+            }
+            if let Some(spun) = painted.as_mut().and_then(|painted: &mut crate::ui::music::Painted| painted.spun.take()) {
+                spun.hand(frame, in_pixels);
             }
             if at_buttons.is_some() || settings_lit.is_some() {
                 // (The pointer away: over none of them.)
@@ -5721,14 +5895,15 @@ impl<'a> Panel<'a> {
                     let (bx, by) = (right - side - index as f32 * (side + gap), top);
                     let over = px_x >= bx && px_x < bx + side && px_y >= by && px_y < by + side;
                     let settings = button == crate::ui::buttons::Button::Settings;
-                    let lit = (button == crate::ui::buttons::Button::Pin && pinned) || (settings && settings_lit.is_some());
+                    let lit = thumbs.on(hit).unwrap_or(if (button == crate::ui::buttons::Button::Pin && pinned) || (settings && settings_lit.is_some()) { 1.0 } else { 0.0 });
                     let grown = if settings { settings_lit.unwrap_or(1.0) } else { 1.0 };
                     let centre = crate::ui::canvas::Point { x: bx + side / 2.0, y: by + side / 2.0 };
+                    let over = thumbs.lit(hit).unwrap_or(if over { 1.0 } else { 0.0 });
                     // (On the skin, as the readings' are; else in the colour of its own ground there.)
-                    match ground {
+                    frame.scaled(centre.x, centre.y, thumbs.pressed(hit), |frame| match ground {
                         crate::ui::music::Ground::Skin { .. } => crate::ui::buttons::paint(frame, centre, button, lit, over, theme.dark, theme.text3.alpha(0.5), grown),
                         _ => crate::ui::buttons::paint_on(frame, centre, button, lit, over, colour, grown),
-                    }
+                    });
                     buttons.push((bx, by, side, side, hit));
                 }
             }
@@ -5751,8 +5926,10 @@ impl<'a> Panel<'a> {
         self.show_stations();
         self.bar = view::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
         // (Settling after it was sized, too: see `music_settle`.)
-        let moving = !self.shift.done(now) || !self.opacity.done(now) || painted.busy || self.music_settle.is_some() || self.restoring.is_some() || settings_window::bounce(self.settings_from).is_some();
-        self.next_frame = if moving { now } else { now + Duration::from_millis(250) };
+        let moving = switching || !self.shift.done(now) || !self.opacity.done(now) || painted.busy || self.music_settle.is_some() || self.restoring.is_some() || settings_window::bounce(self.settings_from).is_some();
+        // (At rest, drawn again as what plays shows something else next: the track's fill, the time left, a word.)
+        let rest = painted.due.map_or(Duration::from_millis(250), |due| due.saturating_duration_since(now).min(Duration::from_millis(250)));
+        self.next_frame = if moving { now } else { now + rest };
     }
 
     /// Whether the settings, open, were asked from its settings' button (it shows so, lit, and they pour back into it).
@@ -6311,7 +6488,7 @@ impl<'a> Panel<'a> {
             let (left, right) = layout.lanes().iter().fold((f32::MAX, 0.0f32), |(left, right), lane| (left.min(lane.x), right.max(lane.x + lane.w)));
             self.pc_tall = (bottom - top - self.theme.pad_top - self.theme.pad_bottom).max(0.0).round() as u32;
             self.pc_wide = (right - left).max(0.0).round() as u32;
-            if !reduced_motion() && self.is_open() {
+            if !crate::ui::motion::reduced() && self.is_open() {
                 let readings = self.readings(now);
                 self.slide_from = Some(SlideFrom { readings, layout, seen, ahead });
             }
@@ -6338,7 +6515,7 @@ impl<'a> Panel<'a> {
             Some(pc) => crate::pcs::machine(pc, |machine| crate::pcs::status(Some(machine), self.pc_since, now)).unwrap_or_else(|| crate::pcs::status(None, self.pc_since, now)),
             None => view::PcStatus::Here,
         };
-        LitFade::toward(&mut self.pc_lit, if status.dim() { render::DIMMED } else { 1.0 }, now, !reduced_motion());
+        LitFade::toward(&mut self.pc_lit, if status.dim() { render::DIMMED } else { 1.0 }, now, !crate::ui::motion::reduced());
     }
 
     /// The PC shown reached afresh (its page's Retry): asked for as if it were shown anew.
@@ -6640,8 +6817,8 @@ fn pen_by(controller: &Controller, drawn: &mut Scene, interval: Option<Duration>
     }
 }
 
-/// How long another PC's readings take to fade between dimmed and lit (see `Pcs::lit`).
-pub(crate) const LIT_FADE: Duration = Duration::from_millis(250);
+/// How long another PC's readings take to fade between dimmed and lit (see `Pcs::lit`): as a colour changes.
+pub(crate) const LIT_FADE: Duration = crate::ui::motion::QUICK;
 
 /// The PC shown's readings fading from as lit as `from` to `to` (see `Pcs::lit`), since `since`.
 pub(crate) struct LitFade {
@@ -6657,7 +6834,7 @@ impl LitFade {
         if t >= 1.0 {
             return self.to;
         }
-        self.from + (self.to - self.from) * crate::ui::morph::ease(t)
+        self.from + (self.to - self.from) * crate::ui::motion::MOVE.at(t)
     }
 
     /// `fade` to end at `to` from `now`: faded there from as lit as it is (`motion`; else at once), where it was to end
@@ -6746,7 +6923,23 @@ pub(crate) fn scene_for<'s>(controller: &'s Controller, info: &'s StaticInfo, pr
 
 /// The sink's procedure: the input loop takes its messages before they are dispatched.
 unsafe extern "system" fn sink_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // The session locked or unlocked, the displays turned off or on (see `unseen`): the loop told, if what can be seen
+    // changed.
+    if let Some(changed) = crate::unseen::heard(message, wparam, lparam) {
+        if changed {
+            let _ = unsafe { PostMessageW(Some(hwnd), SEEN_CHANGED, WPARAM(0), LPARAM(0)) };
+        }
+        if message == windows::Win32::UI::WindowsAndMessaging::WM_POWERBROADCAST {
+            return LRESULT(1);
+        }
+    }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// Its own buttons switched as `on` says (see `Panel::buttons_on`, `thumb::Dots::switch`): whether any is on its way
+/// still.
+fn switch_buttons(thumbs: &mut crate::ui::thumb::Dots<Hit>, now: Instant, on: &[(Hit, bool)]) -> bool {
+    on.iter().fold(false, |moving, &(hit, on)| thumbs.switch(now, hit, on) | moving)
 }
 
 /// A row of buttons outside the panel (see `Placement::rack`): its width and height (DIPs), at its right end.
@@ -6759,15 +6952,15 @@ const RACK_INSET: f32 = 6.0;
 /// `hover` names (the pointer over it) tinted, not lit: lit then too, the pin unpinned by a press stayed lit, as if
 /// pinned still, while the pointer was on it. Where each is pressed, into `hits`.
 #[allow(clippy::too_many_arguments)]
-fn paint_rack(frame: &dyn crate::ui::canvas::Canvas, theme: &Theme, (rx, ry, rw): (f32, f32, f32), pinned: bool, settings_lit: Option<f32>, hover: Option<Hit>, hits: &mut Vec<view::HitBox>) {
+fn paint_rack(frame: &dyn crate::ui::canvas::Canvas, theme: &Theme, (rx, ry, rw): (f32, f32, f32), switched: &dyn Fn(Hit, bool) -> f32, pinned: bool, settings_lit: Option<f32>, (hover, pressed): (&dyn Fn(Hit) -> f32, &dyn Fn(Hit) -> f32), hits: &mut Vec<view::HitBox>) {
     let side = crate::ui::buttons::SIZE;
     for (index, hit) in [Hit::Pin, Hit::Settings].into_iter().enumerate() {
         let (bx, by) = (rx + rw - side - index as f32 * (side + crate::ui::buttons::GAP), ry + RACK_INSET);
         let (button, settings) = if hit == Hit::Pin { (crate::ui::buttons::Button::Pin, false) } else { (crate::ui::buttons::Button::Settings, true) };
-        let lit = (hit == Hit::Pin && pinned) || (settings && settings_lit.is_some());
+        let lit = switched(hit, (hit == Hit::Pin && pinned) || (settings && settings_lit.is_some()));
         let grown = if settings { settings_lit.unwrap_or(1.0) } else { 1.0 };
         let centre = crate::ui::canvas::Point { x: bx + side / 2.0, y: by + side / 2.0 };
-        crate::ui::buttons::paint(frame, centre, button, lit, hover == Some(hit), theme.dark, theme.text3.alpha(0.5), grown);
+        frame.zoomed(centre.x, centre.y, pressed(hit), &mut || crate::ui::buttons::paint(frame, centre, button, lit, hover(hit), theme.dark, theme.text3.alpha(0.5), grown));
         hits.push((bx, by, side, side, hit));
     }
 }
@@ -6805,6 +6998,21 @@ fn place(placement: &mut Placement, edge: Edge, theme: &Theme, size: (f32, f32),
         (None, None, Edge::Left) => (monitor.left + inset, centred(placement.anchor.y, height, work.top, work.bottom)),
         (None, None, Edge::Right) => (monitor.right - inset - width, centred(placement.anchor.y, height, work.top, work.bottom)),
         (None, None, Edge::Top) => (centred(placement.anchor.x, width, work.left, work.right), monitor.top + inset),
+    };
+    // Let go off its place: on its way there from where it was let go (see `Placement::homing`).
+    let (left, top) = match placement.homing.filter(|_| placement.held.is_none()) {
+        Some((from, since)) => {
+            let t = since.elapsed().as_secs_f32() / HOMING.as_secs_f32();
+            if t >= 1.0 {
+                placement.homing = None;
+                (left, top)
+            } else {
+                let along = crate::ui::motion::MOVE.at(t);
+                let between = |a: i32, b: i32| a + ((b - a) as f32 * along).round() as i32;
+                (between(from.x, left), between(from.y, top))
+            }
+        }
+        None => (left, top),
     };
     let panel = RECT { left, top, right: left + width, bottom: top + height };
     let rack = rack.map(|(w, h)| {
@@ -6924,16 +7132,6 @@ fn tag(frame: &gfx::Frame, theme: &Theme, text: &str, centre: (f32, f32), heed: 
     Canvas::text(frame, text, font, ink, x + pad_x, y + pad_y, width, Align::Start);
 }
 
-/// Whether Windows has animations turned off ("Animation effects" in its
-/// accessibility settings).
-pub(crate) fn reduced_motion() -> bool {
-    let mut animate = windows::core::BOOL(1);
-    let read = unsafe {
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animate as *mut _ as *mut _), Default::default())
-    };
-    read.is_ok() && !animate.as_bool()
-}
-
 /// A press away from a menu that closed it: all the menu's, its button's coming up too. (Else, let go on the button that
 /// had opened the menu, pressed again where it was, it opened it again: a menu could not be closed by its own button.)
 /// So too a press on a thing that a look shows (see `ui::look`): the look's, not a click on that thing (which, let go,
@@ -7000,27 +7198,39 @@ fn bring_back(game: Option<HWND>) {
     }
 }
 
-/// The time to the screen's next refresh, as the desktop compositor keeps
-/// it; one tick of the pointer's watch when it cannot tell.
-fn until_refresh() -> Duration {
-    let mut timing = DWM_TIMING_INFO { cbSize: size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
-    let (mut now, mut frequency) = (0i64, 0i64);
-    let known = unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut timing).is_ok() && QueryPerformanceCounter(&mut now).is_ok() && QueryPerformanceFrequency(&mut frequency).is_ok() };
-    let (period, last) = (timing.qpcRefreshPeriod as i64, timing.qpcVBlank as i64);
-    if !known || period <= 0 || frequency <= 0 {
-        return Duration::from_millis(TICK_MS as u64);
-    }
-    // The first refresh after now.
-    let next = last + ((now - last).div_euclid(period) + 1) * period;
-    Duration::from_nanos(((next - now) as i128 * 1_000_000_000 / frequency as i128) as u64)
-}
-
 /// Whether a game holds the screen: in exclusive fullscreen, or in a
 /// borderless window in front covering its screen as it presents frames.
 /// Over one, the settings say what may open the panel (see
 /// `OverFullscreen`): a push into the edge may be an accident mid-game.
 fn fullscreen_game() -> bool {
     exclusive_fullscreen() || crate::presents::presenting().iter().any(|game| game.in_front && game.fills_screen)
+}
+
+/// The screens a game in front holds (physical px): its screen in exclusive fullscreen, or a borderless window's in
+/// front covering it as it presents frames. What would show over it steps out of its way there, but for what is meant
+/// to show over a game (a game's widget, the overlay): a window over it, the system composes the game with it, which
+/// holds the game to the screen's refresh rate (a 60 Hz screen's 60 frames a second), its frames going to the screen
+/// no longer as they are made. Looked at again a few times a second.
+pub(crate) fn game_screens() -> Vec<RECT> {
+    static SEEN: Mutex<Option<(Instant, Vec<RECT>)>> = Mutex::new(None);
+    const AGAIN: Duration = Duration::from_millis(250);
+    let mut seen = SEEN.lock().unwrap();
+    if let Some((_, screens)) = seen.as_ref().filter(|(at, _)| at.elapsed() < AGAIN) {
+        return screens.clone();
+    }
+    let mut screens: Vec<RECT> = crate::presents::presenting().iter().filter(|game| game.in_front && game.fills_screen).filter_map(|game| game.screen).map(|[left, top, right, bottom]| RECT { left, top, right, bottom }).collect();
+    if exclusive_fullscreen() {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        unsafe {
+            let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() && !screens.contains(&info.rcMonitor) {
+                screens.push(info.rcMonitor);
+            }
+        }
+    }
+    *seen = Some((Instant::now(), screens.clone()));
+    screens
 }
 
 /// Whether a program holds the screen in exclusive fullscreen (Direct3D's
@@ -7297,7 +7507,7 @@ mod tests {
             // (The plate's colour by the button's edge, clear of its mark.)
             let plate = |hit: Hit, pinned: bool, settings: Option<f32>, hover: Option<Hit>| {
                 let mut hits = Vec::new();
-                let pixels = gfx.draw_offscreen((w.ceil() as u32, h.ceil() as u32), 1.0, |frame| paint_rack(frame, &theme, (0.0, 0.0, w), pinned, settings, hover, &mut hits)).unwrap();
+                let pixels = gfx.draw_offscreen((w.ceil() as u32, h.ceil() as u32), 1.0, |frame| paint_rack(frame, &theme, (0.0, 0.0, w), &|_, on| if on { 1.0 } else { 0.0 }, pinned, settings, (&|hit| if hover == Some(hit) { 1.0 } else { 0.0 }, &|_| 1.0), &mut hits)).unwrap();
                 let &(bx, by, bw, bh, _) = hits.iter().find(|box_| box_.4 == hit).unwrap();
                 let (x, y) = ((bx + bw / 2.0) as usize, (by + bh * 0.85) as usize);
                 let at = (y * w.ceil() as usize + x) * 4;
@@ -7598,7 +7808,7 @@ END:VEVENT
                         if sliding {
                             adding.switch(false);
                             adding.switch(true);
-                            adding.switched = Some(Instant::now() - Duration::from_millis(90));
+                            adding.switched = Some((Instant::now() - Duration::from_millis(90), 1.0));
                         } else {
                             adding.switched = None;
                         }

@@ -3,10 +3,10 @@
 
 use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Dxgi::IDXGISurface;
+use windows::Win32::Graphics::Dxgi::{IDXGIResource1, IDXGISurface};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_SIZE_U};
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1};
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, SelectObject, BITMAPINFO,
@@ -22,18 +22,23 @@ pub struct Capture {
     pixels: Option<Vec<u8>>,
     /// How light it is, a value (0–255) for each `LUMA_STEP` square of
     /// pixels: what is read of it once its pixels are let go of (or when it
-    /// had none in memory: see `from_texture`).
-    luma: Vec<u8>,
+    /// had none in memory: see `from_texture`). None where it was not
+    /// weighed (a frame behind taken for what it shows alone, see
+    /// `scene::Scene::want`).
+    luma: Option<Vec<u8>>,
     /// Tells one capture's content from another's.
     pub digest: u64,
     /// Where it is on the graphics card, when it was never in memory: a
     /// frame of what is behind (see `scene`), drawn from there as it is.
-    texture: Option<Texture>,
+    /// Shared with a capture lent along with a bitmap of it (see
+    /// `without_pixels`).
+    texture: Option<std::sync::Arc<Texture>>,
 }
 
-/// A texture of the device Glance draws with, made on another thread (see `scene`) and drawn on the one that draws:
-/// copied from, never drawn from where it is (see `Capture::bitmap`), so that once let go it is no one's, and goes
-/// back to `spare` to be written again.
+/// A texture of the device Glance draws with, made on another thread (see `scene`) and drawn from on the one that
+/// draws, where it is (see `Capture::bitmap`): held by the captures it is of, and once none holds it, no one's (what
+/// was drawn from it is in Direct2D's hands, on the device's one context, before it goes), and back to `spare` to be
+/// written again.
 pub struct Texture {
     pub texture: ID3D11Texture2D,
     pub spare: std::sync::Arc<Spare>,
@@ -43,7 +48,7 @@ pub struct Texture {
 #[derive(Default)]
 pub struct Spare(pub std::sync::Mutex<Vec<ID3D11Texture2D>>);
 
-/// How many textures are kept spare: the one written next (one more is the capture's, till it is drawn).
+/// How many textures are kept spare: the one written next (one more is the capture drawn's).
 const SPARE_MOST: usize = 1;
 
 impl Drop for Texture {
@@ -101,8 +106,26 @@ fn channels_luminance(red: f64, green: f64, blue: f64) -> f64 {
 
 /// A BGRA pixel's luminance as kept for its square (see `Capture::luma`): out of 255, the nearest whole one (the
 /// weights in ten-thousandths, whole numbers: no float of a sum of them rounded the wrong way).
-fn pixel_luma(pixel: &[u8]) -> u8 {
+pub(super) fn pixel_luma(pixel: &[u8]) -> u8 {
     ((2126 * pixel[2] as u32 + 7152 * pixel[1] as u32 + 722 * pixel[0] as u32 + 5000) / 10000) as u8
+}
+
+/// A capture's bitmap's properties, at `px` physical pixels per DIP: opaque whatever its alpha bytes say (see `take`).
+fn bitmap_properties(px: f32) -> D2D1_BITMAP_PROPERTIES1 {
+    D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+        dpiX: 96.0 * px,
+        dpiY: 96.0 * px,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        ..Default::default()
+    }
+}
+
+/// What how light a capture is is read from (see `Capture::read`).
+#[derive(Clone, Copy)]
+enum Read<'a> {
+    Pixels(&'a [u8]),
+    Squares(&'a [u8]),
 }
 
 impl Capture {
@@ -164,18 +187,18 @@ impl Capture {
             luma.extend(line.chunks_exact(4).step_by(LUMA_STEP as usize).map(pixel_luma));
         }
         let digest = digest(&pixels);
-        Capture { rect, pixels: Some(pixels), luma, digest, texture: None }
+        Capture { rect, pixels: Some(pixels), luma: Some(luma), digest, texture: None }
     }
 
     /// A picture on the graphics card (`texture`, of the device Glance draws with), standing for the screen inside
-    /// `rect`: how light it is (`luma`, a value for each `LUMA_STEP` square, as `from_pixels` makes it), and what tells
-    /// it from another (`frame`, a count of the frames it is one of).
-    pub fn from_texture(rect: RECT, texture: Texture, luma: Vec<u8>, frame: u64) -> Self {
-        Capture { rect, pixels: None, luma, digest: frame, texture: Some(texture) }
+    /// `rect`: how light it is (`luma`, a value for each `LUMA_STEP` square, as `from_pixels` makes it; none, not
+    /// weighed), and what tells it from another (`frame`, a count of the frames it is one of).
+    pub fn from_texture(rect: RECT, texture: Texture, luma: Option<Vec<u8>>, frame: u64) -> Self {
+        Capture { rect, pixels: None, luma, digest: frame, texture: Some(std::sync::Arc::new(texture)) }
     }
 
-    /// Lets go of the texture it was taken in, once it is a bitmap (see `bitmap_into`), for the next capture to be
-    /// taken in; what was taken from memory (see `take`) is kept.
+    /// Lets go of the texture it was taken in (that of a device lost, of no use on another); what was taken from
+    /// memory (see `take`) is kept.
     pub fn forget_texture(&mut self) {
         self.texture = None;
     }
@@ -187,9 +210,10 @@ impl Capture {
     }
 
     /// The same capture without its pixels (what is read of it is from its
-    /// luminance): to be lent along with a bitmap already made of it.
+    /// luminance): to be lent along with a bitmap already made of it, and
+    /// holding the texture that bitmap is drawn from, if it was of one.
     pub fn without_pixels(&self) -> Self {
-        Capture { rect: self.rect, pixels: None, luma: self.luma.clone(), digest: self.digest, texture: None }
+        Capture { rect: self.rect, pixels: None, luma: self.luma.clone(), digest: self.digest, texture: self.texture.clone() }
     }
 
     fn width(&self) -> i32 {
@@ -198,28 +222,41 @@ impl Capture {
 
     /// Lets go of its pixels once they are a bitmap: a screen's worth of
     /// memory. What is read of it after is from its luminance (see `luma`);
-    /// a bitmap is not made of it again.
+    /// a bitmap is not made of them again. (A texture it was taken in is
+    /// kept: its bitmap is drawn from it.)
     pub fn forget_pixels(&mut self) {
         self.pixels = None;
-        self.texture = None;
     }
 
-    /// The relative luminance (0–1) at (`x`, `y`) from its corner: of the
-    /// pixel while it has its pixels, else of the square it is in.
-    fn luminance_at(&self, x: i32, y: i32) -> f64 {
-        match &self.pixels {
-            Some(pixels) => pixel_luminance(pixels, ((y * self.width() + x) * 4) as usize),
-            None => self.luma[((y / LUMA_STEP) * squares(self.width()) + x / LUMA_STEP) as usize] as f64 / 255.0,
+    /// Whether how light it is can be read (see `luma`).
+    pub fn weighed(&self) -> bool {
+        self.read().is_some()
+    }
+
+    /// What how light it is is read from: its pixels while it has them, else its squares' values; none, not weighed.
+    fn read(&self) -> Option<Read<'_>> {
+        match (&self.pixels, &self.luma) {
+            (Some(pixels), _) => Some(Read::Pixels(pixels)),
+            (None, Some(luma)) => Some(Read::Squares(luma)),
+            (None, None) => None,
+        }
+    }
+
+    /// The relative luminance (0–1) at (`x`, `y`) from its corner, as `read`: of the pixel, or of the square it is in.
+    fn luminance_at(&self, read: Read, x: i32, y: i32) -> f64 {
+        match read {
+            Read::Pixels(pixels) => pixel_luminance(pixels, ((y * self.width() + x) * 4) as usize),
+            Read::Squares(luma) => luma[((y / LUMA_STEP) * squares(self.width()) + x / LUMA_STEP) as usize] as f64 / 255.0,
         }
     }
 
     /// The mean relative luminance (0–1) of the pixels in `columns` × `rows` from its corner, as `luminance_at` has
     /// each: the channels (or the squares' values) summed as whole numbers, and weighted once.
-    fn mean_luminance(&self, columns: std::ops::Range<i32>, rows: std::ops::Range<i32>) -> f64 {
+    fn mean_luminance(&self, read: Read, columns: std::ops::Range<i32>, rows: std::ops::Range<i32>) -> f64 {
         let count = (columns.len() * rows.len()) as f64;
         let width = self.width();
-        match &self.pixels {
-            Some(pixels) => {
+        match read {
+            Read::Pixels(pixels) => {
                 let (mut red, mut green, mut blue) = (0u32, 0u32, 0u32);
                 for y in rows {
                     let line = &pixels[((y * width + columns.start) * 4) as usize..((y * width + columns.end) * 4) as usize];
@@ -231,11 +268,11 @@ impl Capture {
                 }
                 channels_luminance(red as f64, green as f64, blue as f64) / count
             }
-            None => {
+            Read::Squares(luma) => {
                 let across = squares(width);
                 let mut total = 0u32;
                 for y in rows {
-                    let line = &self.luma[((y / LUMA_STEP) * across) as usize..];
+                    let line = &luma[((y / LUMA_STEP) * across) as usize..];
                     total += columns.clone().map(|x| line[(x / LUMA_STEP) as usize] as u32).sum::<u32>();
                 }
                 total as f64 / 255.0 / count
@@ -244,12 +281,27 @@ impl Capture {
     }
 
     /// The capture as a bitmap at `px` physical pixels per DIP, so that it
-    /// covers its rectangle's size in DIPs.
+    /// covers its rectangle's size in DIPs: made from its pixels in memory;
+    /// a frame on the graphics card, drawn from where it is (nothing copied:
+    /// the capture is kept while the bitmap is drawn, see `Texture`).
     pub fn bitmap(&self, dc: &ID2D1DeviceContext, px: f32) -> Result<ID2D1Bitmap1> {
-        self.bitmap_into(dc, px, None)
+        let _spending = super::gfx::spending(super::gfx::Spend::Behind);
+        let properties = bitmap_properties(px);
+        match (&self.pixels, &self.texture) {
+            (Some(pixels), _) => {
+                let size = D2D_SIZE_U { width: self.width() as u32, height: (self.rect.bottom - self.rect.top) as u32 };
+                unsafe { dc.CreateBitmap(size, Some(pixels.as_ptr().cast()), (self.width() * 4) as u32, &properties) }
+            }
+            // (Its first level: the texture holds the level its lightness is read from too, see `scene`.)
+            (None, Some(texture)) => unsafe {
+                let surface = texture.texture.cast::<IDXGIResource1>()?.CreateSubresourceSurface(0)?;
+                dc.CreateBitmapFromDxgiSurface(&surface.cast::<IDXGISurface>()?, Some(&properties))
+            },
+            (None, None) => Err(windows::Win32::Foundation::E_UNEXPECTED.into()),
+        }
     }
 
-    /// `made`, a bitmap made of this capture (see `bitmap_into`), at `px` physical pixels per DIP: the same pixels,
+    /// `made`, a bitmap made of this capture (see `bitmap`), at `px` physical pixels per DIP: the same pixels,
     /// nothing copied (a panel sized is drawn at another zoom at each step). Made again from the capture if its
     /// pixels cannot be taken at another scale (made from memory, not on the card).
     pub fn at_scale(&self, dc: &ID2D1DeviceContext, made: &ID2D1Bitmap1, px: f32) -> Result<ID2D1Bitmap1> {
@@ -258,84 +310,29 @@ impl Capture {
         if dpi.0 == 96.0 * px {
             return Ok(made.clone());
         }
-        let properties = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-            dpiX: 96.0 * px,
-            dpiY: 96.0 * px,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-            ..Default::default()
-        };
-        unsafe { made.GetSurface().and_then(|surface| dc.CreateBitmapFromDxgiSurface(&surface, Some(&properties))) }.or_else(|_| self.bitmap(dc, px))
-    }
-
-    /// As `bitmap`; a frame on the graphics card copied into `into` if it is
-    /// of the same size (one made before for the same place, at this scale
-    /// or another: its memory written again, not another taken for each
-    /// frame, or for each scale a panel is sized through).
-    pub fn bitmap_into(&self, dc: &ID2D1DeviceContext, px: f32, into: Option<&ID2D1Bitmap1>) -> Result<ID2D1Bitmap1> {
-        let _spending = super::gfx::spending(super::gfx::Spend::Behind);
-        let properties = D2D1_BITMAP_PROPERTIES1 {
-            // Opaque whatever its alpha bytes say (see `take`).
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-            dpiX: 96.0 * px,
-            dpiY: 96.0 * px,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-            ..Default::default()
-        };
-        // (A target's memory is a surface of the card's, which may be taken again at another scale.)
-        let copies = D2D1_BITMAP_PROPERTIES1 { bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..properties.clone() };
-        match (&self.pixels, &self.texture) {
-            (Some(pixels), _) => {
-                let size = D2D_SIZE_U { width: self.width() as u32, height: (self.rect.bottom - self.rect.top) as u32 };
-                unsafe { dc.CreateBitmap(size, Some(pixels.as_ptr().cast()), (self.width() * 4) as u32, &properties) }
-            }
-            // Copied on the card (nothing sent to or from it): the texture is then no one's but the capture's, and
-            // goes back to be written again as the capture goes (see `Texture`).
-            (None, Some(texture)) => unsafe {
-                let frame = dc.CreateBitmapFromDxgiSurface(&texture.texture.cast::<IDXGISurface>()?, Some(&properties))?;
-                let size = frame.GetPixelSize();
-                let bitmap = match into.filter(|bitmap| {
-                    let have = bitmap.GetPixelSize();
-                    have.width == size.width && have.height == size.height
-                }) {
-                    Some(bitmap) => {
-                        let mut dpi = (0.0, 0.0);
-                        bitmap.GetDpi(&mut dpi.0, &mut dpi.1);
-                        if dpi.0 == 96.0 * px {
-                            bitmap.clone()
-                        } else {
-                            dc.CreateBitmapFromDxgiSurface(&bitmap.GetSurface()?, Some(&copies))?
-                        }
-                    }
-                    None => {
-                        dc.CreateBitmap(size, None, 0, &copies)?
-                    }
-                };
-                bitmap.CopyFromBitmap(None, &frame, None)?;
-                Ok(bitmap)
-            },
-            (None, None) => Err(windows::Win32::Foundation::E_UNEXPECTED.into()),
-        }
+        unsafe { made.GetSurface().and_then(|surface| dc.CreateBitmapFromDxgiSurface(&surface, Some(&bitmap_properties(px)))) }.or_else(|_| self.bitmap(dc, px))
     }
 
     /// The relative luminance, as WCAG measures it (its channels made
     /// linear first), at (`x`, `y`) from its corner, while it has its
     /// pixels; else its luminance as kept.
-    fn wcag_at(&self, x: i32, y: i32) -> f32 {
+    fn wcag_at(&self, read: Read, x: i32, y: i32) -> f32 {
         let channel = |v: u8| v as f32 / 255.0;
-        match &self.pixels {
-            Some(pixels) => {
+        match read {
+            Read::Pixels(pixels) => {
                 let i = ((y * self.width() + x) * 4) as usize;
                 crate::ui::overlay::luminance(channel(pixels[i + 2]), channel(pixels[i + 1]), channel(pixels[i]))
             }
-            None => self.luminance_at(x, y) as f32,
+            Read::Squares(_) => self.luminance_at(read, x, y) as f32,
         }
     }
 
     /// The relative luminance (0–1, as WCAG measures it) of every `step`th
     /// pixel each way inside `area` but outside `hole` (both in the
-    /// capture's coordinates: physical screen ones for the screen's).
-    pub fn luminances(&self, area: RECT, hole: RECT, step: i32) -> Vec<f32> {
+    /// capture's coordinates: physical screen ones for the screen's). None,
+    /// not weighed.
+    pub fn luminances(&self, area: RECT, hole: RECT, step: i32) -> Option<Vec<f32>> {
+        let read = self.read()?;
         let r = self.rect;
         let (left, right) = (area.left.max(r.left), area.right.min(r.right));
         let (top, bottom) = (area.top.max(r.top), area.bottom.min(r.bottom));
@@ -345,10 +342,10 @@ impl Capture {
                 if x >= hole.left && x < hole.right && y >= hole.top && y < hole.bottom {
                     continue;
                 }
-                luminances.push(self.wcag_at(x - r.left, y - r.top));
+                luminances.push(self.wcag_at(read, x - r.left, y - r.top));
             }
         }
-        luminances
+        Some(luminances)
     }
 
     /// The mean (0–1) of the luminance behind `area` (physical screen
@@ -357,7 +354,9 @@ impl Capture {
     /// fine enough to see text strokes, and independent of the display's
     /// scale. A line of words on an empty page is as busy behind glass where
     /// it lies as a page of them, though over all the page it hardly spreads.
-    pub fn luminance(&self, area: RECT, px: f32) -> (f32, f32) {
+    /// None, not weighed.
+    pub fn luminance(&self, area: RECT, px: f32) -> Option<(f32, f32)> {
+        let read = self.read()?;
         let clip = |v: i32, low: i32, high: i32| v.clamp(low, high);
         let left = clip(area.left, self.rect.left, self.rect.right) - self.rect.left;
         let right = clip(area.right, self.rect.left, self.rect.right) - self.rect.left;
@@ -365,7 +364,7 @@ impl Capture {
         let bottom = clip(area.bottom, self.rect.top, self.rect.bottom) - self.rect.top;
         let (columns, rows) = (((right - left) as f32 / px) as i32, ((bottom - top) as f32 / px) as i32);
         if columns <= 0 || rows <= 0 {
-            return (0.5, 0.0);
+            return Some((0.5, 0.0));
         }
         // The pixels each DIP covers across (at least one), the same in every row.
         let spans: Vec<(i32, i32)> = (0..columns)
@@ -383,7 +382,7 @@ impl Capture {
             let line = &mut sums[(down.of(row) * across.len()) as usize..][..across.len() as usize];
             for (column, &(x0, x1)) in spans.iter().enumerate() {
                 // The average of the pixels in this DIP.
-                let value = self.mean_luminance(x0..x1, y0..y1);
+                let value = self.mean_luminance(read, x0..x1, y0..y1);
                 let part = &mut line[across.of(column as i32) as usize];
                 part.0 += value;
                 part.1 += value * value;
@@ -396,7 +395,7 @@ impl Capture {
             busiest = busiest.max(spread(sum, squares, count));
         }
         let mean = sums.iter().map(|part| part.0).sum::<f64>() / (columns * rows) as f64;
-        (mean as f32, busiest as f32)
+        Some((mean as f32, busiest as f32))
     }
 }
 
@@ -466,7 +465,7 @@ mod tests {
                 let (mut cell, mut count) = (0.0f64, 0);
                 for y in y0..y1.max(y0 + 1) {
                     for x in x0..x1.max(x0 + 1) {
-                        cell += capture.luminance_at(x, y);
+                        cell += capture.luminance_at(capture.read().unwrap(), x, y);
                         count += 1;
                     }
                 }
@@ -507,7 +506,7 @@ mod tests {
         }
         let rect = RECT { left: 0, top: 0, right: width, bottom: height };
         let capture = Capture::from_pixels(rect, pixels);
-        let (mean, spread) = capture.luminance(rect, 1.0);
+        let (mean, spread) = capture.luminance(rect, 1.0).unwrap();
         assert!(mean > 0.95, "{mean}");
         assert!(crate::ui::skins::frost(mean, spread, false) == 1.0, "{spread}");
     }
@@ -525,7 +524,7 @@ mod tests {
             }
             for area in areas {
                 for px in [1.0, 1.25, 1.5, 2.0, 2.5] {
-                    let (mean, spread) = capture.luminance(area, px);
+                    let (mean, spread) = capture.luminance(area, px).unwrap();
                     let (expected_mean, expected_spread) = luminance_pixel_by_pixel(&capture, area, px);
                     assert!((mean - expected_mean).abs() < 1e-5 && (spread - expected_spread).abs() < 1e-5, "{area:?} at {px} (pixels kept: {kept}): {mean}, {spread}; pixel by pixel {expected_mean}, {expected_spread}");
                 }
@@ -539,12 +538,13 @@ mod tests {
         let (width, height) = (37, 21);
         let pixels = varied(width, height);
         let capture = Capture::from_pixels(RECT { left: 0, top: 0, right: width, bottom: height }, pixels.clone());
-        assert_eq!(capture.luma.len(), (squares(width) * squares(height)) as usize);
+        let luma = capture.luma.as_ref().unwrap();
+        assert_eq!(luma.len(), (squares(width) * squares(height)) as usize);
         for row in 0..squares(height) {
             for column in 0..squares(width) {
                 let i = (((row * LUMA_STEP) * width + column * LUMA_STEP) * 4) as usize;
                 let exact = 0.2126 * pixels[i + 2] as f64 + 0.7152 * pixels[i + 1] as f64 + 0.0722 * pixels[i] as f64;
-                assert_eq!(capture.luma[(row * squares(width) + column) as usize], exact.round() as u8, "({column}, {row})");
+                assert_eq!(luma[(row * squares(width) + column) as usize], exact.round() as u8, "({column}, {row})");
             }
         }
     }

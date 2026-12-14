@@ -42,18 +42,23 @@ const SAID_FOR: Duration = Duration::from_millis(2600);
 const DRIVES_EVERY: Duration = Duration::from_millis(500);
 /// How long a fetch's end is told in the foot.
 const FETCH_TOLD_FOR: Duration = Duration::from_secs(3);
-/// How long the map takes to move from one layout to the next: going in or out of a folder, the drive changing under
-/// it, another drive.
-const ZOOM: Duration = Duration::from_millis(380);
-const FOLD: Duration = Duration::from_millis(420);
-const FADE: Duration = Duration::from_millis(260);
+/// How long the map takes to move from one layout to the next (as a layout changes): going in or out of a folder, the
+/// drive changing under it, another drive.
+const ZOOM: Duration = crate::ui::motion::LARGE;
+const FOLD: Duration = crate::ui::motion::LARGE;
+const FADE: Duration = crate::ui::motion::LARGE;
 
-/// The curves things move on, as the mockup's: CSS's own ease (a hover's fade), Windows 11's for what comes into
-/// place, the one things slide and pop on, and what eases out alone.
-const EASE: Easing = Easing(0.25, 0.1, 0.25, 1.0);
-const SETTLE: Easing = Easing(0.1, 0.9, 0.2, 1.0);
-const SLIDE: Easing = Easing(0.2, 0.8, 0.3, 1.0);
-const EASE_OUT: Easing = Easing(0.0, 0.0, 0.58, 1.0);
+/// How long things take, in seconds (see `motion`): a hover's or a colour's change; a small thing coming or moving; a
+/// layout changing.
+const QUICK: f32 = crate::ui::motion::QUICK.as_secs_f32();
+/// How long a hover's ground takes to come up (see `motion::HOVER_IN`).
+const HOVER: f32 = crate::ui::motion::HOVER_IN.0.as_secs_f32();
+const STANDARD: f32 = crate::ui::motion::STANDARD.as_secs_f32();
+const LARGE: f32 = crate::ui::motion::LARGE.as_secs_f32();
+
+/// The curves things move on (see `motion`): what changes or moves where it is, and what comes into place.
+const MOVE: Easing = crate::ui::motion::MOVE;
+const ENTER: Easing = crate::ui::motion::ENTER;
 
 /// A value going to another over `lasts` seconds on `curve`, from where it was when told where to go.
 #[derive(Clone, Copy)]
@@ -107,7 +112,7 @@ impl Mark {
     /// Under the middle `middle`.
     pub(crate) fn new(middle: f32) -> Mark {
         let (left, right) = Mark::ends(middle);
-        Mark { left: Tween::new(left, 1.0, EASE), right: Tween::new(right, 1.0, EASE) }
+        Mark { left: Tween::new(left, 1.0, MOVE), right: Tween::new(right, 1.0, MOVE) }
     }
 
     fn ends(middle: f32) -> (f64, f64) {
@@ -118,7 +123,7 @@ impl Mark {
     /// Going under the middle `middle` (there at once, with less motion asked for).
     pub(crate) fn go(&mut self, middle: f32, now: Instant) {
         let (left, right) = Mark::ends(middle);
-        if crate::panel::reduced_motion() {
+        if crate::ui::motion::reduced() {
             self.left.set(left);
             self.right.set(right);
             return;
@@ -162,22 +167,30 @@ impl<T> Coming<T> {
         Coming { what, came: now, went: None }
     }
 
-    /// How far it has come over `lasts` seconds (0 to 1, on `curve`), and gone again since it went.
+    /// How far it has come over `lasts` seconds (0 to 1, on `curve`), and gone again since it went: from as far as it had
+    /// come, in two thirds of the time, as a thing leaves (`motion::LEAVE`).
     fn shown(&self, now: Instant, lasts: f32, curve: Easing) -> f32 {
-        let part = |from: Instant, to: Instant| (to.saturating_duration_since(from).as_secs_f32() / lasts).clamp(0.0, 1.0);
+        let part = |from: Instant, to: Instant, lasts: f32| (to.saturating_duration_since(from).as_secs_f32() / lasts).clamp(0.0, 1.0);
         match self.went {
-            None => curve.at(part(self.came, now)),
+            None => curve.at(part(self.came, now, lasts)),
             Some(went) => {
-                let had = part(self.came, went);
-                curve.at((had - part(went, now)).max(0.0))
+                let had = curve.at(part(self.came, went, lasts));
+                had * (1.0 - crate::ui::motion::LEAVE.at(part(went, now, Self::leaving(lasts))))
             }
         }
     }
 
-    /// Whether it is done going (or coming) over `lasts` seconds.
+    /// How long it takes to go that took `lasts` seconds to come.
+    fn leaving(lasts: f32) -> f32 {
+        lasts * 2.0 / 3.0
+    }
+
+    /// Whether it is done going (or coming) over `lasts` seconds (going, in two thirds of them).
     fn settled(&self, now: Instant, lasts: f32) -> bool {
-        let since = self.went.unwrap_or(self.came);
-        now.saturating_duration_since(since).as_secs_f32() >= lasts
+        match self.went {
+            Some(went) => now.saturating_duration_since(went).as_secs_f32() >= Self::leaving(lasts),
+            None => now.saturating_duration_since(self.came).as_secs_f32() >= lasts,
+        }
     }
 }
 
@@ -696,7 +709,8 @@ pub struct Organizer {
     lang: Lang,
     palette: Palette,
     next_frame: Instant,
-    last_frame: Instant,
+    /// The time its motions are stepped by each frame (see `motion::Paced`).
+    paced: crate::ui::motion::Paced,
     /// When the drives were last looked for, none shown.
     drives_at: Instant,
     worker: Worker,
@@ -727,6 +741,8 @@ pub struct Organizer {
     anim: Option<Anim>,
     change: Option<Change>,
     dims: HashMap<Key, f32>,
+    /// How lit each block is as the pointer comes onto it and leaves it (0 to 1, eased as `dims` are).
+    hots: HashMap<Key, f32>,
     /// The block under the pointer (its place in the layout); the file chosen (by its path).
     hover: Option<usize>,
     chosen: Option<PathBuf>,
@@ -827,7 +843,7 @@ impl Organizer {
             lang,
             palette: Palette::new(dark),
             next_frame: Instant::now(),
-            last_frame: Instant::now(),
+            paced: Default::default(),
             drives_at: Instant::now(),
             worker: Worker::start(hwnd, SHOWN),
             serial: 0,
@@ -847,6 +863,7 @@ impl Organizer {
             anim: None,
             change: None,
             dims: HashMap::new(),
+            hots: HashMap::new(),
             hover: None,
             chosen: None,
             filter: Filter::default(),
@@ -871,8 +888,8 @@ impl Organizer {
             drag: None,
             pointer: None,
             targets: Vec::new(),
-            used_told: Tween::new(0.0, 0.6, SETTLE),
-            meter: [Tween::new(0.0, 0.5, SLIDE); 3],
+            used_told: Tween::new(0.0, LARGE, ENTER),
+            meter: [Tween::new(0.0, LARGE, MOVE); 3],
             meter_of: String::new(),
             now: Instant::now(),
             fades: Vec::new(),
@@ -1388,7 +1405,7 @@ impl Organizer {
             change => change,
         };
         match change {
-            Some(change) if !self.laid.is_empty() && !crate::panel::reduced_motion() => {
+            Some(change) if !self.laid.is_empty() && !crate::ui::motion::reduced() => {
                 let now = self.now_rects(Instant::now());
                 self.anim = Some(moving(now, &next, change, width, height));
             }
@@ -1659,9 +1676,9 @@ impl Organizer {
     /// Drawn on `frame` (the window's, from its corner, the settings' pages' list left of it) as it is now: whether
     /// anything moves still. When it is to be drawn next is kept (see `next_frame`).
     pub fn draw(&mut self, frame: &Frame, now: Instant) -> bool {
-        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.064);
-        self.last_frame = now;
+        let dt = self.paced.step(now);
         let moving = self.paint(frame, now, dt);
+        self.paced.moved(moving);
         // Moving: the next frame at once (the screen's next); else when a timer is due, or a while.
         // (No drive shown: this PC's looked for again. A paired PC's are told with its answers.)
         let looking = (self.pc.is_none() && self.root.is_empty()).then(|| self.drives_at + DRIVES_EVERY);
@@ -1669,7 +1686,7 @@ impl Organizer {
         let pcs = self.pc.as_ref().map(|_| self.pcs_at + DRIVES_EVERY);
         let fetch = self.fetching.as_ref().map(|(_, _, ended)| ended.map_or(now + Duration::from_millis(250), |since| since + FETCH_TOLD_FOR));
         let due = [self.pending.as_ref().map(|pending| pending.since + UNDO_FOR), self.said.as_ref().map(|said| said.since + SAID_FOR), self.went.as_ref().map(|went| went.until), looking, pcs, fetch].into_iter().flatten().min();
-        self.next_frame = if moving || self.pending.is_some() { now + Duration::from_millis(8) } else { due.unwrap_or(now + Duration::from_secs(3600)).max(now + Duration::from_millis(8)) };
+        self.next_frame = if moving || self.pending.is_some() { now } else { due.unwrap_or(now + Duration::from_secs(3600)).max(now + Duration::from_millis(8)) };
         moving
     }
 
@@ -1732,10 +1749,10 @@ fn drawn_as(blocks: &[Placed], key: Key) -> Option<Rect> {
     None
 }
 
-/// How far `anim` has gone at `now`, eased (Windows 11's curve for what moves into place).
+/// How far `anim` has gone at `now`, eased (as a thing moves where it is: `motion::MOVE`).
 fn anim_t(anim: &Anim, now: Instant) -> f32 {
     let t = (now.duration_since(anim.began).as_secs_f32() / anim.lasts.as_secs_f32()).clamp(0.0, 1.0);
-    crate::ui::motion::Easing(0.1, 0.9, 0.2, 1.0).at(t)
+    MOVE.at(t)
 }
 
 /// Whether `above` asks for what is above what `asked` asks for (on the way up to the drive's root), as it is asked: a

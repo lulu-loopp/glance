@@ -70,11 +70,11 @@ pub enum Sung {
     Lines { lines: Lyrics, now: Option<usize>, since: std::time::Instant },
 }
 
-/// How long the lyrics take to glide from one line to the next.
-pub const GLIDE: std::time::Duration = std::time::Duration::from_millis(420);
+/// How long the lyrics take to glide from one line to the next (as a large thing moves: see `ui::motion`).
+pub const GLIDE: std::time::Duration = crate::ui::motion::LARGE;
 
 
-/// What is told that the line sung has changed (the windows that show it are drawn at once then).
+/// What is told that how it is has changed, the line sung too (the windows that show it are drawn at once then).
 #[cfg(windows)]
 static TOLD: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
@@ -150,6 +150,13 @@ fn keep(follow: Follow, now: Option<Now>) {
     if *kept != now {
         *kept = now;
         STAMP.fetch_add(1, Ordering::Relaxed);
+        drop(kept);
+        // What shows it drawn again at once (played or paused, another track, moved along it, louder): it is drawn
+        // only as what it shows changes, not at every frame while something plays.
+        #[cfg(windows)]
+        if let Some(told) = TOLD.get() {
+            told();
+        }
     }
 }
 
@@ -343,6 +350,16 @@ fn said_now() -> i64 {
 #[cfg(windows)]
 pub fn position(follow: Follow) -> Option<f64> {
     dragged_to(follow).or_else(|| RECKONING[follow as usize].lock().unwrap().as_ref().map(|reckoning| reckoning.at(std::time::Instant::now())))
+}
+
+/// How fast `position` goes along the track now (track seconds a second): none while it stands (dragged, paused, or
+/// its player does not say where it is).
+#[cfg(windows)]
+pub fn pace(follow: Follow) -> f64 {
+    if dragged_to(follow).is_some() {
+        return 0.0;
+    }
+    RECKONING[follow as usize].lock().unwrap().as_ref().filter(|reckoning| reckoning.playing).map_or(0.0, |reckoning| reckoning.rate.max(0.0))
 }
 
 /// Looks at how what is followed for `follow` is; how long till the next line of the lyrics is due, where one is

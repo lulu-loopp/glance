@@ -65,6 +65,7 @@ pub struct Ink {
     pub wash_end: Color,
 }
 
+#[derive(Clone)]
 pub struct Theme {
     pub skin: Skin,
     pub dark: bool,

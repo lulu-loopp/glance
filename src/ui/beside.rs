@@ -154,6 +154,15 @@ const SOUND_TICK_MS: u32 = 33;
 /// (see `Beside::going`), drawn each frame till it is gone.
 const APPEARING: usize = 8;
 const GOING: usize = 9;
+/// Drawn again each frame while a hover's ground comes or goes, or what was held down springs back (see `lights`).
+const LIGHTING: usize = 10;
+/// Drawn again each frame while anything on the sound's page moves, or the page grows or shrinks to what it lists (see
+/// `sound_tick`).
+const SOUNDING: usize = 11;
+/// Its timer while it says something dragged over it may be added: looked at whether anything is dragged still (see
+/// `catch::nothing_dragged`), and how often.
+const DRAG_LEFT: usize = 12;
+const DRAG_LEFT_MS: u32 = 100;
 
 /// The page's window while one is up (0 while none is): what a page's going asked for later is for (see `go_soon`).
 static PAGE: AtomicIsize = AtomicIsize::new(0);
@@ -195,7 +204,7 @@ pub fn is_up() -> bool {
     UP.load(Ordering::Acquire)
 }
 
-use super::appear::{Appear, Toward, SETTLE};
+use super::appear::{Appear, Toward};
 
 /// Where what the page opened from is, from it (see `appear`): the panel beside it, or above it.
 fn toward_of(side: Side) -> Toward {
@@ -338,6 +347,9 @@ struct Beside {
     /// What a press began on (a press acts only let go on the same), and Windows' chooser asked for by one (opened
     /// once the page is free: see `WM_LBUTTONUP`).
     pressed: Option<Hit>,
+    /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn (see
+    /// `motion::Lights`): lit as it is drawn (see `LIGHTING`).
+    lights: super::motion::Lights<Hit>,
     choosing: bool,
     /// Quick launch's adding: the kind listed; something dragged over it to be added; a kept thing held (what opens
     /// it, where it was pressed, whether it is being dragged); how far what is kept is scrolled along, and the most.
@@ -372,11 +384,28 @@ struct Beside {
     /// Closed, when it began to go back into what it opened from (as it came, backwards), no longer the page up: its
     /// window kept for that, taking nothing (see `GOING`).
     going: Option<std::time::Instant>,
+    /// Given way to a page not shown yet: how far it had gone then, held there till that page shows (see `going_on`).
+    held_at: Option<std::time::Duration>,
+    /// The sound's page growing or shrinking to what it lists: from where, to where (physical px, its shadow's room left
+    /// out) and since when, its window as large as both meanwhile, the page drawn in it as far as it has come (see
+    /// `page_on_screen`).
+    glide: Option<(RECT, RECT, std::time::Instant)>,
+    /// Where its window is to be put once it is drawn for there (physical px): put there first, it showed what it had
+    /// drawn for where it was, for a frame, stretched or cut.
+    placing: Option<RECT>,
     /// The kind listed's mark, sliding to it as another is chosen (glass's: see `view::glass_choice`).
     marks: super::thumb::Dots<Kinds>,
     /// The sound's page's own (see `outputs`).
     sound: super::outputs::Sound,
+    /// What was behind it as another page took its place, kept for it as it goes (see `hand_over`): what is behind
+    /// is the new page's then.
+    behind_kept: RefCell<Option<Taken>>,
+    /// Whether another page took its place (see `hand_over`).
+    handed: std::cell::Cell<bool>,
 }
+
+/// What is behind a page, taken (see `BEHIND`), and its bitmap, made as it is drawn.
+type Taken = (super::backdrop::Capture, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>);
 
 thread_local! {
     /// A note's menu up, with what each row does.
@@ -416,8 +445,10 @@ enum Hit {
     Choose,
     /// A note's menu.
     NoteMenu,
-    /// A thing listed, by what opens it and its name: added, or taken off where it is kept already.
+    /// A thing listed, by what opens it and its name: added, or taken off where it is kept already. The plus at its
+    /// end, lit apart from it (pressed, the row is).
     Pick(String, String),
+    PickMark(String),
     /// Something of the sound's page (see `outputs`).
     Sound(super::outputs::Hit),
 }
@@ -425,7 +456,7 @@ enum Hit {
 thread_local! {
     static BESIDE: RefCell<Option<Beside>> = const { RefCell::new(None) };
     /// The page closed, going (see `Beside::going`).
-    static GONE: RefCell<Option<Beside>> = const { RefCell::new(None) };
+    static GONE: RefCell<Vec<Beside>> = const { RefCell::new(Vec::new()) };
     /// What a note's words' box answers the page's messages with while the page shows one (see `note::Writing::answer`):
     /// reached by them whatever the page is in the middle of (see `write`), and how deep they are in it.
     static ANSWER: RefCell<Option<super::note::Answer>> = const { RefCell::new(None) };
@@ -623,12 +654,26 @@ fn placed_in(opening: &Opening, room: RECT, scale: f32) -> RECT {
     RECT { left: x, top: y, right: x + wide, bottom: y + tall }
 }
 
+/// No page came for the pages going, which gave way to it (see `Beside::hand_over`): what is behind is taken for none
+/// any longer, as it is not once the last page is gone (see `window_gone`).
+fn none_came() {
+    BEHIND.with(|held| {
+        let mut held = held.borrow_mut();
+        if let Some(scene) = held.0.as_mut() {
+            scene.rest();
+        }
+        held.1 = None;
+        held.2 = None;
+    });
+}
+
 /// The page `opening` asks for, up beside what it opens from.
 fn show(opening: Opening) {
-    // (One closed and going, gone at once: another comes.)
-    gone_now();
-    // (The page up before it gone, not told: the windows that give way to a page would else come over for a moment
-    // between the two.)
+    // (Those closed and going go on going under it, what was behind them kept for them (see `hand_over`): gone at once,
+    // nothing was up till it came, and the pages blinked as one took another's place.)
+    GONE.with(|gone| gone.borrow().iter().for_each(Beside::hand_over));
+    // (The page up before it going so too, not told: the windows that give way to a page would else come over for a
+    // moment between the two.)
     let_go(false);
     // (The page before still up, its note not kept or the page in use: it stays, the new one not made.)
     if BESIDE.with(|cell| cell.try_borrow().map_or(true, |beside| beside.is_some())) {
@@ -637,7 +682,7 @@ fn show(opening: Opening) {
     crate::perf::mark(|| "beside thread".into());
     let (page, scale) = placed(&opening);
     // (On the device for the screen it opens on: see `gfx::on_screen`.)
-    let Ok(gfx) = gfx::for_area(page) else { return };
+    let Ok(gfx) = gfx::for_area(page) else { return none_came() };
     crate::perf::mark(|| "beside device".into());
     let showing = super::life::Showing::of(&gfx);
     let (x, y, wide, tall) = (page.left, page.top, page.right - page.left, page.bottom - page.top);
@@ -647,7 +692,7 @@ fn show(opening: Opening) {
         let theme = Theme::new(opening.skin, opening.dark);
         let inset = theme.margin;
         let room_px = (inset * scale).round() as i32;
-        let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, w!("GlanceBeside"), &HSTRING::from("Glance"), WS_POPUP, x - room_px, y - room_px, wide + 2 * room_px, tall + 2 * room_px, None, None, None, None) else { return };
+        let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, w!("GlanceBeside"), &HSTRING::from("Glance"), WS_POPUP, x - room_px, y - room_px, wide + 2 * room_px, tall + 2 * room_px, None, None, None, None) else { return none_came() };
         crate::perf::mark(|| "beside window".into());
         let square = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as *const _, size_of_val(&square) as u32);
@@ -666,6 +711,7 @@ fn show(opening: Opening) {
             inset,
             frost: 0.0,
             pressed: None,
+            lights: super::motion::Lights::new(),
             choosing: false,
             kind: Kinds::Programs,
             dropping: false,
@@ -688,6 +734,8 @@ fn show(opening: Opening) {
             going: None,
             marks: super::thumb::Dots::new(),
             sound: super::outputs::Sound::of(if let Page::Sound { pc, .. } = &opening.page { pc.clone() } else { None }),
+            behind_kept: RefCell::new(None),
+            handed: std::cell::Cell::new(false), held_at: None, glide: None, placing: None,
         };
         let page = beside.page.clone();
         let theme = beside.theme.clone();
@@ -806,28 +854,35 @@ fn let_go(told: bool) {
         open.close();
     }
     if let Some(mut beside) = held {
-        // (The text services let go of before the window they write in.)
+        // (Its words' box told nothing more, its caret away. Its words drawn still as it goes, the text services let go
+        // of as its window is, before it: let go of here, it went saying it could not open the editor.)
         ANSWER.with(|held| held.borrow_mut().take());
-        beside.writing = None;
+        beside.caret = None;
+        beside.caret_on = false;
         unsafe {
             let _ = windows::Win32::System::Ole::RevokeDragDrop(beside.hwnd);
         }
         DROP_TARGET.with(|held| held.borrow_mut().take());
-        // Closed (not given way to another), shown, come in as it moves: going back as it came, its window taking
-        // nothing meanwhile; else gone at once.
-        if told && beside.shown && beside.came.is_some() {
+        // Shown, come in as it moves: going back as it came, its window taking nothing meanwhile (given way to another,
+        // under it, what was behind it kept for it); else gone at once.
+        if beside.shown && beside.came.is_some() {
+            if !told {
+                beside.hand_over();
+            }
             beside.going = Some(std::time::Instant::now());
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(beside.hwnd, false);
                 // (Its own timers stopped: theirs act on the page up, which may soon be another.)
-                for timer in [BLINK, AGAIN, KEEP, FOLLOW, SHOW, SLIDING, SOUND_TICK, APPEARING] {
+                for timer in [BLINK, AGAIN, KEEP, FOLLOW, SHOW, SOUND_TICK] {
                     let _ = KillTimer(Some(beside.hwnd), timer);
                 }
-                let _ = SetTimer(Some(beside.hwnd), GOING, 15, None);
+                for frames in [SLIDING, APPEARING, SOUNDING] {
+                    crate::ui::motion::frames::none(beside.hwnd, frames);
+                }
+                crate::ui::motion::frames::every(beside.hwnd, GOING);
             }
             beside.draw();
-            gone_now();
-            GONE.with(|gone| *gone.borrow_mut() = Some(beside));
+            GONE.with(|gone| gone.borrow_mut().push(beside));
         } else {
             window_gone(beside);
         }
@@ -842,10 +897,18 @@ fn let_go(told: bool) {
     *WRITING.lock().unwrap() = None;
 }
 
-/// A page's window gone, and what is behind it as it was taken let go of.
-fn window_gone(beside: Beside) {
+/// A page's window gone, and what is behind it as it was taken let go of (where it is still its: not handed over to
+/// another page, see `Beside::hand_over`).
+fn window_gone(mut beside: Beside) {
+    // (The text services let go of before the window they write in.)
+    beside.writing = None;
+    crate::ui::motion::frames::forget(beside.hwnd);
     unsafe {
         let _ = DestroyWindow(beside.hwnd);
+    }
+    if beside.handed.get() {
+        super::scene::leave_out(beside.hwnd, false);
+        return;
     }
     BEHIND.with(|held| {
         let mut held = held.borrow_mut();
@@ -857,26 +920,33 @@ fn window_gone(beside: Beside) {
     });
 }
 
-/// The page closed before, going (see `Beside::going`), gone now: as another comes, or as it has gone back.
-fn gone_now() {
-    if let Some(beside) = GONE.with(|gone| gone.borrow_mut().take()) {
-        window_gone(beside);
-    }
-}
-
-/// The page closed, a frame on as it goes: gone, once it has gone back as far as it came.
+/// The pages closed, a frame on as they go: each gone once it has gone back as far as it came.
 fn going_on() {
-    let over = GONE.with(|gone| {
+    // (Those that gave way to the page up held as they were till it shows, drawn whole: going before it, nothing was up
+    // meanwhile.)
+    let waiting = BESIDE.with(|cell| cell.try_borrow().ok().is_some_and(|beside| beside.as_ref().is_some_and(|beside| !beside.shown)));
+    let over: Vec<Beside> = GONE.with(|gone| {
         let mut gone = gone.borrow_mut();
-        let Some(beside) = gone.as_mut() else { return false };
-        if beside.going.is_some_and(|going| going.elapsed() >= SETTLE) {
-            return true;
+        // (Held where each was, going on from there after: one already half gone held half gone, not whole again.)
+        let now = std::time::Instant::now();
+        for beside in gone.iter_mut().filter(|beside| beside.handed.get()) {
+            match (waiting, beside.going) {
+                (true, Some(going)) => {
+                    let held = *beside.held_at.get_or_insert(now.saturating_duration_since(going));
+                    beside.going = Some(now - held);
+                }
+                _ => beside.held_at = None,
+            }
         }
-        beside.draw();
-        false
+        let (over, left): (Vec<Beside>, Vec<Beside>) = std::mem::take(&mut *gone).into_iter().partition(|beside| beside.going.is_some_and(|going| going.elapsed() >= super::appear::takes_out()));
+        *gone = left;
+        for beside in gone.iter_mut() {
+            beside.draw();
+        }
+        over
     });
-    if over {
-        gone_now();
+    for beside in over {
+        window_gone(beside);
     }
 }
 
@@ -884,7 +954,7 @@ fn going_on() {
 /// (none: not its, the page's own, its own timers among them, or the system's to answer as well). The page's own part is
 /// done then too, or as soon as the page is free.
 fn write(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Option<LRESULT>> {
-    if message == WM_TIMER && matches!(wparam.0, BLINK | AGAIN | KEEP | FOLLOW | SHOW | SLIDING | SOUND_TICK | APPEARING | GOING) {
+    if message == WM_TIMER && matches!(wparam.0, BLINK | AGAIN | KEEP | FOLLOW | SHOW | SLIDING | SOUND_TICK | APPEARING | GOING | LIGHTING | SOUNDING | DRAG_LEFT) {
         return None;
     }
     let answer = ANSWER.with(|held| held.borrow().clone())?;
@@ -904,6 +974,10 @@ fn ours(window: HWND) -> bool {
 
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let point = || ((lparam.0 & 0xFFFF) as i16 as f32, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32);
+    // (A frame of its motions taken: see `motion::frames`.)
+    if message == WM_TIMER && matches!(wparam.0, SLIDING | APPEARING | GOING | LIGHTING) {
+        crate::ui::motion::frames::took(hwnd);
+    }
     // (The page closed, going: a frame on.)
     if message == WM_TIMER && wparam.0 == GOING {
         going_on();
@@ -923,6 +997,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 beside.redraw();
                 // (Drawn again once what was dropped is kept.)
                 let _ = unsafe { SetTimer(Some(hwnd), AGAIN, 300, None) };
+                // (Saying so, it looks at whether anything is dragged still: its word that it went may be lost, sent
+                // while the page was busy.)
+                if beside.dropping {
+                    let _ = unsafe { SetTimer(Some(hwnd), DRAG_LEFT, DRAG_LEFT_MS, None) };
+                }
             });
         }
         WM_LBUTTONDOWN => {
@@ -930,6 +1009,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             with(|beside| {
                 let (x, y) = beside.on_page(x, y);
                 beside.hold(x, y);
+                // (Held down, drawn smaller: see `lights`.)
+                beside.redraw();
             });
         }
         WM_PAINT => {
@@ -983,6 +1064,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             .unwrap_or(false);
             if close {
                 gone();
+            } else {
+                // (Let go, springing back: see `lights`.)
+                with(|beside| beside.redraw());
             }
             // Windows' chooser, asked for: opened with the page free (its own loop hands the page its messages
             // meanwhile), what is chosen added after.
@@ -1052,13 +1136,21 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                         beside.keep_soon();
                     }
                     FOLLOW => beside.read_outside(),
-                    SOUND_TICK => {
+                    SOUND_TICK | SOUNDING => {
                         beside.sound_tick();
                         return;
                     }
-                    APPEARING => {
+                    APPEARING | LIGHTING => {
                         beside.redraw();
                         return;
+                    }
+                    // Nothing dragged any more: it no longer says what is let go is added, told it went or not.
+                    DRAG_LEFT => {
+                        if !crate::station::catch::nothing_dragged() {
+                            return;
+                        }
+                        let _ = unsafe { KillTimer(Some(hwnd), DRAG_LEFT) };
+                        beside.dropping = false;
                     }
                     SHOW => {
                         let _ = unsafe { KillTimer(Some(hwnd), SHOW) };
@@ -1152,6 +1244,7 @@ impl Beside {
     /// Its page put at `page` (physical px, its shadow's room left out), as large as that is; a note's words' box
     /// with it.
     fn move_to(&mut self, page: RECT) {
+        (self.glide, self.placing) = (None, None);
         let room = (self.inset * self.scale).round() as i32;
         let (wide, tall) = (page.right - page.left, page.bottom - page.top);
         unsafe {
@@ -1162,6 +1255,21 @@ impl Beside {
         }
         self.sound_at(page);
         self.redraw();
+    }
+
+    /// What is behind it (see `BEHIND`) kept for it as it goes, another page coming: what is behind is the new page's
+    /// from now on (taken anew for it, its own window left out of it), this one drawn with what it was drawn with.
+    fn hand_over(&self) {
+        if self.handed.replace(true) {
+            return;
+        }
+        super::scene::leave_out(self.hwnd, true);
+        let taken = BEHIND.with(|held| {
+            let mut held = held.borrow_mut();
+            held.2 = None;
+            held.1.take()
+        });
+        *self.behind_kept.borrow_mut() = taken;
     }
 
     /// Where its page is told, as the sound's (see `sound_holds`).
@@ -1189,13 +1297,9 @@ impl Beside {
         self.shown = true;
         crate::perf::mark(|| "beside shown".into());
         // (Come in from what it opened from, as the first frame drawn whole shows: see `Appear`.)
-        if !crate::panel::reduced_motion() {
-            self.came = Some(std::time::Instant::now());
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), APPEARING, 15, None);
-            }
-            self.redraw();
-        }
+        self.came = Some(std::time::Instant::now());
+        crate::ui::motion::frames::every(self.hwnd, APPEARING);
+        self.redraw();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), SHOW);
             let _ = ShowWindow(self.hwnd, SW_SHOW);
@@ -1221,7 +1325,15 @@ impl Beside {
 
     /// The point (`x`, `y`) physical px in its window, on its page (DIPs from the page's corner, past its shadow's room).
     fn on_page(&self, x: f32, y: f32) -> (f32, f32) {
-        (x / self.scale - self.inset, y / self.scale - self.inset)
+        let (dx, dy) = self.page_in_window();
+        (x / self.scale - self.inset - dx, y / self.scale - self.inset - dy)
+    }
+
+    /// How far its page is in from where its window's page is (DIPs): as far as the sound's page has grown or shrunk
+    /// from one side (see `glide`), none otherwise.
+    fn page_in_window(&self) -> (f32, f32) {
+        let (page, window) = (self.page_on_screen(), self.window_page());
+        ((page.left - window.left) as f32 / self.scale, (page.top - window.top) as f32 / self.scale)
     }
 
     /// How large its page `page` (as `page_on_screen` finds it) is, in DIPs.
@@ -1241,11 +1353,34 @@ impl Beside {
         along as f32 / self.scale
     }
 
+    /// Where its page is drawn on the screen (physical px): its window's page, or as far as the sound's page has come
+    /// growing or shrinking in it (see `glide`).
     fn page_on_screen(&self) -> RECT {
-        let mut place = RECT::default();
-        let _ = unsafe { GetWindowRect(self.hwnd, &mut place) };
+        let Some((from, to, since)) = self.glide else { return self.window_page() };
+        let t = (since.elapsed().as_secs_f32() / crate::ui::motion::STANDARD.as_secs_f32()).min(1.0);
+        let along = crate::ui::motion::MOVE.at(t);
+        let at = |a: i32, b: i32| a + ((b - a) as f32 * along).round() as i32;
+        RECT { left: at(from.left, to.left), top: at(from.top, to.top), right: at(from.right, to.right), bottom: at(from.bottom, to.bottom) }
+    }
+
+    /// Where its window's page is on the screen (physical px, its shadow's room left out): where its window is, or is
+    /// to be put once drawn (see `placing`).
+    fn window_page(&self) -> RECT {
+        let place = self.placing.unwrap_or_else(|| {
+            let mut place = RECT::default();
+            let _ = unsafe { GetWindowRect(self.hwnd, &mut place) };
+            place
+        });
         let room = (self.inset * self.scale).round() as i32;
         RECT { left: place.left + room, top: place.top + room, right: place.right - room, bottom: place.bottom - room }
+    }
+
+    /// Its window to be put where its page is to be `page` (physical px, its shadow's room left out), once drawn for
+    /// there (see `placing`), the way to the sound's page followed there.
+    fn place_window(&mut self, page: RECT, sound: RECT) {
+        let room = (self.inset * self.scale).round() as i32;
+        self.placing = Some(RECT { left: page.left - room, top: page.top - room, right: page.right + room, bottom: page.bottom + room });
+        self.sound_at(sound);
     }
 
     /// The page's own part of what was written in a note's words' box (see `note::Writing::written`): kept a moment after
@@ -1559,7 +1694,8 @@ impl Beside {
         match hit {
             Hit::Close => return true,
             Hit::Sound(hit) => self.sound.pressed(hit),
-            Hit::Search | Hit::Kept(_) => {}
+            // (A row's plus is pressed as its row: found after it.)
+            Hit::Search | Hit::Kept(_) | Hit::PickMark(_) => {}
             Hit::Kind(kind) => {
                 self.kind = kind;
                 self.search = Typing::most(SEARCH_MOST);
@@ -1661,14 +1797,45 @@ impl Beside {
         super::typing::place_ime(self.hwnd, POINT { x: px(x + self.inset), y: px(y + self.inset) }, px(y + self.inset + h) - px(y + self.inset), "Microsoft YaHei UI", px(self.theme.body.size));
     }
 
+    /// Drawn (see `draw_now`), then put where it is to be, where that changes (see `placing`).
     fn draw(&mut self) {
-        let mut inside = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut inside);
+        // (Put where it is to be once drawn for there: not drawn, it stays where it is, to be put there as it is.)
+        if !self.draw_now() {
+            return;
         }
+        if let Some(place) = self.placing.take() {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, None, place.left, place.top, place.right - place.left, place.bottom - place.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    fn draw_now(&mut self) -> bool {
+        // (Its readings going to what was read last as they go on it alone: see `view::drawing_for`.)
+        let _drawing = super::view::drawing_for(self.hwnd.0 as isize);
+        // (Lit as the pointer is now, on what was drawn last: drawn again each frame while that moves.)
+        let over = self.over();
+        let held = self.pressed.clone().filter(|held| over.first() == Some(held));
+        let over: Vec<&Hit> = over.iter().collect();
+        if self.lights.light_all(std::time::Instant::now(), &over, held.as_ref()) {
+            crate::ui::motion::frames::every(self.hwnd, LIGHTING);
+        } else {
+            crate::ui::motion::frames::none(self.hwnd, LIGHTING);
+        }
+        // (As large as it is to be, where it is to be put once drawn.)
+        let inside = match self.placing {
+            Some(place) => RECT { left: 0, top: 0, right: place.right - place.left, bottom: place.bottom - place.top },
+            None => {
+                let mut inside = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(self.hwnd, &mut inside);
+                }
+                inside
+            }
+        };
         let size = (inside.right.max(0) as u32, inside.bottom.max(0) as u32);
         if size.0 == 0 || size.1 == 0 {
-            return;
+            return false;
         }
         // On the device for its screen (see `gfx::on_screen`): its surface made anew on it as it comes onto a screen
         // another adapter drives, or its device was lost.
@@ -1681,36 +1848,42 @@ impl Beside {
         if self.surface.is_none() {
             self.surface = Surface::new(&self.gfx, self.hwnd).ok();
         }
-        let Some(mut surface) = self.surface.take() else { return };
+        let Some(mut surface) = self.surface.take() else { return false };
         let gfx = self.gfx.clone();
         let inset = self.inset;
-        let area = page_area(size, inset, self.scale);
+        // (The sound's page growing or shrinking: as large as it has come, as far in from its window's page.)
+        let (dx, dy) = self.page_in_window();
+        let area = match self.glide {
+            Some(_) => {
+                let page = self.page_on_screen();
+                ((page.right - page.left) as f32 / self.scale, (page.bottom - page.top) as f32 / self.scale)
+            }
+            None => page_area(size, inset, self.scale),
+        };
         if self.going.is_none() {
             self.look_behind();
         }
         // (A mark sliding: drawn again a frame on, till it is where it is to be.)
         let sliding = self.marks.choose(std::time::Instant::now(), &[(0, self.kind)]);
-        unsafe {
-            if sliding {
-                let _ = SetTimer(Some(self.hwnd), SLIDING, 15, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), SLIDING);
-            }
+        if sliding {
+            crate::ui::motion::frames::every(self.hwnd, SLIDING);
+        } else {
+            crate::ui::motion::frames::none(self.hwnd, SLIDING);
         }
-        // (Coming in: as far in as it is now, from what it opened from; not shown yet, as it starts.)
-        let since = match self.going {
-            Some(going) => Some(SETTLE.saturating_sub(going.elapsed())),
-            None if self.shown => self.came.map(|came| came.elapsed()),
-            None => Some(std::time::Duration::ZERO),
+        // (Coming in: as far in as it is now, from what it opened from; not shown yet, as it starts. Going: back from as
+        // far as it had come.)
+        let (toward, along) = (toward_of(self.toward()), self.along());
+        let appear = match (self.going, self.came) {
+            (Some(going), Some(came)) => Appear::shown(super::appear::going(super::appear::coming(0.0, going.saturating_duration_since(came)), going.elapsed()), toward, area, along),
+            (Some(_), None) => Appear::shown(0.0, toward, area, along),
+            (None, came) if self.shown => Appear::at(came.map(|came| came.elapsed()), toward, area, along),
+            (None, _) => Appear::at(Some(std::time::Duration::ZERO), toward, area, along),
         };
-        let appear = Appear::at(since, toward_of(self.toward()), area, self.along());
-        unsafe {
-            if appear.done() {
-                let _ = KillTimer(Some(self.hwnd), APPEARING);
-            }
+        if appear.done() {
+            crate::ui::motion::frames::none(self.hwnd, APPEARING);
         }
         let drawn = surface.draw(&gfx, size, self.scale, |frame| {
-            let _placed = frame.moved(appear.matrix() * windows_numerics::Matrix3x2::translation(inset, inset));
+            let _placed = frame.moved(appear.matrix() * windows_numerics::Matrix3x2::translation(inset + dx, inset + dy));
             frame.faded(appear.opacity, || self.paint(frame, area));
         });
         if drawn.is_ok() {
@@ -1733,6 +1906,7 @@ impl Beside {
                 let _ = KillTimer(Some(self.hwnd), AGAIN);
             }
         }
+        drawn.is_ok()
     }
 
     /// What is behind its page taken, as a widget takes what is behind it (see `ui::scene`): asked for as it opens,
@@ -1744,7 +1918,8 @@ impl Beside {
             BEHIND.with(|held| held.borrow_mut().0 = None);
             return;
         }
-        let page = self.page_on_screen();
+        // (Behind all its window may draw on: the sound's page growing or shrinking in it, behind all it comes over.)
+        let page = self.window_page();
         BEHIND.with(|held| {
             let mut held = held.borrow_mut();
             let (scene, taken, asked) = &mut *held;
@@ -1770,12 +1945,13 @@ impl Beside {
             let Some(scene) = scene.as_mut() else { return };
             let arranged = scene.arrange(page, self.hwnd);
             if arranged || taken.is_none() || asked.is_none_or(|at| at.elapsed() >= LOOK_AGAIN) {
-                scene.want();
+                scene.want(true);
                 *asked = Some(std::time::Instant::now());
             }
             if let Some(capture) = scene.ready() {
-                let (mean, spread) = capture.luminance(page, self.scale);
-                self.frost = super::skins::frost(mean, spread, self.theme.dark);
+                if let Some((mean, spread)) = capture.luminance(page, self.scale) {
+                    self.frost = super::skins::frost(mean, spread, self.theme.dark);
+                }
                 *taken = Some((capture, None));
             }
         });
@@ -1786,13 +1962,16 @@ impl Beside {
     fn paint_ground(&self, frame: &Frame, (width, height): (f32, f32)) {
         let theme = &self.theme;
         let piece = [super::view::Rect { x: 0.0, y: 0.0, w: width, h: height }];
+        // (What was behind it as it was handed over, where it was: see `hand_over`.)
+        let mut kept = self.behind_kept.borrow_mut();
         BEHIND.with(|held| {
             let mut held = held.borrow_mut();
             let page = self.page_on_screen();
+            let taken = if self.handed.get() { kept.as_mut() } else { held.1.as_mut() };
             // (Made once for the frame's device, at its screen's scale.)
-            let backdrop = held.1.as_mut().and_then(|(capture, bitmap)| {
+            let backdrop = taken.and_then(|(capture, bitmap)| {
                 if bitmap.is_none() {
-                    *bitmap = capture.bitmap_into(&frame.dc, self.scale, None).ok();
+                    *bitmap = capture.bitmap(&frame.dc, self.scale).ok();
                 }
                 let at = windows_numerics::Vector2 { X: (page.left - capture.rect.left) as f32 / self.scale, Y: (page.top - capture.rect.top) as f32 / self.scale };
                 bitmap.as_ref().map(|bitmap| (bitmap, at))
@@ -1835,14 +2014,17 @@ impl Beside {
         let accent = self.accent();
         // What it lists past its height (on a screen too short for all of it: see `placed_in`) scrolled to by the
         // wheel (see `WM_MOUSEWHEEL`), a thin thumb where the view is, as the list's; what is pressed where it is drawn.
-        self.scroll_most = listed_past(super::outputs::height_of(&self.sound.heard().mixer), height, self.scale);
+        // (Growing or shrinking to what it lists: scrolled as it will be, as tall as it is to be.)
+        let full = self.glide.map_or(height, |(_, to, _)| (to.bottom - to.top) as f32 / self.scale);
+        self.scroll_most = listed_past(super::outputs::height_of(&self.sound.heard().mixer), full, self.scale);
         self.scroll = self.scroll.clamp(0.0, self.scroll_most);
         let scroll = self.scroll;
         let pointer = self.pointer.map(|(x, y)| (x, y + scroll));
-        let (sound, lang) = (&mut self.sound, self.lang);
+        let (sound, lights, lang) = (&mut self.sound, &self.lights, self.lang);
+        let lit = |hit: super::outputs::Hit, over: bool| lights.lit(&Hit::Sound(hit), over);
         let (mut hits, mut waiting) = (Vec::new(), false);
         frame.clip(0.0, 0.0, width, height);
-        frame.within(windows_numerics::Matrix3x2::translation(0.0, -scroll), |frame| waiting = sound.paint(frame, &theme, lang, width, pointer, accent, &mut hits));
+        frame.within(windows_numerics::Matrix3x2::translation(0.0, -scroll), |frame| waiting = sound.paint(frame, &theme, lang, width, pointer, &lit, accent, &mut hits));
         frame.unclip();
         if self.scroll_most > 0.0 {
             let thumb = (height * height / (height + self.scroll_most)).max(16.0);
@@ -1863,6 +2045,18 @@ impl Beside {
             .collect()
     }
 
+    /// Each thing the pointer is on, as the page was last drawn (a row and the mark on it).
+    fn over(&self) -> Vec<Hit> {
+        let Some((x, y)) = self.pointer else { return Vec::new() };
+        self.hits.iter().filter(|(hx, hy, w, h, _)| x >= *hx && x < hx + w && y >= *hy && y < hy + h).map(|hit| hit.4.clone()).collect()
+    }
+
+    /// How lit `hit` is (0 to 1): its hover's ground coming as the pointer comes onto it, going as it leaves (see
+    /// `lights`).
+    fn lit(&self, hit: &Hit) -> f32 {
+        self.lights.lit(hit, self.over().contains(hit))
+    }
+
     /// What is at (`x`, `y`) DIPs on the page, as it was last drawn.
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         self.hits.iter().find(|(hx, hy, w, h, _)| x >= *hx && x < hx + w && y >= *hy && y < hy + h).map(|hit| hit.4.clone())
@@ -1870,24 +2064,50 @@ impl Beside {
 
     /// The sound's page each frame (see `SOUND_TICK`): as tall as what it lists now (moved so), drawn again where what
     /// it shows changed or a knob eases.
+    ///
+    /// Grown or shrunk to what it lists, it glides there (see `glide`): its window made as large as where it is and
+    /// where it goes first, the page drawn in it as far as it has come, the window made as small as where it went
+    /// after. Each time drawn for where the window is to be before it is put there (see `placing`).
     fn sound_tick(&mut self) {
+        let now = std::time::Instant::now();
+        // (Its glide over: drawn where it went, whole, though nothing else changed.)
+        let mut glided = false;
         if let Some(opening) = self.opening.clone() {
             let (page, _) = placed(&opening);
-            let now = self.page_on_screen();
-            if page.bottom - page.top != now.bottom - now.top || page.top != now.top {
-                self.move_to(page);
+            let goal = self.glide.map_or_else(|| self.window_page(), |(_, to, _)| to);
+            if page != goal {
+                if self.shown && !crate::ui::motion::reduced() {
+                    let from = self.page_on_screen();
+                    self.glide = Some((from, page, now));
+                    let both = RECT { left: from.left.min(page.left), top: from.top.min(page.top), right: from.right.max(page.right), bottom: from.bottom.max(page.bottom) };
+                    self.place_window(both, page);
+                } else {
+                    self.glide = None;
+                    self.place_window(page, page);
+                }
+            } else if self.glide.is_some_and(|(.., since)| now.saturating_duration_since(since) >= crate::ui::motion::STANDARD) {
+                self.glide = None;
+                glided = true;
+                if self.window_page() != page {
+                    self.place_window(page, page);
+                }
             }
         }
         let over = self.pointer.and_then(|(x, y)| self.hit_at(x, y)).and_then(|hit| match hit {
             Hit::Sound(hit) => Some(hit),
             _ => None,
         });
-        if self.sound.changed(std::time::Instant::now(), over) {
-            if self.shown {
-                self.redraw();
-            } else {
-                self.draw();
-            }
+        let changed = self.sound.changed(now, over);
+        // (A frame of the screen's each while anything on it moves, not only each tick.)
+        if self.glide.is_some() || self.sound.moving() {
+            crate::ui::motion::frames::every(self.hwnd, SOUNDING);
+        } else {
+            crate::ui::motion::frames::none(self.hwnd, SOUNDING);
+        }
+        if self.placing.is_some() || (changed && !self.shown) {
+            self.draw();
+        } else if self.shown && (changed || glided || self.glide.is_some()) {
+            self.redraw();
         }
     }
 
@@ -1907,8 +2127,8 @@ impl Beside {
         writing.paint(frame, &theme, lang, (0.0, 0.0, width, height), (-self.inset, -self.inset), self.scale, self.caret_on);
         for (nth, hit, icon) in [(0, Hit::Close, Icon::Close), (1, Hit::NoteMenu, Icon::Ellipsis)] {
             let place = super::note::button_at(nth, (0.0, 0.0, width));
-            let lit = self.pointer.is_some_and(|(x, y)| x >= place.0 && x < place.0 + place.2 && y >= place.1 && y < place.1 + place.3);
-            super::note::paint_button(frame, &theme, place, icon, lit);
+            let (lit, size) = (self.lit(&hit), self.lights.pressed(&hit));
+            frame.zoomed(place.0 + place.2 / 2.0, place.1 + place.3 / 2.0, size, &mut || super::note::paint_button(frame, &theme, place, icon, lit));
             hits.push((place.0, place.1, place.2, place.3, hit));
         }
         self.hits = hits;
@@ -1922,8 +2142,8 @@ impl Beside {
         let theme = self.theme.clone();
         let lang = self.lang;
         let mut hits = Vec::new();
-        let pointer = self.pointer;
-        let lit = |at: (f32, f32, f32, f32)| pointer.is_some_and(|(x, y)| x >= at.0 && x < at.0 + at.2 && y >= at.1 && y < at.1 + at.3);
+        let (over_now, lights) = (self.over(), &self.lights);
+        let lit = |hit: &Hit| lights.lit(hit, over_now.contains(hit));
         let round = |tall: f32| if theme.skin == Skin::Glass { tall / 2.0 } else { theme.control_radius.max(4.0).min(tall / 2.0) };
         self.paint_ground(frame, (width, height));
         // Its head.
@@ -1938,10 +2158,13 @@ impl Beside {
         };
         frame.text(&said, theme.small, theme.text3, PAD + title_w + 10.0, 19.0, inner - title_w - 40.0, Align::Start);
         let close = (width - PAD - 28.0, 12.0, 28.0, 28.0);
-        if lit(close) {
-            frame.fill_rounded(theme.hover, close.0, close.1, close.2, close.3, round(28.0));
-        }
-        frame.icon(Icon::Close, Point { x: close.0 + 14.0, y: close.1 + 14.0 }, 16.0, theme.text2);
+        frame.zoomed(close.0 + 14.0, close.1 + 14.0, lights.pressed(&Hit::Close), &mut || {
+            let lit = lit(&Hit::Close);
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), close.0, close.1, close.2, close.3, round(28.0));
+            }
+            frame.icon(Icon::Close, Point { x: close.0 + 14.0, y: close.1 + 14.0 }, 16.0, theme.text2);
+        });
         hits.push((close.0, close.1, close.2, close.3, Hit::Close));
         // What is kept, along a strip scrolled by the wheel where it is more than fits.
         let strip = (PAD - 4.0, STRIP_TOP, inner + 8.0, STRIP_CELL);
@@ -1959,22 +2182,36 @@ impl Beside {
                 continue;
             }
             let cell = (x, STRIP_TOP, STRIP_CELL, STRIP_CELL);
-            let over = lit(cell) && held.is_none();
-            if over || held.as_ref().is_some_and(|(moving, ..)| *moving == app.target) {
+            let (kept_hit, unkeep) = (Hit::Kept(app.target.clone()), Hit::Unkeep(app.target.clone()));
+            // (Lit while the pointer is on it or its cross, coming and going; nothing lit while one is dragged.)
+            let over = if held.is_none() { lit(&kept_hit).max(lit(&unkeep)) } else { 0.0 };
+            let carried = held.as_ref().is_some_and(|(moving, ..)| *moving == app.target);
+            if over > 0.0 || carried {
+                let faded = !carried && over < 1.0;
+                if faded {
+                    frame.fade(over);
+                }
                 super::view::app_plate(frame, &theme, (cell.0, cell.1, cell.2), 6.0);
+                if faded {
+                    frame.unfade();
+                }
             }
             super::view::paint_app(frame, &theme, &app.name, &app.target, x + 6.0, STRIP_TOP + 6.0, STRIP_CELL - 12.0, false);
-            // Its cross, over the one under the pointer.
-            if over {
+            // Its cross, over the one under the pointer, coming and going with it.
+            if over > 0.0 {
                 let centre = Point { x: x + STRIP_CELL - 8.0, y: STRIP_TOP + 8.0 };
-                frame.fill_circle(theme.text2, centre, 7.5);
-                frame.icon(Icon::Close, centre, 9.0, self.ground_colour());
-                placed.push((centre.x - 8.0, centre.y - 8.0, 16.0, 16.0, Hit::Unkeep(app.target.clone())));
+                frame.zoomed(centre.x, centre.y, lights.pressed(&unkeep), &mut || {
+                    frame.fill_circle(theme.text2.alpha(over), centre, 7.5);
+                    frame.icon(Icon::Close, centre, 9.0, self.ground_colour().alpha(over));
+                });
+                if over_now.iter().any(|on| *on == kept_hit || *on == unkeep) {
+                    placed.push((centre.x - 8.0, centre.y - 8.0, 16.0, 16.0, unkeep));
+                }
             }
             placed.push((cell.0, cell.1, cell.2, cell.3, Hit::Kept(app.target.clone())));
         }
         // One dragged: the gap it goes to.
-        if let (Some(_), Some((px, _))) = (held.as_ref(), pointer) {
+        if let (Some(_), Some((px, _))) = (held.as_ref(), self.pointer) {
             let gap = self.gap_at(px, kept.len());
             frame.fill_rounded(self.accent(), PAD + gap as f32 * STRIP_CELL - self.strip_scroll - 1.0, STRIP_TOP + 6.0, 2.0, STRIP_CELL - 12.0, 1.0);
         }
@@ -1993,8 +2230,7 @@ impl Beside {
             let chosen = at(self.kind).unwrap_or(0);
             if glass {
                 let boxes: Vec<(f32, f32)> = (0..kinds.len()).map(|at| (cell_at(at).0, cell_w)).collect();
-                let hovered = (0..kinds.len()).find(|at| lit(cell_at(*at)));
-                super::view::glass_choice(frame, &theme, (KINDS_TOP + 3.0, KINDS_H - 6.0), &boxes, chosen, slid, hovered);
+                super::view::glass_choice(frame, &theme, (KINDS_TOP + 3.0, KINDS_H - 6.0), &boxes, chosen, slid, &|at| kinds.get(at).map_or(0.0, |(kind, _, _)| lit(&Hit::Kind(*kind))));
             } else {
                 // (Chart paper's line under its icon and name, Windows 11's bar under its middle.)
                 let boxes: Vec<(f32, f32)> = kinds.iter().enumerate().map(|(at, (_, _, name))| {
@@ -2009,19 +2245,15 @@ impl Beside {
         for (at, (kind, icon, name)) in kinds.into_iter().enumerate() {
             let cell = cell_at(at);
             let chosen = kind == self.kind;
-            let hovered = lit(cell);
+            let hovered = if chosen { 0.0 } else { lit(&Hit::Kind(kind)) };
             let name_w = frame.measure(name, theme.body);
             let content = 15.0 + 6.0 + name_w;
             let start = cell.0 + (cell.2 - content) / 2.0;
-            match theme.skin {
-                Skin::Fluent if hovered && !chosen => frame.fill_rounded(theme.hover, cell.0, cell.1, cell.2, cell.3, round(cell.3)),
-                _ => {}
+            if theme.skin == Skin::Fluent && hovered > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(hovered), cell.0, cell.1, cell.2, cell.3, round(cell.3));
             }
-            let ink = match (chosen || hovered, glass) {
-                (true, _) => theme.text,
-                (false, true) => theme.text2,
-                (false, false) => theme.text3,
-            };
+            let rest = if glass { theme.text2 } else { theme.text3 };
+            let ink = if chosen { theme.text } else { rest.mix(theme.text, hovered) };
             frame.icon(icon, Point { x: start + 7.5, y: cell.1 + cell.3 / 2.0 }, 15.0, ink);
             frame.text(name, theme.body, ink, start + 21.0, frame.line_in(theme.body, cell.1, cell.3), name_w + 2.0, Align::Start);
             hits.push((cell.0, cell.1, cell.2, cell.3, Hit::Kind(kind)));
@@ -2030,7 +2262,7 @@ impl Beside {
         // all the while the page is up.
         let field = (PAD, SEARCH_TOP, inner, SEARCH);
         let (_, field_round) = super::view::field_fit(&theme, theme.radius, PAD);
-        super::view::paint_field_ground(frame, &theme, (field.0, field.1, field.2), field_round, false, true);
+        super::view::paint_field_ground(frame, &theme, (field.0, field.1, field.2), field_round, 0.0, 1.0);
         let middle = field.1 + SEARCH / 2.0;
         frame.icon(Icon::Search, Point { x: field.0 + super::view::FIELD_ICON_AT, y: middle }, super::view::FIELD_ICON, theme.text3);
         let text_x = field.0 + super::view::FIELD_WORDS;
@@ -2108,9 +2340,10 @@ impl Beside {
             // (As wide as the search over it, what is in it a little in from its edges; its corners concentric with
             // its picture's, as round as that and the room round it.)
             let place = (PAD, ry, inner, tall);
-            let hovered = lit(place) && pointer.is_some_and(|(_, py)| py >= top && py < bottom);
-            if hovered {
-                frame.fill_rounded(theme.hover, place.0, place.1 + 1.0, place.2, place.3 - 2.0, round(tall).min(5.0 + ROW_IN));
+            let pick = Hit::Pick(row.target.clone(), row.name.clone());
+            let hovered = lit(&pick);
+            if hovered > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(hovered), place.0, place.1 + 1.0, place.2, place.3 - 2.0, round(tall).min(5.0 + ROW_IN));
             }
             let face = 28.0;
             let face_x = PAD + ROW_IN;
@@ -2151,12 +2384,17 @@ impl Beside {
                 frame.icon(Icon::Check, centre, 15.0, self.accent());
             } else {
                 // (Its plate only with the pointer on it: on the row's, a plate in a plate.)
-                if lit(mark) {
-                    frame.fill_rounded(theme.hover, mark.0, mark.1, mark.2, mark.3, round(28.0));
+                let on_mark = lit(&Hit::PickMark(row.target.clone()));
+                if on_mark > 0.0 {
+                    frame.fill_rounded(theme.hover.alpha(on_mark), mark.0, mark.1, mark.2, mark.3, round(28.0));
                 }
-                frame.icon(Icon::Add, centre, 15.0, if hovered { theme.text } else { theme.text2 });
+                frame.icon(Icon::Add, centre, 15.0, theme.text2.mix(theme.text, hovered));
             }
-            hits.push((place.0, place.1.max(top), place.2, (place.1 + place.3).min(bottom) - place.1.max(top), Hit::Pick(row.target.clone(), row.name.clone())));
+            hits.push((place.0, place.1.max(top), place.2, (place.1 + place.3).min(bottom) - place.1.max(top), pick));
+            // (Lit apart from the row, the row found first wherever a press is.)
+            if mark.1 >= top && mark.1 + mark.3 <= bottom {
+                hits.push((mark.0, mark.1, mark.2, mark.3, Hit::PickMark(row.target.clone())));
+            }
         }
         frame.unclip();
         // A thin thumb where in the list the view is.
@@ -2170,15 +2408,16 @@ impl Beside {
         let button = (PAD, bottom + 10.0, inner, 32.0);
         // (Glass's a pill of its glass, as what is chosen is; the others' their plate, ruled round.)
         if theme.skin == Skin::Glass {
-            super::view::glass_pill(frame, &theme, button, round(32.0), lit(button));
+            super::view::glass_pill(frame, &theme, button, round(32.0), lit(&Hit::Choose));
         } else {
             // (Chart paper's its paper ruled round in ink, a wash of it under the pointer: a filled bar, it was the search
             // field over again.)
             if theme.skin != Skin::Paper {
                 frame.fill_rounded(theme.track, button.0, button.1, button.2, button.3, round(32.0));
             }
-            if lit(button) {
-                frame.fill_rounded(theme.hover, button.0, button.1, button.2, button.3, round(32.0));
+            let lit = lit(&Hit::Choose);
+            if lit > 0.0 {
+                frame.fill_rounded(theme.hover.alpha(lit), button.0, button.1, button.2, button.3, round(32.0));
             }
             let edge = if theme.skin == Skin::Paper { theme.text.alpha(0.25) } else { theme.rule };
             frame.stroke_rounded(super::canvas::Fill::Solid(edge), button.0, button.1, button.2, button.3, round(32.0), 1.0);
@@ -2333,6 +2572,7 @@ otepad.exe"),
                             inset: 0.0,
                             frost: 0.0,
                             pressed: None,
+                            lights: super::super::motion::Lights::new(),
                             choosing: false,
                             kind,
                             dropping,
@@ -2355,6 +2595,8 @@ otepad.exe"),
                             going: None,
                             marks: super::super::thumb::Dots::new(),
                             sound: super::super::outputs::Sound::default(),
+                            behind_kept: RefCell::new(None),
+                            handed: std::cell::Cell::new(false), held_at: None, glide: None, placing: None,
                         };
                         beside.search.put(&search.encode_utf16().collect::<Vec<_>>());
                         let pixels = gfx.draw_offscreen(((w * 1.5) as u32, (h * 1.5) as u32), 1.5, |frame| beside.paint(frame, (w, h))).unwrap();
@@ -2409,6 +2651,7 @@ otepad.exe"),
                             inset: 0.0,
                             frost: 0.0,
                             pressed: None,
+                            lights: super::super::motion::Lights::new(),
                             choosing: false,
                             kind: Kinds::Programs,
                             dropping: false,
@@ -2431,6 +2674,8 @@ otepad.exe"),
                             going: None,
                             marks: super::super::thumb::Dots::new(),
                             sound: super::super::outputs::Sound::default(),
+                            behind_kept: RefCell::new(None),
+                            handed: std::cell::Cell::new(false), held_at: None, glide: None, placing: None,
                         };
                         // (Drawn once for where things are, the knob under the pointer eased to its size, then again.)
                         gfx.draw_offscreen(((w * 1.5) as u32, (h * 1.5) as u32), 1.5, |frame| beside.paint(frame, (w, h))).unwrap();

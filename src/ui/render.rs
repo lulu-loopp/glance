@@ -2,7 +2,7 @@
 //! whatever size it is wanted, on screen or in the settings' preview.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -65,6 +65,11 @@ pub struct PanelLayers {
     /// are still from where they come to (DIPs), and how far they show yet (0 to 1); kept within what it is drawn in.
     /// None at rest.
     pub coming: Option<(f32, f32)>,
+    /// What it showed before it turned, kept as it was drawn (and what that is kept by: see `Layer::draw`), going the
+    /// way the readings come, as far across as it went (DIPs) and as much of it as shows still (0 to 1): see `going`.
+    /// None at rest.
+    went: Option<(Layer, u64)>,
+    pub going: Option<(f32, f32)>,
 }
 
 /// What the skin puts behind something, in the parts it has (see `skins::Part`), each drawn again only as what it
@@ -207,6 +212,19 @@ impl PanelLayers {
             Some((small, drawn)) => forms::paint(frame, scene, small, drawn),
             None => view::paint(frame, scene, picture.lanes, layout, Pass::Content),
         };
+        // What showed before it turned, going: as it was drawn, ahead of what comes in its place, within what it is drawn
+        // in. (Gone once it went: let go.)
+        match (&mut self.went, self.going) {
+            (Some((went, key)), Some((across, seen))) if seen > 0.0 => {
+                let _within = {
+                    let _at = frame.moved(Matrix3x2::translation(ax, ay) * local);
+                    frame.clipped(0.0, 0.0, drawn.0, drawn.1)
+                };
+                let key = *key;
+                frame.faded(seen, || went.draw(frame, key, Matrix3x2::translation(ax + across, ay) * local, (0.0, 0.0, drawn.0, drawn.1), scale, halo, |_| Ok(())))?;
+            }
+            _ => self.went = None,
+        }
         let content_layer = &mut self.content;
         let mut hits = None;
         let mut moving = Vec::new();
@@ -254,6 +272,18 @@ impl PanelLayers {
     pub fn release(&mut self) {
         self.ground.release();
         self.content.release();
+        self.went = None;
+    }
+
+    /// What it drew of the readings let go of: drawn next, they are drawn anew (and where each is pressed told again).
+    pub fn draw_anew(&mut self) {
+        self.content.release();
+    }
+
+    /// Turning to another PC: what shows kept to go as the other's readings come (see `going`), where it is kept.
+    pub fn turn(&mut self) {
+        let content = std::mem::take(&mut self.content);
+        self.went = content.kept().map(|key| (content, key));
     }
 }
 
@@ -279,6 +309,8 @@ fn content_key(picture: &Picture, scale: f32) -> u64 {
     crate::ai::stamp().hash(&mut key);
     // (A thing on a station's lane pressed, carried off it, springing back as it is put back.)
     view::tiles_drawn().hash(&mut key);
+    // (A reading going to what was read last: see `view::eased`.)
+    view::easing().then(Instant::now).hash(&mut key);
     if let Some((small, drawn)) = picture.small {
         (small, drawn.0.to_bits(), drawn.1.to_bits()).hash(&mut key);
     }
@@ -323,26 +355,36 @@ pub fn lit_of(scene: &Scene) -> f32 {
 
 /// A panel turned to another PC: what it showed sliding out to one side as what it shows now comes in from the other,
 /// over `widget::MORPH`; the bar, which stays, turning from how it was into how it is (its long dot moving to the PC
-/// shown). Readings not current are drawn as dimmed as they are at rest. (Nothing to press mid-slide.)
+/// shown). Readings not current are drawn as dimmed as they are at rest. (Nothing to press mid-slide.) Turned again
+/// mid-slide, the next slides on from where this one got to (see `under_way`).
 pub struct Slide {
     began: Instant,
     /// Turned to the next PC: what showed goes out to the left, the next comes in from the right; else the other way.
     ahead: bool,
     /// What showed, as it was drawn.
     from: Vec<Part>,
+    /// What it drew last.
+    drawn: Vec<Part>,
     layer: Layer,
 }
 
 impl Slide {
-    /// Slides from `from` (what showed, recorded), to the next PC (`ahead`) or the one before, from `now`.
+    /// Slides from `from` (what showed, recorded, or drawn last by a slide under way: see `under_way`), to the next PC
+    /// (`ahead`) or the one before, from `now`.
     pub fn new(now: Instant, ahead: bool, from: Vec<Part>) -> Slide {
-        Slide { began: now, ahead, from, layer: Layer::default() }
+        Slide { began: now, ahead, from, drawn: Vec::new(), layer: Layer::default() }
+    }
+
+    /// What `slide` drew last, where it is under way as of `now` (drawn at least once): what the next slide slides on
+    /// from, each thing from where it got to.
+    pub fn under_way(slide: Option<Slide>, now: Instant) -> Option<Vec<Part>> {
+        slide.filter(|slide| slide.at(now).is_some() && !slide.drawn.is_empty()).map(|slide| slide.drawn)
     }
 
     /// How far it has slid as of `now` (eased); none once it is done.
     pub fn at(&self, now: Instant) -> Option<f32> {
         let t = now.saturating_duration_since(self.began).as_secs_f32() / crate::widget::MORPH.as_secs_f32();
-        (t < 1.0).then(|| super::morph::ease(t))
+        (t < 1.0).then(|| super::motion::MOVE.at(t))
     }
 
     /// Draws `picture` slid `t` of the way in: the skin's ground as it is now (in `layers`), over it what showed and what
@@ -372,6 +414,7 @@ impl Slide {
             super::morph::draw(frame, &parts);
             Ok(())
         })?;
+        self.drawn = parts;
         Ok(Drawn { hits: None, moving: Vec::new(), grounded })
     }
 }
@@ -393,70 +436,83 @@ pub fn record(frame: &dyn Canvas, scene: &Scene, lanes: &[Lane], layout: &Layout
     recorder.parts()
 }
 
-/// What a turn between layouts starts from: a layout drawn (at its zoom), or what a turn under way drew last.
+/// What a turn between layouts starts from: a layout drawn (at its zoom), with the lanes drawn in it as they were
+/// (none: those drawn now). Or what a turn under way drew last.
 pub enum Before {
-    Shown(Layout, f32),
+    Shown(Layout, f32, Option<Vec<Lane>>),
     Drawn(Vec<Part>),
 }
 
-/// A panel's lanes laid out anew in other columns (it is sized, or what it shows grows) turning into the new layout,
-/// each reading moved from where it was to where it goes over `widget::MORPH`, as a widget turns between its forms (see
-/// `morph`). One turning already turns on from where it got to. The panel on the screen and the one the settings and
-/// the guide show on their stage turn alike.
+/// A panel's lanes laid out anew (it is sized, what it shows grows or shrinks, a lane comes or goes) turning into the
+/// new layout, each reading moved from where it was to where it goes, those of a lane come coming in and those of one
+/// gone going: over `widget::MORPH` into other columns, as a widget turns between its forms (see `morph`), else over
+/// `motion::STANDARD`, as room is made in a list. Or what is on a station moved (see `begin`), over
+/// `motion::STANDARD`, as a list reordered. One turning already turns on from where it got to. The panel on the
+/// screen and the one the settings and the guide show on their stage turn alike.
 #[derive(Default)]
 pub struct Turn {
-    /// What it drew last (see `follow`), laid out how, at what zoom.
-    last: Option<(u64, Layout, f32)>,
-    turning: Option<(Instant, Before)>,
+    /// What it drew last (see `follow`), its lanes', laid out how, at what zoom.
+    last: Option<(u64, Vec<String>, Layout, f32)>,
+    /// The lanes it drew last, as they were (see `keep`).
+    kept: Vec<Lane>,
+    /// Since when, for how long, from what.
+    turning: Option<(Instant, Duration, Before)>,
     /// What the turn under way drew last.
     turned: Vec<Part>,
     layer: Layer,
 }
 
 impl Turn {
-    /// Follows what is drawn now: `what` with its `lanes` (another thing drawn in its place, or other lanes, is not
-    /// turned into), laid out as `layout` at `zoom`. Laid out in other columns than it was, it turns, unless `moves`
-    /// is false (motion reduced): how far it has turned (eased), while it does. (What it turns from is drawn with the
-    /// lanes drawn now: lanes taken away, added or moved, each would start from where another was, so a turn is had
-    /// only by the same lanes, in the same order.)
+    /// Follows what is drawn now: `what` (another thing drawn in its place is not turned into) with its `lanes`, laid
+    /// out as `layout` at `zoom`. Laid out otherwise than it was (in other columns, its lanes other or as tall as they
+    /// are no longer), it turns, unless `moves` is false (motion reduced): how far it has turned (eased), while it
+    /// does. What it turns from is its last layout drawn with the lanes drawn in it as they were (see `keep`: none
+    /// kept, with those drawn now where they are the same, else no turn), each lane's parts moving from where they
+    /// were to where they go.
     pub fn follow(&mut self, what: u64, lanes: &[Lane], layout: &Layout, zoom: f32, now: Instant, moves: bool) -> Option<f32> {
-        let what = {
-            let mut hasher = DefaultHasher::new();
-            what.hash(&mut hasher);
-            for lane in lanes {
-                lane.id().hash(&mut hasher);
-            }
-            hasher.finish()
-        };
+        let kept = std::mem::take(&mut self.kept);
+        let ids: Vec<String> = lanes.iter().map(|lane| lane.id().to_string()).collect();
         match self.last.take() {
-            Some((was, last, last_zoom)) if was == what => {
-                if last.columns != layout.columns && moves {
-                    let before = match self.turning.take() {
-                        Some(_) => Before::Drawn(std::mem::take(&mut self.turned)),
-                        None => Before::Shown(last, last_zoom),
-                    };
-                    self.turning = Some((now, before));
+            Some((was, was_ids, last, last_zoom)) if was == what => {
+                let same = was_ids == ids;
+                let anew = !same || last.columns != layout.columns || last.cuts != layout.cuts || last.heights != layout.heights;
+                // (The lanes it drew in its last layout as they were, kept: what one grown or shrunk holds now was not
+                // in it. None kept, the lanes drawn now where they are the same.)
+                let drawn = if kept.iter().map(Lane::id).eq(was_ids.iter().map(String::as_str)) { Some(Some(kept)) } else { same.then_some(None) };
+                match (anew && moves, drawn) {
+                    (true, Some(drawn)) => {
+                        let lasts = if last.columns != layout.columns { crate::widget::MORPH } else { super::motion::STANDARD };
+                        let before = match self.turning.take() {
+                            Some(_) => Before::Drawn(std::mem::take(&mut self.turned)),
+                            None => Before::Shown(last, last_zoom, drawn),
+                        };
+                        self.turning = Some((now, lasts, before));
+                    }
+                    (true, None) => self.end(),
+                    (false, _) if !same => self.end(),
+                    (false, _) => {}
                 }
             }
             Some(_) => self.end(),
             None => {}
         }
-        self.last = Some((what, layout.clone(), zoom));
-        if self.turning.as_ref().is_some_and(|(since, _)| now.duration_since(*since) >= crate::widget::MORPH) {
+        self.last = Some((what, ids, layout.clone(), zoom));
+        if !self.turning(now) {
             self.end();
         }
-        self.turning.as_ref().map(|(since, _)| super::morph::ease(now.duration_since(*since).as_secs_f32() / crate::widget::MORPH.as_secs_f32()))
+        self.turning.as_ref().map(|(since, lasts, _)| super::motion::MOVE.at(now.duration_since(*since).as_secs_f32() / lasts.as_secs_f32()))
     }
 
-    /// Turns from `drawn` (what was drawn otherwise: a lane as a thing was carried off it), from now.
+    /// Turns from `drawn` (what was drawn otherwise: a lane as a thing was carried off it, a station as it was), from
+    /// now, over `motion::STANDARD` (what is on it moved, as a list is reordered).
     pub fn begin(&mut self, now: Instant, drawn: Vec<Part>) {
-        self.turning = Some((now, Before::Drawn(drawn)));
+        self.turning = Some((now, super::motion::STANDARD, Before::Drawn(drawn)));
     }
 
-    /// Whether it turns as of `now`: one begun no longer ago than `widget::MORPH`. (Ended by `follow` alone, one left
-    /// as what it drew is no longer drawn has ended all the same, and nothing is to be drawn again for it.)
+    /// Whether it turns as of `now`: one begun no longer ago than it lasts. (Ended by `follow` alone, one left as what
+    /// it drew is no longer drawn has ended all the same, and nothing is to be drawn again for it.)
     pub fn turning(&self, now: Instant) -> bool {
-        self.turning.as_ref().is_some_and(|(since, _)| now.duration_since(*since) < crate::widget::MORPH)
+        self.turning.as_ref().is_some_and(|(since, lasts, _)| now.duration_since(*since) < *lasts)
     }
 
     fn end(&mut self) {
@@ -468,7 +524,14 @@ impl Turn {
     /// What it drew let go of: drawn again, it starts afresh.
     pub fn release(&mut self) {
         self.last = None;
+        self.kept.clear();
         self.end();
+    }
+
+    /// The lanes it drew as it followed them last (see `follow`), kept as they were to be drawn where they were, as it
+    /// turns into lanes other than those.
+    pub fn keep(&mut self, lanes: Vec<Lane>) {
+        self.kept = lanes;
     }
 
     /// Draws `picture` turned `t` of the way from what it turns from: the skin's ground as it is now (in `layers`), and
@@ -477,10 +540,10 @@ impl Turn {
     /// arguments as `PanelLayers::draw`'s. (Nothing to press mid-turn: where each thing is comes as it ends.)
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, frame: &Frame, picture: &Picture, layers: &mut PanelLayers, local: Matrix3x2, scale: f32, t: f32, old_at: impl FnOnce(&Layout, f32) -> (f32, f32)) -> Result<Drawn> {
-        let (Some((_, before)), Some(&(_, _, zoom))) = (self.turning.as_mut(), self.last.as_ref()) else { unreachable!("drawn turning only after `follow` says it turns") };
+        let (Some((_, _, before)), Some(&(_, _, _, zoom))) = (self.turning.as_mut(), self.last.as_ref()) else { unreachable!("drawn turning only after `follow` says it turns") };
         let grounded = layers.draw_ground(frame, picture, local, scale)?;
-        if let Before::Shown(old, old_zoom) = before {
-            *before = Before::Drawn(record(frame, picture.scene, picture.lanes, old, None, *old_zoom / zoom, old_at(old, *old_zoom)));
+        if let Before::Shown(old, old_zoom, drawn) = before {
+            *before = Before::Drawn(view::as_was(|| record(frame, picture.scene, drawn.as_deref().unwrap_or(picture.lanes), old, None, *old_zoom / zoom, old_at(old, *old_zoom))));
         }
         let Before::Drawn(from) = before else { unreachable!() };
         let now_drawn = record(frame, picture.scene, picture.lanes, picture.layout, None, 1.0, (0.0, 0.0));
@@ -650,18 +713,29 @@ mod tests {
         turn.release();
         assert_eq!(turn.follow(2, &lanes, &two, 1.0, at(420), true), None, "let go of");
         assert!(!turn.turning(at(420)));
-        // Other lanes laid out in other columns (a module taken away, another put first): no turn, each would start
-        // from where another lane was.
+        // Other lanes (a module taken away, another put first), the lanes drawn before not kept: no turn, each would
+        // start from where another lane was.
         let fewer = [super::view::Lane::empty("gpu", &theme)];
         assert_eq!(turn.follow(3, &lanes, &two, 1.0, at(430), true), None);
         assert_eq!(turn.follow(3, &fewer, &three, 1.0, at(440), true), None, "another lane where the first was");
         let swapped = [super::view::Lane::empty("gpu", &theme), super::view::Lane::empty("cpu", &theme)];
         assert_eq!(turn.follow(3, &swapped, &two, 1.0, at(450), true), None, "the lanes in another order");
-        // One begun, and what it drew then no longer drawn (no `follow` to end it): turning till `widget::MORPH` has
-        // passed, and no longer.
+        // Kept as they were drawn: it turns, as room is made in a list, each from where it was.
+        turn.keep(swapped.to_vec());
+        assert_eq!(turn.follow(3, &fewer, &two, 1.0, at(460), true), Some(0.0), "a lane taken away");
+        assert!(matches!(turn.turning, Some((_, lasts, super::Before::Shown(_, _, Some(ref drawn)))) if lasts == crate::ui::motion::STANDARD && drawn.len() == 2));
+        turn.release();
+        // The same lanes, one of them taller: it turns, the lanes drawn now drawn in the layout before.
+        let laid_tall = |tall: f32| super::super::arrange::arrange(&theme, crate::settings::Edge::Right, vec![300.0, tall], 0.0, (2560.0, 1440.0), Some(1), 1.0, None).0;
+        assert_eq!(turn.follow(4, &lanes, &laid_tall(300.0), 1.0, at(470), true), None);
+        assert_eq!(turn.follow(4, &lanes, &laid_tall(340.0), 1.0, at(480), true), Some(0.0), "a lane grown");
+        assert!(matches!(turn.turning, Some((_, _, super::Before::Shown(_, _, None)))));
+        assert_eq!(turn.follow(4, &lanes, &laid_tall(340.0), 1.0, at(480 + crate::ui::motion::STANDARD.as_millis() as u64), true), None, "grown");
+        // One begun (what is on a station moved), and what it drew then no longer drawn (no `follow` to end it):
+        // turning till `motion::STANDARD` has passed, and no longer.
         turn.begin(at(500), Vec::new());
-        assert!(turn.turning(at(500 + crate::widget::MORPH.as_millis() as u64 - 1)));
-        assert!(!turn.turning(at(500 + crate::widget::MORPH.as_millis() as u64)));
+        assert!(turn.turning(at(500 + crate::ui::motion::STANDARD.as_millis() as u64 - 1)));
+        assert!(!turn.turning(at(500 + crate::ui::motion::STANDARD.as_millis() as u64)));
     }
 
     /// What each thing carried together drew is taken from what was drawn by its name, from its own box's corner: each

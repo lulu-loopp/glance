@@ -141,6 +141,9 @@ pub struct Said {
 
 /// How many characters (UTF-16 units) may be written, and how many pictures added (the site takes no more).
 const WORDS_MOST: usize = 500;
+/// A frame of what the pointer is over lighting up or going out, or of what it let go of springing back (its caret's
+/// blink is timer 1).
+const LIGHTING: usize = 2;
 pub const PICTURES_MOST: usize = 3;
 
 /// Its measures (DIPs): its width, and its height where it has a part that
@@ -333,6 +336,9 @@ struct Dialog {
     track: (f32, f32, f32),
     pointer: Option<(f32, f32)>,
     pressed: Option<Hit>,
+    /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn (drawn each frame
+    /// of the screen till they are there: see `LIGHTING`).
+    lights: super::motion::Lights<Hit>,
     /// Words being selected with the pointer, or the scroll bar held (this far down its thumb).
     selecting: bool,
     held: Option<f32>,
@@ -401,6 +407,7 @@ impl Dialog {
             track: (0.0, 0.0, 0.0),
             pointer: None,
             pressed: None,
+            lights: Default::default(),
             selecting: false,
             held: None,
             keyboard: false,
@@ -440,6 +447,11 @@ impl Dialog {
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         self.hits.iter().rev().find(|(r, _)| contains(*r, x, y)).map(|(_, hit)| *hit)
+    }
+
+    /// How lit `hit` is (0 to 1): its hover's ground coming up as the pointer is on it, going as it leaves.
+    fn lit(&self, hit: Hit) -> f32 {
+        self.lights.lit(&hit, self.hovered() == Some(hit))
     }
 
     fn hovered(&self) -> Option<Hit> {
@@ -752,6 +764,14 @@ impl Dialog {
         let Some(mut surface) = self.surface.take() else { return };
         let gfx = self.gfx.clone();
         let (scale, area) = (self.scale, (size.0 as f32 / self.scale, size.1 as f32 / self.scale));
+        // (What the pointer is over lit, and what it holds down pressed, by where things were drawn last.)
+        let over = self.hovered();
+        let held = self.pressed.filter(|&pressed| over == Some(pressed));
+        if self.lights.light(std::time::Instant::now(), over.as_ref(), held.as_ref()) {
+            super::motion::frames::every(self.hwnd, LIGHTING);
+        } else {
+            super::motion::frames::none(self.hwnd, LIGHTING);
+        }
         // (Not drawn, it keeps its surface, and draws again on it; the device gone, it makes one anew on the next.)
         match surface.draw(&gfx, size, scale, |frame| self.paint(frame, area)) {
             Err(error) if gfx::failed("dialog", &gfx, Some(&error)) => {}
@@ -834,19 +854,20 @@ impl Dialog {
 
     #[allow(clippy::too_many_arguments)]
     fn button(&mut self, frame: &Frame, c: &Colours, r: Rect, text: &str, hit: Hit, accent: bool, enabled: bool) {
-        let hover = enabled && self.hovered() == Some(hit);
-        let down = hover && self.pressed == Some(hit);
-        if accent && !enabled {
-            frame.fill_rounded(c.subtle, r.x, r.y, r.w, r.h, 6.0);
-            Self::centred(frame, text, BODY, c.text3, r);
-        } else if accent {
-            frame.fill_rounded(c.accent.alpha(if down { 0.8 } else if hover { 0.9 } else { 1.0 }), r.x, r.y, r.w, r.h, 6.0);
-            Self::centred(frame, text, BODY, Color::hex(0xFFFFFF, 1.0), r);
-        } else {
-            frame.fill_rounded(if hover { c.button_hover } else { c.button }, r.x, r.y, r.w, r.h, 6.0);
-            frame.stroke_rounded(Fill::Solid(c.button_stroke), r.x, r.y, r.w, r.h, 6.0, 1.0);
-            Self::centred(frame, text, BODY, if !enabled { c.text3 } else if down { c.text2 } else { c.text }, r);
-        }
+        let lit = if enabled { self.lit(hit) } else { 0.0 };
+        frame.scaled(r.x + r.w / 2.0, r.y + r.h / 2.0, self.lights.pressed(&hit), |frame| {
+            if accent && !enabled {
+                frame.fill_rounded(c.subtle, r.x, r.y, r.w, r.h, 6.0);
+                Self::centred(frame, text, BODY, c.text3, r);
+            } else if accent {
+                frame.fill_rounded(c.accent.alpha(1.0 - 0.1 * lit), r.x, r.y, r.w, r.h, 6.0);
+                Self::centred(frame, text, BODY, Color::hex(0xFFFFFF, 1.0), r);
+            } else {
+                frame.fill_rounded(c.button.mix(c.button_hover, lit), r.x, r.y, r.w, r.h, 6.0);
+                frame.stroke_rounded(Fill::Solid(c.button_stroke), r.x, r.y, r.w, r.h, 6.0, 1.0);
+                Self::centred(frame, text, BODY, if enabled { c.text } else { c.text3 }, r);
+            }
+        });
         self.ring(frame, c, r, 6.0, hit);
         if enabled {
             self.drawn.push((r, hit));
@@ -908,7 +929,6 @@ impl Dialog {
     /// The pictures given (pointed at, a button on each takes it away again), and the place to add more, as
     /// wide as is left of `width`.
     fn paint_pictures(&mut self, frame: &Frame, c: &Colours, left: f32, top: f32, width: f32, own: &OwnText) {
-        let hovered = self.hovered();
         let x = self.paint_tiles(frame, c, left, top, TILE);
         self.chip_shown = false;
         if self.pictures.len() >= PICTURES_MOST {
@@ -917,13 +937,13 @@ impl Dialog {
         // The place to add one: pressed, the file chooser; it says the other ways (dropping a file on the window,
         // Ctrl+V), and, with a picture on the clipboard, offers it.
         let zone = Rect { x, y: top, w: left + width - x, h: TILE.1 };
-        let over = hovered == Some(Hit::Add);
-        frame.fill_rounded(if over { c.button_hover } else { c.field }, zone.x, zone.y, zone.w, zone.h, 6.0);
-        frame.stroke_rounded_dashed(if over { c.accent } else { c.field_bottom.alpha(0.6) }, zone.x, zone.y, zone.w, zone.h, 6.0, 1.0);
+        let over = self.lit(Hit::Add);
+        frame.fill_rounded(c.field.mix(c.button_hover, over), zone.x, zone.y, zone.w, zone.h, 6.0);
+        frame.stroke_rounded_dashed(c.field_bottom.alpha(0.6).mix(c.accent, over), zone.x, zone.y, zone.w, zone.h, 6.0, 1.0);
         self.ring(frame, c, zone, 6.0, Hit::Add);
         self.drawn.push((zone, Hit::Add));
         let middle = zone.y + zone.h / 2.0;
-        frame.icon(Icon::ImagePlus, Point { x: zone.x + 26.0, y: middle }, 22.0, if over { c.accent } else { c.text2 });
+        frame.icon(Icon::ImagePlus, Point { x: zone.x + 26.0, y: middle }, 22.0, c.text2.mix(c.accent, over));
         let words = zone.x + 50.0;
         let pasting = picture::on_clipboard();
         let chip = frame.gfx.measure(&own.paste, BODY) + 28.0;
@@ -951,16 +971,23 @@ impl Dialog {
             frame.stroke_rounded(Fill::Solid(c.field_stroke), tile.x, tile.y, tile.w, tile.h, 6.0, 1.0);
             self.drawn.push((tile, Hit::Picture(index)));
             let keyed = self.keyboard && self.focus == Hit::Remove(index);
-            if keyed || matches!(hovered, Some(Hit::Picture(at) | Hit::Remove(at)) if at == index) {
-                frame.fill_rounded(c.shade, tile.x, tile.y, tile.w, tile.h, 6.0);
+            let on = keyed || matches!(hovered, Some(Hit::Picture(at) | Hit::Remove(at)) if at == index);
+            // (Shaded, its button showing, as the pointer comes onto it; going as it leaves.)
+            let shown = if keyed { 1.0 } else { self.lit(Hit::Picture(index)).max(self.lit(Hit::Remove(index))) };
+            if shown > 0.0 {
+                frame.fill_rounded(c.shade.alpha(shown), tile.x, tile.y, tile.w, tile.h, 6.0);
                 // Its button to take it away, in the corner.
                 let centre = Point { x: tile.x + tile.w - 15.0, y: tile.y + 15.0 };
-                let on = hovered == Some(Hit::Remove(index));
-                frame.fill_circle(Color::hex(0x000000, if on { 0.82 } else { 0.6 }), centre, 11.0);
-                frame.icon(Icon::Close, centre, 13.0, white);
+                let lit = self.lit(Hit::Remove(index));
+                frame.scaled(centre.x, centre.y, self.lights.pressed(&Hit::Remove(index)), |frame| {
+                    frame.fill_circle(Color::hex(0x000000, (0.6 + 0.22 * lit) * shown), centre, 11.0);
+                    frame.icon(Icon::Close, centre, 13.0, white.alpha(shown));
+                });
                 let badge = Rect { x: centre.x - 13.0, y: centre.y - 13.0, w: 26.0, h: 26.0 };
-                self.ring(frame, c, badge, 13.0, Hit::Remove(index));
-                self.drawn.push((badge, Hit::Remove(index)));
+                if on {
+                    self.ring(frame, c, badge, 13.0, Hit::Remove(index));
+                    self.drawn.push((badge, Hit::Remove(index)));
+                }
             }
             x += tile.w + TILE_GAP;
         }
@@ -970,12 +997,12 @@ impl Dialog {
     /// The choice, its box ticked in the accent or ruled round, and what it says beside it.
     fn paint_option(&mut self, frame: &Frame, c: &Colours, r: Rect, words: &str, ticked: bool) {
         let top = r.y + (r.h - OPTION_BOX) / 2.0;
-        let over = self.hovered() == Some(Hit::Option);
+        let over = self.lit(Hit::Option);
         if ticked {
-            frame.fill_rounded(c.accent.alpha(if over { 0.9 } else { 1.0 }), r.x, top, OPTION_BOX, OPTION_BOX, 4.0);
+            frame.fill_rounded(c.accent.alpha(1.0 - 0.1 * over), r.x, top, OPTION_BOX, OPTION_BOX, 4.0);
             frame.icon(Icon::Check, Point { x: r.x + OPTION_BOX / 2.0, y: top + OPTION_BOX / 2.0 }, 14.0, Color::hex(0xFFFFFF, 1.0));
         } else {
-            frame.fill_rounded(if over { c.button_hover } else { c.field }, r.x, top, OPTION_BOX, OPTION_BOX, 4.0);
+            frame.fill_rounded(c.field.mix(c.button_hover, over), r.x, top, OPTION_BOX, OPTION_BOX, 4.0);
             frame.stroke_rounded(Fill::Solid(c.field_bottom), r.x, top, OPTION_BOX, OPTION_BOX, 4.0, 1.0);
         }
         let (ascent, descent) = frame.gfx.baseline(BODY);
@@ -1002,8 +1029,8 @@ impl Dialog {
             let thumb = (inside.h * inside.h / whole).max(24.0);
             let at = inside.y + (inside.h - thumb) * self.scroll / self.scroll_most;
             self.track = (inside.y, inside.h, thumb);
-            let wide = matches!(self.hovered(), Some(Hit::Thumb)) || self.held.is_some();
-            let across = if wide { 6.0 } else { 3.0 };
+            let wide = if self.held.is_some() { 1.0 } else { self.lit(Hit::Thumb) };
+            let across = 3.0 + 3.0 * wide;
             frame.fill_rounded(c.scroll, r.x + r.w - 5.0 - across, at, across, thumb, across / 2.0);
             self.drawn.push((Rect { x: r.x + r.w - 16.0, y: at, w: 16.0, h: thumb }, Hit::Thumb));
         } else {
@@ -1116,6 +1143,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             with(hwnd, |dialog| dialog.char(wparam.0 as u16));
             LRESULT(0)
         }
+        // A frame of what the pointer is over lighting up or going out.
+        WM_TIMER if wparam.0 == LIGHTING => {
+            super::motion::frames::took(hwnd);
+            with(hwnd, Dialog::draw);
+            LRESULT(0)
+        }
         // The caret blinks.
         WM_TIMER => {
             with(hwnd, |dialog| {
@@ -1179,6 +1212,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         // Gone with the window it is over (a thread's, kept up beside it): what it held goes with it.
         WM_DESTROY => {
+            super::motion::frames::forget(hwnd);
             DIALOGS.with(|cell| {
                 if let Ok(mut dialogs) = cell.try_borrow_mut() {
                     dialogs.retain(|dialog| dialog.hwnd != hwnd);

@@ -45,8 +45,17 @@ const OK_LINE: f32 = 22.0;
 const WAITED: Duration = Duration::from_secs(5);
 /// How often the programs holding it are looked at again.
 const LOOKED_EVERY: Duration = Duration::from_secs(1);
-/// How long a row takes to go.
-const GOING: Duration = Duration::from_millis(300);
+/// How long a row takes to go (as a thing goes: see `motion::leaving`), a list's row moving.
+const GOING: Duration = super::motion::leaving(super::motion::STANDARD);
+
+/// How long a row takes to go now: with less motion wanted, a fade's (see `motion::reduced`).
+fn going() -> Duration {
+    if super::motion::reduced() {
+        super::motion::REDUCED
+    } else {
+        GOING
+    }
+}
 /// How often it looks at the pointer, the dialog, and what moves on it.
 const TICK_MS: u32 = 16;
 
@@ -242,11 +251,11 @@ struct Row {
 impl Row {
     /// How much of its height it has, going.
     fn shown(&self, now: Instant) -> f32 {
-        self.going.map_or(1.0, |since| 1.0 - super::morph::ease(now.duration_since(since).as_secs_f32() / GOING.as_secs_f32()))
+        self.going.map_or(1.0, |since| 1.0 - super::motion::LEAVE.at(now.duration_since(since).as_secs_f32() / going().as_secs_f32()))
     }
 
     fn gone(&self, now: Instant) -> bool {
-        self.going.is_some_and(|since| now.duration_since(since) >= GOING)
+        self.going.is_some_and(|since| now.duration_since(since) >= going())
     }
 }
 

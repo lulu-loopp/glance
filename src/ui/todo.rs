@@ -39,8 +39,6 @@ const MOST: usize = 500;
 /// since when: lit a moment where it shows (see `lit`).
 static LIT: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
 
-/// How long a to-do opened from its notification is lit.
-const LIGHT: Duration = Duration::from_millis(2400);
 
 /// The to-do `key` (see `remind::key`) lit where it shows, from now (none: none).
 pub fn light(key: Option<String>) {
@@ -54,12 +52,11 @@ pub fn lit(item: &Item, now: Instant) -> f32 {
     if crate::remind::key(item).as_ref() != Some(key) {
         return 0.0;
     }
-    let t = now.saturating_duration_since(*since).as_secs_f32() / LIGHT.as_secs_f32();
-    if t >= 1.0 {
+    let since = now.saturating_duration_since(*since);
+    if since >= super::motion::LIT_FOR {
         return 0.0;
     }
-    // (Up over the first part of it, held, and gone over the last two fifths.)
-    (t / 0.08).min(1.0) * ((1.0 - t) / 0.4).min(1.0)
+    super::motion::lit(since)
 }
 
 /// What a press on the lane asks of the window it is in, besides what it did itself.
@@ -96,6 +93,7 @@ pub fn pressed(hit: TodoHit) -> Act {
             if let Some(item) = item_at(&list, n, key) {
                 if item.done {
                     crate::todo::tick(n, &item, false);
+                    lane::unticked(key);
                 } else {
                     // Ticked where it is, among those not done: drawn there a moment before it sinks.
                     let slot = list.items()[..n].iter().filter(|each| !each.done).count();
@@ -107,12 +105,15 @@ pub fn pressed(hit: TodoHit) -> Act {
         }
         TodoHit::Remove(n, key) => {
             if let Some(item) = item_at(&list, n as usize, key) {
+                lane::removed(&[key]);
                 crate::todo::change_item(n as usize, &item, |list, n| list.remove(n));
             }
             Act::Nothing
         }
         TodoHit::Due(n, key) => item_at(&list, n as usize, key).map_or(Act::Nothing, |item| Act::Pick(PickFor::Item(n as usize, item))),
         TodoHit::Clear => {
+            let items = list.items();
+            lane::removed(&(0..items.len()).filter(|n| items[*n].done).map(|n| key_of(&items, n)).collect::<Vec<_>>());
             crate::todo::change(List::clear_done);
             Act::Nothing
         }
@@ -471,6 +472,28 @@ fn composing(now: bool) {
             writing.composing = now;
         }
     });
+}
+
+/// What the window `owner` shows of what is written on its lanes, each switched on and off its way (see
+/// `thumb::Dots::switch_by`): its to-do field and the calendar's form ringed as they are written in (see
+/// `view::paint_ground`), the form up (the room for it made, the plus held), the line that puts back an event just taken
+/// away.
+pub fn switched(owner: HWND) -> [(super::view::Hit, bool, crate::ui::motion::Ways); 4] {
+    use super::view::calendar::CalendarHit;
+    use super::view::Hit;
+    let (field, form, up) = WRITING.with_borrow(|writing| {
+        writing.as_ref().filter(|writing| writing.owner == owner.0 as isize).map_or((false, false, false), |writing| {
+            let on_form = writing.on_form();
+            (writing.taking && writing.edit.is_none() && !on_form, writing.taking && on_form, writing.adding.is_some())
+        })
+    });
+    let hovering = crate::ui::motion::HOVERING;
+    [
+        (Hit::Todo(super::view::TodoHit::Field), field, hovering),
+        (Hit::Calendar(CalendarHit::Field), form, hovering),
+        (Hit::Calendar(CalendarHit::Add), up, crate::ui::motion::opening()),
+        (Hit::Calendar(CalendarHit::Undo), super::view::calendar::undo_shown(), hovering),
+    ]
 }
 
 /// The field as the window `owner` shows it at `now`, and when it is next to be drawn for its caret: what is written

@@ -180,8 +180,8 @@ const MOVE_FROM: f32 = 4.0;
 /// layout showing much more is not a long pull.
 pub(crate) const GIVE: f32 = 0.5;
 /// How long a widget let go after it was sized, or stuck to an edge, takes
-/// to settle onto what it shows.
-pub(crate) const SETTLE: Duration = Duration::from_millis(260);
+/// to settle onto what it shows: as a layout changes (see `motion::LARGE`).
+pub(crate) const SETTLE: Duration = crate::ui::motion::LARGE;
 /// How fast a widget let go (DIPs a millisecond, over the last moments of
 /// the hand) is flung rather than put down.
 const FLING: f32 = 1.1;
@@ -268,6 +268,8 @@ fn made_size(choice: Choice, designed: (f32, f32), shows: forms::Shows, radius: 
 }
 
 const STICK: f32 = 36.0;
+/// How long a widget let go where it does not rest takes to glide to where it does (as a thing moves where it stays).
+const HOMING: Duration = crate::ui::motion::STANDARD;
 const UNSTICK: f32 = 52.0;
 /// A frame that takes longer than this is noted in the journal, its parts'
 /// times with it.
@@ -282,8 +284,8 @@ const HOVERED_FRAME: Duration = Duration::from_millis(33);
 pub const LOOK_AGAIN: Duration = Duration::from_millis(250);
 /// How long a frame of what is behind is awaited before its scene is arranged anew (see `collect`).
 const ASK_AGAIN: Duration = Duration::from_secs(1);
-/// How long the glass takes to frost fully from clear, or to clear (see `draw`).
-const FROST_EASE: Duration = Duration::from_millis(400);
+/// How the glass frosts or clears toward how frosted it should be (see `frost`), as a colour changes.
+const FROST_EASE: (Duration, crate::ui::motion::Easing) = (crate::ui::motion::QUICK, crate::ui::motion::MOVE);
 /// How often, the time up, a frame being read meanwhile is waited for.
 const LOOK_AGAIN_STEP: Duration = Duration::from_millis(16);
 /// With live refraction, how often the desktop behind is taken again as it
@@ -319,6 +321,11 @@ fn behind_changed() {
     if let Some(epoch) = EPOCH.get() {
         WINDOWS_CHANGED.store(epoch.elapsed().as_millis() as u64 + 1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// What is behind the widgets may have changed unseen (see `unseen`): taken again as they are next drawn.
+pub fn behind_may_have_changed() {
+    behind_changed();
 }
 
 /// An event's card opened from the widget of `hwnd` put away, the widget hidden or gone: no longer beside what it was
@@ -404,8 +411,13 @@ impl WindowWatch {
         let (ends, ended) = std::sync::mpsc::channel::<()>();
         std::thread::Builder::new().name("glance: windows watched".into()).spawn(move || {
             let mut seen = WindowsSeen::look();
-            let every = || if WATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) { LIVE_INTERVAL } else { WINDOWS_LOOKED_AT };
+            // (Seen by no one, not looked at, but as often as without live refraction to see it is seen again: as it is,
+            // what is behind the widgets is taken again, see `behind_may_have_changed`.)
+            let every = || if WATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) && !crate::unseen::unseen() { LIVE_INTERVAL } else { WINDOWS_LOOKED_AT };
             while ended.recv_timeout(every()) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if crate::unseen::unseen() {
+                    continue;
+                }
                 let now = WindowsSeen::look();
                 if now.meeting != seen.meeting {
                     behind_changed();
@@ -549,9 +561,20 @@ struct Hint {
     /// Its surface, on the device its widget drew with as it was made (made anew with the widget's next).
     surface: Option<Surface>,
     gfx: Rc<Gfx>,
-    /// Where and how it was last drawn: drawn again only when that changes.
-    drawn: Option<(RECT, bool, u32, Option<Ground>)>,
+    /// Where and how it was last drawn, and how much of it showed: drawn again only when that changes.
+    drawn: Option<(RECT, bool, u32, Option<Ground>, u32)>,
+    /// How much of it shows: coming in as the widget nears an edge, going as it leaves it or is let go (see
+    /// `hide_hint`), as a small thing comes and goes. What it was last drawn as, to draw it going.
+    seen: crate::ui::motion::Transition,
+    last: (RECT, bool, f32, Option<Ground>),
+    /// Where its window is: over its widget's whole screen, the hint drawn where it is to be in it (see `draw_hint`).
+    area: Option<RECT>,
+    theme: Theme,
 }
+
+/// How a widget's hint comes and goes (see `Hint::seen`).
+const HINT_IN: (Duration, crate::ui::motion::Easing) = (crate::ui::motion::QUICK, crate::ui::motion::ENTER);
+const HINT_OUT: (Duration, crate::ui::motion::Easing) = (crate::ui::motion::leaving(crate::ui::motion::QUICK), crate::ui::motion::LEAVE);
 
 /// A widget's own colour, its hint drawn in it (see `paint_hint`): a ground of its own (what plays, its colour and
 /// corners), or a colour of its own its skin's hint is drawn in (a note's).
@@ -591,14 +614,14 @@ struct Pulled {
     landed: bool,
 }
 
-/// How a note pulled off the panel turns between its card and a note, and how it goes back to the panel (stiffness,
-/// damping: see `Spring`; the first a little past, as it comes, about a quarter of a second).
-const CARD_TO_NOTE: (f32, f32) = (260.0, 26.0);
-pub(crate) const GOING_BACK: (f32, f32) = (220.0, 28.0);
-/// How a note is lifted in hand and put down, and how it leans as it is moved across (degrees, the most; and per
-/// DIP a millisecond across), pulled off the panel or moved on the desktop.
-pub(crate) const LIFTING: (f32, f32) = (500.0, 40.0);
-pub(crate) const LEANING: (f32, f32) = (300.0, 22.0);
+/// How a note pulled off the panel turns between its card and a note, and how it goes back to the panel (stiffness:
+/// see `Spring`; about a quarter of a second).
+const CARD_TO_NOTE: f32 = 260.0;
+pub(crate) const GOING_BACK: f32 = 220.0;
+/// How a note is lifted in hand and put down, and how it leans as it is moved across (stiffness: see `Spring`; and how
+/// far it leans, degrees, the most, and per DIP a millisecond across), pulled off the panel or moved on the desktop.
+pub(crate) const LIFTING: f32 = 500.0;
+pub(crate) const LEANING: f32 = 300.0;
 pub(crate) const LEAN_PULLED: (f32, f32) = (4.0, 6.0);
 const LEAN_MOVED: (f32, f32) = (2.0, 3.0);
 /// How much larger a note lifted in hand is drawn.
@@ -611,6 +634,15 @@ impl Pulled {
     /// back, till it lands.
     fn carried(&self, in_hand: bool) -> bool {
         !self.landed && (self.back.is_some() || in_hand)
+    }
+
+    /// How much of the room it left on the panel shows (see `view::room_shown`): all of it in hand, going as it comes
+    /// back to it.
+    fn room_shown(&self) -> u8 {
+        match &self.back {
+            Some((x, y)) => view::room_shown((x.target - x.value).hypot(y.target - y.value) / self.card_px),
+            None => view::ROOM_ALL,
+        }
     }
 
     /// Gone back all the way: whether it may go now. First it lands, carried no more, and stays a frame of the panel's
@@ -692,8 +724,8 @@ fn carried_reach(size: (f32, f32), about: (f32, f32), scale: f32, lean: f32, sha
 }
 
 /// The desktop the panel had taken, lent to a widget torn off it: its
-/// capture (without its pixels), as a bitmap at the scale it was made for,
-/// and its tone.
+/// capture (without its pixels, holding what its bitmap is drawn from), as
+/// a bitmap at the scale it was made for, and its tone.
 pub struct Lent {
     pub capture: Capture,
     pub bitmap: (ID2D1Bitmap1, f32),
@@ -706,9 +738,6 @@ struct Behind {
     /// The capture as a bitmap, at the scale of the screen (physical px a
     /// DIP) it was made for.
     bitmap: Option<(ID2D1Bitmap1, f32)>,
-    /// The bitmap the capture before was drawn into: its memory written
-    /// again for this one (see `Capture::bitmap_into`).
-    former: Option<ID2D1Bitmap1>,
     tone: (f32, f32),
     taken: Instant,
 }
@@ -719,7 +748,7 @@ impl Behind {
     /// DIP), is where it is on screen; as `render::Picture::backdrop` takes it.
     fn backdrop(&mut self, dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, scale: f32, window: RECT, px: f32, margin: f32) -> Option<(&ID2D1Bitmap1, Vector2, u64, f32)> {
         if self.bitmap.is_none() {
-            if let Ok(bitmap) = self.capture.bitmap_into(dc, scale, self.former.take().as_ref()) {
+            if let Ok(bitmap) = self.capture.bitmap(dc, scale) {
                 self.bitmap = Some((bitmap, scale));
                 self.capture.forget_pixels();
             }
@@ -746,7 +775,7 @@ impl crate::ui::life::Lives for Widget {
             surface.release(&self.gfx);
         }
         self.content.release();
-        self.hide_hint();
+        self.drop_hint();
         self.behind = None;
         self.pending = None;
         if let Some(scene) = &mut self.backdrop {
@@ -808,6 +837,13 @@ struct Widget {
     /// Flung: its speed (DIPs a millisecond), and how far it shows.
     fling: Option<(f32, f32)>,
     opacity: f32,
+    /// Let go where it does not rest (near an edge it sticks to, or partly off its screen): where it was let go, and
+    /// since when, as it glides to where it rests (see `HOMING`).
+    homing: Option<(POINT, Instant)>,
+    /// Shown for the first time (not in hand): since when, as it comes in (see `seen`). Closed: since when, and how
+    /// clear it was then, as it goes, put away once it has.
+    came: Option<Instant>,
+    closing: Option<(Instant, f32)>,
     stuck: Option<Side>,
     /// Where along it its middle is (physical px; none: where it was,
     /// restored from the settings): where the middle of what was stuck was.
@@ -863,8 +899,8 @@ struct Widget {
     shown_once: bool,
     /// How frosted it was, measured where it was (see `draw`).
     frost_at: Option<(RECT, f32)>,
-    /// How frosted it is drawn, easing toward how frosted it should be (the second), and when it was last drawn so.
-    frost_shown: Option<(f32, f32, Instant)>,
+    /// How frosted it is drawn, easing toward how frosted it should be (from where it is, as that changes on the way).
+    frost_shown: Option<crate::ui::motion::Transition>,
     /// Light or dark is to be measured again where it comes to rest (see
     /// `retone`).
     tone_due: bool,
@@ -874,6 +910,8 @@ struct Widget {
     hover: bool,
     /// What a press would do something with under the pointer (see `view::Hit::takes_press`): lit as it is drawn.
     hit_hover: Option<view::Hit>,
+    /// What the pointer pressed on it and holds down (see `Widgets::hold_down`).
+    held_down: Option<view::Hit>,
     /// The preview's shortcut said on what the pointer rests on (see `view::Hint`).
     preview_hint: view::Hint,
     /// What is under the pointer said under it (see `hover`): taken away as the pointer leaves it, the widget goes, or
@@ -920,6 +958,13 @@ struct Widget {
     reached: bool,
     /// The button the pointer is on, said under it.
     tip: Option<Button>,
+    /// How lit its buttons are as the pointer comes onto one and leaves it, and how large the one pressed is drawn; the
+    /// one a press went down on, till it is let go.
+    button_lights: crate::ui::motion::Lights<Button>,
+    /// How much each of its buttons shows, coming as it is offered and going as it is not (see `offered`), and how lit
+    /// it is as what it does is switched on or off: each as a hover's ground comes and goes (see `show_buttons`).
+    button_seen: Vec<(Button, crate::ui::motion::Transition, crate::ui::motion::Transition)>,
+    button_down: Option<Button>,
     /// What of what it shows takes a press (what plays, the sound), where each
     /// is from the corner of what it shows (its own DIPs), as last drawn.
     hits: Vec<view::HitBox>,
@@ -953,7 +998,8 @@ struct Widget {
     surface_size: (f32, f32),
     shown: (f32, f32),
     zoom: f32,
-    last_frame: Instant,
+    /// The time its motions are stepped by each frame (see `motion::Paced`).
+    paced: crate::ui::motion::Paced,
     /// A note stuck on the desktop on it written in where it is (see `InPlace`).
     in_place: Option<InPlace>,
     /// The PC it shows, where it shows another than this one (see `show_pc`).
@@ -1095,6 +1141,9 @@ struct InPlace {
     styled: (f32, Skin, bool),
     /// Its card, where it was last drawn (DIPs from its window's corner).
     card: (f32, f32, f32, f32),
+    /// How lit its menu's button is (0 to 1), its plate coming as the pointer comes onto it and going as it leaves (see
+    /// `motion::HOVER_IN`), as it was last drawn.
+    menu_lit: crate::ui::motion::Transition,
 }
 
 /// Let go of with its widget (put away, merged, the note taken off the desktop): what was written kept, or where it
@@ -1261,7 +1310,8 @@ impl Merged {
         let choice = opening.choice.unwrap();
         readings.choice = choice;
         let shown = Shown { form: choice.form, zoom: opening.zoom, size: opening.size, layout: opening.layout.clone(), small: opening.small(), detail: opening.detail() };
-        if let Some(last) = readings.last.take().filter(|last| last.form != shown.form || last.layout.heights.len() != shown.layout.heights.len()) {
+        // (Not with Windows' animation effects off: shown as they are laid out at once.)
+        if let Some(last) = readings.last.take().filter(|last| (last.form != shown.form || last.layout.heights.len() != shown.layout.heights.len()) && !crate::ui::motion::reduced()) {
             let before = if readings.morph.is_some() { Before::Drawn(std::mem::take(&mut readings.drawn)) } else { Before::Shown(last) };
             readings.morph = Some((now, before));
         }
@@ -1375,8 +1425,33 @@ impl Merged {
     }
 
     /// Whether it is to be drawn again soon: what plays in it, its readings turning, its parts moving.
+    /// Where each part is drawn `now` (DIPs, as `rects`): on its way to its place while they move (one coming in where
+    /// it is, at its place), else at it. A merge or a tear meanwhile moves them on from there.
+    fn drawn_rects(&self, now: Instant) -> Vec<Option<(f32, f32, f32, f32)>> {
+        let t = self.moving.as_ref().map(|(since, _)| crate::ui::motion::MOVE.at((now.duration_since(*since).as_secs_f32() / MORPH.as_secs_f32()).min(1.0)));
+        self.rects
+            .iter()
+            .enumerate()
+            .map(|(index, &(rx, ry, rw, rh))| {
+                let from = self.moving.as_ref().and_then(|(_, from)| from.get(index).copied().flatten());
+                Some(match (t, from) {
+                    (Some(t), Some((fx, fy, fw, fh))) => (fx + (rx - fx) * t, fy + (ry - fy) * t, fw + (rw - fw) * t, fh + (rh - fh) * t),
+                    _ => (rx, ry, rw, rh),
+                })
+            })
+            .collect()
+    }
+
     fn busy(&self) -> bool {
         self.moving.is_some() || self.parts.iter().any(|part| matches!(part, Content::Music(shown) if shown.busy) || matches!(part, Content::Readings(readings) if readings.morph.is_some()))
+    }
+
+    /// When what plays in it shows something else next, not moving (see `music::Painted::due`).
+    fn due(&self) -> Option<Instant> {
+        self.parts.iter().filter_map(|part| match part {
+            Content::Music(shown) => shown.due,
+            _ => None,
+        }).min()
     }
 
     /// The part at `(x, y)` (DIPs, from its corner) to be taken (the readings, everywhere but what plays), and that
@@ -1424,7 +1499,7 @@ impl Merged {
 /// each with where its room is, from its corner, the one pressed first): what each draws recorded into `lifted` from
 /// its own room's corner (see `carry`), their rooms left to be drawn empty.
 #[allow(clippy::too_many_arguments)]
-fn draw_merged(frame: &gfx::Frame, merged: &mut Merged, scene: &Scene, local: Matrix3x2, px: f32, backdrop: Option<(&ID2D1Bitmap1, Vector2, u64, f32)>, frost: f32, rough: bool, pointer: Option<(f32, f32)>, shows: &Shows, now: Instant, lifting: Option<(&[view::Hit], &[render::TileBox])>, lifted: &mut Option<Vec<render::Recorded>>, field: &view::todo::Field) -> (Vec<view::HitBox>, bool) {
+fn draw_merged(frame: &gfx::Frame, merged: &mut Merged, scene: &Scene, local: Matrix3x2, px: f32, hand: bool, backdrop: Option<(&ID2D1Bitmap1, Vector2, u64, f32)>, frost: f32, rough: bool, pointer: Option<(f32, f32)>, shows: &Shows, now: Instant, lifting: Option<(&[view::Hit], &[render::TileBox])>, lifted: &mut Option<Vec<render::Recorded>>, field: &view::todo::Field) -> (Vec<view::HitBox>, bool) {
     let theme = scene.theme;
     let size = merged.size;
     let host_plays = merged.host_plays();
@@ -1433,7 +1508,7 @@ fn draw_merged(frame: &gfx::Frame, merged: &mut Merged, scene: &Scene, local: Ma
     let on_skin = host_plays && shows.ground == MusicGround::Skin;
     let apart = merged.music_apart() && merged.in_lane;
     let rects = merged.rects.clone();
-    let moving = merged.moving.as_ref().map(|(since, from)| (morph::ease((now.duration_since(*since).as_secs_f32() / MORPH.as_secs_f32()).min(1.0)), from.clone()));
+    let moving = merged.moving.as_ref().map(|(since, from)| (crate::ui::motion::MOVE.at((now.duration_since(*since).as_secs_f32() / MORPH.as_secs_f32()).min(1.0)), from.clone()));
     let mut hits = Vec::new();
     let mut whole = true;
     let mut backdrop = backdrop;
@@ -1518,7 +1593,7 @@ fn draw_merged(frame: &gfx::Frame, merged: &mut Merged, scene: &Scene, local: Ma
                 }
             }
             Content::Music(shown) => {
-                let MusicShown { music, layer, frames, busy, .. } = shown;
+                let MusicShown { music, layer, frames, busy, due, .. } = shown;
                 *frames += 1;
                 // In the readings' look: their type, their ink, as far in as their lanes' content (a lane's room is
                 // already inside its lane).
@@ -1532,16 +1607,24 @@ fn draw_merged(frame: &gfx::Frame, merged: &mut Merged, scene: &Scene, local: Ma
                 let here = pointer.filter(|(x, y)| *x >= rx && *x < rx + rw && *y >= ry && *y < ry + rh).map(|(x, y)| (x - rx, y - ry));
                 let mut painted = None;
                 frame.origin(0.0, 0.0);
-                let drew = layer.draw(frame, *frames, Matrix3x2::translation(rx, ry) * shift * local, (-4.0, -4.0, rw + 8.0, rh + 8.0), px, None, |frame| {
-                    painted = Some(music.paint(frame, (rw, rh), shows, ground, theme.body.family, px, here, now));
+                let at = Matrix3x2::translation(rx, ry) * shift * local;
+                // (Its record's middle turned by the compositor where it is shown whole, as it is placed: see `music::Spun`.)
+                let in_pixels = frame.pixels_of(at);
+                let hand = hand && fade >= 1.0 && music::Spun::handable(&in_pixels);
+                let drew = layer.draw(frame, *frames, at, (-4.0, -4.0, rw + 8.0, rh + 8.0), px, None, |frame| {
+                    painted = Some(music.paint(frame, (rw, rh), shows, ground, theme.body.family, px, here, now, hand));
                     Ok(())
                 });
+                let drew_whole = drew.is_ok();
                 if let Err(error) = drew {
                     note(format!("widget: what plays not drawn: {error}"));
                     whole = false;
                 }
-                if let Some(painted) = painted {
-                    *busy = painted.busy;
+                if let Some(mut painted) = painted {
+                    if let Some(spun) = painted.spun.take().filter(|_| drew_whole) {
+                        spun.hand(frame, in_pixels);
+                    }
+                    (*busy, *due) = (painted.busy, painted.due);
                     placed((rx, ry), &mut hits, painted.hits, 1.0);
                 }
             }
@@ -1567,18 +1650,18 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
     // A thing carried off its station put down and taken off it: turning from how they were drawn as it was carried
     // (its room outlined) into how they are drawn now.
     if let Some(from) = readings.away.follow(|| render::record(frame, scene, picture.lanes, &shown.layout, picture.small, 1.0, picture.at)) {
-        if readings.morph.is_none() {
+        if readings.morph.is_none() && !crate::ui::motion::reduced() {
             readings.morph = Some((now, Before::Drawn(from)));
         }
     }
     // What is on its station otherwise than it was drawn (something came from a device nearby, or begins to, or was put
     // on it or taken off): turning from how it was drawn.
     let station_now = crate::station::Drawn::now();
-    if let Some((was, old_lanes, old)) = readings.station_was.replace((station_now.clone(), picture.lanes.to_vec(), shown.clone())).filter(|(was, ..)| station_now.moved_from(was) && !crate::panel::reduced_motion()) {
+    if let Some((was, old_lanes, old)) = readings.station_was.replace((station_now.clone(), picture.lanes.to_vec(), shown.clone())).filter(|(was, ..)| station_now.moved_from(was) && !crate::ui::motion::reduced()) {
         if readings.morph.is_none() {
             // (Drawn as it was then: its lanes as they were, laid out as they were.)
             let small = old.small.map(|small| (small, old.size));
-            readings.morph = Some((now, Before::Drawn(was.as_was(|| render::record(frame, scene, &old_lanes, &old.layout, small, 1.0, picture.at)))));
+            readings.morph = Some((now, Before::Drawn(was.as_was(|| crate::ui::view::as_was(|| render::record(frame, scene, &old_lanes, &old.layout, small, 1.0, picture.at))))));
         }
     }
     // Its lanes that lay themselves out in the room they are given (the AI component's) laid out otherwise than they
@@ -1586,14 +1669,14 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
     // form, while it is sized by hand too (laid out otherwise, its parts leapt as the hand sized it), from where they
     // are now if they were still turning (a turn begun this frame begun from how they were drawn already).
     let arranged = view::arranged(frame, scene, picture.lanes, &shown.layout);
-    if let Some((_, old)) = readings.arranged.replace((arranged.clone(), shown.clone())).filter(|(was, _)| *was != arranged) {
+    if let Some((_, old)) = readings.arranged.replace((arranged.clone(), shown.clone())).filter(|(was, _)| *was != arranged && !crate::ui::motion::reduced()) {
         match &readings.morph {
             None => readings.morph = Some((now, Before::Shown(old))),
             Some((since, _)) if *since != now => readings.morph = Some((now, Before::Drawn(std::mem::take(&mut readings.drawn)))),
             Some(_) => {}
         }
     }
-    let turning = readings.morph.as_ref().map(|(since, _)| morph::ease(now.duration_since(*since).as_secs_f32() / MORPH.as_secs_f32()));
+    let turning = readings.morph.as_ref().map(|(since, _)| crate::ui::motion::MOVE.at(now.duration_since(*since).as_secs_f32() / MORPH.as_secs_f32()));
     let old = match &readings.morph {
         Some((_, Before::Shown(old))) => Some((view::lanes_at(scene, |_| old.detail), placed(old), old.clone())),
         _ => None,
@@ -1611,7 +1694,7 @@ fn paint_readings(frame: &gfx::Frame, readings: &mut Readings, scene: &Scene, pi
             }
             if let Some((old_lanes, (k, old_at), old)) = &old {
                 let small = old.small.map(|small| (small, old.size));
-                *before = Before::Drawn(render::record(frame, scene, old_lanes, &old.layout, small, *k, *old_at));
+                *before = Before::Drawn(crate::ui::view::as_was(|| render::record(frame, scene, old_lanes, &old.layout, small, *k, *old_at)));
             }
             let now_drawn = render::record(frame, scene, picture.lanes, &shown.layout, picture.small, 1.0, picture.at);
             let Before::Drawn(from) = before else { return (None, whole) };
@@ -1661,7 +1744,7 @@ impl Readings {
             self.drawn.clear();
             self.morph_layer.release();
         }
-        if let Some(last) = self.last.take().filter(|last| turns_into(last, &shown, self.lanes != crate::settings::Part::Monitor, by_hand, theme)) {
+        if let Some(last) = self.last.take().filter(|last| turns_into(last, &shown, self.lanes != crate::settings::Part::Monitor, by_hand, theme) && !crate::ui::motion::reduced()) {
             note(format!("widget: {} -> {}", last.form.key(), shown.form.key()));
             let before = if self.morph.is_some() { Before::Drawn(std::mem::take(&mut self.drawn)) } else { Before::Shown(last) };
             self.morph = Some((now, before));
@@ -1776,15 +1859,16 @@ struct MusicShown {
     layer: Layer,
     /// Frames drawn: each draws its layer anew.
     frames: u64,
-    /// Whether it is to be drawn again soon (see `music::Painted`).
+    /// Whether it is to be drawn again soon, and else when what it shows next changes (see `music::Painted`).
     busy: bool,
+    due: Option<Instant>,
     /// The skin's ground under it, where it is drawn on the skin (alone, or as the one others are merged into).
     skin_ground: render::GroundLayers,
 }
 
 impl MusicShown {
     fn new(size: (f32, f32)) -> Self {
-        MusicShown { music: Music::default(), size: (size.0.max(music::LEAST.0), size.1.max(music::LEAST.1)), layer: Layer::default(), frames: 0, busy: false, skin_ground: render::GroundLayers::default() }
+        MusicShown { music: Music::default(), size: (size.0.max(music::LEAST.0), size.1.max(music::LEAST.1)), layer: Layer::default(), frames: 0, busy: false, due: None, skin_ground: render::GroundLayers::default() }
     }
 }
 
@@ -1995,6 +2079,15 @@ impl Content {
         }
     }
 
+    /// When what plays in it shows something else next, at rest (see `music::Painted::due`).
+    fn due(&self) -> Option<Instant> {
+        match self {
+            Content::Readings(_) => None,
+            Content::Music(shown) => shown.due,
+            Content::Merged(merged) => merged.due(),
+        }
+    }
+
     /// Whether it is drawn on the skin (the readings, or what was merged into them; what plays, as `music` says).
     fn skinned(&self, music: MusicGround) -> bool {
         match self {
@@ -2066,6 +2159,8 @@ pub struct Widgets {
     writing_menu_asked: Option<(HWND, String, POINT)>,
     /// The music shown over the whole of a screen, while it is (asked for by a music widget's button).
     full: Option<crate::fullscreen::FullMusic>,
+    /// The music full screen left, going (fading out over what is under it), dropped once it is gone.
+    full_going: Option<crate::fullscreen::FullMusic>,
 }
 
 /// A widget in hand (`guest`) held over another (`target`): since when, whether it goes beside it (else below), and
@@ -2137,7 +2232,7 @@ impl Widgets {
         });
         widget.torn_from = Some((side, contact.monitor));
         if let Some(Lent { capture, bitmap, tone }) = lent {
-            widget.behind = Some(Behind { capture, bitmap: Some(bitmap), former: None, tone, taken: Instant::now() });
+            widget.behind = Some(Behind { capture, bitmap: Some(bitmap), tone, taken: Instant::now() });
             widget.replace = Some(false);
         }
         widget.window.yield_to(self.settings);
@@ -2234,7 +2329,7 @@ impl Widgets {
         // Lifted off its card, as large and where it was (see `Pulled`).
         widget.surface_size = ((card.right - card.left) as f32 / contact.scale, (card.bottom - card.top) as f32 / contact.scale);
         let held = ((from.x - card.left) as f32 / (card.right - card.left).max(1) as f32, (from.y - card.top) as f32 / contact.scale);
-        widget.pulled = Some(Pulled { number: crate::notes::number_of(&name), over, card, card_px: px, grab: held, morph: Spring::at(0.0, CARD_TO_NOTE.0, CARD_TO_NOTE.1), back: None, landed: false });
+        widget.pulled = Some(Pulled { number: crate::notes::number_of(&name), over, card, card_px: px, grab: held, morph: Spring::of(0.0, CARD_TO_NOTE), back: None, landed: false });
         widget.about = (grab.x as f32 / contact.scale, grab.y as f32 / contact.scale);
         widget.window.yield_to(self.settings);
         widget.window.lift(true);
@@ -2262,9 +2357,9 @@ impl Widgets {
     }
 
     /// The notes carried off the panel now, by their numbers: in hand, or going back to it (see `Pulled`).
-    pub fn carried(&self) -> Vec<u64> {
+    pub fn carried(&self) -> Vec<(u64, u8)> {
         let in_hand = |widget: &Widget| matches!(widget.drag, Some(Drag::Move { .. }));
-        self.list.iter().filter_map(|widget| widget.pulled.as_ref().filter(|pulled| pulled.carried(in_hand(widget))).map(|pulled| pulled.number)).collect()
+        self.list.iter().filter_map(|widget| widget.pulled.as_ref().filter(|pulled| pulled.carried(in_hand(widget))).map(|pulled| (pulled.number, pulled.room_shown()))).collect()
     }
 
     /// Whether the widget `hwnd` is in hand (moved, sized, or its sound's track slid).
@@ -2389,7 +2484,7 @@ impl Widgets {
     /// Whether a widget on the screen now shows the process list (what it was last drawn with says).
     /// Whether any is on the screen, or the music full screen is up.
     pub fn any_seen(&self) -> bool {
-        self.full.is_some() || self.list.iter().any(|widget| widget.showing.is_some())
+        self.full.is_some() || self.full_going.is_some() || self.list.iter().any(|widget| widget.showing.is_some())
     }
 
     pub fn any_showing_processes(&self) -> bool {
@@ -2431,6 +2526,24 @@ impl Widgets {
             send
         });
         let _ = saver.send(kept);
+    }
+
+    /// The pointer's button gone down at `client` on the widget at `hwnd`: what it went down on held down, drawn smaller
+    /// as long as it is (see `thumb::Dots::light`).
+    pub fn hold_down(&mut self, hwnd: HWND, client: POINT) {
+        let held = self.hit_at(hwnd, client);
+        let Some(widget) = self.list.iter_mut().find(|w| w.window.hwnd == hwnd) else { return };
+        widget.held_down = held;
+        widget.next_frame = Instant::now();
+    }
+
+    /// The pointer's button gone up (or the pointer taken by another window) over the widget at `hwnd`: what was held
+    /// down let go, springing back.
+    pub fn let_up(&mut self, hwnd: HWND) {
+        let Some(widget) = self.list.iter_mut().find(|w| w.window.hwnd == hwnd) else { return };
+        if widget.held_down.take().is_some() {
+            widget.next_frame = Instant::now();
+        }
     }
 
     /// A press on a widget's window at `client` (physical px in it), `keys` held.
@@ -2499,6 +2612,8 @@ impl Widgets {
         let over = widget.button_at(x, y);
         if over != widget.tip {
             widget.tip = over;
+            // (Drawn again: the one it came onto lit, the one it left going out.)
+            widget.hits_moved = true;
             // (Under the button itself, where that is on the screen, as large as it is there however the widget is zoomed:
             // not wherever the pointer came onto it.)
             let about = over.and_then(|button| widget.button_rect(button));
@@ -2733,7 +2848,7 @@ impl Widgets {
         let widget = &mut self.list[index];
         widget.next_frame = now;
         match widget.release(now, cancelled) {
-            Released::Closed => self.put_away_at(index),
+            Released::Closed => self.close_at(index),
             Released::Changed => {}
             Released::Settings(place) => {
                 // (What its button said goes with the settings coming.)
@@ -3037,6 +3152,14 @@ impl Widgets {
 
     /// The music shown over the whole of the screen `monitor` (physical px) at `scale`.
     pub fn open_full(&mut self, monitor: RECT, scale: f32) {
+        // Asked for again on the screen it is going from: coming back from as much as shows.
+        if let Some(mut going) = self.full_going.take() {
+            if going.covers(monitor) {
+                going.back();
+                self.full = Some(going);
+                return;
+            }
+        }
         // (On the device of that screen's adapter: see `gfx::on_screen`.)
         match gfx::for_area(monitor).ok().and_then(|gfx| crate::fullscreen::FullMusic::open(gfx, monitor, scale)) {
             Some(full) => self.full = Some(full),
@@ -3057,10 +3180,11 @@ impl Widgets {
     /// The music full screen left.
     pub fn leave_full(&mut self) {
         // (A drag under way given up first: left mid-drag, the track stayed dragged.)
-        if let Some(full) = self.full.as_mut() {
-            full.lost();
+        // Going from as much as shows (one going already gone at once: one goes at a time).
+        if let Some(mut full) = self.full.take() {
+            full.leave();
+            self.full_going = Some(full);
         }
-        self.full = None;
     }
 
     /// What of the widget at `hwnd` is at `client` (physical px in its window), as a press there finds it.
@@ -3140,7 +3264,7 @@ impl Widgets {
             }
             // (Its list opened: nothing chosen yet.)
             WidgetChoice::Pcs => return None,
-            WidgetChoice::Close => self.put_away_at(index),
+            WidgetChoice::Close => self.close_at(index),
             WidgetChoice::Settings => return Some(choice),
         }
         self.save();
@@ -3154,6 +3278,19 @@ impl Widgets {
     }
 
     /// Each drawn at its next turn, not after its rest (what it shows has changed).
+    /// Seen by no one (see `unseen`): what is behind each no longer put together nor taken, till they are seen again;
+    /// then taken again, what is behind having changed meanwhile, unwatched.
+    pub fn rest_unseen(&mut self) {
+        for widget in &mut self.list {
+            if let Some(scene) = &mut widget.backdrop {
+                scene.rest();
+            }
+            widget.pending = None;
+            widget.look_again = None;
+            widget.retake |= widget.behind.is_some();
+        }
+    }
+
     pub fn draw_soon(&mut self) {
         let now = Instant::now();
         for widget in &mut self.list {
@@ -3164,6 +3301,14 @@ impl Widgets {
     pub fn tick(&mut self, now: Instant, look: &Look, kept: &[WidgetAt], history: &[Arc<Sample>], seen: &Seen, controller: &crate::panel::Controller) -> Option<Duration> {
         // The music full screen, over everything while it is up: drawn at every frame.
         let full = self.full.as_mut().map(|full| full.tick(now));
+        let going = self.full_going.as_mut().map(|going| going.tick(now));
+        if self.full_going.as_ref().is_some_and(|going| going.gone(now)) {
+            self.full_going = None;
+        }
+        let full = match (full, going.filter(|_| self.full_going.is_some())) {
+            (Some(full), Some(going)) => Some(full.min(going)),
+            (full, going) => full.or(going),
+        };
         let due = self.tick_widgets(now, look, kept, history, seen, controller);
         match (full, due) {
             (Some(full), Some(due)) => Some(full.min(due)),
@@ -3194,8 +3339,15 @@ impl Widgets {
             }
         }
         let playing = crate::ui::view::game_shown(history);
+        // A game's widget shown while a game is, the others but over a game in front holding their screen (see
+        // `panel::game_screens`): out of its way, as they are not meant to show over it (in hand, kept).
+        let held = crate::panel::game_screens();
+        let shows = |w: &Widget| match w.game_only {
+            true => playing,
+            false => w.drag.is_some() || !held.iter().any(|screen| meets(w.rect(), *screen)),
+        };
         // Each shown (the other programs' windows looked at only while one is: see `WindowWatch`).
-        let shown: Vec<&Widget> = self.list.iter().filter(|w| !w.game_only || playing).collect();
+        let shown: Vec<&Widget> = self.list.iter().filter(|w| shows(w)).collect();
         let any_shown = !shown.is_empty();
         if !any_shown {
             self.watching = None;
@@ -3251,7 +3403,7 @@ impl Widgets {
             let through = clicks_through(widget.click_through, widget.reached, cursor_position(), widget.window_rect(), widget.taking(), widget.drag.is_some());
             widget.shadowed = through && !(widget.click_through && !widget.reached);
             widget.window.set_click_through(through);
-            let hidden = widget.game_only && !playing;
+            let hidden = !shows(widget);
             // A skin that does not see the desktop (or what it shows is not in the skin): nothing of it kept, shown or
             // hidden.
             if !(look.skin.sees_backdrop() && widget.content.skinned(look.prefs.music.ground)) {
@@ -3362,6 +3514,8 @@ impl Widgets {
                     let rest = widget.preview_hint.due(now).map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     // (And an address's row due to stop saying it was copied.)
                     let rest = view::copied_due(now).map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
+                    // (And what plays in it, as what it shows next changes: the track's fill, the time left, a word.)
+                    let rest = widget.content.due().map_or(rest, |at| rest.min(at.saturating_duration_since(now)));
                     widget.next_frame = now + rest;
                     due = due.min(rest);
                     // (What is behind looked at sooner, a frame of it having come: drawn only if it changed.)
@@ -3446,7 +3600,7 @@ impl Widgets {
         let mut guest = self.list.remove(guest);
         crate::ui::window::let_go_of_capture(guest.window.hwnd);
         card_gone_with(guest.window.hwnd);
-        guest.hide_hint();
+        guest.drop_hint();
         if guest.tip.take().is_some() | std::mem::take(&mut guest.saying) {
             crate::ui::tip::hide();
         }
@@ -3464,12 +3618,12 @@ impl Widgets {
             Content::Merged(merged) => merged,
             host => Box::new(Merged::new(vec![host], drop.beside, size)),
         };
-        let mut from: Vec<Option<(f32, f32, f32, f32)>> = if merged.rects.is_empty() { vec![Some((0.0, 0.0, size.0, size.1))] } else { merged.rects.iter().copied().map(Some).collect() };
+        let now = Instant::now();
+        let mut from: Vec<Option<(f32, f32, f32, f32)>> = if merged.rects.is_empty() { vec![Some((0.0, 0.0, size.0, size.1))] } else { merged.drawn_rects(now) };
         merged.parts.push(content);
         from.push(Some(came_from));
-        merged.moving = Some((Instant::now(), from));
+        merged.moving = (!crate::ui::motion::reduced()).then_some((now, from));
         target.content = Content::Merged(merged);
-        target.settle = Some((Instant::now(), target.surface_size));
         note(format!("widget: merged into another, {}", if drop.beside { "beside it" } else { "below it" }));
         target.drop_target = None;
         target.settle = None;
@@ -3504,6 +3658,18 @@ impl Widgets {
         unsafe { SetCapture(torn.window.hwnd) };
         self.list.push(torn);
         self.save();
+    }
+
+    /// Closes the widget at `index`: it fades from as clear as it is (as a thing goes: see `appear::takes_out`), then is
+    /// put away (see `put_away_at`).
+    fn close_at(&mut self, index: usize) {
+        let now = Instant::now();
+        let widget = &mut self.list[index];
+        if widget.closing.is_none() {
+            widget.closing = Some((now, widget.seen(now)));
+            widget.came = None;
+            widget.next_frame = now;
+        }
     }
 
     /// Puts the widget at `index` away: kept to be brought back, its window gone, and what one of its buttons said
@@ -3676,9 +3842,12 @@ impl Widget {
             return None;
         }
         let (_, _, pw, ph) = merged.rects.get(part).copied().unwrap_or((0.0, 0.0, music::LEAST.0, music::LEAST.1));
+        let now = Instant::now();
+        let mut drawn = merged.drawn_rects(now);
+        drawn.remove(part);
         let mut content = merged.parts.remove(part);
         let removed = merged.rects.remove(part);
-        merged.moving = Some((Instant::now(), merged.rects.iter().copied().map(Some).collect()));
+        merged.moving = (!crate::ui::motion::reduced()).then_some((now, drawn));
         if let Content::Music(shown) = &mut content {
             shown.size = (pw.max(music::LEAST.0), ph.max(music::LEAST.1));
         }
@@ -3724,7 +3893,7 @@ impl Widget {
             let now = Instant::now();
             let chosen = writing.editor.selection();
             let hwnd = self.window.hwnd;
-            self.in_place = Some(InPlace { writing, number, name, hwnd, lang: crate::update::language(), taking: false, before: HWND::default(), clicks: Default::default(), selecting: false, menu_pressed: false, keep_at: None, read_at: now + READ_OUTSIDE, blink_from: now, chosen, styled: (px, theme.skin, theme.dark), card });
+            self.in_place = Some(InPlace { writing, number, name, hwnd, lang: crate::update::language(), taking: false, before: HWND::default(), clicks: Default::default(), selecting: false, menu_pressed: false, keep_at: None, read_at: now + READ_OUTSIDE, blink_from: now, chosen, styled: (px, theme.skin, theme.dark), card, menu_lit: crate::ui::motion::Transition::settled(0.0) });
         }
         self.take_keys();
         true
@@ -3980,13 +4149,16 @@ impl Widget {
             room: None,
             settle: None,
             pulled: None,
-            lift: Spring::at(0.0, LIFTING.0, LIFTING.1),
-            lean: Spring::at(0.0, LEANING.0, LEANING.1),
+            lift: Spring::of(0.0, LIFTING),
+            lean: Spring::of(0.0, LEANING),
             about: (0.0, 0.0),
             keeps_to: (false, false),
             drag: None,
             fling: None,
             opacity: 1.0,
+            homing: None,
+            came: None,
+            closing: None,
             stuck: None,
             also: None,
             along: None,
@@ -4020,6 +4192,7 @@ impl Widget {
             split: None,
             hover: false,
             hit_hover: None,
+            held_down: None,
             preview_hint: view::Hint::default(),
             saying: false,
             said: None,
@@ -4041,6 +4214,9 @@ impl Widget {
             settings_from: None,
             reached: false,
             tip: None,
+            button_lights: Default::default(),
+            button_seen: Vec::new(),
+            button_down: None,
             hits: Vec::new(),
             hits_from: (0.0, 0.0),
             hits_moved: false,
@@ -4055,7 +4231,7 @@ impl Widget {
             surface_size: (0.0, 0.0),
             shown: (0.0, 0.0),
             zoom: 1.0,
-            last_frame: Instant::now(),
+            paced: Default::default(),
             in_place: None,
             there: None,
             pc_room: (0, 0),
@@ -4300,12 +4476,15 @@ impl Widget {
             // first or a new place's sets it.
             (Some(capture), behind) => {
                 let tone = match behind {
-                    Some(behind) if !moved => behind.tone,
+                    Some(behind) if !moved => Some(behind.tone),
                     _ => capture.luminance(self.rect(), px),
                 };
-                // (The one before's, or what it had from its own before, if it was not drawn.)
-                let former = self.behind.take().and_then(|behind| behind.bitmap.map(|(bitmap, _)| bitmap).or(behind.former));
-                self.behind = Some(Behind { capture, bitmap: None, former, tone, taken: now });
+                // (Wanted not weighed before it was to be: taken again, weighed.)
+                let Some(tone) = tone else {
+                    self.retake = true;
+                    return;
+                };
+                self.behind = Some(Behind { capture, bitmap: None, tone, taken: now });
             }
             (None, _) => {}
         }
@@ -4332,6 +4511,7 @@ impl Widget {
     /// (arranged anew) at once, else as often as it is taken (see
     /// `backdrop_every`).
     fn collect(&mut self, live: bool, px: f32) {
+        let weighed = self.weighs();
         let Some(scene) = &self.backdrop else { return };
         let Some(capture) = scene.ready() else {
             // Looked for again a while, and none came (none being read either, which is waited for): what was taken
@@ -4347,7 +4527,7 @@ impl Widget {
             // they are taken, else as often as they are.)
             let again = live && self.behind.as_ref().is_some_and(|behind| scene.paced() || behind.taken.elapsed() >= Self::backdrop_every(live));
             if self.pending.is_some() || self.behind.is_none() || again {
-                scene.want();
+                scene.want(weighed);
             }
             // Asked for a while ago, and none come (nor being read): arranged anew. A frame comes only as what the
             // scene shows changes, and one passed over (put together before the desktop was in it, as it can be just
@@ -4376,7 +4556,7 @@ impl Widget {
                 }
             } else {
                 self.look_again = Some(now + LOOK_AGAIN);
-                scene.want();
+                scene.want(weighed);
             }
         }
         match self.pending.take() {
@@ -4386,8 +4566,15 @@ impl Widget {
         }
         // Live, its frames paced: the next wanted now, read as it comes.
         if let Some(scene) = self.backdrop.as_ref().filter(|scene| live && scene.paced() && self.behind.is_some()) {
-            scene.want();
+            scene.want(self.weighs());
         }
+    }
+
+    /// Whether how light what is behind it is is to be read as it is taken (see `scene::Scene::want`): on glass,
+    /// frosted as it needs; for its theme, which follows the desktop where it is taken first or anew elsewhere, or as
+    /// it comes to rest.
+    fn weighs(&self) -> bool {
+        self.drawn_look.0 == Skin::Glass || self.behind.is_none() || self.tone_due || self.pending.as_ref().is_some_and(|request| request.moved)
     }
 
     /// What is behind looked at between its frames (see `collect`): a frame of it read, taken; one due, wanted (read
@@ -4501,6 +4688,45 @@ impl Widget {
         offered
     }
 
+    /// Its buttons coming as they are offered and going as they are not (nor while a note is carried): whether any is on
+    /// its way still.
+    fn show_buttons(&mut self, now: Instant, history: &[Arc<Sample>]) -> bool {
+        let carrying = self.pulled.is_some() || self.lift.value > 0.01;
+        let offered: Vec<Button> = if carrying { Vec::new() } else { self.offered().into_iter().map(|(_, button)| button).collect() };
+        let front_is_game = crate::ui::view::game_shown(history);
+        let settings = self.settings_lit().is_some();
+        let mut on_way = false;
+        for (_, button) in self.buttons() {
+            let to = if offered.contains(&button) { 1.0 } else { 0.0 };
+            // Lit while on: pinned, letting clicks through, the window in front a game, its settings asked from it open.
+            let on = (button == Button::Pin && self.pinned) || (button == Button::Through && self.click_through) || (button == Button::Game && front_is_game) || (button == Button::Settings && settings);
+            let lit = if on { 1.0 } else { 0.0 };
+            let at = match self.button_seen.iter().position(|(one, ..)| *one == button) {
+                Some(at) => at,
+                None => {
+                    self.button_seen.push((button, crate::ui::motion::Transition::settled(0.0), crate::ui::motion::Transition::settled(lit)));
+                    self.button_seen.len() - 1
+                }
+            };
+            let (_, seen, switched) = &mut self.button_seen[at];
+            on_way |= seen.toward(to, now, crate::ui::motion::HOVER_IN, crate::ui::motion::HOVER_OUT);
+            on_way |= switched.toward(lit, now, crate::ui::motion::HOVER_IN, crate::ui::motion::HOVER_OUT);
+        }
+        on_way
+    }
+
+    /// Its buttons as they show at `now`: where each is, how much of it shows, and how lit it is (see `show_buttons`).
+    fn buttons_seen(&self, now: Instant) -> Vec<(Point, Button, f32, f32)> {
+        self.buttons()
+            .into_iter()
+            .filter_map(|(centre, button)| {
+                let (_, seen, lit) = self.button_seen.iter().find(|(one, ..)| *one == button)?;
+                let seen = seen.value(now);
+                (seen > 0.0).then_some((centre, button, seen, lit.value(now)))
+            })
+            .collect()
+    }
+
     /// Where its button `button` is on the screen (physical px), whether it shows or not.
     fn button_rect(&self, button: Button) -> Option<RECT> {
         let px = self.contact.scale * self.zoom;
@@ -4560,6 +4786,7 @@ impl Widget {
             note(format!("widget: press at ({x:.0}, {y:.0}) outside its {w:.0} x {h:.0}"));
             return;
         }
+        self.button_down = self.button_at(x, y);
         let Some(from) = cursor_position() else { return };
         // Caught as it was flung or settling: kept where it was caught.
         self.unsaved |= self.settle.is_some() || self.fling.is_some();
@@ -4959,6 +5186,7 @@ impl Widget {
     /// Let go: a press where it was is a click (on a button, what it does); a move, flung if fast enough. Cancelled
     /// (the capture taken away), neither: what was pressed is not done, and it stays where it was.
     fn release(&mut self, now: Instant, cancelled: bool) -> Released {
+        self.button_down = None;
         // (Its own capture: not one another has taken since, a part torn out of it.)
         crate::ui::window::let_go_of_capture(self.window.hwnd);
         // Back where it is kept, let go: but a note pulled off the panel going back to it, over the panel still on its
@@ -5002,7 +5230,12 @@ impl Widget {
                         shown.size = music::rests_at(shown.size, &Shows::from(&crate::app().settings.lock().unwrap().view));
                         self.shown = shown.size;
                     }
-                    self.settle = Some((now, self.surface_size));
+                    // (With Windows' animation effects off, at what it shows at once.)
+                    if crate::ui::motion::reduced() {
+                        self.unsaved = true;
+                    } else {
+                        self.settle = Some((now, self.surface_size));
+                    }
                     let r = self.rect();
                     self.anchor = Some(POINT { x: r.right, y: r.bottom });
                 }
@@ -5019,7 +5252,7 @@ impl Widget {
                     if pulled.wants(cursor_position()) == 0.0 {
                         note("widget: a note pulled off the panel let go over it, going back");
                         let to = |at: i32, card: i32| {
-                            let mut spring = Spring::at(at as f32, GOING_BACK.0, GOING_BACK.1);
+                            let mut spring = Spring::of(at as f32, GOING_BACK);
                             spring.target = card as f32;
                             spring
                         };
@@ -5263,6 +5496,8 @@ impl Widget {
     /// what it shows or how large); already stuck, flush with its edge again. Near the edge across it too, stuck in
     /// their corner.
     fn stick(&mut self) {
+        // (Where it rests from here, glided to: see `homing`.)
+        self.homing = Some((self.at, Instant::now()));
         let near = self.nearest_side().filter(|(_, away)| *away < STICK).map(|(side, _)| side);
         let was = self.stuck.map(|side| (side, self.along.unwrap_or_else(|| self.middle_along(side))));
         let Some((side, along)) = stuck_after(near, was, self.rect()) else { return };
@@ -5314,7 +5549,7 @@ impl Widget {
     fn show_hint(&mut self, rect: RECT, firm: bool, strength: f32, theme: &Theme, ground: Option<Ground>) {
         // (Its widget gone onto another device, a screen another adapter drives: made again on that one.)
         if self.hint.as_ref().is_some_and(|hint| !Rc::ptr_eq(&hint.gfx, &self.gfx)) {
-            self.hide_hint();
+            self.drop_hint();
         }
         if self.hint.is_none() {
             let Ok(mut window) = Window::new() else { return };
@@ -5322,32 +5557,78 @@ impl Widget {
             // Never in what a widget sees behind it: it is where the widget
             // would go, not part of the desktop.
             crate::ui::scene::leave_out(window.hwnd, true);
-            let surface = Surface::new(&self.gfx, window.hwnd).ok();
-            self.hint = Some(Hint { window, surface, gfx: self.gfx.clone(), drawn: None });
+            let surface = Surface::new(&self.gfx, window.hwnd).ok().map(Surface::clipped);
+            self.hint = Some(Hint { window, surface, gfx: self.gfx.clone(), drawn: None, seen: crate::ui::motion::Transition::settled(0.0), last: (rect, firm, strength, ground), theme: theme.clone(), area: None });
         }
         let Some(hint) = self.hint.as_mut() else { return };
-        let this = (rect, firm, strength.to_bits(), ground);
-        if hint.drawn == Some(this) {
-            return;
+        let now = Instant::now();
+        hint.seen.toward(1.0, now, Self::hint_in(), Self::hint_out());
+        hint.last = (rect, firm, strength, ground);
+        hint.theme = theme.clone();
+        self.draw_hint(now);
+    }
+
+    fn hint_in() -> (Duration, crate::ui::motion::Easing) {
+        if crate::ui::motion::reduced() { (crate::ui::motion::REDUCED, crate::ui::motion::LINEAR) } else { HINT_IN }
+    }
+
+    fn hint_out() -> (Duration, crate::ui::motion::Easing) {
+        if crate::ui::motion::reduced() { (crate::ui::motion::REDUCED, crate::ui::motion::LINEAR) } else { HINT_OUT }
+    }
+
+    /// Its hint drawn as it was last asked for, as much of it as shows at `now`; gone once it went whole. Whether it is
+    /// coming or going still.
+    fn draw_hint(&mut self, now: Instant) -> bool {
+        let Some(hint) = self.hint.as_mut() else { return false };
+        if hint.seen.target() == 0.0 && hint.seen.done(now) {
+            self.drop_hint();
+            return false;
         }
+        let seen = hint.seen.value(now);
+        let (rect, firm, strength, ground) = hint.last;
+        let this = (rect, firm, strength.to_bits(), ground, seen.to_bits());
+        let on_way = !hint.seen.done(now);
+        if hint.drawn == Some(this) {
+            return on_way;
+        }
+        let strength = strength * seen;
         hint.drawn = Some(this);
-        // Just under the widget in hand, as Windows' own snap preview is under the window moved: over it, the hint's
-        // pane lay on the widget where the two met, which came out dimmed, lighter or darker, as it was picked up.
-        hint.window.place_under(rect, Some(self.window.hwnd));
-        hint.window.show_in_place();
-        let Some(surface) = hint.surface.as_mut() else { return };
+        let Some(surface) = hint.surface.as_mut() else { return on_way };
+        // Its window over the whole screen, the hint moved in it with what it shows, in the same frame of the
+        // compositor's (as the panel's sheet is: see `Surface::offset`). Its window moved to each place and drawn
+        // there, the two came a frame apart, and it showed there for a frame as it was drawn for where it was.
+        let area = self.contact.monitor;
         let scale = self.contact.scale;
         let pixels = ((rect.right - rect.left).max(1) as u32, (rect.bottom - rect.top).max(1) as u32);
         let (w, h) = (pixels.0 as f32 / scale, pixels.1 as f32 / scale);
+        surface.offset((rect.left - area.left, rect.top - area.top));
         let _ = surface.draw(&self.gfx, pixels, scale, |frame| {
             frame.origin(0.0, 0.0);
-            paint_hint(frame, theme, (w, h), firm, strength, ground);
+            paint_hint(frame, &hint.theme, (w, h), firm, strength, ground);
         });
+        // Just under the widget in hand, as Windows' own snap preview is under the window moved: over it, the hint's
+        // pane lay on the widget where the two met, which came out dimmed, lighter or darker, as it was picked up.
+        hint.window.place_under(area, Some(self.window.hwnd));
+        crate::ui::genie::draws_on(hint.window.hwnd, Some(rect));
+        if hint.area != Some(area) {
+            hint.area = Some(area);
+            hint.window.show_in_place();
+        }
+        on_way
     }
 
+    /// Its hint going, from as much of it as shows (see `draw_hint`).
     fn hide_hint(&mut self) {
+        if let Some(hint) = self.hint.as_mut() {
+            hint.seen.toward(0.0, Instant::now(), Self::hint_in(), Self::hint_out());
+        }
+    }
+
+    /// Its hint gone at once (its widget gone, or its device).
+    fn drop_hint(&mut self) {
         if let Some(hint) = self.hint.take() {
             crate::ui::scene::leave_out(hint.window.hwnd, false);
+            crate::ui::genie::draws_on(hint.window.hwnd, None);
             hint.window.destroy();
         }
     }
@@ -5423,9 +5704,8 @@ impl Widget {
     /// the panel or not, going back to the panel on its way, and once put down a note at rest, an ordinary one. Whether
     /// it is still moving.
     fn carry(&mut self, seconds: f32) -> bool {
-        if self.content.stuck_note().is_none() {
-            return false;
-        }
+        // (A note leans as it is moved, as paper in hand does; any other widget is lifted only.)
+        let note = self.content.stuck_note().is_some();
         let in_hand = !self.pinned && matches!(self.drag, Some(Drag::Move { moved: true, .. }));
         let scale = self.contact.scale;
         // How fast it goes across (DIPs a millisecond), as the hand moved it lately.
@@ -5441,7 +5721,7 @@ impl Widget {
         };
         let (most, per) = if self.pulled.is_some() { LEAN_PULLED } else { LEAN_MOVED };
         self.lift.target = if in_hand { 1.0 } else { 0.0 };
-        self.lean.target = if in_hand { (across * per).clamp(-most, most) } else { 0.0 };
+        self.lean.target = if in_hand && note { (across * per).clamp(-most, most) } else { 0.0 };
         // Lifted and leaning about where it is held; at rest, about its middle (asked for, it is lifted there: see
         // `Widgets::raise_note`). Pulled off the panel, held as `Pulled::grab_at` says (see `frame`).
         if self.pulled.is_none() {
@@ -5484,11 +5764,21 @@ impl Widget {
         let _sizing = gfx::sizing(sizing);
         // (What another window drew on this thread before forgotten: see `view::gliding_drawn`.)
         crate::ui::view::gliding_drawn();
-        let dt = now.duration_since(self.last_frame).as_secs_f32() * 1000.0;
-        self.last_frame = now;
+        let dt = self.paced.step(now) * 1000.0;
         // Each part of a frame timed, and a slow one noted.
         let started = Instant::now();
         let mut moving = self.drag.is_some() || self.settle.is_some();
+        // Closed: put away once it has faded (see `close_at`). Shown for the first time: coming in.
+        if let Some((since, _)) = self.closing {
+            if now.saturating_duration_since(since) >= crate::ui::appear::takes_out() {
+                return Frame::Gone;
+            }
+            moving = true;
+        }
+        if self.came.is_some_and(|since| now.saturating_duration_since(since) >= crate::ui::appear::takes_in()) {
+            self.came = None;
+        }
+        moving |= self.came.is_some();
         self.follow_settings();
         // (Frames while its settings' button bounces.)
         moving |= self.settings_lit().is_some_and(|grown| grown != 1.0);
@@ -5500,11 +5790,19 @@ impl Widget {
         };
         let held = sliding.and_then(|sliding| self.hits.iter().map(|hit| hit.4).find(|hit| hit.slider() == Some(sliding)));
         moving |= self.thumbs.step(now, self.hit_hover.filter(|hit| hit.eases()), held);
+        // (Its hovers' grounds coming and going, and what is held down, held while the pointer is on it. Not what is
+        // carried off its room, nothing of it drawn there: lit once it is back, from unlit.)
+        let lit = self.hit_hover.filter(|hit| !view::carried_off(*hit));
+        moving |= self.thumbs.light(now, lit, self.held_down.filter(|held| self.hit_hover == Some(*held)));
+        // (Its buttons' alike: the one pressed held down while the pointer is on it, and it is not being moved.)
+        let button_held = self.button_down.filter(|down| self.tip == Some(*down) && !matches!(self.drag, Some(Drag::Move { moved: true, .. })));
+        moving |= self.button_lights.light(now, self.tip.as_ref(), button_held.as_ref());
+        moving |= self.show_buttons(now, history);
         // (What is chosen of several, its mark sliding to it as it changes: the station's page, the notes' view.)
         // (What it shows of them alone: what is chosen, its mark sliding as it changes; what is kept at hand, going to its
         // places as its order changes. A widget showing none of them asks no frames for them.)
         let shows = |kind: fn(&view::Hit) -> bool| self.hits.iter().any(|hit| kind(&hit.4));
-        if shows(|hit| matches!(hit, view::Hit::Tab(_) | view::Hit::NotesShow(_))) {
+        if shows(|hit| matches!(hit, view::Hit::Tab(_) | view::Hit::NotesShow(_) | view::Hit::StationPages)) {
             moving |= self.thumbs.choose(now, &view::choices(self.content.tab()));
         }
         // What was just copied from what it shows of the station, marked so a moment.
@@ -5513,7 +5811,11 @@ impl Widget {
             moving |= self.thumbs.mark_arrived(now, view::arrived(), crate::station::run::ARRIVED_FOR);
         }
         // What is chosen together on what it shows of the station, marked so.
-        self.thumbs.mark_chosen(crate::station::select::marked(self.window.hwnd.0 as isize));
+        moving |= self.thumbs.choose_together(now, crate::station::select::marked(self.window.hwnd.0 as isize));
+        // (What it shows of what is written on its lanes, switched on and off: see `todo::switched`.)
+        for (hit, on, ways) in crate::ui::todo::switched(self.window.hwnd) {
+            moving |= self.thumbs.switch_by(now, hit, on, ways);
+        }
         if shows(|hit| matches!(hit, view::Hit::App(_) | view::Hit::AppsArea)) {
             let order: Vec<String> = crate::station::apps::shown().iter().map(|app| app.target.clone()).collect();
             moving |= self.thumbs.apps(now, &order, self.apps.hold(&order));
@@ -5579,12 +5881,18 @@ impl Widget {
             // Slowed to a stop: put away if it is mostly gone, else at rest,
             // all of it back on its screen.
             if vx.hypot(vy) < 0.15 {
+                // (Mostly gone: fading on from as clear as it is, then put away.)
                 if self.opacity <= 0.5 {
-                    return Frame::Gone;
+                    self.closing = Some((now, self.opacity));
+                    self.fling = None;
+                    self.opacity = 1.0;
+                    return Frame::Moving;
                 }
                 self.fling = None;
                 self.unsaved = true;
                 self.opacity = 1.0;
+                // (Back onto its screen, glided there as one let go is: see `homing`.)
+                self.homing = Some((self.at, now));
                 if let Some(contact) = monitor_at(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }) {
                     self.moved_to(contact);
                 }
@@ -5753,7 +6061,7 @@ impl Widget {
             self.margin = self.margin.max((k * pill::room(self.shown.0 / k, pill.size, self.pill_past(pill).1)).ceil());
         }
         let wanted = if self.pill_wanted(now) { 1.0 } else { 0.0 };
-        crate::panel::LitFade::toward(&mut self.pill_seen, wanted, now, !crate::panel::reduced_motion());
+        crate::panel::LitFade::toward(&mut self.pill_seen, wanted, now, !crate::ui::motion::reduced());
         moving |= self.pill_shows() != wanted || self.switched.is_some_and(|at| now.saturating_duration_since(at) < PILL_STAYS);
         if self.coming.is_some_and(|(since, _)| now.saturating_duration_since(since) >= MORPH) {
             self.coming = None;
@@ -5780,7 +6088,7 @@ impl Widget {
         // What it shows grown or shrunk at rest (turned to another PC, its readings come or gone): eased there from the
         // size it was, as it settles once sized by hand. (Not in hand, sized, carried or flung, nor as it first shows, nor
         // at another zoom, its size in other DIPs then.)
-        if self.shown_once && self.room.is_none() && self.settle.is_none() && self.drag.is_none() && self.fling.is_none() && self.pulled.is_none() && self.zoom == zoom_was && fill != self.surface_size && !crate::panel::reduced_motion() {
+        if self.shown_once && self.room.is_none() && self.settle.is_none() && self.drag.is_none() && self.fling.is_none() && self.pulled.is_none() && self.zoom == zoom_was && fill != self.surface_size && !crate::ui::motion::reduced() {
             self.settle = Some((now, self.surface_size));
         }
         // Its surface: the room the hand gives it, past what it shows only
@@ -5790,7 +6098,7 @@ impl Widget {
             (Some(room), _) => (give(room.0 / self.zoom, self.shown.0), give(room.1 / self.zoom, self.shown.1)),
             (None, Some((since, from))) => {
                 let t = (now.saturating_duration_since(since).as_secs_f32() / SETTLE.as_secs_f32()).min(1.0);
-                let eased = morph::ease(t);
+                let eased = crate::ui::motion::MOVE.at(t);
                 if t >= 1.0 {
                     self.settle = None;
                     self.unsaved = true;
@@ -5840,13 +6148,33 @@ impl Widget {
             }
         }
         // Stuck to an edge: flush with it, at its stop along it. Else, at
-        // rest, all of it on its screen.
-        if let (Some(side), None) = (self.stuck, &self.drag) {
-            self.at = self.stuck_at(side, self.along, self.also, size);
+        // rest, all of it on its screen. Just let go elsewhere, gliding
+        // there from where it was let go (as a thing moves where it stays:
+        // with Windows' animation effects off, there at once).
+        let rest = if let (Some(side), None) = (self.stuck, &self.drag) {
+            Some(self.stuck_at(side, self.along, self.also, size))
         } else if self.drag.is_none() && self.fling.is_none() {
             let work = self.contact.work;
-            self.at.x = self.at.x.clamp(work.left, (work.right - size.0).max(work.left));
-            self.at.y = self.at.y.clamp(work.top, (work.bottom - size.1).max(work.top));
+            Some(POINT { x: self.at.x.clamp(work.left, (work.right - size.0).max(work.left)), y: self.at.y.clamp(work.top, (work.bottom - size.1).max(work.top)) })
+        } else {
+            None
+        };
+        if let Some(rest) = rest {
+            let along = self.homing.filter(|_| self.drag.is_none() && !crate::ui::motion::reduced()).map(|(from, since)| (from, now.saturating_duration_since(since).as_secs_f32() / HOMING.as_secs_f32())).filter(|(_, t)| *t < 1.0);
+            match along {
+                Some((from, t)) => {
+                    let eased = crate::ui::motion::MOVE.at(t);
+                    let between = |a: i32, b: i32| a + ((b - a) as f32 * eased).round() as i32;
+                    self.at = POINT { x: between(from.x, rest.x), y: between(from.y, rest.y) };
+                    moving = true;
+                }
+                None => {
+                    if self.homing.take().is_some() {
+                        self.unsaved = true;
+                    }
+                    self.at = rest;
+                }
+            }
         }
         // The pointer over it, or (its buttons showing) over them.
         let (above, under, left, right) = self.reach();
@@ -5939,6 +6267,7 @@ impl Widget {
             }
             None => self.hide_hint(),
         }
+        moving |= self.draw_hint(now);
         let laid_out = started.elapsed();
         // The desktop behind, for the skins that see it, without the widget:
         // what is behind it put together where no one sees it (see `scene`),
@@ -6046,7 +6375,14 @@ impl Widget {
             self.tone_due = false;
             let rect = self.rect();
             if let Some(behind) = &mut self.behind {
-                behind.tone = behind.capture.luminance(rect, px);
+                match behind.capture.luminance(rect, px) {
+                    Some(tone) => behind.tone = tone,
+                    // Taken not weighed (as it was refreshed in place): taken again, weighed (see `weighs`).
+                    None => {
+                        self.tone_due = true;
+                        self.retake = true;
+                    }
+                }
             }
         }
         // Nothing yet behind a skin that sees it: drawn once it is there
@@ -6083,15 +6419,21 @@ impl Widget {
             });
         }
         // (The lyrics gliding to the next line are drawn every frame too, and the glass easing to how frosted it is.)
-        let easing = self.frost_shown.is_some_and(|(shown, target, _)| shown != target);
+        let easing = self.frost_shown.as_ref().is_some_and(|shown| !shown.done(now));
         // (And its readings turning from as they were as a thing was carried off its station, begun as they are drawn:
         // see `render::Away`.)
+        // (And what plays, as this frame of it found it: moving from rest in it (sound come after silence, a word begun,
+        // a line coming in) found as it is drawn, drawn on at the next of the screen's frames, not after a rest.)
         let turning = match &self.content {
             Content::Readings(readings) => readings.morph.is_some(),
             Content::Merged(merged) => merged.busy(),
-            _ => false,
+            Content::Music(shown) => shown.busy,
         };
-        if moving || choices_moving || easing || turning || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding()) { Frame::Moving } else { Frame::Rest }
+        // (And a note written in where it is, its menu's button lit or going out.)
+        let lighting = self.in_place.as_ref().is_some_and(|in_place| !in_place.menu_lit.done(now));
+        let moving = moving || choices_moving || easing || turning || lighting || crate::ui::view::gliding_drawn() || (self.carding && crate::ui::hover_card::gliding());
+        self.paced.moved(moving);
+        if moving { Frame::Moving } else { Frame::Rest }
     }
 
     /// On the device for the screen it is on, if it is not on it (a driver reset, a device lost, or it was moved to a
@@ -6132,6 +6474,9 @@ impl Widget {
     }
 
     fn draw(&mut self, theme: &Theme, scene: &Scene, music_ground: MusicGround, now: Instant) {
+        // (Its readings going to what was read last as they go in it alone: see `view::drawing_for`.)
+        let _drawing = crate::ui::view::drawing_for(self.window.hwnd.0 as isize);
+        let _rooms = crate::ui::view::drawing_rooms(self.window.hwnd.0 as isize);
         // (A to-do written on it, as it is written.)
         let (field, _) = crate::ui::todo::field(self.window.hwnd, now);
         let _timed = crate::perf::Timed::start("widget frame", || format!("{:?}", self.surface_size));
@@ -6162,28 +6507,49 @@ impl Widget {
             (k, (if keeps_to.0 { size.0 - shown.size.0 * k } else { 0.0 }, if keeps_to.1 { size.1 - shown.size.1 * k } else { 0.0 }))
         };
         let halo = (theme.skin == Skin::Glass).then_some(theme.legibility);
-        let (opacity, pinned, through, gfx) = (self.opacity, self.pinned, self.click_through, self.gfx.clone());
+        // (Shown for the first time not in hand, it comes in from clear: see `seen`.)
+        if !self.shown_once && self.came.is_none() && self.drag.is_none() && self.pulled.is_none() {
+            self.came = Some(now);
+        }
+        let (opacity, gfx) = (self.opacity * self.seen(now), self.gfx.clone());
         let drop_target = self.drop_target;
         let rough = matches!(self.drag, Some(Drag::Move { moved: true, .. })) || self.fling.is_some();
         let contact_scale = self.contact.scale;
         // (None while a note is carried: it is in hand, or settling as it was let go.)
         let carrying = self.pulled.is_some() || self.lift.value > 0.01;
-        let offered = if carrying { Vec::new() } else { self.offered() };
-        // A note lifted and leaning (see `carry`): drawn larger about where it is held and turned there, its shadow
-        // under it; pulled off the panel, its card under it as much as it is still its card.
-        let carried = self.content.stuck_note().is_some().then(|| {
+        let offered = self.buttons_seen(now);
+        let button_looks: Vec<(f32, f32)> = offered.iter().map(|(_, button, ..)| (self.button_lights.lit(button, self.tip == Some(*button)), self.button_lights.pressed(button))).collect();
+        // Lifted, a note leaning too (see `carry`): drawn larger about where it is held and turned there, its shadow under
+        // it, its corners as its ground's; a note pulled off the panel, its card under it as much as it is still its card.
+        let carried = {
             let card = self.pulled.as_ref().map(|pulled| (pulled.morph.value.clamp(0.0, 1.0), pulled.number, pulled.card_px / px));
-            (card, self.lift.value, self.lean.value, self.about)
-        });
+            Some((card, self.lift.value, self.lean.value, self.about))
+        };
+        let (is_note, skinned) = (self.content.stuck_note().is_some(), self.content.skinned(music_ground));
+        let shadow_radius = move |theme: &Theme, turned: f32| match () {
+            _ if is_note => view::note_radius(theme, true) + (theme.radius - view::note_radius(theme, true)) * turned,
+            _ if skinned => theme.radius,
+            _ => crate::ui::music::RADIUS,
+        };
         let settings_lit = self.settings_lit();
         // Its pill, as far as it shows (see `ui::pill`); its readings coming in from the side of the PC it turned to.
         let pill = self.pill.as_ref().filter(|_| !carrying).map(|pill| (pill.clone(), self.pill_box(pill)));
         let chrome = self.chrome();
         let pill_seen = self.pill_shows();
-        let coming = self.coming.map(|(since, ahead)| {
-            let t = morph::ease((now.saturating_duration_since(since).as_secs_f32() / MORPH.as_secs_f32()).min(1.0));
-            ((if ahead { COMING } else { -COMING }) * (1.0 - t), t)
-        });
+        // What showed going ahead of them the same way, as the next page goes ahead of the one after it, faded as content
+        // chosen in place of other goes (see `motion::SWAP_OUT`). With Windows' animation effects off, the one fading
+        // into the other where they are.
+        let (coming, going) = match self.coming {
+            Some((since, ahead)) => {
+                let since = now.saturating_duration_since(since).as_secs_f32();
+                let reduced = crate::ui::motion::reduced();
+                let way = if reduced { 0.0 } else if ahead { COMING } else { -COMING };
+                let t = if reduced { (since / crate::ui::motion::REDUCED.as_secs_f32()).min(1.0) } else { crate::ui::motion::MOVE.at((since / MORPH.as_secs_f32()).min(1.0)) };
+                let out = if reduced { 1.0 - t } else { 1.0 - crate::ui::motion::MOVE.at((since / crate::ui::motion::SWAP_OUT.as_secs_f32()).min(1.0)) };
+                (Some((way * (1.0 - t), t)), Some((-way * t, out)))
+            }
+            None => (None, None),
+        };
         let frost = if self.content.skinned(music_ground) { self.frost(now, theme) } else { 0.0 };
         // What plays: as its switches say, the pointer where it is over it (letting clicks through, it is not).
         let shows = (!matches!(self.content, Content::Readings(_))).then(|| Shows::from(&crate::app().settings.lock().unwrap().view));
@@ -6202,6 +6568,8 @@ impl Widget {
         let behind = &mut self.behind;
         let content = &mut self.content;
         let Some(surface) = self.surface.as_mut() else { return };
+        // (What plays may hand its record's middle to the compositor to turn, shown wholly: see `music::Spun`.)
+        let hand = surface.spins() && opacity >= 1.0;
         let pixels = ((window.right - window.left) as u32, (window.bottom - window.top) as u32);
         // Every layer of it drawn (see below).
         let mut whole = true;
@@ -6218,12 +6586,21 @@ impl Widget {
                 _ => Matrix3x2::identity(),
             };
             let local = held * Matrix3x2::translation(margin, margin);
+            // Lifted: its shadow lifted with it.
+            if let Some((card, lift, ..)) = carried {
+                let shadow = lifted_shadow(lift);
+                if shadow.dark > 0.0 {
+                    let radius = shadow_radius(scene.theme, card.map_or(1.0, |(m, ..)| m));
+                    drawn_in(frame, local, || frame.shadow(Color::hex(0, shadow.dark), 0.0, 0.0, size.0, size.1, radius, shadow.blur, shadow.drop));
+                }
+            }
             // A music widget's own ground's colour along its edges: its buttons in it.
             let mut button_ground = None;
             match content {
                 Content::Readings(readings) => {
                     let Some(shown) = readings.last.clone() else { return };
                     readings.layers.coming = coming;
+                    readings.layers.going = going;
                     let mut lanes = view::lanes_at(scene, |_| shown.detail);
                     view::todo::write_in(&mut lanes, &field);
                     let backdrop = behind.as_mut().and_then(|behind| behind.backdrop(&frame.dc, contact_scale, window, px, margin));
@@ -6236,17 +6613,11 @@ impl Widget {
                             view::carry_tiles(carried.clone());
                         }
                     }
-                    // Carried: its shadow lifted with it, and pulled off the panel, its card turning into the note over it
-                    // (its card seen till it is half a note, the note from nothing to whole by then).
+                    // Pulled off the panel, its card turning into the note over it (its card seen till it is half a note,
+                    // the note from nothing to whole by then).
                     let mut page = 1.0;
-                    if let Some((card, lift, ..)) = carried {
+                    if let Some((card, ..)) = carried {
                         drawn_in(frame, local, || {
-                            let turned = card.map_or(1.0, |(m, ..)| m);
-                            let shadow = lifted_shadow(lift);
-                            if shadow.dark > 0.0 {
-                                let radius = view::note_radius(scene.theme, true) + (scene.theme.radius - view::note_radius(scene.theme, true)) * turned;
-                                frame.shadow(Color::hex(0, shadow.dark), 0.0, 0.0, size.0, size.1, radius, shadow.blur, shadow.drop);
-                            }
                             if let Some((m, number, k)) = card {
                                 let seen = (2.0 * (1.0 - m)).min(1.0);
                                 if seen > 0.0 {
@@ -6269,7 +6640,7 @@ impl Widget {
                 }
                 // What plays, drawn anew in its layer (round it, the room for its shadow).
                 Content::Music(shown) => {
-                    let MusicShown { music, layer, frames, busy, skin_ground, .. } = shown;
+                    let MusicShown { music, layer, frames, busy, due, skin_ground, .. } = shown;
                     *frames += 1;
                     let shows = shows.unwrap_or_else(|| Shows::from(&serde_json::Value::Null));
                     let ground = music::Ground::of(&shows, theme.dark);
@@ -6283,17 +6654,25 @@ impl Widget {
                     }
                     let area = (-MUSIC_SHADOW, -MUSIC_SHADOW, size.0 + 2.0 * MUSIC_SHADOW, size.1 + 2.0 * MUSIC_SHADOW);
                     let mut painted = None;
+                    // (Its record's middle turned by the compositor where it is shown whole, as it is placed: see
+                    // `music::Spun`.)
+                    let in_pixels = frame.pixels_of(local);
+                    let hand = hand && music::Spun::handable(&in_pixels);
                     let drew = layer.draw(frame, *frames, local, area, px, None, |frame| {
-                        painted = Some(music.paint(frame, size, &shows, ground, theme.body.family, px, pointer, now));
+                        painted = Some(music.paint(frame, size, &shows, ground, theme.body.family, px, pointer, now, hand));
                         Ok(())
                     });
+                    let drew_whole = drew.is_ok();
                     if let Err(error) = drew {
                         note(format!("widget: what plays not drawn: {error}"));
                         whole = false;
                         frame.fail(error);
                     }
-                    if let Some(painted) = painted {
-                        *busy = painted.busy;
+                    if let Some(mut painted) = painted {
+                        if let Some(spun) = painted.spun.take().filter(|_| drew_whole) {
+                            spun.hand(frame, in_pixels);
+                        }
+                        (*busy, *due) = (painted.busy, painted.due);
                         pressed = Some((painted.hits, (0.0, 0.0)));
                     }
                     button_ground = (!matches!(ground, music::Ground::Skin { .. })).then(|| music.ground_colour(size));
@@ -6301,7 +6680,7 @@ impl Widget {
                 Content::Merged(merged) => {
                     let backdrop = behind.as_mut().and_then(|behind| behind.backdrop(&frame.dc, contact_scale, window, px, margin));
                     let shows = shows.unwrap_or_else(|| Shows::from(&serde_json::Value::Null));
-                    let (hits, drawn_whole) = draw_merged(frame, merged, scene, local, px, backdrop, frost, rough, pointer, &shows, now, lifting.as_ref().map(|(carried, _, _, boxes)| (carried.as_slice(), boxes.as_slice())), &mut lifted, &field);
+                    let (hits, drawn_whole) = draw_merged(frame, merged, scene, local, px, hand, backdrop, frost, rough, pointer, &shows, now, lifting.as_ref().map(|(carried, _, _, boxes)| (carried.as_slice(), boxes.as_slice())), &mut lifted, &field);
                     whole &= drawn_whole;
                     pressed = Some((hits, (0.0, 0.0)));
                 }
@@ -6326,11 +6705,12 @@ impl Widget {
                             in_place.writing.paint(frame, theme, scene.lang, card, (0.0, 0.0), px, in_place.taking && in_place.caret_on(now));
                             if in_place.taking {
                                 let place = in_place.menu_button();
-                                let lit = cursor_position().is_some_and(|c| {
+                                let on = cursor_position().is_some_and(|c| {
                                     let (x, y) = ((c.x - window.left) as f32 / px, (c.y - window.top) as f32 / px);
                                     x >= place.0 && x < place.0 + place.2 && y >= place.1 && y < place.1 + place.3
                                 });
-                                crate::ui::note::paint_button(frame, theme, place, Icon::Ellipsis, lit);
+                                in_place.menu_lit.toward(if on { 1.0 } else { 0.0 }, now, crate::ui::motion::HOVER_IN, crate::ui::motion::HOVER_OUT);
+                                crate::ui::note::paint_button(frame, theme, place, Icon::Ellipsis, in_place.menu_lit.value(now));
                             }
                         });
                     }
@@ -6348,18 +6728,16 @@ impl Widget {
                 }
             }
             // The pointer over it: its buttons (letting clicks through, the one that ends that).
-            let front_is_game = crate::ui::view::game_shown(scene.history);
-            for (centre, button) in offered {
-                // Lit while on: pinned, letting clicks through, the window in front a game.
-                // (Its settings' button, while the settings asked from it are open.)
-                let lit = (button == Button::Pin && pinned) || (button == Button::Through && through) || (button == Button::Game && front_is_game) || (button == Button::Settings && settings_lit.is_some());
+            for ((centre, button, seen, lit), (over, pressed)) in offered.into_iter().zip(button_looks) {
+                // Lit as what it does is on (see `show_buttons`), its settings' button grown as the settings asked from it
+                // open.
                 let grown = if button == Button::Settings { settings_lit.unwrap_or(1.0) } else { 1.0 };
                 // (As large on the screen however it is zoomed: see `chrome`.)
-                frame.place(Matrix3x2::translation(-centre.x, -centre.y) * Matrix3x2::scale(chrome, chrome) * Matrix3x2::translation(margin + centre.x, margin + centre.y));
-                match button_ground {
-                    Some(ground) => buttons::paint_on(frame, centre, button, lit, false, ground, grown),
-                    None => buttons::paint(frame, centre, button, lit, false, theme.dark, theme.text3.alpha(0.5), grown),
-                }
+                frame.place(Matrix3x2::translation(-centre.x, -centre.y) * Matrix3x2::scale(chrome * pressed, chrome * pressed) * Matrix3x2::translation(margin + centre.x, margin + centre.y));
+                faded(frame, seen, || match button_ground {
+                    Some(ground) => buttons::paint_on(frame, centre, button, lit, over, ground, grown),
+                    None => buttons::paint(frame, centre, button, lit, over, theme.dark, theme.text3.alpha(0.5), grown),
+                });
             }
             frame.place(Matrix3x2::translation(margin, margin));
             // Its pill, coming out from it as it shows (as large on the screen however it is zoomed).
@@ -6437,6 +6815,13 @@ impl Widget {
         self.shown_once |= whole;
     }
 
+    /// How clear it is at `now` as it comes in, shown for the first time, or goes, closed (as a page does: see `appear`).
+    fn seen(&self, now: Instant) -> f32 {
+        let came = self.came.map_or(1.0, |since| crate::ui::appear::coming(0.0, now.saturating_duration_since(since)));
+        let going = self.closing.map_or(1.0, |(since, from)| crate::ui::appear::going(from, now.saturating_duration_since(since)));
+        came * going
+    }
+
     /// How frosted its glass is drawn: as the desktop where it is now asks (its theme holds, as the panel's does),
     /// measured again as it moves a step; eased to it, not stepped (moved a little onto a busier or calmer part of
     /// the desktop, the glass frosts or clears over a moment rather than at once).
@@ -6444,25 +6829,30 @@ impl Widget {
         let contact_scale = self.contact.scale;
         let here = self.rect();
         let step = (16.0 * contact_scale) as i32;
+        let mut unweighed = false;
         let target = match (&self.behind, self.frost_at) {
             (None, _) => 0.0,
             (Some(_), Some((at, frost))) if (at.left - here.left).abs() < step && (at.top - here.top).abs() < step && (at.right - here.right).abs() < step && (at.bottom - here.bottom).abs() < step => frost,
-            (Some(behind), _) => {
-                let (mean, spread) = behind.capture.luminance(here, contact_scale);
-                let frost = (skins::frost(mean, spread, theme.dark) * 20.0).round() / 20.0;
-                self.frost_at = Some((here, frost));
-                frost
-            }
+            (Some(behind), _) => match behind.capture.luminance(here, contact_scale) {
+                Some((mean, spread)) => {
+                    let frost = (skins::frost(mean, spread, theme.dark) * 20.0).round() / 20.0;
+                    self.frost_at = Some((here, frost));
+                    frost
+                }
+                // Taken not weighed (on a skin with no frost, see `weighs`), as frosted as it was to be meanwhile:
+                // taken again where it is to be weighed now (the skin glass), else what is taken next weighed or not.
+                None => {
+                    unweighed = true;
+                    self.frost_shown.as_ref().map_or(1.0, crate::ui::motion::Transition::target)
+                }
+            },
         };
-        let frost = match self.frost_shown {
-            Some((shown, _, at)) => {
-                let step = now.saturating_duration_since(at).as_secs_f32() / FROST_EASE.as_secs_f32();
-                if target > shown { (shown + step).min(target) } else { (shown - step).max(target) }
-            }
-            None => target,
-        };
-        self.frost_shown = Some((frost, target, now));
-        frost
+        self.retake |= unweighed && self.pending.is_none() && self.weighs();
+        let shown = self.frost_shown.get_or_insert_with(|| crate::ui::motion::Transition::settled(target));
+        if shown.target() != target {
+            shown.retarget(target, FROST_EASE.0, FROST_EASE.1, now);
+        }
+        shown.value(now)
     }
 
     /// Its menu, up (see `menu_look`).
@@ -6501,8 +6891,9 @@ impl Widget {
         self.show_pc(pc);
         let now = Instant::now();
         self.switched = Some(now);
-        self.coming = (!crate::panel::reduced_motion()).then_some((now, ahead));
+        self.coming = Some((now, ahead));
         if let Some(readings) = self.content.readings_mut() {
+            readings.layers.turn();
             readings.last = None;
             readings.morph = None;
             readings.drawn.clear();
@@ -6712,7 +7103,7 @@ impl Widget {
         });
         let shown = widget_status(status, readings.is_some());
         let lit_to = if shown.dim() { render::DIMMED } else { 1.0 };
-        crate::panel::LitFade::toward(&mut there.lit, lit_to, now, !crate::panel::reduced_motion());
+        crate::panel::LitFade::toward(&mut there.lit, lit_to, now, !crate::ui::motion::reduced());
         let lit = there.lit.as_ref().map_or(lit_to, |fade| fade.at(now));
         let paired = crate::pcs::listed();
         let name = paired.iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(&there.pc)).map_or_else(|| there.pc.clone(), |paired| paired.alias.clone());
@@ -6757,7 +7148,7 @@ impl Widget {
 
     /// How a menu opened on it looks: in its skin, light or dark, as frosted as it was last drawn and as large.
     fn menu_look(&self) -> crate::ui::menu::Look {
-        let frost = self.frost_shown.map_or(1.0, |(shown, _, _)| shown);
+        let frost = self.frost_shown.as_ref().map_or(1.0, |shown| shown.value(Instant::now()));
         crate::ui::menu::Look::of(self.drawn_look.0, self.drawn_look.1).frosted(frost, self.behind.is_some()).zoomed(self.zoom)
     }
 
@@ -6974,7 +7365,7 @@ mod tests {
     #[test]
     fn a_note_pulled_off_the_panel_is_a_note_only_off_it_held_by_its_head() {
         let card = RECT { left: 120, top: 400, right: 290, bottom: 504 };
-        let mut pulled = Pulled { number: 1, over: RECT { left: 100, top: 100, right: 500, bottom: 900 }, card, card_px: 1.5, grab: (0.25, 80.0), morph: Spring::at(0.0, CARD_TO_NOTE.0, CARD_TO_NOTE.1), back: None, landed: false };
+        let mut pulled = Pulled { number: 1, over: RECT { left: 100, top: 100, right: 500, bottom: 900 }, card, card_px: 1.5, grab: (0.25, 80.0), morph: Spring::of(0.0, CARD_TO_NOTE), back: None, landed: false };
         let at = |x| Some(POINT { x, y: 450 });
         assert_eq!(pulled.wants(at(300)), 0.0);
         assert_eq!(pulled.wants(at(499)), 0.0);
@@ -7292,9 +7683,9 @@ mod tests {
     #[test]
     fn a_note_gone_back_lands_before_it_goes() {
         let card = RECT { left: 120, top: 400, right: 290, bottom: 504 };
-        let mut pulled = Pulled { number: 1, over: RECT { left: 100, top: 100, right: 500, bottom: 900 }, card, card_px: 1.5, grab: (0.25, 80.0), morph: Spring::at(0.0, CARD_TO_NOTE.0, CARD_TO_NOTE.1), back: None, landed: false };
+        let mut pulled = Pulled { number: 1, over: RECT { left: 100, top: 100, right: 500, bottom: 900 }, card, card_px: 1.5, grab: (0.25, 80.0), morph: Spring::of(0.0, CARD_TO_NOTE), back: None, landed: false };
         assert!(pulled.carried(true) && !pulled.carried(false));
-        pulled.back = Some((Spring::at(0.0, GOING_BACK.0, GOING_BACK.1), Spring::at(0.0, GOING_BACK.0, GOING_BACK.1)));
+        pulled.back = Some((Spring::of(0.0, GOING_BACK), Spring::of(0.0, GOING_BACK)));
         assert!(pulled.carried(false));
         assert!(!pulled.land());
         assert!(!pulled.carried(false));
@@ -7314,7 +7705,7 @@ mod tests {
         // (The panel over everywhere the pointer may be: let go, it is over the panel.)
         let everywhere = RECT { left: -100_000, top: -100_000, right: 100_000, bottom: 100_000 };
         let card = RECT { left: 120, top: 400, right: 290, bottom: 504 };
-        widget.pulled = Some(Pulled { number: 1, over: everywhere, card, card_px: 1.5, grab: (0.25, 80.0), morph: Spring::at(0.0, CARD_TO_NOTE.0, CARD_TO_NOTE.1), back: None, landed: false });
+        widget.pulled = Some(Pulled { number: 1, over: everywhere, card, card_px: 1.5, grab: (0.25, 80.0), morph: Spring::of(0.0, CARD_TO_NOTE), back: None, landed: false });
         widget.drag = Some(Drag::Move { grab: POINT::default(), trail: Vec::new(), torn: false, moved: true });
         widget.window.lift(true);
         let panel = Window::new().unwrap();
@@ -7773,4 +8164,9 @@ mod tests {
         assert_eq!(edges_at(w + EDGE + 1.0, h + EDGE + 1.0, w, h), (false, false, false, false));
         assert_eq!(edges_at(-EDGE + 1.0, 100.0, w, h), (true, false, false, false));
     }
+}
+
+/// Whether two rects (physical px) share some area.
+fn meets(a: RECT, b: RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }

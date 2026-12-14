@@ -16,12 +16,15 @@ use crate::todo::{Day, Due};
 use crate::ui::text::Lang;
 use crate::ui::typing::Typing;
 
+/// How long its thumb slides to what it adds.
+pub const SWITCH: std::time::Duration = crate::ui::motion::STANDARD;
+
 /// The most what is written holds (UTF-16 units), as a to-do's.
 const MOST: usize = 500;
 
 /// The form: whether it adds an event (else a to-do), what is written, an event's time and calendar, a to-do's time,
-/// the day it was opened on, and when what it adds was last switched and its time last changed (their motion: see
-/// `view::calendar::Form`).
+/// the day it was opened on, and when what it adds was last switched (and where its thumb was then: 0 on an event, 1 on
+/// a to-do) and its time last changed (their motion: see `view::calendar::Form`).
 #[derive(Clone)]
 pub struct Adding {
     pub event: bool,
@@ -30,7 +33,7 @@ pub struct Adding {
     pub due: Option<Due>,
     pub calendar: Option<String>,
     pub day: Day,
-    pub switched: Option<Instant>,
+    pub switched: Option<(Instant, f32)>,
     pub timed: Option<Instant>,
 }
 
@@ -40,11 +43,25 @@ impl Adding {
         Adding { event: true, typing: Typing::most(MOST), when: first_event(day, now), due: Some(Due { day, time: None }), calendar: home, day, switched: None, timed: None }
     }
 
-    /// What is added switched: an event (`event`), else a to-do.
+    /// What is added switched: an event (`event`), else a to-do. Its thumb slides from where it is.
     pub fn switch(&mut self, event: bool) {
         if self.event != event {
+            let now = Instant::now();
+            let from = self.thumb(now);
             self.event = event;
-            self.switched = Some(Instant::now());
+            self.switched = Some((now, from));
+        }
+    }
+
+    /// Where the thumb of what it adds is at `now`: 0 on an event, 1 on a to-do, between as it slides (as a mark
+    /// chosen, see `motion::STANDARD`; with motion reduced, there at once).
+    pub fn thumb(&self, now: Instant) -> f32 {
+        let to = if self.event { 0.0 } else { 1.0 };
+        match self.switched {
+            Some((since, from)) if !crate::ui::motion::reduced() => {
+                from + (to - from) * crate::ui::motion::MOVE.at(now.saturating_duration_since(since).as_secs_f32() / SWITCH.as_secs_f32())
+            }
+            _ => to,
         }
     }
 
