@@ -303,6 +303,9 @@ impl Sampler {
             found.push("Sensors: not looked at yet (the sensors' process looks at them as it starts)".to_string());
         }
         let hardware_found = found.clone();
+        // (Told the lights' program before it starts: started while the bus does not answer, it finds no module.)
+        let memory_bus_silent = dimms.as_ref().and_then(|found| found.as_ref().err()) == Some(&crate::dimm::Missing::Silent);
+        crate::openrgb::bus_silent(memory_bus_silent);
         if hardware {
             found.extend(gpus_found.lines.iter().cloned());
         }
@@ -362,7 +365,7 @@ impl Sampler {
             dimms_awaited: dimms.as_ref().and_then(|found| found.as_ref().err()).is_some_and(|why| why.looked_for_again()).then(Instant::now),
             super_io: super_io.and_then(Result::ok).map(crate::superio::Watched::new),
             laptop_fans: laptop_fans.and_then(Result::ok),
-            memory_bus_silent: dimms.as_ref().and_then(|found| found.as_ref().err()) == Some(&crate::dimm::Missing::Silent),
+            memory_bus_silent,
             memory_bus_told: None,
             dimms: dimms.and_then(Result::ok),
             mic,
@@ -2074,9 +2077,16 @@ impl Sampler {
     fn bus_answers(&mut self, answers: bool) {
         let again = self.memory_bus_silent && answers;
         self.memory_bus_silent = !answers;
+        crate::openrgb::bus_silent(!answers);
         if again {
             crate::openrgb::look_again();
         }
+    }
+
+    /// Whether the SMBus the modules are on does not answer, as it is now, taken as told (for a link begun anew).
+    pub fn memory_bus_now(&mut self) -> bool {
+        self.memory_bus_told = Some(self.memory_bus_silent);
+        self.memory_bus_silent
     }
 
     /// Whether the SMBus the modules are on does not answer, if that has changed since it was last asked (the first
@@ -2093,6 +2103,7 @@ impl Sampler {
         match Dimms::open() {
             Ok(found) => {
                 crate::journal::note(format!("memory sensors, looked for again: {}", found.describe()));
+                self.memory_sensors_found(found.describe());
                 self.dimms = Some(found);
                 self.dimms_awaited = None;
                 self.bus_answers(true);
@@ -2104,11 +2115,27 @@ impl Sampler {
                 }
             }
             Err(why) => {
-                self.bus_answers(true);
+                // (Only a bus a transfer finished on answers: one whose driver went is not known to.)
+                if why == crate::dimm::Missing::None {
+                    self.bus_answers(true);
+                }
                 crate::journal::note(format!("memory sensors, looked for again: {}", why.describe()));
+                self.memory_sensors_found(why.describe().to_string());
                 self.dimms_awaited = None;
             }
         }
+    }
+
+    /// What was found of the modules' sensors, looked for again, in place of what was found before in what is
+    /// reported.
+    fn memory_sensors_found(&mut self, found: String) {
+        let line = format!("Memory sensors: {found}");
+        match self.hardware_found.iter_mut().find(|was| was.starts_with("Memory sensors: ")) {
+            Some(was) => *was = line,
+            None => self.hardware_found.push(line),
+        }
+        self.info.found = self.hardware_found.iter().chain(&self.gpus_found.lines).cloned().collect();
+        self.found_changed = true;
     }
 
     /// The PawnIO driver installed since Glance started: each reader that needs it, not had without it, opened.

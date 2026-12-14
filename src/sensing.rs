@@ -155,7 +155,8 @@ pub fn run() {
             && tell(&Told::Switched { switch: Switch::Remote, on: crate::phone::on() })
             && tell(&Told::Switched { switch: Switch::Nearby, on: crate::phone::nearby_on() })
             && tell(&Told::Switched { switch: Switch::NearbySend, on: crate::phone::sending_on() })
-            && tell(&Told::Switched { switch: Switch::RaisedLights, on: crate::openrgb::on() });
+            && tell(&Told::Switched { switch: Switch::RaisedLights, on: crate::openrgb::on() })
+            && tell(&Told::MemoryBus { silent: sampler.memory_bus_now() });
         // What it is asked, heard on a thread of its own; a report is said by the reading loop, the rest done here.
         let (report_wanted, report_asked) = mpsc::channel::<()>();
         let listener = std::thread::Builder::new().name("glance sensors: asked".into()).spawn({

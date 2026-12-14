@@ -65,12 +65,26 @@ const ENDED_WITHIN: Duration = Duration::from_secs(5);
 
 struct Running {
     program: Child,
+    /// Whether it started while the memory modules' SMBus did not answer: it found none of them on it then.
+    blind: bool,
     /// Where its program is, and the folder of administrators' alone its configuration is kept in.
     from: PathBuf,
     folder: crate::elevation::Private,
 }
 
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+/// Whether the memory modules' SMBus does not answer, as the sensors last found it (see `dimm::Missing::Silent`).
+static BUS_SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The memory modules' SMBus found answering, or not (as it starts, it found the modules or not then).
+pub fn bus_silent(silent: bool) {
+    BUS_SILENT.store(silent, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn bus_is_silent() -> bool {
+    BUS_SILENT.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// A job its program runs in, so that it goes with the sensors however they go (as a number, the handle being the
 /// process's own: it is closed only as the process ends, ending what is in it).
@@ -122,11 +136,11 @@ pub fn watch() {
         .expect("a thread started");
 }
 
-/// Started afresh, if it was run, to look again for what it found nothing of as it started: the memory modules, on an
-/// SMBus that did not answer then and does now (see `dimm::Missing::Silent`). On a thread of its own: ending it is
-/// waited for.
+/// Started afresh, if it was run while the memory modules' SMBus did not answer, to look again for the modules it
+/// found nothing of as it started, the bus answering now (see `dimm::Missing::Silent`). One that started while the
+/// bus answered knows them, and goes on. On a thread of its own: ending it is waited for.
 pub fn look_again() {
-    if RUNNING.lock().unwrap().is_none() {
+    if !RUNNING.lock().unwrap().as_ref().is_some_and(|running| running.blind) {
         return;
     }
     crate::journal::note("OpenRGB started afresh, the memory modules' SMBus answering again");
@@ -144,7 +158,7 @@ fn afresh() {
     let Some(mut was) = running.take() else { return };
     end(&mut was.program);
     match run_from(&was.from, &was.folder) {
-        Ok(program) => *running = Some(Running { program, from: was.from, folder: was.folder }),
+        Ok(program) => *running = Some(Running { program, blind: bus_is_silent(), from: was.from, folder: was.folder }),
         Err(error) => crate::journal::note(format!("OpenRGB did not start again: {error}")),
     }
 }
@@ -208,7 +222,7 @@ fn started() -> Result<Running, String> {
         }
     };
     let program = run_from(&from, &folder)?;
-    Ok(Running { program, from, folder })
+    Ok(Running { program, blind: bus_is_silent(), from, folder })
 }
 
 /// The OpenRGB put in Glance's own folder `installed` with it, where there is one: a newer one than the release, or
