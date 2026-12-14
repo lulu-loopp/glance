@@ -1,7 +1,8 @@
 //! The batteries of the wireless devices joined to the PC: Bluetooth headphones, keyboards, mice and speakers (the
 //! level Windows itself shows in its Bluetooth settings), the devices of Logitech's receivers (Unifying, Bolt,
 //! Lightspeed: asked over HID++, as Logitech's own software asks), keyboards of PMO Hub's firmware on their 2.4 GHz
-//! receiver (as PMO Hub's web driver asks), and Xbox controllers (as Windows' game controller API tells). Only devices
+//! receiver (as PMO Hub's web driver asks), MCHOSE's mice on their receiver or cable (as MCHOSE's own driver asks),
+//! and Xbox controllers (as Windows' game controller API tells). Only devices
 //! joined now and whose level is known are listed (a receiver's device asleep as last read).
 //!
 //! All of it is read on a thread of its own: at the start, then every half minute (Logitech's devices every minute,
@@ -31,7 +32,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     HCMNOTIFICATION,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
-    HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps, GUID_DEVINTERFACE_HID, HIDP_CAPS, HIDP_STATUS_SUCCESS, PHIDP_PREPARSED_DATA,
+    HidD_FreePreparsedData, HidD_GetPreparsedData, HidD_GetProductString, HidP_GetCaps, GUID_DEVINTERFACE_HID, HIDP_CAPS, HIDP_STATUS_SUCCESS, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_ContainerId, DEVPKEY_Device_FriendlyName, DEVPKEY_Device_InstanceId, DEVPROPTYPE, DEVPROP_TYPE_BOOLEAN, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_GUID,
@@ -40,14 +41,14 @@ use windows::Win32::Devices::Properties::{
 use windows::Win32::Foundation::{CloseHandle, DEVPROPKEY, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, WaitForSingleObject};
-use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED};
+use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED};
 
 /// A wireless device joined to the PC, its battery level as last read.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Device {
     /// What the device is known by from one reading to the next: "bt:" and its Bluetooth address, "hidpp:" and its
-    /// receiver's device instance and the receiver's slot it is paired in, or "xbox:" and Windows' id of the
-    /// controller.
+    /// receiver's device instance and the receiver's slot it is paired in, "mchose:" and the mouse's (or its
+    /// receiver's) vendor and product, or "xbox:" and Windows' id of the controller.
     pub key: String,
     /// The device's name as the user knows it: the name Windows shows for a Bluetooth device (renamed by the user, if
     /// they renamed it), the name a Logitech device tells, or Windows' name for a controller.
@@ -227,6 +228,8 @@ fn run(told: Sender<Wake>, telling: Told<Wake>) {
     let mut boards = pmo::Reader::seeded(&saved.pmo);
     let mut boards_read: Option<(Instant, Vec<Device>)> = None;
     let mut logitech_read: Option<(Instant, Vec<Device>)> = None;
+    let mut mice = mchose::Reader::seeded(&saved.mchose);
+    let mut mice_read: Option<(Instant, Vec<Device>)> = None;
     let mut asked = false;
     loop {
         if asked || logitech_read.as_ref().is_none_or(|(at, _)| at.elapsed() >= LOGITECH_EVERY) {
@@ -239,7 +242,11 @@ fn run(told: Sender<Wake>, telling: Told<Wake>) {
             boards_read = Some((Instant::now(), boards.read()));
         }
         *WAITING.lock().unwrap() = boards.waiting().into_iter().chain(logitech.waiting()).collect();
-        let now_kept = kept::Kept { pmo: boards.kept(), logitech: logitech.kept() };
+        if asked || mice_read.as_ref().is_none_or(|(at, _)| at.elapsed() >= LOGITECH_EVERY) {
+            mice_read = Some((Instant::now(), mice.read()));
+        }
+        devices.extend(mice_read.as_ref().map(|(_, devices)| devices.clone()).unwrap_or_default());
+        let now_kept = kept::Kept { pmo: boards.kept(), logitech: logitech.kept(), mchose: mice.kept() };
         if now_kept != saved {
             kept::save(&now_kept);
             saved = now_kept;
@@ -259,12 +266,14 @@ fn run(told: Sender<Wake>, telling: Told<Wake>) {
 mod kept {
     use super::*;
 
-    /// Each PMO board, by the path of the receiver or cable it was read through, and each Logitech device, by its
-    /// receiver's instance and its slot.
+    /// Each PMO board, by the path of the receiver or cable it was read through, each Logitech device, by its
+    /// receiver's instance and its slot, and each MCHOSE mouse, by its receiver's or cable's vendor and product.
     #[derive(Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
     pub(super) struct Kept {
         pub pmo: Vec<(String, Device)>,
         pub logitech: Vec<logitech::KeptDevice>,
+        #[serde(default)]
+        pub mchose: Vec<(String, Device)>,
     }
 
     fn file() -> std::path::PathBuf {
@@ -701,8 +710,9 @@ mod hid {
         pub overlapped: Box<OVERLAPPED>,
         buffer: Vec<u8>,
         pub reading: bool,
-        /// The length of its output report.
+        /// The length of its output report, and of its feature report (0 where it has none).
         pub output: usize,
+        pub feature: usize,
         /// What a write tells as it ends.
         written: HANDLE,
     }
@@ -734,6 +744,7 @@ mod hid {
                 buffer: vec![0; caps.InputReportByteLength as usize],
                 reading: false,
                 output: caps.OutputReportByteLength as usize,
+                feature: caps.FeatureReportByteLength as usize,
                 written,
             })
         }
@@ -776,6 +787,49 @@ mod hid {
             let mut length = 0u32;
             if unsafe { GetOverlappedResultEx(self.handle, &overlapped, &mut length, waited.as_millis() as u32, false) }.is_ok() {
                 return length as usize == report.len();
+            }
+            let _ = unsafe { CancelIoEx(self.handle, Some(&overlapped)) };
+            let _ = unsafe { GetOverlappedResult(self.handle, &overlapped, &mut length, true) };
+            false
+        }
+    }
+
+    /// The HID class driver's requests for a feature report set and got (`HID_IN_CTL_CODE(100)` and
+    /// `HID_OUT_CTL_CODE(100)` of hidclass.h).
+    const SET_FEATURE: u32 = 0x000B_0191;
+    const GET_FEATURE: u32 = 0x000B_0192;
+
+    impl Collection {
+        /// Sets the feature report `report` (its id first): whether it was set within `waited`.
+        pub fn set_feature(&mut self, report: &[u8], waited: Duration) -> bool {
+            self.control(SET_FEATURE, report, &mut [], waited)
+        }
+
+        /// The feature report of the id `id`, `self.feature` long, as got within `waited`.
+        pub fn get_feature(&mut self, id: u8, waited: Duration) -> Option<Vec<u8>> {
+            let mut report = vec![0; self.feature];
+            *report.first_mut()? = id;
+            let asked = report.clone();
+            self.control(GET_FEATURE, &asked, &mut report, waited).then_some(report)
+        }
+
+        /// The product's name as its maker gave it (its USB product string): none where it gave none.
+        pub fn product_name(&self) -> Option<String> {
+            let mut name = [0u16; 127];
+            unsafe { HidD_GetProductString(self.handle, name.as_mut_ptr().cast(), (name.len() * 2) as u32) }.then(|| until_zero(&name)).map(|name| name.trim().to_string()).filter(|name| !name.is_empty())
+        }
+
+        fn control(&mut self, code: u32, input: &[u8], output: &mut [u8], waited: Duration) -> bool {
+            let mut overlapped = OVERLAPPED { hEvent: self.written, ..Default::default() };
+            let pointer = |bytes: &[u8]| (!bytes.is_empty()).then_some(bytes.as_ptr().cast::<core::ffi::c_void>());
+            let out = (!output.is_empty()).then_some(output.as_mut_ptr().cast::<core::ffi::c_void>());
+            let began = unsafe { DeviceIoControl(self.handle, code, pointer(input), input.len() as u32, out, output.len() as u32, None, Some(&mut overlapped)) };
+            if began.is_err_and(|error| error.code() != ERROR_IO_PENDING.to_hresult()) {
+                return false;
+            }
+            let mut length = 0u32;
+            if unsafe { GetOverlappedResultEx(self.handle, &overlapped, &mut length, waited.as_millis() as u32, false) }.is_ok() {
+                return true;
             }
             let _ = unsafe { CancelIoEx(self.handle, Some(&overlapped)) };
             let _ = unsafe { GetOverlappedResult(self.handle, &overlapped, &mut length, true) };
@@ -969,6 +1023,214 @@ mod pmo {
     /// The battery's level a reply to the battery's question tells, where it did what was asked.
     pub(super) fn level(reply: &[u8]) -> Option<u8> {
         done(reply).then(|| reply.get(8).copied()).flatten().filter(|level| *level <= 100)
+    }
+}
+
+/// MCHOSE's mice, on their 2.4 GHz receiver or their cable, asked over the vendor's own HID collection (usage page
+/// 0xFF01 or 0xFF0B) as MCHOSE's driver asks, in either of its two protocols (as icepie/mchose-linux and
+/// ackd7/MCHOSE-A7V2UltraPlus-Battery tell them, both MIT):
+///
+/// - Its L7, M7, A7 and K7 mice's (vendors 0x3837 and 0x5253): a feature report of id 0x11, its command 0x06 (the
+///   mouse's state) and the rest each turned over (XOR 0xFF), set, then got back. The reply's bytes from the second on
+///   are turned over too, or not (the firmware answers either way, its command byte telling which): the mouse's vendor
+///   and product (low byte first), its firmware, its link (the low three bits how: 0 its cable, 1 the receiver, 2
+///   Bluetooth, the fourth whether the mouse is there), its charge (percent) and whether it charges (1 charging, 2
+///   full). A mouse asleep or off is told not there (or the reply is all zeros).
+/// - Its G3 mice's (vendors 0x3837, 0xA8A4 and 0xA8A5), which have no feature report: a 64-byte output report
+///   `55 30 A5 0B 2E 01 01 01`, answered on an input report `AA 30`, its ninth byte the charge, its tenth whether it
+///   charges. A mouse asleep does not answer.
+///
+/// Only reads. A mouse that does not answer is listed as last read while its receiver stays plugged in.
+mod mchose {
+    use super::*;
+
+    /// The vendors of the first protocol, and of the second.
+    const STATE_VENDORS: [u16; 2] = [0x3837, 0x5253];
+    const G3_VENDORS: [u16; 3] = [0x3837, 0xA8A4, 0xA8A5];
+    /// The first protocol's feature report, its command, and how long the mouse takes to answer it (its driver waits
+    /// as long before it gets the reply).
+    const STATE: u8 = 0x11;
+    const STATE_COMMAND: u8 = 0x06;
+    const STATE_ANSWERED: Duration = Duration::from_millis(120);
+    /// The second protocol's question (after its report id, 0), and the head of its reply.
+    const G3_ASKED: [u8; 10] = [0x55, 0x30, 0xA5, 0x0B, 0x2E, 0x01, 0x01, 0x01, 0x00, 0x00];
+    const G3_REPLY: [u8; 2] = [0xAA, 0x30];
+    /// How long a question waits for its answer, and how often the second protocol's is asked.
+    const WAITED: Duration = Duration::from_millis(300);
+    const G3_TRIES: usize = 3;
+
+    /// What a receiver or cable answered.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) enum Answer {
+        /// The mouse read: its vendor and product where the reply tells them, its charge, whether it charges, and
+        /// whether it was read on its cable.
+        Read { mouse: Option<(u16, u16)>, level: u8, charging: bool, cable: bool },
+        /// The receiver says its mouse is not there (asleep, or off).
+        Away,
+    }
+
+    /// Reads the mice, keeping each as it was last read, by the receiver or cable it was read through.
+    #[derive(Default)]
+    pub(super) struct Reader {
+        last: HashMap<String, Device>,
+    }
+
+    impl Reader {
+        /// A reader that has read `last` (see `kept`).
+        pub fn seeded(last: &[(String, Device)]) -> Reader {
+            Reader { last: last.iter().cloned().collect() }
+        }
+
+        /// The mice as last read, by where they were read through, in order.
+        pub fn kept(&self) -> Vec<(String, Device)> {
+            let mut kept: Vec<(String, Device)> = self.last.iter().map(|(at, device)| (at.clone(), device.clone())).collect();
+            kept.sort_by(|a, b| a.0.cmp(&b.0));
+            kept
+        }
+
+        pub fn read(&mut self) -> Vec<Device> {
+            let mut answers: Vec<Answered> = Vec::new();
+            let vendors = STATE_VENDORS.iter().chain(&G3_VENDORS).copied().fold(Vec::new(), |mut all, vendor| {
+                if !all.contains(&vendor) {
+                    all.push(vendor);
+                }
+                all
+            });
+            for vendor in vendors {
+                for path in hid::paths(&format!("{vendor:04x}")) {
+                    let Some(at) = hardware(&path) else { continue };
+                    // (One device has several collections: the first to answer speaks for it.)
+                    if answers.iter().any(|(there, _, answer)| *there == at && answer.is_some()) {
+                        continue;
+                    }
+                    let Some(mut channel) = hid::Collection::open(&path, |caps| matches!(caps.UsagePage, 0xFF01 | 0xFF0B)) else { continue };
+                    let answer = if channel.feature >= 21 {
+                        STATE_VENDORS.contains(&vendor).then(|| state(&mut channel)).flatten()
+                    } else if channel.output == 65 && G3_VENDORS.contains(&vendor) {
+                        g3(&mut channel)
+                    } else {
+                        continue;
+                    };
+                    let name = channel.product_name().unwrap_or_else(|| "MCHOSE".into());
+                    answers.retain(|(there, _, answer)| !(*there == at && answer.is_none()));
+                    answers.push((at, name, answer));
+                }
+            }
+            self.took(answers)
+        }
+
+        /// Takes in what each receiver or cable answered (by `hardware`, with its product's name): the mice shown. A
+        /// mouse read is shown as read. One that did not answer, or is away, is shown as last read through there; one
+        /// away never read is shown unread (its receiver holds it); one that never answered is not shown (whatever
+        /// answers nothing there is no mouse of these). A mouse read on its cable is not shown again as last read
+        /// through its receiver.
+        pub(super) fn took(&mut self, answers: Vec<Answered>) -> Vec<Device> {
+            let (mut read, mut kept) = (Vec::new(), Vec::new());
+            for (at, name, answer) in &answers {
+                match answer {
+                    Some(Answer::Read { mouse, level, charging, cable }) => {
+                        let key = match mouse {
+                            Some((vendor, product)) => format!("mchose:{vendor:04x}:{product:04x}"),
+                            None => format!("mchose:{at}"),
+                        };
+                        let via = if *cable { Via::Cable } else { Via::Receiver };
+                        let device = Device { key, name: name.clone(), kind: Kind::Mouse, via, level: Some(*level), charging: *charging, container: None };
+                        self.last.insert(at.clone(), device.clone());
+                        read.push(device);
+                    }
+                    Some(Answer::Away) => kept.push(self.last.get(at).map_or_else(
+                        || Device { key: format!("mchose:{at}"), name: name.clone(), kind: Kind::Mouse, via: Via::Receiver, level: None, charging: false, container: None },
+                        |last| Device { charging: false, ..last.clone() },
+                    )),
+                    None => kept.extend(self.last.get(at).map(|last| Device { charging: false, ..last.clone() })),
+                }
+            }
+            self.last.retain(|at, _| answers.iter().any(|(there, ..)| there == at));
+            kept.retain(|device: &Device| !read.iter().any(|fresh: &Device| fresh.key == device.key));
+            read.extend(kept);
+            read
+        }
+    }
+
+    /// What a receiver or cable answered: where (see `hardware`), its product's name, and its answer (none where it
+    /// gave none).
+    pub(super) type Answered = (String, String, Option<Answer>);
+
+    /// The first protocol: the mouse's state, asked of `channel` (its feature report as long as it says).
+    fn state(channel: &mut hid::Collection) -> Option<Answer> {
+        if !channel.set_feature(&state_asked(channel.feature), WAITED) {
+            return None;
+        }
+        std::thread::sleep(STATE_ANSWERED);
+        state_answer(&channel.get_feature(STATE, WAITED)?)
+    }
+
+    /// The first protocol's question, `length` long: the report's id, then its command and the rest turned over.
+    pub(super) fn state_asked(length: usize) -> Vec<u8> {
+        let mut report = vec![0xFF; length.max(2)];
+        report[0] = STATE;
+        report[1] = STATE_COMMAND ^ 0xFF;
+        report
+    }
+
+    /// What a reply to the first protocol's question tells: none where it is no such reply.
+    pub(super) fn state_answer(report: &[u8]) -> Option<Answer> {
+        if report.first() != Some(&STATE) {
+            return None;
+        }
+        if report[1..].iter().all(|byte| *byte == 0) {
+            return Some(Answer::Away);
+        }
+        let turned = match report.get(1)? {
+            byte if *byte == STATE_COMMAND ^ 0xFF => true,
+            byte if *byte == STATE_COMMAND => false,
+            _ => return None,
+        };
+        let told: Vec<u8> = report.get(2..13)?.iter().map(|byte| if turned { byte ^ 0xFF } else { *byte }).collect();
+        if told.iter().all(|byte| *byte == 0) {
+            return Some(Answer::Away);
+        }
+        let link = told[8];
+        if link & 0x08 == 0 {
+            return Some(Answer::Away);
+        }
+        let level = Some(told[9]).filter(|level| *level <= 100)?;
+        let mouse = Some((u16::from_le_bytes([told[0], told[1]]), u16::from_le_bytes([told[2], told[3]]))).filter(|(vendor, _)| *vendor != 0);
+        Some(Answer::Read { mouse, level, charging: matches!(told[10], 1 | 2), cable: link & 0x07 == 0 })
+    }
+
+    /// The second protocol: the battery, asked of `channel` (its output report 65 long), again where it did not answer.
+    fn g3(channel: &mut hid::Collection) -> Option<Answer> {
+        let mut asked = vec![0u8; channel.output];
+        asked[1..1 + G3_ASKED.len()].copy_from_slice(&G3_ASKED);
+        for _ in 0..G3_TRIES {
+            channel.read();
+            if !channel.write(&asked, WAITED) {
+                return None;
+            }
+            let until = Instant::now() + WAITED;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                if let Some(answer) = channel.next(left).and_then(|report| g3_answer(&report)) {
+                    return Some(answer);
+                }
+            }
+        }
+        None
+    }
+
+    /// What an input report tells of the battery, by the second protocol: none where it is no such reply (its report
+    /// id first, then `AA 30`).
+    pub(super) fn g3_answer(report: &[u8]) -> Option<Answer> {
+        let reply = report.get(1..)?;
+        if !reply.starts_with(&G3_REPLY) {
+            return None;
+        }
+        let level = reply.get(8).copied().filter(|level| (1..=100).contains(level))?;
+        Some(Answer::Read { mouse: None, level, charging: reply.get(9).is_some_and(|charging| *charging != 0), cable: false })
     }
 }
 
@@ -1546,6 +1808,102 @@ mod xbox {
 
 #[cfg(test)]
 mod tests {
+    mod mchose_mice {
+        use super::super::mchose::{g3_answer, state_answer, state_asked, Answer, Reader};
+        use super::super::*;
+
+        /// The first protocol's reply: report id 0x11, the command, then the mouse's vendor and product, its firmware,
+        /// its link, its charge and whether it charges, each turned over where `turned`.
+        fn state(turned: bool, link: u8, level: u8, charge: u8) -> Vec<u8> {
+            let told = [0x37, 0x38, 0x0B, 0x10, 1, 2, 3, 4, link, level, charge];
+            let flip = |byte: u8| if turned { byte ^ 0xFF } else { byte };
+            let mut report = vec![0x11, flip(0x06)];
+            report.extend(told.iter().map(|byte| flip(*byte)));
+            report.resize(21, flip(0));
+            report
+        }
+
+        #[test]
+        fn the_state_is_asked_turned_over() {
+            let asked = state_asked(21);
+            assert_eq!(asked.len(), 21);
+            assert_eq!(&asked[..3], &[0x11, 0xF9, 0xFF]);
+            assert!(asked[2..].iter().all(|byte| *byte == 0xFF));
+        }
+
+        /// A reply is read turned over or not, as its command byte says: on the receiver, on its cable, charging, full.
+        #[test]
+        fn a_state_is_read_either_way() {
+            let read = |level, charging, cable| Answer::Read { mouse: Some((0x3837, 0x100B)), level, charging, cable };
+            assert_eq!(state_answer(&state(true, 0x09, 76, 0)), Some(read(76, false, false)));
+            assert_eq!(state_answer(&state(false, 0x09, 76, 0)), Some(read(76, false, false)));
+            assert_eq!(state_answer(&state(true, 0x08, 40, 1)), Some(read(40, true, true)));
+            assert_eq!(state_answer(&state(false, 0x08, 100, 2)), Some(read(100, true, true)));
+        }
+
+        /// A mouse not there (its link says so, or the reply is all zeros) is away. Another report, another command or a
+        /// charge past 100 tell nothing.
+        #[test]
+        fn a_mouse_asleep_is_away() {
+            assert_eq!(state_answer(&state(true, 0x01, 0, 0)), Some(Answer::Away));
+            assert_eq!(state_answer(&state(false, 0x01, 55, 0)), Some(Answer::Away));
+            let mut zeros = vec![0u8; 21];
+            zeros[0] = 0x11;
+            assert_eq!(state_answer(&zeros), Some(Answer::Away));
+            assert_eq!(state_answer(&state(true, 0x00, 0, 0).iter().enumerate().map(|(at, byte)| if at < 2 { *byte } else { 0xFF }).collect::<Vec<_>>()), Some(Answer::Away));
+            let mut other = state(true, 0x09, 50, 0);
+            other[0] = 0x12;
+            assert_eq!(state_answer(&other), None);
+            let mut command = state(true, 0x09, 50, 0);
+            command[1] = 0x05;
+            assert_eq!(state_answer(&command), None);
+            assert_eq!(state_answer(&state(true, 0x09, 101, 0)), None);
+        }
+
+        #[test]
+        fn a_g3_reply_is_read() {
+            let reply = |level: u8, charging: u8| {
+                let mut report = vec![0u8; 65];
+                report[1..3].copy_from_slice(&[0xAA, 0x30]);
+                report[9] = level;
+                report[10] = charging;
+                report
+            };
+            assert_eq!(g3_answer(&reply(64, 0)), Some(Answer::Read { mouse: None, level: 64, charging: false, cable: false }));
+            assert_eq!(g3_answer(&reply(64, 1)), Some(Answer::Read { mouse: None, level: 64, charging: true, cable: false }));
+            assert_eq!(g3_answer(&reply(0, 0)), None);
+            let mut other = reply(64, 0);
+            other[2] = 0xED;
+            assert_eq!(g3_answer(&other), None);
+        }
+
+        /// A mouse is shown as read, then as last read while away or silent; one away never read is shown unread; what
+        /// never answered is not shown; a receiver unplugged forgets its mouse; one read on its cable is shown once.
+        #[test]
+        fn mice_are_kept_as_last_read() {
+            let at = |id: &str| id.to_string();
+            let read = |level| Some(Answer::Read { mouse: Some((0x3837, 0x100B)), level, charging: false, cable: false });
+            let mut reader = Reader::default();
+            let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), read(80)), (at("vid_3837&pid_9999"), "Keyboard".into(), None)]);
+            assert_eq!(shown.len(), 1);
+            assert_eq!((shown[0].level, shown[0].kind, shown[0].via), (Some(80), Kind::Mouse, Via::Receiver));
+            for answer in [Some(Answer::Away), None] {
+                let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), answer)]);
+                assert_eq!(shown.len(), 1);
+                assert_eq!(shown[0].level, Some(80));
+            }
+            let cable = Some(Answer::Read { mouse: Some((0x3837, 0x100B)), level: 82, charging: true, cable: true });
+            let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), Some(Answer::Away)), (at("vid_3837&pid_100b"), "A7 V2".into(), cable)]);
+            assert_eq!(shown.len(), 1);
+            assert_eq!((shown[0].level, shown[0].charging, shown[0].via), (Some(82), true, Via::Cable));
+            assert!(reader.took(Vec::new()).is_empty());
+            let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), Some(Answer::Away))]);
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].level, None);
+            assert_eq!(Reader::seeded(&reader.kept()).kept(), reader.kept());
+        }
+    }
+
     use super::bluetooth::{appearance_kind, class_kind, joined, Record};
     use super::logitech::{answer, battery_status, battery_voltage, device_kind, paired_kind, pairing, unanswered, unified_battery, voltage_percent, Answer, Paired};
     use super::*;
