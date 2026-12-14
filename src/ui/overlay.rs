@@ -388,6 +388,17 @@ fn reading(kind: Kind, name: &str, parts: Vec<Option<Part>>) -> Option<Reading> 
     })
 }
 
+/// The GPU the overlay shows the readings of (its place in `s`): the one the game uses; with none, the busiest discrete
+/// GPU awake (what games and other heavy work run on, where the processor's own draws the desktop), else the busiest.
+fn shown_gpu(s: &Sample, info: &StaticInfo, game: Option<&GameSample>) -> Option<usize> {
+    let busiest = |at: &mut dyn Iterator<Item = usize>| at.max_by(|&a, &b| s.gpus[a].usage.unwrap_or(0.0).total_cmp(&s.gpus[b].usage.unwrap_or(0.0)));
+    let discrete = |at: &usize| !s.gpus[*at].asleep && info.gpus.get(*at).is_some_and(|gpu| !gpu.integrated);
+    game.and_then(|game| game.gpu_index)
+        .filter(|&at| at < s.gpus.len())
+        .or_else(|| busiest(&mut (0..s.gpus.len()).filter(discrete)))
+        .or_else(|| busiest(&mut (0..s.gpus.len())))
+}
+
 /// What the overlay shows of sample `s` (of the machine `info` tells), reading by reading: the `items` chosen that are
 /// read, a group's together, the groups in the order the items have them. A game's readings are `game`'s while one is
 /// `playing`, "—" otherwise or while it presents no frames for a moment (it lost the front to a menu, it loads), so
@@ -398,11 +409,7 @@ pub fn readings(s: &Sample, info: &StaticInfo, game: Option<&GameSample>, playin
     let watts = |w: f32| format!("{w:.0} W");
     // Of `total`, the share `used` is.
     let share = |used: u64, total: u64| (total > 0).then(|| text::percent(used as f32 / total as f32 * 100.0));
-    // The GPU the game uses, or the busiest.
-    let gpu_at = game
-        .and_then(|game| game.gpu_index)
-        .filter(|&i| i < s.gpus.len())
-        .or_else(|| (0..s.gpus.len()).max_by(|&a, &b| s.gpus[a].usage.unwrap_or(0.0).total_cmp(&s.gpus[b].usage.unwrap_or(0.0))));
+    let gpu_at = shown_gpu(s, info, game);
     let gpu = gpu_at.map(|i| &s.gpus[i]);
     // (Its memory as the panel tells it: see `GpuInfo::memory`.)
     let gpu_info = gpu_at.and_then(|i| info.gpus.get(i));
@@ -1438,6 +1445,26 @@ mod tests {
         fn ring(&self, _: Color) {
             self.0.set(self.0.get() + 1);
         }
+    }
+
+    /// The GPU it shows: the game's; with none, the busiest discrete GPU awake, even where the processor's own is busier
+    /// (it draws the desktop), else the busiest (a laptop's discrete GPU asleep, or none).
+    #[test]
+    fn it_shows_the_game_s_gpu_else_a_discrete_one_awake() {
+        use crate::reading::{GpuInfo, GpuSample};
+        let mut info = info();
+        let card = info.gpus[0].clone();
+        info.gpus = vec![GpuInfo { integrated: true, ..card.clone() }, GpuInfo { integrated: false, ..card }];
+        let mut s = sample(false);
+        s.gpus = vec![GpuSample { usage: Some(30.0), ..Default::default() }, GpuSample { usage: Some(2.0), ..Default::default() }];
+        assert_eq!(shown_gpu(&s, &info, None), Some(1));
+        s.gpus[1].asleep = true;
+        assert_eq!(shown_gpu(&s, &info, None), Some(0));
+        let game = GameSample { gpu_index: Some(0), ..sample(true).game.unwrap() };
+        s.gpus[1].asleep = false;
+        assert_eq!(shown_gpu(&s, &info, Some(&game)), Some(0));
+        info.gpus[1].integrated = true;
+        assert_eq!(shown_gpu(&s, &info, None), Some(0), "the busiest, none discrete");
     }
 
     /// With its glass made clear, its words are outlined where the outline is on (as it is unless turned off), and
