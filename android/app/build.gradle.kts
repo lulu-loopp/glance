@@ -14,8 +14,8 @@ android {
         applicationId = "dev.weiyi.glance.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 25
-        versionName = "0.5.4"
+        versionCode = 26
+        versionName = "0.5.5"
     }
 
     // The key the app is published under is its owner's alone: kept outside
