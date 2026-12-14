@@ -3740,17 +3740,22 @@ fn put_slider(settings: &mut Settings, field: Field, value: f32) {
 /// What the board module describes: the board, its sensors `read`, and otherwise why they are not (a switch that does
 /// nothing would look broken). On a `laptop` that is no failure: its board's temperatures and fans are its maker's
 /// embedded controller's, and most makers do not open them (some do: its fans read through its firmware are shown).
-fn board_said(read: bool, laptop: bool, board: &str, lang: Lang) -> Option<String> {
-    let said = match (read, laptop) {
-        (true, _) => return (!board.is_empty()).then(|| board.to_string()),
-        (false, true) => pick(
-            lang,
-            "笔记本的主板温度与风扇转速由厂商的嵌入式控制器管理，多数机型不对外提供，因此无法显示。CPU、显卡与硬盘的温度不受影响",
-            "A laptop's board temperatures and fan speeds are managed by its maker's embedded controller, which most models don't open to other programs, so they can't be shown. CPU, graphics and drive temperatures are not affected",
-        ),
-        (false, false) => pick(lang, "未能读取主板传感器，原因见“通用”页中的诊断信息", "Couldn't read the motherboard sensors. See the diagnostics on the General page for why"),
-    };
-    Some(said.to_string())
+fn board_said(read: bool, board: &str, lang: Lang) -> Option<String> {
+    match read {
+        true => (!board.is_empty()).then(|| board.to_string()),
+        false => Some(pick(lang, "未能读取主板传感器，原因见“通用”页中的诊断信息", "Couldn't read the motherboard sensors. See the diagnostics on the General page for why").to_string()),
+    }
+}
+
+/// Whether module `id` is listed among those to show, of a machine that has shown `seen` (a `laptop` or not): not one
+/// it cannot have. A battery only where one was seen, the board's sensors on a laptop only where any were read (its
+/// maker's controller keeps them, as most do: nothing has failed). A desktop's board not read is listed, to say why.
+fn offered(id: &str, seen: &super::seen::Seen, laptop: bool) -> bool {
+    match id {
+        "battery" => seen.battery,
+        "board" => !laptop || seen.board.is_some(),
+        _ => true,
+    }
 }
 
 fn update_offer(state: update::State, lang: Lang) -> (String, Vec<(String, Target, Button)>) {
@@ -4350,8 +4355,13 @@ impl Ui {
                         }
                     }
                 };
-                let (folded, listed): (Vec<&prefs::ModuleEntry>, Vec<&prefs::ModuleEntry>) =
-                    self.prefs.modules.iter().filter(|entry| entry.id != "lyrics").partition(|entry| self.folded(&entry.id));
+                // (Not a module this machine cannot have: see `offered`.)
+                let laptop = crate::laptop::this_machine();
+                let shown: Vec<&prefs::ModuleEntry> = {
+                    let seen = crate::app().controller.seen.lock().unwrap();
+                    self.prefs.modules.iter().filter(|entry| entry.id != "lyrics" && offered(&entry.id, &seen, laptop)).collect()
+                };
+                let (folded, listed): (Vec<&prefs::ModuleEntry>, Vec<&prefs::ModuleEntry>) = shown.into_iter().partition(|entry| self.folded(&entry.id));
                 for entry in listed {
                     module(rows, &entry.id);
                 }
@@ -6985,7 +6995,7 @@ impl Ui {
             "disk" => (p("磁盘", "Disk"), (!info.drives.is_empty()).then(|| info.drives.join(pick(lang, "、", ", ")))),
             "processes" => (p("进程", "Processes"), Some(p("在面板上单击表头可排序", "Click a column heading on the panel to sort"))),
             "storage" => (p("存储", "Storage"), Some(p("各分区的剩余空间与所选文件夹的大小", "Free space on each drive and the size of chosen folders"))),
-            "board" => (p("主板", "Motherboard"), board_said(crate::app().controller.seen.lock().unwrap().board.is_some(), crate::laptop::this_machine(), &info.board, lang)),
+            "board" => (p("主板", "Motherboard"), board_said(crate::app().controller.seen.lock().unwrap().board.is_some(), &info.board, lang)),
             "battery" => (p("电池", "Battery"), None),
             "devices" => (p("设备", "Devices"), Some(p("蓝牙、罗技、2.4G 接收器与 Xbox 设备的电量，有设备连接时显示", "Battery of Bluetooth, Logitech, 2.4 GHz receiver and Xbox devices, shown while one is connected"))),
             "game" => (p("游戏", "Game"), Some(p("全屏游戏的帧率与资源占用", "A fullscreen game's frame rate and resource use"))),
@@ -14333,20 +14343,30 @@ mod tests {
         assert_eq!(trusted_count(&[phone(true)], None), 1);
     }
 
-    /// The board's sensors not read, it is said why: on a laptop, that its maker's controller keeps them (as most
-    /// do), not that they failed to be read. Read, or on a desktop, as before.
+    /// A desktop's board not read says why (see the diagnostics). Read, its name.
     #[test]
-    fn a_laptops_board_not_read_says_its_maker_keeps_it() {
+    fn a_desktops_board_not_read_says_where_to_see_why() {
         for lang in [Lang::Zh, Lang::En] {
-            let laptop = board_said(false, true, "LENOVO LNVNB161216", lang).unwrap();
-            let desktop = board_said(false, false, "MAG B650", lang).unwrap();
-            assert_ne!(laptop, desktop);
-            assert!(laptop.contains(pick(lang, "笔记本", "laptop")), "{laptop}");
-            assert!(!laptop.contains(pick(lang, "未能读取", "could not be read")), "{laptop}");
+            let desktop = board_said(false, "MAG B650", lang).unwrap();
             assert!(desktop.contains(pick(lang, "诊断信息", "diagnostics")), "{desktop}");
-            assert_eq!(board_said(true, true, "LENOVO LNVNB161216", lang).as_deref(), Some("LENOVO LNVNB161216"));
-            assert_eq!(board_said(true, false, "", lang), None);
+            assert_eq!(board_said(true, "LENOVO LNVNB161216", lang).as_deref(), Some("LENOVO LNVNB161216"));
+            assert_eq!(board_said(true, "", lang), None);
         }
+    }
+
+    /// A module the machine cannot have is not listed: no battery seen, a laptop's board with nothing read. A desktop's
+    /// board not read is, and a laptop's whose fans were read, and every other module.
+    #[test]
+    fn a_module_this_machine_cannot_have_is_not_listed() {
+        let mut seen = crate::ui::seen::Seen::default();
+        assert!(!offered("battery", &seen, true));
+        assert!(!offered("board", &seen, true));
+        assert!(offered("board", &seen, false));
+        assert!(offered("cpu", &seen, true));
+        seen.battery = true;
+        seen.board = Some(crate::ui::seen::BoardSeen { temps: Vec::new(), fans: vec!["cpu_fan".into()], turning: Vec::new() });
+        assert!(offered("battery", &seen, true));
+        assert!(offered("board", &seen, true));
     }
 
     /// An update that cannot be taken here, its installer not downloaded or not passing its check, is offered from
