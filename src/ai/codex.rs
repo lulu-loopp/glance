@@ -11,7 +11,7 @@
 //! asked of the account itself, as Codex asks for them, with the sign-in Codex keeps (see `signed_in`,
 //! `providers::codex`): read, never changed, and sent only to ChatGPT.
 
-use super::{key, moment, Limit, Read, TitleKind, Told, Tokens, Tool, Window};
+use super::{key, moment, share, Limit, Read, TitleKind, Told, Tokens, Tool, Window};
 use serde::Deserialize;
 
 /// The id of the account's own limit (others are those of a model limited apart).
@@ -74,7 +74,7 @@ struct Limits {
 
 #[derive(Deserialize)]
 struct LimitWindow {
-    used_percent: Option<f32>,
+    used_percent: Option<f64>,
     window_minutes: Option<u32>,
     /// When it starts again: seconds since 1970 (as Codex tells it now), or from the line's time (as it did).
     resets_at: Option<u64>,
@@ -174,7 +174,7 @@ fn limit(limits: Limits, at: u64, told: &mut Vec<Told>) {
         .flatten()
         .filter_map(|window| {
             let resets = window.resets_at.map(|at| at * 1000).or(window.resets_in_seconds.map(|after| at + after * 1000));
-            Some(Window { minutes: window.window_minutes?, used: window.used_percent?, resets })
+            Some(Window { minutes: window.window_minutes?, used: share(window.used_percent.filter(|used| used.is_finite())?), resets })
         })
         .collect();
     if windows.is_empty() {

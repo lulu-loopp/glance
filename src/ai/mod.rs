@@ -330,6 +330,9 @@ pub struct Ledger {
     /// whole the next time).
     touched: Touched,
     kept: Option<(u64, u64, u64)>,
+    /// How many times it was kept whole: each time kept whole it is another, even as it was before, so parts kept after
+    /// the one before are never taken after it.
+    wholes: u64,
     /// Whether every record was read since Glance started (see `refresh`): till then, what was spent is as it was kept
     /// as Glance last ran, today's not known (not kept).
     recorded: bool,
@@ -507,9 +510,16 @@ impl Ledger {
             let begun = parts_len >= PARTS_BEGINNING;
             if (parts_len.max(PARTS_BEGINNING) + part.len() as u64) * 2 <= whole_len {
                 let written = (|| {
-                    use std::io::{SeekFrom, Write};
-                    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(!begun).open(dir.join(PARTS))?;
+                    use std::io::{Read, SeekFrom, Write};
+                    let mut file = std::fs::OpenOptions::new().read(begun).write(true).create(!begun).truncate(!begun).open(dir.join(PARTS))?;
                     if begun {
+                        // (Written after what is there only where that is still what was kept: not cut short or
+                        // begun anew by another meanwhile.)
+                        let mut beginning = [0; PARTS_BEGINNING as usize];
+                        file.read_exact(&mut beginning)?;
+                        if beginning[..8] != *PARTS_MAGIC || beginning[8..] != base.to_le_bytes() || file.metadata()?.len() < parts_len {
+                            return Err(std::io::Error::other("the parts kept are not as they were kept"));
+                        }
                         file.set_len(parts_len)?;
                         file.seek(SeekFrom::Start(parts_len))?;
                     } else {
@@ -527,6 +537,7 @@ impl Ledger {
                 // (Not known how much was written: kept whole.)
             }
         }
+        self.wholes += 1;
         let bytes = self.to_bytes();
         write_whole(dir, FILE, &bytes)?;
         // (Those kept over the one before are not read with this one: let go of.)
@@ -1002,6 +1013,7 @@ impl Ledger {
             titled: self.titled.iter().map(|((tool, id), kind)| (*tool, id.clone(), *kind as u8)).collect(),
             limits: self.limits.clone(),
             paid: self.paid.clone(),
+            wholes: self.wholes,
         };
         let mut bytes = serde_json::to_vec(&kept).expect("what was read is written");
         bytes.push(b'\n');
@@ -1042,6 +1054,7 @@ impl Ledger {
             unkeyed: Default::default(),
             touched: Touched::default(),
             kept: None,
+            wholes: kept.wholes,
             recorded: false,
         })
     }
@@ -1060,6 +1073,14 @@ struct Kept {
     limits: Vec<Limit>,
     #[serde(default)]
     paid: Vec<Paid>,
+    /// How many times it was kept whole (see `Ledger::wholes`).
+    #[serde(default)]
+    wholes: u64,
+}
+
+/// A share used, from 0 to 100, of one told as a number (one that is none, as JSON keeps it, is never read back).
+fn share(used: f64) -> f32 {
+    used.clamp(0.0, 100.0) as f32
 }
 
 /// The day (since 1970, by UTC) the moment `ms` falls in: responses counted are let go of a day at a time.

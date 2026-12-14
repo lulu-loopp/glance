@@ -236,7 +236,9 @@ pub(super) fn keep_in(folder: &Path, index: &Index, kept: Kept) -> io::Result<In
         out.write_all(&VERSION.to_le_bytes())?;
         out.write_all(&flags(index, kept).to_le_bytes())?;
         out.write_all(&kept.serial.to_le_bytes())?;
-        out.write_all(&0u32.to_le_bytes())?;
+        // (Its number, in a place not read: an index kept whole again as it was is still another, so what changed
+        // over the one before is never taken to have changed over it.)
+        out.write_all(&(number as u32).to_le_bytes())?;
         let cursor = kept.journal.unwrap_or(Cursor { journal: 0, next: 0 });
         out.write_all(&cursor.journal.to_le_bytes())?;
         out.write_all(&cursor.next.to_le_bytes())?;
@@ -274,6 +276,16 @@ fn kept_from(flags: u32, serial: u32, journal: u64, next: i64) -> Option<Kept> {
 /// the part is, then what the index was kept with as it was (see `flags`) and where its journal had come to.
 const CHANGES_BEGINNING: usize = 24;
 const PART_HEAD: usize = 32;
+
+/// The beginning of the changes file of the drive of `serial` over the index of `base` sum.
+fn changes_beginning(serial: u32, base: u64) -> [u8; CHANGES_BEGINNING] {
+    let mut beginning = [0; CHANGES_BEGINNING];
+    beginning[..8].copy_from_slice(CHANGES_MAGIC);
+    beginning[8..12].copy_from_slice(&CHANGES_VERSION.to_le_bytes());
+    beginning[12..16].copy_from_slice(&serial.to_le_bytes());
+    beginning[16..].copy_from_slice(&base.to_le_bytes());
+    beginning
+}
 
 /// The changes file of each drive (by its serial) as it was last read or written: the index it changed over (by its
 /// sum) and how long it is, as far as it is as written (what is after that, a part cut short as the PC went off, is
@@ -333,8 +345,15 @@ pub(super) fn keep_changes_in(folder: &Path, index: &Index, kept: Kept) -> io::R
     match changes_known(kept.serial).filter(|&(over, _)| over == base) {
         Some((_, len)) => {
             let written = (|| {
-                use std::io::{Seek, SeekFrom};
-                let mut file = std::fs::OpenOptions::new().write(true).open(&path)?;
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
+                // (Written after what is there only where that is still what was kept: not cut short or begun anew
+                // by another meanwhile.)
+                let mut beginning = [0; CHANGES_BEGINNING];
+                file.read_exact(&mut beginning)?;
+                if beginning != changes_beginning(kept.serial, base) || file.metadata()?.len() < len {
+                    return Err(io::Error::other("what changed before is not as it was kept"));
+                }
                 file.set_len(len)?;
                 file.seek(SeekFrom::Start(len))?;
                 file.write_all(&part)?;
@@ -353,10 +372,7 @@ pub(super) fn keep_changes_in(folder: &Path, index: &Index, kept: Kept) -> io::R
             let new = changes_writing(folder, kept.serial);
             let written = (|| {
                 let mut file = std::fs::File::create(&new)?;
-                file.write_all(CHANGES_MAGIC)?;
-                file.write_all(&CHANGES_VERSION.to_le_bytes())?;
-                file.write_all(&kept.serial.to_le_bytes())?;
-                file.write_all(&base.to_le_bytes())?;
+                file.write_all(&changes_beginning(kept.serial, base))?;
                 file.write_all(&part)?;
                 file.sync_all()?;
                 drop(file);
@@ -377,11 +393,13 @@ pub(super) fn keep_changes_in(folder: &Path, index: &Index, kept: Kept) -> io::R
 /// as written and kept after the one before; and what the last was kept with. None where none was kept over that
 /// index.
 fn changes_over(folder: &Path, index: &mut Index, serial: u32) -> Option<Kept> {
+    // (What was known of it before is of another reading: what is written after what it holds must be what it holds
+    // over this one, or begun anew.)
+    changes_now(serial, None);
     let bytes = std::fs::read(changes_file(folder, serial)).ok()?;
     let base = index.base_sum()?;
-    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     let u64_at = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
-    if bytes.get(..8)? != CHANGES_MAGIC || u32_at(8)? != CHANGES_VERSION || u32_at(12)? != serial || u64_at(16)? != base {
+    if bytes.get(..CHANGES_BEGINNING)? != changes_beginning(serial, base) {
         return None;
     }
     let (mut at, mut kept) = (CHANGES_BEGINNING, None);
@@ -563,6 +581,15 @@ mod tests {
         assert_eq!(changes_bytes(0xABCF, index.base_sum()), 0);
         keep_part(&mut index, at(350));
         assert_eq!(read(), (abc(&["a.txt", "b.txt", "d.txt", "e.txt"]), at(350)));
+        // Cut short by another meanwhile: nothing written after what is left of it (the next kept whole).
+        let path = changes_file(&folder, 0xABCF);
+        let short = std::fs::read(&path).unwrap()[..CHANGES_BEGINNING].to_vec();
+        std::fs::write(&path, &short).unwrap();
+        add(&mut index, "f.txt", 24);
+        assert!(keep_changes_in(&folder, &index, at(400)).is_err());
+        assert!(keep_changes_in(&folder, &index, at(400)).is_err(), "not begun anew without what was kept before");
+        assert_eq!(std::fs::read(&path).unwrap(), short);
+        assert_eq!(read(), (abc(&["a.txt", "b.txt", "d.txt"]), at(300)));
         drop(index);
         // That one not as written: the one before is read, with no part over it (what was over it was begun anew).
         let last = file(&folder, 0xABCF, 2);
@@ -571,6 +598,60 @@ mod tests {
         bytes[middle] ^= 0x40;
         std::fs::write(&last, bytes).unwrap();
         assert_eq!(read(), (abc(&["a.txt"]), kept));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Read with what changed over it not read (the file held by another meanwhile): what changes after is begun anew
+    /// over it, not written after what was kept over it before.
+    #[test]
+    fn what_changed_not_read_is_not_written_after() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = std::env::temp_dir().join(format!("glance-search-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let kept = Kept { serial: 0xABD1, journal: None, whole: true, elevated: Some(true) };
+        // (The root listed holding only `keep` of what it held.)
+        let list = |index: &mut Index, keep: &[&str]| {
+            let before = index.children(&std::collections::HashSet::from([ROOT]));
+            let items: Vec<Item> = before[&ROOT]
+                .iter()
+                .filter(|&&place| keep.contains(&index.name(place).to_string_lossy().as_ref()))
+                .map(|&place| Item { name: index.name(place).encode_wide().collect(), id: 0, attributes: 0x20, tag: 0, stat: index.stat(place) })
+                .collect();
+            let mut changes = Changes::default();
+            index.list(ROOT, &items, &before[&ROOT], &mut changes);
+            index.finish(changes);
+        };
+        let alive = |index: &Index| (1..index.len()).filter(|&place| index.entry(place).alive()).map(|place| index.name(place).to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let mut index = keep_in(&folder, &index(&["a.txt", "b.txt"]), kept).unwrap();
+        list(&mut index, &["a.txt"]);
+        keep_changes_in(&folder, &index, kept).unwrap();
+        index.changes_kept();
+        drop(index);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(changes_file(&folder, 0xABD1)).unwrap();
+        let (mut index, _) = kept_in(&folder, 0xABD1).unwrap();
+        drop(held);
+        assert_eq!(alive(&index), ["a.txt", "b.txt"]);
+        list(&mut index, &["b.txt"]);
+        keep_changes_in(&folder, &index, kept).unwrap();
+        drop(index);
+        let (index, _) = kept_in(&folder, 0xABD1).unwrap();
+        assert_eq!(alive(&index), ["b.txt"], "b.txt not let go of again");
+        drop(index);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// An index kept whole again as it was is another (what changed over the one before is not taken over it).
+    #[test]
+    fn an_index_kept_whole_again_is_another() {
+        let folder = std::env::temp_dir().join(format!("glance-search-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let kept = Kept { serial: 0xABD0, journal: None, whole: true, elevated: Some(true) };
+        let first = keep_in(&folder, &index(&["a.txt"]), kept).unwrap();
+        let second = keep_in(&folder, &first, kept).unwrap();
+        assert_eq!(names(&first), names(&second));
+        assert_ne!(first.base_sum(), second.base_sum());
+        drop((first, second));
         let _ = std::fs::remove_dir_all(&folder);
     }
 

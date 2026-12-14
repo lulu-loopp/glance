@@ -9,7 +9,7 @@
 
 use serde_json::Value;
 
-use super::{Balance, Failed, Limit, Tool, Window};
+use super::{share, Balance, Failed, Limit, Tool, Window};
 
 /// One of what a provider's account is read by: its key's name among the keys given (see `keys`), and the
 /// environment variables its own tools read it from, the first of them first.
@@ -164,11 +164,6 @@ fn moment(value: &Value, seconds_below: f64) -> Option<u64> {
     }
     let count = number(value).filter(|count| *count > 0.0)?;
     Some(if count < seconds_below { count * 1000.0 } else { count } as u64)
-}
-
-/// A share used, from 0 to 100.
-fn share(used: f64) -> f32 {
-    used.clamp(0.0, 100.0) as f32
 }
 
 /// An account's limit as it was read at `now`.

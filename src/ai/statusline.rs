@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
-use super::{Limit, Tool, Window};
+use super::{share, Limit, Tool, Window};
 
 /// The flag Claude Code runs Glance with as its status line.
 pub const ASKED: &str = "--statusline";
@@ -53,7 +53,7 @@ struct Rates {
 /// How much of a window is used (0 to 100) and when it starts again (seconds since 1970).
 #[derive(Deserialize)]
 struct Rate {
-    used_percentage: f32,
+    used_percentage: f64,
     resets_at: Option<f64>,
 }
 
@@ -64,7 +64,7 @@ fn limit_in(given: Given, plan: Option<String>, now: u64) -> Option<Limit> {
     let rates = given.rate_limits?;
     let windows: Vec<Window> = [(300, rates.five_hour), (10080, rates.seven_day)]
         .into_iter()
-        .filter_map(|(minutes, rate)| rate.map(|rate| Window { minutes, used: rate.used_percentage, resets: rate.resets_at.map(|seconds| (seconds * 1000.0) as u64) }))
+        .filter_map(|(minutes, rate)| rate.filter(|rate| rate.used_percentage.is_finite()).map(|rate| Window { minutes, used: share(rate.used_percentage), resets: rate.resets_at.map(|seconds| (seconds * 1000.0) as u64) }))
         .collect();
     (!windows.is_empty()).then(|| Limit { tool: Tool::Claude, id: ID.into(), name: None, plan, windows, balance: None, told: now })
 }

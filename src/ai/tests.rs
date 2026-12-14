@@ -424,26 +424,32 @@ fn keeps_what_changed_a_part_at_a_time() {
         assert_eq!((&one.files, &one.counted, one.titled.len()), (&other.files, &other.counted, other.titled.len()));
     };
 
-    // Read on: a part after the whole.
-    append(&records.join("p").join("t.jsonl"), &claude("s2", "msg_x", "req_x", "2026-11-18T11:30:00Z", "claude-opus-5-5", 5, 0, 0, 0));
+    // Read on: a part after the whole (a session last answered before the days kept, its file last written to as they
+    // begin).
+    append(&records.join("p").join("t.jsonl"), &claude("s2", "msg_x", "req_x", "2026-10-01T11:30:00Z", "claude-opus-5-5", 5, 0, 0, 0));
+    std::fs::File::options().write(true).open(records.join("p").join("t.jsonl")).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(NOON - 31 * DAY_MS)).unwrap();
     append(&file, "{\"type\":\"custom-title\",\"sessionId\":\"s1\",\"customTitle\":\"Fans\"}\n");
     ledger.refresh(&roots, NOON);
     ledger.limits.push(Limit { tool: Tool::Codex, id: "codex".to_string(), name: None, plan: None, windows: vec![Window { minutes: 300, used: 1.5, resets: None }], balance: None, told: NOON });
     ledger.save(&dir).unwrap();
     assert!(std::fs::read(dir.join(FILE)).unwrap() == whole, "the whole as it was");
     let one_part = std::fs::metadata(dir.join(PARTS)).unwrap().len();
+    let s2 = (Tool::Claude, "s2".to_string());
+    assert!(ledger.sessions.contains_key(&s2));
     let mut again = Ledger::load(&dir);
     same(&again, &ledger);
     assert!(!again.refresh(&roots, NOON), "nothing read again");
 
-    // Another part: one session let go of (its file not written to within the days kept), the other read on.
+    // Another part, two days on: one session let go of (its file not written to within the days kept), the other read on.
     append(&file, &claude("s1", "msg_y", "req_y", "2026-11-18T11:45:00Z", "claude-opus-5-5", 7, 0, 0, 0));
     std::fs::File::options().write(true).open(records.join("p").join("t.jsonl")).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(NOON - 40 * DAY_MS)).unwrap();
-    ledger.refresh(&roots, NOON);
+    ledger.refresh(&roots, NOON + 2 * DAY_MS);
+    assert!(!ledger.sessions.contains_key(&s2), "let go of");
     let before = Ledger::load(&dir);
     ledger.save(&dir).unwrap();
     assert!(std::fs::metadata(dir.join(PARTS)).unwrap().len() > one_part);
     same(&Ledger::load(&dir), &ledger);
+    assert!(!Ledger::load(&dir).sessions.contains_key(&s2));
 
     // The last part cut short: read as far as the one before, the next written in its place.
     let parts = std::fs::read(dir.join(PARTS)).unwrap();
@@ -453,6 +459,26 @@ fn keeps_what_changed_a_part_at_a_time() {
     append(&file, &claude("s1", "msg_z", "req_z", "2026-11-18T11:50:00Z", "claude-opus-5-5", 9, 0, 0, 0));
     cut.refresh(&roots, NOON);
     cut.save(&dir).unwrap();
+    same(&Ledger::load(&dir), &cut);
+
+    // Cut short by another meanwhile: nothing written after what is left, kept whole instead.
+    std::fs::write(dir.join(PARTS), &std::fs::read(dir.join(PARTS)).unwrap()[..PARTS_BEGINNING as usize]).unwrap();
+    append(&file, &claude("s1", "msg_w", "req_w", "2026-11-18T11:52:00Z", "claude-opus-5-5", 3, 0, 0, 0));
+    cut.refresh(&roots, NOON);
+    cut.save(&dir).unwrap();
+    assert!(!dir.join(PARTS).exists());
+    same(&Ledger::load(&dir), &cut);
+
+    // Kept whole again as it was: the parts kept after the one before (were they not let go of) are not taken after it.
+    let whole_before = std::fs::read(dir.join(FILE)).unwrap();
+    cut.limits.push(Limit { tool: Tool::Kimi, id: "kimi".to_string(), name: None, plan: None, windows: vec![Window { minutes: 300, used: 2.0, resets: None }], balance: None, told: NOON });
+    cut.save(&dir).unwrap();
+    let stale = std::fs::read(dir.join(PARTS)).unwrap();
+    cut.limits.pop();
+    cut.kept = None;
+    cut.save(&dir).unwrap();
+    std::fs::write(dir.join(PARTS), &stale).unwrap();
+    assert!(std::fs::read(dir.join(FILE)).unwrap() != whole_before);
     same(&Ledger::load(&dir), &cut);
 
     // The parts grown past half the whole: kept whole anew, the parts let go of.
