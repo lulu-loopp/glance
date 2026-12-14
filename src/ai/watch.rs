@@ -385,7 +385,7 @@ enum Gated {
 /// with all of them as they are, and `kept` as each changes it: the next start shows it so, whatever comes after), and
 /// what `limits` takes of the status line (Claude's limits: one small file, read at once and as it is written),
 /// unless it is no longer `wanted` or `heard` ends first.
-fn ready_in(ledger: &mut Ledger, ready: impl Fn() -> bool, wanted: &impl Fn() -> bool, told: &impl Fn(), kept: &impl Fn(&Ledger), limits: &impl Fn(&mut Ledger) -> bool, heard: &Receiver<Heard>) -> Gated {
+fn ready_in(ledger: &mut Ledger, ready: impl Fn() -> bool, wanted: &impl Fn() -> bool, told: &impl Fn(), kept: &impl Fn(&mut Ledger), limits: &impl Fn(&mut Ledger) -> bool, heard: &Receiver<Heard>) -> Gated {
     if limits(ledger) {
         kept(ledger);
     }
@@ -448,7 +448,7 @@ fn tell(ledger: &Ledger, now: u64, told: &impl Fn()) {
 }
 
 /// What was read kept in `dir` (not kept: noted, read afresh as Glance starts).
-fn keep_in(ledger: &Ledger, dir: &std::path::Path) {
+fn keep_in(ledger: &mut Ledger, dir: &std::path::Path) {
     if let Err(error) = ledger.save(dir) {
         crate::journal::note(format!("AI usage: not kept ({error})"));
     }

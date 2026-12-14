@@ -48,6 +48,13 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 pub const QUARTER_MS: u64 = 15 * 60 * 1000;
 /// The file Glance keeps what it read in, in its local folder.
 const FILE: &str = "ai-usage.bin";
+/// What changed since it was kept whole, kept beside it a part at a time (see `Ledger::save`).
+const PARTS: &str = "ai-usage.parts";
+const PARTS_MAGIC: &[u8; 8] = b"GLNCAIPT";
+/// How long the parts file's beginning is (its magic and the sum of the ledger kept whole they changed over), and what
+/// each part has besides what changed (how long it is, and its sum).
+const PARTS_BEGINNING: u64 = 16;
+const PART_BESIDES: usize = 16;
 /// How the records are read, told with what was kept: one more each time more is read of a record than before, so what
 /// was kept from a reading that read less is let go of and read afresh (each file is read on from where it was left
 /// off, which would never see what the older reading did not read). 1: Claude Code's own titles and its users' prompts.
@@ -318,9 +325,58 @@ pub struct Ledger {
     /// kept from one run to the next).
     failed: BTreeMap<Tool, Failed>,
     unkeyed: std::collections::BTreeSet<Tool>,
+    /// What changed since it was last kept, and how it was kept: the sum of what was kept whole, how long the parts
+    /// file kept after it is (none: none begun over it) and how long the whole is (bytes). None: not kept yet (kept
+    /// whole the next time).
+    touched: Touched,
+    kept: Option<(u64, u64, u64)>,
     /// Whether every record was read since Glance started (see `refresh`): till then, what was spent is as it was kept
     /// as Glance last ran, today's not known (not kept).
     recorded: bool,
+}
+
+/// What changed in a ledger since it was last kept, by what each part of it is known by: each kept as it is now, or
+/// as gone (see `Part`); the responses counted since, and the days whose responses were let go of.
+#[derive(Default)]
+struct Touched {
+    files: HashSet<PathBuf>,
+    spent: HashSet<(Tool, String, u32)>,
+    sessions: HashSet<(Tool, String)>,
+    titled: HashSet<(Tool, String)>,
+    counted: Vec<(u32, u64)>,
+    days_gone: Vec<u32>,
+}
+
+/// What changed in a ledger, as a part of it kept after what was kept whole: each that changed as it is now, none
+/// where it is gone, the limits and accounts as they are (a few), and the days whose responses were let go of (the
+/// responses counted since are kept after it, as the whole's are).
+#[derive(Serialize, Deserialize)]
+struct Part {
+    files: Vec<(String, Option<Read>)>,
+    spent: Vec<(Tool, String, u32, Option<Tokens>)>,
+    sessions: Vec<(Tool, String, Option<Session>)>,
+    titled: Vec<(Tool, String, Option<u8>)>,
+    days_gone: Vec<u32>,
+    limits: Vec<Limit>,
+    paid: Vec<Paid>,
+}
+
+/// FNV-1a, 64 bits: whether what is read is what was written.
+fn sum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |sum, &byte| (sum ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3))
+}
+
+/// Whether what `kept` says is kept is: where it is not, `gone` told first.
+fn gone_unless<T>(kept: bool, gone: impl FnOnce() -> T) -> bool {
+    if !kept {
+        gone();
+    }
+    kept
+}
+
+/// How a session's title was found, as it is kept.
+fn title_kind(kind: u8) -> Option<TitleKind> {
+    [TitleKind::Asked, TitleKind::Summed, TitleKind::Titled, TitleKind::Named].get(kind as usize).copied()
 }
 
 /// What was spent as it stood at `now`, as what shows it needs it: today's by tool and model, each of the last seven
@@ -405,9 +461,29 @@ pub fn roots() -> Vec<(Tool, PathBuf)> {
 }
 
 impl Ledger {
-    /// What was kept in `dir` (none kept, or kept unreadably: nothing, to be read afresh).
+    /// What was kept in `dir`, whole and the parts kept after it, each in turn as far as it is as written (none kept,
+    /// or kept unreadably: nothing, to be read afresh).
     pub fn load(dir: &Path) -> Ledger {
-        std::fs::read(dir.join(FILE)).ok().and_then(|bytes| Ledger::from_bytes(&bytes)).unwrap_or_default()
+        let Some((mut ledger, whole)) = std::fs::read(dir.join(FILE)).ok().and_then(|bytes| Some((Ledger::from_bytes(&bytes)?, bytes))) else {
+            return Ledger::default();
+        };
+        let base = sum(&whole);
+        let mut parts_len = 0;
+        if let Ok(parts) = std::fs::read(dir.join(PARTS)) {
+            if parts.get(..8) == Some(PARTS_MAGIC) && parts.get(8..16).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes) == Some(base) {
+                let mut at = PARTS_BEGINNING as usize;
+                while let Some(part) = parts.get(at..at + 8).and_then(|b| usize::try_from(u64::from_le_bytes(b.try_into().unwrap())).ok()).filter(|&len| len >= PART_BESIDES).and_then(|len| parts.get(at..at.checked_add(len)?)) {
+                    let (body, kept_sum) = part.split_at(part.len() - 8);
+                    if sum(body) != u64::from_le_bytes(kept_sum.try_into().unwrap()) || !ledger.take_part(&body[8..]) {
+                        break;
+                    }
+                    at += part.len();
+                }
+                parts_len = at as u64;
+            }
+        }
+        ledger.kept = Some((base, parts_len, whole.len() as u64));
+        ledger
     }
 
     /// Whether anything was ever read into it: records, or a provider's account.
@@ -420,10 +496,117 @@ impl Ledger {
         !self.files.is_empty() || !self.paid.is_empty() || !self.limits.is_empty()
     }
 
-    /// Kept in `dir`, whole or not at all.
-    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+    /// Kept in `dir`: what changed since it was last kept, as a part after those kept after the whole, till they are
+    /// half as long as the whole, then the whole anew (written whole or not at all), the parts kept over the one
+    /// before let go of. (A month of records is megabytes, what changes in ten minutes of work kilobytes.) A part not
+    /// written whole is written over by the next.
+    pub fn save(&mut self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        write_whole(dir, FILE, &self.to_bytes())
+        if let Some((base, parts_len, whole_len)) = self.kept {
+            let part = self.part_bytes();
+            let begun = parts_len >= PARTS_BEGINNING;
+            if (parts_len.max(PARTS_BEGINNING) + part.len() as u64) * 2 <= whole_len {
+                let written = (|| {
+                    use std::io::{SeekFrom, Write};
+                    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(!begun).open(dir.join(PARTS))?;
+                    if begun {
+                        file.set_len(parts_len)?;
+                        file.seek(SeekFrom::Start(parts_len))?;
+                    } else {
+                        file.write_all(PARTS_MAGIC)?;
+                        file.write_all(&base.to_le_bytes())?;
+                    }
+                    file.write_all(&part)?;
+                    file.sync_all()
+                })();
+                if written.is_ok() {
+                    self.kept = Some((base, parts_len.max(PARTS_BEGINNING) + part.len() as u64, whole_len));
+                    self.touched = Touched::default();
+                    return Ok(());
+                }
+                // (Not known how much was written: kept whole.)
+            }
+        }
+        let bytes = self.to_bytes();
+        write_whole(dir, FILE, &bytes)?;
+        // (Those kept over the one before are not read with this one: let go of.)
+        let _ = std::fs::remove_file(dir.join(PARTS));
+        self.kept = Some((sum(&bytes), 0, bytes.len() as u64));
+        self.touched = Touched::default();
+        Ok(())
+    }
+
+    /// What changed since it was last kept, as a part to be kept after it (see `save`): how long it is, the part as
+    /// JSON on a line of its own, the responses counted since (each its day and its key, little-endian), and its sum.
+    fn part_bytes(&self) -> Vec<u8> {
+        let touched = &self.touched;
+        let part = Part {
+            files: touched.files.iter().map(|path| (path.to_string_lossy().into_owned(), self.files.get(path).cloned())).collect(),
+            spent: touched.spent.iter().map(|key| (key.0, key.1.clone(), key.2, self.spent.get(key).copied())).collect(),
+            sessions: touched.sessions.iter().map(|key| (key.0, key.1.clone(), self.sessions.get(key).cloned())).collect(),
+            titled: touched.titled.iter().map(|key| (key.0, key.1.clone(), self.titled.get(key).map(|kind| *kind as u8))).collect(),
+            days_gone: touched.days_gone.clone(),
+            limits: self.limits.clone(),
+            paid: self.paid.clone(),
+        };
+        let mut bytes = 0u64.to_le_bytes().to_vec();
+        serde_json::to_writer(&mut bytes, &part).expect("what changed is written");
+        bytes.push(b'\n');
+        for &(day, key) in &touched.counted {
+            if self.counted.get(&day).is_some_and(|keys| keys.contains(&key)) {
+                bytes.extend(day.to_le_bytes());
+                bytes.extend(key.to_le_bytes());
+            }
+        }
+        let len = bytes.len() as u64 + 8;
+        bytes[..8].copy_from_slice(&len.to_le_bytes());
+        let kept_sum = sum(&bytes);
+        bytes.extend(kept_sum.to_le_bytes());
+        bytes
+    }
+
+    /// A part `part_bytes` kept (without its length and sum) taken in over what it holds, whole or not at all.
+    /// Whether it was.
+    fn take_part(&mut self, bytes: &[u8]) -> bool {
+        let Some(line) = memchr::memchr(b'\n', bytes) else { return false };
+        let Ok(part) = serde_json::from_slice::<Part>(&bytes[..line]) else { return false };
+        let counted = &bytes[line + 1..];
+        if !counted.len().is_multiple_of(12) || part.titled.iter().any(|(_, _, kind)| kind.is_some_and(|kind| title_kind(kind).is_none())) {
+            return false;
+        }
+        for day in part.days_gone {
+            self.counted.remove(&day);
+        }
+        for (path, read) in part.files {
+            match read {
+                Some(read) => self.files.insert(PathBuf::from(path), read),
+                None => self.files.remove(Path::new(&path)),
+            };
+        }
+        for (tool, model, at, tokens) in part.spent {
+            match tokens {
+                Some(tokens) => self.spent.insert((tool, model, at), tokens),
+                None => self.spent.remove(&(tool, model, at)),
+            };
+        }
+        for (tool, id, session) in part.sessions {
+            match session {
+                Some(session) => self.sessions.insert((tool, id), session),
+                None => self.sessions.remove(&(tool, id)),
+            };
+        }
+        for (tool, id, kind) in part.titled {
+            match kind.and_then(title_kind) {
+                Some(kind) => self.titled.insert((tool, id), kind),
+                None => self.titled.remove(&(tool, id)),
+            };
+        }
+        (self.limits, self.paid) = (part.limits, part.paid);
+        for one in counted.chunks_exact(12) {
+            let day = u32::from_le_bytes(one[..4].try_into().unwrap());
+            self.counted.entry(day).or_default().insert(u64::from_le_bytes(one[4..].try_into().unwrap()));
+        }
+        true
     }
 
     /// Every record under `roots` read as far as it has grown since it was last read, at `now` (ms since 1970): files
@@ -467,6 +650,7 @@ impl Ledger {
             };
             #[cfg(not(windows))]
             let told: Vec<Told> = Vec::new();
+            self.touched.files.insert(path.to_path_buf());
             self.files.insert(path.to_path_buf(), Read { len, modified, at: len, ..Read::default() });
             let mut changed = false;
             for told in told {
@@ -518,6 +702,7 @@ impl Ledger {
         read.tail = tail_of(&mut file, read.at);
         read.len = len;
         read.modified = modified;
+        self.touched.files.insert(path.to_path_buf());
         self.files.insert(path.to_path_buf(), read);
         changed
     }
@@ -531,6 +716,8 @@ impl Ledger {
                     return false;
                 }
                 self.counted.entry(day(at)).or_default().insert(key);
+                self.touched.counted.push((day(at), key));
+                self.touched.spent.insert((tool, model.clone(), quarter(at)));
                 self.spent.entry((tool, model.clone(), quarter(at))).or_default().add(tokens);
                 let session = self.session(tool, &session, modified);
                 session.model = Some(model);
@@ -544,6 +731,7 @@ impl Ledger {
                     return false;
                 }
                 self.titled.insert((tool, session.clone()), kind);
+                self.touched.titled.insert((tool, session.clone()));
                 let session = self.session(tool, &session, modified);
                 let changed = session.title.as_deref() != Some(&title);
                 session.title = Some(title);
@@ -671,6 +859,7 @@ impl Ledger {
 
     /// Session `id` of `tool`, told of in a file written to at `modified`.
     fn session(&mut self, tool: Tool, id: &str, modified: u64) -> &mut Session {
+        self.touched.sessions.insert((tool, id.to_string()));
         let session = self.sessions.entry((tool, id.to_string())).or_insert_with(|| Session { tool, id: id.to_string(), title: None, folder: None, model: None, last: 0, spent: BTreeMap::new(), seen: 0 });
         session.seen = session.seen.max(modified);
         session
@@ -682,15 +871,21 @@ impl Ledger {
         let (first_quarter, first_day) = (quarter(from), day(from));
         let before = (self.spent.len(), self.sessions.len(), self.files.len(), self.counted.len());
         let before_limits = self.limits.len();
-        self.spent.retain(|(_, _, at), _| *at >= first_quarter);
-        self.sessions.retain(|_, session| session.seen >= from || session.last >= from);
-        for session in self.sessions.values_mut() {
+        // (Each let go of kept as gone, as what changed: see `save`.)
+        let touched = &mut self.touched;
+        self.spent.retain(|key, _| gone_unless(key.2 >= first_quarter, || touched.spent.insert(key.clone())));
+        self.sessions.retain(|key, session| gone_unless(session.seen >= from || session.last >= from, || touched.sessions.insert(key.clone())));
+        for (key, session) in self.sessions.iter_mut() {
+            let had = session.spent.len();
             session.spent.retain(|at, _| *at >= first_quarter);
+            if session.spent.len() != had {
+                touched.sessions.insert(key.clone());
+            }
         }
         let sessions = &self.sessions;
-        self.titled.retain(|key, _| sessions.contains_key(key));
-        self.files.retain(|_, read| read.modified >= from);
-        self.counted.retain(|at, _| *at >= first_day);
+        self.titled.retain(|key, _| gone_unless(sessions.contains_key(key), || touched.titled.insert(key.clone())));
+        self.files.retain(|path, read| gone_unless(read.modified >= from, || touched.files.insert(path.clone())));
+        self.counted.retain(|at, _| gone_unless(*at >= first_day, || touched.days_gone.push(*at)));
         self.limits.retain(|limit| limit.told >= from);
         before != (self.spent.len(), self.sessions.len(), self.files.len(), self.counted.len()) || before_limits != self.limits.len()
     }
@@ -835,17 +1030,18 @@ impl Ledger {
         if kept.read_as != READ_AS {
             return None;
         }
-        let kind = |kind: u8| [TitleKind::Asked, TitleKind::Summed, TitleKind::Titled, TitleKind::Named].get(kind as usize).copied();
         Some(Ledger {
             files: kept.files.into_iter().map(|(path, read)| (PathBuf::from(path), read)).collect(),
             spent: kept.spent.into_iter().map(|(tool, model, at, tokens)| ((tool, model, at), tokens)).collect(),
             sessions: kept.sessions.into_iter().map(|session| ((session.tool, session.id.clone()), session)).collect(),
-            titled: kept.titled.into_iter().filter_map(|(tool, id, kind_of)| Some(((tool, id), kind(kind_of)?))).collect(),
+            titled: kept.titled.into_iter().filter_map(|(tool, id, kind_of)| Some(((tool, id), title_kind(kind_of)?))).collect(),
             limits: kept.limits,
             counted,
             paid: kept.paid,
             failed: BTreeMap::new(),
             unkeyed: Default::default(),
+            touched: Touched::default(),
+            kept: None,
             recorded: false,
         })
     }
