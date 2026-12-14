@@ -6,7 +6,8 @@
 //!
 //! Each drive's index is changed by one thread alone, its own (see `follow`), which keeps it anew on disk between
 //! its rounds of listing (never in one, whose entries' places it holds), as what changed since it was last kept
-//! grows, now and then, and as Glance quits.
+//! grows, now and then, and as Glance quits: what changed since it was kept whole alone, till that grows large (see
+//! `whole`).
 //!
 //! Not begun till the machine has settled after it started (see `settle`), or till search is called up, all of it on
 //! threads in the background, listing through the machine's one pool (see `walk::Pool`).
@@ -1001,6 +1002,34 @@ fn mark_changed(volume: &Volume, changed: &mut HashSet<u64>) -> Option<bool> {
     }
 }
 
+/// What changed since an index was kept whole is kept beside it, a part at a time (each only what changed since the
+/// last), till all of it is this share of the whole (or what it holds in memory `HELD_MOST`): the index kept whole
+/// then, and what changed begun anew. Kept so, what is written over a while is what changed and the whole once for
+/// each half of it that changed in all.
+const CHANGES_SHARE: usize = 2;
+
+/// Why `index` of the drive of `serial` is to be kept whole, where it is: never kept whole yet, or what changed since
+/// is large (see `CHANGES_SHARE`), or holds much memory or many dead, or what of it was kept is no longer where it was
+/// (its file could not be written to).
+fn whole(index: &Index, serial: u32) -> Option<String> {
+    let kept = store::changes_bytes(serial, index.base_sum());
+    let changes = kept + index.changes_len();
+    let mb = |bytes: usize| bytes as f64 / (1 << 20) as f64;
+    if index.base_sum().is_none() {
+        Some("never kept whole".into())
+    } else if index.untidy() {
+        Some("many dead".into())
+    } else if index.held() > HELD_MOST {
+        Some(format!("what changed holding {:.1} MB", mb(index.held())))
+    } else if changes * CHANGES_SHARE > index.base_bytes() {
+        Some(format!("what changed {:.1} MB of {:.1} MB", mb(changes), mb(index.base_bytes())))
+    } else if index.parts_kept() && kept == 0 {
+        Some("what changed before not where it was kept".into())
+    } else {
+        None
+    }
+}
+
 /// When a drive's index was last kept, whether it changed since, and, where keeping it failed, when it is tried
 /// again and how long that waited.
 struct Keeping {
@@ -1053,15 +1082,28 @@ impl Keeping {
         };
         if self.changed && due {
             if let Some(kept) = *volume.kept.lock().unwrap() {
-                // (Written while it is searched, as nothing else changes it: in its place once read back.)
+                // (Written while it is searched, as nothing else changes it: in its place once read back. What changed
+                // alone, where that is little beside the whole: it stays as it is.)
                 let written = {
                     let index = volume.index.read().unwrap();
-                    store::keep(&index, kept)
+                    match whole(&index, volume.drive.serial) {
+                        Some(why) => {
+                            // (Rare: said each time.)
+                            crate::journal::note(format!("search: {} kept whole ({why})", volume.drive.path));
+                            store::keep(&index, kept).map(Some)
+                        }
+                        None => store::keep_changes(&index, kept).map(|()| None),
+                    }
                 };
                 match written {
                     Ok(index) => {
-                        volume.put(index);
-                        store::let_go(volume.drive.serial);
+                        match index {
+                            Some(index) => {
+                                volume.put(index);
+                                store::let_go(volume.drive.serial);
+                            }
+                            None => volume.index.write().unwrap().changes_kept(),
+                        }
                         self.kept(Instant::now());
                     }
                     Err(error) => {

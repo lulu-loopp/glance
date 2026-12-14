@@ -7,6 +7,12 @@
 //! place): written whole under another name, put on the disk, then named as kept, and read where it lies from then
 //! on. The one before is kept too, those before it let go of. Checked whole as it is read: one that is not as
 //! written is not used.
+//!
+//! What changed since it was kept whole is kept apart, beside it (see `keep_changes`), as it changes on: a few
+//! megabytes written now and then, not the whole index (a large drive's is a couple of hundred), which is written
+//! anew only once what changed grows large (see `super::Keeping`). Read with the index it was kept over, and only
+//! with that one: one not as written, or kept over another, is not used, and what changed since that index was
+//! kept is read from its drive's journal again.
 
 use super::index::Index;
 use std::io::{self, BufWriter, Write};
@@ -17,6 +23,8 @@ use windows::Win32::Storage::FileSystem::{CreateFileW, GetFileSizeEx, FILE_ATTRI
 use windows::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY};
 
 const MAGIC: &[u8; 8] = b"GLNCSRCH";
+const CHANGES_MAGIC: &[u8; 8] = b"GLNCCHNG";
+const CHANGES_VERSION: u32 = 2;
 /// (4: each entry's stat kept after the entries. 5: whether each file is kept in the cloud alone. 6: whether it was
 /// listed with an administrator's rights.)
 const VERSION: u32 = 6;
@@ -147,6 +155,16 @@ fn writing(folder: &Path, serial: u32, number: u64) -> PathBuf {
     folder.join(format!("{serial:08X}.{number:016X}.new"))
 }
 
+/// The file what changed since the index of the drive of `serial` was kept whole is kept in, and the one it is
+/// written to first.
+fn changes_file(folder: &Path, serial: u32) -> PathBuf {
+    folder.join(format!("{serial:08X}.changes"))
+}
+
+fn changes_writing(folder: &Path, serial: u32) -> PathBuf {
+    folder.join(format!("{serial:08X}.changes.new"))
+}
+
 /// The numbers of the files the drive of `serial` has kept (each as `file` names it), the last first; and those
 /// begun but never finished (each as `writing` names it).
 fn numbers(folder: &Path, serial: u32) -> (Vec<u64>, Vec<u64>) {
@@ -216,8 +234,7 @@ pub(super) fn keep_in(folder: &Path, index: &Index, kept: Kept) -> io::Result<In
         let mut out = Summed { out: BufWriter::with_capacity(1 << 20, std::fs::File::create(&new)?), sum: Sum::new() };
         out.write_all(MAGIC)?;
         out.write_all(&VERSION.to_le_bytes())?;
-        let flags = u32::from(index.by_id()) | u32::from(kept.journal.is_some()) << 1 | u32::from(!kept.whole) << 2 | u32::from(kept.elevated == Some(true)) << 3;
-        out.write_all(&flags.to_le_bytes())?;
+        out.write_all(&flags(index, kept).to_le_bytes())?;
         out.write_all(&kept.serial.to_le_bytes())?;
         out.write_all(&0u32.to_le_bytes())?;
         let cursor = kept.journal.unwrap_or(Cursor { journal: 0, next: 0 });
@@ -240,6 +257,148 @@ pub(super) fn keep_in(folder: &Path, index: &Index, kept: Kept) -> io::Result<In
         let _ = std::fs::remove_file(&new);
     }
     read
+}
+
+/// What `kept` says of an index, as it is kept with it.
+fn flags(index: &Index, kept: Kept) -> u32 {
+    u32::from(index.by_id()) | u32::from(kept.journal.is_some()) << 1 | u32::from(!kept.whole) << 2 | u32::from(kept.elevated == Some(true)) << 3
+}
+
+/// What `kept` says, read from `flags` and the journal's place (`journal`, `next`) kept with them, of the drive of
+/// `serial` (none where they cannot be what was kept).
+fn kept_from(flags: u32, serial: u32, journal: u64, next: i64) -> Option<Kept> {
+    (flags & !15 == 0).then(|| Kept { serial, journal: (flags & 2 != 0).then_some(Cursor { journal, next }), whole: flags & 4 == 0, elevated: Some(flags & 8 != 0) })
+}
+
+/// How long a changes file's beginning is, and what is kept before each part of what changed in it (bytes): how long
+/// the part is, then what the index was kept with as it was (see `flags`) and where its journal had come to.
+const CHANGES_BEGINNING: usize = 24;
+const PART_HEAD: usize = 32;
+
+/// The changes file of each drive (by its serial) as it was last read or written: the index it changed over (by its
+/// sum) and how long it is, as far as it is as written (what is after that, a part cut short as the PC went off, is
+/// written over).
+static CHANGES: std::sync::Mutex<Option<std::collections::HashMap<u32, (u64, u64)>>> = std::sync::Mutex::new(None);
+
+fn changes_known(serial: u32) -> Option<(u64, u64)> {
+    CHANGES.lock().unwrap().as_ref()?.get(&serial).copied()
+}
+
+fn changes_now(serial: u32, known: Option<(u64, u64)>) {
+    let mut all = CHANGES.lock().unwrap();
+    let all = all.get_or_insert_with(Default::default);
+    match known {
+        Some(known) => all.insert(serial, known),
+        None => all.remove(&serial),
+    };
+}
+
+/// How many bytes what changed since the index of the drive of `serial` was kept whole takes, kept beside it (none
+/// where nothing is kept over the index it has now, of `base` sum).
+pub fn changes_bytes(serial: u32, base: Option<u64>) -> usize {
+    changes_known(serial).filter(|&(over, _)| Some(over) == base).map_or(0, |(_, len)| len as usize)
+}
+
+/// What changed in `index` since what changed was last kept (see `Index::write_changes`), kept with `kept` after it,
+/// beside the index it changed over: the part written after what is kept as written, and put on the disk. The first
+/// over an index, a file begun anew: written whole under another name, put on the disk, then named as kept in place
+/// of the one before (which changed over another). (Where it could not be, what was kept before stands: with the
+/// journal read again from where it was.) What changed is then taken to be kept (see `Index::changes_kept`).
+pub fn keep_changes(index: &Index, kept: Kept) -> io::Result<()> {
+    keep_changes_in(&folder(), index, kept)
+}
+
+/// One part of what changed: how long it is, what it was kept with, what changed, and its sum.
+fn part(index: &Index, kept: Kept) -> io::Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(PART_HEAD + index.changes_len() + 8);
+    body.extend_from_slice(&0u64.to_le_bytes());
+    body.extend_from_slice(&flags(index, kept).to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    let cursor = kept.journal.unwrap_or(Cursor { journal: 0, next: 0 });
+    body.extend_from_slice(&cursor.journal.to_le_bytes());
+    body.extend_from_slice(&cursor.next.to_le_bytes());
+    index.write_changes(&mut body)?;
+    let len = body.len() as u64 + 8;
+    body[..8].copy_from_slice(&len.to_le_bytes());
+    let mut sum = Sum::new();
+    sum.add(&body);
+    body.extend_from_slice(&sum.0.to_le_bytes());
+    Ok(body)
+}
+
+pub(super) fn keep_changes_in(folder: &Path, index: &Index, kept: Kept) -> io::Result<()> {
+    let base = index.base_sum().ok_or_else(|| io::Error::other("never kept whole"))?;
+    let part = part(index, kept)?;
+    let path = changes_file(folder, kept.serial);
+    match changes_known(kept.serial).filter(|&(over, _)| over == base) {
+        Some((_, len)) => {
+            let written = (|| {
+                use std::io::{Seek, SeekFrom};
+                let mut file = std::fs::OpenOptions::new().write(true).open(&path)?;
+                file.set_len(len)?;
+                file.seek(SeekFrom::Start(len))?;
+                file.write_all(&part)?;
+                file.sync_all()
+            })();
+            match written {
+                Ok(()) => changes_now(kept.serial, Some((base, len + part.len() as u64))),
+                // (Not known how much was written: the next begun anew.)
+                Err(_) => changes_now(kept.serial, None),
+            }
+            written
+        }
+        // (Begun anew only with all that changed since the index was kept whole.)
+        None if index.parts_kept() => Err(io::Error::other("what changed before is not where it was kept")),
+        None => {
+            let new = changes_writing(folder, kept.serial);
+            let written = (|| {
+                let mut file = std::fs::File::create(&new)?;
+                file.write_all(CHANGES_MAGIC)?;
+                file.write_all(&CHANGES_VERSION.to_le_bytes())?;
+                file.write_all(&kept.serial.to_le_bytes())?;
+                file.write_all(&base.to_le_bytes())?;
+                file.write_all(&part)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&new, &path)
+            })();
+            match written {
+                Ok(()) => changes_now(kept.serial, Some((base, (CHANGES_BEGINNING + part.len()) as u64))),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&new);
+                }
+            }
+            written
+        }
+    }
+}
+
+/// What changed since `index` (as kept whole) was kept, beside it, held over it again, part by part, as far as each is
+/// as written and kept after the one before; and what the last was kept with. None where none was kept over that
+/// index.
+fn changes_over(folder: &Path, index: &mut Index, serial: u32) -> Option<Kept> {
+    let bytes = std::fs::read(changes_file(folder, serial)).ok()?;
+    let base = index.base_sum()?;
+    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let u64_at = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
+    if bytes.get(..8)? != CHANGES_MAGIC || u32_at(8)? != CHANGES_VERSION || u32_at(12)? != serial || u64_at(16)? != base {
+        return None;
+    }
+    let (mut at, mut kept) = (CHANGES_BEGINNING, None);
+    while let Some(part) = u64_at(at).and_then(|len| usize::try_from(len).ok()).filter(|&len| len >= PART_HEAD + 8).and_then(|len| bytes.get(at..at.checked_add(len)?)) {
+        let (body, sum_bytes) = part.split_at(part.len() - 8);
+        let mut sum = Sum::new();
+        sum.add(body);
+        let flags = u32::from_le_bytes(body[8..12].try_into().unwrap());
+        let read = kept_from(flags, serial, u64::from_le_bytes(body[16..24].try_into().unwrap()), i64::from_le_bytes(body[24..32].try_into().unwrap()));
+        let Some(read) = read.filter(|_| sum.0 == u64::from_le_bytes(sum_bytes.try_into().unwrap()) && flags & 1 == u32::from(index.by_id())) else { break };
+        if !index.take_changes(&body[PART_HEAD..]) {
+            break;
+        }
+        (at, kept) = (at + part.len(), Some(read));
+    }
+    changes_now(serial, Some((base, at as u64)));
+    kept
 }
 
 /// The files of the drive of `serial` but the last two let go of (they are read no more), and those begun but never
@@ -268,7 +427,10 @@ pub fn kept(serial: u32) -> Option<(Index, Kept)> {
 }
 
 pub(super) fn kept_in(folder: &Path, serial: u32) -> Option<(Index, Kept)> {
-    numbers(folder, serial).0.into_iter().find_map(|number| read(&file(folder, serial, number), serial))
+    let (mut index, kept) = numbers(folder, serial).0.into_iter().find_map(|number| read(&file(folder, serial, number), serial))?;
+    // (What was kept with what changed is the index as it is with it.)
+    let kept = changes_over(folder, &mut index, serial).unwrap_or(kept);
+    Some((index, kept))
 }
 
 fn read(path: &std::path::Path, serial: u32) -> Option<(Index, Kept)> {
@@ -341,6 +503,74 @@ mod tests {
         drop(read);
         as_version(3);
         assert!(kept_in(&folder, 0xABCE).is_none());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// What changed since an index was kept whole, kept beside it a part at a time, is read with it, with where the
+    /// journal had come to as the last part was kept. A part not as written is not read, nor those after it, and the
+    /// next is written in its place. Once the index is kept whole anew, what changed over the one before is not read
+    /// with it (it is with the one before, read where the last one is not as written).
+    #[test]
+    fn what_changed_is_kept_beside_the_index() {
+        use std::os::windows::ffi::OsStrExt;
+        let folder = std::env::temp_dir().join(format!("glance-search-changes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let kept = Kept { serial: 0xABCF, journal: Some(Cursor { journal: 7, next: 99 }), whole: true, elevated: Some(true) };
+        let add = |index: &mut Index, name: &str, id: u64| {
+            let before = index.children(&std::collections::HashSet::from([ROOT]));
+            let mut items: Vec<Item> = before[&ROOT].iter().map(|&place| Item { name: index.name(place).encode_wide().collect(), id: 0, attributes: 0x20, tag: 0, stat: index.stat(place) }).collect();
+            items.push(Item { name: name.encode_utf16().collect(), id, attributes: 0x20, tag: 0, stat: Default::default() });
+            let mut changes = Changes::default();
+            index.list(ROOT, &items, &before[&ROOT], &mut changes);
+            index.finish(changes);
+        };
+        let at = |next: i64| Kept { journal: Some(Cursor { journal: 7, next }), ..kept };
+        let keep_part = |index: &mut Index, kept: Kept| {
+            keep_changes_in(&folder, index, kept).unwrap();
+            index.changes_kept();
+        };
+        let read = || {
+            let (index, kept) = kept_in(&folder, 0xABCF).unwrap();
+            (names(&index), kept)
+        };
+        let abc = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let mut index = keep_in(&folder, &index(&["a.txt"]), kept).unwrap();
+        add(&mut index, "b.txt", 20);
+        keep_part(&mut index, at(150));
+        let first = std::fs::metadata(changes_file(&folder, 0xABCF)).unwrap().len();
+        add(&mut index, "c.txt", 21);
+        keep_part(&mut index, at(200));
+        assert_eq!(read(), (abc(&["a.txt", "b.txt", "c.txt"]), at(200)));
+        drop(index);
+
+        // The last part not as written: read as far as the one before, and the next written in its place.
+        let path = changes_file(&folder, 0xABCF);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[first as usize + 40] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let (mut index, read_kept) = kept_in(&folder, 0xABCF).unwrap();
+        assert_eq!((names(&index), read_kept), (abc(&["a.txt", "b.txt"]), at(150)));
+        add(&mut index, "d.txt", 22);
+        keep_part(&mut index, at(250));
+        assert_eq!(read(), (abc(&["a.txt", "b.txt", "d.txt"]), at(250)));
+
+        // Kept whole anew: what changed over the one before is not read with it, and what changes now is kept anew.
+        let anew = keep_in(&folder, &index, at(300)).unwrap();
+        drop(index);
+        let mut index = anew;
+        assert_eq!(read(), (abc(&["a.txt", "b.txt", "d.txt"]), at(300)));
+        add(&mut index, "e.txt", 23);
+        assert_eq!(changes_bytes(0xABCF, index.base_sum()), 0);
+        keep_part(&mut index, at(350));
+        assert_eq!(read(), (abc(&["a.txt", "b.txt", "d.txt", "e.txt"]), at(350)));
+        drop(index);
+        // That one not as written: the one before is read, with no part over it (what was over it was begun anew).
+        let last = file(&folder, 0xABCF, 2);
+        let mut bytes = std::fs::read(&last).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x40;
+        std::fs::write(&last, bytes).unwrap();
+        assert_eq!(read(), (abc(&["a.txt"]), kept));
         let _ = std::fs::remove_dir_all(&folder);
     }
 

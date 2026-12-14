@@ -268,7 +268,33 @@ pub struct Index {
     /// given an id of its own from `made`.
     by_id: bool,
     made: u64,
+    /// What changed since what changed was last kept (see `write_changes`).
+    since: Since,
 }
+
+/// What changed in an index since what changed in it was last kept (see `Index::write_changes`): how much of each of
+/// its runs was kept then (what is after is new), the entries kept then that changed since (their folders, what they
+/// are, their stats), the folders whose places by their ids changed, and the entries put in folders, in turn.
+#[derive(Default)]
+struct Since {
+    entries: usize,
+    folded: usize,
+    written: usize,
+    ids: usize,
+    chinese: usize,
+    touched: HashSet<u32>,
+    folders: HashSet<u64>,
+    adopted: Vec<(u32, u32)>,
+    /// Whether what changed was kept since the base was (else what changes is all since the base).
+    parts: bool,
+}
+
+/// How long an entry added is kept in what changed (its stat after it), one of those kept before that changed, a
+/// folder's place by its id, and an entry put in a folder (bytes).
+const ADDED: usize = 32;
+const TOUCHED: usize = 26;
+const FOLDER: usize = 13;
+const ADOPTED: usize = 8;
 
 /// The first id given a folder by `Index` (where the drive's are not kept).
 const MADE: u64 = 1 << 63;
@@ -316,7 +342,7 @@ fn folded_in<'a>(entries: &[Entry], run: &'a [u8], place: usize) -> &'a str {
 
 impl Index {
     fn empty(by_id: bool) -> Self {
-        Index { base: None, changed: HashMap::new(), changed_stats: HashMap::new(), entries: Vec::new(), stats: Vec::new(), folded: Vec::new(), written: Vec::new(), folders: HashMap::new(), ids: Vec::new(), chinese: Vec::new(), adopted: HashMap::new(), dead: 0, by_id, made: MADE }
+        Index { base: None, changed: HashMap::new(), changed_stats: HashMap::new(), entries: Vec::new(), stats: Vec::new(), folded: Vec::new(), written: Vec::new(), folders: HashMap::new(), ids: Vec::new(), chinese: Vec::new(), adopted: HashMap::new(), dead: 0, by_id, made: MADE, since: Since::default() }
     }
 
     /// An index of a drive whose root folder has `root_id` (a drive whose folders are known `by_id`, else by their
@@ -363,6 +389,7 @@ impl Index {
     }
 
     fn set_stat(&mut self, place: u32, stat: Stat) {
+        self.touch(place);
         let base_len = self.base_len();
         if place < base_len {
             self.changed_stats.insert(place, stat);
@@ -371,9 +398,22 @@ impl Index {
         }
     }
 
+    /// The entry at `place` changed: kept again with what changed, where it was kept before.
+    fn touch(&mut self, place: u32) {
+        if (place as usize) < self.base_len() as usize + self.since.entries {
+            self.since.touched.insert(place);
+        }
+    }
+
+    fn adopt(&mut self, folder: u32, place: u32) {
+        self.adopted.entry(folder).or_default().push(place);
+        self.since.adopted.push((folder, place));
+    }
+
     fn set_entry(&mut self, place: u32, entry: Entry) {
+        self.touch(place);
         if self.entry(place).parent != entry.parent {
-            self.adopted.entry(entry.parent).or_default().push(place);
+            self.adopt(entry.parent, place);
         }
         let base_len = self.base_len();
         if place < base_len {
@@ -411,7 +451,7 @@ impl Index {
         }
         self.entries.push(Entry { parent, at: at as u32, written, written_len, flags });
         self.stats.push(stat);
-        self.adopted.entry(parent).or_default().push(place);
+        self.adopt(parent, place);
         place
     }
 
@@ -427,6 +467,7 @@ impl Index {
     /// The folder added at `place` known by `id`.
     fn set_id(&mut self, place: u32, id: u64) {
         self.folders.insert(id, Some(place));
+        self.since.folders.insert(id);
         self.ids.push((place, id));
     }
 
@@ -535,6 +576,7 @@ impl Index {
             if let Some(id) = self.id(place) {
                 if self.known(id) == Some(place) {
                     self.folders.insert(id, None);
+                    self.since.folders.insert(id);
                 }
             }
         }
@@ -1138,9 +1180,251 @@ impl Index {
         Some(Index { base: Some(base), made, ..Index::empty(by_id) })
     }
 
+    /// The base it changed over (as it was last kept whole), told by the sum its file ends with: none where it has
+    /// none.
+    pub fn base_sum(&self) -> Option<u64> {
+        let bytes = self.base.as_ref()?.bytes.slice();
+        Some(u64::from_le_bytes(bytes.get(bytes.len().checked_sub(8)?..)?.try_into().ok()?))
+    }
+
+    /// How large the base is, in bytes (none where it has none).
+    pub fn base_bytes(&self) -> usize {
+        self.base.as_ref().map_or(0, |base| base.bytes.slice().len())
+    }
+
+    /// How many bytes what changed since what changed was last kept takes, kept (see `write_changes`).
+    pub fn changes_len(&self) -> usize {
+        let since = &self.since;
+        CHANGES_HEADER
+            + (self.entries.len() - since.entries) * ADDED
+            + (self.folded.len() - since.folded)
+            + (self.written.len() - since.written)
+            + (self.ids.len() - since.ids) * 12
+            + (self.chinese.len() - since.chinese) * 4
+            + since.touched.len() * TOUCHED
+            + since.folders.len() * FOLDER
+            + since.adopted.len() * ADOPTED
+    }
+
+    /// What changed since what changed was last kept (since the base, the first time), to be kept after it (see
+    /// `take_changes`): how much of each run was kept before (what it is kept after must have as much), how much is
+    /// added to each, how many kept before changed, folders' places changed and entries put in folders there are,
+    /// how many are dead and the ids given so far; then the entries added (their stats after each), their names folded
+    /// and as written, the folders added with their ids, those holding Chinese, the entries kept before that changed
+    /// (their folders, what they are, their stats: their names never change in place), the folders' places by their
+    /// ids where they changed (none: no folder has the id any more), and the entries put in folders, in turn. All
+    /// little-endian.
+    pub fn write_changes(&self, out: &mut impl Write) -> io::Result<()> {
+        let since = &self.since;
+        let counts = [
+            since.entries,
+            since.folded,
+            since.written,
+            since.ids,
+            since.chinese,
+            self.entries.len() - since.entries,
+            self.folded.len() - since.folded,
+            self.written.len() - since.written,
+            self.ids.len() - since.ids,
+            self.chinese.len() - since.chinese,
+            since.touched.len(),
+            since.folders.len(),
+            since.adopted.len(),
+            self.dead,
+        ];
+        for count in counts {
+            out.write_all(&(count as u64).to_le_bytes())?;
+        }
+        out.write_all(&self.made.to_le_bytes())?;
+        for (entry, stat) in self.entries[since.entries..].iter().zip(&self.stats[since.entries..]) {
+            for part in [entry.parent, entry.at, entry.written] {
+                out.write_all(&part.to_le_bytes())?;
+            }
+            out.write_all(&entry.written_len.to_le_bytes())?;
+            out.write_all(&entry.flags.to_le_bytes())?;
+            out.write_all(&stat.written.to_le_bytes())?;
+            out.write_all(&stat.size.to_le_bytes())?;
+        }
+        out.write_all(&self.folded[since.folded..])?;
+        out.write_all(&self.written[since.written..])?;
+        for &(place, id) in &self.ids[since.ids..] {
+            out.write_all(&place.to_le_bytes())?;
+            out.write_all(&id.to_le_bytes())?;
+        }
+        for &place in &self.chinese[since.chinese..] {
+            out.write_all(&place.to_le_bytes())?;
+        }
+        for &place in &since.touched {
+            let (entry, stat) = (self.entry(place), self.stat(place));
+            out.write_all(&place.to_le_bytes())?;
+            out.write_all(&entry.parent.to_le_bytes())?;
+            out.write_all(&entry.flags.to_le_bytes())?;
+            out.write_all(&stat.written.to_le_bytes())?;
+            out.write_all(&stat.size.to_le_bytes())?;
+        }
+        for &id in &since.folders {
+            let place = self.folders.get(&id).copied().flatten();
+            out.write_all(&id.to_le_bytes())?;
+            out.write_all(&[u8::from(place.is_some())])?;
+            out.write_all(&place.unwrap_or(NONE).to_le_bytes())?;
+        }
+        for &(folder, place) in &since.adopted {
+            out.write_all(&folder.to_le_bytes())?;
+            out.write_all(&place.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// What changed, as `write_changes` kept it, kept: what changes from now is kept after it.
+    pub fn changes_kept(&mut self) {
+        self.since = Since { entries: self.entries.len(), folded: self.folded.len(), written: self.written.len(), ids: self.ids.len(), chinese: self.chinese.len(), parts: true, ..Since::default() };
+    }
+
+    /// Whether what changed since the base was kept, a part of it or more (what changes now is kept after it).
+    pub fn parts_kept(&self) -> bool {
+        self.since.parts
+    }
+
+    /// What `write_changes` kept in `bytes` held over it again, after what it held already, as it was when that was
+    /// kept; whether it was (not where it is not what it can be: kept after something else, or not as written; it
+    /// is then as it was).
+    pub fn take_changes(&mut self, bytes: &[u8]) -> bool {
+        let taken = self.changes_from(bytes).is_some();
+        if taken {
+            self.changes_kept();
+        }
+        taken
+    }
+
+    fn changes_from(&mut self, bytes: &[u8]) -> Option<()> {
+        let mut reading = Reading { bytes, at: 0 };
+        let mut counts = [0usize; 14];
+        for count in counts.iter_mut() {
+            *count = usize::try_from(u64::from_le_bytes(reading.take(8)?.try_into().ok()?)).ok()?;
+        }
+        let [had_entries, had_folded, had_written, had_ids, had_chinese, added, folded_len, written_len, ids_len, chinese_len, touched_len, folders_len, adopted_len, dead] = counts;
+        let made = u64::from_le_bytes(reading.take(8)?.try_into().ok()?);
+        // (Kept after what it holds, and only that.)
+        if [had_entries, had_folded, had_written, had_ids, had_chinese] != [self.entries.len(), self.folded.len(), self.written.len(), self.ids.len(), self.chinese.len()] {
+            return None;
+        }
+        let base_len = self.base_len() as usize;
+        let was_len = self.len() as usize;
+        let len = was_len.checked_add(added)?;
+        if len >= NONE as usize || dead > len || made < self.made || (self.by_id && made != self.made) {
+            return None;
+        }
+        let u16_of = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        let u32_of = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let u64_of = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let part = reading.take(added.checked_mul(ADDED)?)?;
+        let added_entries: Vec<(Entry, Stat)> = part
+            .chunks_exact(ADDED)
+            .map(|one| (Entry { parent: u32_of(one, 0), at: u32_of(one, 4), written: u32_of(one, 8), written_len: u16_of(one, 12), flags: u16_of(one, 14) }, Stat { written: u64_of(one, 16) as i64, size: u64_of(one, 24) }))
+            .collect();
+        let folded = reading.take(folded_len)?;
+        let written = reading.take(written_len)?;
+        // Names: each where the one before ended, ended by a 0 and nowhere else, as UTF-8; as written within what is
+        // held, whole UTF-16 units. Each entry in a folder there is (the root alone in none), and what it can be.
+        std::str::from_utf8(folded).ok()?;
+        let (folded_all, written_all) = (had_folded + folded_len, had_written + written_len);
+        let mut name_at = had_folded;
+        for (n, (entry, _)) in added_entries.iter().enumerate() {
+            let name_end = added_entries.get(n + 1).map_or(folded_all, |(after, _)| after.at as usize);
+            if entry.at as usize != name_at || name_end <= name_at || name_end > folded_all || folded[name_end - 1 - had_folded] != 0 || folded[name_at - had_folded..name_end - 1 - had_folded].contains(&0) {
+                return None;
+            }
+            name_at = name_end;
+            if entry.written != AS_FOLDED && (entry.written_len == 0 || entry.written_len % 2 != 0 || (entry.written as usize).checked_add(entry.written_len as usize)? > written_all) {
+                return None;
+            }
+            if (entry.written == AS_FOLDED && entry.written_len != 0) || entry.flags & !flag::ALL != 0 {
+                return None;
+            }
+            if entry.parent as usize >= len && !(entry.parent == NONE && was_len + n == ROOT as usize) {
+                return None;
+            }
+        }
+        if name_at != folded_all {
+            return None;
+        }
+        let part = reading.take(ids_len.checked_mul(12)?)?;
+        let ids: Vec<(u32, u64)> = part.chunks_exact(12).map(|one| (u32_of(one, 0), u64_of(one, 4))).collect();
+        let last_id = self.ids.last().map(|&(place, _)| place);
+        if ids.windows(2).any(|two| two[0].0 >= two[1].0) || ids.first().is_some_and(|&(place, _)| last_id.is_some_and(|last| place <= last)) || ids.iter().any(|&(place, _)| (place as usize) < base_len || place as usize >= len) {
+            return None;
+        }
+        let part = reading.take(chinese_len.checked_mul(4)?)?;
+        let chinese: Vec<u32> = part.chunks_exact(4).map(|one| u32_of(one, 0)).collect();
+        if chinese.iter().any(|&place| (place as usize) < base_len || place as usize >= len) {
+            return None;
+        }
+        let part = reading.take(touched_len.checked_mul(TOUCHED)?)?;
+        let touched: Vec<(u32, u32, u16, Stat)> = part.chunks_exact(TOUCHED).map(|one| (u32_of(one, 0), u32_of(one, 4), u16_of(one, 8), Stat { written: u64_of(one, 10) as i64, size: u64_of(one, 18) })).collect();
+        if touched.iter().any(|&(place, parent, flags, _)| place as usize >= was_len || (parent as usize >= len && !(place == ROOT && parent == NONE)) || flags & !flag::ALL != 0) {
+            return None;
+        }
+        let part = reading.take(folders_len.checked_mul(FOLDER)?)?;
+        let folders: Vec<(u64, Option<u32>)> = part.chunks_exact(FOLDER).map(|one| (u64_of(one, 0), (one[8] == 1).then(|| u32_of(one, 9)), one[8])).filter_map(|(id, place, some)| (some <= 1).then_some((id, place))).collect();
+        if folders.len() != folders_len || folders.iter().any(|&(_, place)| place.is_some_and(|place| place as usize >= len)) {
+            return None;
+        }
+        let part = reading.take(adopted_len.checked_mul(ADOPTED)?)?;
+        let adopted: Vec<(u32, u32)> = part.chunks_exact(ADOPTED).map(|one| (u32_of(one, 0), u32_of(one, 4))).collect();
+        if adopted.iter().any(|&(folder, place)| folder as usize >= len || place as usize >= len) || reading.at != bytes.len() {
+            return None;
+        }
+        // All of it what it can be: held.
+        self.folded.extend_from_slice(folded);
+        self.written.extend_from_slice(written);
+        for (entry, stat) in added_entries {
+            self.entries.push(entry);
+            self.stats.push(stat);
+        }
+        self.ids.extend(ids);
+        self.chinese.extend(chinese);
+        for (place, parent, flags, stat) in touched {
+            let entry = Entry { parent, flags, ..self.entry(place) };
+            if (place as usize) < base_len {
+                self.changed.insert(place, entry);
+                match self.base.as_ref().is_some_and(|base| base.stats()[place as usize] == stat) {
+                    true => self.changed_stats.remove(&place),
+                    false => self.changed_stats.insert(place, stat),
+                };
+            } else {
+                self.entries[place as usize - base_len] = entry;
+                self.stats[place as usize - base_len] = stat;
+            }
+        }
+        self.folders.extend(folders);
+        for (folder, place) in adopted {
+            self.adopted.entry(folder).or_default().push(place);
+        }
+        (self.dead, self.made) = (dead, made);
+        Some(())
+    }
+
     /// The ids given folders so far (where the drive keeps none).
     pub fn made(&self) -> u64 {
         self.made
+    }
+}
+
+/// How long what `Index::write_changes` writes before its parts is (bytes).
+const CHANGES_HEADER: usize = 15 * 8;
+
+/// Bytes read on from the first, a part at a time.
+struct Reading<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reading<'a> {
+    /// The next `len` bytes, none where fewer are left.
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let part = self.bytes.get(self.at..self.at.checked_add(len)?)?;
+        self.at += len;
+        Some(part)
     }
 }
 
@@ -1386,6 +1670,75 @@ mod tests {
         index.denied(docs, &before[&docs]);
         assert_eq!(paths(&index), ["C:\\Docs", "C:\\Music", "C:\\Music\\歌.mp3", "C:\\boot.ini"]);
         assert!(index.entry(docs).flags & flag::UNREAD != 0);
+    }
+
+    /// What `index` changed since what changed was last kept, as kept: taken to be kept.
+    fn part(index: &mut Index) -> Vec<u8> {
+        let mut part = Vec::new();
+        index.write_changes(&mut part).unwrap();
+        assert_eq!(part.len(), index.changes_len(), "as long as it was said to be");
+        index.changes_kept();
+        part
+    }
+
+    /// What changed since an index was kept whole, kept a part at a time (each what changed since the last) and held
+    /// over it again in turn, is the index as it was: searched and changed on the same, kept whole the same. A part not
+    /// as written, or not kept after what is held, is not taken, and the index stays as it was.
+    #[test]
+    fn what_changed_kept_part_by_part_is_the_same() {
+        let whole = drive();
+        let mut base = Vec::new();
+        whole.write(&mut base).unwrap();
+        let fresh = || Index::read(Bytes::owned(&base), 0, base.len(), true, whole.made).unwrap();
+        let mut index = fresh();
+        let nothing = part(&mut index);
+        assert_eq!(nothing.len(), CHANGES_HEADER, "nothing changed");
+        // Old moved into Music as Older, Plan.txt renamed, Music's song deleted, a file added with a stat.
+        let (docs, music) = (place_of(&index, "C:\\Docs"), place_of(&index, "C:\\Music"));
+        round(&mut index, &[(docs, vec![item("plan v2.txt", 20, FILE)]), (music, vec![item("Older", 21, FOLDER), Item { stat: Stat { written: 9, size: 3 }, ..item("新.txt", 23, FILE) }])]);
+        let first = part(&mut index);
+        // Changed on: entries kept in the first part changed again (one added there gone, a stat changed), more added.
+        let music = place_of(&index, "C:\\Music");
+        round(&mut index, &[(music, vec![item("Older", 21, FOLDER), Item { stat: Stat { written: 10, size: 4 }, ..item("新.txt", 23, FILE) }])]);
+        let older = place_of(&index, "C:\\Music\\Older");
+        round(&mut index, &[(older, vec![item("b.txt", 31, FILE)])]);
+        let second = part(&mut index);
+
+        let mut read = fresh();
+        assert!(read.take_changes(&nothing));
+        assert!(!read.take_changes(&second), "not kept after what it holds");
+        assert!(read.take_changes(&first));
+        assert!(!read.take_changes(&first), "held already");
+        assert!(read.take_changes(&second));
+        assert_eq!(paths(&read), paths(&index));
+        assert_eq!(paths(&read), ["C:\\Docs", "C:\\Docs\\plan v2.txt", "C:\\Music", "C:\\Music\\Older", "C:\\Music\\Older\\b.txt", "C:\\Music\\新.txt", "C:\\boot.ini"]);
+        assert_eq!((read.names(), read.dead, read.chinese().count()), (index.names(), index.dead, index.chinese().count()));
+        assert_eq!(read.folder(21), index.folder(21));
+        assert_eq!(read.stat(place_of(&read, "C:\\Music\\新.txt")), Stat { written: 10, size: 4 });
+        let older = place_of(&read, "C:\\Music\\Older");
+        assert_eq!(read.children(&HashSet::from([older])), index.children(&HashSet::from([older])));
+        assert_eq!(paths(&kept(&read)), paths(&kept(&index)));
+        // Changed on, the same as the one it was kept from, and so kept again.
+        for one in [&mut index, &mut read] {
+            let music = place_of(one, "C:\\Music");
+            round(one, &[(music, vec![item("Older", 21, FOLDER)])]);
+        }
+        assert_eq!(paths(&read), paths(&index));
+        let (from_index, from_read) = (part(&mut index), part(&mut read));
+        assert_eq!(from_index.len(), from_read.len());
+
+        // Not as written.
+        for cut in [first.len() - 1, CHANGES_HEADER, 3] {
+            let mut read = fresh();
+            assert!(!read.take_changes(&first[..cut]), "cut short at {cut}");
+            assert_eq!(paths(&read), paths(&whole), "as it was");
+        }
+        // (A name's end moved.)
+        let mut moved = first.clone();
+        moved[CHANGES_HEADER + 4] ^= 1;
+        let mut read = fresh();
+        assert!(!read.take_changes(&moved));
+        assert_eq!(paths(&read), paths(&whole), "as it was");
     }
 
     /// Kept, the dead are left out, each entry is placed after its folder (one moved was placed after what it holds),
