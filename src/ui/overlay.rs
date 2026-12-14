@@ -392,7 +392,8 @@ fn reading(kind: Kind, name: &str, parts: Vec<Option<Part>>) -> Option<Reading> 
 /// GPU awake (what games and other heavy work run on, where the processor's own draws the desktop), else the busiest.
 fn shown_gpu(s: &Sample, info: &StaticInfo, game: Option<&GameSample>) -> Option<usize> {
     let busiest = |at: &mut dyn Iterator<Item = usize>| at.max_by(|&a, &b| s.gpus[a].usage.unwrap_or(0.0).total_cmp(&s.gpus[b].usage.unwrap_or(0.0)));
-    let discrete = |at: &usize| !s.gpus[*at].asleep && info.gpus.get(*at).is_some_and(|gpu| !gpu.integrated);
+    // (One not read now, gone since Glance started, is none.)
+    let discrete = |at: &usize| !s.gpus[*at].asleep && s.gpus[*at].usage.is_some() && info.gpus.get(*at).is_some_and(|gpu| !gpu.integrated);
     game.and_then(|game| game.gpu_index)
         .filter(|&at| at < s.gpus.len())
         .or_else(|| busiest(&mut (0..s.gpus.len()).filter(discrete)))
@@ -1463,7 +1464,10 @@ mod tests {
         let game = GameSample { gpu_index: Some(0), ..sample(true).game.unwrap() };
         s.gpus[1].asleep = false;
         assert_eq!(shown_gpu(&s, &info, Some(&game)), Some(0));
+        s.gpus[1] = GpuSample::default();
+        assert_eq!(shown_gpu(&s, &info, None), Some(0), "the discrete one gone");
         info.gpus[1].integrated = true;
+        s.gpus[1].usage = Some(2.0);
         assert_eq!(shown_gpu(&s, &info, None), Some(0), "the busiest, none discrete");
     }
 

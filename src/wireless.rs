@@ -1041,7 +1041,7 @@ mod pmo {
 ///   `55 30 A5 0B 2E 01 01 01`, answered on an input report `AA 30`, its ninth byte the charge, its tenth whether it
 ///   charges. A mouse asleep does not answer.
 /// - The V9 Pro 2 headset's receiver (0x3837:0x6011), on its collection of usage page 0xFF07, usage 0x0222: 64-byte
-///   output reports `55 AA 01 00 01 00 01` and what is asked, answered `55 AA 01 01`, the data's length, `00 01`, what
+///   output reports (their id 0x55 the first byte) `55 AA 01 00 01 00 01` and what is asked, answered `55 AA 01 01`, the data's length, `00 01`, what
 ///   was asked, then the data. Asked 0x0C, the data's second byte is the level in twentieths (14: 70%); asked 0x0B,
 ///   its second byte's highest bit tells whether it charges. Its Bluetooth link tells nothing of its battery.
 ///
@@ -1068,6 +1068,8 @@ mod mchose {
     const HEADSET_PAGE: u16 = 0xFF07;
     const HEADSET_USAGE: u16 = 0x0222;
     const HEADSET_HEAD: [u8; 2] = [0x55, 0xAA];
+    /// Its reports' length, their id (the frame's first byte, 0x55) among them.
+    const HEADSET_REPORT: usize = 64;
     const HEADSET_QUERY: u8 = 0x01;
     const HEADSET_LEVEL: u8 = 0x0C;
     const HEADSET_STATE: u8 = 0x0B;
@@ -1120,7 +1122,7 @@ mod mchose {
                     continue;
                 }
                 let Some(mut channel) = hid::Collection::open(&path, |caps| caps.UsagePage == HEADSET_PAGE && caps.Usage == HEADSET_USAGE) else { continue };
-                if channel.output != 65 {
+                if channel.output != HEADSET_REPORT {
                     continue;
                 }
                 let answer = headset(&mut channel);
@@ -1222,8 +1224,9 @@ mod mchose {
         if told.iter().all(|byte| *byte == 0) {
             return Some(Answer::Away);
         }
+        // (On its cable the mouse answers for itself: there, whatever the link's fourth bit says.)
         let link = told[8];
-        if link & 0x08 == 0 {
+        if link & 0x08 == 0 && link & 0x07 != 0 {
             return Some(Answer::Away);
         }
         let level = Some(told[9]).filter(|level| *level <= 100)?;
@@ -1265,7 +1268,7 @@ mod mchose {
         Some(Answer::Read { kind: Kind::Mouse, mouse: None, level, charging: reply.get(9).is_some_and(|charging| *charging != 0), cable: false })
     }
 
-    /// The third protocol: the headset's battery and whether it charges, asked of `channel` (its output report 65
+    /// The third protocol: the headset's battery and whether it charges, asked of `channel` (its output report 64
     /// long). None where either is not answered.
     fn headset(channel: &mut hid::Collection) -> Option<Answer> {
         let level = headset_ask(channel, HEADSET_LEVEL)?;
@@ -1296,18 +1299,18 @@ mod mchose {
         None
     }
 
-    /// The third protocol's question of `asked`, `length` long (its report id, 0, first): `55 AA 01 00`, the
+    /// The third protocol's question of `asked`, `length` long: `55 AA 01 00` (its report's id, 0x55, first), the
     /// command, `00 01`, what is asked.
     pub(super) fn headset_asked(length: usize, asked: u8) -> Vec<u8> {
-        let mut report = vec![0u8; length.max(9)];
-        report[1..9].copy_from_slice(&[HEADSET_HEAD[0], HEADSET_HEAD[1], 0x01, 0x00, HEADSET_QUERY, 0x00, 0x01, asked]);
+        let mut report = vec![0u8; length.max(8)];
+        report[..8].copy_from_slice(&[HEADSET_HEAD[0], HEADSET_HEAD[1], 0x01, 0x00, HEADSET_QUERY, 0x00, 0x01, asked]);
         report
     }
 
-    /// The data of an input report answering `asked`: after its report id, `55 AA 01 01`, how long the data is,
+    /// The data of an input report answering `asked`: `55 AA 01 01` (its id, 0x55, first), how long the data is,
     /// `00 01`, what was asked, then the data. None where it is no such reply.
     pub(super) fn headset_data(report: &[u8], asked: u8) -> Option<Vec<u8>> {
-        let reply = report.get(1..)?;
+        let reply = report;
         if reply.get(..4)? != [HEADSET_HEAD[0], HEADSET_HEAD[1], 0x01, 0x01] || reply.get(5..8)? != [0x00, 0x01, asked] {
             return None;
         }
@@ -1928,6 +1931,8 @@ mod tests {
             assert_eq!(state_answer(&state(false, 0x09, 76, 0)), Some(read(76, false, false)));
             assert_eq!(state_answer(&state(true, 0x08, 40, 1)), Some(read(40, true, true)));
             assert_eq!(state_answer(&state(false, 0x08, 100, 2)), Some(read(100, true, true)));
+            // On its cable, its link's fourth bit clear (as an L7 Pro+ answers).
+            assert_eq!(state_answer(&state(true, 0x00, 57, 1)), Some(read(57, true, true)));
         }
 
         /// A mouse not there (its link says so, or the reply is all zeros) is away. Another report, another command or a
@@ -1952,10 +1957,10 @@ mod tests {
         /// The headset's question: its report id, the frame's head, the command, what is asked, the rest zeros.
         #[test]
         fn the_headset_is_asked_in_a_frame() {
-            let asked = headset_asked(65, 0x0C);
-            assert_eq!(asked.len(), 65);
-            assert_eq!(&asked[..9], &[0x00, 0x55, 0xAA, 0x01, 0x00, 0x01, 0x00, 0x01, 0x0C]);
-            assert!(asked[9..].iter().all(|byte| *byte == 0));
+            let asked = headset_asked(64, 0x0C);
+            assert_eq!(asked.len(), 64);
+            assert_eq!(&asked[..8], &[0x55, 0xAA, 0x01, 0x00, 0x01, 0x00, 0x01, 0x0C]);
+            assert!(asked[8..].iter().all(|byte| *byte == 0));
         }
 
         /// The headset's replies as captured (issue 48): the level 14 twentieths (70%), not charging, then charging
@@ -1964,9 +1969,9 @@ mod tests {
         #[test]
         fn the_headset_s_replies_are_read() {
             let reply = |asked: u8, data: &[u8]| {
-                let mut report = vec![0u8; 65];
-                report[1..9].copy_from_slice(&[0x55, 0xAA, 0x01, 0x01, data.len() as u8, 0x00, 0x01, asked]);
-                report[9..9 + data.len()].copy_from_slice(data);
+                let mut report = vec![0u8; 64];
+                report[..8].copy_from_slice(&[0x55, 0xAA, 0x01, 0x01, data.len() as u8, 0x00, 0x01, asked]);
+                report[8..8 + data.len()].copy_from_slice(data);
                 report
             };
             let level = headset_data(&reply(0x0C, &[0x00, 0x0E]), 0x0C).unwrap();
@@ -1978,7 +1983,7 @@ mod tests {
             assert_eq!(headset_answer(&level, &plugged), read(70, true));
             assert_eq!(headset_data(&reply(0x0B, &[0x01, 0x49, 0x40]), 0x0C), None);
             let mut other = reply(0x0C, &[0x00, 0x0E]);
-            other[2] = 0x30;
+            other[1] = 0x30;
             assert_eq!(headset_data(&other, 0x0C), None);
             assert_eq!(headset_answer(&[0x00, 21], &state), None);
             assert_eq!(headset_answer(&[0x00, 20], &state), read(100, false));
