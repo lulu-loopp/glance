@@ -2003,6 +2003,17 @@ fn performance_info() -> PERFORMANCE_INFORMATION {
 }
 
 /// A laptop's fans, as its maker's firmware reports them to the maker's own software.
+/// Faster than a laptop's fan turns (theirs reach 6,000 to 8,000 RPM): a speed its firmware tells above it is told
+/// otherwise than it is read (a Vivobook's fan was read as 23,300 RPM), and is not shown, as a board's temperatures no
+/// sensor reads are not.
+const LAPTOP_FAN_FASTEST: f32 = 10_000.0;
+
+/// The laptop's `fans` but those at a speed none turns at (see `LAPTOP_FAN_FASTEST`).
+fn possible(mut fans: Vec<(String, f32)>) -> Vec<(String, f32)> {
+    fans.retain(|(_, rpm)| *rpm <= LAPTOP_FAN_FASTEST);
+    fans
+}
+
 enum LaptopFans {
     Asus(crate::asus::AsusFans),
     Lenovo(crate::lenovo::LenovoFans),
@@ -2019,10 +2030,10 @@ impl LaptopFans {
 
     /// Each fan's speed (RPM), by name.
     fn read(&self) -> Vec<(String, f32)> {
-        match self {
+        possible(match self {
             LaptopFans::Asus(fans) => fans.read(),
             LaptopFans::Lenovo(fans) => fans.read(),
-        }
+        })
     }
 
     fn describe(&self) -> String {
@@ -2186,6 +2197,13 @@ pub fn reg_string(key: PCWSTR, value: PCWSTR) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A laptop's fan at a speed none turns at is not shown, those at speeds fans turn at are.
+    #[test]
+    fn a_laptop_fan_at_a_speed_none_turns_at_is_not_shown() {
+        let fans = vec![("cpu_fan".to_string(), 23_300.0), ("gpu_fan".to_string(), 3300.0), ("mid_fan".to_string(), 0.0)];
+        assert_eq!(super::possible(fans), [("gpu_fan".to_string(), 3300.0), ("mid_fan".to_string(), 0.0)]);
+    }
+
     /// Of an interface's IPv6 addresses, a stable one the internet reaches: not a temporary one (made at random), a
     /// link-local or unique-local one, or one not in use; one set by hand before one a DHCPv6 server gave, before one
     /// made from the router's prefix; none where there is none such.

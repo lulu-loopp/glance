@@ -14,6 +14,11 @@ use windows::Win32::System::Wmi::{IWbemClassObject, IWbemLocator, IWbemServices,
 /// The fans the firmware may have: device id, and the name the page
 /// translates.
 const FANS: [(u32, &str); 3] = [(0x0011_0013, "cpu_fan"), (0x0011_0014, "gpu_fan"), (0x0011_0031, "mid_fan")];
+/// A fan's speed (RPM) from its status: in hundreds of RPM, in its low word.
+fn speed(status: u32) -> f32 {
+    (status & 0xFFFF) as f32 * 100.0
+}
+
 /// Set in a device's status when the device is there.
 const PRESENT: u32 = 0x0001_0000;
 /// A status the method gives for a device the firmware does not have.
@@ -55,8 +60,7 @@ impl AsusFans {
 
     /// Each fan's speed (RPM), by name.
     pub fn read(&self) -> Vec<(String, f32)> {
-        // The speed in hundreds of RPM, in the status's low word.
-        self.fans.iter().filter_map(|(id, name)| Some((name.to_string(), (self.status(*id)? & 0xFFFF) as f32 * 100.0))).collect()
+        self.fans.iter().filter_map(|(id, name)| Some((name.to_string(), speed(self.status(*id)?)))).collect()
     }
 
     /// What the firmware says of device `id` (DSTS).
@@ -94,4 +98,12 @@ mod tests {
         let fans = super::AsusFans::open();
         println!("{:?}", fans.as_ref().map(|fans| (fans.describe(), fans.read())));
     }
+
+    /// A speed is told in hundreds of RPM, in the status's low word.
+    #[test]
+    fn a_speed_is_told_in_hundreds() {
+        assert_eq!(super::speed(0x0001_0024), 3600.0);
+        assert_eq!(super::speed(0x0001_00E9), 23_300.0);
+    }
 }
+
