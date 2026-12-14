@@ -8,6 +8,7 @@
 use crate::pawnio::Module;
 use crate::sensors::{NamedLock, LOCK_WAIT};
 
+use windows::Win32::Foundation::ERROR_SEM_TIMEOUT;
 use windows::Win32::System::Power::POWER_PLATFORM_ROLE;
 use windows::core::w;
 
@@ -86,6 +87,8 @@ pub struct Dimms {
     /// The latest readings and when they were read, kept while another program holds the bus or a module does not
     /// answer (no longer than `STALE_AFTER`).
     last: (Vec<f32>, std::time::Instant),
+    /// Whether no transfer of the last read finished (see `Missing::Silent`).
+    silent: bool,
 }
 
 /// How long the last readings stand while they cannot be read again: after, none (a frozen temperature would show
@@ -101,6 +104,12 @@ pub enum Missing {
     BusHeld,
     /// None answered as a module's sensor.
     None,
+    /// The bus's first transfer timed out, nothing having answered or been found empty: its controller is held (its
+    /// in-use flag taken by the firmware and never given back, as an ASUS B860 board's is at every start, which
+    /// PawnIO's module waits on where Linux's driver does not) or its lines are. Nothing on it can be read or set
+    /// then, the modules' lights either, till a program that takes no notice of the flag clears it (CPU-Z, reading
+    /// the modules, does): looked for again (see `metrics::Sampler::dimms`).
+    Silent,
     /// Not looked for: a laptop (see `looked_for`).
     Laptop,
     /// Not looked for: no DDR4 or DDR5 module in a slot, as the firmware lists them.
@@ -108,11 +117,17 @@ pub enum Missing {
 }
 
 impl Missing {
+    /// Whether the sensors are looked for again a while later: the bus may be free by then, or answer.
+    pub fn looked_for_again(self) -> bool {
+        matches!(self, Missing::BusHeld | Missing::Silent)
+    }
+
     pub fn describe(self) -> &'static str {
         match self {
             Missing::NoDriver => "not found (the SMBus driver not available)",
             Missing::BusHeld => "not found yet (another program had the SMBus; looked for again)",
             Missing::None => "not found",
+            Missing::Silent => "not found yet (the SMBus does not answer: its transfers time out; looked for again)",
             Missing::Laptop => "not looked for on a laptop (its SMBus is its embedded controller's too)",
             Missing::NoModules => "not looked for (no DDR4 or DDR5 module in a slot)",
         }
@@ -135,7 +150,19 @@ impl Dimms {
         let looked = looked_for(&crate::smbios::table(), crate::laptop::role())?;
         let module = Module::load(SMBUS_PIIX4).or_else(|_| Module::load(SMBUS_I801)).map_err(|_| Missing::NoDriver)?;
         let _lock = NamedLock::acquire(SMBUS_LOCK, 1000).ok_or(Missing::BusHeld)?;
-        let byte = |address, register| transfer(&module, address, register, BYTE_DATA);
+        // Whether any transfer finished, answered or found nothing there, and whether the bus was given up on: its
+        // first transfer timed out, and each other would hold the bus as long for nothing.
+        let (heard, silent) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+        let read = |address, register, protocol| {
+            if silent.get() {
+                return None;
+            }
+            let read = transfer(&module, address, register, protocol);
+            heard.set(heard.get() || read != Err(Unread::TimedOut));
+            silent.set(!heard.get());
+            read.ok()
+        };
+        let byte = |address, register| read(address, register, BYTE_DATA);
         // A DDR5 hub names its type in its first two registers, and its
         // sensor is in use only when not switched off.
         let spd5118: Vec<u64> = SPD5118_ADDRESSES
@@ -144,11 +171,11 @@ impl Dimms {
             .filter(|&address| byte(address, SPD5118_TEMP_CONFIG).is_some_and(|config| config & 1 == 0))
             .collect();
         if !spd5118.is_empty() {
-            return Ok(Dimms { module, kind: Kind::Spd5118, last: (Vec::new(), std::time::Instant::now()), sensors: spd5118 });
+            return Ok(Dimms { module, kind: Kind::Spd5118, last: (Vec::new(), std::time::Instant::now()), silent: false, sensors: spd5118 });
         }
         // A DDR4 sensor: as Linux's jc42 checks, reserved bits clear and a
         // manufacturer set.
-        let word = |address, register| transfer(&module, address, register, WORD_DATA).map(|w| (w as u16).swap_bytes());
+        let word = |address, register| read(address, register, WORD_DATA).map(|w| (w as u16).swap_bytes());
         let jc42: Vec<u64> = JC42_ADDRESSES
             .filter(|_| looked.jc42)
             .filter(|&address| {
@@ -161,9 +188,9 @@ impl Dimms {
             })
             .collect();
         if jc42.is_empty() {
-            return Err(Missing::None);
+            return Err(if heard.get() { Missing::None } else { Missing::Silent });
         }
-        Ok(Dimms { module, kind: Kind::Jc42, last: (Vec::new(), std::time::Instant::now()), sensors: jc42 })
+        Ok(Dimms { module, kind: Kind::Jc42, last: (Vec::new(), std::time::Instant::now()), silent: false, sensors: jc42 })
     }
 
     /// Each module's temperature (°C), in slot order. While another program
@@ -172,18 +199,24 @@ impl Dimms {
         let Some(_lock) = NamedLock::acquire(SMBUS_LOCK, LOCK_WAIT) else {
             return self.standing();
         };
-        let readings: Option<Vec<f32>> = self
-            .sensors
-            .iter()
-            .map(|&address| match self.kind {
+        // (The first module's transfer timing out, the others are not asked: each would hold the bus as long for
+        // nothing.)
+        let mut read: Vec<Result<f32, Unread>> = Vec::with_capacity(self.sensors.len());
+        for &address in &self.sensors {
+            read.push(match self.kind {
                 // MR49 then MR50, little-endian: an 11-bit two's complement
                 // count of quarter degrees in bits 12..2.
                 Kind::Spd5118 => transfer(&self.module, address, SPD5118_TEMP, WORD_DATA).map(|raw| spd5118_celsius(raw as u16)),
                 // Most significant byte first: a 13-bit two's complement
                 // count of sixteenths of a degree.
                 Kind::Jc42 => transfer(&self.module, address, JC42_TEMP, WORD_DATA).map(|raw| jc42_celsius((raw as u16).swap_bytes())),
-            })
-            .collect();
+            });
+            if read == [Err(Unread::TimedOut)] {
+                break;
+            }
+        }
+        self.silent = read.iter().all(|read| *read == Err(Unread::TimedOut));
+        let readings: Option<Vec<f32>> = read.into_iter().map(Result::ok).collect();
         match readings {
             Some(readings) => {
                 self.last = (readings.clone(), std::time::Instant::now());
@@ -193,6 +226,12 @@ impl Dimms {
         }
     }
 
+    /// Whether no transfer of the last read finished: the bus stopped answering since the sensors were found (see
+    /// `Missing::Silent`).
+    pub fn silent(&self) -> bool {
+        self.silent
+    }
+
     /// The last readings while they stand; none once they are too old.
     fn standing(&self) -> Vec<f32> {
         let (last, at) = &self.last;
@@ -200,12 +239,28 @@ impl Dimms {
     }
 }
 
-/// One read transfer: a byte or a word from `register` of the device at
-/// `address`. `None` when nothing answers there.
-fn transfer(module: &Module, address: u64, register: u64, protocol: u64) -> Option<u64> {
+/// Why a transfer read nothing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Unread {
+    /// It did not finish in the time the bus gives it: the bus did not answer at all.
+    TimedOut,
+    /// Nothing answered there, or the transfer failed otherwise.
+    Unanswered,
+}
+
+/// One read transfer: a byte or a word from `register` of the device at `address`.
+fn transfer(module: &Module, address: u64, register: u64, protocol: u64) -> Result<u64, Unread> {
     let mut out = [0u64; 1];
-    module.call("ioctl_smbus_xfer", &[address, READ, register, protocol], &mut out).ok()?;
-    Some(out[0])
+    match module.call("ioctl_smbus_xfer", &[address, READ, register, protocol], &mut out) {
+        Ok(_) => Ok(out[0]),
+        Err(error) => Err(unread(error.code())),
+    }
+}
+
+/// What a failed transfer's `code` says: PawnIO's SMBus modules end a transfer the bus never finished with
+/// STATUS_IO_TIMEOUT, which reaches us as ERROR_SEM_TIMEOUT.
+fn unread(code: windows::core::HRESULT) -> Unread {
+    if code == ERROR_SEM_TIMEOUT.to_hresult() { Unread::TimedOut } else { Unread::Unanswered }
 }
 
 fn spd5118_celsius(raw: u16) -> f32 {
@@ -233,6 +288,16 @@ mod tests {
         // JC-42: 0x01A2 is 26.125 °C; the top three bits are flags.
         assert_eq!(jc42_celsius(0xE1A2), 26.125);
         assert_eq!(jc42_celsius(0x1FF0), -1.0);
+    }
+
+    /// A transfer the bus never finished is told from one nothing answered: PawnIO's timeout is ERROR_SEM_TIMEOUT,
+    /// a missing device STATUS_NO_SUCH_DEVICE (ERROR_FILE_NOT_FOUND here) or an error of the transfer.
+    #[test]
+    fn a_bus_that_never_answers_is_told_apart() {
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_IO_DEVICE};
+        assert_eq!(unread(ERROR_SEM_TIMEOUT.to_hresult()), Unread::TimedOut);
+        assert_eq!(unread(ERROR_FILE_NOT_FOUND.to_hresult()), Unread::Unanswered);
+        assert_eq!(unread(ERROR_IO_DEVICE.to_hresult()), Unread::Unanswered);
     }
 
     /// The bus is looked at for the sensors of the modules in the slots alone: DDR5's hubs on a desktop of DDR5

@@ -69,6 +69,8 @@ static WANTED: Mutex<Option<Want>> = Mutex::new(None);
 static EDGES: Mutex<Option<Edges>> = Mutex::new(None);
 /// What was found of the hardware by what the readings now come from (none: what Glance started with, `App::info`).
 static FOUND: Mutex<Option<Vec<String>>> = Mutex::new(None);
+/// Whether the SMBus the memory modules are on does not answer, as what the readings come from last told.
+static MEMORY_BUS_SILENT: AtomicBool = AtomicBool::new(false);
 /// How the switches that need their rights are, as they last told (none: not told yet), and the turn of each
 /// told (for one waiting on an answer).
 static SWITCHES: Mutex<[(Option<bool>, u64); 5]> = Mutex::new([(None, 0); 5]);
@@ -335,6 +337,12 @@ pub fn open() -> (StaticInfo, Source) {
     (sampler.info.clone(), Source::Own { sampler, next: Instant::now(), tick: 0, reaching })
 }
 
+/// Whether the SMBus the memory modules are on does not answer (see `dimm::Missing::Silent`): their temperatures and
+/// their lights are out of reach then, whatever reads them.
+pub fn memory_bus_silent() -> bool {
+    MEMORY_BUS_SILENT.load(Ordering::Relaxed)
+}
+
 /// What was found of the hardware by what the readings now come from, where it is not what Glance started with.
 pub fn found() -> Option<Vec<String>> {
     FOUND.lock().unwrap().clone()
@@ -482,6 +490,7 @@ impl Source {
                         Some(Told::Activity { touched, nothing }) => crate::touches::heard(touched, nothing),
                         Some(Told::Hello { .. }) => {}
                         Some(Told::Found(found)) => *FOUND.lock().unwrap() = Some(found),
+                        Some(Told::MemoryBus { silent }) => MEMORY_BUS_SILENT.store(silent, Ordering::Relaxed),
                         None => {
                             LINKED.store(false, Ordering::Relaxed);
                             *ASKING.lock().unwrap() = None;
@@ -554,6 +563,9 @@ impl Source {
                 // (What its GPUs' looking up came to, once it is known: see `Sampler::found_anew`.)
                 if let Some(found) = sampler.found_anew() {
                     *FOUND.lock().unwrap() = Some(found);
+                }
+                if let Some(silent) = sampler.memory_bus_anew() {
+                    MEMORY_BUS_SILENT.store(silent, Ordering::Relaxed);
                 }
                 sample.map(as_first)
             }

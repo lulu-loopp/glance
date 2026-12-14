@@ -122,6 +122,17 @@ pub fn watch() {
         .expect("a thread started");
 }
 
+/// Started afresh, if it was run, to look again for what it found nothing of as it started: the memory modules, on an
+/// SMBus that did not answer then and does now (see `dimm::Missing::Silent`). On a thread of its own: ending it is
+/// waited for.
+pub fn look_again() {
+    if RUNNING.lock().unwrap().is_none() {
+        return;
+    }
+    crate::journal::note("OpenRGB started afresh, the memory modules' SMBus answering again");
+    let _ = std::thread::Builder::new().name("glance sensors: lights' program afresh".into()).spawn(afresh);
+}
+
 /// Whether it was run and has ended, not having been asked to.
 fn ended_by_itself() -> bool {
     RUNNING.lock().unwrap().as_mut().is_some_and(|running| !matches!(running.program.try_wait(), Ok(None)))

@@ -1502,11 +1502,22 @@ fn main() -> std::io::Result<()> {
             let mut last = None;
             // The makers' lighting programs seen running, by their numbers: others than last time, one has started or gone.
             let mut rivals: Vec<u32> = Vec::new();
+            // The OpenRGBs seen running, by their numbers: one not seen before was started afresh, and set nothing of
+            // what the lights were asked to be (Glance's sensors start theirs again once the memory's SMBus answers).
+            let mut openrgbs: Vec<u32> = Vec::new();
             // When the lights are to be put back (see `put_back`): first as this helper starts with the PC.
             let mut put_back_at = Config::load().lights_raised.then(|| std::time::Instant::now() + AFRESH);
             loop {
                 std::thread::sleep(FOLLOW);
-                let now: Vec<u32> = actions::programs().into_iter().filter(|(_, name)| lights::RIVALS.iter().any(|rival| name.eq_ignore_ascii_case(rival))).map(|(number, _)| number).collect();
+                let programs = actions::programs();
+                let running: Vec<u32> = programs.iter().filter(|(_, name)| name.eq_ignore_ascii_case("OpenRGB.exe")).map(|(number, _)| *number).collect();
+                if running.iter().any(|number| !openrgbs.contains(number)) && !openrgbs.is_empty() && Config::load().lights_raised {
+                    put_back_at = Some(std::time::Instant::now() + AFRESH);
+                }
+                if !running.is_empty() {
+                    openrgbs = running;
+                }
+                let now: Vec<u32> = programs.into_iter().filter(|(_, name)| lights::RIVALS.iter().any(|rival| name.eq_ignore_ascii_case(rival))).map(|(number, _)| number).collect();
                 // (One gone counts too: it does not give the lights back as it goes.)
                 if now != rivals {
                     following.stale.store(true, std::sync::atomic::Ordering::SeqCst);

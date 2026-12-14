@@ -224,7 +224,7 @@ fn readings(sample: &Sample, info: &StaticInfo) -> Vec<String> {
     lines.push(format!("Motherboard: {} temperatures, {} fans", board.temps.len(), board.fans.len()));
     lines.extend(board.temps.iter().map(|(name, temp)| format!("  {name}: {temp:.1} °C")));
     lines.extend(board.fans.iter().map(|(name, rpm)| format!("  {name}: {rpm:.0} RPM")));
-    lines.push(format!("Memory module temperatures: {}", sample.dimm_temps.len()));
+    lines.push(format!("Memory module temperatures: {}{}", sample.dimm_temps.len(), if crate::source::memory_bus_silent() { " (the SMBus does not answer: every transfer on it timed out)" } else { "" }));
     lines.push(format!("Drive temperatures: {}", sample.drive_temps.len()));
     let yes = |b: bool| if b { "yes" } else { "no" };
     lines.push(match &sample.battery {
