@@ -8,6 +8,8 @@
 //! to ten seconds), the wheel turned over them to zoom about the pointer. "Now" takes it to the present as long as it
 //! is, a double-click back to the last ten minutes.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,13 +17,18 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+pub(crate) mod looked;
+
+pub(crate) use looked::{look, LookAsk, Looked};
 use crate::busiest::{Moment, Program, PERIOD};
 use crate::disk::map::Rect;
-use crate::history::{stops_of, Field, HardwareError, Limit, Part, Restart, Second, Stop, FIELDS, SECONDS};
+use crate::history::{stops_of, Field, HardwareError, Limit, Part, Restart, Second, Stop, SECONDS};
 use crate::ui::canvas::{Align, Canvas, Color, Family, Fill, Font, Point};
-use crate::ui::disk::{button, fill, Palette};
+use crate::pcs::disk::Unread;
+use crate::ui::disk::{button, fill, flyout, Palette};
 use crate::ui::gfx::Frame;
 use crate::ui::icons::Icon;
+use crate::ui::motion::{Swap, Swapping, SWAP_SHIFT};
 use crate::ui::text::Lang;
 use crate::ui::theme::Theme;
 
@@ -69,6 +76,13 @@ const CHARTS_KEPT: f32 = 520.0;
 const NOTCH: f32 = 64.0;
 /// How often what was kept since is read while the page shows.
 const READ_EVERY: Duration = Duration::from_secs(1);
+/// How often a paired PC is asked again for what it showed, the range sliding on with the day (sooner as it is asked
+/// another way), and after it did not answer: not reached or late, else refused (as the panel asks a PC it views).
+const ASKED_EVERY: Duration = Duration::from_secs(2);
+const AGAIN_LOST: Duration = Duration::from_secs(2);
+const AGAIN_REFUSED: Duration = Duration::from_secs(10);
+/// How tall the card is that says why a paired PC's history is not shown.
+const NOTICE_H: f32 = 230.0;
 
 fn body(size: f32, weight: f32) -> Font {
     Font::new(Family::Segoe, size, weight)
@@ -90,6 +104,12 @@ const PANE_GAP: f32 = 14.0;
 fn pane_rooms(top: f32, tall: f32, count: usize) -> Vec<(f32, f32)> {
     let each = (tall - (count - 1) as f32 * PANE_GAP) / count as f32;
     (0..count).map(|at| (top + at as f32 * (each + PANE_GAP), each)).collect()
+}
+
+/// How wide the chart is on a page `page_w` wide (DIPs): its card's room less the list's, as `paint_charts` lays them.
+fn chart_w(page_w: f32) -> f32 {
+    let inner_w = page_w - 36.0;
+    (inner_w - TABLE_W.min(inner_w * 0.5) - 18.0).max(60.0)
 }
 
 /// Where a reading is in its group (see `GROUPS`): its line's colour's place (see `line_colours`).
@@ -168,6 +188,97 @@ enum Target {
     Row(Field),
     /// The list's scroll thumb.
     Thumb,
+    /// The PC picker, a PC in its menu (by its place there), the menu itself.
+    Pcs,
+    MenuPc(usize),
+    Over,
+    /// A paired PC that did not answer asked again, or this PC shown.
+    Retry,
+    ViewLocal,
+}
+
+/// What came of an ask of a paired PC, by its number.
+type Came = (u64, Result<crate::pcs::history::Answer, Unread>);
+
+/// A paired PC whose history is shown (see `Viewer::pc`): what is asked of it, on a thread of its own (see `asking`),
+/// each ask numbered, the newest's number (an older one waited for is let go of, what comes of it not taken), what
+/// came, the ask last sent and when, whether an answer is waited for, and what it told: whether it records, why it
+/// did not answer.
+struct Remote {
+    asks: mpsc::Sender<(u64, LookAsk)>,
+    newest: Arc<AtomicU64>,
+    came: Arc<Mutex<Option<Came>>>,
+    wanted: Arc<AtomicBool>,
+    asked: Option<(LookAsk, Instant)>,
+    waiting: bool,
+    recording: Option<bool>,
+    unread: Option<Unread>,
+}
+
+impl Remote {
+    /// Asking the paired PC `pc` from now.
+    fn of(pc: String) -> Remote {
+        let (asks, asked) = mpsc::channel();
+        let came = Arc::new(Mutex::new(None));
+        let wanted = Arc::new(AtomicBool::new(true));
+        let newest = Arc::new(AtomicU64::new(0));
+        let (came_in, wanted_in, newest_in) = (came.clone(), wanted.clone(), newest.clone());
+        let _ = std::thread::Builder::new().name("glance: history of a paired PC asked".into()).spawn(move || asking(&pc, &asked, &came_in, &wanted_in, &newest_in));
+        Remote { asks, newest, came, wanted, asked: None, waiting: false, recording: None, unread: None }
+    }
+
+    /// `ask` sent, an answer waited for (none of one sent before taken).
+    fn send(&mut self, ask: LookAsk, now: Instant) {
+        let number = self.newest.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.asks.send((number, ask.clone()));
+        self.asked = Some((ask, now));
+        self.waiting = true;
+    }
+
+    /// What came of the newest ask, where it came (what came of an older one passed over).
+    fn take_came(&self) -> Option<Result<crate::pcs::history::Answer, Unread>> {
+        let (number, came) = self.came.lock().unwrap().take()?;
+        (number == self.newest.load(Ordering::Relaxed)).then_some(came)
+    }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.wanted.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The paired PC `pc` asked what `asks` asks, the newest of those waiting each time, what it answered put in `came`
+/// with the ask's number, while it is `wanted` (the page shows it): one waited for let go of as a newer is sent
+/// (`newest`), what came of it never put.
+fn asking(pc: &str, asks: &mpsc::Receiver<(u64, LookAsk)>, came: &Mutex<Option<Came>>, wanted: &AtomicBool, newest: &AtomicU64) {
+    while let Ok(mut ask) = asks.recv() {
+        while let Ok(newer) = asks.try_recv() {
+            ask = newer;
+        }
+        if !wanted.load(Ordering::Relaxed) {
+            return;
+        }
+        let (number, ask) = ask;
+        let still = || wanted.load(Ordering::Relaxed) && newest.load(Ordering::Relaxed) == number;
+        if let Some(answer) = crate::pcs::history::ask(pc, &ask, still) {
+            *came.lock().unwrap() = Some((number, answer));
+        }
+    }
+}
+
+/// Whether `ask` only slid on from `was` as the day went: as long a range (following the present, or where it was), the
+/// strip's day later, all else alike.
+fn slid(was: &LookAsk, ask: &LookAsk) -> bool {
+    was.till - was.from == ask.till - ask.from && LookAsk { from: was.from, till: was.till, day_from: was.day_from, ..ask.clone() } == *was
+}
+
+/// Why a paired PC's history is not shown: what is said, what more, and whether it may be asked again.
+struct Said {
+    icon: Icon,
+    title: String,
+    more: String,
+    again: bool,
 }
 
 /// What the busiest programs' table is ordered by: a column, and whether from the least (as a name is, from A).
@@ -227,7 +338,7 @@ impl View {
 
     /// The ten minutes before the stop whose last second kept is `last`.
     fn before(last: u32) -> View {
-        View { from: last + 1 - BEFORE, till: last + 1, live: false }
+        View { from: last.saturating_add(1).saturating_sub(BEFORE), till: last.saturating_add(1), live: false }
     }
 
     /// Its range (from, till before), it being `at`.
@@ -253,38 +364,6 @@ struct Held {
     till: u32,
 }
 
-/// The day drawn small on the strip: one reading's mean in each column of whole seconds (counted from 1970, as the
-/// chart's are), from the column `first`, and its least and most; what it was summed up from, to be summed up again
-/// as that changes.
-struct DayLine {
-    key: (Field, u32, usize, u32),
-    first: u32,
-    bucket_s: u32,
-    means: Vec<Option<f32>>,
-    least: f32,
-    most: f32,
-}
-
-impl DayLine {
-    fn of(seconds: &[Second], field: Field, from: u32, bucket_s: u32, key: (Field, u32, usize, u32)) -> DayLine {
-        let first = from / bucket_s;
-        let mut sums: Vec<(f32, u32)> = Vec::new();
-        for second in &seconds[seconds.partition_point(|second| second.at < from)..] {
-            let Some(value) = second.get(field) else { continue };
-            let at = (second.at / bucket_s - first) as usize;
-            if sums.len() <= at {
-                sums.resize(at + 1, (0.0, 0));
-            }
-            sums[at].0 += value;
-            sums[at].1 += 1;
-        }
-        let means: Vec<Option<f32>> = sums.iter().map(|(sum, count)| (*count > 0).then(|| sum / *count as f32)).collect();
-        let least = means.iter().flatten().copied().fold(f32::INFINITY, f32::min);
-        let most = means.iter().flatten().copied().fold(f32::NEG_INFINITY, f32::max);
-        DayLine { key, first, bucket_s, means, least, most }
-    }
-}
-
 /// A drag over the charts: where it began and where it is now, as shares of the charts' width.
 #[derive(Clone, Copy, Debug)]
 struct Pick {
@@ -302,10 +381,9 @@ pub struct Viewer {
     /// The busiest programs of each five seconds kept, in order (read as the seconds are).
     moments: Vec<Moment>,
     /// The second clicked on the chart, whose five seconds' busiest programs are told (none: the latest in the range),
-    /// whether the busiest over the range shown are told instead, and those last told, with what they were told of.
+    /// and whether the busiest over the range shown are told instead.
     picked: Option<u32>,
     over_range: bool,
-    programs: Option<((u32, u32, bool, usize, u32), Vec<Program>)>,
     /// What the busiest programs' table is ordered by, and whether rising.
     programs_by: (By, bool),
     read_at: Option<Instant>,
@@ -315,10 +393,9 @@ pub struct Viewer {
     stops: Vec<Stop>,
     /// The range looked at.
     view: View,
-    /// Where the day's strip is drawn, as last drawn, its box held while it is, and the day drawn on it.
+    /// Where the day's strip is drawn, as last drawn, and its box held while it is.
     strip: Rect,
     held: Option<Held>,
-    day_lines: Vec<DayLine>,
     /// How soon the chart has moved by half a pixel, where it follows the present: drawn again then.
     moves_every: Option<Duration>,
     pointer: Option<(f32, f32)>,
@@ -335,8 +412,11 @@ pub struct Viewer {
     /// window last asked (see `take_lines`).
     lines: Vec<Field>,
     lines_changed: bool,
-    /// What the range holds, as last summed up (see `Summary`).
-    summary: Option<Summary>,
+    /// What is shown of the range (see `Looked`), as last made, and how many times what was kept was read anew when it
+    /// was (made again as that changes, or what is asked does).
+    looked: Option<Looked>,
+    looked_turn: u64,
+    turn: u64,
     /// Where the list's rows are drawn, how far they scroll, how far they are scrolled, and how far down its thumb was
     /// taken hold of while it is held.
     list: Rect,
@@ -346,6 +426,18 @@ pub struct Viewer {
     page_scroll: f32,
     page_most: f32,
     thumb_held: Option<f32>,
+    /// The paired PC whose history is shown (its fingerprint; none: this PC's) and what is asked of it, the picker's
+    /// menu while it is open (the PCs in it, none for this PC), and the PC chosen shown in place of the one shown (the
+    /// one to show from once the one shown has gone, while it has not).
+    pc: Option<String>,
+    remote: Option<Remote>,
+    menu: Option<Vec<Option<String>>>,
+    /// How far the menu is scrolled, how far it can be, and where it is, as last drawn.
+    menu_scroll: f32,
+    menu_most: f32,
+    menu_at: Rect,
+    swap: Option<(Swap<u64>, Option<Option<String>>)>,
+    swaps: u64,
 }
 
 impl Viewer {
@@ -360,7 +452,6 @@ impl Viewer {
             moments: Vec::new(),
             picked: None,
             over_range: false,
-            programs: None,
             programs_by: (By::Cpu, false),
             read_at: None,
             reading_log: None,
@@ -369,7 +460,6 @@ impl Viewer {
             view: View::LAST,
             strip: Rect::default(),
             held: None,
-            day_lines: Vec::new(),
             moves_every: None,
             pointer: None,
             pick: None,
@@ -380,13 +470,23 @@ impl Viewer {
             chosen: false,
             lines: lines.iter().filter_map(|key| Field::of_key(key)).collect(),
             lines_changed: false,
-            summary: None,
+            looked: None,
+            looked_turn: 0,
+            turn: 0,
             list: Rect::default(),
             list_most: 0.0,
             scroll: 0.0,
             page_scroll: 0.0,
             page_most: 0.0,
             thumb_held: None,
+            pc: None,
+            remote: None,
+            menu: None,
+            menu_scroll: 0.0,
+            menu_most: 0.0,
+            menu_at: Rect::default(),
+            swap: None,
+            swaps: 0,
         };
         viewer.opened();
         viewer
@@ -404,6 +504,12 @@ impl Viewer {
     /// The ten minutes before the stop whose last second kept is `last` looked at, as though chosen: from its mark on
     /// the panel's charts.
     pub fn look_before(&mut self, last: u32) {
+        // (The stop is this PC's: shown at once, whatever PC was shown or chosen.)
+        if self.pc.is_some() || self.swap.is_some() {
+            self.swap = None;
+            self.menu = None;
+            self.show_pc(None);
+        }
         self.view = View::before(last);
         self.chosen = true;
         self.next_frame = Instant::now();
@@ -447,11 +553,13 @@ impl Viewer {
     fn read(&mut self, now: Instant, at: u32) {
         let mut changed = false;
         if self.read_at.is_none_or(|read| now.duration_since(read) >= READ_EVERY) {
-            let from = if self.read_at.is_none() { at.saturating_sub(SECONDS) } else { self.seconds.last().map_or(at.saturating_sub(SECONDS), |last| last.at + 1) };
             if self.read_at.is_none() {
                 self.seconds.clear();
                 self.moments.clear();
             }
+            // (The last second read again: read as it was being taken, it may have been written over since.)
+            let again = self.seconds.pop();
+            let from = again.as_ref().map_or(at.saturating_sub(SECONDS), |last| last.at);
             let moments_from = self.moments.last().map_or(at.saturating_sub(SECONDS), |last| last.at + PERIOD);
             let moments = crate::busiest::read(moments_from, at + 1);
             changed |= !moments.is_empty();
@@ -459,23 +567,34 @@ impl Viewer {
             let gone = self.moments.partition_point(|moment| moment.at < at.saturating_sub(SECONDS));
             self.moments.drain(..gone);
             let more = crate::history::read(from, at + 1);
-            changed |= !more.is_empty() || self.read_at.is_none();
+            changed |= self.read_at.is_none() || match &again {
+                Some(again) => more.len() != 1 || more[0] != *again,
+                None => !more.is_empty(),
+            };
             self.seconds.extend(more);
             let gone = self.seconds.partition_point(|second| second.at < at.saturating_sub(SECONDS));
             self.seconds.drain(..gone);
             self.read_at = Some(now);
         }
-        if self.reading_log.as_ref().is_some_and(|reading| reading.is_finished()) {
-            self.logged = self.reading_log.take().unwrap().join().unwrap_or_default();
-            changed = true;
-        }
+        changed |= self.take_logged();
         if changed {
+            self.turn += 1;
             self.stops = stops_of(&self.seconds, &self.logged.0, &self.logged.1).into_iter().filter(|stop| stop.logged + SECONDS > at).collect();
             // Till a range is chosen: before the latest stop that has readings, else the last ten minutes.
             if !self.chosen {
                 self.view = self.stops.iter().rev().find_map(|stop| stop.last).map_or(View::LAST, View::before);
             }
         }
+    }
+
+    /// What Windows logged taken in, where its reading has ended: whether it has (whatever PC is shown, so that it is
+    /// not waited for on).
+    fn take_logged(&mut self) -> bool {
+        if !self.reading_log.as_ref().is_some_and(|reading| reading.is_finished()) {
+            return false;
+        }
+        self.logged = self.reading_log.take().unwrap().join().unwrap_or_default();
+        true
     }
 
     /// The range looked at (seconds since the Unix epoch, from, till before), it being `at` now.
@@ -496,21 +615,112 @@ impl Viewer {
         let at = since.as_secs() as u32;
         // (How far into this second it is: a chart that follows the present slides on by as much.)
         let part = since.subsec_nanos() as f32 / 1e9;
-        self.read(now, at);
+        // The PC chosen shown in place of the one shown, as the one shown has gone (see `Swap`).
+        let swapping = self.swap.as_ref().and_then(|(swap, _)| swap.at(now));
+        if !matches!(swapping, Some(Swapping::Out { .. })) {
+            if let Some((_, to)) = self.swap.as_mut().and_then(|(_, to)| to.take().map(|to| ((), to))) {
+                self.show_pc(to);
+            }
+        }
+        if swapping.is_none() {
+            self.swap = None;
+        }
+        if self.remote.is_none() {
+            self.read(now, at);
+        } else if self.take_logged() {
+            // (Read afresh as this PC is shown again.)
+            self.read_at = None;
+        }
+        // (What is under the pointer as the page was last drawn, before what is drawn now is spotted.)
+        let hot = self.hot();
         self.targets.clear();
         let p = self.palette.clone();
         let lang = self.lang;
         let (width, height) = self.client();
         let page_w = (width - PAGE_X - 36.0).max(480.0);
-        let hot = self.hot();
         let title_font = Font::new(Family::SegoeDisplay, 28.0, 600.0);
         let scrolled = self.page_scroll;
-        frame.text(lang.pick("历史记录", "History"), title_font, p.text, PAGE_X, frame.line_in(title_font, TITLE_Y - scrolled, 44.0), page_w, Align::Start);
+        let title = lang.pick("历史记录", "History");
+        frame.text(title, title_font, p.text, PAGE_X, frame.line_in(title_font, TITLE_Y - scrolled, 44.0), page_w, Align::Start);
+        // The PC picker beside it, while a paired PC may be shown, as the disk organizer has it: the PC shown, its menu
+        // the PCs.
+        let picker = (self.pc.is_some() || !crate::ui::disk::viewable().is_empty()).then(|| {
+            let font = body(14.0, 400.0);
+            let name = self.pc_name();
+            let name_w = frame.measure(&name, font).min(180.0);
+            let r = Rect { x: PAGE_X + frame.measure(title, title_font) + 16.0, y: TITLE_Y + 6.0 - scrolled, w: 12.0 + 16.0 + 8.0 + name_w + 8.0 + 12.0 + 10.0, h: 32.0 };
+            let lit = if hot == Some(Target::Pcs) || self.menu.is_some() { 1.0 } else { 0.0 };
+            button(frame, &p, r, 6.0, 0.0, 1.08, lit);
+            frame.icon(Icon::Monitor, Point { x: r.x + 12.0 + 8.0, y: r.y + r.h / 2.0 }, 16.0, p.text2);
+            frame.text(&name, font, p.text, r.x + 12.0 + 16.0 + 8.0, frame.line_in(font, r.y, r.h), name_w + 2.0, Align::Start);
+            frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 10.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, p.text2);
+            // (Its red dot, where the PC shown did not answer.)
+            if self.remote.as_ref().is_some_and(|remote| remote.unread.is_some()) {
+                frame.fill_circle(theme.signal, Point { x: r.x + r.w - 4.0, y: r.y + 4.0 }, 3.5);
+            }
+            self.spot(r, Target::Pcs);
+            r
+        });
+        // The page under it: faded and moved aside as the PC shown is swapped for another (see `Swap`).
+        let (opacity, shift) = match swapping {
+            Some(Swapping::Out { opacity, .. }) => (opacity, 0.0),
+            Some(Swapping::In { opacity, shift, .. }) => (opacity, shift * SWAP_SHIFT),
+            None => (1.0, 0.0),
+        };
+        frame.faded(opacity, || {
+            let _moved = (shift != 0.0).then(|| frame.moved(windows_numerics::Matrix3x2::translation(shift, 0.0)));
+            self.paint_page(frame, &p, theme, now, at, part, on, hot, (width, height, page_w));
+        });
+        if let (Some(menu), Some(under)) = (self.menu.clone(), picker) {
+            self.paint_menu(frame, &p, &menu, under, hot);
+        }
+        // (Next as what was kept is read again, or as the chart following the present has moved by a quarter of a pixel,
+        // sooner as the pointer moves: see `moved`; at once while the PCs swap, or what a paired PC is asked is waited.)
+        let read = if self.reading_log.is_some() || self.remote.as_ref().is_some_and(|remote| remote.waiting) { Duration::from_millis(100) } else { READ_EVERY };
+        let read = if self.swap.is_some() { crate::ui::motion::frame() } else { read };
+        self.next_frame = now + self.moves_every.map_or(read, |every| every.min(read));
+        false
+    }
+
+    /// The page under its title, as `draw` draws it (the window `size` and the page as wide as it says).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_page(&mut self, frame: &Frame, p: &Palette, theme: &Theme, now: Instant, at: u32, part: f32, on: bool, hot: Option<Target>, (width, height, page_w): (f32, f32, f32)) {
+        let scrolled = self.page_scroll;
         let mut y = CARDS_Y - scrolled;
-        self.paint_switch(frame, &p, Rect { x: PAGE_X, y, w: page_w, h: SWITCH_H }, on, hot);
+        // A paired PC's: whether it records, as it told (none of it is changed from here), else this PC's switch.
+        let on = match &self.remote {
+            Some(remote) => {
+                // (Not said while it is not known: not answered yet, or not answering now.)
+                let recording = remote.recording.filter(|_| remote.unread.is_none());
+                self.paint_recording(frame, p, Rect { x: PAGE_X, y, w: page_w, h: SWITCH_H }, recording);
+                recording.unwrap_or(true)
+            }
+            None => {
+                self.paint_switch(frame, p, Rect { x: PAGE_X, y, w: page_w, h: SWITCH_H }, on, hot);
+                on
+            }
+        };
         y += SWITCH_H + GAP;
-        for stop in self.stops.clone().iter().rev().take(STOPS_SHOWN) {
-            self.paint_stop(frame, &p, theme, Rect { x: PAGE_X, y, w: page_w, h: STOP_H }, stop, hot);
+        // What is shown of the range, made again as what was kept or what is asked changed (asked of a paired PC):
+        // asked of as many columns as the chart is wide (see `chart_w`).
+        let ask = self.ask(at, chart_w(page_w));
+        self.make_looked(ask.clone(), now);
+        // A paired PC that did not answer, or keeps nothing: why, and the ways on.
+        if let Some(said) = self.unanswered() {
+            // (Nothing of a chart or a list to press on or scroll meanwhile.)
+            self.plot = Rect::default();
+            self.strip = Rect::default();
+            self.list = Rect::default();
+            let card = Rect { x: PAGE_X, y, w: page_w, h: NOTICE_H };
+            self.paint_notice(frame, p, card, said, hot);
+            self.page_most = (card.y + card.h + scrolled + 28.0 - height).max(0.0);
+            self.page_scroll = self.page_scroll.min(self.page_most);
+            self.moves_every = None;
+            return;
+        }
+        let stops: Vec<(Stop, Option<Second>)> = self.looked.as_ref().map_or_else(Vec::new, |looked| looked.stops.clone());
+        for (stop, last) in stops.iter().rev().take(STOPS_SHOWN) {
+            self.paint_stop(frame, p, theme, Rect { x: PAGE_X, y, w: page_w, h: STOP_H }, stop, last.as_ref(), hot);
             y += STOP_H + GAP;
         }
         // The chart's card down to the window's foot, the busiest programs' under it: the chart kept at least so tall,
@@ -520,12 +730,17 @@ impl Viewer {
         let programs_h = programs_top + PROGRAMS_SHOWN as f32 * PROGRAMS_ROW;
         let charts_h = if on { (room - GAP - programs_top - PROGRAMS_SEEN as f32 * PROGRAMS_ROW).max(CHARTS_KEPT) } else { room.max(200.0) };
         let card = Rect { x: PAGE_X, y, w: page_w, h: charts_h };
-        self.paint_charts(frame, &p, theme, card, at, part, on, hot);
+        // (A paired PC's answer to what was asked before another way, drawn faded till the answer to this comes: what
+        // it tells is of the range, or the programs, asked before.)
+        let stale = self.remote.is_some() && self.looked.as_ref().is_some_and(|looked| !slid(&looked.ask, &ask) && looked.ask != ask);
         let mut bottom = card.y + card.h;
-        if on {
-            self.paint_programs(frame, &p, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN, hot);
-            bottom += GAP + programs_h;
-        }
+        frame.faded(if stale { 0.45 } else { 1.0 }, || {
+            self.paint_charts(frame, p, theme, card, at, part, on, hot);
+            if on {
+                self.paint_programs(frame, p, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN, hot);
+                bottom += GAP + programs_h;
+            }
+        });
         self.page_most = (bottom + scrolled + 28.0 - height).max(0.0);
         self.page_scroll = self.page_scroll.min(self.page_most);
         // A thin bar along the window's edge where the page scrolls, as far down as it is.
@@ -535,11 +750,165 @@ impl Viewer {
             let y = 4.0 + (self.page_scroll / self.page_most) * (height - 8.0 - h);
             fill(frame, p.rule, width - 8.0, y, 4.0, h, 2.0);
         }
-        // (Next as what was kept is read again, or as the chart following the present has moved by a quarter of a pixel,
-        // sooner as the pointer moves: see `moved`.)
-        let read = if self.reading_log.is_some() { Duration::from_millis(100) } else { READ_EVERY };
-        self.next_frame = now + self.moves_every.map_or(read, |every| every.min(read));
-        false
+    }
+
+    /// What is asked of what was kept, it being `at`, the chart `plot_w` wide (DIPs): the range in columns of as many
+    /// whole seconds as fit a pixel (counted from 1970: as the range moves on, the seconds in each stay together, the
+    /// line sliding along, not drawn anew), the day's strip a point every two pixels, the lines chosen, the programs
+    /// asked for.
+    fn ask(&self, at: u32, plot_w: f32) -> LookAsk {
+        let (from, till) = self.bounds(at);
+        let span = (till - from).max(1);
+        // (No more columns than a PC may be asked for, however wide the window: see `looked::MOST_COLUMNS`.)
+        let most = looked::MOST_COLUMNS - 2;
+        LookAsk {
+            from,
+            till,
+            bucket_s: ((span as f32 / plot_w).ceil() as u32).max(span.div_ceil(most)).max(1),
+            day_from: at + 1 - SECONDS,
+            strip_s: ((SECONDS as f32 / (plot_w / 2.0).max(1.0)).ceil() as u32).max(SECONDS.div_ceil(most)).max(1),
+            lines: self.lines.clone(),
+            picked: self.picked.filter(|picked| (from..till).contains(picked)),
+            over: self.over_range,
+        }
+    }
+
+    /// What `ask` is shown, made again where it, or what was kept, changed since it was last made; of a paired PC, as it
+    /// last answered, asked again as `ask` changed (a range that follows the present every `ASKED_EVERY`), at `now`.
+    fn make_looked(&mut self, ask: LookAsk, now: Instant) {
+        let Some(remote) = self.remote.as_mut() else {
+            if self.looked.as_ref().is_some_and(|looked| looked.ask == ask) && self.looked_turn == self.turn {
+                return;
+            }
+            self.looked = Some(look(&self.seconds, &self.moments, &self.stops, &ask));
+            self.looked_turn = self.turn;
+            return;
+        };
+        if let Some(came) = remote.take_came() {
+            remote.waiting = false;
+            match came {
+                Ok(answer) => {
+                    remote.recording = Some(answer.recording);
+                    remote.unread = None;
+                    // (Till a range is chosen: before the latest stop that has readings, as this PC's, else the last
+                    // ten minutes.)
+                    if !self.chosen {
+                        self.view = answer.looked.stops.iter().rev().find_map(|(stop, _)| stop.last).map_or(View::LAST, View::before);
+                    }
+                    self.looked = Some(answer.looked);
+                }
+                Err(why) => {
+                    remote.unread = Some(why);
+                    // (Asked again a while after it failed: see `AGAIN_LOST`.)
+                    if let Some((_, at)) = remote.asked.as_mut() {
+                        *at = now;
+                    }
+                }
+            }
+        }
+        // Asked as what is asked changes: at once where it is asked another way, every `ASKED_EVERY` where it only
+        // slides on with the day (the range following the present, the strip's day); after it did not answer, again
+        // after a while (sooner where it was not reached or late).
+        let due = match &remote.asked {
+            None => true,
+            Some((asked, at)) => {
+                let slid = slid(asked, &ask);
+                let elapsed = now.duration_since(*at);
+                let again = match remote.unread {
+                    Some(Unread::NotReached | Unread::Late) => Some(AGAIN_LOST),
+                    Some(_) => Some(AGAIN_REFUSED),
+                    None => None,
+                };
+                match again {
+                    // (Asked another way: at once, the one waited for let go of.)
+                    _ if *asked != ask && !slid => true,
+                    Some(again) => !remote.waiting && elapsed >= again,
+                    None => !remote.waiting && *asked != ask && elapsed >= ASKED_EVERY,
+                }
+            }
+        };
+        if due {
+            remote.send(ask, now);
+        }
+    }
+
+    /// The name of the PC shown: this PC, else the paired PC's (its fingerprint where it is no longer paired).
+    fn pc_name(&self) -> String {
+        match &self.pc {
+            None => self.lang.pick("本机", "This PC").to_string(),
+            Some(pc) => crate::pcs::listed().iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)).map_or_else(|| pc.clone(), |paired| paired.alias.clone()),
+        }
+    }
+
+    /// The PC `pc` chosen (none: this PC): shown in place of the one shown, as that one goes (see `Swap`).
+    fn choose_pc(&mut self, pc: Option<String>) {
+        let pending = self.swap.as_ref().and_then(|(_, to)| to.clone());
+        if pending.as_ref().unwrap_or(&self.pc) == &pc {
+            return;
+        }
+        let now = Instant::now();
+        let from = self.swaps;
+        self.swaps += 1;
+        let swap = Swap::after(self.swap.as_ref().map(|(swap, _)| swap), from, self.swaps, now);
+        self.swap = Some((swap, Some(pc)));
+        self.next_frame = now;
+    }
+
+    /// The history of the PC `pc` shown from now (none: this PC's): its last ten minutes, nothing of the one shown
+    /// before kept.
+    fn show_pc(&mut self, pc: Option<String>) {
+        self.remote = pc.clone().map(Remote::of);
+        self.pc = pc;
+        self.looked = None;
+        self.view = View::LAST;
+        self.chosen = false;
+        self.picked = None;
+        self.over_range = false;
+        self.pick = None;
+        self.held = None;
+        self.scroll = 0.0;
+        self.page_scroll = 0.0;
+        // (This PC's read again whole as it is shown again: nothing of it was read meanwhile.)
+        self.read_at = None;
+        self.turn += 1;
+    }
+
+    /// Why the paired PC shown has no history to show, where it has none: it did not answer, or keeps nothing.
+    fn unanswered(&self) -> Option<Said> {
+        let remote = self.remote.as_ref()?;
+        let lang = self.lang;
+        let name = self.pc_name();
+        let said = |icon, zh: String, en: String, more_zh: &str, more_en: &str, again| Some(Said { icon, title: if lang == Lang::Zh { zh } else { en }, more: lang.pick(more_zh, more_en).to_string(), again });
+        match remote.unread {
+            Some(Unread::NotReached | Unread::Late) => said(Icon::Network, format!("{name} 未响应"), format!("{name} isn't responding"), "那台电脑可能已关机、休眠或断开了网络。", "It may be off, asleep or disconnected from the network.", true),
+            Some(Unread::Refused) => said(
+                Icon::Lock,
+                format!("{name} 不允许本机查看"),
+                format!("{name} doesn't allow this PC to view it"),
+                "在那台电脑的设置中，进入「设备」页，为本机打开「可以查看本机」后即可查看。",
+                "On that PC, open Settings, go to Devices and turn on “Can view this PC” for this PC.",
+                false,
+            ),
+            Some(Unread::NotRunning) => said(Icon::Monitor, format!("{name} 上的 Glance 未运行"), format!("Glance isn't running on {name}"), "Glance 在那台电脑上运行后即可查看。", "It can be viewed once Glance runs on that PC.", true),
+            Some(Unread::Old) => said(
+                Icon::Update,
+                format!("{name} 的 Glance 版本较旧"),
+                format!("Glance on {name} is out of date"),
+                "查看其他电脑的历史记录需要 0.5.6 或更新版本。那台电脑更新后即可查看。",
+                "Viewing another PC's history needs version 0.5.6 or later. It can be viewed once that PC is updated.",
+                false,
+            ),
+            Some(Unread::Elevated | Unread::IndexOff | Unread::TooLarge | Unread::Unreadable) => said(Icon::History, format!("无法读取 {name} 的历史记录"), format!("Can't read the history of {name}"), "", "", true),
+            None if remote.recording == Some(false) && self.looked.as_ref().is_some_and(|looked| !looked.any) => said(
+                Icon::History,
+                format!("{name} 未记录历史读数"),
+                format!("{name} isn't recording readings"),
+                "那台电脑的历史记录已关闭，没有可显示的读数。在那台电脑的设置中开启后即可查看。",
+                "Recording is off on that PC and nothing was recorded. It can be viewed once recording is turned on there.",
+                false,
+            ),
+            None => None,
+        }
     }
 
     fn spot(&mut self, r: Rect, target: Target) {
@@ -588,7 +957,125 @@ impl Viewer {
         self.spot(Rect { x: s.x - 8.0, y: r.y, w: s.w + 16.0, h: r.h }, Target::Switch);
     }
 
-    fn paint_stop(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, stop: &Stop, hot: Option<Target>) {
+    /// A paired PC's recording, as it told it: what it keeps and where, and whether it records (none: not known),
+    /// nothing to switch.
+    fn paint_recording(&mut self, frame: &Frame, p: &Palette, r: Rect, recording: Option<bool>) {
+        let lang = self.lang;
+        Self::card(frame, p, r);
+        let font = body(14.0, 400.0);
+        let note = body(12.0, 400.0);
+        let name = self.pc_name();
+        let title = match lang {
+            Lang::Zh => format!("{name} 的历史读数"),
+            Lang::En => format!("History of {name}"),
+        };
+        frame.text(&title, font, p.text, r.x + 18.0, frame.line_in(font, r.y + 14.0, 20.0), r.w - 180.0, Align::Start);
+        frame.text(
+            lang.pick(
+                "每秒记录的温度、功耗、频率、占用与风扇转速，以及每 5 秒记录的最忙的程序，保留最近 24 小时，保存在那台电脑上",
+                "Temperatures, power, clocks, load and fan speeds recorded every second, and the busiest programs every 5 seconds, for the last 24 hours, kept on that PC",
+            ),
+            note,
+            p.text2,
+            r.x + 18.0,
+            frame.line_in(note, r.y + 36.0, 18.0),
+            r.w - 180.0,
+            Align::Start,
+        );
+        let Some(recording) = recording else { return };
+        let said = if recording { lang.pick("正在记录", "Recording") } else { lang.pick("已关闭记录", "Recording off") };
+        let small = body(13.0, 400.0);
+        let w = frame.measure(said, small) + 2.0;
+        let x = r.x + r.w - 18.0 - w;
+        frame.fill_circle(if recording { p.hue[6] } else { p.text3 }, Point { x: x - 10.0, y: r.y + r.h / 2.0 }, 3.5);
+        frame.text(said, small, p.text2, x, frame.line_in(small, r.y, r.h), w, Align::Start);
+    }
+
+    /// Why a paired PC's history is not shown (`said`), in the card `r`: its picture, what is said and more, and the ways
+    /// on, asking it again (where that may help) and this PC's shown.
+    fn paint_notice(&mut self, frame: &Frame, p: &Palette, r: Rect, said: Said, hot: Option<Target>) {
+        let lang = self.lang;
+        Self::card(frame, p, r);
+        let middle = r.x + r.w / 2.0;
+        frame.icon(said.icon, Point { x: middle, y: r.y + 52.0 }, 36.0, p.text3);
+        let title = body(16.0, 600.0);
+        centred(frame, &said.title, title, p.text, r.x + 24.0, frame.line_in(title, r.y + 84.0, 26.0), r.w - 48.0);
+        let note = body(13.0, 400.0);
+        centred(frame, &said.more, note, p.text2, r.x + 24.0, frame.line_in(note, r.y + 114.0, 20.0), r.w - 48.0);
+        let buttons: Vec<(&str, Target)> = said.again.then_some((lang.pick("重试", "Retry"), Target::Retry)).into_iter().chain([(lang.pick("查看本机", "View this PC"), Target::ViewLocal)]).collect();
+        let font = body(13.0, 400.0);
+        let widths: Vec<f32> = buttons.iter().map(|(label, _)| frame.measure(label, font) + 32.0).collect();
+        let mut x = middle - (widths.iter().sum::<f32>() + 8.0 * (buttons.len() - 1) as f32) / 2.0;
+        for (at, ((label, target), w)) in buttons.into_iter().zip(widths).enumerate() {
+            let b = Rect { x, y: r.y + 156.0, w, h: 32.0 };
+            // (The first the way on: in the accent.)
+            let accent = if at == 0 { 1.0 } else { 0.0 };
+            button(frame, p, b, 4.0, accent, 1.0, if hot == Some(target) { 1.0 } else { 0.0 });
+            centred(frame, label, font, if at == 0 { p.on_accent } else { p.text }, b.x, frame.line_in(font, b.y, b.h), b.w);
+            self.spot(b, target);
+            x += w + 8.0;
+        }
+    }
+
+    /// The picker's menu `pcs` (none: this PC) under the picker `under`: each PC with whether it was reached at its last
+    /// hello, the one shown marked.
+    fn paint_menu(&mut self, frame: &Frame, p: &Palette, pcs: &[Option<String>], under: Rect, hot: Option<Target>) {
+        let lang = self.lang;
+        let font = body(13.0, 400.0);
+        let small = body(12.0, 400.0);
+        let named = crate::ui::disk::viewable();
+        let rows: Vec<(String, Option<String>, bool)> = pcs
+            .iter()
+            .map(|pc| {
+                let name = match pc {
+                    None => lang.pick("本机", "This PC").to_string(),
+                    Some(pc) => named.iter().find(|(of, _)| of == pc).map_or_else(|| pc.clone(), |(_, name)| name.clone()),
+                };
+                let reached = pc.as_deref().is_none_or(|pc| crate::pcs::machine(pc, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true));
+                (name, (!reached).then(|| lang.pick("未连接", "Not connected").to_string()), *pc == self.pc)
+            })
+            .collect();
+        let w = rows.iter().map(|(name, detail, _)| 40.0 + (frame.measure(name, font) + 2.0).min(260.0) + detail.as_ref().map_or(0.0, |detail| frame.measure(detail, small) + 12.0) + 12.0).fold(under.w, f32::max).max(200.0);
+        // (No taller than the window below the picker, but a few rows: more than fit are scrolled to.)
+        let (_, height) = self.client();
+        let all = rows.len() as f32 * 32.0;
+        let tall = (all + 8.0).min((height - 8.0 - (under.y + under.h + 4.0)).max(4.0 * 32.0 + 8.0));
+        self.menu_most = (all - (tall - 8.0)).max(0.0);
+        self.menu_scroll = self.menu_scroll.clamp(0.0, self.menu_most);
+        let r = Rect { x: under.x, y: under.y + under.h + 4.0, w, h: tall };
+        self.menu_at = r;
+        flyout(frame, p, r);
+        self.spot(r, Target::Over);
+        let inside = Rect { x: r.x, y: r.y + 4.0, w: r.w, h: r.h - 8.0 };
+        frame.clip(inside.x, inside.y, inside.w, inside.h);
+        for (at, (name, detail, shown)) in rows.into_iter().enumerate() {
+            let row = Rect { x: r.x + 4.0, y: inside.y + at as f32 * 32.0 - self.menu_scroll, w: r.w - 8.0, h: 32.0 };
+            if row.y + row.h <= inside.y || row.y >= inside.y + inside.h {
+                continue;
+            }
+            if hot == Some(Target::MenuPc(at)) {
+                fill(frame, p.hover, row.x, row.y, row.w, row.h, 4.0);
+            }
+            if shown {
+                fill(frame, p.accent, row.x, row.y + 9.0, 3.0, 14.0, 1.5);
+            }
+            frame.icon(Icon::Monitor, Point { x: row.x + 18.0, y: row.y + 16.0 }, 14.0, p.text2);
+            let right = r.x + r.w - 12.0;
+            let detail_w = detail.as_ref().map_or(0.0, |detail| frame.measure(detail, small) + 2.0);
+            if let Some(detail) = &detail {
+                frame.text(detail, small, p.text3, right - detail_w, frame.line_in(small, row.y, row.h), detail_w, Align::End);
+            }
+            frame.text(&name, font, p.text, r.x + 40.0, frame.line_in(font, row.y, row.h), right - detail_w - 12.0 - (r.x + 40.0), Align::Start);
+            // (Its spot as much of it as is seen.)
+            let top = row.y.max(inside.y);
+            let bottom = (row.y + row.h).min(inside.y + inside.h);
+            self.spot(Rect { y: top, h: bottom - top, ..row }, Target::MenuPc(at));
+        }
+        frame.unclip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_stop(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, stop: &Stop, last: Option<&Second>, hot: Option<Target>) {
         let lang = self.lang;
         Self::card(frame, p, r);
         frame.fill_circle(theme.signal, Point { x: r.x + 22.0, y: r.y + 23.0 }, 4.0);
@@ -598,7 +1085,6 @@ impl Viewer {
         let title = stop_title(stop.last.unwrap_or(stop.logged), lang);
         frame.text(&title, font, p.text, r.x + 36.0, frame.line_in(font, r.y + 13.0, 20.0), words_w, Align::Start);
         frame.text(&windows_said(stop, lang), note, p.text2, r.x + 36.0, frame.line_in(note, r.y + 34.0, 17.0), words_w, Align::Start);
-        let last = stop.last.and_then(|last| self.seconds.binary_search_by_key(&last, |second| second.at).ok()).map(|at| &self.seconds[at]);
         frame.text(&last_read(last, lang), note, p.text2, r.x + 36.0, frame.line_in(note, r.y + 51.0, 17.0), words_w, Align::Start);
         // Its range's button, where something was kept before it.
         if let Some(last) = stop.last {
@@ -652,48 +1138,58 @@ impl Viewer {
         let table = Rect { x: inner.x, y: top, w: TABLE_W.min(inner.w * 0.5), h: area_h };
         let plot_x = table.x + table.w + 18.0;
         let plot_w = (inner.x + inner.w - plot_x).max(60.0);
-        // The limits' lanes kept, under the chart.
-        let lanes: Vec<bool> = [true, false].into_iter().filter(|cpu| self.seconds.iter().any(|second| if *cpu { second.cpu_limit.is_some() } else { second.gpu_limit.is_some() })).collect();
-        let chart_h = (area_h - lanes.len() as f32 * LANE_H).max(60.0);
         self.plot = Rect { x: plot_x, y: top, w: plot_w, h: area_h };
-        let kept: Vec<Field> = Field::ALL.into_iter().filter(|field| self.seconds.iter().any(|second| second.get(*field).is_some())).collect();
-        if !on && self.seconds.is_empty() || kept.is_empty() {
+        // (Taken out while drawn, given back at the end: the targets are spotted as the rows are drawn.)
+        let Some(looked) = self.looked.take() else {
+            // (Nothing of a chart or a list to press on or scroll meanwhile.)
+            self.plot = Rect::default();
+            self.list = Rect::default();
+            // (A paired PC's, till it first answers.)
+            if self.remote.is_some() {
+                let said = match lang {
+                    Lang::Zh => format!("正在读取 {} 的历史记录", self.pc_name()),
+                    Lang::En => format!("Reading the history of {}", self.pc_name()),
+                };
+                frame.text(&said, body(13.0, 400.0), p.text2, inner.x, frame.line_in(body(13.0, 400.0), top + 8.0, 20.0), inner.w, Align::Start);
+            }
+            self.moves_every = None;
+            self.strip = Rect::default();
+            return;
+        };
+        // The limits' lanes kept, under the chart.
+        let lanes: Vec<bool> = [true, false].into_iter().filter(|cpu| looked.lanes[usize::from(!*cpu)]).collect();
+        let chart_h = (area_h - lanes.len() as f32 * LANE_H).max(60.0);
+        let kept = looked.kept.clone();
+        if !on && !looked.any || kept.is_empty() {
             let said = if on { lang.pick("尚无记录。Glance 运行时会每秒记录一次。", "Nothing recorded yet. Glance records every second while it runs.") } else { lang.pick("记录已关闭。", "Recording is off.") };
             frame.text(said, body(13.0, 400.0), p.text2, inner.x, frame.line_in(body(13.0, 400.0), top + 8.0, 20.0), inner.w, Align::Start);
             self.moves_every = None;
             self.strip = Rect::default();
+            self.looked = Some(looked);
             return;
         }
-        // (Taken out while drawn, given back at the end: the targets are spotted as the rows are drawn.)
-        let seconds = std::mem::take(&mut self.seconds);
-        let first = seconds.partition_point(|second| second.at < from);
-        let last = seconds.partition_point(|second| second.at < till);
-        // (A column of the chart holds as many whole seconds as fit a pixel, counted from 1970: as the range moves on, the
-        // seconds in each stay together, the line sliding along, not drawn anew.)
-        let bucket_s = ((span as f32 / plot_w).ceil() as u32).max(1);
-        let key = (from, till, bucket_s, seconds.len(), seconds.last().map_or(0, |second| second.at));
-        if self.summary.as_ref().is_none_or(|summary| summary.key != key) {
-            self.summary = Some(Summary::of(&seconds[first..last], key));
-        }
+        // (Its columns as they were asked: drawn where they are in the range shown till what is asked now comes.)
+        let bucket_s = looked.ask.bucket_s;
+        let stops: Vec<Stop> = looked.stops.iter().map(|(stop, _)| stop.clone()).collect();
         // (A range that ends now slides on as the second goes, by a quarter of a pixel a frame at most, as the panel's
         // charts creep: drawn again as soon as it has moved so far, where that is within the second it is read in.)
         let live = till > at;
         let shift = if live { part } else { 0.0 };
         let quarter_pixel = span as f32 / plot_w / 4.0;
         self.moves_every = (live && quarter_pixel < 1.0).then(|| Duration::from_secs_f32(quarter_pixel));
-        let summary = self.summary.take().unwrap();
-        let shown = &seconds[first..last];
-        // The second the values are told of: under the pointer, else the range's last.
+        let summary = &looked.summary;
+        // The second the values are told of: under the pointer (as the chart draws it there), else the range's last.
         let under = self.pointer.filter(|(x, y)| self.pick.is_none() && self.held.is_none() && *x >= plot_x && *x < plot_x + plot_w && *y >= top && *y < top + area_h).map(|(x, _)| (from + (((x - plot_x) / plot_w) * span as f32 + shift) as u32).min(till - 1));
         let told = match under {
-            Some(second) => shown[..shown.partition_point(|s| s.at <= second)].last(),
-            None => shown.last(),
+            Some(second) => looked.at(second),
+            None => looked.last.clone(),
         };
+        let told = told.as_ref();
         let told_at = under.or(told.map(|second| second.at));
         if let Some(second) = told_at {
             let said = match under {
                 None if till > at => format!("{} {}", lang.pick("现在", "Now"), clock(second, true)),
-                None if self.stops.iter().any(|stop| stop.last == Some(second)) => format!("{} {}", lang.pick("重启前最后一次读数", "Last readings before the restart"), clock(second, true)),
+                None if stops.iter().any(|stop| stop.last == Some(second)) => format!("{} {}", lang.pick("重启前最后一次读数", "Last readings before the restart"), clock(second, true)),
                 _ => clock(second, true),
             };
             let font = body(13.0, 400.0);
@@ -841,11 +1337,12 @@ impl Viewer {
                     run.clear();
                 };
                 for (bucket, point) in summary.columns[*field as usize].iter().enumerate() {
-                    let Some((value, latest)) = *point else { continue };
+                    let Some(column) = *point else { continue };
+                    let (value, latest) = (column.mean, column.latest);
                     let second = bucket_at(bucket) + bucket_s as f32 / 2.0;
                     // (Joined where the seconds were not further apart than they were taken.)
                     if let Some((before, before_latest)) = was {
-                        let interval = interval_at(shown, latest);
+                        let interval = column.interval_ms as f32 / 1000.0;
                         if second - before > (bucket_s as f32).max(interval) * 1.5 + 1.0 && latest - before_latest > (interval * 1.5) as u32 + 1 {
                             draw(&mut run);
                         }
@@ -901,13 +1398,13 @@ impl Viewer {
             }
         }
         // The stops in the range: their gap, the line at each.
-        for stop in &self.stops {
+        for stop in &stops {
             let Some(last) = stop.last else { continue };
             let stopped = last + 1;
             if stopped < from || stopped > till {
                 continue;
             }
-            let back = stop.back.unwrap_or(till).min(till);
+            let back = stop.back.unwrap_or(till).clamp(stopped, till);
             let (x0, x1) = (x_of((stopped - from) as f32), x_of((back - from) as f32));
             frame.fill(theme.signal.alpha(0.08), x0, top, (x1 - x0).max(0.0), chart_h);
             // (Over the chart and across each lane's track, not over the lanes' words.)
@@ -973,37 +1470,25 @@ impl Viewer {
             frame.text(hint, small, p.text3, cols.name - 20.0, frame.line_in(small, strip_y + 2.0 + row as f32 * 18.0, 16.0), table.w, Align::Start);
         }
         // (On the day's strip the lines laid over the chart, each in its colour, else the processor's use, faint.)
-        let drawn: Vec<(Field, Color)> = if lines.is_empty() {
-            vec![(if kept.contains(&Field::CpuLoad) { Field::CpuLoad } else { kept[0] }, p.text3)]
-        } else {
-            lines.iter().filter_map(|field| Some((*field, colour_of(*field)?))).collect()
-        };
-        self.paint_strip(frame, p, theme, Rect { x: plot_x, y: strip_y, w: plot_w, h: STRIP_H }, &seconds, &drawn, at, part, (from, till));
-        self.summary = Some(summary);
-        self.seconds = seconds;
+        let colours: Vec<Color> = looked.strip.iter().map(|line| colour_of(line.field).unwrap_or(p.text3)).collect();
+        self.paint_strip(frame, p, theme, Rect { x: plot_x, y: strip_y, w: plot_w, h: STRIP_H }, &looked, &colours, at, part, (from, till));
+        self.looked = Some(looked);
     }
 
-    /// The day's strip in `r`: the reading `field` drawn small over the whole day before `at` (sliding on by `part` of
-    /// the next second), the time of day every six hours, a line at each stop, and the box over the range shown
-    /// (`from`, till before `till`), the rest of the day dimmed.
+    /// The day's strip in `r`: the lines `looked` tells of (each in its colour of `colours`) drawn small over the whole
+    /// day before `at` (sliding on by `part` of the next second), the time of day every six hours, a line at each stop,
+    /// and the box over the range shown (`from`, till before `till`), the rest of the day dimmed.
     #[allow(clippy::too_many_arguments)]
-    fn paint_strip(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, seconds: &[Second], drawn: &[(Field, Color)], at: u32, part: f32, (from, till): (u32, u32)) {
+    fn paint_strip(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, looked: &Looked, colours: &[Color], at: u32, part: f32, (from, till): (u32, u32)) {
         self.strip = r;
         fill(frame, p.ground, r.x, r.y, r.w, r.h, STRIP_RADIUS);
         let day_from = at + 1 - SECONDS;
         let x_of = |second: u32| r.x + ((second as f32 - day_from as f32) - part) / SECONDS as f32 * r.w;
-        // (A point every two pixels, its seconds counted from 1970 as the chart's columns are: as the day moves on, the
-        // line slides along, not drawn anew.)
-        let bucket_s = ((SECONDS as f32 / (r.w / 2.0).max(1.0)).ceil() as u32).max(1);
-        let keys: Vec<_> = drawn.iter().map(|(field, _)| (*field, bucket_s, seconds.len(), seconds.last().map_or(0, |second| second.at))).collect();
-        if self.day_lines.iter().map(|line| line.key).ne(keys.iter().copied()) {
-            self.day_lines = keys.iter().map(|key| DayLine::of(seconds, key.0, day_from, bucket_s, *key)).collect();
-        }
         frame.clip(r.x, r.y, r.w, r.h);
         // (Each over its range in the day, lines of one unit over the range of them all, as on the chart.)
-        let fields: Vec<Field> = drawn.iter().map(|(field, _)| *field).collect();
-        let ranges = shared_ranges(&fields, |field| self.day_lines.iter().find(|line| line.key.0 == field).filter(|line| line.least.is_finite()).map(|line| (line.least, line.most)));
-        for ((line, (_, colour)), range) in self.day_lines.iter().zip(drawn).zip(ranges) {
+        let fields: Vec<Field> = looked.strip.iter().map(|line| line.field).collect();
+        let ranges = shared_ranges(&fields, |field| looked.strip.iter().find(|line| line.field == field).filter(|line| line.least.is_finite()).map(|line| (line.least, line.most)));
+        for ((line, colour), range) in looked.strip.iter().zip(colours).zip(ranges) {
             let Some((least, most)) = range else { continue };
             let colour = *colour;
             let spread = (most - least).max(1e-3);
@@ -1033,7 +1518,7 @@ impl Viewer {
             hour += 3600;
             of_day = (of_day + 1) % 24;
         }
-        for stop in &self.stops {
+        for (stop, _) in &looked.stops {
             let Some(last) = stop.last.filter(|last| *last + 1 >= day_from) else { continue };
             frame.fill(theme.signal, x_of(last + 1) - 0.75, r.y + 2.0, 1.5, r.h - 4.0);
         }
@@ -1063,17 +1548,8 @@ impl Viewer {
         let inner = Rect { x: r.x + 18.0, y: r.y, w: r.w - 36.0, h: r.h };
         let (from, till) = self.bounds(at);
         // What is told: the moment's five seconds (the one clicked where it is in the range, else the latest kept in it),
-        // or the range's.
-        let shown = &self.moments[self.moments.partition_point(|moment| moment.at + PERIOD <= from)..self.moments.partition_point(|moment| moment.at < till)];
-        let told = match self.picked.filter(|picked| (from..till).contains(picked)) {
-            Some(picked) => shown.iter().find(|moment| moment.at == picked / PERIOD * PERIOD),
-            None => shown.last(),
-        };
-        let key = (from / PERIOD, till.div_ceil(PERIOD), self.over_range, shown.len(), if self.over_range { shown.last() } else { told }.map_or(0, |moment| moment.at));
-        if self.programs.as_ref().is_none_or(|(was, _)| *was != key) {
-            let programs = if self.over_range { crate::busiest::over(shown) } else { told.map(|moment| moment.programs.clone()).unwrap_or_default() };
-            self.programs = Some((key, programs));
-        }
+        // or the range's (see `looked::look`), as last made.
+        let (told, mut programs, any) = self.looked.as_ref().map_or((None, Vec::new(), false), |looked| (looked.moment, looked.programs.clone(), looked.moments));
         let title_font = body(14.0, 600.0);
         let font = body(13.0, 400.0);
         let small = body(12.0, 400.0);
@@ -1088,9 +1564,9 @@ impl Viewer {
             }
         } else {
             match (told, self.picked.filter(|picked| (from..till).contains(picked))) {
-                (Some(moment), _) => match lang {
-                    Lang::Zh => format!("{} 起 5 秒的平均", clock(moment.at, true)),
-                    Lang::En => format!("Average of the 5 seconds from {}", clock(moment.at, true)),
+                (Some(told), _) => match lang {
+                    Lang::Zh => format!("{} 起 5 秒的平均", clock(told, true)),
+                    Lang::En => format!("Average of the 5 seconds from {}", clock(told, true)),
                 },
                 (None, Some(picked)) => match lang {
                     Lang::Zh => format!("{} 没有记录", clock(picked, true)),
@@ -1149,11 +1625,10 @@ impl Viewer {
             }
             self.spot(spot, Target::ProgramsBy(column));
         }
-        let mut programs = self.programs.as_ref().unwrap().1.clone();
         by.order(&mut programs, rising);
         let rows_y = head_y + PROGRAMS_HEAD;
         if programs.is_empty() {
-            let said = if self.moments.is_empty() { lang.pick("尚无记录。Glance 运行时会每 5 秒记录一次。", "Nothing recorded yet. Glance records every 5 seconds while it runs.") } else { lang.pick("此范围内没有记录。", "Nothing recorded in this range.") };
+            let said = if !any { lang.pick("尚无记录。Glance 运行时会每 5 秒记录一次。", "Nothing recorded yet. Glance records every 5 seconds while it runs.") } else { lang.pick("此范围内没有记录。", "Nothing recorded in this range.") };
             frame.text(said, font, p.text2, inner.x, frame.line_in(font, rows_y, PROGRAMS_ROW), inner.w, Align::Start);
             return;
         }
@@ -1272,6 +1747,15 @@ impl Viewer {
     pub fn pressed(&mut self, x: f32, y: f32, double: bool) {
         self.pointer = Some((x, y));
         self.next_frame = Instant::now();
+        // The picker's menu open: a press on it is its own, one elsewhere closes it.
+        if self.menu.is_some() {
+            self.pressed = self.hot();
+            if !matches!(self.pressed, Some(Target::MenuPc(_) | Target::Over | Target::Pcs)) {
+                self.menu = None;
+                self.pressed = None;
+            }
+            return;
+        }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
         if let Some(grip) = self.grip_at(x, y, now) {
             // (Pressed on the day beside the box: the box brought there, its middle under the pointer, and held.)
@@ -1347,7 +1831,26 @@ impl Viewer {
                 self.look(View { from: 0, till: till - from, live: true });
             }
             Target::Row(field) => self.choose(field),
-            Target::Thumb => {}
+            Target::Thumb | Target::Over => {}
+            Target::Pcs => {
+                self.menu_scroll = 0.0;
+                self.menu = match self.menu {
+                    Some(_) => None,
+                    None => Some(std::iter::once(None).chain(crate::ui::disk::viewable().into_iter().map(|(pc, _)| Some(pc))).collect()),
+                };
+            }
+            Target::MenuPc(at) => {
+                if let Some(pc) = self.menu.take().and_then(|pcs| pcs.into_iter().nth(at)) {
+                    self.choose_pc(pc);
+                }
+            }
+            Target::Retry => {
+                if let Some(remote) = self.remote.as_mut() {
+                    remote.unread = None;
+                    remote.asked = None;
+                }
+            }
+            Target::ViewLocal => self.choose_pc(None),
         }
     }
 
@@ -1364,6 +1867,15 @@ impl Viewer {
 
     /// The wheel turned `delta` over the charts: closer for each notch up, about the second under the pointer.
     pub fn wheel(&mut self, delta: i16) {
+        // (The picker's menu open: the wheel is its own, scrolling it where it holds more than shows.)
+        if self.menu.is_some() {
+            let r = self.menu_at;
+            if self.pointer.is_some_and(|(x, y)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+                self.menu_scroll = (self.menu_scroll - delta as f32 / 120.0 * 32.0 * 2.0).clamp(0.0, self.menu_most);
+                self.next_frame = Instant::now();
+            }
+            return;
+        }
         // (Over the list: the list scrolled, two rows a notch, the page once the list is at its end that way.)
         if let Some((_, _)) = self.pointer.filter(|(x, y)| *x >= self.list.x && *x < self.list.x + self.list.w && *y >= self.list.y && *y < self.list.y + self.list.h) {
             let scroll = (self.scroll - delta as f32 / 120.0 * ROW_H * 2.0).clamp(0.0, self.list_most);
@@ -1402,6 +1914,10 @@ impl Viewer {
 
     /// Esc: back to the last ten minutes, where another range is shown (whether it was).
     pub fn escape(&mut self) -> bool {
+        if self.menu.take().is_some() {
+            self.next_frame = Instant::now();
+            return true;
+        }
         self.pick = None;
         self.held = None;
         if self.view == View::LAST {
@@ -1415,6 +1931,7 @@ impl Viewer {
     #[cfg(test)]
     pub fn pretend(&mut self, seconds: Vec<Second>, restarts: Vec<Restart>, errors: Vec<HardwareError>, at: u32) {
         self.reading_log = None;
+        self.turn += 1;
         self.seconds = seconds;
         self.logged = (restarts, errors);
         self.read_at = Some(Instant::now() + Duration::from_secs(3600));
@@ -1429,7 +1946,7 @@ impl Viewer {
     pub fn pretend_programs(&mut self, moments: Vec<Moment>, picked: Option<u32>) {
         self.moments = moments;
         self.picked = picked;
-        self.programs = None;
+        self.turn += 1;
     }
 
     /// The readings `fields` chosen in turn (for pictures).
@@ -1439,6 +1956,23 @@ impl Viewer {
         for field in fields {
             self.choose(*field);
         }
+    }
+
+    /// Shown as the paired PC `pc`'s (by its fingerprint, its name where it is not paired), as it answered: whether it
+    /// records and what it showed of the range it is asked now (made of what this page pretends was kept), or why it
+    /// did not answer; its picker's menu open or not (for pictures).
+    #[cfg(test)]
+    pub fn pretend_remote(&mut self, pc: &str, answer: Result<bool, Unread>, menu: bool, at: u32) {
+        let (asks, _) = mpsc::channel();
+        let ask = self.ask(at, chart_w(1180.0 - PAGE_X - 36.0));
+        let looked = look(&self.seconds, &self.moments, &self.stops, &ask);
+        self.pc = Some(pc.to_string());
+        self.remote = Some(Remote { asks, newest: Arc::new(AtomicU64::new(0)), came: Arc::new(Mutex::new(None)), wanted: Arc::new(AtomicBool::new(false)), asked: Some((ask, Instant::now() + Duration::from_secs(3600))), waiting: false, recording: answer.ok(), unread: answer.err() });
+        self.looked = Some(Looked { any: answer.is_ok() || looked.any, ..looked });
+        if answer == Ok(false) {
+            self.looked = self.looked.take().map(|looked| Looked { any: false, ..looked });
+        }
+        self.menu = menu.then(|| vec![None, Some(pc.to_string())]);
     }
 
     /// Scrolled to the page's foot, or its top (for pictures).
@@ -1476,8 +2010,15 @@ fn dragged(held: Held, moved: i64, now: u32) -> (u32, u32) {
             let till = (till + moved).clamp(day_from + (till - from), end);
             (till - (held.till - held.from) as i64, till)
         }
-        Grip::From => ((from + moved).clamp(day_from, till - shortest), till),
-        Grip::Till => (from, (till + moved).clamp(from + shortest, end)),
+        // (A range held that is not within the day any more, its other end brought into it first.)
+        Grip::From => {
+            let till = till.clamp(day_from + shortest, end);
+            ((from + moved).clamp(day_from, till - shortest), till)
+        }
+        Grip::Till => {
+            let from = from.clamp(day_from, end - shortest);
+            (from, (till + moved).clamp(from + shortest, end))
+        }
     };
     (from as u32, till as u32)
 }
@@ -1555,103 +2096,20 @@ fn table_columns(table: Rect) -> Columns {
     Columns { name: table.x + 28.0, numbers: [(now, now_w), (least, stat_w), (mean, stat_w), (most, stat_w)] }
 }
 
-/// A reading's least, most and sum over the range, and how many seconds read it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Stat {
-    least: f32,
-    most: f32,
-    sum: f64,
-    count: u32,
-}
-
-/// What a range holds, summed up once for as long as it and what was kept stay as they were: each reading's `Stat`,
-/// its mean in each of the chart's columns with the latest second in it, each column's strongest limit of the CPU and
-/// of the card, and for each how long each limit held it back, and whether its limits were read at all.
-struct Summary {
-    /// The range (from, till before), the seconds a column holds, how many seconds were kept and the last's.
-    key: (u32, u32, u32, usize, u32),
-    /// The first column's number, counted from 1970 in columns.
-    first: u32,
-    stats: [Option<Stat>; FIELDS],
-    columns: Vec<Vec<Option<(f32, u32)>>>,
-    limits: [Vec<Option<Limit>>; 2],
-    /// The CPU's and the card's: each limit that held it back, the strongest first, with how many seconds it did.
-    held: [Vec<(Limit, u32)>; 2],
-    read: [bool; 2],
-}
-
-impl Summary {
-    /// Of the seconds `shown` (in order, within the range of `key`), in columns of as many seconds as it says.
-    fn of(shown: &[Second], key: (u32, u32, u32, usize, u32)) -> Summary {
-        let (from, till, bucket_s, ..) = key;
-        let first = from / bucket_s;
-        let buckets = ((till.max(from + 1) - 1) / bucket_s - first + 1) as usize;
-        let mut stats = [None; FIELDS];
-        let mut sums = vec![vec![(0.0f64, 0u32, 0u32); buckets]; FIELDS];
-        let mut limits = [vec![None; buckets], vec![None; buckets]];
-        let mut lasted = [[0f32; 5], [0f32; 5]];
-        let mut read = [false; 2];
-        for second in shown {
-            let bucket = ((second.at / bucket_s - first) as usize).min(buckets - 1);
-            for field in Field::ALL {
-                let Some(value) = second.get(field) else { continue };
-                let stat: &mut Option<Stat> = &mut stats[field as usize];
-                *stat = Some(match *stat {
-                    Some(s) => Stat { least: s.least.min(value), most: s.most.max(value), sum: s.sum + value as f64, count: s.count + 1 },
-                    None => Stat { least: value, most: value, sum: value as f64, count: 1 },
-                });
-                let sum = &mut sums[field as usize][bucket];
-                *sum = (sum.0 + value as f64, sum.1 + 1, second.at);
-            }
-            for (at, limit) in [second.cpu_limit, second.gpu_limit].into_iter().enumerate() {
-                let Some(limit) = limit else { continue };
-                read[at] = true;
-                // (Each reading stands for as long as readings were being taken apart.)
-                lasted[at][strength(limit) as usize] += second.interval_ms as f32 / 1000.0;
-                let strongest = &mut limits[at][bucket];
-                if strongest.is_none_or(|was| strength(limit) > strength(was)) {
-                    *strongest = Some(limit);
-                }
-            }
-        }
-        let held = lasted.map(|lasted| {
-            [Limit::Thermal, Limit::Current, Limit::Power, Limit::Hardware].into_iter().filter_map(|limit| Some((limit, lasted[strength(limit) as usize].round() as u32)).filter(|(_, seconds)| *seconds > 0)).collect()
-        });
-        let columns = sums.into_iter().map(|column| column.into_iter().map(|(sum, n, latest)| (n > 0).then(|| ((sum / n as f64) as f32, latest))).collect()).collect();
-        Summary { key, first, stats, columns, limits, held, read }
-    }
-}
-
 /// How long `seconds` lasted, as a limit's time is told: in seconds under a minute, minutes under an hour, else hours and
 /// minutes.
 fn lasted(seconds: u32, lang: Lang) -> String {
     match seconds {
         0..60 => format!("{seconds} {}", lang.pick("秒", "s")),
-        60..3600 => format!("{} {}", (seconds + 30) / 60, lang.pick("分钟", "min")),
+        60..3600 => format!("{} {}", seconds.saturating_add(30) / 60, lang.pick("分钟", "min")),
         _ => {
-            let minutes = (seconds + 30) / 60;
+            let minutes = seconds.saturating_add(30) / 60;
             match minutes % 60 {
                 0 => format!("{} {}", minutes / 60, lang.pick("小时", "h")),
                 rest => format!("{} {} {rest} {}", minutes / 60, lang.pick("小时", "h"), lang.pick("分钟", "min")),
             }
         }
     }
-}
-
-/// Which limit a column shows where several held it back: heat, then current, then power, then the board's.
-fn strength(limit: Limit) -> u8 {
-    match limit {
-        Limit::Thermal => 4,
-        Limit::Current => 3,
-        Limit::Power => 2,
-        Limit::Hardware => 1,
-        Limit::Free => 0,
-    }
-}
-
-/// How often readings were being taken at the second `at` of `shown` (in seconds).
-fn interval_at(shown: &[Second], at: u32) -> f32 {
-    shown[..shown.partition_point(|second| second.at <= at)].last().map_or(1.0, |second| second.interval_ms as f32 / 1000.0)
 }
 
 /// How many colours the lines are drawn in: one for each reading of the largest group, and one over.
@@ -1878,6 +2336,7 @@ fn last_parts(second: &Second, lang: Lang) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::looked::Summary;
     use super::*;
     use crate::history::FIELDS;
 
@@ -1925,6 +2384,20 @@ mod tests {
         assert!(View::of(dragged(held(Grip::Whole, now - 1000, now - 400), 5000, now), now).live);
     }
 
+    /// A range no longer within the day (one before a stop that has aged out) dragged by an end is brought into it,
+    /// never past its other end.
+    #[test]
+    fn a_range_out_of_the_day_is_dragged_into_it() {
+        let now = 1_800_000_000;
+        let gone = Held { grip: Grip::From, x: 0.0, from: now - SECONDS - 900, till: now - SECONDS - 300 };
+        for grip in [Grip::From, Grip::Till, Grip::Whole] {
+            for moved in [-5000, 0, 5000] {
+                let (from, till) = dragged(Held { grip, ..gone }, moved, now);
+                assert!(from + SHORTEST <= till && from + 1 >= now + 1 - SECONDS && till <= now + 1, "{grip:?} {moved}: {from} {till}");
+            }
+        }
+    }
+
     #[test]
     fn a_span_is_told_in_its_units() {
         assert_eq!(span_said(10, Lang::Zh), "10 秒");
@@ -1934,12 +2407,17 @@ mod tests {
         assert_eq!(span_said(SECONDS, Lang::Zh), "24 小时");
     }
 
+    /// What is asked of the range from `from` till before `till`, in columns of `bucket_s` seconds.
+    fn asked(from: u32, till: u32, bucket_s: u32) -> LookAsk {
+        LookAsk { from, till, bucket_s, day_from: till.saturating_sub(SECONDS), strip_s: 120, lines: Vec::new(), picked: None, over: false }
+    }
+
     #[test]
     fn a_range_moving_on_keeps_its_columns() {
         let seconds: Vec<Second> = (1_000..5_000).map(|at| Second { values: [Some((at % 17) as f32); FIELDS], ..second(at) }).collect();
         let of = |from: u32| {
             let shown: Vec<Second> = seconds.iter().filter(|second| second.at >= from && second.at < from + 3600).cloned().collect();
-            Summary::of(&shown, (from, from + 3600, 5, shown.len(), shown.last().unwrap().at))
+            Summary::of(&shown, &asked(from, from + 3600, 5))
         };
         let (a, b) = (of(1_200), of(1_201));
         assert_eq!((a.first, b.first), (240, 240));
@@ -1963,10 +2441,10 @@ mod tests {
             second.cpu_limit = Some(Limit::Thermal);
             second.interval_ms = 2000;
         }
-        let summary = Summary::of(&seconds, (1_000, 1_200, 1, 200, 1_199));
+        let summary = Summary::of(&seconds, &asked(1_000, 1_200, 1));
         assert_eq!(summary.held[0], vec![(Limit::Thermal, 180), (Limit::Power, 30)]);
         assert_eq!((summary.read, summary.held[1].clone()), ([true, false], Vec::new()));
-        let summary = Summary::of(&seconds[50..90], (1_050, 1_090, 1, 40, 1_089));
+        let summary = Summary::of(&seconds[50..90], &asked(1_050, 1_090, 1));
         assert!(summary.read[0] && summary.held[0].is_empty());
         assert_eq!([lasted(45, Lang::Zh), lasted(150, Lang::Zh), lasted(3600, Lang::En), lasted(5000, Lang::Zh)], ["45 秒", "3 分钟", "1 h", "1 小时 23 分钟"]);
     }

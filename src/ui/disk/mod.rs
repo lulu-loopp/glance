@@ -8,7 +8,7 @@
 
 mod input;
 mod paint;
-pub(crate) use paint::{button, fill};
+pub(crate) use paint::{button, fill, flyout};
 pub(crate) mod worker;
 
 use std::collections::HashMap;
@@ -263,7 +263,7 @@ pub fn open_last(place: Option<RECT>) {
 /// The paired PCs the organizer may show (their fingerprints and names, in the order they were paired): each but
 /// those whose last hello reached them and said they do not let this PC view them. (One not reached is offered, as
 /// search's scope offers it: asked, it tells why it is not shown.)
-fn viewable() -> Vec<(String, String)> {
+pub(crate) fn viewable() -> Vec<(String, String)> {
     crate::pcs::listed()
         .iter()
         .filter(|paired| crate::pcs::machine(&paired.fingerprint, |machine| machine.hello.is_none_or(|hello| !hello.reached || hello.view)).unwrap_or(true))

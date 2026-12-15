@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::panel::History;
 
 pub mod disk;
+pub mod history;
 mod kept;
 pub mod page;
 pub mod playback;
@@ -348,11 +349,12 @@ pub fn sampled(sample: &Sample, info: &StaticInfo, interval_ms: u64) {
 }
 
 /// The helper gone: no PC views this one through it, and what it asked of paired PCs' files and drives ends (see
-/// `seek::gone`, `disk::gone`).
+/// `seek::gone`, `disk::gone`, `history::gone`).
 pub fn helper_gone() {
     *WATCHED.lock().unwrap() = None;
     seek::gone();
     disk::gone();
+    history::gone();
 }
 
 // ---- The PCs this PC views ----

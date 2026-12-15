@@ -47,6 +47,11 @@ const LOOK_FOR: Duration = Duration::from_secs(5);
 const DISK_FOR: Duration = Duration::from_secs(15);
 /// How long a sound ask or set waits for Glance (the outputs and programs read, or one set and read again).
 const SOUND_FOR: Duration = Duration::from_secs(3);
+/// How long Glance is given to answer a history ask (what it kept read, the range summed up), and the most readings
+/// one may choose and the longest key of one taken.
+const HISTORY_FOR: Duration = Duration::from_secs(5);
+const MOST_LINES: usize = 64;
+const MOST_LINE_KEY: usize = 64;
 /// The most programs a sound ask may say it has the pictures of, and the longest program key or output id taken.
 const MOST_PICTURED: usize = 256;
 const MOST_SOUND_KEY: usize = 1024;
@@ -453,6 +458,34 @@ fn settled(control: &Control, before: &Heard, now: &Heard) -> bool {
     }
 }
 
+/// What a history ask says (see `docs/multi-pc.md`, the `/history` route), as Glance is asked it, and nothing else: the
+/// range (seconds since the Unix epoch, from, till before), how many seconds a column of its chart holds, the day's
+/// strip's first second and the seconds each of its points holds, the readings chosen (by their keys), the second
+/// picked (none: the latest), and whether the busiest programs over the range are asked for. Glance checks what they
+/// say together. Else none.
+pub fn history_asked(body: &Value) -> Option<Value> {
+    let asked = body.as_object().filter(|asked| asked.len() == 8)?;
+    let number = |name: &str| asked.get(name)?.as_u64().filter(|number| *number <= u32::MAX as u64);
+    let lines = asked.get("lines")?.as_array().filter(|lines| lines.len() <= MOST_LINES)?;
+    if !lines.iter().all(|key| key.as_str().is_some_and(|key| !key.is_empty() && key.len() <= MOST_LINE_KEY && key.bytes().all(|byte| byte.is_ascii_graphic()))) {
+        return None;
+    }
+    let picked = match asked.get("picked")? {
+        Value::Null => Value::Null,
+        picked => json!(picked.as_u64().filter(|picked| *picked <= u32::MAX as u64)?),
+    };
+    Some(json!({
+        "from": number("from")?,
+        "till": number("till")?,
+        "bucket_s": number("bucket_s")?,
+        "day_from": number("day_from")?,
+        "strip_s": number("strip_s")?,
+        "lines": lines,
+        "picked": picked,
+        "over": asked.get("over")?.as_bool()?,
+    }))
+}
+
 /// What a sound ask says (as `/sound` takes it, and nothing else): the programs whose pictures the PC asking has
 /// already (`pictured`, by their keys), not sent it again. Else none.
 pub fn sound_asked(body: &Value) -> Option<Value> {
@@ -779,6 +812,15 @@ impl Receiver {
                 let question = json!({ "disk": disk_asked(&json()?).ok_or((400, "not understood"))? });
                 self.viewed_by(paired);
                 let reply = self.replied(&question, DISK_FOR, &paired.fingerprint)?;
+                Ok(Some((200, reply.to_string())))
+            }
+            ("POST", "/history") => {
+                if !paired.view_me {
+                    return Err((403, "not allowed"));
+                }
+                let question = json!({ "history": history_asked(&json()?).ok_or((400, "not understood"))? });
+                self.viewed_by(paired);
+                let reply = self.replied(&question, HISTORY_FOR, &paired.fingerprint)?;
                 Ok(Some((200, reply.to_string())))
             }
             // The phone's page here, as a phone paired with this PC asks it (see `page_asked`): how this PC is, for a PC

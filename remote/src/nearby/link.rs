@@ -72,6 +72,9 @@ pub enum Command {
     /// Ask the paired PC `pc` what its disk organizer shows (`ask` as `/disk` takes it), as `job` (told as
     /// `Event::DiskRead`, `DiskUnread`).
     Disk { job: u64, pc: String, ask: serde_json::Value },
+    /// Ask the paired PC `pc` what its history shows (`ask` as `/history` takes it), as `job` (told as
+    /// `Event::HistoryRead`, `HistoryUnread`).
+    History { job: u64, pc: String, ask: serde_json::Value },
     /// Fetch `job`, listed, goes on.
     FetchGo { job: u64 },
     /// Fetch `job` stopped: nothing of it kept.

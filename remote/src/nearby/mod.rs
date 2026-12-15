@@ -249,6 +249,10 @@ pub enum Event {
     /// A disk ask that was not answered, and why (`not_reached`, `late`, `refused`, `not_running`, `elevated`,
     /// `index_off`, `too_large`).
     DiskUnread { job: u64, pc: String, why: String },
+    /// What a paired PC's history shows for history ask `job` (`link::Command::History`), as it answered.
+    HistoryRead { job: u64, pc: String, answer: Value },
+    /// A history ask that was not answered, and why (as `DiskUnread` says, or `old`: its Glance older than the route).
+    HistoryUnread { job: u64, pc: String, why: String },
     /// A paired PC's sound, its outputs and programs (see `pcs::sound_asked`), as it answered sound ask or set `job`
     /// (`link::Command::Sound`, `SoundSet`), whether this PC may set it among it (`control`).
     SoundRead { job: u64, pc: String, answer: Value },

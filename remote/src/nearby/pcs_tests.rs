@@ -1402,3 +1402,25 @@ fn across_between_machines_knocker() {
         println!("hello again: {status} in {} ms", asked.elapsed().as_millis());
     }
 }
+
+/// A history ask is taken as it is said, and nothing else: its numbers as numbers a second is (Glance checks what they
+/// say together), its readings as short keys, the second picked or none.
+#[test]
+fn a_history_ask_is_taken_as_it_is_said() {
+    let asked = json!({ "from": 1_800_000_000u32, "till": 1_800_000_600u32, "bucket_s": 1, "day_from": 1_799_913_601u32, "strip_s": 240, "lines": ["cpu.celsius"], "picked": null, "over": false });
+    assert_eq!(pcs::history_asked(&asked), Some(asked.clone()));
+    let mut picked = asked.clone();
+    picked["picked"] = json!(1_800_000_100u32);
+    assert_eq!(pcs::history_asked(&picked), Some(picked.clone()));
+    for (name, value) in [("from", json!(-1)), ("till", json!(5_000_000_000u64)), ("lines", json!(["cpu celsius"])), ("lines", json!([7])), ("picked", json!("now")), ("over", json!(1))] {
+        let mut wrong = asked.clone();
+        wrong[name] = value;
+        assert_eq!(pcs::history_asked(&wrong), None, "{name}");
+    }
+    let mut more = asked.clone();
+    more["path"] = json!("C:\\");
+    assert_eq!(pcs::history_asked(&more), None, "something else besides");
+    let mut many = asked.clone();
+    many["lines"] = json!((0..65).map(|n| format!("k{n}")).collect::<Vec<_>>());
+    assert_eq!(pcs::history_asked(&many), None);
+}

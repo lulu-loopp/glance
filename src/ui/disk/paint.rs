@@ -2287,6 +2287,8 @@ fn unread_said(why: crate::pcs::disk::Unread, name: &str, lang: Lang) -> String 
         (Unread::IndexOff, Lang::En) => format!("File index is off on {name}"),
         (Unread::TooLarge | Unread::Unreadable, Lang::Zh) => format!("无法读取 {name} 的磁盘"),
         (Unread::TooLarge | Unread::Unreadable, Lang::En) => format!("Can't read the drives of {name}"),
+        (Unread::Old, Lang::Zh) => format!("{name} 的 Glance 版本较旧"),
+        (Unread::Old, Lang::En) => format!("Glance on {name} is out of date"),
     }
 }
 
@@ -2329,7 +2331,7 @@ fn card(frame: &Frame, p: &Palette, r: Rect) {
 }
 
 /// A flyout (a tag, a card, a menu): its shadow, its fill, its hairline.
-fn flyout(frame: &Frame, p: &Palette, r: Rect) {
+pub(crate) fn flyout(frame: &Frame, p: &Palette, r: Rect) {
     frame.shadow(Color::hex(0, if p.dark { 0.26 } else { 0.14 }), r.x, r.y, r.w, r.h, 8.0, 8.0, 4.0);
     fill(frame, p.fly, r.x, r.y, r.w, r.h, 8.0);
     stroke_inside(frame, r, 8.0, p.fly_stroke);

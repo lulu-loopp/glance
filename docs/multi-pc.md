@@ -781,3 +781,81 @@ of them itself: Glance on that PC is not asked (it may run elevated, or be busy,
   asked then), `control` as the switches say, the sets in turn (a newer level of one program replacing one waiting,
   a mute never), the answer read as told and nothing of one not as told, what is set shown over what is read, and
   its page pressed only where that PC may be controlled.
+
+# Step 5: another PC's history
+
+The history's page (Settings, 历史记录) shows a paired PC's readings of the last day as it shows this PC's: picked
+beside the title as the disk organizer's PC is, read-only (its switch to record is a line saying whether it records),
+from the PCs that let this one view them (the same `view_me` switch).
+
+## What goes
+
+What a PC keeps of a day (a slot each second, the busiest programs each five seconds) stays on it. What the page draws
+of the range looked at is what is asked for and sent (`ui::history::looked`): the chart's columns (as many as the
+chart is wide, each reading's mean, its latest second and how far apart readings were taken then), each reading's
+least, mean and most over the range, each column's strongest limit and how long each held a part back, the range's
+last second, the stops of the day with the last second before each, the day's strip's lines (a point every two
+pixels) and the busiest programs asked for (of the five seconds picked, the latest in the range, or over it). As
+many columns for a day as for ten minutes: with every reading kept, about 16 KB for ten minutes and 80 KB for a day
+as it goes (deflated, in base64; `an_answer_for_a_day_is_a_charts_width`). The PC asking draws it as it draws its own (the same
+`Looked`, made by the same `look`): under the pointer, the chart's own column.
+
+## The channel (step 5)
+
+| Route | Answer |
+| --- | --- |
+| `POST /history` `{"from", "till", "bucket_s", "day_from", "strip_s", "lines", "picked", "over"}` | `{"recording", "looked"}`: whether that PC records, and what it shows of the range from `from` till before `till` (seconds since 1970) in columns of `bucket_s` seconds, its strip from `day_from` in points of `strip_s`, the readings `lines` chosen (by their keys, as the settings keep them), the busiest programs of the second `picked` (none: the latest) or `over` the range. `looked` is JSON, deflated, in base64. 413 `too large`. 503 `late`: not answered in 5 s. |
+
+- The helper takes the ask as it is said (eight fields, numbers a second may be, at most 64 keys of 64 printable
+  bytes), and Glance what they say together: a range within a day in at most 4096 columns, a strip of at most 4096
+  points, each reading once, the second picked in the range. A reading it does not know (of a newer Glance) is passed
+  over, as one it does not know in what came.
+- Glance answers it even elevated (its readings and programs' names hold nothing of the user's files), one at a time,
+  the newest waiting, keeping what it read of its history for a minute after the last ask (read on as it is kept,
+  what Windows logged read again every five minutes).
+- The PC asking checks what came against what it asked: its first column and their count, its latest seconds within
+  their columns, its numbers numbers, its stops, programs and strip points no more than are kept. Not sound, nothing
+  of it is shown (无法读取).
+- A helper that does not know the route answers 404: told `old`, the page says that PC's Glance is out of date.
+- The page asks as its range or what it shows changes, at once (the ask waited for let go of, what comes of it not
+  taken); where it only slides on with the day (a range following the present, the strip's day), every 2 s. Each ask
+  is numbered: what came of an older one, an answer or a failure, is passed over. An answer to what was asked another
+  way is drawn faded till the answer to the newest comes.
+- Not answered, it is asked again as the panel asks a PC it views: 2 s after it failed where it was not reached or
+  late, else 10 s; 重试 asks at once. Its notice shows meanwhile, the picker marked with a red dot.
+- A PC asked what it did not understand (400) is told unreadable, not refused.
+- What came is checked against the day asked about too (each time it tells within a day either side of it, a stop's
+  last second before it and its first after on either side of it), its strip from the point asked, its programs of the
+  five seconds asked (none over the range), each part's limits once each. The latest 64 stops of a day are sent, of
+  each its fatal errors and as many corrected as there is room for (64).
+- However wide the window, no more than 4094 columns are asked (a column holds more seconds then).
+- The panel's mark of this PC's stop shows this PC's history, whatever PC the page showed.
+
+## Copy (step 5)
+
+| Where | 中文 | English |
+| --- | --- | --- |
+| Picker | 本机 | This PC |
+| Recording line | {name} 的历史读数 | History of {name} |
+| Recording line, what is kept | 每秒记录的温度、功耗、频率、占用与风扇转速，以及每 5 秒记录的最忙的程序，保留最近 24 小时，保存在那台电脑上 | Temperatures, power, clocks, load and fan speeds recorded every second, and the busiest programs every 5 seconds, for the last 24 hours, kept on that PC |
+| Recording line, state | 正在记录 / 已关闭记录 | Recording / Recording off |
+| Reading | 正在读取 {name} 的历史记录 | Reading the history of {name} |
+| Not answering | {name} 未响应 · 那台电脑可能已关机、休眠或断开了网络。 | {name} isn't responding · It may be off, asleep or disconnected from the network. |
+| Not allowed | {name} 不允许本机查看 · 在那台电脑的设置中，进入「设备」页，为本机打开「可以查看本机」后即可查看。 | {name} doesn't allow this PC to view it · On that PC, open Settings, go to Devices and turn on “Can view this PC” for this PC. |
+| Glance not running | {name} 上的 Glance 未运行 · Glance 在那台电脑上运行后即可查看。 | Glance isn't running on {name} · It can be viewed once Glance runs on that PC. |
+| Older Glance | {name} 的 Glance 版本较旧 · 查看其他电脑的历史记录需要 0.5.6 或更新版本。那台电脑更新后即可查看。 | Glance on {name} is out of date · Viewing another PC's history needs version 0.5.6 or later. It can be viewed once that PC is updated. |
+| Not recording, nothing kept | {name} 未记录历史读数 · 那台电脑的历史记录已关闭，没有可显示的读数。在那台电脑的设置中开启后即可查看。 | {name} isn't recording readings · Recording is off on that PC and nothing was recorded. It can be viewed once recording is turned on there. |
+| Not readable | 无法读取 {name} 的历史记录 | Can't read the history of {name} |
+| Buttons | 重试 / 查看本机 | Retry / View this PC |
+| View switch hint (amended) | 它可以查看本机的监控读数和历史记录、搜索和取回文件、查看磁盘 | It can view this PC's readings and history, search and fetch its files and look at its drives |
+
+## Tests (step 5)
+
+- `ui::history::looked`: what a PC sends for an ask is read back as what it made (a range with a stop, a second
+  picked, programs over the range); the second under the pointer is its column's (in a gap, the last before it); the
+  programs told are those asked for; what does not fit the ask, or is no number, is not read, a newer Glance's
+  reading passed over; the asks a PC may be asked.
+- `pcs::history`: an ask goes and is read back as it went (a newer reading passed over, each field out of range not);
+  an answer is read for its ask and not for another, cut, or without what it holds.
+- The helper: `/history`'s ask taken as it is said and nothing else.
+- Pictures (`draws_another_pcs_history`): a paired PC's page as it answered, its menu, and each notice.
