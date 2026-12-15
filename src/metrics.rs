@@ -787,8 +787,19 @@ fn from_driver(libraries: Option<gpu_libraries::Read>, integrated: bool, graphic
         // library said, of older ones, what the whole CPU drew), else what the library says.
         power: graphics_power.filter(|_| integrated).or_else(|| libraries.and_then(|read| read.power)),
         limit: libraries.and_then(|read| read.limit),
+        // As busy as its busiest engine Windows counts, or as its driver counts it where that is more: work Windows'
+        // counters miss (a model run on an RTX 3090 drawing 347 W, every engine idle in them) is in the driver's.
+        usage: busiest(gpu.usage, more.busy),
         ..gpu
     })
+}
+
+/// The busier of two shares, either where one is unread.
+fn busiest(counted: Option<f32>, driver: Option<f32>) -> Option<f32> {
+    match (counted, driver) {
+        (Some(counted), Some(driver)) => Some(counted.max(driver)),
+        (counted, driver) => counted.or(driver),
+    }
 }
 
 /// `gpu` but a reading no card can give (a driver's of a moment): a temperature past `GPU_HOTTEST` or not above 0, a
@@ -2235,6 +2246,17 @@ pub fn reg_string(key: PCWSTR, value: PCWSTR) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A card is as busy as Windows counts its busiest engine, or as its driver counts it where that is more (work
+    /// Windows' counters miss), either where the other is unread.
+    #[test]
+    fn a_card_is_as_busy_as_its_driver_says_where_windows_counts_less() {
+        assert_eq!(super::busiest(Some(0.0), Some(97.0)), Some(97.0));
+        assert_eq!(super::busiest(Some(40.0), Some(12.0)), Some(40.0));
+        assert_eq!(super::busiest(None, Some(97.0)), Some(97.0));
+        assert_eq!(super::busiest(Some(5.0), None), Some(5.0));
+        assert_eq!(super::busiest(None, None), None);
+    }
+
     /// A graphics card's reading none gives (a driver's of a moment: a 5080's core at 174 °C, its fan at a negative
     /// count) is not shown; those a card gives are.
     #[test]

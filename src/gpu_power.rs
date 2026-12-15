@@ -49,6 +49,10 @@ pub struct More {
     pub memory_temp: Option<f32>,
     pub clock_mhz: Option<f32>,
     pub fan_rpm: Option<u32>,
+    /// How busy the card is (%), as its driver counts it: the share of the time any of its work was running, whatever
+    /// the work. Windows' counters of each engine may miss some (a user's RTX 3090 running a model drew 347 W with
+    /// every engine they listed idle), its driver counts all of it.
+    pub busy: Option<f32>,
 }
 
 impl Reader {
@@ -151,7 +155,7 @@ impl GpuPower {
                 let fan_rpm = nvml.fans_still(index, awake).filter(|still| *still).map(|_| 0);
                 let nvapi = self.nvapi();
                 let hot_spot = nvapi.and_then(|nvapi| nvapi.hot_spot(at, awake));
-                Some(More { hot_spot, memory_temp: nvapi.and_then(|nvapi| nvapi.memory_temp(at, awake)), fan_rpm, clock_mhz: nvml.clock(index, awake), ..More::default() })
+                Some(More { hot_spot, memory_temp: nvapi.and_then(|nvapi| nvapi.memory_temp(at, awake)), fan_rpm, clock_mhz: nvml.clock(index, awake), busy: nvml.busy(index, awake), ..More::default() })
             }
             Reader::Amd(index) => self.adl()?.more(index, awake),
         }
@@ -192,6 +196,13 @@ impl GpuPower {
             Reader::Amd(_) | Reader::Intel(_) => None,
         }
     }
+}
+
+/// How busy a card was (%) between two readings of its clock and of the time any of its engines was busy (each in
+/// seconds), `before` and `now`: none where its clock did not move on, or its count went back.
+fn busy_between(before: (f64, f64), now: (f64, f64)) -> Option<f32> {
+    let (seconds, active) = (now.0 - before.0, now.1 - before.1);
+    (seconds > 0.0 && active >= 0.0).then(|| (active / seconds * 100.0).min(100.0) as f32)
 }
 
 /// A function the library exports, as `F`.
@@ -236,6 +247,13 @@ fn limit_of(reasons: u64) -> GpuLimit {
 
 type NvmlDevice = *mut c_void;
 
+/// nvmlUtilization_t: how busy the card was (%), and its memory.
+#[repr(C)]
+struct NvmlUtilization {
+    gpu: u32,
+    memory: u32,
+}
+
 struct Nvml {
     library: HMODULE,
     /// Finds a card by where it sits (and starts it up, as every way NVML has of finding one does).
@@ -249,6 +267,8 @@ struct Nvml {
     fans: Option<(unsafe extern "C" fn(NvmlDevice, *mut u32) -> i32, unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32)>,
     /// A clock of a card now (MHz), by its kind (`NVML_CLOCK_GRAPHICS`, the graphics engine's).
     clock: Option<unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32>,
+    /// How busy a card has been of late, and its memory.
+    utilization: Option<unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> i32>,
     shutdown: unsafe extern "C" fn() -> i32,
     /// The cards found, by where each sits.
     devices: Vec<(PciAddress, NvmlDevice)>,
@@ -274,11 +294,12 @@ impl Nvml {
             .or_else(|| unsafe { export(library, s!("nvmlDeviceGetCurrentClocksThrottleReasons")) });
         let fans = unsafe { export(library, s!("nvmlDeviceGetNumFans")) }.zip(unsafe { export(library, s!("nvmlDeviceGetFanSpeed_v2")) });
         let clock = unsafe { export(library, s!("nvmlDeviceGetClockInfo")) };
+        let utilization = unsafe { export(library, s!("nvmlDeviceGetUtilizationRates")) };
         // (Which starts no card up, as NVIDIA documents it: each is, as it is found.)
         if unsafe { init() } != NVML_SUCCESS {
             return None;
         }
-        Some(Nvml { library, by_bus_id, power_usage, clock_reasons, fans, clock, shutdown, devices: Vec::new() })
+        Some(Nvml { library, by_bus_id, power_usage, clock_reasons, fans, clock, utilization, shutdown, devices: Vec::new() })
     }
 
     /// The card at `at`, by its index among those found: found the first time it is asked for.
@@ -335,6 +356,17 @@ impl Nvml {
         }
         let mut mhz = 0u32;
         (unsafe { clock_of(device, NVML_CLOCK_GRAPHICS, &mut mhz) } == NVML_SUCCESS).then_some(mhz as f32)
+    }
+
+    /// How busy the card has been of late (%): the share of the last moments (a sixth of a second to a second, as
+    /// NVIDIA documents it) in which any of its kernels ran, nvidia-smi's "GPU-Util".
+    fn busy(&self, index: usize, awake: &mut dyn FnMut() -> bool) -> Option<f32> {
+        let (utilization, device) = (self.utilization?, self.devices.get(index)?.1);
+        if !awake() {
+            return None;
+        }
+        let mut read = NvmlUtilization { gpu: 0, memory: 0 };
+        (unsafe { utilization(device, &mut read) } == NVML_SUCCESS).then_some(read.gpu.min(100) as f32)
     }
 
     fn limit(&self, index: usize, awake: &mut dyn FnMut() -> bool) -> Option<GpuLimit> {
@@ -661,6 +693,7 @@ const PMLOG_TEMPERATURE_HOTSPOT: usize = 27;
 /// Its memory's temperature (°C).
 const PMLOG_TEMPERATURE_MEM: usize = 9;
 const PMLOG_FAN_RPM: usize = 14;
+const PMLOG_INFO_ACTIVITY_GFX: usize = 19;
 /// AMD's PCI vendor id 1002h, as ADL writes it: the hex digits read as a
 /// decimal number (AMD's sample compares with 1002; ADL also lists other
 /// makers' cards, an NVIDIA one as 10).
@@ -786,9 +819,9 @@ impl Adl {
             .map(|(_, watts)| watts as f32)
     }
 
-    /// What its driver logs of the card now: the warmest point of its chip and its memory's temperature (°C), and its
-    /// fans' speed (RPM: 0, its fans standing still, as a card's do while it is cool, at rest; not unread), each where
-    /// it logs it.
+    /// What its driver logs of the card now: the warmest point of its chip and its memory's temperature (°C), its
+    /// fans' speed (RPM: 0, its fans standing still, as a card's do while it is cool, at rest, not unread), and how
+    /// busy its graphics engine is (%), each where it logs it.
     fn more(&self, index: usize, awake: &mut dyn FnMut() -> bool) -> Option<More> {
         let adapter = self.adapters.get(index)?.1;
         if !awake() {
@@ -804,7 +837,9 @@ impl Adl {
         let memory_temp = (supported != 0 && celsius > 0).then_some(celsius as f32);
         let (supported, rpm) = data.sensors[PMLOG_FAN_RPM];
         let fan_rpm = (supported != 0 && rpm >= 0).then_some(rpm as u32);
-        Some(More { hot_spot, memory_temp, fan_rpm, ..More::default() })
+        let (supported, share) = data.sensors[PMLOG_INFO_ACTIVITY_GFX];
+        let busy = (supported != 0 && (0..=100).contains(&share)).then_some(share as f32);
+        Some(More { hot_spot, memory_temp, fan_rpm, busy, ..More::default() })
     }
 }
 
@@ -951,6 +986,9 @@ struct IntelDevice {
     /// The energy counter as last read, and when (the library's own clock, seconds): the power is what was
     /// drawn between two readings.
     last: std::cell::Cell<Option<(f64, f64)>>,
+    /// The counter of the time any of its engines was busy (seconds) as last read, and when: how busy it was is the
+    /// rise of the one over the other's between two readings.
+    active: std::cell::Cell<Option<(f64, f64)>>,
 }
 
 struct Igcl {
@@ -1015,7 +1053,7 @@ impl Igcl {
             let told = unsafe { (self.properties)(handle, &mut about) } == CTL_SUCCESS && about.pci_vendor_id == INTEL_VENDOR;
             if told && (about.bdf[0] as u32, about.bdf[1] as u32, about.bdf[2] as u32) == at {
                 let integrated = about.graphics_adapter_properties & CTL_ADAPTER_PROPERTIES_FLAG_INTEGRATED != 0;
-                self.devices.push(IntelDevice { at, integrated, handle, last: std::cell::Cell::new(None) });
+                self.devices.push(IntelDevice { at, integrated, handle, last: std::cell::Cell::new(None), active: std::cell::Cell::new(None) });
                 return Some(self.devices.len() - 1);
             }
         }
@@ -1049,6 +1087,8 @@ impl Igcl {
 
     fn more(&self, index: usize, awake: &mut dyn FnMut() -> bool) -> Option<More> {
         let read = self.read(index, awake)?;
+        let active = read.time_stamp.number().zip(read.global_activity.number());
+        let busy = active.and_then(|now| busy_between(self.devices[index].active.replace(Some(now))?, now));
         Some(More {
             // (The temperature it gives is its warmest sensor's: no other to tell apart from it.)
             hot_spot: None,
@@ -1058,6 +1098,7 @@ impl Igcl {
             // (The fastest of the fans it reads; one it reads standing still is 0, not unread: a card's fans stop
             // while it is idle.)
             fan_rpm: read.fans.iter().filter_map(CtlItem::number).filter(|rpm| *rpm >= 0.0).fold(None, |fastest: Option<f64>, rpm| Some(fastest.map_or(rpm, |fastest| fastest.max(rpm)))).map(|rpm| rpm as u32),
+            busy,
         })
     }
 
@@ -1307,6 +1348,11 @@ mod tests {
         unsafe { *mhz = 2422 };
         NVML_SUCCESS
     }
+    unsafe extern "C" fn nvml_busy(_: NvmlDevice, read: *mut NvmlUtilization) -> i32 {
+        asked("NVML: busy");
+        unsafe { (*read).gpu = 97 };
+        NVML_SUCCESS
+    }
     unsafe extern "C" fn nvml_reasons(_: NvmlDevice, _: *mut u64) -> i32 {
         asked("NVML: reasons");
         NVML_SUCCESS
@@ -1330,6 +1376,7 @@ mod tests {
             clock_reasons: Some(nvml_reasons),
             fans: Some((nvml_fans_meanwhile, nvml_fan_speed)),
             clock: Some(nvml_clock),
+            utilization: Some(nvml_busy),
             shutdown: nvml_shutdown,
             devices: vec![(at, 1 as NvmlDevice)],
         };
@@ -1347,8 +1394,8 @@ mod tests {
         NVIDIA_ASLEEP.set(false);
         power.limit(card, &mut awake);
         let more = power.more(card, &mut || true);
-        assert_eq!(taken(), ["NVML: reasons", "NVML: fans", "NVML: fan speed", "NVAPI: sensors", "NVML: clock"]);
-        assert_eq!(more.and_then(|more| more.clock_mhz), Some(2422.0));
+        assert_eq!(taken(), ["NVML: reasons", "NVML: fans", "NVML: fan speed", "NVAPI: sensors", "NVML: clock", "NVML: busy"]);
+        assert_eq!(more.map(|more| (more.clock_mhz, more.busy)), Some((Some(2422.0), Some(97.0))));
         // (Its libraries stand in for the makers' and have none to close.)
         std::mem::forget(power);
     }
@@ -1360,7 +1407,7 @@ mod tests {
     /// another maker waits for none.
     #[test]
     fn asks_each_library_only_as_its_makers_cards_are_awake() {
-        let nvml = Nvml { library: HMODULE::default(), by_bus_id: nvml_by_bus_id, power_usage: nvml_power, clock_reasons: None, fans: None, clock: None, shutdown: nvml_shutdown, devices: Vec::new() };
+        let nvml = Nvml { library: HMODULE::default(), by_bus_id: nvml_by_bus_id, power_usage: nvml_power, clock_reasons: None, fans: None, clock: None, utilization: None, shutdown: nvml_shutdown, devices: Vec::new() };
         let nvapi = Nvapi { sensors: nvapi_sensors, registers: None, bus: nvapi_bus, slot: nvapi_slot, architecture: nvapi_architecture, ram_type: None, cards: vec![std::ptr::dangling_mut::<c_void>()], devices: Vec::new() };
         let mut power = GpuPower { nvml: Some(Some(nvml)), nvapi: Some(Some(nvapi)), adl: None, igcl: None };
         let at = (2, 0, 0);
@@ -1399,7 +1446,7 @@ mod tests {
     /// card found awake, gone to sleep since (as the graphics in the CPU before it were asked), is asked nothing.
     #[test]
     fn describes_intels_graphics_asking_none_asleep() {
-        let device = |at, handle: usize| IntelDevice { at, integrated: handle == 1, handle: handle as CtlHandle, last: Cell::new(None) };
+        let device = |at, handle: usize| IntelDevice { at, integrated: handle == 1, handle: handle as CtlHandle, last: Cell::new(None), active: Cell::new(None) };
         let devices = vec![device((0, 2, 0), 1), device((3, 0, 0), 2)];
         let igcl = Igcl { library: HMODULE::default(), api: std::ptr::null_mut(), close: igcl_close, telemetry: igcl_telemetry, properties: igcl_properties, handles: Vec::new(), devices };
         let power = GpuPower { nvml: None, nvapi: None, adl: None, igcl: Some(Some(igcl)) };
@@ -1407,6 +1454,16 @@ mod tests {
         assert_eq!(taken(), ["IGCL: telemetry"]);
         assert_eq!(told.as_deref(), Some("(0, 2, 0): temperature yes, memory temperature no, clock no, energy no, fans 0; (3, 0, 0): asleep, not asked"));
         std::mem::forget(power);
+    }
+
+    /// How busy Intel's graphics were is the rise of their busy time over their clock's between two readings, none
+    /// where the clock stood or the count went back.
+    #[test]
+    fn tells_how_busy_intels_graphics_were_between_two_readings() {
+        assert_eq!(super::busy_between((100.0, 40.0), (102.0, 41.5)), Some(75.0));
+        assert_eq!(super::busy_between((100.0, 40.0), (100.0, 40.0)), None);
+        assert_eq!(super::busy_between((100.0, 40.0), (101.0, 39.0)), None);
+        assert_eq!(super::busy_between((100.0, 40.0), (101.0, 41.2)), Some(100.0));
     }
 
     #[test]
@@ -1495,6 +1552,22 @@ mod tests {
                 let (hot_spot, memory) = (nvapi.hot_spot(card.at, &mut || true), nvapi.memory_temp(card.at, &mut || true));
                 println!("{:?} by {:?}: hot spot {hot_spot:?}, memory {memory:?} (told: {})", card.at, card.hot_spot, card.memory);
             }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// How busy this PC's NVIDIA cards are, as their driver counts it, each second for `BUSY_SECS` (5) seconds, to set
+    /// beside nvidia-smi's GPU-Util. Run by hand.
+    #[test]
+    #[ignore = "reads this PC's NVIDIA cards"]
+    fn reads_how_busy_this_pcs_cards_are() {
+        let mut nvml = Nvml::open().expect("NVML");
+        let index = (0..32).flat_map(|bus| (0..32).map(move |device| (bus, device, 0))).find_map(|at| nvml.device(at)).expect("a card");
+        let secs: u32 = std::env::var("BUSY_SECS").ok().and_then(|secs| secs.parse().ok()).unwrap_or(5);
+        for _ in 0..secs {
+            let busy = nvml.busy(index, &mut || true);
+            println!("{:?}: busy {busy:?}", nvml.devices[index].0);
+            assert!(busy.is_some_and(|busy| (0.0..=100.0).contains(&busy)));
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
     }
