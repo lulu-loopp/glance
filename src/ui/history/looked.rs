@@ -483,10 +483,10 @@ mod tests {
         let mut values = [None; FIELDS];
         values[Field::CpuTemp as usize] = Some(40.0 + (at % 13) as f32);
         values[Field::CpuLoad as usize] = Some((at % 97) as f32);
-        if at % 3 == 0 {
+        if at.is_multiple_of(3) {
             values[Field::GpuTemp as usize] = Some(55.5);
         }
-        Second { at, interval_ms: if at % 50 == 0 { 2000 } else { 1000 }, cpu_limit: Some(if at % 7 == 0 { Limit::Thermal } else { Limit::Free }), gpu_limit: None, values }
+        Second { at, interval_ms: if at.is_multiple_of(50) { 2000 } else { 1000 }, cpu_limit: Some(if at.is_multiple_of(7) { Limit::Thermal } else { Limit::Free }), gpu_limit: None, values }
     }
 
     fn asked(from: u32, till: u32, bucket_s: u32) -> LookAsk {

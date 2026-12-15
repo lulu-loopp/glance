@@ -450,6 +450,8 @@ pub enum Unread {
     IndexOff,
     TooLarge,
     Unreadable,
+    /// Its Glance older than what was asked (it does not know the way it was asked).
+    Old,
 }
 
 /// How a paired PC answered: its drives (and which is its system's), and what it showed of the drive asked.

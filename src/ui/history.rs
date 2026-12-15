@@ -8,6 +8,8 @@
 //! to ten seconds), the wheel turned over them to zoom about the pointer. "Now" takes it to the present as long as it
 //! is, a double-click back to the last ten minutes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,16 +17,18 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-mod looked;
+pub(crate) mod looked;
 
 pub(crate) use looked::{look, LookAsk, Looked};
 use crate::busiest::{Moment, Program, PERIOD};
 use crate::disk::map::Rect;
 use crate::history::{stops_of, Field, HardwareError, Limit, Part, Restart, Second, Stop, SECONDS};
 use crate::ui::canvas::{Align, Canvas, Color, Family, Fill, Font, Point};
-use crate::ui::disk::{button, fill, Palette};
+use crate::pcs::disk::Unread;
+use crate::ui::disk::{button, fill, flyout, Palette};
 use crate::ui::gfx::Frame;
 use crate::ui::icons::Icon;
+use crate::ui::motion::{Swap, Swapping, SWAP_SHIFT};
 use crate::ui::text::Lang;
 use crate::ui::theme::Theme;
 
@@ -72,6 +76,10 @@ const CHARTS_KEPT: f32 = 520.0;
 const NOTCH: f32 = 64.0;
 /// How often what was kept since is read while the page shows.
 const READ_EVERY: Duration = Duration::from_secs(1);
+/// How often a paired PC's range that follows the present is asked again (sooner as it is asked another way).
+const ASKED_EVERY: Duration = Duration::from_secs(2);
+/// How tall the card is that says why a paired PC's history is not shown.
+const NOTICE_H: f32 = 230.0;
 
 fn body(size: f32, weight: f32) -> Font {
     Font::new(Family::Segoe, size, weight)
@@ -177,6 +185,75 @@ enum Target {
     Row(Field),
     /// The list's scroll thumb.
     Thumb,
+    /// The PC picker, a PC in its menu (by its place there), the menu itself.
+    Pcs,
+    MenuPc(usize),
+    Over,
+    /// A paired PC that did not answer asked again, or this PC shown.
+    Retry,
+    ViewLocal,
+}
+
+/// A paired PC whose history is shown (see `Viewer::pc`): what is asked of it, on a thread of its own (see `asking`),
+/// what came, the ask last sent and when, whether an answer is waited for, and what it told: whether it records, why
+/// it did not answer.
+struct Remote {
+    asks: mpsc::Sender<LookAsk>,
+    came: Arc<Mutex<Option<Result<crate::pcs::history::Answer, Unread>>>>,
+    wanted: Arc<AtomicBool>,
+    asked: Option<(LookAsk, Instant)>,
+    waiting: bool,
+    recording: Option<bool>,
+    unread: Option<Unread>,
+}
+
+impl Remote {
+    /// Asking the paired PC `pc` from now.
+    fn of(pc: String) -> Remote {
+        let (asks, asked) = mpsc::channel();
+        let came = Arc::new(Mutex::new(None));
+        let wanted = Arc::new(AtomicBool::new(true));
+        let (came_in, wanted_in) = (came.clone(), wanted.clone());
+        let _ = std::thread::Builder::new().name("glance: history of a paired PC asked".into()).spawn(move || asking(&pc, &asked, &came_in, &wanted_in));
+        Remote { asks, came, wanted, asked: None, waiting: false, recording: None, unread: None }
+    }
+
+    /// `ask` sent, an answer waited for.
+    fn send(&mut self, ask: LookAsk, now: Instant) {
+        let _ = self.asks.send(ask.clone());
+        self.asked = Some((ask, now));
+        self.waiting = true;
+    }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.wanted.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The paired PC `pc` asked what `asks` asks, the newest of those waiting each time, what it answered put in `came`,
+/// while it is `wanted` (the page shows it).
+fn asking(pc: &str, asks: &mpsc::Receiver<LookAsk>, came: &Mutex<Option<Result<crate::pcs::history::Answer, Unread>>>, wanted: &AtomicBool) {
+    while let Ok(mut ask) = asks.recv() {
+        while let Ok(newer) = asks.try_recv() {
+            ask = newer;
+        }
+        if !wanted.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(answer) = crate::pcs::history::ask(pc, &ask, || wanted.load(Ordering::Relaxed)) {
+            *came.lock().unwrap() = Some(answer);
+        }
+    }
+}
+
+/// Why a paired PC's history is not shown: what is said, what more, and whether it may be asked again.
+struct Said {
+    icon: Icon,
+    title: String,
+    more: String,
+    again: bool,
 }
 
 /// What the busiest programs' table is ordered by: a column, and whether from the least (as a name is, from A).
@@ -324,6 +401,14 @@ pub struct Viewer {
     page_scroll: f32,
     page_most: f32,
     thumb_held: Option<f32>,
+    /// The paired PC whose history is shown (its fingerprint; none: this PC's) and what is asked of it, the picker's
+    /// menu while it is open (the PCs in it, none for this PC), and the PC chosen shown in place of the one shown (the
+    /// one to show from once the one shown has gone, while it has not).
+    pc: Option<String>,
+    remote: Option<Remote>,
+    menu: Option<Vec<Option<String>>>,
+    swap: Option<(Swap<u64>, Option<Option<String>>)>,
+    swaps: u64,
 }
 
 impl Viewer {
@@ -365,6 +450,11 @@ impl Viewer {
             page_scroll: 0.0,
             page_most: 0.0,
             thumb_held: None,
+            pc: None,
+            remote: None,
+            menu: None,
+            swap: None,
+            swaps: 0,
         };
         viewer.opened();
         viewer
@@ -475,7 +565,19 @@ impl Viewer {
         let at = since.as_secs() as u32;
         // (How far into this second it is: a chart that follows the present slides on by as much.)
         let part = since.subsec_nanos() as f32 / 1e9;
-        self.read(now, at);
+        // The PC chosen shown in place of the one shown, as the one shown has gone (see `Swap`).
+        let swapping = self.swap.as_ref().and_then(|(swap, _)| swap.at(now));
+        if !matches!(swapping, Some(Swapping::Out { .. })) {
+            if let Some((_, to)) = self.swap.as_mut().and_then(|(_, to)| to.take().map(|to| ((), to))) {
+                self.show_pc(to);
+            }
+        }
+        if swapping.is_none() {
+            self.swap = None;
+        }
+        if self.remote.is_none() {
+            self.read(now, at);
+        }
         self.targets.clear();
         let p = self.palette.clone();
         let lang = self.lang;
@@ -484,17 +586,86 @@ impl Viewer {
         let hot = self.hot();
         let title_font = Font::new(Family::SegoeDisplay, 28.0, 600.0);
         let scrolled = self.page_scroll;
-        frame.text(lang.pick("历史记录", "History"), title_font, p.text, PAGE_X, frame.line_in(title_font, TITLE_Y - scrolled, 44.0), page_w, Align::Start);
+        let title = lang.pick("历史记录", "History");
+        frame.text(title, title_font, p.text, PAGE_X, frame.line_in(title_font, TITLE_Y - scrolled, 44.0), page_w, Align::Start);
+        // The PC picker beside it, while a paired PC may be shown, as the disk organizer has it: the PC shown, its menu
+        // the PCs.
+        let picker = (self.pc.is_some() || !crate::ui::disk::viewable().is_empty()).then(|| {
+            let font = body(14.0, 400.0);
+            let name = self.pc_name();
+            let name_w = frame.measure(&name, font).min(180.0);
+            let r = Rect { x: PAGE_X + frame.measure(title, title_font) + 16.0, y: TITLE_Y + 6.0 - scrolled, w: 12.0 + 16.0 + 8.0 + name_w + 8.0 + 12.0 + 10.0, h: 32.0 };
+            let lit = if hot == Some(Target::Pcs) || self.menu.is_some() { 1.0 } else { 0.0 };
+            button(frame, &p, r, 6.0, 0.0, 1.08, lit);
+            frame.icon(Icon::Monitor, Point { x: r.x + 12.0 + 8.0, y: r.y + r.h / 2.0 }, 16.0, p.text2);
+            frame.text(&name, font, p.text, r.x + 12.0 + 16.0 + 8.0, frame.line_in(font, r.y, r.h), name_w + 2.0, Align::Start);
+            frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 10.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, p.text2);
+            // (Its red dot, where the PC shown did not answer.)
+            if self.remote.as_ref().is_some_and(|remote| remote.unread.is_some()) {
+                frame.fill_circle(theme.signal, Point { x: r.x + r.w - 4.0, y: r.y + 4.0 }, 3.5);
+            }
+            self.spot(r, Target::Pcs);
+            r
+        });
+        // The page under it: faded and moved aside as the PC shown is swapped for another (see `Swap`).
+        let (opacity, shift) = match swapping {
+            Some(Swapping::Out { opacity, .. }) => (opacity, 0.0),
+            Some(Swapping::In { opacity, shift, .. }) => (opacity, shift * SWAP_SHIFT),
+            None => (1.0, 0.0),
+        };
+        frame.faded(opacity, || {
+            let _moved = (shift != 0.0).then(|| frame.moved(windows_numerics::Matrix3x2::translation(shift, 0.0)));
+            self.paint_page(frame, &p, theme, now, at, part, on, hot, (width, height, page_w));
+        });
+        if let (Some(menu), Some(under)) = (self.menu.clone(), picker) {
+            self.paint_menu(frame, &p, &menu, under, hot);
+        }
+        // (Next as what was kept is read again, or as the chart following the present has moved by a quarter of a pixel,
+        // sooner as the pointer moves: see `moved`; at once while the PCs swap, or what a paired PC is asked is waited.)
+        let read = if self.reading_log.is_some() || self.remote.as_ref().is_some_and(|remote| remote.waiting) { Duration::from_millis(100) } else { READ_EVERY };
+        let read = if self.swap.is_some() { crate::ui::motion::frame() } else { read };
+        self.next_frame = now + self.moves_every.map_or(read, |every| every.min(read));
+        false
+    }
+
+    /// The page under its title, as `draw` draws it (the window `size` and the page as wide as it says).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_page(&mut self, frame: &Frame, p: &Palette, theme: &Theme, now: Instant, at: u32, part: f32, on: bool, hot: Option<Target>, (width, height, page_w): (f32, f32, f32)) {
+        let scrolled = self.page_scroll;
         let mut y = CARDS_Y - scrolled;
-        self.paint_switch(frame, &p, Rect { x: PAGE_X, y, w: page_w, h: SWITCH_H }, on, hot);
+        // A paired PC's: whether it records, as it told (none of it is changed from here), else this PC's switch.
+        let on = match &self.remote {
+            Some(remote) => {
+                // (Not said while it is not known: not answered yet, or not answering now.)
+                let recording = remote.recording.filter(|_| remote.unread.is_none());
+                self.paint_recording(frame, p, Rect { x: PAGE_X, y, w: page_w, h: SWITCH_H }, recording);
+                recording.unwrap_or(true)
+            }
+            None => {
+                self.paint_switch(frame, p, Rect { x: PAGE_X, y, w: page_w, h: SWITCH_H }, on, hot);
+                on
+            }
+        };
         y += SWITCH_H + GAP;
-        // What is shown of the range, made again as what was kept or what is asked changed: asked of as many columns
-        // as the chart is wide (see `chart_w`).
+        // What is shown of the range, made again as what was kept or what is asked changed (asked of a paired PC):
+        // asked of as many columns as the chart is wide (see `chart_w`).
         let ask = self.ask(at, chart_w(page_w));
-        self.make_looked(ask);
+        self.make_looked(ask, now);
+        // A paired PC that did not answer, or keeps nothing: why, and the ways on.
+        if let Some(said) = self.unanswered() {
+            // (Nothing of a chart to press on meanwhile.)
+            self.plot = Rect::default();
+            self.strip = Rect::default();
+            let card = Rect { x: PAGE_X, y, w: page_w, h: NOTICE_H };
+            self.paint_notice(frame, p, card, said, hot);
+            self.page_most = (card.y + card.h + scrolled + 28.0 - height).max(0.0);
+            self.page_scroll = self.page_scroll.min(self.page_most);
+            self.moves_every = None;
+            return;
+        }
         let stops: Vec<(Stop, Option<Second>)> = self.looked.as_ref().map_or_else(Vec::new, |looked| looked.stops.clone());
         for (stop, last) in stops.iter().rev().take(STOPS_SHOWN) {
-            self.paint_stop(frame, &p, theme, Rect { x: PAGE_X, y, w: page_w, h: STOP_H }, stop, last.as_ref(), hot);
+            self.paint_stop(frame, p, theme, Rect { x: PAGE_X, y, w: page_w, h: STOP_H }, stop, last.as_ref(), hot);
             y += STOP_H + GAP;
         }
         // The chart's card down to the window's foot, the busiest programs' under it: the chart kept at least so tall,
@@ -504,10 +675,10 @@ impl Viewer {
         let programs_h = programs_top + PROGRAMS_SHOWN as f32 * PROGRAMS_ROW;
         let charts_h = if on { (room - GAP - programs_top - PROGRAMS_SEEN as f32 * PROGRAMS_ROW).max(CHARTS_KEPT) } else { room.max(200.0) };
         let card = Rect { x: PAGE_X, y, w: page_w, h: charts_h };
-        self.paint_charts(frame, &p, theme, card, at, part, on, hot);
+        self.paint_charts(frame, p, theme, card, at, part, on, hot);
         let mut bottom = card.y + card.h;
         if on {
-            self.paint_programs(frame, &p, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN, hot);
+            self.paint_programs(frame, p, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN, hot);
             bottom += GAP + programs_h;
         }
         self.page_most = (bottom + scrolled + 28.0 - height).max(0.0);
@@ -519,11 +690,6 @@ impl Viewer {
             let y = 4.0 + (self.page_scroll / self.page_most) * (height - 8.0 - h);
             fill(frame, p.rule, width - 8.0, y, 4.0, h, 2.0);
         }
-        // (Next as what was kept is read again, or as the chart following the present has moved by a quarter of a pixel,
-        // sooner as the pointer moves: see `moved`.)
-        let read = if self.reading_log.is_some() { Duration::from_millis(100) } else { READ_EVERY };
-        self.next_frame = now + self.moves_every.map_or(read, |every| every.min(read));
-        false
     }
 
     /// What is asked of what was kept, it being `at`, the chart `plot_w` wide (DIPs): the range in columns of as many
@@ -545,13 +711,125 @@ impl Viewer {
         }
     }
 
-    /// What `ask` is shown, made again where it, or what was kept, changed since it was last made.
-    fn make_looked(&mut self, ask: LookAsk) {
-        if self.looked.as_ref().is_some_and(|looked| looked.ask == ask) && self.looked_turn == self.turn {
+    /// What `ask` is shown, made again where it, or what was kept, changed since it was last made; of a paired PC, as it
+    /// last answered, asked again as `ask` changed (a range that follows the present every `ASKED_EVERY`), at `now`.
+    fn make_looked(&mut self, ask: LookAsk, now: Instant) {
+        let Some(remote) = self.remote.as_mut() else {
+            if self.looked.as_ref().is_some_and(|looked| looked.ask == ask) && self.looked_turn == self.turn {
+                return;
+            }
+            self.looked = Some(look(&self.seconds, &self.moments, &self.stops, &ask));
+            self.looked_turn = self.turn;
+            return;
+        };
+        if let Some(came) = remote.came.lock().unwrap().take() {
+            remote.waiting = false;
+            match came {
+                Ok(answer) => {
+                    remote.recording = Some(answer.recording);
+                    remote.unread = None;
+                    // (Till a range is chosen: before the latest stop that has readings, as this PC's.)
+                    if !self.chosen {
+                        if let Some(last) = answer.looked.stops.iter().rev().find_map(|(stop, _)| stop.last) {
+                            self.view = View::before(last);
+                        }
+                    }
+                    self.looked = Some(answer.looked);
+                }
+                Err(why) => remote.unread = Some(why),
+            }
+        }
+        // (Not asked again of itself once it did not answer: its notice asks again.)
+        let due = match &remote.asked {
+            None => true,
+            Some(_) if remote.unread.is_some() => false,
+            Some((asked, at)) => {
+                let slid = asked.till - asked.from == ask.till - ask.from && LookAsk { from: asked.from, till: asked.till, day_from: asked.day_from, ..ask.clone() } == *asked;
+                *asked != ask && (!(self.view.live && slid) || now.duration_since(*at) >= ASKED_EVERY)
+            }
+        };
+        if due {
+            remote.send(ask, now);
+        }
+    }
+
+    /// The name of the PC shown: this PC, else the paired PC's (its fingerprint where it is no longer paired).
+    fn pc_name(&self) -> String {
+        match &self.pc {
+            None => self.lang.pick("本机", "This PC").to_string(),
+            Some(pc) => crate::pcs::listed().iter().find(|paired| paired.fingerprint.eq_ignore_ascii_case(pc)).map_or_else(|| pc.clone(), |paired| paired.alias.clone()),
+        }
+    }
+
+    /// The PC `pc` chosen (none: this PC): shown in place of the one shown, as that one goes (see `Swap`).
+    fn choose_pc(&mut self, pc: Option<String>) {
+        let pending = self.swap.as_ref().and_then(|(_, to)| to.clone());
+        if pending.as_ref().unwrap_or(&self.pc) == &pc {
             return;
         }
-        self.looked = Some(look(&self.seconds, &self.moments, &self.stops, &ask));
-        self.looked_turn = self.turn;
+        let now = Instant::now();
+        let from = self.swaps;
+        self.swaps += 1;
+        let swap = Swap::after(self.swap.as_ref().map(|(swap, _)| swap), from, self.swaps, now);
+        self.swap = Some((swap, Some(pc)));
+        self.next_frame = now;
+    }
+
+    /// The history of the PC `pc` shown from now (none: this PC's): its last ten minutes, nothing of the one shown
+    /// before kept.
+    fn show_pc(&mut self, pc: Option<String>) {
+        self.remote = pc.clone().map(Remote::of);
+        self.pc = pc;
+        self.looked = None;
+        self.view = View::LAST;
+        self.chosen = false;
+        self.picked = None;
+        self.over_range = false;
+        self.pick = None;
+        self.held = None;
+        self.scroll = 0.0;
+        self.page_scroll = 0.0;
+        // (This PC's read again whole as it is shown again: nothing of it was read meanwhile.)
+        self.read_at = None;
+        self.turn += 1;
+    }
+
+    /// Why the paired PC shown has no history to show, where it has none: it did not answer, or keeps nothing.
+    fn unanswered(&self) -> Option<Said> {
+        let remote = self.remote.as_ref()?;
+        let lang = self.lang;
+        let name = self.pc_name();
+        let said = |icon, zh: String, en: String, more_zh: &str, more_en: &str, again| Some(Said { icon, title: if lang == Lang::Zh { zh } else { en }, more: lang.pick(more_zh, more_en).to_string(), again });
+        match remote.unread {
+            Some(Unread::NotReached | Unread::Late) => said(Icon::Network, format!("{name} 未响应"), format!("{name} isn't responding"), "那台电脑可能已关机、休眠或断开了网络。", "It may be off, asleep or disconnected from the network.", true),
+            Some(Unread::Refused) => said(
+                Icon::Lock,
+                format!("{name} 不允许本机查看"),
+                format!("{name} doesn't allow this PC to view it"),
+                "在那台电脑的设置中，进入「设备」页，为本机打开「可以查看本机」后即可查看。",
+                "On that PC, open Settings, go to Devices and turn on “Can view this PC” for this PC.",
+                false,
+            ),
+            Some(Unread::NotRunning) => said(Icon::Monitor, format!("{name} 上的 Glance 未运行"), format!("Glance isn't running on {name}"), "Glance 在那台电脑上运行后即可查看。", "It can be viewed once Glance runs on that PC.", true),
+            Some(Unread::Old) => said(
+                Icon::Update,
+                format!("{name} 的 Glance 版本较旧"),
+                format!("Glance on {name} is out of date"),
+                "查看其他电脑的历史记录需要 0.5.6 或更新版本。那台电脑更新后即可查看。",
+                "Viewing another PC's history needs version 0.5.6 or later. It can be viewed once that PC is updated.",
+                false,
+            ),
+            Some(Unread::Elevated | Unread::IndexOff | Unread::TooLarge | Unread::Unreadable) => said(Icon::History, format!("无法读取 {name} 的历史记录"), format!("Can't read the history of {name}"), "", "", true),
+            None if remote.recording == Some(false) && self.looked.as_ref().is_some_and(|looked| !looked.any) => said(
+                Icon::History,
+                format!("{name} 未记录历史读数"),
+                format!("{name} isn't recording readings"),
+                "那台电脑的历史记录已关闭，没有可显示的读数。在那台电脑的设置中开启后即可查看。",
+                "Recording is off on that PC and nothing was recorded. It can be viewed once recording is turned on there.",
+                false,
+            ),
+            None => None,
+        }
     }
 
     fn spot(&mut self, r: Rect, target: Target) {
@@ -598,6 +876,107 @@ impl Viewer {
             frame.fill_circle(p.text2, Point { x: s.x + 10.0, y: s.y + 10.0 }, knob);
         }
         self.spot(Rect { x: s.x - 8.0, y: r.y, w: s.w + 16.0, h: r.h }, Target::Switch);
+    }
+
+    /// A paired PC's recording, as it told it: what it keeps and where, and whether it records (none: not known),
+    /// nothing to switch.
+    fn paint_recording(&mut self, frame: &Frame, p: &Palette, r: Rect, recording: Option<bool>) {
+        let lang = self.lang;
+        Self::card(frame, p, r);
+        let font = body(14.0, 400.0);
+        let note = body(12.0, 400.0);
+        let name = self.pc_name();
+        let title = match lang {
+            Lang::Zh => format!("{name} 的历史读数"),
+            Lang::En => format!("History of {name}"),
+        };
+        frame.text(&title, font, p.text, r.x + 18.0, frame.line_in(font, r.y + 14.0, 20.0), r.w - 180.0, Align::Start);
+        frame.text(
+            lang.pick(
+                "每秒记录的温度、功耗、频率、占用与风扇转速，以及每 5 秒记录的最忙的程序，保留最近 24 小时，保存在那台电脑上",
+                "Temperatures, power, clocks, load and fan speeds recorded every second, and the busiest programs every 5 seconds, for the last 24 hours, kept on that PC",
+            ),
+            note,
+            p.text2,
+            r.x + 18.0,
+            frame.line_in(note, r.y + 36.0, 18.0),
+            r.w - 180.0,
+            Align::Start,
+        );
+        let Some(recording) = recording else { return };
+        let said = if recording { lang.pick("正在记录", "Recording") } else { lang.pick("已关闭记录", "Recording off") };
+        let small = body(13.0, 400.0);
+        let w = frame.measure(said, small) + 2.0;
+        let x = r.x + r.w - 18.0 - w;
+        frame.fill_circle(if recording { p.hue[6] } else { p.text3 }, Point { x: x - 10.0, y: r.y + r.h / 2.0 }, 3.5);
+        frame.text(said, small, p.text2, x, frame.line_in(small, r.y, r.h), w, Align::Start);
+    }
+
+    /// Why a paired PC's history is not shown (`said`), in the card `r`: its picture, what is said and more, and the ways
+    /// on, asking it again (where that may help) and this PC's shown.
+    fn paint_notice(&mut self, frame: &Frame, p: &Palette, r: Rect, said: Said, hot: Option<Target>) {
+        let lang = self.lang;
+        Self::card(frame, p, r);
+        let middle = r.x + r.w / 2.0;
+        frame.icon(said.icon, Point { x: middle, y: r.y + 52.0 }, 36.0, p.text3);
+        let title = body(16.0, 600.0);
+        centred(frame, &said.title, title, p.text, r.x + 24.0, frame.line_in(title, r.y + 84.0, 26.0), r.w - 48.0);
+        let note = body(13.0, 400.0);
+        centred(frame, &said.more, note, p.text2, r.x + 24.0, frame.line_in(note, r.y + 114.0, 20.0), r.w - 48.0);
+        let buttons: Vec<(&str, Target)> = said.again.then_some((lang.pick("重试", "Retry"), Target::Retry)).into_iter().chain([(lang.pick("查看本机", "View this PC"), Target::ViewLocal)]).collect();
+        let font = body(13.0, 400.0);
+        let widths: Vec<f32> = buttons.iter().map(|(label, _)| frame.measure(label, font) + 32.0).collect();
+        let mut x = middle - (widths.iter().sum::<f32>() + 8.0 * (buttons.len() - 1) as f32) / 2.0;
+        for (at, ((label, target), w)) in buttons.into_iter().zip(widths).enumerate() {
+            let b = Rect { x, y: r.y + 156.0, w, h: 32.0 };
+            // (The first the way on: in the accent.)
+            let accent = if at == 0 { 1.0 } else { 0.0 };
+            button(frame, p, b, 4.0, accent, 1.0, if hot == Some(target) { 1.0 } else { 0.0 });
+            centred(frame, label, font, if at == 0 { p.on_accent } else { p.text }, b.x, frame.line_in(font, b.y, b.h), b.w);
+            self.spot(b, target);
+            x += w + 8.0;
+        }
+    }
+
+    /// The picker's menu `pcs` (none: this PC) under the picker `under`: each PC with whether it was reached at its last
+    /// hello, the one shown marked.
+    fn paint_menu(&mut self, frame: &Frame, p: &Palette, pcs: &[Option<String>], under: Rect, hot: Option<Target>) {
+        let lang = self.lang;
+        let font = body(13.0, 400.0);
+        let small = body(12.0, 400.0);
+        let named = crate::ui::disk::viewable();
+        let rows: Vec<(String, Option<String>, bool)> = pcs
+            .iter()
+            .map(|pc| {
+                let name = match pc {
+                    None => lang.pick("本机", "This PC").to_string(),
+                    Some(pc) => named.iter().find(|(of, _)| of == pc).map_or_else(|| pc.clone(), |(_, name)| name.clone()),
+                };
+                let reached = pc.as_deref().is_none_or(|pc| crate::pcs::machine(pc, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true));
+                (name, (!reached).then(|| lang.pick("未连接", "Not connected").to_string()), *pc == self.pc)
+            })
+            .collect();
+        let w = rows.iter().map(|(name, detail, _)| 40.0 + (frame.measure(name, font) + 2.0).min(260.0) + detail.as_ref().map_or(0.0, |detail| frame.measure(detail, small) + 12.0) + 12.0).fold(under.w, f32::max).max(200.0);
+        let r = Rect { x: under.x, y: under.y + under.h + 4.0, w, h: rows.len() as f32 * 32.0 + 8.0 };
+        flyout(frame, p, r);
+        self.spot(r, Target::Over);
+        for (at, (name, detail, shown)) in rows.into_iter().enumerate() {
+            let row = Rect { x: r.x + 4.0, y: r.y + 4.0 + at as f32 * 32.0, w: r.w - 8.0, h: 32.0 };
+            if hot == Some(Target::MenuPc(at)) {
+                fill(frame, p.hover, row.x, row.y, row.w, row.h, 4.0);
+            }
+            if shown {
+                fill(frame, p.accent, row.x, row.y + 9.0, 3.0, 14.0, 1.5);
+            }
+            frame.icon(Icon::Monitor, Point { x: row.x + 18.0, y: row.y + 16.0 }, 14.0, p.text2);
+            let right = r.x + r.w - 12.0;
+            let detail_w = detail.as_ref().map_or(0.0, |detail| frame.measure(detail, small) + 2.0);
+            if let Some(detail) = &detail {
+                frame.text(detail, small, p.text3, right - detail_w, frame.line_in(small, row.y, row.h), detail_w, Align::End);
+            }
+            frame.text(&name, font, p.text, r.x + 40.0, frame.line_in(font, row.y, row.h), right - detail_w - 12.0 - (r.x + 40.0), Align::Start);
+            self.spot(row, Target::MenuPc(at));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -667,6 +1046,14 @@ impl Viewer {
         self.plot = Rect { x: plot_x, y: top, w: plot_w, h: area_h };
         // (Taken out while drawn, given back at the end: the targets are spotted as the rows are drawn.)
         let Some(looked) = self.looked.take() else {
+            // (A paired PC's, till it first answers.)
+            if self.remote.is_some() {
+                let said = match lang {
+                    Lang::Zh => format!("正在读取 {} 的历史记录", self.pc_name()),
+                    Lang::En => format!("Reading the history of {}", self.pc_name()),
+                };
+                frame.text(&said, body(13.0, 400.0), p.text2, inner.x, frame.line_in(body(13.0, 400.0), top + 8.0, 20.0), inner.w, Align::Start);
+            }
             self.moves_every = None;
             self.strip = Rect::default();
             return;
@@ -1262,6 +1649,15 @@ impl Viewer {
     pub fn pressed(&mut self, x: f32, y: f32, double: bool) {
         self.pointer = Some((x, y));
         self.next_frame = Instant::now();
+        // The picker's menu open: a press on it is its own, one elsewhere closes it.
+        if self.menu.is_some() {
+            self.pressed = self.hot();
+            if !matches!(self.pressed, Some(Target::MenuPc(_) | Target::Over | Target::Pcs)) {
+                self.menu = None;
+                self.pressed = None;
+            }
+            return;
+        }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
         if let Some(grip) = self.grip_at(x, y, now) {
             // (Pressed on the day beside the box: the box brought there, its middle under the pointer, and held.)
@@ -1337,7 +1733,25 @@ impl Viewer {
                 self.look(View { from: 0, till: till - from, live: true });
             }
             Target::Row(field) => self.choose(field),
-            Target::Thumb => {}
+            Target::Thumb | Target::Over => {}
+            Target::Pcs => {
+                self.menu = match self.menu {
+                    Some(_) => None,
+                    None => Some(std::iter::once(None).chain(crate::ui::disk::viewable().into_iter().map(|(pc, _)| Some(pc))).collect()),
+                };
+            }
+            Target::MenuPc(at) => {
+                if let Some(pc) = self.menu.take().and_then(|pcs| pcs.into_iter().nth(at)) {
+                    self.choose_pc(pc);
+                }
+            }
+            Target::Retry => {
+                if let Some(remote) = self.remote.as_mut() {
+                    remote.unread = None;
+                    remote.asked = None;
+                }
+            }
+            Target::ViewLocal => self.choose_pc(None),
         }
     }
 
@@ -1392,6 +1806,10 @@ impl Viewer {
 
     /// Esc: back to the last ten minutes, where another range is shown (whether it was).
     pub fn escape(&mut self) -> bool {
+        if self.menu.take().is_some() {
+            self.next_frame = Instant::now();
+            return true;
+        }
         self.pick = None;
         self.held = None;
         if self.view == View::LAST {
@@ -1430,6 +1848,23 @@ impl Viewer {
         for field in fields {
             self.choose(*field);
         }
+    }
+
+    /// Shown as the paired PC `pc`'s (by its fingerprint, its name where it is not paired), as it answered: whether it
+    /// records and what it showed of the range it is asked now (made of what this page pretends was kept), or why it
+    /// did not answer; its picker's menu open or not (for pictures).
+    #[cfg(test)]
+    pub fn pretend_remote(&mut self, pc: &str, answer: Result<bool, Unread>, menu: bool, at: u32) {
+        let (asks, _) = mpsc::channel();
+        let ask = self.ask(at, chart_w(1180.0 - PAGE_X - 36.0));
+        let looked = look(&self.seconds, &self.moments, &self.stops, &ask);
+        self.pc = Some(pc.to_string());
+        self.remote = Some(Remote { asks, came: Arc::new(Mutex::new(None)), wanted: Arc::new(AtomicBool::new(false)), asked: Some((ask, Instant::now() + Duration::from_secs(3600))), waiting: false, recording: answer.ok(), unread: answer.err() });
+        self.looked = Some(Looked { any: answer.is_ok() || looked.any, ..looked });
+        if answer == Ok(false) {
+            self.looked = self.looked.take().map(|looked| Looked { any: false, ..looked });
+        }
+        self.menu = menu.then(|| vec![None, Some(pc.to_string())]);
     }
 
     /// Scrolled to the page's foot, or its top (for pictures).

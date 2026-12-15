@@ -254,6 +254,9 @@ enum Told {
     /// What a paired PC's disk organizer shows, or why it did not answer (see `pcs::disk::ask`).
     DiskRead { job: u64, answer: serde_json::Value },
     DiskUnread { job: u64, why: crate::pcs::disk::Unread },
+    /// What a paired PC's history shows, or why it did not answer (see `pcs::history::ask`).
+    HistoryRead { job: u64, answer: serde_json::Value },
+    HistoryUnread { job: u64, why: crate::pcs::disk::Unread },
     /// What plays on a PC viewed and how loud, where it changed, and a control of it answered (see `pcs::playback`).
     Playing { pc: String, playing: serde_json::Value },
     Controlled { job: u64, pc: String, playing: Option<serde_json::Value> },
@@ -787,6 +790,8 @@ fn heard(told: Told) {
         Told::Unfetched { job, why } => crate::pcs::seek::failed(job, why),
         Told::DiskRead { job, answer } => crate::pcs::disk::answered(job, Ok(answer)),
         Told::DiskUnread { job, why } => crate::pcs::disk::answered(job, Err(why)),
+        Told::HistoryRead { job, answer } => crate::pcs::history::answered(job, Ok(answer)),
+        Told::HistoryUnread { job, why } => crate::pcs::history::answered(job, Err(why)),
         Told::Playing { pc, playing } => crate::pcs::playback::told(&pc, playing),
         Told::Controlled { job, pc, playing } => crate::pcs::playback::controlled(job, &pc, playing),
         Told::SoundRead { job, pc, answer } => crate::pcs::sound::answered(job, &pc, Ok(answer)),

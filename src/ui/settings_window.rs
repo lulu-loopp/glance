@@ -4570,7 +4570,7 @@ impl Ui {
         match may {
             PcMay::View => (
                 pick(lang, "可以查看本机", "Can view this PC"),
-                pick(lang, "它可以查看本机的监控读数、搜索和取回文件、查看磁盘", "It can view this PC's readings, search and fetch its files and look at its drives"),
+                pick(lang, "它可以查看本机的监控读数和历史记录、搜索和取回文件、查看磁盘", "It can view this PC's readings and history, search and fetch its files and look at its drives"),
             ),
             PcMay::Control => (pick(lang, "控制本机", "Control this PC"), pick(lang, "关闭后，该设备仅能查看", "When off, this device can only view")),
             PcMay::Files => (pick(lang, "直接接收文件", "Accept files automatically"), pick(lang, "关闭后，这台电脑发来的文件每次询问", "When off, you are asked each time this PC sends files")),
@@ -5664,8 +5664,8 @@ impl Ui {
                 // (A Glance PC that can be paired is paired, not trusted.)
                 if device.pairs {
                     let detail = match lang {
-                        Lang::Zh => format!("Glance 电脑 · {what}。配对后，两台电脑可以互相查看读数、搜索和取回文件、查看磁盘，它发来的文件直接接收"),
-                        Lang::En => format!("Glance PC · {what}. Once paired, the two PCs can view each other's readings, files and drives, and its files are accepted automatically"),
+                        Lang::Zh => format!("Glance 电脑 · {what}。配对后，两台电脑可以互相查看读数和历史记录、搜索和取回文件、查看磁盘，它发来的文件直接接收"),
+                        Lang::En => format!("Glance PC · {what}. Once paired, the two PCs can view each other's readings, history, files and drives, and its files are accepted automatically"),
                     };
                     return Some((name, detail, vec![(p("配对", "Pair"), Target::PairWith(fingerprint.clone()), Button::Plain)]));
                 }
@@ -12605,6 +12605,69 @@ mod pictures {
             let pixels = gfx.draw_offscreen(size, scale, paint).unwrap();
             let theme = if dark { "dark" } else { "light" };
             crate::studio::save_png(&out.join(format!("history-{looking}-{}-{theme}-{skin}.png", lang.pick("zh", "en"))), size.0, size.1, &pixels).unwrap();
+        }
+    }
+
+    /// The history's page showing a paired PC's (made up as the day of `draws_the_history`): as it answered, its
+    /// picker's menu open, and each reason it may not show (not answering, not allowing this PC, an older Glance,
+    /// recording off with nothing kept): `target/settings/history-pc-*.png`.
+    #[test]
+    #[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+    fn draws_another_pcs_history() {
+        use crate::pcs::disk::Unread;
+        let _pretending = crate::pretending();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let info = crate::metrics::Sampler::new().info.clone();
+        crate::pictured(info, Vec::new());
+        let gfx = gfx::held().unwrap();
+        let hwnd = make(gfx.clone(), None, None).unwrap();
+        let _gone = Made(hwnd);
+        let out = std::path::PathBuf::from(format!("{}/target/settings", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        let scale = with_ui(|ui| ui.scale).unwrap();
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+        let (seconds, restarts, errors) = made_up_day(at);
+        let (w, h) = SIZE;
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, (w * scale) as i32, (h * scale) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        for (shot, lang, dark, answer, menu) in [
+            ("read", Lang::Zh, false, Ok(true), false),
+            ("read", Lang::En, true, Ok(true), false),
+            ("menu", Lang::Zh, false, Ok(true), true),
+            ("lost", Lang::Zh, false, Err(Unread::NotReached), false),
+            ("refused", Lang::Zh, false, Err(Unread::Refused), false),
+            ("old", Lang::Zh, false, Err(Unread::Old), false),
+            ("off", Lang::Zh, false, Ok(false), false),
+            ("lost", Lang::En, true, Err(Unread::NotReached), false),
+        ] {
+            with_ui(|ui| {
+                ui.lang = lang;
+                ui.dark = dark;
+                ui.palette = Palette::new(dark);
+                ui.settings.history = true;
+                ui.settings.skin = "glass".into();
+                ui.turn_to(Page::History);
+                ui.page = Page::History;
+                let history = ui.history.as_mut().unwrap();
+                history.restyle(dark, lang);
+                history.pretend(seconds.clone(), restarts.clone(), errors.clone(), at);
+                history.pretend_remote("WEIYI-270KP", answer, menu, at);
+            });
+            let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
+            let size = ((cw * scale).round() as u32, (ch * scale).round() as u32);
+            let paint = |frame: &Frame| {
+                with_ui(|ui| {
+                    fill(frame, ui.palette.window, 0.0, 0.0, cw, ch, 0.0);
+                    ui.paint(frame, Instant::now() + Duration::from_secs(5))
+                });
+            };
+            gfx.draw_offscreen(size, scale, paint).unwrap();
+            let pixels = gfx.draw_offscreen(size, scale, paint).unwrap();
+            let theme = if dark { "dark" } else { "light" };
+            crate::studio::save_png(&out.join(format!("history-pc-{shot}-{}-{theme}.png", lang.pick("zh", "en"))), size.0, size.1, &pixels).unwrap();
         }
     }
 

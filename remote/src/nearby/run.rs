@@ -260,6 +260,10 @@ impl Running {
                 Some(ask) => self.asks.ask(&self.receiver, seek::Newest::Disk, job, pc, ask),
                 None => self.told.tell(Event::DiskUnread { job, pc, why: "refused".into() }),
             },
+            Command::History { job, pc, ask } => match pcs::history_asked(&ask) {
+                Some(ask) => self.asks.ask(&self.receiver, seek::Newest::History, job, pc, ask),
+                None => self.told.tell(Event::HistoryUnread { job, pc, why: "refused".into() }),
+            },
             Command::Sound { job, pc, ask } => match pcs::sound_asked(&ask) {
                 Some(ask) => self.asks.ask(&self.receiver, seek::Newest::Sound, job, pc, ask),
                 None => self.told.tell(Event::SoundUnread { job, pc, why: "refused".into() }),

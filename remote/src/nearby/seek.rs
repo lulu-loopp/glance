@@ -198,16 +198,21 @@ impl Searches {
 /// the answer may be (its programs' pictures in base64 among it).
 const SOUND_FOR: Duration = Duration::from_secs(4);
 const MOST_SOUND: usize = 2 << 20;
+/// How long a paired PC is given to answer a history ask (its own 5 s, and the way there and back), and the most the
+/// answer may be (a chart's columns of each reading, deflated: a few hundred KB at most).
+const HISTORY_FOR: Duration = Duration::from_secs(6);
+const MOST_HISTORY: usize = 4 << 20;
 /// How long the phone's page of a paired PC is waited for (OpenRGB may take a while to set every device, night to put
 /// out the screens and the lights).
 const PAGE_FOR: Duration = Duration::from_secs(10);
 
 /// What is asked of a paired PC where only the newest ask is waited for: what its disk organizer shows (`/disk`, told
-/// as `Event::DiskRead`, `DiskUnread`), its sound's outputs and programs (`/sound`, told as `Event::SoundRead`,
-/// `SoundUnread`).
+/// as `Event::DiskRead`, `DiskUnread`), what its history shows (`/history`, told as `Event::HistoryRead`,
+/// `HistoryUnread`), its sound's outputs and programs (`/sound`, told as `Event::SoundRead`, `SoundUnread`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Newest {
     Disk,
+    History,
     Sound,
 }
 
@@ -216,6 +221,7 @@ impl Newest {
     fn asked(self) -> (&'static str, usize, Duration) {
         match self {
             Newest::Disk => ("/disk", MOST_DISK, DISK_FOR),
+            Newest::History => ("/history", MOST_HISTORY, HISTORY_FOR),
             Newest::Sound => ("/sound", MOST_SOUND, SOUND_FOR),
         }
     }
@@ -224,6 +230,7 @@ impl Newest {
     fn read(self, job: u64, pc: String, answer: Value) -> Event {
         match self {
             Newest::Disk => Event::DiskRead { job, pc, answer },
+            Newest::History => Event::HistoryRead { job, pc, answer },
             Newest::Sound => Event::SoundRead { job, pc, answer },
         }
     }
@@ -232,6 +239,7 @@ impl Newest {
     fn unread(self, job: u64, pc: String, why: String) -> Event {
         match self {
             Newest::Disk => Event::DiskUnread { job, pc, why },
+            Newest::History => Event::HistoryUnread { job, pc, why },
             Newest::Sound => Event::SoundUnread { job, pc, why },
         }
     }
@@ -303,6 +311,8 @@ impl Asks {
                 Asked::Answered(413, _) => unread("too_large"),
                 Asked::Answered(503, answer) if message(&answer) == "not running" => unread("not_running"),
                 Asked::Answered(503, answer) if message(&answer) == "index off" => unread("index_off"),
+                // (A route its helper does not know: a Glance older than what was asked.)
+                Asked::Answered(404, _) if kind == Newest::History => unread("old"),
                 Asked::Answered(503, _) | Asked::Broken => unread("late"),
                 Asked::Answered(..) => unread("refused"),
                 Asked::NotReached => unread("not_reached"),

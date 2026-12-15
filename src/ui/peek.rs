@@ -1110,8 +1110,8 @@ fn pair_said(asked: &crate::pcs::PairAsked, lang: Lang) -> Option<Says> {
 /// What pairing lets the two PCs do, as the notice of a PC asking says.
 fn pair_told(lang: Lang) -> &'static str {
     lang.pick(
-        "配对后，两台电脑可以互相查看读数、搜索和取回文件、查看磁盘，互相发来的文件直接接收。确认下面的数字与那台电脑上显示的相同。",
-        "Once paired, the two PCs can view each other's readings, files and drives, and accept each other's files automatically. Make sure that PC shows the same digits.",
+        "配对后，两台电脑可以互相查看读数和历史记录、搜索和取回文件、查看磁盘，互相发来的文件直接接收。确认下面的数字与那台电脑上显示的相同。",
+        "Once paired, the two PCs can view each other's readings, history, files and drives, and accept each other's files automatically. Make sure that PC shows the same digits.",
     )
 }
 

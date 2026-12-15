@@ -85,6 +85,10 @@ pub fn asked(id: u64, question: Value, within: Duration) {
     if let Some(set) = question.get("sound_set") {
         return reply(id, &sound_set(set, question["pc"].as_str().unwrap_or_default(), within, crate::phone::control_allowed(), &super::listed()));
     }
+    // (Its history as it runs: readings and programs' names, nothing of the user's files.)
+    if question.get("history").is_some() {
+        return super::history::asked(id, question, within);
+    }
     if crate::elevation::is_elevated() {
         return reply(id, &json!({ "refused": "elevated" }));
     }
