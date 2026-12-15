@@ -775,7 +775,7 @@ fn from_driver(libraries: Option<gpu_libraries::Read>, integrated: bool, graphic
     let perf = adapter_perf(adapter.kmt_handle);
     // (What Windows does not have of it, its maker's library may: Intel's graphics', so.)
     let more = libraries.map(|read| read.more).unwrap_or_default();
-    GpuSample {
+    possible_card(GpuSample {
         temp: perf.and_then(|p| (p.Temperature != 0).then(|| p.Temperature as f32 / 10.0)).or(more.temp),
         hot_spot: more.hot_spot,
         memory_temp: more.memory_temp,
@@ -788,7 +788,14 @@ fn from_driver(libraries: Option<gpu_libraries::Read>, integrated: bool, graphic
         power: graphics_power.filter(|_| integrated).or_else(|| libraries.and_then(|read| read.power)),
         limit: libraries.and_then(|read| read.limit),
         ..gpu
-    }
+    })
+}
+
+/// `gpu` but a reading no card can give (a driver's of a moment): a temperature past `GPU_HOTTEST` or not above 0, a
+/// fan faster than `FAN_FASTEST`.
+fn possible_card(gpu: GpuSample) -> GpuSample {
+    let celsius = |celsius: Option<f32>| celsius.filter(|celsius| *celsius > 0.0 && *celsius <= GPU_HOTTEST);
+    GpuSample { temp: celsius(gpu.temp), hot_spot: celsius(gpu.hot_spot), memory_temp: celsius(gpu.memory_temp), fan_rpm: gpu.fan_rpm.filter(|rpm| (*rpm as f32) <= FAN_FASTEST), ..gpu }
 }
 
 /// Whether an adapter whose device Windows has in the power state `state` (none: not known) sleeps: in any state
@@ -2006,14 +2013,18 @@ fn performance_info() -> PERFORMANCE_INFORMATION {
 }
 
 /// A laptop's fans, as its maker's firmware reports them to the maker's own software.
-/// Faster than a laptop's fan turns (theirs reach 6,000 to 8,000 RPM): a speed its firmware tells above it is told
-/// otherwise than it is read (a Vivobook's fan was read as 23,300 RPM), and is not shown, as a board's temperatures no
-/// sensor reads are not.
-const LAPTOP_FAN_FASTEST: f32 = 10_000.0;
+/// Faster than a laptop's or a graphics card's fan turns (theirs reach 6,000 to 8,000 RPM, a card's 4,000): a speed
+/// told above it is not one (a Vivobook's firmware told 23,300 RPM, a 5080's driver for a second 4,294,961,152, a
+/// negative count), and is not shown, as a board's temperatures no sensor reads are not.
+const FAN_FASTEST: f32 = 10_000.0;
 
-/// The laptop's `fans` but those at a speed none turns at (see `LAPTOP_FAN_FASTEST`).
+/// Hotter than a graphics card's core, hot spot or memory reads: they hold themselves back by 110 °C. A driver told a
+/// 5080's core 174 °C for a second, its hot spot at 33 °C.
+const GPU_HOTTEST: f32 = 125.0;
+
+/// The laptop's `fans` but those at a speed none turns at (see `FAN_FASTEST`).
 fn possible(mut fans: Vec<(String, f32)>) -> Vec<(String, f32)> {
-    fans.retain(|(_, rpm)| *rpm <= LAPTOP_FAN_FASTEST);
+    fans.retain(|(_, rpm)| *rpm <= FAN_FASTEST);
     fans
 }
 
@@ -2224,6 +2235,20 @@ pub fn reg_string(key: PCWSTR, value: PCWSTR) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A graphics card's reading none gives (a driver's of a moment: a 5080's core at 174 °C, its fan at a negative
+    /// count) is not shown; those a card gives are.
+    #[test]
+    fn a_cards_reading_none_gives_is_not_shown() {
+        use crate::reading::GpuSample;
+        let read = GpuSample { temp: Some(174.1), hot_spot: Some(33.4), memory_temp: Some(42.0), fan_rpm: Some(4_294_961_152), ..Default::default() };
+        let shown = super::possible_card(read);
+        assert_eq!((shown.temp, shown.hot_spot, shown.memory_temp, shown.fan_rpm), (None, Some(33.4), Some(42.0), None));
+        let fine = GpuSample { temp: Some(84.0), hot_spot: Some(104.0), memory_temp: Some(96.0), fan_rpm: Some(3100), ..Default::default() };
+        let kept = super::possible_card(fine.clone());
+        assert_eq!((kept.temp, kept.hot_spot, kept.memory_temp, kept.fan_rpm), (fine.temp, fine.hot_spot, fine.memory_temp, fine.fan_rpm));
+        assert_eq!(super::possible_card(GpuSample { temp: Some(0.0), fan_rpm: Some(0), ..Default::default() }).temp, None);
+    }
+
     /// A laptop's fan at a speed none turns at is not shown, those at speeds fans turn at are.
     #[test]
     fn a_laptop_fan_at_a_speed_none_turns_at_is_not_shown() {
