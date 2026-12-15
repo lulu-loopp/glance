@@ -1029,7 +1029,7 @@ mod pmo {
 /// MCHOSE's mice and its V9 Pro 2 headset, on their 2.4 GHz receiver (a mouse on its cable too), asked over the
 /// vendor's own HID collection as MCHOSE's software asks, in one of three protocols (the mice's as
 /// icepie/mchose-linux and ackd7/MCHOSE-A7V2UltraPlus-Battery tell them, both MIT, the headset's as its frames were
-/// captured between its receiver and MCHOSE's M HUB, in Glance's issue 48):
+/// captured between its receiver and MCHOSE's M HUB, in Glance's issue 48, and as brayanspagnol/OpenMHub reads them):
 ///
 /// - Its L7, M7, A7 and K7 mice's (vendors 0x3837 and 0x5253): a feature report of id 0x11, its command 0x06 (the
 ///   mouse's state) and the rest each turned over (XOR 0xFF), set, then got back. The reply's bytes from the second on
@@ -1040,10 +1040,12 @@ mod pmo {
 /// - Its G3 mice's (vendors 0x3837, 0xA8A4 and 0xA8A5), which have no feature report: a 64-byte output report
 ///   `55 30 A5 0B 2E 01 01 01`, answered on an input report `AA 30`, its ninth byte the charge, its tenth whether it
 ///   charges. A mouse asleep does not answer.
-/// - The V9 Pro 2 headset's receiver (0x3837:0x6011), on its collection of usage page 0xFF07, usage 0x0222: 64-byte
-///   output reports (their id 0x55 the first byte) `55 AA 01 00 01 00 01` and what is asked, answered `55 AA 01 01`, the data's length, `00 01`, what
-///   was asked, then the data. Asked 0x0C, the data's second byte is the level in twentieths (14: 70%); asked 0x0B,
-///   its second byte's highest bit tells whether it charges. Its Bluetooth link tells nothing of its battery.
+/// - The V9 Pro 2's and R9's headset receivers (0x3837:0x6011, 0x6013), on their collection of usage page 0xFF07,
+///   usage 0x0222: 64-byte output reports (their id 0x55 the first byte) `55 AA 01 00 01 00 01` and what is asked,
+///   answered `55 AA 01 01`, the data's length, `00 01`, what was asked, then the data. Asked 0x0B, its first byte is 0
+///   while the headset sleeps or is off, its second the charge (percent, its low seven bits) and whether it charges
+///   (its highest bit). (Asked 0x0C, it tells the sound's mode, not the charge.) Its Bluetooth link tells nothing of its
+///   battery.
 ///
 /// Only reads. A device that does not answer is listed as last read while its receiver stays plugged in.
 mod mchose {
@@ -1060,21 +1062,18 @@ mod mchose {
     /// The second protocol's question (after its report id, 0), and the head of its reply.
     const G3_ASKED: [u8; 10] = [0x55, 0x30, 0xA5, 0x0B, 0x2E, 0x01, 0x01, 0x01, 0x00, 0x00];
     const G3_REPLY: [u8; 2] = [0xAA, 0x30];
-    /// The third protocol's receiver (its vendor and product), its vendor collection (usage page and usage), the head
-    /// of its frames, its question's command, and what is asked: the battery's level, and the state (whether it
+    /// The third protocol's receivers (their vendor and products), its vendor collection (usage page and usage), the
+    /// head of its frames, its question's command, and what is asked: the headset's state (its charge, whether it
     /// charges).
     const HEADSET_VENDOR: u16 = 0x3837;
-    const HEADSET_RECEIVER: u16 = 0x6011;
+    const HEADSET_RECEIVERS: [u16; 2] = [0x6011, 0x6013];
     const HEADSET_PAGE: u16 = 0xFF07;
     const HEADSET_USAGE: u16 = 0x0222;
     const HEADSET_HEAD: [u8; 2] = [0x55, 0xAA];
     /// Its reports' length, their id (the frame's first byte, 0x55) among them.
     const HEADSET_REPORT: usize = 64;
     const HEADSET_QUERY: u8 = 0x01;
-    const HEADSET_LEVEL: u8 = 0x0C;
     const HEADSET_STATE: u8 = 0x0B;
-    /// The highest level the headset tells (each a twentieth: 5%).
-    const HEADSET_FULL: u8 = 20;
     /// How long a question waits for its answer, and how often the second protocol's is asked.
     const WAITED: Duration = Duration::from_millis(300);
     const G3_TRIES: usize = 3;
@@ -1117,7 +1116,7 @@ mod mchose {
                 all
             });
             for path in hid::paths(&format!("{HEADSET_VENDOR:04x}")) {
-                let Some(at) = hardware(&path).filter(|_| hid::product(&path) == Some(HEADSET_RECEIVER)) else { continue };
+                let Some(at) = hardware(&path).filter(|_| hid::product(&path).is_some_and(|product| HEADSET_RECEIVERS.contains(&product))) else { continue };
                 if answers.iter().any(|(there, _, answer)| *there == at && answer.is_some()) {
                     continue;
                 }
@@ -1268,12 +1267,10 @@ mod mchose {
         Some(Answer::Read { kind: Kind::Mouse, mouse: None, level, charging: reply.get(9).is_some_and(|charging| *charging != 0), cable: false })
     }
 
-    /// The third protocol: the headset's battery and whether it charges, asked of `channel` (its output report 64
-    /// long). None where either is not answered.
+    /// The third protocol: the headset's state, asked of `channel` (its output report 64 long). None where it is not
+    /// answered.
     fn headset(channel: &mut hid::Collection) -> Option<Answer> {
-        let level = headset_ask(channel, HEADSET_LEVEL)?;
-        let state = headset_ask(channel, HEADSET_STATE)?;
-        headset_answer(&level, &state)
+        headset_answer(&headset_ask(channel, HEADSET_STATE)?)
     }
 
     /// What the headset answers `asked` with: its reply's data (see `headset_data`), asked again where it did not
@@ -1317,12 +1314,16 @@ mod mchose {
         reply.get(8..8 + usize::from(reply[4])).map(<[u8]>::to_vec)
     }
 
-    /// What the replies to the level's and the state's questions tell: the level in twentieths (its second byte), and
-    /// whether it charges (the state's second byte's highest bit).
-    pub(super) fn headset_answer(level: &[u8], state: &[u8]) -> Option<Answer> {
-        let level = level.get(1).copied().filter(|level| *level <= HEADSET_FULL)?;
-        let charging = state.get(1)? & 0x80 != 0;
-        Some(Answer::Read { kind: Kind::Headset, mouse: None, level: (u16::from(level) * 100 / u16::from(HEADSET_FULL)) as u8, charging, cable: false })
+    /// What the reply to the state's question tells: the headset away (its first byte 0: asleep or off), else its
+    /// charge (the second byte's low seven bits, a percent) and whether it charges (its highest bit). None where it
+    /// tells no charge a headset has.
+    pub(super) fn headset_answer(state: &[u8]) -> Option<Answer> {
+        if *state.first()? == 0 {
+            return Some(Answer::Away);
+        }
+        let told = *state.get(1)?;
+        let level = Some(told & 0x7F).filter(|level| *level <= 100)?;
+        Some(Answer::Read { kind: Kind::Headset, mouse: None, level, charging: told & 0x80 != 0, cable: false })
     }
 }
 
@@ -1957,15 +1958,15 @@ mod tests {
         /// The headset's question: its report id, the frame's head, the command, what is asked, the rest zeros.
         #[test]
         fn the_headset_is_asked_in_a_frame() {
-            let asked = headset_asked(64, 0x0C);
+            let asked = headset_asked(64, 0x0B);
             assert_eq!(asked.len(), 64);
-            assert_eq!(&asked[..8], &[0x55, 0xAA, 0x01, 0x00, 0x01, 0x00, 0x01, 0x0C]);
+            assert_eq!(&asked[..8], &[0x55, 0xAA, 0x01, 0x00, 0x01, 0x00, 0x01, 0x0B]);
             assert!(asked[8..].iter().all(|byte| *byte == 0));
         }
 
-        /// The headset's replies as captured (issue 48): the level 14 twentieths (70%), not charging, then charging
-        /// (the state's 0x49 turned 0xC9 as its cable was plugged in). A reply to another question, or no reply, tells
-        /// nothing; a level past twenty is none.
+        /// The headset's replies as captured (issue 48): 73%, then charging (0x49 turned 0xC9 as its cable was plugged
+        /// in), and a day on 64% (the M HUB showed them as 70% and 60%); asleep (its first byte 0), away. A reply to
+        /// another question tells nothing, nor a charge past 100.
         #[test]
         fn the_headset_s_replies_are_read() {
             let reply = |asked: u8, data: &[u8]| {
@@ -1974,19 +1975,18 @@ mod tests {
                 report[8..8 + data.len()].copy_from_slice(data);
                 report
             };
-            let level = headset_data(&reply(0x0C, &[0x00, 0x0E]), 0x0C).unwrap();
-            assert_eq!(level, [0x00, 0x0E]);
-            let state = headset_data(&reply(0x0B, &[0x01, 0x49, 0x40]), 0x0B).unwrap();
             let read = |level, charging| Some(Answer::Read { kind: Kind::Headset, mouse: None, level, charging, cable: false });
-            assert_eq!(headset_answer(&level, &state), read(70, false));
-            let plugged = headset_data(&reply(0x0B, &[0x01, 0xC9, 0xC0]), 0x0B).unwrap();
-            assert_eq!(headset_answer(&level, &plugged), read(70, true));
+            let state = |data: &[u8]| headset_answer(&headset_data(&reply(0x0B, data), 0x0B).unwrap());
+            assert_eq!(state(&[0x01, 0x49, 0x40]), read(73, false));
+            assert_eq!(state(&[0x01, 0xC9, 0xC0]), read(73, true));
+            assert_eq!(state(&[0x01, 0x40, 0x49]), read(64, false));
+            assert_eq!(state(&[0x01, 0x64, 0x00]), read(100, false));
+            assert_eq!(state(&[0x00, 0x00, 0x00]), Some(Answer::Away));
+            assert_eq!(state(&[0x01, 0x65, 0x00]), None);
             assert_eq!(headset_data(&reply(0x0B, &[0x01, 0x49, 0x40]), 0x0C), None);
-            let mut other = reply(0x0C, &[0x00, 0x0E]);
+            let mut other = reply(0x0B, &[0x01, 0x49, 0x40]);
             other[1] = 0x30;
-            assert_eq!(headset_data(&other, 0x0C), None);
-            assert_eq!(headset_answer(&[0x00, 21], &state), None);
-            assert_eq!(headset_answer(&[0x00, 20], &state), read(100, false));
+            assert_eq!(headset_data(&other, 0x0B), None);
         }
 
         #[test]
