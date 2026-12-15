@@ -70,7 +70,7 @@ pub enum Limit {
 }
 
 impl Limit {
-    fn byte(limit: Option<Limit>) -> u8 {
+    pub(crate) fn byte(limit: Option<Limit>) -> u8 {
         match limit {
             None => 0,
             Some(Limit::Free) => 1,
@@ -81,7 +81,7 @@ impl Limit {
         }
     }
 
-    fn of_byte(byte: u8) -> Option<Limit> {
+    pub(crate) fn of_byte(byte: u8) -> Option<Limit> {
         match byte {
             1 => Some(Limit::Free),
             2 => Some(Limit::Power),
