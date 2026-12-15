@@ -332,6 +332,22 @@ struct Sent {
     programs: Vec<SentProgram>,
 }
 
+/// The errors of a stop that are sent, where there are more than `MOST_ERRORS`: each fatal one, then the corrected
+/// ones as far as there is room, in order.
+fn kept_errors(errors: &[HardwareError]) -> Vec<HardwareError> {
+    let room = MOST_ERRORS.saturating_sub(errors.iter().filter(|error| error.fatal).count());
+    let mut corrected = 0;
+    errors
+        .iter()
+        .filter(|error| {
+            corrected += usize::from(!error.fatal);
+            error.fatal || corrected <= room
+        })
+        .take(MOST_ERRORS)
+        .cloned()
+        .collect()
+}
+
 fn part_byte(part: Part) -> u8 {
     match part {
         Part::Processor => 0,
@@ -377,16 +393,15 @@ pub fn sent(looked: &Looked) -> Vec<u8> {
         held: summary.held.clone().map(|held| held.into_iter().map(|(limit, seconds)| (Limit::byte(Some(limit)), seconds)).collect()),
         read: summary.read,
         last: looked.last.as_ref().map(SentSecond::of),
-        stops: looked
-            .stops
+        // (The latest, where there are more than are sent.)
+        stops: looked.stops[looked.stops.len().saturating_sub(MOST_STOPS)..]
             .iter()
-            .take(MOST_STOPS)
             .map(|(stop, second)| SentStop {
                 logged: stop.logged,
                 last: stop.last,
                 back: stop.back,
                 bug_check: stop.bug_check,
-                errors: stop.errors.iter().take(MOST_ERRORS).map(|error| (error.logged, part_byte(error.part), error.fatal)).collect(),
+                errors: kept_errors(&stop.errors).into_iter().map(|error| (error.logged, part_byte(error.part), error.fatal)).collect(),
                 second: second.as_ref().map(SentSecond::of),
             })
             .collect(),
@@ -429,10 +444,27 @@ pub fn received(json: &[u8], ask: &LookAsk) -> Option<Looked> {
         }
     }
     let [cpu_limits, gpu_limits] = sent.limits.map(|limits| limits.into_iter().map(Limit::of_byte).collect::<Vec<_>>());
-    let held = sent.held.map(|held| held.into_iter().filter_map(|(byte, seconds)| Some((Limit::of_byte(byte)?, seconds))).collect());
+    // (Each limit once a part, held back no longer than the range is: as many as there are limits.)
+    let mut held = [Vec::new(), Vec::new()];
+    for (lane, told) in held.iter_mut().zip(sent.held) {
+        for (byte, seconds) in told {
+            let Some(limit) = Limit::of_byte(byte) else { continue };
+            if lane.len() >= 4 || lane.iter().any(|(was, _)| *was == limit) || seconds > ask.till - ask.from {
+                return None;
+            }
+            lane.push((limit, seconds));
+        }
+    }
     let summary = Summary { first, stats, columns: cells, limits: [cpu_limits, gpu_limits], held, read: sent.read };
+    // The times it tells: of the day asked about, as the PC asking counts it (with as much again either side for
+    // clocks that are not set alike).
+    let of_the_day = |at: u32| (ask.day_from.saturating_sub(SECONDS)..ask.day_from.saturating_add(2 * SECONDS)).contains(&at);
     let mut stops = Vec::new();
     for stop in sent.stops {
+        let in_order = stop.last.is_none_or(|last| last <= stop.logged) && stop.back.is_none_or(|back| back >= stop.logged);
+        if !of_the_day(stop.logged) || !stop.last.into_iter().chain(stop.back).all(of_the_day) || !in_order {
+            return None;
+        }
         let errors = stop.errors.into_iter().take(MOST_ERRORS).map(|(logged, part, fatal)| Some(HardwareError { logged, part: part_of(part)?, fatal })).collect::<Option<Vec<_>>>()?;
         let second = match stop.second {
             Some(second) => Some(second.second()?),
@@ -443,8 +475,9 @@ pub fn received(json: &[u8], ask: &LookAsk) -> Option<Looked> {
     let points = (SECONDS / ask.strip_s + 2) as usize;
     let mut strip = Vec::new();
     for (key, first, means) in sent.strip {
-        let field = Field::of_key(&key)?;
-        if means.len() > points || means.iter().flatten().any(|mean| !mean.is_finite()) || strip.iter().any(|line: &DayLine| line.field == field) {
+        // (A reading of a newer Glance's: passed over, as on the chart.)
+        let Some(field) = Field::of_key(&key) else { continue };
+        if first != ask.day_from / ask.strip_s || means.len() > points || means.iter().flatten().any(|mean| !mean.is_finite()) || strip.iter().any(|line: &DayLine| line.field == field) {
             return None;
         }
         strip.push(DayLine::with(field, first, ask.strip_s, means));
@@ -456,6 +489,18 @@ pub fn received(json: &[u8], ask: &LookAsk) -> Option<Looked> {
         }
         programs.push(Program { name: program.name, cpu: program.cpu, mem: program.mem, io: program.io, gpu: program.gpu });
     }
+    // The five seconds the programs are of: none over the range; else in the range, the second picked's where one was.
+    let moment = match (sent.moment, ask.over) {
+        (None, _) => None,
+        (Some(_), true) => return None,
+        (Some(moment), false) => {
+            let picked = ask.picked.is_none_or(|picked| moment == picked / PERIOD * PERIOD);
+            if !moment.is_multiple_of(PERIOD) || moment.saturating_add(PERIOD) <= ask.from || moment >= ask.till || !picked {
+                return None;
+            }
+            Some(moment)
+        }
+    };
     let last = match sent.last {
         Some(last) => Some(last.second()?).filter(|last| (ask.from..ask.till).contains(&last.at)),
         None => None,
@@ -470,7 +515,7 @@ pub fn received(json: &[u8], ask: &LookAsk) -> Option<Looked> {
         stops,
         strip,
         moments: sent.moments,
-        moment: sent.moment.filter(|moment| moment % PERIOD == 0),
+        moment,
         programs,
     })
 }
@@ -564,6 +609,57 @@ mod tests {
         let mut sent: serde_json::Value = serde_json::from_slice(&json).unwrap();
         sent["programs"] = serde_json::json!((0..11).map(|n| serde_json::json!({ "name": format!("p{n}"), "cpu": 1.0, "mem": 1.0, "io": 1.0, "gpu": null })).collect::<Vec<_>>());
         assert!(received(sent.to_string().as_bytes(), &ask).is_none(), "more programs than are kept");
+    }
+
+    /// What a PC sent is not read where its times are not of the day asked about, its strip starts elsewhere, its
+    /// programs are of another moment or way than asked, or a part's limits are more than there are; a strip line of a
+    /// reading this Glance does not know is passed over.
+    #[test]
+    fn what_is_told_of_other_times_is_not_read() {
+        let (seconds, moments, stops) = kept();
+        let now = 1_800_000_000;
+        let ask = LookAsk { picked: Some(now - 4100), ..asked(now - 4200, now - 3000, 2) };
+        let json = sent(&look(&seconds, &moments, &stops, &ask));
+        let changed = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut sent: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            change(&mut sent);
+            received(sent.to_string().as_bytes(), &ask)
+        };
+        assert!(changed(&|_| {}).is_some());
+        assert!(changed(&|sent| sent["stops"][0]["last"] = serde_json::json!(5)).is_none(), "a stop years ago");
+        assert!(changed(&|sent| sent["stops"][0]["logged"] = serde_json::json!(u32::MAX)).is_none());
+        assert!(changed(&|sent| sent["stops"][0]["back"] = serde_json::json!(now - 9000)).is_none(), "back before it stopped");
+        assert!(changed(&|sent| sent["strip"][0][1] = serde_json::json!(1)).is_none(), "the strip elsewhere");
+        assert!(changed(&|sent| sent["moment"] = serde_json::json!(now - 4000)).is_none(), "programs of another moment");
+        assert!(changed(&|sent| sent["held"][0] = serde_json::json!([[2, 1], [3, 1], [4, 1], [5, 1], [2, 1]])).is_none(), "more limits than there are");
+        let newer = changed(&|sent| sent["strip"].as_array_mut().unwrap().push(serde_json::json!(["npu.percent", (now - SECONDS) / 240, [1.0]]))).expect("read");
+        assert_eq!(newer.strip.len(), 2, "the strip line of a newer Glance's reading passed over");
+        let over = LookAsk { over: true, picked: None, ..ask.clone() };
+        let mut sent: serde_json::Value = serde_json::from_slice(&sent(&look(&seconds, &moments, &stops, &over))).unwrap();
+        sent["moment"] = serde_json::json!(now - 4100);
+        assert!(received(sent.to_string().as_bytes(), &over).is_none(), "a moment's programs for the range's");
+    }
+
+    /// Where a day had more stops than are sent, the latest are; of a stop's errors, each fatal one.
+    #[test]
+    fn the_latest_stops_and_the_fatal_errors_are_sent() {
+        let (seconds, moments, _) = kept();
+        let now = 1_800_000_000;
+        let error = |at: u64, fatal: bool| HardwareError { logged: at * 1000, part: Part::Processor, fatal };
+        let stops: Vec<Stop> = (0..70u32)
+            .map(|n| {
+                let logged = now - 7000 + n * 90;
+                let errors = (0..70u64).map(|e| error(logged as u64 - 100 + e, n == 69 && e == 69)).collect();
+                Stop { logged, last: Some(logged - 10), back: Some(logged), bug_check: None, errors }
+            })
+            .collect();
+        let ask = asked(now - 600, now, 1);
+        let read = received(&sent(&look(&seconds, &moments, &stops, &ask)), &ask).expect("read");
+        assert_eq!(read.stops.len(), MOST_STOPS);
+        assert_eq!(read.stops.last().unwrap().0.logged, stops.last().unwrap().logged);
+        let errors = &read.stops.last().unwrap().0.errors;
+        assert_eq!(errors.len(), MOST_ERRORS);
+        assert!(errors.iter().any(|error| error.fatal));
     }
 
     #[test]

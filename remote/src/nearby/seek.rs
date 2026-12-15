@@ -313,6 +313,8 @@ impl Asks {
                 Asked::Answered(503, answer) if message(&answer) == "index off" => unread("index_off"),
                 // (A route its helper does not know: a Glance older than what was asked.)
                 Asked::Answered(404, _) if kind == Newest::History => unread("old"),
+                // (What it did not understand of a history ask is no refusal of this PC: not read.)
+                Asked::Answered(400, _) if kind == Newest::History => unread("unreadable"),
                 Asked::Answered(503, _) | Asked::Broken => unread("late"),
                 Asked::Answered(..) => unread("refused"),
                 Asked::NotReached => unread("not_reached"),

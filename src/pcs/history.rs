@@ -24,6 +24,8 @@ const LOGGED_EVERY: Duration = Duration::from_secs(300);
 /// it is still wanted.
 const ANSWER_FOR: Duration = Duration::from_secs(7);
 const WANTED_EVERY: Duration = Duration::from_millis(50);
+/// The most readings an ask may choose (as the helper takes it).
+const MOST_LINES: usize = 64;
 
 // ---- An ask as it goes ----
 
@@ -45,7 +47,7 @@ pub fn asked_json(ask: &LookAsk) -> Value {
 /// (a newer one's) passed over.
 fn ask_of(asked: &Value) -> Option<LookAsk> {
     let number = |name: &str| asked.get(name)?.as_u64().and_then(|number| u32::try_from(number).ok());
-    let lines = asked.get("lines")?.as_array()?.iter().take(crate::history::FIELDS * 2).map(|key| key.as_str()).collect::<Option<Vec<_>>>()?;
+    let lines = asked.get("lines")?.as_array().filter(|lines| lines.len() <= MOST_LINES)?.iter().map(|key| key.as_str()).collect::<Option<Vec<_>>>()?;
     let picked = match asked.get("picked")? {
         Value::Null => None,
         picked => Some(u32::try_from(picked.as_u64()?).ok()?),
@@ -80,7 +82,8 @@ impl Kept {
     /// Windows logged read again where that is due: the stops found of it.
     fn read(&mut self, at: u32) -> Vec<Stop> {
         let day_from = at.saturating_sub(SECONDS);
-        let from = self.seconds.last().map_or(day_from, |last| last.at + 1).max(day_from);
+        // (The last second read again: read as it was being taken, it may have been written over since.)
+        let from = self.seconds.pop().map_or(day_from, |last| last.at).max(day_from);
         self.seconds.extend(crate::history::read(from, at + 1));
         self.seconds.drain(..self.seconds.partition_point(|second| second.at < day_from));
         let from = self.moments.last().map_or(day_from, |last| last.at + crate::busiest::PERIOD).max(day_from);

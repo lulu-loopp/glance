@@ -817,8 +817,19 @@ as it goes (deflated, in base64; `an_answer_for_a_day_is_a_charts_width`). The P
   their columns, its numbers numbers, its stops, programs and strip points no more than are kept. Not sound, nothing
   of it is shown (无法读取).
 - A helper that does not know the route answers 404: told `old`, the page says that PC's Glance is out of date.
-- The page asks as its range or what it shows changes; a range that follows the present is asked again every 2 s.
-  Not answered, it is not asked again till 重试.
+- The page asks as its range or what it shows changes, at once (the ask waited for let go of, what comes of it not
+  taken); where it only slides on with the day (a range following the present, the strip's day), every 2 s. Each ask
+  is numbered: what came of an older one, an answer or a failure, is passed over. An answer to what was asked another
+  way is drawn faded till the answer to the newest comes.
+- Not answered, it is asked again as the panel asks a PC it views: 2 s after it failed where it was not reached or
+  late, else 10 s; 重试 asks at once. Its notice shows meanwhile, the picker marked with a red dot.
+- A PC asked what it did not understand (400) is told unreadable, not refused.
+- What came is checked against the day asked about too (each time it tells within a day either side of it, a stop's
+  last second before it and its first after on either side of it), its strip from the point asked, its programs of the
+  five seconds asked (none over the range), each part's limits once each. The latest 64 stops of a day are sent, of
+  each its fatal errors and as many corrected as there is room for (64).
+- However wide the window, no more than 4094 columns are asked (a column holds more seconds then).
+- The panel's mark of this PC's stop shows this PC's history, whatever PC the page showed.
 
 ## Copy (step 5)
 

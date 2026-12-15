@@ -8,7 +8,7 @@
 //! to ten seconds), the wheel turned over them to zoom about the pointer. "Now" takes it to the present as long as it
 //! is, a double-click back to the last ten minutes.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -76,8 +76,11 @@ const CHARTS_KEPT: f32 = 520.0;
 const NOTCH: f32 = 64.0;
 /// How often what was kept since is read while the page shows.
 const READ_EVERY: Duration = Duration::from_secs(1);
-/// How often a paired PC's range that follows the present is asked again (sooner as it is asked another way).
+/// How often a paired PC is asked again for what it showed, the range sliding on with the day (sooner as it is asked
+/// another way), and after it did not answer: not reached or late, else refused (as the panel asks a PC it views).
 const ASKED_EVERY: Duration = Duration::from_secs(2);
+const AGAIN_LOST: Duration = Duration::from_secs(2);
+const AGAIN_REFUSED: Duration = Duration::from_secs(10);
 /// How tall the card is that says why a paired PC's history is not shown.
 const NOTICE_H: f32 = 230.0;
 
@@ -194,12 +197,17 @@ enum Target {
     ViewLocal,
 }
 
+/// What came of an ask of a paired PC, by its number.
+type Came = (u64, Result<crate::pcs::history::Answer, Unread>);
+
 /// A paired PC whose history is shown (see `Viewer::pc`): what is asked of it, on a thread of its own (see `asking`),
-/// what came, the ask last sent and when, whether an answer is waited for, and what it told: whether it records, why
-/// it did not answer.
+/// each ask numbered, the newest's number (an older one waited for is let go of, what comes of it not taken), what
+/// came, the ask last sent and when, whether an answer is waited for, and what it told: whether it records, why it
+/// did not answer.
 struct Remote {
-    asks: mpsc::Sender<LookAsk>,
-    came: Arc<Mutex<Option<Result<crate::pcs::history::Answer, Unread>>>>,
+    asks: mpsc::Sender<(u64, LookAsk)>,
+    newest: Arc<AtomicU64>,
+    came: Arc<Mutex<Option<Came>>>,
     wanted: Arc<AtomicBool>,
     asked: Option<(LookAsk, Instant)>,
     waiting: bool,
@@ -213,16 +221,24 @@ impl Remote {
         let (asks, asked) = mpsc::channel();
         let came = Arc::new(Mutex::new(None));
         let wanted = Arc::new(AtomicBool::new(true));
-        let (came_in, wanted_in) = (came.clone(), wanted.clone());
-        let _ = std::thread::Builder::new().name("glance: history of a paired PC asked".into()).spawn(move || asking(&pc, &asked, &came_in, &wanted_in));
-        Remote { asks, came, wanted, asked: None, waiting: false, recording: None, unread: None }
+        let newest = Arc::new(AtomicU64::new(0));
+        let (came_in, wanted_in, newest_in) = (came.clone(), wanted.clone(), newest.clone());
+        let _ = std::thread::Builder::new().name("glance: history of a paired PC asked".into()).spawn(move || asking(&pc, &asked, &came_in, &wanted_in, &newest_in));
+        Remote { asks, newest, came, wanted, asked: None, waiting: false, recording: None, unread: None }
     }
 
-    /// `ask` sent, an answer waited for.
+    /// `ask` sent, an answer waited for (none of one sent before taken).
     fn send(&mut self, ask: LookAsk, now: Instant) {
-        let _ = self.asks.send(ask.clone());
+        let number = self.newest.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.asks.send((number, ask.clone()));
         self.asked = Some((ask, now));
         self.waiting = true;
+    }
+
+    /// What came of the newest ask, where it came (what came of an older one passed over).
+    fn take_came(&self) -> Option<Result<crate::pcs::history::Answer, Unread>> {
+        let (number, came) = self.came.lock().unwrap().take()?;
+        (number == self.newest.load(Ordering::Relaxed)).then_some(came)
     }
 }
 
@@ -232,9 +248,10 @@ impl Drop for Remote {
     }
 }
 
-/// The paired PC `pc` asked what `asks` asks, the newest of those waiting each time, what it answered put in `came`,
-/// while it is `wanted` (the page shows it).
-fn asking(pc: &str, asks: &mpsc::Receiver<LookAsk>, came: &Mutex<Option<Result<crate::pcs::history::Answer, Unread>>>, wanted: &AtomicBool) {
+/// The paired PC `pc` asked what `asks` asks, the newest of those waiting each time, what it answered put in `came`
+/// with the ask's number, while it is `wanted` (the page shows it): one waited for let go of as a newer is sent
+/// (`newest`), what came of it never put.
+fn asking(pc: &str, asks: &mpsc::Receiver<(u64, LookAsk)>, came: &Mutex<Option<Came>>, wanted: &AtomicBool, newest: &AtomicU64) {
     while let Ok(mut ask) = asks.recv() {
         while let Ok(newer) = asks.try_recv() {
             ask = newer;
@@ -242,10 +259,18 @@ fn asking(pc: &str, asks: &mpsc::Receiver<LookAsk>, came: &Mutex<Option<Result<c
         if !wanted.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(answer) = crate::pcs::history::ask(pc, &ask, || wanted.load(Ordering::Relaxed)) {
-            *came.lock().unwrap() = Some(answer);
+        let (number, ask) = ask;
+        let still = || wanted.load(Ordering::Relaxed) && newest.load(Ordering::Relaxed) == number;
+        if let Some(answer) = crate::pcs::history::ask(pc, &ask, still) {
+            *came.lock().unwrap() = Some((number, answer));
         }
     }
+}
+
+/// Whether `ask` only slid on from `was` as the day went: as long a range (following the present, or where it was), the
+/// strip's day later, all else alike.
+fn slid(was: &LookAsk, ask: &LookAsk) -> bool {
+    was.till - was.from == ask.till - ask.from && LookAsk { from: was.from, till: was.till, day_from: was.day_from, ..ask.clone() } == *was
 }
 
 /// Why a paired PC's history is not shown: what is said, what more, and whether it may be asked again.
@@ -313,7 +338,7 @@ impl View {
 
     /// The ten minutes before the stop whose last second kept is `last`.
     fn before(last: u32) -> View {
-        View { from: last + 1 - BEFORE, till: last + 1, live: false }
+        View { from: last.saturating_add(1).saturating_sub(BEFORE), till: last.saturating_add(1), live: false }
     }
 
     /// Its range (from, till before), it being `at`.
@@ -407,6 +432,10 @@ pub struct Viewer {
     pc: Option<String>,
     remote: Option<Remote>,
     menu: Option<Vec<Option<String>>>,
+    /// How far the menu is scrolled, how far it can be, and where it is, as last drawn.
+    menu_scroll: f32,
+    menu_most: f32,
+    menu_at: Rect,
     swap: Option<(Swap<u64>, Option<Option<String>>)>,
     swaps: u64,
 }
@@ -453,6 +482,9 @@ impl Viewer {
             pc: None,
             remote: None,
             menu: None,
+            menu_scroll: 0.0,
+            menu_most: 0.0,
+            menu_at: Rect::default(),
             swap: None,
             swaps: 0,
         };
@@ -472,6 +504,12 @@ impl Viewer {
     /// The ten minutes before the stop whose last second kept is `last` looked at, as though chosen: from its mark on
     /// the panel's charts.
     pub fn look_before(&mut self, last: u32) {
+        // (The stop is this PC's: shown at once, whatever PC was shown or chosen.)
+        if self.pc.is_some() || self.swap.is_some() {
+            self.swap = None;
+            self.menu = None;
+            self.show_pc(None);
+        }
         self.view = View::before(last);
         self.chosen = true;
         self.next_frame = Instant::now();
@@ -515,11 +553,13 @@ impl Viewer {
     fn read(&mut self, now: Instant, at: u32) {
         let mut changed = false;
         if self.read_at.is_none_or(|read| now.duration_since(read) >= READ_EVERY) {
-            let from = if self.read_at.is_none() { at.saturating_sub(SECONDS) } else { self.seconds.last().map_or(at.saturating_sub(SECONDS), |last| last.at + 1) };
             if self.read_at.is_none() {
                 self.seconds.clear();
                 self.moments.clear();
             }
+            // (The last second read again: read as it was being taken, it may have been written over since.)
+            let again = self.seconds.pop();
+            let from = again.as_ref().map_or(at.saturating_sub(SECONDS), |last| last.at);
             let moments_from = self.moments.last().map_or(at.saturating_sub(SECONDS), |last| last.at + PERIOD);
             let moments = crate::busiest::read(moments_from, at + 1);
             changed |= !moments.is_empty();
@@ -527,16 +567,16 @@ impl Viewer {
             let gone = self.moments.partition_point(|moment| moment.at < at.saturating_sub(SECONDS));
             self.moments.drain(..gone);
             let more = crate::history::read(from, at + 1);
-            changed |= !more.is_empty() || self.read_at.is_none();
+            changed |= self.read_at.is_none() || match &again {
+                Some(again) => more.len() != 1 || more[0] != *again,
+                None => !more.is_empty(),
+            };
             self.seconds.extend(more);
             let gone = self.seconds.partition_point(|second| second.at < at.saturating_sub(SECONDS));
             self.seconds.drain(..gone);
             self.read_at = Some(now);
         }
-        if self.reading_log.as_ref().is_some_and(|reading| reading.is_finished()) {
-            self.logged = self.reading_log.take().unwrap().join().unwrap_or_default();
-            changed = true;
-        }
+        changed |= self.take_logged();
         if changed {
             self.turn += 1;
             self.stops = stops_of(&self.seconds, &self.logged.0, &self.logged.1).into_iter().filter(|stop| stop.logged + SECONDS > at).collect();
@@ -545,6 +585,16 @@ impl Viewer {
                 self.view = self.stops.iter().rev().find_map(|stop| stop.last).map_or(View::LAST, View::before);
             }
         }
+    }
+
+    /// What Windows logged taken in, where its reading has ended: whether it has (whatever PC is shown, so that it is
+    /// not waited for on).
+    fn take_logged(&mut self) -> bool {
+        if !self.reading_log.as_ref().is_some_and(|reading| reading.is_finished()) {
+            return false;
+        }
+        self.logged = self.reading_log.take().unwrap().join().unwrap_or_default();
+        true
     }
 
     /// The range looked at (seconds since the Unix epoch, from, till before), it being `at` now.
@@ -577,13 +627,17 @@ impl Viewer {
         }
         if self.remote.is_none() {
             self.read(now, at);
+        } else if self.take_logged() {
+            // (Read afresh as this PC is shown again.)
+            self.read_at = None;
         }
+        // (What is under the pointer as the page was last drawn, before what is drawn now is spotted.)
+        let hot = self.hot();
         self.targets.clear();
         let p = self.palette.clone();
         let lang = self.lang;
         let (width, height) = self.client();
         let page_w = (width - PAGE_X - 36.0).max(480.0);
-        let hot = self.hot();
         let title_font = Font::new(Family::SegoeDisplay, 28.0, 600.0);
         let scrolled = self.page_scroll;
         let title = lang.pick("历史记录", "History");
@@ -650,12 +704,13 @@ impl Viewer {
         // What is shown of the range, made again as what was kept or what is asked changed (asked of a paired PC):
         // asked of as many columns as the chart is wide (see `chart_w`).
         let ask = self.ask(at, chart_w(page_w));
-        self.make_looked(ask, now);
+        self.make_looked(ask.clone(), now);
         // A paired PC that did not answer, or keeps nothing: why, and the ways on.
         if let Some(said) = self.unanswered() {
-            // (Nothing of a chart to press on meanwhile.)
+            // (Nothing of a chart or a list to press on or scroll meanwhile.)
             self.plot = Rect::default();
             self.strip = Rect::default();
+            self.list = Rect::default();
             let card = Rect { x: PAGE_X, y, w: page_w, h: NOTICE_H };
             self.paint_notice(frame, p, card, said, hot);
             self.page_most = (card.y + card.h + scrolled + 28.0 - height).max(0.0);
@@ -675,12 +730,17 @@ impl Viewer {
         let programs_h = programs_top + PROGRAMS_SHOWN as f32 * PROGRAMS_ROW;
         let charts_h = if on { (room - GAP - programs_top - PROGRAMS_SEEN as f32 * PROGRAMS_ROW).max(CHARTS_KEPT) } else { room.max(200.0) };
         let card = Rect { x: PAGE_X, y, w: page_w, h: charts_h };
-        self.paint_charts(frame, p, theme, card, at, part, on, hot);
+        // (A paired PC's answer to what was asked before another way, drawn faded till the answer to this comes: what
+        // it tells is of the range, or the programs, asked before.)
+        let stale = self.remote.is_some() && self.looked.as_ref().is_some_and(|looked| !slid(&looked.ask, &ask) && looked.ask != ask);
         let mut bottom = card.y + card.h;
-        if on {
-            self.paint_programs(frame, p, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN, hot);
-            bottom += GAP + programs_h;
-        }
+        frame.faded(if stale { 0.45 } else { 1.0 }, || {
+            self.paint_charts(frame, p, theme, card, at, part, on, hot);
+            if on {
+                self.paint_programs(frame, p, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN, hot);
+                bottom += GAP + programs_h;
+            }
+        });
         self.page_most = (bottom + scrolled + 28.0 - height).max(0.0);
         self.page_scroll = self.page_scroll.min(self.page_most);
         // A thin bar along the window's edge where the page scrolls, as far down as it is.
@@ -699,12 +759,14 @@ impl Viewer {
     fn ask(&self, at: u32, plot_w: f32) -> LookAsk {
         let (from, till) = self.bounds(at);
         let span = (till - from).max(1);
+        // (No more columns than a PC may be asked for, however wide the window: see `looked::MOST_COLUMNS`.)
+        let most = looked::MOST_COLUMNS - 2;
         LookAsk {
             from,
             till,
-            bucket_s: ((span as f32 / plot_w).ceil() as u32).max(1),
+            bucket_s: ((span as f32 / plot_w).ceil() as u32).max(span.div_ceil(most)).max(1),
             day_from: at + 1 - SECONDS,
-            strip_s: ((SECONDS as f32 / (plot_w / 2.0).max(1.0)).ceil() as u32).max(1),
+            strip_s: ((SECONDS as f32 / (plot_w / 2.0).max(1.0)).ceil() as u32).max(SECONDS.div_ceil(most)).max(1),
             lines: self.lines.clone(),
             picked: self.picked.filter(|picked| (from..till).contains(picked)),
             over: self.over_range,
@@ -722,30 +784,47 @@ impl Viewer {
             self.looked_turn = self.turn;
             return;
         };
-        if let Some(came) = remote.came.lock().unwrap().take() {
+        if let Some(came) = remote.take_came() {
             remote.waiting = false;
             match came {
                 Ok(answer) => {
                     remote.recording = Some(answer.recording);
                     remote.unread = None;
-                    // (Till a range is chosen: before the latest stop that has readings, as this PC's.)
+                    // (Till a range is chosen: before the latest stop that has readings, as this PC's, else the last
+                    // ten minutes.)
                     if !self.chosen {
-                        if let Some(last) = answer.looked.stops.iter().rev().find_map(|(stop, _)| stop.last) {
-                            self.view = View::before(last);
-                        }
+                        self.view = answer.looked.stops.iter().rev().find_map(|(stop, _)| stop.last).map_or(View::LAST, View::before);
                     }
                     self.looked = Some(answer.looked);
                 }
-                Err(why) => remote.unread = Some(why),
+                Err(why) => {
+                    remote.unread = Some(why);
+                    // (Asked again a while after it failed: see `AGAIN_LOST`.)
+                    if let Some((_, at)) = remote.asked.as_mut() {
+                        *at = now;
+                    }
+                }
             }
         }
-        // (Not asked again of itself once it did not answer: its notice asks again.)
+        // Asked as what is asked changes: at once where it is asked another way, every `ASKED_EVERY` where it only
+        // slides on with the day (the range following the present, the strip's day); after it did not answer, again
+        // after a while (sooner where it was not reached or late).
         let due = match &remote.asked {
             None => true,
-            Some(_) if remote.unread.is_some() => false,
             Some((asked, at)) => {
-                let slid = asked.till - asked.from == ask.till - ask.from && LookAsk { from: asked.from, till: asked.till, day_from: asked.day_from, ..ask.clone() } == *asked;
-                *asked != ask && (!(self.view.live && slid) || now.duration_since(*at) >= ASKED_EVERY)
+                let slid = slid(asked, &ask);
+                let elapsed = now.duration_since(*at);
+                let again = match remote.unread {
+                    Some(Unread::NotReached | Unread::Late) => Some(AGAIN_LOST),
+                    Some(_) => Some(AGAIN_REFUSED),
+                    None => None,
+                };
+                match again {
+                    // (Asked another way: at once, the one waited for let go of.)
+                    _ if *asked != ask && !slid => true,
+                    Some(again) => !remote.waiting && elapsed >= again,
+                    None => !remote.waiting && *asked != ask && elapsed >= ASKED_EVERY,
+                }
             }
         };
         if due {
@@ -957,11 +1036,23 @@ impl Viewer {
             })
             .collect();
         let w = rows.iter().map(|(name, detail, _)| 40.0 + (frame.measure(name, font) + 2.0).min(260.0) + detail.as_ref().map_or(0.0, |detail| frame.measure(detail, small) + 12.0) + 12.0).fold(under.w, f32::max).max(200.0);
-        let r = Rect { x: under.x, y: under.y + under.h + 4.0, w, h: rows.len() as f32 * 32.0 + 8.0 };
+        // (No taller than the window below the picker, but a few rows: more than fit are scrolled to.)
+        let (_, height) = self.client();
+        let all = rows.len() as f32 * 32.0;
+        let tall = (all + 8.0).min((height - 8.0 - (under.y + under.h + 4.0)).max(4.0 * 32.0 + 8.0));
+        self.menu_most = (all - (tall - 8.0)).max(0.0);
+        self.menu_scroll = self.menu_scroll.clamp(0.0, self.menu_most);
+        let r = Rect { x: under.x, y: under.y + under.h + 4.0, w, h: tall };
+        self.menu_at = r;
         flyout(frame, p, r);
         self.spot(r, Target::Over);
+        let inside = Rect { x: r.x, y: r.y + 4.0, w: r.w, h: r.h - 8.0 };
+        frame.clip(inside.x, inside.y, inside.w, inside.h);
         for (at, (name, detail, shown)) in rows.into_iter().enumerate() {
-            let row = Rect { x: r.x + 4.0, y: r.y + 4.0 + at as f32 * 32.0, w: r.w - 8.0, h: 32.0 };
+            let row = Rect { x: r.x + 4.0, y: inside.y + at as f32 * 32.0 - self.menu_scroll, w: r.w - 8.0, h: 32.0 };
+            if row.y + row.h <= inside.y || row.y >= inside.y + inside.h {
+                continue;
+            }
             if hot == Some(Target::MenuPc(at)) {
                 fill(frame, p.hover, row.x, row.y, row.w, row.h, 4.0);
             }
@@ -975,8 +1066,12 @@ impl Viewer {
                 frame.text(detail, small, p.text3, right - detail_w, frame.line_in(small, row.y, row.h), detail_w, Align::End);
             }
             frame.text(&name, font, p.text, r.x + 40.0, frame.line_in(font, row.y, row.h), right - detail_w - 12.0 - (r.x + 40.0), Align::Start);
-            self.spot(row, Target::MenuPc(at));
+            // (Its spot as much of it as is seen.)
+            let top = row.y.max(inside.y);
+            let bottom = (row.y + row.h).min(inside.y + inside.h);
+            self.spot(Rect { y: top, h: bottom - top, ..row }, Target::MenuPc(at));
         }
+        frame.unclip();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1046,6 +1141,9 @@ impl Viewer {
         self.plot = Rect { x: plot_x, y: top, w: plot_w, h: area_h };
         // (Taken out while drawn, given back at the end: the targets are spotted as the rows are drawn.)
         let Some(looked) = self.looked.take() else {
+            // (Nothing of a chart or a list to press on or scroll meanwhile.)
+            self.plot = Rect::default();
+            self.list = Rect::default();
             // (A paired PC's, till it first answers.)
             if self.remote.is_some() {
                 let said = match lang {
@@ -1306,7 +1404,7 @@ impl Viewer {
             if stopped < from || stopped > till {
                 continue;
             }
-            let back = stop.back.unwrap_or(till).min(till);
+            let back = stop.back.unwrap_or(till).clamp(stopped, till);
             let (x0, x1) = (x_of((stopped - from) as f32), x_of((back - from) as f32));
             frame.fill(theme.signal.alpha(0.08), x0, top, (x1 - x0).max(0.0), chart_h);
             // (Over the chart and across each lane's track, not over the lanes' words.)
@@ -1735,6 +1833,7 @@ impl Viewer {
             Target::Row(field) => self.choose(field),
             Target::Thumb | Target::Over => {}
             Target::Pcs => {
+                self.menu_scroll = 0.0;
                 self.menu = match self.menu {
                     Some(_) => None,
                     None => Some(std::iter::once(None).chain(crate::ui::disk::viewable().into_iter().map(|(pc, _)| Some(pc))).collect()),
@@ -1768,6 +1867,15 @@ impl Viewer {
 
     /// The wheel turned `delta` over the charts: closer for each notch up, about the second under the pointer.
     pub fn wheel(&mut self, delta: i16) {
+        // (The picker's menu open: the wheel is its own, scrolling it where it holds more than shows.)
+        if self.menu.is_some() {
+            let r = self.menu_at;
+            if self.pointer.is_some_and(|(x, y)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+                self.menu_scroll = (self.menu_scroll - delta as f32 / 120.0 * 32.0 * 2.0).clamp(0.0, self.menu_most);
+                self.next_frame = Instant::now();
+            }
+            return;
+        }
         // (Over the list: the list scrolled, two rows a notch, the page once the list is at its end that way.)
         if let Some((_, _)) = self.pointer.filter(|(x, y)| *x >= self.list.x && *x < self.list.x + self.list.w && *y >= self.list.y && *y < self.list.y + self.list.h) {
             let scroll = (self.scroll - delta as f32 / 120.0 * ROW_H * 2.0).clamp(0.0, self.list_most);
@@ -1859,7 +1967,7 @@ impl Viewer {
         let ask = self.ask(at, chart_w(1180.0 - PAGE_X - 36.0));
         let looked = look(&self.seconds, &self.moments, &self.stops, &ask);
         self.pc = Some(pc.to_string());
-        self.remote = Some(Remote { asks, came: Arc::new(Mutex::new(None)), wanted: Arc::new(AtomicBool::new(false)), asked: Some((ask, Instant::now() + Duration::from_secs(3600))), waiting: false, recording: answer.ok(), unread: answer.err() });
+        self.remote = Some(Remote { asks, newest: Arc::new(AtomicU64::new(0)), came: Arc::new(Mutex::new(None)), wanted: Arc::new(AtomicBool::new(false)), asked: Some((ask, Instant::now() + Duration::from_secs(3600))), waiting: false, recording: answer.ok(), unread: answer.err() });
         self.looked = Some(Looked { any: answer.is_ok() || looked.any, ..looked });
         if answer == Ok(false) {
             self.looked = self.looked.take().map(|looked| Looked { any: false, ..looked });
@@ -1902,8 +2010,15 @@ fn dragged(held: Held, moved: i64, now: u32) -> (u32, u32) {
             let till = (till + moved).clamp(day_from + (till - from), end);
             (till - (held.till - held.from) as i64, till)
         }
-        Grip::From => ((from + moved).clamp(day_from, till - shortest), till),
-        Grip::Till => (from, (till + moved).clamp(from + shortest, end)),
+        // (A range held that is not within the day any more, its other end brought into it first.)
+        Grip::From => {
+            let till = till.clamp(day_from + shortest, end);
+            ((from + moved).clamp(day_from, till - shortest), till)
+        }
+        Grip::Till => {
+            let from = from.clamp(day_from, end - shortest);
+            (from, (till + moved).clamp(from + shortest, end))
+        }
     };
     (from as u32, till as u32)
 }
@@ -1986,9 +2101,9 @@ fn table_columns(table: Rect) -> Columns {
 fn lasted(seconds: u32, lang: Lang) -> String {
     match seconds {
         0..60 => format!("{seconds} {}", lang.pick("秒", "s")),
-        60..3600 => format!("{} {}", (seconds + 30) / 60, lang.pick("分钟", "min")),
+        60..3600 => format!("{} {}", seconds.saturating_add(30) / 60, lang.pick("分钟", "min")),
         _ => {
-            let minutes = (seconds + 30) / 60;
+            let minutes = seconds.saturating_add(30) / 60;
             match minutes % 60 {
                 0 => format!("{} {}", minutes / 60, lang.pick("小时", "h")),
                 rest => format!("{} {} {rest} {}", minutes / 60, lang.pick("小时", "h"), lang.pick("分钟", "min")),
@@ -2267,6 +2382,20 @@ mod tests {
         assert_eq!(dragged(held(Grip::From, now - 1000, now - 400), -(SECONDS as i64), now), (now + 1 - SECONDS, now - 400));
         // Taken to the present: following it.
         assert!(View::of(dragged(held(Grip::Whole, now - 1000, now - 400), 5000, now), now).live);
+    }
+
+    /// A range no longer within the day (one before a stop that has aged out) dragged by an end is brought into it,
+    /// never past its other end.
+    #[test]
+    fn a_range_out_of_the_day_is_dragged_into_it() {
+        let now = 1_800_000_000;
+        let gone = Held { grip: Grip::From, x: 0.0, from: now - SECONDS - 900, till: now - SECONDS - 300 };
+        for grip in [Grip::From, Grip::Till, Grip::Whole] {
+            for moved in [-5000, 0, 5000] {
+                let (from, till) = dragged(Held { grip, ..gone }, moved, now);
+                assert!(from + SHORTEST <= till && from + 1 >= now + 1 - SECONDS && till <= now + 1, "{grip:?} {moved}: {from} {till}");
+            }
+        }
     }
 
     #[test]
