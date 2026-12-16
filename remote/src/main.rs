@@ -474,12 +474,16 @@ impl Helper {
             if self.state.lock().unwrap().night.is_some() {
                 return Ok(());
             }
-            // The lights first: they may take OpenRGB a while to reach.
-            let lit = self.lights(false);
-            // Muted, if it is not already (then it stays so after: it was muted before night).
-            let muted = actions::volume().is_some_and(|(_, muted)| !muted) && actions::set_volume(None, Some(true)).is_ok();
-            let power = power::save();
-            let dark = self.screens_off();
+            // The lights put out meanwhile: they may take OpenRGB a while to reach (40 s, one started not answering),
+            // and the screens wait for none of it.
+            let (lit, muted, power, dark) = std::thread::scope(|scope| {
+                let lights = scope.spawn(|| self.lights(false));
+                // Muted, if it is not already (then it stays so after: it was muted before night).
+                let muted = actions::volume().is_some_and(|(_, muted)| !muted) && actions::set_volume(None, Some(true)).is_ok();
+                let power = power::save();
+                let dark = self.screens_off();
+                (lights.join().unwrap_or_else(|_| Err("the lights could not be put out".into())), muted, power, dark)
+            });
             let night = Night { power, muted };
             // (Kept, so that night is ended by the next helper where this one ends first.)
             let _ = Config::change(|config| config.night = Some(night.clone()));
