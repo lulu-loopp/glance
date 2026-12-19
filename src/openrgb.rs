@@ -62,9 +62,19 @@ const STAYS_WITHIN: Duration = Duration::from_secs(1);
 const ENDED_LOOKED_FOR: Duration = Duration::from_secs(60);
 /// How long it is waited for as it is ended.
 const ENDED_WITHIN: Duration = Duration::from_secs(5);
+/// How long it may take, once started, to begin answering (it finds the lights first): a running one not answering
+/// past it has stopped (as one on the owner's PC did, its port still held, every connection refused, the remote's
+/// night waiting on it), and is started afresh.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(60);
+/// How long an answer is waited for.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+/// Where it hears, as the remote asks it (OpenRGB's own port, on this machine alone: see `arguments`).
+const SERVER: ([u8; 4], u16) = ([127, 0, 0, 1], 6742);
 
 struct Running {
     program: Child,
+    /// When it was started.
+    since: std::time::Instant,
     /// Whether it started while the memory modules' SMBus did not answer: it found none of them on it then.
     blind: bool,
     /// Where its program is, and the folder of administrators' alone its configuration is kept in.
@@ -129,6 +139,9 @@ pub fn watch() {
                     looked_for_it = std::time::Instant::now();
                     if ended_by_itself() {
                         afresh();
+                    } else if stopped_answering() {
+                        crate::journal::note("OpenRGB running but not answering: started afresh");
+                        afresh();
                     }
                 }
             }
@@ -152,13 +165,32 @@ fn ended_by_itself() -> bool {
     RUNNING.lock().unwrap().as_mut().is_some_and(|running| !matches!(running.program.try_wait(), Ok(None)))
 }
 
+/// Whether it was run, is running still, has had the time to begin answering, and does not answer.
+fn stopped_answering() -> bool {
+    let since = RUNNING.lock().unwrap().as_mut().and_then(|running| matches!(running.program.try_wait(), Ok(None)).then_some(running.since));
+    since.is_some_and(|since| since.elapsed() >= ANSWERS_WITHIN) && !answers(SERVER.into())
+}
+
+/// Whether the OpenRGB at `at` answers within `ANSWER_WITHIN`: asked how many devices it has, its answer is the header
+/// of that question's.
+fn answers(at: std::net::SocketAddr) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut server) = std::net::TcpStream::connect_timeout(&at, ANSWER_WITHIN) else { return false };
+    let _ = (server.set_read_timeout(Some(ANSWER_WITHIN)), server.set_write_timeout(Some(ANSWER_WITHIN)));
+    // ("ORGB", the device 0, the question of how many there are, nothing more.)
+    let mut asked = b"ORGB".to_vec();
+    asked.extend([0u32, 0, 0].iter().flat_map(|word| word.to_le_bytes()));
+    let mut answer = [0u8; 16];
+    server.write_all(&asked).is_ok() && server.read_exact(&mut answer).is_ok() && answer[..4] == *b"ORGB" && answer[8..12] == [0, 0, 0, 0]
+}
+
 /// Ended, and started again from the folder it ran from, if it was run (by `start`, which runs it on no laptop).
 fn afresh() {
     let mut running = RUNNING.lock().unwrap();
     let Some(mut was) = running.take() else { return };
     end(&mut was.program);
     match run_from(&was.from, &was.folder) {
-        Ok(program) => *running = Some(Running { program, blind: bus_is_silent(), from: was.from, folder: was.folder }),
+        Ok(program) => *running = Some(Running { program, since: std::time::Instant::now(), blind: bus_is_silent(), from: was.from, folder: was.folder }),
         Err(error) => crate::journal::note(format!("OpenRGB did not start again: {error}")),
     }
 }
@@ -222,7 +254,7 @@ fn started() -> Result<Running, String> {
         }
     };
     let program = run_from(&from, &folder)?;
-    Ok(Running { program, blind: bus_is_silent(), from, folder })
+    Ok(Running { program, since: std::time::Instant::now(), blind: bus_is_silent(), from, folder })
 }
 
 /// The OpenRGB put in Glance's own folder `installed` with it, where there is one: a newer one than the release, or
@@ -413,6 +445,29 @@ mod tests {
     // SHA-256 of "first" and of "second".
     const FIRST: &str = "a7937b64b8caa58f03721bb6bacf5c78cb235febe0e70b1b84cd99541461a08e";
     const SECOND: &str = "16367aacb67a4a017c8da8ab95682ccb390863780f7114dda0a0e0c55644c7c4";
+
+    /// An OpenRGB that answers is told from one that holds its port and answers nothing, and from none there.
+    #[test]
+    fn tells_an_openrgb_that_answers_from_one_that_does_not() {
+        use std::io::{Read, Write};
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = answering.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut asked, _) = answering.accept().unwrap();
+            let mut question = [0u8; 16];
+            asked.read_exact(&mut question).unwrap();
+            assert_eq!(&question[..4], b"ORGB");
+            asked.write_all(&[b"ORGB".as_slice(), &[0; 4], &[0; 4], &4u32.to_le_bytes(), &3u32.to_le_bytes()].concat()).unwrap();
+        });
+        assert!(super::answers(at));
+        server.join().unwrap();
+        // (Held, never accepted from, never answering.)
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(!super::answers(silent.local_addr().unwrap()));
+        let gone = silent.local_addr().unwrap();
+        drop(silent);
+        assert!(!super::answers(gone));
+    }
 
     #[test]
     fn writes_only_what_is_the_release() {
