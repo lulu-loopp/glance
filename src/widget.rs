@@ -200,12 +200,32 @@ const FLICK: f32 = 0.3;
 /// `view::Shape`) down to this.
 const SHAPE_LEAST: (f32, f32) = (40.0, 40.0);
 
+/// How long a row of `count` buttons is (DIPs on the screen: see `Widget::chrome`).
+fn row_length(count: usize) -> f32 {
+    let count = count as f32;
+    count * BUTTON + (count - 1.0).max(0.0) * buttons::GAP
+}
+
+/// `size` (DIPs on the screen) made large enough for a row of buttons `row` long along one of its sides: over or under
+/// it, or down its side (see `Widget::rack`). Where neither side is, its longer one is made that long (a widget sized
+/// smaller by hand stops there, the side it is made smaller by held as the other goes on). (A cover made 90 DIPs wide
+/// and tall had its five buttons, 126 long, past its left edge, the first of them cut off.)
+pub(crate) fn fit_buttons(size: (f32, f32), row: f32) -> (f32, f32) {
+    match size {
+        (w, h) if w >= row || h >= row => size,
+        (w, h) if h > w => (w, row),
+        (_, h) => (row, h),
+    }
+}
+
 /// A widget of the workbench's lanes or the AI component's (`lanes`), as `choice` has it, laid out again for the size
 /// it is made (its columns as wide, its lists as tall), not scaled to it, down to its least (see `view::LANE_LEAST`,
 /// `view::gives`): as the hand sizes it to `sized_to` (the room on the screen), else as it was made (see `made_size`), no
-/// larger than `most` (the screen's room for it); a note stuck alone (`page`) as its page is. What it is then made as, its
+/// larger than `most` (the screen's room for it), and long enough on a side for its buttons' row, `row` long (see
+/// `fit_buttons`); a note stuck alone (`page`) as its page is. What it is then made as, its
 /// lanes laid out, and how much of each it shows.
-pub(crate) fn laid_out(scene: &view::Scene, theme: &Theme, lanes: crate::settings::Part, choice: Choice, page: bool, sized_to: Option<(f32, f32)>, most: (f32, f32)) -> (Choice, view::Layout, view::Detail) {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn laid_out(scene: &view::Scene, theme: &Theme, lanes: crate::settings::Part, choice: Choice, page: bool, sized_to: Option<(f32, f32)>, most: (f32, f32), row: f32) -> (Choice, view::Layout, view::Detail) {
     let heights = view::heights(scene);
     let columns = match choice.form {
         Form::Lanes { columns, .. } => columns.min(heights.len()).max(1),
@@ -233,7 +253,8 @@ pub(crate) fn laid_out(scene: &view::Scene, theme: &Theme, lanes: crate::setting
     };
     let size = (wanted.0 * zoom, wanted.1 * zoom);
     let floor = (shape_least.0 * zoom, shape_least.1 * zoom);
-    let size = (size.0.clamp(floor.0, most.0.max(floor.0)) / zoom, size.1.clamp(floor.1, most.1.max(floor.1)) / zoom);
+    let size = fit_buttons((size.0.clamp(floor.0, most.0.max(floor.0)), size.1.clamp(floor.1, most.1.max(floor.1))), row);
+    let size = (size.0 / zoom, size.1 / zoom);
     let extra = (size.0 - designed.width(), size.1 - designed.height());
     // Smaller than all of it fits in: each lane in a shape of its own (see `view::Shape`), across side by side, else one
     // over another. The AI component's always: it shows more in the room it has the larger it is (see
@@ -1277,7 +1298,7 @@ fn readings_for(scene: &Scene, theme: &Theme, work: (f32, f32), seen: &Seen, roo
 fn readings_as(scene: &Scene, theme: &Theme, work: (f32, f32), seen: &Seen, want: Want, with_music: bool) -> Option<arrange::Opening> {
     let heights = view::heights(scene);
     let lanes: Vec<(&str, arrange::Heights)> = heights.iter().filter(|(id, _)| with_music || id != "lyrics").map(|(id, h)| (id.as_str(), *h)).collect();
-    let opening = arrange::Opening::new(theme, Edge::Right, &lanes, view::wide(scene), forms::shows(scene), work, None, 1.0, want, seen.clone());
+    let opening = arrange::Opening::new(theme, Edge::Right, &lanes, view::wide(scene), forms::shows(scene), work, None, 1.0, want, seen.clone(), 0.0);
     opening.choice.is_some().then_some(opening)
 }
 
@@ -4660,8 +4681,7 @@ impl Widget {
     /// narrower than the row and tall enough, in a column down its right side (its left, where its screen has no
     /// room on the right).
     fn rack(&self) -> Rack {
-        let count = self.row().len() as f32;
-        let row = (count * BUTTON + (count - 1.0) * buttons::GAP) * self.chrome();
+        let row = self.row_length() * self.chrome();
         let (w, h) = self.surface_size;
         if w >= row || h < row {
             return if self.buttons_under() { Rack::Under } else { Rack::Above };
@@ -5100,6 +5120,7 @@ impl Widget {
                 return;
             }
         }
+        let row = self.row_length();
         match &mut self.drag {
             // Pinned: pressed on what it shows, acted on as it is let go; not moved.
             Some(Drag::Move { .. }) if self.pinned => {}
@@ -5169,7 +5190,7 @@ impl Widget {
                 let (l, r, t, b) = *edges;
                 let width = (room.0 + if r { dx } else if l { -dx } else { 0.0 }).max(1.0);
                 let height = (room.1 + if b { dy } else if t { -dy } else { 0.0 }).max(1.0);
-                self.room = Some((width, height));
+                self.room = Some(fit_buttons((width, height), row));
                 self.stuck = None;
                 self.along = None;
                 self.also = None;
@@ -5226,8 +5247,9 @@ impl Widget {
                 // where they are.
                 if self.room.take().is_some() {
                     // What plays, within the range its layout is right in, from as large as the hand made it.
+                    let row = self.row_length();
                     if let Content::Music(shown) = &mut self.content {
-                        shown.size = music::rests_at(shown.size, &Shows::from(&crate::app().settings.lock().unwrap().view));
+                        shown.size = fit_buttons(music::rests_at(shown.size, &Shows::from(&crate::app().settings.lock().unwrap().view)), row);
                         self.shown = shown.size;
                     }
                     // (With Windows' animation effects off, at what it shows at once.)
@@ -5958,6 +5980,8 @@ impl Widget {
         // A note stuck on the desktop alone: its page, made as large as it is made (see `view::STUCK_NOTE`).
         let page = self.content.bare();
         let sized_to = self.room.filter(|_| matches!(self.drag, Some(Drag::Size { .. })));
+        // (Its buttons' row, as long on the screen however it is zoomed: along one of its sides, all of it.)
+        let row = self.row_length();
         let zoom_was = self.zoom;
         match &mut self.content {
             Content::Readings(readings) => {
@@ -5980,7 +6004,7 @@ impl Widget {
                     }
                     // The workbench's lanes, or the AI component's: laid out again for the size it is made (see `laid_out`).
                     None if readings.lanes != crate::settings::Part::Monitor => {
-                        let (choice, layout, detail) = laid_out(&scene, &theme, readings.lanes, readings.choice, page, sized_to, (work.0 - 2.0 * margin, work.1 - 2.0 * margin));
+                        let (choice, layout, detail) = laid_out(&scene, &theme, readings.lanes, readings.choice, page, sized_to, (work.0 - 2.0 * margin, work.1 - 2.0 * margin), row);
                         readings.choice = choice;
                         readings.laid = heights;
                         Shown { form: choice.form, zoom: choice.scale, size: (layout.width(), layout.height()), layout, small: None, detail }
@@ -5992,7 +6016,7 @@ impl Widget {
                             Some(room) => Want::Room(room, Some(readings.taken.filter(|taken| taken.form == showing).unwrap_or(arrange::Shown { form: showing, taken: room }))),
                             None => Want::Kept(readings.choice),
                         };
-                        let opening = arrange::Opening::new(&theme, Edge::Right, &lanes, view::wide(&scene), readings_count, work, None, 1.0, want, seen.clone());
+                        let opening = arrange::Opening::new(&theme, Edge::Right, &lanes, view::wide(&scene), readings_count, work, None, 1.0, want, seen.clone(), row);
                         // (Nothing of what it shows there now, as a lane shown only while there is something in it, the
                         // devices' with none joined: put away till there is, not left showing what it showed last. Drawn
                         // again, it is shown again.)
@@ -6027,7 +6051,7 @@ impl Widget {
                 if let Some(room) = sized_to {
                     shown.size = room;
                 }
-                shown.size = within(shown.size, music::LEAST);
+                shown.size = fit_buttons(within(shown.size, music::LEAST), row);
                 self.zoom = 1.0;
                 self.shown = shown.size;
                 moving |= shown.busy;
@@ -6037,6 +6061,7 @@ impl Widget {
                 if let Some(room) = sized_to {
                     merged.size = room;
                 }
+                merged.size = fit_buttons(merged.size, row);
                 if !merged.lay_out(&scene, &theme, work, seen, now) {
                     return Frame::Rest;
                 }
@@ -7146,6 +7171,11 @@ impl Widget {
         self.content.buttons().iter().copied().filter(|button| self.there.is_none() || *button != Button::Game).collect()
     }
 
+    /// How long its buttons' row is on the screen (DIPs: see `row_length`).
+    fn row_length(&self) -> f32 {
+        row_length(self.row().len())
+    }
+
     /// How a menu opened on it looks: in its skin, light or dark, as frosted as it was last drawn and as large.
     fn menu_look(&self) -> crate::ui::menu::Look {
         let frost = self.frost_shown.as_ref().map_or(1.0, |shown| shown.value(Instant::now()));
@@ -7310,6 +7340,19 @@ fn side_of(hit: view::Hit, by: RECT, screen: RECT) -> crate::ui::hover_card::Sid
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A widget is long enough on a side for its buttons' row: made smaller both ways, its longer side stops at it.
+    #[test]
+    fn a_widget_keeps_a_side_as_long_as_its_buttons_row() {
+        let row = row_length(5);
+        assert_eq!(row, 5.0 * BUTTON + 4.0 * buttons::GAP);
+        assert_eq!(fit_buttons((90.0, 90.0), row), (row, 90.0));
+        assert_eq!(fit_buttons((100.0, 56.0), row), (row, 56.0));
+        assert_eq!(fit_buttons((56.0, 100.0), row), (56.0, row));
+        assert_eq!(fit_buttons((56.0, 300.0), row), (56.0, 300.0));
+        assert_eq!(fit_buttons((300.0, 40.0), row), (300.0, 40.0));
+        assert_eq!(row_length(0), 0.0);
+    }
 
     /// A folder's card shows beside a widget, toward the more room, however the widget is shaped (one laid across, low on
     /// the screen, had it over the widget, far from the row); the dock's spots' under or over a widget laid across.
@@ -7961,7 +8004,7 @@ mod tests {
         assert!(heights[2] > heights[0], "{heights:?}");
         let choice = Choice { form: Form::Lanes { detail: view::Detail::Full, columns: 1 }, scale: 1.0, extra: (0.0, 0.0) };
         let told_at = |tall: f32| {
-            let (_, layout, detail) = laid_out(&scene, &theme, crate::settings::Part::Workbench, choice, false, Some((340.0, tall)), (1920.0, 1080.0));
+            let (_, layout, detail) = laid_out(&scene, &theme, crate::settings::Part::Workbench, choice, false, Some((340.0, tall)), (1920.0, 1080.0), 0.0);
             assert_eq!(detail, view::Detail::Full);
             layout.told()[0]
         };
@@ -7990,7 +8033,7 @@ mod tests {
         let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: view::Scrolls::default(), tab: view::Tab::default(), hover: None, thumbs: &view::RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
         let choice = Choice { form: Form::Lanes { detail: view::Detail::Shape(view::Shape::Least), columns: 1 }, scale: 1.0, extra: (0.0, 0.0) };
         let shown_at = |room: (f32, f32)| {
-            let (choice, layout, detail) = laid_out(&scene, &theme, crate::settings::Part::Ai, choice, false, Some(room), (1920.0, 1080.0));
+            let (choice, layout, detail) = laid_out(&scene, &theme, crate::settings::Part::Ai, choice, false, Some(room), (1920.0, 1080.0), 0.0);
             Shown { form: choice.form, zoom: choice.scale, size: (layout.width(), layout.height()), layout, small: None, detail }
         };
         let (low, square) = (shown_at((520.0, 96.0)), shown_at((520.0, 320.0)));

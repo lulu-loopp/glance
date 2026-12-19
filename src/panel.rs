@@ -5293,7 +5293,7 @@ impl<'a> Panel<'a> {
                 };
                 // (Lanes with a list at their foot take what their column is made taller by, the others drawn as they
                 // are: see `view::gives`.)
-                self.opening.insert(arrange::Opening::new(theme, self.edge, &lanes, wide, shows, work, self.columns, self.size, want, now.clone()).giving(view::gives(&scene)))
+                self.opening.insert(arrange::Opening::new(theme, self.edge, &lanes, wide, shows, work, self.columns, self.size, want, now.clone(), 0.0).giving(view::gives(&scene)))
             }
         };
         let mut lanes = drawn.unwrap_or_else(|| view::lanes(&scene_from(controller, readings, prefs, theme, lang, scroll, tab, hover, pinned, &opening.seen)));

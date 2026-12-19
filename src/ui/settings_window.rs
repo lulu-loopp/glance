@@ -11619,7 +11619,7 @@ impl Ui {
                 let heights = view::heights(&probe);
                 let lanes: Vec<(&str, arrange::Heights)> = heights.iter().map(|(id, height)| (id.as_str(), *height)).collect();
                 let want = arrange::Want::Kept(arrange::Choice { form: arrange::Form::Small(dock), scale: 1.0, extra: (0.0, 0.0) });
-                let opening = arrange::Opening::new(&measure, edge, &lanes, wide, shows, (sw, sh), columns, size, want, seen.clone());
+                let opening = arrange::Opening::new(&measure, edge, &lanes, wide, shows, (sw, sh), columns, size, want, seen.clone(), 0.0);
                 let small = opening.small().map(|small| (small, opening.size));
                 (opening.layout, opening.zoom, small)
             }
