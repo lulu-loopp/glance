@@ -7,6 +7,10 @@
 //! kept on this PC alone, protected for this Windows user (see `secret`), never in the settings (which may go with the
 //! user to another PC), nor in a log. The settings hold what the calendar is known by, its name and colour, and its
 //! site. A reading asks only for what changed since the last (by its `ETag` and `Last-Modified`).
+//!
+//! A calendar on a CalDAV server is followed as one subscribed to is, known by a key of its own kind (`dav:`): its
+//! address on the server and the user's name and password for it kept on this PC alone, protected as an address is,
+//! and read as `caldav` reads one (again only where it changed, by the tag the server gives it).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
+use crate::calendar::caldav;
 use crate::calendar::ics::{self, Component};
 use crate::calendar::store::{self, Calendar, Kind, State};
 use crate::settings::CalendarSubscription;
@@ -45,6 +50,26 @@ pub enum Why {
     Already,
     /// Its address is not kept on this PC (the settings came from another).
     Unkept,
+    /// A CalDAV server refused the name or the password.
+    Refused,
+    /// What answered is no CalDAV server.
+    NotServer,
+    /// The account has no calendar of events on the server.
+    NoCalendars,
+}
+
+impl From<caldav::Why> for Why {
+    fn from(why: caldav::Why) -> Self {
+        match why {
+            caldav::Why::Address => Why::Address,
+            caldav::Why::Unreached => Why::Unreached,
+            caldav::Why::TooLarge => Why::TooLarge,
+            caldav::Why::Refused => Why::Refused,
+            caldav::Why::NotServer => Why::NotServer,
+            caldav::Why::NoCalendars => Why::NoCalendars,
+            caldav::Why::Status(status) => Why::Status(status),
+        }
+    }
 }
 
 impl Why {
@@ -64,6 +89,9 @@ impl Why {
             Why::NotCalendar => pick("此地址不是日历的订阅地址", "This isn't a calendar subscription address"),
             Why::Already => pick("已订阅此日历", "Already subscribed"),
             Why::Unkept => pick("本机未保存订阅地址，请移除后重新添加", "Its address isn't kept on this PC. Remove it and add it again"),
+            Why::Refused => pick("用户名或密码不正确", "The user name or password is incorrect"),
+            Why::NotServer => pick("此地址不是 CalDAV 服务器", "This isn't a CalDAV server"),
+            Why::NoCalendars => pick("此账号没有可显示的日历", "This account has no calendars to show"),
         }
     }
 }
@@ -90,10 +118,20 @@ pub fn address(written: &str) -> Result<String, Why> {
 
 /// What a calendar newly subscribed to is known by: made up at random (one made of its address would tell it).
 fn new_key() -> String {
+    key_of("sub")
+}
+
+/// A key of kind `kind` made up at random (see `new_key`).
+fn key_of(kind: &str) -> String {
     use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
     let mut bytes = [0u8; 8];
     unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok().expect("the system's random numbers");
-    format!("sub:{}", crate::secret::hex(&bytes))
+    format!("{kind}:{}", crate::secret::hex(&bytes))
+}
+
+/// Whether the calendar `key` is read from a CalDAV server (see `add_server`).
+pub fn on_server(key: &str) -> bool {
+    key.starts_with("dav:")
 }
 
 /// The name `calendar` read from `url` goes by: its own (`X-WR-CALNAME`), else its site's.
@@ -169,13 +207,41 @@ pub fn add(written: &str, kept: &[CalendarSubscription]) -> Result<CalendarSubsc
     let Read::Changed(bytes, calendar, tag, modified) = fetch(&url, None)? else { unreachable!("asked whole") };
     let key = new_key();
     let url_kept = crate::secret::protect_text(&url, ENTROPY).ok_or(Why::Unkept)?;
-    keep(&key, &Kept { url: url_kept, tag, modified, read: seconds(SystemTime::now()) }, Some(&bytes));
+    keep(&key, &Kept { url: url_kept, tag, modified, read: seconds(SystemTime::now()), dav: None }, Some(&bytes));
     let taken: Vec<u32> = kept.iter().map(|subscription| subscription.colour).collect();
     Ok(CalendarSubscription { name: named(&calendar, &url), colour: colour(&calendar, &taken), site: site_of(&url).to_string(), key })
 }
 
+/// The calendars of events `user` has on the CalDAV server at `server` (signed in with `password`), each to be followed
+/// as one subscribed to (those of `kept` already left out): its key, name, colour and site, and its address on the
+/// server, the name and password, and its text kept on this PC (shown at once as it is added). Takes as long as the
+/// server's answers do.
+pub fn add_server(server: &str, user: &str, password: &str, kept: &[CalendarSubscription]) -> Result<Vec<CalendarSubscription>, Why> {
+    let login = caldav::Login { user: user.trim().to_string(), password: password.to_string() };
+    let found = caldav::find(server, &login)?;
+    let followed: Vec<String> = kept.iter().filter(|subscription| on_server(&subscription.key)).filter_map(|subscription| kept_of(&subscription.key)?.url()).collect();
+    let new: Vec<caldav::Found> = found.into_iter().filter(|found| !followed.contains(&found.url)).collect();
+    if new.is_empty() {
+        return Err(Why::Already);
+    }
+    let dav = crate::secret::protect_text(&serde_json::json!({ "user": login.user, "password": login.password }).to_string(), ENTROPY).ok_or(Why::Unkept)?;
+    let mut taken: Vec<u32> = kept.iter().map(|subscription| subscription.colour).collect();
+    let mut added = Vec::new();
+    for found in new {
+        let caldav::Read::Changed(bytes, tag) = caldav::read(&found.url, &login, None, &found.name, SystemTime::now())? else { unreachable!("asked whole") };
+        let key = key_of("dav");
+        let url = crate::secret::protect_text(&found.url, ENTROPY).ok_or(Why::Unkept)?;
+        keep(&key, &Kept { url, tag, modified: None, read: seconds(SystemTime::now()), dav: Some(dav.clone()) }, Some(&bytes));
+        let colour = found.colour.unwrap_or_else(|| colour(&Component::default(), &taken));
+        taken.push(colour);
+        added.push(CalendarSubscription { key, name: found.name, colour, site: site_of(&found.url).to_string() });
+    }
+    Ok(added)
+}
+
 /// What is kept on this PC of a calendar subscribed to, besides its text: its address (protected, see `secret`), what
-/// tells its last reading from later ones, and when that was (seconds since 1970).
+/// tells its last reading from later ones, and when that was (seconds since 1970). And for one on a CalDAV server, the
+/// name and password it is read with.
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 struct Kept {
     url: String,
@@ -184,12 +250,21 @@ struct Kept {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     modified: Option<String>,
     read: u64,
+    /// A calendar on a CalDAV server: the user's name and password there (protected, see `secret`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dav: Option<String>,
 }
 
 impl Kept {
     /// Its address, as it was protected.
     fn url(&self) -> Option<String> {
         crate::secret::unprotect_text(&self.url, ENTROPY)
+    }
+
+    /// The user's name and password on its CalDAV server, as they were protected.
+    fn login(&self) -> Option<caldav::Login> {
+        let login: serde_json::Value = serde_json::from_str(&crate::secret::unprotect_text(self.dav.as_deref()?, ENTROPY)?).ok()?;
+        Some(caldav::Login { user: login["user"].as_str()?.to_string(), password: login["password"].as_str()?.to_string() })
     }
 
     /// When it was last read.
@@ -323,9 +398,15 @@ pub fn start(told: impl Fn() + Send + 'static) {
                 let Some(was) = shown.get_mut(&key) else { continue };
                 // (Asked for what changed only where its text is there to be kept.)
                 let since = was.kept.as_ref().filter(|_| was.calendar.is_some());
-                let read = match since.or(was.kept.as_ref()).and_then(Kept::url) {
-                    Some(url) => fetch(&url, since),
-                    None => Err(Why::Unkept),
+                let read = match was.kept.as_ref().map(|kept| (kept.url(), kept.dav.is_some().then(|| kept.login()))) {
+                    Some((Some(url), Some(Some(login)))) => caldav::read(&url, &login, since.and_then(|since| since.tag.as_deref()), &was.subscription.name, SystemTime::now())
+                        .map_err(Why::from)
+                        .and_then(|read| match read {
+                            caldav::Read::Same => Ok(Read::Same),
+                            caldav::Read::Changed(bytes, tag) => calendar_of(&bytes).map(|calendar| Read::Changed(bytes, calendar, tag, None)).ok_or(Why::NotCalendar),
+                        }),
+                    Some((Some(url), None)) => fetch(&url, since),
+                    _ => Err(Why::Unkept),
                 };
                 let now = SystemTime::now();
                 match read {
@@ -399,7 +480,7 @@ mod tests {
         let key = new_key();
         assert!(key.starts_with("sub:") && key.len() == 20 && key != new_key(), "{key}");
         let url = "https://p.example.edu/timetable.ics?token=made-up-1234";
-        let kept = Kept { url: crate::secret::protect_text(url, ENTROPY).unwrap(), tag: Some("\"v1\"".into()), modified: None, read: 1_700_000_000 };
+        let kept = Kept { url: crate::secret::protect_text(url, ENTROPY).unwrap(), tag: Some("\"v1\"".into()), modified: None, read: 1_700_000_000, dav: None };
         keep(&key, &kept, Some(b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"));
         let written = std::fs::read_to_string(folder().join(file(&key, "json"))).unwrap();
         assert!(!written.contains("token") && !written.contains("example"), "{written}");

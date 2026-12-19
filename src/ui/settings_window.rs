@@ -1791,6 +1791,9 @@ enum Named {
     Address,
     /// The address of a calendar to subscribe to (see `Subscribing`): on one line, kept as it is left.
     Subscription,
+    /// One of what a CalDAV server's calendars are read with (see `Dav`): on one line, kept as it is left, the password
+    /// written unseen.
+    Dav(DavField),
     /// The city the weather is shown for (see `WeatherSearch`): on one line, searched for as the keys pause, the places
     /// found listed under it to be chosen.
     WeatherPlace,
@@ -1803,6 +1806,44 @@ struct Subscribing {
     written: String,
     job: Option<std::thread::JoinHandle<Result<crate::settings::CalendarSubscription, crate::calendar::subscribe::Why>>>,
     said: Option<crate::calendar::subscribe::Why>,
+}
+
+/// The CalDAV server whose calendars are being added (see `Row::Dav`): whether its rows are open, what is written in
+/// each, the reading under way, and why the last found none to add.
+#[derive(Default)]
+struct Dav {
+    open: bool,
+    server: String,
+    user: String,
+    password: String,
+    job: Option<std::thread::JoinHandle<Result<Vec<crate::settings::CalendarSubscription>, crate::calendar::subscribe::Why>>>,
+    said: Option<crate::calendar::subscribe::Why>,
+}
+
+impl Dav {
+    fn written(&self, field: DavField) -> &str {
+        match field {
+            DavField::Server => &self.server,
+            DavField::User => &self.user,
+            DavField::Password => &self.password,
+        }
+    }
+
+    fn write(&mut self, field: DavField, written: String) {
+        match field {
+            DavField::Server => self.server = written,
+            DavField::User => self.user = written,
+            DavField::Password => self.password = written,
+        }
+    }
+}
+
+/// What a CalDAV server's calendars are read with: its address, the user's name, and the password made for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DavField {
+    Server,
+    User,
+    Password,
 }
 
 /// What is listed under the weather's city as it is written (see `Ui::weather_choices`): where Windows says
@@ -1900,7 +1941,7 @@ const KEY_PAGE_GAP: f32 = 8.0;
 impl Renaming {
     /// Whether what is written is not shown: a key's.
     fn masked(&self) -> bool {
-        matches!(self.of, Named::Key(..))
+        matches!(self.of, Named::Key(..) | Named::Dav(DavField::Password))
     }
 
     /// How far across what is written its `at`th unit is, in `font`: its characters' width, or a key's dots'.
@@ -1981,6 +2022,11 @@ enum Target {
     /// The box a calendar's address is written in, and the button that subscribes to it (see `Row::Subscribe`).
     SubscribeField,
     Subscribe,
+    /// The button opening or closing the rows a CalDAV server is added in, a box of them, and the button adding its
+    /// calendars (see `Row::Dav`).
+    DavOpen,
+    DavField(DavField),
+    DavAdd,
     /// The box the weather's city is written in (in the card of that time module: see `Row::WeatherPlace`); one of the
     /// choices listed under it, by its place in the list (see `Row::WeatherFound`).
     WeatherField(String),
@@ -2128,6 +2174,9 @@ enum Row {
     Calendar(String),
     /// The box a calendar's address is written in to subscribe to it, and its button.
     Subscribe,
+    /// A box of what a CalDAV server's calendars are read with, under the accounts' (opened by its button there); the
+    /// password's with the button adding them.
+    Dav(DavField),
     /// In a time module's card (by its id), where it shows the weather: where that is shown for (Windows' location, or a
     /// city), the box a city is written in, and the button setting it back to Windows' location; while a city is
     /// written there, each place found for it (by its place in the list), and whose those places are.
@@ -2798,6 +2847,7 @@ struct Ui {
     /// A board's sensor being named, in its row.
     renaming: Option<Renaming>,
     subscribing: Subscribing,
+    dav: Dav,
     weather_search: WeatherSearch,
     connecting: Connecting,
     pointer: Option<(f32, f32)>,
@@ -3158,6 +3208,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             needs_modifier: false,
             renaming: None,
             subscribing: Subscribing::default(),
+            dav: Dav::default(),
             weather_search: WeatherSearch::default(),
             connecting: Connecting::default(),
             pointer: None,
@@ -3898,6 +3949,9 @@ impl Ui {
             }
         }
         rows.push(Row::Connect);
+        if self.dav.open {
+            rows.extend([Row::Dav(DavField::Server), Row::Dav(DavField::User), Row::Dav(DavField::Password)]);
+        }
         rows.push(Row::Subscribe);
         if crate::calendar::store::writable(&snapshot).len() > 1 {
             rows.push(Row::Group(pick(lang, "新建日程", "New events")));
@@ -3925,7 +3979,7 @@ impl Ui {
             // (By the site it is read from.)
             Kind::Subscription => {
                 let site = self.settings.calendar_subscriptions.iter().find(|subscription| subscription.key == key).map(|subscription| subscription.site.as_str());
-                let said = pick(lang, "订阅", "Subscription");
+                let said = if crate::calendar::subscribe::on_server(key) { "CalDAV" } else { pick(lang, "订阅", "Subscription") };
                 (site.map_or(Cow::Borrowed(said), |site| Cow::Owned(format!("{said} · {site}"))), Icon::Globe)
             }
             // (In its account's card, which says whose it is: its own said, the others nothing.)
@@ -4023,8 +4077,63 @@ impl Ui {
         let lang = self.lang;
         match self.connecting.job {
             Some(_) => vec![(pick(lang, "取消", "Cancel"), Target::ConnectCancel), (pick(lang, "重新打开登录页", "Open again"), Target::ConnectReopen)],
-            None => vec![("Outlook", Target::Connect(Provider::Microsoft)), ("Google", Target::Connect(Provider::Google))],
+            None => vec![("CalDAV", Target::DavOpen), ("Outlook", Target::Connect(Provider::Microsoft)), ("Google", Target::Connect(Provider::Google))],
         }
+    }
+
+    /// What a CalDAV server's row says under its name: how to fill it in, and in the password's, how the reading goes
+    /// or why the last found none to add.
+    fn dav_said(&self, field: DavField) -> String {
+        let lang = self.lang;
+        match field {
+            DavField::Server => pick(lang, "日历服务提供的 CalDAV 地址。日程只读，不能在 Glance 中修改。", "The CalDAV address the calendar service provides. Events are read-only in Glance.").to_string(),
+            DavField::User => pick(lang, "通常是账号的邮箱或手机号", "Usually the account's email address or phone number").to_string(),
+            DavField::Password => match (&self.dav.job, self.dav.said) {
+                (Some(_), _) => pick(lang, "正在读取", "Reading").to_string(),
+                (None, Some(why)) => why.said(lang),
+                (None, None) => pick(lang, "在日历服务的账号安全设置中生成", "Made in the calendar service's account security settings").to_string(),
+            },
+        }
+    }
+
+    /// The name of a CalDAV server's row, and what its box shows while nothing is written in it.
+    fn dav_names(&self, field: DavField) -> (&'static str, &'static str) {
+        let lang = self.lang;
+        match field {
+            DavField::Server => (pick(lang, "服务器地址", "Server address"), "https://"),
+            DavField::User => (pick(lang, "用户名", "User name"), ""),
+            DavField::Password => (pick(lang, "应用专用密码", "App password"), ""),
+        }
+    }
+
+    /// How wide the box of a CalDAV server's row is with what is beside it (the password's button).
+    fn dav_room(&self, field: DavField) -> f32 {
+        match field {
+            DavField::Password => KEY_FIELD + 8.0 + self.button_width(pick(self.lang, "添加", "Add")),
+            _ => KEY_FIELD,
+        }
+    }
+
+    /// The calendars of the CalDAV server written read on a thread of its own, to be added as they are (see `advance`),
+    /// unless they are being read; the first box left empty written in instead.
+    fn dav_add(&mut self) {
+        if self.dav.job.is_some() {
+            return;
+        }
+        if let Some(field) = [DavField::Server, DavField::User, DavField::Password].into_iter().find(|field| self.dav.written(*field).trim().is_empty()) {
+            self.dav_write(field);
+            return;
+        }
+        self.dav.said = None;
+        let (server, user, password, kept) = (self.dav.server.clone(), self.dav.user.clone(), self.dav.password.clone(), self.settings.calendar_subscriptions.clone());
+        self.dav.job = Some(std::thread::spawn(move || crate::calendar::subscribe::add_server(&server, &user, &password, &kept)));
+        self.next_frame = Instant::now();
+    }
+
+    /// A CalDAV server's box `field` written in, as it was left.
+    fn dav_write(&mut self, field: DavField) {
+        let written = self.dav.written(field).to_string();
+        self.begin_naming(Named::Dav(field), &written, SUBSCRIPTION_MOST);
     }
 
     /// The buttons of an account's row, from the right: disconnect, and sign in again where it must be.
@@ -5289,6 +5398,7 @@ impl Ui {
                 None => return 0.0,
             },
             Row::Subscribe => (Cow::Owned(self.subscribe_said()), width - 2.0 * ROW_SIDE - self.subscribe_room() - 16.0),
+            Row::Dav(field) => (Cow::Owned(self.dav_said(*field)), width - ITEM_INSET - ROW_SIDE - self.dav_room(*field) - 16.0),
             // (Its words beside its mark, left of its buttons and its chevron: see `paint_list`.)
             Row::Account(key) => match self.account_row(key) {
                 Some((_, word)) => (Cow::Owned(word), width - ITEM_INSET - ROW_SIDE - CHEVRON_ROOM - 4.0 - self.buttons_room(&self.account_buttons(key)) - 8.0),
@@ -6039,7 +6149,7 @@ impl Ui {
         typing.go(0, false);
         typing.go(typing.text.len(), true);
         // (A key and an address are written as they are, no input method putting words together.)
-        let words = !matches!(of, Named::Key(..) | Named::Address | Named::Subscription);
+        let words = !matches!(of, Named::Key(..) | Named::Address | Named::Subscription | Named::Dav(DavField::Server | DavField::Password));
         self.renaming = Some(Renaming { of, typing, blink_from: Instant::now(), composing: false, field: None, along: 0.0, caret: None });
         unsafe {
             let mut typed = MSG::default();
@@ -6097,6 +6207,10 @@ impl Ui {
                 self.subscribing.written = written;
                 return;
             }
+            Named::Dav(field) => {
+                self.dav.write(field, written);
+                return;
+            }
             Named::WeatherPlace => {
                 self.weather_search.written = written;
                 return;
@@ -6123,6 +6237,16 @@ impl Ui {
             VK_RETURN if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Subscription) => {
                 self.end_rename(true);
                 self.subscribe();
+            }
+            // (A CalDAV server's box: on to the next, the password's adding its calendars.)
+            VK_RETURN if self.renaming.as_ref().is_some_and(|renaming| matches!(renaming.of, Named::Dav(_))) => {
+                let Some(Named::Dav(field)) = self.renaming.as_ref().map(|renaming| renaming.of.clone()) else { return true };
+                self.end_rename(true);
+                match field {
+                    DavField::Server => self.dav_write(DavField::User),
+                    DavField::User => self.dav_write(DavField::Password),
+                    DavField::Password => self.dav_add(),
+                }
             }
             // (A city: the place lit among those found chosen, none taken while none is found; the arrows go from place to
             // place; Esc leaves it as it was, the places found let go.)
@@ -7724,6 +7848,17 @@ impl Ui {
             }
             Target::SubscribeField => {}
             Target::Subscribe => self.subscribe(),
+            Target::DavOpen => {
+                self.dav.open = !self.dav.open;
+                if self.dav.open {
+                    self.dav_write(DavField::Server);
+                } else if self.renaming.as_ref().is_some_and(|renaming| matches!(renaming.of, Named::Dav(_))) {
+                    self.end_rename(true);
+                }
+            }
+            Target::DavField(field) if self.dav.job.is_none() => self.dav_write(field),
+            Target::DavField(_) => {}
+            Target::DavAdd => self.dav_add(),
             Target::WeatherField(card) => {
                 let written = self.weather_search.written.clone();
                 self.weather_search.card = card;
@@ -8179,6 +8314,9 @@ impl Ui {
                 Row::Element(id, name) => vec![Target::Element(id, name)],
                 Row::Calendar(key) if self.subscribed(&key) => vec![Target::CalendarRemove(key.clone()), Target::Calendar(key)],
                 Row::Calendar(key) => vec![Target::Calendar(key)],
+                Row::Dav(_) if self.dav.job.is_some() => vec![],
+                Row::Dav(DavField::Password) => vec![Target::DavField(DavField::Password), Target::DavAdd],
+                Row::Dav(field) => vec![Target::DavField(field)],
                 Row::Subscribe if self.subscribing.job.is_some() => vec![],
                 Row::Subscribe => vec![Target::SubscribeField, Target::Subscribe],
                 Row::Account(key) => std::iter::once(Target::OpenAccount(key.clone())).chain(self.account_buttons(&key).into_iter().rev().map(|(_, target)| target)).collect(),
@@ -8395,6 +8533,9 @@ impl Ui {
             (Row::Element(m, a), Target::Element(n, b)) => m == n && a == b,
             (Row::Calendar(a), Target::Calendar(b) | Target::CalendarRemove(b)) => a == b,
             (Row::Subscribe, Target::SubscribeField | Target::Subscribe) => true,
+            (Row::Dav(field), Target::DavField(other)) => field == other,
+            (Row::Dav(DavField::Password), Target::DavAdd) => true,
+            (Row::Connect, Target::DavOpen) => true,
             (Row::WeatherPlace(a), Target::WeatherField(b)) => a == b,
             (Row::WeatherFound(_, a), Target::WeatherFound(b)) => a == b,
             (Row::Account(a), Target::SignInAgain(b) | Target::Disconnect(b) | Target::OpenAccount(b)) => a == b,
@@ -8744,6 +8885,22 @@ impl Ui {
             }
         }
         if self.subscribing.job.is_some() {
+            self.next_frame = now + Duration::from_millis(300);
+        }
+        // A CalDAV server's calendars read: added, what was written let go (the password with it), its rows closed; or
+        // why not said.
+        if self.dav.job.as_ref().is_some_and(|job| job.is_finished()) {
+            let read = self.dav.job.take().unwrap().join().unwrap_or(Err(crate::calendar::subscribe::Why::Unreached));
+            match read {
+                Ok(added) => {
+                    self.dav = Dav::default();
+                    self.settings.calendar_subscriptions.extend(added);
+                    self.save();
+                }
+                Err(why) => self.dav.said = Some(why),
+            }
+        }
+        if self.dav.job.is_some() {
             self.next_frame = now + Duration::from_millis(300);
         }
         // The weather's city being written: asked for as the keys pause (nothing written, nothing found), on a thread
@@ -9470,6 +9627,45 @@ impl Ui {
                         let shown = if written.is_empty() && lang == Lang::En { "https:// or webcal://" } else { shown };
                         frame.clip(boxed.x + 8.0, boxed.y, boxed.w - 16.0, boxed.h);
                         text_centred(frame, shown, label, color, boxed.x + 8.0, cy, boxed.w - 16.0, Align::Start);
+                        frame.unclip();
+                        if !reading {
+                            self.targets.push((boxed, target));
+                        }
+                    }
+                }
+                // A CalDAV server's row: its name and what it says, inset as an item of the accounts', and its box (the
+                // password's written unseen); the password's with the button adding the server's calendars (quiet while
+                // they are read).
+                Row::Dav(field) => {
+                    card(frame, palette, left, y, width, row_height, palette.card);
+                    let cy = y + row_height / 2.0;
+                    let reading = self.dav.job.is_some();
+                    let mut right = left + width - ROW_SIDE;
+                    if field == DavField::Password {
+                        right = self.button(frame, palette, pick(lang, "添加", "Add"), right, cy, Target::DavAdd, if reading { Button::Quiet } else { Button::Plain }) - 8.0;
+                    }
+                    let boxed = Rect { x: right - KEY_FIELD, y: cy - 14.0, w: KEY_FIELD, h: 28.0 };
+                    let said = self.dav_said(field);
+                    let (name, empty) = self.dav_names(field);
+                    field_label(frame, palette, name, Some(&said), label, hint, left + ITEM_INSET, cy, boxed.x - 16.0 - left - ITEM_INSET);
+                    if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Dav(field)) {
+                        self.paint_rename(frame, palette, label, boxed.x + 8.0, cy, boxed.w - 8.0, now);
+                    } else {
+                        let target = Target::DavField(field);
+                        let lit = if reading { 0.0 } else { self.lit(&target) };
+                        fill(frame, palette.control.mix(palette.hover, lit), boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
+                        stroke_inside(frame, boxed, 6.0, palette.rule);
+                        let written = self.dav.written(field);
+                        frame.clip(boxed.x + 8.0, boxed.y, boxed.w - 16.0, boxed.h);
+                        if field == DavField::Password && !written.is_empty() {
+                            for at in 0..written.encode_utf16().count() {
+                                let dot_x = boxed.x + 8.0 + at as f32 * KEY_STEP + (KEY_STEP - KEY_DOT) / 2.0;
+                                fill(frame, if reading { palette.text3 } else { palette.text }, dot_x, cy - KEY_DOT / 2.0, KEY_DOT, KEY_DOT, KEY_DOT / 2.0);
+                            }
+                        } else {
+                            let (shown, color) = if written.is_empty() { (empty, palette.text3) } else { (written, if reading { palette.text3 } else { palette.text }) };
+                            text_centred(frame, shown, label, color, boxed.x + 8.0, cy, boxed.w - 16.0, Align::Start);
+                        }
                         frame.unclip();
                         if !reading {
                             self.targets.push((boxed, target));
@@ -13702,6 +13898,35 @@ mod pictures {
             ui.activate(Target::Subscribe);
             assert!(ui.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Subscription));
             ui.end_rename(false);
+            // A CalDAV server added: its rows opened under the accounts' by its button, its address written in at once;
+            // Enter on to the next box, the password written unseen; added with a box empty, that box written in; an
+            // address that is none said so, nothing added; closed again by its button.
+            ui.activate(Target::DavOpen);
+            let rows = ui.rows();
+            let connect = rows.iter().position(|row| matches!(row, Row::Connect)).unwrap();
+            assert!(matches!(rows[connect + 1..connect + 4], [Row::Dav(DavField::Server), Row::Dav(DavField::User), Row::Dav(DavField::Password)]), "{:?}", &rows[connect..]);
+            assert!(ui.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Dav(DavField::Server) && !renaming.masked()));
+            ui.renaming.as_mut().unwrap().typing.put(&"caldav.example".encode_utf16().collect::<Vec<u16>>());
+            ui.rename_key(VK_RETURN, false);
+            assert_eq!(ui.dav.server, "caldav.example");
+            assert!(ui.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Dav(DavField::User)));
+            ui.renaming.as_mut().unwrap().typing.put(&"u@example.com".encode_utf16().collect::<Vec<u16>>());
+            ui.rename_key(VK_RETURN, false);
+            assert!(ui.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Dav(DavField::Password) && renaming.masked()));
+            ui.end_rename(false);
+            ui.activate(Target::DavAdd);
+            assert!(ui.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Dav(DavField::Password)));
+            ui.end_rename(false);
+            ui.dav.password = "made-up".into();
+            ui.activate(Target::DavAdd);
+            while ui.dav.job.as_ref().is_some_and(|job| !job.is_finished()) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ui.advance(Instant::now());
+            assert_eq!(ui.dav.said, Some(crate::calendar::subscribe::Why::Address));
+            assert!(ui.settings.calendar_subscriptions.is_empty() && ui.dav.open);
+            ui.activate(Target::DavOpen);
+            assert!(!ui.rows().iter().any(|row| matches!(row, Row::Dav(_))));
             ui.activate(Target::Nav(Page::Workbench));
             assert_eq!(ui.page, Page::Workbench);
         });

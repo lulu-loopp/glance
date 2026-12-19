@@ -2,6 +2,7 @@
 //! and Outlook accounts), read, kept and changed. See `docs/calendar.md` for how it is laid out.
 
 pub mod account;
+pub mod caldav;
 pub mod edit;
 pub mod events;
 pub mod federal;
