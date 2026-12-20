@@ -23,6 +23,8 @@ use crate::ui::text::Lang;
 pub enum View {
     #[default]
     All,
+    /// The files holding the words typed (see `search::content`).
+    Contents,
     Programs,
     Folders,
     Files,
@@ -33,11 +35,12 @@ pub enum View {
 }
 
 impl View {
-    pub const EVERY: [View; 8] = [View::All, View::Programs, View::Folders, View::Files, View::Pictures, View::Documents, View::Media, View::Glance];
+    pub const EVERY: [View; 9] = [View::All, View::Contents, View::Programs, View::Folders, View::Files, View::Pictures, View::Documents, View::Media, View::Glance];
 
     pub fn name(self, lang: Lang) -> &'static str {
         match self {
             View::All => lang.pick("全部", "All"),
+            View::Contents => lang.pick("文件内容", "File contents"),
             View::Programs => lang.pick("应用和设置", "Apps & settings"),
             View::Folders => lang.pick("文件夹", "Folders"),
             View::Files => lang.pick("文件", "Files"),
@@ -51,7 +54,7 @@ impl View {
     /// Whether what it shows can be put in another order than how well it meets what was typed: files and folders
     /// (a view of apps and settings, or of Glance's own, has none of them).
     pub fn sorts(self) -> bool {
-        !matches!(self, View::Programs | View::Glance)
+        !matches!(self, View::Programs | View::Glance | View::Contents)
     }
 
     /// The query for the files and folders it shows (none for a view of other things).
@@ -64,7 +67,7 @@ impl View {
             View::Pictures => Some(query.allowing(recent::PICTURES)),
             View::Documents => Some(query.allowing(recent::DOCUMENTS)),
             View::Media => Some(query.allowing(&media)),
-            View::Programs | View::Glance => None,
+            View::Programs | View::Glance | View::Contents => None,
         }
     }
 
@@ -75,7 +78,7 @@ impl View {
             View::Pictures => matches!(kind, FileKind::Picture | FileKind::Screenshot),
             View::Documents => kind == FileKind::Document,
             View::Media => matches!(kind, FileKind::Audio | FileKind::Video),
-            View::Programs | View::Folders | View::Glance => false,
+            View::Programs | View::Folders | View::Glance | View::Contents => false,
         }
     }
 }
@@ -164,6 +167,17 @@ pub struct Row {
     pub rank: f32,
     pub bytes: Option<u64>,
     pub changed: Option<SystemTime>,
+    /// A file found by what it holds: the line of it shown (see `search::content::Hit`).
+    pub line: Option<TextLine>,
+}
+
+/// A line of a file holding the words typed: its number (from 1), what it says, and where the words met it (its
+/// characters, from and to).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextLine {
+    pub number: u64,
+    pub text: String,
+    pub marks: Vec<(usize, usize)>,
 }
 
 /// A heading over names of a kind.
@@ -242,6 +256,26 @@ impl Shown {
     /// The files and folders among its names (the paths, and whether each is a folder), to be told of (see `told`).
     pub fn paths(&self) -> Vec<(PathBuf, bool)> {
         self.rows().filter_map(|row| if let What::Path(path) = &row.what { Some((path.clone(), row.kind == Kind::Folder)) } else { None }).collect()
+    }
+
+    /// The same, the files and folders at `gone` (moved to the Recycle Bin) left out, and a heading over nothing left
+    /// with them; counted so.
+    pub fn without(&mut self, gone: &[PathBuf]) {
+        if gone.is_empty() {
+            return;
+        }
+        let before = self.lines.len();
+        self.lines.retain(|line| !matches!(line, Line::Row(Row { what: What::Path(path), .. }, _) if gone.contains(path)));
+        self.total = self.total.saturating_sub(before - self.lines.len());
+        let mut kept = Vec::with_capacity(self.lines.len());
+        for (at, line) in self.lines.iter().enumerate() {
+            let heads = matches!(line, Line::Head(..) | Line::Pc(_));
+            if heads && !matches!(self.lines.get(at + 1), Some(Line::Row(..) | Line::Others(_))) {
+                continue;
+            }
+            kept.push(line.clone());
+        }
+        self.lines = kept;
     }
 
     /// Its files and folders told of as `was` told of them.
@@ -344,7 +378,7 @@ fn named(typed: &str, sources: &Sources) -> bool {
 
 /// A row for what is typed itself, shown as `name`, `detail` under it.
 fn own_row(kind: Kind, name: String, detail: String, what: What) -> Row {
-    Row { kind, name, marks: Vec::new(), detail, what, rank: f32::MAX, bytes: None, changed: None }
+    Row { kind, name, marks: Vec::new(), detail, what, rank: f32::MAX, bytes: None, changed: None, line: None }
 }
 
 /// What was typed, worked out, where it is a sum.
@@ -543,7 +577,7 @@ fn program_row(program: &Program, query: &Query, lang: Lang) -> Option<Row> {
 }
 
 fn program_shown(program: &Program, rank: f32, marks: Vec<(usize, usize)>, lang: Lang) -> Row {
-    Row { kind: Kind::Program, name: program.name.clone(), marks, detail: lang.pick("应用", "App").into(), what: What::Program(program.target.clone()), rank, bytes: None, changed: None }
+    Row { kind: Kind::Program, name: program.name.clone(), marks, detail: lang.pick("应用", "App").into(), what: What::Program(program.target.clone()), rank, bytes: None, changed: None, line: None }
 }
 
 /// A page meeting `query` by its name (where its words met it marked), or by another word it is looked for by.
@@ -557,7 +591,7 @@ fn page_row(at: usize, page: &Page, query: &Query, lang: Lang) -> Option<Row> {
         (None, None) => return None,
     };
     let kind = if page.tool() { Kind::Tool } else { Kind::Page };
-    Some(Row { kind, name: page.name(lang).into(), marks, detail: page.at(lang).into(), what: What::Page(at), rank: score + PAGE_FIRST, bytes: None, changed: None })
+    Some(Row { kind, name: page.name(lang).into(), marks, detail: page.at(lang).into(), what: What::Page(at), rank: score + PAGE_FIRST, bytes: None, changed: None, line: None })
 }
 
 /// A note meeting `query` by its title (where its words met it marked), or by what is written in it.
@@ -575,7 +609,7 @@ const IN_TEXT: f32 = 2.0;
 fn note_shown(note: &Note, rank: f32, marks: Vec<(usize, usize)>, lang: Lang) -> Row {
     let title = note.title();
     let name = if title.is_empty() { lang.pick("空白便签", "Empty note").to_string() } else { title };
-    Row { kind: Kind::Note, name, marks, detail: lang.pick("便签", "Note").into(), what: What::Note(note.name.clone()), rank, bytes: None, changed: None }
+    Row { kind: Kind::Note, name, marks, detail: lang.pick("便签", "Note").into(), what: What::Note(note.name.clone()), rank, bytes: None, changed: None, line: None }
 }
 
 /// What the station holds, or what was copied lately, meeting `query` by its name, by a tag of its (of `tags`), or (text)
@@ -644,7 +678,7 @@ fn held_shown(item: &Item, tags: &[Tag], rank: f32, marks: Vec<(usize, usize)>, 
     let (kind, detail) = if item.copied { (Kind::Copied, lang.pick("最近复制", "Recently copied")) } else { (Kind::Held, lang.pick("中转站", "Station")) };
     // (Where it is, and its tags.)
     let detail = with_tags(detail, &item.tags, tags);
-    Row { kind, name: held_name(&item.what, lang), marks, detail, what: What::Item(item.id), rank, bytes: None, changed: None }
+    Row { kind, name: held_name(&item.what, lang), marks, detail, what: What::Item(item.id), rank, bytes: None, changed: None, line: None }
 }
 
 /// What is asked of paired PCs for `typed` in `view`, their files and folders in `order`, `most` of them (as a paired
@@ -662,7 +696,7 @@ pub fn asked_of_others(typed: &str, view: View, order: Order, most: usize) -> Op
         View::Pictures => (None, Some(recent::PICTURES)),
         View::Documents => (None, Some(recent::DOCUMENTS)),
         View::Media => (None, Some(&media)),
-        View::Programs | View::Glance => return None,
+        View::Programs | View::Glance | View::Contents => return None,
     };
     Some(serde_json::json!({ "typed": typed.trim(), "only": only, "kinds": kinds, "order": order, "most": most }))
 }
@@ -728,13 +762,28 @@ fn remote_row(pc: &str, hit: &crate::pcs::seek::Hit) -> Row {
     } else {
         Kind::File(recent::kind_of_extension(&path.extension().map(|extension| extension.to_string_lossy().to_lowercase()).unwrap_or_default()))
     };
-    Row { kind, name: hit.name.clone(), marks: hit.marks.clone(), detail, what: What::Remote { pc: pc.to_string(), path: hit.path.clone() }, rank: hit.rank, bytes: hit.size, changed: hit.changed() }
+    Row { kind, name: hit.name.clone(), marks: hit.marks.clone(), detail, what: What::Remote { pc: pc.to_string(), path: hit.path.clone() }, rank: hit.rank, bytes: hit.size, changed: hit.changed(), line: None }
 }
 
 fn file_row(hit: crate::search::Hit) -> Row {
     let mut row = path_shown(hit.path, hit.folder, hit.rank, hit.marks);
     row.name = hit.name;
     row
+}
+
+/// What files hold found, as it is shown: each file in the order found, with its line holding the words.
+pub fn contents_shown(hits: &[crate::search::content::Hit]) -> Shown {
+    let lines: Vec<Line> = hits
+        .iter()
+        .map(|hit| {
+            let mut row = path_shown(hit.path.clone(), false, 0.0, Vec::new());
+            row.bytes = Some(hit.stat.size);
+            row.changed = crate::pcs::served::ms_of_file_time(hit.stat.written).map(|ms| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms));
+            row.line = Some(TextLine { number: hit.line, text: hit.text.clone(), marks: hit.marks.clone() });
+            Line::Row(row, false)
+        })
+        .collect();
+    Shown { total: lines.len(), lines }
 }
 
 /// The file or folder at `path`, by its name, said to be in the folder it is in (its size and when it changed told
@@ -747,7 +796,7 @@ fn path_shown(path: PathBuf, folder: bool, rank: f32, marks: Vec<(usize, usize)>
     } else {
         Kind::File(recent::kind_of_extension(&path.extension().map(|extension| extension.to_string_lossy().to_lowercase()).unwrap_or_default()))
     };
-    Row { kind, name, marks, detail, what: What::Path(path), rank, bytes: None, changed: None }
+    Row { kind, name, marks, detail, what: What::Path(path), rank, bytes: None, changed: None, line: None }
 }
 
 #[cfg(test)]

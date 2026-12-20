@@ -115,6 +115,65 @@ pub fn recycle(path: &Path) -> bool {
     unsafe { SHFileOperationW(&mut operation) == 0 && !operation.fAnyOperationsAborted.as_bool() && !path.exists() }
 }
 
+/// The file or folder that was at `path`, moved to the Recycle Bin at `since` (a file time: see `disk::now`) or after,
+/// put back where it was, as the Recycle Bin's Restore does: of what the Recycle Bin of its drive holds for this user,
+/// what it tells of each (in its `$I` file: where it was, and when it was moved there) read, the one last moved from
+/// `path` moved back (its `$R` item) and what was told of it let go of. Whether it was: not where something is at
+/// `path` again.
+pub fn put_back(path: &Path, since: i64) -> bool {
+    let Some(root) = path.to_str().and_then(|path| path.get(..3)).filter(|root| root.ends_with(":\\")) else { return false };
+    if path.exists() {
+        return false;
+    }
+    // (Two seconds' leeway: when it was moved is the Recycle Bin's clock's.)
+    let since = since.saturating_sub(2 * 10_000_000);
+    let wanted = path.to_string_lossy().to_lowercase();
+    let mut last: Option<(i64, PathBuf)> = None;
+    // (Each user's bin is a folder of its own, named by the user's SID: only this user's may be read.)
+    let Ok(bins) = std::fs::read_dir(Path::new(root).join("$Recycle.Bin")) else { return false };
+    for bin in bins.flatten() {
+        let Ok(told) = std::fs::read_dir(bin.path()) else { continue };
+        for told in told.flatten() {
+            let name = told.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("$I") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(told.path()) else { continue };
+            let Some((was, moved)) = recycled_from(&bytes) else { continue };
+            if was.to_lowercase() == wanted && moved >= since && last.as_ref().is_none_or(|(at, _)| moved > *at) {
+                last = Some((moved, told.path()));
+            }
+        }
+    }
+    let Some((_, told)) = last else { return false };
+    let name = told.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let item = told.with_file_name(format!("$R{}", &name[2..]));
+    if std::fs::rename(&item, path).is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_file(&told);
+    true
+}
+
+/// What a Recycle Bin's `$I` file tells of the item it is for: where it was, and when it was moved there (a FILETIME).
+/// Its version 2 (Windows 10 and later): its version, the item's size, when, the path's length in characters, the
+/// path; version 1: the path in 260 characters.
+fn recycled_from(bytes: &[u8]) -> Option<(String, i64)> {
+    let number = |at: usize| bytes.get(at..at + 8).map(|b| i64::from_le_bytes(b.try_into().unwrap()));
+    let version = number(0)?;
+    let moved = number(16)?;
+    let units: Vec<u16> = match version {
+        2 => {
+            let length = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?) as usize;
+            bytes.get(28..28 + 2 * length)?.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect()
+        }
+        1 => bytes.get(24..24 + 520)?.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect(),
+        _ => return None,
+    };
+    let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+    Some((String::from_utf16_lossy(&units[..end]), moved))
+}
+
 /// The Recycle Bin of the drive at `root` emptied, unasked (asked already in the window): whether it was.
 pub fn empty_bin(root: &str) -> bool {
     use windows::Win32::UI::Shell::{SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND};
@@ -224,6 +283,45 @@ pub fn open_page(page: Page) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a Recycle Bin's `$I` file tells: where the item was, and when it was moved there, in either version.
+    #[test]
+    fn a_recycle_bins_record_tells_where_its_item_was() {
+        let path: Vec<u16> = "D:\\文档\\预算.md".encode_utf16().chain([0]).collect();
+        let mut two = Vec::new();
+        two.extend(2i64.to_le_bytes());
+        two.extend(1234i64.to_le_bytes());
+        two.extend(133_000_000_000_000_000i64.to_le_bytes());
+        two.extend((path.len() as u32).to_le_bytes());
+        two.extend(path.iter().flat_map(|unit| unit.to_le_bytes()));
+        assert_eq!(recycled_from(&two), Some(("D:\\文档\\预算.md".into(), 133_000_000_000_000_000)));
+        let mut one = Vec::new();
+        one.extend(1i64.to_le_bytes());
+        one.extend(1234i64.to_le_bytes());
+        one.extend(7i64.to_le_bytes());
+        let mut units = path.clone();
+        units.resize(260, 0);
+        one.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+        assert_eq!(recycled_from(&one), Some(("D:\\文档\\预算.md".into(), 7)));
+        assert_eq!(recycled_from(&two[..20]), None);
+    }
+
+    /// A file moved to the Recycle Bin is put back where it was, with what it held; asked again, nothing is.
+    #[test]
+    #[ignore = "moves a file of its own through this user's Recycle Bin"]
+    fn a_file_recycled_is_put_back() {
+        let folder = std::env::temp_dir().join(format!("glance-put-back-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("预算 草案.txt");
+        std::fs::write(&file, "年度预算").unwrap();
+        let since = super::super::now();
+        assert!(recycle(&file));
+        assert!(!file.exists());
+        assert!(put_back(&file, since));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "年度预算");
+        assert!(!put_back(&file, since));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
     use crate::drives::Backing;
     use crate::search::{Seen, Standing};
 

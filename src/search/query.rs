@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// A word typed.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Word {
     /// Part of a name (case folded); spelt in pinyin too where it is all letters and figures.
     Plain(String),
@@ -21,7 +21,7 @@ enum Word {
 }
 
 /// What is typed, read.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Query {
     words: Vec<Word>,
     /// Kinds of file (extensions, folded, without their dot).
@@ -500,6 +500,19 @@ impl Query {
         Some((score * 2.0, self.marks(name)))
     }
 
+    /// The words it looks for in what files hold: each word typed (case folded) that is not a name's pattern.
+    pub fn text_words(&self) -> Vec<String> {
+        self.words.iter().filter_map(|word| if let Word::Plain(word) = word { Some(word.clone()) } else { None }).collect()
+    }
+
+    /// Whether the file at `place` of `index` is of the kinds it asks for (typed, and those `kinds` holds) and within
+    /// the folders it names: what it asks of a file but its words.
+    pub fn lets_file(&self, index: &Index, place: u32, kinds: &[&str]) -> bool {
+        let folded = index.folded_name(place);
+        let Some((_, kind)) = folded.rsplit_once('.') else { return false };
+        kinds.contains(&kind) && (self.kinds.is_empty() || self.kinds.iter().any(|asked| asked == kind)) && self.within.iter().all(|part| ancestors_hold(index, index.entry(place).parent, part))
+    }
+
     /// Whether it asks for what only files have: kinds of file, or folders they are within.
     pub fn of_files(&self) -> bool {
         !self.kinds.is_empty() || !self.within.is_empty()
@@ -607,6 +620,12 @@ fn ancestors_hold(index: &Index, folder: u32, part: &str) -> bool {
         steps += 1;
     }
     false
+}
+
+/// Whether `folder` is, or is within, one whose files are rarely the ones looked for (see `AWAY`), or one hidden or
+/// the system's: memoised in `known`.
+pub(super) fn out_of_the_way(index: &Index, folder: u32, known: &mut HashMap<u32, bool>) -> bool {
+    within(index, folder, known, &|at| at != ROOT && (AWAY.contains(&index.folded_name(at)) || index.entry(at).flags & (flag::HIDDEN | flag::SYSTEM) != 0))
 }
 
 /// Whether `folder` is, or is within, one that `is` names, memoised in `known`.
