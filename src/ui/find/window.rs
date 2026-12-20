@@ -83,6 +83,9 @@ const TURNING: usize = 4;
 const LIGHTING: usize = 5;
 /// A frame of it coming in as it opens (see `Finder::came`).
 const COMING: usize = 6;
+/// The pointer followed as it rests on the order's or the PCs' button, or a list opened so is up (see ollow_rests).
+const RESTING: usize = 7;
+const RESTING_EVERY: u32 = 30;
 
 /// Its measures (DIPs): how wide its sheet is; the field written in, the row of kinds, a heading, a name, the best
 /// name, the line saying how many more there are, the foot; how tall the list grows before it scrolls; the room round
@@ -395,9 +398,8 @@ enum Hit {
     Fetch(usize),
     /// A file's or folder's row's button (see `RowButton`), by the row's place among the names shown.
     Button(usize, RowButton),
-    /// The foot's button searching what files hold; its buttons stopping that search, and going on with it; its button
-    /// putting back what was moved to the Recycle Bin.
-    Contents,
+    /// The foot's buttons stopping the search of what files hold, and going on with it; its button putting back what
+    /// was moved to the Recycle Bin.
     Pause,
     GoOn,
     Undo,
@@ -615,6 +617,9 @@ struct Finder {
     /// (none while it is being moved).
     gone: Vec<PathBuf>,
     undo: Option<(PathBuf, i64, Option<Instant>)>,
+    /// The order's button and the PCs' as the pointer rests on them and leaves: the list under the one rested on opened
+    /// so (what it lists is chosen by a press), gone as the pointer has left it and the list (see outputs::Rest).
+    rests: [(Hit, crate::ui::outputs::Rest); 2],
 }
 
 impl Finder {
@@ -672,6 +677,7 @@ impl Finder {
             looked: Vec::new(),
             looked_keys: Vec::new(),
             preview_owed: false,
+            rests: [(Hit::Sort, Default::default()), (Hit::Scope, Default::default())],
             scope: Scope::All,
             paired: Vec::new(),
             here: Shown::default(),
@@ -848,6 +854,7 @@ impl Finder {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), CARET);
             let _ = KillTimer(Some(self.hwnd), WATCH);
+            let _ = KillTimer(Some(self.hwnd), RESTING);
             crate::ui::motion::frames::forget(self.hwnd);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -1194,7 +1201,7 @@ impl Finder {
 
     /// The list of the orders, under its button: each, the one chosen marked and the way it goes said, the way each
     /// other goes first said under it.
-    fn sort_menu(&mut self) {
+    fn sort_menu(&mut self, looked: bool) {
         let Some(r) = self.hits.iter().find(|(_, hit)| *hit == Hit::Sort).map(|(r, _)| *r) else { return };
         let lang = self.lang;
         let items = SORTS
@@ -1212,7 +1219,7 @@ impl Finder {
         let (room, scale) = (self.room, self.scale);
         let px = |dips: f32| (dips * scale).round() as i32;
         let button = RECT { left: self.rect.left + px(room + r.x), top: self.rect.top + px(room + r.y), right: self.rect.left + px(room + r.x + r.w), bottom: self.rect.top + px(room + r.y + r.h) };
-        if let Some(menu) = Menu::open_picker(items, Look::of(self.skin, self.dark), button, None, false) {
+        if let Some(menu) = self.picker(items, button, looked) {
             self.menu = Some((menu, MenuOf::Sort));
             self.draw();
         }
@@ -1220,7 +1227,7 @@ impl Finder {
 
     /// The list of where it may look, under its button: every PC, this PC, each PC paired (one not reached at its last
     /// hello said so, and chosen all the same).
-    fn scope_menu(&mut self) {
+    fn scope_menu(&mut self, looked: bool) {
         let Some(r) = self.hits.iter().find(|(_, hit)| *hit == Hit::Scope).map(|(r, _)| *r) else { return };
         let lang = self.lang;
         let mut scopes = vec![Scope::All, Scope::Here];
@@ -1239,9 +1246,69 @@ impl Finder {
         let (room, scale) = (self.room, self.scale);
         let px = |dips: f32| (dips * scale).round() as i32;
         let button = RECT { left: self.rect.left + px(room + r.x), top: self.rect.top + px(room + r.y), right: self.rect.left + px(room + r.x + r.w), bottom: self.rect.top + px(room + r.y + r.h) };
-        if let Some(menu) = Menu::open_picker(items, Look::of(self.skin, self.dark), button, None, false) {
+        if let Some(menu) = self.picker(items, button, looked) {
             self.menu = Some((menu, MenuOf::Scope(scopes)));
             self.draw();
+        }
+    }
+
+    /// A list of items under its button at utton (on the screen): opened by a press, in front with the keyboard;
+    /// by the pointer resting there (looked), the keys left to what is typed.
+    fn picker(&self, items: Vec<Item<'static>>, button: RECT, looked: bool) -> Option<Menu> {
+        let look = Look::of(self.skin, self.dark);
+        if looked { Menu::open_picker_looked(items, look, button, false) } else { Menu::open_picker(items, look, button, None, false) }
+    }
+
+    /// The pointer as it rests on the order's button or the PCs' and leaves them: the list under the one it rested on
+    /// opened, none being up (see outputs::Rest); one opened so gone once the pointer has left it, its button and the
+    /// way between (see Menu::pointer_left). Followed every RESTING_EVERY while either is to come.
+    fn follow_rests(&mut self) {
+        let now = Instant::now();
+        if self.menu.as_mut().and_then(|(menu, _)| menu.pointer_left()) == Some(true) {
+            self.end_menu(None);
+        }
+        let hovered = self.hovered();
+        let open = self.menu.is_none() && self.visible();
+        let mut waiting = self.menu.as_ref().is_some_and(|(menu, _)| menu.looked());
+        let mut rested = None;
+        for (hit, rest) in &mut self.rests {
+            match rest.follow(open && hovered == Some(*hit), false, false, now) {
+                crate::ui::outputs::Act::Open => rested = Some(*hit),
+                crate::ui::outputs::Act::Wait(_) => waiting = true,
+                _ => {}
+            }
+        }
+        match rested {
+            Some(Hit::Sort) => self.sort_menu(true),
+            Some(Hit::Scope) => self.scope_menu(true),
+            _ => {}
+        }
+        waiting |= self.menu.as_ref().is_some_and(|(menu, _)| menu.looked());
+        unsafe {
+            if waiting {
+                let _ = SetTimer(Some(self.hwnd), RESTING, RESTING_EVERY, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), RESTING);
+            }
+        }
+    }
+
+    /// The order's button or the PCs' (hit) pressed: its list opened in front, with the keyboard, or left up where
+    /// resting there opened it; not opened by resting there again till the pointer leaves.
+    fn press_picker(&mut self, hit: Hit) {
+        if let Some((_, rest)) = self.rests.iter_mut().find(|(of, _)| *of == hit) {
+            rest.pressed();
+        }
+        let up = match (&self.menu, hit) {
+            (Some((_, MenuOf::Sort)), Hit::Sort) | (Some((_, MenuOf::Scope(_))), Hit::Scope) => true,
+            _ => false,
+        };
+        if up {
+            return;
+        }
+        match hit {
+            Hit::Sort => self.sort_menu(false),
+            _ => self.scope_menu(false),
         }
     }
 
@@ -2192,23 +2259,7 @@ impl Finder {
         if matches!(self.scope, Scope::Pc(_)) {
             return;
         }
-        // Something typed, in the view of all: a button searching what files hold, at its right, and the key that
-        // does (Tab, the next kind).
-        let mut right = WIDTH - 16.0;
-        if self.view == View::All && !crate::search::Query::read(&self.typing.string()).text_words().is_empty() {
-            let key = "Tab";
-            let key_wide = frame.gfx.measure(key, font);
-            frame.text(key, font, ink.text3, right - key_wide, y, key_wide + 1.0, Align::Start);
-            let label = lang.pick("搜索文件内容", "Search file contents");
-            let label_wide = frame.gfx.measure(label, font);
-            let r = Rect { x: right - key_wide - 8.0 - (label_wide + 16.0 + 18.0), y: top + 3.0, w: label_wide + 16.0 + 18.0, h: FOOT - 6.0 };
-            self.button(frame, (r, 4.0), ink.hover, Hit::Contents, |frame| {
-                frame.icon(Icon::TextSearch, Point { x: r.x + 8.0 + 7.0, y: r.y + r.h / 2.0 }, 14.0, ink.link);
-                frame.text(label, font, ink.link, r.x + 8.0 + 18.0, y, label_wide + 1.0, Align::Start);
-            });
-            self.hits.push((r, Hit::Contents));
-            right = r.x - 12.0;
-        }
+        let right = WIDTH - 16.0;
         // How the index stands: being made (a dot breathing before it), or kept current; where there is room for it.
         let (said, building) = standing_said(lang);
         let wide = frame.gfx.measure(&said, font).min(WIDTH / 2.0 - 32.0);
@@ -2254,6 +2305,7 @@ impl Finder {
         self.pointer_on = false;
         self.tip_for(None);
         self.draw();
+        self.follow_rests();
     }
 
     /// A point on the screen (px) on the sheet (DIPs).
@@ -2320,6 +2372,7 @@ impl Finder {
         if hovered != before {
             self.draw();
         }
+        self.follow_rests();
     }
 
     /// The hover card for what the pointer is on (`hovered`): a fetch button's says what it does as it is now (a
@@ -2411,7 +2464,7 @@ impl Finder {
                 self.draw();
             }
             Hit::Chip(view) => self.choose(view),
-            Hit::Sort => self.sort_menu(),
+            Hit::Sort => self.press_picker(Hit::Sort),
             Hit::Turn => {
                 self.put_in(chosen(self.order, self.order.by));
                 self.draw();
@@ -2427,7 +2480,7 @@ impl Finder {
                     self.draw();
                 }
             }
-            Hit::Scope => self.scope_menu(),
+            Hit::Scope => self.press_picker(Hit::Scope),
             Hit::Fetch(row) => {
                 self.pick_by_user(row);
                 self.fetch(row, seek::Then::Keep, true);
@@ -2436,7 +2489,6 @@ impl Finder {
                 self.pick_by_user(row);
                 self.act(button.act());
             }
-            Hit::Contents => self.choose(View::Contents),
             Hit::Pause | Hit::GoOn => {
                 if let Some((_, scan)) = &self.scan {
                     if pressed == Hit::Pause {
@@ -3740,6 +3792,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     crate::ui::motion::frames::took(hwnd);
                     with(Finder::draw)
                 }
+                RESTING => with(Finder::follow_rests),
                 _ => with(Finder::watch),
             };
             LRESULT(0)
