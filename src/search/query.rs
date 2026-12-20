@@ -505,12 +505,15 @@ impl Query {
         self.words.iter().filter_map(|word| if let Word::Plain(word) = word { Some(word.clone()) } else { None }).collect()
     }
 
-    /// Whether the file at `place` of `index` is of the kinds it asks for (typed, and those `kinds` holds) and within
-    /// the folders it names: what it asks of a file but its words.
-    pub fn lets_file(&self, index: &Index, place: u32, kinds: &[&str]) -> bool {
+    /// What `kinds` says of the file at `place` of `index` (by its kind, its extension folded: none where it is not one
+    /// to look at), where it is of the kinds it asks for (typed) and within the folders it names: what it asks of a
+    /// file but its words.
+    pub fn lets_file<T>(&self, index: &Index, place: u32, kinds: impl Fn(&str) -> Option<T>) -> Option<T> {
         let folded = index.folded_name(place);
-        let Some((_, kind)) = folded.rsplit_once('.') else { return false };
-        kinds.contains(&kind) && (self.kinds.is_empty() || self.kinds.iter().any(|asked| asked == kind)) && self.within.iter().all(|part| ancestors_hold(index, index.entry(place).parent, part))
+        let (_, kind) = folded.rsplit_once('.')?;
+        let said = kinds(kind)?;
+        let asked = (self.kinds.is_empty() || self.kinds.iter().any(|asked| asked == kind)) && self.within.iter().all(|part| ancestors_hold(index, index.entry(place).parent, part));
+        asked.then_some(said)
     }
 
     /// Whether it asks for what only files have: kinds of file, or folders they are within.

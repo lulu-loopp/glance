@@ -1948,10 +1948,7 @@ impl Finder {
         // What is said at its right: the line of it found (a file found by what it holds), else its size and when it
         // changed; none while its buttons show.
         let meta = if buttons_shown || row.line.is_some() { None } else { self.meta(row) };
-        let line_said = row.line.as_ref().filter(|_| !buttons_shown).map(|line| match self.lang {
-            Lang::Zh => format!("第 {} 行", count_said(line.number as usize)),
-            Lang::En => format!("Line {}", count_said(line.number as usize)),
-        });
+        let line_said = row.line.as_ref().filter(|_| !buttons_shown).and_then(|line| place_said(&line.at, self.lang));
         let line_wide = line_said.as_ref().map_or(0.0, |said| frame.gfx.measure(said, detail_font) + 16.0);
         let room = WIDTH - INSET - 12.0 - left - fetch_room - if meta.is_some() { META + 12.0 } else if line_said.is_some() { line_wide + 12.0 } else { key.map_or(0.0, |(_, wide)| wide + 12.0) };
         let name_font = if best { self.font(15.0, 600.0) } else { self.font(13.5, 400.0) };
@@ -2142,6 +2139,11 @@ impl Finder {
                     (found, Lang::En) => format!("{} files contain this", count_said(found)),
                 };
                 let read = crate::ui::text::bytes(progress.read as f64);
+                let unread = match (progress.unread, lang) {
+                    (0, _) => String::new(),
+                    (unread, Lang::Zh) => format!(" · {} 个文件未能读取", count_said(unread)),
+                    (unread, Lang::En) => format!(" · {} could not be read", count_said(unread)),
+                };
                 let said = told.unwrap_or_else(|| match (progress.state, lang) {
                     (State::Listing, _) => lang.pick("正在搜索文件内容", "Searching file contents").to_string(),
                     (State::Reading, Lang::Zh) => format!("正在搜索文件内容 · {} 个文件含有此内容 · 已读取 {read}", count_said(found)),
@@ -2150,7 +2152,7 @@ impl Finder {
                     (State::Stopped, Lang::En) => format!("Stopped · {} files contain this · {read} read", count_said(found)),
                     (State::Done, Lang::Zh) => format!("{holding} · 已搜索 {} 个文件", count_said(progress.searched)),
                     (State::Done, Lang::En) => format!("{holding} · {} files searched", count_said(progress.searched)),
-                });
+                } + &unread);
                 let button = match progress.state {
                     State::Listing | State::Reading => Some((Hit::Pause, lang.pick("停止", "Stop"))),
                     State::Stopped => Some((Hit::GoOn, lang.pick("继续搜索", "Continue"))),
@@ -3162,6 +3164,26 @@ fn shell(verb: &str, file: &str, given: &str) {
     unsafe {
         ShellExecuteW(None, &HSTRING::from(verb), &HSTRING::from(file), given.as_ref().map_or(PCWSTR::null(), |given| PCWSTR(given.as_ptr())), PCWSTR::null(), SW_SHOWNORMAL);
     }
+}
+
+/// Where in its file a line found is, as its row says it (none for a document's paragraph: it says no more than the
+/// line does): its line, its slide, its sheet (as much of its name as fits) and row.
+fn place_said(at: &crate::search::content::Place, lang: Lang) -> Option<String> {
+    use crate::search::content::Place;
+    Some(match (at, lang) {
+        (Place::Line(number), Lang::Zh) => format!("第 {} 行", count_said(*number as usize)),
+        (Place::Line(number), Lang::En) => format!("Line {}", count_said(*number as usize)),
+        (Place::Slide(number), Lang::Zh) => format!("第 {} 张幻灯片", count_said(*number as usize)),
+        (Place::Slide(number), Lang::En) => format!("Slide {}", count_said(*number as usize)),
+        (Place::Row { sheet, row }, _) => {
+            let sheet: String = if sheet.chars().count() > 12 { sheet.chars().take(11).chain(['…']).collect() } else { sheet.clone() };
+            match lang {
+                Lang::Zh => format!("{sheet} · 第 {} 行", count_said(*row as usize)),
+                Lang::En => format!("{sheet} · Row {}", count_said(*row as usize)),
+            }
+        }
+        (Place::Paragraph, _) => return None,
+    })
 }
 
 /// A terminal opened in `folder`: Windows Terminal where it is installed (its default profile), else PowerShell.
@@ -4195,7 +4217,7 @@ mod tests {
     #[test]
     #[ignore = "writes a picture to look at"]
     fn contents_looks() {
-        use crate::search::content::{self, Hit as Met, Progress, State};
+        use crate::search::content::{self, Hit as Met, Place, Progress, State};
         use crate::search::index::Stat;
         let _device = crate::ui::gfx::held().unwrap();
         unsafe {
@@ -4220,15 +4242,16 @@ mod tests {
             Line::Row(named("2027 年度预算.md", vec![(5, 9)], r"D:\Documents\工作\财务", Kind::File(FileKind::Document)), false),
             Line::Row(named("年度预算模板.csv", vec![(0, 4)], r"D:\Documents\模板", Kind::File(FileKind::Document)), false),
         ];
-        let met = |path: &str, line: u64, text: &str| {
+        let met = |path: &str, at: Place, text: &str| {
             let (text, marks) = (text.to_string(), text.match_indices("年度预算").map(|(at, word)| (text[..at].chars().count(), text[..at].chars().count() + word.chars().count())).collect());
-            Met { path: std::path::PathBuf::from(path), line, text, marks, stat: Stat { written: 133_800_000_000_000_000, size: 4_096 } }
+            Met { path: std::path::PathBuf::from(path), at, text, marks, stat: Stat { written: 133_800_000_000_000_000, size: 4_096 } }
         };
         let hits = vec![
-            met(r"D:\Documents\工作\财务\2027 年度预算.md", 1, "# 2027 年度预算（草案）"),
-            met(r"D:\Documents\工作\会议\会议记录 12-03.txt", 23, "讨论下一年度预算的分配，市场部提出增加 15%，研发部维持去年水平，行政部门的开支按季度复核后再定"),
-            met(r"D:\Documents\工作\财务\部门开支.csv", 14, "研发,年度预算,1200000,已批准"),
-            met(r"E:\Projects\finance-tool\src\budget.py", 1_288, "# 读取年度预算表并按月拆分"),
+            met(r"D:\Documents\工作\财务\2027 年度预算.md", Place::Line(1), "# 2027 年度预算（草案）"),
+            met(r"D:\Documents\工作\会议\会议纪要 12-03.docx", Place::Paragraph, "讨论下一年度预算的分配，市场部提出增加 15%，研发部维持去年水平，行政部门的开支按季度复核后再定"),
+            met(r"D:\Documents\工作\财务\部门开支.xlsx", Place::Row { sheet: "汇总".into(), row: 14 }, "研发 · 年度预算 · 1200000 · 已批准"),
+            met(r"D:\Documents\工作\汇报\年终汇报.pptx", Place::Slide(6), "明年的年度预算按项目拆分"),
+            met(r"E:\Projects\finance-tool\src\budget.py", Place::Line(1_288), "# 读取年度预算表并按月拆分"),
         ];
         let looks = [(Skin::Fluent, false), (Skin::Glass, false), (Skin::Paper, false), (Skin::Fluent, true), (Skin::Glass, true), (Skin::Paper, true)];
         let room = theme::room(&Theme::new(Skin::Glass, false).shadows).max(SHADOW);
@@ -4246,7 +4269,7 @@ mod tests {
                     _ => {
                         finder.view = View::Contents;
                         let (state, read, searched) = if stage == 1 { (State::Reading, 695_000_000, 4_210) } else { (State::Done, 3_400_000_000, 12_480) };
-                        let progress = Progress { hits: hits.clone(), read, whole: 3_400_000_000, searched, files: 12_480, state };
+                        let progress = Progress { hits: hits.clone(), read, whole: 3_400_000_000, searched, files: 12_480, unread: 3, state };
                         finder.scan = Some((crate::search::Query::read("年度预算"), content::pretend(&["年度预算"], progress)));
                         finder.shown = results::contents_shown(&hits);
                         finder.pick = 1;

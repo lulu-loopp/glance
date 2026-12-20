@@ -171,11 +171,11 @@ pub struct Row {
     pub line: Option<TextLine>,
 }
 
-/// A line of a file holding the words typed: its number (from 1), what it says, and where the words met it (its
+/// A line of a file holding the words typed: where in the file it is, what it says, and where the words met it (its
 /// characters, from and to).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextLine {
-    pub number: u64,
+    pub at: crate::search::content::Place,
     pub text: String,
     pub marks: Vec<(usize, usize)>,
 }
@@ -779,7 +779,7 @@ pub fn contents_shown(hits: &[crate::search::content::Hit]) -> Shown {
             let mut row = path_shown(hit.path.clone(), false, 0.0, Vec::new());
             row.bytes = Some(hit.stat.size);
             row.changed = crate::pcs::served::ms_of_file_time(hit.stat.written).map(|ms| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms));
-            row.line = Some(TextLine { number: hit.line, text: hit.text.clone(), marks: hit.marks.clone() });
+            row.line = Some(TextLine { at: hit.at.clone(), text: hit.text.clone(), marks: hit.marks.clone() });
             Line::Row(row, false)
         })
         .collect();

@@ -23,6 +23,9 @@
 //! or was made since in one listed, whose change marks it, and is found whole as that one is listed.
 
 pub mod content;
+pub mod documents;
+pub mod filtered;
+mod windows_index;
 pub mod drive;
 pub mod index;
 pub mod journal;

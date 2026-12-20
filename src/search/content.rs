@@ -1,15 +1,19 @@
-//! What files hold, searched as it is asked: the text files of this PC's own drives (as far as each is listed) read
-//! through, the smallest first (the most files searched soonest: a few large ones, a dataset's, a log's, may hold
-//! more than all the rest), on a thread of their own at the background's priority, for files holding every
+//! What files hold, searched as it is asked: the text files and documents of this PC's own drives (as far as each is
+//! listed) read through, the smallest first (the most files searched soonest: a few large ones, a dataset's, a log's,
+//! may hold more than all the rest), on threads of their own at the background's priority, for files holding every
 //! word typed. Nothing is kept of them: what is found is found again the next time it is asked. Each file found is
 //! told with a line of it holding the words (all of them where one does), as it is found, and how far the reading is.
-//! It may be stopped, and go on from where it was.
+//! It may be stopped, and go on from where it was. Where Windows Search keeps what files hold, the files it finds the
+//! words in are read first (see `windows_index`): it only puts them first, what is found is what Glance reads itself.
 //!
-//! Read: the files whose kinds are written as text (see `TEXT`), in the user's own folders (none hidden, the system's,
-//! programs', caches' or builds': see `query::out_of_the_way`), not kept in the cloud alone (reading one would fetch
-//! it). Their words as they are written: by their byte-order mark (UTF-8, UTF-16), else each line UTF-8 where it is
-//! that, else in the system's code page (GBK on Chinese Windows). A file with nothing marking it UTF-16 that holds a
-//! zero byte early on is not text, and is not read on.
+//! Read: the files whose kinds are written as text (see `TEXT`), Office's and OpenDocument's documents, read by Glance
+//! itself (see `documents`), and those Windows' own filters read (PDF, Office's older documents, RTF: see `filtered`),
+//! in the user's own folders (none hidden, the system's, programs', caches' or builds': see `query::out_of_the_way`),
+//! not kept in the cloud alone (reading one would fetch it). Text as it is written: by its byte-order mark (UTF-8,
+//! UTF-16), else each line UTF-8 where it is that, else in the system's code page (GBK on Chinese Windows). A file with
+//! nothing marking it UTF-16 that holds a zero byte early on is not text, and is not read on. A file that cannot be
+//! read (held by another program, a document locked by a password or not as its kind is written) is counted as not
+//! read.
 
 use super::index::{flag, Stat};
 use super::query::{out_of_the_way, Query};
@@ -41,15 +45,26 @@ const TELL_EVERY: Duration = Duration::from_millis(100);
 const SHOWN: usize = 160;
 const BEFORE: usize = 24;
 
-/// A file found holding the words: where it is, the line shown (its number, from 1; what it says, cut round the words
-/// met; where they met it, as its characters, from and to) and its stat as its folder was last listed.
+/// A file found holding the words: where it is, the line shown (where in the file it is; what it says, cut round the
+/// words met; where they met it, as its characters, from and to) and its stat as its folder was last listed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
     pub path: PathBuf,
-    pub line: u64,
+    pub at: Place,
     pub text: String,
     pub marks: Vec<(usize, usize)>,
     pub stat: Stat,
+}
+
+/// Where in a file what is shown of it is: a text file's line (its number, from 1), a presentation's slide (from 1, its
+/// notes with it), a sheet's row (the sheet's name, the row's number from 1), or a document's paragraph (where the
+/// document does not say which page it is on).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    Line(u64),
+    Slide(u32),
+    Row { sheet: String, row: u64 },
+    Paragraph,
 }
 
 /// How a search goes: listing the files to read, reading them, stopped, or done.
@@ -63,7 +78,7 @@ pub enum State {
 }
 
 /// How far a search is: what it found, in the order found; how many bytes it read, of how many the files to read hold;
-/// how many files it searched, of how many.
+/// how many files it searched, of how many, and how many of those could not be read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Progress {
     pub hits: Vec<Hit>,
@@ -71,6 +86,7 @@ pub struct Progress {
     pub whole: u64,
     pub searched: usize,
     pub files: usize,
+    pub unread: usize,
     pub state: State,
 }
 
@@ -195,13 +211,18 @@ pub fn pretend(words: &[&str], progress: Progress) -> Arc<Scan> {
 }
 
 /// The search: at the background's priority (the disk and the processors left to what the user does), its files
-/// listed, then read through.
+/// listed (those Windows Search finds the words in first, where it does), then read through.
 fn run(scan: &Scan, query: &Query) {
     background();
-    let files = to_read(query);
+    let words = scan.words.clone();
+    let indexed = std::thread::Builder::new().name("glance: content search's index".into()).spawn(move || super::windows_index::holding(&words));
+    let mut files = to_read(query);
+    if let Some(holding) = indexed.ok().and_then(|asked| asked.join().ok()).flatten() {
+        files.sort_by_key(|(path, ..)| !holding.contains(&path.to_string_lossy().to_lowercase()));
+    }
     scan.set(|progress| {
         progress.files = files.len();
-        progress.whole = files.iter().map(|(_, stat)| stat.size).sum();
+        progress.whole = files.iter().map(|(_, stat, _)| stat.size).sum();
         progress.state = State::Reading;
     });
     scan.tell(true);
@@ -214,18 +235,27 @@ fn run(scan: &Scan, query: &Query) {
                 scope.spawn(|| {
                     background();
                     let mut piece = vec![0u8; PIECE];
+                    // (Windows' filters, where this reader has had a file read by them, in a process of their own.)
+                    let mut filters = None;
                     loop {
                         let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((path, stat)) = files.get(at) else { return false };
+                        let Some((path, stat, how)) = files.get(at) else { return false };
                         if !scan.going() {
                             return true;
                         }
-                        match searched(scan, path, &mut piece) {
-                            Searched::Met(line, text) => {
+                        let read = |bytes: usize| scan.set(|progress| progress.read += bytes as u64);
+                        let found = match how {
+                            How::Text => searched(scan, path, &mut piece),
+                            How::Zipped(made) => super::documents::searched(path, *made, &mut Words::new(&scan.words), &mut piece, &|| scan.going(), &read),
+                            How::Filtered => super::filtered::searched(&mut filters, path, stat.size, &scan.words, &|| scan.going(), &read),
+                        };
+                        match found {
+                            Searched::Met(place, text) => {
                                 let (text, marks) = shown(&text, &scan.words);
-                                scan.set(|progress| progress.hits.push(Hit { path: path.clone(), line, text, marks, stat: *stat }));
+                                scan.set(|progress| progress.hits.push(Hit { path: path.clone(), at: place, text, marks, stat: *stat }));
                             }
                             Searched::Not => {}
+                            Searched::Unread => scan.set(|progress| progress.unread += 1),
                             Searched::Ended => return true,
                         }
                         scan.set(|progress| progress.searched += 1);
@@ -246,14 +276,34 @@ fn run(scan: &Scan, query: &Query) {
 const READERS: usize = 4;
 
 /// This thread at the background's priority: the disk and the processors left to what the user does.
-fn background() {
+pub(super) fn background() {
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
 }
 
+/// How a file is read: as text, as the zipped XML its kind is (see `documents`), or by Windows' filters (see
+/// `filtered`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum How {
+    Text,
+    Zipped(super::documents::Made),
+    Filtered,
+}
+
+/// How a file of `kind` (its extension, folded) is read, where it is one read.
+fn how(kind: &str) -> Option<How> {
+    if TEXT.contains(&kind) {
+        Some(How::Text)
+    } else if let Some(made) = super::documents::made(kind) {
+        Some(How::Zipped(made))
+    } else {
+        super::filtered::KINDS.contains(&kind).then_some(How::Filtered)
+    }
+}
+
 /// The files to read for `query`, on every drive on this PC's disks, as far as each is listed: the smallest first, of
 /// two as large the newest.
-fn to_read(query: &Query) -> Vec<(PathBuf, Stat)> {
+fn to_read(query: &Query) -> Vec<(PathBuf, Stat, How)> {
     let volumes = VOLUMES.lock().unwrap().clone();
     let mut files = Vec::new();
     for volume in volumes.iter().filter(|volume| volume.drive.backing == crate::drives::Backing::Disk) {
@@ -264,11 +314,12 @@ fn to_read(query: &Query) -> Vec<(PathBuf, Stat)> {
             if !entry.alive() || entry.folder() || entry.flags & (flag::HIDDEN | flag::SYSTEM | flag::CLOUD | flag::LINK) != 0 {
                 continue;
             }
-            if !query.lets_file(&index, place, TEXT) || out_of_the_way(&index, entry.parent, &mut away) {
+            let Some(how) = query.lets_file(&index, place, how) else { continue };
+            if out_of_the_way(&index, entry.parent, &mut away) {
                 continue;
             }
             if let Some(path) = index.path(place, &volume.drive.path) {
-                files.push((path, index.stat(place)));
+                files.push((path, index.stat(place), how));
             }
         }
     }
@@ -276,12 +327,13 @@ fn to_read(query: &Query) -> Vec<(PathBuf, Stat)> {
     files
 }
 
-/// What reading a file came to: the line of it shown (its number, its words), where it holds every word; not; or the
-/// search ended as it was read.
+/// What reading a file came to: the line of it shown (where it is, its words), where it holds every word; not; it
+/// could not be read; or the search ended as it was read.
 #[derive(Debug, PartialEq)]
-enum Searched {
-    Met(u64, String),
+pub(super) enum Searched {
+    Met(Place, String),
     Not,
+    Unread,
     Ended,
 }
 
@@ -302,28 +354,122 @@ impl Written {
     }
 }
 
-/// The file at `path` read for `scan`'s words.
+/// The text file at `path` read for `scan`'s words.
 fn searched(scan: &Scan, path: &Path, piece: &mut [u8]) -> Searched {
-    let Ok(file) = std::fs::File::open(path) else { return Searched::Not };
+    let Ok(file) = std::fs::File::open(path) else { return Searched::Unread };
     let mut lines = Lines::new(&scan.words);
     let read = lines.read(file, piece, || scan.going(), |bytes| scan.set(|progress| progress.read += bytes as u64));
     scan.tell(false);
     read
 }
 
-/// A file's lines looked at for words, as it is read: which of the words have been met, and the first line holding
-/// any of them.
-struct Lines<'a> {
+/// What a file says looked at for words, a line (or a paragraph, a row) at a time: which of the words have been met,
+/// and the first line holding any of them.
+pub(super) struct Words<'a> {
     words: &'a [String],
     met: Vec<bool>,
-    first: Option<(u64, String)>,
-    number: u64,
+    first: Option<(Place, String)>,
     folded: String,
+}
+
+impl<'a> Words<'a> {
+    pub(super) fn new(words: &'a [String]) -> Self {
+        Words { words, met: vec![false; words.len()], first: None, folded: String::new() }
+    }
+
+    /// The line `text`, at `at`, looked at: where it holds every word, what reading comes to.
+    pub(super) fn looked(&mut self, text: &str, at: &Place) -> Option<Searched> {
+        folded_into(&mut self.folded, text);
+        let mut any = false;
+        let mut all = true;
+        for (word, met) in self.words.iter().zip(&mut self.met) {
+            if self.folded.contains(word.as_str()) {
+                *met = true;
+                any = true;
+            } else {
+                all = false;
+            }
+        }
+        if all {
+            return Some(Searched::Met(at.clone(), text.to_string()));
+        }
+        if any && self.first.is_none() {
+            self.first = Some((at.clone(), text.to_string()));
+        }
+        None
+    }
+
+    /// What reading came to, the file read through: where its lines held all the words between them, the first
+    /// holding one.
+    pub(super) fn ended(&mut self) -> Searched {
+        match self.first.take() {
+            Some((at, text)) if self.met.iter().all(|&met| met) => Searched::Met(at, text),
+            _ => Searched::Not,
+        }
+    }
+
+    /// How many characters the longest word is.
+    pub(super) fn longest(&self) -> usize {
+        self.words.iter().map(|word| word.chars().count()).max().unwrap_or(0)
+    }
+}
+
+/// What a document says gathered a paragraph (or a row) at a time, to be looked at for words (see `Words`): one longer
+/// than `LINE_MOST` looked at in parts, each holding the end of the one before, as long as a word, so a word cut in two
+/// is met.
+pub(super) struct Gathered<'w, 'a> {
+    pub(super) words: &'w mut Words<'a>,
+    text: String,
+}
+
+impl<'w, 'a> Gathered<'w, 'a> {
+    pub(super) fn new(words: &'w mut Words<'a>) -> Self {
+        Gathered { words, text: String::new() }
+    }
+
+    /// `text` added to the paragraph `at` is in.
+    pub(super) fn add(&mut self, text: &str, at: &Place) -> Option<Searched> {
+        self.text.push_str(text);
+        if self.text.len() <= LINE_MOST {
+            return None;
+        }
+        let met = self.words.looked(&self.text, at);
+        let keep = self.text.char_indices().rev().nth(self.words.longest().saturating_sub(1)).map_or(0, |(at, _)| at);
+        self.text.drain(..keep);
+        met
+    }
+
+    pub(super) fn add_char(&mut self, char: char, at: &Place) -> Option<Searched> {
+        self.add(char.encode_utf8(&mut [0; 4]), at)
+    }
+
+    /// Whether the paragraph holds nothing so far.
+    pub(super) fn fresh(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// The character the paragraph so far ends with.
+    pub(super) fn last(&self) -> Option<char> {
+        self.text.chars().next_back()
+    }
+
+    /// The paragraph `at` is in ended: looked at, where it holds anything.
+    pub(super) fn ended(&mut self, at: &Place) -> Option<Searched> {
+        let met = if self.text.trim().is_empty() { None } else { self.words.looked(&self.text, at) };
+        self.text.clear();
+        met
+    }
+}
+
+/// A text file's lines looked at for words, as it is read.
+struct Lines<'a> {
+    words: Words<'a>,
+    number: u64,
 }
 
 impl<'a> Lines<'a> {
     fn new(words: &'a [String]) -> Self {
-        Lines { words, met: vec![false; words.len()], first: None, number: 1, folded: String::new() }
+        Lines { words: Words::new(words), number: 1 }
     }
 
     /// What `from` holds, read through in pieces (`going` asked before each, `read` told how many bytes each was):
@@ -339,7 +485,7 @@ impl<'a> Lines<'a> {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Searched::Not,
+                Err(_) => return Searched::Unread,
             };
             read(n);
             held.extend_from_slice(&piece[..n]);
@@ -369,7 +515,7 @@ impl<'a> Lines<'a> {
                 if let Some(met) = self.line(&held, written) {
                     return met;
                 }
-                let keep = kept_end(&held, written, self.words.iter().map(|word| word.chars().count()).max().unwrap_or(0));
+                let keep = kept_end(&held, written, self.words.longest());
                 held.drain(..held.len() - keep);
             }
         }
@@ -384,34 +530,14 @@ impl<'a> Lines<'a> {
                 return met;
             }
         }
-        match self.first.take() {
-            Some((number, text)) if self.met.iter().all(|&met| met) => Searched::Met(number, text),
-            _ => Searched::Not,
-        }
+        self.words.ended()
     }
 
     /// The line `bytes` (its end of line left out) looked at: where it holds every word, what reading comes to.
     fn line(&mut self, bytes: &[u8], written: Written) -> Option<Searched> {
         let text = decoded(bytes, written);
         let text = text.strip_suffix('\r').unwrap_or(&text);
-        folded_into(&mut self.folded, text);
-        let mut any = false;
-        let mut all = true;
-        for (word, met) in self.words.iter().zip(&mut self.met) {
-            if self.folded.contains(word.as_str()) {
-                *met = true;
-                any = true;
-            } else {
-                all = false;
-            }
-        }
-        if all {
-            return Some(Searched::Met(self.number, text.to_string()));
-        }
-        if any && self.first.is_none() {
-            self.first = Some((self.number, text.to_string()));
-        }
-        None
+        self.words.looked(text, &Place::Line(self.number))
     }
 }
 
@@ -548,24 +674,24 @@ mod tests {
     #[test]
     fn a_file_is_found_by_the_first_line_holding_its_words() {
         let text = "第一行\r\n讨论下一年度预算的分配\r\n年度预算 Draft 2027\n";
-        assert_eq!(read(text.as_bytes(), &["年度预算", "draft"]), Searched::Met(3, "年度预算 Draft 2027".into()));
-        assert_eq!(read(text.as_bytes(), &["年度预算"]), Searched::Met(2, "讨论下一年度预算的分配".into()));
-        assert_eq!(read("budget here\nand 2027 there".as_bytes(), &["2027", "budget"]), Searched::Met(1, "budget here".into()));
+        assert_eq!(read(text.as_bytes(), &["年度预算", "draft"]), Searched::Met(Place::Line(3), "年度预算 Draft 2027".into()));
+        assert_eq!(read(text.as_bytes(), &["年度预算"]), Searched::Met(Place::Line(2), "讨论下一年度预算的分配".into()));
+        assert_eq!(read("budget here\nand 2027 there".as_bytes(), &["2027", "budget"]), Searched::Met(Place::Line(1), "budget here".into()));
         assert_eq!(read(text.as_bytes(), &["年度预算", "决算"]), Searched::Not);
         // (Its last line, with no end of line.)
-        assert_eq!(read(b"a\nb\nlast words", &["words"]), Searched::Met(3, "last words".into()));
+        assert_eq!(read(b"a\nb\nlast words", &["words"]), Searched::Met(Place::Line(3), "last words".into()));
     }
 
     /// Words as each file writes them: UTF-8 with its mark or not, UTF-16 either way round, the system's code page
     /// (GBK here); a file holding zero bytes, unmarked, is not text.
     #[test]
     fn words_are_read_as_each_file_writes_them() {
-        assert_eq!(read("\u{FEFF}预算\n".as_bytes(), &["预算"]), Searched::Met(1, "预算".into()));
-        assert_eq!(read(&wide("一\r\n年度预算\r\n", false), &["预算"]), Searched::Met(2, "年度预算".into()));
-        assert_eq!(read(&wide("一\n年度预算", true), &["预算"]), Searched::Met(2, "年度预算".into()));
+        assert_eq!(read("\u{FEFF}预算\n".as_bytes(), &["预算"]), Searched::Met(Place::Line(1), "预算".into()));
+        assert_eq!(read(&wide("一\r\n年度预算\r\n", false), &["预算"]), Searched::Met(Place::Line(2), "年度预算".into()));
+        assert_eq!(read(&wide("一\n年度预算", true), &["预算"]), Searched::Met(Place::Line(2), "年度预算".into()));
         if unsafe { windows::Win32::Globalization::GetACP() } == 936 {
             // "预算" in GBK.
-            assert_eq!(read(&[b'x', b'\n', 0xD4, 0xA4, 0xCB, 0xE3, b'\n'], &["预算"]), Searched::Met(2, "预算".into()));
+            assert_eq!(read(&[b'x', b'\n', 0xD4, 0xA4, 0xCB, 0xE3, b'\n'], &["预算"]), Searched::Met(Place::Line(2), "预算".into()));
         }
         assert_eq!(read(b"MZ\x90\x00\x03\x00 budget", &["budget"]), Searched::Not);
     }
@@ -578,7 +704,7 @@ mod tests {
             let mut text = "x".repeat(LINE_MOST + PIECE - cut);
             text.push_str("年度预算 end");
             match read(text.as_bytes(), &["年度预算"]) {
-                Searched::Met(1, _) => {}
+                Searched::Met(Place::Line(1), _) => {}
                 other => panic!("cut {cut}: {other:?}"),
             }
         }
@@ -601,10 +727,10 @@ mod tests {
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let progress = scan.progress();
-            println!("{:6.1} s  {:?}  {} of {} files  {:.0} of {:.0} MB  {} found", begun.elapsed().as_secs_f64(), progress.state, progress.searched, progress.files, progress.read as f64 / 1e6, progress.whole as f64 / 1e6, progress.hits.len());
+            println!("{:6.1} s  {:?}  {} of {} files  {:.0} of {:.0} MB  {} found  {} unread", begun.elapsed().as_secs_f64(), progress.state, progress.searched, progress.files, progress.read as f64 / 1e6, progress.whole as f64 / 1e6, progress.hits.len(), progress.unread);
             if progress.state == State::Done {
                 for hit in progress.hits.iter().take(12) {
-                    println!("  {} : {} : {}", hit.path.display(), hit.line, hit.text);
+                    println!("  {} : {:?} : {}", hit.path.display(), hit.at, hit.text);
                 }
                 break;
             }
