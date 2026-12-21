@@ -1084,8 +1084,8 @@ mod mchose {
         /// The device read: what it is, its vendor and product where the reply tells them, its charge, whether it
         /// charges, and whether it was read on its cable.
         Read { kind: Kind, mouse: Option<(u16, u16)>, level: u8, charging: bool, cable: bool },
-        /// The receiver says its mouse is not there (asleep, or off).
-        Away,
+        /// The receiver says its device is not there (asleep, or off): what it is (a mouse, or a headset).
+        Away(Kind),
     }
 
     /// Reads the mice, keeping each as it was last read, by the receiver or cable it was read through.
@@ -1171,8 +1171,8 @@ mod mchose {
                         self.last.insert(at.clone(), device.clone());
                         read.push(device);
                     }
-                    Some(Answer::Away) => kept.push(self.last.get(at).map_or_else(
-                        || Device { key: format!("mchose:{at}"), name: name.clone(), kind: Kind::Mouse, via: Via::Receiver, level: None, charging: false, container: None },
+                    Some(Answer::Away(kind)) => kept.push(self.last.get(at).map_or_else(
+                        || Device { key: format!("mchose:{at}"), name: name.clone(), kind: *kind, via: Via::Receiver, level: None, charging: false, container: None },
                         |last| Device { charging: false, ..last.clone() },
                     )),
                     None => kept.extend(self.last.get(at).map(|last| Device { charging: false, ..last.clone() })),
@@ -1212,7 +1212,7 @@ mod mchose {
             return None;
         }
         if report[1..].iter().all(|byte| *byte == 0) {
-            return Some(Answer::Away);
+            return Some(Answer::Away(Kind::Mouse));
         }
         let turned = match report.get(1)? {
             byte if *byte == STATE_COMMAND ^ 0xFF => true,
@@ -1221,12 +1221,12 @@ mod mchose {
         };
         let told: Vec<u8> = report.get(2..13)?.iter().map(|byte| if turned { byte ^ 0xFF } else { *byte }).collect();
         if told.iter().all(|byte| *byte == 0) {
-            return Some(Answer::Away);
+            return Some(Answer::Away(Kind::Mouse));
         }
         // (On its cable the mouse answers for itself: there, whatever the link's fourth bit says.)
         let link = told[8];
         if link & 0x08 == 0 && link & 0x07 != 0 {
-            return Some(Answer::Away);
+            return Some(Answer::Away(Kind::Mouse));
         }
         let level = Some(told[9]).filter(|level| *level <= 100)?;
         let mouse = Some((u16::from_le_bytes([told[0], told[1]]), u16::from_le_bytes([told[2], told[3]]))).filter(|(vendor, _)| *vendor != 0);
@@ -1319,7 +1319,7 @@ mod mchose {
     /// tells no charge a headset has.
     pub(super) fn headset_answer(state: &[u8]) -> Option<Answer> {
         if *state.first()? == 0 {
-            return Some(Answer::Away);
+            return Some(Answer::Away(Kind::Headset));
         }
         let told = *state.get(1)?;
         let level = Some(told & 0x7F).filter(|level| *level <= 100)?;
@@ -1940,12 +1940,12 @@ mod tests {
         /// charge past 100 tell nothing.
         #[test]
         fn a_mouse_asleep_is_away() {
-            assert_eq!(state_answer(&state(true, 0x01, 0, 0)), Some(Answer::Away));
-            assert_eq!(state_answer(&state(false, 0x01, 55, 0)), Some(Answer::Away));
+            assert_eq!(state_answer(&state(true, 0x01, 0, 0)), Some(Answer::Away(Kind::Mouse)));
+            assert_eq!(state_answer(&state(false, 0x01, 55, 0)), Some(Answer::Away(Kind::Mouse)));
             let mut zeros = vec![0u8; 21];
             zeros[0] = 0x11;
-            assert_eq!(state_answer(&zeros), Some(Answer::Away));
-            assert_eq!(state_answer(&state(true, 0x00, 0, 0).iter().enumerate().map(|(at, byte)| if at < 2 { *byte } else { 0xFF }).collect::<Vec<_>>()), Some(Answer::Away));
+            assert_eq!(state_answer(&zeros), Some(Answer::Away(Kind::Mouse)));
+            assert_eq!(state_answer(&state(true, 0x00, 0, 0).iter().enumerate().map(|(at, byte)| if at < 2 { *byte } else { 0xFF }).collect::<Vec<_>>()), Some(Answer::Away(Kind::Mouse)));
             let mut other = state(true, 0x09, 50, 0);
             other[0] = 0x12;
             assert_eq!(state_answer(&other), None);
@@ -1981,7 +1981,7 @@ mod tests {
             assert_eq!(state(&[0x01, 0xC9, 0xC0]), read(73, true));
             assert_eq!(state(&[0x01, 0x40, 0x49]), read(64, false));
             assert_eq!(state(&[0x01, 0x64, 0x00]), read(100, false));
-            assert_eq!(state(&[0x00, 0x00, 0x00]), Some(Answer::Away));
+            assert_eq!(state(&[0x00, 0x00, 0x00]), Some(Answer::Away(Kind::Headset)));
             assert_eq!(state(&[0x01, 0x65, 0x00]), None);
             assert_eq!(headset_data(&reply(0x0B, &[0x01, 0x49, 0x40]), 0x0C), None);
             let mut other = reply(0x0B, &[0x01, 0x49, 0x40]);
@@ -2016,20 +2016,23 @@ mod tests {
             let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), read(80)), (at("vid_3837&pid_9999"), "Keyboard".into(), None)]);
             assert_eq!(shown.len(), 1);
             assert_eq!((shown[0].level, shown[0].kind, shown[0].via), (Some(80), Kind::Mouse, Via::Receiver));
-            for answer in [Some(Answer::Away), None] {
+            for answer in [Some(Answer::Away(Kind::Mouse)), None] {
                 let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), answer)]);
                 assert_eq!(shown.len(), 1);
                 assert_eq!(shown[0].level, Some(80));
             }
             let cable = Some(Answer::Read { kind: Kind::Mouse, mouse: Some((0x3837, 0x100B)), level: 82, charging: true, cable: true });
-            let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), Some(Answer::Away)), (at("vid_3837&pid_100b"), "A7 V2".into(), cable)]);
+            let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), Some(Answer::Away(Kind::Mouse))), (at("vid_3837&pid_100b"), "A7 V2".into(), cable)]);
             assert_eq!(shown.len(), 1);
             assert_eq!((shown[0].level, shown[0].charging, shown[0].via), (Some(82), true, Via::Cable));
             assert!(reader.took(Vec::new()).is_empty());
-            let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), Some(Answer::Away))]);
+            let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), Some(Answer::Away(Kind::Mouse)))]);
             assert_eq!(shown.len(), 1);
             assert_eq!(shown[0].level, None);
             assert_eq!(Reader::seeded(&reader.kept()).kept(), reader.kept());
+            // A headset asleep, never read, is shown a headset, unread.
+            let shown = Reader::default().took(vec![(at("vid_3837&pid_4031"), "V9 Pro 2".into(), Some(Answer::Away(Kind::Headset)))]);
+            assert_eq!((shown.len(), shown[0].kind, shown[0].level), (1, Kind::Headset, None));
         }
     }
 

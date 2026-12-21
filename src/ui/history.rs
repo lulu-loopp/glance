@@ -267,10 +267,14 @@ fn asking(pc: &str, asks: &mpsc::Receiver<(u64, LookAsk)>, came: &Mutex<Option<C
     }
 }
 
-/// Whether `ask` only slid on from `was` as the day went: as long a range (following the present, or where it was), the
-/// strip's day later, all else alike.
+/// Whether `ask` only slid on from `was` as the day went: the strip's day later (by the time gone since), the range
+/// where it was, or later by as much where both end at the present (following it), as long, all else alike. A range
+/// moved elsewhere, however long, did not slide (one of the past moved on by just the time gone among them).
 fn slid(was: &LookAsk, ask: &LookAsk) -> bool {
-    was.till - was.from == ask.till - ask.from && LookAsk { from: was.from, till: was.till, day_from: was.day_from, ..ask.clone() } == *was
+    let Some(gone) = ask.day_from.checked_sub(was.day_from) else { return false };
+    let at_present = |ask: &LookAsk| ask.till == ask.day_from + SECONDS;
+    let followed = ask.from == was.from || (ask.from.checked_sub(was.from) == Some(gone) && at_present(was) && at_present(ask));
+    followed && was.till - was.from == ask.till - ask.from && LookAsk { from: was.from, till: was.till, day_from: was.day_from, ..ask.clone() } == *was
 }
 
 /// Why a paired PC's history is not shown: what is said, what more, and whether it may be asked again.
@@ -718,9 +722,9 @@ impl Viewer {
             self.moves_every = None;
             return;
         }
-        let stops: Vec<(Stop, Option<Second>)> = self.looked.as_ref().map_or_else(Vec::new, |looked| looked.stops.clone());
-        for (stop, last) in stops.iter().rev().take(STOPS_SHOWN) {
-            self.paint_stop(frame, p, theme, Rect { x: PAGE_X, y, w: page_w, h: STOP_H }, stop, last.as_ref(), hot);
+        let stops: Vec<(Stop, Option<Second>, looked::ErrorsTold)> = self.looked.as_ref().map_or_else(Vec::new, |looked| looked.stops.clone());
+        for (stop, last, errors) in stops.iter().rev().take(STOPS_SHOWN) {
+            self.paint_stop(frame, p, theme, Rect { x: PAGE_X, y, w: page_w, h: STOP_H }, stop, last.as_ref(), errors, hot);
             y += STOP_H + GAP;
         }
         // The chart's card down to the window's foot, the busiest programs' under it: the chart kept at least so tall,
@@ -793,7 +797,7 @@ impl Viewer {
                     // (Till a range is chosen: before the latest stop that has readings, as this PC's, else the last
                     // ten minutes.)
                     if !self.chosen {
-                        self.view = answer.looked.stops.iter().rev().find_map(|(stop, _)| stop.last).map_or(View::LAST, View::before);
+                        self.view = answer.looked.stops.iter().rev().find_map(|(stop, ..)| stop.last).map_or(View::LAST, View::before);
                     }
                     self.looked = Some(answer.looked);
                 }
@@ -1075,7 +1079,7 @@ impl Viewer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_stop(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, stop: &Stop, last: Option<&Second>, hot: Option<Target>) {
+    fn paint_stop(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, stop: &Stop, last: Option<&Second>, errors: &looked::ErrorsTold, hot: Option<Target>) {
         let lang = self.lang;
         Self::card(frame, p, r);
         frame.fill_circle(theme.signal, Point { x: r.x + 22.0, y: r.y + 23.0 }, 4.0);
@@ -1084,7 +1088,7 @@ impl Viewer {
         let words_w = r.w - 44.0 - 160.0;
         let title = stop_title(stop.last.unwrap_or(stop.logged), lang);
         frame.text(&title, font, p.text, r.x + 36.0, frame.line_in(font, r.y + 13.0, 20.0), words_w, Align::Start);
-        frame.text(&windows_said(stop, lang), note, p.text2, r.x + 36.0, frame.line_in(note, r.y + 34.0, 17.0), words_w, Align::Start);
+        frame.text(&windows_said(stop, errors, lang), note, p.text2, r.x + 36.0, frame.line_in(note, r.y + 34.0, 17.0), words_w, Align::Start);
         frame.text(&last_read(last, lang), note, p.text2, r.x + 36.0, frame.line_in(note, r.y + 51.0, 17.0), words_w, Align::Start);
         // Its range's button, where something was kept before it.
         if let Some(last) = stop.last {
@@ -1170,7 +1174,7 @@ impl Viewer {
         }
         // (Its columns as they were asked: drawn where they are in the range shown till what is asked now comes.)
         let bucket_s = looked.ask.bucket_s;
-        let stops: Vec<Stop> = looked.stops.iter().map(|(stop, _)| stop.clone()).collect();
+        let stops: Vec<Stop> = looked.stops.iter().map(|(stop, ..)| stop.clone()).collect();
         // (A range that ends now slides on as the second goes, by a quarter of a pixel a frame at most, as the panel's
         // charts creep: drawn again as soon as it has moved so far, where that is within the second it is read in.)
         let live = till > at;
@@ -1518,7 +1522,7 @@ impl Viewer {
             hour += 3600;
             of_day = (of_day + 1) % 24;
         }
-        for (stop, _) in &looked.stops {
+        for (stop, ..) in &looked.stops {
             let Some(last) = stop.last.filter(|last| *last + 1 >= day_from) else { continue };
             frame.fill(theme.signal, x_of(last + 1) - 0.75, r.y + 2.0, 1.5, r.h - 4.0);
         }
@@ -2252,7 +2256,7 @@ fn stop_title(at: u32, lang: Lang) -> String {
 pub(crate) fn stopped_told(stopped: &crate::history::Stopped, lang: Lang) -> Told {
     let logged = (stopped.restart.logged / 1000) as u32;
     let stop = Stop { logged, last: Some(stopped.last.at), back: None, bug_check: stopped.restart.bug_check, errors: stopped.errors.clone() };
-    let (how, errors) = windows_logged(&stop, lang);
+    let (how, errors) = windows_logged(&stop, &looked::ErrorsTold::of(&stop.errors), lang);
     // (As a line begins: its first letter a capital.)
     let how = match lang {
         Lang::Zh => how,
@@ -2270,9 +2274,9 @@ pub(crate) struct Told {
     pub read: Vec<String>,
 }
 
-/// What Windows logged of a stop: whether a bug check stopped it, the hardware errors about it.
-fn windows_said(stop: &Stop, lang: Lang) -> String {
-    let (how, errors) = windows_logged(stop, lang);
+/// What Windows logged of a stop: whether a bug check stopped it, the hardware errors about it (as `told`).
+fn windows_said(stop: &Stop, told: &looked::ErrorsTold, lang: Lang) -> String {
+    let (how, errors) = windows_logged(stop, told, lang);
     let lead = lang.pick("Windows 记录：", "Windows logged: ");
     match errors {
         Some(errors) => format!("{lead}{how}{}{errors}", lang.pick("，", ", ")),
@@ -2281,8 +2285,8 @@ fn windows_said(stop: &Stop, lang: Lang) -> String {
 }
 
 /// What Windows logged of a stop, apart: how it stopped (its blue screen's code, where it had one), and the hardware
-/// errors it logged about it, where it did.
-fn windows_logged(stop: &Stop, lang: Lang) -> (String, Option<String>) {
+/// errors it logged about it, where it did (as `told`: all of them, where a paired PC sent only some).
+fn windows_logged(stop: &Stop, told: &looked::ErrorsTold, lang: Lang) -> (String, Option<String>) {
     let how = match stop.bug_check {
         Some(code) => format!("{}0x{code:08X}", lang.pick("蓝屏，停止代码 ", "blue screen, stop code ")),
         None => lang.pick("未正常关机，无蓝屏代码", "not shut down normally, no blue screen").to_string(),
@@ -2293,18 +2297,12 @@ fn windows_logged(stop: &Stop, lang: Lang) -> (String, Option<String>) {
         Part::Pcie => lang.pick("PCIe 设备", "PCIe device"),
         Part::Other => lang.pick("其他硬件", "other hardware"),
     };
-    let mut parts: Vec<Part> = Vec::new();
-    for error in &stop.errors {
-        if !parts.contains(&error.part) {
-            parts.push(error.part);
-        }
-    }
-    let errors = (!stop.errors.is_empty()).then(|| {
-        let named = parts.iter().map(|part| part_of(*part)).collect::<Vec<_>>().join(lang.pick("、", ", "));
-        let fatal = stop.errors.iter().any(|error| error.fatal);
+    let errors = (told.count > 0).then(|| {
+        let named = told.parts.iter().map(|part| part_of(*part)).collect::<Vec<_>>().join(lang.pick("、", ", "));
+        let fatal = told.fatal;
         match lang {
-            Lang::Zh => format!("前后 10 分钟内有 {} 条{}硬件错误（{named}）", stop.errors.len(), if fatal { "包含致命错误的" } else { "" }),
-            Lang::En => format!("{} hardware error{} within 10 min{} ({named})", stop.errors.len(), if stop.errors.len() == 1 { "" } else { "s" }, if fatal { ", one fatal" } else { "" }),
+            Lang::Zh => format!("前后 10 分钟内有 {} 条{}硬件错误（{named}）", told.count, if fatal { "包含致命错误的" } else { "" }),
+            Lang::En => format!("{} hardware error{} within 10 min{} ({named})", told.count, if told.count == 1 { "" } else { "s" }, if fatal { ", one fatal" } else { "" }),
         }
     });
     (how, errors)
@@ -2342,6 +2340,28 @@ mod tests {
 
     fn second(at: u32) -> Second {
         Second { at, interval_ms: 1000, cpu_limit: None, gpu_limit: None, values: [Some(50.0); FIELDS] }
+    }
+
+    /// A range slides on with the day only where it stays where it was or follows the present by the time gone: one as
+    /// long moved hours back, or a day gone back, is asked another way.
+    #[test]
+    fn a_range_slid_only_by_the_time_gone() {
+        let now = 1_800_000_000;
+        let was = LookAsk { from: now - 599, till: now + 1, bucket_s: 1, day_from: now + 1 - SECONDS, strip_s: 240, lines: vec![Field::CpuTemp], picked: None, over: false };
+        let later = |gone: u32, moved: u32| LookAsk { from: was.from + moved, till: was.till + moved, day_from: was.day_from + gone, ..was.clone() };
+        assert!(slid(&was, &was));
+        assert!(slid(&was, &later(5, 5)), "following the present");
+        assert!(slid(&was, &later(5, 0)), "where it was, the day on");
+        assert!(!slid(&was, &later(5, 3)), "moved by other than the time gone");
+        assert!(!slid(&was, &later(0, 3)), "moved with no time gone");
+        let back = LookAsk { from: was.from - 4 * 3600, till: was.till - 4 * 3600, ..was.clone() };
+        assert!(!slid(&was, &back), "as long, hours back");
+        assert!(!slid(&later(5, 5), &was), "the day gone back");
+        assert!(!slid(&was, &LookAsk { lines: vec![Field::GpuTemp], ..later(5, 5) }), "other lines");
+        let past = LookAsk { from: was.from - 3600, till: was.till - 3600, ..was.clone() };
+        let past_later = LookAsk { from: past.from + 5, till: past.till + 5, day_from: past.day_from + 5, ..past.clone() };
+        assert!(slid(&past, &LookAsk { day_from: past.day_from + 5, ..past.clone() }), "of the past, where it was");
+        assert!(!slid(&past, &past_later), "of the past, moved on by the time gone");
     }
 
     #[test]
@@ -2417,7 +2437,7 @@ mod tests {
         let seconds: Vec<Second> = (1_000..5_000).map(|at| Second { values: [Some((at % 17) as f32); FIELDS], ..second(at) }).collect();
         let of = |from: u32| {
             let shown: Vec<Second> = seconds.iter().filter(|second| second.at >= from && second.at < from + 3600).cloned().collect();
-            Summary::of(&shown, &asked(from, from + 3600, 5))
+            Summary::of(None, &shown, &asked(from, from + 3600, 5))
         };
         let (a, b) = (of(1_200), of(1_201));
         assert_eq!((a.first, b.first), (240, 240));
@@ -2433,18 +2453,19 @@ mod tests {
     /// a part whose limits were read but never held it back is told so.
     #[test]
     fn how_long_each_limit_held_a_part_back_is_told() {
-        let mut seconds: Vec<Second> = (0..200).map(|at| Second { cpu_limit: Some(Limit::Free), ..second(1_000 + at) }).collect();
+        // (Read each second, but two seconds apart from 1100 to 1190, held back by heat then.)
+        let mut seconds: Vec<Second> = (0..200).filter(|at| !(100..190).contains(at) || at % 2 == 0).map(|at| Second { cpu_limit: Some(Limit::Free), ..second(1_000 + at) }).collect();
         for second in &mut seconds[10..40] {
             second.cpu_limit = Some(Limit::Power);
         }
-        for second in &mut seconds[100..190] {
+        for second in seconds.iter_mut().filter(|second| (1_100..1_190).contains(&second.at)) {
             second.cpu_limit = Some(Limit::Thermal);
             second.interval_ms = 2000;
         }
-        let summary = Summary::of(&seconds, &asked(1_000, 1_200, 1));
-        assert_eq!(summary.held[0], vec![(Limit::Thermal, 180), (Limit::Power, 30)]);
+        let summary = Summary::of(None, &seconds, &asked(1_000, 1_200, 1));
+        assert_eq!(summary.held[0], vec![(Limit::Thermal, 90), (Limit::Power, 30)]);
         assert_eq!((summary.read, summary.held[1].clone()), ([true, false], Vec::new()));
-        let summary = Summary::of(&seconds[50..90], &asked(1_050, 1_090, 1));
+        let summary = Summary::of(seconds[..50].last(), &seconds[50..90], &asked(1_050, 1_090, 1));
         assert!(summary.read[0] && summary.held[0].is_empty());
         assert_eq!([lasted(45, Lang::Zh), lasted(150, Lang::Zh), lasted(3600, Lang::En), lasted(5000, Lang::Zh)], ["45 秒", "3 分钟", "1 h", "1 小时 23 分钟"]);
     }
@@ -2523,10 +2544,11 @@ mod tests {
     #[test]
     fn what_windows_logged_is_said_with_its_parts() {
         let stop = Stop { logged: 0, last: None, back: None, bug_check: None, errors: vec![HardwareError { logged: 0, part: Part::Processor, fatal: false }; 3] };
-        assert_eq!(windows_said(&stop, Lang::Zh), "Windows 记录：未正常关机，无蓝屏代码，前后 10 分钟内有 3 条硬件错误（处理器）");
+        let told = |stop: &Stop| looked::ErrorsTold::of(&stop.errors);
+        assert_eq!(windows_said(&stop, &told(&stop), Lang::Zh), "Windows 记录：未正常关机，无蓝屏代码，前后 10 分钟内有 3 条硬件错误（处理器）");
         let stop = Stop { bug_check: Some(0x124), errors: Vec::new(), ..stop };
-        assert_eq!(windows_said(&stop, Lang::En), "Windows logged: blue screen, stop code 0x00000124");
+        assert_eq!(windows_said(&stop, &told(&stop), Lang::En), "Windows logged: blue screen, stop code 0x00000124");
         let stop = Stop { errors: vec![HardwareError { logged: 0, part: Part::Memory, fatal: true }], ..stop };
-        assert_eq!(windows_logged(&stop, Lang::En), ("blue screen, stop code 0x00000124".to_string(), Some("1 hardware error within 10 min, one fatal (memory)".to_string())));
+        assert_eq!(windows_logged(&stop, &told(&stop), Lang::En), ("blue screen, stop code 0x00000124".to_string(), Some("1 hardware error within 10 min, one fatal (memory)".to_string())));
     }
 }

@@ -73,6 +73,20 @@ struct Adapter {
     device: Option<u32>,
     /// Whether it slept at the last sample (see `asleep`).
     asleep: bool,
+    /// What Windows' counters counted of it at the last sample (see `Counted`), and whether its driver has counted
+    /// how busy it is: from then on its use is told a sample late, as its driver's count is of then (see
+    /// `of_one_time`), whether or not a sample has its driver's count.
+    counted: Option<Counted>,
+    driver_counts: bool,
+}
+
+/// How busy an adapter was as Windows' counters counted it, between two samples: the one taken at `at` and the one
+/// before. Its driver's count, read as the sample at `at` asked for it, is of the same time (see `of_one_time`).
+#[derive(Clone, Debug, PartialEq)]
+struct Counted {
+    at: Instant,
+    usage: Option<f32>,
+    engines: Option<Vec<(String, f32)>>,
 }
 
 /// What is read less often than every sample (see `Sampler::sample`).
@@ -635,8 +649,14 @@ impl Sampler {
     /// last values, and all of theirs are unread. What the makers' libraries
     /// give is what they last read, taken as it is (read on their own thread
     /// as the sample before asked, samples `interval` apart), and asked again.
+    /// Where a driver counts how busy its card is, that count is of the time
+    /// before the sample before (as it was read): the card's use is told of
+    /// that time, Windows' counters' of it and the driver's together (see
+    /// `of_one_time`).
     fn sample_gpus(&mut self, collected: bool, interval: Duration) -> Vec<GpuSample> {
         let engines = if collected { self.engine_use() } else { None };
+        // (The libraries are asked again after this: what they read next begins after it.)
+        let sampled = Instant::now();
         if engines.is_none() {
             // The processes kept from an earlier look no longer know theirs.
             self.gpu_by_pid = None;
@@ -667,7 +687,7 @@ impl Sampler {
         }
         let (from_libraries, integrated) = (&self.from_libraries, &self.gpus_found.integrated);
         // Whether each sleeps now, asked of each just before it is read (see `read_gpus`).
-        read_gpus(self.hardware, &mut self.adapters, &DeviceManager, |at, adapter, asked| {
+        read_gpus(self.hardware, &mut self.adapters, &DeviceManager, |at, adapter: &mut Adapter, asked| {
             // An adapter the counters list nothing for has nothing
             // running; one with an instance not read has no use known.
             let kinds: Option<Vec<(String, f32)>> = engines.as_ref().filter(|(_, unread)| !unread.contains(&adapter.luid)).map(|(engines, _)| {
@@ -699,8 +719,12 @@ impl Sampler {
                 limit: None,
                 asleep: adapter.asleep,
             };
+            let before = adapter.counted.replace(Counted { at: sampled, usage: counted.usage, engines: counted.engines.clone() });
             let libraries = from_libraries.get(at).copied().flatten();
-            if asked { from_driver(libraries, integrated.get(at).copied().unwrap_or(false), self.graphics_power, adapter, counted) } else { counted }
+            let driver = libraries.filter(|_| asked).and_then(|read| read.more.busy.zip(read.more_began));
+            adapter.driver_counts |= driver.is_some();
+            let gpu = if asked { from_driver(libraries, integrated.get(at).copied().unwrap_or(false), self.graphics_power, adapter, counted) } else { counted };
+            of_one_time(gpu, before.as_ref(), driver, adapter.driver_counts, sampled)
         })
     }
 
@@ -769,8 +793,8 @@ const FROM_LIBRARIES_FOR: u32 = 2;
 
 /// `gpu` with what the adapter's driver gives now: its temperature, fan, clock and power, the rest from what its
 /// maker's library last read of it (`libraries`), Intel's graphics built into the CPU (`integrated`) drawing what the
-/// CPU counts its graphics' plane drew, its `graphics_power`, where it counts it. (Asked only of an adapter awake: see
-/// `driver_asked`.)
+/// CPU counts its graphics' plane drew, its `graphics_power`, where it counts it (how busy it was as its driver counted
+/// it is told apart, see `of_one_time`). (Asked only of an adapter awake: see `driver_asked`.)
 fn from_driver(libraries: Option<gpu_libraries::Read>, integrated: bool, graphics_power: Option<f32>, adapter: &Adapter, gpu: GpuSample) -> GpuSample {
     let perf = adapter_perf(adapter.kmt_handle);
     // (What Windows does not have of it, its maker's library may: Intel's graphics', so.)
@@ -787,11 +811,22 @@ fn from_driver(libraries: Option<gpu_libraries::Read>, integrated: bool, graphic
         // library said, of older ones, what the whole CPU drew), else what the library says.
         power: graphics_power.filter(|_| integrated).or_else(|| libraries.and_then(|read| read.power)),
         limit: libraries.and_then(|read| read.limit),
-        // As busy as its busiest engine Windows counts, or as its driver counts it where that is more: work Windows'
-        // counters miss (a model run on an RTX 3090 drawing 347 W, every engine idle in them) is in the driver's.
-        usage: busiest(gpu.usage, more.busy),
         ..gpu
     })
+}
+
+/// `gpu`'s use as Windows' counters and its driver counted it over one time, it being `now`. Its driver's count
+/// (`driver`: how busy, and when its reading began) is read as the sample before is taken, and is of the time before
+/// it. So an adapter whose driver `counts` how busy it is is told a sample late, as Windows counted it `before` (the
+/// sample before's, of that time), its use as busy as its busiest engine or as its driver counts it where that is
+/// more (work Windows' counters miss, a model run on an RTX 3090 drawing 347 W with every engine idle in them, is in
+/// the driver's). It is so at every sample from its driver's first count on, whatever its driver gave: a count not of
+/// that time (read before that sample was taken, the library slow, or none read) leaves the time as Windows counted
+/// it alone, no time told twice nor passed over. One whose driver counts none is told as Windows counted it now.
+fn of_one_time(gpu: GpuSample, before: Option<&Counted>, driver: Option<(f32, Instant)>, counts: bool, now: Instant) -> GpuSample {
+    let Some(before) = before.filter(|_| counts) else { return gpu };
+    let of_then = driver.filter(|(_, began)| (before.at..now).contains(began)).map(|(busy, _)| busy);
+    GpuSample { usage: busiest(before.usage, of_then), engines: before.engines.clone(), ..gpu }
 }
 
 /// The busier of two shares, either where one is unread.
@@ -827,7 +862,7 @@ fn driver_asked(hardware: bool, asleep: bool) -> bool {
 /// Each of `adapters` read by `read`, given its place among them and whether its driver is asked (see `driver_asked`),
 /// whether it sleeps asked of `power` just before it is read: after those before it were, whose drivers may have held
 /// the sample a while.
-fn read_gpus<T>(hardware: bool, adapters: &mut [Adapter], power: &impl PowerNow, mut read: impl FnMut(usize, &Adapter, bool) -> T) -> Vec<T> {
+fn read_gpus<T>(hardware: bool, adapters: &mut [Adapter], power: &impl PowerNow, mut read: impl FnMut(usize, &mut Adapter, bool) -> T) -> Vec<T> {
     adapters
         .iter_mut()
         .enumerate()
@@ -1750,7 +1785,7 @@ fn enumerate_gpus() -> (Vec<Adapter>, Vec<GpuInfo>) {
         let address = adapter_address(open.hAdapter);
         let identity = format!("{:04X}:{:04X}:{:08X}:{:02X}", desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision)
             + &address.map_or(String::new(), |(bus, device, function)| format!("@{bus}.{device}.{function}"));
-        adapters.push(Adapter { luid: (LowPart, HighPart), kmt_handle: open.hAdapter, vendor: desc.VendorId, address, device: devices.get(&(LowPart, HighPart)).copied(), asleep: false });
+        adapters.push(Adapter { luid: (LowPart, HighPart), kmt_handle: open.hAdapter, vendor: desc.VendorId, address, device: devices.get(&(LowPart, HighPart)).copied(), asleep: false, counted: None, driver_counts: false });
         let name_len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         infos.push(GpuInfo {
             slot,
@@ -2257,6 +2292,55 @@ mod tests {
         assert_eq!(super::busiest(None, None), None);
     }
 
+    /// A driver's count of how busy its card is, read as the sample before was taken, is told with what Windows counted
+    /// at that sample (of the same time), never with what it counts now: a second's work then idle is busy once, not
+    /// twice. One read before that sample (the library slow), or after this one began, is not told with it. A card
+    /// whose driver counts none is told as Windows counts it now.
+    #[test]
+    fn a_cards_use_is_of_one_time() {
+        use crate::reading::GpuSample;
+        use std::time::Duration;
+        let at = std::time::Instant::now();
+        let (later, now_at) = (at + Duration::from_millis(3), at + Duration::from_secs(1));
+        let before = super::Counted { at, usage: Some(100.0), engines: Some(vec![("3D".into(), 100.0)]) };
+        let now = GpuSample { usage: Some(0.0), engines: Some(vec![("3D".into(), 0.0)]), ..Default::default() };
+        let told = |before: &super::Counted, driver, counts| super::of_one_time(now.clone(), Some(before), driver, counts, now_at);
+        let shown = told(&before, Some((100.0, later)), true);
+        assert_eq!((shown.usage, shown.engines), (Some(100.0), before.engines.clone()), "the second worked, told once");
+        let idle = super::Counted { usage: Some(0.0), engines: Some(vec![("3D".into(), 0.0)]), ..before.clone() };
+        assert_eq!(told(&idle, Some((0.0, later)), true).usage, Some(0.0), "the idle second, idle");
+        assert_eq!(told(&idle, Some((97.0, later)), true).usage, Some(97.0), "work Windows missed");
+        assert_eq!(told(&idle, Some((97.0, at - Duration::from_millis(5))), true).usage, Some(0.0), "a driver's count of an earlier time");
+        assert_eq!(told(&idle, Some((97.0, now_at + Duration::from_millis(1))), true).usage, Some(0.0), "a driver's count of the time since");
+        let shown = told(&before, None, true);
+        assert_eq!((shown.usage, shown.engines), (Some(100.0), before.engines.clone()), "a sample with no driver's count, still a sample late");
+        let as_now = |told: GpuSample| (told.usage, told.engines);
+        assert_eq!(as_now(told(&before, None, false)), as_now(now.clone()), "a driver that counts none");
+        assert_eq!(as_now(super::of_one_time(now.clone(), None, None, true, now_at)), as_now(now), "no sample before");
+    }
+
+    /// Samples one after another, a driver's count missing at one of them: from the first count on, each time Windows
+    /// counted is told once and in order, none twice nor passed over. (The time before the first is told again as it
+    /// comes: till then the card was told as Windows counted it now.)
+    #[test]
+    fn a_missing_driver_count_tells_no_time_twice() {
+        use crate::reading::GpuSample;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let windows = [10.0, 20.0, 30.0, 40.0, 50.0];
+        let (mut kept, mut counts, mut shown) = (None::<super::Counted>, false, Vec::new());
+        for (n, usage) in windows.into_iter().enumerate() {
+            let at = start + Duration::from_secs(n as u64);
+            let gpu = GpuSample { usage: Some(usage), ..Default::default() };
+            let before = kept.replace(super::Counted { at, usage: Some(usage), engines: None });
+            // (The driver's count read just after the sample before, missing at the third: as busy as Windows counted.)
+            let driver = before.as_ref().filter(|_| n != 2).map(|before| (0.0, before.at + Duration::from_millis(2)));
+            counts |= driver.is_some();
+            shown.push(super::of_one_time(gpu, before.as_ref(), driver, counts, at).usage);
+        }
+        assert_eq!(shown, [Some(10.0), Some(10.0), Some(20.0), Some(30.0), Some(40.0)]);
+    }
+
     /// A graphics card's reading none gives (a driver's of a moment: a 5080's core at 174 °C, its fan at a negative
     /// count) is not shown; those a card gives are.
     #[test]
@@ -2385,7 +2469,7 @@ mod tests {
 
     /// The adapter of the maker `vendor` whose device is `device`, as the sampler found it.
     fn card(vendor: u32, device: u32) -> Adapter {
-        Adapter { luid: (device, 0), kmt_handle: 0, vendor, address: Some((device, 0, 0)), device: Some(device), asleep: false }
+        Adapter { luid: (device, 0), kmt_handle: 0, vendor, address: Some((device, 0, 0)), device: Some(device), asleep: false, counted: None, driver_counts: false }
     }
 
     /// A sampler of the meanwhile starts no GPU maker's library (nor makes the cards they would work on), a sampler of

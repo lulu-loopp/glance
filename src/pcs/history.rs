@@ -162,43 +162,70 @@ pub struct Answer {
 /// An ask waited for (its job), and what came of it (none yet).
 type Waited = (u64, Option<Result<Value, Unread>>);
 
-/// The ask waited for last.
-static ASKING: Mutex<Option<Waited>> = Mutex::new(None);
+/// The asks waited for, each by its job: one page's ask never takes another's place (two paired PCs' pages, one let
+/// go of as the other asks, wait apart).
+static ASKING: Mutex<Vec<Waited>> = Mutex::new(Vec::new());
 static CAME: Condvar = Condvar::new();
+/// Held as an ask is sent: whether it is still wanted is asked under it, so one let go of is never sent after one
+/// asked since (the helper keeps the newest of each PC's, and would let go of the wanted one for it).
+static SENDING: Mutex<()> = Mutex::new(());
 
 /// What the paired PC `pc` shows of `ask`, waited for while `wanted`: none where it is no longer.
 pub fn ask(pc: &str, ask: &LookAsk, wanted: impl Fn() -> bool) -> Option<Result<Answer, Unread>> {
     let job = crate::nearby::job();
-    *ASKING.lock().unwrap() = Some((job, None));
-    if !crate::nearby::command(&json!({ "kind": "history", "job": job, "pc": pc, "ask": asked_json(ask) })) {
-        return Some(Err(Unread::NotReached));
+    let waiting = Waiting::of(job);
+    {
+        let _sending = SENDING.lock().unwrap();
+        if !wanted() {
+            return None;
+        }
+        if !crate::nearby::command(&json!({ "kind": "history", "job": job, "pc": pc, "ask": asked_json(ask) })) {
+            return Some(Err(Unread::NotReached));
+        }
     }
-    let until = Instant::now() + ANSWER_FOR;
-    let came = {
+    let came = waiting.came(Instant::now() + ANSWER_FOR, wanted)?;
+    Some(came.and_then(|answer| answer_from(&answer, ask)))
+}
+
+/// An ask's job waited for, let go of as this is dropped (whatever came of it or did not).
+struct Waiting(u64);
+
+impl Waiting {
+    /// `job` waited for from now.
+    fn of(job: u64) -> Waiting {
+        ASKING.lock().unwrap().push((job, None));
+        Waiting(job)
+    }
+
+    /// What came of the job by `until` (late where nothing had), waited for while `wanted`: none where it no longer is.
+    fn came(&self, until: Instant, wanted: impl Fn() -> bool) -> Option<Result<Value, Unread>> {
         let mut asking = ASKING.lock().unwrap();
         loop {
-            match asking.as_mut() {
-                Some((asked, came @ Some(_))) if *asked == job => break came.take().expect("come"),
-                Some((asked, _)) if *asked == job => {}
-                _ => return None,
+            if let Some(came) = asking.iter_mut().find(|(asked, _)| *asked == self.0).and_then(|(_, came)| came.take()) {
+                return Some(came);
             }
-            let now = Instant::now();
             if !wanted() {
                 return None;
             }
+            let now = Instant::now();
             if now >= until {
-                break Err(Unread::Late);
+                return Some(Err(Unread::Late));
             }
             asking = CAME.wait_timeout(asking, WANTED_EVERY.min(until - now)).unwrap().0;
         }
-    };
-    Some(came.and_then(|answer| answer_from(&answer, ask)))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        ASKING.lock().unwrap().retain(|(asked, _)| *asked != self.0);
+    }
 }
 
 /// The answer the helper told for `job` (`history_read`), or why there was none (`history_unread`).
 pub fn answered(job: u64, answer: Result<Value, Unread>) {
     let mut asking = ASKING.lock().unwrap();
-    if let Some((_, came)) = asking.as_mut().filter(|(asked, _)| *asked == job) {
+    if let Some((_, came)) = asking.iter_mut().find(|(asked, _)| *asked == job) {
         *came = Some(answer);
         CAME.notify_all();
     }
@@ -206,10 +233,11 @@ pub fn answered(job: u64, answer: Result<Value, Unread>) {
 
 /// The link gone: what is waited for comes to nothing.
 pub fn gone() {
-    if let Some((_, came @ None)) = ASKING.lock().unwrap().as_mut() {
+    let mut asking = ASKING.lock().unwrap();
+    for (_, came) in asking.iter_mut().filter(|(_, came)| came.is_none()) {
         *came = Some(Err(Unread::NotReached));
-        CAME.notify_all();
     }
+    CAME.notify_all();
 }
 
 /// An answer as it came, read for `ask`: none sound, unreadable.
@@ -280,5 +308,27 @@ mod tests {
         cut["looked"] = json!(&answer["looked"].as_str().unwrap()[..40]);
         assert!(answer_from(&cut, &ask).is_err());
         assert!(answer_from(&json!({ "recording": true }), &ask).is_err());
+    }
+
+    /// Two asks waited for at once (two paired PCs' pages, the first let go of as the second asks) each get what came
+    /// of their own job, whichever began to wait first: the second is never left waiting for the first's.
+    #[test]
+    fn asks_waited_for_at_once_wait_apart() {
+        let (first, second) = (u64::MAX - 2, u64::MAX - 1);
+        let second_waits = Waiting::of(second);
+        let first_waits = Waiting::of(first);
+        let until = Instant::now() + Duration::from_secs(5);
+        let let_go = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| first_waits.came(until, || !let_go.load(std::sync::atomic::Ordering::Relaxed)));
+            let b = scope.spawn(|| second_waits.came(until, || true));
+            let_go.store(true, std::sync::atomic::Ordering::Relaxed);
+            answered(second, Ok(json!("second")));
+            assert!(a.join().unwrap().is_none(), "the first, no longer wanted, comes to nothing");
+            assert_eq!(b.join().unwrap().map(Result::ok), Some(Some(json!("second"))));
+        });
+        drop(first_waits);
+        drop(second_waits);
+        assert!(ASKING.lock().unwrap().iter().all(|(job, _)| *job != first && *job != second), "both let go of");
     }
 }

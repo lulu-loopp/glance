@@ -3786,13 +3786,12 @@ fn takes(hits: &[view::HitBox], from: (f32, f32), size: (f32, f32), pinned: bool
     // its widget moved by it (its words there to be written in). Each only where it is the first thing under the press
     // that a press acts on, as the panel takes it (past what it lies in, the room things are dropped in): a button on
     // a note's card, the one that writes a new note, is that button's.
-    for &(.., hit) in hits.iter().filter(|hit| under(hit)).filter(|hit| hit.4.takes_press()) {
+    if let Some(&(.., hit)) = hits.iter().filter(|hit| under(hit)).find(|hit| hit.4.takes_press()) {
         match hit {
             view::Hit::App(number) => return Takes::App(number),
             view::Hit::Note(number) if !hits.iter().any(|one| one.4 == view::Hit::Words(number)) => return Takes::Note(number),
             _ => {}
         }
-        break;
     }
     // The sound's track: slid along till let go (pinned or not: that is not moving it).
     if let Some(track) = hits.iter().filter(|hit| hit.4.slider().is_some()).find(under) {

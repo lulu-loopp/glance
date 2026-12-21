@@ -109,6 +109,9 @@ pub struct Read {
     /// Its power, in watts.
     pub power: Option<f32>,
     pub more: More,
+    /// When the reading of `more` began (none: not read lately). Its driver's count of how busy the card is is of the
+    /// time just before (see `More::busy`).
+    pub more_began: Option<Instant>,
     /// What holds its clock back (only NVIDIA's library says).
     pub limit: Option<GpuLimit>,
 }
@@ -151,6 +154,7 @@ impl Readings {
         (power.is_some() || more.is_some() || limit.is_some()).then(|| Read {
             power: power.and_then(|(_, watts)| watts),
             more: more.map_or_else(More::default, |(_, more)| more),
+            more_began: more.map(|(began, _)| began),
             limit: limit.and_then(|(_, limit)| limit),
         })
     }
@@ -441,11 +445,12 @@ impl GpuLibraries {
     }
 
     /// What was read lately of each card, by its place among the cards: each reading whose reading began within
-    /// `within` (one older is not shown as now), another reading asked (one asked and not yet begun is not asked
-    /// twice). Never waited for.
+    /// `within` (one older is not shown as now), then another reading asked (one asked and not yet begun is not asked
+    /// twice). What is taken was all read before this was asked: none of what it asks is in it. Never waited for.
     pub fn take(&self, within: Duration) -> Vec<Option<Read>> {
+        let read = self.shared.lock().unwrap().read_within(within, Instant::now());
         let _ = self.ask.try_send(());
-        self.shared.lock().unwrap().read_within(within, Instant::now())
+        read
     }
 
     /// What the cards' looking up has come to, if it has changed since this was last asked.
@@ -765,9 +770,9 @@ pub(crate) mod tests {
         let readings = Readings { power: Some((now, Some(3.0))), more: Some((before, more)), limit: Some((now, Some(GpuLimit::Power))) };
         let shared = Shared { read: vec![readings, Readings { power: Some((before, Some(9.0))), ..Readings::default() }], ..Shared::default() };
         let within = Duration::from_secs(2);
-        assert_eq!(shared.read_within(within, now + within), [Some(Read { power: Some(3.0), more: More::default(), limit: Some(GpuLimit::Power) }), None]);
+        assert_eq!(shared.read_within(within, now + within), [Some(Read { power: Some(3.0), more: More::default(), more_began: None, limit: Some(GpuLimit::Power) }), None]);
         assert_eq!(shared.read_within(within, now + Duration::from_millis(2001)), [None, None]);
-        assert_eq!(shared.read_within(Duration::from_secs(4), now), [Some(Read { power: Some(3.0), more, limit: Some(GpuLimit::Power) }), Some(Read { power: Some(9.0), ..Read::default() })]);
+        assert_eq!(shared.read_within(Duration::from_secs(4), now), [Some(Read { power: Some(3.0), more, more_began: Some(before), limit: Some(GpuLimit::Power) }), Some(Read { power: Some(9.0), ..Read::default() })]);
     }
 
     /// A call into a library under way for longer than a reading may be is noted once, by the time it has taken awake,
@@ -892,9 +897,10 @@ pub(crate) mod tests {
         assert_eq!(awaited(&libraries, GpuLibraries::found).lines, ["GPU power, card 2: NVML"]);
         let_go.send(()).unwrap();
         assert_eq!(awaited(&libraries, GpuLibraries::found).lines, ["GPU power, card 2: NVML", "Intel's graphics library: no graphics of Intel's"]);
-        // (Each reading told as it is read, the card's power before what holds its clock back: all of them waited for.)
+        // (Each reading told as it is read, the card's power before what holds its clock back: all of them waited for,
+        // when each began aside.)
         let read = [Some(Read { power: Some(42.0), limit: Some(GpuLimit::Power), ..Read::default() })];
-        awaited(&libraries, |libraries| read_lately(libraries).filter(|lately| *lately == read));
+        awaited(&libraries, |libraries| read_lately(libraries).filter(|lately| lately.iter().map(|read| read.map(|read| Read { more_began: None, ..read })).eq(read)));
     }
 
     /// A reading under way, however long it takes, holds nothing that takes from the libraries: taken from at once,
