@@ -1300,14 +1300,23 @@ impl Finder {
         if self.menu.as_mut().and_then(|(menu, _)| menu.pointer_left()) == Some(true) {
             self.end_menu(None);
         }
-        let hovered = self.hovered();
-        let open = self.menu.is_none() && self.visible();
+        // (Where the pointer is on the screen, not as this window was last told: a list up takes the pointer from it.)
+        let mut cursor = POINT::default();
+        let hovered = unsafe { GetCursorPos(&mut cursor) }.ok().and_then(|_| {
+            let (x, y) = self.on_sheet(cursor);
+            self.hit_at(x, y)
+        });
+        let visible = self.visible();
         let mut waiting = self.menu.as_ref().is_some_and(|(menu, _)| menu.looked());
         let mut rested = None;
         for (hit, rest) in &mut self.rests {
-            match rest.follow(open && hovered == Some(*hit), false, false, now) {
+            // (The pointer on a button is on it while its own list is up: pressed, or chosen from, the list is opened by
+            // resting there no more till the pointer has left. Another list up, it is off every button.)
+            let up = matches!((&self.menu, *hit), (Some((_, MenuOf::Sort)), Hit::Sort) | (Some((_, MenuOf::Scope(_))), Hit::Scope));
+            let other = self.menu.is_some() && !up;
+            match rest.follow(visible && !other && hovered == Some(*hit), false, up, now) {
                 crate::ui::outputs::Act::Open => rested = Some(*hit),
-                crate::ui::outputs::Act::Wait(_) => waiting = true,
+                crate::ui::outputs::Act::Wait(_) if !up => waiting = true,
                 _ => {}
             }
         }
