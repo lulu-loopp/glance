@@ -10894,7 +10894,7 @@ otepad.exe", "Notepad"),
             let ids: Vec<String> = heights.iter().map(|(id, _)| id.clone()).collect();
             assert!(ids.len() >= 6 && ids.iter().any(|id| id == "processes"), "{ids:?}");
             for (edge, work) in [(crate::settings::Edge::Right, (2560.0, 1400.0)), (crate::settings::Edge::Right, (1280.0, 700.0)), (crate::settings::Edge::Top, (1920.0, 1040.0)), (crate::settings::Edge::Left, (900.0, 1600.0))] {
-                let opening = crate::ui::arrange::Opening::new(&theme, edge, &lanes, wide(&scene), crate::ui::forms::shows(&scene), work, None, 1.0, crate::ui::arrange::Want::Itself, seen.clone());
+                let opening = crate::ui::arrange::Opening::new(&theme, edge, &lanes, wide(&scene), crate::ui::forms::shows(&scene), work, None, 1.0, crate::ui::arrange::Want::Itself, seen.clone(), 0.0);
                 assert!(opening.lays_out(&ids));
                 assert!(!opening.overflows(|id, seen, detail| lane_least(&scene, id, seen, detail)), "{skin:?} {edge:?} {work:?}");
             }

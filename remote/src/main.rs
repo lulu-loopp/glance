@@ -474,16 +474,22 @@ impl Helper {
             if self.state.lock().unwrap().night.is_some() {
                 return Ok(());
             }
-            // The lights first: they may take OpenRGB a while to reach.
-            let lit = self.lights(false);
-            // Muted, if it is not already (then it stays so after: it was muted before night).
-            let muted = actions::volume().is_some_and(|(_, muted)| !muted) && actions::set_volume(None, Some(true)).is_ok();
-            let power = power::save();
-            let dark = self.screens_off();
-            let night = Night { power, muted };
-            // (Kept, so that night is ended by the next helper where this one ends first.)
-            let _ = Config::change(|config| config.night = Some(night.clone()));
-            self.state.lock().unwrap().night = Some(night);
+            // The lights put out meanwhile: they may take OpenRGB a while to reach (40 s, one started not answering),
+            // and the screens wait for none of it.
+            let (lit, dark) = std::thread::scope(|scope| {
+                let lights = scope.spawn(|| self.lights(false));
+                // Muted, if it is not already (then it stays so after: it was muted before night).
+                let muted = actions::volume().is_some_and(|(_, muted)| !muted) && actions::set_volume(None, Some(true)).is_ok();
+                let power = power::save();
+                // Night is had and kept as soon as what it ends by is known, before the screens go out and before the
+                // lights are waited for. A touch while they are waited for then ends it (once this has finished), and
+                // a helper ended meanwhile has the next one end it.
+                let night = Night { power, muted };
+                let _ = Config::change(|config| config.night = Some(night.clone()));
+                self.state.lock().unwrap().night = Some(night);
+                let dark = self.screens_off();
+                (lights.join().unwrap_or_else(|_| Err("the lights could not be put out".into())), dark)
+            });
             journal::note(format!("night began (lights: {}; screens: {})", lit.as_ref().map_or_else(|error| error.as_str(), |_| "out"), dark.as_ref().map_or_else(|error| error.as_str(), |_| "out")));
             lit.and(dark)
         } else {

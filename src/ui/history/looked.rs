@@ -81,8 +81,9 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Of the seconds `shown` (in order, within the range `ask` asks), in its columns.
-    pub fn of(shown: &[Second], ask: &LookAsk) -> Summary {
+    /// Of the seconds `shown` (in order, within the range `ask` asks), in its columns, the second kept `before` them
+    /// (where there is one) holding its part back for as much of the range as it stands for.
+    pub fn of(before: Option<&Second>, shown: &[Second], ask: &LookAsk) -> Summary {
         let (from, bucket_s) = (ask.from, ask.bucket_s);
         let first = from / bucket_s;
         let buckets = ask.columns();
@@ -91,8 +92,27 @@ impl Summary {
         let mut limits = [vec![None; buckets], vec![None; buckets]];
         let mut lasted = [[0f32; 5], [0f32; 5]];
         let mut read = [false; 2];
-        for second in shown {
+        // How long of the range a second stands for (s): as long as readings were being taken apart, a second at least
+        // (one is kept a second, however often they were taken), from its second, no further than the `next` reading,
+        // nor out of the range. However the readings were taken, a limit holds no longer than the range is.
+        let stood = |second: &Second, next: Option<&Second>| {
+            let begins = (second.at as u64 * 1000).max(from as u64 * 1000);
+            let next = next.map_or(u64::MAX, |next| next.at as u64 * 1000);
+            let ends = (second.at as u64 * 1000 + second.interval_ms.max(1000) as u64).min(next).min(ask.till as u64 * 1000);
+            ends.saturating_sub(begins) as f32 / 1000.0
+        };
+        // (The second before the range, read before it began, as long as it stands for within it: its limits alone.)
+        if let Some(before) = before.filter(|before| before.at < from) {
+            let stood = stood(before, shown.first());
+            for (lane, limit) in [before.cpu_limit, before.gpu_limit].into_iter().enumerate() {
+                let Some(limit) = limit.filter(|_| stood > 0.0) else { continue };
+                read[lane] = true;
+                lasted[lane][strength(limit) as usize] += stood;
+            }
+        }
+        for (n, second) in shown.iter().enumerate() {
             let bucket = ((second.at / bucket_s - first) as usize).min(buckets - 1);
+            let stood = stood(second, shown.get(n + 1));
             for field in Field::ALL {
                 let Some(value) = second.get(field) else { continue };
                 let stat: &mut Option<Stat> = &mut stats[field as usize];
@@ -103,12 +123,11 @@ impl Summary {
                 let sum = &mut sums[field as usize][bucket];
                 *sum = (sum.0 + value as f64, sum.1 + 1, second.at, second.interval_ms);
             }
-            for (at, limit) in [second.cpu_limit, second.gpu_limit].into_iter().enumerate() {
+            for (lane, limit) in [second.cpu_limit, second.gpu_limit].into_iter().enumerate() {
                 let Some(limit) = limit else { continue };
-                read[at] = true;
-                // (Each reading stands for as long as readings were being taken apart.)
-                lasted[at][strength(limit) as usize] += second.interval_ms as f32 / 1000.0;
-                let strongest = &mut limits[at][bucket];
+                read[lane] = true;
+                lasted[lane][strength(limit) as usize] += stood;
+                let strongest = &mut limits[lane][bucket];
                 if strongest.is_none_or(|was| strength(limit) > strength(was)) {
                     *strongest = Some(limit);
                 }
@@ -175,9 +194,31 @@ impl DayLine {
     }
 }
 
+/// The hardware errors Windows logged about a stop, as its card tells them: how many, the parts they were of (in the
+/// order each was first logged), and whether any was fatal. Of all it logged, where a paired PC sent only some of them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ErrorsTold {
+    pub count: usize,
+    pub parts: Vec<Part>,
+    pub fatal: bool,
+}
+
+impl ErrorsTold {
+    /// Of `errors`.
+    pub fn of(errors: &[HardwareError]) -> ErrorsTold {
+        let mut parts = Vec::new();
+        for error in errors {
+            if !parts.contains(&error.part) {
+                parts.push(error.part);
+            }
+        }
+        ErrorsTold { count: errors.len(), parts, fatal: errors.iter().any(|error| error.fatal) }
+    }
+}
+
 /// What the page shows of a PC for what `ask` asks: whether anything was kept, the readings kept over the day and
 /// whether each part's limits were, what the range holds (see `Summary`), its last second, the stops (each with the
-/// last second kept before it), the day drawn on the strip, and the busiest programs told (see `LookAsk`), with the
+/// last second kept before it and its errors as told), the day drawn on the strip, and the busiest programs told (see `LookAsk`), with the
 /// five seconds they are of and whether any were kept.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Looked {
@@ -187,7 +228,7 @@ pub struct Looked {
     pub lanes: [bool; 2],
     pub summary: Summary,
     pub last: Option<Second>,
-    pub stops: Vec<(Stop, Option<Second>)>,
+    pub stops: Vec<(Stop, Option<Second>, ErrorsTold)>,
     pub strip: Vec<DayLine>,
     pub moments: bool,
     pub moment: Option<u32>,
@@ -219,9 +260,9 @@ pub fn look(seconds: &[Second], moments: &[Moment], stops: &[Stop], ask: &LookAs
         any: !seconds.is_empty(),
         kept,
         lanes,
-        summary: Summary::of(shown, ask),
+        summary: Summary::of(seconds[..seconds.partition_point(|second| second.at < ask.from)].last(), shown, ask),
         last: shown.last().cloned(),
-        stops: stops.iter().map(|stop| (stop.clone(), stop.last.and_then(at_second))).collect(),
+        stops: stops.iter().map(|stop| (stop.clone(), stop.last.and_then(at_second), ErrorsTold::of(&stop.errors))).collect(),
         strip,
         moments: !moments.is_empty(),
         moment: if ask.over { None } else { told.map(|moment| moment.at) },
@@ -291,6 +332,10 @@ struct SentStop {
     bug_check: Option<u32>,
     /// Each error: when it was logged (ms), its part (0 processor, 1 memory, 2 PCI Express, 3 other), whether fatal.
     errors: Vec<(u64, u8, bool)>,
+    /// All the errors logged, where more were than are sent: how many, their parts (as `errors` has them), whether any
+    /// was fatal. A Glance before 0.5.6 sends none (what it sent is all that is told).
+    #[serde(default)]
+    told: Option<(u32, Vec<u8>, bool)>,
     second: Option<SentSecond>,
 }
 
@@ -396,12 +441,13 @@ pub fn sent(looked: &Looked) -> Vec<u8> {
         // (The latest, where there are more than are sent.)
         stops: looked.stops[looked.stops.len().saturating_sub(MOST_STOPS)..]
             .iter()
-            .map(|(stop, second)| SentStop {
+            .map(|(stop, second, told)| SentStop {
                 logged: stop.logged,
                 last: stop.last,
                 back: stop.back,
                 bug_check: stop.bug_check,
                 errors: kept_errors(&stop.errors).into_iter().map(|error| (error.logged, part_byte(error.part), error.fatal)).collect(),
+                told: Some((u32::try_from(told.count).unwrap_or(u32::MAX), told.parts.iter().copied().map(part_byte).collect(), told.fatal)),
                 second: second.as_ref().map(SentSecond::of),
             })
             .collect(),
@@ -466,11 +512,34 @@ pub fn received(json: &[u8], ask: &LookAsk) -> Option<Looked> {
             return None;
         }
         let errors = stop.errors.into_iter().take(MOST_ERRORS).map(|(logged, part, fatal)| Some(HardwareError { logged, part: part_of(part)?, fatal })).collect::<Option<Vec<_>>>()?;
+        // (All it logged: the errors sent, and as many more as it says were left out. All sent, it is what they tell.
+        // Some left out, it is at least what those sent tell, each part once, with no more parts, nor a fatal one, than
+        // the errors left out could be of.)
+        let sent_told = ErrorsTold::of(&errors);
+        let told = match stop.told {
+            None => sent_told,
+            Some((count, parts, fatal)) => {
+                let told = ErrorsTold { count: count as usize, parts: parts.into_iter().map(part_of).collect::<Option<Vec<_>>>()?, fatal };
+                let left_out = told.count.checked_sub(errors.len())?;
+                let once = told.parts.iter().enumerate().all(|(at, part)| !told.parts[..at].contains(part));
+                let more_parts = told.parts.iter().filter(|part| !sent_told.parts.contains(part)).count();
+                let fatal_left_out = usize::from(told.fatal && !sent_told.fatal);
+                let sound = if left_out == 0 {
+                    told == sent_told
+                } else {
+                    once && sent_told.parts.iter().all(|part| told.parts.contains(part)) && (told.fatal || !sent_told.fatal) && more_parts.max(fatal_left_out) <= left_out
+                };
+                if !sound {
+                    return None;
+                }
+                told
+            }
+        };
         let second = match stop.second {
             Some(second) => Some(second.second()?),
             None => None,
         };
-        stops.push((Stop { logged: stop.logged, last: stop.last, back: stop.back, bug_check: stop.bug_check, errors }, second));
+        stops.push((Stop { logged: stop.logged, last: stop.last, back: stop.back, bug_check: stop.bug_check, errors }, second, told));
     }
     let points = (SECONDS / ask.strip_s + 2) as usize;
     let mut strip = Vec::new();
@@ -660,6 +729,68 @@ mod tests {
         let errors = &read.stops.last().unwrap().0.errors;
         assert_eq!(errors.len(), MOST_ERRORS);
         assert!(errors.iter().any(|error| error.fatal));
+    }
+
+    /// Where more errors were logged about a stop than are sent, all of them are told: how many, of which parts, and
+    /// whether one was fatal. A Glance before 0.5.6, which tells nothing of them but those sent, is read as before, and
+    /// a tally that does not cover what was sent is not read.
+    #[test]
+    fn all_the_errors_of_a_stop_are_told() {
+        let (seconds, moments, _) = kept();
+        let now = 1_800_000_000;
+        let logged = now - 300;
+        let errors: Vec<HardwareError> = (0..70u64).map(|e| HardwareError { logged: (logged as u64 - 100 + e) * 1000, part: if e < 66 { Part::Processor } else { Part::Pcie }, fatal: false }).collect();
+        let stops = [Stop { logged, last: Some(logged - 10), back: Some(logged), bug_check: None, errors }];
+        let ask = asked(now - 600, now, 1);
+        let json = sent(&look(&seconds, &moments, &stops, &ask));
+        let read = received(&json, &ask).expect("read");
+        assert_eq!(read.stops[0].0.errors.len(), MOST_ERRORS);
+        assert_eq!(read.stops[0].2, ErrorsTold { count: 70, parts: vec![Part::Processor, Part::Pcie], fatal: false });
+        let changed = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut sent: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            change(&mut sent);
+            received(sent.to_string().as_bytes(), &ask)
+        };
+        let older = changed(&|sent| drop(sent["stops"][0].as_object_mut().unwrap().remove("told"))).expect("an older Glance's read");
+        assert_eq!(older.stops[0].2, ErrorsTold { count: MOST_ERRORS, parts: vec![Part::Processor], fatal: false });
+        assert!(changed(&|sent| sent["stops"][0]["told"][0] = serde_json::json!(3)).is_none(), "fewer than were sent");
+        assert!(changed(&|sent| sent["stops"][0]["told"][1] = serde_json::json!([2])).is_none(), "not of the parts sent");
+        assert!(changed(&|sent| sent["stops"][0]["told"][1] = serde_json::json!([0, 2, 0])).is_none(), "a part twice");
+        assert!(changed(&|sent| sent["stops"][0]["told"][1] = serde_json::json!([0, 9])).is_none(), "no part");
+        assert!(changed(&|sent| sent["stops"][0]["told"] = serde_json::json!([65, [0, 2, 1, 3], false])).is_none(), "more parts than errors left out");
+        assert!(changed(&|sent| sent["stops"][0]["told"] = serde_json::json!([65, [0, 2], true])).is_some(), "a fatal one among those left out");
+        // (All of them sent: what they tell, and nothing else.)
+        let one = [Stop { errors: vec![HardwareError { logged: (logged as u64 - 100) * 1000, part: Part::Processor, fatal: false }], ..stops[0].clone() }];
+        let json = sent(&look(&seconds, &moments, &one, &ask));
+        assert_eq!(received(&json, &ask).expect("read").stops[0].2, ErrorsTold { count: 1, parts: vec![Part::Processor], fatal: false });
+        let mut wrong: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        wrong["stops"][0]["told"] = serde_json::json!([1, [0, 1], true]);
+        assert!(received(wrong.to_string().as_bytes(), &ask).is_none(), "more than the one error sent tells");
+    }
+
+    /// A limit holds no longer than the range: each reading stands for as long as readings were taken apart, cut at the
+    /// range's end and at the next reading (readings two seconds apart over eleven seconds hold it eleven, not twelve).
+    #[test]
+    fn a_limit_holds_no_longer_than_the_range() {
+        let now = 1_800_000_000;
+        let limited = |at: u32, interval_ms: u16| Second { at, interval_ms, cpu_limit: None, gpu_limit: Some(Limit::Power), values: [Some(50.0); FIELDS] };
+        let ask = asked(now, now + 11, 1);
+        let seconds: Vec<Second> = (0..6).map(|n| limited(now + 2 * n, 2000)).collect();
+        let looked = look(&seconds, &[], &[], &ask);
+        assert_eq!(looked.summary.held[1], vec![(Limit::Power, 11)]);
+        assert_eq!(received(&sent(&looked), &ask).expect("read").summary.held[1], vec![(Limit::Power, 11)]);
+        // (Taken three seconds apart, then each second: each stands till the next.)
+        let seconds = vec![limited(now, 3000), limited(now + 1, 1000), limited(now + 2, 1000)];
+        assert_eq!(look(&seconds, &[], &[], &asked(now, now + 3, 1)).summary.held[1], vec![(Limit::Power, 3)]);
+        // (Taken each half second, kept a second each: each stands for its second.)
+        let seconds: Vec<Second> = (0..60).map(|n| limited(now + n, 500)).collect();
+        assert_eq!(look(&seconds, &[], &[], &asked(now, now + 60, 1)).summary.held[1], vec![(Limit::Power, 60)]);
+        // (Two seconds apart from 100, the range from 101: the reading at 100 stands for 101 too, though it is not of
+        // the range's columns.)
+        let seconds: Vec<Second> = (0..6).map(|n| limited(now + 100 + 2 * n, 2000)).collect();
+        let looked = look(&seconds, &[], &[], &asked(now + 101, now + 111, 1));
+        assert_eq!(looked.summary.held[1], vec![(Limit::Power, 10)]);
+        assert_eq!(looked.summary.stats[Field::GpuTemp as usize].map(|stat| stat.count), Some(5), "the reading before not in the range's numbers");
     }
 
     #[test]

@@ -585,6 +585,8 @@ pub fn run() {
         [_, flag, ..] if flag == "--update" => std::process::exit(if elevation::is_elevated() { update::run_asked(&args[1..]).unwrap_or(1) } else { 1 }),
         // Where the threads of the Glance that ran this one stand, written from outside it (see `hang`).
         [_, flag, ..] if flag == hang::ASKED => std::process::exit(hang::run_asked(&args[2..]).unwrap_or(1)),
+        // What documents hold read through Windows' filters, in a process apart from Glance's (see `search::filtered`).
+        [_, flag] if flag == search::filtered::ASKED => std::process::exit(search::filtered::run_asked()),
         // NetEase's plugin loader put in its folder or taken back, elevated (see `netease`).
         [_, flag, _] if flag == netease::ASKED => std::process::exit(netease::run_asked(&args[1..]).unwrap_or(1)),
         [_, flag, folder] if flag == "--remove-settings" => {

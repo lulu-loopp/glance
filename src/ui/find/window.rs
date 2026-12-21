@@ -65,6 +65,10 @@ const PREVIEW: u32 = WM_APP + 7;
 const SCREENS: u32 = WM_APP + 8;
 /// What paired PCs found, or how a fetch from one goes, changed (see `pcs::seek::watch`).
 const PAIRED: u32 = WM_APP + 9;
+/// What files hold, found as far as it is (see `search::content`); a file moved to the Recycle Bin from a row, or put
+/// back (see `RECYCLED`).
+const CONTENTS: u32 = WM_APP + 10;
+const RECYCLED_TOLD: u32 = WM_APP + 11;
 
 /// Its timers: the caret's blinking; a look at what may have changed while it shows (the drives' indexing, the
 /// pictures made for its rows); a frame of the mark of the kind chosen sliding to it.
@@ -79,6 +83,9 @@ const TURNING: usize = 4;
 const LIGHTING: usize = 5;
 /// A frame of it coming in as it opens (see `Finder::came`).
 const COMING: usize = 6;
+/// The pointer followed as it rests on the order's or the PCs' button, or a list opened so is up (see ollow_rests).
+const RESTING: usize = 7;
+const RESTING_EVERY: u32 = 30;
 
 /// Its measures (DIPs): how wide its sheet is; the field written in, the row of kinds, a heading, a name, the best
 /// name, the line saying how many more there are, the foot; how tall the list grows before it scrolls; the room round
@@ -88,6 +95,12 @@ const FIELD: f32 = 56.0;
 const CHIPS: f32 = 40.0;
 const HEAD: f32 = 30.0;
 const ROW: f32 = 44.0;
+/// A file found by what it holds: its name, its folder, and its line holding the words.
+const CONTENT_ROW: f32 = 62.0;
+/// A row's buttons (see `RowButton`): each as wide as a fetch's, this far apart.
+const ROW_BUTTON_GAP: f32 = 2.0;
+/// How long a file moved to the Recycle Bin may be put back from the foot.
+const UNDO_FOR: Duration = Duration::from_secs(5);
 const BEST: f32 = 60.0;
 const OTHERS: f32 = 32.0;
 const FOOT: f32 = 30.0;
@@ -190,6 +203,12 @@ static ANSWER: Mutex<Option<(u64, bool, Shown)>> = Mutex::new(None);
 /// for which asking each, its path, its size and when it changed.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 static TOLD_OF: Mutex<Vec<Told>> = Mutex::new(Vec::new());
+
+/// The files and folders moved to the Recycle Bin from a row, or put back from it, since the window last looked: each
+/// one's path, whether it was put back (else moved there), whether that was done, when it was asked (a file time), and
+/// what the Recycle Bin holds it as, moved there (see `disk::act::recycled`).
+static RECYCLED: Mutex<Vec<Recycled>> = Mutex::new(Vec::new());
+type Recycled = (PathBuf, bool, bool, i64, Option<PathBuf>);
 type Told = (u64, PathBuf, (u64, SystemTime));
 
 /// What is `told` of files and folders found (see `tell`) taken into `shown` (found for the asking `shown_for`,
@@ -378,12 +397,79 @@ enum Hit {
     Scope,
     /// A paired PC's row's fetch button, by the row's place among the names shown.
     Fetch(usize),
-    /// A file's or folder's row's button opening the folder it is in, by the row's place among the names shown.
-    Reveal(usize),
+    /// A file's or folder's row's button (see `RowButton`), by the row's place among the names shown.
+    Button(usize, RowButton),
+    /// The foot's buttons stopping the search of what files hold, and going on with it; its button putting back what
+    /// was moved to the Recycle Bin.
+    Pause,
+    GoOn,
+    Undo,
     /// The foot's answer to a fetch asked about: fetched, or not.
     Go,
     Stop,
     Sheet,
+}
+
+impl Hit {
+    /// The row it is of, by its place among the names shown (a row's, or one of its buttons').
+    fn row(self) -> Option<usize> {
+        match self {
+            Hit::Row(row) | Hit::Fetch(row) | Hit::Button(row, _) => Some(row),
+            _ => None,
+        }
+    }
+}
+
+/// A button a file's or folder's row shows at its right as it is picked or under the pointer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RowButton {
+    Reveal,
+    Terminal,
+    Copy,
+    CopyPath,
+    Delete,
+}
+
+impl RowButton {
+    /// Those a row shows: a folder's no copy of itself (copied, its path is).
+    fn of(folder: bool) -> Vec<RowButton> {
+        let mut buttons = vec![RowButton::Reveal, RowButton::Terminal];
+        if !folder {
+            buttons.push(RowButton::Copy);
+        }
+        buttons.extend([RowButton::CopyPath, RowButton::Delete]);
+        buttons
+    }
+
+    fn act(self) -> Act {
+        match self {
+            RowButton::Reveal => Act::Show,
+            RowButton::Terminal => Act::Terminal,
+            RowButton::Copy => Act::Copy,
+            RowButton::CopyPath => Act::CopyPath,
+            RowButton::Delete => Act::Delete,
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            RowButton::Reveal => Icon::FolderOpen,
+            RowButton::Terminal => Icon::SquareTerminal,
+            RowButton::Copy => Icon::Copy,
+            RowButton::CopyPath => Icon::Clipboard,
+            RowButton::Delete => Icon::Trash,
+        }
+    }
+
+    fn said(self, lang: Lang) -> &'static str {
+        match self {
+            RowButton::Reveal => lang.pick("打开所在文件夹", "Open containing folder"),
+            RowButton::Terminal => lang.pick("在终端中打开", "Open in Terminal"),
+            RowButton::Copy => lang.pick("复制", "Copy"),
+            RowButton::CopyPath => lang.pick("复制路径", "Copy path"),
+            RowButton::Delete => lang.pick("删除", "Delete"),
+        }
+    }
 }
 
 /// What can be done with a name (from its menu, or by its keys).
@@ -394,6 +480,10 @@ enum Act {
     Show,
     Copy,
     CopyPath,
+    /// A terminal opened in the folder (a file's: the one it is in).
+    Terminal,
+    /// Moved to the Recycle Bin, to be put back a moment from the foot.
+    Delete,
     /// A folder shown in the disk organizer.
     Organize,
     /// A paired PC's fetched into the station (`Open`: fetched, then opened from there).
@@ -480,6 +570,9 @@ struct Finder {
     caret: Option<Rect>,
     /// What a button went down on, and where (screen px); whether words are being selected by the mouse.
     pressed: Option<(Hit, POINT)>,
+    /// What the row pressed on (or a button of it) was as it was pressed: what is shown changing under the pointer
+    /// meanwhile (more found, one gone), the release acts on nothing.
+    pressed_on: Option<What>,
     /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn; and what it was
     /// over as the sheet was last drawn (what it is over, by the places drawn before).
     lights: crate::ui::motion::Lights<Hit>,
@@ -530,6 +623,20 @@ struct Finder {
     /// and when (a paired PC's opens on a double click).
     tipped: Option<(Hit, String)>,
     clicked: Option<(What, Instant)>,
+    /// The search of what files hold, and what it was asked for (see `search::content`): one at a time, ended as what is
+    /// typed changes, or the window closes.
+    scan: Option<(crate::search::Query, std::sync::Arc<crate::search::content::Scan>)>,
+    /// How many of that search's finds are shown, where what is shown (`here`) is its finds for what was last asked:
+    /// each taken once, as it comes, added to those shown.
+    contents: Option<usize>,
+    /// The files and folders moved to the Recycle Bin since it was shown (no longer shown), and the last of them, to be
+    /// put back from the foot a moment: its path, when it was moved (a file time), and since when it may be put back,
+    /// with what the Recycle Bin holds it as (none while it is being moved).
+    gone: Vec<PathBuf>,
+    undo: Option<(PathBuf, i64, Option<(Instant, PathBuf)>)>,
+    /// The order's button and the PCs' as the pointer rests on them and leaves: the list under the one rested on opened
+    /// so (what it lists is chosen by a press), gone as the pointer has left it and the list (see outputs::Rest).
+    rests: [(Hit, crate::ui::outputs::Rest); 2],
 }
 
 impl Finder {
@@ -571,6 +678,7 @@ impl Finder {
             words: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             caret: None,
             pressed: None,
+            pressed_on: None,
             lights: Default::default(),
             over: None,
             selecting: false,
@@ -587,6 +695,7 @@ impl Finder {
             looked: Vec::new(),
             looked_keys: Vec::new(),
             preview_owed: false,
+            rests: [(Hit::Sort, Default::default()), (Hit::Scope, Default::default())],
             scope: Scope::All,
             paired: Vec::new(),
             here: Shown::default(),
@@ -599,6 +708,10 @@ impl Finder {
             turning: false,
             tipped: None,
             clicked: None,
+            scan: None,
+            contents: None,
+            gone: Vec::new(),
+            undo: None,
         }
     }
 
@@ -743,6 +856,12 @@ impl Finder {
         }
         self.look_found = false;
         self.act_found = None;
+        // (Nothing of the files' contents read on with the window gone: searched again as it is next shown.)
+        if let Some((_, scan)) = self.scan.take() {
+            scan.end();
+        }
+        self.gone.clear();
+        self.undo = None;
         // (A fetch asked about in its foot is not fetched, none answering it now. One to be opened once it came is only
         // kept: nothing opens long after, the window gone.)
         seek::stop_asking();
@@ -754,6 +873,7 @@ impl Finder {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), CARET);
             let _ = KillTimer(Some(self.hwnd), WATCH);
+            let _ = KillTimer(Some(self.hwnd), RESTING);
             crate::ui::motion::frames::forget(self.hwnd);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -788,6 +908,25 @@ impl Finder {
             self.act_found = None;
         }
         ASKED.store(self.asked, Ordering::Release);
+        // (What files hold searched for what is typed now alone: a search for something else ends.)
+        let query = crate::search::Query::read(&self.typing.string());
+        if self.scan.as_ref().is_some_and(|(asked, _)| *asked != query) {
+            if let Some((_, scan)) = self.scan.take() {
+                scan.end();
+            }
+        }
+        if self.view == View::Contents {
+            if self.scan.is_none() && self.scope.here() {
+                let hwnd = self.hwnd.0 as isize;
+                let told = move || {
+                    let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), CONTENTS, WPARAM(0), LPARAM(0)) };
+                };
+                self.scan = crate::search::content::start(&query, told).map(|scan| (query, scan));
+                self.contents = None;
+            }
+            self.contents_found(fresh);
+            return self.ask_others();
+        }
         let _ = self.asks.send(Asked { number: self.asked, typed: self.typing.string(), view: self.view, expanded: self.expanded, order: self.order, lang: self.lang, web: self.web, fresh, here: self.scope.here() });
         self.ask_others();
     }
@@ -901,10 +1040,11 @@ impl Finder {
 
     /// What was found, if it is for what was last asked.
     fn found(&mut self) {
-        let Some((number, fresh, shown)) = ANSWER.lock().unwrap().take() else { return };
+        let Some((number, fresh, mut shown)) = ANSWER.lock().unwrap().take() else { return };
         if number != self.asked {
             return;
         }
+        shown.without(&self.gone);
         let picked = self.picked().map(|row| row.what.clone());
         // (Found in another order: each name moves from where it was. Found again otherwise, none does.)
         let slide_from = match self.slide.owed.take() {
@@ -920,6 +1060,7 @@ impl Finder {
         }
         // (Found again: its files told of as before, till they are told of again.)
         let was = std::mem::replace(&mut self.here, shown);
+        self.contents = None;
         self.shown_for = number;
         self.here.told_as(&was);
         // (Told of before it came: see `told`.)
@@ -938,6 +1079,43 @@ impl Finder {
             self.slide.moving = Some((Instant::now(), moved));
         }
         self.owed();
+    }
+
+    /// What files hold found so far (see `search::content`), shown for what was last asked: the name picked kept where
+    /// it is still shown (`fresh`, the first picked).
+    fn contents_found(&mut self, fresh: bool) {
+        let picked = self.picked().map(|row| row.what.clone());
+        // (Those shown kept, where they are of what was last asked: only what was found since is added.)
+        let from = self.contents.filter(|_| self.shown_for == self.asked);
+        let more = self.scan.as_ref().map_or_else(Vec::new, |(_, scan)| scan.hits_from(from.unwrap_or(0)));
+        if from.is_some() && more.is_empty() {
+            // (Nothing more found: only how far it is is drawn.)
+            return self.owed();
+        }
+        if from.is_none() {
+            self.here = Shown::default();
+        }
+        self.contents = Some(from.unwrap_or(0) + more.len());
+        let mut more = results::contents_shown(&more);
+        more.without(&self.gone);
+        self.here.total += more.total;
+        self.here.lines.extend(more.lines);
+        self.shown_for = self.asked;
+        self.compose();
+        let again = (!fresh || self.picked_for == self.asked).then(|| picked.and_then(|what| self.shown.rows().position(|row| row.what == what))).flatten();
+        self.pick = again.unwrap_or(0);
+        if fresh && again.is_none() {
+            self.scroll = 0.0;
+            self.follow = true;
+        }
+        self.owed();
+    }
+
+    /// What the search of files' contents found, or how far it is, told: shown where it is.
+    fn contents_told(&mut self) {
+        if self.view == View::Contents && self.scan.is_some() {
+            self.contents_found(false);
+        }
     }
 
     /// What was asked for before it could be done (a look, a key's act, the first name looked at as the window is
@@ -1056,7 +1234,7 @@ impl Finder {
 
     /// The list of the orders, under its button: each, the one chosen marked and the way it goes said, the way each
     /// other goes first said under it.
-    fn sort_menu(&mut self) {
+    fn sort_menu(&mut self, looked: bool) {
         let Some(r) = self.hits.iter().find(|(_, hit)| *hit == Hit::Sort).map(|(r, _)| *r) else { return };
         let lang = self.lang;
         let items = SORTS
@@ -1074,7 +1252,7 @@ impl Finder {
         let (room, scale) = (self.room, self.scale);
         let px = |dips: f32| (dips * scale).round() as i32;
         let button = RECT { left: self.rect.left + px(room + r.x), top: self.rect.top + px(room + r.y), right: self.rect.left + px(room + r.x + r.w), bottom: self.rect.top + px(room + r.y + r.h) };
-        if let Some(menu) = Menu::open_picker(items, Look::of(self.skin, self.dark), button, None, false) {
+        if let Some(menu) = self.picker(items, button, looked) {
             self.menu = Some((menu, MenuOf::Sort));
             self.draw();
         }
@@ -1082,7 +1260,7 @@ impl Finder {
 
     /// The list of where it may look, under its button: every PC, this PC, each PC paired (one not reached at its last
     /// hello said so, and chosen all the same).
-    fn scope_menu(&mut self) {
+    fn scope_menu(&mut self, looked: bool) {
         let Some(r) = self.hits.iter().find(|(_, hit)| *hit == Hit::Scope).map(|(r, _)| *r) else { return };
         let lang = self.lang;
         let mut scopes = vec![Scope::All, Scope::Here];
@@ -1101,9 +1279,83 @@ impl Finder {
         let (room, scale) = (self.room, self.scale);
         let px = |dips: f32| (dips * scale).round() as i32;
         let button = RECT { left: self.rect.left + px(room + r.x), top: self.rect.top + px(room + r.y), right: self.rect.left + px(room + r.x + r.w), bottom: self.rect.top + px(room + r.y + r.h) };
-        if let Some(menu) = Menu::open_picker(items, Look::of(self.skin, self.dark), button, None, false) {
+        if let Some(menu) = self.picker(items, button, looked) {
             self.menu = Some((menu, MenuOf::Scope(scopes)));
             self.draw();
+        }
+    }
+
+    /// A list of items under its button at utton (on the screen): opened by a press, in front with the keyboard;
+    /// by the pointer resting there (looked), the keys left to what is typed.
+    fn picker(&self, items: Vec<Item<'static>>, button: RECT, looked: bool) -> Option<Menu> {
+        let look = Look::of(self.skin, self.dark);
+        if looked { Menu::open_picker_looked(items, look, button, false) } else { Menu::open_picker(items, look, button, None, false) }
+    }
+
+    /// The pointer as it rests on the order's button or the PCs' and leaves them: the list under the one it rested on
+    /// opened, none being up (see outputs::Rest); one opened so gone once the pointer has left it, its button and the
+    /// way between (see Menu::pointer_left). Followed every RESTING_EVERY while either is to come.
+    fn follow_rests(&mut self) {
+        let now = Instant::now();
+        if self.menu.as_mut().and_then(|(menu, _)| menu.pointer_left()) == Some(true) {
+            self.end_menu(None);
+        }
+        // (Where the pointer is on the screen, not as this window was last told: a list up takes the pointer from it.)
+        let mut cursor = POINT::default();
+        let hovered = unsafe { GetCursorPos(&mut cursor) }.ok().and_then(|_| {
+            let (x, y) = self.on_sheet(cursor);
+            self.hit_at(x, y)
+        });
+        let visible = self.visible();
+        let mut waiting = self.menu.as_ref().is_some_and(|(menu, _)| menu.looked());
+        let mut rested = None;
+        for (hit, rest) in &mut self.rests {
+            // (The pointer on a button is on it while its own list is up: pressed, or chosen from, the list is opened by
+            // resting there no more till the pointer has left. Another list up, it is off every button.)
+            let up = matches!((&self.menu, *hit), (Some((_, MenuOf::Sort)), Hit::Sort) | (Some((_, MenuOf::Scope(_))), Hit::Scope));
+            let other = self.menu.is_some() && !up;
+            match rest.follow(visible && !other && hovered == Some(*hit), false, up, now) {
+                crate::ui::outputs::Act::Open => rested = Some(*hit),
+                crate::ui::outputs::Act::Wait(_) if !up => waiting = true,
+                _ => {}
+            }
+        }
+        match rested {
+            Some(Hit::Sort) => self.sort_menu(true),
+            Some(Hit::Scope) => self.scope_menu(true),
+            _ => {}
+        }
+        waiting |= self.menu.as_ref().is_some_and(|(menu, _)| menu.looked());
+        unsafe {
+            if waiting {
+                let _ = SetTimer(Some(self.hwnd), RESTING, RESTING_EVERY, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), RESTING);
+            }
+        }
+    }
+
+    /// The order's button or the PCs' (hit) pressed: its list opened in front, with the keyboard, or left up where
+    /// resting there opened it; not opened by resting there again till the pointer leaves.
+    fn press_picker(&mut self, hit: Hit) {
+        if let Some((_, rest)) = self.rests.iter_mut().find(|(of, _)| *of == hit) {
+            rest.pressed();
+        }
+        let up = match (&self.menu, hit) {
+            (Some((_, MenuOf::Sort)), Hit::Sort) | (Some((_, MenuOf::Scope(_))), Hit::Scope) => true,
+            _ => false,
+        };
+        // (Its list up as the pointer rested on it: pressed, it is in front, its keys its own, as one a press opens.)
+        if up {
+            if let Some((menu, _)) = self.menu.as_mut() {
+                menu.take_front();
+            }
+            self.draw();
+            return;
+        }
+        match hit {
+            Hit::Sort => self.sort_menu(false),
+            _ => self.scope_menu(false),
         }
     }
 
@@ -1134,7 +1386,7 @@ impl Finder {
     /// Whether `view` may be chosen where it looks now: all but apps and settings and Glance's own, for a paired PC
     /// alone.
     fn takes(&self, view: View) -> bool {
-        !(matches!(self.scope, Scope::Pc(_)) && matches!(view, View::Programs | View::Glance))
+        !(matches!(self.scope, Scope::Pc(_)) && matches!(view, View::Programs | View::Glance | View::Contents))
     }
 
     /// The view `view` chosen, looked for again.
@@ -1171,6 +1423,7 @@ impl Finder {
         match line {
             Line::Head(..) => HEAD,
             Line::Row(_, true) => BEST,
+            Line::Row(row, false) if row.line.is_some() => CONTENT_ROW,
             Line::Row(_, false) => ROW,
             Line::Others(_) => OTHERS,
             Line::Pc(_) => HEAD,
@@ -1206,6 +1459,22 @@ impl Finder {
                 (false, true, true, Lang::En) => format!("Couldn't search {alias}"),
                 (false, true, false, Lang::Zh) => format!("{alias} 上未找到与“{typed}”相符的项目"),
                 (false, true, false, Lang::En) => format!("Nothing found for \u{201C}{typed}\u{201D} on {alias}"),
+            });
+        }
+        if self.view == View::Contents {
+            use crate::search::content::State;
+            let state = self.scan.as_ref().map(|(_, scan)| scan.progress().state);
+            return Some(match (typed.is_empty(), state, lang) {
+                (true, _, Lang::Zh) => "输入文字以搜索文件内容".into(),
+                (true, _, Lang::En) => "Type to search file contents".into(),
+                (false, None, Lang::Zh) => "输入要在文件中查找的文字".into(),
+                (false, None, Lang::En) => "Type words to look for in files".into(),
+                (false, Some(State::Listing | State::Reading), Lang::Zh) => "正在搜索文件内容".into(),
+                (false, Some(State::Listing | State::Reading), Lang::En) => "Searching file contents".into(),
+                (false, Some(State::Stopped), Lang::Zh) => format!("已停止，尚未找到含有“{typed}”的文件"),
+                (false, Some(State::Stopped), Lang::En) => format!("Stopped. No file containing \u{201C}{typed}\u{201D} found so far"),
+                (false, Some(State::Done), Lang::Zh) => format!("没有文件含有“{typed}”"),
+                (false, Some(State::Done), Lang::En) => format!("No file contains \u{201C}{typed}\u{201D}"),
             });
         }
         (!typed.is_empty()).then(|| match lang {
@@ -1728,7 +1997,7 @@ impl Finder {
 
     #[allow(clippy::too_many_arguments)]
     fn paint_row(&mut self, frame: &Frame, ink: &Inks, y: f32, row: &Row, best: bool, at: usize, list: Rect, shown: f32) {
-        let tall = if best { BEST } else { ROW };
+        let tall = if best { BEST } else if row.line.is_some() { CONTENT_ROW } else { ROW };
         let r = Rect { x: INSET, y, w: WIDTH - 2.0 * INSET, h: tall };
         let radius = if self.skin == Skin::Paper { Theme::new(Skin::Paper, self.dark).control_radius } else { 6.0 };
         if at == self.pick {
@@ -1742,14 +2011,16 @@ impl Finder {
             self.hits.push((Rect { x: r.x, y: top, w: r.w, h: bottom - top }, Hit::Row(at)));
         }
         let side = if best { BEST_ICON } else { ICON };
-        let centre = Point { x: INSET + if best { 10.0 } else { 12.0 } + side / 2.0, y: y + tall / 2.0 };
+        let centre = Point { x: INSET + if best { 10.0 } else { 12.0 } + side / 2.0, y: if row.line.is_some() { y + 22.0 } else { y + tall / 2.0 } };
         self.paint_icon(frame, ink, row, centre, side, shown);
         let left = if best { BEST_TEXT_LEFT } else { TEXT_LEFT };
-        let meta = self.meta(row);
         let key_font = self.font(11.5, 400.0);
         let key = (row.kind == Kind::Web).then(|| (WEB_KEY, frame.gfx.measure(WEB_KEY, key_font)));
+        let detail_font = self.font(11.5, 400.0);
         // (A paired PC's: its fetch button at its right as it is picked, under the pointer, or fetched, what is said on
-        // its right moved over for it.)
+        // its right moved over for it. A file's or folder's: its buttons at its right as it is picked or under the
+        // pointer, in place of what is said there.)
+        let mut buttons_shown = false;
         let fetch_room = match &row.what {
             What::Remote { pc, path } => {
                 let fetch = seek::of(pc, path);
@@ -1764,49 +2035,53 @@ impl Finder {
                     0.0
                 }
             }
-            // (A file's or folder's: the button opening the folder it is in, at its right as it is picked or under the
-            // pointer.)
             What::Path(_) => {
-                let under = matches!(self.over, Some(Hit::Row(on) | Hit::Reveal(on)) if on == at);
+                let under = matches!(self.over, Some(Hit::Row(on) | Hit::Button(on, _)) if on == at);
                 if at == self.pick || under {
-                    let r = Rect { x: WIDTH - INSET - 4.0 - FETCH, y: y + (tall - FETCH) / 2.0, w: FETCH, h: FETCH };
-                    if r.y >= list.y && r.y + r.h <= list.y + list.h {
-                        self.button_lit(frame, (r, 7.0), ink.hover, Hit::Reveal(at), self.pointer_within(r), |frame| frame.icon(Icon::FolderOpen, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 16.0, ink.text2));
-                        self.hits.push((r, Hit::Reveal(at)));
+                    let buttons = RowButton::of(row.kind == Kind::Folder);
+                    let n = buttons.len() as f32;
+                    let mut x = WIDTH - INSET - 4.0 - n * FETCH - (n - 1.0) * ROW_BUTTON_GAP;
+                    let start = x;
+                    for button in buttons {
+                        let r = Rect { x, y: y + (tall - FETCH) / 2.0, w: FETCH, h: FETCH };
+                        if r.y >= list.y && r.y + r.h <= list.y + list.h {
+                            let hit = Hit::Button(at, button);
+                            self.button_lit(frame, (r, 7.0), ink.hover, hit, self.pointer_within(r), |frame| frame.icon(button.icon(), Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 16.0, ink.text2));
+                            self.hits.push((r, hit));
+                        }
+                        x += FETCH + ROW_BUTTON_GAP;
                     }
-                    FETCH_ROOM
+                    buttons_shown = true;
+                    WIDTH - start - INSET + 2.0
                 } else {
                     0.0
                 }
             }
             _ => 0.0,
         };
-        let room = WIDTH - INSET - 12.0 - left - fetch_room - if meta.is_some() { META + 12.0 } else { key.map_or(0.0, |(_, wide)| wide + 12.0) };
+        // What is said at its right: the line of it found (a file found by what it holds), else its size and when it
+        // changed; none while its buttons show.
+        let meta = if buttons_shown || row.line.is_some() { None } else { self.meta(row) };
+        let line_said = row.line.as_ref().filter(|_| !buttons_shown).and_then(|line| place_said(&line.at, self.lang));
+        let line_wide = line_said.as_ref().map_or(0.0, |said| frame.gfx.measure(said, detail_font) + 16.0);
+        let room = WIDTH - INSET - 12.0 - left - fetch_room - if meta.is_some() { META + 12.0 } else if line_said.is_some() { line_wide + 12.0 } else { key.map_or(0.0, |(_, wide)| wide + 12.0) };
         let name_font = if best { self.font(15.0, 600.0) } else { self.font(13.5, 400.0) };
-        let detail_font = self.font(11.5, 400.0);
-        let (name_top, detail_top) = if best { (y + 10.0, y + 33.0) } else { (y + 5.0, y + 24.0) };
+        let (name_top, detail_top) = if best { (y + 10.0, y + 33.0) } else if row.line.is_some() { (y + 5.0, y + 23.0) } else { (y + 5.0, y + 24.0) };
         // Where the words typed met the name: marked behind it (chart paper's underlined, as its ink would be).
-        let name = row.name.as_str();
-        let shown_name = crate::ui::canvas::fitted(frame, name, name_font, room);
-        let shown_chars = shown_name.trim_end_matches('…').chars().count();
-        let (ascent, descent) = frame.gfx.baseline(name_font);
-        for &(from, to) in &row.marks {
-            let to = to.min(shown_chars);
-            if from >= to {
-                continue;
-            }
-            let start = name.char_indices().nth(from).map_or(name.len(), |(at, _)| at);
-            let end = name.char_indices().nth(to).map_or(name.len(), |(at, _)| at);
-            let x = left + frame.gfx.measure(&name[..start], name_font);
-            let w = frame.gfx.measure(&name[start..end], name_font);
-            if self.skin == Skin::Paper {
-                frame.fill(ink.text, x, name_top + frame.ink(&shown_name, name_font).1 + 2.0, w, 1.0);
-            } else {
-                frame.fill_rounded(ink.mark, x - 1.0, name_top + (ascent + descent) * 0.08, w + 2.0, (ascent + descent) * 0.9, 3.0);
-            }
-        }
-        frame.text(&shown_name, name_font, ink.text, left, name_top, room + 2.0, Align::Start);
+        self.paint_marked(frame, ink, (&row.name, &row.marks), (name_font, ink.text), (left, name_top), room);
         frame.text(&row.detail, detail_font, ink.text3, left, detail_top, room, Align::Start);
+        // The line of it holding the words, marked where they met it.
+        if let Some(line) = &row.line {
+            let line_font = self.font(12.0, 400.0);
+            self.paint_marked(frame, ink, (&line.text, &line.marks), (line_font, ink.text2), (left, y + 40.0), room);
+        }
+        if let Some(said) = &line_said {
+            let (ascent, descent) = frame.gfx.baseline(detail_font);
+            let h = ascent + descent + 6.0;
+            let pill = Rect { x: WIDTH - INSET - 12.0 - line_wide, y: y + (tall - h) / 2.0, w: line_wide, h };
+            frame.fill_rounded(ink.accent.alpha(0.14), pill.x, pill.y, pill.w, pill.h, h / 2.0);
+            frame.text(said, detail_font, ink.text2, pill.x + 8.0, pill.y + 3.0, line_wide, Align::Start);
+        }
         // The key that does what it does, whatever is picked.
         if let Some((key, wide)) = key {
             let (ascent, descent) = frame.gfx.baseline(key_font);
@@ -1821,6 +2096,31 @@ impl Finder {
                 frame.text(&size, detail_font, lit(Sort::Size), right, detail_top, META, Align::End);
             }
         }
+    }
+
+    /// `text` written at (`x`, `top`) in `font` and `colour`, cut to `room`, where `marks` are (its characters, from and
+    /// to) marked behind it (chart paper's underlined, as its ink would be).
+    fn paint_marked(&self, frame: &Frame, ink: &Inks, (text, marks): (&str, &[(usize, usize)]), (font, colour): (Font, Color), (x, top): (f32, f32), room: f32) {
+        let shown_text = crate::ui::canvas::fitted(frame, text, font, room);
+        // (Cut, it ends with the one ellipsis fitting it adds: one the text holds is its own, and may be marked.)
+        let shown_chars = if shown_text == text { text.chars().count() } else { shown_text.chars().count().saturating_sub(1) };
+        let (ascent, descent) = frame.gfx.baseline(font);
+        for &(from, to) in marks {
+            let to = to.min(shown_chars);
+            if from >= to {
+                continue;
+            }
+            let start = text.char_indices().nth(from).map_or(text.len(), |(at, _)| at);
+            let end = text.char_indices().nth(to).map_or(text.len(), |(at, _)| at);
+            let mark_x = x + frame.gfx.measure(&text[..start], font);
+            let w = frame.gfx.measure(&text[start..end], font);
+            if self.skin == Skin::Paper {
+                frame.fill(ink.text, mark_x, top + frame.ink(&shown_text, font).1 + 2.0, w, 1.0);
+            } else {
+                frame.fill_rounded(ink.mark, mark_x - 1.0, top + (ascent + descent) * 0.08, w + 2.0, (ascent + descent) * 0.9, 3.0);
+            }
+        }
+        frame.text(&shown_text, font, colour, x, top, room + 2.0, Align::Start);
     }
 
     /// A row's size and when it changed, as said on its right (a file's, a folder's).
@@ -1907,14 +2207,90 @@ impl Finder {
             self.asking = Some(fetch.job);
             return;
         }
+        // A file or folder just moved to the Recycle Bin: said so, and a button putting it back, a moment.
+        if let Some((path, _, Some((since, _)))) = &self.undo {
+            if since.elapsed() < UNDO_FOR {
+                let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+                let said = format!("{}{name}", lang.pick("已移至回收站：", "Moved to the Recycle Bin: "));
+                let label = lang.pick("撤销", "Undo");
+                let label_wide = frame.gfx.measure(label, font);
+                let wide = frame.gfx.measure(&said, font).min(WIDTH - 16.0 - 40.0 - label_wide - 16.0);
+                frame.text(&said, font, ink.text, 16.0, y, wide + 1.0, Align::Start);
+                let r = Rect { x: 16.0 + wide + 12.0, y: top + 3.0, w: label_wide + 16.0, h: FOOT - 6.0 };
+                self.button(frame, (r, 4.0), ink.hover, Hit::Undo, |frame| frame.text(label, font, ink.link, r.x + 8.0, y, label_wide + 1.0, Align::Start));
+                self.hits.push((r, Hit::Undo));
+                return;
+            }
+        }
+        let told = match &self.told {
+            Some((said, at)) if at.elapsed() < TOLD_FOR => Some(said.clone()),
+            _ => None,
+        };
+        // Searching what files hold: how far it is, and a button stopping it, or going on with it.
+        if self.view == View::Contents {
+            if let Some((_, scan)) = &self.scan {
+                use crate::search::content::State;
+                let progress = scan.progress();
+                // (How many of its files are searched: the smallest are read first, so its bytes come mostly at its end.)
+                if progress.state != State::Done && progress.files > 0 {
+                    frame.fill(ink.accent, 0.0, top - 1.0, WIDTH * (progress.searched as f32 / progress.files as f32).min(1.0), 2.0);
+                }
+                let centre = Point { x: 16.0 + 7.0, y: top + FOOT / 2.0 };
+                match progress.state {
+                    State::Listing | State::Reading => {
+                        let phase = if crate::ui::motion::reduced() { 0.0 } else { (crate::station::now_ms() % 1000) as f32 / 1000.0 };
+                        frame.arc(centre, 6.0, 0.0, std::f32::consts::TAU, ink.text3.alpha(0.35), 1.6);
+                        frame.arc(centre, 6.0, phase * std::f32::consts::TAU, std::f32::consts::TAU / 4.0, ink.accent, 1.6);
+                        self.turning = !crate::ui::motion::reduced();
+                    }
+                    State::Stopped => frame.icon(Icon::Pause, centre, 14.0, ink.text3),
+                    State::Done => frame.icon(Icon::CircleCheck, centre, 14.0, ink.text3),
+                }
+                let found = self.shown.total;
+                let holding = match (found, lang) {
+                    (0, Lang::Zh) => "没有文件含有此内容".to_string(),
+                    (0, Lang::En) => "No file contains this".to_string(),
+                    (found, Lang::Zh) => format!("{} 个文件含有此内容", count_said(found)),
+                    (found, Lang::En) => format!("{} files contain this", count_said(found)),
+                };
+                let read = crate::ui::text::bytes(progress.read as f64);
+                let unread = match (progress.unread, lang) {
+                    (0, _) => String::new(),
+                    (unread, Lang::Zh) => format!(" · {} 个文件未能读取", count_said(unread)),
+                    (unread, Lang::En) => format!(" · {} could not be read", count_said(unread)),
+                };
+                let said = told.unwrap_or_else(|| match (progress.state, lang) {
+                    (State::Listing, _) => lang.pick("正在搜索文件内容", "Searching file contents").to_string(),
+                    (State::Reading, Lang::Zh) => format!("正在搜索文件内容 · {} 个文件含有此内容 · 已读取 {read}", count_said(found)),
+                    (State::Reading, Lang::En) => format!("Searching file contents · {} files contain this · {read} read", count_said(found)),
+                    (State::Stopped, Lang::Zh) => format!("已停止 · {} 个文件含有此内容 · 已读取 {read}", count_said(found)),
+                    (State::Stopped, Lang::En) => format!("Stopped · {} files contain this · {read} read", count_said(found)),
+                    (State::Done, Lang::Zh) => format!("{holding} · 已搜索 {} 个文件", count_said(progress.searched)),
+                    (State::Done, Lang::En) => format!("{holding} · {} files searched", count_said(progress.searched)),
+                } + &unread);
+                let button = match progress.state {
+                    State::Listing | State::Reading => Some((Hit::Pause, lang.pick("停止", "Stop"))),
+                    State::Stopped => Some((Hit::GoOn, lang.pick("继续搜索", "Continue"))),
+                    State::Done => None,
+                };
+                let button_wide = button.map_or(0.0, |(_, label)| frame.gfx.measure(label, font) + 16.0);
+                frame.text(&said, font, ink.text3, 36.0, y, WIDTH - 36.0 - 16.0 - button_wide - 12.0, Align::Start);
+                if let Some((hit, label)) = button {
+                    let r = Rect { x: WIDTH - 12.0 - button_wide, y: top + 3.0, w: button_wide, h: FOOT - 6.0 };
+                    self.button(frame, (r, 4.0), ink.hover, hit, |frame| frame.text(label, font, ink.link, r.x + 8.0, y, button_wide, Align::Start));
+                    self.hits.push((r, hit));
+                }
+                return;
+            }
+        }
         let unsearched: Vec<String> = self.answers.iter().filter(|(_, answer)| matches!(answer, seek::Answer::Unsearched(_))).map(|(pc, _)| self.alias_of(pc)).collect();
         let not_searched = |said: String| match (unsearched.is_empty(), lang) {
             (true, _) => said,
             (false, Lang::Zh) => format!("{said} · 未能搜索 {}", unsearched.join("、")),
             (false, Lang::En) => format!("{said} · Couldn't search {}", unsearched.join(", ")),
         };
-        let left = match &self.told {
-            Some((said, at)) if at.elapsed() < TOLD_FOR => said.clone(),
+        let left = match told {
+            Some(said) => said,
             _ if self.typing.string().trim().is_empty() => lang.pick("Enter 打开 · Ctrl+Enter 打开所在文件夹 · Tab 切换类别", "Enter to open · Ctrl+Enter to open containing folder · Tab to switch category").into(),
             // (What is shown is what was typed itself: see `results::gather`.)
             _ if self.shown.total == 0 && !self.shown.lines.is_empty() => not_searched(lang.pick("本机未找到相符的项目", "No results on this PC").into()),
@@ -1925,15 +2301,20 @@ impl Finder {
                 Lang::En => format!("{} found", count_said(self.shown.total)),
             }),
         };
+        let left_wide = frame.gfx.measure(&left, font).min(WIDTH / 2.0 - 16.0);
         frame.text(&left, font, ink.text3, 16.0, y, WIDTH / 2.0 - 16.0, Align::Start);
         // (This PC's index says nothing of a paired PC searched alone.)
         if matches!(self.scope, Scope::Pc(_)) {
             return;
         }
-        // How the index stands: being made (a dot breathing before it), or kept current.
+        let right = WIDTH - 16.0;
+        // How the index stands: being made (a dot breathing before it), or kept current; where there is room for it.
         let (said, building) = standing_said(lang);
         let wide = frame.gfx.measure(&said, font).min(WIDTH / 2.0 - 32.0);
-        let x = WIDTH - 16.0 - wide;
+        if right - wide < 16.0 + left_wide + 24.0 {
+            return;
+        }
+        let x = right - wide;
         frame.text(&said, font, ink.text3, x, y, wide + 1.0, Align::Start);
         if building {
             // (Not breathing with Windows' animation effects off: nothing loops then.)
@@ -1972,6 +2353,7 @@ impl Finder {
         self.pointer_on = false;
         self.tip_for(None);
         self.draw();
+        self.follow_rests();
     }
 
     /// A point on the screen (px) on the sheet (DIPs).
@@ -2011,8 +2393,10 @@ impl Finder {
         if let Some((Hit::Row(row), from)) = self.pressed {
             if run::drag_begins(from, at) {
                 self.pressed = None;
+                // (Only the file pressed on: what is shown changed under it meanwhile, nothing is dragged.)
+                let pressed_on = self.pressed_on.take();
                 let path = match self.shown.rows().nth(row).map(|row| &row.what) {
-                    Some(What::Path(path)) => Some(path.clone()),
+                    Some(What::Path(path)) if pressed_on.as_ref() == Some(&What::Path(path.clone())) => Some(path.clone()),
                     _ => None,
                 };
                 if let Some(path) = path {
@@ -2038,6 +2422,7 @@ impl Finder {
         if hovered != before {
             self.draw();
         }
+        self.follow_rests();
     }
 
     /// The hover card for what the pointer is on (`hovered`): a fetch button's says what it does as it is now (a
@@ -2046,7 +2431,7 @@ impl Finder {
     fn tip_for(&mut self, hovered: Option<Hit>) {
         let said = match hovered {
             Some(Hit::Fetch(at)) => self.shown.rows().nth(at).and_then(|row| fetch_tip(row, self.lang)),
-            Some(Hit::Reveal(_)) => Some(self.lang.pick("打开所在文件夹", "Open containing folder").to_string()),
+            Some(Hit::Button(_, button)) => Some(button.said(self.lang).to_string()),
             _ => None,
         };
         let (Some(hit), Some(said)) = (hovered, said) else {
@@ -2095,6 +2480,7 @@ impl Finder {
             look::close();
         }
         self.pressed = hit.map(|hit| (hit, at));
+        self.pressed_on = hit.and_then(Hit::row).and_then(|row| self.shown.rows().nth(row)).map(|row| row.what.clone());
         match hit {
             // Outside the sheet: away.
             None => self.close(false),
@@ -2120,6 +2506,10 @@ impl Finder {
         if self.hit_at(x, y) != Some(pressed) {
             return;
         }
+        let pressed_on = self.pressed_on.take();
+        if pressed.row().is_some_and(|row| self.shown.rows().nth(row).map(|row| &row.what) != pressed_on.as_ref()) {
+            return;
+        }
         match pressed {
             Hit::Clear => {
                 self.typing.anchor = 0;
@@ -2129,7 +2519,7 @@ impl Finder {
                 self.draw();
             }
             Hit::Chip(view) => self.choose(view),
-            Hit::Sort => self.sort_menu(),
+            Hit::Sort => self.press_picker(Hit::Sort),
             Hit::Turn => {
                 self.put_in(chosen(self.order, self.order.by));
                 self.draw();
@@ -2145,15 +2535,25 @@ impl Finder {
                     self.draw();
                 }
             }
-            Hit::Scope => self.scope_menu(),
+            Hit::Scope => self.press_picker(Hit::Scope),
             Hit::Fetch(row) => {
                 self.pick_by_user(row);
                 self.fetch(row, seek::Then::Keep, true);
             }
-            Hit::Reveal(row) => {
+            Hit::Button(row, button) => {
                 self.pick_by_user(row);
-                self.act(Act::Show);
+                self.act(button.act());
             }
+            Hit::Pause | Hit::GoOn => {
+                if let Some((_, scan)) = &self.scan {
+                    if pressed == Hit::Pause {
+                        scan.stop();
+                    } else {
+                        scan.go_on();
+                    }
+                }
+            }
+            Hit::Undo => self.put_back(),
             Hit::Go => {
                 if let Some(job) = self.asking {
                     seek::go(job);
@@ -2235,10 +2635,12 @@ impl Finder {
                     choices.push((Act::Copy, lang.pick("复制", "Copy"), Icon::Copy));
                 }
                 choices.push((Act::CopyPath, lang.pick("复制路径", "Copy path"), Icon::Clipboard));
+                choices.push((Act::Terminal, RowButton::Terminal.said(lang), Icon::SquareTerminal));
                 // (Of a file on a drive of this PC: none on the network asked of as the menu opens.)
                 if picked.kind != Kind::Folder && crate::search::local(path) {
                     choices.push((Act::InUse, lang.pick("查看占用", "What's using this file"), Icon::Lock));
                 }
+                choices.push((Act::Delete, RowButton::Delete.said(lang), Icon::Trash));
             }
             What::Item(_) => choices.push((Act::Copy, lang.pick("复制", "Copy"), Icon::Copy)),
             What::Url(_) => choices.push((Act::Copy, lang.pick("复制网址", "Copy the address"), Icon::Copy)),
@@ -2546,7 +2948,7 @@ impl Finder {
         let Some(row) = self.picked().cloned() else { return };
         let lang = self.lang;
         // (A paired PC's opens nothing at once: it is fetched first, the window left up to show how that goes.)
-        let opens = (matches!(act, Act::Open | Act::Admin | Act::Show) && !matches!(row.what, What::Remote { .. })) || act == Act::Organize;
+        let opens = (matches!(act, Act::Open | Act::Admin | Act::Show | Act::Terminal) && !matches!(row.what, What::Remote { .. })) || act == Act::Organize;
         // (What opens it comes to the front, the window gone meanwhile.)
         if opens {
             let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
@@ -2574,6 +2976,11 @@ impl Finder {
             (What::Path(path), Act::Open) => run::ask(Ask::Files(vec![path.clone()], FilesAct::Open)),
             (What::Path(path), Act::Admin) if runs_as_admin(&row) => shell("runas", &path.display().to_string(), ""),
             (What::Path(path), Act::Show) => run::ask(Ask::Files(vec![path.clone()], FilesAct::Show)),
+            (What::Path(path), Act::Terminal) => {
+                let folder = if row.kind == Kind::Folder { path.clone() } else { path.parent().map_or_else(|| path.clone(), Path::to_path_buf) };
+                terminal_in(&folder);
+            }
+            (What::Path(path), Act::Delete) => return self.recycle(path.clone()),
             (What::Path(path), Act::InUse) => crate::ui::held::show(path.clone(), crate::ui::held::Beside::Rect(self.sheet_on_screen())),
             (What::Path(path), Act::Copy) if row.kind != Kind::Folder => {
                 run::ask(Ask::Files(vec![path.clone()], FilesAct::Copy(None)));
@@ -2642,6 +3049,74 @@ impl Finder {
         }
     }
 
+    /// The file or folder at `path` moved to the Recycle Bin (on a thread of its own: a large folder takes a while),
+    /// no longer shown meanwhile; then said so in the foot a moment, with a button putting it back (see `recycled`).
+    fn recycle(&mut self, path: PathBuf) {
+        let asked = crate::disk::now();
+        self.gone.push(path.clone());
+        self.undo = Some((path.clone(), asked, None));
+        self.reshown();
+        let hwnd = self.hwnd.0 as isize;
+        crate::disk::act::by_the_shell(move || {
+            let done = crate::disk::act::recycled(&path);
+            RECYCLED.lock().unwrap().push((path, false, done.is_some(), asked, done.flatten()));
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), RECYCLED_TOLD, WPARAM(0), LPARAM(0)) };
+        });
+    }
+
+    /// What was last moved to the Recycle Bin put back where it was (see `disk::act::put_back`).
+    fn put_back(&mut self) {
+        let Some((path, asked, Some((_, held)))) = self.undo.take() else { return };
+        let hwnd = self.hwnd.0 as isize;
+        crate::disk::act::by_the_shell(move || {
+            let done = crate::disk::act::put_back(&held, &path);
+            RECYCLED.lock().unwrap().push((path, true, done, asked, None));
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), RECYCLED_TOLD, WPARAM(0), LPARAM(0)) };
+        });
+        self.draw();
+    }
+
+    /// What was moved to the Recycle Bin, or put back, told: moved, it may be put back a moment; not moved, or put back,
+    /// it is shown again (not put back, it is said so).
+    fn recycled(&mut self) {
+        let lang = self.lang;
+        let told: Vec<Recycled> = std::mem::take(&mut *RECYCLED.lock().unwrap());
+        for (path, back, done, asked, held) in told {
+            match (back, done) {
+                (false, true) => {
+                    // (Deleted for good, asked first, its drive having no Recycle Bin: nothing to put back.)
+                    if self.undo.as_ref().is_some_and(|(was, at, _)| *was == path && *at == asked) {
+                        self.undo = held.map(|held| (path, asked, Some((Instant::now(), held))));
+                    }
+                }
+                (false, false) => {
+                    self.gone.retain(|gone| *gone != path);
+                    if self.undo.as_ref().is_some_and(|(was, ..)| *was == path) {
+                        self.undo = None;
+                    }
+                    self.told = Some((lang.pick("未能移至回收站，可能没有权限或正在使用", "Couldn't move it to the Recycle Bin (no permission, or in use)").into(), Instant::now()));
+                }
+                (true, true) => self.gone.retain(|gone| *gone != path),
+                (true, false) => self.told = Some((lang.pick("未能从回收站还原", "Couldn't restore it from the Recycle Bin").into(), Instant::now())),
+            }
+        }
+        if self.up {
+            self.reshown();
+        }
+    }
+
+    /// What is shown made again as it is to be (what was moved to the Recycle Bin left out): files' contents found
+    /// shown again, names looked for again.
+    fn reshown(&mut self) {
+        if self.view == View::Contents {
+            // (Shown again from its first find: what was moved to the Recycle Bin, or put back, as it is now.)
+            self.contents = None;
+            self.contents_found(false);
+        } else {
+            self.ask(false);
+        }
+    }
+
     /// `said` in the foot a moment.
     fn tell(&mut self, said: &str) {
         self.told = Some((said.into(), Instant::now()));
@@ -2664,7 +3139,8 @@ impl Finder {
         let changed = self.waiting && pictures != self.pictures;
         self.pictures = pictures;
         let building = crate::search::standing().iter().any(|standing| !standing.ready);
-        let told = self.told.as_ref().is_some_and(|(_, at)| at.elapsed() >= TOLD_FOR && at.elapsed() < TOLD_FOR + std::time::Duration::from_millis(WATCH_EVERY as u64 * 2));
+        let told = self.told.as_ref().is_some_and(|(_, at)| at.elapsed() >= TOLD_FOR && at.elapsed() < TOLD_FOR + std::time::Duration::from_millis(WATCH_EVERY as u64 * 2))
+            || self.undo.as_ref().is_some_and(|(.., since)| since.as_ref().is_some_and(|(since, _)| since.elapsed() >= UNDO_FOR && since.elapsed() < UNDO_FOR + std::time::Duration::from_millis(WATCH_EVERY as u64 * 2)));
         // (A fetch's check goes once it has shown its while.)
         let fetched = !seek::all_of(seek::By::Search).is_empty();
         if changed || building || told || fetched || !self.visible() {
@@ -2797,6 +3273,44 @@ fn shell(verb: &str, file: &str, given: &str) {
     let given = (!given.is_empty()).then(|| HSTRING::from(given));
     unsafe {
         ShellExecuteW(None, &HSTRING::from(verb), &HSTRING::from(file), given.as_ref().map_or(PCWSTR::null(), |given| PCWSTR(given.as_ptr())), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Where in its file a line found is, as its row says it (none for a document's paragraph: it says no more than the
+/// line does): its line, its slide, its sheet (as much of its name as fits) and row.
+fn place_said(at: &crate::search::content::Place, lang: Lang) -> Option<String> {
+    use crate::search::content::Place;
+    Some(match (at, lang) {
+        (Place::Line(number), Lang::Zh) => format!("第 {} 行", count_said(*number as usize)),
+        (Place::Line(number), Lang::En) => format!("Line {}", count_said(*number as usize)),
+        (Place::Slide(number), Lang::Zh) => format!("第 {} 张幻灯片", count_said(*number as usize)),
+        (Place::Slide(number), Lang::En) => format!("Slide {}", count_said(*number as usize)),
+        (Place::Row { sheet, row }, _) => {
+            let sheet: String = if sheet.chars().count() > 12 { sheet.chars().take(11).chain(['…']).collect() } else { sheet.clone() };
+            match lang {
+                Lang::Zh => format!("{sheet} · 第 {} 行", count_said(*row as usize)),
+                Lang::En => format!("{sheet} · Row {}", count_said(*row as usize)),
+            }
+        }
+        (Place::Paragraph, _) => return None,
+    })
+}
+
+/// A terminal opened in `folder`: Windows Terminal where it is installed (its default profile), else PowerShell.
+fn terminal_in(folder: &Path) {
+    let folder = HSTRING::from(folder.as_os_str());
+    unsafe {
+        // (Started in the folder, told to open there: the folder's path is never one of what it is given, as a path
+        // ending in a backslash would end its quotes.)
+        // (Each by where it is installed, not looked for first in the folder, which may hold a program of its name:
+        // Windows Terminal's alias among this user's apps, else Windows PowerShell's in the system's folder.)
+        let terminal = crate::pcs::served::known(&windows::Win32::UI::Shell::FOLDERID_LocalAppData).map(|local| local.join(r"Microsoft\WindowsApps\wt.exe")).filter(|wt| std::fs::symlink_metadata(wt).is_ok());
+        let started = terminal.is_some_and(|wt| ShellExecuteW(None, w!("open"), &HSTRING::from(wt.as_os_str()), w!("-d ."), &folder, SW_SHOWNORMAL).0 as isize > 32);
+        if !started {
+            let system = crate::pcs::served::known(&windows::Win32::UI::Shell::FOLDERID_System).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"));
+            let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
+            ShellExecuteW(None, w!("open"), &HSTRING::from(powershell.as_os_str()), PCWSTR::null(), &folder, SW_SHOWNORMAL);
+        }
     }
 }
 
@@ -3189,6 +3703,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             with(Finder::others_changed);
             LRESULT(0)
         }
+        CONTENTS => {
+            with(Finder::contents_told);
+            LRESULT(0)
+        }
+        RECYCLED_TOLD => {
+            with(Finder::recycled);
+            LRESULT(0)
+        }
         // (Seen to once the system has told every window: which adapter drives which screen seen again as a device is
         // next asked for, see `gfx::on_screen`.)
         WM_DISPLAYCHANGE => {
@@ -3252,7 +3774,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         LEFT => {
             with(|finder| {
-                if finder.menu.is_none() && finder.visible() && unsafe { GetForegroundWindow() } != hwnd {
+                // (A list opened by the pointer resting on its button never comes to the front: something else coming
+                // there takes it and the window down, as it would with no list up.)
+                let front = unsafe { GetForegroundWindow() };
+                let held = finder.menu.as_ref().is_some_and(|(menu, _)| !menu.looked() || menu.owns(front));
+                if !held && finder.visible() && front != hwnd {
+                    finder.end_menu(None);
                     finder.close(false);
                 }
             });
@@ -3333,6 +3860,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     crate::ui::motion::frames::took(hwnd);
                     with(Finder::draw)
                 }
+                RESTING => with(Finder::follow_rests),
                 _ => with(Finder::watch),
             };
             LRESULT(0)
@@ -3432,7 +3960,7 @@ mod tests {
     /// its size), stops it while it comes, nothing once it came (its check shows then); another row has none.
     #[test]
     fn a_fetch_button_s_card_follows_its_fetch() {
-        let row = |kind: Kind, path: &str| Row { kind, name: "tip".into(), marks: Vec::new(), detail: String::new(), what: What::Remote { pc: "TIP".into(), path: path.into() }, rank: 0.0, bytes: Some(2048), changed: None };
+        let row = |kind: Kind, path: &str| Row { kind, name: "tip".into(), marks: Vec::new(), detail: String::new(), what: What::Remote { pc: "TIP".into(), path: path.into() }, rank: 0.0, bytes: Some(2048), changed: None, line: None };
         let file = row(Kind::File(FileKind::Other), r"D:\tip.bin");
         let tip = |row: &Row| fetch_tip(row, Lang::Zh);
         assert_eq!(tip(&file).as_deref(), Some("取回到中转站"));
@@ -3631,7 +4159,7 @@ mod tests {
     /// taking it in first), is kept till it is, and taken in then; what is told of an asking before is let go of.
     #[test]
     fn what_is_told_before_its_files_show_waits_for_them() {
-        let row = |path: &str| Line::Row(Row { kind: Kind::File(FileKind::Document), name: path.into(), marks: Vec::new(), detail: String::new(), what: What::Path(path.into()), rank: 0.0, bytes: None, changed: None }, false);
+        let row = |path: &str| Line::Row(Row { kind: Kind::File(FileKind::Document), name: path.into(), marks: Vec::new(), detail: String::new(), what: What::Path(path.into()), rank: 0.0, bytes: None, changed: None, line: None }, false);
         let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let mut shown = Shown { lines: vec![row("D:\\old.txt")], total: 1 };
         let mut told = vec![(1, PathBuf::from("D:\\old.txt"), (1, when)), (2, PathBuf::from("D:\\new.txt"), (2, when))];
@@ -3739,6 +4267,7 @@ mod tests {
             rank: 0.0,
             bytes,
             changed: ago.map(|ago| now - std::time::Duration::from_secs(ago)),
+            line: None,
         };
         let path = |p: &str| What::Path(std::path::PathBuf::from(p));
         let lines = vec![
@@ -3800,6 +4329,100 @@ mod tests {
         crate::studio::save_png(&out.join("search.png"), w, h, &pixels).unwrap();
     }
 
+    /// Searching what files hold, in each skin, light and dark: the view of all, a name found picked with its buttons
+    /// and the foot's button searching files' contents; the files found holding the words as they are read, one
+    /// picked with its buttons; and the foot putting back what was moved to the Recycle Bin, under the files found
+    /// once all are read (`cargo test --profile fast --features studio --lib -- --ignored contents_looks` writes
+    /// `target/looks/contents.png`).
+    #[cfg(feature = "studio")]
+    #[test]
+    #[ignore = "writes a picture to look at"]
+    fn contents_looks() {
+        use crate::search::content::{self, Hit as Met, Place, Progress, State};
+        use crate::search::index::Stat;
+        let _device = crate::ui::gfx::held().unwrap();
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let gfx = gfx::for_main_screen().unwrap();
+        let (asks, _asked) = std::sync::mpsc::channel();
+        let named = |name: &str, marks: Vec<(usize, usize)>, folder: &str, kind: Kind| Row {
+            kind,
+            name: name.into(),
+            marks,
+            detail: folder.into(),
+            what: What::Path(std::path::PathBuf::from(format!("{folder}\\{name}"))),
+            rank: 0.0,
+            bytes: (kind != Kind::Folder).then_some(18_204),
+            changed: Some(SystemTime::now() - Duration::from_secs(7_200)),
+            line: None,
+        };
+        let names = vec![
+            Line::Row(named("年度预算", vec![(0, 4)], r"D:\Documents\工作\财务", Kind::Folder), true),
+            Line::Head(Group::Files, More::No),
+            Line::Row(named("2027 年度预算.md", vec![(5, 9)], r"D:\Documents\工作\财务", Kind::File(FileKind::Document)), false),
+            Line::Row(named("年度预算模板.csv", vec![(0, 4)], r"D:\Documents\模板", Kind::File(FileKind::Document)), false),
+        ];
+        let met = |path: &str, at: Place, text: &str| {
+            let (text, marks) = (text.to_string(), text.match_indices("年度预算").map(|(at, word)| (text[..at].chars().count(), text[..at].chars().count() + word.chars().count())).collect());
+            Met { path: std::path::PathBuf::from(path), at, text, marks, stat: Stat { written: 133_800_000_000_000_000, size: 4_096 } }
+        };
+        let hits = vec![
+            met(r"D:\Documents\工作\财务\2027 年度预算.md", Place::Line(1), "# 2027 年度预算（草案）"),
+            met(r"D:\Documents\工作\会议\会议纪要 12-03.docx", Place::Paragraph, "讨论下一年度预算的分配，市场部提出增加 15%，研发部维持去年水平，行政部门的开支按季度复核后再定"),
+            met(r"D:\Documents\工作\财务\部门开支.xlsx", Place::Row { sheet: "汇总".into(), row: 14 }, "研发 · 年度预算 · 1200000 · 已批准"),
+            met(r"D:\Documents\工作\汇报\年终汇报.pptx", Place::Slide(6), "明年的年度预算按项目拆分"),
+            met(r"E:\Projects\finance-tool\src\budget.py", Place::Line(1_288), "# 读取年度预算表并按月拆分"),
+        ];
+        let looks = [(Skin::Fluent, false), (Skin::Glass, false), (Skin::Paper, false), (Skin::Fluent, true), (Skin::Glass, true), (Skin::Paper, true)];
+        let room = theme::room(&Theme::new(Skin::Glass, false).shadows).max(SHADOW);
+        let mut finders: Vec<Finder> = (0..3)
+            .flat_map(|stage| looks.iter().map(move |&look| (stage, look)))
+            .map(|(stage, (skin, dark))| {
+                let mut finder = Finder::new(HWND::default(), asks.clone());
+                (finder.skin, finder.dark, finder.lang, finder.room) = (skin, dark, Lang::Zh, room);
+                finder.typing.put(&"年度预算".encode_utf16().collect::<Vec<_>>());
+                match stage {
+                    0 => {
+                        finder.shown = Shown { lines: names.clone(), total: 3 };
+                        finder.pick = 1;
+                    }
+                    _ => {
+                        finder.view = View::Contents;
+                        let (state, read, searched) = if stage == 1 { (State::Reading, 695_000_000, 4_210) } else { (State::Done, 3_400_000_000, 12_480) };
+                        let progress = Progress { found: hits.len(), read, whole: 3_400_000_000, searched, files: 12_480, unread: 3, state };
+                        finder.scan = Some((crate::search::Query::read("年度预算"), content::pretend(&["年度预算"], hits.clone(), progress)));
+                        finder.shown = results::contents_shown(&hits);
+                        finder.pick = 1;
+                        if stage == 2 {
+                            finder.undo = Some((std::path::PathBuf::from(r"D:\Documents\个人\邮件草稿.txt"), 0, Some((Instant::now(), std::path::PathBuf::from(r"D:\$Recycle.Bin\S-1-5-21\$R0A1B2C.txt")))));
+                        }
+                    }
+                }
+                finder.height = finder.sheet_height();
+                finder
+            })
+            .collect();
+        let cell_w = WIDTH + 2.0 * room;
+        let cell_h = finders.iter().map(|finder| finder.height).fold(0.0, f32::max) + 2.0 * room;
+        let px = 1.5f32;
+        let (w, h) = ((3.0 * cell_w * px) as u32, (6.0 * cell_h * px) as u32);
+        let pixels = gfx
+            .draw_offscreen((w, h), px, |frame| {
+                for band in 0..6 {
+                    frame.fill(Color::hex(if band % 2 == 0 { 0x7C93B4 } else { 0x1B2433 }, 1.0), 0.0, band as f32 * cell_h, 3.0 * cell_w, cell_h);
+                }
+                for (at, finder) in finders.iter_mut().enumerate() {
+                    let frosted = finder.skin != Skin::Paper;
+                    finder.paint(frame, frosted, ((at % 3) as f32 * cell_w + room, (at / 3) as f32 * cell_h + room));
+                }
+            })
+            .expect("drawn");
+        let out = std::path::PathBuf::from(format!("{}/target/looks", env!("CARGO_MANIFEST_DIR")));
+        std::fs::create_dir_all(&out).unwrap();
+        crate::studio::save_png(&out.join("contents.png"), w, h, &pixels).unwrap();
+    }
+
     /// The sheet searching paired PCs too, in each skin, light and dark: this PC's found, then each PC's under its
     /// heading, a row of theirs picked with its fetch button, the foot naming one not answered; and a PC searched alone
     /// (`cargo test --profile fast --features studio --lib -- --ignored search_others_looks` writes
@@ -3820,8 +4443,8 @@ mod tests {
         let here = Shown {
             lines: vec![
                 Line::Head(Group::Files, More::No),
-                Line::Row(Row { kind: Kind::File(FileKind::Document), name: "报告 11 月.docx".into(), marks: vec![(0, 2)], detail: r"D:\Documents\Work".into(), what: What::Path(r"D:\Documents\Work\报告 11 月.docx".into()), rank: 1.0, bytes: Some(48_213), changed: Some(now - Duration::from_secs(3_600)) }, false),
-                Line::Row(Row { kind: Kind::Folder, name: "报告".into(), marks: vec![(0, 2)], detail: r"D:\Documents".into(), what: What::Path(r"D:\Documents\报告".into()), rank: 1.0, bytes: None, changed: Some(now - Duration::from_secs(86_400 * 2)) }, false),
+                Line::Row(Row { kind: Kind::File(FileKind::Document), name: "报告 11 月.docx".into(), marks: vec![(0, 2)], detail: r"D:\Documents\Work".into(), what: What::Path(r"D:\Documents\Work\报告 11 月.docx".into()), rank: 1.0, bytes: Some(48_213), changed: Some(now - Duration::from_secs(3_600)), line: None }, false),
+                Line::Row(Row { kind: Kind::Folder, name: "报告".into(), marks: vec![(0, 2)], detail: r"D:\Documents".into(), what: What::Path(r"D:\Documents\报告".into()), rank: 1.0, bytes: None, changed: Some(now - Duration::from_secs(86_400 * 2)), line: None }, false),
             ],
             total: 2,
         };
@@ -3886,7 +4509,7 @@ mod tests {
         let _device = crate::ui::gfx::held().unwrap();
         let gfx = gfx::for_main_screen().unwrap();
         let (asks, _asked) = std::sync::mpsc::channel();
-        let row = |kind: Kind, name: &str, what: What| Row { kind, name: name.into(), marks: vec![], detail: String::new(), what, rank: 0.0, bytes: None, changed: None };
+        let row = |kind: Kind, name: &str, what: What| Row { kind, name: name.into(), marks: vec![], detail: String::new(), what, rank: 0.0, bytes: None, changed: None, line: None };
         let lines = vec![
             Line::Row(row(Kind::Program, "微信", What::Program("Tencent.WeChat".into())), true),
             Line::Head(Group::Folders, More::No),
@@ -3903,7 +4526,7 @@ mod tests {
             finder.height = finder.sheet_height();
             let height = finder.height;
             gfx.draw_offscreen((WIDTH as u32, height as u32), 1.0, |frame| finder.paint(frame, false, (0.0, 0.0))).expect("drawn");
-            finder.hits.iter().filter_map(|(_, hit)| match hit { Hit::Reveal(at) => Some(*at), _ => None }).collect::<Vec<_>>()
+            finder.hits.iter().filter_map(|(_, hit)| match hit { Hit::Button(at, RowButton::Reveal) => Some(*at), _ => None }).collect::<Vec<_>>()
         };
         assert_eq!(reveals(2), [2]);
         assert_eq!(reveals(1), [1]);

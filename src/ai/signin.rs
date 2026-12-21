@@ -107,16 +107,29 @@ fn grok_token(auth: &Value, now: u64) -> Option<String> {
 }
 
 // The Cursor app keeps its sign-in in its state database (`%APPDATA%\Cursor\User\globalStorage\state.vscdb`, the
-// `ItemTable` row `cursorAuth/accessToken`): a JWT, which says whose it is and when it expires.
+// `ItemTable` row `cursorAuth/accessToken`): a JWT, which says whose it is and when it expires. Since Cursor 3.27 it
+// may be sealed with Electron's safe storage (`cursor-safe-storage:v1:` and base64 of what was sealed: see
+// `secret::electron_unsealed`), opened with the key in Cursor's `Local State`. (Read as it was, a user signed in to
+// Cursor 3.35 was told to sign in, issue #50.)
+
+/// What a token Cursor sealed begins with.
+const CURSOR_SEALED: &str = "cursor-safe-storage:v1:";
 
 /// The token the Cursor app is signed in with here, where it has not expired at `now`.
 #[cfg(windows)]
 pub fn cursor(now: u64) -> Option<String> {
-    let path = env_dir("APPDATA")?.join("Cursor").join("User").join("globalStorage").join("state.vscdb");
-    let database = super::sqlite::Database::read(&path)?;
+    let user_data = env_dir("APPDATA")?.join("Cursor");
+    let database = super::sqlite::Database::read(&user_data.join("User").join("globalStorage").join("state.vscdb"))?;
     let rows = database.rows("SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken'")?;
     let token = rows.first()?.first()?.text()?;
-    cursor_token(token.trim(), now)
+    let token = token.trim();
+    match token.strip_prefix(CURSOR_SEALED) {
+        Some(sealed) => {
+            let opened = crate::secret::electron_unsealed(&user_data, &crate::lyrics::base64_decoded(sealed.trim())?)?;
+            cursor_token(String::from_utf8(opened).ok()?.trim(), now)
+        }
+        None => cursor_token(token, now),
+    }
 }
 
 fn cursor_token(token: &str, now: u64) -> Option<String> {

@@ -62,9 +62,22 @@ const STAYS_WITHIN: Duration = Duration::from_secs(1);
 const ENDED_LOOKED_FOR: Duration = Duration::from_secs(60);
 /// How long it is waited for as it is ended.
 const ENDED_WITHIN: Duration = Duration::from_secs(5);
+/// How long it may take, once started, to begin answering (it finds the lights first): a running one not answering
+/// past it has stopped (as one on the owner's PC did, its port still held, every connection refused, the remote's
+/// night waiting on it), and is started afresh.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(60);
+/// How long an answer is waited for.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+/// Where it hears, as the remote asks it (OpenRGB's own port, on this machine alone: see `arguments`).
+const SERVER: ([u8; 4], u16) = ([127, 0, 0, 1], 6742);
 
 struct Running {
-    program: Child,
+    /// Its program: none while it is to be started again, not having started as it was started afresh (tried again
+    /// as it is next looked for, see `watch`).
+    program: Option<Child>,
+    /// Which start of it this is (see `STARTS`), and when it was.
+    start: u64,
+    since: std::time::Instant,
     /// Whether it started while the memory modules' SMBus did not answer: it found none of them on it then.
     blind: bool,
     /// Where its program is, and the folder of administrators' alone its configuration is kept in.
@@ -73,6 +86,25 @@ struct Running {
 }
 
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+/// How many times it has been started: each start's own number, the one running told apart from one started since.
+static STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Running {
+    /// Whether its program is running.
+    fn alive(&mut self) -> bool {
+        self.program.as_mut().is_some_and(|program| matches!(program.try_wait(), Ok(None)))
+    }
+}
+
+/// The start of it there is now (running, ended, or to be started again), where it was run.
+fn the_start() -> Option<u64> {
+    RUNNING.lock().unwrap().as_ref().map(|running| running.start)
+}
+
+fn next_start() -> u64 {
+    STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
 
 /// Whether the memory modules' SMBus does not answer, as the sensors last found it (see `dimm::Missing::Silent`).
 static BUS_SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -92,7 +124,7 @@ static JOB: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
 /// Whether it is running.
 pub fn on() -> bool {
-    RUNNING.lock().unwrap().as_mut().is_some_and(|running| matches!(running.program.try_wait(), Ok(None)))
+    RUNNING.lock().unwrap().as_mut().is_some_and(Running::alive)
 }
 
 /// Runs it or ends it, as the user asked, and keeps that for the sensors' next start: whether it is running then.
@@ -121,14 +153,23 @@ pub fn watch() {
             let mut looked_for_it = std::time::Instant::now();
             loop {
                 std::thread::sleep(WATCH);
+                // (The start there was before the rivals were looked for: one started since, as the memory modules'
+                // SMBus answered again or as it was turned off and on, began after them and is not started afresh.)
+                let before = the_start();
                 let now = rivals_running();
                 if now != rivals {
                     rivals = now;
-                    afresh();
+                    if let Some(before) = before {
+                        afresh(Some(before));
+                    }
                 } else if looked_for_it.elapsed() >= ENDED_LOOKED_FOR {
                     looked_for_it = std::time::Instant::now();
-                    if ended_by_itself() {
-                        afresh();
+                    if let Some(ended) = ended_by_itself() {
+                        afresh(Some(ended));
+                    } else if let Some(silent) = stopped_answering() {
+                        if afresh(Some(silent)) {
+                            crate::journal::note("OpenRGB running but not answering: started afresh");
+                        }
                     }
                 }
             }
@@ -140,32 +181,73 @@ pub fn watch() {
 /// found nothing of as it started, the bus answering now (see `dimm::Missing::Silent`). One that started while the
 /// bus answered knows them, and goes on. On a thread of its own: ending it is waited for.
 pub fn look_again() {
-    if !RUNNING.lock().unwrap().as_ref().is_some_and(|running| running.blind) {
-        return;
-    }
+    let Some(blind) = RUNNING.lock().unwrap().as_ref().filter(|running| running.blind).map(|running| running.start) else { return };
     crate::journal::note("OpenRGB started afresh, the memory modules' SMBus answering again");
-    let _ = std::thread::Builder::new().name("glance sensors: lights' program afresh".into()).spawn(afresh);
+    let _ = std::thread::Builder::new().name("glance sensors: lights' program afresh".into()).spawn(move || afresh(Some(blind)));
 }
 
-/// Whether it was run and has ended, not having been asked to.
-fn ended_by_itself() -> bool {
-    RUNNING.lock().unwrap().as_mut().is_some_and(|running| !matches!(running.program.try_wait(), Ok(None)))
+/// The start of it that was run and has ended, not having been asked to, or did not start as it was started afresh,
+/// where one has.
+fn ended_by_itself() -> Option<u64> {
+    RUNNING.lock().unwrap().as_mut().and_then(|running| (!running.alive()).then_some(running.start))
 }
 
-/// Ended, and started again from the folder it ran from, if it was run (by `start`, which runs it on no laptop).
-fn afresh() {
+/// The start of it that was run, is running still, has had the time to begin answering, and does not answer, where
+/// one is. (Asked with the lock let go of: it may be started afresh meanwhile, see `afresh`.)
+fn stopped_answering() -> Option<u64> {
+    let (start, since) = RUNNING.lock().unwrap().as_mut().and_then(|running| running.alive().then_some((running.start, running.since)))?;
+    (since.elapsed() >= ANSWERS_WITHIN && !answers(SERVER.into())).then_some(start)
+}
+
+/// Whether the OpenRGB at `at` answers within `ANSWER_WITHIN`: asked how many devices it has, its answer is the header
+/// of that question's.
+fn answers(at: std::net::SocketAddr) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut server) = std::net::TcpStream::connect_timeout(&at, ANSWER_WITHIN) else { return false };
+    let _ = (server.set_read_timeout(Some(ANSWER_WITHIN)), server.set_write_timeout(Some(ANSWER_WITHIN)));
+    // ("ORGB", the device 0, the question of how many there are, nothing more.)
+    let mut asked = b"ORGB".to_vec();
+    asked.extend([0u32, 0, 0].iter().flat_map(|word| word.to_le_bytes()));
+    let mut answer = [0u8; 16];
+    server.write_all(&asked).is_ok() && server.read_exact(&mut answer).is_ok() && answer[..4] == *b"ORGB" && answer[8..12] == [0, 0, 0, 0]
+}
+
+/// Ended, and started again from the folder it ran from, if it was run (by `start`, which runs it on no laptop) and is
+/// still the start `of` it found wanting that (whichever runs, none given): one started since, by another of the
+/// ways it is started afresh, is not ended for what was found of the one before it. One that does not start is kept
+/// to be started again (see `Running::program`). Whether it started.
+fn afresh(of: Option<u64>) -> bool {
     let mut running = RUNNING.lock().unwrap();
-    let Some(mut was) = running.take() else { return };
-    end(&mut was.program);
-    match run_from(&was.from, &was.folder) {
-        Ok(program) => *running = Some(Running { program, blind: bus_is_silent(), from: was.from, folder: was.folder }),
-        Err(error) => crate::journal::note(format!("OpenRGB did not start again: {error}")),
+    if running.as_ref().is_none_or(|running| of.is_some_and(|of| running.start != of)) {
+        return false;
     }
+    let Some(mut was) = running.take() else { return false };
+    let tried = was.program.is_none();
+    if let Some(program) = was.program.as_mut() {
+        end(program);
+    }
+    // (Whether the bus answers as it starts: what it finds is of then.)
+    let blind = bus_is_silent();
+    let program = match run_from(&was.from, &was.folder) {
+        Ok(program) => Some(program),
+        Err(error) => {
+            // (Noted once, not each time it is tried again.)
+            if !tried {
+                crate::journal::note(format!("OpenRGB did not start again, tried again each minute: {error}"));
+            }
+            None
+        }
+    };
+    let started = program.is_some();
+    *running = Some(Running { program, start: next_start(), since: std::time::Instant::now(), blind, from: was.from, folder: was.folder });
+    started
 }
 
 fn stop() {
     if let Some(mut running) = RUNNING.lock().unwrap().take() {
-        end(&mut running.program);
+        if let Some(program) = running.program.as_mut() {
+            end(program);
+        }
     }
     forget_folders();
 }
@@ -184,7 +266,7 @@ fn forget_folders() {
 
 fn start() -> bool {
     let mut running = RUNNING.lock().unwrap();
-    if running.as_mut().is_some_and(|running| matches!(running.program.try_wait(), Ok(None))) {
+    if running.as_mut().is_some_and(Running::alive) {
         return true;
     }
     *running = None;
@@ -221,8 +303,10 @@ fn started() -> Result<Running, String> {
             folder.path().to_path_buf()
         }
     };
+    // (Whether the bus answers as it starts: what it finds is of then.)
+    let blind = bus_is_silent();
     let program = run_from(&from, &folder)?;
-    Ok(Running { program, blind: bus_is_silent(), from, folder })
+    Ok(Running { program: Some(program), start: next_start(), since: std::time::Instant::now(), blind, from, folder })
 }
 
 /// The OpenRGB put in Glance's own folder `installed` with it, where there is one: a newer one than the release, or
@@ -413,6 +497,29 @@ mod tests {
     // SHA-256 of "first" and of "second".
     const FIRST: &str = "a7937b64b8caa58f03721bb6bacf5c78cb235febe0e70b1b84cd99541461a08e";
     const SECOND: &str = "16367aacb67a4a017c8da8ab95682ccb390863780f7114dda0a0e0c55644c7c4";
+
+    /// An OpenRGB that answers is told from one that holds its port and answers nothing, and from none there.
+    #[test]
+    fn tells_an_openrgb_that_answers_from_one_that_does_not() {
+        use std::io::{Read, Write};
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = answering.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut asked, _) = answering.accept().unwrap();
+            let mut question = [0u8; 16];
+            asked.read_exact(&mut question).unwrap();
+            assert_eq!(&question[..4], b"ORGB");
+            asked.write_all(&[b"ORGB".as_slice(), &[0; 4], &[0; 4], &4u32.to_le_bytes(), &3u32.to_le_bytes()].concat()).unwrap();
+        });
+        assert!(super::answers(at));
+        server.join().unwrap();
+        // (Held, never accepted from, never answering.)
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(!super::answers(silent.local_addr().unwrap()));
+        let gone = silent.local_addr().unwrap();
+        drop(silent);
+        assert!(!super::answers(gone));
+    }
 
     #[test]
     fn writes_only_what_is_the_release() {

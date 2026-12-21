@@ -598,7 +598,7 @@ impl Filming {
             Some(room) => Want::Room(room, Some(self.taken.filter(|taken| taken.form == self.choice.form).unwrap_or(arrange::Shown { form: self.choice.form, taken: room }))),
             None => Want::Kept(self.choice),
         };
-        let opening = arrange::Opening::new(theme, Edge::Right, &lanes, view::wide(scene), readings, work, None, 1.0, want, seen.clone());
+        let opening = arrange::Opening::new(theme, Edge::Right, &lanes, view::wide(scene), readings, work, None, 1.0, want, seen.clone(), 0.0);
         let choice = opening.choice.unwrap_or(self.choice);
         if let Some(room) = room {
             self.taken = Some(arrange::Shown::after(self.taken, choice.form, room));
@@ -857,7 +857,7 @@ fn film_ai(gfx: &Gfx, script: &Script, shot: &Shot, ai: &AiShot, info: &StaticIn
             naming: None, pcs: None,
         };
         let made = Choice { form: Form::Lanes { detail: view::Detail::Full, columns: 1 }, scale: 1.0, extra: (0.0, 0.0) };
-        let (_, layout, detail) = crate::widget::laid_out(&scene, &theme, Part::Ai, made, false, Some((w, h)), (sw, sh));
+        let (_, layout, detail) = crate::widget::laid_out(&scene, &theme, Part::Ai, made, false, Some((w, h)), (sw, sh), 0.0);
         let size = (layout.width(), layout.height());
         let lanes = view::lanes_at(&scene, |_| detail);
         let (fw, fh) = (((size.0 + 2.0 * AI_ROOM) * px).ceil() as u32, ((size.1 + 2.0 * AI_ROOM) * px).ceil() as u32);
@@ -1028,7 +1028,7 @@ fn film(gfx: &Gfx, script: &Script, shot: &Shot, info: &StaticInfo, desktop: &cr
             None => {
                 let heights = view::heights(scene);
                 let lanes: Vec<(&str, arrange::Heights)> = heights.iter().map(|(id, heights)| (id.as_str(), *heights)).collect();
-                held.insert(arrange::Opening::new(theme, edge, &lanes, view::wide(scene), forms::Shows::Readings(forms::Tally::of(0)), (sw, sh), None, shot.size, arrange::Want::Itself, scene.seen.clone()))
+                held.insert(arrange::Opening::new(theme, edge, &lanes, view::wide(scene), forms::Shows::Readings(forms::Tally::of(0)), (sw, sh), None, shot.size, arrange::Want::Itself, scene.seen.clone(), 0.0))
             }
         };
         let (layout, zoom) = (opening.layout.clone(), opening.zoom);

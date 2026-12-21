@@ -1,6 +1,6 @@
 [package]
 name = "glance"
-version = "0.5.5-preview"
+version = "0.5.6-preview"
 license = "MIT"
 edition = "2021"
 # `cargo run` runs Glance itself; its sensors (src/bin/glance-sensors.rs) are started by it.
@@ -114,6 +114,7 @@ features = [
     "Win32_Security_Cryptography_Sip",
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_IndexServer",
     "Win32_Storage_Packaging_Appx",
     "Win32_Storage_Xps",
     "Win32_Graphics_DXCore",
@@ -140,6 +141,7 @@ features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_Rpc",
     "Win32_System_SystemInformation",
+    "Win32_System_Search",
     "Win32_System_SystemServices",
     "Win32_System_TaskScheduler",
     "Win32_System_Threading",
