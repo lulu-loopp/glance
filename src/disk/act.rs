@@ -2,7 +2,6 @@
 //! moved to the Recycle Bin, OneDrive's files left in the cloud alone, shown in Explorer, the Recycle Bin emptied,
 //! Windows' own pages for what it keeps opened). Each is run on a thread of its own, the window not waiting on it.
 
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use windows::core::{HSTRING, PCWSTR};
@@ -106,72 +105,117 @@ pub fn by_the_shell(act: impl FnOnce() + Send + 'static) {
 /// The file or folder at `path` moved to the Recycle Bin, as this user may: whether it was. (Where it would be deleted
 /// for good, its drive having no Recycle Bin, Windows asks first: never deleted for good unasked.)
 pub fn recycle(path: &Path) -> bool {
-    use windows::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NO_CONNECTED_ELEMENTS, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW};
-    // (Its path ended by two nulls, as the call reads a list of them. It alone: a page's folder of files, "x_files",
-    // stays where the page goes, as only the page was chosen.)
-    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
-    from.extend([0, 0]);
-    let mut operation = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOF_SILENT | FOF_NO_CONNECTED_ELEMENTS).0 as u16, ..Default::default() };
-    unsafe { SHFileOperationW(&mut operation) == 0 && !operation.fAnyOperationsAborted.as_bool() && !path.exists() }
+    recycled(path).is_some()
 }
 
-/// The file or folder that was at `path`, moved to the Recycle Bin at `since` (a file time: see `disk::now`) or after,
-/// put back where it was, as the Recycle Bin's Restore does: of what the Recycle Bin of its drive holds for this user,
-/// what it tells of each (in its `$I` file: where it was, and when it was moved there) read, the one last moved from
-/// `path` moved back (its `$R` item) and what was told of it let go of. Whether it was: not where something is at
-/// `path` again.
-pub fn put_back(path: &Path, since: i64) -> bool {
-    let Some(root) = path.to_str().and_then(|path| path.get(..3)).filter(|root| root.ends_with(":\\")) else { return false };
-    if path.exists() {
-        return false;
-    }
-    // (Two seconds' leeway: when it was moved is the Recycle Bin's clock's.)
-    let since = since.saturating_sub(2 * 10_000_000);
-    let wanted = path.to_string_lossy().to_lowercase();
-    let mut last: Option<(i64, PathBuf)> = None;
-    // (Each user's bin is a folder of its own, named by the user's SID: only this user's may be read.)
-    let Ok(bins) = std::fs::read_dir(Path::new(root).join("$Recycle.Bin")) else { return false };
-    for bin in bins.flatten() {
-        let Ok(told) = std::fs::read_dir(bin.path()) else { continue };
-        for told in told.flatten() {
-            let name = told.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("$I") {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(told.path()) else { continue };
-            let Some((was, moved)) = recycled_from(&bytes) else { continue };
-            if was.to_lowercase() == wanted && moved >= since && last.as_ref().is_none_or(|(at, _)| moved > *at) {
-                last = Some((moved, told.path()));
-            }
+/// The file or folder at `path` moved to the Recycle Bin, as `recycle` does: where it was, what the Recycle Bin holds
+/// it as now (its `$R` item: none where it was deleted for good, asked first, its drive having no Recycle Bin). None
+/// where it was not moved.
+pub fn recycled(path: &Path) -> Option<Option<PathBuf>> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    use windows::Win32::UI::Shell::{FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_NO_CONNECTED_ELEMENTS, FOF_SILENT, FOF_WANTNUKEWARNING};
+    unsafe {
+        let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).ok()?;
+        // (It alone: a page's folder of files, "x_files", stays where the page goes, as only the page was chosen.)
+        let flags = FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0 | FOF_NOERRORUI.0 | FOF_SILENT.0 | FOF_NO_CONNECTED_ELEMENTS.0;
+        operation.SetOperationFlags(windows::Win32::UI::Shell::FILEOPERATION_FLAGS(flags as u32 | FOFX_RECYCLEONDELETE.0)).ok()?;
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        let told = Told::default();
+        let deleted = told.deleted.clone();
+        let told: IFileOperationProgressSink = told.into();
+        operation.DeleteItem(&item, &told).ok()?;
+        // (Whether it went is what the shell told of the item itself, not what is at its path after: another program may
+        // have made a file of its name at once.)
+        operation.PerformOperations().ok()?;
+        if operation.GetAnyOperationsAborted().ok()?.as_bool() {
+            return None;
         }
+        deleted.take()
     }
-    let Some((_, told)) = last else { return false };
-    let name = told.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let item = told.with_file_name(format!("$R{}", &name[2..]));
-    if std::fs::rename(&item, path).is_err() {
+}
+
+/// What the shell tells of a file or folder it deleted: that it did, and where it put it (in the Recycle Bin: none where
+/// it was deleted for good).
+#[windows::core::implement(windows::Win32::UI::Shell::IFileOperationProgressSink)]
+#[derive(Default)]
+struct Told {
+    deleted: std::rc::Rc<std::cell::RefCell<Option<Option<PathBuf>>>>,
+}
+
+#[allow(non_snake_case)]
+impl windows::Win32::UI::Shell::IFileOperationProgressSink_Impl for Told_Impl {
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: windows::core::HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, _: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(&self, _: u32, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, _: &windows::core::PCWSTR, _: windows::core::HRESULT, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(&self, _: u32, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, _: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(&self, _: u32, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, _: &windows::core::PCWSTR, _: windows::core::HRESULT, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(&self, _: u32, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, _: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(&self, _: u32, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, _: &windows::core::PCWSTR, _: windows::core::HRESULT, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreDeleteItem(&self, _: u32, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    /// Deleted: where it was put, as the Recycle Bin holds it.
+    fn PostDeleteItem(&self, _: u32, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, done: windows::core::HRESULT, made: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>) -> windows::core::Result<()> {
+        if done.is_ok() {
+            let held = made.as_ref().and_then(|made| unsafe {
+                let name = made.GetDisplayName(windows::Win32::UI::Shell::SIGDN_FILESYSPATH).ok()?;
+                let held = name.to_string().ok().map(PathBuf::from);
+                windows::Win32::System::Com::CoTaskMemFree(Some(name.0 as *const _));
+                held
+            });
+            *self.deleted.borrow_mut() = Some(held);
+        }
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, _: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(&self, _: u32, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>, _: &windows::core::PCWSTR, _: &windows::core::PCWSTR, _: u32, _: windows::core::HRESULT, _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// The file or folder that was at `path`, which the Recycle Bin holds as `held` (see `recycled`), put back where it
+/// was, as the Recycle Bin's Restore does: that item moved back, never over anything at `path` again, and what the
+/// Recycle Bin told of it (its `$I` file beside it) let go of. Whether it was.
+pub fn put_back(held: &Path, path: &Path) -> bool {
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    let Some(name) = held.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix("$R")) else { return false };
+    // (No flag to replace what is there: something at `path` again, it is not moved.)
+    if unsafe { MoveFileExW(&HSTRING::from(held.as_os_str()), &HSTRING::from(path.as_os_str()), MOVE_FILE_FLAGS(0)) }.is_err() {
         return false;
     }
-    let _ = std::fs::remove_file(&told);
+    let _ = std::fs::remove_file(held.with_file_name(format!("$I{name}")));
     true
-}
-
-/// What a Recycle Bin's `$I` file tells of the item it is for: where it was, and when it was moved there (a FILETIME).
-/// Its version 2 (Windows 10 and later): its version, the item's size, when, the path's length in characters, the
-/// path; version 1: the path in 260 characters.
-fn recycled_from(bytes: &[u8]) -> Option<(String, i64)> {
-    let number = |at: usize| bytes.get(at..at + 8).map(|b| i64::from_le_bytes(b.try_into().unwrap()));
-    let version = number(0)?;
-    let moved = number(16)?;
-    let units: Vec<u16> = match version {
-        2 => {
-            let length = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?) as usize;
-            bytes.get(28..28 + 2 * length)?.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect()
-        }
-        1 => bytes.get(24..24 + 520)?.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect(),
-        _ => return None,
-    };
-    let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
-    Some((String::from_utf16_lossy(&units[..end]), moved))
 }
 
 /// The Recycle Bin of the drive at `root` emptied, unasked (asked already in the window): whether it was.
@@ -284,28 +328,6 @@ pub fn open_page(page: Page) {
 mod tests {
     use super::*;
 
-    /// What a Recycle Bin's `$I` file tells: where the item was, and when it was moved there, in either version.
-    #[test]
-    fn a_recycle_bins_record_tells_where_its_item_was() {
-        let path: Vec<u16> = "D:\\文档\\预算.md".encode_utf16().chain([0]).collect();
-        let mut two = Vec::new();
-        two.extend(2i64.to_le_bytes());
-        two.extend(1234i64.to_le_bytes());
-        two.extend(133_000_000_000_000_000i64.to_le_bytes());
-        two.extend((path.len() as u32).to_le_bytes());
-        two.extend(path.iter().flat_map(|unit| unit.to_le_bytes()));
-        assert_eq!(recycled_from(&two), Some(("D:\\文档\\预算.md".into(), 133_000_000_000_000_000)));
-        let mut one = Vec::new();
-        one.extend(1i64.to_le_bytes());
-        one.extend(1234i64.to_le_bytes());
-        one.extend(7i64.to_le_bytes());
-        let mut units = path.clone();
-        units.resize(260, 0);
-        one.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
-        assert_eq!(recycled_from(&one), Some(("D:\\文档\\预算.md".into(), 7)));
-        assert_eq!(recycled_from(&two[..20]), None);
-    }
-
     /// A file moved to the Recycle Bin is put back where it was, with what it held; asked again, nothing is.
     #[test]
     #[ignore = "moves a file of its own through this user's Recycle Bin"]
@@ -314,12 +336,20 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("预算 草案.txt");
         std::fs::write(&file, "年度预算").unwrap();
-        let since = super::super::now();
-        assert!(recycle(&file));
-        assert!(!file.exists());
-        assert!(put_back(&file, since));
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let held = recycled(&file).expect("recycled").expect("held in the Recycle Bin");
+        assert!(!file.exists() && held.exists());
+        // (A file of its name made again meanwhile is not put back over.)
+        std::fs::write(&file, "又一份").unwrap();
+        assert!(!put_back(&held, &file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "又一份");
+        std::fs::remove_file(&file).unwrap();
+        assert!(put_back(&held, &file));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "年度预算");
-        assert!(!put_back(&file, since));
+        assert!(!held.exists());
+        assert!(!put_back(&held, &file));
         std::fs::remove_dir_all(&folder).unwrap();
     }
     use crate::drives::Backing;

@@ -191,7 +191,7 @@ pub(super) fn not_served() -> &'static crate::search::query::Leaving {
 }
 
 /// The known folder `id` of this user.
-fn known(id: &windows::core::GUID) -> Option<PathBuf> {
+pub(crate) fn known(id: &windows::core::GUID) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
     unsafe {
         let found = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;

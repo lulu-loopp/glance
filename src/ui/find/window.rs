@@ -205,9 +205,10 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 static TOLD_OF: Mutex<Vec<Told>> = Mutex::new(Vec::new());
 
 /// The files and folders moved to the Recycle Bin from a row, or put back from it, since the window last looked: each
-/// one's path, whether it was put back (else moved there), whether that was done, and when it was asked (a file time).
+/// one's path, whether it was put back (else moved there), whether that was done, when it was asked (a file time), and
+/// what the Recycle Bin holds it as, moved there (see `disk::act::recycled`).
 static RECYCLED: Mutex<Vec<Recycled>> = Mutex::new(Vec::new());
-type Recycled = (PathBuf, bool, bool, i64);
+type Recycled = (PathBuf, bool, bool, i64, Option<PathBuf>);
 type Told = (u64, PathBuf, (u64, SystemTime));
 
 /// What is `told` of files and folders found (see `tell`) taken into `shown` (found for the asking `shown_for`,
@@ -409,6 +410,16 @@ enum Hit {
     Sheet,
 }
 
+impl Hit {
+    /// The row it is of, by its place among the names shown (a row's, or one of its buttons').
+    fn row(self) -> Option<usize> {
+        match self {
+            Hit::Row(row) | Hit::Fetch(row) | Hit::Button(row, _) => Some(row),
+            _ => None,
+        }
+    }
+}
+
 /// A button a file's or folder's row shows at its right as it is picked or under the pointer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RowButton {
@@ -559,6 +570,9 @@ struct Finder {
     caret: Option<Rect>,
     /// What a button went down on, and where (screen px); whether words are being selected by the mouse.
     pressed: Option<(Hit, POINT)>,
+    /// What the row pressed on (or a button of it) was as it was pressed: what is shown changing under the pointer
+    /// meanwhile (more found, one gone), the release acts on nothing.
+    pressed_on: Option<What>,
     /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn; and what it was
     /// over as the sheet was last drawn (what it is over, by the places drawn before).
     lights: crate::ui::motion::Lights<Hit>,
@@ -612,11 +626,14 @@ struct Finder {
     /// The search of what files hold, and what it was asked for (see `search::content`): one at a time, ended as what is
     /// typed changes, or the window closes.
     scan: Option<(crate::search::Query, std::sync::Arc<crate::search::content::Scan>)>,
+    /// How many of that search's finds are shown, where what is shown (`here`) is its finds for what was last asked:
+    /// each taken once, as it comes, added to those shown.
+    contents: Option<usize>,
     /// The files and folders moved to the Recycle Bin since it was shown (no longer shown), and the last of them, to be
-    /// put back from the foot a moment: its path, when it was moved (a file time), and since when it may be put back
-    /// (none while it is being moved).
+    /// put back from the foot a moment: its path, when it was moved (a file time), and since when it may be put back,
+    /// with what the Recycle Bin holds it as (none while it is being moved).
     gone: Vec<PathBuf>,
-    undo: Option<(PathBuf, i64, Option<Instant>)>,
+    undo: Option<(PathBuf, i64, Option<(Instant, PathBuf)>)>,
     /// The order's button and the PCs' as the pointer rests on them and leaves: the list under the one rested on opened
     /// so (what it lists is chosen by a press), gone as the pointer has left it and the list (see outputs::Rest).
     rests: [(Hit, crate::ui::outputs::Rest); 2],
@@ -661,6 +678,7 @@ impl Finder {
             words: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
             caret: None,
             pressed: None,
+            pressed_on: None,
             lights: Default::default(),
             over: None,
             selecting: false,
@@ -691,6 +709,7 @@ impl Finder {
             tipped: None,
             clicked: None,
             scan: None,
+            contents: None,
             gone: Vec::new(),
             undo: None,
         }
@@ -903,6 +922,7 @@ impl Finder {
                     let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), CONTENTS, WPARAM(0), LPARAM(0)) };
                 };
                 self.scan = crate::search::content::start(&query, told).map(|scan| (query, scan));
+                self.contents = None;
             }
             self.contents_found(fresh);
             return self.ask_others();
@@ -1040,6 +1060,7 @@ impl Finder {
         }
         // (Found again: its files told of as before, till they are told of again.)
         let was = std::mem::replace(&mut self.here, shown);
+        self.contents = None;
         self.shown_for = number;
         self.here.told_as(&was);
         // (Told of before it came: see `told`.)
@@ -1064,9 +1085,21 @@ impl Finder {
     /// it is still shown (`fresh`, the first picked).
     fn contents_found(&mut self, fresh: bool) {
         let picked = self.picked().map(|row| row.what.clone());
-        let mut here = self.scan.as_ref().map_or_else(Shown::default, |(_, scan)| results::contents_shown(&scan.progress().hits));
-        here.without(&self.gone);
-        self.here = here;
+        // (Those shown kept, where they are of what was last asked: only what was found since is added.)
+        let from = self.contents.filter(|_| self.shown_for == self.asked);
+        let more = self.scan.as_ref().map_or_else(Vec::new, |(_, scan)| scan.hits_from(from.unwrap_or(0)));
+        if from.is_some() && more.is_empty() {
+            // (Nothing more found: only how far it is is drawn.)
+            return self.owed();
+        }
+        if from.is_none() {
+            self.here = Shown::default();
+        }
+        self.contents = Some(from.unwrap_or(0) + more.len());
+        let mut more = results::contents_shown(&more);
+        more.without(&self.gone);
+        self.here.total += more.total;
+        self.here.lines.extend(more.lines);
         self.shown_for = self.asked;
         self.compose();
         let again = (!fresh || self.picked_for == self.asked).then(|| picked.and_then(|what| self.shown.rows().position(|row| row.what == what))).flatten();
@@ -2055,7 +2088,8 @@ impl Finder {
     /// to) marked behind it (chart paper's underlined, as its ink would be).
     fn paint_marked(&self, frame: &Frame, ink: &Inks, (text, marks): (&str, &[(usize, usize)]), (font, colour): (Font, Color), (x, top): (f32, f32), room: f32) {
         let shown_text = crate::ui::canvas::fitted(frame, text, font, room);
-        let shown_chars = shown_text.trim_end_matches('…').chars().count();
+        // (Cut, it ends with the one ellipsis fitting it adds: one the text holds is its own, and may be marked.)
+        let shown_chars = if shown_text == text { text.chars().count() } else { shown_text.chars().count().saturating_sub(1) };
         let (ascent, descent) = frame.gfx.baseline(font);
         for &(from, to) in marks {
             let to = to.min(shown_chars);
@@ -2160,7 +2194,7 @@ impl Finder {
             return;
         }
         // A file or folder just moved to the Recycle Bin: said so, and a button putting it back, a moment.
-        if let Some((path, _, Some(since))) = &self.undo {
+        if let Some((path, _, Some((since, _)))) = &self.undo {
             if since.elapsed() < UNDO_FOR {
                 let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
                 let said = format!("{}{name}", lang.pick("已移至回收站：", "Moved to the Recycle Bin: "));
@@ -2345,8 +2379,10 @@ impl Finder {
         if let Some((Hit::Row(row), from)) = self.pressed {
             if run::drag_begins(from, at) {
                 self.pressed = None;
+                // (Only the file pressed on: what is shown changed under it meanwhile, nothing is dragged.)
+                let pressed_on = self.pressed_on.take();
                 let path = match self.shown.rows().nth(row).map(|row| &row.what) {
-                    Some(What::Path(path)) => Some(path.clone()),
+                    Some(What::Path(path)) if pressed_on.as_ref() == Some(&What::Path(path.clone())) => Some(path.clone()),
                     _ => None,
                 };
                 if let Some(path) = path {
@@ -2430,6 +2466,7 @@ impl Finder {
             look::close();
         }
         self.pressed = hit.map(|hit| (hit, at));
+        self.pressed_on = hit.and_then(Hit::row).and_then(|row| self.shown.rows().nth(row)).map(|row| row.what.clone());
         match hit {
             // Outside the sheet: away.
             None => self.close(false),
@@ -2453,6 +2490,10 @@ impl Finder {
         let Some((pressed, _)) = self.pressed.take() else { return };
         let (x, y) = self.on_sheet(at);
         if self.hit_at(x, y) != Some(pressed) {
+            return;
+        }
+        let pressed_on = self.pressed_on.take();
+        if pressed.row().is_some_and(|row| self.shown.rows().nth(row).map(|row| &row.what) != pressed_on.as_ref()) {
             return;
         }
         match pressed {
@@ -3003,19 +3044,19 @@ impl Finder {
         self.reshown();
         let hwnd = self.hwnd.0 as isize;
         crate::disk::act::by_the_shell(move || {
-            let done = crate::disk::act::recycle(&path);
-            RECYCLED.lock().unwrap().push((path, false, done, asked));
+            let done = crate::disk::act::recycled(&path);
+            RECYCLED.lock().unwrap().push((path, false, done.is_some(), asked, done.flatten()));
             let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), RECYCLED_TOLD, WPARAM(0), LPARAM(0)) };
         });
     }
 
     /// What was last moved to the Recycle Bin put back where it was (see `disk::act::put_back`).
     fn put_back(&mut self) {
-        let Some((path, asked, Some(_))) = self.undo.take() else { return };
+        let Some((path, asked, Some((_, held)))) = self.undo.take() else { return };
         let hwnd = self.hwnd.0 as isize;
         crate::disk::act::by_the_shell(move || {
-            let done = crate::disk::act::put_back(&path, asked);
-            RECYCLED.lock().unwrap().push((path, true, done, asked));
+            let done = crate::disk::act::put_back(&held, &path);
+            RECYCLED.lock().unwrap().push((path, true, done, asked, None));
             let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), RECYCLED_TOLD, WPARAM(0), LPARAM(0)) };
         });
         self.draw();
@@ -3026,11 +3067,12 @@ impl Finder {
     fn recycled(&mut self) {
         let lang = self.lang;
         let told: Vec<Recycled> = std::mem::take(&mut *RECYCLED.lock().unwrap());
-        for (path, back, done, asked) in told {
+        for (path, back, done, asked, held) in told {
             match (back, done) {
                 (false, true) => {
+                    // (Deleted for good, asked first, its drive having no Recycle Bin: nothing to put back.)
                     if self.undo.as_ref().is_some_and(|(was, at, _)| *was == path && *at == asked) {
-                        self.undo = Some((path, asked, Some(Instant::now())));
+                        self.undo = held.map(|held| (path, asked, Some((Instant::now(), held))));
                     }
                 }
                 (false, false) => {
@@ -3053,6 +3095,8 @@ impl Finder {
     /// shown again, names looked for again.
     fn reshown(&mut self) {
         if self.view == View::Contents {
+            // (Shown again from its first find: what was moved to the Recycle Bin, or put back, as it is now.)
+            self.contents = None;
             self.contents_found(false);
         } else {
             self.ask(false);
@@ -3082,7 +3126,7 @@ impl Finder {
         self.pictures = pictures;
         let building = crate::search::standing().iter().any(|standing| !standing.ready);
         let told = self.told.as_ref().is_some_and(|(_, at)| at.elapsed() >= TOLD_FOR && at.elapsed() < TOLD_FOR + std::time::Duration::from_millis(WATCH_EVERY as u64 * 2))
-            || self.undo.as_ref().is_some_and(|(.., since)| since.is_some_and(|since| since.elapsed() >= UNDO_FOR && since.elapsed() < UNDO_FOR + std::time::Duration::from_millis(WATCH_EVERY as u64 * 2)));
+            || self.undo.as_ref().is_some_and(|(.., since)| since.as_ref().is_some_and(|(since, _)| since.elapsed() >= UNDO_FOR && since.elapsed() < UNDO_FOR + std::time::Duration::from_millis(WATCH_EVERY as u64 * 2)));
         // (A fetch's check goes once it has shown its while.)
         let fetched = !seek::all_of(seek::By::Search).is_empty();
         if changed || building || told || fetched || !self.visible() {
@@ -3244,9 +3288,14 @@ fn terminal_in(folder: &Path) {
     unsafe {
         // (Started in the folder, told to open there: the folder's path is never one of what it is given, as a path
         // ending in a backslash would end its quotes.)
-        let started = ShellExecuteW(None, w!("open"), w!("wt.exe"), w!("-d ."), &folder, SW_SHOWNORMAL);
-        if started.0 as isize <= 32 {
-            ShellExecuteW(None, w!("open"), w!("powershell.exe"), PCWSTR::null(), &folder, SW_SHOWNORMAL);
+        // (Each by where it is installed, not looked for first in the folder, which may hold a program of its name:
+        // Windows Terminal's alias among this user's apps, else Windows PowerShell's in the system's folder.)
+        let terminal = crate::pcs::served::known(&windows::Win32::UI::Shell::FOLDERID_LocalAppData).map(|local| local.join(r"Microsoft\WindowsApps\wt.exe")).filter(|wt| std::fs::symlink_metadata(wt).is_ok());
+        let started = terminal.is_some_and(|wt| ShellExecuteW(None, w!("open"), &HSTRING::from(wt.as_os_str()), w!("-d ."), &folder, SW_SHOWNORMAL).0 as isize > 32);
+        if !started {
+            let system = crate::pcs::served::known(&windows::Win32::UI::Shell::FOLDERID_System).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"));
+            let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
+            ShellExecuteW(None, w!("open"), &HSTRING::from(powershell.as_os_str()), PCWSTR::null(), &folder, SW_SHOWNORMAL);
         }
     }
 }
@@ -3711,7 +3760,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
         LEFT => {
             with(|finder| {
-                if finder.menu.is_none() && finder.visible() && unsafe { GetForegroundWindow() } != hwnd {
+                // (A list opened by the pointer resting on its button never comes to the front: something else coming
+                // there takes it and the window down, as it would with no list up.)
+                let front = unsafe { GetForegroundWindow() };
+                let held = finder.menu.as_ref().is_some_and(|(menu, _)| !menu.looked() || menu.owns(front));
+                if !held && finder.visible() && front != hwnd {
+                    finder.end_menu(None);
                     finder.close(false);
                 }
             });
@@ -4322,12 +4376,12 @@ mod tests {
                     _ => {
                         finder.view = View::Contents;
                         let (state, read, searched) = if stage == 1 { (State::Reading, 695_000_000, 4_210) } else { (State::Done, 3_400_000_000, 12_480) };
-                        let progress = Progress { hits: hits.clone(), read, whole: 3_400_000_000, searched, files: 12_480, unread: 3, state };
-                        finder.scan = Some((crate::search::Query::read("年度预算"), content::pretend(&["年度预算"], progress)));
+                        let progress = Progress { found: hits.len(), read, whole: 3_400_000_000, searched, files: 12_480, unread: 3, state };
+                        finder.scan = Some((crate::search::Query::read("年度预算"), content::pretend(&["年度预算"], hits.clone(), progress)));
                         finder.shown = results::contents_shown(&hits);
                         finder.pick = 1;
                         if stage == 2 {
-                            finder.undo = Some((std::path::PathBuf::from(r"D:\Documents\个人\邮件草稿.txt"), 0, Some(Instant::now())));
+                            finder.undo = Some((std::path::PathBuf::from(r"D:\Documents\个人\邮件草稿.txt"), 0, Some((Instant::now(), std::path::PathBuf::from(r"D:\$Recycle.Bin\S-1-5-21\$R0A1B2C.txt")))));
                         }
                     }
                 }

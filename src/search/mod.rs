@@ -30,6 +30,7 @@ pub mod drive;
 pub mod index;
 pub mod journal;
 pub mod query;
+mod radicals;
 mod readings;
 mod store;
 pub mod walk;

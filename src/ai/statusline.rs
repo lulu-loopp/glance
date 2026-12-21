@@ -238,16 +238,23 @@ fn pass_on(shell: &Path, command: &str, given: &[u8]) -> i32 {
 /// `child` (and what it starts) ended as this process ends, however it does.
 pub(crate) fn ends_with_this(child: &std::process::Child) {
     use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
-    unsafe {
-        // (Its handle held till this process ends, which closes it.)
-        let Ok(job) = CreateJobObjectW(None, windows::core::PCWSTR::null()) else { return };
+    // (One job for every child this process starts, made as the first is: its handle held till this process ends,
+    // which closes it and so ends them. A child that ends leaves it.)
+    static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let job = JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).is_ok() {
-            let _ = AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()));
+        if SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).is_err() {
+            let _ = CloseHandle(job);
+            return None;
         }
+        Some(job.0 as usize)
+    });
+    if let Some(job) = *job {
+        let _ = unsafe { AssignProcessToJobObject(HANDLE(job as *mut core::ffi::c_void), HANDLE(child.as_raw_handle())) };
     }
 }
 

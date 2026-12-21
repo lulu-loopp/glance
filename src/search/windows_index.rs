@@ -9,20 +9,17 @@ use std::collections::HashSet;
 const MOST: usize = 5000;
 
 /// The paths (folded) of the files Windows Search says hold every one of `words` (as words, or the starts of words),
-/// as many as `MOST`. None where it cannot be asked.
+/// as many as `MOST` (see `asked`). None where it cannot be asked.
 pub(super) fn holding(words: &[String]) -> Option<HashSet<String>> {
     use windows::core::{Interface, HSTRING, IUnknown, GUID};
-    use windows::Win32::System::Com::{CLSIDFromProgID, CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CLSIDFromProgID, CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::System::Search::*;
     // (DBGUID_DEFAULT: the command's dialect, the provider's own.)
     const DIALECT: GUID = GUID::from_u128(0xC8B521FB_5CF3_11CE_ADE5_00AA0044773D);
-    if words.is_empty() {
-        return None;
-    }
-    let met: Vec<String> = words.iter().map(|word| format!("CONTAINS(System.Search.Contents, '\"{}*\"')", word.replace(['"', '*'], " ").replace('\'', "''").trim())).collect();
-    let sql = format!("SELECT TOP {MOST} System.ItemPathDisplay FROM SystemIndex WHERE SCOPE='file:' AND {}", met.join(" AND "));
+    let sql = asked(words)?;
+    // (Made before what is made of COM, so left after all of it is let go, early returns too.)
+    let _com = Com::ready();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let source: IDBInitialize = CoCreateInstance(&CLSIDFromProgID(windows::core::w!("Search.CollatorDSO")).ok()?, None, CLSCTX_INPROC_SERVER).ok()?;
         source.Initialize().ok()?;
         let session = source.cast::<IDBCreateSession>().ok()?.CreateSession(None, &IDBCreateCommand::IID).ok()?;
@@ -85,8 +82,86 @@ pub(super) fn holding(words: &[String]) -> Option<HashSet<String>> {
     }
 }
 
+/// COM made ready on this thread (its threads shared), left again as this is dropped where it was made ready here:
+/// not where the thread had it ready otherwise (as one of a single thread), which is not this one's to leave.
+struct Com(bool);
+
+impl Com {
+    fn ready() -> Com {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        // (S_OK, or S_FALSE where it was made ready so already: each to be left once.)
+        Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// What Windows Search is asked for `words`: the files holding each that has a letter or a digit (one of punctuation
+/// alone it keeps no word for, so asked for it, it meets nothing, though Glance's own reading meets it). None where
+/// no word has one.
+fn asked(words: &[String]) -> Option<String> {
+    let met: Vec<String> = words
+        .iter()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .map(|word| format!("CONTAINS(System.Search.Contents, '\"{}*\"')", word.replace(['"', '*'], " ").replace('\'', "''").trim()))
+        .collect();
+    if met.is_empty() {
+        return None;
+    }
+    Some(format!("SELECT TOP {MOST} System.ItemPathDisplay FROM SystemIndex WHERE SCOPE='file:' AND {}", met.join(" AND ")))
+}
+
 #[cfg(test)]
 mod tests {
+    fn asked(words: &[&str]) -> Option<String> {
+        super::asked(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>())
+    }
+
+    /// Windows Search is asked for the words with a letter or a digit, punctuation alone left to Glance's reading, and
+    /// not asked where no word has one.
+    #[test]
+    fn words_of_punctuation_alone_are_not_asked_for() {
+        let glance = "SELECT TOP 5000 System.ItemPathDisplay FROM SystemIndex WHERE SCOPE='file:' AND CONTAINS(System.Search.Contents, '\"glance*\"')";
+        assert_eq!(asked(&["glance"]).as_deref(), Some(glance));
+        assert_eq!(asked(&["glance", "\""]).as_deref(), Some(glance));
+        assert_eq!(asked(&["-", "glance", "——"]).as_deref(), Some(glance));
+        assert_eq!(asked(&["o'brien", "2027"]).as_deref(), Some("SELECT TOP 5000 System.ItemPathDisplay FROM SystemIndex WHERE SCOPE='file:' AND CONTAINS(System.Search.Contents, '\"o''brien*\"') AND CONTAINS(System.Search.Contents, '\"2027*\"')"));
+        assert_eq!(asked(&["预算"]).as_deref(), Some("SELECT TOP 5000 System.ItemPathDisplay FROM SystemIndex WHERE SCOPE='file:' AND CONTAINS(System.Search.Contents, '\"预算*\"')"));
+        assert_eq!(asked(&["\"", "*", "-"]), None);
+        assert_eq!(asked(&[]), None);
+    }
+
+    /// COM made ready for the index is left as it is let go, so the thread can have it otherwise after: where the
+    /// thread had it ready otherwise, it is not left.
+    #[test]
+    fn com_is_left_as_it_was_found() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+        std::thread::spawn(|| {
+            let com = super::Com::ready();
+            assert!(com.0);
+            assert_eq!(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }, RPC_E_CHANGED_MODE);
+            drop(com);
+            assert_eq!(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }, S_OK);
+            let com = super::Com::ready();
+            assert!(!com.0);
+            drop(com);
+            assert_eq!(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }, S_FALSE);
+            unsafe {
+                CoUninitialize();
+                CoUninitialize();
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
     /// What Windows Search on this PC says holds the words in `GLANCE_TEST_WORDS` (by hand: the PC's own index).
     #[test]
     #[ignore = "asks this PC's Windows Search"]

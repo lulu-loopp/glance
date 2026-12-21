@@ -77,11 +77,11 @@ pub enum State {
     Done,
 }
 
-/// How far a search is: what it found, in the order found; how many bytes it read, of how many the files to read hold;
-/// how many files it searched, of how many, and how many of those could not be read.
+/// How far a search is: how many files it found (see `Scan::hits_from`), how many bytes it read, of how many the files
+/// to read hold, how many files it searched, of how many, and how many of those could not be read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Progress {
-    pub hits: Vec<Hit>,
+    pub found: usize,
     pub read: u64,
     pub whole: u64,
     pub searched: usize,
@@ -101,6 +101,8 @@ enum Want {
 /// A search of what files hold (see `start`).
 pub struct Scan {
     words: Vec<String>,
+    /// What it found, in the order found, taken by what shows it as it comes (see `hits_from`).
+    hits: Mutex<Vec<Hit>>,
     progress: Mutex<Progress>,
     want: Mutex<Want>,
     woken: Condvar,
@@ -119,6 +121,23 @@ impl Scan {
     /// How far it is.
     pub fn progress(&self) -> Progress {
         self.progress.lock().unwrap().clone()
+    }
+
+    /// What it found after the first `from` it found (those taken before): only what is new is copied as it comes, so
+    /// a search finding many files does not copy all it found each time it tells.
+    pub fn hits_from(&self, from: usize) -> Vec<Hit> {
+        self.hits.lock().unwrap().get(from..).map_or_else(Vec::new, <[Hit]>::to_vec)
+    }
+
+    /// Found `hit`.
+    fn found(&self, hit: Hit) {
+        self.hits.lock().unwrap().push(hit);
+        self.set(|progress| progress.found += 1);
+    }
+
+    /// Whether it was ended (not waiting while it is stopped, as `going` does).
+    fn ended(&self) -> bool {
+        *self.want.lock().unwrap() == Want::End
     }
 
     /// Stopped where it is (to go on from there: see `go_on`).
@@ -179,12 +198,14 @@ impl Scan {
 /// What files hold searched for the words `query` holds (see `Query::text_words`), the files of the kinds and in the
 /// folders it asks for: `told` as it goes (on the search's own thread). None where it holds no words.
 pub fn start(query: &Query, told: impl Fn() + Send + Sync + 'static) -> Option<Arc<Scan>> {
-    let words = query.text_words();
+    // (Folded as what files hold is: see `folded_char`.)
+    let words: Vec<String> = query.text_words().iter().map(|word| word.chars().flat_map(folded_char).collect()).collect();
     if words.is_empty() {
         return None;
     }
     let scan = Arc::new(Scan {
         words,
+        hits: Mutex::new(Vec::new()),
         progress: Mutex::new(Progress::default()),
         want: Mutex::new(Want::Go),
         woken: Condvar::new(),
@@ -199,9 +220,10 @@ pub fn start(query: &Query, told: impl Fn() + Send + Sync + 'static) -> Option<A
 
 /// A search that reads nothing, as far as `progress` says (for pictures of what it shows).
 #[cfg(test)]
-pub fn pretend(words: &[&str], progress: Progress) -> Arc<Scan> {
+pub fn pretend(words: &[&str], hits: Vec<Hit>, progress: Progress) -> Arc<Scan> {
     Arc::new(Scan {
         words: words.iter().map(|word| word.to_string()).collect(),
+        hits: Mutex::new(hits),
         progress: Mutex::new(progress),
         want: Mutex::new(Want::End),
         woken: Condvar::new(),
@@ -211,14 +233,28 @@ pub fn pretend(words: &[&str], progress: Progress) -> Arc<Scan> {
 }
 
 /// The search: at the background's priority (the disk and the processors left to what the user does), its files
-/// listed (those Windows Search finds the words in first, where it does), then read through.
+/// listed (those Windows Search finds the words in first, where it answers within `INDEX_WAIT`), then read through.
+/// Ended meanwhile, it goes no further.
 fn run(scan: &Scan, query: &Query) {
     background();
-    let words = scan.words.clone();
-    let indexed = std::thread::Builder::new().name("glance: content search's index".into()).spawn(move || super::windows_index::holding(&words));
-    let mut files = to_read(query);
-    if let Some(holding) = indexed.ok().and_then(|asked| asked.join().ok()).flatten() {
-        files.sort_by_key(|(path, ..)| !holding.contains(&path.to_string_lossy().to_lowercase()));
+    let indexed = ask_index(&scan.words);
+    let Some(mut files) = to_read(query, &|| scan.ended()) else { return };
+    if let Some(answered) = indexed {
+        let since = Instant::now();
+        loop {
+            if scan.ended() {
+                return;
+            }
+            match answered.recv_timeout(Duration::from_millis(100)) {
+                Ok(Some(holding)) => {
+                    files.sort_by_cached_key(|(path, ..)| !holding.contains(&path.to_string_lossy().to_lowercase()));
+                    break;
+                }
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if since.elapsed() >= INDEX_WAIT => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
     }
     scan.set(|progress| {
         progress.files = files.len();
@@ -229,47 +265,79 @@ fn run(scan: &Scan, query: &Query) {
     // (Read on several threads at once: a file is opened, and looked at by what guards the PC, far longer than a small
     // one takes to read, and several are opened together as fast as one.)
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let files = &files;
+    let next = &next;
+    // (Whether it was ended as it read.)
+    let reader = move || -> bool {
+        background();
+        let mut piece = vec![0u8; PIECE];
+        // (Windows' filters, where this reader has had a file read by them, in a process of their own.)
+        let mut filters = None;
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((path, stat, how)) = files.get(at) else { return false };
+            if !scan.going() {
+                return true;
+            }
+            let read = |bytes: usize| scan.set(|progress| progress.read += bytes as u64);
+            let found = match how {
+                How::Text => searched(scan, path, &mut piece),
+                How::Zipped(made) => super::documents::searched(path, *made, &mut Words::new(&scan.words), &mut piece, &|| scan.going(), &read),
+                How::Filtered => super::filtered::searched(&mut filters, path, stat.size, &scan.words, &|| scan.going(), &read),
+            };
+            match found {
+                Searched::Met(place, text) => {
+                    let (text, marks) = shown(&text, &scan.words);
+                    scan.found(Hit { path: path.clone(), at: place, text, marks, stat: *stat });
+                }
+                Searched::Not => {}
+                Searched::Unread => scan.set(|progress| progress.unread += 1),
+                Searched::Ended => return true,
+            }
+            scan.set(|progress| progress.searched += 1);
+            scan.tell(false);
+        }
+    };
     let ended = std::thread::scope(|scope| {
-        let readers: Vec<_> = (0..READERS)
-            .map(|_| {
-                scope.spawn(|| {
-                    background();
-                    let mut piece = vec![0u8; PIECE];
-                    // (Windows' filters, where this reader has had a file read by them, in a process of their own.)
-                    let mut filters = None;
-                    loop {
-                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((path, stat, how)) = files.get(at) else { return false };
-                        if !scan.going() {
-                            return true;
-                        }
-                        let read = |bytes: usize| scan.set(|progress| progress.read += bytes as u64);
-                        let found = match how {
-                            How::Text => searched(scan, path, &mut piece),
-                            How::Zipped(made) => super::documents::searched(path, *made, &mut Words::new(&scan.words), &mut piece, &|| scan.going(), &read),
-                            How::Filtered => super::filtered::searched(&mut filters, path, stat.size, &scan.words, &|| scan.going(), &read),
-                        };
-                        match found {
-                            Searched::Met(place, text) => {
-                                let (text, marks) = shown(&text, &scan.words);
-                                scan.set(|progress| progress.hits.push(Hit { path: path.clone(), at: place, text, marks, stat: *stat }));
-                            }
-                            Searched::Not => {}
-                            Searched::Unread => scan.set(|progress| progress.unread += 1),
-                            Searched::Ended => return true,
-                        }
-                        scan.set(|progress| progress.searched += 1);
-                        scan.tell(false);
-                    }
-                })
-            })
-            .collect();
-        readers.into_iter().any(|reader| reader.join().unwrap_or(true))
+        // (As many as Windows lets be made: none, and this thread reads them all.)
+        let readers: Vec<_> = (0..READERS).filter_map(|_| std::thread::Builder::new().name("glance: content search reading".into()).spawn_scoped(scope, reader).ok()).collect();
+        if readers.is_empty() {
+            return reader();
+        }
+        readers.into_iter().map(|reader| reader.join().unwrap_or(true)).fold(false, |ended, one| ended || one)
     });
     if !ended {
         scan.set(|progress| progress.state = State::Done);
         scan.tell(true);
     }
+}
+
+/// How long the files Windows Search finds the words in are waited for, before the files are read in their own order.
+const INDEX_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether Windows Search is being asked: one asking that does not answer (its service hung) is not asked again
+/// beside it, each search leaving one more waiting.
+static INDEX_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Windows Search asked, on a thread of its own, which files hold `words` (see `windows_index`): what it answers comes
+/// by what is given back. None where it is being asked already.
+fn ask_index(words: &[String]) -> Option<std::sync::mpsc::Receiver<Option<std::collections::HashSet<String>>>> {
+    use std::sync::atomic::Ordering;
+    if INDEX_ASKED.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    let (answer, answered) = std::sync::mpsc::channel();
+    let words = words.to_vec();
+    let asking = std::thread::Builder::new().name("glance: content search's index".into()).spawn(move || {
+        let holding = super::windows_index::holding(&words);
+        INDEX_ASKED.store(false, Ordering::SeqCst);
+        let _ = answer.send(holding);
+    });
+    if asking.is_err() {
+        INDEX_ASKED.store(false, Ordering::SeqCst);
+        return None;
+    }
+    Some(answered)
 }
 
 /// How many files are read at once.
@@ -302,14 +370,17 @@ fn how(kind: &str) -> Option<How> {
 }
 
 /// The files to read for `query`, on every drive on this PC's disks, as far as each is listed: the smallest first, of
-/// two as large the newest.
-fn to_read(query: &Query) -> Vec<(PathBuf, Stat, How)> {
+/// two as large the newest. None where it is `ended` as they are listed.
+fn to_read(query: &Query, ended: &dyn Fn() -> bool) -> Option<Vec<(PathBuf, Stat, How)>> {
     let volumes = VOLUMES.lock().unwrap().clone();
     let mut files = Vec::new();
     for volume in volumes.iter().filter(|volume| volume.drive.backing == crate::drives::Backing::Disk) {
         let index = volume.index.read().unwrap();
         let mut away: HashMap<u32, bool> = HashMap::new();
         for place in 1..index.len() {
+            if place % 4096 == 0 && ended() {
+                return None;
+            }
             let entry = index.entry(place);
             if !entry.alive() || entry.folder() || entry.flags & (flag::HIDDEN | flag::SYSTEM | flag::CLOUD | flag::LINK) != 0 {
                 continue;
@@ -324,7 +395,7 @@ fn to_read(query: &Query) -> Vec<(PathBuf, Stat, How)> {
         }
     }
     files.sort_by(|a, b| a.1.size.cmp(&b.1.size).then(b.1.written.cmp(&a.1.written)));
-    files
+    Some(files)
 }
 
 /// What reading a file came to: the line of it shown (where it is, its words), where it holds every word; not; it
@@ -427,16 +498,26 @@ impl<'w, 'a> Gathered<'w, 'a> {
         Gathered { words, text: String::new() }
     }
 
-    /// `text` added to the paragraph `at` is in.
+    /// `text` added to the paragraph `at` is in: however long it is, held no more than `LINE_MOST` at a time.
     pub(super) fn add(&mut self, text: &str, at: &Place) -> Option<Searched> {
-        self.text.push_str(text);
-        if self.text.len() <= LINE_MOST {
-            return None;
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut cut = (LINE_MOST + 1).saturating_sub(self.text.len()).clamp(1, rest.len());
+            while !rest.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.text.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+            if self.text.len() > LINE_MOST {
+                let met = self.words.looked(&self.text, at);
+                let keep = self.text.char_indices().rev().nth(self.words.longest().saturating_sub(1)).map_or(0, |(at, _)| at);
+                self.text.drain(..keep);
+                if met.is_some() {
+                    return met;
+                }
+            }
         }
-        let met = self.words.looked(&self.text, at);
-        let keep = self.text.char_indices().rev().nth(self.words.longest().saturating_sub(1)).map_or(0, |(at, _)| at);
-        self.text.drain(..keep);
-        met
+        None
     }
 
     pub(super) fn add_char(&mut self, char: char, at: &Place) -> Option<Searched> {
@@ -502,7 +583,7 @@ impl<'a> Lines<'a> {
             };
             let mut start = 0;
             while let Some(end) = line_end(&held, start, written) {
-                if let Some(met) = self.line(&held[start..end], written) {
+                if let Some(met) = self.line(&held[start..end], written, false) {
                     return met;
                 }
                 self.number += 1;
@@ -512,7 +593,7 @@ impl<'a> Lines<'a> {
             // A line too long to hold looked at so far, as much of its end as a word may be long kept to be looked at
             // with what follows: a word cut in two is met.
             if held.len() > LINE_MOST {
-                if let Some(met) = self.line(&held, written) {
+                if let Some(met) = self.line(&held, written, true) {
                     return met;
                 }
                 let keep = kept_end(&held, written, self.words.longest());
@@ -526,16 +607,17 @@ impl<'a> Lines<'a> {
             written = Some(found);
         }
         if !held.is_empty() {
-            if let Some(met) = self.line(&held, written.unwrap_or(Written::Bytes)) {
+            if let Some(met) = self.line(&held, written.unwrap_or(Written::Bytes), false) {
                 return met;
             }
         }
         self.words.ended()
     }
 
-    /// The line `bytes` (its end of line left out) looked at: where it holds every word, what reading comes to.
-    fn line(&mut self, bytes: &[u8], written: Written) -> Option<Searched> {
-        let text = decoded(bytes, written);
+    /// The line `bytes` (its end of line left out, or a part of a long one, `cut` where what follows it is to come)
+    /// looked at: where it holds every word, what reading comes to.
+    fn line(&mut self, bytes: &[u8], written: Written, cut: bool) -> Option<Searched> {
+        let text = decoded(bytes, written, cut);
         let text = text.strip_suffix('\r').unwrap_or(&text);
         self.words.looked(text, &Place::Line(self.number))
     }
@@ -569,21 +651,23 @@ fn line_end(held: &[u8], start: usize, written: Written) -> Option<usize> {
 fn kept_end(held: &[u8], written: Written, chars: usize) -> usize {
     let mut keep = (chars * 4).min(held.len());
     if written == Written::Bytes {
-        // (From a character's start: not within one of UTF-8's.)
-        while keep < held.len() && (held[held.len() - keep] & 0xC0) == 0x80 {
+        // (From a character's start: not within one of UTF-8's, which has no more than three bytes after its first. Bytes
+        // that are not UTF-8 are not walked through further.)
+        let most = (keep + 3).min(held.len());
+        while keep < most && (held[held.len() - keep] & 0xC0) == 0x80 {
             keep += 1;
         }
     }
     keep - keep % written.unit()
 }
 
-/// A line's bytes as text, as they are written: UTF-8 where they are that, else in the system's code page; UTF-16.
-fn decoded(bytes: &[u8], written: Written) -> std::borrow::Cow<'_, str> {
+/// A line's bytes as text, as they are written: UTF-8 where they are that, else in the system's code page, UTF-16. A
+/// part of a long line (`cut`) may end within a character of UTF-8: what is whole of it.
+fn decoded(bytes: &[u8], written: Written, cut: bool) -> std::borrow::Cow<'_, str> {
     match written {
         Written::Bytes => match std::str::from_utf8(bytes) {
             Ok(text) => std::borrow::Cow::Borrowed(text),
-            // (UTF-8 cut within its last character, as a long line's part is: what is whole of it.)
-            Err(error) if error.error_len().is_none() => std::borrow::Cow::Borrowed(std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default()),
+            Err(error) if cut && error.error_len().is_none() => std::borrow::Cow::Borrowed(std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default()),
             Err(_) => std::borrow::Cow::Owned(ansi(bytes)),
         },
         Written::Wide { big } => {
@@ -602,53 +686,64 @@ fn ansi(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&wide)
 }
 
-/// `text` case folded into `folded`, as words typed are (see `Query::read`).
+/// `text` folded into `folded`, as the words looked for are (see `start`).
 fn folded_into(folded: &mut String, text: &str) {
     folded.clear();
     if text.is_ascii() {
         folded.push_str(text);
         folded.make_ascii_lowercase();
     } else {
-        folded.extend(text.chars().flat_map(char::to_lowercase));
+        folded.extend(text.chars().flat_map(folded_char));
     }
 }
 
+/// A character of what files hold, or of the words looked for, folded: its case (as words typed are: see `Query::read`),
+/// a radical written alone the ideograph it stands for (see `radicals`), and Greek's final sigma the sigma it is (the
+/// words typed are folded whole, a word's last Σ folded to ς, each character of a file alone, to σ).
+fn folded_char(char: char) -> impl Iterator<Item = char> {
+    super::radicals::unified(char).to_lowercase().map(|char| if char == 'ς' { 'σ' } else { char })
+}
+
 /// A line found as it is shown: its spaces round it taken away, cut to `SHOWN` characters round the first word met in
-/// it (`…` where it is cut); and where each word meets it, as its characters (none where folding changes how many
-/// characters it has: they would not line up).
+/// it (`…` where it is cut), and where each word meets what is shown of it, as its characters. The line is folded as
+/// the words were, each folded character told which of the line's it came from, so a character folding to more than
+/// one (İ) still lines up. Only what is shown is looked through for its marks.
 fn shown(line: &str, words: &[String]) -> (String, Vec<(usize, usize)>) {
     let line = line.trim();
-    let chars: Vec<char> = line.chars().collect();
-    let folded: Vec<char> = line.chars().flat_map(char::to_lowercase).collect();
-    let lined_up = folded.len() == chars.len();
-    let mut marks = Vec::new();
-    if lined_up {
-        for word in words {
-            let word: Vec<char> = word.chars().collect();
-            let mut at = 0;
-            while !word.is_empty() && at + word.len() <= folded.len() {
-                if folded[at..at + word.len()] == word[..] {
-                    marks.push((at, at + word.len()));
-                    at += word.len();
-                } else {
-                    at += 1;
-                }
-            }
-        }
-        marks.sort_unstable();
+    let mut folded = String::with_capacity(line.len());
+    // (Of each byte folded, the line's character it came from, and of each of the line's characters, where its folding
+    // starts. Each ends with the line's end.)
+    let mut came_from: Vec<usize> = Vec::with_capacity(line.len() + 1);
+    let mut starts: Vec<usize> = Vec::with_capacity(line.len() + 1);
+    for (at, char) in line.chars().enumerate() {
+        starts.push(folded.len());
+        folded.extend(folded_char(char));
+        came_from.resize(folded.len(), at);
     }
-    let first = marks.first().map_or(0, |&(from, _)| from);
-    let from = if chars.len() <= SHOWN { 0 } else { first.saturating_sub(BEFORE).min(chars.len() - SHOWN) };
-    let to = (from + SHOWN).min(chars.len());
-    let mut text: String = chars[from..to].iter().collect();
+    let count = starts.len();
+    starts.push(folded.len());
+    came_from.push(count);
+    let mut words: Vec<&str> = words.iter().map(String::as_str).filter(|word| !word.is_empty()).collect();
+    words.sort_unstable();
+    words.dedup();
+    let first = words.iter().filter_map(|word| folded.find(word)).min().map_or(0, |at| came_from[at]);
+    let from = if count <= SHOWN { 0 } else { first.saturating_sub(BEFORE).min(count - SHOWN) };
+    let to = (from + SHOWN).min(count);
+    let mut text: String = line.chars().skip(from).take(to - from).collect();
     let shift = usize::from(from > 0);
     if from > 0 {
         text.insert(0, '…');
     }
-    if to < chars.len() {
+    if to < count {
         text.push('…');
     }
-    let marks = marks.into_iter().filter(|&(start, end)| start >= from && end <= to).map(|(start, end)| (start - from + shift, end - from + shift)).collect();
+    let (start, end) = (starts[from], starts[to]);
+    let mut marks: Vec<(usize, usize)> = words
+        .iter()
+        .flat_map(|word| folded[start..end].match_indices(word).map(move |(at, word)| (start + at, start + at + word.len())))
+        .map(|(a, b)| (came_from[a] - from + shift, came_from[b - 1] + 1 - from + shift))
+        .collect();
+    marks.sort_unstable();
     (text, marks)
 }
 
@@ -727,9 +822,9 @@ mod tests {
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let progress = scan.progress();
-            println!("{:6.1} s  {:?}  {} of {} files  {:.0} of {:.0} MB  {} found  {} unread", begun.elapsed().as_secs_f64(), progress.state, progress.searched, progress.files, progress.read as f64 / 1e6, progress.whole as f64 / 1e6, progress.hits.len(), progress.unread);
+            println!("{:6.1} s  {:?}  {} of {} files  {:.0} of {:.0} MB  {} found  {} unread", begun.elapsed().as_secs_f64(), progress.state, progress.searched, progress.files, progress.read as f64 / 1e6, progress.whole as f64 / 1e6, progress.found, progress.unread);
             if progress.state == State::Done {
-                for hit in progress.hits.iter().take(12) {
+                for hit in scan.hits_from(0).iter().take(12) {
                     println!("  {} : {:?} : {}", hit.path.display(), hit.at, hit.text);
                 }
                 break;
@@ -749,5 +844,72 @@ mod tests {
         assert_eq!(text.chars().count(), SHOWN + 2);
         assert_eq!(marks, [(BEFORE + 1, BEFORE + 7)]);
         assert_eq!(&text.chars().skip(BEFORE + 1).take(6).collect::<String>(), "Budget");
+    }
+
+    /// A character folding to two (İ to i and a dot) before the words neither hides them from what is shown nor puts
+    /// their marks out of line.
+    #[test]
+    fn a_line_folding_longer_is_shown_round_its_words() {
+        let line = format!("İ{}Budget", "a".repeat(300));
+        let (text, marks) = shown(&line, &["budget".into()]);
+        assert!(text.contains("Budget"), "{text}");
+        let (start, end) = marks[0];
+        assert_eq!(text.chars().skip(start).take(end - start).collect::<String>(), "Budget");
+        let (text, marks) = shown("İstanbul budget", &["budget".into(), "i̇stanbul".into()]);
+        assert_eq!(marks, [(0, 8), (9, 15)], "{text}");
+    }
+
+    /// Words typed many times over, against a line made of them, mark only what is shown, each once: the marks are no
+    /// more than the characters shown.
+    #[test]
+    fn a_word_typed_many_times_marks_what_is_shown_once() {
+        let words: Vec<String> = std::iter::repeat_n("a".to_string(), 130).collect();
+        let (text, marks) = shown(&"a".repeat(1 << 20), &words);
+        assert_eq!(text.chars().count(), SHOWN + 1);
+        assert_eq!(marks.len(), SHOWN);
+    }
+
+    /// Bytes that are not UTF-8 in a line far too long to hold (every one of them a continuation's) are kept no more
+    /// than a word's length at a time, and a whole line ending in the system's code page's character is read as that.
+    #[test]
+    fn bytes_not_utf8_are_held_no_longer_than_a_word() {
+        assert!(kept_end(&vec![0x80; 4 << 20], Written::Bytes, 3) <= 3 * 4 + 3);
+        assert_eq!(read(&vec![0x80; 3 << 20], &["xyz"]), Searched::Not);
+        assert_eq!(decoded(b"caf\xE9", Written::Bytes, false), ansi(b"caf\xE9"));
+        assert_eq!(decoded("café".as_bytes(), Written::Bytes, true), "café");
+        assert_eq!(decoded(&"café".as_bytes()[..4], Written::Bytes, true), "caf");
+    }
+
+    /// A document whose ideographs are written as the radicals they look like (as some programs writing PDFs do) is
+    /// found by the words typed, and they are marked in its line.
+    #[test]
+    fn ideographs_written_as_radicals_are_met() {
+        assert_eq!(read("研发部\u{2ED4}占比 \u{2F17}五".as_bytes(), &["部门", "十五"]), Searched::Met(Place::Line(1), "研发部\u{2ED4}占比 \u{2F17}五".into()));
+        let (_, marks) = shown("研发部\u{2ED4}占比", &["部门".into()]);
+        assert_eq!(marks, [(2, 4)]);
+    }
+
+    /// Greek in capitals, typed as it is written, is met (its final sigma folded as any other).
+    #[test]
+    fn greek_typed_in_capitals_is_met() {
+        let query = Query::read("ΟΣ");
+        let words: Vec<String> = query.text_words().iter().map(|word| word.chars().flat_map(folded_char).collect()).collect();
+        assert_eq!(Lines::new(&words).read("ΟΣ".as_bytes(), &mut vec![0u8; PIECE], || true, |_| {}), Searched::Met(Place::Line(1), "ΟΣ".into()));
+    }
+
+    /// A paragraph added to all at once, far longer than a line is held, is looked at in parts: its words are met.
+    #[test]
+    fn a_paragraph_added_at_once_is_looked_at_in_parts() {
+        let words = vec!["needle".to_string()];
+        let mut found = Words::new(&words);
+        let mut gathered = Gathered::new(&mut found);
+        let text = format!("{}needle{}", "x".repeat(3 << 20), "y".repeat(10));
+        assert_eq!(gathered.add(&text, &Place::Paragraph), None);
+        assert!(gathered.text.len() <= LINE_MOST + 6 * 4);
+        assert!(matches!(gathered.ended(&Place::Paragraph), Some(Searched::Met(..))));
+        // (Met within the parts looked at as it is added, the word cut where a part ends.)
+        let text = format!("{}needle{}", "x".repeat(LINE_MOST - 3), "y".repeat(3 << 20));
+        let mut found = Words::new(&words);
+        assert!(matches!(Gathered::new(&mut found).add(&text, &Place::Paragraph), Some(Searched::Met(..))));
     }
 }
