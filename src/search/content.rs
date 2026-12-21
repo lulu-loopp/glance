@@ -727,7 +727,9 @@ fn shown(line: &str, words: &[String]) -> (String, Vec<(usize, usize)>) {
     words.sort_unstable();
     words.dedup();
     let first = words.iter().filter_map(|word| folded.find(word)).min().map_or(0, |at| came_from[at]);
-    let from = if count <= SHOWN { 0 } else { first.saturating_sub(BEFORE).min(count - SHOWN) };
+    // (From a little before the first word, however near the line's end it is: a row shows the start of what is shown,
+    // and the word is in it.)
+    let from = if count <= SHOWN { 0 } else { first.saturating_sub(BEFORE) };
     let to = (from + SHOWN).min(count);
     let mut text: String = line.chars().skip(from).take(to - from).collect();
     let shift = usize::from(from > 0);
@@ -844,6 +846,15 @@ mod tests {
         assert_eq!(text.chars().count(), SHOWN + 2);
         assert_eq!(marks, [(BEFORE + 1, BEFORE + 7)]);
         assert_eq!(&text.chars().skip(BEFORE + 1).take(6).collect::<String>(), "Budget");
+    }
+
+    /// A word near the end of a long line is shown a little after the start of what is shown, as one in its middle is.
+    #[test]
+    fn a_word_near_a_long_lines_end_is_shown_near_its_start() {
+        let line = format!("{}预算 draft", "<p>x</p>".repeat(40));
+        let (text, marks) = shown(&line, &["预算".into()]);
+        assert!(text.starts_with('…') && !text.ends_with('…'), "{text}");
+        assert_eq!(marks, [(BEFORE + 1, BEFORE + 3)]);
     }
 
     /// A character folding to two (İ to i and a dot) before the words neither hides them from what is shown nor puts

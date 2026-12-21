@@ -876,6 +876,30 @@ impl Menu {
         self.looked
     }
 
+    /// Opened by the pointer resting on its button, its button then pressed: brought to the front as one opened by a
+    /// press is (see `brought_forward`), its keys and clicks its own and gone as something else comes to the front.
+    /// Whether it was let there (not, it stays as it was).
+    pub fn take_front(&mut self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE};
+        if !self.looked {
+            return true;
+        }
+        let hwnd = self.window.hwnd;
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE.0 as isize)) };
+        let before = unsafe { GetForegroundWindow() };
+        if !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+            unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style) };
+            return false;
+        }
+        self.before = before;
+        self.looked = false;
+        self.looked_from = None;
+        self.away_since = None;
+        unsafe { SetCapture(hwnd) };
+        true
+    }
+
     /// Where its sheet is on the screen (its window less the room round it for its shadow, where nothing of it shows).
     pub fn sheet_on_screen(&self) -> RECT {
         // (Every pixel it is drawn on, part of one too: as `row_at` finds it, at any scale.)

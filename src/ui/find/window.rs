@@ -1336,7 +1336,12 @@ impl Finder {
             (Some((_, MenuOf::Sort)), Hit::Sort) | (Some((_, MenuOf::Scope(_))), Hit::Scope) => true,
             _ => false,
         };
+        // (Its list up as the pointer rested on it: pressed, it is in front, its keys its own, as one a press opens.)
         if up {
+            if let Some((menu, _)) = self.menu.as_mut() {
+                menu.take_front();
+            }
+            self.draw();
             return;
         }
         match hit {
