@@ -25,9 +25,11 @@ use crate::calendar::store::{self, Calendar, Kind, State};
 use crate::settings::CalendarSubscription;
 use crate::ui::text::Lang;
 
-/// How long a calendar read stands before it is read again (a CalDAV server asked first only whether it changed, an
-/// address whether it changed since, where its server tells).
+/// How long a calendar read stands before it is read again: one at an address (asked whether it changed since, where
+/// its server tells, else read whole), and one on a CalDAV server (asked first only whether it changed, as an account's
+/// calendars are, see `account`).
 pub const EVERY: Duration = Duration::from_secs(10 * 60);
+const DAV_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How long after a reading failed it is tried again.
 const RETRY: Duration = Duration::from_secs(5 * 60);
 /// The most a calendar's file may hold.
@@ -273,6 +275,11 @@ impl Kept {
     fn read_at(&self) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(self.read)
     }
+
+    /// How long what was read of it stands (see `EVERY`).
+    fn stands(&self) -> Duration {
+        if self.dav.is_some() { DAV_EVERY } else { EVERY }
+    }
 }
 
 fn seconds(at: SystemTime) -> u64 {
@@ -374,7 +381,7 @@ pub fn start(told: impl Fn() + Send + 'static) {
                         let kept = kept_of(&subscription.key);
                         let calendar = kept.as_ref().and_then(|_| last(&subscription.key));
                         let next = match (&kept, &calendar) {
-                            (Some(kept), Some(_)) => kept.read_at() + EVERY,
+                            (Some(kept), Some(_)) => kept.read_at() + kept.stands(),
                             _ => now,
                         };
                         let state = if next > now { State::Ready } else { State::Reading };
@@ -423,7 +430,7 @@ pub fn start(told: impl Fn() + Send + 'static) {
                             }
                             Read::Same => keep(&key, kept, None),
                         }
-                        was.next = now + EVERY;
+                        was.next = now + kept.stands();
                         publish(&was.subscription, was.calendar.as_ref(), State::Ready);
                     }
                     Err(why) => {

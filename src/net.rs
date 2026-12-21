@@ -1,6 +1,7 @@
 //! HTTPS requests over Windows' own WinHTTP (its proxy settings, its certificate store): any method, headers sent and
 //! received, a limit on what an answer may hold, and redirects followed as the caller says (a request carrying the
-//! user's key is never sent on to another site).
+//! user's key is never sent on to another site). A request that may be sent twice to the same end (see `idempotent`)
+//! is sent again once where nothing at all came back, as where a connection stalled before it was made.
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
@@ -75,6 +76,34 @@ pub enum Failed {
     TooLarge,
 }
 
+/// How a request was not answered: nothing came back (no connection made, or none answering), or as `Failed` says.
+enum Missed {
+    Unanswered,
+    Failed(Failed),
+}
+
+impl From<Missed> for Failed {
+    fn from(missed: Missed) -> Self {
+        match missed {
+            Missed::Unanswered => Failed::Unreached,
+            Missed::Failed(failed) => failed,
+        }
+    }
+}
+
+/// Whether a request of `method` sent twice does what it does once (RFC 9110 9.2.2, and WebDAV's reading methods).
+fn idempotent(method: &str) -> bool {
+    ["GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE", "PROPFIND", "REPORT"].iter().any(|known| known.eq_ignore_ascii_case(method))
+}
+
+/// What `url` answered `request` (see `once`), asked again once where nothing came back and it may be sent twice.
+fn answered(request: &Request, url: &str, follow: bool, here: bool) -> Result<Response, Failed> {
+    match once(request, url, follow, here) {
+        Err(Missed::Unanswered) if idempotent(request.method) => Ok(once(request, url, follow, here)?),
+        answer => Ok(answer?),
+    }
+}
+
 /// What `request` was answered.
 pub fn call(request: &Request) -> Result<Response, Failed> {
     if request.headers.iter().any(|(name, value)| name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n'])) {
@@ -83,7 +112,7 @@ pub fn call(request: &Request) -> Result<Response, Failed> {
     let mut url = request.url.to_string();
     for _ in 0..=HOPS {
         let follow_here = request.redirects == Redirects::Follow;
-        let answer = once(request, &url, follow_here, false)?;
+        let answer = answered(request, &url, follow_here, false)?;
         if request.redirects != Redirects::SameSite || !(300..400).contains(&answer.status) {
             return Ok(answer);
         }
@@ -99,7 +128,7 @@ pub fn call_here(request: &Request) -> Result<Response, Failed> {
     if request.headers.iter().any(|(name, value)| name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n'])) || loopback(request.url).is_none() {
         return Err(Failed::Address);
     }
-    once(request, request.url, false, true)
+    answered(request, request.url, false, true)
 }
 
 /// What follows `http://` in `url`, where it is the loopback's address with a port.
@@ -135,11 +164,11 @@ impl Drop for Handle {
 
 /// What `url` answered `request` (redirects followed by WinHTTP where `follow`), over plain HTTP on the loopback too
 /// where `here` (see `call_here`).
-fn once(request: &Request, url: &str, follow: bool, here: bool) -> Result<Response, Failed> {
+fn once(request: &Request, url: &str, follow: bool, here: bool) -> Result<Response, Missed> {
     // Over HTTPS, or (a debug build only) over plain HTTP to a site run on this PC.
     let (secure, rest) = match url.strip_prefix("https://") {
         Some(rest) => (true, rest),
-        None => (false, here.then(|| loopback(url)).flatten().or_else(|| on_this_pc(url)).ok_or(Failed::Address)?),
+        None => (false, here.then(|| loopback(url)).flatten().or_else(|| on_this_pc(url)).ok_or(Missed::Failed(Failed::Address))?),
     };
     let split = rest.find(['/', '?']).unwrap_or(rest.len());
     let (host, path) = rest.split_at(split);
@@ -151,7 +180,7 @@ fn once(request: &Request, url: &str, follow: bool, here: bool) -> Result<Respon
         path.to_string()
     };
     let (host, port) = match host.rsplit_once(':') {
-        Some((name, port)) => (name, port.parse().map_err(|_| Failed::Address)?),
+        Some((name, port)) => (name, port.parse().map_err(|_| Missed::Failed(Failed::Address))?),
         None => (host, if secure { INTERNET_DEFAULT_HTTPS_PORT } else { 80 }),
     };
     let agent = HSTRING::from(format!("Glance/{}", env!("CARGO_PKG_VERSION")));
@@ -162,7 +191,7 @@ fn once(request: &Request, url: &str, follow: bool, here: bool) -> Result<Respon
     unsafe {
         let session = Handle(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
         if session.0.is_null() {
-            return Err(Failed::Unreached);
+            return Err(Missed::Unanswered);
         }
         let protocols = (WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3).to_ne_bytes();
         // Older systems know no TLS 1.3: then 1.2 alone.
@@ -173,15 +202,15 @@ fn once(request: &Request, url: &str, follow: bool, here: bool) -> Result<Respon
         let _ = WinHttpSetTimeouts(session.0, RESOLVE_MS, CONNECT_MS, ANSWER_MS + (request.body.map_or(0, <[u8]>::len) / SLOWEST) as i32, ANSWER_MS);
         let connection = Handle(WinHttpConnect(session.0, &HSTRING::from(host), port, 0));
         if connection.0.is_null() {
-            return Err(Failed::Unreached);
+            return Err(Missed::Unanswered);
         }
         let flags = if secure { WINHTTP_FLAG_SECURE } else { Default::default() };
         let opened = Handle(WinHttpOpenRequest(connection.0, &HSTRING::from(request.method), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags));
         if opened.0.is_null() {
-            return Err(Failed::Unreached);
+            return Err(Missed::Unanswered);
         }
         if !follow {
-            WinHttpSetOption(Some(opened.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes())).map_err(|_| Failed::Unreached)?;
+            WinHttpSetOption(Some(opened.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes())).map_err(|_| Missed::Unanswered)?;
         }
         let headers: Vec<u16> = lines.encode_utf16().collect();
         let headers = (!headers.is_empty()).then_some(headers.as_slice());
@@ -189,24 +218,25 @@ fn once(request: &Request, url: &str, follow: bool, here: bool) -> Result<Respon
             None => WinHttpSendRequest(opened.0, headers, None, 0, 0, 0),
             Some(body) => WinHttpSendRequest(opened.0, headers, Some(body.as_ptr().cast()), body.len() as u32, body.len() as u32, 0),
         };
-        sent.map_err(|_| Failed::Unreached)?;
-        WinHttpReceiveResponse(opened.0, std::ptr::null_mut()).map_err(|_| Failed::Unreached)?;
+        // (Nothing back yet: no connection made, the request not taken, or no answer begun.)
+        sent.map_err(|_| Missed::Unanswered)?;
+        WinHttpReceiveResponse(opened.0, std::ptr::null_mut()).map_err(|_| Missed::Unanswered)?;
         let mut status = 0u32;
         let mut size = size_of::<u32>() as u32;
         WinHttpQueryHeaders(opened.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some((&mut status as *mut u32).cast()), &mut size, std::ptr::null_mut())
-            .map_err(|_| Failed::Unreached)?;
+            .map_err(|_| Missed::Failed(Failed::Unreached))?;
         let headers = raw_headers(opened.0);
         let mut body = Vec::new();
         let mut chunk = vec![0u8; 64 << 10];
         loop {
             let mut read = 0u32;
-            WinHttpReadData(opened.0, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut read).map_err(|_| Failed::Unreached)?;
+            WinHttpReadData(opened.0, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut read).map_err(|_| Missed::Failed(Failed::Unreached))?;
             if read == 0 {
                 return Ok(Response { status, headers, body });
             }
             body.extend_from_slice(&chunk[..read as usize]);
             if body.len() > request.most {
-                return Err(Failed::TooLarge);
+                return Err(Missed::Failed(Failed::TooLarge));
             }
         }
     }
@@ -248,6 +278,16 @@ fn on_this_pc(_url: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_may_be_sent_twice_is_sent_again() {
+        for method in ["GET", "head", "PUT", "DELETE", "PROPFIND", "REPORT"] {
+            assert!(idempotent(method), "{method}");
+        }
+        for method in ["POST", "PATCH", "PROPPATCH", "MKCOL", "LOCK"] {
+            assert!(!idempotent(method), "{method}");
+        }
+    }
 
     #[test]
     fn a_redirect_is_followed_on_its_own_site_only() {
