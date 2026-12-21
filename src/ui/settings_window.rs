@@ -1442,11 +1442,26 @@ impl Page {
     }
 }
 
-/// What the menu up is of: where what devices nearby send goes, or the choices of a module's field.
+/// What a calendar may be added from, as its menu lists them (see `Row::Connect`): an account of Google's or of
+/// Microsoft's signed in to, a CalDAV server's calendars, or an address subscribed to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AddFrom {
+    Google,
+    Outlook,
+    CalDav,
+    Address,
+}
+
+const ADD_FROM: [AddFrom; 4] = [AddFrom::Google, AddFrom::Outlook, AddFrom::CalDav, AddFrom::Address];
+
+/// What the menu up is of: where what devices nearby send goes, the choices of a module's field, or what a calendar is
+/// added from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MenuOf {
     KeptIn,
     Choice(Field),
+    /// What a calendar is added from (see `ADD_FROM`).
+    AddCalendar,
 }
 
 /// A row of choices, one of which is picked.
@@ -1799,10 +1814,11 @@ enum Named {
     WeatherPlace,
 }
 
-/// The calendar being subscribed to (see `Row::Subscribe`): its address as last written, its reading under way, and
-/// why the last was not added.
+/// The calendar being subscribed to (see `Row::Subscribe`): whether its row is open, its address as last written, its
+/// reading under way, and why the last was not added.
 #[derive(Default)]
 struct Subscribing {
+    open: bool,
     written: String,
     job: Option<std::thread::JoinHandle<Result<crate::settings::CalendarSubscription, crate::calendar::subscribe::Why>>>,
     said: Option<crate::calendar::subscribe::Why>,
@@ -2022,11 +2038,13 @@ enum Target {
     /// The box a calendar's address is written in, and the button that subscribes to it (see `Row::Subscribe`).
     SubscribeField,
     Subscribe,
-    /// The button opening or closing the rows a CalDAV server is added in, a box of them, and the button adding its
-    /// calendars (see `Row::Dav`).
-    DavOpen,
+    /// A box of the rows a CalDAV server is added in, and the button adding its calendars (see `Row::Dav`).
     DavField(DavField),
     DavAdd,
+    /// The button opening the menu of what a calendar is added from (see `Row::Connect`), and the one closing the rows
+    /// opened from it (a CalDAV server's, or the address subscribed to) with nothing added.
+    AddCalendar,
+    AddCancel,
     /// The box the weather's city is written in (in the card of that time module: see `Row::WeatherPlace`); one of the
     /// choices listed under it, by its place in the list (see `Row::WeatherFound`).
     WeatherField(String),
@@ -2036,9 +2054,7 @@ enum Target {
     /// An account's buttons (see `Row::Account`): signed in to again, disconnected.
     SignInAgain(String),
     Disconnect(String),
-    /// The buttons that connect an account of a provider's, cancel the sign-in under way, open its page again (see
-    /// `Row::Connect`).
-    Connect(crate::calendar::oauth::Provider),
+    /// The buttons that cancel the sign-in under way and open its page again (see `Row::Connect`).
     ConnectCancel,
     ConnectReopen,
     /// A drive Recent files reads, by its volume (see `Row::Drive`): listed, or left out.
@@ -3952,7 +3968,9 @@ impl Ui {
         if self.dav.open {
             rows.extend([Row::Dav(DavField::Server), Row::Dav(DavField::User), Row::Dav(DavField::Password)]);
         }
-        rows.push(Row::Subscribe);
+        if self.subscribing.open {
+            rows.push(Row::Subscribe);
+        }
         if crate::calendar::store::writable(&snapshot).len() > 1 {
             rows.push(Row::Group(pick(lang, "新建日程", "New events")));
             rows.push(Row::Choice(Field::CalendarHome));
@@ -4007,13 +4025,19 @@ impl Ui {
         match (&self.subscribing.job, self.subscribing.said) {
             (Some(_), _) => pick(lang, "正在读取", "Reading").to_string(),
             (None, Some(why)) => why.said(lang),
-            (None, None) => pick(lang, "粘贴日历提供的 iCal 订阅地址", "Paste the iCal address the calendar provides").to_string(),
+            (None, None) => pick(lang, "日历提供的 iCal 订阅地址。日程只读，不能在 Glance 中修改。", "The iCal address the calendar provides. Events are read-only in Glance.").to_string(),
         }
     }
 
-    /// How wide the box and the button of that row are together.
+    /// How wide the box and the buttons of that row are together.
     fn subscribe_room(&self) -> f32 {
-        KEY_FIELD + 8.0 + self.button_width(pick(self.lang, "添加", "Add"))
+        KEY_FIELD + self.closing_room()
+    }
+
+    /// How wide the buttons beside the last box of rows opened from the menu of what a calendar is added from are, with
+    /// the room before them: adding, and closing them with nothing added.
+    fn closing_room(&self) -> f32 {
+        8.0 + self.button_width(pick(self.lang, "添加", "Add")) + 8.0 + self.button_width(pick(self.lang, "取消", "Cancel"))
     }
 
     /// An account's row, by its key: the address it is known by, and what it says (whose it is, and how many calendars
@@ -4067,17 +4091,82 @@ impl Ui {
         match (&self.connecting.job, &self.connecting.said) {
             (Some(_), _) => pick(lang, "已在浏览器中打开登录页。登录并授权后，回到此处。", "The sign-in page is open in your browser. Sign in and allow access, then come back here.").to_string(),
             (None, Some(why)) => why.said(lang),
-            (None, None) => pick(lang, "连接 Google 或 Outlook 账号，在 Glance 中查看和修改日程", "Connect a Google or Outlook account to see and change its events in Glance").to_string(),
+            (None, None) => pick(lang, "连接账号或订阅日历地址", "Connect an account or subscribe to a calendar's address").to_string(),
         }
     }
 
-    /// The buttons of that row, from the right: Outlook's and Google's, or while a sign-in waits, cancel and open again.
+    /// The buttons of that row, from the right: the one opening the menu of what a calendar is added from, or while a
+    /// sign-in waits, cancel and open again.
     fn connect_buttons(&self) -> Vec<(&'static str, Target)> {
-        use crate::calendar::oauth::Provider;
         let lang = self.lang;
         match self.connecting.job {
             Some(_) => vec![(pick(lang, "取消", "Cancel"), Target::ConnectCancel), (pick(lang, "重新打开登录页", "Open again"), Target::ConnectReopen)],
-            None => vec![("CalDAV", Target::DavOpen), ("Outlook", Target::Connect(Provider::Microsoft)), ("Google", Target::Connect(Provider::Google))],
+            None => vec![(pick(lang, "添加", "Add"), Target::AddCalendar)],
+        }
+    }
+
+    /// The menu of what a calendar is added from (see `ADD_FROM`) under its button, each with what it allows.
+    fn open_add_menu(&mut self) {
+        if self.menu.is_some() || self.choosing_kept.is_some() {
+            return;
+        }
+        let Some(rect) = self.targets.iter().find(|(_, target)| *target == Target::AddCalendar).map(|(rect, _)| *rect) else { return };
+        let lang = self.lang;
+        let items = ADD_FROM
+            .iter()
+            .map(|from| {
+                use super::menu::Mark;
+                let (name, mark, detail) = match from {
+                    AddFrom::Google => ("Google", Mark::Brand(super::marks::Mark::Google), pick(lang, "查看和修改日程", "See and change events")),
+                    AddFrom::Outlook => ("Outlook", Mark::Brand(super::marks::Mark::Microsoft), pick(lang, "查看和修改日程", "See and change events")),
+                    AddFrom::CalDav => ("CalDAV", Mark::Icon(Icon::Server), pick(lang, "飞书、钉钉、iCloud 等，只读", "iCloud, Feishu, DingTalk and others, read-only")),
+                    AddFrom::Address => (pick(lang, "订阅地址", "Calendar address"), Mark::Icon(Icon::Link), pick(lang, "iCal 订阅链接，只读", "An iCal link, read-only")),
+                };
+                let mut item = super::menu::Item::new(name, Some(mark), false, false);
+                item.detail = Some(detail.into());
+                item
+            })
+            .collect();
+        let look = super::menu::Look { skin: None, dark: self.dark, frost: 1.0, zoom: 1.0 };
+        self.menu = super::menu::Menu::open_picker(items, look, self.on_screen(rect), None, false);
+        self.menu_of = MenuOf::AddCalendar;
+    }
+
+    /// What was chosen in the menu of what a calendar is added from done: an account's sign-in begun, or the rows of a
+    /// CalDAV server or of an address to subscribe to opened (the other's closed), their first box written in.
+    fn add_from(&mut self, from: AddFrom) {
+        use crate::calendar::oauth::Provider;
+        match from {
+            AddFrom::Google => self.connect(Provider::Google),
+            AddFrom::Outlook => self.connect(Provider::Microsoft),
+            AddFrom::CalDav => {
+                self.close_added(false, true);
+                self.dav.open = true;
+                self.dav_write(DavField::Server);
+            }
+            AddFrom::Address => {
+                self.close_added(true, false);
+                self.subscribing.open = true;
+                if self.subscribing.job.is_none() {
+                    let written = self.subscribing.written.clone();
+                    self.begin_naming(Named::Subscription, &written, SUBSCRIPTION_MOST);
+                }
+            }
+        }
+    }
+
+    /// The rows of a CalDAV server (`dav`) and of an address to subscribe to (`address`) closed with nothing added, what
+    /// was being written in them let go. (Not while what was written is being read.)
+    fn close_added(&mut self, dav: bool, address: bool) {
+        let writing = |of: &Named| matches!(of, Named::Dav(_)) && dav || *of == Named::Subscription && address;
+        if self.renaming.as_ref().is_some_and(|renaming| writing(&renaming.of)) {
+            self.end_rename(true);
+        }
+        if dav && self.dav.job.is_none() {
+            self.dav = Dav::default();
+        }
+        if address && self.subscribing.job.is_none() {
+            self.subscribing = Subscribing::default();
         }
     }
 
@@ -4109,7 +4198,7 @@ impl Ui {
     /// How wide the box of a CalDAV server's row is with what is beside it (the password's button).
     fn dav_room(&self, field: DavField) -> f32 {
         match field {
-            DavField::Password => KEY_FIELD + 8.0 + self.button_width(pick(self.lang, "添加", "Add")),
+            DavField::Password => KEY_FIELD + self.closing_room(),
             _ => KEY_FIELD,
         }
     }
@@ -5164,6 +5253,13 @@ impl Ui {
 
     /// What was chosen (none: nothing) in the menu of `of` done: the station or a folder, or a module's choice.
     fn menu_chosen(&mut self, of: MenuOf, choice: Option<usize>) {
+        if of == MenuOf::AddCalendar {
+            if let Some(&from) = choice.and_then(|at| ADD_FROM.get(at)) {
+                self.add_from(from);
+            }
+            self.next_frame = Instant::now();
+            return;
+        }
         if let MenuOf::Choice(field) = of {
             if let Some(at) = choice {
                 self.choose(field, at);
@@ -5397,14 +5493,17 @@ impl Ui {
                 }
                 None => return 0.0,
             },
-            Row::Subscribe => (Cow::Owned(self.subscribe_said()), width - 2.0 * ROW_SIDE - self.subscribe_room() - 16.0),
+            Row::Subscribe => (Cow::Owned(self.subscribe_said()), width - ITEM_INSET - ROW_SIDE - self.subscribe_room() - 16.0),
             Row::Dav(field) => (Cow::Owned(self.dav_said(*field)), width - ITEM_INSET - ROW_SIDE - self.dav_room(*field) - 16.0),
             // (Its words beside its mark, left of its buttons and its chevron: see `paint_list`.)
             Row::Account(key) => match self.account_row(key) {
                 Some((_, word)) => (Cow::Owned(word), width - ITEM_INSET - ROW_SIDE - CHEVRON_ROOM - 4.0 - self.buttons_room(&self.account_buttons(key)) - 8.0),
                 None => return 0.0,
             },
-            Row::Connect => (Cow::Owned(self.connect_said()), width - ITEM_INSET - ROW_SIDE - self.buttons_room(&self.connect_buttons()) - 8.0),
+            Row::Connect => {
+                let chevron = if self.connecting.job.is_none() { MENU_CHEVRON } else { 0.0 };
+                (Cow::Owned(self.connect_said()), width - ITEM_INSET - ROW_SIDE - self.buttons_room(&self.connect_buttons()) - chevron - 8.0)
+            }
             Row::Item(id, name) => match self.item_label(id, name).1 {
                 Some(word) => (word, width - ROW_SIDE - CHEVRON_ROOM - 40.0 - 12.0 - ITEM_INSET),
                 None => return 0.0,
@@ -7848,14 +7947,8 @@ impl Ui {
             }
             Target::SubscribeField => {}
             Target::Subscribe => self.subscribe(),
-            Target::DavOpen => {
-                self.dav.open = !self.dav.open;
-                if self.dav.open {
-                    self.dav_write(DavField::Server);
-                } else if self.renaming.as_ref().is_some_and(|renaming| matches!(renaming.of, Named::Dav(_))) {
-                    self.end_rename(true);
-                }
-            }
+            Target::AddCalendar => self.open_add_menu(),
+            Target::AddCancel => self.close_added(true, true),
             Target::DavField(field) if self.dav.job.is_none() => self.dav_write(field),
             Target::DavField(_) => {}
             Target::DavAdd => self.dav_add(),
@@ -7865,7 +7958,6 @@ impl Ui {
                 self.begin_naming(Named::WeatherPlace, &written, WEATHER_PLACE_MOST);
             }
             Target::WeatherFound(at) => self.choose_place(at),
-            Target::Connect(provider) => self.connect(provider),
             Target::SignInAgain(key) => {
                 if let Some(provider) = self.settings.calendar_accounts.iter().find(|account| account.key == key).map(|account| account.provider) {
                     self.connect(provider);
@@ -8315,10 +8407,10 @@ impl Ui {
                 Row::Calendar(key) if self.subscribed(&key) => vec![Target::CalendarRemove(key.clone()), Target::Calendar(key)],
                 Row::Calendar(key) => vec![Target::Calendar(key)],
                 Row::Dav(_) if self.dav.job.is_some() => vec![],
-                Row::Dav(DavField::Password) => vec![Target::DavField(DavField::Password), Target::DavAdd],
+                Row::Dav(DavField::Password) => vec![Target::DavField(DavField::Password), Target::AddCancel, Target::DavAdd],
                 Row::Dav(field) => vec![Target::DavField(field)],
                 Row::Subscribe if self.subscribing.job.is_some() => vec![],
-                Row::Subscribe => vec![Target::SubscribeField, Target::Subscribe],
+                Row::Subscribe => vec![Target::SubscribeField, Target::AddCancel, Target::Subscribe],
                 Row::Account(key) => std::iter::once(Target::OpenAccount(key.clone())).chain(self.account_buttons(&key).into_iter().rev().map(|(_, target)| target)).collect(),
                 // (Only while its card is open, as a module's items.)
                 Row::AccountCalendar(account, key) if self.expanded.contains(&account_card(&account)) => vec![Target::Calendar(key)],
@@ -8533,14 +8625,15 @@ impl Ui {
             (Row::Element(m, a), Target::Element(n, b)) => m == n && a == b,
             (Row::Calendar(a), Target::Calendar(b) | Target::CalendarRemove(b)) => a == b,
             (Row::Subscribe, Target::SubscribeField | Target::Subscribe) => true,
+            (Row::Subscribe, Target::AddCancel) => !self.dav.open,
             (Row::Dav(field), Target::DavField(other)) => field == other,
-            (Row::Dav(DavField::Password), Target::DavAdd) => true,
-            (Row::Connect, Target::DavOpen) => true,
+            (Row::Dav(DavField::Password), Target::DavAdd | Target::AddCancel) => true,
+            (Row::Connect, Target::AddCalendar) => true,
             (Row::WeatherPlace(a), Target::WeatherField(b)) => a == b,
             (Row::WeatherFound(_, a), Target::WeatherFound(b)) => a == b,
             (Row::Account(a), Target::SignInAgain(b) | Target::Disconnect(b) | Target::OpenAccount(b)) => a == b,
             (Row::AccountCalendar(_, a), Target::Calendar(b)) => a == b,
-            (Row::Connect, Target::Connect(_) | Target::ConnectCancel | Target::ConnectReopen) => true,
+            (Row::Connect, Target::ConnectCancel | Target::ConnectReopen) => true,
             (Row::Title, Target::Nav(Page::Workbench)) => self.page == Page::Calendar,
             (Row::Tabs, Target::Tab(_)) => true,
             (Row::Slider(f), Target::Slider(g)) => f == g,
@@ -8877,7 +8970,7 @@ impl Ui {
             let read = self.subscribing.job.take().unwrap().join().unwrap_or(Err(crate::calendar::subscribe::Why::Unreached));
             match read {
                 Ok(subscription) => {
-                    self.subscribing.written.clear();
+                    self.subscribing = Subscribing::default();
                     self.settings.calendar_subscriptions.push(subscription);
                     self.save();
                 }
@@ -9603,18 +9696,19 @@ impl Ui {
                     self.toggle(frame, palette, format!("element:{id}:{name}"), on, true, switch_left, y + row_height / 2.0, now, (pressed, self.lit(&target)));
                     self.targets.push((Rect { x: left, y, w: width, h: row_height }, target));
                 }
-                // Its name and what it says, the box the address is written in, and the button that subscribes to it
+                // Opened from the menu of what a calendar is added from: its name and what it says, inset as an item of
+                // the accounts', the box the address is written in, and the buttons subscribing to it and closing it
                 // (quiet while one is read).
                 Row::Subscribe => {
                     card(frame, palette, left, y, width, row_height, palette.card);
                     let cy = y + row_height / 2.0;
                     let reading = self.subscribing.job.is_some();
-                    let add = pick(lang, "添加", "Add");
-                    let right = self.button(frame, palette, add, left + width - ROW_SIDE, cy, Target::Subscribe, if reading { Button::Quiet } else { Button::Plain });
+                    let quiet = if reading { Button::Quiet } else { Button::Plain };
+                    let right = self.button(frame, palette, pick(lang, "添加", "Add"), left + width - ROW_SIDE, cy, Target::Subscribe, quiet);
+                    let right = self.button(frame, palette, pick(lang, "取消", "Cancel"), right - 8.0, cy, Target::AddCancel, quiet);
                     let boxed = Rect { x: right - 8.0 - KEY_FIELD, y: cy - 14.0, w: KEY_FIELD, h: 28.0 };
-                    frame.icon(Icon::Globe, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
                     let said = self.subscribe_said();
-                    field_label(frame, palette, pick(lang, "订阅日历", "Subscribe to a calendar"), Some(&said), label, hint, left + ITEM_INSET, cy, boxed.x - 16.0 - left - ITEM_INSET);
+                    field_label(frame, palette, pick(lang, "订阅地址", "Calendar address"), Some(&said), label, hint, left + ITEM_INSET, cy, boxed.x - 16.0 - left - ITEM_INSET);
                     if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Subscription) {
                         self.paint_rename(frame, palette, label, boxed.x + 8.0, cy, boxed.w - 8.0, now);
                     } else {
@@ -9634,15 +9728,17 @@ impl Ui {
                     }
                 }
                 // A CalDAV server's row: its name and what it says, inset as an item of the accounts', and its box (the
-                // password's written unseen); the password's with the button adding the server's calendars (quiet while
-                // they are read).
+                // password's written unseen); the password's with the buttons adding the server's calendars and closing
+                // the rows (quiet while they are read).
                 Row::Dav(field) => {
                     card(frame, palette, left, y, width, row_height, palette.card);
                     let cy = y + row_height / 2.0;
                     let reading = self.dav.job.is_some();
                     let mut right = left + width - ROW_SIDE;
                     if field == DavField::Password {
-                        right = self.button(frame, palette, pick(lang, "添加", "Add"), right, cy, Target::DavAdd, if reading { Button::Quiet } else { Button::Plain }) - 8.0;
+                        let quiet = if reading { Button::Quiet } else { Button::Plain };
+                        right = self.button(frame, palette, pick(lang, "添加", "Add"), right, cy, Target::DavAdd, quiet) - 8.0;
+                        right = self.button(frame, palette, pick(lang, "取消", "Cancel"), right, cy, Target::AddCancel, quiet) - 8.0;
                     }
                     let boxed = Rect { x: right - KEY_FIELD, y: cy - 14.0, w: KEY_FIELD, h: 28.0 };
                     let said = self.dav_said(field);
@@ -9730,11 +9826,12 @@ impl Ui {
                     let cy = y + row_height / 2.0;
                     let mut right = left + width - ROW_SIDE;
                     for (text, target) in self.connect_buttons() {
-                        right = self.button(frame, palette, text, right, cy, target, Button::Plain) - 8.0;
+                        let kind = if target == Target::AddCalendar { Button::Menu } else { Button::Plain };
+                        right = self.button(frame, palette, text, right, cy, target, kind) - 8.0;
                     }
-                    frame.icon(Icon::UserPlus, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
+                    frame.icon(Icon::CalendarPlus, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
                     let said = self.connect_said();
-                    field_label(frame, palette, pick(lang, "添加账号", "Add an account"), Some(&said), label, hint, left + ITEM_INSET, cy, right - left - ITEM_INSET);
+                    field_label(frame, palette, pick(lang, "添加日历", "Add a calendar"), Some(&said), label, hint, left + ITEM_INSET, cy, right - left - ITEM_INSET);
                 }
                 // Its icon by what kind it is, its name and what it is, and its switch.
                 Row::Calendar(key) => {
@@ -13882,7 +13979,14 @@ mod pictures {
             ui.settings.calendars_hidden = vec!["timetable".into()];
             let stops = ui.stops();
             assert!(stops.contains(&Target::CalendarRemove("timetable".into())) && !stops.contains(&Target::CalendarRemove(LOCAL.into())), "{stops:?}");
-            assert!(stops.contains(&Target::SubscribeField) && stops.contains(&Target::Subscribe));
+            // (The address's row closed till it is chosen from the menu of what a calendar is added from.)
+            assert!(stops.contains(&Target::AddCalendar) && !stops.contains(&Target::SubscribeField), "{stops:?}");
+            ui.menu_chosen(MenuOf::AddCalendar, Some(3));
+            assert!(ui.rows().iter().any(|row| matches!(row, Row::Subscribe)));
+            assert!(ui.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Subscription));
+            ui.end_rename(false);
+            let stops = ui.stops();
+            assert!(stops.contains(&Target::SubscribeField) && stops.contains(&Target::Subscribe) && stops.contains(&Target::AddCancel));
             ui.activate(Target::CalendarRemove("timetable".into()));
             assert!(ui.settings.calendar_subscriptions.is_empty() && ui.settings.calendars_hidden.is_empty());
             // An address written that is none: why said, nothing added. Nothing written: written in.
@@ -13898,10 +14002,13 @@ mod pictures {
             ui.activate(Target::Subscribe);
             assert!(ui.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Subscription));
             ui.end_rename(false);
-            // A CalDAV server added: its rows opened under the accounts' by its button, its address written in at once;
-            // Enter on to the next box, the password written unseen; added with a box empty, that box written in; an
-            // address that is none said so, nothing added; closed again by its button.
-            ui.activate(Target::DavOpen);
+            // A CalDAV server added: its rows opened under the accounts' from the menu (the address's closed), its
+            // address written in at once; Enter on to the next box, the password written unseen; added with a box
+            // empty, that box written in; an address that is none said so, nothing added; closed by its cancel, what
+            // was written let go.
+            ui.subscribing.written = "https://a.example/b.ics".into();
+            ui.menu_chosen(MenuOf::AddCalendar, Some(2));
+            assert!(!ui.rows().iter().any(|row| matches!(row, Row::Subscribe)) && ui.subscribing.written.is_empty());
             let rows = ui.rows();
             let connect = rows.iter().position(|row| matches!(row, Row::Connect)).unwrap();
             assert!(matches!(rows[connect + 1..connect + 4], [Row::Dav(DavField::Server), Row::Dav(DavField::User), Row::Dav(DavField::Password)]), "{:?}", &rows[connect..]);
@@ -13925,8 +14032,9 @@ mod pictures {
             ui.advance(Instant::now());
             assert_eq!(ui.dav.said, Some(crate::calendar::subscribe::Why::Address));
             assert!(ui.settings.calendar_subscriptions.is_empty() && ui.dav.open);
-            ui.activate(Target::DavOpen);
-            assert!(!ui.rows().iter().any(|row| matches!(row, Row::Dav(_))));
+            assert!(ui.stops().contains(&Target::AddCancel));
+            ui.activate(Target::AddCancel);
+            assert!(!ui.rows().iter().any(|row| matches!(row, Row::Dav(_))) && ui.dav.server.is_empty() && ui.dav.password.is_empty());
             ui.activate(Target::Nav(Page::Workbench));
             assert_eq!(ui.page, Page::Workbench);
         });
@@ -13958,10 +14066,10 @@ mod pictures {
             let at = |found: &dyn Fn(&Row) -> bool| rows.iter().position(found).unwrap();
             let calendar_at = |wanted: &str| at(&|row: &Row| matches!(row, Row::AccountCalendar(account, key) if account == "acc-a" && key == wanted));
             let account = at(&|row: &Row| matches!(row, Row::Account(key) if key == "acc-a"));
-            let (connect, subscribe) = (at(&|row: &Row| matches!(row, Row::Connect)), at(&|row: &Row| matches!(row, Row::Subscribe)));
-            assert!(!rows.iter().any(|row| matches!(row, Row::Calendar(key) if key == LOCAL)));
+            let connect = at(&|row: &Row| matches!(row, Row::Connect));
+            assert!(!rows.iter().any(|row| matches!(row, Row::Calendar(key) if key == LOCAL) || matches!(row, Row::Subscribe)));
             assert_eq!(account + 1, calendar_at("acc-a:01"));
-            assert!(calendar_at("acc-a:02") < connect && connect < subscribe);
+            assert!(calendar_at("acc-a:02") < connect);
             assert_eq!(ui.calendar_row("acc-a:01").unwrap().1, pick(ui.lang, "主日历", "Primary calendar"));
             // (Whose it is said by its card: none of its other calendars says so again.)
             assert_eq!(ui.calendar_row("acc-a:02").unwrap().1, "");
@@ -13982,10 +14090,9 @@ mod pictures {
             assert!(ui.stops().contains(&Target::Calendar("acc-a:01".into())));
             assert_eq!(store::home_of(&store::snapshot(), None).map(|c| c.key.clone()).as_deref(), Some("acc-a:01"));
             let stops = ui.stops();
-            for wanted in [Target::Disconnect("acc-a".into()), Target::Connect(Provider::Microsoft)] {
+            for wanted in [Target::Disconnect("acc-a".into()), Target::AddCalendar] {
                 assert!(stops.contains(&wanted), "{wanted:?}");
             }
-            assert!(stops.contains(&Target::Connect(Provider::Google)));
             ui.activate(Target::Disconnect("acc-a".into()));
             assert!(ui.settings.calendar_accounts.is_empty() && ui.settings.calendars_hidden.is_empty() && ui.settings.calendar_home.is_none());
         });
