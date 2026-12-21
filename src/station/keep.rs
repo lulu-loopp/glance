@@ -1017,9 +1017,12 @@ ZoneId=3
         let chosen = crate::settings::local_dir().join("keep-into-room-chosen");
         keep.nearby_folder = Some(chosen.join("not made yet"));
         std::fs::create_dir_all(&chosen).unwrap();
-        let free = super::super::folder::free_space(&chosen).unwrap();
+        // (The drive's free space read before and after, other programs writing to it meanwhile.)
+        let before = super::super::folder::free_space(&chosen).unwrap();
         let offered = keep.room_offered();
-        assert!(offered <= free.saturating_sub(ROOM_LEFT) && offered + (64 << 20) >= free.saturating_sub(ROOM_LEFT));
+        let after = super::super::folder::free_space(&chosen).unwrap();
+        let (least, most) = (before.min(after).saturating_sub(ROOM_LEFT), before.max(after).saturating_sub(ROOM_LEFT));
+        assert!(offered <= most && offered + (64 << 20) >= least, "{offered} offered, {least} to {most} free");
     }
 
     fn stream_of(path: &std::path::Path) -> PathBuf {
