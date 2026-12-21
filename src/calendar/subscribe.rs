@@ -25,8 +25,10 @@ use crate::calendar::store::{self, Calendar, Kind, State};
 use crate::settings::CalendarSubscription;
 use crate::ui::text::Lang;
 
-/// How long a calendar read stands before it is read again, and how long after a reading failed it is tried again.
-pub const EVERY: Duration = Duration::from_secs(30 * 60);
+/// How long a calendar read stands before it is read again (a CalDAV server asked first only whether it changed, an
+/// address whether it changed since, where its server tells).
+pub const EVERY: Duration = Duration::from_secs(10 * 60);
+/// How long after a reading failed it is tried again.
 const RETRY: Duration = Duration::from_secs(5 * 60);
 /// The most a calendar's file may hold.
 const MOST: usize = 16 << 20;
