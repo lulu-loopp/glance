@@ -329,17 +329,16 @@ fn found_all_of(mut started: Option<&mut std::process::Child>) -> std::io::Resul
     }
 }
 
-/// Why OpenRGB did not answer: the one started here ended (`ended`, its exit code), another program holds its port
-/// (`listening`: its number and name, where it is not OpenRGB), it listens but does not answer as OpenRGB does, or
-/// none is running (one wanted run by Glance's sensors, with administrator rights, where `raised`), or one runs and
-/// has not begun to listen.
+/// Why OpenRGB did not answer: another program holds its port (`listening`: its number and name, where it is not
+/// OpenRGB), with the exit code of the one started here where it ended (`ended`), else that it ended, or it listens
+/// but does not answer as OpenRGB does, or none is running (one wanted run by Glance's sensors, with administrator
+/// rights, where `raised`), or one runs and has not begun to listen.
 pub(crate) fn unanswered(ended: Option<u32>, listening: Option<(u32, Option<String>)>, openrgb_running: bool, raised: bool) -> String {
-    if let Some(code) = ended {
-        return format!("OpenRGB ended as it started, its exit code {code:#x}");
-    }
+    let ended_too = ended.map(|code| format!(", and the OpenRGB started ended, its exit code {code:#x}")).unwrap_or_default();
     match listening {
-        Some((pid, Some(name))) if !name.eq_ignore_ascii_case("OpenRGB.exe") => format!("OpenRGB's port {} is held by {name} ({pid})", SERVER.1),
-        Some((pid, None)) => format!("OpenRGB's port {} is held by a program not listed ({pid})", SERVER.1),
+        Some((pid, Some(name))) if !name.eq_ignore_ascii_case("OpenRGB.exe") => format!("OpenRGB's port {} is held by {name} ({pid}){ended_too}", SERVER.1),
+        Some((pid, None)) => format!("OpenRGB's port {} is held by a program not listed ({pid}){ended_too}", SERVER.1),
+        _ if ended.is_some() => format!("OpenRGB ended as it started, its exit code {:#x}", ended.unwrap_or_default()),
         Some(_) => format!("OpenRGB listens on {} and does not answer", SERVER.1),
         None if raised && !openrgb_running => "OpenRGB is not running: Glance's sensors run it, with administrator rights, and did not (see their lines in Glance's log)".into(),
         None if openrgb_running => format!("OpenRGB runs, and did not listen on {} within {} s", SERVER.1, STARTING.as_secs()),
@@ -347,8 +346,8 @@ pub(crate) fn unanswered(ended: Option<u32>, listening: Option<(u32, Option<Stri
     }
 }
 
-/// The program listening on the TCP port `port` of IPv4 (on every address, or on this machine's own), where one is:
-/// its number.
+/// The program listening on the TCP port `port` of IPv4, on every address or on the one OpenRGB is asked at, where one
+/// is: its number.
 fn listener(port: u16) -> Option<u32> {
     use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER};
     use windows::Win32::Networking::WinSock::AF_INET;
@@ -359,7 +358,7 @@ fn listener(port: u16) -> Option<u32> {
         if result == 0 && !buffer.is_empty() {
             let count = unsafe { *(buffer.as_ptr() as *const u32) } as usize;
             let rows = unsafe { (buffer.as_ptr() as *const u8).add(4) as *const MIB_TCPROW_OWNER_PID };
-            let local = |address: u32| matches!(std::net::Ipv4Addr::from(u32::from_be(address)).octets(), [0, 0, 0, 0] | [127, ..]);
+            let local = |address: u32| matches!(std::net::Ipv4Addr::from(u32::from_be(address)).octets(), [0, 0, 0, 0] | [127, 0, 0, 1]);
             return (0..count).map(|at| unsafe { *rows.add(at) }).find(|row| u16::from_be(row.dwLocalPort as u16) == port && local(row.dwLocalAddr)).map(|row| row.dwOwningPid);
         }
         // (ERROR_INSUFFICIENT_BUFFER, or the size first asked: room made for what it said, and asked again.)
@@ -660,6 +659,7 @@ mod tests {
         assert_eq!(super::unanswered(Some(0xC0000135), None, false, false), "OpenRGB ended as it started, its exit code 0xc0000135");
         assert_eq!(super::unanswered(None, Some((812, Some("SignalRgb.exe".into()))), true, false), "OpenRGB's port 6742 is held by SignalRgb.exe (812)");
         assert_eq!(super::unanswered(None, Some((812, None)), false, false), "OpenRGB's port 6742 is held by a program not listed (812)");
+        assert_eq!(super::unanswered(Some(1), Some((812, Some("SignalRgb.exe".into()))), false, false), "OpenRGB's port 6742 is held by SignalRgb.exe (812), and the OpenRGB started ended, its exit code 0x1");
         assert_eq!(super::unanswered(None, Some((812, Some("OpenRGB.exe".into()))), true, false), "OpenRGB listens on 6742 and does not answer");
         assert!(super::unanswered(None, None, false, true).starts_with("OpenRGB is not running: Glance's sensors run it"));
         assert_eq!(super::unanswered(None, None, true, true), "OpenRGB runs, and did not listen on 6742 within 40 s");
