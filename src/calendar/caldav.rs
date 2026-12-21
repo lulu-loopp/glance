@@ -21,6 +21,8 @@ const MOST: usize = 16 << 20;
 const SPAN: (Duration, Duration) = (Duration::from_secs(400 * 86_400), Duration::from_secs(800 * 86_400));
 /// How many redirects and links are followed in finding the calendars.
 const HOPS: usize = 6;
+/// How many events one calendar-multiget asks for at most.
+const MULTIGET_MOST: usize = 100;
 
 const DAV: &str = "DAV:";
 const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
@@ -158,8 +160,37 @@ pub fn read(url: &str, login: &Login, since: Option<&str>, name: &str, now: Syst
         stamp(till)
     );
     let (_, answer) = ask("REPORT", url, &site, login, "1", &asked)?;
-    let datas: Vec<String> = answer.iter().filter_map(|response| response.text_of(CALDAV, "calendar-data")).collect();
+    let (mut datas, wanting) = held(&answer);
+    // (Events the query named and did not give, as Feishu's server answers it: asked for by name, some at a time.)
+    for some in wanting.chunks(MULTIGET_MOST) {
+        let (_, got) = ask("REPORT", url, &site, login, "1", &multiget(some))?;
+        datas.extend(held(&got).0);
+    }
     Ok(Read::Changed(together(&datas, name).into_bytes(), tag))
+}
+
+/// What the responses `answer` hold: each event's data, where it is given, and the `href`s of those not given.
+fn held(answer: &[Said]) -> (Vec<String>, Vec<String>) {
+    let (mut datas, mut wanting) = (Vec::new(), Vec::new());
+    for response in answer {
+        match response.text_of(CALDAV, "calendar-data").filter(|data| !data.trim().is_empty()) {
+            Some(data) => datas.push(data),
+            None if !response.href.is_empty() => wanting.push(response.href.clone()),
+            None => {}
+        }
+    }
+    (datas, wanting)
+}
+
+/// A calendar-multiget of the events at `hrefs` (as the server named them), their data asked.
+fn multiget(hrefs: &[String]) -> String {
+    let named: String = hrefs.iter().map(|href| format!("<d:href>{}</d:href>", xml_escaped(href))).collect();
+    format!(r#"<?xml version="1.0" encoding="utf-8"?><c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop>{named}</c:calendar-multiget>"#)
+}
+
+/// `text` as XML's text writes it.
+fn xml_escaped(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// The events (and the time zones they name) of each of `datas` (a calendar each, as a CalDAV server holds each event)
@@ -513,9 +544,44 @@ mod tests {
             let read = ics::read(&bytes).unwrap();
             read[0].each("VEVENT", &mut events);
             println!("{}: {} events, colour {:?}, tag {}", calendar.name, events.len(), calendar.colour, tag.is_some());
+            // (Each of December 2026 and January 2027 as Glance reads it, at this PC: its title, and when, as walls here.)
+            use crate::calendar::events::{expand, records, Range, When, Zones};
+            use crate::calendar::zone::wall_of;
+            let zones = Zones::of(&read[0]);
+            let here = crate::calendar::zone::windows_zones::this_pc();
+            let here = here.as_ref();
+            let range = Range { from: crate::todo::Day::of(2026, 12, 1).unwrap(), to: crate::todo::Day::of(2027, 2, 1).unwrap(), here };
+            for record in records(&read[0]) {
+                for one in expand(&record, &zones, &range).occurrences {
+                    match one.when {
+                        When::Timed { start, end } => println!("  {} | {:?} to {:?} | {}", one.title, wall_of(here, start), wall_of(here, end), one.place),
+                        other => println!("  {} | {:?} | {}", one.title, other, one.place),
+                    }
+                }
+            }
             assert!(matches!(super::read(&calendar.url, &login, tag.as_deref(), &calendar.name, SystemTime::now()).unwrap(), Read::Same) || tag.is_none());
         }
         assert!(!found.is_empty());
+    }
+
+    /// Events a query names without their data (as Feishu's server answers) are asked for by name in a multiget; those
+    /// given are taken as they are.
+    #[test]
+    fn events_named_without_their_data_are_asked_for() {
+        let answer = responses(concat!(
+            r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">"#,
+            r#"<D:response><D:href>/u/cal/a.ics</D:href><D:propstat><D:prop><D:getetag>1</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"#,
+            r#"<D:propstat><D:prop><C:calendar-data/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>"#,
+            r#"<D:response><D:href>/u/cal/b&amp;c.ics</D:href><D:propstat><D:prop><C:calendar-data>BEGIN:VCALENDAR</C:calendar-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#,
+            r#"</D:multistatus>"#
+        ))
+        .unwrap();
+        let (datas, wanting) = held(&answer);
+        assert_eq!(datas, ["BEGIN:VCALENDAR"]);
+        assert_eq!(wanting, ["/u/cal/a.ics"]);
+        let asked = multiget(&["/u/cal/a.ics".into(), "/u/cal/b&c.ics".into()]);
+        assert!(asked.contains("<c:calendar-multiget") && asked.contains("<d:href>/u/cal/a.ics</d:href><d:href>/u/cal/b&amp;c.ics</d:href>"));
+        assert!(roxmltree::Document::parse(&asked).is_ok());
     }
 
     /// A server written as its name alone is asked over HTTPS, one written with its scheme as written.
