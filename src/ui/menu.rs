@@ -871,6 +871,11 @@ impl Menu {
         Some(since.elapsed() >= super::outputs::LEAVE)
     }
 
+    /// Whether it was opened by the pointer resting on its button (see `open_picker_looked`).
+    pub fn looked(&self) -> bool {
+        self.looked
+    }
+
     /// Where its sheet is on the screen (its window less the room round it for its shadow, where nothing of it shows).
     pub fn sheet_on_screen(&self) -> RECT {
         // (Every pixel it is drawn on, part of one too: as `row_at` finds it, at any scale.)
@@ -907,16 +912,6 @@ impl Menu {
         let held = !self.looked && !self.left();
         super::window::let_go_of_capture(self.window.hwnd);
         let before = self.before;
-        if self.came_from.is_some() {
-            // (From as far in as it had come, taking nothing meanwhile.)
-            let had = self.coming.take().map_or(1.0, |(came, _, _)| super::appear::coming(0.0, came.elapsed()));
-            self.going = Some((std::time::Instant::now(), had));
-            self.window.set_click_through(true);
-            self.draw();
-            GOING.with(|going| going.borrow_mut().push(self));
-        } else {
-            self.gone();
-        }
         // (A game that went down, a fullscreen one stepping out as the menu came, is restored as a click on its
         // taskbar button would.)
         if held && !before.is_invalid() {
@@ -926,6 +921,18 @@ impl Menu {
                     let _ = PostMessageW(Some(before), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
                 }
             }
+        }
+        if self.came_from.is_some() {
+            // (From as far in as it had come, taking nothing meanwhile. Over the window the front was given back to,
+            // which came to the top with it: the search's sheet, above all as the menu is, covered it as it went.)
+            let had = self.coming.take().map_or(1.0, |(came, _, _)| super::appear::coming(0.0, came.elapsed()));
+            self.going = Some((std::time::Instant::now(), had));
+            self.window.set_click_through(true);
+            self.window.stand_again();
+            self.draw();
+            GOING.with(|going| going.borrow_mut().push(self));
+        } else {
+            self.gone();
         }
     }
 

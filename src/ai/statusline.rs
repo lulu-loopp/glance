@@ -236,7 +236,7 @@ fn pass_on(shell: &Path, command: &str, given: &[u8]) -> i32 {
 }
 
 /// `child` (and what it starts) ended as this process ends, however it does.
-fn ends_with_this(child: &std::process::Child) {
+pub(crate) fn ends_with_this(child: &std::process::Child) {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
