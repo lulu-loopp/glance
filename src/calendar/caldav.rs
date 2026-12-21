@@ -79,7 +79,7 @@ pub enum Read {
 /// The calendars of events `login` has on the server at `server` (see the module's notes). Takes as long as the
 /// server's answers do.
 pub fn find(server: &str, login: &Login) -> Result<Vec<Found>, Why> {
-    let written = crate::calendar::subscribe::address(server).map_err(|_| Why::Address)?;
+    let written = crate::calendar::subscribe::address(&with_scheme(server)).map_err(|_| Why::Address)?;
     let site = site(&written).ok_or(Why::Address)?.to_string();
     let well_known = format!("{}/.well-known/caldav", origin(&written).ok_or(Why::Address)?);
     let mut refused = false;
@@ -93,6 +93,13 @@ pub fn find(server: &str, login: &Login) -> Result<Vec<Found>, Why> {
         }
     }
     Err(if refused { Why::Refused } else { Why::NotServer })
+}
+
+/// The server's address as written, over HTTPS where it was written with no scheme (as Feishu and others give it, a
+/// name alone: "caldav.feishu.cn").
+fn with_scheme(server: &str) -> String {
+    let server = server.trim();
+    if server.contains("://") { server.to_string() } else { format!("https://{server}") }
 }
 
 /// Where the calendars are, asked from `start`: its own calendar home where it says it is one, else its principal's,
@@ -509,6 +516,15 @@ mod tests {
             assert!(matches!(super::read(&calendar.url, &login, tag.as_deref(), &calendar.name, SystemTime::now()).unwrap(), Read::Same) || tag.is_none());
         }
         assert!(!found.is_empty());
+    }
+
+    /// A server written as its name alone is asked over HTTPS, one written with its scheme as written.
+    #[test]
+    fn a_server_written_without_its_scheme_is_asked_over_https() {
+        assert_eq!(with_scheme(" caldav.feishu.cn "), "https://caldav.feishu.cn");
+        assert_eq!(with_scheme("caldav.feishu.cn/dav/"), "https://caldav.feishu.cn/dav/");
+        assert_eq!(with_scheme("https://caldav.icloud.com"), "https://caldav.icloud.com");
+        assert_eq!(with_scheme("http://nas.local:5232"), "http://nas.local:5232");
     }
 
     #[test]
