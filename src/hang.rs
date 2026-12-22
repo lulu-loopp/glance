@@ -265,9 +265,12 @@ fn written_by(writer: Writer, file: &std::fs::File) -> std::io::Result<()> {
             return if ended.success() { Ok(()) } else { Err(std::io::Error::other(format!("its writer ended with {ended}"))) };
         }
         if began.elapsed() > WRITING_WAITS {
-            let _ = writing.kill();
-            let _ = writing.wait();
-            return Err(std::io::Error::other(format!("its writer did not end in {} s, ended", WRITING_WAITS.as_secs())));
+            // (Ended, and waited for a while: its ending may wait on what it was writing.)
+            let ended = writing.kill().is_ok() && (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                writing.try_wait().is_ok_and(|ended| ended.is_some())
+            });
+            return Err(std::io::Error::other(format!("its writer did not end in {} s, {}", WRITING_WAITS.as_secs(), if ended { "ended" } else { "not ended" })));
         }
         std::thread::sleep(Duration::from_millis(50));
     }

@@ -1836,6 +1836,32 @@ struct Dav {
     said: Option<crate::calendar::subscribe::Why>,
 }
 
+/// A reading of what was written, under way as the rows go (the settings window closed): what it reads let go of
+/// once it is done, on a thread of its own, none of it added. (So in `Dav` too.)
+impl Drop for Subscribing {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            let _ = std::thread::Builder::new().name("settings: calendar not added".into()).spawn(move || {
+                if let Ok(Ok(read)) = job.join() {
+                    crate::calendar::subscribe::let_go(&[read]);
+                }
+            });
+        }
+    }
+}
+
+impl Drop for Dav {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            let _ = std::thread::Builder::new().name("settings: calendars not added".into()).spawn(move || {
+                if let Ok(Ok(read)) = job.join() {
+                    crate::calendar::subscribe::let_go(&read);
+                }
+            });
+        }
+    }
+}
+
 impl Dav {
     fn written(&self, field: DavField) -> &str {
         match field {
@@ -8505,6 +8531,11 @@ impl Ui {
                 _ => {}
             }
         }
+        // (A focus left on what is not shown now, as its page was turned or its rows closed, is let go of: no key acts
+        // on what is not there.)
+        if self.focus.as_ref().is_some_and(|focus| !self.stops().contains(&self.stop_for(focus))) {
+            self.focus = None;
+        }
         let moves_module = alt && (key == VK_UP || key == VK_DOWN) && matches!(self.focus, Some(Target::Module(_) | Target::Expand(_)));
         if alt && !moves_module {
             return false;
@@ -8533,9 +8564,8 @@ impl Ui {
             },
             // Holding the key presses once.
             VK_SPACE | VK_RETURN if repeat => {}
-            // (Only what is there to act on: a focus left on what is gone does nothing.)
             VK_SPACE | VK_RETURN => {
-                if let Some(focus) = self.focus.clone().filter(|focus| stops.contains(focus)) {
+                if let Some(focus) = self.focus.clone() {
                     self.activate(focus);
                 }
             }

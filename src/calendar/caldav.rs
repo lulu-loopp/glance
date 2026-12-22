@@ -173,19 +173,22 @@ pub fn read(url: &str, login: &Login, since: Option<&str>, name: &str, now: Syst
         stamp(till)
     );
     let (_, answer) = ask("REPORT", url, &site, login, "1", &asked)?;
-    let (mut datas, wanting) = held(&answer);
+    let (given, wanting) = held(&answer);
+    let mut datas: Vec<String> = given.into_iter().map(|(_, data)| data).collect();
     let mut whole = true;
     let mut size: usize = datas.iter().map(String::len).sum();
-    // (Events the query named and did not give, as Feishu's server answers it: asked for by name, some at a time.)
+    // (Events the query named and did not give, as Feishu's server answers it: asked for by name, some at a time, each
+    // found given by where it is, whatever way the server writes that.)
     for some in wanting.chunks(MULTIGET_MOST) {
         if size > MOST {
             return Err(Why::TooLarge);
         }
-        let (_, got) = ask("REPORT", url, &site, login, "1", &multiget(some))?;
-        let (given, missing) = held(&got);
-        whole &= missing.is_empty() && given.len() >= some.len();
-        size += given.iter().map(String::len).sum::<usize>();
-        datas.extend(given);
+        let (at, got) = ask("REPORT", url, &site, login, "1", &multiget(some))?;
+        let (given, _) = held(&got);
+        let given_at: Vec<String> = given.iter().map(|(href, _)| resolved(&at, href)).collect();
+        whole &= some.iter().all(|asked| given_at.contains(&resolved(url, asked)));
+        size += given.iter().map(|(_, data)| data.len()).sum::<usize>();
+        datas.extend(given.into_iter().map(|(_, data)| data));
     }
     if size > MOST {
         return Err(Why::TooLarge);
@@ -194,12 +197,12 @@ pub fn read(url: &str, login: &Login, since: Option<&str>, name: &str, now: Syst
     Ok(Read::Changed(calendar.into_bytes(), tag.filter(|_| whole && all_read)))
 }
 
-/// What the responses `answer` hold: each event's data, where it is given, and the `href`s of those not given.
-fn held(answer: &[Said]) -> (Vec<String>, Vec<String>) {
+/// What the responses `answer` hold: each event given, where it is and its data, and the `href`s of those not given.
+fn held(answer: &[Said]) -> (Vec<(String, String)>, Vec<String>) {
     let (mut datas, mut wanting) = (Vec::new(), Vec::new());
     for response in answer {
         match response.text_of(CALDAV, "calendar-data").filter(|data| !data.trim().is_empty()) {
-            Some(data) => datas.push(data),
+            Some(data) => datas.push((response.href.clone(), data)),
             None if !response.href.is_empty() => wanting.push(response.href.clone()),
             None => {}
         }
@@ -220,36 +223,40 @@ fn xml_escaped(text: &str) -> String {
 
 /// The events (and the time zones they name) of each of `datas` (a calendar each, as a CalDAV server holds each event)
 /// written as one calendar named `name`, and whether each of them was a calendar. A zone's name (its TZID) is its
-/// calendar's own: one named as another calendar's zone and not the same is named anew, with its events.
+/// calendar's own: one named as another calendar's zone and not the same is named anew (its name and a number after
+/// it), with its events.
 fn together(datas: &[String], name: &str) -> (String, bool) {
+    use std::collections::HashMap;
     let mut zones: Vec<Component> = Vec::new();
     let mut events: Vec<Component> = Vec::new();
     let mut all = true;
+    // (Each zone kept by its name as given and as it is written under that name, and how many of that name there are.)
+    let mut zones_as: HashMap<(String, String), String> = HashMap::new();
+    let mut of_name: HashMap<String, usize> = HashMap::new();
     for data in datas {
-        let Ok(read) = ics::read(data.as_bytes()) else {
+        let calendars: Vec<Component> = ics::read(data.as_bytes()).map(|read| read.into_iter().filter(|component| component.name == "VCALENDAR").collect()).unwrap_or_default();
+        if calendars.is_empty() {
             all = false;
             continue;
-        };
-        for calendar in read.into_iter().filter(|component| component.name == "VCALENDAR") {
+        }
+        for calendar in calendars {
             let (own_zones, own_events): (Vec<Component>, Vec<Component>) = calendar.components.into_iter().filter(|inner| inner.name == "VTIMEZONE" || inner.name == "VEVENT").partition(|inner| inner.name == "VTIMEZONE");
             let mut named: Vec<(String, String)> = Vec::new();
             for mut zone in own_zones {
                 let Some(id) = zone.property("TZID").map(|tzid| tzid.value.clone()) else { continue };
-                let (mut as_named, mut nth) = (id.clone(), 1);
-                loop {
-                    zone_named(&mut zone, &as_named);
-                    match zones.iter().find(|held| held.property("TZID").is_some_and(|tzid| tzid.value == as_named)) {
-                        None => {
-                            zones.push(zone);
-                            break;
-                        }
-                        Some(held) if *held == zone => break,
-                        Some(_) => {
-                            nth += 1;
-                            as_named = format!("{id}-{nth}");
-                        }
+                let written = ics::written(std::slice::from_ref(&zone));
+                let as_named = match zones_as.get(&(id.clone(), written.clone())) {
+                    Some(as_named) => as_named.clone(),
+                    None => {
+                        let nth = of_name.entry(id.clone()).or_insert(0);
+                        *nth += 1;
+                        let as_named = if *nth == 1 { id.clone() } else { format!("{id}-{nth}") };
+                        zone_named(&mut zone, &as_named);
+                        zones.push(zone);
+                        zones_as.insert((id.clone(), written), as_named.clone());
+                        as_named
                     }
-                }
+                };
                 if as_named != id {
                     named.push((id, as_named));
                 }
@@ -351,7 +358,7 @@ fn ask(method: &str, url: &str, site: &str, login: &Login, depth: &str, body: &s
 /// `caldav.icloud.com` is, never `b.co.uk` for `a.co.uk`), on the same port. A site written as its number is its own
 /// alone.
 fn trusted(url: &str, site: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let Some(rest) = url.get(..8).filter(|scheme| scheme.eq_ignore_ascii_case("https://")).map(|_| &url[8..]) else { return false };
     let at = rest.split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
     let site = site.to_ascii_lowercase();
     if at == site {
@@ -368,7 +375,7 @@ fn trusted(url: &str, site: &str) -> bool {
     if port != site_port || numbered(&host) || numbered(&site_host) {
         return false;
     }
-    psl::domain_str(&site_host).is_some_and(|owned| host == owned || host.ends_with(&format!(".{owned}")))
+    psl::domain_str(&site_host).is_some_and(|owned| psl::domain_str(&host) == Some(owned))
 }
 
 /// A response of a multistatus: what it is of (its `href`), and the properties found for it (each `propstat` of
@@ -447,6 +454,7 @@ fn responses(text: &str) -> Option<Vec<Said>> {
     }
     let text_in = |node: roxmltree::Node| node.descendants().filter(|node| node.is_text()).filter_map(|node| node.text()).collect::<String>();
     let own_text = |node: roxmltree::Node| node.children().filter(|node| node.is_text()).filter_map(|node| node.text()).collect::<String>();
+    // (What is in a property as WebDAV has it, directly: what an element it does not know holds is not read, RFC 4918 17.)
     Some(
         root.children()
             .filter(|node| is(node, DAV, "response"))
@@ -462,11 +470,10 @@ fn responses(text: &str) -> Option<Vec<Said>> {
                         Some(Prop {
                             space,
                             name: prop.tag_name().name().to_string(),
-                            text: text_in(prop),
-                            hrefs: prop.descendants().filter(|node| is(node, DAV, "href")).map(|node| own_text(node).trim().to_string()).collect(),
+                            text: own_text(prop),
+                            hrefs: prop.children().filter(|node| is(node, DAV, "href")).map(|node| own_text(node).trim().to_string()).collect(),
                             within: prop
-                                .descendants()
-                                .skip(1)
+                                .children()
                                 .filter(|node| node.is_element() && node.tag_name().namespace() == Some(CALDAV))
                                 .map(|node| (node.tag_name().name().to_string(), node.attribute("name").map(str::to_string)))
                                 .collect(),
@@ -512,13 +519,14 @@ fn resolved(at: &str, href: &str) -> String {
     format!("{origin}{}{rest}", without_dots(&path))
 }
 
-/// The whole address `url` with the dots of its path taken out (see `without_dots`).
+/// The whole address `url` with the dots of its path taken out (see `without_dots`), its scheme in lower case.
 fn dots_removed_in(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
     let authority = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let after = &rest[authority..];
     let path_ends = after.find(['?', '#']).unwrap_or(after.len());
-    format!("{scheme}://{}{}{}", &rest[..authority], without_dots(&after[..path_ends]), &after[path_ends..])
+    // (Its scheme as it is in any case: in lower case.)
+    format!("{}://{}{}{}", scheme.to_ascii_lowercase(), &rest[..authority], without_dots(&after[..path_ends]), &after[path_ends..])
 }
 
 /// `path` with its `.` and `..` taken out, as RFC 3986 takes them (5.2.4).
@@ -573,7 +581,7 @@ fn last_part(url: &str) -> String {
 }
 
 /// The colour `written` (`#RRGGBB`, with or without its alpha) is.
-fn colour_of(written: &str) -> Option<u32> {
+pub fn colour_of(written: &str) -> Option<u32> {
     let hex = written.trim().strip_prefix('#')?;
     ((hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| u32::from_str_radix(&hex[..6], 16).ok()).flatten()
 }
@@ -640,6 +648,13 @@ mod tests {
         let two = r#"<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/p/</d:href><d:propstat><d:prop>
             <cal:calendar-home-set><d:href>/home/a/</d:href><d:href>/home/b/</d:href></cal:calendar-home-set>
             </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        // (What an element it does not know holds is not read: not a home, nor its words.)
+        let nested = r#"<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav" xmlns:x="urn:example"><d:response><d:href>/p/</d:href><d:propstat><d:prop>
+            <cal:calendar-home-set><d:href>/home/a/</d:href><x:more><d:href>https://elsewhere.example/</d:href></x:more></cal:calendar-home-set>
+            <d:displayname>工作<x:note>secret</x:note></d:displayname>
+            </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        let said = responses(nested).unwrap();
+        assert_eq!((said[0].hrefs_of(CALDAV, "calendar-home-set"), said[0].text_of(DAV, "displayname").as_deref()), (vec!["/home/a/".to_string()], Some("工作")));
         let sixteen: Vec<u8> = [0xFF, 0xFE].into_iter().chain(two.encode_utf16().flat_map(u16::to_le_bytes)).collect();
         for body in [two.as_bytes().to_vec(), sixteen] {
             let said = responses(&decoded(&body).unwrap()).unwrap();
@@ -662,7 +677,7 @@ mod tests {
         assert_eq!(resolved("https://a.b/dav/x/y", "../cal/./work/"), "https://a.b/dav/cal/work/");
         assert_eq!(resolved("https://a.b/dav/", "/../../c"), "https://a.b/c");
         assert_eq!(resolved("https://a.b/dav/x/", ".."), "https://a.b/dav/");
-        assert_eq!(resolved("https://a.b/", "HTTPS://c.d/e/../f"), "HTTPS://c.d/f");
+        assert_eq!(resolved("https://a.b/", "HTTPS://c.d/e/../f"), "https://c.d/f");
         assert_eq!(parent("https://a.b/cals/work/"), "https://a.b/cals/");
         assert_eq!(parent("https://a.b/"), "https://a.b/");
         assert_eq!(origin("https://a.b:1/c?d").as_deref(), Some("https://a.b:1"));
@@ -684,6 +699,8 @@ mod tests {
         assert!(!trusted("https://unrelated.co.uk/", "example.co.uk"));
         assert!(trusted("https://dav.example.co.uk/", "caldav.example.co.uk"));
         assert!(!trusted("https://bob.github.io/", "alice.github.io"));
+        assert!(!trusted("https://other.s3.amazonaws.com/", "dav.amazonaws.com"));
+        assert!(trusted("HTTPS://p12-caldav.icloud.com/", "caldav.icloud.com"));
         assert!(!trusted("https://20.1.2.3/", "10.1.2.3"));
         assert!(trusted("https://10.1.2.3/x", "10.1.2.3"));
         assert!(!trusted("https://[::2]/", "[::1]"));
@@ -700,6 +717,7 @@ mod tests {
         let event = |uid: &str| format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{zone}BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART;TZID=Asia/Shanghai:20261220T090000\r\nSUMMARY:会议 {uid}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
         let (text, all) = together(&[event("a"), event("b"), "not a calendar".into()], "工作; 日程");
         assert!(!all);
+        assert!(!together(&["BEGIN:VEVENT\r\nUID:x\r\nEND:VEVENT\r\n".into()], "x").1, "an event not in a calendar");
         let calendar = ics::read(text.as_bytes()).unwrap().remove(0);
         assert_eq!(calendar.text("X-WR-CALNAME").as_deref(), Some("工作; 日程"));
         let (mut zones, mut events) = (Vec::new(), Vec::new());
@@ -709,13 +727,14 @@ mod tests {
         assert_eq!(events.iter().map(|event| event.text("UID").unwrap()).collect::<Vec<_>>(), ["a", "b"]);
         // (Two zones of one name and not the same: the other named anew, with what its own events say of it.)
         let other = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Asia/Shanghai\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0900\r\nTZOFFSETTO:+0900\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:c\r\nDTSTART;TZID=Asia/Shanghai:20261220T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let (text, all) = together(&[event("a"), other.into(), event("b")], "工作");
+        let (text, all) = together(&[event("a"), other.into(), event("b"), other.into()], "工作");
         assert!(all);
         let calendar = ics::read(text.as_bytes()).unwrap().remove(0);
         let (mut zones, mut events) = (Vec::new(), Vec::new());
         calendar.each("VTIMEZONE", &mut zones);
         calendar.each("VEVENT", &mut events);
         assert_eq!(zones.iter().map(|zone| zone.text("TZID").unwrap()).collect::<Vec<_>>(), ["Asia/Shanghai", "Asia/Shanghai-2"]);
+        assert_eq!(events.len(), 4);
         let zone_of = |uid: &str| events.iter().find(|event| event.text("UID").as_deref() == Some(uid)).and_then(|event| event.property("DTSTART")?.parameter("TZID").map(str::to_string));
         assert_eq!((zone_of("a").as_deref(), zone_of("b").as_deref(), zone_of("c").as_deref()), (Some("Asia/Shanghai"), Some("Asia/Shanghai"), Some("Asia/Shanghai-2")));
     }
@@ -767,7 +786,7 @@ mod tests {
         ))
         .unwrap();
         let (datas, wanting) = held(&answer);
-        assert_eq!(datas, ["BEGIN:VCALENDAR"]);
+        assert_eq!(datas, [("/u/cal/b&c.ics".to_string(), "BEGIN:VCALENDAR".to_string())]);
         assert_eq!(wanting, ["/u/cal/a.ics"]);
         let asked = multiget(&["/u/cal/a.ics".into(), "/u/cal/b&c.ics".into()]);
         assert!(asked.contains("<c:calendar-multiget") && asked.contains("<d:href>/u/cal/a.ics</d:href><d:href>/u/cal/b&amp;c.ics</d:href>"));

@@ -129,10 +129,11 @@ pub fn on() -> bool {
 
 /// Runs it or ends it, as the user asked, and keeps that for the sensors' next start: whether it is running then. (Not
 /// wanted any more before it is ended: a start of it as it was wanted, under way, then runs none.) Done by the process
-/// that watches it alone (see `watch`): asked of another, nothing is done, nor kept.
+/// that watches it alone (see `watch`): asked of another, nothing is done, nor kept, and whether the one that process
+/// runs answers is told.
 pub fn turn(on: bool) -> bool {
     if !WATCHING.load(std::sync::atomic::Ordering::Acquire) {
-        return false;
+        return answers(SERVER.into());
     }
     if on {
         let started = start();

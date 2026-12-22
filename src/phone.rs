@@ -318,7 +318,10 @@ pub fn lights_raised() -> bool {
 pub fn raise_lights(on: bool) -> bool {
     use crate::link::Switch;
     if !on {
-        crate::source::switch(Switch::RaisedLights, false);
+        // (Still run, by another of Glance's processes it was not asked of: as it was.)
+        if crate::source::switch(Switch::RaisedLights, false) {
+            return true;
+        }
         return ask(&["lights", "lower"]).is_none_or(|said| said.trim() != "plain");
     }
     if !ask(&["lights", "raise"]).is_some_and(|said| said.lines().last().is_some_and(|last| last.trim() == "raised")) {

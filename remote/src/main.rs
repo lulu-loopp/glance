@@ -1587,15 +1587,39 @@ pub fn test_folder() -> std::path::PathBuf {
     static BEGUN: std::sync::Once = std::sync::Once::new();
     let tests = std::env::temp_dir().join("glance-tests");
     let own = tests.join(std::process::id().to_string());
+    static HELD: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
     BEGUN.call_once(|| {
-        let ended = std::fs::read_dir(&tests).into_iter().flatten().flatten().filter(|entry| entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()).is_some_and(|process| process != std::process::id() && process_ended(process)));
-        for entry in ended {
-            let _ = std::fs::remove_dir_all(entry.path());
+        // (Each taken out of the way whole before it goes, by a name of this process's: one a process now numbered so
+        // holds is not, its file held open, and one left so by a process that ended as it went goes as well.)
+        for entry in std::fs::read_dir(&tests).into_iter().flatten().flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+            if name.starts_with("gone-") {
+                let _ = std::fs::remove_dir_all(entry.path());
+                continue;
+            }
+            if !name.parse::<u32>().is_ok_and(|process| process != std::process::id() && process_ended(process)) {
+                continue;
+            }
+            let gone = tests.join(format!("gone-{name}-{}", std::process::id()));
+            if std::fs::rename(entry.path(), &gone).is_ok() {
+                let _ = std::fs::remove_dir_all(&gone);
+            }
         }
         let _ = std::fs::remove_dir_all(&own);
+        std::fs::create_dir_all(&own).expect("the test process's own folder");
+        let _ = HELD.set(held_open(&own.join("held")));
     });
     std::fs::create_dir_all(&own).expect("the test process's own folder");
     own
+}
+
+/// For tests: the file `path` opened, none other to write it, move it or take it away while it is (nor its folder).
+#[cfg(test)]
+fn held_open(path: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// FILE_SHARE_READ.
+    const READ_ALONE: u32 = 0x1;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(READ_ALONE).open(path).expect("the test process's own folder held")
 }
 
 /// For tests: `name` in this test process's own folder (see `test_folder`).

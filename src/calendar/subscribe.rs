@@ -152,10 +152,7 @@ fn site_of(url: &str) -> &str {
 /// The colour of a calendar subscribed to: its own (`X-APPLE-CALENDAR-COLOR`, `#RRGGBB` with or without its alpha),
 /// else the first of the events' colours none of `taken` is (else one after them all, in turn).
 pub fn colour(calendar: &Component, taken: &[u32]) -> u32 {
-    let own = calendar.text("X-APPLE-CALENDAR-COLOR").and_then(|written| {
-        let hex = written.trim().strip_prefix('#')?;
-        (hex.len() == 6 || hex.len() == 8).then(|| u32::from_str_radix(&hex[..6], 16).ok()).flatten()
-    });
+    let own = calendar.text("X-APPLE-CALENDAR-COLOR").and_then(|written| caldav::colour_of(&written));
     own.unwrap_or_else(|| {
         let colours = store::COLOURS.map(|colour| colour.1);
         colours.iter().copied().find(|colour| !taken.contains(colour)).unwrap_or(colours[taken.len() % colours.len()])
@@ -339,6 +336,14 @@ fn keep(key: &str, kept: &Kept, text: Option<&[u8]>) -> bool {
         crate::journal::note(format!("calendar: a subscription not kept ({error})"));
     }
     written.is_ok()
+}
+
+/// What is kept on this PC of the calendars `added` let go of: read to be added, and not added (the window they were
+/// added from closed first).
+pub fn let_go(added: &[CalendarSubscription]) {
+    for subscription in added {
+        forget(&subscription.key);
+    }
 }
 
 /// What is kept of the calendar `key` let go of.
