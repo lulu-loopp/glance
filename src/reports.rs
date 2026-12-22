@@ -801,7 +801,7 @@ mod tests {
     /// Written and read again as they were, in a folder of the test's own.
     #[test]
     fn reports_are_kept_as_they_were() {
-        let dir = std::env::temp_dir().join(format!("glance-reports-test-{}", std::process::id()));
+        let dir = crate::test_path("reports-test");
         let mut kept = Kept { reports: vec![report("KQRH9F", 3)] };
         heard(&mut kept, &news(&[("KQRH9F", 2, "reply", "好的")]));
         save(&kept, &dir).unwrap();

@@ -3,7 +3,7 @@ use std::io::Write as _;
 
 /// A folder of this test's own (made empty).
 fn folder(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("glance-ai-test-{}-{name}", std::process::id()));
+    let dir = crate::test_path(&format!("ai-test-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

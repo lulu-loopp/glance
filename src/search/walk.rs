@@ -466,7 +466,7 @@ pub(crate) mod tests {
     /// A folder of this test's own, as a drive (its folders listed by their ids), holding `files` files and `folders`
     /// folders, each holding as many again, `depth` levels down.
     pub(crate) fn tree(name: &str, folders: usize, files: usize, depth: usize) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("glance-walk-{name}-{}", std::process::id()));
+        let root = crate::test_path(&format!("walk-{name}"));
         let _ = std::fs::remove_dir_all(&root);
         fn make(at: &Path, folders: usize, files: usize, depth: usize) {
             std::fs::create_dir_all(at).unwrap();

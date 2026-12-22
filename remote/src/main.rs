@@ -1578,6 +1578,50 @@ fn main() -> std::io::Result<()> {
     Ok(())
 }
 
+/// For tests: the folder of this test process's own among Windows' temporary files (`glance-tests`, in it the
+/// process's number, beside Glance's own tests'), where whatever a test writes goes (see `test_path`). Begun as it is
+/// first asked for: the folders there of test processes that have ended let go of, and its own emptied (of a process
+/// of the same number before).
+#[cfg(test)]
+pub fn test_folder() -> std::path::PathBuf {
+    static BEGUN: std::sync::Once = std::sync::Once::new();
+    let tests = std::env::temp_dir().join("glance-tests");
+    let own = tests.join(std::process::id().to_string());
+    BEGUN.call_once(|| {
+        let ended = std::fs::read_dir(&tests).into_iter().flatten().flatten().filter(|entry| entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()).is_some_and(|process| process != std::process::id() && process_ended(process)));
+        for entry in ended {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+        let _ = std::fs::remove_dir_all(&own);
+    });
+    std::fs::create_dir_all(&own).expect("the test process's own folder");
+    own
+}
+
+/// For tests: `name` in this test process's own folder (see `test_folder`).
+#[cfg(test)]
+pub fn test_path(name: &str) -> std::path::PathBuf {
+    test_folder().join(name)
+}
+
+/// For tests: whether the process numbered `process` has ended (or there is none so numbered). One Windows refuses to
+/// open runs.
+#[cfg(test)]
+fn process_ended(process: u32) -> bool {
+    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    /// STILL_ACTIVE.
+    const RUNNING: u32 = 259;
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) } {
+        Ok(opened) => {
+            let mut code = 0u32;
+            let read = unsafe { GetExitCodeProcess(opened, &mut code) };
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(opened) };
+            read.is_ok() && code != RUNNING
+        }
+        Err(error) => error.code() == windows::Win32::Foundation::E_INVALIDARG,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A helper of `config`, as `main` makes one (nothing started with it).
@@ -1605,7 +1649,7 @@ mod tests {
     /// it is paired by. A phone's browser, a pairing not yet taken and anyone else are told nothing.
     #[test]
     fn a_phones_app_is_told_the_room_sealed() {
-        let folder = std::env::temp_dir().join(format!("glance-meet-told-{}", std::process::id()));
+        let folder = crate::test_path("meet-told");
         let own = super::nearby::tls::Own::in_folder(&folder).unwrap();
         let across = super::nearby::across::Across::in_folder(&folder, own.identity());
         let (app, web, offered) = ("11".repeat(32), "22".repeat(32), "33".repeat(32));

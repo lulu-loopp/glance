@@ -514,7 +514,7 @@ mod tests {
     fn a_folder_on_the_network_is_not_asked_for() {
         assert!(told_of(&std::env::temp_dir()));
         assert!(!told_of(&std::env::current_exe().unwrap()));
-        assert!(!told_of(&std::env::temp_dir().join("glance-nowhere-at-all")));
+        assert!(!told_of(&crate::test_path("nowhere-at-all")));
         let begun = Instant::now();
         assert!(!told_of(Path::new(r"\\192.0.2.1\share\folder")));
         assert!(begun.elapsed() < Duration::from_millis(200), "{:?}", begun.elapsed());
@@ -544,7 +544,7 @@ mod tests {
     /// What is kept is read again as it was; nothing kept, or not as written, is none.
     #[test]
     fn what_is_kept_is_read_again() {
-        let dir = std::env::temp_dir().join(format!("glance-folders-{}", std::process::id()));
+        let dir = crate::test_path("folders");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(read_kept(&dir).is_empty());
         let kept = HashMap::from([(r"D:\项目".to_string(), Kept { held: Some(Held { bytes: 5, files: 2, largest: vec![("target".into(), 4)] }), days: vec![(100, 5)] })]);

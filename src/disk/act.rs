@@ -332,7 +332,7 @@ mod tests {
     #[test]
     #[ignore = "moves a file of its own through this user's Recycle Bin"]
     fn a_file_recycled_is_put_back() {
-        let folder = std::env::temp_dir().join(format!("glance-put-back-{}", std::process::id()));
+        let folder = crate::test_path("put-back");
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("预算 草案.txt");
         std::fs::write(&file, "年度预算").unwrap();

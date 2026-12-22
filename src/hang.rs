@@ -71,9 +71,9 @@ const TAKEN: PSS_CAPTURE_FLAGS = PSS_CAPTURE_FLAGS(
 );
 /// Of each thread, all its registers (`CONTEXT_ALL` on x64 and ARM64).
 #[cfg(target_arch = "x86_64")]
-const REGISTERS: u32 = 0x0010_001F;
+const REGISTERS: u32 = windows::Win32::System::Diagnostics::Debug::CONTEXT_ALL_AMD64.0;
 #[cfg(target_arch = "aarch64")]
-const REGISTERS: u32 = 0x0040_0007;
+const REGISTERS: u32 = windows::Win32::System::Diagnostics::Debug::CONTEXT_ALL_ARM64.0;
 
 /// How the process that writes is run, for the process numbered `process`, into the file whose handle (inherited) is
 /// `file`: this program, asked so (see `ASKED`).
@@ -246,7 +246,8 @@ fn write_down(folder: &Path, writer: Writer) -> std::io::Result<String> {
 }
 
 /// `file` written by a process run by `writer`, handed the file (inherited: its handle marked so while it is run, the
-/// processes run meanwhile taking it as well), and waited for.
+/// processes run meanwhile taking it as well), and waited for: ended where it takes longer (with what it took of Glance
+/// and the file it held).
 fn written_by(writer: Writer, file: &std::fs::File) -> std::io::Result<()> {
     let handle = HANDLE(file.as_raw_handle());
     unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }.map_err(std::io::Error::other)?;
@@ -264,7 +265,9 @@ fn written_by(writer: Writer, file: &std::fs::File) -> std::io::Result<()> {
             return if ended.success() { Ok(()) } else { Err(std::io::Error::other(format!("its writer ended with {ended}"))) };
         }
         if began.elapsed() > WRITING_WAITS {
-            return Err(std::io::Error::other(format!("its writer did not end in {} s", WRITING_WAITS.as_secs())));
+            let _ = writing.kill();
+            let _ = writing.wait();
+            return Err(std::io::Error::other(format!("its writer did not end in {} s, ended", WRITING_WAITS.as_secs())));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -338,7 +341,7 @@ mod tests {
     /// file of its own (a minidump); and told again as it answers. Windows calls both its windows hung meanwhile.
     #[test]
     fn a_thread_that_stops_answering_is_written_down() {
-        let folder = std::env::temp_dir().join(format!("glance-hang-test-{}", std::process::id()));
+        let folder = crate::test_path("hang-test");
         let _ = std::fs::remove_dir_all(&folder);
         let stall = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -412,7 +415,7 @@ mod tests {
     /// told as hung through a night, 2026-11-06.)
     #[test]
     fn a_thread_waiting_for_work_is_not_written_down() {
-        let folder = std::env::temp_dir().join(format!("glance-hang-waiting-{}", std::process::id()));
+        let folder = crate::test_path("hang-waiting");
         let _ = std::fs::remove_dir_all(&folder);
         let (told, window) = std::sync::mpsc::channel();
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
@@ -503,7 +506,7 @@ mod tests {
         let ntdll = unsafe { GetModuleHandleW(w!("ntdll.dll")) }.unwrap();
         let lock: Lock = unsafe { std::mem::transmute(GetProcAddress(ntdll, s!("LdrLockLoaderLock")).unwrap()) };
         let unlock: Unlock = unsafe { std::mem::transmute(GetProcAddress(ntdll, s!("LdrUnlockLoaderLock")).unwrap()) };
-        let folder = std::env::temp_dir().join(format!("glance-hang-held-{}", std::process::id()));
+        let folder = crate::test_path("hang-held");
         let _ = std::fs::remove_dir_all(&folder);
         // Each thread made first: a thread begins and ends under the loader's lock.
         let (go, going) = std::sync::mpsc::channel::<()>();
@@ -548,7 +551,7 @@ mod tests {
     /// No more are kept than `KEPT`, the oldest let go of first.
     #[test]
     fn keeps_the_newest_few() {
-        let folder = std::env::temp_dir().join(format!("glance-hang-kept-{}", std::process::id()));
+        let folder = crate::test_path("hang-kept");
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         for old in ["hang-20260101-000000.dmp", "hang-20260102-000000.dmp", "hang-20260103-000000.dmp", "notes.txt"] {

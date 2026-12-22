@@ -247,7 +247,7 @@ mod tests {
     /// digits.
     #[test]
     fn a_certificate_made_is_kept_and_read_again() {
-        let folder = std::env::temp_dir().join(format!("glance-nearby-cert-{}", std::process::id()));
+        let folder = crate::test_path("nearby-cert");
         let _ = std::fs::remove_dir_all(&folder);
         let made = Own::in_folder(&folder).unwrap();
         let again = Own::in_folder(&folder).unwrap();

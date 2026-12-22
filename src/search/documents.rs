@@ -1143,7 +1143,7 @@ mod tests {
     /// The document `bytes` is (of `kind`), read for `words` while `going` says the search goes on: what it came to,
     /// and how many of its bytes were read.
     fn read_while(kind: &str, bytes: &[u8], words: &[&str], going: &dyn Fn() -> bool) -> (Searched, usize) {
-        let folder = std::env::temp_dir().join(format!("glance-documents-{}", std::process::id()));
+        let folder = crate::test_path("documents");
         std::fs::create_dir_all(&folder).unwrap();
         static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let path = folder.join(format!("{}.{kind}", WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
@@ -1539,7 +1539,7 @@ mod tests {
     /// The document `bytes` is (of `kind`) read for `words`, its parts holding `inflated` bytes at most, the text it
     /// hands to its words `told` bytes at most.
     fn read_within(kind: &str, bytes: &[u8], words: &[&str], inflated: u64, told: usize) -> Searched {
-        let path = std::env::temp_dir().join(format!("glance-documents-{}-within-{inflated}-{told}.{kind}", std::process::id()));
+        let path = crate::test_path(&format!("documents-within-{inflated}-{told}.{kind}"));
         std::fs::File::create(&path).unwrap().write_all(bytes).unwrap();
         let words: Vec<String> = words.iter().map(|word| word.to_string()).collect();
         let came = searched_within(&path, made(kind).unwrap(), &mut Words::new(&words), &mut vec![0u8; 4096], &|| true, &|_| {}, inflated, told);

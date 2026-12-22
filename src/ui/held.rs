@@ -1033,7 +1033,7 @@ mod watch {
         /// none in the folders, on the drives by its name; words that are no file's name, none.
         #[test]
         fn the_dialog_s_file_is_found_by_its_name() {
-            let folder = std::env::temp_dir().join(format!("glance-in-use-{}", std::process::id()));
+            let folder = crate::test_path("in-use");
             std::fs::create_dir_all(&folder).unwrap();
             let file = folder.join("季度报告.xlsx");
             std::fs::write(&file, b"").unwrap();

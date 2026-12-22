@@ -1696,7 +1696,7 @@ mod tests {
     /// could be let go).
     #[test]
     fn keeps_lyrics_while_they_are_fresh() {
-        let folder = std::env::temp_dir().join(format!("glance-kept-lyrics-{}", std::process::id())).join("lyrics");
+        let folder = crate::test_path("kept-lyrics").join("lyrics");
         let track = Track { netease: Some(7), title: "kept test".into(), artist: "nobody".into(), album: String::new(), seconds: 1, qq_music: false };
         let worded = word_timed("[1000,500](1000,500,0)la", None);
         let worded = Has::Sung(worded);

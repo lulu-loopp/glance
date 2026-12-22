@@ -141,7 +141,7 @@ mod tests {
     /// what it sealed.
     #[test]
     fn what_a_program_sealed_opens_with_the_key_in_its_local_state() {
-        let folder = std::env::temp_dir().join(format!("glance-sealed-{}", std::process::id()));
+        let folder = crate::test_path("sealed");
         std::fs::create_dir_all(&folder).unwrap();
         let given = CRYPT_INTEGER_BLOB { cbData: 32, pbData: [0u8; 32].as_ptr() as *mut u8 };
         let mut out = CRYPT_INTEGER_BLOB::default();

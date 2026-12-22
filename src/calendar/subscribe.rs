@@ -211,7 +211,10 @@ pub fn add(written: &str, kept: &[CalendarSubscription]) -> Result<CalendarSubsc
     let Read::Changed(bytes, calendar, tag, modified) = fetch(&url, None)? else { unreachable!("asked whole") };
     let key = new_key();
     let url_kept = crate::secret::protect_text(&url, ENTROPY).ok_or(Why::Unkept)?;
-    keep(&key, &Kept { url: url_kept, tag, modified, read: seconds(SystemTime::now()), dav: None }, Some(&bytes));
+    if !keep(&key, &Kept { url: url_kept, tag, modified, read: seconds(SystemTime::now()), dav: None, day: None }, Some(&bytes)) {
+        forget(&key);
+        return Err(Why::Unkept);
+    }
     let taken: Vec<u32> = kept.iter().map(|subscription| subscription.colour).collect();
     Ok(CalendarSubscription { name: named(&calendar, &url), colour: colour(&calendar, &taken), site: site_of(&url).to_string(), key })
 }
@@ -219,7 +222,8 @@ pub fn add(written: &str, kept: &[CalendarSubscription]) -> Result<CalendarSubsc
 /// The calendars of events `user` has on the CalDAV server at `server` (signed in with `password`), each to be followed
 /// as one subscribed to (those of `kept` already left out): its key, name, colour and site, and its address on the
 /// server, the name and password, and its text kept on this PC (shown at once as it is added). Takes as long as the
-/// server's answers do.
+/// server's answers do. Each is read before any is kept: one not read, or not kept, and none is added, nothing of them
+/// left on this PC.
 pub fn add_server(server: &str, user: &str, password: &str, kept: &[CalendarSubscription]) -> Result<Vec<CalendarSubscription>, Why> {
     let login = caldav::Login { user: user.trim().to_string(), password: password.to_string() };
     let found = caldav::find(server, &login)?;
@@ -230,12 +234,22 @@ pub fn add_server(server: &str, user: &str, password: &str, kept: &[CalendarSubs
     }
     let dav = crate::secret::protect_text(&serde_json::json!({ "user": login.user, "password": login.password }).to_string(), ENTROPY).ok_or(Why::Unkept)?;
     let mut taken: Vec<u32> = kept.iter().map(|subscription| subscription.colour).collect();
-    let mut added = Vec::new();
+    let mut read = Vec::new();
     for found in new {
-        let caldav::Read::Changed(bytes, tag) = caldav::read(&found.url, &login, None, &found.name, SystemTime::now())? else { unreachable!("asked whole") };
+        let now = SystemTime::now();
+        let caldav::Read::Changed(bytes, tag) = caldav::read(&found.url, &login, None, &found.name, now)? else { unreachable!("asked whole") };
+        read.push((found, bytes, tag, now));
+    }
+    let mut added: Vec<CalendarSubscription> = Vec::new();
+    for (found, bytes, tag, now) in read {
         let key = key_of("dav");
-        let url = crate::secret::protect_text(&found.url, ENTROPY).ok_or(Why::Unkept)?;
-        keep(&key, &Kept { url, tag, modified: None, read: seconds(SystemTime::now()), dav: Some(dav.clone()) }, Some(&bytes));
+        let kept = crate::secret::protect_text(&found.url, ENTROPY).map(|url| Kept { url, tag, modified: None, read: seconds(now), dav: Some(dav.clone()), day: Some(day_of(now)) });
+        if !kept.is_some_and(|kept| keep(&key, &kept, Some(&bytes))) {
+            for key in added.iter().map(|subscription| subscription.key.as_str()).chain([key.as_str()]) {
+                forget(key);
+            }
+            return Err(Why::Unkept);
+        }
         let colour = found.colour.unwrap_or_else(|| colour(&Component::default(), &taken));
         taken.push(colour);
         added.push(CalendarSubscription { key, name: found.name, colour, site: site_of(&found.url).to_string() });
@@ -257,6 +271,10 @@ struct Kept {
     /// A calendar on a CalDAV server: the user's name and password there (protected, see `secret`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dav: Option<String>,
+    /// And the day (see `day_of`) it was last read whole: its events read for the time round then (see `caldav::read`),
+    /// read whole again on another day, the time round now gone on, whatever its tag says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    day: Option<u64>,
 }
 
 impl Kept {
@@ -286,6 +304,11 @@ fn seconds(at: SystemTime) -> u64 {
     at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
+/// The day `at` is in, counted from 1970-01-01 (UTC).
+fn day_of(at: SystemTime) -> u64 {
+    seconds(at) / 86_400
+}
+
 /// The folder the calendars subscribed to are kept in, and the name there of the calendar `key`'s file of `kind`.
 fn folder() -> PathBuf {
     crate::settings::local_dir().join("calendars")
@@ -306,15 +329,16 @@ fn last(key: &str) -> Option<Component> {
 }
 
 /// `kept` kept as what is known of the calendar `key`, with its text where it was read anew (the text first: what is
-/// kept never tells of a reading whose text is not there).
-fn keep(key: &str, kept: &Kept, text: Option<&[u8]>) {
+/// kept never tells of a reading whose text is not there). Whether it was kept (where not, that is noted).
+fn keep(key: &str, kept: &Kept, text: Option<&[u8]>) -> bool {
     let dir = folder();
     let written = std::fs::create_dir_all(&dir)
         .and_then(|()| text.map_or(Ok(()), |text| crate::elevation::write_in_place(&dir, &file(key, "ics"), text)))
         .and_then(|()| crate::elevation::write_in_place(&dir, &file(key, "json"), &serde_json::to_vec(kept).unwrap_or_default()));
-    if let Err(error) = written {
+    if let Err(error) = &written {
         crate::journal::note(format!("calendar: a subscription not kept ({error})"));
     }
+    written.is_ok()
 }
 
 /// What is kept of the calendar `key` let go of.
@@ -405,10 +429,12 @@ pub fn start(told: impl Fn() + Send + 'static) {
             let due: Vec<String> = shown.iter().filter(|(_, shown)| shown.next <= now).map(|(key, _)| key.clone()).collect();
             for key in due {
                 let Some(was) = shown.get_mut(&key) else { continue };
-                // (Asked for what changed only where its text is there to be kept.)
+                // (Asked for what changed only where its text is there to be kept, and a CalDAV calendar's only where it
+                // was read whole today.)
                 let since = was.kept.as_ref().filter(|_| was.calendar.is_some());
+                let today = day_of(SystemTime::now());
                 let read = match was.kept.as_ref().map(|kept| (kept.url(), kept.dav.is_some().then(|| kept.login()))) {
-                    Some((Some(url), Some(Some(login)))) => caldav::read(&url, &login, since.and_then(|since| since.tag.as_deref()), &was.subscription.name, SystemTime::now())
+                    Some((Some(url), Some(Some(login)))) => caldav::read(&url, &login, since.filter(|since| since.day == Some(today)).and_then(|since| since.tag.as_deref()), &was.subscription.name, SystemTime::now())
                         .map_err(Why::from)
                         .and_then(|read| match read {
                             caldav::Read::Same => Ok(Read::Same),
@@ -425,10 +451,15 @@ pub fn start(told: impl Fn() + Send + 'static) {
                         match read {
                             Read::Changed(bytes, calendar, tag, modified) => {
                                 (kept.tag, kept.modified) = (tag, modified);
+                                if kept.dav.is_some() {
+                                    kept.day = Some(today);
+                                }
                                 keep(&key, kept, Some(&bytes));
                                 was.calendar = Some(calendar);
                             }
-                            Read::Same => keep(&key, kept, None),
+                            Read::Same => {
+                                keep(&key, kept, None);
+                            }
                         }
                         was.next = now + kept.stands();
                         publish(&was.subscription, was.calendar.as_ref(), State::Ready);
@@ -489,7 +520,7 @@ mod tests {
         let key = new_key();
         assert!(key.starts_with("sub:") && key.len() == 20 && key != new_key(), "{key}");
         let url = "https://p.example.edu/timetable.ics?token=made-up-1234";
-        let kept = Kept { url: crate::secret::protect_text(url, ENTROPY).unwrap(), tag: Some("\"v1\"".into()), modified: None, read: 1_700_000_000, dav: None };
+        let kept = Kept { url: crate::secret::protect_text(url, ENTROPY).unwrap(), tag: Some("\"v1\"".into()), modified: None, read: 1_700_000_000, dav: None, day: None };
         keep(&key, &kept, Some(b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"));
         let written = std::fs::read_to_string(folder().join(file(&key, "json"))).unwrap();
         assert!(!written.contains("token") && !written.contains("example"), "{written}");

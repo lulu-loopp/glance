@@ -655,7 +655,7 @@ mod tests {
     /// `read_exact` (which try again what was only interrupted) end with it rather than trying it forever.
     #[test]
     fn a_connection_broken_off_between_calls_fails_them_for_good() {
-        let dir = std::env::temp_dir().join(format!("glance-watched-{}", std::process::id()));
+        let dir = crate::test_path("watched");
         let own = tls::Own::in_folder(&dir).unwrap();
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let at = listener.local_addr().unwrap();

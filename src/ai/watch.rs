@@ -641,7 +641,7 @@ mod tests {
     /// (Glance taken out of Claude Code's status line), no longer kept.
     #[test]
     fn takes_claudes_limits_as_the_status_line_keeps_them() {
-        let folder = std::env::temp_dir().join(format!("glance-test-{}", std::process::id())).join("limits-told");
+        let folder = crate::test_path("limits-told");
         std::fs::create_dir_all(&folder).unwrap();
         let limit = |told| super::super::Limit { tool: Tool::Claude, id: super::super::statusline::ID.into(), name: None, plan: None, windows: vec![super::super::Window { minutes: 300, used: 40.0, resets: None }], balance: None, told };
         let keep = |told| std::fs::write(folder.join(super::super::statusline::LIMITS), serde_json::to_vec(&super::super::statusline::Kept { answered: told, limit: limit(told) }).unwrap()).unwrap();
@@ -683,7 +683,7 @@ mod tests {
         let _told = told_still();
         static WANTED: AtomicBool = AtomicBool::new(true);
         static TOLD: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!("glance-ai-watch-{}", std::process::id()));
+        let root = crate::test_path("ai-watch");
         let _ = std::fs::remove_dir_all(&root);
         let file = root.join("p").join("s.jsonl");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();

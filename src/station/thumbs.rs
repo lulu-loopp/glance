@@ -810,7 +810,7 @@ mod tests {
                 file.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, ((x / 7 + y / 5) % 256) as u8]);
             }
         }
-        let path = std::env::temp_dir().join(format!("glance-wide-{}.bmp", std::process::id()));
+        let path = crate::test_path("wide.bmp");
         std::fs::write(&path, file).unwrap();
         let side = 320;
         let picture = super::picture(&path, side, super::Made::Fit);

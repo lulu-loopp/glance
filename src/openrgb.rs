@@ -128,11 +128,14 @@ pub fn on() -> bool {
 }
 
 /// Runs it or ends it, as the user asked, and keeps that for the sensors' next start: whether it is running then. (Not
-/// wanted any more before it is ended: a start of it as it was wanted, under way, then runs none.) Run by the process
-/// that watches it alone (see `watch`).
+/// wanted any more before it is ended: a start of it as it was wanted, under way, then runs none.) Done by the process
+/// that watches it alone (see `watch`): asked of another, nothing is done, nor kept.
 pub fn turn(on: bool) -> bool {
+    if !WATCHING.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     if on {
-        let started = WATCHING.load(std::sync::atomic::Ordering::Acquire) && start();
+        let started = start();
         keep_wanted(started);
         started
     } else {
@@ -143,18 +146,31 @@ pub fn turn(on: bool) -> bool {
 }
 
 /// The name of what the process watching it holds: one process of Glance's runs it (its sensors', or Glance run whole
-/// with an administrator's rights), two of them (one started elevated as the other ran) not each its own.
-const WATCHER: PCWSTR = w!("Local\\Glance.OpenRGB.Watcher");
+/// with an administrator's rights), two of them (one started elevated as the other ran) not each its own. Of the
+/// whole PC, not of one user's session: the lights, OpenRGB's port and what is kept of it are the PC's.
+const WATCHER: PCWSTR = w!("Global\\Glance.OpenRGB.Watcher");
 
 /// Whether this process watches it (holds `WATCHER`).
 static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `WATCHER` taken for as long as this process runs: whether it was this process's to take (none other holds it).
+/// `WATCHER` taken by this thread, held as long as it runs (it runs as long as the process does): at once where none
+/// holds it, else once the process that does has ended. Whether it was taken (not where Windows refused it).
 fn take_watcher() -> bool {
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows::Win32::System::Threading::CreateMutexW;
-    let Ok(held) = (unsafe { CreateMutexW(None, true, WATCHER) }) else { return false };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
+    let held = match unsafe { CreateMutexW(None, false, WATCHER) } {
+        Ok(held) => held,
+        Err(error) => {
+            crate::journal::note(format!("OpenRGB: not watched by this process ({error})"));
+            return false;
+        }
+    };
+    let mut waited = unsafe { WaitForSingleObject(held, 0) };
+    if waited == WAIT_TIMEOUT {
+        crate::journal::note("OpenRGB: run by another of Glance's processes, run by this one once that has ended");
+        waited = unsafe { WaitForSingleObject(held, INFINITE) };
+    }
+    if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
         let _ = unsafe { CloseHandle(held) };
         return false;
     }
@@ -163,16 +179,16 @@ fn take_watcher() -> bool {
     true
 }
 
-/// For the sensors, as they start: runs it if that is wanted, and from then on starts it afresh after a maker's
-/// program has taken the lights. On a thread of its own.
+/// For the sensors, as they start, and Glance run whole with an administrator's rights: once this process watches it
+/// (see `take_watcher`), runs it if that is wanted, and from then on starts it afresh after a maker's program has
+/// taken the lights. On a thread of its own, which never ends.
 pub fn watch() {
-    if !take_watcher() {
-        crate::journal::note("OpenRGB: run by another of Glance's processes, not by this one");
-        return;
-    }
     std::thread::Builder::new()
         .name("glance sensors: lights' program".into())
         .spawn(|| {
+            if !take_watcher() {
+                return;
+            }
             if !start_if_wanted() {
                 crate::journal::note("OpenRGB, wanted with an administrator's rights, did not start");
             }
@@ -525,7 +541,7 @@ mod tests {
     use super::*;
 
     fn folder(test: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("glance-openrgb-{test}-{}", std::process::id()));
+        let path = crate::test_path(&format!("openrgb-{test}"));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         path

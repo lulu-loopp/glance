@@ -1567,7 +1567,7 @@ mod tests {
     #[test]
     fn a_first_listing_cut_short_goes_on_from_where_it_was_kept() {
         let root = tree("resume", 3, 2, 3);
-        let kept_in = std::env::temp_dir().join(format!("glance-resume-kept-{}", std::process::id()));
+        let kept_in = crate::test_path("resume-kept");
         let _ = std::fs::remove_dir_all(&kept_in);
         let mut drive = Drive::open(&format!("{}\\", root.display())).unwrap();
         // (A serial of its own: kept apart from any other test's.)

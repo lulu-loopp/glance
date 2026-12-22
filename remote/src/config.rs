@@ -187,7 +187,7 @@ pub fn folder() -> PathBuf {
 /// lines were found in the user's log).
 #[cfg(test)]
 pub fn folder() -> PathBuf {
-    std::env::temp_dir().join(format!("glance-remote-tests-{}", std::process::id()))
+    crate::test_path("remote-tests")
 }
 
 fn path() -> PathBuf {

@@ -1410,56 +1410,12 @@ pub fn local_dir() -> PathBuf {
 
 /// In a test, a folder of this test process's own, where both are (a test never reads or writes the user's: run as
 /// a release, as tests are, they are the installed Glance's). There, as Glance's own are for it, whichever test asks
-/// first. Begun empty: named by the process's number, it may be one a process of that number left before. What test
-/// processes ended before left among Windows' temporary files is let go of as the first asks.
+/// first (in the test process's own folder: see `test_folder`).
 #[cfg(all(windows, test))]
 fn own_folder_in(known: &windows::core::GUID) -> PathBuf {
-    static SWEPT: std::sync::Once = std::sync::Once::new();
-    SWEPT.call_once(left_by_tests_ended);
-    static BEGUN: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
-    let roaming = *known == FOLDERID_RoamingAppData;
-    let folder = std::env::temp_dir().join(format!("glance-test-{}", std::process::id())).join(if roaming { "roaming" } else { "local" });
-    // (Nothing written in it before it is first asked for: each is had only from here.)
-    BEGUN[usize::from(roaming)].call_once(|| {
-        let _ = std::fs::remove_dir_all(&folder);
-    });
+    let folder = crate::test_path(if *known == FOLDERID_RoamingAppData { "roaming" } else { "local" });
     std::fs::create_dir_all(&folder).expect("a test's own folder");
     folder
-}
-
-/// What test processes left among Windows' temporary files, named by their process's number (`glance-test-1234`, and
-/// `glance-test-1234-…` or `.…` after it), let go of where that process has ended: none still running is touched, nor
-/// one whose number another process has now.
-#[cfg(all(windows, test))]
-fn left_by_tests_ended() {
-    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    /// STILL_ACTIVE.
-    const RUNNING: u32 = 259;
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix("glance-test-") else { continue };
-        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-        if digits == 0 || !matches!(rest[digits..].chars().next(), None | Some('-' | '.')) {
-            continue;
-        }
-        let Ok(process) = rest[..digits].parse::<u32>() else { continue };
-        // (Opened, it runs on where it has not ended. Not opened, it has ended where there is no such process at all:
-        // one Windows refuses to open is running.)
-        let ended = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) } {
-            Ok(opened) => {
-                let mut code = 0u32;
-                let read = unsafe { GetExitCodeProcess(opened, &mut code) };
-                let _ = unsafe { windows::Win32::Foundation::CloseHandle(opened) };
-                read.is_ok() && code != RUNNING
-            }
-            Err(error) => error.code() == windows::Win32::Foundation::E_INVALIDARG,
-        };
-        if ended {
-            let path = entry.path();
-            let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
-        }
-    }
 }
 
 #[cfg(all(windows, not(test)))]
@@ -1837,7 +1793,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn loads_from_its_file_as_glance_reads_it() {
-        let dir = std::env::temp_dir().join(format!("glance-settings-load-{}", std::process::id()));
+        let dir = crate::test_path("settings-load");
         crate::elevation::ensure_folder(&dir).unwrap();
         crate::elevation::write_in_place(&dir, FILE, br#"{ "interval_ms": 1, "close_delay_ms": 99999, "skin": "glass" }"#).unwrap();
         let settings = Settings::load(&dir);

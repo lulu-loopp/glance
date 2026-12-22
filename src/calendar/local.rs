@@ -265,7 +265,7 @@ mod tests {
     use crate::todo::Day;
 
     fn folder(name: &str) -> Folder {
-        let path = std::env::temp_dir().join(format!("glance-calendar-test-{}-{name}", std::process::id()));
+        let path = crate::test_path(&format!("calendar-test-{name}"));
         let _ = std::fs::remove_dir_all(&path);
         Folder { path, apart: " (conflicted copy)" }
     }

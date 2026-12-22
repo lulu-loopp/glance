@@ -497,7 +497,7 @@ mod tests {
     /// journal to read on from: listed again whole behind it. One kept before that is not read.
     #[test]
     fn an_index_kept_before_is_searched_and_listed_again() {
-        let folder = std::env::temp_dir().join(format!("glance-search-before-{}", std::process::id()));
+        let folder = crate::test_path("search-before");
         let _ = std::fs::remove_dir_all(&folder);
         let kept = Kept { serial: 0xABCE, journal: Some(Cursor { journal: 7, next: 99 }), whole: true, elevated: Some(false) };
         drop(keep_in(&folder, &index(&["a.txt"]), kept).unwrap());
@@ -531,7 +531,7 @@ mod tests {
     #[test]
     fn what_changed_is_kept_beside_the_index() {
         use std::os::windows::ffi::OsStrExt;
-        let folder = std::env::temp_dir().join(format!("glance-search-changes-{}", std::process::id()));
+        let folder = crate::test_path("search-changes");
         let _ = std::fs::remove_dir_all(&folder);
         let kept = Kept { serial: 0xABCF, journal: Some(Cursor { journal: 7, next: 99 }), whole: true, elevated: Some(true) };
         let add = |index: &mut Index, name: &str, id: u64| {
@@ -607,7 +607,7 @@ mod tests {
     fn what_changed_not_read_is_not_written_after() {
         use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::OpenOptionsExt;
-        let folder = std::env::temp_dir().join(format!("glance-search-unread-{}", std::process::id()));
+        let folder = crate::test_path("search-unread");
         let _ = std::fs::remove_dir_all(&folder);
         let kept = Kept { serial: 0xABD1, journal: None, whole: true, elevated: Some(true) };
         // (The root listed holding only `keep` of what it held.)
@@ -644,7 +644,7 @@ mod tests {
     /// An index kept whole again as it was is another (what changed over the one before is not taken over it).
     #[test]
     fn an_index_kept_whole_again_is_another() {
-        let folder = std::env::temp_dir().join(format!("glance-search-again-{}", std::process::id()));
+        let folder = crate::test_path("search-again");
         let _ = std::fs::remove_dir_all(&folder);
         let kept = Kept { serial: 0xABD0, journal: None, whole: true, elevated: Some(true) };
         let first = keep_in(&folder, &index(&["a.txt"]), kept).unwrap();
@@ -659,7 +659,7 @@ mod tests {
     /// kept, those older let go of (once they are read no more); the last not as written, the one before is read.
     #[test]
     fn indexes_are_kept_one_after_another() {
-        let folder = std::env::temp_dir().join(format!("glance-search-test-{}", std::process::id()));
+        let folder = crate::test_path("search-test");
         let _ = std::fs::remove_dir_all(&folder);
         let kept = Kept { serial: 0xABCD, journal: Some(Cursor { journal: 7, next: 99 }), whole: true, elevated: Some(true) };
         let first = keep_in(&folder, &index(&["a.txt"]), kept).unwrap();

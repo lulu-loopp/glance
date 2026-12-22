@@ -1992,7 +1992,7 @@ mod pictures {
         let gfx = super::super::gfx::for_main_screen().unwrap();
         let out = std::path::PathBuf::from(format!("{}/target/beside", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
-        let folder = std::env::temp_dir().join(format!("glance-note-alike-{name}-{}", std::process::id()));
+        let folder = crate::test_path(&format!("note-alike-{name}"));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("a.md"), text).unwrap();
         let (w, h) = super::super::view::STUCK_NOTE;
@@ -2094,7 +2094,7 @@ mod pictures {
         let gfx = super::super::gfx::for_main_screen().unwrap();
         let out = std::path::PathBuf::from(format!("{}/target/beside", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
-        let folder = std::env::temp_dir().join(format!("glance-note-typed-code-{}", std::process::id()));
+        let folder = crate::test_path("note-typed-code");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("a.md"), "```c\n#include \n```\n").unwrap();
         let (w, h) = super::super::view::STUCK_NOTE;
@@ -2143,7 +2143,7 @@ mod pictures {
             "第一段很长很长很长很长很长很长很长很长很长很长很长很长很长的字\n".repeat(6),
             "又一行\n".repeat(12)
         );
-        let folder = std::env::temp_dir().join(format!("glance-note-long-{}", std::process::id()));
+        let folder = crate::test_path("note-long");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("a.md"), &text).unwrap();
         let theme = Theme::new(Skin::Fluent, true);
@@ -2207,7 +2207,7 @@ mod pictures {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         }
         let text = format!("{}| 名称 | 说明 |\n| - | - |\n| 苹果 | 红的，很甜，放在厨房的篮子里面，还有很多别的水果 |\n", "行\n".repeat(60));
-        let folder = std::env::temp_dir().join(format!("glance-note-out-of-box-{}", std::process::id()));
+        let folder = crate::test_path("note-out-of-box");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("a.md"), &text).unwrap();
         let (w, h) = super::super::view::STUCK_NOTE;
@@ -2246,7 +2246,7 @@ mod pictures {
         let gfx = super::super::gfx::for_main_screen().unwrap();
         let out = std::path::PathBuf::from(format!("{}/target/beside", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
-        let folder = std::env::temp_dir().join(format!("glance-note-link-pictures-{}", std::process::id()));
+        let folder = crate::test_path("note-link-pictures");
         std::fs::create_dir_all(&folder).unwrap();
         let text = "# 本周要做\n看一下这份文档，再回复\n- [ ] 买牛奶";
         std::fs::write(folder.join("a.md"), text).unwrap();
@@ -2320,7 +2320,7 @@ mod pictures {
         let gfx = super::super::gfx::for_main_screen().unwrap();
         let out = std::path::PathBuf::from(format!("{}/target/beside", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&out).unwrap();
-        let folder = std::env::temp_dir().join(format!("glance-note-pictures-{}", std::process::id()));
+        let folder = crate::test_path("note-pictures");
         std::fs::create_dir_all(&folder).unwrap();
         let text = "# 本周要做\n- [ ] 买**牛奶**和面包\n- [x] 交 `周报`\n看 [文档](https://a.b) 或 https://x.y/z\n> 引一句话\n- 列表一项";
         std::fs::write(folder.join("a.md"), text).unwrap();
@@ -2572,7 +2572,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         }
-        let folder = std::env::temp_dir().join(format!("glance-note-bar-{}", std::process::id()));
+        let folder = crate::test_path("note-bar");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("b.md"), "第一行\n第二行\n第三行\n一 粗体 字").unwrap();
         let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 400, 300, None, None, None, None) }.unwrap();
@@ -2622,7 +2622,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         }
-        let folder = std::env::temp_dir().join(format!("glance-note-kept-soon-{}", std::process::id()));
+        let folder = crate::test_path("note-kept-soon");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("k.md"), "甲").unwrap();
         let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 400, 300, None, None, None, None) }.unwrap();
@@ -2697,7 +2697,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         }
-        let folder = std::env::temp_dir().join(format!("glance-note-cells-{}", std::process::id()));
+        let folder = crate::test_path("note-cells");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("t.md"), "前\n\n| 甲 | 乙 |\n| - | - |\n| x | y |\n\n后").unwrap();
         let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 400, 300, None, None, None, None) }.unwrap();
@@ -2840,7 +2840,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         }
-        let folder = std::env::temp_dir().join(format!("glance-note-link-{}", std::process::id()));
+        let folder = crate::test_path("note-link");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("l.md"), "看文档吧\n\n| 甲 | 乙 |\n| - | - |\n| x | y |\n\n后").unwrap();
         let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 400, 400, None, None, None, None) }.unwrap();
@@ -2969,7 +2969,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         }
-        let folder = std::env::temp_dir().join(format!("glance-note-menu-{}", std::process::id()));
+        let folder = crate::test_path("note-menu");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("m.md"), "一行字\n二行字").unwrap();
         let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 50, 60, 400, 300, None, None, None, None) }.unwrap();
@@ -3026,7 +3026,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
-        let folder = std::env::temp_dir().join(format!("glance-note-copy-{}", std::process::id()));
+        let folder = crate::test_path("note-copy");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("c.md"), "plain **bold** words").unwrap();
         let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 400, 300, None, None, None, None) }.unwrap();
@@ -3098,7 +3098,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         }
-        let folder = std::env::temp_dir().join(format!("glance-note-keys-{}", std::process::id()));
+        let folder = crate::test_path("note-keys");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("k.md"), "1. a\n2. b").unwrap();
         let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 400, 300, None, None, None, None) }.unwrap();

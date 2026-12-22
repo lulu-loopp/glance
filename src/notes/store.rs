@@ -459,7 +459,7 @@ mod tests {
     }
 
     fn folder(test: &str) -> Folder {
-        let path = std::env::temp_dir().join(format!("glance-notes-{}-{test}", std::process::id()));
+        let path = crate::test_path(&format!("notes-{test}"));
         let _ = std::fs::remove_dir_all(&path);
         Folder { path, apart: "（冲突副本）" }
     }

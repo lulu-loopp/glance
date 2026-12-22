@@ -799,7 +799,7 @@ mod tests {
         let ilst = boxed(b"ilst", &boxed(b"\xa9lyr", &data));
         let meta = boxed(b"meta", &[&[0u8, 0, 0, 0][..], &boxed(b"hdlr", &[0; 25]), &ilst].concat());
         let file = [boxed(b"ftyp", b"M4A \0\0\0\0"), boxed(b"moov", &[boxed(b"mvhd", &[0; 100]), boxed(b"udta", &meta)].concat()), boxed(b"mdat", &[0; 64])].concat();
-        let path = std::env::temp_dir().join(format!("glance-test-{}.m4a", std::process::id()));
+        let path = crate::test_path("library.m4a");
         std::fs::write(&path, &file).unwrap();
         let lines = of_file(&path);
         std::fs::remove_file(&path).unwrap();
@@ -812,7 +812,7 @@ mod tests {
     fn reads_covers_in_tags() {
         let picture = b"\x89PNG not really";
         let read = |name: &str, bytes: &[u8]| {
-            let path = std::env::temp_dir().join(format!("glance-test-{}-{name}", std::process::id()));
+            let path = crate::test_path(&format!("library-{name}"));
             std::fs::write(&path, bytes).unwrap();
             let cover = cover_of(&path);
             std::fs::remove_file(&path).unwrap();

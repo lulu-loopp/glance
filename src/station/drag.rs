@@ -434,7 +434,7 @@ mod tests {
 
     /// A folder of a test's own among the temporary ones, not there yet.
     fn folder(name: &str) -> std::path::PathBuf {
-        let folder = std::env::temp_dir().join(format!("glance-test-{name}-{}", std::process::id()));
+        let folder = crate::test_path(&format!("drag-{name}"));
         let _ = std::fs::remove_dir_all(&folder);
         folder
     }

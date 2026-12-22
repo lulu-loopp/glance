@@ -50,7 +50,7 @@ impl Told for Heard {
 }
 
 fn folder(name: &str) -> PathBuf {
-    let folder = std::env::temp_dir().join(format!("glance-nearby-{name}-{}", std::process::id()));
+    let folder = crate::test_path(&format!("nearby-{name}"));
     let _ = std::fs::remove_dir_all(&folder);
     folder
 }
@@ -793,7 +793,7 @@ fn a_proven_sending_is_cancelled_by_its_own_device_alone() {
 /// name) leaves what is in the inbox as it is; one written wrong names nothing; none there, nothing named.
 #[test]
 fn the_inbox_is_cleared_only_by_receipts_all_read() {
-    let receipts = std::env::temp_dir().join(format!("glance-receipts-{}", std::process::id()));
+    let receipts = crate::test_path("receipts");
     let _ = std::fs::remove_dir_all(&receipts);
     assert_eq!(named_by_receipts(&receipts), Some(Default::default()));
     std::fs::create_dir_all(&receipts).unwrap();

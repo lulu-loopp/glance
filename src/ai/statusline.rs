@@ -299,7 +299,7 @@ fn settings_file() -> Option<PathBuf> {
 /// In a test, one in a folder of the test process's own (a test never reads or writes the user's).
 #[cfg(test)]
 fn settings_file() -> Option<PathBuf> {
-    Some(std::env::temp_dir().join(format!("glance-test-{}", std::process::id())).join("claude").join("settings.json"))
+    Some(crate::test_path("claude").join("settings.json"))
 }
 
 /// Whether Claude Code has Git Bash to run its status line with (as it finds it: where `CLAUDE_CODE_GIT_BASH_PATH`

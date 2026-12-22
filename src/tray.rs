@@ -648,7 +648,7 @@ mod tests {
     #[test]
     fn a_report_is_written_in_glances_own_folder_and_taken_from_there() {
         assert_eq!(report_file().parent(), Some(crate::settings::local_dir().as_path()));
-        let folder = std::env::temp_dir().join(format!("glance-report-{}", std::process::id()));
+        let folder = crate::test_path("report");
         std::fs::create_dir_all(&folder).unwrap();
         let (from, into) = (folder.join("report.txt"), folder.join("asked.txt"));
         let writing = from.clone();

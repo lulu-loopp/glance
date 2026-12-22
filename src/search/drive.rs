@@ -528,7 +528,7 @@ pub(crate) mod tests {
     /// to wait for calls that may not end). Nothing more is opened of it after.
     #[test]
     fn all_held_of_a_drive_is_let_go_of() {
-        let folder = std::env::temp_dir().join(format!("glance-let-go-{}", std::process::id()));
+        let folder = crate::test_path("let-go");
         std::fs::create_dir_all(folder.join("inner")).unwrap();
         let path = format!("{}\\", folder.display());
         let mut drive = Drive::open(&path).unwrap();
@@ -588,7 +588,7 @@ pub(crate) mod tests {
     /// for as long as the call took), nothing more is begun on it, and its root is closed as that call ends.
     #[test]
     fn a_call_that_does_not_end_does_not_hold_the_letting_go() {
-        let folder = std::env::temp_dir().join(format!("glance-let-go-stuck-{}", std::process::id()));
+        let folder = crate::test_path("let-go-stuck");
         std::fs::create_dir_all(&folder).unwrap();
         let drive = std::sync::Arc::new(Drive::open(&format!("{}\\", folder.display())).unwrap());
         let (begun, using) = std::sync::mpsc::channel();
@@ -629,7 +629,7 @@ pub(crate) mod tests {
     /// gone and what was not yet listed of it was lost.
     #[test]
     fn only_a_folder_not_there_any_more_is_gone() {
-        let folder = std::env::temp_dir().join(format!("glance-gone-{}", std::process::id()));
+        let folder = crate::test_path("gone");
         let inner = folder.join("inner");
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::write(inner.join("a.txt"), "a").unwrap();
@@ -662,7 +662,7 @@ pub(crate) mod tests {
     /// two parts (its names handed on waited, as a round's do for room), the rest is not read.
     #[test]
     fn a_folder_is_read_part_by_part_till_its_drive_is_let_go_of() {
-        let folder = std::env::temp_dir().join(format!("glance-parts-{}", std::process::id()));
+        let folder = crate::test_path("parts");
         std::fs::create_dir_all(&folder).unwrap();
         for file in 0..2000 {
             std::fs::write(folder.join(format!("file {file}.txt")), "").unwrap();

@@ -921,7 +921,7 @@ mod tests {
         let (_, mirror) = releases.iter().find(|(_, url)| url.starts_with("https://gitee.com/")).expect("the mirror's installer");
         assert!(releases.iter().all(|(_, url)| INSTALLERS_FROM.iter().any(|from| url.starts_with(from))));
         let bytes = get(mirror).expect("installer from the mirror");
-        let file = std::env::temp_dir().join(format!("glance-update-test-{}.exe", std::process::id()));
+        let file = crate::test_path("update-test.exe");
         std::fs::write(&file, bytes).unwrap();
         let other = std::env::var("OTHER_SIGNED").unwrap();
         let ours = by_publisher(&file, &hold(&file).unwrap());

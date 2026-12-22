@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn a_file_held_open_is_told_by_its_holder() {
         use std::os::windows::fs::OpenOptionsExt;
-        let file = std::env::temp_dir().join(format!("glance-held-{}.txt", std::process::id()));
+        let file = crate::test_path("held.txt");
         std::fs::write(&file, b"held").unwrap();
         assert!(holding(&[&file]).is_empty());
         let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
@@ -218,7 +218,7 @@ mod tests {
     /// A program asked to quit and then ended, as a press does, where it will not: its holding gone.
     #[test]
     fn a_program_that_will_not_quit_is_ended() {
-        let file = std::env::temp_dir().join(format!("glance-ended-{}.txt", std::process::id()));
+        let file = crate::test_path("ended.txt");
         std::fs::write(&file, b"held").unwrap();
         // (A program holding it, with no window to be asked: PowerShell, waiting.)
         let script = format!("$f = [System.IO.File]::Open('{}', 'Open', 'Read', 'None'); Start-Sleep 30", file.display());

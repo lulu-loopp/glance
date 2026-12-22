@@ -801,7 +801,7 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         }
-        let package = std::env::temp_dir().join(format!("glance-package-{}", std::process::id()));
+        let package = crate::test_path("package");
         std::fs::create_dir_all(package.join("Player")).unwrap();
         std::fs::write(package.join("AppxManifest.xml"), MANIFEST).unwrap();
         let in_package = |file: &str| package.join(file).to_string_lossy().into_owned();
@@ -813,7 +813,7 @@ mod tests {
         assert_eq!(super::packaged_app(&in_package(r"player\PLAYER.EXE")), Some(player.clone()));
         assert_eq!(super::packaged_app(&in_package("Tray.exe")), Some(format!("{family}!Tray")));
         assert_eq!(super::packaged_app(&in_package(r"Player\Helper.exe")), None);
-        let alone = std::env::temp_dir().join(format!("glance-no-package-{}", std::process::id()));
+        let alone = crate::test_path("no-package");
         std::fs::create_dir_all(&alone).unwrap();
         assert_eq!(super::packaged_app(&alone.join("Player.exe").to_string_lossy()), None);
         let _ = std::fs::remove_dir_all(&package);

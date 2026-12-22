@@ -582,7 +582,7 @@ mod tests {
         /// The folders, in one called `name`: NetEase's made, BetterNCM's not.
         fn new(name: &str) -> Scratch {
             let turn = turn();
-            let folder = std::env::temp_dir().join(format!("glance-test-{}-{name}", std::process::id()));
+            let folder = crate::test_path(&format!("netease-{name}"));
             let _ = std::fs::remove_dir_all(&folder);
             std::fs::create_dir_all(folder.join("netease")).unwrap();
             let was = std::env::var_os("BETTERNCM_PROFILE");

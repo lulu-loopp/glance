@@ -557,7 +557,7 @@ mod tests {
     #[test]
     fn messages_travel_whole() {
         // Through a file standing for the pipe: what is sent is what is received.
-        let path = std::env::temp_dir().join(format!("glance-link-{}", std::process::id()));
+        let path = crate::test_path("link");
         {
             let mut out = File::create(&path).unwrap();
             assert!(send(&mut out, &Asked::Want(Want { interval_ms: 1000, refresh_slow: false, wsl: true, docker: false, limits: true, ports: false })));

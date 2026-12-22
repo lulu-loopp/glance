@@ -9842,7 +9842,7 @@ pub(crate) mod tests {
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
         let _device = crate::ui::gfx::held().unwrap();
         use crate::ui::theme::{Skin, Theme};
-        let dir = std::env::temp_dir().join("glance-kept-at-hand-tags");
+        let dir = crate::test_path("kept-at-hand-tags");
         let _ = std::fs::remove_dir_all(&dir);
         for folder in ["项目资料", "发票", "照片", "Downloads"] {
             std::fs::create_dir_all(dir.join(folder)).unwrap();
@@ -14556,7 +14556,7 @@ seven".into()));
         use crate::station::shelf::{Filter, Item, What};
         use crate::station::Thing;
         use crate::ui::morph::{Op, Recorder};
-        let folder = std::env::temp_dir().join("glance-unfolds-each");
+        let folder = crate::test_path("unfolds-each");
         std::fs::create_dir_all(&folder).unwrap();
         let paths: Vec<std::path::PathBuf> = ["a.png", "b.png", "c.png"].iter().map(|name| folder.join(name)).collect();
         for path in &paths {
@@ -16297,7 +16297,7 @@ seven".into()));
         use crate::station::shelf::{Item, What};
         crate::station::thumbs::start(|| {});
         let here = std::env::current_exe().unwrap();
-        let gone = std::env::temp_dir().join("glance-no-such-file.png");
+        let gone = crate::test_path("no-such-file.png");
         let item = |paths: Vec<std::path::PathBuf>, kept: Vec<String>| Item { id: 1, what: What::Files { paths, kept }, added_ms: 0, pinned: false, copied: true, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         let folder = crate::station::folder::Folder::own();
         let about = |item: &Item| {

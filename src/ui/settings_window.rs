@@ -4134,12 +4134,14 @@ impl Ui {
     }
 
     /// What was chosen in the menu of what a calendar is added from done: an account's sign-in begun, or the rows of a
-    /// CalDAV server or of an address to subscribe to opened (the other's closed), their first box written in.
+    /// CalDAV server or of an address to subscribe to opened (the other's closed), their first box written in. (Neither
+    /// while what is written in one is being read: those rows stay as they are till it is.)
     fn add_from(&mut self, from: AddFrom) {
         use crate::calendar::oauth::Provider;
         match from {
             AddFrom::Google => self.connect(Provider::Google),
             AddFrom::Outlook => self.connect(Provider::Microsoft),
+            AddFrom::CalDav | AddFrom::Address if self.adding() => {}
             AddFrom::CalDav => {
                 self.close_added(false, true);
                 self.dav.open = true;
@@ -4148,11 +4150,30 @@ impl Ui {
             AddFrom::Address => {
                 self.close_added(true, false);
                 self.subscribing.open = true;
-                if self.subscribing.job.is_none() {
-                    let written = self.subscribing.written.clone();
-                    self.begin_naming(Named::Subscription, &written, SUBSCRIPTION_MOST);
-                }
+                self.subscription_write();
             }
+        }
+    }
+
+    /// The box a calendar's address is written in written in, as it was left, the focus on it.
+    fn subscription_write(&mut self) {
+        let written = self.subscribing.written.clone();
+        self.begin_naming(Named::Subscription, &written, SUBSCRIPTION_MOST);
+        self.focus = Some(Target::SubscribeField);
+        self.reveal_focus();
+    }
+
+    /// The focus, where it was on what the rows opened from the menu of what a calendar is added from hold and they
+    /// are closed, put on that menu's button.
+    fn refocus_added(&mut self) {
+        let gone = match &self.focus {
+            Some(Target::DavField(_) | Target::DavAdd) => !self.dav.open,
+            Some(Target::SubscribeField | Target::Subscribe) => !self.subscribing.open,
+            Some(Target::AddCancel) => !self.dav.open && !self.subscribing.open,
+            _ => false,
+        };
+        if gone {
+            self.focus = Some(Target::AddCalendar);
         }
     }
 
@@ -4169,6 +4190,7 @@ impl Ui {
         if address && self.subscribing.job.is_none() {
             self.subscribing = Subscribing::default();
         }
+        self.refocus_added();
     }
 
     /// What a CalDAV server's row says under its name: how to fill it in, and in the password's, how the reading goes
@@ -4208,14 +4230,19 @@ impl Ui {
         }
         self.dav.said = None;
         let (server, user, password, kept) = (self.dav.server.clone(), self.dav.user.clone(), self.dav.password.clone(), self.settings.calendar_subscriptions.clone());
-        self.dav.job = Some(std::thread::spawn(move || crate::calendar::subscribe::add_server(&server, &user, &password, &kept)));
+        match std::thread::Builder::new().name("settings: CalDAV read".into()).spawn(move || crate::calendar::subscribe::add_server(&server, &user, &password, &kept)) {
+            Ok(job) => self.dav.job = Some(job),
+            Err(_) => self.dav.said = Some(crate::calendar::subscribe::Why::Unreached),
+        }
         self.next_frame = Instant::now();
     }
 
-    /// A CalDAV server's box `field` written in, as it was left.
+    /// A CalDAV server's box `field` written in, as it was left, the focus on it.
     fn dav_write(&mut self, field: DavField) {
         let written = self.dav.written(field).to_string();
         self.begin_naming(Named::Dav(field), &written, SUBSCRIPTION_MOST);
+        self.focus = Some(Target::DavField(field));
+        self.reveal_focus();
     }
 
     /// The buttons of an account's row, from the right: disconnect, and sign in again where it must be.
@@ -4380,12 +4407,15 @@ impl Ui {
         }
         let written = self.subscribing.written.trim().to_string();
         if written.is_empty() {
-            self.begin_naming(Named::Subscription, "", SUBSCRIPTION_MOST);
+            self.subscription_write();
             return;
         }
         self.subscribing.said = None;
         let kept = self.settings.calendar_subscriptions.clone();
-        self.subscribing.job = Some(std::thread::spawn(move || crate::calendar::subscribe::add(&written, &kept)));
+        match std::thread::Builder::new().name("settings: calendar address read".into()).spawn(move || crate::calendar::subscribe::add(&written, &kept)) {
+            Ok(job) => self.subscribing.job = Some(job),
+            Err(_) => self.subscribing.said = Some(crate::calendar::subscribe::Why::Unreached),
+        }
         self.next_frame = Instant::now();
     }
 
@@ -7895,10 +7925,13 @@ impl Ui {
             self.next_frame = Instant::now();
             return;
         }
-        // The focus follows the choice a click made.
+        // The focus follows the choice a click made, or where what it did put it (a box it began writing in).
         let target = pressed.unwrap();
+        let before = self.focus.clone();
         self.activate(target.clone());
-        self.focus = Some(self.stop_for(&target));
+        if self.focus == before {
+            self.focus = Some(self.stop_for(&target));
+        }
     }
 
     /// Does what pressing `target` does.
@@ -7934,10 +7967,7 @@ impl Ui {
             }
             Target::CalendarRemove(key) => self.unsubscribe(&key),
             // (Written in as it was left, unless it is being read.)
-            Target::SubscribeField if self.subscribing.job.is_none() => {
-                let written = self.subscribing.written.clone();
-                self.begin_naming(Named::Subscription, &written, SUBSCRIPTION_MOST);
-            }
+            Target::SubscribeField if self.subscribing.job.is_none() => self.subscription_write(),
             Target::SubscribeField => {}
             Target::Subscribe => self.subscribe(),
             Target::AddCalendar => self.open_add_menu(),
@@ -8503,8 +8533,9 @@ impl Ui {
             },
             // Holding the key presses once.
             VK_SPACE | VK_RETURN if repeat => {}
+            // (Only what is there to act on: a focus left on what is gone does nothing.)
             VK_SPACE | VK_RETURN => {
-                if let Some(focus) = self.focus.clone() {
+                if let Some(focus) = self.focus.clone().filter(|focus| stops.contains(focus)) {
                     self.activate(focus);
                 }
             }
@@ -8963,7 +8994,11 @@ impl Ui {
             let read = self.subscribing.job.take().unwrap().join().unwrap_or(Err(crate::calendar::subscribe::Why::Unreached));
             match read {
                 Ok(subscription) => {
+                    if self.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Subscription) {
+                        self.end_rename(false);
+                    }
                     self.subscribing = Subscribing::default();
+                    self.refocus_added();
                     self.settings.calendar_subscriptions.push(subscription);
                     self.save();
                 }
@@ -8979,7 +9014,11 @@ impl Ui {
             let read = self.dav.job.take().unwrap().join().unwrap_or(Err(crate::calendar::subscribe::Why::Unreached));
             match read {
                 Ok(added) => {
+                    if self.renaming.as_ref().is_some_and(|renaming| matches!(renaming.of, Named::Dav(_))) {
+                        self.end_rename(false);
+                    }
                     self.dav = Dav::default();
+                    self.refocus_added();
                     self.settings.calendar_subscriptions.extend(added);
                     self.save();
                 }
@@ -14021,6 +14060,7 @@ mod pictures {
             ui.rename_key(VK_RETURN, false);
             assert_eq!(ui.dav.server, "caldav.example");
             assert!(ui.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Dav(DavField::User)));
+            assert_eq!(ui.focus, Some(Target::DavField(DavField::User)));
             ui.renaming.as_mut().unwrap().typing.put(&"u@example.com".encode_utf16().collect::<Vec<u16>>());
             ui.rename_key(VK_RETURN, false);
             assert!(ui.renaming.as_ref().is_some_and(|renaming| renaming.of == Named::Dav(DavField::Password) && renaming.masked()));
@@ -14037,6 +14077,30 @@ mod pictures {
             assert_eq!(ui.dav.said, Some(crate::calendar::subscribe::Why::Address));
             assert!(ui.settings.calendar_subscriptions.is_empty() && ui.dav.open);
             assert!(ui.stops().contains(&Target::AddCancel));
+            // While what was written is read, the menu opens neither the address's rows nor these afresh. Read and
+            // added, the rows go with what was written and the focus left on them, nothing of it acted on by a key.
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            ui.dav.job = Some(std::thread::spawn(move || {
+                let _ = wait.recv();
+                Ok(Vec::new())
+            }));
+            ui.menu_chosen(MenuOf::AddCalendar, Some(3));
+            ui.menu_chosen(MenuOf::AddCalendar, Some(2));
+            assert!(!ui.subscribing.open && ui.dav.open && ui.renaming.is_none() && ui.dav.password == "made-up");
+            ui.focus = Some(Target::DavAdd);
+            go.send(()).unwrap();
+            while ui.dav.job.as_ref().is_some_and(|job| !job.is_finished()) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ui.advance(Instant::now());
+            assert!(!ui.dav.open && ui.dav.password.is_empty() && ui.renaming.is_none());
+            assert_eq!(ui.focus, Some(Target::AddCalendar));
+            ui.focus = Some(Target::Subscribe);
+            ui.key(VK_RETURN, false, false, false);
+            assert!(ui.renaming.is_none() && ui.subscribing.job.is_none());
+            ui.menu_chosen(MenuOf::AddCalendar, Some(2));
+            assert_eq!(ui.focus, Some(Target::DavField(DavField::Server)));
+            ui.end_rename(false);
             ui.activate(Target::AddCancel);
             assert!(!ui.rows().iter().any(|row| matches!(row, Row::Dav(_))) && ui.dav.server.is_empty() && ui.dav.password.is_empty());
             ui.activate(Target::Nav(Page::Workbench));
@@ -14226,7 +14290,7 @@ mod pictures {
                     });
                 })
                 .unwrap();
-            let file = std::env::temp_dir().join(format!("glance-thread-picture-{}-{at}.png", std::process::id()));
+            let file = crate::test_path(&format!("thread-picture-{at}.png"));
             crate::studio::save_png(&file, size.0, size.1, &pixels).unwrap();
             taken.push(std::mem::take(&mut super::super::picture::from_file(&file.to_string_lossy(), (1, 1)).unwrap().jpeg));
             std::fs::remove_file(&file).unwrap();

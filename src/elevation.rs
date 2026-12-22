@@ -2061,7 +2061,7 @@ mod tests {
     /// A folder in the temp folder, of this test alone, holding `files` (name, what is in it; a name with a `/` in a
     /// folder of its own).
     fn folder_of(test: &str, files: &[(&str, &str)]) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("glance-test-{}-{test}", std::process::id()));
+        let folder = crate::test_path(&format!("elevation-{test}"));
         let _ = std::fs::remove_dir_all(&folder);
         for (name, text) in files {
             let path = folder.join(name);
@@ -2191,7 +2191,7 @@ mod tests {
     #[test]
     #[ignore = "writes into this user's folders"]
     fn writes_in_place_here() {
-        let scratch = std::env::temp_dir().join("glance-write-test");
+        let scratch = crate::test_path("write-test");
         let _ = std::fs::create_dir_all(&scratch);
         println!("temp: {:?}", write_in_place(&scratch, "settings.json", b"{}"));
         println!("temp holds: {:?}", std::fs::read_dir(&scratch).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
@@ -2279,7 +2279,7 @@ mod tests {
     fn pinning_holds_the_path() {
         // While a folder is pinned, nothing above it can be renamed or
         // removed, so no link can be put in its place.
-        let base = std::env::temp_dir().join(format!("glance-pin-test-{}", std::process::id()));
+        let base = crate::test_path("pin-test");
         let above = base.join("above");
         let folder = above.join("Glance");
         std::fs::create_dir_all(&folder).unwrap();
@@ -2317,7 +2317,7 @@ mod tests {
 
     #[test]
     fn acts_on_what_it_holds() {
-        let base = std::env::temp_dir().join(format!("glance-held-test-{}", std::process::id()));
+        let base = crate::test_path("held-test");
         let folder = base.join("folder");
         let target = base.join("target");
         std::fs::create_dir_all(&folder).unwrap();
@@ -2357,7 +2357,7 @@ mod tests {
 
     #[test]
     fn reads_and_writes_only_where_the_path_says() {
-        let base = std::env::temp_dir().join(format!("glance-place-test-{}", std::process::id()));
+        let base = crate::test_path("place-test");
         let folder = base.join("settings");
         let target = base.join("target");
         std::fs::create_dir_all(&folder).unwrap();
@@ -2392,7 +2392,7 @@ mod tests {
     /// now, holds no Glance or is gone, nor where others could have changed what is in it (then nothing in it is taken).
     #[test]
     fn takes_out_only_an_earlier_glance_elsewhere() {
-        let base = std::env::temp_dir().join(format!("glance-moved-test-{}", std::process::id()));
+        let base = crate::test_path("moved-test");
         let (earlier, now) = (base.join("Earlier"), base.join("Now"));
         std::fs::create_dir_all(&earlier).unwrap();
         std::fs::create_dir_all(&now).unwrap();
@@ -2495,7 +2495,7 @@ mod tests {
     #[test]
     fn leaves_the_uninstaller_held_after_it_ran_to_be_taken_later() {
         use std::time::Duration;
-        let base = std::env::temp_dir().join(format!("glance-uninstaller-test-{}", std::process::id()));
+        let base = crate::test_path("uninstaller-test");
         let folder = base.join("Glance");
         std::fs::create_dir_all(folder.join("resources")).unwrap();
         for name in [APP, SENSORS, "glance-remote.exe", UNINSTALLER] {
@@ -2555,7 +2555,7 @@ mod tests {
     #[test]
     fn sees_through_links() {
         // A junction to a folder: what was chosen is not where it leads.
-        let base = std::env::temp_dir().join(format!("glance-link-test-{}", std::process::id()));
+        let base = crate::test_path("link-test");
         let target = base.join("target");
         std::fs::create_dir_all(&target).unwrap();
         let link = base.join("link");

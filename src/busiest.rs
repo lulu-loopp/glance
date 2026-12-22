@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn a_day_is_kept_and_read_in_order() {
-        let dir = std::env::temp_dir().join(format!("glance-busiest-{}", std::process::id()));
+        let dir = crate::test_path("busiest");
         let _ = std::fs::remove_dir_all(&dir);
         let mut file = opened(&dir).unwrap();
         let start = 1_800_000_000 / PERIOD * PERIOD;

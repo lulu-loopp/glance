@@ -32,6 +32,8 @@ miniz_oxide = "0.9"
 memchr = "2"
 # CalDAV servers' answers (WebDAV's multistatus), read as XML with their namespaces.
 roxmltree = "0.21"
+# Which sites belong to one owner (the Public Suffix List): a CalDAV server's name and password go to its own alone.
+psl = "2"
 
 # macOS's own APIs: the kernel's counters, and IOKit for drives, graphics,
 # sensors and power.

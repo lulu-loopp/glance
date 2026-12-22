@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn keeps_the_latest_lines_counts_repeats_and_names_no_one() {
         // (A log of the test's own, in a folder of its own: the process's is written by the other tests meanwhile.)
-        let dir = std::env::temp_dir().join(format!("glance-journal-test-{}", std::process::id()));
+        let dir = crate::test_path("journal-test");
         let mut log = read(&dir);
         for i in 0..KEPT + 5 {
             log.add(&dir, format!("line {i}\nwith a break"));
@@ -356,7 +356,7 @@ mod tests {
     /// than of the log.
     #[test]
     fn what_was_left_is_found_once() {
-        let dir = std::env::temp_dir().join(format!("glance-journal-left-test-{}", std::process::id()));
+        let dir = crate::test_path("journal-left-test");
         std::fs::create_dir_all(&dir).unwrap();
         assert!(take_left_in(&dir).is_empty());
         leave_in(&dir, &["first".to_string()]);
@@ -378,7 +378,7 @@ mod tests {
     /// noted one after another while one is written are written together, after it.
     #[test]
     fn what_was_noted_apart_is_written_once_waited_for() {
-        let dir = std::env::temp_dir().join(format!("glance-journal-apart-test-{}", std::process::id()));
+        let dir = crate::test_path("journal-apart-test");
         // (The other tests' lines, written apart too from now on, are written where they always are.)
         write_apart();
         let mut log = read(&dir);

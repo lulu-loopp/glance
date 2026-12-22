@@ -4448,7 +4448,7 @@ mod tests {
     /// were copied as, as the same words on the station's list are, not as code in a fixed face.
     #[test]
     fn words_kept_in_a_file_are_plain_words() {
-        let folder = std::env::temp_dir().join(format!("glance-look-kept-{}", std::process::id()));
+        let folder = crate::test_path("look-kept");
         std::fs::create_dir_all(&folder).unwrap();
         let kept = folder.join("18e12bb87ce65488-0");
         std::fs::write(&kept, "20分钟讲透 #科普
@@ -4569,7 +4569,7 @@ mod tests {
     /// Between two boxes, and a box made smaller about its middle.
     /// A folder of its own for a test, made empty.
     fn folder_for(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("glance-look-{name}-{}", std::process::id()));
+        let folder = crate::test_path(&format!("look-{name}"));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         folder

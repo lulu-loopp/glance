@@ -650,7 +650,7 @@ mod tests {
 
     /// A folder of its own for the test `name`, empty.
     fn folder(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("glance-history-test-{}-{name}", std::process::id()));
+        let dir = crate::test_path(&format!("history-test-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

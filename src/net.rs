@@ -1,7 +1,7 @@
 //! HTTPS requests over Windows' own WinHTTP (its proxy settings, its certificate store): any method, headers sent and
 //! received, a limit on what an answer may hold, and redirects followed as the caller says (a request carrying the
-//! user's key is never sent on to another site). A request that may be sent twice to the same end (see `idempotent`)
-//! is sent again once where nothing at all came back, as where a connection stalled before it was made.
+//! user's key is never sent on to another site). A request that changes nothing where it is sent (see `safe`) is sent
+//! again once where nothing at all came back, as where a connection stalled before it was made.
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
@@ -91,17 +91,28 @@ impl From<Missed> for Failed {
     }
 }
 
-/// Whether a request of `method` sent twice does what it does once (RFC 9110 9.2.2, and WebDAV's reading methods).
-fn idempotent(method: &str) -> bool {
-    ["GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE", "PROPFIND", "REPORT"].iter().any(|known| known.eq_ignore_ascii_case(method))
+/// Whether a request of `method` changes nothing where it is sent (RFC 9110 9.2.1, and WebDAV's reading methods): sent
+/// again, it is answered as it was. (Not a PUT or a DELETE, idempotent as they are: the first done unbeknown, the second
+/// is answered otherwise, a conditional PUT refused, a DELETE not found.)
+fn safe(method: &str) -> bool {
+    ["GET", "HEAD", "OPTIONS", "TRACE", "PROPFIND", "REPORT"].iter().any(|known| known.eq_ignore_ascii_case(method))
 }
 
-/// What `url` answered `request` (see `once`), asked again once where nothing came back and it may be sent twice.
+/// What `url` answered `request` (see `once`), asked again once where nothing came back and it changes nothing.
 fn answered(request: &Request, url: &str, follow: bool, here: bool) -> Result<Response, Failed> {
     match once(request, url, follow, here) {
-        Err(Missed::Unanswered) if idempotent(request.method) => Ok(once(request, url, follow, here)?),
+        Err(Missed::Unanswered) if safe(request.method) => Ok(once(request, url, follow, here)?),
         answer => Ok(answer?),
     }
+}
+
+/// How WinHTTP's `error`, in sending a request or waiting for its answer, has it missed: nothing came back where the
+/// site's name was not found, no connection was made, or one stalled or broke before an answer began. Every other (an
+/// answer begun and refused, as one whose headers are too many or too long, or a certificate refused) failed.
+fn missed_by(error: &windows::core::Error) -> Missed {
+    /// ERROR_WINHTTP_TIMEOUT, _NAME_NOT_RESOLVED, _CANNOT_CONNECT, _CONNECTION_ERROR.
+    const NOTHING_BACK: [u32; 4] = [12002, 12007, 12029, 12030];
+    if NOTHING_BACK.iter().any(|&code| error.code() == windows::core::HRESULT::from_win32(code)) { Missed::Unanswered } else { Missed::Failed(Failed::Unreached) }
 }
 
 /// What `request` was answered.
@@ -218,9 +229,8 @@ fn once(request: &Request, url: &str, follow: bool, here: bool) -> Result<Respon
             None => WinHttpSendRequest(opened.0, headers, None, 0, 0, 0),
             Some(body) => WinHttpSendRequest(opened.0, headers, Some(body.as_ptr().cast()), body.len() as u32, body.len() as u32, 0),
         };
-        // (Nothing back yet: no connection made, the request not taken, or no answer begun.)
-        sent.map_err(|_| Missed::Unanswered)?;
-        WinHttpReceiveResponse(opened.0, std::ptr::null_mut()).map_err(|_| Missed::Unanswered)?;
+        sent.map_err(|error| missed_by(&error))?;
+        WinHttpReceiveResponse(opened.0, std::ptr::null_mut()).map_err(|error| missed_by(&error))?;
         let mut status = 0u32;
         let mut size = size_of::<u32>() as u32;
         WinHttpQueryHeaders(opened.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some((&mut status as *mut u32).cast()), &mut size, std::ptr::null_mut())
@@ -281,11 +291,19 @@ mod tests {
 
     #[test]
     fn only_what_may_be_sent_twice_is_sent_again() {
-        for method in ["GET", "head", "PUT", "DELETE", "PROPFIND", "REPORT"] {
-            assert!(idempotent(method), "{method}");
+        for method in ["GET", "head", "OPTIONS", "PROPFIND", "REPORT"] {
+            assert!(safe(method), "{method}");
         }
-        for method in ["POST", "PATCH", "PROPPATCH", "MKCOL", "LOCK"] {
-            assert!(!idempotent(method), "{method}");
+        for method in ["POST", "PATCH", "PUT", "DELETE", "PROPPATCH", "MKCOL", "LOCK"] {
+            assert!(!safe(method), "{method}");
+        }
+        // (Sent again where nothing came back, not where an answer began and was refused.)
+        let error = |code: u32| windows::core::Error::from(windows::core::HRESULT::from_win32(code));
+        for code in [12002, 12007, 12029, 12030] {
+            assert!(matches!(missed_by(&error(code)), Missed::Unanswered), "{code}");
+        }
+        for code in [12152, 12156, 12175, 12181, 12183] {
+            assert!(matches!(missed_by(&error(code)), Missed::Failed(Failed::Unreached)), "{code}");
         }
     }
 

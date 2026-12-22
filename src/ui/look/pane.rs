@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn a_previewer_is_made_on_the_pane_s_thread() {
         use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PeekMessageW, WINDOW_EX_STYLE, PM_REMOVE};
-        let folder = std::env::temp_dir().join(format!("glance-look-pane-{}", std::process::id()));
+        let folder = crate::test_path("look-pane");
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("a.txt");
         std::fs::write(&path, "words to be previewed").unwrap();

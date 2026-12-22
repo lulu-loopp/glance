@@ -1015,6 +1015,55 @@ pub fn sort_processes(sort: ui::prefs::ProcessSort) {
     thread::spawn(|| ASKED.keep(|sort| app().set_process_sort(sort)));
 }
 
+/// For tests: the folder of this test process's own among Windows' temporary files (`glance-tests`, in it the
+/// process's number), where whatever a test writes goes (see `test_path`), never anywhere else there. Begun as it is
+/// first asked for: the folders there of test processes that have ended let go of, and its own emptied (of a process
+/// of the same number before, its number given again).
+#[cfg(test)]
+pub fn test_folder() -> std::path::PathBuf {
+    static BEGUN: std::sync::Once = std::sync::Once::new();
+    let tests = std::env::temp_dir().join("glance-tests");
+    let own = tests.join(std::process::id().to_string());
+    BEGUN.call_once(|| {
+        let ended = std::fs::read_dir(&tests).into_iter().flatten().flatten().filter(|entry| entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()).is_some_and(|process| process != std::process::id() && process_ended(process)));
+        for entry in ended {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+        let _ = std::fs::remove_dir_all(&own);
+    });
+    std::fs::create_dir_all(&own).expect("the test process's own folder");
+    own
+}
+
+/// For tests: `name` in this test process's own folder (see `test_folder`).
+#[cfg(test)]
+pub fn test_path(name: &str) -> std::path::PathBuf {
+    test_folder().join(name)
+}
+
+/// For tests: whether the process numbered `process` has ended (or there is none so numbered). One Windows refuses to
+/// open runs.
+#[cfg(all(test, windows))]
+fn process_ended(process: u32) -> bool {
+    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    /// STILL_ACTIVE.
+    const RUNNING: u32 = 259;
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) } {
+        Ok(opened) => {
+            let mut code = 0u32;
+            let read = unsafe { GetExitCodeProcess(opened, &mut code) };
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(opened) };
+            read.is_ok() && code != RUNNING
+        }
+        Err(error) => error.code() == windows::Win32::Foundation::E_INVALIDARG,
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+fn process_ended(process: u32) -> bool {
+    (unsafe { libc::kill(process as i32, 0) }) != 0
+}
+
 /// For tests: what is pretended shown (the notes, the station's things, the programs found, files lately) is one for
 /// all of them, so a test pretending it holds this while it looks at it (tests run side by side: one pretending other
 /// notes in the middle of another's made it fail now and then).

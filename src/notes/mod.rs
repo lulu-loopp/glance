@@ -530,7 +530,7 @@ mod tests {
     /// read whole every second, its thread woken twenty times a second).
     #[test]
     fn the_folder_tells_of_what_changes_in_it() {
-        let root = std::env::temp_dir().join(format!("glance-notes-watch-{}", std::process::id()));
+        let root = crate::test_path("notes-watch");
         let notes = root.join("Glance Notes");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -584,7 +584,7 @@ mod tests {
     /// name, its old notes shown, and one made in its place never read.
     #[test]
     fn the_folder_renamed_is_told_of() {
-        let root = std::env::temp_dir().join(format!("glance-notes-renamed-{}", std::process::id()));
+        let root = crate::test_path("notes-renamed");
         let notes = root.join("Glance Notes");
         let elsewhere = root.join("Old Notes");
         let _ = std::fs::remove_dir_all(&root);
@@ -618,7 +618,7 @@ mod tests {
     #[test]
     fn the_folder_is_let_go_of_as_its_drive_is_taken_out() {
         use windows::Win32::Devices::DeviceAndDriverInstallation::{CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICEQUERYREMOVE, CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED, CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE};
-        let notes = std::env::temp_dir().join(format!("glance-notes-taken-out-{}", std::process::id()));
+        let notes = crate::test_path("notes-taken-out");
         let _ = std::fs::remove_dir_all(&notes);
         std::fs::create_dir_all(&notes).unwrap();
         let tell = |leaving: usize, action: CM_NOTIFY_ACTION| unsafe { removal(HCMNOTIFICATION::default(), leaving as *const core::ffi::c_void, action, std::ptr::null(), 0) };

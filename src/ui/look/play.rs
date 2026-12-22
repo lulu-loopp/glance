@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn a_paused_video_follows_the_looks_device() {
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
-        let path = std::env::temp_dir().join(format!("glance-test-{}-paused.mp4", std::process::id()));
+        let path = crate::test_path("play-paused.mp4");
         video(&path);
         let card = cards().into_iter().next().expect("a graphics card");
         let (first, first_dc) = drawn_on(&card);
@@ -516,7 +516,7 @@ mod tests {
     #[test]
     fn a_paused_video_made_anew_owes_its_frame_till_it_is_copied() {
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
-        let path = std::env::temp_dir().join(format!("glance-test-{}-anew.mp4", std::process::id()));
+        let path = crate::test_path("play-anew.mp4");
         video(&path);
         let card = cards().into_iter().next().expect("a graphics card");
         let (device, _) = drawn_on(&card);
@@ -544,7 +544,7 @@ mod tests {
     #[ignore = "needs two graphics cards"]
     fn a_video_follows_the_look_onto_another_card() {
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
-        let path = std::env::temp_dir().join(format!("glance-test-{}-carded.mp4", std::process::id()));
+        let path = crate::test_path("play-carded.mp4");
         video(&path);
         let cards = cards();
         assert!(cards.len() >= 2, "fewer than two graphics cards");
