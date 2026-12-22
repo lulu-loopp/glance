@@ -288,7 +288,16 @@ pub fn run_asked(arguments: &[String]) -> Option<i32> {
     if !run_by(process) {
         return None;
     }
-    let opened = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_OPERATION | PROCESS_DUP_HANDLE | PROCESS_CREATE_PROCESS, false, process) }.ok()?;
+    Some(write_of(process, file))
+}
+
+/// Writes where the threads of the process numbered `process` stand into the file whose handle is `file` (see
+/// `run_asked`): 0 where written, else why not, as Windows tells it, its refusing to open the process too.
+fn write_of(process: u32, file: usize) -> i32 {
+    let opened = match unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_OPERATION | PROCESS_DUP_HANDLE | PROCESS_CREATE_PROCESS, false, process) } {
+        Ok(opened) => opened,
+        Err(error) => return error.code().0,
+    };
     let mut taken = HPSS::default();
     let failed = unsafe { PssCaptureSnapshot(opened, TAKEN, Some(REGISTERS), &mut taken) };
     let written = if failed != 0 {
@@ -300,7 +309,7 @@ pub fn run_asked(arguments: &[String]) -> Option<i32> {
         written.map_or_else(|error| error.code().0, |()| 0)
     };
     let _ = unsafe { CloseHandle(opened) };
-    Some(written)
+    written
 }
 
 /// Asked by the writing whether what it writes from is what was taken of a process (see `run_asked`): it is.
@@ -582,6 +591,14 @@ mod tests {
         assert_eq!(run_asked(&["4".into(), "0".into()]), None);
         assert_eq!(run_asked(&["x".into(), "0".into()]), None);
         assert_eq!(run_asked(&[]), None);
+    }
+
+    /// A process Windows does not open is not written, and why is told as Windows tells it, as when it is opened and
+    /// cannot be written.
+    #[test]
+    fn tells_why_a_process_it_cannot_open_is_not_written() {
+        use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
+        assert_eq!(write_of(0, 0), ERROR_INVALID_PARAMETER.to_hresult().0);
     }
 
     /// No more are kept than `KEPT`, the oldest let go of first.
