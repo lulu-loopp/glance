@@ -232,6 +232,12 @@ pub(crate) fn app() -> &'static App {
     APP.get().unwrap()
 }
 
+/// Glance, where it runs: none for a window made alone (in its tests), which has no panels to tell anything.
+#[cfg(windows)]
+pub(crate) fn running() -> Option<&'static App> {
+    APP.get()
+}
+
 /// Glance as pictures of its windows need it, off screen: this machine's names, the settings kept, and `history`
 /// (made up) as what it has read. Made once for all the tests, by the first to ask: each after it has its history
 /// read as well (it was let go of, and what a test drew depended on which came first).

@@ -5,22 +5,36 @@
 //! the screen as they do (the notice at its edge, what is carried off the
 //! station), each pane under its own drawing and placed as it is: turned,
 //! made larger, faded.
+//!
+//! The glass is Glance's, not the system's: where the system frosts nothing
+//! behind a window (its transparency effects turned off, or Windows 10, which
+//! has no backdrop for a desktop window), the panes are frosted from a picture
+//! of what is behind the window that Glance takes itself, live, as the panel's
+//! glass is (see `scene`): blurred as much as the system's backdrop is, then
+//! as the system's would be. (Its backdrop with the effects off was a sheet of
+//! grey, the menus and the search unlike the panel they lay over.)
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use windows::core::{implement, Interface, Result, BOOL, GUID, HSTRING, PCWSTR};
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::Graphics::Effects::{IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl};
 use windows::Graphics::SizeInt32;
-use windows::System::DispatcherQueueController;
+use windows::System::{DispatcherQueue, DispatcherQueueController, DispatcherQueueHandler};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionDrawingSurface, CompositionEffectBrush, CompositionEffectSourceParameter, CompositionGraphicsDevice, Compositor, ContainerVisual, RectangleClip, SpriteVisual,
+    CompositionDrawingSurface, CompositionEffectBrush, CompositionEffectFactory, CompositionEffectSourceParameter, CompositionGraphicsDevice, CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, RectangleClip,
+    SpriteVisual,
 };
-use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND, POINT};
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation};
+use windows::UI::ViewManagement::UISettings;
+use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND, POINT, RECT};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::{IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING};
@@ -34,9 +48,35 @@ use super::gfx::{Frame, Gfx};
 pub const BLUR: f32 = 20.0;
 pub const SATURATION: f32 = 0.5;
 
+/// How much the system's backdrop has blurred what is behind a window before it is frosted (a deviation, DIPs: as its
+/// acrylic is blurred): a picture Glance takes itself is blurred as much first (see `Backdrop::Picture`).
+const HOST_BLUR: f32 = 30.0;
+
+/// How often what is behind a window frosted from a picture is put together again while it is up: windows behind it
+/// opened, closed or moved meanwhile (what they show changing comes as it does).
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
 thread_local! {
     /// This thread's compositor, with the dispatcher queue it needs.
     static COMPOSITOR: RefCell<Option<(DispatcherQueueController, Compositor)>> = const { RefCell::new(None) };
+    /// What is behind each of this thread's windows frosted from a picture (see `Behind`), told as a picture comes.
+    static BEHIND: RefCell<Vec<Weak<RefCell<Behind>>>> = const { RefCell::new(Vec::new()) };
+    /// Scenes no window of this thread uses now, each with the device it was made on, kept to be used again: each made
+    /// anew holds memory the system never gives back (see `scene::Scene::fit`), and menus come and go.
+    static SPARE: RefCell<Vec<(Weak<Gfx>, super::scene::Scene)>> = const { RefCell::new(Vec::new()) };
+    /// The system's settings, asked whether it frosts what is behind a window (see `system_frosts`).
+    static SETTINGS: Option<UISettings> = UISettings::new().ok();
+}
+
+/// Whether the system frosts what is behind a window now: its transparency effects on (as each window is drawn: the
+/// user may turn them off or on while Glance runs).
+fn system_frosts() -> bool {
+    SETTINGS.with(|settings| settings.as_ref().and_then(|settings| settings.AdvancedEffectsEnabled().ok()).unwrap_or(true))
+}
+
+/// This thread's dispatcher queue (made with its compositor).
+fn queue() -> Option<DispatcherQueue> {
+    COMPOSITOR.with(|cell| cell.borrow().as_ref().and_then(|(controller, _)| controller.DispatcherQueue().ok()))
 }
 
 fn compositor() -> Result<Compositor> {
@@ -132,6 +172,9 @@ pub struct Sheet {
 /// away), as large as it has been at most.
 struct Layer {
     pane: Option<(SpriteVisual, RectangleClip)>,
+    /// Its pane's own frosting where it is frosted from a picture, and the picture as its pane is placed over it
+    /// (see `Backdrop::Picture`).
+    own: Option<(CompositionEffectBrush, CompositionSurfaceBrush)>,
     seen: f32,
     content: SpriteVisual,
     surface: Option<CompositionDrawingSurface>,
@@ -145,10 +188,14 @@ pub struct Frosted {
     _target: DesktopWindowTarget,
     root: ContainerVisual,
     layers: Vec<Layer>,
-    /// Whether the system frosts what is behind the window, and the frosting its panes are drawn with, for the scale
-    /// it was made for.
+    /// Whether the system offers to frost what is behind the window (Windows 11), whether a picture of what is
+    /// behind may be taken for its panes (not, once one could not be frosted), and what they are frosted from now,
+    /// with the frosting made for the scale it was made for (the system's, one for all of them).
     offered: bool,
-    brush: Option<(f32, CompositionEffectBrush)>,
+    pictured: bool,
+    brush: Option<(f32, Backdrop, CompositionEffectFactory, Option<CompositionEffectBrush>)>,
+    /// What is behind the window, taken for its panes while they are frosted from a picture.
+    behind: Option<Rc<RefCell<Behind>>>,
     /// The device the drawing is made on.
     gfx: Rc<Gfx>,
     graphics: CompositionGraphicsDevice,
@@ -175,7 +222,7 @@ impl Frosted {
         let backdrop = BOOL::from(true);
         let offered = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &backdrop as *const _ as *const _, size_of::<BOOL>() as u32) }.is_ok();
         let graphics = graphics(&compositor, gfx)?;
-        Ok(Frosted { compositor, _target: target, root, layers: Vec::new(), offered, brush: None, gfx: gfx.clone(), graphics, hwnd, frosting: true, frost: 1.0, blur, saturation })
+        Ok(Frosted { compositor, _target: target, root, layers: Vec::new(), offered, pictured: super::scene::supported(), brush: None, behind: None, gfx: gfx.clone(), graphics, hwnd, frosting: true, frost: 1.0, blur, saturation })
     }
 
     /// Draws one frame on `gfx` (the thread's device: a new one, after the
@@ -203,10 +250,12 @@ impl Frosted {
         if !Rc::ptr_eq(gfx, &self.gfx) {
             self.graphics = graphics(&self.compositor, gfx)?;
             self.gfx = gfx.clone();
-            // (Their surfaces were the device's that is gone.)
+            // (Their surfaces were the device's that is gone, and what was behind was taken on it.)
             for layer in &mut self.layers {
                 layer.surface = None;
             }
+            self.let_behind_go();
+            self.brush = None;
         }
         self.root.SetSize(Vector2 { X: size.0 as f32, Y: size.1 as f32 })?;
         let children = self.root.Children()?;
@@ -221,18 +270,16 @@ impl Frosted {
         while self.layers.len() < sheets.len() {
             let content = self.compositor.CreateSpriteVisual()?;
             children.InsertAtTop(&content)?;
-            self.layers.push(Layer { pane: None, seen: 0.0, content, surface: None, size: (0, 0) });
+            self.layers.push(Layer { pane: None, own: None, seen: 0.0, content, surface: None, size: (0, 0) });
         }
         // A pane the compositor will not frost (an effect it cannot run) is
         // let go of, and the glass left clear: that is no lost device.
-        if self.offered && self.place(scale, sheets).is_err() {
-            for layer in &mut self.layers {
-                if let (Some((sprite, _)), true) = (layer.pane.take(), self.frosting) {
-                    let _ = children.Remove(&sprite);
-                }
-            }
+        if self.place(scale, sheets).is_err() {
+            self.panes_gone();
             self.offered = false;
+            self.pictured = false;
             self.brush = None;
+            self.let_behind_go();
         }
         for (at, (layer, sheet)) in self.layers.iter_mut().zip(sheets).enumerate() {
             let (left, top, width, height) = sheet.reach;
@@ -273,14 +320,54 @@ impl Frosted {
     /// Puts each sheet's pane where it says, frosted for `scale` (see `frost`), as much of it shown as it says and the
     /// glass is frosted (see `set_frost`); a sheet with none, its pane (had before) hidden.
     fn place(&mut self, scale: f32, sheets: &[Sheet]) -> Result<()> {
-        if self.brush.as_ref().is_none_or(|(made, _)| *made != scale) {
-            let brush = frost(&self.compositor, scale, (self.blur, self.saturation))?;
-            for (sprite, _) in self.layers.iter().filter_map(|layer| layer.pane.as_ref()) {
-                sprite.SetBrush(&brush)?;
+        // (What it is frosted from now: the system's backdrop where it frosts, else a picture of what is behind.)
+        let backdrop = if self.offered && system_frosts() {
+            Some(Backdrop::Host)
+        } else if self.pictured {
+            Some(Backdrop::Picture)
+        } else {
+            None
+        };
+        if self.brush.as_ref().map(|(made, from, ..)| (*made, *from)) != backdrop.map(|from| (scale, from)) {
+            // (Frosted anew: its panes made again with it.)
+            self.panes_gone();
+            self.brush = None;
+            if backdrop != Some(Backdrop::Picture) {
+                self.let_behind_go();
             }
-            self.brush = Some((scale, brush));
+            if let Some(from) = backdrop {
+                let factory = frosting(&self.compositor, scale, from, (self.blur, self.saturation))?;
+                let shared = match from {
+                    Backdrop::Host => {
+                        let brush = factory.CreateBrush()?;
+                        brush.SetSourceParameter(&HSTRING::from("backdrop"), &self.compositor.CreateHostBackdropBrush()?)?;
+                        Some(brush)
+                    }
+                    Backdrop::Picture => None,
+                };
+                self.brush = Some((scale, from, factory, shared));
+            }
         }
-        let Some((_, brush)) = &self.brush else { return Ok(()) };
+        let Some((from, factory, shared)) = self.brush.as_ref().map(|(_, from, factory, shared)| (*from, factory.clone(), shared.clone())) else { return Ok(()) };
+        let picture = match from {
+            Backdrop::Host => None,
+            Backdrop::Picture => {
+                if self.behind.is_none() {
+                    let Some(behind) = Behind::new(self.hwnd, &self.gfx, &self.graphics) else {
+                        // (No scene of what is behind to be had: its panes clear, and not asked again.)
+                        self.pictured = false;
+                        return Err(E_INVALIDARG.into());
+                    };
+                    let behind = Rc::new(RefCell::new(behind));
+                    BEHIND.with(|all| all.borrow_mut().push(Rc::downgrade(&behind)));
+                    self.behind = Some(behind);
+                }
+                let behind = self.behind.as_ref().expect("made above");
+                let mut behind = behind.borrow_mut();
+                behind.look();
+                Some((behind.surface.clone(), behind.from(self.hwnd)))
+            }
+        };
         let children = self.root.Children()?;
         for (layer, sheet) in self.layers.iter_mut().zip(sheets) {
             let Some(pane) = sheet.pane else {
@@ -295,13 +382,32 @@ impl Frosted {
                     let sprite = self.compositor.CreateSpriteVisual()?;
                     let clip = self.compositor.CreateRectangleClip()?;
                     sprite.SetClip(&clip)?;
-                    sprite.SetBrush(brush)?;
+                    match (&shared, &picture) {
+                        (Some(brush), _) => sprite.SetBrush(brush)?,
+                        (None, Some((surface, _))) => {
+                            // (Its own: the picture is placed under each pane as the pane is placed.)
+                            let source = self.compositor.CreateSurfaceBrushWithSurface(surface)?;
+                            source.SetStretch(CompositionStretch::None)?;
+                            source.SetHorizontalAlignmentRatio(0.0)?;
+                            source.SetVerticalAlignmentRatio(0.0)?;
+                            let brush = factory.CreateBrush()?;
+                            brush.SetSourceParameter(&HSTRING::from("backdrop"), &source)?;
+                            sprite.SetBrush(&brush)?;
+                            layer.own = Some((brush, source));
+                        }
+                        (None, None) => {}
+                    }
                     if self.frosting {
                         children.InsertBelow(&sprite, &layer.content)?;
                     }
                     layer.pane.insert((sprite, clip))
                 }
             };
+            // (The picture where the screen is behind the pane, however the pane is placed: drawn from the corner of
+            // what it stands for, which is `from` the window's.)
+            if let (Some((_, source)), Some((_, from))) = (&layer.own, &picture) {
+                source.SetTransformMatrix(Matrix3x2::translation(from.0, from.1) * inverse(pane.at))?;
+            }
             layer.seen = pane.seen.clamp(0.0, 1.0);
             sprite.SetIsVisible(true)?;
             sprite.SetOpacity(self.frost * layer.seen)?;
@@ -326,15 +432,21 @@ impl Frosted {
     /// it must draw the game behind into the window every frame, which
     /// costs the game frames whether or not any of it then shows.
     pub fn set_frost(&mut self, frost: f32) {
-        if !self.offered {
+        if !self.offered && !self.pictured {
             return;
         }
         let frost = frost.clamp(0.0, 1.0);
         self.frost = frost;
         let wanted = frost > 0.0;
         if wanted != self.frosting {
-            let asked = BOOL::from(wanted);
-            let _ = unsafe { DwmSetWindowAttribute(self.hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &asked as *const _ as *const _, size_of::<BOOL>() as u32) };
+            if self.offered {
+                let asked = BOOL::from(wanted);
+                let _ = unsafe { DwmSetWindowAttribute(self.hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &asked as *const _ as *const _, size_of::<BOOL>() as u32) };
+            }
+            // (Nothing frosted, nothing of what is behind taken for it.)
+            if !wanted {
+                self.rest_behind();
+            }
             if let Ok(children) = self.root.Children() {
                 for layer in &self.layers {
                     if let Some((sprite, _)) = &layer.pane {
@@ -351,18 +463,225 @@ impl Frosted {
         }
     }
 
-    /// Lets go of the drawing memory while the window is away.
+    /// Lets go of the drawing memory while the window is away, and looks no more at what is behind it.
     pub fn release(&mut self) {
         for layer in &mut self.layers {
             if layer.surface.take().is_some() {
                 let _ = layer.content.SetBrush(None);
             }
         }
+        self.rest_behind();
+    }
+
+    /// Its panes gone from what is composed, to be made again as they are next placed.
+    fn panes_gone(&mut self) {
+        let Ok(children) = self.root.Children() else { return };
+        for layer in &mut self.layers {
+            layer.own = None;
+            if let (Some((sprite, _)), true) = (layer.pane.take(), self.frosting) {
+                let _ = children.Remove(&sprite);
+            }
+        }
+    }
+
+    /// What is behind it no longer put together, till it is drawn again (see `Behind::look`).
+    fn rest_behind(&mut self) {
+        if let Some(behind) = &self.behind {
+            if let Ok(mut behind) = behind.try_borrow_mut() {
+                behind.rest();
+            }
+        }
+    }
+
+    /// What is behind it let go of: its scene kept for another window of the thread (see `SPARE`).
+    fn let_behind_go(&mut self) {
+        let Some(behind) = self.behind.take() else { return };
+        if let Ok(behind) = Rc::try_unwrap(behind) {
+            let Behind { mut scene, gfx, .. } = behind.into_inner();
+            scene.rest();
+            SPARE.with(|spare| spare.borrow_mut().push((Rc::downgrade(&gfx), scene)));
+        }
     }
 }
 
-/// The backdrop, frosted: blurred further by `blur` (DIPs) at `scale`, `saturation` of its colour left.
-fn frost(compositor: &Compositor, scale: f32, (blur, saturation): (f32, f32)) -> Result<CompositionEffectBrush> {
+impl Drop for Frosted {
+    fn drop(&mut self) {
+        self.let_behind_go();
+    }
+}
+
+/// What a window's panes are frosted from: the system's backdrop of what is behind the window (Windows 11, its
+/// transparency effects on), or a picture of what is behind it that Glance takes itself (see `Behind`), blurred first
+/// as much as the system's backdrop is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Backdrop {
+    Host,
+    Picture,
+}
+
+/// What is behind a window whose panes are frosted from a picture: a scene of it (see `scene`), and the picture last
+/// taken, on a surface the panes' frosting is drawn from.
+struct Behind {
+    hwnd: HWND,
+    scene: super::scene::Scene,
+    gfx: Rc<Gfx>,
+    surface: CompositionDrawingSurface,
+    /// How large the surface is (physical px).
+    size: (i32, i32),
+    /// What the picture on the surface stands for, from its corner (physical screen px): the window as it was when
+    /// last asked for.
+    area: RECT,
+    /// When what is behind was last put together for it, none while it rests.
+    arranged: Option<Instant>,
+}
+
+impl Behind {
+    /// What is behind `hwnd`, its scene one kept (made on `gfx`'s device) or made anew, its picture on a surface of
+    /// `graphics`'. None where no scene can be had.
+    fn new(hwnd: HWND, gfx: &Rc<Gfx>, graphics: &CompositionGraphicsDevice) -> Option<Behind> {
+        let area = window_rect(hwnd);
+        let kept = SPARE.with(|spare| {
+            let mut spare = spare.borrow_mut();
+            // (Those of a device gone, gone with it.)
+            spare.retain(|(on, _)| on.strong_count() > 0);
+            let at = spare.iter().position(|(on, _)| on.upgrade().is_some_and(|on| Rc::ptr_eq(&on, gfx)))?;
+            Some(spare.swap_remove(at).1)
+        });
+        let scene = match kept {
+            Some(scene) => scene,
+            None => {
+                // (A picture come, or what is behind changed: told on this thread, as its messages are seen.)
+                let queue = queue()?;
+                let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    let _ = queue.TryEnqueue(&DispatcherQueueHandler::new(|| {
+                        taken();
+                        Ok(())
+                    }));
+                });
+                super::scene::Scene::new(area, wake, gfx)?
+            }
+        };
+        let surface = graphics.CreateDrawingSurface2(SizeInt32 { Width: 1, Height: 1 }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied).ok()?;
+        Some(Behind { hwnd, scene, gfx: gfx.clone(), surface, size: (1, 1), area: RECT::default(), arranged: None })
+    }
+
+    /// Asked for where its window is now: what is behind put together again where the window has moved, or a while
+    /// has gone by, and a picture of it wanted. The window not shown yet, the screen there is copied at once (it is
+    /// what is behind), so that its glass is frosted from its first frame.
+    fn look(&mut self) {
+        let rect = window_rect(self.hwnd);
+        let moved = rect != self.area;
+        if moved {
+            let wanted = ((rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1));
+            if wanted.0 > self.size.0 || wanted.1 > self.size.1 {
+                let size = (wanted.0.max(self.size.0), wanted.1.max(self.size.1));
+                if self.surface.Resize(SizeInt32 { Width: size.0, Height: size.1 }).is_ok() {
+                    self.size = size;
+                }
+            }
+            self.area = rect;
+        }
+        if moved || self.arranged.is_none_or(|at| at.elapsed() >= LOOK_AGAIN) {
+            self.scene.arrange(rect, self.hwnd);
+            self.scene.want(false);
+            self.arranged = Some(Instant::now());
+            if !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                if let Some(capture) = super::backdrop::Capture::take(rect) {
+                    let _ = self.put(&capture);
+                }
+            }
+        }
+    }
+
+    /// Where the corner of what the picture stands for is from the window's corner (physical px).
+    fn from(&self, hwnd: HWND) -> (f32, f32) {
+        let window = window_rect(hwnd);
+        ((self.area.left - window.left) as f32, (self.area.top - window.top) as f32)
+    }
+
+    /// A picture of what is behind come, put where the panes are frosted from; what is behind changed meanwhile,
+    /// another wanted while the window is up (live, as the system's backdrop is), else nothing more put together.
+    fn taken(&mut self) {
+        if let Some(capture) = self.scene.ready() {
+            let _ = self.put(&capture);
+        }
+        if self.scene.fresh() && self.arranged.is_some() {
+            if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                self.scene.want(false);
+            } else {
+                self.rest();
+            }
+        }
+    }
+
+    /// Nothing of what is behind put together till it is asked for again.
+    fn rest(&mut self) {
+        if self.arranged.take().is_some() {
+            self.scene.rest();
+        }
+    }
+
+    /// `capture` drawn on the surface, where it was taken from the corner of what the surface stands for.
+    fn put(&self, capture: &super::backdrop::Capture) -> Result<()> {
+        let interop: ICompositionDrawingSurfaceInterop = self.surface.cast()?;
+        let mut offset = POINT::default();
+        let dc: ID2D1DeviceContext = unsafe { interop.BeginDraw(None, &mut offset)? };
+        let drawn = (|| -> Result<()> {
+            let bitmap = capture.bitmap(&dc, 1.0)?;
+            unsafe {
+                dc.SetDpi(96.0, 96.0);
+                dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+                dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                let at = Vector2 { X: (capture.rect.left - self.area.left) as f32, Y: (capture.rect.top - self.area.top) as f32 };
+                dc.DrawImage(&bitmap, Some(&at), None, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Default::default());
+            }
+            Ok(())
+        })();
+        let ended = unsafe { interop.EndDraw() };
+        drawn?;
+        ended
+    }
+}
+
+/// A picture of what is behind come for one of this thread's windows (see `Behind::new`): each told.
+fn taken() {
+    let all: Vec<Rc<RefCell<Behind>>> = BEHIND.with(|all| {
+        let mut all = all.borrow_mut();
+        all.retain(|behind| behind.strong_count() > 0);
+        all.iter().filter_map(Weak::upgrade).collect()
+    });
+    for behind in all {
+        // (One being asked for meanwhile is asked again as it is drawn.)
+        if let Ok(mut behind) = behind.try_borrow_mut() {
+            behind.taken();
+        }
+    }
+}
+
+/// Where `hwnd` is on the screen (physical px).
+fn window_rect(hwnd: HWND) -> RECT {
+    let mut rect = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
+    rect
+}
+
+/// The placing that undoes `m`.
+fn inverse(m: Matrix3x2) -> Matrix3x2 {
+    let det = m.M11 * m.M22 - m.M12 * m.M21;
+    if det == 0.0 {
+        return Matrix3x2::identity();
+    }
+    let (a, b, c, d) = (m.M22 / det, -m.M12 / det, -m.M21 / det, m.M11 / det);
+    Matrix3x2 { M11: a, M12: b, M21: c, M22: d, M31: -(m.M31 * a + m.M32 * c), M32: -(m.M31 * b + m.M32 * d) }
+}
+
+/// How what is behind is frosted: blurred further by `blur` (DIPs) at `scale`, `saturation` of its colour left; a
+/// picture Glance took blurred first as much as the system's backdrop is (see `HOST_BLUR`), as one blur.
+fn frosting(compositor: &Compositor, scale: f32, from: Backdrop, (blur, saturation): (f32, f32)) -> Result<CompositionEffectFactory> {
+    let blur = match from {
+        Backdrop::Host => blur,
+        Backdrop::Picture => (HOST_BLUR * HOST_BLUR + blur * blur).sqrt(),
+    };
     let single = |v: f32| -> Result<IPropertyValue> { PropertyValue::CreateSingle(v)?.cast() };
     let whole = |v: u32| -> Result<IPropertyValue> { PropertyValue::CreateUInt32(v)?.cast() };
     let backdrop: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
@@ -370,9 +689,7 @@ fn frost(compositor: &Compositor, scale: f32, (blur, saturation): (f32, f32)) ->
     // Blurred with its edges hard: the pane's rim is not darkened by
     // the transparent nothing past it.
     let blurred: IGraphicsEffect = Effect { id: CLSID_D2D1GaussianBlur, properties: vec![single(blur * scale)?, whole(1)?, whole(1)?], source: softened.cast()? }.into();
-    let brush = compositor.CreateEffectFactory(&blurred)?.CreateBrush()?;
-    brush.SetSourceParameter(&HSTRING::from("backdrop"), &compositor.CreateHostBackdropBrush()?)?;
-    Ok(brush)
+    compositor.CreateEffectFactory(&blurred)
 }
 
 /// A placing in the plane (`Matrix3x2`) as the compositor places a visual: its z left as it is.
@@ -400,4 +717,26 @@ fn four_by_four(m: Matrix3x2) -> Matrix4x4 {
 /// The compositor's drawing device on `gfx`'s Direct2D device.
 fn graphics(compositor: &Compositor, gfx: &Gfx) -> Result<CompositionGraphicsDevice> {
     unsafe { compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&gfx.device) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pane placed as a menu comes in (made larger, moved), and turned: the picture under it, placed by what undoes
+    /// its placing, lies where the screen is behind it (a point of the window comes back to itself).
+    #[test]
+    fn the_picture_under_a_pane_lies_where_the_screen_is() {
+        let placings = [
+            Matrix3x2::scale(0.96, 0.96) * Matrix3x2::translation(24.0, 40.0),
+            Matrix3x2::rotation(12.0) * Matrix3x2::translation(-3.0, 7.5),
+            Matrix3x2::identity(),
+        ];
+        for at in placings {
+            let both = inverse(at) * at;
+            for (got, want) in [(both.M11, 1.0), (both.M12, 0.0), (both.M21, 0.0), (both.M22, 1.0), (both.M31, 0.0), (both.M32, 0.0)] {
+                assert!((got - want).abs() < 1e-4, "{both:?}");
+            }
+        }
+    }
 }

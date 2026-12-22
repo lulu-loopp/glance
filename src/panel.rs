@@ -642,7 +642,15 @@ impl Controller {
         self.in_front(front, 1);
     }
 
-    /// The window `front` in front, or none (`which`: 0 the settings, 1 the page beside), told to the panel's thread.
+    /// The search is up (`Some`: its window), or no longer: the panels and the widgets give way to it meanwhile, so that
+    /// none comes over it as it is drawn again or comes to the top (a workbench stuck to the screen's edge it was
+    /// called up from came over it). Told by the search's thread.
+    pub fn search_front(&self, front: Option<HWND>) {
+        self.in_front(front, 2);
+    }
+
+    /// The window `front` in front, or none (`which`: 0 the settings, 1 the page beside, 2 the search), told to the
+    /// panel's thread.
     fn in_front(&self, front: Option<HWND>, which: isize) {
         let sink = self.sink.load(Ordering::Acquire);
         if sink != 0 {
@@ -829,8 +837,8 @@ impl Controller {
         // A menu up, and what it is for: run by this loop, as every other window of this thread is (see `menu::Menu`).
         let mut menu: Option<(crate::ui::menu::Menu, MenuFor)> = None;
         let mut closing_press = ClosingPress::default();
-        // The windows in front the panel and the widgets give way to: the settings, the page beside.
-        let mut in_front: (Option<HWND>, Option<HWND>) = (None, None);
+        // The windows in front the panel and the widgets give way to: the settings, the page beside, the search.
+        let mut in_front: (Option<HWND>, Option<HWND>, Option<HWND>) = (None, None, None);
         let mut msg = MSG::default();
         // In motion: when the next frame is due, with the screen's. Messages
         // that come before are taken as they come, not each followed by a
@@ -922,13 +930,13 @@ impl Controller {
                     crate::ui::calendar::edit::close(false);
                     rename_closed(&mut panels, &mut widgets);
                 }
-                // The panels under what is in front of them: a menu up; the settings, but for one pressed since they came
-                // in front (in use). Not under the page beside: over it, always (its window's room for its shadow lay
-                // over the panel's edge, taking presses meant for the panel's buttons there; placed again above all as
-                // they are drawn, a panel came over it and went under it by turns).
+                // The panels under what is in front of them: a menu up; the search; the settings, but for one pressed
+                // since they came in front (in use). Not under the page beside: over it, always (its window's room for
+                // its shadow lay over the panel's edge, taking presses meant for the panel's buttons there; placed again
+                // above all as they are drawn, a panel came over it and went under it by turns).
                 let menu_up = menu.as_ref().map(|(open, _)| open.hwnd()).or_else(crate::ui::menu::going_window);
                 for panel in panels.iter_mut() {
-                    let give_way = menu_up.or(in_front.0.filter(|_| !panel.forward));
+                    let give_way = menu_up.or(in_front.2).or(in_front.0.filter(|_| !panel.forward));
                     if panel.window.gives_way_to() != give_way {
                         panel.window.yield_to(give_way);
                     }
@@ -1651,7 +1659,7 @@ impl Controller {
                             }
                             panel.settings_front(front);
                         }
-                    } else {
+                    } else if msg.lParam.0 == 1 {
                         in_front.1 = front;
                         // (A page come up: the panels over it, as they stay.)
                         if front.is_some() {
@@ -1659,8 +1667,12 @@ impl Controller {
                                 panel.window.stand_again();
                             }
                         }
+                    } else {
+                        // (The search up: the panels under it as they are next looked at, see `give_way`.)
+                        in_front.2 = front;
                     }
-                    widgets.settings_front(in_front.1.or(in_front.0));
+                    // (The search over all of them while it is up: it is gone as anything else comes in front.)
+                    widgets.settings_front(in_front.2.or(in_front.1).or(in_front.0));
                 }
                 RESTYLE => {
                     for panel in panels.iter_mut() {

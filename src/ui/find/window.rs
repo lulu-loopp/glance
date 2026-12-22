@@ -830,6 +830,9 @@ impl Finder {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
         }
         crate::widget::own_window_changed(self.rect);
+        if let Some(app) = crate::running() {
+            app.controller.search_front(Some(self.hwnd));
+        }
         self.come_forward();
     }
 
@@ -878,6 +881,9 @@ impl Finder {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         crate::widget::own_window_changed(self.rect);
+        if let Some(app) = crate::running() {
+            app.controller.search_front(None);
+        }
         self.pressed = None;
         self.selecting = false;
         self.preview_owed = false;
