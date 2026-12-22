@@ -702,10 +702,16 @@ pub fn run() {
         elevation::forget_download();
         let exe = std::env::current_exe().expect("own path");
         elevation::ensure_pawnio(&exe.with_file_name("resources").join("PawnIO_setup.exe"));
+        thread::Builder::new().name("glance: firewall kept".into()).spawn(phone::keep_firewall).expect("a thread started");
     }
 
     // The readings: from the sensors' process, started now if it is not running; else Glance's own.
     let (mut info, mut source) = source::open();
+    // (Elevated, with no sensors' process, the OpenRGB that lights the memory is run here, as they would run it, once
+    // the hardware has been looked at: none else runs it, and the phone helper waits for it to light anything.)
+    if elevation::is_elevated() {
+        openrgb::watch();
+    }
     // Each GPU by the number it was given.
     let new_gpus = settings::slot_gpus(&mut info.gpus, &mut settings.gpu_slots);
     let gpu_slots = settings.gpu_slots.clone();

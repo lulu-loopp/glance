@@ -1077,6 +1077,40 @@ mod mchose {
     /// How long a question waits for its answer, and how often the second protocol's is asked.
     const WAITED: Duration = Duration::from_millis(300);
     const G3_TRIES: usize = 3;
+    /// The fourth protocol, the newer mice's (the A7 V3, A5 V3, K7 V2 Ultra+ and the rest of their generation, as
+    /// MCHOSE's M HUB drives them): its vendor, its receivers (each shared by the whole generation), the mice on their
+    /// own cables, its vendor collection (usage page and usage, the first protocol's too: it is told apart by the
+    /// product), its report (its id, 'M', first, then 63 bytes), and its question of the mouse's state.
+    const V3_VENDOR: u16 = 0x3837;
+    const V3_RECEIVERS: [u16; 3] = [0x1014, 0x1016, 0x1018];
+    const V3_MICE: [u16; 14] = [0x4026, 0x4027, 0x4028, 0x4029, 0x402A, 0x4030, 0x4031, 0x4032, 0x4033, 0x4034, 0x4035, 0x4036, 0x4037, 0x4038];
+    const V3_PAGE: u16 = 0xFF01;
+    const V3_USAGE: u16 = 0x0001;
+    const V3_REPORT: u8 = 0x4D;
+    const V3_REPORT_LENGTH: usize = 64;
+    const V3_STATE: u16 = 0x0900;
+    /// How long its answer is waited for: a receiver answers at once where it can, else after a second it defers by
+    /// (its mouse not reached yet, or what it was asked not served).
+    const V3_WAITED: Duration = Duration::from_millis(1500);
+    /// How often it is asked while the receiver says it cannot answer yet, and how long after.
+    const V3_BUSY_TRIES: usize = 3;
+    const V3_BUSY_AGAIN: Duration = Duration::from_millis(30);
+    /// The fifth protocol, the newer keyboards' receiver (the K99 V3's and K87S's, as M HUB drives them), its
+    /// collection (unnumbered reports, 64 bytes after their id 0, on the generic desktop page with no usage), and the
+    /// head of its frames, asked and answered.
+    const KEYS_RECEIVERS: [u16; 1] = [0x3033];
+    const KEYS_PAGE: u16 = 0x0001;
+    const KEYS_USAGE: u16 = 0x0000;
+    const KEYS_REPORT_LENGTH: usize = 65;
+    const KEYS_ASKED: u8 = 0x55;
+    const KEYS_ANSWERED: u8 = 0xAA;
+    /// Its commands: the keyboard's base (the profile in use first) and a profile's settings (each 64 bytes, its
+    /// charge at 32: a percent in the low seven bits, the highest set while it charges); and how much of them is asked.
+    const KEYS_BASE: u8 = 0x04;
+    const KEYS_PROFILE: u8 = 0x05;
+    const KEYS_READ: u8 = 56;
+    const KEYS_PROFILE_LENGTH: u16 = 64;
+    const KEYS_CHARGE: usize = 32;
 
     /// What a receiver or cable answered.
     #[derive(Clone, Debug, PartialEq)]
@@ -1084,7 +1118,7 @@ mod mchose {
         /// The device read: what it is, its vendor and product where the reply tells them, its charge, whether it
         /// charges, and whether it was read on its cable.
         Read { kind: Kind, mouse: Option<(u16, u16)>, level: u8, charging: bool, cable: bool },
-        /// The receiver says its device is not there (asleep, or off): what it is (a mouse, or a headset).
+        /// The receiver says its device is not there (asleep, or off): what it is (a mouse, a keyboard or a headset).
         Away(Kind),
     }
 
@@ -1129,8 +1163,30 @@ mod mchose {
                 answers.retain(|(there, _, answer)| !(*there == at && answer.is_none()));
                 answers.push((at, name, answer));
             }
+            for path in hid::paths(&format!("{V3_VENDOR:04x}")) {
+                let Some(product) = hid::product(&path) else { continue };
+                let (mouse, keys) = (V3_RECEIVERS.contains(&product) || V3_MICE.contains(&product), KEYS_RECEIVERS.contains(&product));
+                let Some(at) = hardware(&path).filter(|_| mouse || keys) else { continue };
+                if answers.iter().any(|(there, _, answer)| *there == at && answer.is_some()) {
+                    continue;
+                }
+                let channel = if mouse {
+                    hid::Collection::open(&path, |caps| caps.UsagePage == V3_PAGE && caps.Usage == V3_USAGE).filter(|channel| channel.output == V3_REPORT_LENGTH)
+                } else {
+                    hid::Collection::open(&path, |caps| caps.UsagePage == KEYS_PAGE && caps.Usage == KEYS_USAGE).filter(|channel| channel.output == KEYS_REPORT_LENGTH)
+                };
+                let Some(mut channel) = channel else { continue };
+                let answer = if mouse { v3(&mut channel, !V3_RECEIVERS.contains(&product)) } else { keys_state(&mut channel) };
+                let name = channel.product_name().unwrap_or_else(|| "MCHOSE".into());
+                answers.retain(|(there, _, answer)| !(*there == at && answer.is_none()));
+                answers.push((at, name, answer));
+            }
             for vendor in vendors {
                 for path in hid::paths(&format!("{vendor:04x}")) {
+                    // (The newer mice and keyboards share the first protocol's collection, and are asked as above.)
+                    if vendor == V3_VENDOR && hid::product(&path).is_some_and(|product| V3_RECEIVERS.contains(&product) || V3_MICE.contains(&product) || KEYS_RECEIVERS.contains(&product)) {
+                        continue;
+                    }
                     let Some(at) = hardware(&path) else { continue };
                     // (One device has several collections: the first to answer speaks for it.)
                     if answers.iter().any(|(there, _, answer)| *there == at && answer.is_some()) {
@@ -1179,6 +1235,13 @@ mod mchose {
                 }
             }
             self.last.retain(|at, _| answers.iter().any(|(there, ..)| there == at));
+            // (What a device was read at, through one receiver or cable, is what it was last read at through the others:
+            // a mouse charged on its cable shows its charge once back on its receiver, asleep.)
+            for fresh in &read {
+                for last in self.last.values_mut().filter(|last| last.key == fresh.key) {
+                    last.level = fresh.level;
+                }
+            }
             kept.retain(|device: &Device| !read.iter().any(|fresh: &Device| fresh.key == device.key));
             read.extend(kept);
             read
@@ -1324,6 +1387,166 @@ mod mchose {
         let told = *state.get(1)?;
         let level = Some(told & 0x7F).filter(|level| *level <= 100)?;
         Some(Answer::Read { kind: Kind::Headset, mouse: None, level, charging: told & 0x80 != 0, cable: false })
+    }
+
+    /// What a reply to the fourth protocol tells, apart from data.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) enum V3Reply {
+        /// The data answering what was asked.
+        Data(Vec<u8>),
+        /// The one byte 0xFF: the receiver cannot answer yet (its mouse is not reached).
+        Busy,
+        /// Command 0 with no data and no checksum: what was asked is not served.
+        Refused,
+    }
+
+    /// The fourth protocol: the mouse's state, asked of `channel` (its output report 64 long), `cable` where it is the
+    /// mouse's own cable rather than a receiver. None where it was not answered.
+    fn v3(channel: &mut hid::Collection, cable: bool) -> Option<Answer> {
+        let asked = v3_asked(V3_STATE);
+        // (A mouse waking answers it cannot yet a time or two: it is asked again a moment later, as M HUB does.)
+        for _ in 0..V3_BUSY_TRIES {
+            channel.read();
+            if !channel.write(&asked, WAITED) {
+                return None;
+            }
+            let until = Instant::now() + V3_WAITED;
+            let reply = loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return None;
+                }
+                if let Some(reply) = channel.next(left).and_then(|report| v3_reply(&report, V3_STATE)) {
+                    break reply;
+                }
+            };
+            match reply {
+                V3Reply::Data(data) => return v3_answer(&data, cable),
+                V3Reply::Refused => return None,
+                V3Reply::Busy => std::thread::sleep(V3_BUSY_AGAIN),
+            }
+        }
+        Some(Answer::Away(Kind::Mouse))
+    }
+
+    /// The fourth protocol's question of `command`, with no data: its report's id, the protocol's version (1), a
+    /// checksum told (1), no data, the command (low byte first), no business code, sequence 0, then the checksum (the
+    /// bytes from the flags to the sequence XORed), the rest zeros.
+    pub(super) fn v3_asked(command: u16) -> Vec<u8> {
+        let mut report = vec![0u8; V3_REPORT_LENGTH];
+        let [low, high] = command.to_le_bytes();
+        report[..8].copy_from_slice(&[V3_REPORT, 0x01, 0x01, 0x00, low, high, 0x00, 0x00]);
+        report[8] = report[2..8].iter().fold(0, |sum, byte| sum ^ byte);
+        report
+    }
+
+    /// What an input report answers `command` with, by the fourth protocol (laid out as its question): none where it is
+    /// no reply to it, or its checksum, where it tells one, is wrong.
+    pub(super) fn v3_reply(report: &[u8], command: u16) -> Option<V3Reply> {
+        if report.first() != Some(&V3_REPORT) {
+            return None;
+        }
+        let body = &report[1..];
+        let (flags, length, told) = (*body.get(1)?, usize::from(*body.get(2)?), u16::from_le_bytes([*body.get(3)?, *body.get(4)?]));
+        if told == 0 && flags == 0 && length == 0 {
+            return Some(V3Reply::Refused);
+        }
+        if told != command {
+            return None;
+        }
+        let data = body.get(7..7 + length)?;
+        if flags & 0x01 != 0 && body.get(1..7 + length)?.iter().fold(0, |sum, byte| sum ^ byte) != *body.get(7 + length)? {
+            return None;
+        }
+        Some(if data == [0xFF] { V3Reply::Busy } else { V3Reply::Data(data.to_vec()) })
+    }
+
+    /// What the state tells: its vendor and product (each low byte first), its link (at 10, 0 where the mouse is not
+    /// on the air), whether it charges (11), its charge (12, a percent). The mouse away where its receiver has lost
+    /// it, none where it tells no charge.
+    pub(super) fn v3_answer(state: &[u8], cable: bool) -> Option<Answer> {
+        if state.len() < 14 {
+            return None;
+        }
+        if !cable && state[10] == 0 {
+            return Some(Answer::Away(Kind::Mouse));
+        }
+        let level = Some(state[12]).filter(|level| *level <= 100)?;
+        let mouse = Some((u16::from_le_bytes([state[0], state[1]]), u16::from_le_bytes([state[2], state[3]]))).filter(|(vendor, _)| *vendor != 0);
+        Some(Answer::Read { kind: Kind::Mouse, mouse, level, charging: state[11] != 0, cable })
+    }
+
+    /// The fifth protocol: the keyboard's charge, read from the settings of the profile it uses, asked of `channel`
+    /// (its output report 65 long). Nothing is written to it. None where it was not answered.
+    fn keys_state(channel: &mut hid::Collection) -> Option<Answer> {
+        let base = keys_ask(channel, KEYS_BASE, 0)?;
+        let profile = keys_profile(&base)?;
+        let settings = keys_ask(channel, KEYS_PROFILE, u16::from(profile) * KEYS_PROFILE_LENGTH)?;
+        keys_answer(&settings)
+    }
+
+    /// What the keyboard answers the read of `command` at `offset` with (see `keys_data`), asked again where it did
+    /// not answer.
+    fn keys_ask(channel: &mut hid::Collection, command: u8, offset: u16) -> Option<Vec<u8>> {
+        let question = keys_asked(command, offset);
+        for _ in 0..G3_TRIES {
+            channel.read();
+            if !channel.write(&question, WAITED) {
+                return None;
+            }
+            let until = Instant::now() + WAITED;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                if let Some(data) = channel.next(left).and_then(|report| keys_data(&report, command, offset)) {
+                    return Some(data);
+                }
+            }
+        }
+        None
+    }
+
+    /// The fifth protocol's read of `command` at `offset`: its report's id (0), then `55`, the command, 0, the checksum
+    /// (the sum of every byte after it), how much is read (56), the offset (low byte first), 0, the rest zeros.
+    pub(super) fn keys_asked(command: u8, offset: u16) -> Vec<u8> {
+        let mut report = vec![0u8; KEYS_REPORT_LENGTH];
+        let [low, high] = offset.to_le_bytes();
+        report[1..9].copy_from_slice(&[KEYS_ASKED, command, 0x00, 0x00, KEYS_READ, low, high, 0x00]);
+        report[4] = report[5..].iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        report
+    }
+
+    /// The data of an input report answering the read of `command` at `offset`: its id (0), then `AA`, the command,
+    /// two bytes, how much was read, the offset, a byte, then the data. None where it is no such reply.
+    pub(super) fn keys_data(report: &[u8], command: u8, offset: u16) -> Option<Vec<u8>> {
+        if report.first() != Some(&0) {
+            return None;
+        }
+        let reply = report.get(1..)?;
+        let [low, high] = offset.to_le_bytes();
+        if reply.get(..2)? != [KEYS_ANSWERED, command] || *reply.get(4)? != KEYS_READ || reply.get(5..7)? != [low, high] {
+            return None;
+        }
+        reply.get(8..8 + usize::from(KEYS_READ)).map(<[u8]>::to_vec)
+    }
+
+    /// The profile in use, as the base tells it: its first byte, a slot (0 to 3), the profile in that slot where the
+    /// four slots (bytes 2 to 5) hold the four profiles, else the slot itself. None where it tells no slot.
+    pub(super) fn keys_profile(base: &[u8]) -> Option<u8> {
+        let slot = *base.first().filter(|slot| **slot < 4)?;
+        let slots = base.get(2..6)?;
+        let mut sorted = slots.to_vec();
+        sorted.sort_unstable();
+        Some(if sorted == [0, 1, 2, 3] { slots[usize::from(slot)] } else { slot })
+    }
+
+    /// What a profile's settings tell of the charge: none where it is past 100.
+    pub(super) fn keys_answer(settings: &[u8]) -> Option<Answer> {
+        let told = *settings.get(KEYS_CHARGE)?;
+        let level = Some(told & 0x7F).filter(|level| *level <= 100)?;
+        Some(Answer::Read { kind: Kind::Keyboard, mouse: None, level, charging: told & 0x80 != 0, cable: false })
     }
 }
 
@@ -1902,8 +2125,109 @@ mod xbox {
 #[cfg(test)]
 mod tests {
     mod mchose_mice {
-        use super::super::mchose::{g3_answer, headset_answer, headset_asked, headset_data, state_answer, state_asked, Answer, Reader};
+        use super::super::mchose::{
+            g3_answer, headset_answer, headset_asked, headset_data, keys_answer, keys_asked, keys_data, keys_profile, state_answer, state_asked, v3_answer, v3_asked, v3_reply, Answer, Reader, V3Reply,
+        };
         use super::super::*;
+
+        /// A reply by the fourth protocol to `command`, carrying `data`, its checksum told.
+        fn v3_framed(command: u16, data: &[u8]) -> Vec<u8> {
+            let mut report = vec![0u8; 64];
+            let [low, high] = command.to_le_bytes();
+            report[..8].copy_from_slice(&[0x4D, 0x01, 0x01, data.len() as u8, low, high, 0x00, 0x00]);
+            report[8..8 + data.len()].copy_from_slice(data);
+            report[8 + data.len()] = report[2..8 + data.len()].iter().fold(0, |sum, byte| sum ^ byte);
+            report
+        }
+
+        /// The state an A7 V3 Ultra+ gave behind its receiver (its data alone, as OpenMouse's diagnostics recorded it):
+        /// 85 %, charging.
+        const A7_V3_STATE: [u8; 16] = [0x37, 0x38, 0x26, 0x40, 0x04, 0x00, 0x00, 0x00, 0x00, 0x10, 0x02, 0x01, 0x55, 0x00, 0x08, 0xE4];
+
+        /// The state is asked as M HUB asks it: 'M', version 1, a checksum told, no data, 0x0900, the checksum.
+        #[test]
+        fn the_newer_mice_are_asked_their_state() {
+            let asked = v3_asked(0x0900);
+            assert_eq!(asked.len(), 64);
+            assert_eq!(&asked[..9], &[0x4D, 0x01, 0x01, 0x00, 0x00, 0x09, 0x00, 0x00, 0x08]);
+            assert!(asked[9..].iter().all(|byte| *byte == 0));
+        }
+
+        /// The state a real mouse gave is read: its charge, that it charges, its own vendor and product, on its
+        /// receiver. On its cable it is read whatever its link says.
+        #[test]
+        fn a_newer_mouse_is_read() {
+            let Some(V3Reply::Data(state)) = v3_reply(&v3_framed(0x0900, &A7_V3_STATE), 0x0900) else { panic!("no data") };
+            assert_eq!(state, A7_V3_STATE);
+            assert_eq!(v3_answer(&state, false), Some(Answer::Read { kind: Kind::Mouse, mouse: Some((0x3837, 0x4026)), level: 85, charging: true, cable: false }));
+            let mut wired = A7_V3_STATE;
+            wired[10] = 0;
+            wired[11] = 0;
+            assert_eq!(v3_answer(&wired, true), Some(Answer::Read { kind: Kind::Mouse, mouse: Some((0x3837, 0x4026)), level: 85, charging: false, cable: true }));
+        }
+
+        /// A receiver whose mouse is off the air, or that cannot reach it yet, tells it away. A refusal, another
+        /// command's reply, a wrong checksum, another report or a charge past 100 tell nothing of it.
+        #[test]
+        fn a_newer_mouse_away_or_not_told() {
+            let mut off = A7_V3_STATE;
+            off[10] = 0;
+            assert_eq!(v3_answer(&off, false), Some(Answer::Away(Kind::Mouse)));
+            assert_eq!(v3_reply(&v3_framed(0x0900, &[0xFF]), 0x0900), Some(V3Reply::Busy));
+            let mut refused = vec![0u8; 64];
+            refused[0] = 0x4D;
+            refused[1] = 0x01;
+            refused[7] = 0xFF;
+            assert_eq!(v3_reply(&refused, 0x0900), Some(V3Reply::Refused));
+            assert_eq!(v3_reply(&v3_framed(0x0002, &A7_V3_STATE), 0x0900), None);
+            let mut wrong = v3_framed(0x0900, &A7_V3_STATE);
+            wrong[8 + A7_V3_STATE.len()] ^= 1;
+            assert_eq!(v3_reply(&wrong, 0x0900), None);
+            let mut other = v3_framed(0x0900, &A7_V3_STATE);
+            other[0] = 0x11;
+            assert_eq!(v3_reply(&other, 0x0900), None);
+            let mut past = A7_V3_STATE;
+            past[12] = 101;
+            assert_eq!(v3_answer(&past, false), None);
+            assert_eq!(v3_answer(&A7_V3_STATE[..13], false), None);
+        }
+
+        /// The keyboard's reads: id 0, `55`, the command, the checksum (the sum of what follows), 56, the offset.
+        #[test]
+        fn the_newer_keyboards_are_asked_to_read() {
+            let base = keys_asked(0x04, 0);
+            assert_eq!(base.len(), 65);
+            assert_eq!(&base[..9], &[0x00, 0x55, 0x04, 0x00, 0x38, 0x38, 0x00, 0x00, 0x00]);
+            let profile = keys_asked(0x05, 128);
+            assert_eq!(&profile[..9], &[0x00, 0x55, 0x05, 0x00, 0xB8, 0x38, 0x80, 0x00, 0x00]);
+            assert!(profile[9..].iter().all(|byte| *byte == 0));
+        }
+
+        /// A reply's data is taken where it answers the read asked (its command, length and offset), the profile in use
+        /// from the base, and the charge from the profile's settings.
+        #[test]
+        fn a_newer_keyboard_is_read() {
+            let reply = |command: u8, offset: u16, data: &[u8]| {
+                let mut report = vec![0u8; 65];
+                let [low, high] = offset.to_le_bytes();
+                report[1..9].copy_from_slice(&[0xAA, command, 0x00, 0x00, 56, low, high, 0x00]);
+                report[9..9 + data.len()].copy_from_slice(data);
+                report
+            };
+            let mut base = [0u8; 56];
+            base[..6].copy_from_slice(&[1, 0, 3, 2, 1, 0]);
+            assert_eq!(keys_data(&reply(0x04, 0, &base), 0x04, 0).as_deref(), Some(&base[..]));
+            assert_eq!(keys_data(&reply(0x04, 0, &base), 0x05, 0), None);
+            assert_eq!(keys_data(&reply(0x05, 64, &base), 0x05, 128), None);
+            assert_eq!(keys_profile(&base), Some(2));
+            assert_eq!(keys_profile(&[2, 0, 0, 0, 0, 0]), Some(2));
+            assert_eq!(keys_profile(&[4, 0, 0, 1, 2, 3]), None);
+            let mut settings = [0u8; 56];
+            settings[32] = 0x80 | 64;
+            assert_eq!(keys_answer(&settings), Some(Answer::Read { kind: Kind::Keyboard, mouse: None, level: 64, charging: true, cable: false }));
+            settings[32] = 101;
+            assert_eq!(keys_answer(&settings), None);
+        }
 
         /// The first protocol's reply: report id 0x11, the command, then the mouse's vendor and product, its firmware,
         /// its link, its charge and whether it charges, each turned over where `turned`.
@@ -2025,6 +2349,10 @@ mod tests {
             let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), Some(Answer::Away(Kind::Mouse))), (at("vid_3837&pid_100b"), "A7 V2".into(), cable)]);
             assert_eq!(shown.len(), 1);
             assert_eq!((shown[0].level, shown[0].charging, shown[0].via), (Some(82), true, Via::Cable));
+            // Unplugged from its cable, asleep on its receiver: shown at what its cable last read, not before.
+            let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), Some(Answer::Away(Kind::Mouse)))]);
+            assert_eq!(shown.len(), 1);
+            assert_eq!((shown[0].level, shown[0].charging, shown[0].via), (Some(82), false, Via::Receiver));
             assert!(reader.took(Vec::new()).is_empty());
             let shown = reader.took(vec![(at("vid_3837&pid_4021"), "A7 V2".into(), Some(Answer::Away(Kind::Mouse)))]);
             assert_eq!(shown.len(), 1);
