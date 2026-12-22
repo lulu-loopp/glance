@@ -150,8 +150,17 @@ impl Drop for Sampled {
 
 /// This thread's work put in the background: its processor time, its disk reads and writes, and the memory it touches
 /// all below what the user's programs ask (`THREAD_MODE_BACKGROUND_BEGIN`). Where Windows refuses it (for a reason
-/// other than its being so already), that is noted, and its processor time at least is put lowest.
+/// other than its being so already), that is noted, and its processor time at least is put lowest. (Not in a test: the
+/// tests run beside it keep every processor busy, as no user's programs do, and a thread put behind them waited on
+/// them past what its test waits for.)
 pub fn background(what: &'static str) {
+    if !cfg!(test) {
+        into_background(what);
+    }
+}
+
+/// This thread put in the background (see `background`).
+fn into_background(what: &'static str) {
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_LOWEST};
     /// ERROR_THREAD_MODE_ALREADY_BACKGROUND.
     const ALREADY: u32 = 400;
@@ -165,24 +174,28 @@ pub fn background(what: &'static str) {
 
 /// This thread's work, put in the background (see `background`), done as the user's programs do theirs while it is held:
 /// what the user is waiting for, nothing of it shown yet (what AI tools spent, read the first time). Let go of, the
-/// thread is in the background again.
-pub struct Waited(&'static str);
+/// thread is in the background again where it was.
+pub struct Waited(&'static str, bool);
 
 impl Waited {
     pub fn begin(what: &'static str) -> Waited {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_NORMAL};
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL};
+        // (In the background, its processor time is below the lowest, and lowest where Windows refused it.)
+        let behind = unsafe { GetThreadPriority(GetCurrentThread()) } <= THREAD_PRIORITY_LOWEST.0;
         // (Where it was not in the background, its processor time put lowest instead: put back as well.)
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         }
-        Waited(what)
+        Waited(what, behind)
     }
 }
 
 impl Drop for Waited {
     fn drop(&mut self) {
-        background(self.0);
+        if self.1 {
+            into_background(self.0);
+        }
     }
 }
 
@@ -216,8 +229,8 @@ mod tests {
     #[test]
     fn a_thread_is_put_in_the_background() {
         std::thread::spawn(|| {
-            background("test");
-            background("test");
+            into_background("test");
+            into_background("test");
             use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_LOWEST};
             assert!(unsafe { GetThreadPriority(GetCurrentThread()) } < THREAD_PRIORITY_LOWEST.0);
         })
@@ -232,7 +245,7 @@ mod tests {
         std::thread::spawn(|| {
             use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL};
             let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
-            background("test");
+            into_background("test");
             {
                 let _waited = Waited::begin("test");
                 assert_eq!(priority(), THREAD_PRIORITY_NORMAL.0);

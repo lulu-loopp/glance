@@ -7899,7 +7899,13 @@ mod tests {
     #[test]
     fn readings_merged_with_what_plays_are_found_as_it_plays() {
         let _device = gfx::held().unwrap();
+        // (Drawn twice and kept as it was: nothing else drawn in it, held still meanwhile, a thing landing on a
+        // station, what plays or what AI tools spent changing in the tests run beside this, is drawn anew. In the
+        // order the others take them.)
+        let _holding = view::HOLDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _pretending = crate::pretending();
+        let _followed = crate::playing::followed_still();
+        let _told = crate::ai::told_still();
         let item = |id: u64| crate::station::shelf::Item { id, what: crate::station::shelf::What::Text { text: format!("{id}") }, added_ms: 0, pinned: false, copied: false, stays_here: false, own_bytes: 0, from: None, used_ms: 0, tags: Vec::new(), held: false, freed_ms: 0, alone: false };
         crate::station::run::pretend((1..=40).map(item).collect(), crate::settings::ShelfView::List);
         let theme = workbench_dressed(Theme::new(Skin::Fluent, false));

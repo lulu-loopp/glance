@@ -4538,6 +4538,7 @@ mod tests {
     /// first drawn (see `gfx::Footprint`).
     #[test]
     fn the_search_takes_the_pointer_only_where_its_sheet_is() {
+        let _pointed = crate::ui::window::pointed_still();
         use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetAncestor, WindowFromPoint, GA_ROOT};
         let _device = crate::ui::gfx::held().unwrap();
         let hwnd = unsafe { make_window() }.expect("a window");

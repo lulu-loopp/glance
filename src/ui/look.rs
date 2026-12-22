@@ -4827,6 +4827,7 @@ mod tests {
     /// its look made for it before it is told to anyone: see `run`.)
     #[test]
     fn the_look_takes_the_pointer_nowhere_before_its_sheet_is_drawn() {
+        let _pointed = crate::ui::window::pointed_still();
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
         let hwnd = unsafe { make_window() }.expect("a window");
         let (reads, _read) = std::sync::mpsc::channel();
@@ -4848,6 +4849,7 @@ mod tests {
     /// there. Given the region its sheet is drawn in, it shows, and takes the pointer only there.
     #[test]
     fn the_look_is_shown_only_once_it_takes_clicks_only_where_its_sheet_is() {
+        let _pointed = crate::ui::window::pointed_still();
         use windows::Win32::Graphics::Gdi::SetWindowRgn;
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
         /// The window gone as the test ends, failed or not: never left on the screen.

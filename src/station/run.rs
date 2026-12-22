@@ -603,6 +603,15 @@ fn paste_in_front() {
     unsafe { SendInput(&keys, std::mem::size_of::<INPUT>() as i32) };
 }
 
+/// Where words opened are written as text files: a folder of Glance's among Windows' temporary ones (in a test, its
+/// own).
+fn opened_folder() -> std::path::PathBuf {
+    #[cfg(not(test))]
+    return std::env::temp_dir().join("Glance").join("opened");
+    #[cfg(test)]
+    return crate::settings::local_dir().join("opened");
+}
+
 /// `text` written as a text file to be opened (UTF-8, marked so; named by its first line, see `drag::text_name`), in a
 /// folder of Windows' temporary ones that is its own (one for each text: two of the same first line are two files).
 /// Opened before and changed since (written in, and saved), that file is left as it is: another holds the text.
@@ -610,7 +619,7 @@ fn text_file(text: &str) -> Option<std::path::PathBuf> {
     use std::hash::{Hash, Hasher};
     let mut digest = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut digest);
-    let folder = std::env::temp_dir().join("Glance").join("opened").join(format!("{:016x}", digest.finish()));
+    let folder = opened_folder().join(format!("{:016x}", digest.finish()));
     std::fs::create_dir_all(&folder).ok()?;
     let name = std::path::PathBuf::from(super::drag::text_name(text));
     let stem = name.file_stem().unwrap_or_default().to_string_lossy();

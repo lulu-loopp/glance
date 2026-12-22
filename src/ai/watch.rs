@@ -95,8 +95,19 @@ pub fn pretend(usage: Usage) {
     publish(Some(Arc::new(usage)), &mut NOW.lock().unwrap());
 }
 
-/// What was spent as last read, as it now is.
+/// For tests: what was spent as last read is kept in statics, shared by the tests here that tell it and those
+/// elsewhere that look at what is drawn of it (see `stamp`): one at a time, each holding this.
+#[cfg(test)]
+pub(crate) fn told_still() -> std::sync::MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What was spent as last read, as it now is (nothing let go of again: not told again, nothing to draw anew).
 fn publish(usage: Option<Arc<Usage>>, held: &mut Option<Arc<Usage>>) {
+    if usage.is_none() && held.is_none() {
+        return;
+    }
     *held = usage;
     STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -552,6 +563,7 @@ mod tests {
     /// no longer wanted, or nothing told any more, it stops waiting.
     #[test]
     fn accounts_are_taken_while_the_records_wait() {
+        let _told = told_still();
         let (ear, heard) = channel();
         let mut ledger = Ledger::default();
         let looks = std::cell::Cell::new(0);
@@ -577,6 +589,7 @@ mod tests {
     /// not known till the records are read (it was shown as nothing spent).
     #[test]
     fn claude_limits_are_taken_while_the_records_wait() {
+        let _told = told_still();
         // (Moments of a day as a clock tells them: one of the first of 1970 is of no day west of Greenwich.)
         const NOW: u64 = 1_795_003_200_000;
         let (ear, heard) = channel();
@@ -608,6 +621,7 @@ mod tests {
     /// and what is drawn of it is kept by that), told again as it was it does not (what is drawn of it is kept).
     #[test]
     fn what_was_spent_told_anew_is_stamped() {
+        let _told = told_still();
         let mut ledger = Ledger::default();
         ledger.unkeyed(Tool::DeepSeek);
         // (Moments of a day as a clock tells them: a week before one of the first moments of 1970 is no day's.)
@@ -664,6 +678,9 @@ mod tests {
     /// not wanted, read again as it is wanted again.
     #[test]
     fn keeps_what_was_spent_current_while_it_is_wanted() {
+        // (What it tells is told to the tests drawing it too: none of them meanwhile, and it left not wanted, telling
+        // nothing more, before they are let go on.)
+        let _told = told_still();
         static WANTED: AtomicBool = AtomicBool::new(true);
         static TOLD: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!("glance-ai-watch-{}", std::process::id()));
@@ -693,6 +710,9 @@ mod tests {
         WANTED.store(true, Ordering::SeqCst);
         look_now();
         assert!(soon(|| usage().is_some_and(|usage| today(&usage) == 13)), "read again as it is wanted again");
+        WANTED.store(false, Ordering::SeqCst);
+        look_now();
+        assert!(soon(|| usage().is_none()));
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -588,6 +588,14 @@ pub fn desktop_window() -> Option<HWND> {
     }
 }
 
+/// For tests: held by each that shows windows on the screen and asks which takes the pointer where. One at a time: two
+/// side by side put their windows where the other's are, and each found the other's over its own.
+#[cfg(test)]
+pub fn pointed_still() -> std::sync::MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Whether another window is over `window` where the pointer is at `at` (screen px): the one the pointer meets there is
 /// another, above `window`. Not where the pointer meets `window`, or passes through it to one under it (where it lets
 /// clicks through, or takes the pointer only within part of it). What `window` shows under a window over it is not
@@ -617,6 +625,7 @@ mod tests {
     /// where the one over it lets the pointer through to it: as the tray's hidden icons over a widget are, and are not.
     #[test]
     fn a_window_is_covered_only_where_the_pointer_meets_another_over_it() {
+        let _pointed = pointed_still();
         let (under, over) = (Window::new().unwrap(), Window::new().unwrap());
         under.place(RECT { left: 300, top: 300, right: 500, bottom: 400 });
         over.place(RECT { left: 300, top: 300, right: 500, bottom: 500 });
@@ -638,6 +647,7 @@ mod tests {
     /// all over again, it does.
     #[test]
     fn a_window_takes_the_pointer_only_where_it_is_told() {
+        let _pointed = pointed_still();
         use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
         let (under, over) = (Window::new().unwrap(), Window::new().unwrap());
         under.place(RECT { left: 300, top: 300, right: 500, bottom: 400 });

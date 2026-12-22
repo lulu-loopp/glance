@@ -100,6 +100,7 @@ features = [
     "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Diagnostics_ProcessSnapshotting",
     "Win32_System_Kernel",
     "Win32_System_JobObjects",
     "Win32_System_Com_StructuredStorage",

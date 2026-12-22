@@ -5001,6 +5001,7 @@ mod tests {
     /// its clicks, where it took none till the thread came back, the machine seeming hung.
     #[test]
     fn a_window_larger_than_it_draws_takes_the_pointer_only_where_it_shows() {
+        let _pointed = crate::ui::window::pointed_still();
         use windows::Win32::Foundation::{POINT, RECT};
         use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
         let _device = super::held().unwrap();
