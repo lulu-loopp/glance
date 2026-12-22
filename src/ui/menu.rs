@@ -222,11 +222,13 @@ fn paint_plate(frame: &dyn Canvas, colours: &Colours, (x, y, width, height): (f3
     }
 }
 
-/// What stands before a choice: an icon, or a colour, as a dot of it (a note's colours: an icon said nothing of which).
+/// What stands before a choice: an icon, a colour, as a dot of it (a note's colours: an icon said nothing of which), or a
+/// maker's mark in its own colours (whose account is added).
 #[derive(Clone, Copy)]
 pub enum Mark {
     Icon(Icon),
     Colour(Color),
+    Brand(super::marks::Mark),
 }
 
 /// How large a colour's dot is across (DIPs): as a note's dot by its name, a little smaller than an icon.
@@ -1253,6 +1255,7 @@ impl Sheet {
             match item.mark {
                 Some(Mark::Icon(icon)) => frame.icon(icon, Point { x: self.mark_x(), y: middle }, ICON, seen(colours.icon)),
                 Some(Mark::Colour(colour)) => frame.fill_circle(seen(colour), Point { x: self.mark_x(), y: middle }, DOT / 2.0),
+                Some(Mark::Brand(brand)) => frame.mark(brand, Point { x: self.mark_x(), y: middle }, ICON, colours.text, if item.dimmed { 0.45 } else { 1.0 }),
                 None => {}
             }
             // (Its words above the middle where more is said under them.)
