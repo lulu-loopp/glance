@@ -74,7 +74,14 @@ pub enum Wrong {
     Open,
     /// No component at all.
     Empty,
+    /// A `BEGIN` within more components than `DEEPEST` (its line's number, as for `Line`).
+    Deep(usize),
 }
+
+/// The most components one may be within as it is read. (iCalendar nests four at most, an alarm or a place in an
+/// event in a calendar, a part of a time zone in it. What is read is walked, written and let go of component within
+/// component, so a text nesting them without end is refused as it is read, never taken in.)
+pub const DEEPEST: usize = 64;
 
 /// The components of `bytes`, a calendar's text (usually one `VCALENDAR`, a file may hold several).
 pub fn read(bytes: &[u8]) -> Result<Vec<Component>, Wrong> {
@@ -88,6 +95,7 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Component>, Wrong> {
         }
         let property = content_line(line).ok_or(Wrong::Line(n + 1))?;
         match property.name.as_str() {
+            "BEGIN" if open.len() >= DEEPEST => return Err(Wrong::Deep(n + 1)),
             "BEGIN" => open.push(Component { name: property.value.trim().to_ascii_uppercase(), ..Component::default() }),
             "END" => {
                 let name = property.value.trim().to_ascii_uppercase();
@@ -350,6 +358,11 @@ mod tests {
         assert_eq!(read(b"BEGIN:VCALENDAR\r\nEND:VEVENT"), Err(Wrong::End(2)));
         assert_eq!(read(b"BEGIN:VCALENDAR\r\n"), Err(Wrong::Open));
         assert_eq!(read(b"\r\n"), Err(Wrong::Empty));
+        // (Components nested without end, as a calendar's answer of a few megabytes may nest them: refused at the line
+        // that goes too deep, those as deep as may be read.)
+        let nested = |deep: usize| "BEGIN:VCALENDAR\r\n".repeat(deep) + &"END:VCALENDAR\r\n".repeat(deep);
+        assert_eq!(read(nested(1 << 20).as_bytes()), Err(Wrong::Deep(DEEPEST + 1)));
+        assert_eq!(read(nested(DEEPEST).as_bytes()).map(|read| read.len()), Ok(1));
     }
 
     #[test]
