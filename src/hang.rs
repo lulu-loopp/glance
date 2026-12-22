@@ -344,6 +344,16 @@ mod tests {
     /// file of its own (a minidump); and told again as it answers. Windows calls both its windows hung meanwhile.
     #[test]
     fn a_thread_that_stops_answering_is_written_down() {
+        apart("a_thread_that_stops_answering_is_written_down_apart");
+    }
+
+    /// `a_thread_that_stops_answering_is_written_down`, in the process run for it.
+    #[test]
+    #[ignore = "run by a_thread_that_stops_answering_is_written_down in a process of its own"]
+    fn a_thread_that_stops_answering_is_written_down_apart() {
+        if !run_apart() {
+            return;
+        }
         let folder = crate::test_path("hang-test");
         let _ = std::fs::remove_dir_all(&folder);
         let stall = Arc::new(AtomicBool::new(false));
@@ -418,6 +428,16 @@ mod tests {
     /// told as hung through a night, 2026-11-06.)
     #[test]
     fn a_thread_waiting_for_work_is_not_written_down() {
+        apart("a_thread_waiting_for_work_is_not_written_down_apart");
+    }
+
+    /// `a_thread_waiting_for_work_is_not_written_down`, in the process run for it.
+    #[test]
+    #[ignore = "run by a_thread_waiting_for_work_is_not_written_down in a process of its own"]
+    fn a_thread_waiting_for_work_is_not_written_down_apart() {
+        if !run_apart() {
+            return;
+        }
         let folder = crate::test_path("hang-waiting");
         let _ = std::fs::remove_dir_all(&folder);
         let (told, window) = std::sync::mpsc::channel();
@@ -486,20 +506,33 @@ mod tests {
     /// ended meanwhile, wait on the lock, holding what they hold (as what running a process waits for) all the while.
     #[test]
     fn written_while_the_loader_is_held() {
+        apart("written_while_the_loader_is_held_apart");
+    }
+
+    /// The test `name` here run in a process of its own (where it is not, it does nothing: see `run_apart`), and passed
+    /// there. So is each that writes its process down: what is taken of it then, all at one moment, holds whatever it
+    /// had mapped of a file till it is written (a file the tests beside it write over meanwhile refused them), and the
+    /// windows the tests beside it make and take away are not among those it looks at.
+    fn apart(name: &str) {
         let ran = Command::new(std::env::current_exe().unwrap())
-            .args(["hang::tests::written_while_the_loader_is_held_apart", "--exact", "--ignored", "--test-threads=1", "--nocapture"])
-            .env("GLANCE_HANG_HELD", "1")
+            .args([format!("hang::tests::{name}").as_str(), "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+            .env("GLANCE_HANG_APART", "1")
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&ran.stdout).into_owned() + &String::from_utf8_lossy(&ran.stderr);
         assert!(ran.status.success() && said.contains("1 passed"), "{said}");
     }
 
+    /// Whether this is the process a test was run apart in (see `apart`).
+    fn run_apart() -> bool {
+        std::env::var_os("GLANCE_HANG_APART").is_some()
+    }
+
     /// `written_while_the_loader_is_held`, in the process run for it.
     #[test]
     #[ignore = "run by written_while_the_loader_is_held in a process of its own"]
     fn written_while_the_loader_is_held_apart() {
-        if std::env::var_os("GLANCE_HANG_HELD").is_none() {
+        if !run_apart() {
             return;
         }
         type Lock = unsafe extern "system" fn(u32, *mut u32, *mut usize) -> i32;
@@ -554,6 +587,16 @@ mod tests {
     /// No more are kept than `KEPT`, the oldest let go of first.
     #[test]
     fn keeps_the_newest_few() {
+        apart("keeps_the_newest_few_apart");
+    }
+
+    /// `keeps_the_newest_few`, in the process run for it.
+    #[test]
+    #[ignore = "run by keeps_the_newest_few in a process of its own"]
+    fn keeps_the_newest_few_apart() {
+        if !run_apart() {
+            return;
+        }
         let folder = crate::test_path("hang-kept");
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();

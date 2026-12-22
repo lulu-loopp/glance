@@ -588,12 +588,35 @@ pub fn desktop_window() -> Option<HWND> {
     }
 }
 
-/// For tests: held by each that shows windows on the screen and asks which takes the pointer where. One at a time: two
-/// side by side put their windows where the other's are, and each found the other's over its own.
+/// For tests: held by each that shows windows on the screen and asks which takes the pointer where. One at a time, in
+/// this test process and in any other running beside it (the screen is theirs together): two side by side put their
+/// windows where the other's are, and each found the other's over its own.
 #[cfg(test)]
-pub fn pointed_still() -> std::sync::MutexGuard<'static, ()> {
+pub fn pointed_still() -> Pointed {
+    use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    let here = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let held = unsafe { CreateMutexW(None, false, windows::core::w!("Local\\Glance.Tests.Pointed")) }.expect("the tests' screen lock");
+    // (Taken, or let go of by a test process that ended holding it.)
+    let _ = unsafe { WaitForSingleObject(held, INFINITE) };
+    Pointed { _here: here, held }
+}
+
+/// For tests: the screen held for one test that asks which window takes the pointer where (see `pointed_still`).
+#[cfg(test)]
+pub struct Pointed {
+    _here: std::sync::MutexGuard<'static, ()>,
+    held: windows::Win32::Foundation::HANDLE,
+}
+
+#[cfg(test)]
+impl Drop for Pointed {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.held);
+            let _ = windows::Win32::Foundation::CloseHandle(self.held);
+        }
+    }
 }
 
 /// Whether another window is over `window` where the pointer is at `at` (screen px): the one the pointer meets there is
