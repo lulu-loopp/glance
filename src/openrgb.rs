@@ -122,20 +122,38 @@ fn bus_is_silent() -> bool {
 /// process's own: it is closed only as the process ends, ending what is in it).
 static JOB: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
-/// Whether it is running.
+/// Whether it is running: as this process runs it, where it watches it, else as the process that does last told it.
 pub fn on() -> bool {
+    if WATCHING.load(std::sync::atomic::Ordering::Acquire) {
+        return running_here();
+    }
+    shared().is_some_and(Shared::running)
+}
+
+fn running_here() -> bool {
     RUNNING.lock().unwrap().as_mut().is_some_and(Running::alive)
 }
 
 /// Runs it or ends it, as the user asked, and keeps that for the sensors' next start: whether it is running then. (Not
 /// wanted any more before it is ended: a start of it as it was wanted, under way, then runs none.) Done by the process
-/// that watches it alone (see `watch`): asked of another, nothing is done, nor kept, and whether the one that process
-/// runs answers is told.
+/// that watches it (see `watch`): asked of another, that one is asked to (see `Shared::ask`), and whether it runs once
+/// it has is told. Where none answers in time, whether it runs as last told.
 pub fn turn(on: bool) -> bool {
-    if !WATCHING.load(std::sync::atomic::Ordering::Acquire) {
-        return answers(SERVER.into());
+    if WATCHING.load(std::sync::atomic::Ordering::Acquire) {
+        return turn_here(on);
     }
-    if on {
+    let Some(shared) = shared() else { return false };
+    match shared.ask(|| keep_wanted(on), ASKED_WITHIN) {
+        Some(running) => running,
+        // (Watched by this process now, the one that did gone meanwhile: done here.)
+        None if WATCHING.load(std::sync::atomic::Ordering::Acquire) => turn_here(on),
+        None => shared.running(),
+    }
+}
+
+/// `turn` as the process that watches it does it, telling the others whether it runs then.
+fn turn_here(on: bool) -> bool {
+    let running = if on {
         let started = start();
         keep_wanted(started);
         started
@@ -143,60 +161,258 @@ pub fn turn(on: bool) -> bool {
         keep_wanted(false);
         stop();
         false
+    };
+    if let Some(shared) = shared() {
+        shared.tell(running);
+    }
+    running
+}
+
+/// How long the process that watches it is waited for, asked to run it or end it (it may be starting it afresh first).
+const ASKED_WITHIN: Duration = Duration::from_secs(15);
+
+/// The namespace what Glance's elevated processes share of it is named in (see `Shared`): a private namespace of
+/// Windows' bounded by the Administrators' group, which only a process holding that group (an administrator's, run
+/// elevated) can make or open, of the whole PC as `Global\` is (the lights, OpenRGB's port and what is kept of it are
+/// the PC's, not one user's session's). Not `Global\`: there any process may make a name first, and hold it, or let no
+/// other open it, so that none of Glance's would ever run OpenRGB, nor be told of it.
+const NAMESPACE: &str = "Glance";
+
+/// What Glance's elevated processes share of it, by name in `NAMESPACE`, made by the first of them and opened by the
+/// rest, each kept open as long as its process runs. One process runs it (its sensors', or Glance run whole with an
+/// administrator's rights), the one that holds `watcher`: two of them (one started elevated as the other ran) not each
+/// its own. Another asks that one to run it or end it (see `ask`).
+struct Shared {
+    /// Held by the process that watches it.
+    watcher: Kept,
+    /// Held by a process asking, one at a time.
+    asking: Kept,
+    /// Held by the process that watches it as it does what it was asked, and by one asking as it asks.
+    applying: Kept,
+    /// Told as one asks, and as what was asked is done.
+    asked: Kept,
+    done: Kept,
+    /// Set while it runs, as the process that watches it last told.
+    running: Kept,
+}
+
+/// A handle kept open as long as the process runs (as a number: shared between its threads).
+#[derive(Clone, Copy)]
+struct Kept(isize);
+
+impl Kept {
+    fn of(handle: HANDLE) -> Kept {
+        Kept(handle.0 as isize)
+    }
+
+    fn handle(self) -> HANDLE {
+        HANDLE(self.0 as *mut _)
     }
 }
 
-/// The name of what the process watching it holds: one process of Glance's runs it (its sensors', or Glance run whole
-/// with an administrator's rights), two of them (one started elevated as the other ran) not each its own. Of the
-/// whole PC, not of one user's session: the lights, OpenRGB's port and what is kept of it are the PC's.
-const WATCHER: PCWSTR = w!("Global\\Glance.OpenRGB.Watcher");
+static SHARED: std::sync::OnceLock<Option<Shared>> = std::sync::OnceLock::new();
 
-/// Whether this process watches it (holds `WATCHER`).
-static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What this process shares of it with the others (see `Shared`): none where Windows did not make or open it (in a
+/// process not elevated).
+fn shared() -> Option<&'static Shared> {
+    SHARED
+        .get_or_init(|| {
+            Shared::named()
+                .inspect_err(|error| crate::journal::note(format!("OpenRGB: nothing shared with Glance's other processes ({error})")))
+                .ok()
+        })
+        .as_ref()
+}
 
-/// `WATCHER` taken by this thread, held as long as it runs (it runs as long as the process does): at once where none
-/// holds it, else once the process that does has ended. Whether it was taken (not where Windows refused it).
-fn take_watcher() -> bool {
-    use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
-    let held = match unsafe { CreateMutexW(None, false, WATCHER) } {
-        Ok(held) => held,
-        Err(error) => {
-            crate::journal::note(format!("OpenRGB: not watched by this process ({error})"));
+/// Whether `mutex` was taken by this thread within `milliseconds` (taken too where the thread that held it ended
+/// holding it).
+fn taken(mutex: Kept, milliseconds: u32) -> bool {
+    use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    matches!(unsafe { WaitForSingleObject(mutex.handle(), milliseconds) }, WAIT_OBJECT_0 | WAIT_ABANDONED)
+}
+
+fn milliseconds(within: Duration) -> u32 {
+    within.as_millis().min(u128::from(u32::MAX - 1)) as u32
+}
+
+impl Shared {
+    /// Made in `NAMESPACE`, or opened where another of Glance's processes made it first: why not, as Windows tells it,
+    /// where it was not.
+    fn named() -> windows::core::Result<Shared> {
+        use windows::Win32::Security::{SECURITY_ATTRIBUTES, PSECURITY_DESCRIPTOR};
+        use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+        use windows::Win32::System::Threading::{CreateEventW, CreateMutexW};
+        // Administrators and the system alone, everything.
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(w!("D:(A;;GA;;;BA)(A;;GA;;;SY)"), SDDL_REVISION_1, &mut descriptor, None) }?;
+        let attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor.0, bInheritHandle: false.into() };
+        let made = namespace(&attributes).and_then(|_| {
+            let name = |object: &str| windows::core::HSTRING::from(format!("{NAMESPACE}\\OpenRGB.{object}"));
+            let mutex = |object: &str| unsafe { CreateMutexW(Some(&attributes), false, &name(object)) }.map(Kept::of);
+            let event = |object: &str, manual: bool| unsafe { CreateEventW(Some(&attributes), manual, false, &name(object)) }.map(Kept::of);
+            Ok(Shared {
+                watcher: mutex("Watcher")?,
+                asking: mutex("Asking")?,
+                applying: mutex("Applying")?,
+                asked: event("Asked", false)?,
+                done: event("Done", false)?,
+                running: event("Running", true)?,
+            })
+        });
+        unsafe { windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(descriptor.0))) };
+        made
+    }
+
+    /// The same, named nowhere: for the tests, whose threads stand in for Glance's processes.
+    #[cfg(test)]
+    fn unnamed() -> Shared {
+        use windows::Win32::System::Threading::{CreateEventW, CreateMutexW};
+        let mutex = || Kept::of(unsafe { CreateMutexW(None, false, PCWSTR::null()) }.unwrap());
+        let event = |manual| Kept::of(unsafe { CreateEventW(None, manual, false, PCWSTR::null()) }.unwrap());
+        Shared { watcher: mutex(), asking: mutex(), applying: mutex(), asked: event(false), done: event(false), running: event(true) }
+    }
+
+    /// Asks the process that watches it (another) to do what `put` wants of it (written where that one reads it), and
+    /// waits for it to be done, as long as `within`: whether it runs then, none where it was not done in time. What it
+    /// did before, for one that asked before, is not taken for this (see `answer`).
+    fn ask(&self, put: impl FnOnce(), within: Duration) -> Option<bool> {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{ReleaseMutex, ResetEvent, SetEvent, WaitForSingleObject};
+        let until = std::time::Instant::now() + within;
+        let left = || milliseconds(until.saturating_duration_since(std::time::Instant::now()));
+        if !taken(self.asking, left()) {
+            return None;
+        }
+        let answered = taken(self.applying, left()).then(|| {
+            // (What was done before, all of it, `applying` held while it was: its having been done is forgotten.)
+            let _ = unsafe { ResetEvent(self.done.handle()) };
+            put();
+            let _ = unsafe { SetEvent(self.asked.handle()) };
+            let _ = unsafe { ReleaseMutex(self.applying.handle()) };
+            (unsafe { WaitForSingleObject(self.done.handle(), left()) } == WAIT_OBJECT_0).then(|| self.running())
+        });
+        let _ = unsafe { ReleaseMutex(self.asking.handle()) };
+        answered.flatten()
+    }
+
+    /// For the process that watches it: waits as long as `within` for another to ask (see `ask`), and does what it
+    /// asked by `apply` (whether it runs then), telling it and that it is done. Whether one asked.
+    fn answer(&self, within: Duration, apply: impl FnOnce() -> bool) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{ReleaseMutex, SetEvent, WaitForSingleObject, INFINITE};
+        if unsafe { WaitForSingleObject(self.asked.handle(), milliseconds(within)) } != WAIT_OBJECT_0 {
             return false;
         }
-    };
-    let mut waited = unsafe { WaitForSingleObject(held, 0) };
-    if waited == WAIT_TIMEOUT {
+        let held = taken(self.applying, INFINITE);
+        self.tell(apply());
+        let _ = unsafe { SetEvent(self.done.handle()) };
+        if held {
+            let _ = unsafe { ReleaseMutex(self.applying.handle()) };
+        }
+        true
+    }
+
+    /// For the process that watches it: tells whether it runs.
+    fn tell(&self, running: bool) {
+        use windows::Win32::System::Threading::{ResetEvent, SetEvent};
+        let _ = unsafe { if running { SetEvent(self.running.handle()) } else { ResetEvent(self.running.handle()) } };
+    }
+
+    /// Whether it runs, as the process that watches it last told.
+    fn running(&self) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        (unsafe { WaitForSingleObject(self.running.handle(), 0) }) == WAIT_OBJECT_0
+    }
+}
+
+/// `NAMESPACE`, made (with `attributes`) or opened where another process made it first, kept open as long as the
+/// process runs (what is named in it is named as long as any process holds it): why not, as Windows tells it, where it
+/// was refused (to a process not holding the Administrators' group).
+fn namespace(attributes: &windows::Win32::Security::SECURITY_ATTRIBUTES) -> windows::core::Result<Kept> {
+    use windows::core::Error;
+    use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    use windows::Win32::Security::{CreateWellKnownSid, WinBuiltinAdministratorsSid, PSID};
+    use windows::Win32::System::Threading::{AddSIDToBoundaryDescriptor, CreateBoundaryDescriptorW, CreatePrivateNamespaceW, DeleteBoundaryDescriptor, OpenPrivateNamespaceW};
+    let alias = windows::core::HSTRING::from(NAMESPACE);
+    let mut boundary = unsafe { CreateBoundaryDescriptorW(&alias, 0) };
+    if boundary.is_invalid() {
+        return Err(Error::from_thread());
+    }
+    let mut administrators = [0u8; 68];
+    let mut size = administrators.len() as u32;
+    let bounded = unsafe { CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(PSID(administrators.as_mut_ptr().cast())), &mut size) }
+        .and_then(|()| unsafe { AddSIDToBoundaryDescriptor(&mut boundary, PSID(administrators.as_mut_ptr().cast())) });
+    // (Made by one process as another opens it, or let go of by the last that held it as this one made it: tried again
+    // till it is either.)
+    let namespace = bounded.and_then(|()| loop {
+        let made = unsafe { CreatePrivateNamespaceW(Some(attributes), boundary.0, &alias) };
+        if !made.is_invalid() {
+            break Ok(Kept::of(made));
+        }
+        let refused = Error::from_thread();
+        if refused.code() != ERROR_ALREADY_EXISTS.to_hresult() {
+            break Err(refused);
+        }
+        let opened = unsafe { OpenPrivateNamespaceW(boundary.0, &alias) };
+        if !opened.is_invalid() {
+            break Ok(Kept::of(opened));
+        }
+    });
+    unsafe { DeleteBoundaryDescriptor(boundary) };
+    namespace
+}
+
+/// Whether this process watches it (holds `Shared::watcher`).
+static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `shared`'s `watcher` taken by this thread, held as long as it runs (it runs as long as the process does): at once
+/// where none holds it, else once the process that does has ended. Whether it was taken (not where Windows refused it).
+fn take_watcher(shared: &Shared) -> bool {
+    use windows::Win32::System::Threading::INFINITE;
+    if !taken(shared.watcher, 0) {
         crate::journal::note("OpenRGB: run by another of Glance's processes, run by this one once that has ended");
-        waited = unsafe { WaitForSingleObject(held, INFINITE) };
+        if !taken(shared.watcher, INFINITE) {
+            return false;
+        }
     }
-    if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
-        let _ = unsafe { CloseHandle(held) };
-        return false;
-    }
-    // (Kept open till the process ends, and let go of with it.)
     WATCHING.store(true, std::sync::atomic::Ordering::Release);
     true
 }
 
+/// How long after a start of it that failed, as this process came to watch it, it is tried again, tried again `after`
+/// the one before (none: the first to fail): soon at first (the process that ran it before may still be ending, its
+/// OpenRGB still holding the port), then each time after twice as long, never after longer than `ENDED_LOOKED_FOR`.
+fn again_after(after: Option<Duration>) -> Duration {
+    after.map_or(WATCH, |after| (after * 2).min(ENDED_LOOKED_FOR))
+}
+
 /// For the sensors, as they start, and Glance run whole with an administrator's rights: once this process watches it
-/// (see `take_watcher`), runs it if that is wanted, and from then on starts it afresh after a maker's program has
-/// taken the lights. On a thread of its own, which never ends.
+/// (see `take_watcher`), runs it if that is wanted (tried again while it is, where it did not start: see
+/// `again_after`), does what another of Glance's processes asks (see `Shared::ask`), and from then on starts it afresh
+/// after a maker's program has taken the lights. On a thread of its own, which never ends.
 pub fn watch() {
     std::thread::Builder::new()
         .name("glance sensors: lights' program".into())
         .spawn(|| {
-            if !take_watcher() {
-                return;
-            }
-            if !start_if_wanted() {
+            let Some(shared) = shared().filter(|shared| take_watcher(shared)) else { return };
+            // (When a start that failed is tried again, and how long after the one before.)
+            let mut again: Option<(std::time::Instant, Duration)> = None;
+            if !start_if_wanted(true) {
                 crate::journal::note("OpenRGB, wanted with an administrator's rights, did not start");
+                again = Some((std::time::Instant::now() + again_after(None), again_after(None)));
             }
+            shared.tell(running_here());
             let mut rivals = rivals_running();
             let mut looked_for_it = std::time::Instant::now();
             loop {
-                std::thread::sleep(WATCH);
+                // (Asked meanwhile by another of Glance's processes: done as `turn` does it here, as it is wanted now.)
+                shared.answer(WATCH, || turn_here(wanted()));
+                if let Some((_, after)) = again.filter(|(due, _)| *due <= std::time::Instant::now()) {
+                    let next = again_after(Some(after));
+                    again = (!start_if_wanted(false)).then(|| (std::time::Instant::now() + next, next));
+                }
                 // (The start there was before the rivals were looked for: one started since, as the memory modules'
                 // SMBus answered again or as it was turned off and on, began after them and is not started afresh.)
                 let before = the_start();
@@ -216,6 +432,8 @@ pub fn watch() {
                         }
                     }
                 }
+                // (Ended by itself, or started afresh, meanwhile.)
+                shared.tell(running_here());
             }
         })
         .expect("a thread started");
@@ -309,17 +527,17 @@ fn forget_folders() {
 }
 
 fn start() -> bool {
-    start_in(&mut RUNNING.lock().unwrap())
+    start_in(&mut RUNNING.lock().unwrap(), true)
 }
 
-/// Started, where it is wanted (asked with `RUNNING` held: turned off meanwhile, it is not started): whether it runs,
-/// or was not wanted.
-fn start_if_wanted() -> bool {
+/// Started, where it is wanted (asked with `RUNNING` held: turned off meanwhile, it is not started), why it did not
+/// start `noted`: whether it runs, or was not wanted.
+fn start_if_wanted(noted: bool) -> bool {
     let mut running = RUNNING.lock().unwrap();
-    !wanted() || start_in(&mut running)
+    !wanted() || start_in(&mut running, noted)
 }
 
-fn start_in(running: &mut Option<Running>) -> bool {
+fn start_in(running: &mut Option<Running>, noted: bool) -> bool {
     if running.as_mut().is_some_and(Running::alive) {
         return true;
     }
@@ -330,7 +548,9 @@ fn start_in(running: &mut Option<Running>) -> bool {
             true
         }
         Err(error) => {
-            crate::journal::note(format!("OpenRGB with an administrator's rights: {error}"));
+            if noted {
+                crate::journal::note(format!("OpenRGB with an administrator's rights: {error}"));
+            }
             false
         }
     }
@@ -573,6 +793,97 @@ mod tests {
         let gone = silent.local_addr().unwrap();
         drop(silent);
         assert!(!super::answers(gone));
+    }
+
+    /// A process that watches it, standing in by a thread: what it is asked it does, as it is wanted then, till told
+    /// to stop. Each time, it is wanted as `wanted` says (read as it begins), it runs that way, and `meanwhile` is
+    /// done before it is done.
+    fn watching(shared: &'static Shared, wanted: &'static std::sync::atomic::AtomicBool, meanwhile: impl Fn() + Send + 'static) -> (std::thread::JoinHandle<()>, &'static std::sync::atomic::AtomicBool) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let watcher = std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                shared.answer(Duration::from_millis(20), || {
+                    let on = wanted.load(Ordering::Acquire);
+                    meanwhile();
+                    on
+                });
+            }
+        });
+        (watcher, stop)
+    }
+
+    /// A process that does not watch it, asked to run it or end it, has the one that does do it, and tells whether it
+    /// runs once that one has: not whether one answers on OpenRGB's port meanwhile, which says nothing of what was
+    /// asked (one starting answers nothing yet). The others are told it too.
+    #[test]
+    fn another_process_has_the_one_that_watches_it_turn_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let shared: &'static Shared = Box::leak(Box::new(Shared::unnamed()));
+        let wanted: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let (watcher, stop) = watching(shared, wanted, || {});
+        assert_eq!(shared.ask(|| wanted.store(true, Ordering::Release), Duration::from_secs(10)), Some(true));
+        assert!(shared.running());
+        assert_eq!(shared.ask(|| wanted.store(false, Ordering::Release), Duration::from_secs(10)), Some(false));
+        assert!(!shared.running());
+        stop.store(true, Ordering::Release);
+        watcher.join().unwrap();
+        // With none watching it, nothing is taken as done.
+        assert_eq!(shared.ask(|| wanted.store(true, Ordering::Release), Duration::from_millis(100)), None);
+    }
+
+    /// Asked again after one that asked before waited no longer, what was done for that one is not taken for this:
+    /// turned on, the one that watches it still doing it as the first gives up, then off, it is told off once that is
+    /// done, not on as the first was done.
+    #[test]
+    fn what_was_done_for_one_that_asked_before_is_not_taken_for_the_next() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        let shared: &'static Shared = Box::leak(Box::new(Shared::unnamed()));
+        let wanted: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let times: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        let (began, begun) = mpsc::channel::<()>();
+        let (go, gone) = mpsc::channel::<()>();
+        let (began, gone) = (std::sync::Mutex::new(began), std::sync::Mutex::new(gone));
+        // (The first time, it waits to be let go on once it has begun.)
+        let (watcher, stop) = watching(shared, wanted, move || {
+            if times.fetch_add(1, Ordering::AcqRel) == 0 {
+                began.lock().unwrap().send(()).unwrap();
+                gone.lock().unwrap().recv().unwrap();
+            }
+        });
+        assert_eq!(shared.ask(|| wanted.store(true, Ordering::Release), Duration::from_millis(100)), None);
+        begun.recv().unwrap();
+        let second = std::thread::spawn(move || shared.ask(|| wanted.store(false, Ordering::Release), Duration::from_secs(10)));
+        go.send(()).unwrap();
+        assert_eq!(second.join().unwrap(), Some(false));
+        stop.store(true, Ordering::Release);
+        watcher.join().unwrap();
+    }
+
+    /// A start that failed, as this process came to watch it, is tried again soon, then each time after twice as long,
+    /// never after more than a minute.
+    #[test]
+    fn a_start_that_failed_is_tried_again_ever_less_often() {
+        let mut after = None;
+        let tried: Vec<u64> = (0..8)
+            .map(|_| {
+                let next = again_after(after);
+                after = Some(next);
+                next.as_secs()
+            })
+            .collect();
+        assert_eq!(tried, [2, 4, 8, 16, 32, 60, 60, 60]);
+    }
+
+    /// What Glance's processes share of it is named where only an administrator's process can make it or open it:
+    /// none of it for a process run as the user, which might otherwise make it first and hold it.
+    #[test]
+    fn a_process_not_elevated_shares_none_of_it() {
+        if crate::elevation::is_elevated() {
+            return;
+        }
+        assert!(Shared::named().is_err());
     }
 
     #[test]
