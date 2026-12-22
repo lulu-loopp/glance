@@ -99,7 +99,7 @@ impl GpuPower {
     /// tells it (NVIDIA's), asked only as `awake` says the card is just before.
     pub fn processes(&self, reader: Reader, awake: &mut dyn FnMut() -> bool) -> Option<Vec<(u32, f32)>> {
         match reader {
-            Reader::Nvidia(index) => self.nvml()?.processes(index, awake),
+            Reader::Nvidia(index) => self.nvml()?.processes(index, awake, std::time::Instant::now()),
             Reader::Amd(_) | Reader::Intel(_) => None,
         }
     }
@@ -297,6 +297,50 @@ fn by_process(samples: &[NvmlProcessSample]) -> Vec<(u32, f32)> {
     each.into_iter().map(|(pid, total, count)| (pid, total / count as f32)).collect()
 }
 
+/// How many times more a card's processes' samples are asked for, where more were taken between the asks than there
+/// was room for.
+const PROCESSES_ASKED_AGAIN: usize = 4;
+
+/// What was last read of each process's use of a card (see `Nvml::processes`): the latest of its samples' time stamps
+/// (NVIDIA's, µs), the time between two of the card's samples as their time stamps show it (the least seen), and each
+/// process's use they told, with when they were read.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Seen {
+    latest: u64,
+    period: Option<u64>,
+    told: Vec<(u32, f32)>,
+    read: Option<std::time::Instant>,
+}
+
+impl Seen {
+    /// `samples`, read `now`, taken in: each process's use they tell (see `by_process`).
+    fn took(&mut self, samples: &[NvmlProcessSample], now: std::time::Instant) -> Vec<(u32, f32)> {
+        let mut stamps: Vec<u64> = samples.iter().map(|sample| sample.time_stamp).collect();
+        stamps.sort_unstable();
+        stamps.dedup();
+        // (The latest read before these is the sample before the first of them.)
+        let before = (self.latest != 0).then_some(self.latest);
+        let stamps: Vec<u64> = before.into_iter().chain(stamps).collect();
+        let between = stamps.windows(2).map(|two| two[1].saturating_sub(two[0])).filter(|between| *between > 0);
+        self.period = between.chain(self.period).min();
+        self.latest = stamps.last().copied().unwrap_or(self.latest);
+        self.told = by_process(samples);
+        self.read = Some(now);
+        self.told.clone()
+    }
+
+    /// Each process's use `now`, no sample of the card having been taken since those last read: as they told it, till
+    /// the card's next sample was due after them (its period after they were read), and none from then on (a sample
+    /// taken then listed no process, none using the card). A process busy all the while is not told idle between two of
+    /// NVIDIA's samples, asked more often than they are taken. None is told where no period is known.
+    fn standing(&self, now: std::time::Instant) -> Vec<(u32, f32)> {
+        match (self.read, self.period) {
+            (Some(read), Some(period)) if now < read + std::time::Duration::from_micros(period) => self.told.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
 struct Nvml {
     library: HMODULE,
     /// Finds a card by where it sits (and starts it up, as every way NVML has of finding one does).
@@ -312,10 +356,10 @@ struct Nvml {
     clock: Option<unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32>,
     /// How busy a card has been of late, and its memory.
     utilization: Option<unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> i32>,
-    /// Each process's use of a card over the samples taken since a time (NVIDIA's, µs), and when the latest of those
-    /// read of each card was taken, by its index (see `processes`).
+    /// Each process's use of a card over the samples taken since a time (NVIDIA's, µs), and what was last read of
+    /// those of each card, by its index (see `processes`).
     process_utilization: Option<unsafe extern "C" fn(NvmlDevice, *mut NvmlProcessSample, *mut u32, u64) -> i32>,
-    processes_seen: std::cell::RefCell<std::collections::HashMap<usize, u64>>,
+    processes_seen: std::cell::RefCell<std::collections::HashMap<usize, Seen>>,
     shutdown: unsafe extern "C" fn() -> i32,
     /// The cards found, by where each sits.
     devices: Vec<(PciAddress, NvmlDevice)>,
@@ -365,13 +409,17 @@ impl Nvml {
         })
     }
 
-    /// Each process's use of the card over the samples NVIDIA took of it since it was last asked (%: see `by_process`):
-    /// a process not listed used none of it. Windows' counters may miss a process's use of a card altogether (a user's
-    /// RTX 3090 running models, no screen on it, every program at 0 % while the card was busy), its driver does not.
-    fn processes(&self, index: usize, awake: &mut dyn FnMut() -> bool) -> Option<Vec<(u32, f32)>> {
+    /// Each process's use of the card over the samples NVIDIA took of it since it was last asked (%: see `by_process`),
+    /// asked `now`: a process not listed used none of it. None taken since, what was last read stands as long as no
+    /// sample was due meanwhile (see `Seen::standing`). Windows' counters may miss a process's use of a card altogether
+    /// (a user's RTX 3090 running models, no screen on it, every program at 0 % while the card was busy), its driver
+    /// does not.
+    fn processes(&self, index: usize, awake: &mut dyn FnMut() -> bool, now: std::time::Instant) -> Option<Vec<(u32, f32)>> {
         let utilization = self.process_utilization?;
         let device = self.devices.get(index)?.1;
-        let since = self.processes_seen.borrow().get(&index).copied().unwrap_or(0);
+        let mut seen = self.processes_seen.borrow_mut();
+        let seen = seen.entry(index).or_default();
+        let since = seen.latest;
         let mut asked = |samples: &mut Vec<NvmlProcessSample>| -> Option<i32> {
             if !awake() {
                 return None;
@@ -381,23 +429,19 @@ impl Nvml {
             samples.resize(count as usize, NvmlProcessSample::default());
             Some(read)
         };
-        // How many there are, then as many (with room for those sampled between the two asks).
+        // How many there are, then as many (with room for those sampled between the asks): asked again from the same
+        // time, with room for as many as there are then, while more were sampled meanwhile than there was room for.
         let mut samples = Vec::new();
-        match asked(&mut samples)? {
-            NVML_ERROR_NOT_FOUND => return Some(Vec::new()),
-            NVML_SUCCESS | NVML_ERROR_INSUFFICIENT_SIZE => {}
-            _ => return None,
+        for _ in 0..=PROCESSES_ASKED_AGAIN {
+            let room = !samples.is_empty();
+            match asked(&mut samples)? {
+                NVML_ERROR_NOT_FOUND => return Some(seen.standing(now)),
+                NVML_SUCCESS if room => return Some(seen.took(&samples, now)),
+                NVML_SUCCESS | NVML_ERROR_INSUFFICIENT_SIZE => samples.resize(samples.len() + 8, NvmlProcessSample::default()),
+                _ => return None,
+            }
         }
-        samples.resize(samples.len() + 8, NvmlProcessSample::default());
-        match asked(&mut samples)? {
-            NVML_ERROR_NOT_FOUND => return Some(Vec::new()),
-            NVML_SUCCESS => {}
-            _ => return None,
-        }
-        if let Some(latest) = samples.iter().map(|sample| sample.time_stamp).max() {
-            self.processes_seen.borrow_mut().insert(index, latest);
-        }
-        Some(by_process(&samples))
+        None
     }
 
     fn power(&self, index: usize, awake: &mut dyn FnMut() -> bool) -> Option<f32> {
@@ -1468,6 +1512,83 @@ mod tests {
         asked("NVML: reasons");
         NVML_SUCCESS
     }
+    /// A process busy on the card in two of NVIDIA's samples a fifth of a second apart (1 s and 1.2 s, µs), and none
+    /// sampled since the latest of them.
+    unsafe extern "C" fn nvml_processes_busy(_: NvmlDevice, samples: *mut NvmlProcessSample, count: *mut u32, since: u64) -> i32 {
+        if since >= 1_200_000 {
+            return NVML_ERROR_NOT_FOUND;
+        }
+        let list = [NvmlProcessSample { pid: 7, time_stamp: 1_000_000, sm: 90, ..Default::default() }, NvmlProcessSample { pid: 7, time_stamp: 1_200_000, sm: 90, ..Default::default() }];
+        unsafe {
+            if samples.is_null() || (*count as usize) < list.len() {
+                *count = list.len() as u32;
+                return NVML_ERROR_INSUFFICIENT_SIZE;
+            }
+            std::ptr::copy_nonoverlapping(list.as_ptr(), samples, list.len());
+            *count = list.len() as u32;
+        }
+        NVML_SUCCESS
+    }
+    /// Twenty samples of as many processes, but for room for twelve more than were told as it was asked how many there
+    /// are: more sampled between the asks than there was room for, told how many there are then.
+    unsafe extern "C" fn nvml_processes_growing(_: NvmlDevice, samples: *mut NvmlProcessSample, count: *mut u32, _: u64) -> i32 {
+        let there = if samples.is_null() { 8 } else { 20 };
+        unsafe {
+            if samples.is_null() || *count < there {
+                *count = there;
+                return NVML_ERROR_INSUFFICIENT_SIZE;
+            }
+            for at in 0..there {
+                *samples.add(at as usize) = NvmlProcessSample { pid: 100 + at, time_stamp: 10 + u64::from(at), sm: 50, ..Default::default() };
+            }
+            *count = there;
+        }
+        NVML_SUCCESS
+    }
+    fn nvml_of_processes(process_utilization: unsafe extern "C" fn(NvmlDevice, *mut NvmlProcessSample, *mut u32, u64) -> i32) -> Nvml {
+        Nvml {
+            library: HMODULE::default(),
+            by_bus_id: nvml_by_bus_id,
+            power_usage: nvml_power,
+            clock_reasons: None,
+            fans: None,
+            clock: None,
+            utilization: None,
+            process_utilization: Some(process_utilization),
+            processes_seen: Default::default(),
+            shutdown: nvml_shutdown,
+            devices: vec![((2, 0, 0), 1 as NvmlDevice)],
+        }
+    }
+
+    /// A process busy all the while is told busy between two of NVIDIA's samples, asked more often than they are
+    /// taken (NVML telling none taken since it was last asked): till the next sample was due after the last read (the
+    /// time between two of them after it), and none from then on, a sample since listing it no longer.
+    #[test]
+    fn a_busy_process_stays_busy_between_nvidias_samples() {
+        let nvml = nvml_of_processes(nvml_processes_busy);
+        let read = std::time::Instant::now();
+        let after = |milliseconds| read + std::time::Duration::from_millis(milliseconds);
+        assert_eq!(nvml.processes(0, &mut || true, read), Some(vec![(7, 90.0)]));
+        assert_eq!(nvml.processes(0, &mut || true, after(100)), Some(vec![(7, 90.0)]));
+        assert_eq!(nvml.processes(0, &mut || true, after(199)), Some(vec![(7, 90.0)]));
+        assert_eq!(nvml.processes(0, &mut || true, after(200)), Some(Vec::new()));
+        let _ = taken();
+        std::mem::forget(nvml);
+    }
+
+    /// More processes sampled between the asks than there was room for, they are asked for again from the same time,
+    /// with room for as many as there are then: none is lost.
+    #[test]
+    fn samples_taken_between_the_asks_are_asked_for_again() {
+        let nvml = nvml_of_processes(nvml_processes_growing);
+        let told = nvml.processes(0, &mut || true, std::time::Instant::now()).expect("told");
+        assert_eq!(told.len(), 20);
+        assert!(told.iter().all(|(pid, used)| (100..120).contains(pid) && *used == 50.0), "{told:?}");
+        let _ = taken();
+        std::mem::forget(nvml);
+    }
+
     /// Two processes sampled since the time asked from (5 and later: none since 6), the card going to sleep as it
     /// is asked how many there are.
     unsafe extern "C" fn nvml_processes_meanwhile(_: NvmlDevice, samples: *mut NvmlProcessSample, count: *mut u32, since: u64) -> i32 {
@@ -1538,7 +1659,9 @@ mod tests {
         assert_eq!(taken(), ["NVML: how many processes"]);
         assert_eq!(power.processes(card, &mut || true), Some(vec![(7, 90.0), (8, 20.0)]));
         assert_eq!(taken(), ["NVML: how many processes", "NVML: processes"]);
-        assert_eq!(power.processes(card, &mut || true), Some(Vec::new()));
+        // (None sampled since, a sample due since they were read: none used the card.)
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert_eq!(power.nvml().unwrap().processes(0, &mut || true, later), Some(Vec::new()));
         assert_eq!(taken(), ["NVML: none since"]);
         // (Its libraries stand in for the makers' and have none to close.)
         std::mem::forget(power);
