@@ -31,10 +31,11 @@ use windows::UI::Composition::{
     SpriteVisual,
 };
 use windows::UI::ViewManagement::UISettings;
-use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND, POINT, RECT};
+use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_WINDOWPOSCHANGED};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::{IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING};
@@ -195,6 +196,8 @@ pub struct Frosted {
     offered: bool,
     pictured: bool,
     brush: Option<(f32, Backdrop, CompositionEffectFactory, Option<CompositionEffectBrush>)>,
+    /// What its panes were last to be frosted from, made or not.
+    trying: Option<Backdrop>,
     /// What is behind the window, taken for its panes while they are frosted from a picture.
     behind: Option<Rc<RefCell<Behind>>>,
     /// The device the drawing is made on.
@@ -223,7 +226,9 @@ impl Frosted {
         let backdrop = BOOL::from(true);
         let offered = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &backdrop as *const _ as *const _, size_of::<BOOL>() as u32) }.is_ok();
         let graphics = graphics(&compositor, gfx)?;
-        Ok(Frosted { compositor, _target: target, root, layers: Vec::new(), offered, pictured: super::scene::supported(), brush: None, behind: None, gfx: gfx.clone(), graphics, hwnd, frosting: true, frost: 1.0, blur, saturation })
+        // (Told as the window is placed, by whatever places it: see `moved`.)
+        let _ = unsafe { SetWindowSubclass(hwnd, Some(placed), PLACED, 0) };
+        Ok(Frosted { compositor, _target: target, root, layers: Vec::new(), offered, pictured: super::scene::supported(), brush: None, trying: None, behind: None, gfx: gfx.clone(), graphics, hwnd, frosting: true, frost: 1.0, blur, saturation })
     }
 
     /// Draws one frame on `gfx` (the thread's device: a new one, after the
@@ -276,10 +281,15 @@ impl Frosted {
         // A pane the compositor will not frost (an effect it cannot run) is
         // let go of, and the glass left clear: that is no lost device.
         if let Err(error) = self.place(scale, sheets) {
-            crate::journal::note(format!("glass: left clear ({error})"));
+            // (Only what it was frosted from is given up: the system's backdrop is still taken where a picture could
+            // not be had, and a picture where the system's could not be frosted.)
+            let from = self.brush.as_ref().map(|(_, from, ..)| *from).or(self.trying);
+            crate::journal::note(format!("glass: {from:?} left ({error})"));
             self.panes_gone();
-            self.offered = false;
-            self.pictured = false;
+            match from {
+                Some(Backdrop::Host) => self.offered = false,
+                Some(Backdrop::Picture) | None => self.pictured = false,
+            }
             self.brush = None;
             self.let_behind_go();
         }
@@ -330,6 +340,7 @@ impl Frosted {
         } else {
             None
         };
+        self.trying = backdrop;
         if self.brush.as_ref().map(|(made, from, ..)| (*made, *from)) != backdrop.map(|from| (scale, from)) {
             // (Frosted anew: its panes made again with it.)
             self.panes_gone();
@@ -353,6 +364,8 @@ impl Frosted {
         let Some((from, factory, shared)) = self.brush.as_ref().map(|(_, from, factory, shared)| (*from, factory.clone(), shared.clone())) else { return Ok(()) };
         let picture = match from {
             Backdrop::Host => None,
+            // (Nothing frosted, nothing of what is behind taken: its panes are made as it is frosted again.)
+            Backdrop::Picture if !self.frosting => return Ok(()),
             Backdrop::Picture => {
                 if self.behind.is_none() {
                     // (No scene of what is behind to be had: its panes clear, and not asked again.)
@@ -437,9 +450,13 @@ impl Frosted {
                 let asked = BOOL::from(wanted);
                 let _ = unsafe { DwmSetWindowAttribute(self.hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &asked as *const _ as *const _, size_of::<BOOL>() as u32) };
             }
-            // (Nothing frosted, nothing of what is behind taken for it.)
+            // (Nothing frosted, nothing of what is behind taken for it, and looked at again as soon as it is.)
             if !wanted {
                 self.rest_behind();
+            } else if let Some(behind) = &self.behind {
+                if let Ok(mut behind) = behind.try_borrow_mut() {
+                    behind.look();
+                }
             }
             if let Ok(children) = self.root.Children() {
                 for layer in &self.layers {
@@ -493,15 +510,35 @@ impl Frosted {
         if let Ok(behind) = Rc::try_unwrap(behind) {
             let Behind { mut scene, gfx, .. } = behind.into_inner();
             scene.rest();
-            SPARE.with(|spare| spare.borrow_mut().push((Rc::downgrade(&gfx), scene)));
+            SPARE.with(|spare| {
+                let mut spare = spare.borrow_mut();
+                // (Those of a device gone, gone with it now, not when a scene is next wanted.)
+                spare.retain(|(on, _)| on.strong_count() > 0);
+                spare.push((Rc::downgrade(&gfx), scene));
+            });
         }
     }
 }
 
 impl Drop for Frosted {
     fn drop(&mut self) {
+        let _ = unsafe { RemoveWindowSubclass(self.hwnd, Some(placed), PLACED) };
         self.let_behind_go();
     }
+}
+
+/// Which of a window's subclasses tells its glass the window was placed (see `placed`).
+const PLACED: usize = 0x6c61_7373;
+
+/// A window with glass moved or resized: what is behind it followed there (see `moved`).
+unsafe extern "system" fn placed(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+    if message == WM_WINDOWPOSCHANGED {
+        let pos = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+        if !pos.flags.contains(SWP_NOMOVE) || !pos.flags.contains(SWP_NOSIZE) {
+            moved(hwnd);
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
 /// What a window's panes are frosted from: the system's backdrop of what is behind the window (Windows 11, its
@@ -563,19 +600,26 @@ impl Behind {
     /// has gone by, and a picture of it wanted. The window not shown yet, the screen there is copied at once (it is
     /// what is behind), so that its glass is frosted from its first frame.
     fn look(&mut self) {
+        self.follow(self.arranged.is_none());
+    }
+
+    /// What is behind put together again where its window is now, if it has moved (or was resized) since, a while
+    /// has gone by (other windows behind it may have moved), or `anyway`, and a picture of it wanted. The window not
+    /// shown yet, the screen there is copied at once (it is what is behind), so that its glass is frosted from its
+    /// first frame.
+    fn follow(&mut self, anyway: bool) {
         let rect = window_rect(self.hwnd);
-        let moved = rect != self.area;
-        if moved {
-            let wanted = ((rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1));
-            if wanted.0 > self.size.0 || wanted.1 > self.size.1 {
-                let size = (wanted.0.max(self.size.0), wanted.1.max(self.size.1));
-                if self.surface.Resize(SizeInt32 { Width: size.0, Height: size.1 }).is_ok() {
-                    self.size = size;
-                }
+        let wanted = ((rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1));
+        // (A surface not grown as asked is asked again the next time, wherever the window is then.)
+        if wanted.0 > self.size.0 || wanted.1 > self.size.1 {
+            let size = (wanted.0.max(self.size.0), wanted.1.max(self.size.1));
+            if self.surface.Resize(SizeInt32 { Width: size.0, Height: size.1 }).is_ok() {
+                self.size = size;
             }
-            self.area = rect;
         }
-        if moved || self.arranged.is_none_or(|at| at.elapsed() >= LOOK_AGAIN) {
+        let moved = rect != self.area;
+        self.area = rect;
+        if moved || anyway || self.arranged.is_none_or(|at| at.elapsed() >= LOOK_AGAIN) {
             self.scene.arrange(rect, self.hwnd);
             self.scene.want(false);
             self.arranged = Some(Instant::now());
@@ -595,12 +639,15 @@ impl Behind {
 
     /// A picture of what is behind come, put where the panes are frosted from; what is behind changed meanwhile,
     /// another wanted while the window is up (live, as the system's backdrop is), else nothing more put together.
+    /// The window moved meanwhile (by whatever moved it), or a while gone by, what is behind is put together again
+    /// for where it is now, as it is when drawn.
     fn taken(&mut self) {
         if let Some(capture) = self.scene.ready() {
             let _ = self.put(&capture);
         }
         if self.scene.fresh() && self.arranged.is_some() {
             if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                self.follow(false);
                 self.scene.want(false);
             } else {
                 self.rest();
@@ -634,6 +681,19 @@ impl Behind {
         let ended = unsafe { interop.EndDraw() };
         drawn?;
         ended
+    }
+}
+
+/// `hwnd` placed (told by `placed`, whatever placed it): what is behind it, while it is taken, taken for where it is now,
+/// before it is shown there (a menu or card is drawn before it is placed).
+pub fn moved(hwnd: HWND) {
+    let all: Vec<Rc<RefCell<Behind>>> = BEHIND.with(|all| all.borrow().iter().filter_map(Weak::upgrade).collect());
+    for behind in all {
+        if let Ok(mut behind) = behind.try_borrow_mut() {
+            if behind.hwnd == hwnd && behind.arranged.is_some() {
+                behind.follow(false);
+            }
+        }
     }
 }
 

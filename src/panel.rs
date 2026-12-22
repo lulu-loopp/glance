@@ -930,13 +930,14 @@ impl Controller {
                     crate::ui::calendar::edit::close(false);
                     rename_closed(&mut panels, &mut widgets);
                 }
-                // The panels under what is in front of them: a menu up; the search; the settings, but for one pressed
+                // The panels under what is in front of them: the search (a menu of theirs up meanwhile over it, as it is
+                // over everything); a menu up; the settings, but for one pressed
                 // since they came in front (in use). Not under the page beside: over it, always (its window's room for
                 // its shadow lay over the panel's edge, taking presses meant for the panel's buttons there; placed again
                 // above all as they are drawn, a panel came over it and went under it by turns).
                 let menu_up = menu.as_ref().map(|(open, _)| open.hwnd()).or_else(crate::ui::menu::going_window);
                 for panel in panels.iter_mut() {
-                    let give_way = menu_up.or(in_front.2).or(in_front.0.filter(|_| !panel.forward));
+                    let give_way = in_front.2.or(menu_up).or(in_front.0.filter(|_| !panel.forward));
                     if panel.window.gives_way_to() != give_way {
                         panel.window.yield_to(give_way);
                     }
