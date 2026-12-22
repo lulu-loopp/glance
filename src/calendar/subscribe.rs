@@ -218,30 +218,40 @@ pub fn add(written: &str, kept: &[CalendarSubscription]) -> Result<CalendarSubsc
 
 /// The calendars of events `user` has on the CalDAV server at `server` (signed in with `password`), each to be followed
 /// as one subscribed to (those of `kept` already left out): its key, name, colour and site, and its address on the
-/// server, the name and password, and its text kept on this PC (shown at once as it is added). Takes as long as the
-/// server's answers do. Each is read before any is kept: one not read, or not kept, and none is added, nothing of them
-/// left on this PC.
+/// server, the name and password, and its text kept on this PC (shown at once as it is added). Those of `kept` followed
+/// with another name or password (one made anew, the last let go of) are read with these from now on, as they are kept
+/// and shown (see `renew`), and are not added again. Takes as long as the server's answers do. Each is read before any
+/// is kept: one not read, or not kept, and none is added, nothing of them left on this PC. Already where each is
+/// followed with these.
 pub fn add_server(server: &str, user: &str, password: &str, kept: &[CalendarSubscription]) -> Result<Vec<CalendarSubscription>, Why> {
     let login = caldav::Login { user: user.trim().to_string(), password: password.to_string() };
     let found = caldav::find(server, &login)?;
-    let followed: Vec<String> = kept.iter().filter(|subscription| on_server(&subscription.key)).filter_map(|subscription| kept_of(&subscription.key)?.url()).collect();
-    let new: Vec<caldav::Found> = found.into_iter().filter(|found| !followed.contains(&found.url)).collect();
-    if new.is_empty() {
+    let (new, renewed) = sorted(found, kept, &login);
+    if new.is_empty() && renewed.is_empty() {
         return Err(Why::Already);
     }
     let dav = crate::secret::protect_text(&serde_json::json!({ "user": login.user, "password": login.password }).to_string(), ENTROPY).ok_or(Why::Unkept)?;
     let mut taken: Vec<u32> = kept.iter().map(|subscription| subscription.colour).collect();
+    let read_whole = |url: &str, name: &str| -> Result<(Vec<u8>, Option<String>, SystemTime), Why> {
+        let now = SystemTime::now();
+        let caldav::Read::Changed(bytes, tag) = caldav::read(url, &login, None, name, now)? else { unreachable!("asked whole") };
+        Ok((bytes, tag, now))
+    };
+    let kept_as = |url: &str, tag: Option<String>, now: SystemTime| crate::secret::protect_text(url, ENTROPY).map(|url| Kept { url, tag, modified: None, read: seconds(now), dav: Some(dav.clone()), day: Some(day_of(now)) });
     let mut read = Vec::new();
     for found in new {
-        let now = SystemTime::now();
-        let caldav::Read::Changed(bytes, tag) = caldav::read(&found.url, &login, None, &found.name, now)? else { unreachable!("asked whole") };
+        let (bytes, tag, now) = read_whole(&found.url, &found.name)?;
         read.push((found, bytes, tag, now));
+    }
+    let mut read_again = Vec::new();
+    for (subscription, url) in renewed {
+        let (bytes, tag, now) = read_whole(&url, &subscription.name)?;
+        read_again.push((subscription.key, kept_as(&url, tag, now), bytes));
     }
     let mut added: Vec<CalendarSubscription> = Vec::new();
     for (found, bytes, tag, now) in read {
         let key = key_of("dav");
-        let kept = crate::secret::protect_text(&found.url, ENTROPY).map(|url| Kept { url, tag, modified: None, read: seconds(now), dav: Some(dav.clone()), day: Some(day_of(now)) });
-        if !kept.is_some_and(|kept| keep(&key, &kept, Some(&bytes))) {
+        if !kept_as(&found.url, tag, now).is_some_and(|kept| keep(&key, &kept, Some(&bytes))) {
             for key in added.iter().map(|subscription| subscription.key.as_str()).chain([key.as_str()]) {
                 forget(key);
             }
@@ -251,7 +261,28 @@ pub fn add_server(server: &str, user: &str, password: &str, kept: &[CalendarSubs
         taken.push(colour);
         added.push(CalendarSubscription { key, name: found.name, colour, site: site_of(&found.url).to_string() });
     }
+    for (key, kept, bytes) in read_again {
+        if !kept.is_some_and(|kept| renew(&key, &kept, &bytes)) {
+            let_go(&added);
+            return Err(Why::Unkept);
+        }
+    }
     Ok(added)
+}
+
+/// Of the calendars `found` on a server with `login`, those none of `kept` follows, and those followed with another
+/// name or password (each with its address on the server). Those followed with `login` are neither.
+fn sorted(found: Vec<caldav::Found>, kept: &[CalendarSubscription], login: &caldav::Login) -> (Vec<caldav::Found>, Vec<(CalendarSubscription, String)>) {
+    let followed: Vec<(&CalendarSubscription, Kept)> = kept.iter().filter(|subscription| on_server(&subscription.key)).filter_map(|subscription| Some((subscription, kept_of(&subscription.key)?))).collect();
+    let (mut new, mut renewed) = (Vec::new(), Vec::new());
+    for found in found {
+        match followed.iter().find(|(_, kept)| kept.url().as_deref() == Some(found.url.as_str())) {
+            None => new.push(found),
+            Some((subscription, kept)) if kept.login().as_ref() != Some(login) => renewed.push(((*subscription).clone(), found.url)),
+            Some(_) => {}
+        }
+    }
+    (new, renewed)
 }
 
 /// What is kept on this PC of a calendar subscribed to, besides its text: its address (protected, see `secret`), what
@@ -353,23 +384,75 @@ fn forget(key: &str) {
     }
 }
 
-/// The calendars subscribed to, as the settings have them, and whether they changed since the thread last looked.
+/// The calendars subscribed to, as the settings have them, whether they changed since the thread last looked, and those
+/// whose kept reading was renewed since (see `renew`), by their keys.
 struct Followed {
     subscriptions: Vec<CalendarSubscription>,
     changed: bool,
+    renewed: Vec<String>,
 }
 
-static FOLLOWED: Mutex<Followed> = Mutex::new(Followed { subscriptions: Vec::new(), changed: false });
-static WAKE: Condvar = Condvar::new();
+impl Followed {
+    fn follows(&self, key: &str) -> bool {
+        self.subscriptions.iter().any(|subscription| subscription.key == key)
+    }
+}
 
-/// The calendars subscribed to as `settings` have them: those added read, those taken away no longer shown.
+static FOLLOWED: Mutex<Followed> = Mutex::new(Followed { subscriptions: Vec::new(), changed: false, renewed: Vec::new() });
+static WAKE: Condvar = Condvar::new();
+/// Held while what is kept of a calendar followed is written (by its thread, or renewed: see `renew`), so that one
+/// written knows of the other.
+static KEEPING: Mutex<()> = Mutex::new(());
+
+/// The calendars subscribed to as `settings` have them: those added read, those taken away no longer shown, and what is
+/// kept of them let go of at once (its address and password with it), not once the thread has read those due (it may
+/// wait on another's server meanwhile, and Glance end before).
 pub fn follow_settings(settings: &crate::settings::Settings) {
     let mut followed = FOLLOWED.lock().unwrap();
     if followed.subscriptions != settings.calendar_subscriptions {
+        for gone in followed.subscriptions.iter().filter(|was| !settings.calendar_subscriptions.iter().any(|now| now.key == was.key)) {
+            forget(&gone.key);
+        }
         followed.subscriptions = settings.calendar_subscriptions.clone();
         followed.changed = true;
         WAKE.notify_one();
     }
+}
+
+/// `kept` kept for the calendar `key` with its text (see `keep`), by its thread, where it is followed still and what is
+/// kept of it was not renewed since it was read (see `renew`): whether it was written, none where it was not to be.
+/// (Taken away as it was written, nothing of it is left.)
+fn kept_if_followed(key: &str, kept: &Kept, text: Option<&[u8]>) -> Option<bool> {
+    let _keeping = KEEPING.lock().unwrap();
+    let wanted = |followed: &Followed| followed.follows(key) && !followed.renewed.iter().any(|renewed| renewed == key);
+    if !wanted(&FOLLOWED.lock().unwrap()) {
+        return None;
+    }
+    let written = keep(key, kept, text);
+    if !FOLLOWED.lock().unwrap().follows(key) {
+        forget(key);
+        return None;
+    }
+    Some(written)
+}
+
+/// What is kept of the calendar followed `key` written anew, as `kept` and its text `text` (read with another name or
+/// password: see `add_server`), its thread told to take it up: whether it was kept (none of it where it is no longer
+/// followed). What its thread was reading meanwhile is not kept over it (see `kept_if_followed`).
+fn renew(key: &str, kept: &Kept, text: &[u8]) -> bool {
+    let _keeping = KEEPING.lock().unwrap();
+    let written = keep(key, kept, Some(text));
+    let mut followed = FOLLOWED.lock().unwrap();
+    if !followed.follows(key) {
+        forget(key);
+        return true;
+    }
+    if written {
+        followed.renewed.push(key.to_string());
+        followed.changed = true;
+        WAKE.notify_one();
+    }
+    written
 }
 
 /// A calendar subscribed to as shown: as it was added, as last read (and what is kept of that), and when it is read
@@ -386,10 +469,10 @@ pub fn start(told: impl Fn() + Send + 'static) {
     let _ = std::thread::Builder::new().name("glance: calendar subscriptions".into()).spawn(move || {
         let mut shown: HashMap<String, Shown> = HashMap::new();
         loop {
-            let subscriptions = {
+            let (subscriptions, renewed) = {
                 let mut followed = FOLLOWED.lock().unwrap();
                 followed.changed = false;
-                followed.subscriptions.clone()
+                (followed.subscriptions.clone(), std::mem::take(&mut followed.renewed))
             };
             let mut changed = false;
             // Taken away: no longer shown, nor kept.
@@ -402,6 +485,10 @@ pub fn start(told: impl Fn() + Send + 'static) {
                 }
                 stays
             });
+            // Renewed: taken as it is kept now (as an added one is, below).
+            for key in renewed {
+                shown.remove(&key);
+            }
             let now = SystemTime::now();
             for subscription in &subscriptions {
                 match shown.get_mut(&subscription.key) {
@@ -430,9 +517,13 @@ pub fn start(told: impl Fn() + Send + 'static) {
             if changed {
                 told();
             }
-            // Those due read, one at a time.
+            // Those due read, one at a time, while the settings stay as they were (else taken up first: one taken away
+            // never asked for, nor what was read of it kept or shown).
             let due: Vec<String> = shown.iter().filter(|(_, shown)| shown.next <= now).map(|(key, _)| key.clone()).collect();
             for key in due {
+                if FOLLOWED.lock().unwrap().changed {
+                    break;
+                }
                 let Some(was) = shown.get_mut(&key) else { continue };
                 // (Asked for what changed only where its text is there to be kept, and a CalDAV calendar's only where it
                 // was read whole today.)
@@ -448,34 +539,8 @@ pub fn start(told: impl Fn() + Send + 'static) {
                     Some((Some(url), None)) => fetch(&url, since),
                     _ => Err(Why::Unkept),
                 };
-                let now = SystemTime::now();
-                match read {
-                    Ok(read) => {
-                        let kept = was.kept.get_or_insert_with(Kept::default);
-                        kept.read = seconds(now);
-                        match read {
-                            Read::Changed(bytes, calendar, tag, modified) => {
-                                (kept.tag, kept.modified) = (tag, modified);
-                                if kept.dav.is_some() {
-                                    kept.day = Some(today);
-                                }
-                                keep(&key, kept, Some(&bytes));
-                                was.calendar = Some(calendar);
-                            }
-                            Read::Same => {
-                                keep(&key, kept, None);
-                            }
-                        }
-                        was.next = now + kept.stands();
-                        publish(&was.subscription, was.calendar.as_ref(), State::Ready);
-                    }
-                    Err(why) => {
-                        let said = why.said(crate::update::language());
-                        was.next = now + RETRY;
-                        let state = if was.calendar.is_some() { State::Stale(said) } else { State::Problem(said) };
-                        publish(&was.subscription, was.calendar.as_ref(), state);
-                    }
-                }
+                let Some(state) = taken(&key, was, read, today, SystemTime::now()) else { break };
+                publish(&was.subscription, was.calendar.as_ref(), state);
                 told();
             }
             // Till the next is due, or the settings change.
@@ -484,6 +549,43 @@ pub fn start(told: impl Fn() + Send + 'static) {
             let _ = WAKE.wait_timeout_while(followed, wait, |followed| !followed.changed).unwrap();
         }
     });
+}
+
+/// A reading `read` of the calendar `key` (shown as `was`), made on the day `today`, taken at `now`: what it read kept,
+/// when it is read next, and how it is to be shown. None where it is not to be (taken away, or what is kept of it
+/// renewed, as it was read: see `kept_if_followed`), nothing of it kept nor shown.
+fn taken(key: &str, was: &mut Shown, read: Result<Read, Why>, today: u64, now: SystemTime) -> Option<State> {
+    let wanted = |followed: &Followed| followed.follows(key) && !followed.renewed.iter().any(|renewed| renewed == key);
+    if !wanted(&FOLLOWED.lock().unwrap()) {
+        return None;
+    }
+    match read {
+        Ok(Read::Changed(bytes, calendar, tag, modified)) => {
+            let mut kept = was.kept.clone().unwrap_or_default();
+            (kept.read, kept.tag, kept.modified) = (seconds(now), tag, modified);
+            if kept.dav.is_some() {
+                kept.day = Some(today);
+            }
+            // (What tells this reading from later ones taken only with its text kept: where that was not written, what
+            // is kept still tells of the text kept, and the next reading asks for what changed since that.)
+            if kept_if_followed(key, &kept, Some(&bytes))? {
+                was.kept = Some(kept);
+            }
+            was.calendar = Some(calendar);
+        }
+        Ok(Read::Same) => {
+            let kept = was.kept.get_or_insert_with(Kept::default);
+            kept.read = seconds(now);
+            kept_if_followed(key, kept, None)?;
+        }
+        Err(why) => {
+            let said = why.said(crate::update::language());
+            was.next = now + RETRY;
+            return Some(if was.calendar.is_some() { State::Stale(said) } else { State::Problem(said) });
+        }
+    }
+    was.next = now + was.kept.as_ref().map_or(EVERY, Kept::stands);
+    Some(State::Ready)
 }
 
 /// `subscription` shown, as `calendar` holds it (none: nothing read yet), `state`.
@@ -553,6 +655,104 @@ mod tests {
         assert_eq!(colour(&bare, &[first]), store::COLOURS[1].1);
         let all: Vec<u32> = store::COLOURS.map(|colour| colour.1).to_vec();
         assert_eq!(colour(&bare, &all), store::COLOURS[all.len() % all.len()].1);
+    }
+
+    /// The calendars followed as the tests below set them, one test at a time (see `follow_settings`).
+    static FOLLOWING: Mutex<()> = Mutex::new(());
+
+    fn following(subscriptions: &[CalendarSubscription]) {
+        let mut settings = crate::settings::Settings::default();
+        settings.calendar_subscriptions = subscriptions.to_vec();
+        follow_settings(&settings);
+    }
+
+    fn dav_kept(url: &str, login: &caldav::Login, tag: &str) -> Kept {
+        let dav = crate::secret::protect_text(&serde_json::json!({ "user": login.user, "password": login.password }).to_string(), ENTROPY);
+        Kept { url: crate::secret::protect_text(url, ENTROPY).unwrap(), tag: Some(tag.into()), modified: None, read: 1_700_000_000, dav, day: Some(1) }
+    }
+
+    fn shown(subscription: &CalendarSubscription) -> Shown {
+        Shown { subscription: subscription.clone(), calendar: last(&subscription.key), kept: kept_of(&subscription.key), next: SystemTime::now() }
+    }
+
+    const TEXT: &[u8] = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n";
+
+    /// A calendar taken away is let go of as the settings say so (its address and password with it), and what its
+    /// thread was reading of it meanwhile is neither kept nor shown.
+    #[test]
+    fn a_calendar_taken_away_is_let_go_of_at_once() {
+        let _one = FOLLOWING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let login = caldav::Login { user: "u".into(), password: "p".into() };
+        let subscription = CalendarSubscription { key: key_of("dav"), name: "工作".into(), colour: 0, site: "dav.example.com".into() };
+        assert!(keep(&subscription.key, &dav_kept("https://dav.example.com/cal/", &login, "t1"), Some(TEXT)));
+        following(std::slice::from_ref(&subscription));
+        let mut was = shown(&subscription);
+        following(&[]);
+        assert!(kept_of(&subscription.key).is_none() && last(&subscription.key).is_none());
+        let read = Ok(Read::Changed(TEXT.to_vec(), calendar_of(TEXT).unwrap(), Some("t2".into()), None));
+        assert!(taken(&subscription.key, &mut was, read, 1, SystemTime::now()).is_none());
+        assert!(kept_of(&subscription.key).is_none() && last(&subscription.key).is_none());
+        assert_eq!(was.kept.and_then(|kept| kept.tag).as_deref(), Some("t1"));
+    }
+
+    /// What tells a reading from later ones is kept only with the text it tells of: where that could not be written,
+    /// the next reading asks for what changed since the text kept, and a reading that found nothing changed does not
+    /// tell otherwise.
+    #[test]
+    fn what_tells_a_reading_is_kept_only_with_its_text() {
+        let _one = FOLLOWING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let login = caldav::Login { user: "u".into(), password: "p".into() };
+        let subscription = CalendarSubscription { key: key_of("dav"), name: "工作".into(), colour: 0, site: "dav.example.com".into() };
+        assert!(keep(&subscription.key, &dav_kept("https://dav.example.com/cal/", &login, "t1"), Some(TEXT)));
+        following(std::slice::from_ref(&subscription));
+        let mut was = shown(&subscription);
+        // (Its text's file held by a folder of that name: not written.)
+        let text = folder().join(file(&subscription.key, "ics"));
+        std::fs::remove_file(&text).unwrap();
+        std::fs::create_dir(&text).unwrap();
+        let read = || Ok(Read::Changed(TEXT.to_vec(), calendar_of(TEXT).unwrap(), Some("t2".into()), None));
+        assert_eq!(taken(&subscription.key, &mut was, read(), 1, SystemTime::now()), Some(State::Ready));
+        assert_eq!(was.kept.as_ref().and_then(|kept| kept.tag.as_deref()), Some("t1"));
+        assert!(was.calendar.is_some());
+        assert_eq!(taken(&subscription.key, &mut was, Ok(Read::Same), 1, SystemTime::now()), Some(State::Ready));
+        assert_eq!(kept_of(&subscription.key).and_then(|kept| kept.tag).as_deref(), Some("t1"));
+        // (Written once it can be.)
+        std::fs::remove_dir(&text).unwrap();
+        assert_eq!(taken(&subscription.key, &mut was, read(), 1, SystemTime::now()), Some(State::Ready));
+        assert_eq!(kept_of(&subscription.key).and_then(|kept| kept.tag).as_deref(), Some("t2"));
+        assert!(last(&subscription.key).is_some());
+        following(&[]);
+        assert!(kept_of(&subscription.key).is_none());
+    }
+
+    /// A server connected to again with another password: the calendars followed there read with it from now on (not
+    /// answered as subscribed to already), their thread's reading with the last password not kept over it. Those
+    /// followed with the same name and password are left as they are.
+    #[test]
+    fn a_server_connected_again_with_another_password_renews_those_followed() {
+        let _one = FOLLOWING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (old, new) = (caldav::Login { user: "u".into(), password: "revoked".into() }, caldav::Login { user: "u".into(), password: "made-anew".into() });
+        let subscription = CalendarSubscription { key: key_of("dav"), name: "我的工作".into(), colour: 0, site: "dav.example.com".into() };
+        assert!(keep(&subscription.key, &dav_kept("https://dav.example.com/cal/work/", &old, "t1"), Some(TEXT)));
+        let found = |url: &str| caldav::Found { url: url.into(), name: "工作".into(), colour: None, tag: None };
+        let on_server = || vec![found("https://dav.example.com/cal/work/"), found("https://dav.example.com/cal/home/")];
+        let (added, renewed) = sorted(on_server(), std::slice::from_ref(&subscription), &new);
+        assert_eq!(added.iter().map(|found| found.url.as_str()).collect::<Vec<_>>(), ["https://dav.example.com/cal/home/"]);
+        assert_eq!(renewed, [(subscription.clone(), "https://dav.example.com/cal/work/".to_string())]);
+        let (added, renewed) = sorted(on_server(), std::slice::from_ref(&subscription), &old);
+        assert_eq!((added.len(), renewed.len()), (1, 0));
+        following(std::slice::from_ref(&subscription));
+        let mut was = shown(&subscription);
+        assert!(renew(&subscription.key, &dav_kept("https://dav.example.com/cal/work/", &new, "t5"), TEXT));
+        assert!(FOLLOWED.lock().unwrap().renewed.contains(&subscription.key));
+        let read = Ok(Read::Changed(TEXT.to_vec(), calendar_of(TEXT).unwrap(), Some("t2".into()), None));
+        assert!(taken(&subscription.key, &mut was, read, 1, SystemTime::now()).is_none());
+        let kept = kept_of(&subscription.key).unwrap();
+        assert_eq!((kept.login(), kept.tag.as_deref()), (Some(new.clone()), Some("t5")));
+        assert!(sorted(on_server(), std::slice::from_ref(&subscription), &new).1.is_empty());
+        FOLLOWED.lock().unwrap().renewed.clear();
+        following(&[]);
+        assert!(kept_of(&subscription.key).is_none());
     }
 
     #[test]
