@@ -11373,16 +11373,17 @@ otepad.exe", "Notepad"),
             paint_app(&said, &theme, name, &target.to_string_lossy(), 0.0, 0.0, 36.0, named);
             said.0.into_inner()
         };
-        // (Looked at, and the thumbnail made, on threads of their own: asked again till they are.)
+        // (Its tag among what is drawn: the mark of its kind is drawn with words too, where its icon is not made yet.)
+        let tagged = |target: &std::path::Path, name: &str, named: bool| said(target, name, named).contains(&tag_of(name));
+        // (Looked at, and the thumbnail made, on threads of their own: drawn again till it is drawn by it, as what is
+        // kept of thumbnails, shared with the tests run beside this, may let it go before it is drawn.)
         let began = std::time::Instant::now();
-        while crate::station::thumbs::thumbnail(&photo, APP_PIXELS).is_none() && began.elapsed() < std::time::Duration::from_secs(20) {
+        while tagged(&photo, "海边", false) && began.elapsed() < std::time::Duration::from_secs(20) {
             let _ = crate::station::thumbs::thumbnail(&blank, APP_PIXELS);
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        // (Its tag among what is drawn: the mark of its kind is drawn with words too, where its icon is not made yet.)
-        let tagged = |target: &std::path::Path, name: &str, named: bool| said(target, name, named).contains(&tag_of(name));
-        assert!(tagged(&folder, "项目资料", false) && tagged(&kind, "周报", false) && tagged(&blank, "空白", false) && tagged(&link, "项目", false));
         assert!(!tagged(&photo, "海边", false), "shown by its thumbnail");
+        assert!(tagged(&folder, "项目资料", false) && tagged(&kind, "周报", false) && tagged(&blank, "空白", false) && tagged(&link, "项目", false));
         for (target, name) in [(&folder, "项目资料"), (&kind, "周报"), (&blank, "空白"), (&link, "项目")] {
             assert!(!tagged(target, name, true), "{name}: named beside");
         }

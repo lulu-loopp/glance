@@ -1410,11 +1410,16 @@ pub fn local_dir() -> PathBuf {
 
 /// In a test, a folder of this test process's own, where both are (a test never reads or writes the user's: run as
 /// a release, as tests are, they are the installed Glance's). There, as Glance's own are for it, whichever test asks
-/// first.
+/// first. Begun empty: named by the process's number, it may be one a process of that number left before.
 #[cfg(all(windows, test))]
 fn own_folder_in(known: &windows::core::GUID) -> PathBuf {
-    let which = if *known == FOLDERID_RoamingAppData { "roaming" } else { "local" };
-    let folder = std::env::temp_dir().join(format!("glance-test-{}", std::process::id())).join(which);
+    static BEGUN: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
+    let roaming = *known == FOLDERID_RoamingAppData;
+    let folder = std::env::temp_dir().join(format!("glance-test-{}", std::process::id())).join(if roaming { "roaming" } else { "local" });
+    // (Nothing written in it before it is first asked for: each is had only from here.)
+    BEGUN[usize::from(roaming)].call_once(|| {
+        let _ = std::fs::remove_dir_all(&folder);
+    });
     std::fs::create_dir_all(&folder).expect("a test's own folder");
     folder
 }
