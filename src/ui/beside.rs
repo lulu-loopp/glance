@@ -2144,7 +2144,7 @@ impl Beside {
         let mut hits = Vec::new();
         let (over_now, lights) = (self.over(), &self.lights);
         let lit = |hit: &Hit| lights.lit(hit, over_now.contains(hit));
-        let round = |tall: f32| if theme.skin == Skin::Glass { tall / 2.0 } else { theme.control_radius.max(4.0).min(tall / 2.0) };
+        let round = |tall: f32| theme.plate_round(tall);
         self.paint_ground(frame, (width, height));
         // Its head.
         let kept = crate::station::apps::shown();

@@ -458,7 +458,7 @@ impl Sound {
             }
         };
         // (Its plates as the page beside draws its own: round-ended in glass.)
-        let round = |tall: f32| if theme.skin == Skin::Glass { tall / 2.0 } else { theme.control_radius.max(4.0).min(tall / 2.0) };
+        let round = |tall: f32| theme.plate_round(tall);
         let mut y = TOP;
         let heading = |text: &str, y: f32| frame.text(text, theme.small, theme.text3, SIDE, frame.line_in(theme.small, y + 4.0, HEADING - 4.0), inner, Align::Start);
         // (What moves on it stepped on to now: as the first drawn, each in place at once, as it comes in whole.)

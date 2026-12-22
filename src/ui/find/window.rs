@@ -1664,13 +1664,15 @@ impl Finder {
 
     /// `hit`'s button at `r`: its hover's ground (`ground`, rounded `round`) as lit as it is, `face` drawn on it, the
     /// whole as large as it is pressed.
-    fn button(&self, frame: &Frame, (r, round): (Rect, f32), ground: Color, hit: Hit, face: impl FnOnce(&Frame)) {
-        self.button_lit(frame, (r, round), ground, hit, self.over == Some(hit), face);
+    fn button(&self, frame: &Frame, r: Rect, ground: Color, hit: Hit, face: impl FnOnce(&Frame)) {
+        self.button_lit(frame, r, ground, hit, self.over == Some(hit), face);
     }
 
     /// `hit`'s button at `r`, as `button` draws one, lit toward `under` (the pointer over it).
-    fn button_lit(&self, frame: &Frame, (r, round): (Rect, f32), ground: Color, hit: Hit, under: bool, face: impl FnOnce(&Frame)) {
+    /// Its plate's corners are the skin's (`Theme::plate_round`), as every lit plate's.
+    fn button_lit(&self, frame: &Frame, r: Rect, ground: Color, hit: Hit, under: bool, face: impl FnOnce(&Frame)) {
         let lit = self.lights.lit(&hit, under);
+        let round = Theme::new(self.skin, self.dark).plate_round(r.h);
         frame.scaled(r.x + r.w / 2.0, r.y + r.h / 2.0, self.lights.pressed(&hit), |frame| {
             if lit > 0.0 {
                 frame.fill_rounded(ground.alpha(lit), r.x, r.y, r.w, r.h, round);
@@ -1725,7 +1727,7 @@ impl Finder {
         if typed {
             let r = Rect { x: WIDTH - clear - 8.0, y: (FIELD - 32.0) / 2.0, w: 32.0 + 8.0, h: 32.0 };
             let face = Rect { x: r.x + 4.0, w: 32.0, ..r };
-            self.button(frame, (face, 6.0), ink.hover, Hit::Clear, |frame| frame.icon(Icon::Close, Point { x: r.x + 4.0 + 16.0, y: FIELD / 2.0 }, 16.0, ink.text3));
+            self.button(frame, face, ink.hover, Hit::Clear, |frame| frame.icon(Icon::Close, Point { x: r.x + 4.0 + 16.0, y: FIELD / 2.0 }, 16.0, ink.text3));
             self.hits.push((r, Hit::Clear));
         }
     }
@@ -1783,7 +1785,7 @@ impl Finder {
             crate::ui::view::glass_choice(frame, &theme, (y, tall), &boxes, chosen, slid, &lit);
         } else {
             for (at, &(x, w)) in boxes.iter().enumerate().filter(|&(at, _)| at != chosen && lit(at) > 0.0) {
-                frame.fill_rounded(theme.hover.alpha(lit(at)), x, y, w, tall, theme.control_radius.min(tall / 2.0));
+                frame.fill_rounded(theme.hover.alpha(lit(at)), x, y, w, tall, theme.plate_round(tall));
             }
             let under = if paper { y + tall - 2.0 } else { y + tall - 3.0 };
             crate::ui::view::choice_mark(frame, &theme, &boxes, chosen, slid, under, 14.0, 4.0);
@@ -1814,7 +1816,7 @@ impl Finder {
         let r = Rect { x: right - w, y, w, h: tall };
         frame.scaled(r.x + r.w / 2.0, r.y + r.h / 2.0, self.lights.pressed(&Hit::Scope), |frame| {
         if lit > 0.0 {
-            frame.fill_rounded(theme.hover.alpha(lit), r.x, r.y, r.w, r.h, theme.control_radius.min(tall / 2.0));
+            frame.fill_rounded(theme.hover.alpha(lit), r.x, r.y, r.w, r.h, theme.plate_round(tall));
         }
         let middle = y + tall / 2.0;
         let colour = ink.text2.mix(ink.text, lit);
@@ -1936,7 +1938,7 @@ impl Finder {
                 };
                 let wide = frame.gfx.measure(&said, font);
                 let r = Rect { x: WIDTH - 18.0 - wide - 8.0, y: y + 3.0, w: wide + 16.0, h: HEAD - 4.0 };
-                self.button(frame, (r, 4.0), ink.hover, Hit::ShowAll, |frame| frame.text(&said, font, ink.link, r.x + 8.0, middle - (ascent + descent) / 2.0, wide + 1.0, Align::Start));
+                self.button(frame, r, ink.hover, Hit::ShowAll, |frame| frame.text(&said, font, ink.link, r.x + 8.0, middle - (ascent + descent) / 2.0, wide + 1.0, Align::Start));
                 self.hits.push((r, Hit::ShowAll));
             }
         }
@@ -1968,7 +1970,7 @@ impl Finder {
                 let said = self.lang.pick("显示全部", "Show all");
                 let wide = frame.gfx.measure(said, font);
                 let r = Rect { x: WIDTH - 18.0 - wide - 8.0, y: y + 3.0, w: wide + 16.0, h: HEAD - 4.0 };
-                self.button(frame, (r, 4.0), ink.hover, Hit::ShowPc(n), |frame| frame.text(said, font, ink.link, r.x + 8.0, middle - (ascent + descent) / 2.0, wide + 1.0, Align::Start));
+                self.button(frame, r, ink.hover, Hit::ShowPc(n), |frame| frame.text(said, font, ink.link, r.x + 8.0, middle - (ascent + descent) / 2.0, wide + 1.0, Align::Start));
                 self.hits.push((r, Hit::ShowPc(n)));
             }
         }
@@ -1981,7 +1983,7 @@ impl Finder {
         let centre = Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 };
         let mut turning = false;
         // (Lit under the pointer: found where it is drawn now, not among what was there as it was last drawn.)
-        self.button_lit(frame, (r, 7.0), ink.hover, Hit::Fetch(at), self.pointer_within(r), |frame| match fetch.map(|fetch| fetch.state) {
+        self.button_lit(frame, r, ink.hover, Hit::Fetch(at), self.pointer_within(r), |frame| match fetch.map(|fetch| fetch.state) {
             Some(seek::State::Came { .. }) => frame.icon(Icon::Check, centre, 16.0, ink.accent),
             Some(seek::State::Coming { done, of }) => {
                 frame.arc(centre, 7.0, 0.0, std::f32::consts::TAU, ink.text3.alpha(0.35), 2.0);
@@ -2052,7 +2054,7 @@ impl Finder {
                         let r = Rect { x, y: y + (tall - FETCH) / 2.0, w: FETCH, h: FETCH };
                         if r.y >= list.y && r.y + r.h <= list.y + list.h {
                             let hit = Hit::Button(at, button);
-                            self.button_lit(frame, (r, 7.0), ink.hover, hit, self.pointer_within(r), |frame| frame.icon(button.icon(), Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 16.0, ink.text2));
+                            self.button_lit(frame, r, ink.hover, hit, self.pointer_within(r), |frame| frame.icon(button.icon(), Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 16.0, ink.text2));
                             self.hits.push((r, hit));
                         }
                         x += FETCH + ROW_BUTTON_GAP;
@@ -2206,7 +2208,7 @@ impl Finder {
             for (hit, label) in [(Hit::Go, lang.pick("取回", "Fetch")), (Hit::Stop, lang.pick("取消", "Cancel"))] {
                 let wide = frame.gfx.measure(label, font);
                 let r = Rect { x, y: top + 3.0, w: wide + 16.0, h: FOOT - 6.0 };
-                self.button(frame, (r, 4.0), ink.hover, hit, |frame| frame.text(label, font, if hit == Hit::Go { ink.link } else { ink.text2 }, r.x + 8.0, y, wide + 1.0, Align::Start));
+                self.button(frame, r, ink.hover, hit, |frame| frame.text(label, font, if hit == Hit::Go { ink.link } else { ink.text2 }, r.x + 8.0, y, wide + 1.0, Align::Start));
                 self.hits.push((r, hit));
                 x += r.w + 4.0;
             }
@@ -2223,7 +2225,7 @@ impl Finder {
                 let wide = frame.gfx.measure(&said, font).min(WIDTH - 16.0 - 40.0 - label_wide - 16.0);
                 frame.text(&said, font, ink.text, 16.0, y, wide + 1.0, Align::Start);
                 let r = Rect { x: 16.0 + wide + 12.0, y: top + 3.0, w: label_wide + 16.0, h: FOOT - 6.0 };
-                self.button(frame, (r, 4.0), ink.hover, Hit::Undo, |frame| frame.text(label, font, ink.link, r.x + 8.0, y, label_wide + 1.0, Align::Start));
+                self.button(frame, r, ink.hover, Hit::Undo, |frame| frame.text(label, font, ink.link, r.x + 8.0, y, label_wide + 1.0, Align::Start));
                 self.hits.push((r, Hit::Undo));
                 return;
             }
@@ -2283,7 +2285,7 @@ impl Finder {
                 frame.text(&said, font, ink.text3, 36.0, y, WIDTH - 36.0 - 16.0 - button_wide - 12.0, Align::Start);
                 if let Some((hit, label)) = button {
                     let r = Rect { x: WIDTH - 12.0 - button_wide, y: top + 3.0, w: button_wide, h: FOOT - 6.0 };
-                    self.button(frame, (r, 4.0), ink.hover, hit, |frame| frame.text(label, font, ink.link, r.x + 8.0, y, button_wide, Align::Start));
+                    self.button(frame, r, ink.hover, hit, |frame| frame.text(label, font, ink.link, r.x + 8.0, y, button_wide, Align::Start));
                     self.hits.push((r, hit));
                 }
                 return;
@@ -3422,7 +3424,7 @@ impl SortButton {
         frame.scaled(whole.x + w / 2.0, y + tall / 2.0, pressed, |frame| {
         for (r, lit) in turn.map(|turn| (turn, turn_lit)).into_iter().chain([(rest, lit)]) {
             if lit > 0.0 {
-                frame.fill_rounded(theme.hover.alpha(lit), r.x, r.y, r.w, r.h, theme.control_radius.min(tall / 2.0));
+                frame.fill_rounded(theme.hover.alpha(lit), r.x, r.y, r.w, r.h, theme.plate_round(tall));
             }
         }
         let (text, quiet) = (ink.text2.mix(ink.text, lit), ink.text3.mix(ink.text2, lit));

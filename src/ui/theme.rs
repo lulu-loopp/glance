@@ -144,6 +144,12 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// The corners of a plate lit under the pointer, `tall` high: round as a pill on glass, the skin's control
+    /// corners elsewhere.
+    pub fn plate_round(&self, tall: f32) -> f32 {
+        if self.skin == Skin::Glass { tall / 2.0 } else { self.control_radius.max(4.0).min(tall / 2.0) }
+    }
+
     pub fn new(skin: Skin, dark: bool) -> Self {
         let mut theme = match skin {
             Skin::Paper => paper(dark),
