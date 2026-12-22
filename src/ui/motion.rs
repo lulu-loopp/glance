@@ -508,8 +508,8 @@ pub mod frames {
     struct Asked {
         /// Each window (as a number: windows go between threads only so) and its timer's id.
         windows: Vec<(isize, usize)>,
-        /// Windows sent a frame they have not taken yet.
-        sent: Vec<isize>,
+        /// Windows sent a frame they have not taken yet, each with the timer's id it was sent as.
+        sent: Vec<(isize, usize)>,
         /// Whether the thread sending them is there.
         running: bool,
     }
@@ -544,7 +544,7 @@ pub mod frames {
     pub fn forget(window: HWND) {
         let mut asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         asked.windows.retain(|&(asked, _)| asked != window.0 as isize);
-        asked.sent.retain(|&sent| sent != window.0 as isize);
+        asked.sent.retain(|&(sent, _)| sent != window.0 as isize);
     }
 
     /// What is shown can be seen again (see `unseen`): frames sent again, at once.
@@ -557,7 +557,15 @@ pub mod frames {
     /// `window` took the frame sent it (called as it handles WM_TIMER): it may be sent the next.
     pub fn took(window: HWND) {
         let mut asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        asked.sent.retain(|&sent| sent != window.0 as isize);
+        asked.sent.retain(|&(sent, _)| sent != window.0 as isize);
+    }
+
+    /// `window` handling WM_TIMER `id`, whatever it is: a frame sent it as `id` taken (see `took`). Called for every
+    /// timer a window handles, so that none of the frames it asked for is left untaken, its next ones never sent (a
+    /// page's frames of one kind not taken, its frames as it closed never came, and it stayed on the screen).
+    pub fn taken(window: HWND, id: usize) {
+        let mut asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        asked.sent.retain(|&sent| sent != (window.0 as isize, id));
     }
 
     fn send() {
@@ -576,22 +584,18 @@ pub mod frames {
             let mut gone = Vec::new();
             let mut now_sent = Vec::new();
             for &(window, id) in windows.iter() {
-                if sent.contains(&window) {
+                if sent.iter().any(|&(sent, _)| sent == window) {
                     continue;
                 }
                 // (A window gone, its frames go with it.)
                 if unsafe { PostMessageW(Some(HWND(window as _)), WM_TIMER, WPARAM(id), LPARAM(0)) }.is_err() {
                     gone.push(window);
                 } else {
-                    now_sent.push(window);
+                    now_sent.push((window, id));
                 }
             }
             windows.retain(|(window, _)| !gone.contains(window));
-            for window in now_sent {
-                if !sent.contains(&window) {
-                    sent.push(window);
-                }
-            }
+            sent.extend(now_sent);
         }
     }
 
@@ -984,6 +988,37 @@ mod tests {
         frames::forget(window);
         let _ = unsafe { DestroyWindow(window) };
         assert_eq!((first, unanswered, next, after), (1, 0, 1, 0));
+    }
+
+    /// A frame taken as the timer it came as (see `frames::taken`), whichever of a window's it is, lets the next come:
+    /// a page's frames of one kind went untaken, and its frames as it closed were never sent. One sent as another kind
+    /// is not taken so. A window that goes on to other frames (forgot, then asked anew) is sent them at once.
+    #[test]
+    fn a_frame_taken_as_its_timer_lets_the_next_come() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_TIMER};
+        let window = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.expect("a window");
+        let sent = |id: usize, wait: u64| {
+            std::thread::sleep(Duration::from_millis(wait));
+            let mut message = MSG::default();
+            let mut count = 0;
+            while unsafe { PeekMessageW(&mut message, Some(window), WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() {
+                count += (message.wParam.0 == id) as usize;
+            }
+            count
+        };
+        frames::every(window, 11);
+        let first = sent(11, 120);
+        frames::taken(window, 9);
+        let taken_as_another = sent(11, 120);
+        frames::taken(window, 11);
+        let next = sent(11, 120);
+        // (Its frames of that kind stopped, one of them sent and untaken: its frames as it goes come at once.)
+        frames::forget(window);
+        frames::every(window, 9);
+        let going = sent(9, 120);
+        frames::forget(window);
+        let _ = unsafe { DestroyWindow(window) };
+        assert_eq!((first, taken_as_another, next, going), (1, 0, 1, 1));
     }
 
     #[test]

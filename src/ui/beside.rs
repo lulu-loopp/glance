@@ -876,9 +876,9 @@ fn let_go(told: bool) {
                 for timer in [BLINK, AGAIN, KEEP, FOLLOW, SHOW, SOUND_TICK] {
                     let _ = KillTimer(Some(beside.hwnd), timer);
                 }
-                for frames in [SLIDING, APPEARING, SOUNDING] {
-                    crate::ui::motion::frames::none(beside.hwnd, frames);
-                }
+                // (Its other frames stopped, one sent and not taken yet among them: its frames as it goes are sent at
+                // once, never held back by it.)
+                crate::ui::motion::frames::forget(beside.hwnd);
                 crate::ui::motion::frames::every(beside.hwnd, GOING);
             }
             beside.draw();
@@ -974,9 +974,9 @@ fn ours(window: HWND) -> bool {
 
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let point = || ((lparam.0 & 0xFFFF) as i16 as f32, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32);
-    // (A frame of its motions taken: see `motion::frames`.)
-    if message == WM_TIMER && matches!(wparam.0, SLIDING | APPEARING | GOING | LIGHTING) {
-        crate::ui::motion::frames::took(hwnd);
+    // (A frame of its motions taken, whichever it is: see `motion::frames::taken`.)
+    if message == WM_TIMER {
+        crate::ui::motion::frames::taken(hwnd, wparam.0);
     }
     // (The page closed, going: a frame on.)
     if message == WM_TIMER && wparam.0 == GOING {
