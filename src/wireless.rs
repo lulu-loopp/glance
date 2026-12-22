@@ -703,6 +703,17 @@ mod hid {
         u16::from_str_radix(lower.get(at..at + 4)?, 16).ok()
     }
 
+    /// A read of a collection that failed (see `Collection::next`).
+    pub(super) struct Failed;
+
+    /// What was waited for of a collection (see `Collection::awaited`): taken from a report, none come in time, or its
+    /// reading failed.
+    pub(super) enum Awaited<T> {
+        Took(T),
+        Late,
+        Failed,
+    }
+
     /// A HID collection, opened for overlapped reading and writing, with a read of it under way (into `buffer`, telling
     /// `overlapped`'s event) while `reading`.
     pub(super) struct Collection {
@@ -749,6 +760,14 @@ mod hid {
             })
         }
 
+        /// What `handle` is opened for (overlapped) taken as a collection whose output report is `output` long: for the
+        /// tests, which stand something else in for a device.
+        #[cfg(test)]
+        pub fn of(handle: HANDLE, output: usize) -> Collection {
+            let event = || unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.unwrap();
+            Collection { handle, overlapped: Box::new(OVERLAPPED { hEvent: event(), ..Default::default() }), buffer: vec![0; output], reading: false, output, feature: 0, written: event() }
+        }
+
         /// A read begun, where none is under way.
         pub fn read(&mut self) {
             if self.reading {
@@ -766,15 +785,45 @@ mod hid {
             Some(self.buffer[..length as usize].to_vec())
         }
 
-        /// The next report, within `left`: a read begun where none is under way, and another begun once it ends.
-        pub fn next(&mut self, left: Duration) -> Option<Vec<u8>> {
+        /// The next report, within `left`: a read begun where none is under way, and another begun once it ends. None
+        /// where none came in time, `Failed` where reading failed (the device gone, unplugged: every read of it fails
+        /// at once from then on).
+        fn next(&mut self, left: Duration) -> Result<Option<Vec<u8>>, Failed> {
             self.read();
-            if !self.reading || unsafe { WaitForSingleObject(self.overlapped.hEvent, left.as_millis() as u32) } != WAIT_OBJECT_0 {
-                return None;
+            if !self.reading {
+                return Err(Failed);
             }
-            let report = self.report();
+            let woke = unsafe { WaitForSingleObject(self.overlapped.hEvent, left.as_millis() as u32) };
+            if woke == WAIT_TIMEOUT {
+                return Ok(None);
+            }
+            if woke != WAIT_OBJECT_0 {
+                return Err(Failed);
+            }
+            let report = self.report().ok_or(Failed)?;
             self.read();
-            report
+            Ok(Some(report))
+        }
+
+        /// What `wanted` makes of the first report within `waited` it takes (others that come meanwhile passed over):
+        /// `Late` where none came in time, `Failed` at once where reading failed (see `next`), not waited out.
+        pub fn awaited<T>(&mut self, waited: Duration, wanted: impl Fn(&[u8]) -> Option<T>) -> Awaited<T> {
+            let until = Instant::now() + waited;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Awaited::Late;
+                }
+                match self.next(left) {
+                    Ok(Some(report)) => {
+                        if let Some(took) = wanted(&report) {
+                            return Awaited::Took(took);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(Failed) => return Awaited::Failed,
+                }
+            }
         }
 
         /// Writes `report`: whether it was written within `waited`.
@@ -979,20 +1028,14 @@ mod pmo {
     }
 
     /// Asks `command` of `channel` (with `length`): its reply's payload (the report id taken off), where it came in time.
-    fn ask(channel: &mut hid::Collection, command: u8, length: u8) -> Option<Vec<u8>> {
+    pub(super) fn ask(channel: &mut hid::Collection, command: u8, length: u8) -> Option<Vec<u8>> {
         channel.read();
         if !channel.write(&frame(channel.output, command, length), WAITED) {
             return None;
         }
-        let until = Instant::now() + WAITED;
-        loop {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return None;
-            }
-            if let Some(reply) = channel.next(left).and_then(|report| answer(&report, command)) {
-                return Some(reply);
-            }
+        match channel.awaited(WAITED, |report| answer(report, command)) {
+            hid::Awaited::Took(reply) => Some(reply),
+            hid::Awaited::Late | hid::Awaited::Failed => None,
         }
     }
 
@@ -1297,7 +1340,7 @@ mod mchose {
     }
 
     /// The second protocol: the battery, asked of `channel` (its output report 65 long), again where it did not answer.
-    fn g3(channel: &mut hid::Collection) -> Option<Answer> {
+    pub(super) fn g3(channel: &mut hid::Collection) -> Option<Answer> {
         let mut asked = vec![0u8; channel.output];
         asked[1..1 + G3_ASKED.len()].copy_from_slice(&G3_ASKED);
         for _ in 0..G3_TRIES {
@@ -1305,15 +1348,10 @@ mod mchose {
             if !channel.write(&asked, WAITED) {
                 return None;
             }
-            let until = Instant::now() + WAITED;
-            loop {
-                let left = until.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                if let Some(answer) = channel.next(left).and_then(|report| g3_answer(&report)) {
-                    return Some(answer);
-                }
+            match channel.awaited(WAITED, g3_answer) {
+                hid::Awaited::Took(answer) => return Some(answer),
+                hid::Awaited::Late => {}
+                hid::Awaited::Failed => return None,
             }
         }
         None
@@ -1338,22 +1376,17 @@ mod mchose {
 
     /// What the headset answers `asked` with: its reply's data (see `headset_data`), asked again where it did not
     /// answer.
-    fn headset_ask(channel: &mut hid::Collection, asked: u8) -> Option<Vec<u8>> {
+    pub(super) fn headset_ask(channel: &mut hid::Collection, asked: u8) -> Option<Vec<u8>> {
         let question = headset_asked(channel.output, asked);
         for _ in 0..G3_TRIES {
             channel.read();
             if !channel.write(&question, WAITED) {
                 return None;
             }
-            let until = Instant::now() + WAITED;
-            loop {
-                let left = until.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                if let Some(data) = channel.next(left).and_then(|report| headset_data(&report, asked)) {
-                    return Some(data);
-                }
+            match channel.awaited(WAITED, |report| headset_data(report, asked)) {
+                hid::Awaited::Took(data) => return Some(data),
+                hid::Awaited::Late => {}
+                hid::Awaited::Failed => return None,
             }
         }
         None
@@ -1402,7 +1435,7 @@ mod mchose {
 
     /// The fourth protocol: the mouse's state, asked of `channel` (its output report 64 long), `cable` where it is the
     /// mouse's own cable rather than a receiver. None where it was not answered.
-    fn v3(channel: &mut hid::Collection, cable: bool) -> Option<Answer> {
+    pub(super) fn v3(channel: &mut hid::Collection, cable: bool) -> Option<Answer> {
         let asked = v3_asked(V3_STATE);
         // (A mouse waking answers it cannot yet a time or two: it is asked again a moment later, as M HUB does.)
         for _ in 0..V3_BUSY_TRIES {
@@ -1410,16 +1443,7 @@ mod mchose {
             if !channel.write(&asked, WAITED) {
                 return None;
             }
-            let until = Instant::now() + V3_WAITED;
-            let reply = loop {
-                let left = until.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return None;
-                }
-                if let Some(reply) = channel.next(left).and_then(|report| v3_reply(&report, V3_STATE)) {
-                    break reply;
-                }
-            };
+            let hid::Awaited::Took(reply) = channel.awaited(V3_WAITED, |report| v3_reply(report, V3_STATE)) else { return None };
             match reply {
                 V3Reply::Data(data) => return v3_answer(&data, cable),
                 V3Reply::Refused => return None,
@@ -1487,22 +1511,17 @@ mod mchose {
 
     /// What the keyboard answers the read of `command` at `offset` with (see `keys_data`), asked again where it did
     /// not answer.
-    fn keys_ask(channel: &mut hid::Collection, command: u8, offset: u16) -> Option<Vec<u8>> {
+    pub(super) fn keys_ask(channel: &mut hid::Collection, command: u8, offset: u16) -> Option<Vec<u8>> {
         let question = keys_asked(command, offset);
         for _ in 0..G3_TRIES {
             channel.read();
             if !channel.write(&question, WAITED) {
                 return None;
             }
-            let until = Instant::now() + WAITED;
-            loop {
-                let left = until.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                if let Some(data) = channel.next(left).and_then(|report| keys_data(&report, command, offset)) {
-                    return Some(data);
-                }
+            match channel.awaited(WAITED, |report| keys_data(report, command, offset)) {
+                hid::Awaited::Took(data) => return Some(data),
+                hid::Awaited::Late => {}
+                hid::Awaited::Failed => return None,
             }
         }
         None
@@ -2129,6 +2148,37 @@ mod tests {
             g3_answer, headset_answer, headset_asked, headset_data, keys_answer, keys_asked, keys_data, keys_profile, state_answer, state_asked, v3_answer, v3_asked, v3_reply, Answer, Reader, V3Reply,
         };
         use super::super::*;
+
+        /// A device its question is written to and nothing can be read from, as one unplugged as it is asked is: no
+        /// question waits for its answer to the end, nor is it asked again (a file opened for writing alone stands for
+        /// it, every read of it failing at once).
+        #[test]
+        fn a_device_that_cannot_be_read_is_not_waited_for() {
+            use std::os::windows::ffi::OsStrExt;
+            let folder = crate::test_path("wireless-unread");
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let path: Vec<u16> = folder.join("device").as_os_str().encode_wide().chain([0]).collect();
+            let unread = || {
+                use windows::Win32::Storage::FileSystem::CREATE_ALWAYS;
+                let handle = unsafe { CreateFileW(PCWSTR(path.as_ptr()), GENERIC_WRITE.0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED, None) }.unwrap();
+                hid::Collection::of(handle, 65)
+            };
+            let asked: [(&str, Box<dyn Fn(&mut hid::Collection) -> bool>); 5] = [
+                ("the receivers' boards", Box::new(|channel| super::super::pmo::ask(channel, 0x30, 0x18).is_none())),
+                ("the second protocol", Box::new(|channel| super::super::mchose::g3(channel).is_none())),
+                ("the headset", Box::new(|channel| super::super::mchose::headset_ask(channel, 0x01).is_none())),
+                ("the newer mice", Box::new(|channel| super::super::mchose::v3(channel, false).is_none())),
+                ("the newer keyboards", Box::new(|channel| super::super::mchose::keys_ask(channel, 0x00, 0).is_none())),
+            ];
+            for (what, ask) in asked {
+                let mut channel = unread();
+                let began = Instant::now();
+                assert!(ask(&mut channel), "{what}");
+                assert!(began.elapsed() < Duration::from_millis(250), "{what}: {:?}", began.elapsed());
+            }
+            let _ = std::fs::remove_dir_all(&folder);
+        }
 
         /// A reply by the fourth protocol to `command`, carrying `data`, its checksum told.
         fn v3_framed(command: u16, data: &[u8]) -> Vec<u8> {
