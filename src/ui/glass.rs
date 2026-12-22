@@ -27,7 +27,7 @@ use windows::Graphics::SizeInt32;
 use windows::System::{DispatcherQueue, DispatcherQueueController, DispatcherQueueHandler};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionDrawingSurface, CompositionEffectBrush, CompositionEffectFactory, CompositionEffectSourceParameter, CompositionGraphicsDevice, CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, RectangleClip,
+    CompositionDrawingSurface, CompositionEffectBrush, CompositionEffectFactory, CompositionEffectSourceParameter, CompositionGraphicsDevice, CompositionStretch, CompositionRoundedRectangleGeometry, CompositionSurfaceBrush, Compositor, ContainerVisual,
     SpriteVisual,
 };
 use windows::UI::ViewManagement::UISettings;
@@ -171,7 +171,8 @@ pub struct Sheet {
 /// that pane's corners and how much of it shows, and what is drawn over it, on its surface (none while the window is
 /// away), as large as it has been at most.
 struct Layer {
-    pane: Option<(SpriteVisual, RectangleClip)>,
+    /// (Its corners rounded by a shape it is clipped to: Windows 10 has no rounded clip of a rectangle's own.)
+    pane: Option<(SpriteVisual, CompositionRoundedRectangleGeometry)>,
     /// Its pane's own frosting where it is frosted from a picture, and the picture as its pane is placed over it
     /// (see `Backdrop::Picture`).
     own: Option<(CompositionEffectBrush, CompositionSurfaceBrush)>,
@@ -274,7 +275,8 @@ impl Frosted {
         }
         // A pane the compositor will not frost (an effect it cannot run) is
         // let go of, and the glass left clear: that is no lost device.
-        if self.place(scale, sheets).is_err() {
+        if let Err(error) = self.place(scale, sheets) {
+            crate::journal::note(format!("glass: left clear ({error})"));
             self.panes_gone();
             self.offered = false;
             self.pictured = false;
@@ -336,7 +338,7 @@ impl Frosted {
                 self.let_behind_go();
             }
             if let Some(from) = backdrop {
-                let factory = frosting(&self.compositor, scale, from, (self.blur, self.saturation))?;
+                let factory = said(frosting(&self.compositor, scale, from, (self.blur, self.saturation)), "its frosting made")?;
                 let shared = match from {
                     Backdrop::Host => {
                         let brush = factory.CreateBrush()?;
@@ -353,11 +355,8 @@ impl Frosted {
             Backdrop::Host => None,
             Backdrop::Picture => {
                 if self.behind.is_none() {
-                    let Some(behind) = Behind::new(self.hwnd, &self.gfx, &self.graphics) else {
-                        // (No scene of what is behind to be had: its panes clear, and not asked again.)
-                        self.pictured = false;
-                        return Err(E_INVALIDARG.into());
-                    };
+                    // (No scene of what is behind to be had: its panes clear, and not asked again.)
+                    let behind = Behind::new(self.hwnd, &self.gfx, &self.graphics).map_err(|error| windows::core::Error::new(error.code(), format!("no picture of what is behind: {}", error.message())))?;
                     let behind = Rc::new(RefCell::new(behind));
                     BEHIND.with(|all| all.borrow_mut().push(Rc::downgrade(&behind)));
                     self.behind = Some(behind);
@@ -368,7 +367,7 @@ impl Frosted {
                 Some((behind.surface.clone(), behind.from(self.hwnd)))
             }
         };
-        let children = self.root.Children()?;
+        let children = said(self.root.Children(), "its visuals")?;
         for (layer, sheet) in self.layers.iter_mut().zip(sheets) {
             let Some(pane) = sheet.pane else {
                 if let Some((sprite, _)) = &layer.pane {
@@ -376,50 +375,45 @@ impl Frosted {
                 }
                 continue;
             };
-            let (sprite, clip) = match &layer.pane {
+            let (sprite, shape) = match &layer.pane {
                 Some(made) => made,
                 None => {
-                    let sprite = self.compositor.CreateSpriteVisual()?;
-                    let clip = self.compositor.CreateRectangleClip()?;
-                    sprite.SetClip(&clip)?;
+                    let sprite = said(self.compositor.CreateSpriteVisual(), "a pane made")?;
+                    let shape = said(self.compositor.CreateRoundedRectangleGeometry(), "a pane's shape made")?;
+                    said(sprite.SetClip(&said(self.compositor.CreateGeometricClipWithGeometry(&shape), "a pane's shape made")?), "a pane's shape put")?;
                     match (&shared, &picture) {
                         (Some(brush), _) => sprite.SetBrush(brush)?,
                         (None, Some((surface, _))) => {
                             // (Its own: the picture is placed under each pane as the pane is placed.)
-                            let source = self.compositor.CreateSurfaceBrushWithSurface(surface)?;
-                            source.SetStretch(CompositionStretch::None)?;
-                            source.SetHorizontalAlignmentRatio(0.0)?;
-                            source.SetVerticalAlignmentRatio(0.0)?;
-                            let brush = factory.CreateBrush()?;
-                            brush.SetSourceParameter(&HSTRING::from("backdrop"), &source)?;
-                            sprite.SetBrush(&brush)?;
+                            let source = said(self.compositor.CreateSurfaceBrushWithSurface(surface), "the picture's brush made")?;
+                            said(source.SetStretch(CompositionStretch::None), "the picture placed")?;
+                            said(source.SetHorizontalAlignmentRatio(0.0), "the picture placed")?;
+                            said(source.SetVerticalAlignmentRatio(0.0), "the picture placed")?;
+                            let brush = said(factory.CreateBrush(), "the pane's frosting made")?;
+                            said(brush.SetSourceParameter(&HSTRING::from("backdrop"), &source), "the picture frosted")?;
+                            said(sprite.SetBrush(&brush), "the pane frosted")?;
                             layer.own = Some((brush, source));
                         }
                         (None, None) => {}
                     }
                     if self.frosting {
-                        children.InsertBelow(&sprite, &layer.content)?;
+                        said(children.InsertBelow(&sprite, &layer.content), "a pane put under its drawing")?;
                     }
-                    layer.pane.insert((sprite, clip))
+                    layer.pane.insert((sprite, shape))
                 }
             };
             // (The picture where the screen is behind the pane, however the pane is placed: drawn from the corner of
             // what it stands for, which is `from` the window's.)
             if let (Some((_, source)), Some((_, from))) = (&layer.own, &picture) {
-                source.SetTransformMatrix(Matrix3x2::translation(from.0, from.1) * inverse(pane.at))?;
+                said(source.SetTransformMatrix(Matrix3x2::translation(from.0, from.1) * inverse(pane.at)), "the picture placed under the pane")?;
             }
             layer.seen = pane.seen.clamp(0.0, 1.0);
-            sprite.SetIsVisible(true)?;
-            sprite.SetOpacity(self.frost * layer.seen)?;
-            sprite.SetSize(Vector2 { X: pane.size.0, Y: pane.size.1 })?;
-            sprite.SetTransformMatrix(four_by_four(pane.at))?;
-            clip.SetRight(pane.size.0)?;
-            clip.SetBottom(pane.size.1)?;
-            let corner = Vector2 { X: pane.radius, Y: pane.radius };
-            clip.SetTopLeftRadius(corner)?;
-            clip.SetTopRightRadius(corner)?;
-            clip.SetBottomLeftRadius(corner)?;
-            clip.SetBottomRightRadius(corner)?;
+            said(sprite.SetIsVisible(true), "a pane shown")?;
+            said(sprite.SetOpacity(self.frost * layer.seen), "a pane shown")?;
+            said(sprite.SetSize(Vector2 { X: pane.size.0, Y: pane.size.1 }), "a pane sized")?;
+            said(sprite.SetTransformMatrix(four_by_four(pane.at)), "a pane placed")?;
+            said(shape.SetSize(Vector2 { X: pane.size.0, Y: pane.size.1 }), "a pane's shape sized")?;
+            said(shape.SetCornerRadius(Vector2 { X: pane.radius, Y: pane.radius }), "a pane's corners rounded")?;
         }
         Ok(())
     }
@@ -538,7 +532,7 @@ struct Behind {
 impl Behind {
     /// What is behind `hwnd`, its scene one kept (made on `gfx`'s device) or made anew, its picture on a surface of
     /// `graphics`'. None where no scene can be had.
-    fn new(hwnd: HWND, gfx: &Rc<Gfx>, graphics: &CompositionGraphicsDevice) -> Option<Behind> {
+    fn new(hwnd: HWND, gfx: &Rc<Gfx>, graphics: &CompositionGraphicsDevice) -> Result<Behind> {
         let area = window_rect(hwnd);
         let kept = SPARE.with(|spare| {
             let mut spare = spare.borrow_mut();
@@ -551,18 +545,18 @@ impl Behind {
             Some(scene) => scene,
             None => {
                 // (A picture come, or what is behind changed: told on this thread, as its messages are seen.)
-                let queue = queue()?;
+                let queue = queue().ok_or_else(|| windows::core::Error::new(E_INVALIDARG, "no dispatcher queue"))?;
                 let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     let _ = queue.TryEnqueue(&DispatcherQueueHandler::new(|| {
                         taken();
                         Ok(())
                     }));
                 });
-                super::scene::Scene::new(area, wake, gfx)?
+                super::scene::Scene::new(area, wake, gfx).ok_or_else(|| windows::core::Error::new(E_INVALIDARG, "no scene"))?
             }
         };
-        let surface = graphics.CreateDrawingSurface2(SizeInt32 { Width: 1, Height: 1 }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied).ok()?;
-        Some(Behind { hwnd, scene, gfx: gfx.clone(), surface, size: (1, 1), area: RECT::default(), arranged: None })
+        let surface = graphics.CreateDrawingSurface2(SizeInt32 { Width: 1, Height: 1 }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)?;
+        Ok(Behind { hwnd, scene, gfx: gfx.clone(), surface, size: (1, 1), area: RECT::default(), arranged: None })
     }
 
     /// Asked for where its window is now: what is behind put together again where the window has moved, or a while
@@ -656,6 +650,11 @@ fn taken() {
             behind.taken();
         }
     }
+}
+
+/// `result`, its error saying what was being done (`what`): for the journal, where the glass is left clear.
+fn said<T>(result: Result<T>, what: &str) -> Result<T> {
+    result.map_err(|error| windows::core::Error::new(error.code(), format!("{what}: {}", error.message())))
 }
 
 /// Where `hwnd` is on the screen (physical px).
