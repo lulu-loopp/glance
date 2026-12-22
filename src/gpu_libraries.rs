@@ -29,6 +29,10 @@ pub trait Libraries {
     fn power(&self, reader: Reader, awake: &mut dyn FnMut() -> bool) -> Option<f32>;
     fn more(&self, reader: Reader, awake: &mut dyn FnMut() -> bool) -> Option<More>;
     fn limit(&self, reader: Reader, awake: &mut dyn FnMut() -> bool) -> Option<GpuLimit>;
+    /// Each process's use of the card (%), where its maker's library tells it (see `GpuPower::processes`).
+    fn processes(&self, _reader: Reader, _awake: &mut dyn FnMut() -> bool) -> Option<Vec<(u32, f32)>> {
+        None
+    }
     /// Whether it is Intel's graphics in the CPU, as its library said as it found it (nothing asked now).
     fn intel_integrated(&self, reader: Reader) -> bool;
     /// What Intel's library found, for a report, as `GpuPower::describe_intel` says.
@@ -50,6 +54,10 @@ impl Libraries for GpuPower {
 
     fn limit(&self, reader: Reader, awake: &mut dyn FnMut() -> bool) -> Option<GpuLimit> {
         GpuPower::limit(self, reader, awake)
+    }
+
+    fn processes(&self, reader: Reader, awake: &mut dyn FnMut() -> bool) -> Option<Vec<(u32, f32)>> {
+        GpuPower::processes(self, reader, awake)
     }
 
     fn intel_integrated(&self, reader: Reader) -> bool {
@@ -104,7 +112,7 @@ impl Card {
 }
 
 /// What a card's maker's library read of it lately (see `GpuLibraries::take`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Read {
     /// Its power, in watts.
     pub power: Option<f32>,
@@ -114,25 +122,30 @@ pub struct Read {
     pub more_began: Option<Instant>,
     /// What holds its clock back (only NVIDIA's library says).
     pub limit: Option<GpuLimit>,
+    /// Each process's use of it (%, by process id), where its maker's library tells it (only NVIDIA's does): one not
+    /// listed used none of it.
+    pub processes: Option<Arc<[(u32, f32)]>>,
 }
 
 /// One of a card's readings through its maker's library, with when its reading began: it is as old as that, however
 /// long the library took to give it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Reading {
     Power(Instant, Option<f32>),
     More(Instant, More),
     Limit(Instant, Option<GpuLimit>),
+    Processes(Instant, Option<Arc<[(u32, f32)]>>),
     /// The card found asleep: none of what was read of it is so any longer.
     Asleep,
 }
 
 /// What was last read of a card, each with when its reading began.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Readings {
     power: Option<(Instant, Option<f32>)>,
     more: Option<(Instant, More)>,
     limit: Option<(Instant, Option<GpuLimit>)>,
+    processes: Option<(Instant, Option<Arc<[(u32, f32)]>>)>,
 }
 
 impl Readings {
@@ -141,6 +154,7 @@ impl Readings {
             Reading::Power(at, watts) => self.power = Some((at, watts)),
             Reading::More(at, more) => self.more = Some((at, more)),
             Reading::Limit(at, limit) => self.limit = Some((at, limit)),
+            Reading::Processes(at, processes) => self.processes = Some((at, processes)),
             Reading::Asleep => *self = Readings::default(),
         }
     }
@@ -151,11 +165,13 @@ impl Readings {
         let power = self.power.filter(|(at, _)| fresh(*at));
         let more = self.more.filter(|(at, _)| fresh(*at));
         let limit = self.limit.filter(|(at, _)| fresh(*at));
-        (power.is_some() || more.is_some() || limit.is_some()).then(|| Read {
+        let processes = self.processes.as_ref().filter(|(at, _)| fresh(*at));
+        (power.is_some() || more.is_some() || limit.is_some() || processes.is_some()).then(|| Read {
             power: power.and_then(|(_, watts)| watts),
             more: more.map_or_else(More::default, |(_, more)| more),
             more_began: more.map(|(began, _)| began),
             limit: limit.and_then(|(_, limit)| limit),
+            processes: processes.and_then(|(_, processes)| processes.clone()),
         })
     }
 }
@@ -255,6 +271,8 @@ impl<L: Libraries> Work<L> {
             put(at, Reading::More(began, self.libraries.more(reader, &mut awake).unwrap_or_default()));
             let began = Instant::now();
             put(at, Reading::Limit(began, self.libraries.limit(reader, &mut awake)));
+            let began = Instant::now();
+            put(at, Reading::Processes(began, self.libraries.processes(reader, &mut awake).map(Arc::from)));
         }
         calling(None);
     }
@@ -767,12 +785,12 @@ pub(crate) mod tests {
         let now = Instant::now();
         let before = now - Duration::from_secs(3);
         let more = More { fan_rpm: Some(900), ..More::default() };
-        let readings = Readings { power: Some((now, Some(3.0))), more: Some((before, more)), limit: Some((now, Some(GpuLimit::Power))) };
+        let readings = Readings { power: Some((now, Some(3.0))), more: Some((before, more)), limit: Some((now, Some(GpuLimit::Power))), processes: Some((now, Some(Arc::from(vec![(7, 98.0)])))) };
         let shared = Shared { read: vec![readings, Readings { power: Some((before, Some(9.0))), ..Readings::default() }], ..Shared::default() };
         let within = Duration::from_secs(2);
-        assert_eq!(shared.read_within(within, now + within), [Some(Read { power: Some(3.0), more: More::default(), more_began: None, limit: Some(GpuLimit::Power) }), None]);
+        assert_eq!(shared.read_within(within, now + within), [Some(Read { power: Some(3.0), more: More::default(), more_began: None, limit: Some(GpuLimit::Power), processes: Some(Arc::from(vec![(7, 98.0)])) }), None]);
         assert_eq!(shared.read_within(within, now + Duration::from_millis(2001)), [None, None]);
-        assert_eq!(shared.read_within(Duration::from_secs(4), now), [Some(Read { power: Some(3.0), more, more_began: Some(before), limit: Some(GpuLimit::Power) }), Some(Read { power: Some(9.0), ..Read::default() })]);
+        assert_eq!(shared.read_within(Duration::from_secs(4), now), [Some(Read { power: Some(3.0), more, more_began: Some(before), limit: Some(GpuLimit::Power), processes: Some(Arc::from(vec![(7, 98.0)])) }), Some(Read { power: Some(9.0), ..Read::default() })]);
     }
 
     /// A call into a library under way for longer than a reading may be is noted once, by the time it has taken awake,
@@ -900,7 +918,7 @@ pub(crate) mod tests {
         // (Each reading told as it is read, the card's power before what holds its clock back: all of them waited for,
         // when each began aside.)
         let read = [Some(Read { power: Some(42.0), limit: Some(GpuLimit::Power), ..Read::default() })];
-        awaited(&libraries, |libraries| read_lately(libraries).filter(|lately| lately.iter().map(|read| read.map(|read| Read { more_began: None, ..read })).eq(read)));
+        awaited(&libraries, |libraries| read_lately(libraries).filter(|lately| lately.iter().map(|read| read.clone().map(|read| Read { more_began: None, ..read })).eq(read.clone())));
     }
 
     /// A reading under way, however long it takes, holds nothing that takes from the libraries: taken from at once,

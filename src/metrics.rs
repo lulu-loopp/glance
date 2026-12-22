@@ -454,7 +454,7 @@ impl Sampler {
         let usage = self.processes.usage_of(pid);
         // What holds its card back, as its maker's library last read it (see `sample_gpus`), of a card awake.
         let used = self.adapter_by_pid.get(&pid).and_then(|luid| self.adapters.iter().position(|a| a.luid == *luid));
-        let gpu_limit = used.filter(|at| !self.adapters[*at].asleep).and_then(|at| self.from_libraries.get(at).copied().flatten()).and_then(|read| read.limit);
+        let gpu_limit = used.filter(|at| !self.adapters[*at].asleep).and_then(|at| self.from_libraries.get(at)?.as_ref()?.limit);
         // Its memory on the card it uses most (or on every card, while it
         // uses none), as that card's is told (see `GpuInfo::memory`); unread
         // where an instance of it is.
@@ -686,6 +686,7 @@ impl Sampler {
             }
         }
         let (from_libraries, integrated) = (&self.from_libraries, &self.gpus_found.integrated);
+        let (gpu_by_pid, adapter_by_pid) = (&mut self.gpu_by_pid, &mut self.adapter_by_pid);
         // Whether each sleeps now, asked of each just before it is read (see `read_gpus`).
         read_gpus(self.hardware, &mut self.adapters, &DeviceManager, |at, adapter: &mut Adapter, asked| {
             // An adapter the counters list nothing for has nothing
@@ -720,10 +721,14 @@ impl Sampler {
                 asleep: adapter.asleep,
             };
             let before = adapter.counted.replace(Counted { at: sampled, usage: counted.usage, engines: counted.engines.clone() });
-            let libraries = from_libraries.get(at).copied().flatten();
-            let driver = libraries.filter(|_| asked).and_then(|read| read.more.busy.zip(read.more_began));
+            let libraries = from_libraries.get(at).cloned().flatten();
+            let driver = libraries.as_ref().filter(|_| asked).and_then(|read| read.more.busy.zip(read.more_began));
+            // (Each process's use of it as its driver counts it, besides Windows' counters'.)
+            if let Some(processes) = libraries.as_ref().filter(|_| asked).and_then(|read| read.processes.as_deref()) {
+                by_driver(gpu_by_pid, adapter_by_pid, adapter.luid, processes);
+            }
             adapter.driver_counts |= driver.is_some();
-            let gpu = if asked { from_driver(libraries, integrated.get(at).copied().unwrap_or(false), self.graphics_power, adapter, counted) } else { counted };
+            let gpu = if asked { from_driver(libraries.as_ref(), integrated.get(at).copied().unwrap_or(false), self.graphics_power, adapter, counted) } else { counted };
             of_one_time(gpu, before.as_ref(), driver, adapter.driver_counts, sampled)
         })
     }
@@ -786,6 +791,22 @@ impl Sampler {
     }
 }
 
+/// Each process's use of the card `luid` as its driver counts it (`processes`, % by process id) taken with Windows'
+/// counters' (`by_pid`, its busiest engine's on any card): the more of the two, the counters missing some work
+/// altogether (a user's RTX 3090 running models, no screen on it, every program at 0 % while the card was busy), the
+/// driver counting all of it. The card a process uses most (`adapters`) this one where its driver counts it busier
+/// than that. A process whose use is unread stays so, and none where the counters could not be read at all.
+fn by_driver(by_pid: &mut Option<HashMap<usize, Option<f32>>>, adapters: &mut HashMap<usize, (u32, i32)>, luid: (u32, i32), processes: &[(u32, f32)]) {
+    let Some(by_pid) = by_pid else { return };
+    for &(pid, used) in processes {
+        let counted = by_pid.entry(pid as usize).or_insert(Some(0.0));
+        if counted.is_some_and(|counted| used > counted) {
+            *counted = Some(used.min(100.0));
+            adapters.insert(pid as usize, luid);
+        }
+    }
+}
+
 /// What the makers' libraries last read is shown with the samples taken within this many samples' time of it: the one
 /// after it was asked for, and the one after that, should the libraries be slow to answer. Older, it is not shown as
 /// now (the libraries slow, or stuck: see `gpu_libraries`).
@@ -795,7 +816,7 @@ const FROM_LIBRARIES_FOR: u32 = 2;
 /// maker's library last read of it (`libraries`), Intel's graphics built into the CPU (`integrated`) drawing what the
 /// CPU counts its graphics' plane drew, its `graphics_power`, where it counts it (how busy it was as its driver counted
 /// it is told apart, see `of_one_time`). (Asked only of an adapter awake: see `driver_asked`.)
-fn from_driver(libraries: Option<gpu_libraries::Read>, integrated: bool, graphics_power: Option<f32>, adapter: &Adapter, gpu: GpuSample) -> GpuSample {
+fn from_driver(libraries: Option<&gpu_libraries::Read>, integrated: bool, graphics_power: Option<f32>, adapter: &Adapter, gpu: GpuSample) -> GpuSample {
     let perf = adapter_perf(adapter.kmt_handle);
     // (What Windows does not have of it, its maker's library may: Intel's graphics', so.)
     let more = libraries.map(|read| read.more).unwrap_or_default();
@@ -2281,6 +2302,23 @@ pub fn reg_string(key: PCWSTR, value: PCWSTR) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A process's use of a card as its driver counts it is taken where Windows' counters had it less (a process they
+    /// missed altogether among them), the card it uses most then that one; one the counters had busier, or unread,
+    /// is left as they had it; nothing where they could not be read.
+    #[test]
+    fn a_process_is_as_busy_as_its_driver_counts_it_where_the_counters_missed_it() {
+        let (nvidia, intel) = ((0, 2), (0, 1));
+        let mut by_pid = Some(HashMap::from([(10usize, Some(0.0)), (11, Some(30.0)), (12, None), (13, Some(5.0))]));
+        let mut adapters = HashMap::from([(11usize, intel), (13, intel)]);
+        super::by_driver(&mut by_pid, &mut adapters, nvidia, &[(10, 97.5), (11, 20.0), (12, 40.0), (14, 60.0), (13, 0.0)]);
+        let by_pid = by_pid.unwrap();
+        assert_eq!((by_pid[&10], by_pid[&11], by_pid[&12], by_pid[&13], by_pid[&14]), (Some(97.5), Some(30.0), None, Some(5.0), Some(60.0)));
+        assert_eq!((adapters.get(&10), adapters.get(&11), adapters.get(&13), adapters.get(&14)), (Some(&nvidia), Some(&intel), Some(&intel), Some(&nvidia)));
+        let mut unread = None;
+        super::by_driver(&mut unread, &mut adapters, nvidia, &[(10, 97.5)]);
+        assert!(unread.is_none());
+    }
+
     /// A card is as busy as Windows counts its busiest engine, or as its driver counts it where that is more (work
     /// Windows' counters miss), either where the other is unread.
     #[test]

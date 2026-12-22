@@ -95,6 +95,15 @@ impl GpuPower {
         self.nvml.as_ref()?.as_ref()
     }
 
+    /// Each process's use of the card since it was last asked (%), as its driver counts it, where its maker's library
+    /// tells it (NVIDIA's), asked only as `awake` says the card is just before.
+    pub fn processes(&self, reader: Reader, awake: &mut dyn FnMut() -> bool) -> Option<Vec<(u32, f32)>> {
+        match reader {
+            Reader::Nvidia(index) => self.nvml()?.processes(index, awake),
+            Reader::Amd(_) | Reader::Intel(_) => None,
+        }
+    }
+
     fn nvapi(&self) -> Option<&Nvapi> {
         self.nvapi.as_ref()?.as_ref()
     }
@@ -218,6 +227,10 @@ fn system_library(name: PCWSTR) -> Option<HMODULE> {
 // ---- NVIDIA: NVML (nvml.h) ----
 
 const NVML_SUCCESS: i32 = 0;
+/// Nothing sampled since the time asked from (`nvmlReturn_t`).
+const NVML_ERROR_NOT_FOUND: i32 = 6;
+/// Room given for fewer than there are; how many there are told.
+const NVML_ERROR_INSUFFICIENT_SIZE: i32 = 7;
 /// The graphics engine's clock, among NVML's kinds of clock (`nvmlClockType_t`).
 const NVML_CLOCK_GRAPHICS: u32 = 0;
 
@@ -254,6 +267,36 @@ struct NvmlUtilization {
     memory: u32,
 }
 
+/// nvmlProcessUtilizationSample_t: a process's use of a card over one of NVIDIA's samples (%): of its SMs (the work of
+/// graphics and of compute alike), of its memory, of its video encoder and of its decoder, and when it was taken (µs).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct NvmlProcessSample {
+    pid: u32,
+    time_stamp: u64,
+    sm: u32,
+    memory: u32,
+    encoder: u32,
+    decoder: u32,
+}
+
+/// Each process's use of a card over `samples` (%): of the engine it used most in each (its SMs, its encoder or its
+/// decoder, as Windows counts a process's use by its busiest engine), its samples averaged.
+fn by_process(samples: &[NvmlProcessSample]) -> Vec<(u32, f32)> {
+    let mut each: Vec<(u32, f32, u32)> = Vec::new();
+    for sample in samples {
+        let used = sample.sm.max(sample.encoder).max(sample.decoder).min(100) as f32;
+        match each.iter_mut().find(|(pid, ..)| *pid == sample.pid) {
+            Some((_, total, count)) => {
+                *total += used;
+                *count += 1;
+            }
+            None => each.push((sample.pid, used, 1)),
+        }
+    }
+    each.into_iter().map(|(pid, total, count)| (pid, total / count as f32)).collect()
+}
+
 struct Nvml {
     library: HMODULE,
     /// Finds a card by where it sits (and starts it up, as every way NVML has of finding one does).
@@ -269,6 +312,10 @@ struct Nvml {
     clock: Option<unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32>,
     /// How busy a card has been of late, and its memory.
     utilization: Option<unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> i32>,
+    /// Each process's use of a card over the samples taken since a time (NVIDIA's, µs), and when the latest of those
+    /// read of each card was taken, by its index (see `processes`).
+    process_utilization: Option<unsafe extern "C" fn(NvmlDevice, *mut NvmlProcessSample, *mut u32, u64) -> i32>,
+    processes_seen: std::cell::RefCell<std::collections::HashMap<usize, u64>>,
     shutdown: unsafe extern "C" fn() -> i32,
     /// The cards found, by where each sits.
     devices: Vec<(PciAddress, NvmlDevice)>,
@@ -295,11 +342,12 @@ impl Nvml {
         let fans = unsafe { export(library, s!("nvmlDeviceGetNumFans")) }.zip(unsafe { export(library, s!("nvmlDeviceGetFanSpeed_v2")) });
         let clock = unsafe { export(library, s!("nvmlDeviceGetClockInfo")) };
         let utilization = unsafe { export(library, s!("nvmlDeviceGetUtilizationRates")) };
+        let process_utilization = unsafe { export(library, s!("nvmlDeviceGetProcessUtilization")) };
         // (Which starts no card up, as NVIDIA documents it: each is, as it is found.)
         if unsafe { init() } != NVML_SUCCESS {
             return None;
         }
-        Some(Nvml { library, by_bus_id, power_usage, clock_reasons, fans, clock, utilization, shutdown, devices: Vec::new() })
+        Some(Nvml { library, by_bus_id, power_usage, clock_reasons, fans, clock, utilization, process_utilization, processes_seen: Default::default(), shutdown, devices: Vec::new() })
     }
 
     /// The card at `at`, by its index among those found: found the first time it is asked for.
@@ -315,6 +363,41 @@ impl Nvml {
             self.devices.push((at, device));
             self.devices.len() - 1
         })
+    }
+
+    /// Each process's use of the card over the samples NVIDIA took of it since it was last asked (%: see `by_process`):
+    /// a process not listed used none of it. Windows' counters may miss a process's use of a card altogether (a user's
+    /// RTX 3090 running models, no screen on it, every program at 0 % while the card was busy), its driver does not.
+    fn processes(&self, index: usize, awake: &mut dyn FnMut() -> bool) -> Option<Vec<(u32, f32)>> {
+        let utilization = self.process_utilization?;
+        let device = self.devices.get(index)?.1;
+        let since = self.processes_seen.borrow().get(&index).copied().unwrap_or(0);
+        let mut asked = |samples: &mut Vec<NvmlProcessSample>| -> Option<i32> {
+            if !awake() {
+                return None;
+            }
+            let mut count = samples.len() as u32;
+            let read = unsafe { utilization(device, if samples.is_empty() { std::ptr::null_mut() } else { samples.as_mut_ptr() }, &mut count, since) };
+            samples.resize(count as usize, NvmlProcessSample::default());
+            Some(read)
+        };
+        // How many there are, then as many (with room for those sampled between the two asks).
+        let mut samples = Vec::new();
+        match asked(&mut samples)? {
+            NVML_ERROR_NOT_FOUND => return Some(Vec::new()),
+            NVML_SUCCESS | NVML_ERROR_INSUFFICIENT_SIZE => {}
+            _ => return None,
+        }
+        samples.resize(samples.len() + 8, NvmlProcessSample::default());
+        match asked(&mut samples)? {
+            NVML_ERROR_NOT_FOUND => return Some(Vec::new()),
+            NVML_SUCCESS => {}
+            _ => return None,
+        }
+        if let Some(latest) = samples.iter().map(|sample| sample.time_stamp).max() {
+            self.processes_seen.borrow_mut().insert(index, latest);
+        }
+        Some(by_process(&samples))
     }
 
     fn power(&self, index: usize, awake: &mut dyn FnMut() -> bool) -> Option<f32> {
@@ -1139,6 +1222,34 @@ mod tests {
         assert!(power.nvml.is_none() && power.nvapi.is_none() && power.adl.is_none() && power.igcl.is_none());
     }
 
+    /// A process's use of the card in each of NVIDIA's samples is that of the engine it used most (its SMs, its
+    /// encoder, its decoder: not its memory, which is no engine), its samples averaged.
+    #[test]
+    fn a_process_uses_a_card_as_its_busiest_engine_averaged() {
+        let sample = |pid, sm, memory, encoder, decoder| super::NvmlProcessSample { pid, time_stamp: 1, sm, memory, encoder, decoder };
+        let mut each = super::by_process(&[sample(7, 40, 90, 10, 0), sample(9, 98, 31, 0, 0), sample(7, 0, 0, 0, 60), sample(4, 0, 50, 0, 0)]);
+        each.sort_by_key(|(pid, _)| *pid);
+        assert_eq!(each, vec![(4, 0.0), (7, 50.0), (9, 98.0)]);
+    }
+
+    /// The NVIDIA card at the PCI address in GLANCE_TEST_NVIDIA_AT ("bus:device.function", hex, as nvidia-smi says
+    /// it), busy with a CUDA program of another process meanwhile: that process is told busy through NVML, as Windows'
+    /// counters may not tell it (`cargo test --lib -- --ignored nvml_tells_each_process`).
+    #[test]
+    #[ignore]
+    fn nvml_tells_each_process_s_use() {
+        let at = std::env::var("GLANCE_TEST_NVIDIA_AT").expect("GLANCE_TEST_NVIDIA_AT");
+        let parts: Vec<u32> = at.split([':', '.']).map(|part| u32::from_str_radix(part, 16).expect("hex")).collect();
+        let mut power = super::GpuPower::new();
+        let reader = power.reader(0x10DE, (parts[0], parts[1], parts[2]), &mut || true).flatten().expect("found through NVML");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let _ = power.processes(reader, &mut || true);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let processes = power.processes(reader, &mut || true).expect("told");
+        println!("{processes:?}");
+        assert!(processes.iter().any(|(pid, used)| *pid != std::process::id() && *used > 50.0), "{processes:?}");
+    }
+
     use super::*;
     use std::cell::{Cell, RefCell};
 
@@ -1357,6 +1468,28 @@ mod tests {
         asked("NVML: reasons");
         NVML_SUCCESS
     }
+    /// Two processes sampled since the time asked from (5 and later: none since 6), the card going to sleep as it
+    /// is asked how many there are.
+    unsafe extern "C" fn nvml_processes_meanwhile(_: NvmlDevice, samples: *mut NvmlProcessSample, count: *mut u32, since: u64) -> i32 {
+        if since >= 6 {
+            asked("NVML: none since");
+            return NVML_ERROR_NOT_FOUND;
+        }
+        if samples.is_null() {
+            asked("NVML: how many processes");
+            NVIDIA_ASLEEP.set(true);
+            unsafe { *count = 2 };
+            return NVML_ERROR_INSUFFICIENT_SIZE;
+        }
+        asked("NVML: processes");
+        let list = [NvmlProcessSample { pid: 7, time_stamp: 5, sm: 90, ..Default::default() }, NvmlProcessSample { pid: 8, time_stamp: 6, decoder: 20, ..Default::default() }];
+        unsafe {
+            assert!(*count >= 2);
+            std::ptr::copy_nonoverlapping(list.as_ptr(), samples, 2);
+            *count = 2;
+        }
+        NVML_SUCCESS
+    }
     unsafe extern "C" fn nvapi_sensors_asked(_: *mut c_void, _: *mut NvThermalSensors) -> i32 {
         asked("NVAPI: sensors");
         NVAPI_OK
@@ -1377,6 +1510,8 @@ mod tests {
             fans: Some((nvml_fans_meanwhile, nvml_fan_speed)),
             clock: Some(nvml_clock),
             utilization: Some(nvml_busy),
+            process_utilization: Some(nvml_processes_meanwhile),
+            processes_seen: Default::default(),
             shutdown: nvml_shutdown,
             devices: vec![(at, 1 as NvmlDevice)],
         };
@@ -1396,6 +1531,15 @@ mod tests {
         let more = power.more(card, &mut || true);
         assert_eq!(taken(), ["NVML: reasons", "NVML: fans", "NVML: fan speed", "NVAPI: sensors", "NVML: clock", "NVML: busy"]);
         assert_eq!(more.map(|more| (more.clock_mhz, more.busy)), Some((Some(2422.0), Some(97.0))));
+        // (Each process's use: the card gone to sleep as it was asked how many there are, not asked for them. Awake,
+        // they are told, and next asked from the latest of them on.)
+        NVIDIA_ASLEEP.set(false);
+        assert_eq!(power.processes(card, &mut awake), None);
+        assert_eq!(taken(), ["NVML: how many processes"]);
+        assert_eq!(power.processes(card, &mut || true), Some(vec![(7, 90.0), (8, 20.0)]));
+        assert_eq!(taken(), ["NVML: how many processes", "NVML: processes"]);
+        assert_eq!(power.processes(card, &mut || true), Some(Vec::new()));
+        assert_eq!(taken(), ["NVML: none since"]);
         // (Its libraries stand in for the makers' and have none to close.)
         std::mem::forget(power);
     }
@@ -1407,7 +1551,7 @@ mod tests {
     /// another maker waits for none.
     #[test]
     fn asks_each_library_only_as_its_makers_cards_are_awake() {
-        let nvml = Nvml { library: HMODULE::default(), by_bus_id: nvml_by_bus_id, power_usage: nvml_power, clock_reasons: None, fans: None, clock: None, utilization: None, shutdown: nvml_shutdown, devices: Vec::new() };
+        let nvml = Nvml { library: HMODULE::default(), by_bus_id: nvml_by_bus_id, power_usage: nvml_power, clock_reasons: None, fans: None, clock: None, utilization: None, process_utilization: None, processes_seen: Default::default(), shutdown: nvml_shutdown, devices: Vec::new() };
         let nvapi = Nvapi { sensors: nvapi_sensors, registers: None, bus: nvapi_bus, slot: nvapi_slot, architecture: nvapi_architecture, ram_type: None, cards: vec![std::ptr::dangling_mut::<c_void>()], devices: Vec::new() };
         let mut power = GpuPower { nvml: Some(Some(nvml)), nvapi: Some(Some(nvapi)), adl: None, igcl: None };
         let at = (2, 0, 0);
