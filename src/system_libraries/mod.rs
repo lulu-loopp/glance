@@ -28,7 +28,7 @@ mod tests {
 
     /// The libraries every Windows 10 and 11 for desktops has, whatever its edition (N ones too) and the features
     /// turned on in it: the ones a program may have Windows load as it starts.
-    const ON_EVERY_WINDOWS: [&str; 46] = [
+    const ON_EVERY_WINDOWS: [&str; 47] = [
         "advapi32.dll",
         "api-ms-win-core-realtime-l1-1-1.dll",
         "api-ms-win-core-synch-l1-2-0.dll",
@@ -40,6 +40,7 @@ mod tests {
         "bcryptprimitives.dll",
         "cfgmgr32.dll",
         "combase.dll",
+        "comctl32.dll",
         "comdlg32.dll",
         "coremessaging.dll",
         "crypt32.dll",
