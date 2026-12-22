@@ -288,8 +288,24 @@ impl PanelLayers {
 }
 
 /// What the readings of `picture` drawn at `scale` show, as the key their layer is kept by (see `Layer::draw`): not the
-/// desktop behind them, which moves under a widget moved over it while the readings stay as they were.
+/// desktop behind them, which moves under a widget moved over it while the readings stay as they were. What `picture`
+/// holds (see `picture_key`), and what else is drawn in them, read as it is now from what Glance follows.
 fn content_key(picture: &Picture, scale: f32) -> u64 {
+    let mut key = DefaultHasher::new();
+    picture_key(picture, scale).hash(&mut key);
+    // (What plays and how loud change between samples: as they are pressed.)
+    crate::playing::stamp().hash(&mut key);
+    // (What AI tools spent, read by the AI component's dock as it is drawn: as it is read anew.)
+    crate::ai::stamp().hash(&mut key);
+    // (A thing on a station's lane pressed, carried off it, springing back as it is put back.)
+    view::tiles_drawn().hash(&mut key);
+    // (A reading going to what was read last: see `view::eased`.)
+    view::easing().then(Instant::now).hash(&mut key);
+    key.finish()
+}
+
+/// What of the readings `picture` drawn at `scale` holds: the same for the same picture, whatever else changes.
+fn picture_key(picture: &Picture, scale: f32) -> u64 {
     let (scene, layout) = (picture.scene, picture.layout);
     let theme = scene.theme;
     let mut key = DefaultHasher::new();
@@ -303,14 +319,6 @@ fn content_key(picture: &Picture, scale: f32) -> u64 {
     // changes.
     (scene.history.len(), scene.history.last().map(|sample| sample.t)).hash(&mut key);
     scene.prefs.hash_drawn(&mut key);
-    // (What plays and how loud change between samples: as they are pressed.)
-    crate::playing::stamp().hash(&mut key);
-    // (What AI tools spent, read by the AI component's dock as it is drawn: as it is read anew.)
-    crate::ai::stamp().hash(&mut key);
-    // (A thing on a station's lane pressed, carried off it, springing back as it is put back.)
-    view::tiles_drawn().hash(&mut key);
-    // (A reading going to what was read last: see `view::eased`.)
-    view::easing().then(Instant::now).hash(&mut key);
     if let Some((small, drawn)) = picture.small {
         (small, drawn.0.to_bits(), drawn.1.to_bits()).hash(&mut key);
     }
@@ -674,7 +682,8 @@ mod tests {
         let lanes = [view::Lane::empty("station", &theme)];
         let layout = Layout::with_columns(vec![200.0], 1, &theme);
         let at_rest = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: super::super::text::Lang::Zh, history: &history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: Some(Hit::Shelf(1)), thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
-        let key = |scene: &Scene| super::content_key(&Picture { scene, lanes: &lanes, layout: &layout, small: None, size: (300.0, 200.0), at: (0.0, 0.0), edge: None, backdrop: None, frost: 1.0, rough: false }, 1.0);
+        // (What the picture holds: what Glance follows besides, moved by the tests run beside this, is not its.)
+        let key = |scene: &Scene| super::picture_key(&Picture { scene, lanes: &lanes, layout: &layout, small: None, size: (300.0, 200.0), at: (0.0, 0.0), edge: None, backdrop: None, frost: 1.0, rough: false }, 1.0);
         let rest = key(&at_rest);
         assert_eq!(key(&Scene { pen_ms: 500.0, ..at_rest }), rest, "only the charts follow the pen: kept");
         let coming = key(&Scene { hint: Some((Hit::Shelf(1), 0.1, "Ctrl+Q")), ..at_rest });

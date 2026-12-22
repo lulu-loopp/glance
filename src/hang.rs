@@ -19,10 +19,21 @@ use std::time::{Duration, Instant};
 
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, HLOCAL, HWND, LPARAM};
-use windows::Win32::System::Diagnostics::Debug::{MiniDumpWithHandleData, MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules, MiniDumpWriteDump, MINIDUMP_TYPE};
+use windows::Win32::System::Diagnostics::Debug::{
+    IsProcessSnapshotCallback, MiniDumpWithHandleData, MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules, MiniDumpWriteDump, MINIDUMP_CALLBACK_INFORMATION, MINIDUMP_CALLBACK_INPUT,
+    MINIDUMP_CALLBACK_OUTPUT, MINIDUMP_TYPE,
+};
+use windows::Win32::System::Diagnostics::ProcessSnapshotting::{
+    PssCaptureSnapshot, PssFreeSnapshot, HPSS, PSS_CAPTURE_FLAGS, PSS_CAPTURE_HANDLES, PSS_CAPTURE_HANDLE_BASIC_INFORMATION, PSS_CAPTURE_HANDLE_NAME_INFORMATION,
+    PSS_CAPTURE_HANDLE_TYPE_SPECIFIC_INFORMATION, PSS_CAPTURE_THREADS, PSS_CAPTURE_THREAD_CONTEXT, PSS_CAPTURE_VA_CLONE, PSS_CREATE_BREAKAWAY, PSS_CREATE_BREAKAWAY_OPTIONAL,
+    PSS_CREATE_RELEASE_SECTION, PSS_CREATE_USE_VM_ALLOCATIONS,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetThreadDescription, OpenProcess, OpenThread, CREATE_NO_WINDOW, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, THREAD_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetThreadDescription, OpenProcess, OpenThread, CREATE_NO_WINDOW, PROCESS_CREATE_PROCESS, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
+    PROCESS_VM_OPERATION, PROCESS_VM_READ, THREAD_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, FindWindowExW, GetClassLongPtrW, GetClassNameW, GetWindowThreadProcessId, IsHungAppWindow, GCLP_HMODULE, HWND_MESSAGE};
 
@@ -43,6 +54,26 @@ pub const ASKED: &str = "--write-hang";
 const WRITING_WAITS: Duration = Duration::from_secs(60);
 /// What is written: the threads' stacks and what they are, the handles, the modules loaded and let go of.
 const KIND: MINIDUMP_TYPE = MINIDUMP_TYPE(MiniDumpWithThreadInfo.0 | MiniDumpWithUnloadedModules.0 | MiniDumpWithHandleData.0);
+/// What is taken of the process to be written down, all at one moment (see `run_asked`): its memory as it is (a copy
+/// made as it changes after), its threads where they stand, and its handles with what they are.
+const TAKEN: PSS_CAPTURE_FLAGS = PSS_CAPTURE_FLAGS(
+    PSS_CAPTURE_VA_CLONE.0
+        | PSS_CAPTURE_THREADS.0
+        | PSS_CAPTURE_THREAD_CONTEXT.0
+        | PSS_CAPTURE_HANDLES.0
+        | PSS_CAPTURE_HANDLE_NAME_INFORMATION.0
+        | PSS_CAPTURE_HANDLE_BASIC_INFORMATION.0
+        | PSS_CAPTURE_HANDLE_TYPE_SPECIFIC_INFORMATION.0
+        | PSS_CREATE_BREAKAWAY.0
+        | PSS_CREATE_BREAKAWAY_OPTIONAL.0
+        | PSS_CREATE_USE_VM_ALLOCATIONS.0
+        | PSS_CREATE_RELEASE_SECTION.0,
+);
+/// Of each thread, all its registers (`CONTEXT_ALL` on x64 and ARM64).
+#[cfg(target_arch = "x86_64")]
+const REGISTERS: u32 = 0x0010_001F;
+#[cfg(target_arch = "aarch64")]
+const REGISTERS: u32 = 0x0040_0007;
 
 /// How the process that writes is run, for the process numbered `process`, into the file whose handle (inherited) is
 /// `file`: this program, asked so (see `ASKED`).
@@ -241,17 +272,37 @@ fn written_by(writer: Writer, file: &std::fs::File) -> std::io::Result<()> {
 
 /// Run as `ASKED`, with the arguments after it: writes where the threads of the process numbered by the first stand,
 /// into the file whose handle (inherited from it) is the second. Only the process that ran this one, and only one of
-/// this same program: no other is opened. None for arguments not so.
+/// this same program: no other is opened. None for arguments not so, else 0 where written, and why not (as Windows
+/// tells it) where not. Written from what was taken of the process at one moment (see `TAKEN`), not from the process
+/// as it runs on: its threads begun and ended meanwhile, the list of them changed as it was read and the writing
+/// failed (Windows' "wrong length", seen with the tests' threads coming and going).
 pub fn run_asked(arguments: &[String]) -> Option<i32> {
     let [process, file] = arguments else { return None };
     let (process, file) = (process.parse::<u32>().ok()?, file.parse::<usize>().ok()?);
     if !run_by(process) {
         return None;
     }
-    let opened = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE, false, process) }.ok()?;
-    let written = unsafe { MiniDumpWriteDump(opened, process, HANDLE(file as *mut _), KIND, None, None, None) };
+    let opened = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_OPERATION | PROCESS_DUP_HANDLE | PROCESS_CREATE_PROCESS, false, process) }.ok()?;
+    let mut taken = HPSS::default();
+    let failed = unsafe { PssCaptureSnapshot(opened, TAKEN, Some(REGISTERS), &mut taken) };
+    let written = if failed != 0 {
+        windows::core::HRESULT::from_win32(failed).0
+    } else {
+        let told = MINIDUMP_CALLBACK_INFORMATION { CallbackRoutine: Some(told_taken), CallbackParam: std::ptr::null_mut() };
+        let written = unsafe { MiniDumpWriteDump(HANDLE(taken.0 as *mut _), process, HANDLE(file as *mut _), KIND, None, None, Some(&told)) };
+        let _ = unsafe { PssFreeSnapshot(GetCurrentProcess(), taken) };
+        written.map_or_else(|error| error.code().0, |()| 0)
+    };
     let _ = unsafe { CloseHandle(opened) };
-    Some(if written.is_ok() { 0 } else { 1 })
+    Some(written)
+}
+
+/// Asked by the writing whether what it writes from is what was taken of a process (see `run_asked`): it is.
+unsafe extern "system" fn told_taken(_: *mut core::ffi::c_void, input: *const MINIDUMP_CALLBACK_INPUT, output: *mut MINIDUMP_CALLBACK_OUTPUT) -> BOOL {
+    if unsafe { (*input).CallbackType } == IsProcessSnapshotCallback.0 as u32 {
+        unsafe { (*output).Anonymous.Status = windows::Win32::Foundation::S_FALSE };
+    }
+    BOOL(1)
 }
 
 /// Whether this process was run by the one numbered `process`, of the same program: told from the list of processes,

@@ -140,6 +140,14 @@ pub fn music() -> Option<Now> {
     NOW[Follow::Music as usize].lock().unwrap().clone()
 }
 
+/// For tests: what is followed is kept in statics, shared by the tests here that set it and those elsewhere that look
+/// at what is drawn of it (see `stamp`): one at a time, each holding this.
+#[cfg(test)]
+pub(crate) fn followed_still() -> std::sync::MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A number that changes whenever `now` does.
 pub fn stamp() -> u64 {
     STAMP.load(Ordering::Relaxed)
@@ -803,15 +811,12 @@ mod tests {
         assert_eq!((0..60).map(|_| wheel_steps(&mut kept, 1, 2)).sum::<i32>(), 1);
     }
 
-    /// What is followed is kept in statics shared by these tests: one at a time.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// The sound turned shows at once as turned, in what is followed for either, without waiting on the sound's
     /// service (it was read and set at every frame and every move on the thread that draws the full screen); turned
     /// to where it is, it is not set again. (Only what is shown: this PC's sound is not touched.)
     #[test]
     fn the_sound_turned_shows_at_once() {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _one = super::followed_still();
         keep(Follow::Any, Some(Now { title: "Sound".into(), volume: Some(30), ..Default::default() }));
         keep(Follow::Music, Some(Now { title: "Sound".into(), volume: Some(30), ..Default::default() }));
         assert!(shown_sound(Some(45), Some(false)));
@@ -827,7 +832,7 @@ mod tests {
     /// the panel, the widgets and the full screen; and what was seen went for what the players said instead).
     #[test]
     fn dragging_along_shows_where_it_is_dragged_without_asking() {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _one = super::followed_still();
         let length = 200.0;
         keep(Follow::Any, Some(Now { title: "A song".into(), playing: true, timeline: Some(Timeline { at: 10.0, length, seekable: true }), ..Default::default() }));
         slide_along(Slider::Seek(Follow::Any), 0.25);
@@ -843,7 +848,7 @@ mod tests {
     /// behind the music, with a player that does not say where it is after it is moved); not another's.
     #[test]
     fn moved_along_moves_what_follows_the_same_track() {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _one = super::followed_still();
         let now = std::time::Instant::now();
         let reckoned = |app_id: &str, title: &str| Some(Reckoning { at: 10.0, spread: 0.0, when: now, playing: false, rate: 1.0, app_id: app_id.into(), title: title.into(), said: None, whole: false });
         let at = |follow: Follow| RECKONING[follow as usize].lock().unwrap().as_ref().map(|reckoning| reckoning.at);
@@ -1089,7 +1094,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn pausing_shows_it_paused() {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _one = super::followed_still();
         keep(Follow::Music, Some(Now { title: "A song".into(), playing: true, ..Default::default() }));
         let (done, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
