@@ -333,7 +333,9 @@ impl Repeat {
                     let gap = if self.in_month == InMonth::Date { " " } else { "" };
                     if n == 1 { format!("每月{gap}{way}") } else { format!("每 {n} 个月的{gap}{way}") }
                 } else {
-                    format!("{} on {}", units("Every month", "months"), lower_first(&way))
+                    // (Which of its weekday in figures: said with how often, words of it are long.)
+                    let way = if self.in_month == InMonth::Nth { format!("the {} {}", ["1st", "2nd", "3rd", "4th", "5th"][nth(start) as usize - 1], WEEKDAYS_WHOLE[start.weekday() as usize]) } else { lower_first(&way) };
+                    format!("{} on {way}", units("Every month", "months"))
                 }
             }
             Unit::Year if zh => if n == 1 { format!("每年 {}月{}日", start.month, start.day) } else { format!("每 {n} 年的 {}月{}日", start.month, start.day) },
@@ -608,7 +610,7 @@ mod tests {
         is(month(InMonth::Date, 1), last, "每月 31 日", "Every month on day 31");
         is(month(InMonth::End, 2), last, "每 2 个月的最后一天", "Every 2 months on the last day");
         is(month(InMonth::Last, 1), last, "每月最后一个周四", "Every month on the last Thursday");
-        is(month(InMonth::Nth, 1), wednesday, "每月第四个周三", "Every month on the fourth Wednesday");
+        is(month(InMonth::Nth, 1), wednesday, "每月第四个周三", "Every month on the 4th Wednesday");
         is(Repeat { every: 3, ..Repeat::every(Unit::Day, last, false) }, last, "每 3 天", "Every 3 days");
         is(Repeat::every(Unit::Year, last, false), last, "每年 12月31日", "Every year on Dec 31");
         let five = Repeat { ends: Ends::Count(5), ..weekly(&[2, 4], 1) };

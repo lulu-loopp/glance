@@ -1081,6 +1081,8 @@ impl Plate {
             };
             (self.repeat.said(first, lang), under)
         };
+        // (Smaller where it would not fit, never cut: "Every 2 weeks on Wednesday".)
+        let bold = Font { size: (bold.size * (INNER - 8.0) / frame.measure(&main, bold)).clamp(13.0, bold.size), ..bold };
         self.rolled(frame, "main", &main, bold, theme.text, (PAD + 4.0, PAD, INNER - 8.0, MAIN), now);
         self.rolled(frame, "under", &under, self.small(), theme.text3, (PAD + 4.0, PAD + MAIN, INNER - 8.0, UNDER), now);
     }
