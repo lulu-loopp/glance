@@ -1353,6 +1353,7 @@ impl Card {
                 EditHit::Scope(scope) => {
                     let label = match scope {
                         Scope::One => self.pick("仅此日程", "This event"),
+                        Scope::Later => self.pick("此日程及以后", "This and later"),
                         Scope::All => self.pick("所有日程", "All events"),
                     };
                     let chosen = self.scope == scope;

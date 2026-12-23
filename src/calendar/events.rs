@@ -463,6 +463,16 @@ pub fn expand(record: &Record, zones: &Zones, range: &Range) -> Expanded {
     expanded
 }
 
+/// How many times `rule` has an event begun at `start` come before `at` (one of its times, on the same clock).
+pub fn came_before(rule: &Rule, start: &Moment, at: &Moment, zones: &Zones) -> usize {
+    let Ok(clock) = clock_of(start, zones) else { return 0 };
+    let judge = |wall: Wall| match &clock {
+        Clock::Zoned(zone) if !zone::shows(zone.as_ref(), wall) => Judged::Skip,
+        _ => Judged::Keep,
+    };
+    rule.times(start.wall(), start.is_date(), at.wall() - 1, &judge, BUDGET).walls.len()
+}
+
 fn timing_of_exception(exception: &Component, zones: &Zones) -> Option<Timing> {
     timing(exception, zones).ok()
 }

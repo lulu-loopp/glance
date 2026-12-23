@@ -215,12 +215,25 @@ pub fn change_local(edit: Edit) {
 }
 
 /// What an event was before a change made to it: its calendar, its UID, its series and exceptions as they were written
-/// (see `undo`).
+/// (see `undo`), and what the change made of it.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Before {
     calendar: String,
     uid: String,
     events: Vec<Component>,
+    /// What it is known by from the time it was changed on, where it is two events since (see `edit::Scope::Later`).
+    pub fresh: Option<String>,
+    /// How many of its times changed on their own are no more, as it does not come at them any longer.
+    pub lost: usize,
+}
+
+impl Before {
+    fn of(calendar: &str, uid: &str, was: &Component, now: &Component, fresh: &str) -> Before {
+        let own = |calendar: &Component, uid: &str| of_uid(calendar, uid).iter().filter(|c| c.property("RECURRENCE-ID").is_some() && !c.property("STATUS").is_some_and(|p| p.value.trim().eq_ignore_ascii_case("CANCELLED"))).count();
+        let made = !of_uid(now, fresh).is_empty();
+        let lost = own(was, uid).saturating_sub(own(now, uid) + if made { own(now, fresh) } else { 0 });
+        Before { calendar: calendar.into(), uid: uid.into(), events: of_uid(was, uid), fresh: made.then(|| fresh.to_string()), lost }
+    }
 }
 
 /// The event `uid`'s time at `slot` of the calendar `key`, shown `shown`, changed by `change` made to `scope` (see
@@ -228,30 +241,36 @@ pub struct Before {
 /// it was before, to be put back so (see `undo`), none where the calendar may not be written, or the event is not in
 /// it.
 pub fn change(key: &str, uid: &str, slot: events::Slot, shown: When, scope: edit::Scope, change: edit::Change) -> Option<Before> {
+    let fresh = super::account::new_uid_for(key);
     if key != LOCAL {
         // An account's: made there (see `account::change`).
         let mut before = None;
         let changed = super::account::change(key, |calendar| {
-            let events = of_uid(calendar, uid);
-            if edit::apply(calendar, uid, slot, shown, scope, &change) {
-                before = Some(events);
+            let mut now = calendar.clone();
+            if edit::apply(&mut now, uid, slot, shown, scope, &change, &fresh) {
+                before = Some(Before::of(key, uid, calendar, &now, &fresh));
+                *calendar = now;
             }
         });
-        return before.filter(|_| changed).map(|events| Before { calendar: key.to_string(), uid: uid.to_string(), events });
+        return before.filter(|_| changed);
     }
     let mut own = OWN.lock().unwrap();
     if own.local.as_ref().is_some_and(|l| matches!(l.problem, Some(local::Problem::Unreadable(_)))) {
         return None;
     }
-    let before = Before { calendar: key.to_string(), uid: uid.to_string(), events: of_uid(&own.shown, uid) };
     let mut changed = own.shown.clone();
-    if !edit::apply(&mut changed, uid, slot, shown, scope, &change) {
+    if !edit::apply(&mut changed, uid, slot, shown, scope, &change, &fresh) {
         return None;
     }
+    let before = Before::of(key, uid, &own.shown, &changed, &fresh);
     own.shown = changed;
     let uid = uid.to_string();
     own.waiting.push(Arc::new(move |calendar: &mut Component| {
-        edit::apply(calendar, &uid, slot, shown, scope, &change);
+        // (Whole or not at all: one that cannot be made to the file as it is now leaves it.)
+        let mut now = calendar.clone();
+        if edit::apply(&mut now, &uid, slot, shown, scope, &change, &fresh) {
+            *calendar = now;
+        }
     }));
     publish_own(&own);
     WRITE.notify_one();
@@ -535,7 +554,8 @@ pub fn find(key: &str, uid: &str, slot: events::Slot, when: When, here: &dyn Zon
 /// The event changed put back as it was `before` the change (its series and exceptions as they were written then).
 pub fn undo(before: Before) {
     let put_back = move |calendar: &mut Component| {
-        calendar.components.retain(|c| !(c.name == "VEVENT" && c.property("UID").is_some_and(|p| p.value.trim() == before.uid)));
+        let made = before.fresh.as_deref();
+        calendar.components.retain(|c| !(c.name == "VEVENT" && c.property("UID").is_some_and(|p| p.value.trim() == before.uid || Some(p.value.trim()) == made)));
         calendar.components.extend(before.events.iter().cloned());
     };
     if before.calendar != LOCAL {

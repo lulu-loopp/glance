@@ -224,10 +224,19 @@ pub fn end_before(calendar: &mut Component, uid: &str, slot: &Moment) -> bool {
         parts.push(format!("UNTIL={until}"));
         rule.value = parts.join(";");
     }
-    // Dates added past the end, no more.
-    master.properties.retain(|p| {
-        p.name != "RDATE" || values::moments(p).iter().all(|m| events::slot_of(m, &zones).is_none_or(|s| s < at))
-    });
+    // Dates added past the end, or taken out past it, no more.
+    let day = values::day_of(slot.wall());
+    let before = |moment: &Moment| match (moment, slot) {
+        (Moment::Date(one), _) => *one < day,
+        _ => events::slot_of(moment, &zones).is_none_or(|one| one < at),
+    };
+    master.properties = std::mem::take(&mut master.properties)
+        .into_iter()
+        .flat_map(|property| match property.name.as_str() {
+            "RDATE" | "EXDATE" => values::moments(&property).iter().filter(|moment| before(moment)).map(|moment| values::written(&property.name, moment)).collect(),
+            _ => vec![property],
+        })
+        .collect();
     true
 }
 

@@ -590,13 +590,18 @@ fn shifted(start: &values::Moment, end: &values::Moment, at: &values::Moment) ->
     })
 }
 
-/// `event` as it is added to a calendar of `provider`'s: Google's takes an id of its own kind (letters a to v and
-/// digits), which is its UID too.
-pub fn new_event_for(key: &str, mut event: Component) -> Component {
-    let google = account_of(key).is_some_and(|account| account.live.lock().unwrap().account.provider == Provider::Google);
-    if google {
-        crate::calendar::local::set(&mut event, "UID", Some(ics::Property { name: "UID".into(), parameters: Vec::new(), value: super::remote::new_id(16) }));
+/// A UID for an event made anew in the calendar `key`: Google's takes an id of its own kind (letters a to v and digits),
+/// which is its UID too.
+pub fn new_uid_for(key: &str) -> String {
+    match account_of(key).map(|account| account.live.lock().unwrap().account.provider) {
+        Some(Provider::Google) => super::remote::new_id(16),
+        _ => crate::calendar::local::new_uid(),
     }
+}
+
+/// `event` as it is added to the calendar `key` (see `new_uid_for`).
+pub fn new_event_for(key: &str, mut event: Component) -> Component {
+    crate::calendar::local::set(&mut event, "UID", Some(crate::calendar::local::property("UID", &new_uid_for(key))));
     event
 }
 

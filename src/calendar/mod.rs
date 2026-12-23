@@ -14,6 +14,7 @@ pub mod meeting;
 pub mod oauth;
 pub mod outlook;
 pub mod remote;
+pub mod repeat;
 pub mod rule;
 pub mod store;
 pub mod subscribe;

@@ -1,17 +1,21 @@
-//! A change made to an event in Glance (its title, its place, its colour, when it is, or the event taken away), made to
-//! a calendar as iCalendar holds it: the local calendar's file (see `store::change`). A repeating event's change is
-//! made to the one time it was made from (an exception of the series, a RECURRENCE-ID: its other times as they were,
-//! one taken away, an EXDATE) or to every time (the series and its exceptions).
+//! A change made to an event in Glance (its title, its place, its colour, when it is, how it repeats, or the event taken
+//! away), made to a calendar as iCalendar holds it: the local calendar's file (see `store::change`). A repeating
+//! event's change is made to the one time it was made from (an exception of the series, a RECURRENCE-ID: its other times
+//! as they were, one taken away, an EXDATE), to that time and those after it (the series ended before it, and gone on
+//! with from it as an event of its own), or to every time (the series and its exceptions).
 //!
 //! Every event changed is marked so (LAST-MODIFIED and DTSTAMP now, SEQUENCE one on), as a calendar app that reads it
 //! after asks. Times are written in this PC's zone (defined in the calendar where it is not), days as days, a floating
 //! time (no zone) as one still.
 
-use super::events::{self, Slot, When, Zones};
+use super::events::{self, Range, Record, Slot, When, Zones};
 use super::ics::{self, Component, Property};
 use super::local;
+use super::repeat::{InMonth, Repeat, Unit};
+use super::rule::Rule;
 use super::values::{self, Moment, Wall};
 use super::zone;
+use crate::todo::Day;
 
 /// What is set on an event.
 #[derive(Clone, PartialEq, Debug)]
@@ -21,6 +25,9 @@ pub enum Field {
     /// One of the event colours (see `store::COLOURS`), or none: its calendar's.
     Colour(Option<u8>),
     When(When),
+    /// How it repeats, or that it does not: its other times gone, the one it was set from left. Of an event, never of
+    /// one time of it.
+    Repeat(Option<Repeat>),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -29,21 +36,49 @@ pub enum Change {
     Delete,
 }
 
-/// Which of a repeating event's times a change is made to: the one it was made from, or all of them. (An event that
-/// does not repeat has one.)
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Which of a repeating event's times a change is made to: the one it was made from, that one and those after it, or all
+/// of them. (An event that does not repeat has one.)
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Scope {
     One,
+    Later,
     All,
 }
 
+/// Whether `event` (a series) repeats.
+pub fn repeats(event: &Component) -> bool {
+    event.properties.iter().any(|p| p.name == "RRULE" || p.name == "RDATE")
+}
+
+/// Whether the event of `record` may be changed from one of its times on (see `Scope::Later`): its rules are all known,
+/// and it is bound to nothing an event made anew would not have (others invited to it, a meeting made for it).
+pub fn splits(record: &Record) -> bool {
+    let Some(master) = &record.master else { return false };
+    let bound = ["X-GLANCE-OTHERS", "X-GLANCE-INVITED", "X-GLANCE-MEETING", "EXRULE"].iter().any(|name| master.property(name).is_some());
+    // (One changed from a time on by another app, an exception of times to come, is two events in one.)
+    let onward = record.exceptions.iter().any(|event| event.property("RECURRENCE-ID").is_some_and(|p| p.parameter("RANGE").is_some()));
+    repeats(master) && !bound && !onward && master.all("RRULE").all(|p| Rule::read(&p.value).is_some_and(|rule| !rule.unknown))
+}
+
 /// The event `uid`'s time at `slot`, shown `shown` (its exception's, where it has one), changed in `calendar` by
-/// `change`, made to `scope`. Whether it was found.
-pub fn apply(calendar: &mut Component, uid: &str, slot: Slot, shown: When, scope: Scope, change: &Change) -> bool {
+/// `change`, made to `scope`: from that time on, as an event of its own known by `fresh`. Whether it was (the event was
+/// found, and may be changed so).
+pub fn apply(calendar: &mut Component, uid: &str, slot: Slot, shown: When, scope: Scope, change: &Change, fresh: &str) -> bool {
     let zones = Zones::of(calendar);
     let Some(master) = calendar.components.iter().position(|c| is(c, uid, None, &zones)) else { return apply_alone(calendar, uid, slot, &zones, change) };
-    let repeats = calendar.components[master].properties.iter().any(|p| p.name == "RRULE" || p.name == "RDATE");
+    let repeats = repeats(&calendar.components[master]);
+    let first = calendar.components[master].property("DTSTART").and_then(values::moment).and_then(|start| events::slot_of(&start, &zones));
+    if repeats && scope == Scope::Later && first != Some(slot) {
+        if let Change::Delete = change {
+            let Some(at) = slot_moment(&calendar.components[master], slot, &zones) else { return false };
+            local::end_before(calendar, uid, &at);
+            calendar.components.iter_mut().filter(|c| of_uid(c, uid) && c.property("RECURRENCE-ID").is_none()).for_each(marked);
+            return true;
+        }
+        return split(calendar, uid, slot, fresh, &zones) && apply(calendar, fresh, slot, shown, Scope::All, change, fresh);
+    }
     match (change, repeats && scope == Scope::One) {
+        (Change::Set(Field::Repeat(repeat)), _) => return set_repeat(calendar, uid, slot, shown, *repeat, &zones),
         (Change::Delete, false) => local::remove(calendar, uid),
         (Change::Delete, true) => {
             let Some(at) = slot_moment(&calendar.components[master], slot, &zones) else { return false };
@@ -61,7 +96,9 @@ pub fn apply(calendar: &mut Component, uid: &str, slot: Slot, shown: When, scope
         }
         (Change::Set(field), false) => {
             if let (Field::When(to), true) = (field, repeats) {
-                move_series(calendar, uid, shown, *to, &zones);
+                if !move_series(calendar, uid, shown, *to, &zones) {
+                    return false;
+                }
             } else {
                 for event in calendar.components.iter_mut().filter(|c| of_uid(c, uid)) {
                     set(event, field);
@@ -89,6 +126,167 @@ fn apply_alone(calendar: &mut Component, uid: &str, slot: Slot, zones: &Zones, c
     }
     zone_defined(calendar);
     true
+}
+
+/// The series `uid` ended before its time at `slot`, and gone on with from it as an event of its own, known by `fresh`:
+/// its rules (as many times as were left, where they are counted), the dates given or taken out, and the exceptions,
+/// each to the one whose times they are of. Whether it was.
+fn split(calendar: &mut Component, uid: &str, slot: Slot, fresh: &str, zones: &Zones) -> bool {
+    let Some(master) = calendar.components.iter().find(|c| is(c, uid, None, zones)).cloned() else { return false };
+    let (Some(start), Some(at)) = (master.property("DTSTART").and_then(values::moment), slot_moment(&master, slot, zones)) else { return false };
+    let from_it = |moment: &Moment| match moment {
+        Moment::Date(day) => *day >= values::day_of(at.wall()),
+        other => events::slot_of(other, zones).is_some_and(|one| one >= slot),
+    };
+    let mut later = master.clone();
+    local::set(&mut later, "UID", Some(local::property("UID", fresh)));
+    local::set(&mut later, "DTSTART", Some(values::written("DTSTART", &at)));
+    if let Some(end) = master.property("DTEND").and_then(values::moment) {
+        match ended(&start, &end, &at) {
+            Some(end) => local::set(&mut later, "DTEND", Some(values::written("DTEND", &end))),
+            // (Its end told by another clock than its start: as long as it lasts.)
+            None => {
+                let (Some(from), Some(to)) = (instant_of(&start, zones), instant_of(&end, zones)) else { return false };
+                local::set(&mut later, "DTEND", None);
+                local::set(&mut later, "DURATION", Some(local::property("DURATION", &format!("PT{}S", (to - from).max(0)))));
+            }
+        }
+    }
+    for rule in later.properties.iter_mut().filter(|p| p.name == "RRULE") {
+        let Some(count) = Rule::read(&rule.value).and_then(|rule| Some((rule.count?, events::came_before(&rule, &start, &at, zones)))) else { continue };
+        let left = u64::from(count.0).saturating_sub(count.1 as u64).max(1);
+        rule.value = rule.value.split(';').map(|part| if part.trim().to_ascii_uppercase().starts_with("COUNT=") { format!("COUNT={left}") } else { part.to_string() }).collect::<Vec<_>>().join(";");
+    }
+    dates_kept(&mut later, &from_it);
+    let mut times = Vec::new();
+    for exception in calendar.components.iter().filter(|c| of_uid(c, uid)) {
+        let Some(moment) = exception.property("RECURRENCE-ID").and_then(values::moment).filter(|moment| from_it(moment)) else { continue };
+        // (A time Google took out of the series: written as one taken out.)
+        if cancelled(exception) {
+            later.properties.push(values::written("EXDATE", &moment));
+            continue;
+        }
+        let mut exception = exception.clone();
+        local::set(&mut exception, "UID", Some(local::property("UID", fresh)));
+        local::set(&mut exception, "X-GLANCE-ID", None);
+        times.push(exception);
+    }
+    local::end_before(calendar, uid, &at);
+    if let Some(master) = calendar.components.iter_mut().find(|c| is(c, uid, None, zones)) {
+        marked(master);
+    }
+    marked(&mut later);
+    for event in std::iter::once(later).chain(times) {
+        local::put(calendar, event);
+    }
+    true
+}
+
+/// The event `uid` made to repeat as `repeat` says, from the day it begins (the first after it its rule comes on, where
+/// it does not on that one), what was changed or taken out of single times kept where it still comes then. None: made
+/// one event, its time at `slot` (shown `shown`), as that time was. Whether it was found.
+fn set_repeat(calendar: &mut Component, uid: &str, slot: Slot, shown: When, repeat: Option<Repeat>, zones: &Zones) -> bool {
+    let Some(mut master) = calendar.components.iter().find(|c| is(c, uid, None, zones)).cloned() else { return false };
+    let Some(repeat) = repeat else {
+        let Some(at) = slot_moment(&master, slot, zones) else { return false };
+        let own = calendar.components.iter().find(|c| is(c, uid, Some(slot), zones) && !cancelled(c)).cloned();
+        let mut alone = own.unwrap_or_else(|| exception_of(&master, at, shown));
+        for name in ["RECURRENCE-ID", "X-GLANCE-ID", "X-GLANCE-SERIES"] {
+            local::set(&mut alone, name, None);
+        }
+        marked(&mut alone);
+        local::remove(calendar, uid);
+        local::put(calendar, alone);
+        zone_defined(calendar);
+        return true;
+    };
+    // (Told by a clock, not by an instant: it is to come at that time of day the year round.)
+    if !repeats(&master) && matches!(master.property("DTSTART").and_then(values::moment), Some(Moment::Utc(_))) {
+        set_when(&mut master, shown);
+    }
+    let Some(start) = master.property("DTSTART").and_then(values::moment) else { return false };
+    let day = values::day_of(start.wall());
+    let by = repeat.first_from(day).number() - day.number();
+    let start = later_by(&start, by);
+    if by != 0 {
+        let end = master.property("DTEND").and_then(values::moment);
+        local::set(&mut master, "DTSTART", Some(values::written("DTSTART", &start)));
+        if let Some(end) = end {
+            local::set(&mut master, "DTEND", Some(values::written("DTEND", &later_by(&end, by))));
+        }
+    }
+    let taken_out: Vec<Property> = master.all("EXDATE").cloned().collect();
+    master.properties.retain(|p| !matches!(p.name.as_str(), "RRULE" | "RDATE" | "EXRULE" | "EXDATE"));
+    master.properties.push(local::property("RRULE", &repeat.written(&start, zones)));
+    let series = Record { uid: uid.to_string(), master: Some(master.clone()), exceptions: Vec::new() };
+    let comes = |moment: &Moment| comes(&series, moment, zones);
+    master.properties.extend(taken_out);
+    dates_kept(&mut master, &comes);
+    marked(&mut master);
+    calendar.components.retain(|c| !of_uid(c, uid) || c.property("RECURRENCE-ID").and_then(values::moment).is_none_or(|moment| comes(&moment)));
+    local::put(calendar, master);
+    zone_defined(calendar);
+    true
+}
+
+/// Whether `series` (with no exceptions) comes by its rules at `moment` (a day alone: at any time of it).
+fn comes(series: &Record, moment: &Moment, zones: &Zones) -> bool {
+    let day = values::day_of(moment.wall());
+    let here = zone::windows_zones::this_pc();
+    // (Days enough either side for the moment's clock to be another's.)
+    let found = events::expand(series, zones, &Range { from: day.plus(-2), to: day.plus(3), here: here.as_ref() });
+    let start = series.master.as_ref().and_then(|master| master.property("DTSTART")).and_then(values::moment);
+    match moment {
+        Moment::Date(day) if start.is_some_and(|start| !start.is_date()) => found.occurrences.iter().any(|one| slot_moment(series.master.as_ref().expect("a series"), one.slot, zones).is_some_and(|at| values::day_of(at.wall()) == *day)),
+        moment => events::slot_of(moment, zones).is_some_and(|slot| found.occurrences.iter().any(|one| one.slot == slot)),
+    }
+}
+
+/// The dates taken out of `event` and given to it (EXDATE, RDATE), only those `keep` says.
+fn dates_kept(event: &mut Component, keep: &dyn Fn(&Moment) -> bool) {
+    event.properties = std::mem::take(&mut event.properties)
+        .into_iter()
+        .flat_map(|property| {
+            if property.name != "EXDATE" && property.name != "RDATE" {
+                return vec![property];
+            }
+            values::moments(&property).iter().filter(|moment| keep(moment)).map(|moment| values::written(&property.name, moment)).collect()
+        })
+        .collect();
+}
+
+/// Whether `event` is a time taken out of its series (as Google gives one).
+fn cancelled(event: &Component) -> bool {
+    event.property("STATUS").is_some_and(|p| p.value.trim().eq_ignore_ascii_case("CANCELLED"))
+}
+
+/// `moment`, `days` later on its own clock.
+fn later_by(moment: &Moment, days: i64) -> Moment {
+    match moment {
+        Moment::Date(day) => Moment::Date(day.plus(days)),
+        other => other.at(other.wall() + days * values::DAY),
+    }
+}
+
+/// The instant `moment` is (a day: its midnight, a floating time: as it is), none in a zone not known.
+fn instant_of(moment: &Moment, zones: &Zones) -> Option<i64> {
+    Some(match moment {
+        Moment::Zoned(wall, name) => zone::instant(zones.zone(name)?.as_ref(), *wall),
+        other => other.wall(),
+    })
+}
+
+/// The end of a time starting at `at`, as long as from `start` to `end` on their clock (none where they are not of one).
+pub fn ended(start: &Moment, end: &Moment, at: &Moment) -> Option<Moment> {
+    let one = match (start, end) {
+        (Moment::Zoned(_, a), Moment::Zoned(_, b)) => a == b,
+        (Moment::Date(_), Moment::Date(_)) | (Moment::Utc(_), Moment::Utc(_)) | (Moment::Floating(_), Moment::Floating(_)) => true,
+        _ => false,
+    };
+    (one && at.is_date() == start.is_date()).then(|| match at {
+        Moment::Date(day) => Moment::Date(day.plus((end.wall() - start.wall()) / values::DAY)),
+        other => other.at(other.wall() + end.wall() - start.wall()),
+    })
 }
 
 /// Whether `event` is an event of `uid`.
@@ -132,6 +330,8 @@ fn set(event: &mut Component, field: &Field) {
         Field::Place(place) => local::set(event, "LOCATION", text("LOCATION", place)),
         Field::Colour(colour) => local::set(event, "X-GLANCE-COLOR", colour.map(|colour| Property { name: "X-GLANCE-COLOR".into(), parameters: Vec::new(), value: colour.to_string() })),
         Field::When(when) => set_when(event, *when),
+        // (Of an event whole: see `set_repeat`.)
+        Field::Repeat(_) => {}
     }
 }
 
@@ -158,11 +358,12 @@ fn written_when(when: When) -> (Moment, Moment) {
 }
 
 /// The series `uid` made to come at the time of day, and as long, as its time shown `from` is changed to `to` (on its
-/// own days moved as many days as that one is): its start, its end, the times its rules end and the times taken out of
-/// it moved so, as its exceptions are (each by the time it had in the series).
-fn move_series(calendar: &mut Component, uid: &str, from: When, to: When, zones: &Zones) {
-    let Some(master) = calendar.components.iter().position(|c| is(c, uid, None, zones)) else { return };
-    let Some(start) = calendar.components[master].property("DTSTART").and_then(values::moment) else { return };
+/// own days moved as many days as that one is): its start, its end, the days its rules come on and end, and the times
+/// taken out of it moved so, as its exceptions are (each by the time it had in the series). Whether it was: one whose
+/// rule says more than Glance sets (see `Repeat`) does not go to other days, which its rule would not come on.
+fn move_series(calendar: &mut Component, uid: &str, from: When, to: When, zones: &Zones) -> bool {
+    let Some(master) = calendar.components.iter().position(|c| is(c, uid, None, zones)) else { return false };
+    let Some(start) = calendar.components[master].property("DTSTART").and_then(values::moment) else { return false };
     let here = zone::windows_zones::this_pc();
     let here = here.as_ref();
     let wall_of = |moment: &Moment| -> Option<Wall> {
@@ -175,13 +376,42 @@ fn move_series(calendar: &mut Component, uid: &str, from: When, to: When, zones:
     };
     let (from_start, _) = written_when(from);
     let (to_start, to_end) = written_when(to);
-    let (Some(from_wall), Some(to_wall), Some(to_end_wall)) = (wall_of(&from_start), wall_of(&to_start), wall_of(&to_end)) else { return };
+    let (Some(from_wall), Some(to_wall), Some(to_end_wall)) = (wall_of(&from_start), wall_of(&to_start), wall_of(&to_end)) else { return false };
     let days = to_day(to_wall) - to_day(from_wall);
     let length = to_end_wall - to_wall;
     let time_of_day = values::seconds_of(to_wall);
+    // How it repeats, on the days it began on and on those it goes to (as this PC's clock has them both).
+    let rules: Vec<String> = calendar.components[master].all("RRULE").map(|p| p.value.clone()).collect();
+    let Some(first_day) = wall_of(&start).map(values::day_of) else { return false };
+    // (How far this PC's clock has its days from its own clock's: a Monday evening of New York is Shanghai's Tuesday.)
+    let own_day = values::day_of(start.wall());
+    let off = first_day.number() - own_day.number();
+    let goes = first_day.plus(days);
+    let mut repeats = Vec::new();
+    for rule in &rules {
+        match Repeat::read(rule, &start, zones) {
+            Some(repeat) => repeats.push(Some((repeat, moved_by(&repeat, goes, off + days)))),
+            None if off + days == 0 => repeats.push(None),
+            None => return false,
+        }
+    }
+    // The day of the series `day` goes to: as many days on, but by months and years, whose days are not as far from each
+    // other as they were: the time it is of all of them (none where it was none).
+    let day_moved = |day: Day| -> Option<Day> {
+        match repeats.first() {
+            Some(Some((was, now))) if matches!(was.unit, Unit::Month | Unit::Year) && off + days != 0 => {
+                let own = day.plus(-off);
+                let n = was.days(own_day, own).iter().position(|one| *one == own)?;
+                let every = if was.unit == Unit::Month { 31 } else { 366 } * i64::from(was.every);
+                // (Far enough on for as many of the new, where some months or years have none.)
+                now.days(goes, day.plus((off + days).abs() + every * (n as i64 + 8))).get(n).copied()
+            }
+            _ => Some(day.plus(days)),
+        }
+    };
     // A time of the series, as its day (moved), at the time `to` comes, written as `to` is.
     let moved = |moment: &Moment| -> Option<Moment> {
-        let day = values::day_of(wall_of(moment)?).plus(days);
+        let day = day_moved(values::day_of(wall_of(moment)?))?;
         Some(match to {
             When::Days { .. } => Moment::Date(day),
             When::Floating { .. } => Moment::Floating(values::wall(day, time_of_day)),
@@ -196,13 +426,17 @@ fn move_series(calendar: &mut Component, uid: &str, from: When, to: When, zones:
             _ => return None,
         })
     };
-    let Some(new_start) = moved(&start) else { return };
-    let Some(new_end) = end_of(&new_start) else { return };
+    let Some(new_start) = moved(&start) else { return false };
+    let Some(new_end) = end_of(&new_start) else { return false };
     let series = &mut calendar.components[master];
     local::set(series, "DURATION", None);
     local::set(series, "DTSTART", Some(values::written("DTSTART", &new_start)));
     local::set(series, "DTEND", Some(values::written("DTEND", &new_end)));
-    for rule in series.properties.iter_mut().filter(|p| p.name == "RRULE") {
+    for (rule, repeat) in series.properties.iter_mut().filter(|p| p.name == "RRULE").zip(&repeats) {
+        if let Some((_, now)) = repeat {
+            rule.value = now.written(&new_start, zones);
+            continue;
+        }
         rule.value = rule
             .value
             .split(';')
@@ -230,12 +464,39 @@ fn move_series(calendar: &mut Component, uid: &str, from: When, to: When, zones:
         }
     }
     marked(series);
-    for exception in calendar.components.iter_mut().filter(|c| of_uid(c, uid) && c.property("RECURRENCE-ID").is_some()) {
-        if let Some(moved) = exception.property("RECURRENCE-ID").and_then(values::moment).and_then(|m| moved(&m)) {
+    calendar.components.retain_mut(|exception| {
+        let Some(at) = exception.property("RECURRENCE-ID").filter(|_| of_uid(exception, uid)).and_then(values::moment) else { return true };
+        let Some(moved) = moved(&at) else { return false };
+        if moved != at {
             local::set(exception, "RECURRENCE-ID", Some(values::written("RECURRENCE-ID", &moved)));
+            local::set(exception, "X-GLANCE-ID", None);
             marked(exception);
         }
+        true
+    });
+    true
+}
+
+/// `repeat` of an event moved `days` days, to begin on `to`: its weekdays moved with it (with the days its weeks begin
+/// on, where weeks are passed over: which days are of one week stays), its way of coming in a month kept where that day
+/// has it, the day it ends on moved as far.
+fn moved_by(repeat: &Repeat, to: Day, days: i64) -> Repeat {
+    use super::repeat::Ends;
+    let by = days.rem_euclid(7) as usize;
+    let mut moved = *repeat;
+    if repeat.unit == Unit::Week {
+        moved.weekdays = std::array::from_fn(|n| repeat.weekdays[(n + 7 - by) % 7]);
+        if repeat.every > 1 && repeat.weekdays.iter().filter(|on| **on).count() > 1 {
+            moved.week_start = (repeat.week_start + by as u32) % 7;
+        }
     }
+    if repeat.unit == Unit::Month && !Repeat::in_months(to).contains(&repeat.in_month) {
+        moved.in_month = InMonth::Date;
+    }
+    if let Ends::Until(day) = repeat.ends {
+        moved.ends = Ends::Until(day.plus(days));
+    }
+    moved
 }
 
 fn to_day(wall: Wall) -> i64 {
@@ -283,7 +544,11 @@ mod tests {
     use super::*;
     use crate::calendar::events::{expand, records, Range};
     use crate::calendar::values::Utc;
-    use crate::todo::Day;
+
+    /// `super::apply`, the event gone on with from a time known by "fresh".
+    fn apply(calendar: &mut Component, uid: &str, slot: Slot, shown: When, scope: Scope, change: &Change) -> bool {
+        super::apply(calendar, uid, slot, shown, scope, change, "fresh")
+    }
 
     fn calendar(events: &str) -> Component {
         let text = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{events}END:VCALENDAR\r\n");
@@ -436,5 +701,197 @@ mod tests {
         add(&mut calendar, new_event("a@glance", "组会", hour));
         assert_eq!(times(&calendar)[0].0, "组会");
         assert_eq!(times(&calendar).len(), 3);
+    }
+
+    /// A time of this PC's clock, an hour long.
+    fn hour(d: Day, h: i64) -> When {
+        let here = zone::windows_zones::this_pc();
+        let at = |h: i64| zone::instant(here.as_ref(), values::wall(d, h * 3600));
+        timed(at(h), at(h + 1))
+    }
+
+    fn slot(when: When) -> Slot {
+        match when {
+            When::Days { first, .. } => Slot::Day(first),
+            When::Timed { start, .. } => Slot::Instant(start),
+            When::Floating { start, .. } => Slot::Floating(start),
+        }
+    }
+
+    /// The days its events come on from `from` for 200 days, on this PC's clock, each with its title.
+    fn days(calendar: &Component, from: Day) -> Vec<(Day, String)> {
+        let zones = Zones::of(calendar);
+        let here = zone::windows_zones::this_pc();
+        let range = Range { from, to: from.plus(200), here: here.as_ref() };
+        let mut all: Vec<events::Occurrence> = records(calendar).iter().flat_map(|record| expand(record, &zones, &range).occurrences).collect();
+        all.sort_by_key(|o| events::sort_key(&o.when, here.as_ref()));
+        all.into_iter()
+            .map(|o| {
+                let day = match o.when {
+                    When::Days { first, .. } => first,
+                    When::Timed { start, .. } => values::day_of(zone::wall_of(here.as_ref(), start)),
+                    When::Floating { start, .. } => values::day_of(start),
+                };
+                (day, o.title)
+            })
+            .collect()
+    }
+
+    /// An event of this PC's calendar titled Swim, an hour from 19:00 on `first`, repeating as `rule` says.
+    fn swim(first: Day, rule: &str, more: &str) -> Component {
+        let name = zone::windows_zones::this_pc_name();
+        let date = format!("{:04}{:02}{:02}", first.year, first.month, first.day);
+        calendar(&format!("BEGIN:VEVENT\r\nUID:s\r\nSUMMARY:Swim\r\nDTSTART;TZID={name}:{date}T190000\r\nDTEND;TZID={name}:{date}T200000\r\nRRULE:{rule}\r\nEND:VEVENT\r\n{more}"))
+    }
+
+    /// The exception of Swim for `on`, titled `title`.
+    fn own(on: Day, title: &str) -> String {
+        let name = zone::windows_zones::this_pc_name();
+        let date = format!("{:04}{:02}{:02}", on.year, on.month, on.day);
+        format!("BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID;TZID={name}:{date}T190000\r\nSUMMARY:{title}\r\nDTSTART;TZID={name}:{date}T190000\r\nDTEND;TZID={name}:{date}T200000\r\nEND:VEVENT\r\n")
+    }
+
+    fn repeat(unit: Unit, start: Day) -> Repeat {
+        Repeat::every(unit, start, false)
+    }
+
+    /// Changed from one of its times on, a series is two: the times before as they were, those from it on changed, as
+    /// many as there were, what was changed or taken out of single times with the one it is of.
+    #[test]
+    fn a_series_changed_from_a_time_on_is_two() {
+        let tuesday = day(2026, 12, 1);
+        let mut series = swim(tuesday, "FREQ=WEEKLY;COUNT=6", &(own(day(2026, 12, 8), "Early") + &own(day(2026, 12, 29), "Late")));
+        assert!(apply(&mut series, "s", slot(hour(day(2027, 1, 5), 19)), hour(day(2027, 1, 5), 19), Scope::One, &Change::Delete));
+        let third = hour(day(2026, 12, 15), 19);
+        assert!(apply(&mut series, "s", slot(third), third, Scope::Later, &Change::Set(Field::Title("Dive".into()))));
+        let said: Vec<(Day, String)> = days(&series, tuesday);
+        let is = |d: Day, title: &str| (d, title.to_string());
+        assert_eq!(said, [is(tuesday, "Swim"), is(day(2026, 12, 8), "Early"), is(day(2026, 12, 15), "Dive"), is(day(2026, 12, 22), "Dive"), is(day(2026, 12, 29), "Dive")]);
+        assert_eq!(records(&series).iter().map(|r| r.uid.as_str()).collect::<Vec<_>>(), ["s", "fresh"]);
+        let later = records(&series).remove(1);
+        assert_eq!(later.master.unwrap().property("RRULE").unwrap().value, "FREQ=WEEKLY;COUNT=4", "as many as were left, the one taken out among them");
+        assert_eq!(later.exceptions.len(), 1);
+        // From its first time on is all of it.
+        let first = hour(tuesday, 19);
+        assert!(apply(&mut series, "s", slot(first), first, Scope::Later, &Change::Set(Field::Title("Row".into()))));
+        assert_eq!(records(&series).len(), 2);
+        assert_eq!(days(&series, tuesday)[0].1, "Row");
+        // Taken away from a time on, those before stay.
+        let second = hour(day(2026, 12, 22), 19);
+        assert!(apply(&mut series, "fresh", slot(second), second, Scope::Later, &Change::Delete));
+        assert_eq!(days(&series, tuesday).len(), 3);
+    }
+
+    /// An event made to repeat comes at its time of the day the year round, from the day it is on, or the first after
+    /// it its rule comes on.
+    #[test]
+    fn an_event_is_made_to_repeat() {
+        let wednesday = day(2026, 12, 23);
+        let when = hour(wednesday, 9);
+        let single = {
+            let When::Timed { start, .. } = when else { unreachable!() };
+            let utc = values::written("DTSTART", &Moment::Utc(start)).value;
+            calendar(&format!("BEGIN:VEVENT\r\nUID:s\r\nSUMMARY:Talk\r\nDTSTART:{utc}\r\nDURATION:PT1H\r\nEND:VEVENT\r\n"))
+        };
+        let mut weekly = single.clone();
+        assert!(apply(&mut weekly, "s", slot(when), when, Scope::All, &Change::Set(Field::Repeat(Some(repeat(Unit::Week, wednesday))))));
+        let zones = Zones::of(&weekly);
+        let here = zone::windows_zones::this_pc();
+        let all = expand(&records(&weekly)[0], &zones, &Range { from: wednesday, to: wednesday.plus(200), here: here.as_ref() }).occurrences;
+        assert_eq!(all.len(), 29);
+        assert!(all.iter().enumerate().all(|(n, o)| o.when == hour(wednesday.plus(7 * n as i64), 9)), "at nine, summer time or not");
+        // On Fridays alone: from that Friday.
+        let mut fridays = single.clone();
+        let friday = Repeat { weekdays: [false, false, false, false, true, false, false], ..repeat(Unit::Week, wednesday) };
+        assert!(apply(&mut fridays, "s", slot(when), when, Scope::All, &Change::Set(Field::Repeat(Some(friday)))));
+        assert_eq!(days(&fridays, wednesday)[..2].iter().map(|(d, _)| *d).collect::<Vec<_>>(), [day(2026, 12, 25), day(2027, 1, 1)]);
+    }
+
+    /// Made not to repeat, the time it was set from stays, as it was changed on its own, the others gone: all of them, or
+    /// those after it.
+    #[test]
+    fn a_series_made_not_to_repeat_leaves_the_time_it_was_set_from() {
+        let tuesday = day(2026, 12, 1);
+        let series = swim(tuesday, "FREQ=WEEKLY", &own(day(2026, 12, 15), "Final"));
+        let third = hour(day(2026, 12, 15), 19);
+        let mut all = series.clone();
+        assert!(apply(&mut all, "s", slot(third), third, Scope::All, &Change::Set(Field::Repeat(None))));
+        assert_eq!(days(&all, tuesday), [(day(2026, 12, 15), "Final".to_string())]);
+        assert!(!repeats(records(&all)[0].master.as_ref().unwrap()));
+        let mut later = series.clone();
+        assert!(apply(&mut later, "s", slot(third), third, Scope::Later, &Change::Set(Field::Repeat(None))));
+        assert_eq!(days(&later, tuesday).into_iter().map(|(_, title)| title).collect::<Vec<_>>(), ["Swim", "Swim", "Final"]);
+    }
+
+    /// Given another rule, a series keeps what was changed or taken out of single times where it still comes then, and
+    /// no more.
+    #[test]
+    fn a_series_given_another_rule_keeps_what_is_still_its_own() {
+        let tuesday = day(2026, 12, 1);
+        let name = zone::windows_zones::this_pc_name();
+        let mut series = swim(tuesday, "FREQ=WEEKLY", &(own(day(2026, 12, 8), "Odd") + &own(day(2026, 12, 15), "Even")));
+        let master = series.components.iter_mut().find(|c| c.name == "VEVENT").unwrap();
+        master.properties.push(ics::read(format!("BEGIN:X\r\nEXDATE;TZID={name}:20261222T190000,20261229T190000\r\nEND:X\r\n").as_bytes()).unwrap().remove(0).properties.remove(0));
+        let every_two = Repeat { every: 2, ..repeat(Unit::Week, tuesday) };
+        let first = hour(tuesday, 19);
+        assert!(apply(&mut series, "s", slot(first), first, Scope::All, &Change::Set(Field::Repeat(Some(every_two)))));
+        let is = |d: Day, title: &str| (d, title.to_string());
+        assert_eq!(days(&series, tuesday)[..3], [is(tuesday, "Swim"), is(day(2026, 12, 15), "Even"), is(day(2027, 1, 12), "Swim")], "the 29th taken out still");
+        let master = records(&series)[0].master.clone().unwrap();
+        assert_eq!(master.all("EXDATE").flat_map(values::moments).count(), 1);
+    }
+
+    /// A series moved to another day comes on that day from then on, whatever its rule names: its weekdays, which days
+    /// are of one week, its weekday of the month. What was changed of single times goes with them.
+    #[test]
+    fn a_series_moved_to_another_day_comes_on_it() {
+        let wednesday = day(2026, 12, 2);
+        let from = hour(wednesday, 19);
+        let to = hour(day(2026, 12, 3), 20);
+        let mut weekly = swim(wednesday, "FREQ=WEEKLY;BYDAY=WE;UNTIL=20270101T235959Z", &own(day(2026, 12, 16), "Final"));
+        assert!(apply(&mut weekly, "s", slot(from), from, Scope::All, &Change::Set(Field::When(to))));
+        let is = |d: u32, title: &str| (day(2026, 12, d), title.to_string());
+        // (The one changed on its own stays when it was, told from the others by the time it had among them.)
+        assert_eq!(days(&weekly, wednesday), [is(3, "Swim"), is(10, "Swim"), is(16, "Final"), is(24, "Swim"), is(31, "Swim")]);
+        // Monday and Sunday of every other week, a day on: Tuesday, and the Monday right after that week.
+        let monday = day(2026, 12, 7);
+        let mut other = swim(monday, "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,SU;COUNT=4", "");
+        assert!(apply(&mut other, "s", slot(hour(monday, 19)), hour(monday, 19), Scope::All, &Change::Set(Field::When(hour(monday.plus(1), 19)))));
+        assert_eq!(days(&other, monday).iter().map(|(d, _)| *d).collect::<Vec<_>>(), [day(2026, 12, 8), day(2026, 12, 14), day(2026, 12, 22), day(2026, 12, 28)]);
+        // The fourth Wednesday made the fourth Friday: the second of them, called off, is so still.
+        let fourth = day(2026, 12, 23);
+        let mut monthly = swim(fourth, "FREQ=MONTHLY;BYDAY=4WE;COUNT=4", "");
+        let second = hour(day(2027, 1, 27), 19);
+        assert!(apply(&mut monthly, "s", slot(second), second, Scope::One, &Change::Delete));
+        assert!(apply(&mut monthly, "s", slot(hour(fourth, 19)), hour(fourth, 19), Scope::All, &Change::Set(Field::When(hour(day(2026, 12, 25), 19)))));
+        assert_eq!(days(&monthly, fourth).iter().map(|(d, _)| *d).collect::<Vec<_>>(), [day(2026, 12, 25), day(2027, 2, 26), day(2027, 3, 26)]);
+    }
+
+    /// A series whose rule says more than Glance sets is given another time of the day, never another day, which its rule
+    /// would not come on.
+    #[test]
+    fn a_series_of_another_app_s_rule_keeps_its_days() {
+        let last = day(2026, 12, 31);
+        let rule = "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1";
+        let series = swim(last, rule, "");
+        let from = hour(last, 19);
+        let mut moved = series.clone();
+        assert!(!apply(&mut moved, "s", slot(from), from, Scope::All, &Change::Set(Field::When(hour(last.plus(-1), 19)))));
+        assert_eq!(moved, series);
+        assert!(apply(&mut moved, "s", slot(from), from, Scope::All, &Change::Set(Field::When(hour(last, 8)))));
+        assert_eq!(records(&moved)[0].master.as_ref().unwrap().property("RRULE").unwrap().value, rule);
+        assert_eq!(days(&moved, last)[1].0, day(2027, 1, 29));
+    }
+
+    /// An event others are invited to, or with a meeting made for it, is not made two (the one made anew would have
+    /// neither), nor one that does not repeat, or whose rule is not all known.
+    #[test]
+    fn an_event_bound_to_its_account_is_not_made_two() {
+        let of = |more: &str, rule: &str| splits(&records(&calendar(&format!("BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261201T140000Z\r\n{rule}{more}END:VEVENT\r\n")))[0]);
+        assert!(of("", "RRULE:FREQ=DAILY\r\n"));
+        assert!(!of("", ""));
+        assert!(!of("X-GLANCE-INVITED:TRUE\r\n", "RRULE:FREQ=DAILY\r\n"));
+        assert!(!of("X-GLANCE-MEETING:TRUE\r\n", "RRULE:FREQ=DAILY\r\n"));
+        assert!(!of("", "RRULE:FREQ=MONTHLY;RSCALE=CHINESE\r\n"));
     }
 }
