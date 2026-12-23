@@ -568,9 +568,9 @@ pub(crate) fn program_data() -> Option<std::path::PathBuf> {
     text.map(std::path::PathBuf::from)
 }
 
-/// The language the user reads Glance in.
+/// The language the user reads Glance in (English where Glance does not run, in a test).
 pub(crate) fn language() -> Lang {
-    language_in(&crate::app().settings.lock().unwrap().view)
+    crate::running().map_or(Lang::En, |app| language_in(&app.settings.lock().unwrap().view))
 }
 
 /// The language the user reads Glance in, as `view` (the settings' preferences, held already) says.

@@ -351,7 +351,9 @@ pub fn undoing(before: store::Before, what: Undone) {
     // (Drawn again as it may be put back no more.)
     std::thread::spawn(|| {
         std::thread::sleep(UNDO + std::time::Duration::from_millis(50));
-        crate::app().controller.calendar_changed();
+        if let Some(app) = crate::running() {
+            app.controller.calendar_changed();
+        }
     });
 }
 

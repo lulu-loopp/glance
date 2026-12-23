@@ -67,8 +67,15 @@ How the calendar is built: its records, sync, writes, files, accounts, projectio
   cannot keep it: a *local colour overlay* kept by Glance (no MailboxSettings permission asked).
 - **Notifications to attendees**: Google `sendUpdates=all` for events with attendees (as Google's own UI does when the
   organiser saves), Graph sends them itself.
-- **Recurring edits**: 仅此日程 / 此日程及以后 / 所有日程 chooser (to be designed in the mockup), "this and following"
-  as Google does it (end the series, start a new one), recoverable in the outbox as two linked operations.
+- **Recurring edits**: 仅此日程 / 此日程及以后 / 所有日程 chooser on the event's card. From a time on as Google does it:
+  the series is ended before it (UNTIL) and gone on with as a new one (a new UID, as many times left as there were, the
+  exceptions and EXDATEs from it on with it). Not offered of an event with guests or a meeting: the new one would have
+  neither. Every edit is `edit::apply`, made once to what is shown and again to what is written, by the same new UID.
+- **How an event repeats** (`calendar::repeat`): the rules Glance sets, read from an RRULE only where it says no more
+  than they do (else 自定义规则, kept as it is till another is chosen). A new rule keeps the exceptions and EXDATEs whose
+  slots it still makes and drops the others (said in the lane's undo line). Moving a series moves its BYDAY and the rest
+  of its rule with it. While it is chosen it is a preview (`store::preview`, seen by the lane and the card through
+  `store::seen` alone: reminders and writes read `store::snapshot`), made as the plate is put away.
 
 ## D. Local calendar file
 
@@ -157,18 +164,23 @@ added, the phone/web remotes get no calendar data (their schemas say what they c
   `X-GLANCE-ID`), a cancelled time (or one time declined alone) as a cancelled exception, declined meetings left out,
   another's meeting (organizer
   not this calendar, or a Google-made event type) marked `X-GLANCE-OTHERS` and read-only on the card. Graph's calendar
-  view gives each time as an event of its own: changes made in Glance apply to that time only.
+  view gives each time as an event of its own: the series is read by its id beside them (`outlook::read_series`) and the
+  two told as one VEVENT, its rule from the pattern, the times its rule makes in the window that Graph did not give as
+  EXDATEs. A date a month has not is its last day in Outlook (`Repeat::clamped`), no day at all elsewhere.
 - Writes: a change is diffed event by event (UID + the slot of its RECURRENCE-ID) and kept as the event's iCalendar
   text before and after. Sending computes a field-level patch (title, place, colour for Google, start, end, rules)
   from the two. Google: create by its own id (base32hex, 409 = made already), patch, delete, an exception by its
   instance id (`<series>_<UTC start>` or `<series>_<day>` where Google gave none), `sendUpdates=all` for one's own
   events. Graph: create with `transactionId`, patch and delete by the event's id, and the id Graph gives an event made
-  replaces Glance's in the changes waiting to it. Every change waits 6 s (the lane's undo): another change to the
+  replaces Glance's in the changes waiting to it. A series is sent with its pattern, its start and its end together,
+  a time of it by its instance's id (asked of `/instances` where not known), an EXDATE as that instance deleted. Outlook
+  drops a series' exceptions as its times change, so they are sent again after it, and it is told by its rule alone
+  (`glanceOut`) till it is read again. Every change waits 6 s (the lane's undo): another change to the
   same event meanwhile makes the two one, and none is left where it comes back as it was. The first change made to one
   time of a series is diffed against that time as the series has it, so only what changed of it is sent. Google's
   times and days are sent with the other kind's members empty, so a time made a day (or back) keeps nothing of the
   other. A change the provider refuses is let go of, said on the account's row and as its calendars' red dot till a
   change is taken, and the calendar read whole again.
 - Not built yet: snapshot fetches of months outside the window, If-Match and the three-way conflict on 412 (a patch
-  carries only the fields changed, so the last writer wins per field), 此日程及以后, the colour of another's meeting,
+  carries only the fields changed, so the last writer wins per field), the colour of another's meeting,
   withdrawing an account's reminders and toasts on disconnect.

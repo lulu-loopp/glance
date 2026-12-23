@@ -2159,3 +2159,88 @@ END:VCALENDAR
         card.plate.window.destroy();
     }
 }
+
+#[cfg(test)]
+mod choosing {
+    use super::*;
+    use crate::calendar::repeat::Repeat;
+    use crate::calendar::{ics, values, zone};
+
+    /// How the event of a card repeats, chosen on its plate: seen as it would be, nothing made of it till the plate is
+    /// put away, the card on a time of it all the while. Put back, all is as it was. Made, the event is two from the
+    /// time the card was opened on, the card is of the later one, and what was lost of single times may be put back.
+    #[test]
+    fn how_it_repeats_is_seen_as_it_is_chosen_and_made_as_it_is_done() {
+        use crate::calendar::repeat::Unit;
+        let _pretending = crate::pretending();
+        let _gfx = gfx::held().unwrap();
+        let name = zone::windows_zones::this_pc_name();
+        let here = zone::windows_zones::this_pc();
+        let first = crate::todo::Day::of(2027, 2, 3).unwrap();
+        let day = |n: i64| first.plus(7 * n);
+        let written = |n: i64, h: u32| format!("{:04}{:02}{:02}T{h:02}0000", day(n).year, day(n).month, day(n).day);
+        let events = ics::read(
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:flow\r\nSUMMARY:Swim\r\nDTSTART;TZID={name}:{}\r\nDTEND;TZID={name}:{}\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n\
+                 BEGIN:VEVENT\r\nUID:flow\r\nRECURRENCE-ID;TZID={name}:{}\r\nSUMMARY:Race\r\nDTSTART;TZID={name}:{}\r\nDTEND;TZID={name}:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                written(0, 19), written(0, 20), written(3, 19), written(3, 19), written(3, 20)
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+        .remove(0)
+        .components;
+        store::change_local(std::sync::Arc::new(move |calendar| calendar.components.extend(events.clone())));
+        let at = |n: i64| {
+            let start = zone::instant(here.as_ref(), values::wall(day(n), 19 * 3600));
+            (Slot::Instant(start), When::Timed { start, end: start + 3600 })
+        };
+        let of = Of { calendar: store::LOCAL.into(), uid: "flow".into(), slot: at(2).0, when: at(2).1 };
+        let titles = |snapshot: &store::Snapshot, n: i64| -> Vec<String> { store::project(snapshot, day(n), day(n).plus(1), here.as_ref()).days[0].iter().map(|one| one.occurrence.title.clone()).collect() };
+        let look = Look { skin: Some(Skin::Fluent), dark: false, frost: 1.0, zoom: 1.0 };
+        let mut card = Card::pictured(of.clone(), look, Lang::Zh);
+        crate::ui::view::calendar::choose(day(2));
+        assert_eq!(card.shown().unwrap().repeat, ("每周三".to_string(), None));
+        assert!(card.shown().unwrap().splits);
+        // Every other week from the third on: the fourth, which is its own, is gone.
+        let two = Repeat { every: 2, ..Repeat::every(Unit::Week, day(2), false) };
+        (card.repeating, card.scope) = (Some((of.clone(), Scope::One)), Scope::Later);
+        let asked = card.asked().unwrap();
+        assert_eq!((asked.first, asked.shown, asked.repeat, asked.custom), (day(2), day(2), Some(Repeat::every(Unit::Week, day(2), false)), false));
+        card.set_repeating(Some(Some(two)));
+        let (seen, made) = (store::seen(), store::snapshot());
+        assert!(titles(&seen, 3).is_empty() && titles(&seen, 1) == ["Swim"] && titles(&seen, 4) == ["Swim"]);
+        assert_eq!(titles(&made, 3), ["Race"], "nothing made of it");
+        assert_ne!(seen.generation, made.generation);
+        assert_eq!(card.shown().unwrap().repeat.0, "每 2 周的周三");
+        // On a day it no longer comes on: the card goes to the next it does, and the calendar with it.
+        card.set_repeating(Some(Some(Repeat { weekdays: [false, false, false, false, true, false, false], ..two })));
+        assert_eq!(slot_day(card.of.slot), day(2).plus(2));
+        assert_eq!(crate::ui::view::calendar::shown().1, day(2).plus(2));
+        card.set_repeated(None);
+        assert_eq!((card.of.clone(), card.scope), (of.clone(), Scope::One), "put back");
+        assert_eq!(store::seen().generation, store::snapshot().generation);
+        assert_eq!(crate::ui::view::calendar::shown().1, day(2));
+        // Made of it.
+        (card.repeating, card.scope) = (Some((of.clone(), Scope::One)), Scope::Later);
+        card.set_repeating(Some(Some(two)));
+        card.set_repeated(Some(Some(two)));
+        let made = store::snapshot();
+        assert!(titles(&made, 3).is_empty() && titles(&made, 1) == ["Swim"] && titles(&made, 4) == ["Swim"]);
+        assert_ne!(card.of.uid, "flow");
+        assert_eq!((card.of.slot, card.scope), (at(2).0, Scope::Later));
+        assert!(card.change(Change::Set(Field::Title("Dive".into()))));
+        assert_eq!((titles(&store::snapshot(), 1), titles(&store::snapshot(), 2)), (vec!["Swim".to_string()], vec!["Dive".to_string()]));
+        // Not to repeat any more: this time stays.
+        (card.repeating, card.scope) = (Some((card.of.clone(), Scope::Later)), Scope::Later);
+        card.set_repeated(Some(None));
+        let made = store::snapshot();
+        assert!(titles(&made, 2) == ["Dive"] && titles(&made, 4).is_empty() && titles(&made, 1) == ["Swim"]);
+        assert_eq!((card.shown().unwrap().repeat.0.as_str(), card.scope), ("不重复", Scope::All));
+        assert!(crate::ui::view::calendar::undo_shown());
+        crate::ui::view::calendar::undo();
+        assert_eq!(titles(&store::snapshot(), 4), ["Dive"], "as it was before that");
+        store::change_local(std::sync::Arc::new(|calendar| calendar.components.clear()));
+        card.plate.window.destroy();
+    }
+}

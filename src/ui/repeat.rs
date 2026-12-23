@@ -1411,12 +1411,12 @@ mod tests {
         Day::of(y, m, d).unwrap()
     }
 
-    fn plate(asked: Asked) -> Plate {
+    /// (Its device held by the test, let go of after it: see `gfx::held`.)
+    fn plate(gfx: &gfx::Held, asked: Asked) -> Plate {
         let look = Look { skin: Some(Skin::Glass), dark: true, frost: 1.0, zoom: 1.0 };
-        let gfx = gfx::held().unwrap();
         let window = Window::activating().unwrap();
-        let surface = menu::Drawn::new(&gfx, window.hwnd, look).unwrap();
-        Plate::made(gfx.clone(), window, surface, For::Form, asked, look, Lang::Zh, Grid { lunar: false, week_start: 0 })
+        let surface = menu::Drawn::new(gfx, window.hwnd, look).unwrap();
+        Plate::made((*gfx).clone(), window, surface, For::Form, asked, look, Lang::Zh, Grid { lunar: false, week_start: 0 })
     }
 
     fn asked(first: Day, long: i64, repeat: Option<Repeat>) -> Asked {
@@ -1427,8 +1427,9 @@ mod tests {
     /// out of its weekdays, it begins on the next. Its end is no sooner than that.
     #[test]
     fn weeks_are_chosen_by_their_days() {
+        let gfx = gfx::held().unwrap();
         let wednesday = day(2026, 12, 23);
-        let mut plate = plate(asked(wednesday, 1, None));
+        let mut plate = plate(&gfx, asked(wednesday, 1, None));
         assert!(plate.edited().is_none() && plate.chosen().is_none());
         assert!(plate.press(Hit::Unit(Some(Unit::Week))));
         assert_eq!(plate.chosen(), Some(Repeat::every(Unit::Week, wednesday, false)));
@@ -1448,8 +1449,9 @@ mod tests {
     /// An event of three days comes no sooner than every third, nor on a weekday it would run into.
     #[test]
     fn an_event_of_days_is_not_let_run_into_itself() {
+        let gfx = gfx::held().unwrap();
         let friday = day(2026, 12, 25);
-        let mut plate = plate(asked(friday, 3, None));
+        let mut plate = plate(&gfx, asked(friday, 3, None));
         plate.press(Hit::Unit(Some(Unit::Day)));
         assert_eq!(plate.chosen().unwrap().every, 3);
         assert!(!plate.press(Hit::By(Number::Every, -1)));
@@ -1461,8 +1463,9 @@ mod tests {
     /// A number is typed, a digit at a time, set where it may be that.
     #[test]
     fn a_number_is_typed() {
+        let gfx = gfx::held().unwrap();
         let wednesday = day(2026, 12, 23);
-        let mut plate = plate(asked(wednesday, 1, Some(Repeat::every(Unit::Week, wednesday, false))));
+        let mut plate = plate(&gfx, asked(wednesday, 1, Some(Repeat::every(Unit::Week, wednesday, false))));
         plate.press(Hit::End(End::Count));
         assert_eq!(plate.chosen().unwrap().ends, Ends::Count(10));
         plate.press(Hit::Number(Number::Count));
@@ -1476,8 +1479,9 @@ mod tests {
     /// A rule of another app's is kept till a unit is chosen, and is then one of these.
     #[test]
     fn another_app_s_rule_is_kept_till_another_is_chosen() {
+        let gfx = gfx::held().unwrap();
         let last = day(2026, 12, 31);
-        let mut plate = plate(Asked { custom: true, next: vec![day(2027, 1, 29)], ..asked(last, 1, None) });
+        let mut plate = plate(&gfx, Asked { custom: true, next: vec![day(2027, 1, 29)], ..asked(last, 1, None) });
         assert!(plate.custom && plate.edited().is_none());
         assert!(plate.press(Hit::Unit(Some(Unit::Month))));
         assert!(plate.edited().is_some());
@@ -1488,10 +1492,11 @@ mod tests {
     /// Every place drawn answers the pointer where it is, and nothing is drawn past its plate.
     #[test]
     fn what_is_on_it_is_within_it() {
+        let gfx = gfx::held().unwrap();
         let last = day(2026, 12, 31);
         for unit in [Unit::Day, Unit::Week, Unit::Month, Unit::Year] {
             for ends in [Ends::Never, Ends::Count(5), Ends::Until(day(2027, 5, 31))] {
-                let mut plate = plate(asked(last, 1, Some(Repeat { ends, ..Repeat::every(unit, last, false) })));
+                let mut plate = plate(&gfx, asked(last, 1, Some(Repeat { ends, ..Repeat::every(unit, last, false) })));
                 plate.rect = RECT { left: 0, top: 0, right: 400, bottom: 800 };
                 assert!(plate.draw());
                 let tall = plate.laid().tall;
