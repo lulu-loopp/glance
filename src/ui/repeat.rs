@@ -170,7 +170,7 @@ pub struct Plate {
     pressed: Option<Hit>,
     lights: crate::ui::motion::Lights<Hit>,
     lighting: bool,
-    hits: Vec<(f32, f32, f32, f32, Hit)>,
+    hits: Hits,
     before: HWND,
     moving: RefCell<HashMap<String, Transition>>,
     rolls: RefCell<HashMap<&'static str, (String, Option<Instant>)>>,
@@ -519,7 +519,11 @@ impl Plate {
 
     /// Whether what is chosen is other than what it was (Some).
     fn edited(&self) -> Option<()> {
-        (self.edited && !self.custom && (self.asked.custom || self.chosen() != self.asked.repeat)).then_some(())
+        let same = match (self.chosen(), self.asked.repeat) {
+            (Some(chosen), Some(asked)) => chosen.same(&asked, self.asked.first),
+            (chosen, asked) => chosen.is_none() && asked.is_none(),
+        };
+        (self.edited && !self.custom && (self.asked.custom || !same)).then_some(())
     }
 
     /// The first day it comes on as it is chosen.
@@ -616,6 +620,12 @@ impl Plate {
             }
         }
         self.change()
+    }
+
+    /// The number typed in left: one that may not be, as near as may be. Whether what is chosen changed.
+    fn typed(&mut self) -> bool {
+        let Some((number, typed)) = self.typing.take() else { return false };
+        typed.parse::<u32>().is_ok_and(|value| self.set_number(number, value))
     }
 
     fn only_weekday(&mut self, day: Day) {
@@ -734,6 +744,11 @@ impl Plate {
     }
 
     fn shift_month(&mut self, by: i32) {
+        // (None before the month it begins in.)
+        let first = self.first();
+        if by < 0 && self.month <= (first.year, first.month) {
+            return;
+        }
         let months = self.month.0 * 12 + self.month.1 as i32 - 1 + by;
         self.page = Some((Instant::now(), by.signum(), self.month));
         self.month = (months.div_euclid(12), months.rem_euclid(12) as u32 + 1);
@@ -793,16 +808,13 @@ impl Plate {
                 }
                 return (Handled::Taken, false);
             }
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if !self.inside(at) => return (Handled::Done { asked: false }, false),
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if !self.inside(at) => return (Handled::Done { asked: false }, self.typed()),
             WM_LBUTTONDOWN => {
                 self.pressed = self.hit_at(at);
                 if let Some(Hit::By(number, by)) = self.pressed {
                     self.held = Some((number, by, Instant::now() + HOLD, false));
                 }
-                if !matches!(self.pressed, Some(Hit::Number(_))) {
-                    self.typing = None;
-                }
-                false
+                if matches!(self.pressed, Some(Hit::Number(_))) { false } else { self.typed() }
             }
             WM_LBUTTONUP => {
                 let went_on = self.held.take().is_some_and(|(.., on)| on);
@@ -812,15 +824,16 @@ impl Plate {
             WM_MOUSEWHEEL => self.wheel(at, ((msg.wParam.0 >> 16) as u16 as i16) < 0),
             WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONUP => return (Handled::Taken, false),
             WM_KEYDOWN => match VIRTUAL_KEY(msg.wParam.0 as u16) {
-                VK_RETURN => return (Handled::Done { asked: true }, false),
+                VK_RETURN => return (Handled::Done { asked: true }, self.typed()),
                 VK_ESCAPE => {
                     let asked = self.asked.clone();
                     self.load(asked);
-                    return (Handled::Done { asked: true }, false);
+                    // (Told as it was: what it is for has it as it was being chosen.)
+                    return (Handled::Done { asked: true }, true);
                 }
                 key => self.key(key),
             },
-            WM_SYSKEYDOWN | CAPTURE_LOST => return (Handled::Done { asked: false }, false),
+            WM_SYSKEYDOWN | CAPTURE_LOST => return (Handled::Done { asked: false }, self.typed()),
             _ => return (Handled::Not, false),
         };
         self.draw();
@@ -874,9 +887,11 @@ impl Plate {
                     }
                 }
                 let value = typed.parse::<u32>().ok();
-                self.typing = Some((number, typed));
+                // (More than it may be: the most, as it is said.)
+                let (least, most) = self.bounds(number);
+                self.typing = Some((number, value.filter(|value| *value > most).map_or(typed, |_| most.to_string())));
                 // (Set as it is typed, where it may be that: "1" of "12" times is not one yet.)
-                value.filter(|value| *value >= self.bounds(number).0).is_some_and(|value| self.set_number(number, value))
+                value.filter(|value| *value >= least).is_some_and(|value| self.set_number(number, value))
             }
             _ => false,
         }
@@ -971,11 +986,11 @@ impl Plate {
 
     /// Drawn by `paint` as it comes in, since `since`: rising as it shows (faded in where it is with Windows' animation
     /// effects off).
-    fn coming(&self, frame: &Frame, since: Instant, now: Instant, paint: impl FnOnce(&Frame)) {
+    fn coming(&self, frame: &Frame, since: Instant, now: Instant, hits: &mut Hits, paint: impl FnOnce(&Frame, &mut Hits)) {
         let long = if reduced() { REDUCED } else { COME.0 };
         let t = COME.1.at((now.saturating_duration_since(since).as_secs_f32() / long.as_secs_f32()).min(1.0));
         let _seen = frame.seen_through(t.clamp(0.0, 1.0));
-        frame.within(Matrix3x2::translation(0.0, if reduced() { 0.0 } else { 8.0 * (1.0 - t) }), paint);
+        moved(frame, (0.0, if reduced() { 0.0 } else { 8.0 * (1.0 - t) }), hits, paint);
     }
 
     /// `text` in the box `(x, y, width, tall)`, rolling in as it changes.
@@ -995,7 +1010,7 @@ impl Plate {
         frame.within(Matrix3x2::translation(0.0, dy), |frame| frame.text(&fitted(frame, text, font, width), font, ink, x, frame.line_in(font, y, tall), width + 1.0, Align::Start));
     }
 
-    fn paint(&self, frame: &Frame, frosted: bool, laid: &Laid, now: Instant, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) {
+    fn paint(&self, frame: &Frame, frosted: bool, laid: &Laid, now: Instant, hits: &mut Hits) {
         let theme = &self.theme;
         let highlight = menu::Colours::new(self.look, frosted).highlight;
         self.paint_said(frame, now);
@@ -1013,12 +1028,12 @@ impl Plate {
             }
         }
         if laid.every.is_some() {
-            self.coming(frame, self.body_came, now, |frame| self.paint_body(frame, laid, highlight, now, hits));
+            self.coming(frame, self.body_came, now, hits, |frame, hits| self.paint_body(frame, laid, highlight, now, hits));
         }
         if let (Some(rule), Some(ends)) = (laid.rule, laid.ends) {
             // (Moved down or up as what is over it grows or shrinks.)
             let by = self.animate("ends", ends, GROW, now, reduced()) - ends;
-            frame.within(Matrix3x2::translation(0.0, by), |frame| {
+            moved(frame, (0.0, by), hits, |frame, hits| {
                 frame.fill(theme.rule, PAD, rule, INNER, 1.0);
                 self.paint_ends(frame, laid, highlight, now, hits);
             });
@@ -1073,7 +1088,7 @@ impl Plate {
     /// Buttons on a track (`area`), side by side (as wide as their words, the room left shared out) or one under another
     /// (`down`), the one `chosen` on a thumb that slides to it.
     #[allow(clippy::too_many_arguments)]
-    fn segmented(&self, frame: &Frame, key: &str, (x, y, w, h): Area, items: &[(Hit, String)], chosen: Option<usize>, down: bool, highlight: Color, now: Instant, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) {
+    fn segmented(&self, frame: &Frame, key: &str, (x, y, w, h): Area, items: &[(Hit, String)], chosen: Option<usize>, down: bool, highlight: Color, now: Instant, hits: &mut Hits) {
         let theme = &self.theme;
         let font = self.font();
         frame.fill_rounded(theme.track, x, y, w, h, self.track_round(h));
@@ -1120,7 +1135,7 @@ impl Plate {
 
     /// A number and its buttons, `words` before and after it. Where it ends across.
     #[allow(clippy::too_many_arguments)]
-    fn paint_number(&self, frame: &Frame, number: Number, y: f32, (before, after): (&str, &str), highlight: Color, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) {
+    fn paint_number(&self, frame: &Frame, number: Number, y: f32, (before, after): (&str, &str), highlight: Color, hits: &mut Hits) {
         let theme = &self.theme;
         let font = self.font();
         let mut x = PAD + 4.0;
@@ -1160,7 +1175,7 @@ impl Plate {
         frame.text(after, font, theme.text, x, frame.line_in(font, y, STEP), INNER, Align::Start);
     }
 
-    fn paint_body(&self, frame: &Frame, laid: &Laid, highlight: Color, now: Instant, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) {
+    fn paint_body(&self, frame: &Frame, laid: &Laid, highlight: Color, now: Instant, hits: &mut Hits) {
         let theme = &self.theme;
         let font = self.font();
         let one = self.repeat.every == 1;
@@ -1242,7 +1257,7 @@ impl Plate {
         if self.theme.dark { (accent.alpha(0.24), accent.alpha(0.55)) } else { (accent.alpha(0.14), accent.alpha(0.42)) }
     }
 
-    fn paint_ends(&self, frame: &Frame, laid: &Laid, highlight: Color, now: Instant, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) {
+    fn paint_ends(&self, frame: &Frame, laid: &Laid, highlight: Color, now: Instant, hits: &mut Hits) {
         let Some(y) = laid.ends else { return };
         let theme = &self.theme;
         let font = self.font();
@@ -1255,7 +1270,7 @@ impl Plate {
         let w = items.iter().map(|(_, words)| frame.measure(words, font) + 20.0).sum::<f32>() + 2.0 * SEG_PAD + 4.0;
         let w = w.min(INNER - wide - 16.0);
         self.segmented(frame, "end", (PAD + INNER - w, y, w, SEG), &items, chosen, false, highlight, now, hits);
-        self.coming(frame, self.end_came, now, |frame| {
+        self.coming(frame, self.end_came, now, hits, |frame, hits| {
             if let Some(y) = laid.count {
                 self.paint_number(frame, Number::Count, y, (self.pick("共", ""), self.pick("次", "times")), highlight, hits);
             }
@@ -1266,7 +1281,7 @@ impl Plate {
     }
 
     /// The month its last day is chosen in, from `y` down: its name, the months before and after, its days.
-    fn paint_month(&self, frame: &Frame, y: f32, highlight: Color, now: Instant, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) {
+    fn paint_month(&self, frame: &Frame, y: f32, highlight: Color, now: Instant, hits: &mut Hits) {
         let theme = &self.theme;
         let bold = Font { size: 14.0, weight: 600.0, ..theme.body };
         let (year, month) = self.month;
@@ -1307,7 +1322,7 @@ impl Plate {
                     frame.within(Matrix3x2::translation(-moves * 0.55 * INNER * t, 0.0), |frame| self.paint_days(frame, before, top, highlight, &mut Vec::new(), None));
                 }
                 let _seen = frame.seen_through(t);
-                frame.within(Matrix3x2::translation(moves * INNER * (1.0 - t), 0.0), |frame| self.paint_days(frame, self.month, top, highlight, hits, Some((now, true))));
+                moved(frame, (moves * INNER * (1.0 - t), 0.0), hits, |frame, hits| self.paint_days(frame, self.month, top, highlight, hits, Some((now, true))));
             }
             None => self.paint_days(frame, self.month, top, highlight, hits, Some((now, false))),
         }
@@ -1317,7 +1332,7 @@ impl Plate {
     /// The days of `month` from `top` down: those it comes on dotted (faintly past its last), its last day on a disc
     /// (that slides, where this is the month in front, `front`: now, and at once where it says so), those before it
     /// begins dimmed.
-    fn paint_days(&self, frame: &Frame, month: (i32, u32), top: f32, highlight: Color, hits: &mut Vec<(f32, f32, f32, f32, Hit)>, front: Option<(Instant, bool)>) {
+    fn paint_days(&self, frame: &Frame, month: (i32, u32), top: f32, highlight: Color, hits: &mut Hits, front: Option<(Instant, bool)>) {
         let theme = &self.theme;
         let Ends::Until(last) = self.repeat.ends else { return };
         let (first, start, count) = (self.first(), self.first_shown(month), self.weeks(month) as i64 * 7);
@@ -1384,6 +1399,19 @@ fn months_on(day: Day, months: i32) -> Day {
     let at = day.year * 12 + day.month as i32 - 1 + months;
     let (year, month) = (at.div_euclid(12), at.rem_euclid(12) as u32 + 1);
     Day { year, month, day: day.day.min(Day::month_days(year, month)) }
+}
+
+/// Where what may be pressed on it is, and what each does.
+type Hits = Vec<(f32, f32, f32, f32, Hit)>;
+
+/// Drawn by `paint` moved by (`dx`, `dy`), and pressed there.
+fn moved(frame: &Frame, (dx, dy): (f32, f32), hits: &mut Hits, paint: impl FnOnce(&Frame, &mut Hits)) {
+    let before = hits.len();
+    frame.within(Matrix3x2::translation(dx, dy), |frame| paint(frame, hits));
+    for hit in &mut hits[before..] {
+        hit.0 += dx;
+        hit.1 += dy;
+    }
 }
 
 fn scaled_about(scale: f32, x: f32, y: f32) -> Matrix3x2 {
@@ -1473,6 +1501,27 @@ mod tests {
         assert!(plate.key(VIRTUAL_KEY(VK_NUMPAD0.0 + 5)));
         assert_eq!(plate.chosen().unwrap().ends, Ends::Count(15));
         assert!(plate.key(VK_UP) && plate.count == 16);
+        // One left as it may not be is as near as it may be, more than the most the most.
+        plate.press(Hit::Number(Number::Count));
+        plate.key(VIRTUAL_KEY(VK_0.0 + 1));
+        assert!(plate.typed() && plate.chosen().unwrap().ends == Ends::Count(2));
+        plate.press(Hit::Number(Number::Every));
+        (0..3).for_each(|_| {
+            plate.key(VIRTUAL_KEY(VK_0.0 + 9));
+        });
+        assert_eq!((plate.chosen().unwrap().every, plate.typing.clone()), (99, Some((Number::Every, "99".into()))));
+        // Put back by Esc, it is told as it was.
+        let escape = MSG { message: WM_KEYDOWN, wParam: WPARAM(VK_ESCAPE.0 as usize), ..Default::default() };
+        assert!(matches!(plate.handle(&escape), (Handled::Done { asked: true }, true)));
+        assert!(plate.edited().is_none());
+        // What was chosen of a unit it does not come by is no change. No month before it begins.
+        plate.press(Hit::Unit(Some(Unit::Month)));
+        plate.press(Hit::Unit(Some(Unit::Week)));
+        assert!(plate.edited().is_none());
+        plate.press(Hit::End(End::Until));
+        plate.month = (2026, 12);
+        plate.shift_month(-1);
+        assert_eq!(plate.month, (2026, 12));
         plate.window.destroy();
     }
 

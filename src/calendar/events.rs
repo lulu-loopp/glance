@@ -20,13 +20,20 @@ use crate::todo::Day;
 #[derive(Default)]
 pub struct Zones {
     defined: HashMap<String, Arc<Changes>>,
+    written: Vec<Component>,
 }
 
 impl Zones {
     pub fn of(calendar: &Component) -> Zones {
         let mut found = Vec::new();
         calendar.each("VTIMEZONE", &mut found);
-        Zones { defined: found.into_iter().filter_map(zone::defined).map(|(name, changes)| (name, Arc::new(changes))).collect() }
+        let written = found.iter().map(|zone| (*zone).clone()).collect();
+        Zones { defined: found.into_iter().filter_map(zone::defined).map(|(name, changes)| (name, Arc::new(changes))).collect(), written }
+    }
+
+    /// The zones defined, as the calendar's file has them written.
+    pub fn written(&self) -> &[Component] {
+        &self.written
     }
 
     /// The zone `name`. None where neither the file nor Windows knows it.

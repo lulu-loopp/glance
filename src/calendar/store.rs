@@ -164,11 +164,13 @@ pub(super) fn state_of(key: &str) -> Option<State> {
     snapshot().calendars.iter().find(|calendar| calendar.key == key).map(|calendar| calendar.state.clone())
 }
 
-/// A calendar as it would be with a change being chosen, which is not made yet (see `preview`): its key, its events, and
-/// the calendars with it in its place, as last put together.
+/// A calendar as it would be with a change being chosen, which is not made yet (see `preview`): its key, the event it is
+/// a change of (none: one being added), what it makes of it, and the calendars with that in its place, as last put
+/// together.
 struct Previewed {
     key: String,
-    records: Arc<Vec<Record>>,
+    of: Option<String>,
+    made: Vec<Record>,
     seen: Option<(u64, Arc<Snapshot>)>,
 }
 
@@ -190,7 +192,17 @@ pub fn seen() -> Arc<Snapshot> {
     }
     let mut seen = (*now).clone();
     if let Some(calendar) = seen.calendars.iter_mut().find(|c| c.key == previewed.key) {
-        calendar.records = previewed.records.clone();
+        let mut records: Vec<Record> = calendar.records.to_vec();
+        let of = previewed.of.as_deref().map(|uid| known(&previewed.key, uid));
+        match of.map(|uid| records.iter().position(|record| record.uid == uid)) {
+            Some(Some(at)) => {
+                records.splice(at..=at, previewed.made.iter().cloned());
+            }
+            // (Taken away meanwhile: there is nothing to change.)
+            Some(None) => {}
+            None => records.extend(previewed.made.iter().cloned()),
+        }
+        calendar.records = Arc::new(records);
     }
     // (Told from the calendars as they are, and from what was previewed before.)
     seen.generation = now.generation.wrapping_add(PREVIEWS.load(std::sync::atomic::Ordering::Relaxed) << 32);
@@ -199,34 +211,43 @@ pub fn seen() -> Arc<Snapshot> {
     seen
 }
 
-fn set_previewed(previewed: Option<(String, Vec<Record>)>) {
+fn set_previewed(previewed: Option<(String, Option<String>, Vec<Record>)>) {
     PREVIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    *PREVIEWED.lock().unwrap() = previewed.map(|(key, records)| Previewed { key, records: Arc::new(records), seen: None });
+    *PREVIEWED.lock().unwrap() = previewed.map(|(key, of, made)| Previewed { key, of, made, seen: None });
+}
+
+/// Events known by another UID since they were made (each: its calendar's key, the UID it had, the one it has): an
+/// event made in Glance goes by the id Outlook gives it, once it is sent.
+static RENAMED: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+
+/// The event `uid` of the calendar `key` known by `now` from now on.
+pub(super) fn renamed(key: &str, uid: &str, now: &str) {
+    RENAMED.lock().unwrap().push((key.to_string(), uid.to_string(), now.to_string()));
+}
+
+/// What the event `uid` of the calendar `key` is known by now.
+pub fn known(key: &str, uid: &str) -> String {
+    let renamed = RENAMED.lock().unwrap();
+    renamed.iter().find(|(of, was, _)| of == key && was == uid).map_or_else(|| uid.to_string(), |(_, _, now)| now.clone())
 }
 
 /// `change` shown as it would be made (see `change`), and nothing made of it: what the event is known by from there
 /// (its own, or that of the one gone on with from the time it is made from). None where it could not be.
 pub fn preview(key: &str, uid: &str, slot: events::Slot, shown: When, scope: edit::Scope, change: &edit::Change) -> Option<String> {
+    let uid = &known(key, uid);
     let snapshot = snapshot();
     let calendar = snapshot.calendars.iter().find(|c| c.key == key)?;
-    let at = calendar.records.iter().position(|record| record.uid == uid)?;
-    let mut events = edit::alone(&calendar.records[at]);
+    let mut events = edit::alone(calendar.records.iter().find(|record| record.uid == *uid)?, &calendar.zones);
     edit::apply(&mut events, uid, slot, shown, scope, change, PREVIEW).then_some(())?;
     let made = events::records(&events);
     let known = if made.iter().any(|record| record.uid == PREVIEW) { PREVIEW } else { uid }.to_string();
-    let mut records: Vec<Record> = calendar.records.to_vec();
-    records.splice(at..=at, made);
-    set_previewed(Some((key.to_string(), records)));
+    set_previewed(Some((key.to_string(), Some(uid.clone()), made)));
     Some(known)
 }
 
 /// `event`, being added to the calendar `key`, shown as it would be there (known by `DRAFT`).
 pub fn preview_new(key: &str, event: Component) {
-    let snapshot = snapshot();
-    let Some(calendar) = snapshot.calendars.iter().find(|c| c.key == key) else { return };
-    let mut records: Vec<Record> = calendar.records.to_vec();
-    records.push(Record { uid: DRAFT.to_string(), master: Some(event), exceptions: Vec::new() });
-    set_previewed(Some((key.to_string(), records)));
+    set_previewed(Some((key.to_string(), None, vec![Record { uid: DRAFT.to_string(), master: Some(event), exceptions: Vec::new() }])));
 }
 
 /// Nothing being chosen any more: the calendars seen as they are.
@@ -238,9 +259,10 @@ pub fn preview_none() {
 
 /// How the event `uid` of the calendar `key` repeats, all of it or from its time at `slot` on (see `edit::series`).
 pub fn series(key: &str, uid: &str, slot: events::Slot, later: bool) -> Option<edit::Series> {
+    let uid = &known(key, uid);
     let snapshot = snapshot();
     let calendar = snapshot.calendars.iter().find(|c| c.key == key)?;
-    edit::series(calendar.records.iter().find(|r| r.uid == uid)?, &calendar.zones, slot, later)
+    edit::series(calendar.records.iter().find(|r| r.uid == *uid)?, &calendar.zones, slot, later)
 }
 
 /// The first time the event `uid` of the calendar `key` comes from `day` on, as it is seen (see `seen`), its days read
@@ -248,12 +270,24 @@ pub fn series(key: &str, uid: &str, slot: events::Slot, later: bool) -> Option<e
 pub fn nearest(key: &str, uid: &str, day: Day, here: &dyn Zone) -> Option<Occurrence> {
     /// Days enough for any rule to come again in (every 99 years).
     const FAR: i64 = 40_000;
+    let uid = &known(key, uid);
     let snapshot = seen();
     let calendar = snapshot.calendars.iter().find(|c| c.key == key)?;
-    let record = calendar.records.iter().find(|r| r.uid == uid)?;
+    let record = calendar.records.iter().find(|r| r.uid == *uid)?;
     let told = |from: Day, to: Day| events::expand(record, &calendar.zones, &Range { from, to, here }).occurrences;
-    let after = [60, 800, FAR].into_iter().find_map(|days| told(day, day.plus(days)).into_iter().next());
+    // (Not one of days begun before, on still.)
+    let begins = |one: &Occurrence| begins_on(one.when, here) >= day;
+    let after = [60, 800, FAR].into_iter().find_map(|days| told(day, day.plus(days)).into_iter().find(begins));
     after.or_else(|| [60, 800, FAR].into_iter().find_map(|days| told(day.plus(-days), day).into_iter().last()))
+}
+
+/// The day `when` begins on, read by `here`.
+fn begins_on(when: When, here: &dyn Zone) -> Day {
+    match when {
+        When::Days { first, .. } => first,
+        When::Timed { start, .. } => values::day_of(zone::wall_of(here, start)),
+        When::Floating { start, .. } => values::day_of(start),
+    }
 }
 
 /// `calendars` shown in place of those there (a test's, or the studio's made-up ones).
@@ -320,6 +354,12 @@ pub struct Before {
 }
 
 impl Before {
+    /// Whether it is of the event `uid` of the calendar `key` (or of what the change made of it).
+    pub fn is_of(&self, key: &str, uid: &str) -> bool {
+        let uid = known(key, uid);
+        self.calendar == key && (known(key, &self.uid) == uid || self.fresh.as_ref().is_some_and(|fresh| known(key, fresh) == uid))
+    }
+
     fn of(calendar: &str, uid: &str, was: &Component, now: &Component, fresh: &str) -> Before {
         let own = |calendar: &Component, uid: &str| of_uid(calendar, uid).iter().filter(|c| c.property("RECURRENCE-ID").is_some() && !c.property("STATUS").is_some_and(|p| p.value.trim().eq_ignore_ascii_case("CANCELLED"))).count();
         let made = !of_uid(now, fresh).is_empty();
@@ -338,6 +378,7 @@ pub fn change(key: &str, uid: &str, slot: events::Slot, shown: When, scope: edit
         // An account's: made there (see `account::change`).
         let mut before = None;
         let changed = super::account::change(key, |calendar| {
+            let uid = &known(key, uid);
             let mut now = calendar.clone();
             if edit::apply(&mut now, uid, slot, shown, scope, &change, &fresh) {
                 before = Some(Before::of(key, uid, calendar, &now, &fresh));
@@ -458,6 +499,7 @@ fn same_account(a: &str, b: &str) -> bool {
 /// and taken away from `from`, as a phone's calendar moves one: what was made for it by its account (others invited, a
 /// meeting) would not go with it, so it does not move.
 pub fn movable(snapshot: &Snapshot, from: &str, uid: &str, to: &str) -> Result<(), Unmovable> {
+    let uid = &known(from, uid);
     let find = |key: &str| snapshot.calendars.iter().find(|c| c.key == key);
     let (Some(source), Some(target)) = (find(from), find(to)) else { return Err(Unmovable::Closed) };
     if from == to || !source.writable || !target.writable {
@@ -466,7 +508,7 @@ pub fn movable(snapshot: &Snapshot, from: &str, uid: &str, to: &str) -> Result<(
     if !target.shown {
         return Err(Unmovable::Hidden);
     }
-    let Some(record) = source.records.iter().find(|r| r.uid == uid) else { return Err(Unmovable::Closed) };
+    let Some(record) = source.records.iter().find(|r| r.uid == *uid) else { return Err(Unmovable::Closed) };
     let Some(master) = &record.master else { return Err(Unmovable::Closed) };
     let events: Vec<&Component> = std::iter::once(master).chain(&record.exceptions).collect();
     let marked = |name: &str| events.iter().any(|event| event.property(name).is_some());
@@ -545,6 +587,7 @@ fn iana(_: &str) -> Option<String> {
 /// The event `uid` of the calendar `from` moved whole to the calendar `to` (see `movable`): shown at once, written
 /// after. What it is known by there (made anew, a UID of its own), none where it may not be moved.
 pub fn move_to(from: &str, uid: &str, to: &str) -> Option<String> {
+    let uid = &known(from, uid);
     let snapshot = snapshot();
     movable(&snapshot, from, uid, to).ok()?;
     let find = |key: &str| snapshot.calendars.iter().find(|c| c.key == key);
@@ -552,7 +595,7 @@ pub fn move_to(from: &str, uid: &str, to: &str) -> Option<String> {
     if source.kind == Kind::Google && same_account(from, to) {
         return super::account::move_within(from, uid, to).then(|| uid.to_string());
     }
-    let record = source.records.iter().find(|r| r.uid == uid)?;
+    let record = source.records.iter().find(|r| r.uid == *uid)?;
     let new_uid = match target.kind {
         Kind::Google => super::remote::new_id(16),
         _ => local::new_uid(),
@@ -629,9 +672,10 @@ pub struct Found {
 /// The time at `slot` of the event `uid` in the calendar `key`, last known to be `when` (where its exception moved it),
 /// as it is seen (see `seen`), its days read by `here`.
 pub fn find(key: &str, uid: &str, slot: events::Slot, when: When, here: &dyn Zone) -> Option<Found> {
+    let uid = &known(key, uid);
     let snapshot = seen();
     let calendar = snapshot.calendars.iter().find(|c| c.key == key)?;
-    let record = calendar.records.iter().find(|r| r.uid == uid)?;
+    let record = calendar.records.iter().find(|r| r.uid == *uid)?;
     let day_of = |slot: events::Slot| match slot {
         events::Slot::Day(day) => day,
         events::Slot::Instant(utc) => values::day_of(zone::wall_of(here, utc)),
@@ -651,14 +695,19 @@ pub fn find(key: &str, uid: &str, slot: events::Slot, when: When, here: &dyn Zon
 
 /// The event changed put back as it was `before` the change (its series and exceptions as they were written then).
 pub fn undo(before: Before) {
+    let calendar = before.calendar.clone();
     let put_back = move |calendar: &mut Component| {
-        let made = before.fresh.as_deref();
-        calendar.components.retain(|c| !(c.name == "VEVENT" && c.property("UID").is_some_and(|p| p.value.trim() == before.uid || Some(p.value.trim()) == made)));
-        calendar.components.extend(before.events.iter().cloned());
+        // (Known by another id since, as its provider made it.)
+        let uid = known(&before.calendar, &before.uid);
+        let made = before.fresh.as_ref().map(|fresh| known(&before.calendar, fresh));
+        calendar.components.retain(|c| !(c.name == "VEVENT" && c.property("UID").is_some_and(|p| p.value.trim() == uid || Some(p.value.trim()) == made.as_deref())));
+        calendar.components.extend(before.events.iter().cloned().map(|mut event| {
+            local::set(&mut event, "UID", Some(local::property("UID", &uid)));
+            event
+        }));
     };
-    if before.calendar != LOCAL {
-        let key = before.calendar.clone();
-        super::account::change(&key, put_back);
+    if calendar != LOCAL {
+        super::account::change(&calendar, put_back);
         return;
     }
     change_local(Arc::new(put_back));

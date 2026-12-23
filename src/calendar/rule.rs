@@ -205,6 +205,13 @@ impl Rule {
         found
     }
 
+    /// The first time from `start` on the rule itself makes of an event begun at `start` (that, where it does): none where
+    /// it makes none in all the calendar's years. (Of a rule that comes by days or longer.)
+    pub fn first(&self, start: Wall, date_only: bool) -> Option<Wall> {
+        let (first_day, start_time) = (values::day_of(start), values::seconds_of(start));
+        (0..).map_while(|k| self.period(k, start, first_day, start_time, date_only)).find_map(|(_, _, times)| times.into_iter().find(|wall| *wall >= start))
+    }
+
     /// The `k`th period's (counted in INTERVALs from the one `start` is in) beginning, how many of its days were looked
     /// at, and the times of it the rule keeps, in order, BYSETPOS applied. None where no later period can be (beyond the
     /// calendar's days).

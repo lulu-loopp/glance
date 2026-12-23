@@ -357,6 +357,15 @@ pub fn undoing(before: store::Before, what: Undone) {
     });
 }
 
+/// The event `uid` of the calendar `key` changed again: what was done to it before is not put back over that.
+pub fn changed_since(key: &str, uid: &str) {
+    DELETED.with_borrow_mut(|deleted| {
+        if deleted.as_ref().is_some_and(|(before, ..)| before.is_of(key, uid)) {
+            *deleted = None;
+        }
+    });
+}
+
 /// The event just taken away put back, where it still may be.
 pub fn undo() {
     if let Some((before, _, until)) = DELETED.with_borrow_mut(Option::take) {
@@ -1875,8 +1884,11 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     };
     let pop = form.timed.map_or(0.0, |since| (now.saturating_duration_since(since).as_secs_f32() / POP.as_secs_f32()).min(1.0));
     let scale = 1.0 + 0.1 * (std::f32::consts::PI * pop).sin() * (1.0 - pop);
-    // (Its words as far as they fit, the chip as wide as they are.)
-    let when = fitted(frame, &form.when, small, (width - 2.0 * FORM_PAD - 9.0 - 14.0 - 5.0 - 9.0).max(0.0));
+    // (Its words as far as they fit beside an event's other chips at their least, the chip as wide as they are.)
+    const MARK: f32 = 9.0 + 13.0 + 9.0;
+    const COLOUR: f32 = 9.0 + 9.0 + 9.0;
+    let beside = if form.event { 6.0 + MARK + if form.calendar.is_some() { 6.0 + COLOUR } else { 0.0 } } else { 0.0 };
+    let when = fitted(frame, &form.when, small, (width - 2.0 * FORM_PAD - 9.0 - 14.0 - 5.0 - 9.0 - beside).max(0.0));
     let when_words = frame.measure(&when, small);
     let when_wide = 9.0 + 14.0 + 5.0 + when_words + 9.0;
     chip(inner, when_wide, Hit::Calendar(CalendarHit::When), scale, &|left, scale| {
@@ -1887,8 +1899,6 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     if form.event {
         // How it repeats, its mark alone where it does not. Beside its calendar's, whose name gives way to it, down to
         // its colour alone.
-        const MARK: f32 = 9.0 + 13.0 + 9.0;
-        const COLOUR: f32 = 9.0 + 9.0 + 9.0;
         let mut at = inner + when_wide + 6.0;
         let room = (x + width - FORM_PAD - at).max(0.0);
         let calendar = if form.calendar.is_some() { COLOUR + 6.0 } else { 0.0 };

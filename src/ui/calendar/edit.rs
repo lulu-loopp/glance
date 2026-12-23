@@ -392,7 +392,9 @@ pub fn shown_for(owner: HWND) -> Option<u64> {
 
 /// The window it was opened from and what the row of its event is known by, where it is up.
 pub fn shown() -> Option<(HWND, u64)> {
-    CARD.with_borrow(|card| card.as_ref().map(|card| (HWND(card.owner as *mut _), crate::ui::view::calendar::event_key(&card.of))))
+    // (Its event may go by another id since it was opened: see `store::known`.)
+    let of = |card: &Card| Of { uid: store::known(&card.of.calendar, &card.of.uid), ..card.of.clone() };
+    CARD.with_borrow(|card| card.as_ref().map(|card| (HWND(card.owner as *mut _), crate::ui::view::calendar::event_key(&of(card)))))
 }
 
 /// Whether it is up, opened from the window `owner`.
@@ -554,6 +556,13 @@ pub fn refresh() {
 
 /// Put away, if it is up, what is written in it kept: the front given back to what had it, where it still has it.
 pub fn close(_asked: bool) {
+    // (What is being chosen on the picker of its time, or the plate how it repeats is set on, first: made of the event by
+    // the card, and either would be left behind it.)
+    if let Some(hwnd) = CARD.with_borrow(|card| card.as_ref().map(|card| card.plate.window.hwnd)) {
+        if crate::ui::pick::up_for(hwnd) {
+            crate::ui::pick::close(false);
+        }
+    }
     let Some(mut card) = CARD.with_borrow_mut(Option::take) else { return };
     card.stop_writing(true);
     let hwnd = card.plate.window.hwnd;
@@ -1111,6 +1120,7 @@ impl Card {
     fn change(&mut self, change: Change) -> bool {
         let of = &self.of;
         let Some(before) = store::change(&of.calendar, &of.uid, of.slot, of.when, self.scope, change) else { return false };
+        crate::ui::view::calendar::changed_since(&of.calendar, &of.uid);
         if let Some(fresh) = before.fresh {
             self.of.uid = fresh;
         }
@@ -1203,6 +1213,7 @@ impl Card {
             self.show_day();
             return;
         };
+        crate::ui::view::calendar::changed_since(&of.calendar, &of.uid);
         if let Some(fresh) = &before.fresh {
             self.of.uid = fresh.clone();
         }
@@ -1221,9 +1232,14 @@ impl Card {
         }
     }
 
-    /// The card on the first time its event comes from `day` on (its last, where it comes no more).
+    /// The card on the time it was on, where its event comes then still, else on the first it comes at from `day` on (its
+    /// last, where it comes no more).
     fn nearest(&mut self, day: Day) {
         let here = crate::calendar::zone::windows_zones::this_pc();
+        if let Some(found) = self.found() {
+            self.of.when = found.occurrence.when;
+            return;
+        }
         if let Some(one) = store::nearest(&self.of.calendar, &self.of.uid, day, here.as_ref()) {
             (self.of.slot, self.of.when) = (one.slot, one.when);
         }

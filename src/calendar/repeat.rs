@@ -143,7 +143,7 @@ impl Repeat {
                         _ => return None,
                     };
                     match which {
-                        -1 if day.day + 7 > length(day) => InMonth::Last,
+                        -1 if rule.month_days.is_empty() && day.day + 7 > length(day) => InMonth::Last,
                         which if rule.month_days.is_empty() && which == nth(day) as i32 => InMonth::Nth,
                         _ => return None,
                     }
@@ -220,6 +220,23 @@ impl Repeat {
             _ => to,
         };
         rule.times(values::wall(start, 0), true, values::wall(last, 0), &|_| Judged::Keep, usize::MAX).walls.into_iter().map(values::day_of).collect()
+    }
+
+    /// The day it comes on for the `n`th time (from none) of an event begun on `start` (none: it ended before).
+    pub fn day_at(&self, start: Day, n: usize) -> Option<Day> {
+        if matches!(self.ends, Ends::Count(count) if n >= count as usize) {
+            return None;
+        }
+        let rule = Rule::read(&format!("{};COUNT={}", self.parts(start).join(";"), n + 1)).expect("a rule written here");
+        let last = Day { year: 9999, month: 12, day: 31 };
+        let days = rule.times(values::wall(start, 0), true, values::wall(last, 0), &|_| Judged::Keep, usize::MAX).walls;
+        days.get(n).map(|wall| values::day_of(*wall)).filter(|day| !matches!(self.ends, Ends::Until(last) if *day > last))
+    }
+
+    /// Whether it says the same as `other` does of an event begun on `start`: what is kept of the units it does not
+    /// come by aside.
+    pub fn same(&self, other: &Repeat, start: Day) -> bool {
+        self.ends == other.ends && self.parts(start) == other.parts(start)
     }
 
     /// The days it comes on, all of them, where it ends.
@@ -374,7 +391,7 @@ pub fn until(day: Day, start: &Moment, zones: &Zones) -> String {
 
 /// The last day an event begun at `start` may come on, its rule ending at `until`: none where the time it comes at is
 /// past `until` that day.
-fn last_day(until: &Moment, start: &Moment, zones: &Zones) -> Option<Day> {
+pub fn last_day(until: &Moment, start: &Moment, zones: &Zones) -> Option<Day> {
     let wall = match (until, start) {
         (Moment::Date(day), _) => return Some(*day),
         (Moment::Utc(utc), Moment::Zoned(_, name)) => zone::wall_of(zones.zone(name)?.as_ref(), *utc),
@@ -515,6 +532,13 @@ mod tests {
     /// written again: an evening of Shanghai is the day before in UTC, a morning of it whose rule ends at midnight UTC
     /// the same day.
     #[cfg(windows)]
+    #[test]
+    fn a_weekday_s_place_with_dates_besides_is_not_one_of_these() {
+        let start = Moment::Date(Day::of(2026, 8, 31).unwrap());
+        assert!(Repeat::read("FREQ=MONTHLY;BYDAY=-1MO", &start, &Zones::default()).is_some());
+        assert_eq!(Repeat::read("FREQ=MONTHLY;BYDAY=-1MO;BYMONTHDAY=31", &start, &Zones::default()), None);
+    }
+
     #[test]
     fn its_last_day_is_told_on_its_event_s_clock() {
         let zones = Zones::default();

@@ -349,9 +349,12 @@ pub fn behind_may_have_changed() {
     behind_changed();
 }
 
-/// An event's card opened from the widget of `hwnd` put away, the widget hidden or gone: no longer beside what it was
-/// opened from, it would stay on the screen over what is there.
+/// An event's card opened from the widget of `hwnd` put away, and what its form's time and repeating are chosen on, the
+/// widget hidden or gone: no longer beside what it was opened from, it would stay on the screen over what is there.
 fn card_gone_with(hwnd: HWND) {
+    if crate::ui::pick::up_for(hwnd) {
+        crate::ui::pick::close(false);
+    }
     if crate::ui::calendar::edit::up_for(hwnd) {
         crate::ui::calendar::edit::close(false);
     }

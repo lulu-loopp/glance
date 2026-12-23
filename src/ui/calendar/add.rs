@@ -35,6 +35,9 @@ pub struct Adding {
     pub calendar: Option<String>,
     /// How an event repeats (none: not).
     pub repeat: Option<Repeat>,
+    /// Its time and how it repeated as its time began to be chosen: what is chosen is told from that, not from what was
+    /// on the way there (put back, it repeats as it did).
+    picked: Option<(When, Option<Repeat>)>,
     pub day: Day,
     pub switched: Option<(Instant, f32)>,
     pub timed: Option<Instant>,
@@ -44,7 +47,7 @@ pub struct Adding {
 impl Adding {
     /// The form opened on `day` at `now` (seconds since 1970), an event's calendar `home`.
     pub fn new(day: Day, now: i64, home: Option<String>) -> Adding {
-        Adding { event: true, typing: Typing::most(MOST), when: first_event(day, now), due: Some(Due { day, time: None }), calendar: home, repeat: None, day, switched: None, timed: None, repeated: None }
+        Adding { event: true, typing: Typing::most(MOST), when: first_event(day, now), due: Some(Due { day, time: None }), calendar: home, repeat: None, picked: None, day, switched: None, timed: None, repeated: None }
     }
 
     /// What is added switched: an event (`event`), else a to-do. Its thumb slides from where it is.
@@ -69,13 +72,19 @@ impl Adding {
         }
     }
 
+    /// An event's time about to be chosen: from the first it comes at, as its chip says it.
+    pub fn picking(&mut self) {
+        self.when = self.comes();
+        self.picked = Some((self.when, self.repeat));
+    }
+
     /// An event's time set to `when`: how it repeats gone with it to another day.
     pub fn set_when(&mut self, when: When) {
         if self.when != when {
-            let was = first_day(self.when);
+            let (from, repeat) = self.picked.unwrap_or((self.when, self.repeat));
             self.when = when;
-            let now = first_day(when);
-            self.repeat = self.repeat.map(|repeat| if now == was { repeat } else { edit::moved_by(&repeat, now, now.number() - was.number()) }).filter(|repeat| !repeat.overlaps(self.long()));
+            let (was, now) = (first_day(from), first_day(when));
+            self.repeat = repeat.map(|repeat| if now == was { repeat } else { edit::moved_by(&repeat, now, now.number() - was.number()) }).filter(|repeat| !repeat.overlaps(self.long()));
             self.timed = Some(Instant::now());
         }
     }
@@ -90,6 +99,7 @@ impl Adding {
 
     /// How an event repeats set to `repeat`.
     pub fn set_repeat(&mut self, repeat: Option<Repeat>) {
+        self.picked = None;
         if self.repeat != repeat {
             self.repeat = repeat;
             self.repeated = Some(Instant::now());
@@ -145,6 +155,7 @@ impl Adding {
     /// An event's calendar set to `key`.
     pub fn set_calendar(&mut self, key: String) {
         self.calendar = Some(key);
+        self.picked = None;
         let clamped = self.clamped();
         self.repeat = self.repeat.map(|repeat| Repeat { clamped, ..repeat });
     }
@@ -320,6 +331,18 @@ mod tests {
         assert_eq!(adding.repeat_said(Lang::Zh).as_deref(), Some("每周六"), "a day on");
         adding.set_when(When::Days { first: today, end: today.plus(9) });
         assert_eq!(adding.repeat, None, "nine days do not come every week");
+        // Its time being chosen: from the first it comes at, how it repeats told from that as it is chosen, back as it
+        // was where it is put back.
+        let friday = Some(Repeat { weekdays: [false, false, false, false, true, false, false], ..Repeat::every(Unit::Week, today, false) });
+        adding.set_when(When::Timed { start: at(today, 11), end: at(today, 12) });
+        adding.set_repeat(friday);
+        adding.picking();
+        assert_eq!(first_day(adding.when), today.plus(2));
+        let was = adding.when;
+        adding.set_when(When::Days { first: today, end: today.plus(9) });
+        assert_eq!(adding.repeat, None);
+        adding.set_when(was);
+        assert_eq!(adding.repeat, friday);
         adding.switch(false);
         assert_eq!(adding.repeat_said(Lang::Zh), None);
     }

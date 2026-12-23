@@ -339,7 +339,12 @@ pub fn open_todo(owner: HWND, of: PickFor, anchor: RECT, look: Look, lang: Lang,
 /// on the screen), by its chip at `anchor` (on the screen). Whether it is up.
 pub fn open_form(owner: HWND, anchor: RECT, whole: RECT, look: Look, lang: Lang, grid: Grid) -> bool {
     close(false);
-    let Some(adding) = crate::ui::todo::form() else { return false };
+    let Some(adding) = crate::ui::todo::change_form(|adding| {
+        adding.picking();
+        adding.clone()
+    }) else {
+        return false;
+    };
     let (mode, value) = if adding.event { (Mode::Event, value_of(adding.when).0) } else { (Mode::Todo, value_of_due(adding.due)) };
     let Some(picker) = Picker::new(owner, For::Form, mode, value, anchor, Some(whole), look, lang, grid) else { return false };
     PICK.with_borrow_mut(|pick| *pick = Some(picker));
