@@ -132,7 +132,8 @@ impl Repeat {
                 repeat.clamped = on_clamped;
                 repeat.in_month = if no_days || on_date || on_clamped {
                     InMonth::Date
-                } else if rule.month_days == [-1] && rule.weekdays.is_empty() && rule.set_positions.is_empty() && day.day == length(day) {
+                } else if day.day == length(day) && rule.weekdays.is_empty() && ((rule.month_days == [-1] && rule.set_positions.is_empty()) || (rule.month_days == [28, 29, 30, 31] && rule.set_positions == [-1])) {
+                    // (Outlook's 31st, begun in a shorter month, too.)
                     InMonth::End
                 } else {
                     // Which of its weekday: said with the weekday, or as the place among all of it in the month.
@@ -202,17 +203,7 @@ impl Repeat {
         match self.ends {
             Ends::Never => {}
             Ends::Count(count) => parts.push(format!("COUNT={count}")),
-            // Up to when it would come that day, written of the kind the start is: a day, a floating time, else UTC.
-            Ends::Until(day) => {
-                let wall = values::wall(day, values::seconds_of(start.wall()));
-                let until = match start {
-                    Moment::Date(_) => Moment::Date(day),
-                    Moment::Floating(_) => Moment::Floating(wall),
-                    Moment::Utc(_) => Moment::Utc(wall),
-                    Moment::Zoned(_, name) => zones.zone(name).map_or(Moment::Floating(wall), |zone| Moment::Utc(zone::instant(zone.as_ref(), wall))),
-                };
-                parts.push(format!("UNTIL={}", values::written("UNTIL", &until).value));
-            }
+            Ends::Until(day) => parts.push(until(day, start, zones)),
         }
         parts.join(";")
     }
@@ -366,6 +357,19 @@ impl Repeat {
             (false, ..) => lang.pick("平年的 2 月不重复。", "February is skipped except in leap years."),
         })
     }
+}
+
+/// The part of a rule that ends it with `day`, of an event begun at `start`: up to when it would come that day, written
+/// of the kind the start is (a day, a floating time, else UTC).
+pub fn until(day: Day, start: &Moment, zones: &Zones) -> String {
+    let wall = values::wall(day, values::seconds_of(start.wall()));
+    let until = match start {
+        Moment::Date(_) => Moment::Date(day),
+        Moment::Floating(_) => Moment::Floating(wall),
+        Moment::Utc(_) => Moment::Utc(wall),
+        Moment::Zoned(_, name) => zones.zone(name).map_or(Moment::Floating(wall), |zone| Moment::Utc(zone::instant(zone.as_ref(), wall))),
+    };
+    format!("UNTIL={}", values::written("UNTIL", &until).value)
 }
 
 /// The last day an event begun at `start` may come on, its rule ending at `until`: none where the time it comes at is

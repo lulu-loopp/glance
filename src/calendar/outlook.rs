@@ -3,14 +3,23 @@
 //! no delta, its view read whole each time), and a change made in Glance sent back.
 //!
 //! Graph's calendar view gives each time of a repeating event as an event of its own (an occurrence, or an exception),
-//! so each is told as a single VEVENT: a change made in Glance is made to that time alone. Every call asks for ids that
-//! do not change as an event moves between folders (`IdType="ImmutableId"`) and for times in UTC.
+//! and the event itself (its series master, which has its pattern) by its id: the two are put together as iCalendar has
+//! them, a VEVENT with its rule, its exceptions, and the times it does not come at (those its pattern makes in the
+//! window read that Graph did not give). Every call asks for ids that do not change as an event moves between folders
+//! (`IdType="ImmutableId"`) and for times in UTC.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
+use super::edit;
+use super::events::{self, Range, Record, Slot, Zones};
 use super::ics::{self, Component, Property};
+use super::local;
 use super::remote::{self, Call, Failure};
+use super::repeat::{self, Ends, InMonth, Repeat, Unit};
 use super::values::{self, Moment};
+use super::zone;
 use crate::todo::Day;
 
 const API: &str = "https://graph.microsoft.com/v1.0";
@@ -110,6 +119,35 @@ fn pages(token: &str, url: &str, delta: bool) -> Result<(Vec<Value>, Option<Stri
     }
 }
 
+/// The series of the events `kept` read, where they are to be: those not kept yet, those a time of is among `changed`
+/// (their ids), and those changed in Glance since (`OUT`). One no time of is kept is let go of.
+pub fn read_series(token: &str, kept: &mut BTreeMap<String, Value>, changed: &BTreeSet<String>) -> Result<(), Failure> {
+    let mut series: BTreeMap<String, bool> = BTreeMap::new();
+    for (id, event) in kept.iter() {
+        if let Some(master) = remote::text(event, "seriesMasterId") {
+            *series.entry(master.to_string()).or_default() |= changed.contains(id);
+        }
+    }
+    kept.retain(|id, event| remote::text(event, "type") != Some("seriesMaster") || series.contains_key(id));
+    for (id, changed) in series {
+        if !changed && kept.get(&id).is_some_and(|master| master.get(OUT).is_none()) {
+            continue;
+        }
+        let url = format!("{API}/me/events/{}", super::oauth::escaped(&id));
+        match remote::call(token, &Call { method: "GET", url: &url, json: None, headers: &[("Prefer", PREFER)] }) {
+            Ok((_, master)) => {
+                kept.insert(id, master);
+            }
+            // (Not to be had: its times told each alone, as they were given.)
+            Err(Failure::Refused(_) | Failure::Gone) => {
+                kept.remove(&id);
+            }
+            Err(failure) => return Err(failure),
+        }
+    }
+    Ok(())
+}
+
 /// The events kept of a calendar, `changed` taken in: one removed (`@removed`) or cancelled taken away, the others in
 /// place of what was kept of them. Read whole, what was kept and is no longer there goes.
 pub fn take(kept: &mut std::collections::BTreeMap<String, Value>, changed: Vec<Value>, whole: bool) {
@@ -189,10 +227,249 @@ pub fn vevent(event: &Value, colour: Option<u8>) -> Option<Component> {
     Some(Component { name: "VEVENT".into(), properties, components: Vec::new() })
 }
 
-/// A calendar's events as iCalendar has them, each with the colour chosen for it in Glance (`colours`, by its id).
-pub fn calendar_of(events: &std::collections::BTreeMap<String, Value>, colours: &std::collections::BTreeMap<String, u8>) -> Component {
-    let components = events.iter().filter_map(|(id, event)| vevent(event, colours.get(id).copied())).collect();
+/// A calendar's events as iCalendar has them, each with the colour chosen for it in Glance (`colours`, by its id, a time
+/// of a series by `colour_key`), read within `window` (from its first day up to its last, not with it).
+pub fn calendar_of(events: &BTreeMap<String, Value>, colours: &BTreeMap<String, u8>, window: (Day, Day)) -> Component {
+    let mut components = Vec::new();
+    let mut series: BTreeMap<&str, Vec<(&String, &Value)>> = BTreeMap::new();
+    let repeats = |event: &Value| event.get("recurrence").is_some_and(Value::is_object);
+    for (id, event) in events {
+        match remote::text(event, "seriesMasterId") {
+            _ if repeats(event) => {
+                series.entry(id).or_default();
+            }
+            Some(master) => series.entry(master).or_default().push((id, event)),
+            None => components.extend(vevent(event, colours.get(id).copied())),
+        }
+    }
+    for (id, times) in series {
+        let master = events.get(id).filter(|event| repeats(event));
+        // (Declined whole: nothing of it is shown.)
+        if master.is_some_and(|master| vevent(master, None).is_none()) {
+            continue;
+        }
+        match master.and_then(|master| series_of(id, master, &times, colours, window)) {
+            Some(series) => components.extend(series),
+            // (Its pattern not to be had, or not known: each of its times alone.)
+            None => components.extend(times.iter().filter_map(|(id, event)| vevent(event, colours.get(*id).copied()))),
+        }
+    }
     Component { name: "VCALENDAR".into(), properties: vec![plain("VERSION", "2.0".into())], components }
+}
+
+/// What a series changed in Glance and sent is told by till it is read again: the times taken out of it (each a day,
+/// or an instant), its times as Graph gave them no longer what they are.
+pub const OUT: &str = "glanceOut";
+
+/// `at` as it is told whatever the clock: a day, or an instant.
+fn told(at: &Moment) -> Moment {
+    if at.is_date() { at.clone() } else { instant_of(at).map_or_else(|| at.clone(), Moment::Utc) }
+}
+
+/// What Glance's colour of the time at `at` (a RECURRENCE-ID) of the series `uid` is kept by.
+pub fn colour_key(uid: &str, at: &Moment) -> String {
+    format!("{uid}@{}", values::written("RECURRENCE-ID", &told(at)).value)
+}
+
+/// The times taken out of `event`, as `OUT` keeps them.
+pub fn taken_out(event: &Component) -> Vec<String> {
+    event.all("EXDATE").flat_map(values::moments).map(|at| values::written("EXDATE", &told(&at)).value).collect()
+}
+
+/// The zone a series comes by: the one it was made in, as IANA names it where it does.
+fn zone_of(master: &Value) -> String {
+    let named = remote::text(master, "originalStartTimeZone").or_else(|| master.pointer("/recurrence/range/recurrenceTimeZone").and_then(Value::as_str));
+    // (One Outlook on the desktop made up has no name: this PC's.)
+    #[cfg(windows)]
+    return named.and_then(zone::windows_zones::iana).unwrap_or_else(zone::windows_zones::this_pc_name);
+    #[cfg(not(windows))]
+    named.unwrap_or("UTC").to_string()
+}
+
+/// `moment`, an instant, as the clock of the zone `name` has it.
+fn on_clock(moment: Moment, name: &str, zones: &Zones) -> Moment {
+    match (&moment, zones.zone(name)) {
+        (Moment::Utc(utc), Some(zone)) => Moment::Zoned(zone::wall_of(zone.as_ref(), *utc), name.to_string()),
+        _ => moment,
+    }
+}
+
+/// When the time `event` of a series was to come by its pattern (`days`: a day, else by the clock of the zone `name`).
+fn slot_of_time(event: &Value, days: bool, name: &str, zones: &Zones) -> Option<Moment> {
+    let exception = remote::text(event, "type") == Some("exception");
+    let Some((utc, _)) = remote::text(event, "originalStart").filter(|_| exception).and_then(remote::date_time) else {
+        return Some(on_clock(moment(event.get("start")?, days)?, name, zones));
+    };
+    if !days {
+        return Some(on_clock(Moment::Utc(utc), name, zones));
+    }
+    // (A day's midnight, told as UTC's or as the instant it is in its zone.)
+    let wall = if values::seconds_of(utc) == 0 { utc } else { zones.zone(name).map_or(utc, |zone| zone::wall_of(zone.as_ref(), utc)) };
+    Some(Moment::Date(values::day_of(wall)))
+}
+
+/// The series `master`, known by `id`, as iCalendar has it: its event, by its rule, with the exceptions among its
+/// `times`, and the times it does not come at within `window`. None where its pattern is not known.
+fn series_of(id: &str, master: &Value, times: &[(&String, &Value)], colours: &BTreeMap<String, u8>, window: (Day, Day)) -> Option<Vec<Component>> {
+    let zones = Zones::default();
+    let mut series = vevent(master, colours.get(id).copied())?;
+    let name = zone_of(master);
+    let days = master.get("isAllDay").and_then(Value::as_bool) == Some(true);
+    for part in ["DTSTART", "DTEND"] {
+        if let Some(moment) = series.property(part).and_then(values::moment) {
+            local::set(&mut series, part, Some(values::written(part, &on_clock(moment, &name, &zones))));
+        }
+    }
+    let start = series.property("DTSTART").and_then(values::moment)?;
+    series.properties.push(plain("RRULE", rule_of(master.get("recurrence")?, &start, &zones)?));
+    let slot = |moment: &Moment| events::slot_of(moment, &zones);
+    let mut exceptions = Vec::new();
+    let mut came: BTreeSet<Slot> = BTreeSet::new();
+    let mut plain_times = Vec::new();
+    for (time_id, event) in times {
+        let at = slot_of_time(event, days, &name, &zones)?;
+        let colour = colours.get(&colour_key(id, &at)).or_else(|| colours.get(*time_id)).copied();
+        let exception = if remote::text(event, "type") == Some("exception") {
+            // (Declined alone, or called off: as one taken out.)
+            let Some(exception) = vevent(event, colour.or_else(|| colours.get(id).copied())) else { continue };
+            Some(exception)
+        } else {
+            // (Given a colour of its own in Glance, which Outlook does not keep.)
+            colour.and_then(|colour| {
+                let mut time = edit::series_time(&series, &at)?;
+                local::set(&mut time, "X-GLANCE-COLOR", Some(plain("X-GLANCE-COLOR", colour.to_string())));
+                Some(time)
+            })
+        };
+        came.extend(slot(&at));
+        let Some(mut exception) = exception else {
+            plain_times.push(at);
+            continue;
+        };
+        local::set(&mut exception, "UID", Some(plain("UID", id.into())));
+        local::set(&mut exception, "RECURRENCE-ID", Some(values::written("RECURRENCE-ID", &at)));
+        local::set(&mut exception, "X-GLANCE-ID", Some(plain("X-GLANCE-ID", (*time_id).clone())));
+        exceptions.push(exception);
+    }
+    if let Some(out) = master.get(OUT) {
+        // (Changed in Glance since it was read: its times as they are now not known yet, but for those taken out.)
+        for at in out.as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let at = values::date(at).map(Moment::Date).or_else(|| values::date_time(at).map(|(utc, _)| on_clock(Moment::Utc(utc), &name, &zones)));
+            series.properties.extend(at.map(|at| values::written("EXDATE", &at)));
+        }
+    } else {
+        let written = |slot: Slot| match slot {
+            Slot::Day(day) => Moment::Date(day),
+            Slot::Instant(utc) => on_clock(Moment::Utc(utc), &name, &zones),
+            Slot::Floating(wall) => Moment::Floating(wall),
+        };
+        // (Its days read by its own clock, those at the window's ends, which are told or not as the window's clock has
+        // them, left as they are.)
+        let within = |slot: &Slot| {
+            let day = values::day_of(written(*slot).wall());
+            day > window.0 && day < window.1.plus(-1)
+        };
+        let record = Record { uid: id.to_string(), master: Some(series.clone()), exceptions: Vec::new() };
+        let here = zones.zone(&name)?;
+        let made = events::expand(&record, &zones, &Range { from: window.0, to: window.1, here: here.as_ref() });
+        let made: BTreeSet<Slot> = made.occurrences.iter().map(|one| one.slot).collect();
+        series.properties.extend(made.difference(&came).filter(|slot| within(slot)).map(|slot| values::written("EXDATE", &written(*slot))));
+        // (Those its pattern, as told here, does not make: Outlook's all the same.)
+        series.properties.extend(plain_times.iter().filter(|at| slot(at).is_some_and(|slot| within(&slot) && !made.contains(&slot))).map(|at| values::written("RDATE", at)));
+    }
+    exceptions.insert(0, series);
+    Some(exceptions)
+}
+
+const WEEKDAYS: [(&str, &str); 7] = [("monday", "MO"), ("tuesday", "TU"), ("wednesday", "WE"), ("thursday", "TH"), ("friday", "FR"), ("saturday", "SA"), ("sunday", "SU")];
+const PLACES: [(&str, i32); 5] = [("first", 1), ("second", 2), ("third", 3), ("fourth", 4), ("last", -1)];
+
+/// Graph's pattern and range (`recurrence`) of an event begun at `start` as an RRULE's value: none where it is not one
+/// of those it documents. A month without its date has the event on its last day, as Outlook has it.
+fn rule_of(recurrence: &Value, start: &Moment, zones: &Zones) -> Option<String> {
+    let (pattern, range) = (recurrence.get("pattern")?, recurrence.get("range")?);
+    let number = |of: &Value, name: &str| of.get(name).and_then(Value::as_i64).filter(|n| *n > 0);
+    let days = || -> Option<String> {
+        let named: Vec<&str> = pattern.get("daysOfWeek")?.as_array()?.iter().filter_map(Value::as_str).collect();
+        let days: Vec<&str> = WEEKDAYS.iter().filter(|(name, _)| named.iter().any(|one| one.eq_ignore_ascii_case(name))).map(|(_, day)| *day).collect();
+        (!days.is_empty()).then(|| days.join(","))
+    };
+    let date = || {
+        let day = number(pattern, "dayOfMonth").filter(|day| *day <= 31)?;
+        let up_to = || (28..=day).map(|day| day.to_string()).collect::<Vec<_>>().join(",");
+        Some(if day <= 28 { format!("BYMONTHDAY={day}") } else { format!("BYMONTHDAY={};BYSETPOS=-1", up_to()) })
+    };
+    let place = || {
+        let index = remote::text(pattern, "index").unwrap_or("first");
+        let place = PLACES.iter().find(|(name, _)| index.eq_ignore_ascii_case(name))?.1;
+        Some(format!("BYDAY={};BYSETPOS={place}", days()?))
+    };
+    let month = || number(pattern, "month").filter(|month| *month <= 12).map(|month| format!("BYMONTH={month}"));
+    let (frequency, parts) = match remote::text(pattern, "type")? {
+        "daily" => ("DAILY", vec![]),
+        "weekly" => {
+            let first = remote::text(pattern, "firstDayOfWeek").unwrap_or("sunday");
+            let first = WEEKDAYS.iter().find(|(name, _)| first.eq_ignore_ascii_case(name))?.1;
+            ("WEEKLY", vec![format!("WKST={first}"), format!("BYDAY={}", days()?)])
+        }
+        "absoluteMonthly" => ("MONTHLY", vec![date()?]),
+        "relativeMonthly" => ("MONTHLY", vec![place()?]),
+        "absoluteYearly" => ("YEARLY", vec![month()?, date()?]),
+        "relativeYearly" => ("YEARLY", vec![month()?, place()?]),
+        _ => return None,
+    };
+    let mut rule = vec![format!("FREQ={frequency}"), format!("INTERVAL={}", number(pattern, "interval").unwrap_or(1))];
+    rule.extend(parts);
+    match remote::text(range, "type")? {
+        "noEnd" => {}
+        "numbered" => rule.push(format!("COUNT={}", number(range, "numberOfOccurrences")?)),
+        "endDate" => rule.push(repeat::until(remote::day_of(remote::text(range, "endDate")?)?, start, zones)),
+        _ => return None,
+    }
+    Some(rule.join(";"))
+}
+
+/// The rule of `event` (a series) as Graph takes one: none where it is one Graph cannot have.
+pub fn recurrence(event: &Component) -> Option<Value> {
+    let start = event.property("DTSTART").and_then(values::moment)?;
+    let repeat = Repeat::read(&event.property("RRULE")?.value, &start, &Zones::default())?;
+    let day = values::day_of(start.wall());
+    let weekday = |n: u32| WEEKDAYS[n as usize].0;
+    // (A date some months or years have not: as Outlook has it then, or not at all.)
+    let by_date = day.day <= 28 || repeat.clamped;
+    let mut pattern = match (repeat.unit, repeat.in_month) {
+        (Unit::Day, _) => json!({ "type": "daily" }),
+        (Unit::Week, _) => json!({ "type": "weekly", "daysOfWeek": (0..7).filter(|&n| repeat.weekdays[n as usize]).map(weekday).collect::<Vec<_>>(), "firstDayOfWeek": weekday(repeat.week_start) }),
+        (Unit::Month, InMonth::Date) if by_date => json!({ "type": "absoluteMonthly", "dayOfMonth": day.day }),
+        (Unit::Month, InMonth::Date) => return None,
+        (Unit::Month, InMonth::End) => json!({ "type": "absoluteMonthly", "dayOfMonth": 31 }),
+        (Unit::Month, InMonth::Nth) => json!({ "type": "relativeMonthly", "daysOfWeek": [weekday(day.weekday())], "index": PLACES[..4].get((day.day as usize - 1) / 7)?.0 }),
+        (Unit::Month, InMonth::Last) => json!({ "type": "relativeMonthly", "daysOfWeek": [weekday(day.weekday())], "index": "last" }),
+        (Unit::Year, _) if day.month == 2 && !by_date => return None,
+        (Unit::Year, _) => json!({ "type": "absoluteYearly", "dayOfMonth": day.day, "month": day.month }),
+    };
+    pattern["interval"] = repeat.every.into();
+    let mut range = json!({ "startDate": remote::day_text(day), "recurrenceTimeZone": zone_name(&start) });
+    match repeat.ends {
+        Ends::Never => range["type"] = "noEnd".into(),
+        Ends::Count(count) => {
+            range["type"] = "numbered".into();
+            range["numberOfOccurrences"] = count.into();
+        }
+        Ends::Until(last) => {
+            range["type"] = "endDate".into();
+            range["endDate"] = remote::day_text(last).into();
+        }
+    }
+    Some(json!({ "pattern": pattern, "range": range }))
+}
+
+/// The zone Graph is told `moment` in.
+fn zone_name(moment: &Moment) -> String {
+    match moment {
+        Moment::Zoned(_, name) => name.clone(),
+        _ => "UTC".to_string(),
+    }
 }
 
 /// The instant `moment` is (a day: its midnight in UTC, as Graph takes an event of days told in UTC).
@@ -226,6 +503,16 @@ fn fields(event: &Component) -> Map<String, Value> {
     if let Some(start) = &start {
         fields.insert("isAllDay".into(), start.is_date().into());
     }
+    // (A series comes by a clock: its times told by it, not as instants.)
+    if let Some(recurrence) = recurrence(event).filter(|_| event.property("RECURRENCE-ID").is_none()) {
+        fields.insert("recurrence".into(), recurrence);
+        for (name, moment) in [("start", start), ("end", end)] {
+            if let Some(moment) = moment {
+                fields.insert(name.into(), json!({ "dateTime": remote::wall_text(moment.wall()), "timeZone": zone_name(&moment) }));
+            }
+        }
+        return fields;
+    }
     for (name, moment) in [("start", start), ("end", end)] {
         if let Some(utc) = moment.as_ref().and_then(instant_of) {
             fields.insert(name.into(), json!({ "dateTime": remote::wall_text(utc), "timeZone": "UTC" }));
@@ -238,35 +525,115 @@ fn fields(event: &Component) -> Map<String, Value> {
 pub fn patch(before: Option<&Component>, after: &Component) -> Value {
     let after = fields(after);
     let Some(before) = before.map(fields) else { return Value::Object(after) };
-    Value::Object(after.into_iter().filter(|(name, value)| before.get(name) != Some(value)).collect())
+    // (When a series is and how it repeats go together. No longer one: how it repeated emptied.)
+    let timed = ["start", "end", "isAllDay", "recurrence"];
+    let series = after.contains_key("recurrence") && timed.iter().any(|name| before.get(*name) != after.get(*name));
+    let no_longer = before.contains_key("recurrence") && !after.contains_key("recurrence");
+    let mut changed: Map<String, Value> = after.into_iter().filter(|(name, value)| before.get(name) != Some(value) || (series && timed.contains(&name.as_str()))).collect();
+    if no_longer {
+        changed.insert("recurrence".into(), Value::Null);
+    }
+    Value::Object(changed)
+}
+
+/// Whether Outlook makes the times of the series `before` anew as it is changed to `after` (when it is, or how it
+/// repeats): what was changed of single times, or taken out, it lets go of then, and is to be sent again.
+pub fn made_anew(before: &Component, after: &Component) -> bool {
+    patch(Some(before), after).as_object().is_some_and(|fields| ["start", "end", "recurrence"].iter().any(|name| fields.contains_key(*name)))
+}
+
+/// The id of the time of the series `uid` that was to come at `at`, asked of Graph (none where there is no such time).
+fn time_id(token: &str, uid: &str, at: &Moment) -> Result<Option<String>, Failure> {
+    let Some(utc) = instant_of(at) else { return Ok(None) };
+    let around = |by: i64| super::oauth::escaped(&remote::utc_text(utc + by * values::DAY));
+    let mut url = format!("{API}/me/events/{}/instances?startDateTime={}&endDateTime={}&$top=50", super::oauth::escaped(uid), around(-1), around(2));
+    let zones = Zones::default();
+    let slot = events::slot_of(at, &zones);
+    loop {
+        let (_, json) = match remote::call(token, &Call { method: "GET", url: &url, json: None, headers: &[("Prefer", PREFER)] }) {
+            Err(Failure::Refused(404) | Failure::Gone) => return Ok(None),
+            answered => answered?,
+        };
+        for event in json.get("value").and_then(Value::as_array).into_iter().flatten() {
+            let found = slot_of_time(event, at.is_date(), &zone_name(at), &zones).and_then(|at| events::slot_of(&at, &zones));
+            if found.is_some() && found == slot {
+                return Ok(remote::text(event, "id").map(str::to_string));
+            }
+        }
+        match remote::text(&json, "@odata.nextLink").filter(|next| graphs(next)) {
+            Some(next) => url = next.to_string(),
+            None => return Ok(None),
+        }
+    }
+}
+
+/// The event `id` taken away (one gone already: as asked).
+fn delete(token: &str, id: &str) -> Result<(), Failure> {
+    let url = format!("{API}/me/events/{}", super::oauth::escaped(id));
+    match remote::call(token, &Call { method: "DELETE", url: &url, json: None, headers: &[("Prefer", PREFER)] }) {
+        Ok(_) | Err(Failure::Gone) | Err(Failure::Refused(404)) => Ok(()),
+        Err(failure) => Err(failure),
+    }
+}
+
+/// The times at `out` of the series `uid` taken away.
+fn delete_times(token: &str, uid: &str, out: &[Moment]) -> Result<(), Failure> {
+    for at in out {
+        if let Some(id) = time_id(token, uid, at)? {
+            delete(token, &id)?;
+        }
+    }
+    Ok(())
 }
 
 /// What Graph answered a change sent to the event `uid` of the calendar `calendar` (`before` none: made anew, by `uid`
 /// as its transaction, so sent again after an answer lost it is not made twice): the event as it is now (none: it was
-/// taken away, or nothing of it Graph keeps changed).
+/// taken away, or nothing of it Graph keeps changed). A time of a series (with a RECURRENCE-ID) is sent by its own id,
+/// a time taken out of one (an EXDATE) taken away by its.
 pub fn send(token: &str, calendar: &str, uid: &str, before: Option<&Component>, after: Option<&Component>) -> Result<Option<Value>, Failure> {
     let headers = [("Prefer", PREFER)];
-    match (before, after) {
-        (_, None) => {
-            let url = format!("{API}/me/events/{}", super::oauth::escaped(uid));
-            match remote::call(token, &Call { method: "DELETE", url: &url, json: None, headers: &headers }) {
-                Ok(_) | Err(Failure::Gone) | Err(Failure::Refused(404)) => Ok(None),
-                Err(failure) => Err(failure),
-            }
+    let out_of = |event: &Component| -> Vec<Moment> { event.all("EXDATE").flat_map(values::moments).collect() };
+    let changed = |id: &str, body: &Value| {
+        let url = format!("{API}/me/events/{}", super::oauth::escaped(id));
+        remote::call(token, &Call { method: "PATCH", url: &url, json: Some(body), headers: &headers }).map(|(_, json)| Some(json))
+    };
+    let empty = |body: &Value| body.as_object().is_some_and(Map::is_empty);
+    if let Some(at) = after.or(before).and_then(|event| event.property("RECURRENCE-ID")).and_then(values::moment) {
+        let body = after.map(|event| patch(before, event));
+        if body.as_ref().is_some_and(empty) {
+            return Ok(None);
         }
+        let id = match after.or(before).and_then(|event| event.text("X-GLANCE-ID")) {
+            Some(id) => Some(id),
+            None => time_id(token, uid, &at)?,
+        };
+        return match (id, body) {
+            (Some(id), Some(body)) => changed(&id, &body),
+            (Some(id), None) => delete(token, &id).map(|()| None),
+            // (No such time any more: as asked, where it was to go.)
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(Failure::Refused(404)),
+        };
+    }
+    match (before, after) {
+        (_, None) => delete(token, uid).map(|()| None),
         (None, Some(event)) => {
             let mut body = patch(None, event);
             body["transactionId"] = uid.into();
             let url = format!("{API}/me/calendars/{}/events", super::oauth::escaped(calendar));
-            remote::call(token, &Call { method: "POST", url: &url, json: Some(&body), headers: &headers }).map(|(_, json)| Some(json))
+            let (_, made) = remote::call(token, &Call { method: "POST", url: &url, json: Some(&body), headers: &headers })?;
+            if let Some(id) = remote::text(&made, "id") {
+                delete_times(token, id, &out_of(event))?;
+            }
+            Ok(Some(made))
         }
         (Some(before), Some(event)) => {
             let body = patch(Some(before), event);
-            if body.as_object().is_some_and(Map::is_empty) {
-                return Ok(None);
-            }
-            let url = format!("{API}/me/events/{}", super::oauth::escaped(uid));
-            remote::call(token, &Call { method: "PATCH", url: &url, json: Some(&body), headers: &headers }).map(|(_, json)| Some(json))
+            let answered = if empty(&body) { None } else { changed(uid, &body)? };
+            let had = if made_anew(before, event) { Vec::new() } else { out_of(before) };
+            let out: Vec<Moment> = out_of(event).into_iter().filter(|at| !had.contains(at)).collect();
+            delete_times(token, uid, &out)?;
+            Ok(answered)
         }
     }
 }
@@ -290,7 +657,7 @@ mod tests {
         take(&mut kept, vec![timed, days, declined], true);
         let mut colours = std::collections::BTreeMap::new();
         colours.insert("AAMk2".to_string(), 10u8);
-        let calendar = calendar_of(&kept, &colours);
+        let calendar = calendar_of(&kept, &colours, (day(2026, 11, 1), day(2027, 12, 1)));
         let zones = events::Zones::of(&calendar);
         let here = Changes::fixed(8 * 3600);
         let range = Range { from: day(2026, 12, 1), to: day(2027, 1, 1), here: &here };
@@ -337,5 +704,141 @@ mod tests {
         crate::calendar::local::set(&mut days, "DTEND", Some(values::written("DTEND", &Moment::Date(day(2026, 12, 8)))));
         assert_eq!(patch(Some(&event), &days), json!({ "isAllDay": true, "start": { "dateTime": "2026-12-07T00:00:00", "timeZone": "UTC" }, "end": { "dateTime": "2026-12-08T00:00:00", "timeZone": "UTC" } }));
         assert!(graphs("https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=x") && !graphs("https://graph.microsoft.com.evil.example/x") && !graphs("http://graph.microsoft.com/x"));
+    }
+
+    /// A series of Outlook's as Graph gives it, made in Shanghai, at ten there: `recurrence` its pattern and range.
+    fn master(pattern: Value, range: Value) -> Value {
+        json!({ "id": "S", "type": "seriesMaster", "subject": "组会", "isAllDay": false, "originalStartTimeZone": "China Standard Time",
+            "start": { "dateTime": "2026-12-07T02:00:00.0000000", "timeZone": "UTC" }, "end": { "dateTime": "2026-12-07T03:00:00.0000000", "timeZone": "UTC" },
+            "recurrence": { "pattern": pattern, "range": range } })
+    }
+
+    fn weekly() -> Value {
+        master(json!({ "type": "weekly", "interval": 1, "daysOfWeek": ["monday"], "firstDayOfWeek": "sunday" }), json!({ "type": "noEnd", "startDate": "2026-12-07", "recurrenceTimeZone": "China Standard Time" }))
+    }
+
+    fn time(id: &str, d: u32) -> Value {
+        json!({ "id": id, "type": "occurrence", "seriesMasterId": "S", "start": { "dateTime": format!("2026-12-{d:02}T02:00:00.0000000"), "timeZone": "UTC" }, "end": { "dateTime": format!("2026-12-{d:02}T03:00:00.0000000"), "timeZone": "UTC" } })
+    }
+
+    fn kept(events: Vec<Value>) -> BTreeMap<String, Value> {
+        events.into_iter().map(|event| (event["id"].as_str().unwrap().to_string(), event)).collect()
+    }
+
+    /// The days its events come on till the end of January, on Shanghai's clock, with their titles.
+    fn told_days(calendar: &Component) -> Vec<(Day, String)> {
+        let zones = Zones::of(calendar);
+        let here = Changes::fixed(8 * 3600);
+        let range = Range { from: day(2026, 12, 1), to: day(2027, 2, 1), here: &here };
+        let mut all: Vec<events::Occurrence> = events::records(calendar).iter().flat_map(|record| events::expand(record, &zones, &range).occurrences).collect();
+        all.sort_by_key(|one| events::sort_key(&one.when, &here));
+        all.into_iter()
+            .map(|one| match one.when {
+                When::Timed { start, .. } => (values::day_of(start + 8 * 3600), one.title),
+                When::Days { first, .. } => (first, one.title),
+                When::Floating { start, .. } => (values::day_of(start), one.title),
+            })
+            .collect()
+    }
+
+    /// A series is one event by its rule: the time Graph does not give within the window taken out of it, the one
+    /// changed its exception, one coloured in Glance too, those past the window as its rule has them.
+    #[test]
+    fn a_series_is_told_by_its_rule_with_its_own_times() {
+        let moved = json!({ "id": "x", "type": "exception", "seriesMasterId": "S", "subject": "组会改期", "isAllDay": false, "originalStart": "2026-12-21T02:00:00Z", "start": { "dateTime": "2026-12-22T06:00:00.0000000", "timeZone": "UTC" }, "end": { "dateTime": "2026-12-22T07:00:00.0000000", "timeZone": "UTC" } });
+        let events = kept(vec![weekly(), time("a", 7), time("c", 28), moved]);
+        let at = Moment::Utc(values::wall(day(2026, 12, 28), 2 * 3600));
+        let colours = BTreeMap::from([("S".to_string(), 2u8), (colour_key("S", &at), 11u8)]);
+        let calendar = calendar_of(&events, &colours, (day(2026, 11, 1), day(2027, 1, 2)));
+        let is = |d: Day, title: &str| (d, title.to_string());
+        let titled: Vec<(Day, String)> = told_days(&calendar);
+        assert_eq!(titled, [is(day(2026, 12, 7), "组会"), is(day(2026, 12, 22), "组会改期"), is(day(2026, 12, 28), "组会"), is(day(2027, 1, 4), "组会"), is(day(2027, 1, 11), "组会"), is(day(2027, 1, 18), "组会"), is(day(2027, 1, 25), "组会")]);
+        assert_eq!(calendar.components.len(), 3, "one series, one changed, one coloured");
+        let series = &calendar.components[0];
+        assert_eq!(series.property("DTSTART").unwrap().parameter("TZID"), Some("Asia/Shanghai"));
+        assert_eq!(taken_out(series), ["20261214T020000Z"]);
+        let colour = |n: usize| calendar.components[n].text("X-GLANCE-COLOR");
+        let of = |title: &str| calendar.components[1..].iter().position(|c| c.text("SUMMARY").as_deref() == Some(title)).unwrap() + 1;
+        assert_eq!((colour(0), colour(of("组会改期")), colour(of("组会"))), (Some("2".into()), Some("2".into()), Some("11".into())));
+        // Its series not kept yet: each time alone, as it was given.
+        assert_eq!(calendar_of(&kept(vec![time("a", 7), time("b", 14)]), &colours, (day(2026, 11, 1), day(2027, 1, 2))).components.len(), 2);
+        // Changed in Glance and not read again: by its rule, but for what was taken out.
+        let mut sent = weekly();
+        sent[OUT] = json!(["20261214T020000Z"]);
+        assert_eq!(told_days(&calendar_of(&kept(vec![sent]), &BTreeMap::new(), (day(2026, 11, 1), day(2027, 1, 2))))[..2], [is(day(2026, 12, 7), "组会"), is(day(2026, 12, 21), "组会")]);
+    }
+
+    /// Whole days, their times told as midnights of UTC or of where the series was made.
+    #[test]
+    fn a_series_of_whole_days_keeps_its_days() {
+        let mut master = master(json!({ "type": "daily", "interval": 2 }), json!({ "type": "numbered", "startDate": "2026-12-07", "numberOfOccurrences": 4 }));
+        master["isAllDay"] = true.into();
+        master["start"]["dateTime"] = "2026-12-07T00:00:00.0000000".into();
+        master["end"]["dateTime"] = "2026-12-08T00:00:00.0000000".into();
+        let of = |id: &str, d: u32| json!({ "id": id, "type": "occurrence", "seriesMasterId": "S", "start": { "dateTime": format!("2026-12-{d:02}T00:00:00.0000000"), "timeZone": "UTC" } });
+        for original in ["2026-12-11T00:00:00Z", "2026-12-10T16:00:00Z"] {
+            let named = json!({ "id": "x", "type": "exception", "seriesMasterId": "S", "subject": "休", "isAllDay": true, "originalStart": original, "start": { "dateTime": "2026-12-11T00:00:00", "timeZone": "UTC" }, "end": { "dateTime": "2026-12-12T00:00:00", "timeZone": "UTC" } });
+            let calendar = calendar_of(&kept(vec![master.clone(), of("a", 7), of("b", 9), of("c", 13), named]), &BTreeMap::new(), (day(2026, 11, 1), day(2027, 1, 2)));
+            let days: Vec<(u32, String)> = told_days(&calendar).into_iter().map(|(d, title)| (d.day, title)).collect();
+            assert_eq!(days, [(7, "组会".into()), (9, "组会".into()), (11, "休".into()), (13, "组会".into())], "{original}");
+        }
+    }
+
+    /// Every pattern Graph has is read as a rule, and those that can be set in Glance sent back as they came.
+    #[test]
+    fn patterns_are_read_and_sent_as_they_came() {
+        let zones = Zones::default();
+        let start = |d: Day| Moment::Zoned(values::wall(d, 10 * 3600), "Asia/Shanghai".into());
+        let event = |start: &Moment, rule: String| Component { name: "VEVENT".into(), properties: vec![values::written("DTSTART", start), plain("RRULE", rule)], components: Vec::new() };
+        let last = day(2026, 12, 31);
+        for (first, pattern) in [
+            (last, json!({ "type": "daily", "interval": 3 })),
+            (last, json!({ "type": "weekly", "interval": 2, "daysOfWeek": ["monday", "thursday"], "firstDayOfWeek": "sunday" })),
+            (last, json!({ "type": "absoluteMonthly", "interval": 1, "dayOfMonth": 31 })),
+            (day(2026, 12, 15), json!({ "type": "absoluteMonthly", "interval": 1, "dayOfMonth": 15 })),
+            (day(2026, 12, 23), json!({ "type": "relativeMonthly", "interval": 1, "daysOfWeek": ["wednesday"], "index": "fourth" })),
+            (last, json!({ "type": "relativeMonthly", "interval": 2, "daysOfWeek": ["thursday"], "index": "last" })),
+            (last, json!({ "type": "absoluteYearly", "interval": 1, "dayOfMonth": 31, "month": 12 })),
+        ] {
+            for range in [json!({ "type": "noEnd" }), json!({ "type": "numbered", "numberOfOccurrences": 5 }), json!({ "type": "endDate", "endDate": "2027-06-30" })] {
+                let mut range = range;
+                range["startDate"] = remote::day_text(first).into();
+                range["recurrenceTimeZone"] = "Asia/Shanghai".into();
+                let given = json!({ "pattern": pattern, "range": range });
+                let rule = rule_of(&given, &start(first), &zones).unwrap();
+                assert_eq!(recurrence(&event(&start(first), rule.clone())), Some(given), "{rule}");
+            }
+        }
+        // The last working day of a month: told, and not to be set here.
+        let working = json!({ "pattern": { "type": "relativeMonthly", "interval": 1, "daysOfWeek": ["monday", "tuesday", "wednesday", "thursday", "friday"], "index": "last" }, "range": { "type": "noEnd" } });
+        let rule = rule_of(&working, &start(last), &zones).unwrap();
+        assert_eq!(rule, "FREQ=MONTHLY;INTERVAL=1;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1");
+        assert_eq!(recurrence(&event(&start(last), rule)), None);
+        // The 31st as Google and iCalendar have it, months without it passed over: not one of Outlook's.
+        assert_eq!(recurrence(&event(&start(last), "FREQ=MONTHLY;BYMONTHDAY=31".into())), None);
+        assert_eq!(rule_of(&json!({ "pattern": { "type": "lunar" }, "range": { "type": "noEnd" } }), &start(last), &zones), None);
+    }
+
+    /// A change to a series sends when it is with how it repeats, by its clock, a title alone its title.
+    #[test]
+    fn a_series_changed_sends_its_times_by_its_clock() {
+        let calendar = calendar_of(&kept(vec![weekly()]), &BTreeMap::new(), (day(2026, 11, 1), day(2027, 1, 2)));
+        let series = calendar.components[0].clone();
+        let mut titled = series.clone();
+        local::set(&mut titled, "SUMMARY", Some(plain("SUMMARY", "例会".into())));
+        assert_eq!(patch(Some(&series), &titled), json!({ "subject": "例会" }));
+        assert!(!made_anew(&series, &titled));
+        let mut two = series.clone();
+        local::set(&mut two, "RRULE", Some(plain("RRULE", "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO".into())));
+        let sent = patch(Some(&series), &two);
+        assert_eq!(sent["recurrence"]["pattern"]["interval"], json!(2));
+        assert_eq!(sent["start"], json!({ "dateTime": "2026-12-07T10:00:00", "timeZone": "Asia/Shanghai" }));
+        assert!(made_anew(&series, &two) && sent.get("subject").is_none());
+        let mut once = series.clone();
+        local::set(&mut once, "RRULE", None);
+        let sent = patch(Some(&series), &once);
+        assert_eq!(sent["recurrence"], Value::Null);
+        assert_eq!(sent["start"], json!({ "dateTime": "2026-12-07T02:00:00", "timeZone": "UTC" }));
+        assert!(patch(Some(&once), &series)["recurrence"].is_object());
     }
 }

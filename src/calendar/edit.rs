@@ -276,6 +276,22 @@ fn instant_of(moment: &Moment, zones: &Zones) -> Option<i64> {
     })
 }
 
+/// The time of `series` at `at` (as its DTSTART is written) as the series has it: its own but its rules, at that time, as
+/// long, by the RECURRENCE-ID it has there.
+pub fn series_time(series: &Component, at: &Moment) -> Option<Component> {
+    let start = series.property("DTSTART").and_then(values::moment)?;
+    let end = series.property("DTEND").and_then(values::moment).and_then(|end| ended(&start, &end, at));
+    let mut time = series.clone();
+    time.properties.retain(|p| !matches!(p.name.as_str(), "RRULE" | "RDATE" | "EXDATE" | "EXRULE" | "RECURRENCE-ID" | "DTSTART" | "DTEND"));
+    time.components.clear();
+    time.properties.push(values::written("RECURRENCE-ID", at));
+    time.properties.push(values::written("DTSTART", at));
+    if let Some(end) = end {
+        time.properties.push(values::written("DTEND", &end));
+    }
+    Some(time)
+}
+
 /// The end of a time starting at `at`, as long as from `start` to `end` on their clock (none where they are not of one).
 pub fn ended(start: &Moment, end: &Moment, at: &Moment) -> Option<Moment> {
     let one = match (start, end) {

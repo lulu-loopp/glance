@@ -269,7 +269,9 @@ pub fn patch(before: Option<&Component>, after: &Component) -> Value {
     let after = fields(after);
     let Some(before) = before.map(fields) else { return Value::Object(after) };
     let rules_gone = before.contains_key("recurrence") && !after.contains_key("recurrence");
-    let mut changed: Map<String, Value> = after.into_iter().filter(|(name, value)| before.get(name) != Some(value)).collect();
+    // (Made to repeat, or to repeat otherwise: when it is goes with it, the zone it comes by named.)
+    let with_times = after.get("recurrence").is_some_and(|rules| before.get("recurrence") != Some(rules));
+    let mut changed: Map<String, Value> = after.into_iter().filter(|(name, value)| before.get(name) != Some(value) || (with_times && matches!(name.as_str(), "start" | "end"))).collect();
     // (Rules taken away: the field emptied.)
     if rules_gone {
         changed.insert("recurrence".into(), Value::Array(Vec::new()));
@@ -477,5 +479,18 @@ mod tests {
         assert_eq!(instance_id(&at("RECURRENCE-ID:20261214T020000Z"), "s1").as_deref(), Some("s1_20261214T020000Z"));
         assert_eq!(instance_id(&at("RECURRENCE-ID;VALUE=DATE:20261214"), "s1").as_deref(), Some("s1_20261214"));
         assert_eq!(instance_id(&at("RECURRENCE-ID:20261214T020000Z\r\nX-GLANCE-ID:own"), "s1").as_deref(), Some("own"));
+    }
+
+    /// An event made to repeat is sent with when it is (Google asks for the zone a series comes by), one made not to
+    /// repeat with its rules emptied.
+    #[test]
+    fn an_event_made_to_repeat_is_sent_with_its_zone() {
+        let once = vevent(&json!({ "id": "a", "start": { "dateTime": "2026-12-23T19:00:00+08:00", "timeZone": "Asia/Shanghai" }, "end": { "dateTime": "2026-12-23T20:00:00+08:00", "timeZone": "Asia/Shanghai" } })).unwrap();
+        let mut weekly = once.clone();
+        weekly.properties.push(plain("RRULE", "FREQ=WEEKLY;BYDAY=WE".into()));
+        let sent = patch(Some(&once), &weekly);
+        assert_eq!(sent["recurrence"], json!(["RRULE:FREQ=WEEKLY;BYDAY=WE"]));
+        assert_eq!(sent["start"], json!({ "date": null, "dateTime": "2026-12-23T19:00:00", "timeZone": "Asia/Shanghai" }));
+        assert_eq!(patch(Some(&weekly), &once), json!({ "recurrence": [] }));
     }
 }

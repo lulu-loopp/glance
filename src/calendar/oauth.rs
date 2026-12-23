@@ -676,7 +676,7 @@ mod tests {
         }
         let calendar = match provider {
             Provider::Google => google::calendar_of(&events),
-            Provider::Microsoft => outlook::calendar_of(&events, &Default::default()),
+            Provider::Microsoft => outlook::calendar_of(&events, &Default::default(), (from, to)),
         };
         println!("records told: {}", crate::calendar::events::records(&calendar).len());
         cursor = go_on(cursor, &mut events);

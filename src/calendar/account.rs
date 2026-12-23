@@ -48,7 +48,7 @@ fn file(key: &str, kind: &str) -> String {
 
 /// A calendar of an account as kept: its id with the provider, name and colour, whether it is the account's own and
 /// may be written, the cursor its next reading goes on from, the day its window was read from, and its events as the
-/// provider gave them (by their ids).
+/// provider gave them (by their ids, Outlook's series among them, see `outlook::read_series`).
 #[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
 struct KeptCalendar {
     id: String,
@@ -59,6 +59,9 @@ struct KeptCalendar {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cursor: Option<String>,
     from: i64,
+    /// The day its window was read up to (none kept: before Glance kept it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<i64>,
     events: BTreeMap<String, Value>,
 }
 
@@ -351,7 +354,7 @@ fn account_of(key: &str) -> Option<Arc<Account>> {
 fn shown_of(kept: &Kept, calendar: &KeptCalendar, provider: Provider) -> Component {
     let mut shown = match provider {
         Provider::Google => google::calendar_of(&calendar.events),
-        Provider::Microsoft => outlook::calendar_of(&calendar.events, &kept.colours),
+        Provider::Microsoft => outlook::calendar_of(&calendar.events, &kept.colours, (Day::from_number(calendar.from), Day::from_number(calendar.to.unwrap_or(calendar.from)))),
     };
     for op in &kept.outbox {
         // A move: the event gone from the calendar it was in, in the one it went to.
@@ -447,20 +450,25 @@ pub fn change(key: &str, edit: impl FnOnce(&mut Component)) -> bool {
     edit(&mut after);
     let provider = live.account.provider;
     let zones = Zones::of(&after);
-    for (uid, was, now) in changes(&before, &after) {
+    let mut found = changes(&before, &after);
+    if provider == Provider::Microsoft {
+        times_again(&mut found, &after);
+    }
+    for (uid, was, now) in found {
         // (Outlook's colours are Glance's own: kept here, never sent.)
         if provider == Provider::Microsoft {
             if let Some(now) = &now {
+                let key = now.property("RECURRENCE-ID").and_then(values::moment).map_or_else(|| uid.clone(), |at| outlook::colour_key(&uid, &at));
                 match now.property("X-GLANCE-COLOR").and_then(|p| p.value.trim().parse().ok()) {
-                    Some(colour) => live.kept.colours.insert(uid.clone(), colour),
-                    None => live.kept.colours.remove(&uid),
+                    Some(colour) => live.kept.colours.insert(key, colour),
+                    None => live.kept.colours.remove(&key),
                 };
             }
         }
-        // The first change made to one time of a series alone: what it was is that time as the series has it (so that
-        // only what was changed of it is sent).
+        // The first change made to one time of a series alone: what it was is that time as the series has it, as it is
+        // now (so that only what was changed of it is sent).
         let series_time = match (&was, &now) {
-            (None, Some(event)) if event.property("RECURRENCE-ID").is_some() => series_time_of(&before, event),
+            (None, Some(event)) if event.property("RECURRENCE-ID").is_some() => series_time_of(&after, event),
             _ => None,
         };
         let text = |event: &Component| ics::written(std::slice::from_ref(event));
@@ -473,6 +481,28 @@ pub fn change(key: &str, edit: impl FnOnce(&mut Component)) -> bool {
     account.wake.notify_one();
     drop(live);
     true
+}
+
+/// The changes `found` to a calendar of Outlook's, now `after`, as they are to be sent: of a series whose times Outlook
+/// makes anew (see `outlook::made_anew`), each time still changed on its own sent as a change of the time it is now
+/// (its id no longer what it was), those no longer there gone by themselves.
+fn times_again(found: &mut Vec<(String, Option<Component>, Option<Component>)>, after: &Component) {
+    let is_time = |event: &Component| event.property("RECURRENCE-ID").is_some();
+    let anew: Vec<String> = found
+        .iter()
+        .filter(|(_, was, now)| matches!((was, now), (Some(was), Some(now)) if !is_time(now) && was.property("RRULE").is_some() && outlook::made_anew(was, now)))
+        .map(|(uid, ..)| uid.clone())
+        .collect();
+    if anew.is_empty() {
+        return;
+    }
+    found.retain(|(uid, was, now)| !(anew.contains(uid) && now.as_ref().or(was.as_ref()).is_some_and(is_time)));
+    for event in after.components.iter().filter(|c| c.name == "VEVENT" && is_time(c)) {
+        let Some(uid) = event.property("UID").map(|p| p.value.trim().to_string()).filter(|uid| anew.contains(uid)) else { continue };
+        let mut event = event.clone();
+        crate::calendar::local::set(&mut event, "X-GLANCE-ID", None);
+        found.push((uid, None, Some(event)));
+    }
 }
 
 /// `op` among the changes waiting of `live`: made one with a change waiting to the same event (not one being sent),
@@ -559,35 +589,7 @@ fn moved_kept(kept: &mut Kept, from: &str, to: &str, uid: &str, answered: Option
 fn series_time_of(calendar: &Component, exception: &Component) -> Option<Component> {
     let uid = exception.property("UID")?.value.trim();
     let series = calendar.components.iter().find(|c| c.name == "VEVENT" && c.property("RECURRENCE-ID").is_none() && c.property("UID").is_some_and(|p| p.value.trim() == uid))?;
-    let recurrence = exception.property("RECURRENCE-ID")?.clone();
-    let at = values::moment(&recurrence)?;
-    let start = series.property("DTSTART").and_then(values::moment)?;
-    let end = series.property("DTEND").and_then(values::moment).and_then(|end| shifted(&start, &end, &at));
-    let mut time = series.clone();
-    time.properties.retain(|p| !matches!(p.name.as_str(), "RRULE" | "RDATE" | "EXDATE" | "EXRULE" | "RECURRENCE-ID" | "DTSTART" | "DTEND"));
-    time.components.clear();
-    time.properties.push(recurrence);
-    time.properties.push(values::written("DTSTART", &at));
-    if let Some(end) = end {
-        time.properties.push(values::written("DTEND", &end));
-    }
-    Some(time)
-}
-
-/// The end of a time starting `at`, as long as `start` to `end` (none where they are not of one kind).
-fn shifted(start: &values::Moment, end: &values::Moment, at: &values::Moment) -> Option<values::Moment> {
-    use values::Moment::{Date, Floating, Utc, Zoned};
-    let seconds = match (start, end) {
-        (Date(a), Date(b)) => return if let Date(day) = at { Some(Date(day.plus(b.number() - a.number()))) } else { None },
-        (Utc(a), Utc(b)) | (Floating(a), Floating(b)) | (Zoned(a, _), Zoned(b, _)) => b - a,
-        _ => return None,
-    };
-    Some(match at {
-        Date(_) => return None,
-        Utc(utc) => Utc(utc + seconds),
-        Floating(wall) => Floating(wall + seconds),
-        Zoned(wall, zone) => Zoned(wall + seconds, zone.clone()),
-    })
+    crate::calendar::edit::series_time(series, &values::moment(exception.property("RECURRENCE-ID")?)?)
 }
 
 /// A UID for an event made anew in the calendar `key`: Google's takes an id of its own kind (letters a to v and digits),
@@ -674,6 +676,9 @@ fn send_outbox(account: &Account, token: &str) -> Result<Option<Duration>, Failu
                 let made_as = answered.as_ref().filter(|_| provider == Provider::Microsoft && before.is_none()).and_then(|event| super::remote::text(event, "id")).filter(|id| *id != op.uid).map(str::to_string);
                 if let Some(calendar) = live.kept.calendars.iter_mut().find(|c| c.id == op.calendar) {
                     took(calendar, provider, &op, before.as_ref(), after.is_some(), answered);
+                    if provider == Provider::Microsoft {
+                        series_sent(calendar, made_as.as_deref().unwrap_or(&op.uid), before.as_ref(), after.as_ref());
+                    }
                 }
                 if let Some(id) = made_as {
                     renamed(&mut live.kept, &op, &id);
@@ -723,6 +728,25 @@ fn took(calendar: &mut KeptCalendar, provider: Provider, op: &Op, before: Option
     }
 }
 
+/// The event `uid` of a calendar of Outlook's, changed from `before` to `after` and sent: where it repeats or did, and
+/// comes at other times now, its times as they were read are let go of, and it is read again next (see `outlook::OUT`).
+fn series_sent(calendar: &mut KeptCalendar, uid: &str, before: Option<&Component>, after: Option<&Component>) {
+    let repeats = |event: &Component| event.property("RRULE").is_some();
+    if after.or(before).is_none_or(|event| event.property("RECURRENCE-ID").is_some()) || ![before, after].into_iter().flatten().any(repeats) {
+        return;
+    }
+    let same = before.zip(after).is_some_and(|(before, after)| repeats(before) && repeats(after) && !outlook::made_anew(before, after) && outlook::taken_out(before) == outlook::taken_out(after));
+    if same {
+        // (Its title or place changed: its times are when they were.)
+        return;
+    }
+    calendar.events.retain(|_, event| super::remote::text(event, "seriesMasterId") != Some(uid));
+    if let (Some(event), Some(Value::Object(series))) = (after.filter(|after| repeats(after)), calendar.events.get_mut(uid)) {
+        series.insert(outlook::OUT.into(), outlook::taken_out(event).into());
+    }
+    calendar.cursor = None;
+}
+
 /// The event `op` made known from now on by `id`, the one the provider gave it: the changes waiting to it, and its
 /// colour, by that id (`op` itself is the first waiting).
 fn renamed(kept: &mut Kept, op: &Op, id: &str) {
@@ -737,8 +761,13 @@ fn renamed(kept: &mut Kept, op: &Op, id: &str) {
         rename(&mut waiting.before);
         rename(&mut waiting.after);
     }
-    if let Some(colour) = kept.colours.remove(&op.uid) {
-        kept.colours.insert(id.to_string(), colour);
+    // (Its own, and those of its times: see `outlook::colour_key`.)
+    let of = format!("{}@", op.uid);
+    let named: Vec<String> = kept.colours.keys().filter(|key| **key == op.uid || key.starts_with(&of)).cloned().collect();
+    for key in named {
+        if let Some(colour) = kept.colours.remove(&key) {
+            kept.colours.insert(key.replacen(&op.uid, id, 1), colour);
+        }
     }
 }
 
@@ -757,13 +786,15 @@ fn read(account: &Account, token: &str) -> Result<(), Failure> {
         let mut calendar = account.live.lock().unwrap().kept.calendars.iter().find(|c| c.id == found.id).cloned().unwrap_or_default();
         (calendar.id, calendar.name, calendar.colour, calendar.primary, calendar.writable) = (found.id.clone(), found.name, found.colour, found.primary, found.writable);
         let moved = today.plus(-BEFORE).number() - calendar.from > MOVED;
-        if moved {
+        // (Read before its window's end was kept: read whole once more, for what a series lacks in it to be told.)
+        if moved || calendar.to.is_none() {
             calendar.cursor = None;
         }
         for _ in 0..2 {
             let whole = calendar.cursor.is_none();
             if whole {
                 calendar.from = today.plus(-BEFORE).number();
+                calendar.to = Some(today.plus(AFTER).number());
             }
             let (from, to) = (Day::from_number(calendar.from), today.plus(AFTER));
             let result = match provider {
@@ -774,9 +805,11 @@ fn read(account: &Account, token: &str) -> Result<(), Failure> {
                     google::take(&mut calendar.events, got.events);
                     Some(got.cursor)
                 }),
-                Provider::Microsoft => outlook::read(token, &calendar.id, calendar.cursor.as_deref(), from, to).map(|got| {
+                Provider::Microsoft => outlook::read(token, &calendar.id, calendar.cursor.as_deref(), from, to).and_then(|got| {
+                    let changed = got.events.iter().filter_map(|event| super::remote::text(event, "id")).map(str::to_string).collect();
                     outlook::take(&mut calendar.events, got.events, got.whole);
-                    got.cursor
+                    outlook::read_series(token, &mut calendar.events, &changed)?;
+                    Ok(got.cursor)
                 }),
             };
             match result {
@@ -1301,5 +1334,83 @@ mod tests {
         keep(&key, &Kept::default());
         forget(&key);
         assert!(token_of(&key).is_none() && !folder().join(file(&key, "json")).exists());
+    }
+
+    /// A series of Outlook's is changed as any other: one time of it by its own id, with what was changed of it alone,
+    /// those from one on as a series made anew, all of them as the series, those changed on their own sent again where
+    /// Outlook makes its times anew. Put back in time, nothing is sent.
+    #[test]
+    fn a_series_of_outlook_s_is_changed_in_each_scope() {
+        use crate::calendar::edit::{Change, Field, Scope};
+        use crate::calendar::repeat::{Repeat, Unit};
+        let _one = crate::pretending();
+        let first = Day::of(2026, 12, 7).unwrap();
+        let at = |d: Day| serde_json::json!({ "dateTime": format!("{}T02:00:00", super::super::remote::day_text(d)), "timeZone": "UTC" });
+        let end = |d: Day| serde_json::json!({ "dateTime": format!("{}T03:00:00", super::super::remote::day_text(d)), "timeZone": "UTC" });
+        let master = serde_json::json!({ "id": "S", "type": "seriesMaster", "subject": "组会", "isAllDay": false, "originalStartTimeZone": "China Standard Time", "start": at(first), "end": end(first), "isOrganizer": true,
+            "recurrence": { "pattern": { "type": "weekly", "interval": 1, "daysOfWeek": ["monday"], "firstDayOfWeek": "monday" }, "range": { "type": "noEnd", "startDate": "2026-12-07", "recurrenceTimeZone": "China Standard Time" } } });
+        let mut events = vec![master];
+        for n in 0..60 {
+            let d = first.plus(7 * n);
+            events.push(serde_json::json!({ "id": format!("T{n}"), "type": "occurrence", "seriesMasterId": "S", "start": at(d), "end": end(d) }));
+        }
+        let own = &mut events[4];
+        (own["type"], own["subject"], own["isAllDay"], own["isOrganizer"], own["originalStart"]) = ("exception".into(), "复盘".into(), false.into(), true.into(), "2026-12-28T02:00:00Z".into());
+        let kept = Kept { calendars: vec![KeptCalendar { id: "primary".into(), writable: true, from: first.plus(-30).number(), to: Some(first.plus(370).number()), events: events.into_iter().map(|e| (e["id"].as_str().unwrap().to_string(), e)).collect(), ..KeptCalendar::default() }], ..Kept::default() };
+        let account = CalendarAccount { key: format!("acc-o{}", super::super::remote::new_id(6)), provider: Provider::Microsoft, email: String::new(), who: String::new(), open: None };
+        let key = calendar_key(&account.key, "primary");
+        let running = Arc::new(Account { live: Mutex::new(Live { standing: Standing::Ready, nudged: false, ..Live::new(account, kept) }), wake: Condvar::new() });
+        publish(&mut running.live.lock().unwrap());
+        ACCOUNTS.lock().unwrap().push(running.clone());
+        let outbox = || running.live.lock().unwrap().kept.outbox.clone();
+        let uids = || -> Vec<String> { running.live.lock().unwrap().shown[&key].components.iter().filter_map(|c| c.text("UID")).collect() };
+        let time = |n: i64| {
+            let start = values::wall(first.plus(7 * n), 2 * 3600);
+            (events::Slot::Instant(start), events::When::Timed { start, end: start + 3600 })
+        };
+        let make = |n: i64, scope, field| store::change(&key, "S", time(n).0, time(n).1, scope, Change::Set(field)).expect("changed");
+        assert_eq!(uids(), ["S", "S"], "the series and the one changed");
+        // One time of it: its own.
+        let before = make(1, Scope::One, Field::Title("读书会".into()));
+        assert_eq!(outbox().len(), 1);
+        assert_eq!(outlook::patch(outbox()[0].before().as_ref(), &outbox()[0].after().unwrap()), serde_json::json!({ "subject": "读书会" }));
+        store::undo(before);
+        assert!(outbox().is_empty());
+        // A colour of its own is Glance's: nothing of it for Outlook, and kept for that time alone.
+        make(1, Scope::One, Field::Colour(Some(11)));
+        assert!(outlook::patch(outbox()[0].before().as_ref(), &outbox()[0].after().unwrap()).as_object().unwrap().is_empty());
+        assert_eq!(running.live.lock().unwrap().kept.colours.keys().cloned().collect::<Vec<_>>(), ["S@20261214T020000Z"]);
+        running.live.lock().unwrap().kept.outbox.clear();
+        // From the third on every other week: the series ended before it, one made anew from it with the time changed on
+        // its own that it still comes at no more.
+        let two = Repeat { every: 2, ..Repeat::every(Unit::Week, first.plus(14), true) };
+        let before = make(2, Scope::Later, Field::Repeat(Some(two)));
+        assert_eq!((before.lost, before.fresh.is_some()), (1, true));
+        let sent = outbox();
+        let ended = outlook::patch(sent[0].before().as_ref(), &sent[0].after().unwrap());
+        assert_eq!((sent[0].uid.as_str(), &ended["recurrence"]["range"]["endDate"]), ("S", &serde_json::json!("2026-12-20")));
+        let made = sent.iter().find(|op| Some(&op.uid) == before.fresh.as_ref()).unwrap();
+        assert!(made.before.is_none());
+        assert_eq!(outlook::patch(None, &made.after().unwrap())["recurrence"]["pattern"]["interval"], serde_json::json!(2));
+        store::undo(before);
+        assert!(outbox().iter().all(|op| op.uid == "S" && op.before != op.after || op.series_time), "{:?}", outbox());
+        running.live.lock().unwrap().kept.outbox.clear();
+        publish(&mut running.live.lock().unwrap());
+        // All of them an hour later: the one changed on its own is sent again, by the time it is then.
+        let (slot, when) = time(0);
+        let events::When::Timed { start, end } = when else { unreachable!() };
+        store::change(&key, "S", slot, when, Scope::All, Change::Set(Field::When(events::When::Timed { start: start + 3600, end: end + 3600 }))).unwrap();
+        let sent = outbox();
+        assert_eq!(sent.len(), 3, "the series, the one changed and the one coloured");
+        let again = sent.iter().find(|op| op.after().is_some_and(|e| e.text("SUMMARY").as_deref() == Some("复盘"))).unwrap().after().unwrap();
+        assert!(again.property("X-GLANCE-ID").is_none());
+        // Sent: its times let go of till it is read again, told by its rule meanwhile.
+        let mut live = running.live.lock().unwrap();
+        let op = sent[0].clone();
+        series_sent(&mut live.kept.calendars[0], "S", op.before().as_ref(), op.after().as_ref());
+        assert_eq!(live.kept.calendars[0].events.len(), 1);
+        assert!(live.kept.calendars[0].events["S"].get(outlook::OUT).is_some() && live.kept.calendars[0].cursor.is_none());
+        drop(live);
+        let_go(&running, &key);
     }
 }
