@@ -1149,7 +1149,8 @@ impl Card {
         let laid = self.laid();
         let room = self.plate.room;
         let (left, top) = (laid.left + px(room + x), laid.top + px(room + y));
-        let anchor = RECT { left, top, right: left + px(w), bottom: top + px(h) };
+        // (Its row is a line taller once when it ends is said on it, as may be chosen there: clear of that.)
+        let anchor = RECT { left, top, right: left + px(w), bottom: top + px(h.max(ROW + LINE)) };
         let card = RECT { left: laid.left + px(room), top: laid.top + px(room), right: laid.right - px(room), bottom: laid.bottom - px(room) };
         self.redraw();
         if !crate::ui::repeat::open_event(self.plate.window.hwnd, asked, anchor, card, self.look, self.lang, self.grid) {
@@ -1463,7 +1464,8 @@ impl Card {
     fn put_drawn(&mut self) {
         if self.put != self.plate.rect {
             let was = self.put;
-            self.plate.window.place(self.plate.rect);
+            // (Under the plate how it repeats is set on, which has it grow as it is chosen: not brought over it.)
+            self.plate.window.place_keeping(self.plate.rect);
             self.put = self.plate.rect;
             crate::widget::own_window_changed(was);
             crate::widget::own_window_changed(self.plate.rect);

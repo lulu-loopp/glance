@@ -1257,15 +1257,16 @@ impl Controller {
                 };
                 match handled {
                     Edited::Done { .. } => {
-                        // A press on another event where it was opened from (or on another's join button): that one's,
+                        // A press on another event where it was opened from (or on another's join button, or the one that puts
+                        // back what was just done, there for five seconds): that one's,
                         // as it would be with no card up (its card opened in this one's place), the press given to it.
                         // Else the press is the card's alone (on its own event's row, pressed again, it only closes).
-                        // (Whether on another's join button.)
+                        // (Whether on a button.)
                         let other = (msg.message == WM_LBUTTONDOWN).then_some(card).flatten().and_then(|(owner, key)| {
                             let hit = if widgets.owns(owner) { widgets.hit_at_screen(owner, msg.pt) } else { panels.iter().find(|panel| panel.window.hwnd == owner).and_then(|panel| panel.hit_at_screen(msg.pt)) };
                             match hit {
                                 Some(Hit::Calendar(view::calendar::CalendarHit::Event(other))) if other != key => Some((owner, false)),
-                                Some(Hit::Calendar(view::calendar::CalendarHit::Join(_))) => Some((owner, true)),
+                                Some(Hit::Calendar(view::calendar::CalendarHit::Join(_) | view::calendar::CalendarHit::Undo)) => Some((owner, true)),
                                 _ => None,
                             }
                         });
