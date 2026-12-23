@@ -10,6 +10,7 @@
 use std::time::Instant;
 
 use crate::calendar::events::When;
+use crate::calendar::repeat::{days_long, Repeat};
 use crate::calendar::store;
 use crate::calendar::{edit, local, values, zone};
 use crate::todo::{Day, Due};
@@ -32,15 +33,18 @@ pub struct Adding {
     pub when: When,
     pub due: Option<Due>,
     pub calendar: Option<String>,
+    /// How an event repeats (none: not).
+    pub repeat: Option<Repeat>,
     pub day: Day,
     pub switched: Option<(Instant, f32)>,
     pub timed: Option<Instant>,
+    pub repeated: Option<Instant>,
 }
 
 impl Adding {
     /// The form opened on `day` at `now` (seconds since 1970), an event's calendar `home`.
     pub fn new(day: Day, now: i64, home: Option<String>) -> Adding {
-        Adding { event: true, typing: Typing::most(MOST), when: first_event(day, now), due: Some(Due { day, time: None }), calendar: home, day, switched: None, timed: None }
+        Adding { event: true, typing: Typing::most(MOST), when: first_event(day, now), due: Some(Due { day, time: None }), calendar: home, repeat: None, day, switched: None, timed: None, repeated: None }
     }
 
     /// What is added switched: an event (`event`), else a to-do. Its thumb slides from where it is.
@@ -65,11 +69,68 @@ impl Adding {
         }
     }
 
-    /// An event's time set to `when`.
+    /// An event's time set to `when`: how it repeats gone with it to another day.
     pub fn set_when(&mut self, when: When) {
         if self.when != when {
+            let was = first_day(self.when);
             self.when = when;
+            let now = first_day(when);
+            self.repeat = self.repeat.map(|repeat| if now == was { repeat } else { edit::moved_by(&repeat, now, now.number() - was.number()) }).filter(|repeat| !repeat.overlaps(self.long()));
             self.timed = Some(Instant::now());
+        }
+    }
+
+    /// How many days long an event is, as far as it may repeat goes.
+    fn long(&self) -> i64 {
+        match self.when {
+            When::Days { first, end } => (end.number() - first.number()).max(1),
+            When::Timed { start, end } | When::Floating { start, end } => days_long(end - start),
+        }
+    }
+
+    /// How an event repeats set to `repeat`.
+    pub fn set_repeat(&mut self, repeat: Option<Repeat>) {
+        if self.repeat != repeat {
+            self.repeat = repeat;
+            self.repeated = Some(Instant::now());
+        }
+    }
+
+    /// Whether its calendar has a month without a date have what comes on it on its last day (Outlook's).
+    fn clamped(&self) -> bool {
+        store::snapshot().calendars.iter().any(|c| Some(&c.key) == self.calendar.as_ref() && c.kind == store::Kind::Outlook)
+    }
+
+    /// What the plate how it repeats is set on is opened with (see `ui::repeat`).
+    pub fn asked(&self) -> crate::ui::repeat::Asked {
+        crate::ui::repeat::asked_new(first_day(self.when), self.long(), self.repeat, self.clamped())
+    }
+
+    /// It seen in the calendar as it is chosen (see `store::preview_new`).
+    pub fn preview(&self) {
+        if let Some(calendar) = self.calendar.as_deref() {
+            crate::ui::repeat::preview_new(calendar, self.when, self.repeat);
+        }
+    }
+
+    /// How it repeats, as its chip says it (none: it does not).
+    pub fn repeat_said(&self, lang: Lang) -> Option<String> {
+        self.repeat.filter(|_| self.event).map(|repeat| repeat.said(repeat.first_from(first_day(self.when)), lang))
+    }
+
+    /// Its time from the first day it comes on.
+    fn comes(&self) -> When {
+        let first = first_day(self.when);
+        let days = self.repeat.map_or(0, |repeat| repeat.first_from(first).number() - first.number());
+        if days == 0 {
+            return self.when;
+        }
+        let here = zone::windows_zones::this_pc();
+        let on = |utc: values::Utc| zone::instant(here.as_ref(), zone::wall_of(here.as_ref(), utc) + days * values::DAY);
+        match self.when {
+            When::Days { first, end } => When::Days { first: first.plus(days), end: end.plus(days) },
+            When::Timed { start, end } => When::Timed { start: on(start), end: on(end) },
+            When::Floating { start, end } => When::Floating { start: start + days * values::DAY, end: end + days * values::DAY },
         }
     }
 
@@ -84,6 +145,8 @@ impl Adding {
     /// An event's calendar set to `key`.
     pub fn set_calendar(&mut self, key: String) {
         self.calendar = Some(key);
+        let clamped = self.clamped();
+        self.repeat = self.repeat.map(|repeat| Repeat { clamped, ..repeat });
     }
 
     /// Its time, as its chip says it, on `today`, in `lang`.
@@ -99,7 +162,7 @@ impl Adding {
             format!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60)
         };
         let all = lang.pick("全天", "all day");
-        let (from, to) = match self.when {
+        let (from, to) = match self.comes() {
             When::Days { first, end } => {
                 let last = end.plus(-1).max(first);
                 return if last == first { format!("{} {all}", day(first)) } else { format!("{} – {} {all}", day(first), day(last)) };
@@ -120,12 +183,7 @@ impl Adding {
         if !self.event {
             return self.due.map(|due| due.day);
         }
-        let here = zone::windows_zones::this_pc();
-        Some(match self.when {
-            When::Days { first, .. } => first,
-            When::Timed { start, .. } => values::day_of(zone::wall_of(here.as_ref(), start)),
-            When::Floating { start, .. } => values::day_of(start),
-        })
+        Some(first_day(self.comes()))
     }
 
     /// What is written added (an event to its calendar, a to-do to the to-dos): the day it is on, where it was added.
@@ -138,7 +196,7 @@ impl Adding {
         }
         if self.event {
             let calendar = self.calendar.as_deref()?;
-            store::add(calendar, edit::new_event(&local::new_uid(), written, self.when)).then_some(self.on())
+            store::add(calendar, edit::new_repeating(&local::new_uid(), written, self.when, self.repeat)).then_some(self.on())
         } else {
             // A time its words name its time, unless another than its first was chosen.
             let first = Some(Due { day: self.day, time: None });
@@ -146,6 +204,16 @@ impl Adding {
             crate::todo::add(written, due)?;
             Some(due.map(|due| due.day))
         }
+    }
+}
+
+/// The day `when` begins on, on this PC's clock.
+pub fn first_day(when: When) -> Day {
+    let here = zone::windows_zones::this_pc();
+    match when {
+        When::Days { first, .. } => first,
+        When::Timed { start, .. } => values::day_of(zone::wall_of(here.as_ref(), start)),
+        When::Floating { start, .. } => values::day_of(start),
     }
 }
 
@@ -234,5 +302,25 @@ mod tests {
         assert_eq!(adding.when_said(today, Lang::Zh), "明天 18:30");
         adding.set_due(None);
         assert_eq!(adding.when_said(today, Lang::En), "No date");
+    }
+
+    /// An event that repeats goes to another day with its weekdays, begins on the first day it comes on, and does not
+    /// repeat any more once it is too long for it.
+    #[test]
+    fn how_it_repeats_goes_with_its_time() {
+        use crate::calendar::repeat::Unit;
+        let here = zone::windows_zones::this_pc();
+        let today = Day::of(2026, 12, 23).unwrap();
+        let at = |d: Day, h: i64| zone::instant(here.as_ref(), values::wall(d, h * 3600));
+        let mut adding = Adding::new(today, at(today, 10), None);
+        adding.set_repeat(Some(Repeat { weekdays: [false, false, false, false, true, false, false], ..Repeat::every(Unit::Week, today, false) }));
+        assert_eq!(adding.when_said(today, Lang::Zh), "后天 11:00 – 12:00", "from Friday");
+        assert_eq!(adding.repeat_said(Lang::Zh).as_deref(), Some("每周五"));
+        adding.set_when(When::Timed { start: at(today.plus(1), 11), end: at(today.plus(1), 12) });
+        assert_eq!(adding.repeat_said(Lang::Zh).as_deref(), Some("每周六"), "a day on");
+        adding.set_when(When::Days { first: today, end: today.plus(9) });
+        assert_eq!(adding.repeat, None, "nine days do not come every week");
+        adding.switch(false);
+        assert_eq!(adding.repeat_said(Lang::Zh), None);
     }
 }

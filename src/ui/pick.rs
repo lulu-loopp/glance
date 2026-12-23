@@ -239,7 +239,8 @@ enum Roll {
     Across(i32),
 }
 
-/// The picker up.
+/// The picker up. (The plate how an event repeats is set on is opened, asked of and put away as it is, one of the two up
+/// at a time: what comes to this module for it goes to it, see `repeat`.)
 pub struct Picker {
     gfx: Rc<gfx::Gfx>,
     window: Window,
@@ -364,26 +365,29 @@ pub fn open_event(owner: HWND, when: When, anchor: RECT, card: RECT, look: Look,
 
 /// Whether it is up.
 pub fn is_up() -> bool {
-    PICK.with_borrow(Option::is_some)
+    PICK.with_borrow(Option::is_some) || super::repeat::is_up()
 }
 
 /// Whether it is up, opened from the window `owner`.
 pub fn up_for(owner: HWND) -> bool {
-    PICK.with_borrow(|pick| pick.as_ref().is_some_and(|picker| picker.owner == owner.0 as isize))
+    PICK.with_borrow(|pick| pick.as_ref().is_some_and(|picker| picker.owner == owner.0 as isize)) || super::repeat::up_for(owner)
 }
 
 /// Whether `hwnd` is its window.
 pub fn owns(hwnd: HWND) -> bool {
-    PICK.with_borrow(|pick| pick.as_ref().is_some_and(|picker| picker.window.hwnd == hwnd))
+    PICK.with_borrow(|pick| pick.as_ref().is_some_and(|picker| picker.window.hwnd == hwnd)) || super::repeat::owns(hwnd)
 }
 
 /// Whether it was left by something else coming in front.
 pub fn left() -> bool {
-    PICK.with_borrow(|pick| pick.as_ref().is_some_and(|picker| unsafe { GetForegroundWindow() } != picker.window.hwnd))
+    PICK.with_borrow(|pick| pick.as_ref().is_some_and(|picker| unsafe { GetForegroundWindow() } != picker.window.hwnd)) || super::repeat::left()
 }
 
 /// A message for its window.
 pub fn handle(msg: &MSG) -> Handled {
+    if super::repeat::owns(msg.hwnd) {
+        return super::repeat::handle(msg);
+    }
     PICK.with_borrow_mut(|pick| match pick.as_mut() {
         Some(picker) if picker.window.hwnd == msg.hwnd => picker.handle(msg),
         _ => Handled::Not,
@@ -392,6 +396,9 @@ pub fn handle(msg: &MSG) -> Handled {
 
 /// What it was first put back (Esc, as a shortcut has it).
 pub fn revert() {
+    if super::repeat::is_up() {
+        super::repeat::revert();
+    }
     PICK.with_borrow_mut(|pick| {
         if let Some(picker) = pick.as_mut() {
             picker.revert();
@@ -402,6 +409,9 @@ pub fn revert() {
 /// Moved on to `now`: what moves drawn where it is (the ruler flung, panned by a band held at its end): when it is due
 /// next (none where nothing moves), and whether a to-do's time was set meanwhile (what shows it to be drawn again).
 pub fn tick(now: Instant) -> (Option<Duration>, bool) {
+    if super::repeat::is_up() {
+        return super::repeat::tick(now);
+    }
     PICK.with_borrow_mut(|pick| {
         let Some(picker) = pick.as_mut() else { return (None, false) };
         let set = picker.step(now);
@@ -417,6 +427,7 @@ pub fn tick(now: Instant) -> (Option<Duration>, bool) {
 /// field written in again, where it was put away by Enter or Esc (`asked`, see `RESUME`), an event's card told what
 /// was chosen.
 pub fn close(asked: bool) {
+    super::repeat::close(asked);
     let Some(mut picker) = PICK.with_borrow_mut(Option::take) else { return };
     picker.settle();
     let held = unsafe { GetForegroundWindow() } == picker.window.hwnd;
@@ -455,14 +466,14 @@ fn value_of(when: When) -> (Value, bool) {
     }
 }
 
-/// Where a picker opened by the button at `anchor` is placed on the screen whose work area is `work` (pixels, `scale` of
-/// them a DIP, with `room` DIPs round it for its shadow), as tall as its month can make it (`most`, DIPs), and whether
+/// Where a picker `width` DIPs across opened by the button at `anchor` is placed on the screen whose work area is `work`
+/// (pixels, `scale` of them a DIP, with `room` DIPs round it for its shadow), as tall as its month can make it (`most`, DIPs), and whether
 /// it is above the button (its window that tall then too: see `Picker::above`). Below the button where it fits, else
 /// beside what holds it (`beside`, where it is opened beside that), else above where it fits, else as low as the screen
 /// lets it be (over the button).
-fn placed(anchor: RECT, beside: Option<RECT>, work: RECT, scale: f32, room: f32, most: f32) -> (RECT, bool) {
+pub(super) fn placed(width: f32, anchor: RECT, beside: Option<RECT>, work: RECT, scale: f32, room: f32, most: f32) -> (RECT, bool) {
     let px = |dips: f32| (dips * scale).round() as i32;
-    let (w, h) = (px(WIDTH + 2.0 * room), px(most + 2.0 * room));
+    let (w, h) = (px(width + 2.0 * room), px(most + 2.0 * room));
     let below = anchor.bottom + px(APART) - px(room);
     let across = (anchor.right - w + px(room)).clamp(work.left - px(room), (work.right - w + px(room)).max(work.left - px(room)));
     let beside = beside.and_then(|by| {
@@ -507,7 +518,7 @@ impl Picker {
         picker.kept = kept_times();
         picker.scale = look.px(contact.scale);
         picker.work = contact.work;
-        let (rect, above) = placed(anchor, beside, contact.work, picker.scale, picker.room, picker.height_of(6));
+        let (rect, above) = placed(WIDTH, anchor, beside, contact.work, picker.scale, picker.room, picker.height_of(6));
         picker.rect = rect;
         picker.above = above;
         if !picker.draw() {
@@ -2169,7 +2180,7 @@ mod placing {
     #[test]
     fn a_picker_is_below_its_button_where_it_fits() {
         let anchor = RECT { left: 600, top: 100, right: 700, bottom: 126 };
-        let (rect, above) = placed(anchor, None, WORK, 1.0, 16.0, TALL);
+        let (rect, above) = placed(WIDTH, anchor, None, WORK, 1.0, 16.0, TALL);
         assert!(!above);
         assert_eq!(rect.top, anchor.bottom + APART as i32 - 16);
     }
@@ -2178,7 +2189,7 @@ mod placing {
     fn a_picker_is_beside_what_holds_it_where_it_fits_there() {
         let anchor = RECT { left: 30, top: 560, right: 230, bottom: 586 };
         let panel = RECT { left: 0, top: 20, right: 487, bottom: 900 };
-        let (rect, above) = placed(anchor, Some(panel), WORK, 1.0, 16.0, TALL);
+        let (rect, above) = placed(WIDTH, anchor, Some(panel), WORK, 1.0, 16.0, TALL);
         assert!(!above);
         assert_eq!(rect.left + 16, panel.right + BESIDE as i32);
         assert!(on_screen(rect, 16));
@@ -2190,7 +2201,7 @@ mod placing {
     fn a_picker_is_never_past_the_screen_s_top() {
         for top in (300..=520).step_by(20) {
             let anchor = RECT { left: 30, top, right: 230, bottom: top + 26 };
-            let (rect, above) = placed(anchor, None, WORK, 1.0, 16.0, TALL);
+            let (rect, above) = placed(WIDTH, anchor, None, WORK, 1.0, 16.0, TALL);
             assert!(on_screen(rect, 16), "a button at {top}: {:?}, above {above}", (rect.left, rect.top, rect.right, rect.bottom));
         }
     }

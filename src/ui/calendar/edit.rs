@@ -5,7 +5,10 @@
 //! 2026-12-04: one card for looking and changing, a click on what is to be changed the click that changes). Its title and its place written in where
 //! they show, when it is, its calendar, its colour, "删除日程" at its foot. Each change is made at once (see
 //! `store::change`): a word written as the keys are given back (Enter, a press elsewhere, the card put away), the rest
-//! as they are chosen. A repeating event's card asks first which of its times are changed: the one pressed, or all.
+//! as they are chosen. A repeating event's card asks first which of its times are changed: the one pressed, that one and
+//! those after it, or all. How it repeats is set on a plate of its own (see `ui::repeat`), shown on the card and in the
+//! calendar as it is chosen, and made of the event as the plate is put away. A rule is never one time's: opened for one
+//! time, it is set for that and those after it.
 //!
 //! An event of a calendar that is not written here (a subscription) is shown as it is, and why it cannot be changed.
 //! A meeting's card has its "加入会议".
@@ -25,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW,
 
 use crate::calendar::edit::{Change, Field, Scope};
 use crate::calendar::events::{Slot, When};
+use crate::calendar::repeat::Repeat;
 use crate::calendar::store::{self, Kind, COLOURS};
 use crate::ui::canvas::{fitted, Align, Canvas, Color, Fill, Font, Point};
 use crate::ui::appear::{Appear, Toward};
@@ -36,6 +40,7 @@ use crate::ui::text::Lang;
 use crate::ui::theme::{Skin, Theme};
 use crate::ui::typing::Typing;
 use crate::ui::window::{Window, CAPTURE_LOST};
+use crate::todo::Day;
 
 /// Its measures (DIPs), as the agreed design has them.
 /// (As wide as the card resting on the event's row shows, its title and rows as that card's: see
@@ -91,6 +96,7 @@ enum EditHit {
     Title,
     Place,
     When,
+    Repeat,
     Calendars,
     Colours,
     Delete,
@@ -276,6 +282,9 @@ struct Card {
     /// the picker is put away: see `pick`).
     grid: crate::ui::calendar::Grid,
     picking: Option<When>,
+    /// What it was of, and which times its changes were made to, as the plate how it repeats is set on was opened (none:
+    /// that is not up): what is chosen there is made of that.
+    repeating: Option<(Of, Scope)>,
     /// Since when it is up, the side of it what it opened from is on, and how far along that edge the middle of the
     /// event's row is (DIPs): it comes in from there as a page the pointer rests on does (see `appear`). Put away: since
     /// when it goes, from as far in as it was.
@@ -427,6 +436,49 @@ pub fn picked(chosen: Option<When>) {
     });
 }
 
+/// How the event repeats as it is being chosen on its plate (none: as it was), shown on it and seen in the calendar.
+pub fn repeating(chosen: Option<Option<Repeat>>) {
+    CARD.with_borrow_mut(|card| {
+        if let Some(card) = card.as_mut() {
+            card.set_repeating(chosen);
+            card.redraw();
+        }
+    });
+}
+
+/// The plate how it repeats is set on put away, `chosen` (none: nothing, or put back): that made of the event, the mouse
+/// its own again.
+pub fn repeated(chosen: Option<Option<Repeat>>) {
+    CARD.with_borrow_mut(|card| {
+        let Some(card) = card.as_mut() else {
+            store::preview_none();
+            return;
+        };
+        card.set_repeated(chosen);
+        if unsafe { GetForegroundWindow() } == card.plate.window.hwnd {
+            unsafe { SetCapture(card.plate.window.hwnd) };
+        }
+        card.redraw();
+    });
+}
+
+/// The pointer pressed at `at` (on the screen) while that plate is up: on which times the card's changes are made to,
+/// those chosen, and what the plate is to be set for then (none: elsewhere).
+pub fn rescoped(at: POINT) -> Option<crate::ui::repeat::Asked> {
+    CARD.with_borrow_mut(|card| {
+        let card = card.as_mut().filter(|card| card.repeating.is_some())?;
+        let Some(EditHit::Scope(scope)) = card.hit_at(at) else { return None };
+        // (Never one time's: see `Card::ask_repeat`.)
+        if scope == Scope::One || scope == card.scope {
+            return None;
+        }
+        card.set_repeating(None);
+        card.scope = scope;
+        card.redraw();
+        card.asked()
+    })
+}
+
 /// A message for its windows.
 pub fn handle(msg: &MSG) -> Handled {
     let handled = CARD.with_borrow_mut(|card| match card.as_mut() {
@@ -535,6 +587,10 @@ struct Shown {
     colour: Option<u8>,
     meeting: Option<crate::calendar::meeting::Meeting>,
     repeats: bool,
+    /// Whether it may be changed from one of its times on (see `calendar::edit::splits`), and how it repeats, said, with
+    /// when that ends.
+    splits: bool,
+    repeat: (String, Option<String>),
     /// Why it cannot be changed here, where it cannot.
     fixed: Option<&'static str>,
 }
@@ -574,6 +630,7 @@ impl Card {
             before: HWND::default(),
             grid,
             picking: None,
+            repeating: None,
             came: Instant::now(),
             toward: Toward::Left,
             along: 0.0,
@@ -617,6 +674,7 @@ impl Card {
         };
         (self.lang, self.grid, self.work, self.row) = (lang, grid, contact.work, row);
         self.scope = Scope::One;
+        self.repeating = None;
         (self.pointed, self.hover, self.pressed, self.picking) = (None, None, None, None);
         self.lights = Default::default();
         self.lighting = false;
@@ -740,6 +798,12 @@ impl Card {
             colour: occurrence.colour,
             meeting: occurrence.meeting.clone(),
             repeats: found.repeats,
+            splits: found.splits,
+            repeat: match (found.repeats, found.series.and_then(|series| Some((series.repeat?, series.first)))) {
+                (false, _) => (self.pick("不重复", "Doesn't repeat").to_string(), None),
+                (true, None) => (self.pick("自定义规则", "Custom rule").to_string(), None),
+                (true, Some((repeat, first))) => (repeat.said(first, self.lang), repeat.ends_said(first, self.lang)),
+            },
             fixed,
         })
     }
@@ -763,9 +827,15 @@ impl Card {
         let mut placed = Vec::new();
         // (Which of a repeating event's times are changed, asked as it is held: it is changed from then on.)
         if shown.fixed.is_none() && shown.repeats && self.held {
-            let half = inner / 2.0;
-            placed.push(((PAD, y, half, SCOPE), EditHit::Scope(Scope::One)));
-            placed.push(((PAD + half, y, half, SCOPE), EditHit::Scope(Scope::All)));
+            // (Each as wide as its words want, the room left shared out.)
+            let scopes: &[Scope] = if shown.splits { &[Scope::One, Scope::Later, Scope::All] } else { &[Scope::One, Scope::All] };
+            let wide: Vec<f32> = scopes.iter().map(|scope| self.plate.gfx.measure(self.scope_said(*scope), self.font())).collect();
+            let over = (inner - wide.iter().sum::<f32>()) / scopes.len() as f32;
+            let mut x = PAD;
+            for (scope, wide) in scopes.iter().zip(wide) {
+                placed.push(((x, y, wide + over, SCOPE), EditHit::Scope(*scope)));
+                x += wide + over;
+            }
             y += SCOPE + 8.0;
         }
         placed.push(((PAD, y, inner, TITLE), EditHit::Title));
@@ -774,6 +844,12 @@ impl Card {
         let when = ROW + (self.when_lines(shown).len() as f32 - 1.0) * LINE;
         placed.push(((PAD, y, inner, when), EditHit::When));
         y += when;
+        // (How it repeats, and when that ends under it: said of an event that is not changed here only where it does.)
+        if shown.fixed.is_none() || shown.repeats {
+            let tall = ROW + if shown.repeat.1.is_some() { LINE } else { 0.0 };
+            placed.push(((PAD, y, inner, tall), EditHit::Repeat));
+            y += tall;
+        }
         let mut row = |hit: EditHit, y: &mut f32| {
             placed.push(((PAD, *y, inner, ROW), hit));
             *y += ROW;
@@ -805,6 +881,14 @@ impl Card {
             y += FOOT;
         }
         (placed, y + PAD - if foot { 6.0 } else { 0.0 })
+    }
+
+    fn scope_said(&self, scope: Scope) -> &'static str {
+        match scope {
+            Scope::One => self.lang.pick("仅此日程", "This event"),
+            Scope::Later => self.lang.pick("此日程及以后", "This and later"),
+            Scope::All => self.lang.pick("所有日程", "All events"),
+        }
     }
 
     /// Its time in the lines it is written on: one, else broken where its end is said after its start ("至", "to"),
@@ -933,7 +1017,14 @@ impl Card {
     /// its series, or of an event that does not repeat, moved as its start is).
     fn set_when(&mut self, when: When) -> bool {
         let Some(found) = self.found() else { return false };
-        if found.occurrence.when == when || !self.change(Change::Set(Field::When(when))) {
+        if found.occurrence.when == when {
+            return false;
+        }
+        if !self.change(Change::Set(Field::When(when))) {
+            // (By another app's rule, it stays on the days that says: see `edit::apply`.)
+            if found.repeats && self.scope != Scope::One && found.series.is_none_or(|series| series.repeat.is_none()) {
+                self.tell(EditHit::When, self.pick("此日程的重复规则由其他应用设定，只能修改时间，不能修改日期", "Another app set how this event repeats. You can change its time, not its date"));
+            }
             return false;
         }
         if !(found.repeats && self.scope == Scope::One) {
@@ -970,6 +1061,10 @@ impl Card {
                 let when = self.picking.unwrap_or(self.of.when);
                 crate::ui::pick::open_event(self.plate.window.hwnd, when, anchor, card, self.look, self.lang, self.grid);
                 self.redraw();
+                Handled::Taken
+            }
+            EditHit::Repeat => {
+                self.ask_repeat();
                 Handled::Taken
             }
             EditHit::Calendars => self.toggle_sub(SubOf::Calendars),
@@ -1011,10 +1106,137 @@ impl Card {
         }
     }
 
-    /// `change` made to the event, to its times `scope` names: whether it was.
+    /// `change` made to the event, to its times `scope` names: whether it was. The card is of what the event is known by
+    /// from there.
     fn change(&mut self, change: Change) -> bool {
         let of = &self.of;
-        store::change(&of.calendar, &of.uid, of.slot, of.when, self.scope, change).is_some()
+        let Some(before) = store::change(&of.calendar, &of.uid, of.slot, of.when, self.scope, change) else { return false };
+        if let Some(fresh) = before.fresh {
+            self.of.uid = fresh;
+        }
+        true
+    }
+
+    /// The plate how it repeats is set on opened by its row: for one time chosen, for that and those after it (where the
+    /// event may be made two), else for all.
+    fn ask_repeat(&mut self) {
+        self.stop_writing(true);
+        self.close_sub();
+        self.end_glide();
+        let Some(shown) = self.shown() else { return };
+        self.repeating = Some((self.of.clone(), self.scope));
+        self.scope = match self.scope {
+            _ if !shown.repeats => Scope::All,
+            Scope::One if shown.splits => Scope::Later,
+            Scope::One => Scope::All,
+            scope => scope,
+        };
+        let (Some(asked), Some(((x, y, w, h), _))) = (self.asked(), self.layout(&shown).0.into_iter().find(|(_, hit)| *hit == EditHit::Repeat)) else {
+            self.repeating = None;
+            return;
+        };
+        let px = |dips: f32| (dips * self.scale).round() as i32;
+        let laid = self.laid();
+        let room = self.plate.room;
+        let (left, top) = (laid.left + px(room + x), laid.top + px(room + y));
+        let anchor = RECT { left, top, right: left + px(w), bottom: top + px(h) };
+        let card = RECT { left: laid.left + px(room), top: laid.top + px(room), right: laid.right - px(room), bottom: laid.bottom - px(room) };
+        self.redraw();
+        if !crate::ui::repeat::open_event(self.plate.window.hwnd, asked, anchor, card, self.look, self.lang, self.grid) {
+            self.set_repeated(None);
+            self.redraw();
+        }
+    }
+
+    /// What that plate is to be set for: the event as it is, of the times its changes are made to.
+    fn asked(&self) -> Option<crate::ui::repeat::Asked> {
+        let here = crate::calendar::zone::windows_zones::this_pc();
+        let of = &self.repeating.as_ref()?.0;
+        let found = store::find(&of.calendar, &of.uid, of.slot, of.when, here.as_ref())?;
+        let series = store::series(&of.calendar, &of.uid, of.slot, self.scope == Scope::Later)?;
+        let long = match found.occurrence.when {
+            When::Days { first, end } => (end.number() - first.number()).max(1),
+            When::Timed { start, end } | When::Floating { start, end } => crate::calendar::repeat::days_long(end - start),
+        };
+        let custom = found.repeats && series.repeat.is_none();
+        let shown = slot_day(of.slot);
+        // (By another app's rule: when it comes is asked of the calendar.)
+        let mut next = Vec::new();
+        while custom && next.len() < 2 {
+            let from = next.last().copied().unwrap_or(shown).plus(1);
+            match store::nearest(&of.calendar, &of.uid, from, here.as_ref()).map(|one| slot_day(one.slot)).filter(|day| *day >= from) {
+                Some(day) => next.push(day),
+                None => break,
+            }
+        }
+        Some(crate::ui::repeat::Asked { first: series.first, shown, repeat: series.repeat, custom, next, long, clamped: found.calendar.kind == Kind::Outlook })
+    }
+
+    /// `chosen` of how the event repeats (none: as it was), seen as it would be made of it, the card on the time of it
+    /// it was opened on, or the next it comes at.
+    fn set_repeating(&mut self, chosen: Option<Option<Repeat>>) {
+        let Some((of, _)) = self.repeating.clone() else { return };
+        store::preview_none();
+        self.of = of.clone();
+        if let Some(chosen) = chosen {
+            if let Some(known) = store::preview(&of.calendar, &of.uid, of.slot, of.when, self.scope, &Change::Set(Field::Repeat(chosen))) {
+                self.of.uid = known;
+                self.nearest(slot_day(of.slot));
+            }
+        }
+        self.show_day();
+    }
+
+    /// The same, made of the event, and which times changes are made to put back where nothing was chosen.
+    fn set_repeated(&mut self, chosen: Option<Option<Repeat>>) {
+        let Some((of, scope)) = self.repeating.take() else { return };
+        store::preview_none();
+        self.of = of.clone();
+        let Some(chosen) = chosen else {
+            self.scope = scope;
+            self.show_day();
+            return;
+        };
+        let repeated = self.found().is_some_and(|found| found.repeats);
+        let Some(before) = store::change(&of.calendar, &of.uid, of.slot, of.when, self.scope, Change::Set(Field::Repeat(chosen))) else {
+            self.scope = scope;
+            self.show_day();
+            return;
+        };
+        if let Some(fresh) = &before.fresh {
+            self.of.uid = fresh.clone();
+        }
+        self.nearest(slot_day(of.slot));
+        self.show_day();
+        // (An event that did not repeat, or does no more, is changed whole.)
+        if !repeated || chosen.is_none() {
+            self.scope = Scope::All;
+        }
+        use crate::ui::view::calendar::{undoing, Undone};
+        if repeated && chosen.is_none() {
+            undoing(before, Undone::Once);
+        } else if before.lost > 0 {
+            let lost = before.lost;
+            undoing(before, Undone::Repeats(lost));
+        }
+    }
+
+    /// The card on the first time its event comes from `day` on (its last, where it comes no more).
+    fn nearest(&mut self, day: Day) {
+        let here = crate::calendar::zone::windows_zones::this_pc();
+        if let Some(one) = store::nearest(&self.of.calendar, &self.of.uid, day, here.as_ref()) {
+            (self.of.slot, self.of.when) = (one.slot, one.when);
+        }
+    }
+
+    /// The day the time it is of begins on chosen in the calendar, where the one chosen there is none of its.
+    fn show_day(&self) {
+        let here = crate::calendar::zone::windows_zones::this_pc();
+        let chosen = crate::ui::view::calendar::shown().1;
+        let first = super::add::first_day(self.of.when);
+        if store::days_of(&self.of.when, chosen, chosen.plus(1), here.as_ref()).is_empty() {
+            crate::ui::view::calendar::choose(first);
+        }
     }
 
     /// The field `writes` written in, its caret where `at` is (on the screen), the keys its window's.
@@ -1085,6 +1307,14 @@ impl Card {
         }
         self.redraw();
         Handled::Taken
+    }
+
+    /// `said` of what is at `hit` on the card, over it.
+    fn tell(&self, hit: EditHit, said: &str) {
+        let Some(&(x, y, w, h, _)) = self.hits.iter().find(|one| one.4 == hit) else { return };
+        let px = |dips: f32| (dips * self.scale).round() as i32;
+        let (left, top) = (self.plate.rect.left + px(self.plate.room + x), self.plate.rect.top + px(self.plate.room + y));
+        crate::ui::tip::show(self.plate.window.hwnd, said, RECT { left, top, right: left + px(w), bottom: top + px(h) }, self.look.dark);
     }
 
     /// Why the event cannot go to the calendar under the pointer (`hover`), said under its row: else nothing said.
@@ -1351,11 +1581,7 @@ impl Card {
         for &((x, y, w, h), hit) in placed {
             match hit {
                 EditHit::Scope(scope) => {
-                    let label = match scope {
-                        Scope::One => self.pick("仅此日程", "This event"),
-                        Scope::Later => self.pick("此日程及以后", "This and later"),
-                        Scope::All => self.pick("所有日程", "All events"),
-                    };
+                    let label = self.scope_said(scope);
                     let chosen = self.scope == scope;
                     // (The other under the pointer in the shape of the one chosen: glass's a pill, the rest's a plate.)
                     let radius = if theme.skin == Skin::Glass { h / 2.0 } else { 8.0 };
@@ -1388,7 +1614,7 @@ impl Card {
                     }
                 }
                 EditHit::When => {
-                    let lit = if crate::ui::pick::up_for(self.plate.window.hwnd) { 1.0 } else { lit(hit) };
+                    let lit = if crate::ui::pick::up_for(self.plate.window.hwnd) && self.repeating.is_none() { 1.0 } else { lit(hit) };
                     if !fixed && lit > 0.0 {
                         frame.fill_rounded(highlight.alpha(lit), x, y, w, h, round);
                     }
@@ -1397,6 +1623,20 @@ impl Card {
                     for (n, line) in lines.iter().enumerate().skip(1) {
                         // (Under the first line's words, past its icon.)
                         self.paint_row(frame, (x + ICON + 10.0, y + n as f32 * LINE, w - ICON - 10.0, ROW), None, None, line);
+                    }
+                    if !fixed {
+                        hits.push((x, y, w, h, hit));
+                    }
+                }
+                EditHit::Repeat => {
+                    let lit = if self.repeating.is_some() { 1.0 } else { lit(hit) };
+                    if !fixed && lit > 0.0 {
+                        frame.fill_rounded(highlight.alpha(lit), x, y, w, h, round);
+                    }
+                    let (said, ends) = &shown.repeat;
+                    self.paint_words(frame, (x, y, w, ROW), Some(Icon::Repeat), None, said, if shown.repeats { theme.text } else { theme.text3 });
+                    if let Some(ends) = ends {
+                        self.paint_words(frame, (x + ICON + 10.0, y + LINE, w - ICON - 10.0, ROW), None, None, ends, theme.text2);
                     }
                     if !fixed {
                         hits.push((x, y, w, h, hit));
@@ -1469,10 +1709,10 @@ impl Card {
                 self.paint_row(frame, (x, y + ROW, w, ROW), Some(Icon::Video), None, meeting.service.name(self.zh()));
             }
         }
-        // A card it cannot change: its place, its meeting, its calendar, and why, under its time.
+        // A card it cannot change: its place, its meeting, its calendar, and why, under its time and how it repeats.
         if fixed {
-            let Some(&((x, mut y, w, _), _)) = placed.iter().find(|(_, hit)| *hit == EditHit::When) else { return };
-            y += ROW;
+            let Some(&((x, mut y, w, h), _)) = placed.iter().rfind(|(_, hit)| matches!(hit, EditHit::When | EditHit::Repeat)) else { return };
+            y += h;
             if !shown.place.is_empty() {
                 self.paint_row(frame, (x, y, w, ROW), Some(Icon::MapPin), None, &shown.place);
                 y += ROW;
@@ -1496,7 +1736,12 @@ impl Card {
     }
 
     /// A row: its icon, or a colour's square in its place (or both, the square after the icon), its words.
-    fn paint_row(&self, frame: &dyn Canvas, (x, y, w, h): Area, icon: Option<Icon>, square: Option<u32>, words: &str) {
+    fn paint_row(&self, frame: &dyn Canvas, at: Area, icon: Option<Icon>, square: Option<u32>, words: &str) {
+        self.paint_words(frame, at, icon, square, words, self.theme.text);
+    }
+
+    /// The same, its words in `ink`.
+    fn paint_words(&self, frame: &dyn Canvas, (x, y, w, h): Area, icon: Option<Icon>, square: Option<u32>, words: &str, ink: Color) {
         let theme = &self.theme;
         let font = self.font();
         let middle = y + h / 2.0;
@@ -1510,7 +1755,7 @@ impl Card {
             at += if icon.is_some() { 9.0 + 9.0 } else { ICON + 10.0 };
         }
         let room = x + w - INSET - at;
-        frame.text(&fitted(frame, words, font, room), font, theme.text, at, frame.line_in(font, y, h), room + 1.0, Align::Start);
+        frame.text(&fitted(frame, words, font, room), font, ink, at, frame.line_in(font, y, h), room + 1.0, Align::Start);
     }
 
     /// A field's words: as written in (its selection, its caret as it blinks), else as it is (`hint` where it is empty).
@@ -1638,6 +1883,16 @@ fn colour_named(colour: Option<u8>, calendar: u32, zh: bool) -> (u32, String) {
     }
 }
 
+/// The day `slot` is on, on this PC's clock.
+fn slot_day(slot: Slot) -> Day {
+    use crate::calendar::{values, zone};
+    match slot {
+        Slot::Day(day) => day,
+        Slot::Instant(utc) => values::day_of(zone::wall_of(zone::windows_zones::this_pc().as_ref(), utc)),
+        Slot::Floating(wall) => values::day_of(wall),
+    }
+}
+
 /// The slot of a time that was `from` and is now `to`, moved with it: on as many days as its start moved, at the time of
 /// day it starts at now, a slot of the kind its new time is told in (a day's, an instant's, a wall clock's).
 fn moved_slot(slot: Slot, from: When, to: When) -> Slot {
@@ -1649,11 +1904,7 @@ fn moved_slot(slot: Slot, from: When, to: When) -> Slot {
         When::Timed { start, .. } => zone::wall_of(here, start),
         When::Floating { start, .. } => start,
     };
-    let slot_day = match slot {
-        Slot::Day(day) => day,
-        Slot::Instant(utc) => values::day_of(zone::wall_of(here, utc)),
-        Slot::Floating(wall) => values::day_of(wall),
-    };
+    let slot_day = slot_day(slot);
     let (was, now) = (wall(from), wall(to));
     let day = slot_day.plus(values::day_of(now).number() - values::day_of(was).number());
     let at = values::wall(day, values::seconds_of(now));
@@ -1667,7 +1918,7 @@ fn moved_slot(slot: Slot, from: When, to: When) -> Slot {
 /// `text` in lines no wider than `width`, broken between characters (a word of Latin letters kept whole where it fits
 /// on a line), a line broken after its last comma or full stop where that is in its latter half (no word or two left
 /// alone on the next).
-fn wrapped(gfx: &gfx::Gfx, text: &str, font: Font, width: f32) -> Vec<String> {
+pub(crate) fn wrapped(gfx: &gfx::Gfx, text: &str, font: Font, width: f32) -> Vec<String> {
     let pause = |c: char| matches!(c, '，' | '。' | '、' | ',' | '.');
     let mut lines = Vec::new();
     let mut line = String::new();
@@ -1788,6 +2039,7 @@ impl Card {
             before: HWND::default(),
             grid: Default::default(),
             picking: None,
+            repeating: None,
             // (In place, shown whole.)
             came: Instant::now().checked_sub(crate::ui::appear::IN).unwrap_or_else(Instant::now),
             toward: Toward::Left,

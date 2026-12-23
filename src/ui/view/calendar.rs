@@ -64,6 +64,8 @@ pub enum CalendarHit {
     Kind(bool),
     When,
     Calendars,
+    /// The chip of how an event being added repeats.
+    Repeat,
 }
 
 /// A cell of the month: its day, whether it is of the month shown, its lunar day (and whether that is a festival or
@@ -126,7 +128,7 @@ pub struct CalendarLane {
     /// How tall its cells are (as they hold a lunar day or not: see `CELL`).
     cell: u32,
     /// The title of the event just taken away, while it may be put back (see `deleted`).
-    undo: Option<String>,
+    undo: Option<Undone>,
     /// The form to add an event or a to-do, where it is up (see `write_in`).
     pub form: Option<Form>,
     /// Another day of the month shown just chosen: since when, and the one chosen before, while the box glides from it
@@ -203,8 +205,11 @@ pub struct Form {
     caret_on: bool,
     when: String,
     calendar: Option<(u32, String)>,
+    /// How it repeats, said (none: it does not).
+    repeat: Option<String>,
     thumb: u32,
     timed: Option<Instant>,
+    repeated: Option<Instant>,
     moving: u64,
 }
 
@@ -220,7 +225,7 @@ impl Form {
         let snapshot = store::snapshot();
         let calendar = adding.calendar.as_deref().and_then(|key| snapshot.calendars.iter().find(|c| c.key == key)).map(|c| (c.colour, c.name.clone()));
         let within = |since: Option<Instant>, long: Duration| since.is_some_and(|since| now.saturating_duration_since(since) < long);
-        let moving = if within(adding.switched.map(|(since, _)| since), SWITCH) || within(adding.timed, POP) { crate::station::now_ms() } else { 0 };
+        let moving = if within(adding.switched.map(|(since, _)| since), SWITCH) || within(adding.timed, POP) || within(adding.repeated, POP) { crate::station::now_ms() } else { 0 };
         Form {
             writing,
             event: adding.event,
@@ -230,8 +235,10 @@ impl Form {
             caret_on,
             when: adding.when_said(today, lang),
             calendar,
+            repeat: adding.repeat_said(lang),
             thumb: adding.thumb(now).to_bits(),
             timed: adding.timed,
+            repeated: adding.repeated,
             moving,
         }
     }
@@ -269,7 +276,7 @@ thread_local! {
     /// rows before it come and go) and how much of it shows (coming in as it is added, going as it is taken away).
     static ROWS_PLACED: std::cell::RefCell<Option<(Day, Vec<(EventRow, crate::ui::motion::Transition, crate::ui::motion::Transition)>)>> = const { std::cell::RefCell::new(None) };
     /// The event just taken away: what puts it back, its title, till when it may be.
-    static DELETED: std::cell::RefCell<Option<(store::Before, String, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
+    static DELETED: std::cell::RefCell<Option<(store::Before, Undone, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Where the rows `rows` of the day `day` are drawn at `now` (see `ROWS_PLACED`): each listed's place and how clear (in
@@ -321,12 +328,26 @@ fn rows_placed(day: Day, rows: &[EventRow], now: Instant) -> (Vec<(u32, u32)>, V
     })
 }
 
+/// What the lane says may be put back: an event taken away (its title), one made not to repeat, one that repeats otherwise
+/// (how many of its times changed on their own went with it).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Undone {
+    Deleted(String),
+    Once,
+    Repeats(usize),
+}
+
 /// How long an event taken away may be put back.
 const UNDO: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The event titled `title` taken away (`before`: what puts it back): the lane says so, with "撤销", for `UNDO`.
+/// The event titled `title` taken away (`before`: what puts it back): the lane says so (see `undoing`).
 pub fn deleted(before: store::Before, title: String) {
-    DELETED.with_borrow_mut(|deleted| *deleted = Some((before, title, std::time::Instant::now() + UNDO)));
+    undoing(before, Undone::Deleted(title));
+}
+
+/// `what` done to an event (`before`: what puts it back): the lane says so, with "撤销", for `UNDO`.
+pub fn undoing(before: store::Before, what: Undone) {
+    DELETED.with_borrow_mut(|deleted| *deleted = Some((before, what, std::time::Instant::now() + UNDO)));
     // (Drawn again as it may be put back no more.)
     std::thread::spawn(|| {
         std::thread::sleep(UNDO + std::time::Duration::from_millis(50));
@@ -350,9 +371,9 @@ pub fn undo_shown() -> bool {
 }
 
 /// What the line that puts back an event just taken away said last, for it to fade with it as it goes.
-fn undo_said(now: Option<&String>) -> Option<String> {
+fn undo_said(now: Option<&Undone>) -> Option<Undone> {
     thread_local! {
-        static SAID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        static SAID: std::cell::RefCell<Option<Undone>> = const { std::cell::RefCell::new(None) };
     }
     SAID.with_borrow_mut(|said| {
         if let Some(now) = now {
@@ -362,12 +383,12 @@ fn undo_said(now: Option<&String>) -> Option<String> {
     })
 }
 
-fn undoable() -> Option<String> {
+fn undoable() -> Option<Undone> {
     DELETED.with_borrow_mut(|deleted| {
         if deleted.as_ref().is_some_and(|(_, _, until)| std::time::Instant::now() >= *until) {
             *deleted = None;
         }
-        deleted.as_ref().map(|(_, title, _)| title.clone())
+        deleted.as_ref().map(|(_, what, _)| what.clone())
     })
 }
 
@@ -773,7 +794,7 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
     let ((year, month), chosen) = shown();
     let here = crate::calendar::zone::windows_zones::this_pc();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let snapshot = store::snapshot();
+    let snapshot = store::seen();
     let week_start = crate::ui::calendar::grid(prefs, lang).week_start;
     let lunar_on = crate::ui::calendar::shows(prefs, "lunar", lang);
     let holidays = crate::ui::calendar::holidays(prefs, lang);
@@ -923,7 +944,8 @@ impl Made<'_> {
     /// (as calendars put them, over the day's hours), then the timed in order.
     fn rows(&self, shown: &[Shown], day: Day) -> Vec<EventRow> {
         let (here, lang) = (self.here, self.lang);
-        let mut rows: Vec<(i64, EventRow)> = shown.iter().map(|shown| event_row(self.snapshot, shown, day, here, self.now, lang == Lang::Zh)).collect();
+        // (One being added is told by its dots alone: its row is the form's.)
+        let mut rows: Vec<(i64, EventRow)> = shown.iter().filter(|shown| shown.occurrence.uid != store::DRAFT).map(|shown| event_row(self.snapshot, shown, day, here, self.now, lang == Lang::Zh)).collect();
         if self.todos_on {
             for (n, item) in self.items.iter().enumerate() {
                 let Some(due) = item.due.filter(|due| due.day == day) else { continue };
@@ -1139,6 +1161,11 @@ pub fn card(scene: &Scene, key: u64) -> Option<Lane> {
     let (when, colour, calendar) = row.told.clone()?;
     // (Its rows as its card opened pressed has them, in their order: see `CARD_WIDTH`.)
     let mut lines = vec![(Icon::Clock, None, when)];
+    if let RowOf::Event { calendar, uid, slot, .. } = &row.of {
+        if let Some(repeat) = store::series(calendar, uid, *slot, false).and_then(|series| Some(series.repeat?.said(series.first, scene.lang))) {
+            lines.push((Icon::Repeat, None, repeat));
+        }
+    }
     if let Some(place) = &row.place {
         lines.push((Icon::MapPin, None, place.clone()));
     }
@@ -1720,8 +1747,8 @@ fn paint_month(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32,
 /// How tall (and, round one character, how wide) a day's holiday mark is.
 const BADGE: f32 = 15.0;
 
-/// The line that puts back the event titled `title`, just taken away: "已删除「…」" and its button.
-fn paint_undo(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), title: &str, hits: &mut Vec<HitBox>) {
+/// The line that puts back an event as it was before `what` was done to it: "已删除「…」" and its button.
+fn paint_undo(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), what: &Undone, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let small = theme.small;
     let (x, top, w, h) = (left - 4.0, y + 4.0, width + 8.0, ROW - 8.0);
@@ -1737,22 +1764,36 @@ fn paint_undo(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f3
     hits.push((bx, by, button_w, bh, hit));
     let room = bx - x - 22.0;
     let quoted = |title: &str| if scene.lang == Lang::Zh { format!("已删除「{title}」") } else { format!("Deleted “{title}”") };
-    // (A long title cut, the words round it kept.)
-    let mut said = quoted(title);
-    if frame.measure(&said, small) > room {
-        let mut cut: Vec<char> = title.chars().collect();
-        while !cut.is_empty() && frame.measure(&quoted(&format!("{}…", cut.iter().collect::<String>())), small) > room {
-            cut.pop();
+    let said = match what {
+        Undone::Once => scene.lang.pick("已改为不重复", "No longer repeats").to_string(),
+        Undone::Repeats(lost) => {
+            let said = match (scene.lang, lost) {
+                (Lang::Zh, _) => format!("已更改重复，{lost} 次单独改过的日程已移除"),
+                (Lang::En, 1) => "Repeat changed, 1 edited event removed".to_string(),
+                (Lang::En, _) => format!("Repeat changed, {lost} edited events removed"),
+            };
+            fitted(frame, &said, small, room).into_owned()
         }
-        said = quoted(&format!("{}…", cut.iter().collect::<String>()));
-    }
+        // (A long title cut, the words round it kept.)
+        Undone::Deleted(title) => {
+            let mut said = quoted(title);
+            if frame.measure(&said, small) > room {
+                let mut cut: Vec<char> = title.chars().collect();
+                while !cut.is_empty() && frame.measure(&quoted(&format!("{}…", cut.iter().collect::<String>())), small) > room {
+                    cut.pop();
+                }
+                said = quoted(&format!("{}…", cut.iter().collect::<String>()));
+            }
+            said
+        }
+    };
     frame.text(&said, small, theme.text, x + 14.0, frame.line_in(small, top, h), room, Align::Start);
 }
 
 /// The form to add at (`x`, `y`), `width` across (see `Form`): on a field's ground (ringed while it is written in),
 /// its segments (an event, a to-do: the thumb sliding to the one chosen) and its words (what to write where none are,
 /// the caret and what is chosen where it is written in) on its first row. Its time's chip (popping as the time
-/// changes) and an event's calendar's chip on its second.
+/// changes), an event's calendar's chip and that of how it repeats on its second.
 fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32), form: &Form, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let now = Instant::now();
@@ -1841,14 +1882,34 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
         let words_at = left + (9.0 + 14.0 + 5.0) * scale;
         frame.text_scaled(&when, small, theme.text, words_at, frame.line_top(small, chips + CHIP / 2.0), (when_words + 2.0) * scale, Align::Start, scale);
     });
-    if let (true, Some((colour, name))) = (form.event, &form.calendar) {
-        let at = inner + when_wide + 6.0;
-        let room = (x + width - FORM_PAD - at - 9.0 - 9.0 - 6.0 - 9.0).max(0.0);
-        let name = fitted(frame, name, small, room);
-        let wide = 9.0 + 9.0 + 6.0 + frame.measure(&name, small) + 9.0;
-        chip(at, wide, Hit::Calendar(CalendarHit::Calendars), 1.0, &|left, _| {
-            frame.fill_circle(Color::hex(*colour, 1.0), Point { x: left + 9.0 + 4.5, y: chips + CHIP / 2.0 }, 4.5);
-            frame.text(&name, small, theme.text, left + 9.0 + 9.0 + 6.0, frame.line_top(small, chips + CHIP / 2.0), wide, Align::Start);
+    if form.event {
+        // How it repeats, its mark alone where it does not. Beside its calendar's, whose name gives way to it, down to
+        // its colour alone.
+        const MARK: f32 = 9.0 + 13.0 + 9.0;
+        const COLOUR: f32 = 9.0 + 9.0 + 9.0;
+        let mut at = inner + when_wide + 6.0;
+        let room = (x + width - FORM_PAD - at).max(0.0);
+        let calendar = if form.calendar.is_some() { COLOUR + 6.0 } else { 0.0 };
+        let said = form.repeat.as_ref().map(|said| fitted(frame, said, small, (room - calendar - MARK - 5.0).max(0.0)));
+        let repeat_wide = MARK + said.as_ref().map_or(0.0, |said| 5.0 + frame.measure(said, small));
+        if let Some((colour, name)) = &form.calendar {
+            let left = room - repeat_wide - 6.0 - COLOUR - 6.0;
+            // (A letter and a mark that it was cut are no name.)
+            let name = if left >= frame.measure(name, small).min(28.0) { fitted(frame, name, small, left) } else { "".into() };
+            let wide = COLOUR + if name.is_empty() { 0.0 } else { 6.0 + frame.measure(&name, small) };
+            chip(at, wide, Hit::Calendar(CalendarHit::Calendars), 1.0, &|left, _| {
+                frame.fill_circle(Color::hex(*colour, 1.0), Point { x: left + 9.0 + 4.5, y: chips + CHIP / 2.0 }, 4.5);
+                frame.text(&name, small, theme.text, left + 9.0 + 9.0 + 6.0, frame.line_top(small, chips + CHIP / 2.0), wide, Align::Start);
+            });
+            at += wide + 6.0;
+        }
+        let pop = form.repeated.map_or(0.0, |since| (now.saturating_duration_since(since).as_secs_f32() / POP.as_secs_f32()).min(1.0));
+        let scale = 1.0 + 0.1 * (std::f32::consts::PI * pop).sin() * (1.0 - pop);
+        chip(at, repeat_wide, Hit::Calendar(CalendarHit::Repeat), scale, &|left, scale| {
+            frame.icon(Icon::Repeat, Point { x: left + (9.0 + 6.5) * scale, y: chips + CHIP / 2.0 }, 13.0 * scale, theme.text2);
+            if let Some(said) = &said {
+                frame.text_scaled(said, small, theme.text, left + (9.0 + 13.0 + 5.0) * scale, frame.line_top(small, chips + CHIP / 2.0), repeat_wide * scale, Align::Start, scale);
+            }
         });
     }
     if form.moving != 0 {

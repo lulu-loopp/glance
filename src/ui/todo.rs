@@ -350,7 +350,7 @@ fn edited(item: &Item, written: &str, today: Day) -> Option<Item> {
 pub fn keeps(hit: Hit) -> bool {
     WRITING.with_borrow(|writing| match writing.as_ref() {
         Some(Writing { edit: Some(edit), .. }) => hit == Hit::Todo(TodoHit::Words(edit.n as u32, edit.key)),
-        Some(writing) if writing.on_form() => matches!(hit, Hit::Calendar(CalendarHit::Field | CalendarHit::Kind(_) | CalendarHit::When | CalendarHit::Calendars)),
+        Some(writing) if writing.on_form() => matches!(hit, Hit::Calendar(CalendarHit::Field | CalendarHit::Kind(_) | CalendarHit::When | CalendarHit::Calendars | CalendarHit::Repeat)),
         _ => matches!(hit, Hit::Todo(TodoHit::Field | TodoHit::Add | TodoHit::FieldDue)),
     })
 }
@@ -839,7 +839,7 @@ mod tests {
         }
         assert_eq!(form().unwrap().typing.string(), "组会");
         WRITING.with_borrow(|writing| assert_eq!(writing.as_ref().unwrap().typing.string(), "a", "the field's words kept"));
-        for hit in [CalendarHit::Field, CalendarHit::Kind(false), CalendarHit::When, CalendarHit::Calendars] {
+        for hit in [CalendarHit::Field, CalendarHit::Kind(false), CalendarHit::When, CalendarHit::Calendars, CalendarHit::Repeat] {
             assert!(keeps(Hit::Calendar(hit)), "{hit:?}");
         }
         for hit in [Hit::Todo(TodoHit::Field), Hit::Todo(TodoHit::FieldDue), Hit::Calendar(CalendarHit::Day(0)), Hit::Calendar(CalendarHit::Add)] {

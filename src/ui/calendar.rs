@@ -15,6 +15,8 @@ pub enum Act {
     Write,
     /// The picker of the form's time opened, from its chip (see `pick::open_form`).
     Pick,
+    /// The plate how the form's event repeats is set on opened, from its chip (see `repeat::open_form`).
+    Repeat,
     /// The event of the row keyed so opened (its card).
     Event(u64),
     /// Why a calendar could not be read told (its card).
@@ -57,6 +59,7 @@ pub fn pressed(hit: CalendarHit) -> Act {
             return Act::Write;
         }
         CalendarHit::When => return Act::Pick,
+        CalendarHit::Repeat => return Act::Repeat,
         // (Its menu opened by the window: see `Hit::opens_menu`.)
         CalendarHit::Calendars => {}
         CalendarHit::Problem => return Act::Problem,

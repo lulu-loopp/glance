@@ -164,6 +164,98 @@ pub(super) fn state_of(key: &str) -> Option<State> {
     snapshot().calendars.iter().find(|calendar| calendar.key == key).map(|calendar| calendar.state.clone())
 }
 
+/// A calendar as it would be with a change being chosen, which is not made yet (see `preview`): its key, its events, and
+/// the calendars with it in its place, as last put together.
+struct Previewed {
+    key: String,
+    records: Arc<Vec<Record>>,
+    seen: Option<(u64, Arc<Snapshot>)>,
+}
+
+static PREVIEWED: Mutex<Option<Previewed>> = Mutex::new(None);
+/// How many times what is previewed changed.
+static PREVIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What an event made anew by a change being chosen is known by, and one being added.
+const PREVIEW: &str = "glance-preview";
+pub const DRAFT: &str = "glance-draft";
+
+/// The calendars as the user is to see them: as they are now, with what is being chosen for an event as it would be.
+pub fn seen() -> Arc<Snapshot> {
+    let now = snapshot();
+    let mut previewed = PREVIEWED.lock().unwrap();
+    let Some(previewed) = previewed.as_mut() else { return now };
+    if let Some((_, seen)) = previewed.seen.as_ref().filter(|(of, _)| *of == now.generation) {
+        return seen.clone();
+    }
+    let mut seen = (*now).clone();
+    if let Some(calendar) = seen.calendars.iter_mut().find(|c| c.key == previewed.key) {
+        calendar.records = previewed.records.clone();
+    }
+    // (Told from the calendars as they are, and from what was previewed before.)
+    seen.generation = now.generation.wrapping_add(PREVIEWS.load(std::sync::atomic::Ordering::Relaxed) << 32);
+    let seen = Arc::new(seen);
+    previewed.seen = Some((now.generation, seen.clone()));
+    seen
+}
+
+fn set_previewed(previewed: Option<(String, Vec<Record>)>) {
+    PREVIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *PREVIEWED.lock().unwrap() = previewed.map(|(key, records)| Previewed { key, records: Arc::new(records), seen: None });
+}
+
+/// `change` shown as it would be made (see `change`), and nothing made of it: what the event is known by from there
+/// (its own, or that of the one gone on with from the time it is made from). None where it could not be.
+pub fn preview(key: &str, uid: &str, slot: events::Slot, shown: When, scope: edit::Scope, change: &edit::Change) -> Option<String> {
+    let snapshot = snapshot();
+    let calendar = snapshot.calendars.iter().find(|c| c.key == key)?;
+    let at = calendar.records.iter().position(|record| record.uid == uid)?;
+    let mut events = edit::alone(&calendar.records[at]);
+    edit::apply(&mut events, uid, slot, shown, scope, change, PREVIEW).then_some(())?;
+    let made = events::records(&events);
+    let known = if made.iter().any(|record| record.uid == PREVIEW) { PREVIEW } else { uid }.to_string();
+    let mut records: Vec<Record> = calendar.records.to_vec();
+    records.splice(at..=at, made);
+    set_previewed(Some((key.to_string(), records)));
+    Some(known)
+}
+
+/// `event`, being added to the calendar `key`, shown as it would be there (known by `DRAFT`).
+pub fn preview_new(key: &str, event: Component) {
+    let snapshot = snapshot();
+    let Some(calendar) = snapshot.calendars.iter().find(|c| c.key == key) else { return };
+    let mut records: Vec<Record> = calendar.records.to_vec();
+    records.push(Record { uid: DRAFT.to_string(), master: Some(event), exceptions: Vec::new() });
+    set_previewed(Some((key.to_string(), records)));
+}
+
+/// Nothing being chosen any more: the calendars seen as they are.
+pub fn preview_none() {
+    if PREVIEWED.lock().unwrap().is_some() {
+        set_previewed(None);
+    }
+}
+
+/// How the event `uid` of the calendar `key` repeats, all of it or from its time at `slot` on (see `edit::series`).
+pub fn series(key: &str, uid: &str, slot: events::Slot, later: bool) -> Option<edit::Series> {
+    let snapshot = snapshot();
+    let calendar = snapshot.calendars.iter().find(|c| c.key == key)?;
+    edit::series(calendar.records.iter().find(|r| r.uid == uid)?, &calendar.zones, slot, later)
+}
+
+/// The first time the event `uid` of the calendar `key` comes from `day` on, as it is seen (see `seen`), its days read
+/// by `here`: its last before, where it comes no more.
+pub fn nearest(key: &str, uid: &str, day: Day, here: &dyn Zone) -> Option<Occurrence> {
+    /// Days enough for any rule to come again in (every 99 years).
+    const FAR: i64 = 40_000;
+    let snapshot = seen();
+    let calendar = snapshot.calendars.iter().find(|c| c.key == key)?;
+    let record = calendar.records.iter().find(|r| r.uid == uid)?;
+    let told = |from: Day, to: Day| events::expand(record, &calendar.zones, &Range { from, to, here }).occurrences;
+    let after = [60, 800, FAR].into_iter().find_map(|days| told(day, day.plus(days)).into_iter().next());
+    after.or_else(|| [60, 800, FAR].into_iter().find_map(|days| told(day.plus(-days), day).into_iter().last()))
+}
+
 /// `calendars` shown in place of those there (a test's, or the studio's made-up ones).
 #[cfg(test)]
 pub fn pretend(calendars: Vec<Calendar>) {
@@ -331,7 +423,7 @@ pub enum Unmovable {
     Meeting { within: bool },
     /// A time of a series of Outlook's (Graph gives each alone).
     OutlookSeries,
-    /// A repeating event, to Outlook (whose series Glance does not write).
+    /// A repeating event Outlook would not have as it is: by a rule it has not, or with times changed or taken out.
     SeriesToOutlook,
     /// A repeating event in a zone the calendar cannot name (its times would move with that zone's changes).
     Zone,
@@ -348,7 +440,7 @@ impl Unmovable {
             Unmovable::Meeting { within: true } => lang.pick("此日程带有在线会议，只能移到同一账号的日历", "This event has an online meeting. It can move only to a calendar of the same account"),
             Unmovable::Meeting { within: false } => lang.pick("此日程带有在线会议，无法移到其他日历", "This event has an online meeting and can't move to another calendar"),
             Unmovable::OutlookSeries => lang.pick("Outlook 中的重复日程无法移到其他日历", "A repeating Outlook event can't move to another calendar"),
-            Unmovable::SeriesToOutlook => lang.pick("重复日程无法移到 Outlook 日历", "A repeating event can't move to an Outlook calendar"),
+            Unmovable::SeriesToOutlook => lang.pick("Outlook 日历无法保存此日程的重复规则", "An Outlook calendar can't hold how this event repeats"),
             Unmovable::Zone => lang.pick("此日程的时区无法写入该日历", "This calendar can't hold this event's time zone"),
         })
     }
@@ -396,7 +488,10 @@ pub fn movable(snapshot: &Snapshot, from: &str, uid: &str, to: &str) -> Result<(
     }
     let repeats = master.properties.iter().any(|p| p.name == "RRULE" || p.name == "RDATE");
     if repeats && target.kind == Kind::Outlook {
-        return Err(Unmovable::SeriesToOutlook);
+        let whole = record.exceptions.is_empty() && master.property("EXDATE").is_none() && master.property("RDATE").is_none();
+        if !whole || super::outlook::recurrence(master).is_none() {
+            return Err(Unmovable::SeriesToOutlook);
+        }
     }
     if target.kind != Kind::Local {
         portable(events.into_iter().cloned().collect(), &source.zones, repeats).ok_or(Unmovable::Zone)?;
@@ -521,17 +616,20 @@ fn copied(record: &events::Record, uid: &str) -> Vec<Component> {
     events
 }
 
-/// A time of an event found again as it is now: its calendar, the time, and whether its event repeats.
+/// A time of an event found again as it is now: its calendar, the time, whether its event repeats, and how, and whether
+/// it may be changed from that time on (see `edit::splits`).
 pub struct Found {
     pub calendar: Calendar,
     pub occurrence: Occurrence,
     pub repeats: bool,
+    pub series: Option<edit::Series>,
+    pub splits: bool,
 }
 
 /// The time at `slot` of the event `uid` in the calendar `key`, last known to be `when` (where its exception moved it),
-/// as it is now, its days read by `here`.
+/// as it is seen (see `seen`), its days read by `here`.
 pub fn find(key: &str, uid: &str, slot: events::Slot, when: When, here: &dyn Zone) -> Option<Found> {
-    let snapshot = snapshot();
+    let snapshot = seen();
     let calendar = snapshot.calendars.iter().find(|c| c.key == key)?;
     let record = calendar.records.iter().find(|r| r.uid == uid)?;
     let day_of = |slot: events::Slot| match slot {
@@ -547,8 +645,8 @@ pub fn find(key: &str, uid: &str, slot: events::Slot, when: When, here: &dyn Zon
     let (first, last) = (day_of(slot).min(shown), day_of(slot).max(shown));
     let range = Range { from: first.plus(-1), to: last.plus(2), here };
     let occurrence = events::expand(record, &calendar.zones, &range).occurrences.into_iter().find(|o| o.slot == slot)?;
-    let repeats = record.master.as_ref().is_some_and(|master| master.properties.iter().any(|p| p.name == "RRULE" || p.name == "RDATE"));
-    Some(Found { calendar: calendar.clone(), occurrence, repeats })
+    let repeats = record.master.as_ref().is_some_and(edit::repeats);
+    Some(Found { calendar: calendar.clone(), occurrence, repeats, series: edit::series(record, &calendar.zones, slot, false), splits: edit::splits(record) })
 }
 
 /// The event changed put back as it was `before` the change (its series and exceptions as they were written then).
@@ -815,13 +913,15 @@ mod tests {
 
     /// An event moves to any calendar that may be written and is shown, its account's or another's: what its account
     /// made for it (others invited, a meeting) only within a Google account (Google moves it, they go with it), never
-    /// out of Outlook, a series never into Outlook, nor a time of one out of it.
+    /// out of Outlook, a series into Outlook where it can have it as it is, and none out of it.
     #[test]
     fn an_event_moves_where_what_it_holds_can_go_with_it() {
         let events = "BEGIN:VEVENT\r\nUID:plain\r\nSUMMARY:a\r\nDTSTART:20261205T160000Z\r\nDTEND:20261205T170000Z\r\nEND:VEVENT\r\n\
             BEGIN:VEVENT\r\nUID:guests\r\nDTSTART:20261205T160000Z\r\nX-GLANCE-INVITED:TRUE\r\nEND:VEVENT\r\n\
             BEGIN:VEVENT\r\nUID:meet\r\nDTSTART:20261205T160000Z\r\nX-GLANCE-MEETING:TRUE\r\nEND:VEVENT\r\n\
             BEGIN:VEVENT\r\nUID:weekly\r\nDTSTART:20261205T160000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:some\r\nDTSTART:20261205T160000Z\r\nRRULE:FREQ=WEEKLY\r\nEXDATE:20261212T160000Z\r\nEND:VEVENT\r\n\
+            BEGIN:VEVENT\r\nUID:hourly\r\nDTSTART:20261205T160000Z\r\nRRULE:FREQ=HOURLY\r\nEND:VEVENT\r\n\
             BEGIN:VEVENT\r\nUID:theirs\r\nDTSTART:20261205T160000Z\r\nX-GLANCE-OTHERS:TRUE\r\nEND:VEVENT\r\n\
             BEGIN:VEVENT\r\nUID:alone\r\nRECURRENCE-ID:20261205T160000Z\r\nDTSTART:20261205T170000Z\r\nEND:VEVENT\r\n";
         let of = |key: &str, kind: Kind, writable: bool, text: &str| {
@@ -862,7 +962,11 @@ mod tests {
         assert_eq!(to("o-guests", "acc-o:2"), Err(Unmovable::Invited { within: false }));
         assert_eq!(to("o-time", LOCAL), Err(Unmovable::OutlookSeries));
         assert_eq!(to("weekly", "acc-b:1"), Ok(()));
-        assert_eq!(to("weekly", "acc-o:1"), Err(Unmovable::SeriesToOutlook));
+        // (Into Outlook where it has such a rule, with no time taken out of it.)
+        assert_eq!(to("weekly", "acc-o:1"), Ok(()));
+        assert_eq!(to("some", "acc-o:1"), Err(Unmovable::SeriesToOutlook));
+        assert_eq!(to("hourly", "acc-o:1"), Err(Unmovable::SeriesToOutlook));
+        assert_eq!(to("hourly", LOCAL), Ok(()));
         assert!(Unmovable::Invited { within: true }.said(crate::ui::text::Lang::Zh).is_some() && Unmovable::Closed.said(crate::ui::text::Lang::Zh).is_none());
     }
 
