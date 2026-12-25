@@ -160,8 +160,9 @@ thread_local! {
     /// Rows taken out, each fading where it was drawn last (in the lane or in a shape), since when.
     static LEAVING: RefCell<Vec<(Where, Row, f32, Instant)>> = const { RefCell::new(Vec::new()) };
     /// How far the line of those done has come, and how many it last counted: it comes as the first is done, once the
-    /// items it takes the place of have moved off it, and goes as the last is taken out (none: not drawn yet).
-    static DONE_LINE: RefCell<Option<(crate::ui::motion::Transition, usize)>> = const { RefCell::new(None) };
+    /// items it takes the place of have moved off it, and goes as the last is taken out (none: not drawn yet). And where
+    /// it is down the list, moving with the items over it.
+    static DONE_LINE: RefCell<Option<(crate::ui::motion::Transition, usize, crate::ui::motion::Transition)>> = const { RefCell::new(None) };
     /// Whether each list was drawn before, by `Where`, and since when a row new in one after that fades in.
     static LISTED: RefCell<[bool; 2]> = const { RefCell::new([false; 2]) };
     static CAME: RefCell<HashMap<(Where, u64), Instant>> = RefCell::new(HashMap::new());
@@ -324,22 +325,28 @@ pub fn toggle_open() {
     }
 }
 
-/// How clear the line of those done is at `now` with `done` of them, whether it is on its way, and how many it says (see
-/// `DONE_LINE`).
-fn done_line(done: usize, now: Instant) -> (f32, bool, usize) {
+/// How clear the line of those done is at `now` with `done` of them, going `down` the list, whether it is on its way, how
+/// many it says, and how far down it is (see `DONE_LINE`).
+fn done_line(done: usize, down: f32, now: Instant) -> (f32, bool, usize, f32) {
     use crate::ui::motion::{leaving, Transition, LEAVE, LINEAR, REDUCED};
     let to = if done > 0 { 1.0 } else { 0.0 };
     DONE_LINE.with_borrow_mut(|line| {
-        let (way, counted) = line.get_or_insert_with(|| (Transition::settled(to), done));
+        let (way, counted, place) = line.get_or_insert_with(|| (Transition::settled(to), done, Transition::settled(down)));
+        let reduced = crate::ui::motion::reduced();
+        if done > 0 && (reduced || way.value(now) <= 0.0) {
+            place.jump(down);
+        } else if done > 0 {
+            place.toward(down, now, (MOVE, crate::ui::motion::MOVE), (MOVE, crate::ui::motion::MOVE));
+        }
         if done > 0 {
             *counted = done;
         }
-        let ways = if crate::ui::motion::reduced() { ((REDUCED, LINEAR), (REDUCED, LINEAR)) } else { ((MOVE, LINEAR), (leaving(MOVE), LEAVE)) };
+        let ways = if reduced { ((REDUCED, LINEAR), (REDUCED, LINEAR)) } else { ((MOVE, LINEAR), (leaving(MOVE), LEAVE)) };
         let moving = way.toward(to, now, ways.0, ways.1);
         // (Coming, in the second half of the time the items take to move off its place.)
         let at = way.value(now);
         let seen = if done > 0 { (2.0 * at - 1.0).clamp(0.0, 1.0) } else { at };
-        (seen, moving, *counted)
+        (seen, moving || !place.done(now), *counted, place.value(now))
     })
 }
 
@@ -552,7 +559,7 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
     // (Those done fading in as they open.)
     let (opened, opening) = opening(now);
     moving |= opening;
-    let (line, line_moving, counted) = done_line(done, now);
+    let (line, line_moving, counted, line_at) = done_line(done, done_head, now);
     moving |= line_moving;
     frame.clip(left - 4.0, top, width + 8.0, tall);
     moving |= paint_leaving(frame, scene, (left, top, width), Where::Lane, now);
@@ -575,7 +582,7 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
     if line > 0.0 {
         let mut pressed = Vec::new();
         frame.fade(line);
-        paint_done_head(frame, scene, (left, top + done_head, width), counted, opened, &mut pressed);
+        paint_done_head(frame, scene, (left, top + line_at, width), counted, opened, &mut pressed);
         frame.unfade();
         if done > 0 {
             hits.extend(pressed);
@@ -904,15 +911,21 @@ mod done {
     #[test]
     fn the_line_of_those_done_comes_after_the_items_move() {
         let start = Instant::now();
-        assert_eq!(done_line(0, start), (0.0, false, 0));
-        assert_eq!(done_line(1, start), (0.0, true, 1));
-        assert_eq!(done_line(1, start + MOVE / 4).0, 0.0);
-        let near = done_line(2, start + MOVE * 3 / 4);
-        assert!(near.0 > 0.3 && near.0 < 0.7 && near.2 == 2, "{near:?}");
-        assert_eq!(done_line(2, start + MOVE), (1.0, false, 2));
-        let going = done_line(0, start + MOVE);
+        assert_eq!(done_line(0, 0.0, start), (0.0, false, 0, 0.0));
+        let first = done_line(1, 64.0, start);
+        assert!(first.0 == 0.0 && first.1 && first.2 == 1 && first.3 == 64.0, "where it goes at once: {first:?}");
+        assert_eq!(done_line(1, 64.0, start + MOVE / 4).0, 0.0);
+        let near = done_line(1, 64.0, start + MOVE * 3 / 4);
+        assert!(near.0 > 0.3 && near.0 < 0.7, "{near:?}");
+        // (Another done: it moves up with the items.)
+        let up = done_line(2, 32.0, start + MOVE);
+        assert!(up.0 == 1.0 && up.1 && up.2 == 2 && (up.3 - 64.0).abs() < 0.1, "{up:?}");
+        let on = done_line(2, 32.0, start + MOVE * 3 / 2);
+        assert!(on.3 < 60.0 && on.3 > 32.0, "{on:?}");
+        assert_eq!(done_line(2, 32.0, start + MOVE * 2), (1.0, false, 2, 32.0));
+        let going = done_line(0, 32.0, start + MOVE * 2);
         assert!(going.0 > 0.99 && going.1 && going.2 == 2);
-        assert_eq!(done_line(0, start + MOVE * 2).0, 0.0);
+        assert_eq!(done_line(0, 32.0, start + MOVE * 3).0, 0.0);
     }
 }
 
