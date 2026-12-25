@@ -39,7 +39,7 @@ use crate::settings::WebSearch;
 use std::collections::HashMap;
 use crate::station::recent::Kind as FileKind;
 use crate::station::run::{self, Ask, FilesAct};
-use crate::ui::canvas::{Align, Canvas, Color, Family, Font, Point};
+use crate::ui::canvas::{fitted_middle, Align, Canvas, Color, Family, Font, Point};
 use crate::ui::gfx::{self, Frame, Gfx, Surface};
 use crate::ui::icons::Icon;
 use crate::ui::look;
@@ -2076,12 +2076,15 @@ impl Finder {
         let name_font = if best { self.font(15.0, 600.0) } else { self.font(13.5, 400.0) };
         let (name_top, detail_top) = if best { (y + 10.0, y + 33.0) } else if row.line.is_some() { (y + 5.0, y + 23.0) } else { (y + 5.0, y + 24.0) };
         // Where the words typed met the name: marked behind it (chart paper's underlined, as its ink would be).
-        self.paint_marked(frame, ink, (&row.name, &row.marks), (name_font, ink.text), (left, name_top), room);
-        frame.text(&row.detail, detail_font, ink.text3, left, detail_top, room, Align::Start);
+        // (A file's name and where it is keep their ends, what tells them from others: see `fitted_middle`.)
+        let file = matches!(row.what, What::Path(_) | What::Remote { .. });
+        self.paint_marked(frame, ink, (&row.name, &row.marks), (name_font, ink.text), (left, name_top), room, file);
+        let detail = if file { fitted_middle(frame, &row.detail, detail_font, room) } else { row.detail.as_str().into() };
+        frame.text(&detail, detail_font, ink.text3, left, detail_top, room, Align::Start);
         // The line of it holding the words, marked where they met it.
         if let Some(line) = &row.line {
             let line_font = self.font(12.0, 400.0);
-            self.paint_marked(frame, ink, (&line.text, &line.marks), (line_font, ink.text2), (left, y + 40.0), room);
+            self.paint_marked(frame, ink, (&line.text, &line.marks), (line_font, ink.text2), (left, y + 40.0), room, false);
         }
         if let Some(said) = &line_said {
             let (ascent, descent) = frame.gfx.baseline(detail_font);
@@ -2106,22 +2109,15 @@ impl Finder {
         }
     }
 
-    /// `text` written at (`x`, `top`) in `font` and `colour`, cut to `room`, where `marks` are (its characters, from and
+    /// `text` written at (`x`, `top`) in `font` and `colour`, cut to `room` (at its middle where `ends`, else its end), where `marks` are (its characters, from and
     /// to) marked behind it (chart paper's underlined, as its ink would be).
-    fn paint_marked(&self, frame: &Frame, ink: &Inks, (text, marks): (&str, &[(usize, usize)]), (font, colour): (Font, Color), (x, top): (f32, f32), room: f32) {
-        let shown_text = crate::ui::canvas::fitted(frame, text, font, room);
-        // (Cut, it ends with the one ellipsis fitting it adds: one the text holds is its own, and may be marked.)
-        let shown_chars = if shown_text == text { text.chars().count() } else { shown_text.chars().count().saturating_sub(1) };
+    fn paint_marked(&self, frame: &Frame, ink: &Inks, (text, marks): (&str, &[(usize, usize)]), (font, colour): (Font, Color), (x, top): (f32, f32), room: f32, ends: bool) {
+        let shown_text = if ends { fitted_middle(frame, text, font, room) } else { crate::ui::canvas::fitted(frame, text, font, room) };
         let (ascent, descent) = frame.gfx.baseline(font);
-        for &(from, to) in marks {
-            let to = to.min(shown_chars);
-            if from >= to {
-                continue;
-            }
-            let start = text.char_indices().nth(from).map_or(text.len(), |(at, _)| at);
-            let end = text.char_indices().nth(to).map_or(text.len(), |(at, _)| at);
-            let mark_x = x + frame.gfx.measure(&text[..start], font);
-            let w = frame.gfx.measure(&text[start..end], font);
+        for (from, to) in shown_marks(text, &shown_text, marks) {
+            let at = |n: usize| shown_text.char_indices().nth(n).map_or(shown_text.len(), |(at, _)| at);
+            let mark_x = x + frame.gfx.measure(&shown_text[..at(from)], font);
+            let w = frame.gfx.measure(&shown_text[at(from)..at(to)], font);
             if self.skin == Skin::Paper {
                 frame.fill(ink.text, mark_x, top + frame.ink(&shown_text, font).1 + 2.0, w, 1.0);
             } else {
@@ -3284,6 +3280,22 @@ fn shell(verb: &str, file: &str, given: &str) {
     }
 }
 
+/// Where `marks` (characters of `text`, from and to) are in `shown`, `text` as it was shortened to fit: at its end or in
+/// its middle, by one ellipsis put in place of what is left out. One wholly or partly left out marks the ellipsis with
+/// what is left of it.
+fn shown_marks(text: &str, shown: &str, marks: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if shown == text {
+        return marks.iter().copied().filter(|(from, to)| from < to).collect();
+    }
+    let (whole, cut): (Vec<char>, Vec<char>) = (text.chars().collect(), shown.chars().collect());
+    let put = |at: usize| cut[at] == '…' && whole.starts_with(&cut[..at]) && whole.ends_with(&cut[at + 1..]);
+    let Some(start) = (0..cut.len()).find(|&at| put(at)) else { return Vec::new() };
+    let end = whole.len() - (cut.len() - start - 1);
+    // (Where each character is now: those left out at the ellipsis.)
+    let now = |at: usize| if at < start { at } else if at < end { start } else { at - end + start + 1 };
+    marks.iter().filter(|(from, to)| from < to).map(|&(from, to)| (now(from), now(to - 1) + 1)).collect()
+}
+
 /// Where in its file a line found is, as its row says it (none for a document's paragraph: it says no more than the
 /// line does): its line, its slide, its sheet (as much of its name as fits) and row.
 fn place_said(at: &crate::search::content::Place, lang: Lang) -> Option<String> {
@@ -3901,6 +3913,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
 
 #[cfg(test)]
 mod tests {
+    /// The words met are marked where they are in a name shortened: in its start, in its end, over the ellipsis where
+    /// they are left out. A line cut at its end the same.
+    #[test]
+    fn words_met_are_marked_where_a_shortened_name_shows_them() {
+        let name = "abcdefghij";
+        assert_eq!(shown_marks(name, name, &[(2, 4), (5, 5)]), [(2, 4)]);
+        assert_eq!(shown_marks(name, "abc…ij", &[(0, 2), (4, 6), (8, 10)]), [(0, 2), (3, 4), (4, 6)]);
+        assert_eq!(shown_marks(name, "abc…ij", &[(2, 9)]), [(2, 5)]);
+        assert_eq!(shown_marks(name, "abcd…", &[(1, 3), (6, 8)]), [(1, 3), (4, 5)]);
+        assert_eq!(shown_marks("a…bcdef", "a…b…f", &[(6, 7)]), [(4, 5)]);
+    }
+
     /// The order chosen in its menu: another, its first way; the one they are in, the other way, and back; how well
     /// they meet, one way however often it is chosen.
     #[test]

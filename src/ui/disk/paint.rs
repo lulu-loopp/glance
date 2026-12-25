@@ -12,7 +12,7 @@ use windows_numerics::Matrix3x2;
 
 use super::*;
 use crate::disk::{Role, AGES};
-use crate::ui::canvas::{Align, Canvas, Color, Family, Fill, Font, Point};
+use crate::ui::canvas::{fitted_middle, Align, Canvas, Color, Family, Fill, Font, Point};
 use crate::ui::gfx::{rect, Frame};
 use crate::ui::icons::Icon;
 
@@ -656,7 +656,7 @@ impl Organizer {
                 fill(frame, p.hover.alpha(lit), r.x, r.y, r.w, r.h, 6.0);
             }
             let font = crumb_font(last);
-            frame.text(&crumbs[at].0, font, if last { p.text } else { p.text2.mix(p.text, lit) }, r.x + 6.0, frame.line_in(font, r.y, r.h), r.w - 12.0, Align::Start);
+            frame.text(&fitted_middle(frame, &crumbs[at].0, font, r.w - 12.0), font, if last { p.text } else { p.text2.mix(p.text, lit) }, r.x + 6.0, frame.line_in(font, r.y, r.h), r.w - 12.0, Align::Start);
             if !last {
                 self.spot(r, target);
             }
@@ -1040,10 +1040,10 @@ impl Organizer {
                         let name_font = body(12.0, 600.0);
                         let size = size_text(about.bytes, lang);
                         if r.h >= 42.0 && r.w >= 56.0 {
-                            frame.text(&about.name, name_font, p.text.alpha(seen_as), r.x + 8.0, r.y + 6.0, r.w - 14.0, Align::Start);
+                            frame.text(&fitted_middle(frame, &about.name, name_font, r.w - 14.0), name_font, p.text.alpha(seen_as), r.x + 8.0, r.y + 6.0, r.w - 14.0, Align::Start);
                             frame.text(&size, body(12.0, 400.0), p.text2.alpha(seen_as), r.x + 8.0, r.y + 22.0, r.w - 14.0, Align::Start);
                         } else {
-                            frame.text(&about.name, name_font, p.text.alpha(seen_as), r.x + 6.0, frame.line_in(name_font, r.y, r.h), r.w - 10.0, Align::Start);
+                            frame.text(&fitted_middle(frame, &about.name, name_font, r.w - 10.0), name_font, p.text.alpha(seen_as), r.x + 6.0, frame.line_in(name_font, r.y, r.h), r.w - 10.0, Align::Start);
                         }
                     }
                 });
@@ -1079,7 +1079,7 @@ impl Organizer {
                     let name_w = if tools_seen > 0.0 { name_w.min(room - keep) } else { name_w };
                     let seen_as = as_ground * (1.0 - dim * 0.5);
                     let y = frame.line_in(font, r.y, crate::disk::map::LABEL);
-                    frame.text(&about.name, font, p.text.alpha(seen_as), r.x + 8.0, y, name_w, Align::Start);
+                    frame.text(&fitted_middle(frame, &about.name, font, name_w), font, p.text.alpha(seen_as), r.x + 8.0, y, name_w, Align::Start);
                     if show_size && size_seen > 0.0 {
                         frame.text(&size, size_font, p.text2.alpha(seen_as * size_seen), r.x + 8.0, y, room, Align::End);
                     }
@@ -1448,8 +1448,8 @@ impl Organizer {
                 let text_x = r.x + 36.0;
                 let text_right = size_right - size_w - 12.0;
                 let top = r.y + (r.h - 34.0) / 2.0;
-                frame.text(&name, name_font, p.text, text_x, top, text_right - text_x, Align::Start);
-                frame.text(&sub, sub_font, p.text2, text_x, top + 18.0, text_right - text_x, Align::Start);
+                frame.text(&fitted_middle(frame, &name, name_font, text_right - text_x), name_font, p.text, text_x, top, text_right - text_x, Align::Start);
+                frame.text(&fitted_middle(frame, &sub, sub_font, text_right - text_x), sub_font, p.text2, text_x, top + 18.0, text_right - text_x, Align::Start);
                 // A type's or a time's share of the largest.
                 if self.tab != Tab::Largest {
                     let track = Rect { x: r.x + 34.0, y: r.y + r.h - 3.0 - 2.0, w: r.w - 34.0 - 10.0, h: 2.0 };
@@ -1732,7 +1732,7 @@ impl Organizer {
                 let _faint = faint(frame, if live { 1.0 } else { 0.55 });
                 fill(frame, p.control, r.x, r.y, r.w, r.h, 6.0);
                 frame.icon(if item.folder { Icon::Folder } else { kind_icon(item.kind) }, Point { x: r.x + 10.0 + 7.0, y: r.y + 16.0 }, 14.0, p.text2);
-                frame.text(&item.name, name_font, p.text, r.x + 32.0, frame.line_in(name_font, r.y, r.h), name_w, Align::Start);
+                frame.text(&fitted_middle(frame, &item.name, name_font, name_w), name_font, p.text, r.x + 32.0, frame.line_in(name_font, r.y, r.h), name_w, Align::Start);
                 let size = size_text(item.bytes, lang);
                 frame.text(&size, size_font, p.text2, r.x + 32.0 + name_w + 8.0, frame.line_in(size_font, r.y, r.h), frame.measure(&size, size_font) + 2.0, Align::Start);
             }
@@ -1935,10 +1935,10 @@ impl Organizer {
         r.y = r.y.clamp(8.0, (g.height - 8.0 - r.h).max(8.0));
         flyout(frame, p, r);
         let mut at_y = r.y + 10.0;
-        frame.text(&about.name, body(13.0, 600.0), p.text, r.x + 12.0, at_y, inner, Align::Start);
+        frame.text(&fitted_middle(frame, &about.name, body(13.0, 600.0), inner), body(13.0, 600.0), p.text, r.x + 12.0, at_y, inner, Align::Start);
         at_y += 22.0;
         for (line, font, color) in &lines {
-            frame.text(line, *font, *color, r.x + 12.0, at_y, inner, Align::Start);
+            frame.text(&fitted_middle(frame, line, *font, inner), *font, *color, r.x + 12.0, at_y, inner, Align::Start);
             at_y += 18.0;
         }
         at_y += 6.0;

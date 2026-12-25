@@ -7,7 +7,7 @@ use super::super::canvas::{Align, Canvas, Color, Fill, Font, Point};
 use super::super::icons::Icon;
 use super::super::text::{self, Lang};
 use super::super::theme::{Ink, Skin, Theme};
-use super::{fitted, name_shown, plate_round, rounded_outline, text_on_line, Block, Hit, HitBox, Lane, Rect, Scene, FACT_GAP, GLASS_ROW_ROUND, HEAD, LINE, PLOT};
+use super::{fitted_middle, name_shown, plate_round, rounded_outline, text_on_line, Block, Hit, HitBox, Lane, Rect, Scene, FACT_GAP, GLASS_ROW_ROUND, HEAD, LINE, PLOT};
 use crate::folders::{Change, Folder};
 use crate::todo::Day;
 use std::sync::Arc;
@@ -122,11 +122,11 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32,
         let line = frame.line_in(theme.small, y, ROW);
         let within = row.within.as_deref().map(|within| (within, frame.measure(within, theme.small)));
         let name_room = within.map_or(room, |(_, wide)| (room - 6.0 - wide.min(room * 0.4)).max(0.0));
-        let name = fitted(frame, &row.name, theme.small, name_room);
+        let name = fitted_middle(frame, &row.name, theme.small, name_room);
         frame.text(&name, theme.small, theme.text2.mix(theme.text, lit), name_left, line, name_room, Align::Start);
         if let Some((within, _)) = within {
             let from = frame.measure(&name, theme.small) + 6.0;
-            let shown = fitted(frame, within, theme.small, room - from);
+            let shown = fitted_middle(frame, within, theme.small, room - from);
             frame.text(&shown, theme.small, theme.text3, name_left + from, line, room - from, Align::Start);
         }
         hits.push((left - REACH, y, width + 2.0 * REACH, ROW, hit));
@@ -271,10 +271,10 @@ impl Card {
     pub(super) fn paint(&self, frame: &dyn Canvas, scene: &Scene, ink: Ink, (left, top, width): (f32, f32, f32)) {
         let theme = scene.theme;
         frame.key("storage.card.name");
-        frame.text(&fitted(frame, &self.name, theme.title, width), theme.title, theme.text, left, top + (HEAD - theme.title.size) / 2.0 - 1.0, width, Align::Start);
+        frame.text(&fitted_middle(frame, &self.name, theme.title, width), theme.title, theme.text, left, top + (HEAD - theme.title.size) / 2.0 - 1.0, width, Align::Start);
         let mut y = top + HEAD + 2.0;
         frame.key("storage.card.path");
-        frame.text(&fitted(frame, &self.path, theme.small, width), theme.small, theme.text3, left, y, width, Align::Start);
+        frame.text(&fitted_middle(frame, &self.path, theme.small, width), theme.small, theme.text3, left, y, width, Align::Start);
         y += LINE + PART;
         let told = match &self.told {
             Ok(told) => told,
@@ -326,7 +326,7 @@ impl Card {
             let row = y + FACT_GAP + at as f32 * (LINE + FACT_GAP);
             frame.key(&format!("storage.card.{at}"));
             let room = width - frame.measure(size, theme.small) - 12.0;
-            frame.text(&fitted(frame, name, theme.small, room), theme.small, theme.text, left, row, room, Align::Start);
+            frame.text(&fitted_middle(frame, name, theme.small, room), theme.small, theme.text, left, row, room, Align::Start);
             frame.text(size, theme.small, theme.text2, left, row, width, Align::End);
         }
     }

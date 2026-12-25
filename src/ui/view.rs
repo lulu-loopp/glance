@@ -2292,6 +2292,17 @@ pub struct Tile {
     group: Grouped,
 }
 
+impl Tile {
+    /// What it is called, as much of it as fits `room` in `font`: a file's with its start and its end (what tells it from
+    /// others is there as often, its version and its extension), words copied from their start.
+    fn named<'t>(&'t self, frame: &(impl Canvas + ?Sized), font: Font, room: f32) -> std::borrow::Cow<'t, str> {
+        match self.face {
+            Face::Picture { .. } | Face::Receiving { .. } => fitted_middle(frame, &self.label, font, room),
+            Face::Text(_) | Face::Link => fitted(frame, &self.label, font, room),
+        }
+    }
+}
+
 /// How a thing shown is of what holds things together (see `station::shelf::What::parts`): it is not; it holds them,
 /// so many, shown under it (`unfolded`) or not, its count pressed to show them or not (see `Hit::Unfold`); it is one
 /// of them, shown under what holds them.
@@ -7729,7 +7740,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                 paint_face(frame, theme, ink, tile, fx, fy, fw, fh, arriving.0);
                 arrival_glow(frame, theme, ink, arriving.1, (fx, fy, fw, fh));
                 // (Its name in the main ink, as the list's is; what it is and when under it, as the list's is.)
-                let shown = fitted(frame, &tile.label, theme.small, place.w);
+                let shown = tile.named(frame, theme.small, place.w);
                 match written {
                     Some(written) => {
                         // (Its field as wide as its picture, nothing of it out past the card.)
@@ -7752,7 +7763,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                 face_drawn(pressed, Rect { x: fx, y: fy, w: fw, h: fh });
                 paint_face(frame, theme, ink, tile, fx, fy, fw, fh, arriving.0);
                 arrival_glow(frame, theme, ink, arriving.1, (fx, fy, fw, fh));
-                let shown = fitted(frame, &tile.label, theme.small, TILE_W);
+                let shown = tile.named(frame, theme.small, TILE_W);
                 match written {
                     Some(written) => {
                         // (Its field as wide as the thing, its foot the thing's: nothing of it out past it, in a row as
@@ -7832,7 +7843,7 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                     right -= wide;
                 }
                 let words_room = right - x - LIST_PICTURE - 10.0 - if right < x + width { 8.0 } else { 0.0 };
-                let shown = fitted(frame, &tile.label, theme.body, words_room);
+                let shown = tile.named(frame, theme.body, words_room);
                 match written {
                     Some(written) => {
                         let field = naming::field_round_words(frame, theme.body, x + LIST_PICTURE + 10.0, y + 4.0, words_room);
@@ -9005,7 +9016,7 @@ fn paint_bench_station_page(frame: &dyn Canvas, scene: &Scene, ink: super::theme
         if let Some(said) = scene.naming.filter(|written| current && (named || footed) && written.of.names(*hit)).and_then(|written| written.said.as_deref()) {
             naming::paint_said_on(frame, theme, said, (cx, cy, side, side));
         }
-        let shown = if named { fitted(frame, &tile.label, theme.small, side + GRID_GAP - 2.0).to_string() } else { String::new() };
+        let shown = if named { tile.named(frame, theme.small, side + GRID_GAP - 2.0).to_string() } else { String::new() };
         match written {
             Some(written) => {
                 let field = naming::field_round_words(frame, theme.small, cx - GRID_GAP / 2.0 + naming::FIELD_OUT, cy + side + 2.0, side + GRID_GAP - 2.0 * naming::FIELD_OUT);

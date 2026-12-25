@@ -370,14 +370,39 @@ pub fn shown(since: Duration, lasts: Duration, came: Duration, goes: Duration) -
 }
 
 /// Whether Windows has its animation effects turned off ("Animation effects" in its accessibility settings): things
-/// that move then fade in place over `REDUCED`, and nothing loops. Never in a test, which is of what moves however this PC
+/// that move then fade in place over `REDUCED`, and nothing loops. Over a remote desktop, which turns them off whatever
+/// is chosen there, as the user has them set for themselves. Never in a test, which is of what moves however this PC
 /// is set (a remote desktop turns them off).
 #[cfg(all(windows, not(test)))]
 pub fn reduced() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SystemParametersInfoW, SM_REMOTESESSION, SPI_GETCLIENTAREAANIMATION};
     let mut animate = windows::core::BOOL(1);
     let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animate as *mut _ as *mut _), Default::default()) };
-    read.is_ok() && !animate.as_bool()
+    if read.is_err() || animate.as_bool() {
+        return false;
+    }
+    let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
+    !(remote && chosen_animated(&preferences()))
+}
+
+/// The user's own choices of Windows' effects, as they are kept (`UserPreferencesMask`): a bit for each setting of
+/// `SystemParametersInfo` from 0x1000 on, by twos. Empty where they cannot be read.
+#[cfg(all(windows, not(test)))]
+fn preferences() -> Vec<u8> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+    let mut kept = [0u8; 16];
+    let mut size = kept.len() as u32;
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!("Control Panel\\Desktop"), w!("UserPreferencesMask"), RRF_RT_REG_BINARY, None, Some(kept.as_mut_ptr() as *mut _), Some(&mut size)) };
+    if read.is_ok() { kept[..size as usize].to_vec() } else { Vec::new() }
+}
+
+/// Whether the user has animation effects on, by their choices `kept` (see `preferences`): the bit of
+/// SPI_GETCLIENTAREAANIMATION, 0x1042.
+#[cfg(windows)]
+fn chosen_animated(kept: &[u8]) -> bool {
+    const BIT: usize = (0x1042 - 0x1000) / 2;
+    kept.get(BIT / 8).is_some_and(|byte| byte & (1 << (BIT % 8)) != 0)
 }
 
 #[cfg(any(not(windows), test))]
@@ -821,6 +846,16 @@ impl Spring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user's own choice of animations is the bit Windows keeps it by: on as Windows comes, off with "Animation
+    /// effects" turned off, and off where nothing can be read.
+    #[cfg(windows)]
+    #[test]
+    fn the_animations_chosen_are_read_from_what_windows_keeps() {
+        assert!(chosen_animated(&[0x9e, 0x1e, 0x07, 0x80, 0x12, 0, 0, 0]));
+        assert!(!chosen_animated(&[0x90, 0x12, 0x03, 0x80, 0x10, 0, 0, 0]));
+        assert!(!chosen_animated(&[]));
+    }
 
     /// Pages turned slide joined, one page apart, the one turned to in place at the end alone. One turned to as they
     /// slide is put beyond those in view on its side, and the row goes on from where it was, not jumping; one turned

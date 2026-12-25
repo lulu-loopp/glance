@@ -1487,7 +1487,8 @@ fn paint_says(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, plate: &sup
                     None => {
                         let size = size_of_bytes(file.size);
                         let size_w = canvas.measure(&size, theme.small) + 1.0;
-                        canvas.text(&file.name, theme.small, theme.text, PAD + 30.0, middle, inner - 30.0 - size_w - 16.0, Align::Start);
+                        let room = inner - 30.0 - size_w - 16.0;
+                        canvas.text(&super::canvas::fitted_middle(canvas, &file.name, theme.small, room), theme.small, theme.text, PAD + 30.0, middle, room, Align::Start);
                         canvas.text(&size, theme.small, theme.text3, PAD + inner - 8.0 - size_w, middle, size_w, Align::Start);
                     }
                 }

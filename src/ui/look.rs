@@ -2782,8 +2782,8 @@ impl Looker {
         // What it is called, and what it is, under that, as far down from its top as from its side.
         let room = (right - left - 8.0).max(0.0);
         let top = pad;
-        frame.text(&title_text, title, theme.text, left, top, room, Align::Start);
-        frame.text(&about, small, theme.text3, left, top + 18.0, room, Align::Start);
+        frame.text(&super::canvas::fitted_middle(frame, &title_text, title, room), title, theme.text, left, top, room, Align::Start);
+        frame.text(&super::canvas::fitted_middle(frame, &about, small, room), small, theme.text3, left, top + 18.0, room, Align::Start);
     }
 
     /// Where its body is on a sheet laid out `(w, h)` large (DIPs on the sheet).
@@ -2895,7 +2895,8 @@ impl Looker {
                 frame.stroke_rounded(Fill::Solid(ring), at.x - 2.0, at.y - 2.0, at.w + 4.0, at.h + 4.0, radius + 2.0, 2.0);
             }
         }
-        frame.text(&member.name, self.font(11.5, 400.0), theme.text3, at.x, at.y + at.h + 4.0, at.w, Align::Start);
+        let small = self.font(11.5, 400.0);
+        frame.text(&super::canvas::fitted_middle(frame, &member.name, small, at.w), small, theme.text3, at.x, at.y + at.h + 4.0, at.w, Align::Start);
     }
 
     /// The picture of the file at `path` in `at`: its own (made for as many px as it takes) where it is `seen` as one,
@@ -2973,7 +2974,8 @@ impl Looker {
         let size_x = at.x + at.w - LIST_IN - LIST_SIZE;
         let written_x = size_x - 10.0 - LIST_WRITTEN;
         let name_x = at.x + LIST_IN + LIST_ICON + 11.0;
-        frame.text(&member.name, font, theme.text, name_x, middle(font), (written_x - 10.0 - name_x).max(0.0), Align::Start);
+        let room = (written_x - 10.0 - name_x).max(0.0);
+        frame.text(&super::canvas::fitted_middle(frame, &member.name, font, room), font, theme.text, name_x, middle(font), room, Align::Start);
         if let Some(written) = member.written {
             frame.text(&super::text::since(written, crate::station::now_ms(), self.lang), small, theme.text3, written_x, middle(small), LIST_WRITTEN, Align::Start);
         }

@@ -8,6 +8,7 @@
 //! sends to it then while it does not receive is turned away.
 
 use super::*;
+use crate::ui::canvas::fitted_middle;
 use crate::nearby::Sending;
 use crate::station::clipboard::Content;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
@@ -635,7 +636,10 @@ impl Ui {
             let size_x = remove.x - 12.0 - size_w;
             text_centred(frame, &size, hint, palette.text2, size_x, cy, size_w + 1.0, Align::Start);
             let name_x = left + ITEM_INSET;
-            text_centred(frame, &chosen.name, label, palette.text, name_x, cy, size_x - 16.0 - name_x, Align::Start);
+            let room = size_x - 16.0 - name_x;
+            // (Words sent are told from their start.)
+            let name = if matches!(chosen.content, Content::Files(_)) { fitted_middle(frame, &chosen.name, label, room) } else { chosen.name.as_str().into() };
+            text_centred(frame, &name, label, palette.text, name_x, cy, room, Align::Start);
             row += ITEM;
         }
         if more > 0 {
