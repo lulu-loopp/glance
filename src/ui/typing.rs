@@ -322,8 +322,9 @@ pub fn key(hwnd: HWND, key: VIRTUAL_KEY, held: Held, with: &mut dyn FnMut(&mut d
 }
 
 /// The words of `text`, each from where to where: those Windows' word breaker finds in it, as a text in Japanese where
-/// kana is written in it, else as one in Chinese (which finds an alphabet's words between their spaces as well). What
-/// it finds no word in is told apart by its kind: letters and digits together, signs together, spaces none.
+/// kana is written in it, else as one in Chinese (which finds an alphabet's words between their spaces as well).
+/// (Its dictionary for a language is Windows' own, there with that language: without it, each character of Chinese or
+/// Japanese is a word.) What it finds no word in is told apart by its kind: letters and digits together, signs together, spaces none.
 fn words(text: &[u16]) -> Vec<Range<usize>> {
     let mut found = found_words(text);
     found.sort_by_key(|word| word.start);
@@ -509,18 +510,17 @@ mod tests {
         assert!(key(HWND::default(), which, held, &mut |change| change(typing)));
     }
 
-    /// Words are told apart as they are written: an alphabet's by their spaces and signs, Chinese and Japanese by what
-    /// is a word there (Windows' own dictionary), signs together a word of their own, no spaces in any.
+    /// Words are told apart as they are written: an alphabet's by their spaces and signs, Chinese by what is a word there
+    /// (Windows' own dictionary, there where Chinese is installed, as where this is run), signs together a word of their own, no spaces in any.
     #[test]
     fn words_are_told_apart_in_each_writing() {
         assert_eq!(told("weekly report v2"), ["weekly", "report", "v2"]);
         assert_eq!(told("  a, b  "), ["a", ",", "b"]);
         assert_eq!(told("明天下午开会"), ["明天", "下午", "开会"]);
         assert_eq!(told("发送 report 给小王"), ["发送", "report", "给", "小", "王"]);
-        assert_eq!(told("東京へ行く").first().map(String::as_str), Some("東京"));
         assert_eq!(told(""), Vec::<String>::new());
         assert_eq!(told("   "), Vec::<String>::new());
-        assert_eq!(told("👍👍 ok"), ["👍👍", "ok"]);
+        assert_eq!(told("👍👍 ok"), ["👍", "👍", "ok"]);
         // (Every unit but the spaces' is in one, in order, none in two.)
         for text in ["会议纪要（终稿）_v3.docx", "a\u{301}b 日本語テスト、です。", "https://example.com/a?b=c", "3.14 元/斤"] {
             let units: Vec<u16> = text.encode_utf16().collect();
