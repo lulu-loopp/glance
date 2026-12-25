@@ -2501,10 +2501,12 @@ mod listing {
     fn the_first_of_a_day_comes_in() {
         let day = Day::of(2026, 12, 24).unwrap();
         let start = Instant::now();
+        // (Made first: a lane made places the rows of its own day.)
+        let added = [row(1)];
         assert!(!rows_placed(day, &[], start).2);
-        let (at, _, moving) = rows_placed(day, &[row(1)], start);
+        let (at, _, moving) = rows_placed(day, &added, start);
         assert!(moving && f32::from_bits(at[0].1) < 0.01);
-        let (at, _, moving) = rows_placed(day.plus(1), &[row(1)], start);
+        let (at, _, moving) = rows_placed(day.plus(1), &added, start);
         assert!(!moving && f32::from_bits(at[0].1) == 1.0);
     }
 }
