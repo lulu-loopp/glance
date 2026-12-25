@@ -12,6 +12,7 @@
 //! List tells one owner's from another's (iCloud answers `caldav.icloud.com` from `p12-caldav.icloud.com`), never on to
 //! another, nor a calendar any server lists elsewhere (see `trusted`).
 
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, SystemTime};
 
 use crate::calendar::ics::{self, Component, Property};
@@ -21,6 +22,11 @@ use crate::net::{self, Redirects, Request, Response};
 const MOST: usize = 16 << 20;
 /// How far before and after now a calendar's events are read.
 const SPAN: (Duration, Duration) = (Duration::from_secs(400 * 86_400), Duration::from_secs(800 * 86_400));
+/// The longest time one query asks for: a server may refuse a longer one, as DingTalk's does past about two years
+/// (400 Bad Request).
+const QUERY_MOST: Duration = Duration::from_secs(600 * 86_400);
+/// When DingTalk came out (the end of 2014): no event of its calendars comes again since before it (see `asked_before`).
+const DINGTALK_BEGAN: Duration = Duration::from_secs(1_417_392_000);
 /// How many redirects and links are followed in finding the calendars.
 const HOPS: usize = 6;
 /// How many events one calendar-multiget asks for at most.
@@ -178,36 +184,90 @@ pub fn read(url: &str, login: &Login, since: Option<&str>, name: &str, now: Syst
     if since.is_some() && tag.as_deref() == since {
         return Ok(Read::Same);
     }
-    let (from, till) = (now - SPAN.0, now + SPAN.1);
-    let asked = format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="{}" end="{}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#,
-        stamp(from),
-        stamp(till)
-    );
-    let (queried, answer) = ask("REPORT", url, &site, login, "1", &asked)?;
-    let (given, wanting) = held(&answer);
-    let mut datas: Vec<String> = given.into_iter().map(|(_, data)| data).collect();
+    let mut datas: Vec<String> = Vec::new();
     let mut whole = true;
-    let mut size: usize = datas.iter().map(String::len).sum();
-    // (Events the query named and did not give, as Feishu's server answers it: asked for by name, some at a time, of
-    // the calendar where the query was answered from, each found given by where it is, whatever way the server writes
-    // that.)
-    for some in wanting.chunks(MULTIGET_MOST) {
+    let mut size: usize = 0;
+    // (Where each event given or named so far is: one that lasts, or comes again, past a query's end is in the next
+    // one's answer too.)
+    let mut met: HashSet<String> = HashSet::new();
+    let (from, till) = (now - SPAN.0, now + SPAN.1);
+    // (The time round now first, so that an event in it is taken there, whatever it is.)
+    let mut waiting: VecDeque<(SystemTime, SystemTime)> = queries(from, till).into();
+    waiting.extend(asked_before(&site, from).map(|began| queries(began, from)).unwrap_or_default());
+    while let Some((start, end)) = waiting.pop_front() {
+        let asked = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="{}" end="{}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#,
+            stamp(start),
+            stamp(end)
+        );
+        // (Of the time before, only what comes again is taken: the rest was over by then.)
+        let wanted = |data: &String| start >= from || comes_again(data);
+        let (queried, answer) = ask("REPORT", url, &site, login, "1", &asked)?;
+        let (given, wanting) = unmet(&queried, held(&answer), &mut met);
+        let given: Vec<String> = given.into_iter().filter(wanted).collect();
+        size += given.iter().map(String::len).sum::<usize>();
+        datas.extend(given);
+        // (Events the query named and did not give, as Feishu's server answers it: asked for by name, some at a time,
+        // of the calendar where the query was answered from, each found given by where it is, whatever way the server
+        // writes that.)
+        for some in wanting.chunks(MULTIGET_MOST) {
+            if size > MOST {
+                return Err(Why::TooLarge);
+            }
+            let (at, got) = ask("REPORT", &queried, &site, login, "1", &multiget(some))?;
+            let (given, _) = held(&got);
+            let (taken, all_given) = asked_for(&queried, some, &at, given);
+            whole &= all_given;
+            let taken: Vec<String> = taken.into_iter().filter(wanted).collect();
+            size += taken.iter().map(String::len).sum::<usize>();
+            datas.extend(taken);
+        }
         if size > MOST {
             return Err(Why::TooLarge);
         }
-        let (at, got) = ask("REPORT", &queried, &site, login, "1", &multiget(some))?;
-        let (given, _) = held(&got);
-        let (taken, all_given) = asked_for(&queried, some, &at, given);
-        whole &= all_given;
-        size += taken.iter().map(String::len).sum::<usize>();
-        datas.extend(taken);
-    }
-    if size > MOST {
-        return Err(Why::TooLarge);
     }
     let (calendar, all_read) = together(&datas, name);
     Ok(Read::Changed(calendar.into_bytes(), tag.filter(|_| whole && all_read)))
+}
+
+/// The time from `from` to `till` as the queries it is asked in, one after another with nothing between them, each no
+/// longer than `QUERY_MOST`.
+fn queries(from: SystemTime, till: SystemTime) -> Vec<(SystemTime, SystemTime)> {
+    let mut asked = Vec::new();
+    let mut at = from;
+    while at < till {
+        let end = till.min(at + QUERY_MOST);
+        asked.push((at, end));
+        at = end;
+    }
+    asked
+}
+
+/// Since when the time before `from` is asked for too, of the server at `site`: none where it is not. A query's answer
+/// is to hold each event that comes again in the time asked for, whenever it first was (RFC 4791 9.9), and DingTalk's
+/// holds only those whose first time is in it (a weekly event was not in the answer for any week after its first, on
+/// 2026-12-25): those begun before `from` are found by asking for the time they began in.
+fn asked_before(site: &str, from: SystemTime) -> Option<SystemTime> {
+    let host = site.split(':').next().unwrap_or_default().to_ascii_lowercase();
+    let began = SystemTime::UNIX_EPOCH + DINGTALK_BEGAN;
+    ((host == "dingtalk.com" || host.ends_with(".dingtalk.com")) && began < from).then_some(began)
+}
+
+/// Whether the calendar `data` holds an event that comes again.
+fn comes_again(data: &String) -> bool {
+    ics::read(data.as_bytes()).is_ok_and(|read| {
+        let events = read.iter().filter(|calendar| calendar.name == "VCALENDAR").flat_map(|calendar| &calendar.components).filter(|inner| inner.name == "VEVENT");
+        events.into_iter().any(|event| event.property("RRULE").is_some() || event.property("RDATE").is_some())
+    })
+}
+
+/// Of the events a query answered from `at` gave and named (see `held`), the data of those given and the `href`s of
+/// those named that are not among `met` (where each is, as `same_form` has it), put there.
+fn unmet(at: &str, (given, wanting): (Vec<(String, String)>, Vec<String>), met: &mut HashSet<String>) -> (Vec<String>, Vec<String>) {
+    let mut first = |href: &str| met.insert(same_form(&resolved(at, href)));
+    let given = given.into_iter().filter(|(href, _)| first(href)).map(|(_, data)| data).collect();
+    let wanting = wanting.into_iter().filter(|href| first(href)).collect();
+    (given, wanting)
 }
 
 /// What the responses `answer` hold: each event given, where it is and its data, and the `href`s of those not given.
@@ -291,7 +351,7 @@ fn xml_escaped(text: &str) -> String {
 /// asked each for). A zone's name (its TZID) is its calendar's own: one named as another calendar's zone and not the
 /// same is named anew (its name and a number after it, a name none of them gives a zone of its own), with its events.
 fn together(datas: &[String], name: &str) -> (String, bool) {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     let mut zones: Vec<Component> = Vec::new();
     let mut events: Vec<Component> = Vec::new();
     let mut all = true;
@@ -888,8 +948,10 @@ mod tests {
         let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} not set"));
         let login = Login { user: var("GLANCE_CALDAV_USER"), password: var("GLANCE_CALDAV_PASSWORD") };
         let found = find(&var("GLANCE_CALDAV_SERVER"), &login).unwrap();
+        // (Read as it will be this many days from now, where that is said: what began long ago is in it still.)
+        let later: u64 = std::env::var("GLANCE_CALDAV_DAYS_ON").map_or(0, |days| days.parse().unwrap());
         for calendar in &found {
-            let Read::Changed(bytes, tag) = read(&calendar.url, &login, None, &calendar.name, SystemTime::now()).unwrap() else { panic!("asked whole") };
+            let Read::Changed(bytes, tag) = read(&calendar.url, &login, None, &calendar.name, SystemTime::now() + Duration::from_secs(later * 86_400)).unwrap() else { panic!("asked whole") };
             let mut events = Vec::new();
             let read = ics::read(&bytes).unwrap();
             read[0].each("VEVENT", &mut events);
@@ -912,6 +974,58 @@ mod tests {
             assert!(matches!(super::read(&calendar.url, &login, tag.as_deref(), &calendar.name, SystemTime::now()).unwrap(), Read::Same) || tag.is_none());
         }
         assert!(!found.is_empty());
+    }
+
+    /// The time read is asked for in queries that meet end to end, none longer than a server may take.
+    #[test]
+    fn a_long_time_is_asked_for_in_queries_end_to_end() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_000_000);
+        let (from, till) = (now - SPAN.0, now + SPAN.1);
+        let asked = queries(from, till);
+        assert_eq!((asked[0].0, asked[asked.len() - 1].1), (from, till));
+        assert!(asked.windows(2).all(|two| two[0].1 == two[1].0));
+        assert!(asked.iter().all(|(from, till)| from < till && till.duration_since(*from).unwrap() <= QUERY_MOST));
+        let day = Duration::from_secs(86_400);
+        assert_eq!(queries(now, now + day), vec![(now, now + day)]);
+        assert_eq!(queries(now, now + QUERY_MOST + day), vec![(now, now + QUERY_MOST), (now + QUERY_MOST, now + QUERY_MOST + day)]);
+    }
+
+    /// DingTalk alone is asked for the time since it came out, up to the time round now.
+    #[test]
+    fn dingtalk_is_asked_for_what_began_before() {
+        let from = SystemTime::UNIX_EPOCH + Duration::from_secs(1_763_000_000);
+        let began = SystemTime::UNIX_EPOCH + DINGTALK_BEGAN;
+        assert_eq!(stamp(began), "20141201T000000Z");
+        for site in ["calendar.dingtalk.com", "Calendar.DingTalk.com:443"] {
+            assert_eq!(asked_before(site, from), Some(began));
+        }
+        for site in ["caldav.feishu.cn", "caldav.icloud.com", "notdingtalk.com", "dingtalk.com.example.com"] {
+            assert_eq!(asked_before(site, from), None);
+        }
+        assert_eq!(asked_before("calendar.dingtalk.com", began), None);
+    }
+
+    /// An event comes again by its rule or by its dates, its zone's rules not being its own.
+    #[test]
+    fn an_event_that_comes_again_is_told_from_one_that_does_not() {
+        let event = |more: &str| format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Z\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0800\r\nTZOFFSETTO:+0800\r\nRRULE:FREQ=YEARLY\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Z:20200101T090000\r\n{more}END:VEVENT\r\nEND:VCALENDAR\r\n");
+        assert!(!comes_again(&event("")));
+        assert!(!comes_again(&event("DESCRIPTION:RRULE:FREQ=WEEKLY\r\n")));
+        assert!(comes_again(&event("RRULE:FREQ=WEEKLY\r\n")));
+        assert!(comes_again(&event("RDATE;TZID=Z:20200103T090000\r\n")));
+        assert!(!comes_again(&"nothing".to_string()));
+    }
+
+    /// An event in two queries' answers is taken once, however each writes where it is, given or only named.
+    #[test]
+    fn an_event_in_two_queries_is_taken_once() {
+        let at = "https://dav.example.com/u/primary/";
+        let given = |href: &str, data: &str| (href.to_string(), data.to_string());
+        let mut met = HashSet::new();
+        let first = unmet(at, (vec![given("/u/primary/a.ics", "a"), given("b%7E.ics", "b")], vec!["c.ics".into()]), &mut met);
+        assert_eq!(first, (vec!["a".to_string(), "b".into()], vec!["c.ics".to_string()]));
+        let second = unmet(at, (vec![given("https://DAV.example.com/u/primary/a.ics", "a"), given("d.ics", "d")], vec!["/u/primary/b~.ics".into(), "c.ics".into(), "e.ics".into()]), &mut met);
+        assert_eq!(second, (vec!["d".to_string()], vec!["e.ics".to_string()]));
     }
 
     /// Events a query names without their data (as Feishu's server answers) are asked for by name in a multiget; those
