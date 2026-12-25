@@ -660,14 +660,20 @@ impl Menu {
             // Its bar's thumb held: turned as it is dragged, wherever the pointer goes, let go as the button comes up.
             WM_LBUTTONDOWN if in_sub.is_none() && self.on_thumb(x, y).is_some() => {
                 self.held = self.on_thumb(x, y);
-                Handled::Taken
+                // (None lit as they pass under it: one no longer seen was the keys' to choose.)
+                self.follow_sub(None);
+                self.light(None)
             }
             WM_MOUSEMOVE if self.held.is_some() => {
                 self.pointer = Some((x, y));
                 let y = y as f32 / self.scale - self.room - self.held.unwrap_or_default();
                 self.turn(self.sheet.turned_by_thumb(y))
             }
-            WM_LBUTTONUP if self.held.take().is_some() => Handled::Taken,
+            WM_LBUTTONUP if self.held.take().is_some() => {
+                let row = self.row_at(x, y);
+                self.follow_sub(row);
+                self.light(row)
+            }
             WM_MOUSEMOVE if self.pointer == Some((x, y)) => Handled::Taken,
             WM_MOUSEMOVE => {
                 self.pointer = Some((x, y));
@@ -1743,6 +1749,27 @@ mod tests {
         assert_eq!(menu.led_to(VIRTUAL_KEY(u16::from(b'F'))), Some(1), "round again");
         menu.lit = Some(10);
         assert_eq!(menu.led_to(VK_NEXT), Some(11));
+        menu.window.destroy();
+    }
+
+    /// Its bar's thumb dragged, no choice is left lit that it no longer shows: none while it is held, then the one under
+    /// the pointer. (The one lit before was chosen by Enter, out of sight.)
+    #[test]
+    fn a_choice_scrolled_away_by_the_thumb_is_not_left_lit() {
+        let mut menu = unshown(24, 9.0 * ROW, 0);
+        menu.lit = Some(1);
+        let (top, _) = menu.sheet.thumb().unwrap();
+        let (x, y) = ((menu.room + menu.sheet.width - 5.0) as i32, (menu.room + top) as i32 + 4);
+        let message = |message: u32, y: i32| MSG { message, lParam: windows::Win32::Foundation::LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF)), ..Default::default() };
+        let _ = menu.handle(&message(WM_LBUTTONDOWN, y));
+        assert!(menu.held.is_some());
+        assert_eq!(menu.lit, None);
+        let _ = menu.handle(&message(WM_MOUSEMOVE, y + 1000));
+        assert_eq!(menu.sheet.scroll, menu.sheet.height - menu.sheet.shown);
+        assert_eq!(menu.lit, None);
+        let foot = (menu.room + menu.sheet.shown) as i32 - 10;
+        let _ = menu.handle(&message(WM_LBUTTONUP, foot));
+        assert_eq!(menu.lit, Some(23));
         menu.window.destroy();
     }
 

@@ -1007,11 +1007,10 @@ impl Gfx {
         }
         // (An x between figures kept an x: Inter writes it as a times sign, and a file's "7x24" was read as another
         // name.)
-        for (at, _) in wide.iter().enumerate().filter(|(at, unit)| matches!(**unit, 0x58 | 0x78) && *at > 0) {
-            if wide[..at].iter().any(|unit| (0x30..=0x39).contains(unit)) {
-                let range = DWRITE_TEXT_RANGE { startPosition: at as u32, length: 1 };
-                unsafe { layout.SetTypography(self.plain_x(), range).unwrap() };
-            }
+        // (All of the text so: a range for each x, a long text of them took minutes.)
+        if x_after_a_figure(&wide) {
+            let range = DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 };
+            unsafe { layout.SetTypography(self.plain_x(), range).unwrap() };
         }
         self.layouts.borrow_mut().insert(key, (layout.clone(), Instant::now()));
         layout
@@ -4159,8 +4158,31 @@ pub(crate) fn threads_now() -> usize {
     count
 }
 
+/// Whether an x or X in `wide` (UTF-16) comes after a figure anywhere before it (see `laid_out`).
+fn x_after_a_figure(wide: &[u16]) -> bool {
+    wide.iter().position(|unit| (0x30..=0x39).contains(unit)).is_some_and(|figure| wide[figure..].iter().any(|unit| matches!(unit, 0x58 | 0x78)))
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// An x after a figure anywhere before it is told, in one go over the text. A long text of hundreds of thousands of
+    /// them is laid out as another is: told each on its own, it took DirectWrite minutes, and from the first to the last
+    /// alone, it could not be laid out at all.
+    #[test]
+    fn a_text_with_an_x_after_a_figure_is_laid_out() {
+        let of = |text: &str| super::x_after_a_figure(&text.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(["7x24", "box 1920 X 1080", "xx no figure x", "no x after 7", ""].map(of), [true, true, false, false, false]);
+        assert!(!of(&"x".repeat(1 << 20)));
+        let _device = super::held().unwrap();
+        let gfx = super::Gfx::new().unwrap();
+        let font = super::super::canvas::Font::new(super::super::canvas::Family::Mono, 12.5, 400.0);
+        let from = std::time::Instant::now();
+        for text in [format!("1{}", "x".repeat(1 << 20)), "0xa ".repeat(1 << 18), format!("{} 7x24", "国".repeat(1 << 17))] {
+            assert!(gfx.wrapped_height(&text, font, 600.0) > 1000.0);
+        }
+        assert!(from.elapsed() < std::time::Duration::from_secs(20), "{:?}", from.elapsed());
+    }
     use super::{room, sized_by_hand, sizing};
 
     /// Another window drawn on the thread while one is sized by hand, not sized itself, is drawn at rest, and once it

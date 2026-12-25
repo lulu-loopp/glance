@@ -357,18 +357,30 @@ fn opening(now: Instant) -> (f32, bool) {
 
 thread_local! {
     /// Where the words written on a lane were last drawn as they are written in (DIPs from the left of where a press on
-    /// them is told from, see `HitBox`): before it where they are moved along for the caret to show.
-    static WORDS_AT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    /// them is told from, see `HitBox`): before it where they are moved along for the caret to show. Each of the to-dos'
+    /// field, the item written in where it shows and the calendar's form its own: all may be drawn in one frame.
+    static WORDS_AT: std::cell::Cell<[f32; 3]> = const { std::cell::Cell::new([0.0; 3]) };
 }
 
-/// See `WORDS_AT`.
-pub fn words_at() -> f32 {
-    WORDS_AT.with(std::cell::Cell::get)
+/// Which of `WORDS_AT` is that of the words where `hit` is.
+fn words_of(hit: Hit) -> usize {
+    match hit {
+        Hit::Calendar(_) => 0,
+        Hit::Todo(TodoHit::Words(..)) => 1,
+        _ => 2,
+    }
 }
 
-/// The words written on a lane drawn at `at` (see `WORDS_AT`).
-pub(super) fn words_drawn(at: f32) {
-    WORDS_AT.with(|words| words.set(at));
+/// Where the words written where `hit` is were last drawn (see `WORDS_AT`).
+pub fn words_at(hit: Hit) -> f32 {
+    WORDS_AT.get()[words_of(hit)]
+}
+
+/// The words written where `hit` is drawn at `at` (see `WORDS_AT`).
+pub(super) fn words_drawn(hit: Hit, at: f32) {
+    let mut words = WORDS_AT.get();
+    words[words_of(hit)] = at;
+    WORDS_AT.set(words);
 }
 
 /// Where the caret was last drawn in the field (see `CARET`).
@@ -592,10 +604,10 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
         }
     }
     frame.unclip();
-    // Nothing to do: said where the items would be, as the last of them goes.
+    // Nothing to do: said where the items would be, as the last of them goes, and the line of those done.
     if undone == 0 && done == 0 {
         let says = lang.pick("没有待办事项", "No to-dos");
-        frame.fade(1.0 - still_shown(Where::Lane, now));
+        frame.fade(1.0 - still_shown(Where::Lane, now).max(line));
         frame.text(says, small, theme.text3, left, frame.line_in(small, top, ROW), width, Align::Start);
         frame.unfade();
     }
@@ -657,7 +669,7 @@ fn paint_field(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f
     }
     // (Only the window its words are written in shows any: see `ui::todo::field`.)
     if !field.text.is_empty() {
-        words_drawn(words_left - shift - left);
+        words_drawn(Hit::Todo(TodoHit::Field), words_left - shift - left);
     }
     hits.push((left, y, width, FIELD, Hit::Todo(TodoHit::Field)));
 }
@@ -802,7 +814,7 @@ fn paint_edit(frame: &dyn Canvas, scene: &Scene, (left, y, room): (f32, f32, f32
     frame.unclip();
     CARET.with(|caret| caret.set((caret_x - shift, caret_top - y, caret_tall, font.size)));
     EDIT_SHIFT.with(|kept| kept.set(shift));
-    words_drawn(-shift);
+    words_drawn(Hit::Todo(TodoHit::Words(edit.n, edit.key)), -shift);
 }
 
 /// The line of those done at (`left`, `y`), `width` across: how many, folded or open (a press on it turns it), and what
@@ -932,6 +944,16 @@ mod done {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each of what is written in on the lanes keeps where its own words were drawn, whichever is drawn after it.
+    #[test]
+    fn each_field_keeps_where_its_words_are() {
+        let (field, item, form) = (Hit::Todo(TodoHit::Field), Hit::Todo(TodoHit::Words(3, 77)), Hit::Calendar(crate::ui::view::calendar::CalendarHit::Field));
+        words_drawn(field, 38.0);
+        words_drawn(item, 0.0);
+        words_drawn(form, -12.0);
+        assert_eq!([field, item, form].map(words_at), [38.0, 0.0, -12.0]);
+    }
 
     /// The search's lane and a to-do field in each skin, at rest and under the pointer, over a picture of a desktop:
     /// `GLANCE_BACKDROP=<png> GLANCE_OUT=<png> cargo test --features studio --lib -- --ignored fields_pictured` draws it.
