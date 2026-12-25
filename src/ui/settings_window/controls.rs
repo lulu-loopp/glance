@@ -144,11 +144,13 @@ pub(crate) enum Keyed {
 pub(crate) struct Focus<T> {
     on: Option<T>,
     at: usize,
+    /// Whether what it was on is gone: the page has the focus still, on nothing, and the next stop is the one now there.
+    lost: bool,
 }
 
 impl<T> Default for Focus<T> {
     fn default() -> Self {
-        Focus { on: None, at: 0 }
+        Focus { on: None, at: 0, lost: false }
     }
 }
 
@@ -158,16 +160,28 @@ impl<T: Clone + PartialEq> Focus<T> {
     }
 
     pub fn clear(&mut self) {
-        self.on = None;
+        (self.on, self.lost) = (None, false);
+    }
+
+    /// What it was on is gone: no key acts till it is moved to another stop.
+    pub fn lose(&mut self) {
+        self.lost |= self.on.take().is_some();
+    }
+
+    /// Whether the page has the focus, on a stop or where one was.
+    pub fn is_here(&self) -> bool {
+        self.on.is_some() || self.lost
     }
 
     pub fn set(&mut self, on: T, stops: &[T]) {
         self.at = stops.iter().position(|stop| *stop == on).unwrap_or(self.at);
+        self.lost = false;
         self.on = Some(on);
     }
 
     /// Onto the page from the list of pages: its first stop, or (`back`) its last. Whether it has any.
     pub fn enter(&mut self, stops: &[T], back: bool) -> bool {
+        self.lost = false;
         self.at = if back { stops.len().saturating_sub(1) } else { 0 };
         self.on = stops.get(self.at).cloned();
         self.on.is_some()
@@ -175,6 +189,7 @@ impl<T: Clone + PartialEq> Focus<T> {
 
     /// To the next stop (`back`: the one before): round to the other end where it `wraps`, else whether there was one.
     pub fn step(&mut self, stops: &[T], back: bool, wraps: bool) -> bool {
+        let gone = std::mem::take(&mut self.lost) || self.on.is_some();
         if stops.is_empty() {
             self.on = None;
             return false;
@@ -191,8 +206,8 @@ impl<T: Clone + PartialEq> Focus<T> {
                 }
             },
             // (The stop it was on gone: the one now in its place, or the one before that.)
-            (None, false) if self.on.is_some() => self.at.min(stops.len() - 1),
-            (None, true) if self.on.is_some() => self.at.saturating_sub(1).min(stops.len() - 1),
+            (None, false) if gone => self.at.min(stops.len() - 1),
+            (None, true) if gone => self.at.saturating_sub(1).min(stops.len() - 1),
             (None, false) => 0,
             (None, true) => stops.len() - 1,
         };
@@ -249,5 +264,13 @@ mod focus_tests {
         focus.set(3, &[1, 2, 3]);
         assert!(focus.step(&[1], false, false));
         assert_eq!(focus.on(), Some(&1));
+        // Let go of as it went: on nothing, still the page's.
+        focus.set(2, &[1, 2, 3]);
+        focus.lose();
+        assert!(focus.on().is_none() && focus.is_here());
+        assert!(focus.step(&[1, 3], false, false));
+        assert_eq!(focus.on(), Some(&3));
+        focus.clear();
+        assert!(!focus.is_here());
     }
 }

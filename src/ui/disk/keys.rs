@@ -59,7 +59,7 @@ impl Organizer {
                 stops.push(target);
             } else if !std::mem::replace(&mut listed, true) {
                 // (A tool of the row the focus is on: the list's stop meanwhile.)
-                let tool = self.focus_on.on().filter(|on| matches!(on, Target::RowAdd(_) | Target::RowRelease(_))).cloned();
+                let tool = self.focus_on.on().filter(|on| matches!(on, Target::RowAdd(_) | Target::RowRelease(_)) && self.drawn(on)).cloned();
                 stops.push(tool.or(row.clone()).unwrap_or(target));
             }
         }
@@ -101,9 +101,66 @@ impl Organizer {
         self.keyboard && matches!(self.focus_on.on(), Some(Target::Map | Target::AddTool(_) | Target::ReleaseTool(_)))
     }
 
+    /// Whether `target` was there to be pressed as the page was last drawn.
+    fn drawn(&self, target: &Target) -> bool {
+        self.targets.iter().any(|(_, spot)| spot == target)
+    }
+
+    /// How a block is known from one reading to the next.
+    fn block_id(placed: &Placed) -> BlockId {
+        let (node, many) = match &placed.block.item {
+            Item::Node(node) => (*node, false),
+            Item::Many { folder, .. } => (*folder, true),
+        };
+        BlockId { many, what: placed.shown.tree.nodes[node].what, path: placed.shown.paths[node].clone() }
+    }
+
+    /// The block the keyboard is on, where the map has it still: its place in the layout.
+    pub(super) fn block_selected(&self) -> Option<usize> {
+        let id = self.block_on.as_ref()?;
+        self.laid.iter().position(|placed| Self::block_id(placed) == *id)
+    }
+
+    fn select_block(&mut self, at: Option<usize>) {
+        self.block_on = at.and_then(|at| self.laid.get(at)).map(Self::block_id);
+    }
+
+    /// The block told of and with its tools up: the keyboard's while it is on the map, else the one under the pointer.
+    pub(super) fn pointed(&self) -> Option<usize> {
+        if self.on_map() { self.block_selected() } else { self.hover }
+    }
+
+    /// The focus kept on what it was on as the page shows another reading: a file's row wherever it is listed now, its
+    /// tool only where it is still there. On nothing where what it was on is gone, so that no key acts on another.
+    pub(super) fn refocus(&mut self) {
+        let row = self.row_on.as_ref().and_then(|path| self.shown.as_ref()?.detail.rows.iter().position(|row| row.path == *path));
+        let moved = |target: &Target| match target {
+            Target::Row(_) => row.map(Target::Row),
+            Target::RowAdd(_) => row.map(Target::RowAdd),
+            Target::RowRelease(_) => row.map(Target::RowRelease),
+            Target::AddTool(_) | Target::ReleaseTool(_) => Some(Target::Map),
+            other => Some(other.clone()),
+        };
+        match self.focus_on.on().map(moved) {
+            Some(Some(on)) if self.focus_on.on() != Some(&on) => self.focus_on.set(on, &[]),
+            Some(None) => self.focus_on.lose(),
+            _ => {}
+        }
+        self.focus_before = self.focus_before.take().and_then(|before| moved(&before));
+    }
+
+    /// Another drive or another PC shown: what the focus was on of the one before is not there, whatever is listed in its
+    /// place (another PC's file may have the same path).
+    pub(super) fn focus_elsewhere(&mut self) {
+        (self.row_on, self.block_on, self.focus_before) = (None, None, None);
+        if matches!(self.focus_on.on(), Some(Target::Row(_) | Target::RowAdd(_) | Target::RowRelease(_) | Target::AddTool(_) | Target::ReleaseTool(_) | Target::PlateAct(_))) {
+            self.focus_on.lose();
+        }
+    }
+
     /// The block the keyboard is on, and where its tag is told from (the window's DIPs).
     pub(super) fn focused_block(&self) -> Option<(usize, (f32, f32))> {
-        let at = self.hover.filter(|_| self.on_map() && self.plate.is_none())?;
+        let at = self.block_selected().filter(|_| self.on_map() && self.plate.is_none())?;
         let block = self.laid.get(at)?.block.at;
         Some((at, (self.map_at.x + block.x + block.w.min(160.0) / 2.0, self.map_at.y + block.y + block.h.min(80.0) / 2.0)))
     }
@@ -135,7 +192,7 @@ impl Organizer {
 
     /// Whether the page has the keyboard's focus.
     pub fn has_focus(&self) -> bool {
-        self.focus_on.on().is_some()
+        self.focus_on.is_here()
     }
 
     /// The focus gone to the window's list of pages, by a press there.
@@ -150,8 +207,9 @@ impl Organizer {
         if let Some(at) = self.pointer.take() {
             self.pointer_was = Some(at);
         }
-        self.hover = match self.focus_on.on() {
-            Some(Target::Map | Target::AddTool(_) | Target::ReleaseTool(_)) => self.hover.or_else(|| self.first_block()),
+        self.hover = None;
+        self.row_on = match self.focus_on.on() {
+            Some(Target::Row(at) | Target::RowAdd(at) | Target::RowRelease(at)) => self.shown.as_ref().and_then(|shown| shown.detail.rows.get(*at)).map(|row| row.path.clone()),
             _ => None,
         };
         if let Some(at) = self.focused_row() {
@@ -180,10 +238,12 @@ impl Organizer {
         if !self.has_focus() {
             return Keyed::Not;
         }
-        let was = std::mem::replace(&mut self.keyboard, true);
-        // (Used again after the pointer: shown where the focus is first, a key that moves it from there after.)
-        if !was {
+        // (Used again after the pointer: where the focus is shown first, before a key does anything to it.)
+        if !std::mem::replace(&mut self.keyboard, true) {
             self.focused();
+            if matches!(key, VK_SPACE | VK_RETURN | VK_DELETE | VK_APPS) || key == VK_F10 && shift {
+                return Keyed::Used;
+            }
         }
         let stops = self.stops();
         let on = self.focus_on.on().cloned().filter(|on| stops.contains(on));
@@ -191,12 +251,16 @@ impl Organizer {
             VK_TAB => {
                 let inside = self.focus_on.step(&stops, shift, false);
                 self.focused();
+                // (Come to the map: on the block it was on, else the first.)
+                if self.focus_on.on() == Some(&Target::Map) && self.block_selected().is_none() {
+                    self.select_block(self.first_block());
+                }
                 return if inside { Keyed::Used } else { Keyed::Past { back: shift } };
             }
             VK_SPACE | VK_RETURN if repeat => {}
             VK_SPACE | VK_RETURN => match on {
                 Some(Target::Map) => {
-                    if let Some(at) = self.hover {
+                    if let Some(at) = self.block_selected() {
                         self.click_block(at);
                     }
                 }
@@ -213,10 +277,12 @@ impl Organizer {
             VK_APPS => self.menu_of_focused(),
             VK_F10 if shift => self.menu_of_focused(),
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if on == Some(Target::Map) => {
-                let from = self.hover.or_else(|| self.first_block());
-                if let Some(from) = from {
-                    self.hover = toward(&self.block_boxes(), from, key).or(Some(from));
-                }
+                // (The one it was on gone: the first, and on from there with the next.)
+                let to = match self.block_selected() {
+                    Some(from) => toward(&self.block_boxes(), from, key).unwrap_or(from),
+                    None => self.first_block().unwrap_or(0),
+                };
+                self.select_block(Some(to));
                 self.next_frame = Instant::now();
             }
             VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END if self.focused_row().is_some() => {
@@ -239,13 +305,13 @@ impl Organizer {
             VK_LEFT | VK_RIGHT if self.focused_row().is_some() => {
                 let at = self.focused_row().unwrap_or(0);
                 let tools = [Target::Row(at), Target::RowRelease(at), Target::RowAdd(at)];
-                let there: Vec<Target> = tools.into_iter().filter(|tool| matches!(tool, Target::Row(_)) || self.targets.iter().any(|(_, target)| target == tool)).collect();
+                let there: Vec<Target> = tools.into_iter().filter(|tool| matches!(tool, Target::Row(_)) || self.drawn(tool)).collect();
                 let here = there.iter().position(|tool| Some(tool) == self.focus_on.on()).unwrap_or(0);
                 let to = if key == VK_RIGHT { (here + 1).min(there.len() - 1) } else { here.saturating_sub(1) };
                 if self.tab == Tab::Largest {
                     self.focus_on.set(there[to].clone(), &stops);
+                    self.focused();
                 }
-                self.next_frame = Instant::now();
             }
             _ => return Keyed::Not,
         }
@@ -276,9 +342,9 @@ impl Organizer {
     }
 
     /// What the focus is on, where it is a thing of the drive's: a block of the map, a row of the largest files.
-    fn focused_about(&self) -> Option<paint::About> {
+    pub(super) fn focused_about(&self) -> Option<paint::About> {
         match self.focus_on.on()? {
-            Target::Map => self.hover.and_then(|at| self.laid.get(at)).map(|placed| self.about(&placed.shown, &placed.block.item)).filter(|about| about.info.is_none() && !matches!(about.what, Some(What::File { system: true }))),
+            Target::Map => self.block_selected().and_then(|at| self.laid.get(at)).map(|placed| self.about(&placed.shown, &placed.block.item)).filter(|about| about.info.is_none() && !matches!(about.what, Some(What::File { system: true }))),
             Target::Row(at) => self.row_about(*at),
             _ => None,
         }
@@ -305,8 +371,10 @@ impl Organizer {
             self.menu_up = false;
         }
         let menu = self.menu.as_ref().filter(|_| !self.menu_up)?;
-        let asked = MenuAsked { items: self.menu_items(menu).into_iter().map(|(item, _)| item).collect(), from: menu.under.into(), button: !matches!(menu.of, MenuOf::Item(_)) };
+        let (items, acts) = self.menu_items(menu).into_iter().unzip();
+        let asked = MenuAsked { items, from: menu.under.into(), button: !matches!(menu.of, MenuOf::Item(_)) };
         self.menu_up = true;
+        self.menu_acts = acts;
         Some(asked)
     }
 
@@ -315,8 +383,9 @@ impl Organizer {
         self.menu_up = false;
         self.next_frame = Instant::now();
         let Some(menu) = self.menu.clone() else { return };
-        match choice.and_then(|at| self.menu_items(&menu).into_iter().nth(at)) {
-            Some((_, target)) => self.act(target),
+        // (What the item chosen does as it was put up, whatever the list it told of is by now.)
+        match choice.and_then(|at| std::mem::take(&mut self.menu_acts).into_iter().nth(at)) {
+            Some(target) => self.act(target),
             None => self.menu = None,
         }
         // (Each act takes its menu away, or asks for one anew.)
@@ -333,15 +402,24 @@ impl Organizer {
             let stops = self.stops();
             if !self.focus_on.on().is_some_and(|on| stops.contains(on)) {
                 if let Some(first) = stops.first().cloned() {
-                    self.focus_before = self.focus_on.on().cloned();
+                    // (From one card to another, as its asking to be confirmed: what had it before the first.)
+                    if let Some(on) = self.focus_on.on().filter(|on| !matches!(on, Target::PlateAct(_))) {
+                        self.focus_before = Some(on.clone());
+                    }
                     self.focus_on.set(first, &stops);
                 }
             }
         } else if matches!(self.focus_on.on(), Some(Target::PlateAct(_))) {
             match self.focus_before.take() {
                 Some(before) => self.focus_on.set(before, &[]),
-                None => self.focus_on.clear(),
+                None => self.focus_on.lose(),
             }
+        }
+        // (A tool no longer there, as it did what it does: back on what it was a tool of.)
+        match self.focus_on.on().filter(|on| !self.drawn(on)) {
+            Some(Target::RowAdd(at) | Target::RowRelease(at)) => self.focus_on.set(Target::Row(*at), &[]),
+            Some(Target::AddTool(_) | Target::ReleaseTool(_)) => self.focus_on.set(Target::Map, &[]),
+            _ => {}
         }
         if !self.keyboard {
             return;
@@ -352,6 +430,8 @@ impl Organizer {
                 let block = self.block_boxes()[at];
                 Rect { x: self.map_at.x + block.x, y: self.map_at.y + block.y, ..block }
             }
+            // (On none of its blocks yet: round the map.)
+            (Target::Map, None) if self.anim.is_none() => self.map_at,
             (Target::Map, _) => return,
             _ => self.target_rect(&on),
         };

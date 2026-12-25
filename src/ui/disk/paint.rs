@@ -927,7 +927,7 @@ impl Organizer {
         self.spot(map, Target::Map);
         // The tools on the block under the pointer (while the map is still and nothing is dragged), and the room they
         // take at a ground's name.
-        let tools = match (self.hover, &self.drag, &self.anim) {
+        let tools = match (self.pointed(), &self.drag, &self.anim) {
             (Some(at), None, None) => self.block_tools(frame, map, at),
             _ => None,
         };
@@ -955,7 +955,7 @@ impl Organizer {
         let k = if crate::ui::motion::reduced() { 1.0 } else { 1.0 - (-dt * 3.0 / HOVER).exp() };
         let mut dims_moving = false;
         frame.clip(map.x - 2.0, map.y - 2.0, map.w + 4.0, map.h + 4.0);
-        let hover_key = self.hover.and_then(|at| self.laid.get(at)).map(|placed| placed.key).filter(|_| !animating);
+        let hover_key = self.pointed().and_then(|at| self.laid.get(at)).map(|placed| placed.key).filter(|_| !animating);
         let any_gathered = !self.gathered.is_empty() || !self.going.is_empty() || self.pending.is_some();
         // The tools up on a block (coming or going), how far they are seen: a ground's size gives way to its plus.
         let tools_up = self.tools_shown.as_ref().and_then(|shown| self.laid.get(shown.what.at).map(|placed| (placed.key, shown.shown(now, STANDARD, ENTER), shown.what)));
@@ -1103,7 +1103,7 @@ impl Organizer {
             if let Some((e, piece)) = chosen.as_deref().and_then(|path| self.exact_rect(path)) {
                 outline(frame, at_map(e), piece, p.accent, 2.0, Some(p.ring));
             }
-            let hovered = match self.hover.and_then(|at| self.laid.get(at)) {
+            let hovered = match self.pointed().and_then(|at| self.laid.get(at)) {
                 Some(placed) => (!placed.block.group).then(|| (placed.block.at, false, self.about(&placed.shown, &placed.block.item).path)),
                 None => match hot {
                     Some(Target::Row(at) | Target::RowAdd(at) | Target::RowRelease(at)) if self.tab == Tab::Largest => {
@@ -1238,7 +1238,7 @@ impl Organizer {
         if self.drag.is_some() || self.anim.is_some() {
             return None;
         }
-        let placed = self.laid.get(self.hover?)?;
+        let placed = self.laid.get(self.pointed()?)?;
         let Item::Node(at) = placed.block.item else { return None };
         let node = &placed.shown.tree.nodes[at];
         if !matches!(node.what, What::File { .. }) {
@@ -1745,7 +1745,7 @@ impl Organizer {
             }
             if live {
                 let close = Rect { x: r.x + r.w - 4.0 - 24.0, y: r.y + 4.0, w: 24.0, h: 24.0 };
-                let target = Target::Ungather(at);
+                let target = Target::Ungather(item.path.clone());
                 let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
                 if lit > 0.0 {
                     fill(frame, p.hover.alpha(lit), close.x, close.y, close.w, close.h, 4.0);
@@ -2139,10 +2139,10 @@ impl Organizer {
             MenuOf::Crumbs(crumbs) => crumbs.iter().map(|(name, step)| item(Some(if step.within > 0 { Icon::LayoutGrid } else { Icon::Folder }), name.clone(), None, Target::MenuCrumb(step.clone()), false)).collect(),
             MenuOf::Drives(hidden) => hidden
                 .iter()
-                .filter_map(|&at| self.drives.get(at).map(|drive| item(Some(Icon::Disk), format!("{} ({}:)", drive.label, drive.letter()), drive.low().then(|| lang.pick("空间不足", "Low on space").to_string()), Target::MenuDrive(at), false)))
+                .filter_map(|&at| self.drives.get(at).map(|drive| item(Some(Icon::Disk), format!("{} ({}:)", drive.label, drive.letter()), drive.low().then(|| lang.pick("空间不足", "Low on space").to_string()), Target::MenuDrive(drive.root.clone()), false)))
                 .collect(),
             // (Each taken out of what is gathered as it is chosen: marked so.)
-            MenuOf::Gathered(hidden) => hidden.iter().filter_map(|&at| self.gathered.get(at).map(|gathered| item(Some(Icon::Close), gathered.name.clone(), Some(size_text(gathered.bytes, lang)), Target::MenuUngather(at), false))).collect(),
+            MenuOf::Gathered(hidden) => hidden.iter().filter_map(|&at| self.gathered.get(at).map(|gathered| item(Some(Icon::Close), gathered.name.clone(), Some(size_text(gathered.bytes, lang)), Target::MenuUngather(gathered.path.clone()), false))).collect(),
             MenuOf::Pcs(pcs) => {
                 let named = viewable();
                 pcs.iter()

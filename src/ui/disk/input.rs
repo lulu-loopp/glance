@@ -176,9 +176,12 @@ impl Organizer {
         self.menu = Some(Menu { of: MenuOf::Item(item), under: Rect { x: at.x, y: at.y + at.h, w: 0.0, h: 0.0 }, above: false });
     }
 
-    pub fn wheel(&mut self, delta: i16) {
+    /// The wheel turned `delta` at (`x`, `y`) (where the pointer is, though the keyboard was used since it moved).
+    pub fn wheel(&mut self, delta: i16, (x, y): (f32, f32)) {
         // (Nothing under a card moves.)
-        let Some((x, y)) = self.pointer.filter(|_| self.plate.is_none()) else { return };
+        if self.plate.is_some() {
+            return;
+        }
         let area = self.list_area();
         if area.contains(x, y) {
             self.scroll_to = (self.scroll_to - delta as f32 / 120.0 * row_height(self.tab) * 2.0).max(0.0);
@@ -240,7 +243,8 @@ impl Organizer {
 
     /// `about` gathered to go: what is gathered in it (a folder) no longer apart.
     pub(super) fn gather(&mut self, about: &About) {
-        if about.why_not.is_some() {
+        // (A paired PC's files are not queued here.)
+        if about.why_not.is_some() || self.viewing() {
             return;
         }
         self.put_gathered(Gathered { path: about.path.clone(), name: about.name.clone(), bytes: about.bytes, folder: about.folder, kind: about.kind });
@@ -352,6 +356,10 @@ impl Organizer {
 
     /// The OneDrive file or folder `about` left in the cloud alone.
     fn release(&mut self, about: &About) {
+        // (Only what is in this PC's OneDrive: another PC's file may have the path of one here.)
+        if self.viewing() || !about.onedrive {
+            return;
+        }
         let path = about.path.clone();
         let bytes = about.bytes;
         super::act(self.hwnd, move || Acted::Released { bytes, marked: crate::disk::act::release(&path) > 0 });
@@ -365,9 +373,14 @@ impl Organizer {
                 let under = self.target_rect(&Target::DriveMore(hidden.clone()));
                 self.menu = Some(Menu { of: MenuOf::Drives(hidden), under, above: false });
             }
-            Target::Drive(at) | Target::MenuDrive(at) => {
+            Target::Drive(_) | Target::MenuDrive(_) => {
                 self.menu = None;
-                if let Some(root) = self.drives.get(at).map(|drive| drive.root.clone()) {
+                let root = match target {
+                    Target::Drive(at) => self.drives.get(at).map(|drive| drive.root.clone()),
+                    Target::MenuDrive(root) => Some(root).filter(|root| self.drives.iter().any(|drive| drive.root == *root)),
+                    _ => None,
+                };
+                if let Some(root) = root {
                     if !root.eq_ignore_ascii_case(&self.root) {
                         self.to_drive(&root);
                     } else {
@@ -464,12 +477,9 @@ impl Organizer {
                     }
                 }
             }
-            Target::Ungather(at) | Target::MenuUngather(at) => {
-                if at < self.gathered.len() {
-                    self.gathered.remove(at);
-                }
-                // (The menu's places are the gathered's: taken out of it, it is opened again as the foot is drawn anew,
-                // of those not shown then.)
+            Target::Ungather(ref path) | Target::MenuUngather(ref path) => {
+                self.gathered.retain(|gathered| gathered.path != *path);
+                // (Taken out of the menu, it is opened again as the foot is drawn anew, of those not shown then.)
                 self.reopen_gathered = matches!(target, Target::MenuUngather(_));
                 self.menu = None;
             }
