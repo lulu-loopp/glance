@@ -1588,7 +1588,7 @@ mod tests {
         // That account disconnected: it is where it was.
         let unmade = unmade_in(&third.live.lock().unwrap().kept);
         assert_eq!(unmade.len(), 1);
-        unmade.into_iter().for_each(|one| drop(tell(one)));
+        unmade.into_iter().for_each(|one| assert!(tell(one)));
         assert!(outbox(&from).is_empty() && titles(&was) == ["a"]);
         let_go(&third, &last);
         // Taken away there while it waits: may be undone, then it is taken away from both.
