@@ -483,19 +483,19 @@ impl AiBlock {
 pub fn tokens(count: u64, lang: Lang) -> (String, String) {
     let n = count as f64;
     let steps: &[(f64, &str)] = match lang {
-        Lang::Zh => &[(1e8, "亿 tokens"), (1e4, "万 tokens")],
+        Lang::Zh => &[(1e8, "亿 Token"), (1e4, "万 Token")],
         Lang::En => &[(1e9, "B tokens"), (1e6, "M tokens"), (1e3, "K tokens")],
     };
     match steps.iter().find(|(step, _)| n >= *step) {
         Some((step, unit)) => (figure(n / step), (*unit).into()),
-        None => (grouped(count), "tokens".into()),
+        None => (grouped(count), lang.pick("Token", "tokens").into()),
     }
 }
 
 /// Tokens in a few characters, as a list shows them ("903 万", "9.0M").
 fn short(count: u64, lang: Lang) -> String {
     let (figure, unit) = tokens(count, lang);
-    match unit.strip_suffix("tokens").map(str::trim_end) {
+    match unit.strip_suffix(lang.pick("Token", "tokens")).map(str::trim_end) {
         Some("") | None => figure,
         Some(unit) if lang == Lang::Zh => format!("{figure} {unit}"),
         Some(unit) => format!("{figure}{unit}"),
@@ -1027,7 +1027,7 @@ fn windows_of(limits: &[&crate::ai::Limit], now: u64, lang: Lang, told_left: boo
                 // (How long till it starts again, and so how much of it has gone, as of the minute: as it is told.)
                 let left = window.resets.filter(|_| !over).map(|resets| (resets - now).div_ceil(60_000));
                 let resets = match left {
-                    _ if over => lang.pick("已过重置时间，尚未取得新数据", "Reset passed, waiting for new data").into(),
+                    _ if over => lang.pick("等待新数据", "Waiting for new data").into(),
                     Some(left) => {
                         let left = left_in(left, lang);
                         match lang {
@@ -1038,7 +1038,8 @@ fn windows_of(limits: &[&crate::ai::Limit], now: u64, lang: Lang, told_left: boo
                     None => String::new(),
                 };
                 let name = match limit.name.as_deref().filter(|_| several) {
-                    Some(group) => format!("{group} {}", window_name(window.minutes, lang)),
+                    // (Which window first: a long name is cut at its end.)
+                    Some(group) => format!("{} · {group}", window_name(window.minutes, lang)),
                     None => window_name(window.minutes, lang),
                 };
                 Window {
@@ -1085,7 +1086,12 @@ pub(super) fn lane_of(id: &str, prefs: &Prefs, lang: Lang, usage: Option<&crate:
     }
     let source = Source::of(id)?;
     let tool = tool_of(source);
-    let head = |device: String, aside: String, opened: Option<bool>, flag: Option<Flag>| Block::Ai(AiBlock::Head { source, title: source.name(lang).into(), device, aside, opened, flag });
+    let head = |device: String, aside: String, opened: Option<bool>, flag: Option<Flag>| {
+        // (Said once, where its plan or its tool is called as it is.)
+        let title: String = source.name(lang).into();
+        let device = if device == title { String::new() } else { device };
+        Block::Ai(AiBlock::Head { source, title, device, aside, opened, flag })
+    };
     let Some(usage) = usage else { return Some(vec![head(source.tool_name().into(), String::new(), None, None), reading()]) };
     let limits = limits_of(usage, tool);
     let limit = limits.first().copied();
@@ -1240,13 +1246,13 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, ink: Ink, block: &AiBlock
                 // (One alone across the lane.)
                 let wide = if windows.len() == 1 { width } else { column };
                 let hot = window.used >= HOT;
-                part(&format!("{at}.label"));
-                frame.text(&window.name, theme.small, theme.text2, x, top, wide, Align::Start);
-                part(&format!("{at}.value"));
                 // (What is left said with it where it fits beside the window's name.)
                 let long = share_told(window.shown(), window.left, true, scene.lang);
                 let value = if frame.measure(&window.name, theme.small) + 8.0 + frame.measure(&long, theme.small) <= wide { long } else { share_told(window.shown(), window.left, false, scene.lang) };
                 let faint = |color: Color| if window.stale { color.alpha(0.45) } else { color };
+                part(&format!("{at}.label"));
+                frame.text(&window.name, theme.small, theme.text2, x, top, before(frame, theme, &value, wide), Align::Start);
+                part(&format!("{at}.value"));
                 frame.text(&value, theme.small, faint(if hot { theme.signal } else { theme.text }), x, top, wide, Align::End);
                 let bar_y = top + LINE + (BAR_BAND - theme.meter_height) / 2.0;
                 part(&format!("{at}.bar"));
@@ -2818,10 +2824,10 @@ pub(super) mod tests {
     /// Tokens are told in the units of the language they are read in.
     #[test]
     fn tells_tokens_in_each_languages_units() {
-        assert_eq!(tokens(11_020_000, Lang::Zh), ("1,102".to_string(), "万 tokens".to_string()));
-        assert_eq!(tokens(96_000, Lang::Zh), ("9.6".to_string(), "万 tokens".to_string()));
-        assert_eq!(tokens(250_000_000, Lang::Zh), ("2.5".to_string(), "亿 tokens".to_string()));
-        assert_eq!(tokens(9_999, Lang::Zh), ("9,999".to_string(), "tokens".to_string()));
+        assert_eq!(tokens(11_020_000, Lang::Zh), ("1,102".to_string(), "万 Token".to_string()));
+        assert_eq!(tokens(96_000, Lang::Zh), ("9.6".to_string(), "万 Token".to_string()));
+        assert_eq!(tokens(250_000_000, Lang::Zh), ("2.5".to_string(), "亿 Token".to_string()));
+        assert_eq!(tokens(9_999, Lang::Zh), ("9,999".to_string(), "Token".to_string()));
         assert_eq!(tokens(11_020_000, Lang::En), ("11".to_string(), "M tokens".to_string()));
         assert_eq!(tokens(950, Lang::En), ("950".to_string(), "tokens".to_string()));
         assert_eq!(short(9_030_000, Lang::Zh), "903 万");
@@ -2936,7 +2942,7 @@ pub(super) mod tests {
             assert!(windows[1].used >= HOT && windows[1].name == "每周");
             // (Started again since it was told, nothing told of it since: told as out of date, see
             // `a_source_out_of_date_or_failing_is_marked`.)
-            assert_eq!(windows[2], Window { name: "每天".into(), used: 0.0, gone: None, resets: "已过重置时间，尚未取得新数据".into(), left: false, stale: true });
+            assert_eq!(windows[2], Window { name: "每天".into(), used: 0.0, gone: None, resets: "等待新数据".into(), left: false, stale: true });
             let blocks = lane("ai:claude", Some(&usage));
             let [Block::Ai(AiBlock::Head { device, aside, .. })] = blocks.as_slice() else { panic!("{} blocks", blocks.len()) };
             assert_eq!((device.as_str(), aside.as_str()), ("Claude Code", "10 万"));
@@ -2976,7 +2982,7 @@ pub(super) mod tests {
             usage.spent_today.push((crate::ai::Tool::Codex, "gpt-5.5-mini".into(), spent(50_000, 0, 0, 0, 0)));
             let blocks = today_card(Lang::Zh, Some(&usage));
             assert!(matches!(&blocks[0], Block::Head { title, .. } if title == "今日用量"));
-            assert!(matches!(&blocks[1], Block::Ai(AiBlock::Today { figure, unit, .. }) if figure == "25" && unit == "万 tokens"));
+            assert!(matches!(&blocks[1], Block::Ai(AiBlock::Today { figure, unit, .. }) if figure == "25" && unit == "万 Token"));
             let Block::Ai(AiBlock::Sources(sources)) = &blocks[2] else { panic!("no sources") };
             assert_eq!(sources.iter().map(|(source, name, _, value)| (*source, name.as_str(), value.as_str())).collect::<Vec<_>>(), [(Source::Codex, "Codex", "15 万"), (Source::Claude, "Claude Code", "10 万")]);
             assert!((sources[0].2 - 0.6).abs() < 1e-4 && (sources.iter().map(|(_, _, share, _)| share).sum::<f32>() - 1.0).abs() < 1e-5);
@@ -3149,7 +3155,7 @@ pub(super) mod tests {
             let blocks = lane("ai:codex", Some(&usage));
             assert_eq!(head_flag(&blocks), Some(Flag::Stale));
             let windows = blocks.iter().find_map(|block| if let Block::Ai(AiBlock::Windows(windows)) = block { Some(windows) } else { None }).unwrap();
-            assert_eq!(windows.iter().map(|window| (window.stale, window.resets.as_str() == "已过重置时间，尚未取得新数据")).collect::<Vec<_>>(), [(false, false), (false, false), (true, true)]);
+            assert_eq!(windows.iter().map(|window| (window.stale, window.resets.as_str() == "等待新数据")).collect::<Vec<_>>(), [(false, false), (false, false), (true, true)]);
             // Every window started again since: the figure faint, nothing under it.
             let mut usage = day();
             usage.limits[0].windows.iter_mut().for_each(|window| window.resets = Some(NOON - 60_000));
@@ -3264,13 +3270,13 @@ pub(super) mod tests {
             let blocks = lane("ai:google", Some(&usage));
             let [Block::Ai(AiBlock::Head { device, .. }), Block::Ai(AiBlock::Windows(windows)), ..] = blocks.as_slice() else { panic!("{} blocks", blocks.len()) };
             assert_eq!(device, "Google AI Pro");
-            assert_eq!(windows.iter().map(|window| window.name.as_str()).collect::<Vec<_>>(), ["Gemini 5 小时", "Gemini 每周", "Claude and GPT 5 小时", "Claude and GPT 每周"]);
+            assert_eq!(windows.iter().map(|window| window.name.as_str()).collect::<Vec<_>>(), ["5 小时 · Gemini", "每周 · Gemini", "5 小时 · Claude and GPT", "每周 · Claude and GPT"]);
             let blocks = lane("ai:grok", Some(&usage));
             assert!(blocks.iter().any(|block| matches!(block, Block::Ai(AiBlock::Windows(windows)) if windows.len() == 1)));
             assert!(blocks.iter().any(|block| matches!(block, Block::Ai(AiBlock::Pairs(pairs)) if pairs[0] == ("API 余额".to_string(), "$10.00".to_string()))));
             let stored = serde_json::json!({ "ai": [{ "id": "ai:google", "on": true }] });
             let dock = dock_of(&Prefs::resolve(&stored, &[]).holding(crate::settings::Part::Ai), Lang::Zh, Some(&usage), NOON);
-            assert!(dock.slots.iter().any(|slot| slot.source == Source::Google && slot.used == Some(0.8) && slot.label == "Claude and GPT 5 小时"), "{:?}", dock.slots.iter().map(|slot| (&slot.label, slot.used)).collect::<Vec<_>>());
+            assert!(dock.slots.iter().any(|slot| slot.source == Source::Google && slot.used == Some(0.8) && slot.label == "5 小时 · Claude and GPT"), "{:?}", dock.slots.iter().map(|slot| (&slot.label, slot.used)).collect::<Vec<_>>());
             // (Not read: what to open, or sign in to.)
             let mut unread = day();
             unread.unkeyed.extend([Tool::Google, Tool::Cursor, Tool::Grok]);
@@ -3316,7 +3322,7 @@ pub(super) mod tests {
             let usage = day();
             let blocks = lane("ai:today", Some(&usage));
             let [_, Block::Ai(AiBlock::Today { figure, unit, mounted }), Block::Facts { rows, .. }] = blocks.as_slice() else { panic!("{} blocks", blocks.len()) };
-            assert_eq!((figure.as_str(), unit.as_str()), ("20", "万 tokens"));
+            assert_eq!((figure.as_str(), unit.as_str()), ("20", "万 Token"));
             assert_eq!(mounted, &vec![0.5, 0.75, 1.0]);
             assert_eq!(rows.iter().map(|(name, value, _)| (name.as_str(), value.as_str())).collect::<Vec<_>>(), [("Claude Code", "10 万"), ("Codex", "10 万")]);
         }

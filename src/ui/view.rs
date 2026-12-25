@@ -880,8 +880,10 @@ impl Scrolls {
     /// whether one is still on its way.
     pub fn ease(&mut self, dt: f32, ease: f32) -> bool {
         let mut moving = false;
+        // (With Windows' animation effects off, there at once.)
+        let share = if crate::ui::motion::reduced() { 1.0 } else { 1.0 - std::f32::consts::E.powf(-dt / ease) };
         for (at, to) in self.at.iter_mut().zip(self.to) {
-            *at += (to - *at) * (1.0 - std::f32::consts::E.powf(-dt / ease));
+            *at += (to - *at) * share;
             moving |= (to - *at).abs() > 0.05;
         }
         moving
@@ -2787,7 +2789,7 @@ fn paint_notes(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f32,
     if notes.is_empty() {
         let middle = top + tall / 2.0;
         frame.icon(Icon::File, Point { x: left + width / 2.0, y: middle - 12.0 }, 20.0, theme.text3);
-        centred(frame, lang.pick("还没有便签", "No notes yet"), theme.small, theme.text2, left, middle + 4.0, width);
+        centred(frame, lang.pick("没有便签", "No notes"), theme.small, theme.text2, left, middle + 4.0, width);
         return;
     }
     let lit = |at: usize| notes.get(at).map_or(0.0, |note| scene.lit(Hit::Note(note.number)));
@@ -4611,7 +4613,7 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
                 facts.clear();
             }
             let mut blocks = vec![
-                head("CPU", &info.cpu_name, aside, had_temp && temp.is_some_and(|t| t > hot_temp)),
+                head("CPU", text::chip(&info.cpu_name), aside, had_temp && temp.is_some_and(|t| t > hot_temp)),
                 readout(s.cpu, std::rc::Rc::new(|s| s.cpu.map(f64::from))),
                 Block::Facts { rows: facts, gap: 10.0, presses: Vec::new() },
             ];
@@ -4647,7 +4649,7 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
             };
             let usage = reading.and_then(|g| g.usage);
             let mut blocks = vec![
-                head("GPU", &gpu.name, aside, temp.is_some_and(|t| t > hot_temp)),
+                head("GPU", text::chip(&gpu.name), aside, temp.is_some_and(|t| t > hot_temp)),
                 readout(usage, std::rc::Rc::new(move |s| s.gpus.get(index)?.usage.map(f64::from))),
             ];
             // (Of one built into the processor, the system's memory it takes too: see `GpuInfo::memory`.)
@@ -5008,7 +5010,7 @@ fn lane(scene: &Scene, id: &str, detail: Detail) -> Option<Vec<Block>> {
                     }
                     .into()
                 });
-                facts.push((lang.pick("显卡", "GPU").into(), value, limit.is_some_and(|limit| matches!(limit, GpuLimit::Thermal | GpuLimit::Hardware))));
+                facts.push(("GPU".into(), value, limit.is_some_and(|limit| matches!(limit, GpuLimit::Thermal | GpuLimit::Hardware))));
             }
             if on("time") {
                 facts.push((lang.pick("已玩", "Played").into(), shown(game.map(|g| g.playing_s), |s| lang.duration(s)), false));
@@ -7741,17 +7743,21 @@ fn paint_tiles(frame: &dyn Canvas, scene: &Scene, ink: super::theme::Ink, (left,
                 arrival_glow(frame, theme, ink, arriving.1, (fx, fy, fw, fh));
                 // (Its name in the main ink, as the list's is; what it is and when under it, as the list's is.)
                 let shown = tile.named(frame, theme.small, place.w);
+                // (Words copied are read on their card: what they are and when, in their name's place, not the words again.)
+                let read = written.is_none() && matches!(tile.face, Face::Text(_));
+                let about_y = if read { y + plate + 5.0 } else { y + plate + 5.0 + LINE };
                 match written {
                     Some(written) => {
                         // (Its field as wide as its picture, nothing of it out past the card.)
                         let field = naming::field_round_words(frame, theme.small, x + naming::FIELD_OUT, y + plate + 5.0, place.w - 2.0 * naming::FIELD_OUT);
                         naming::paint_written(frame, scene.theme, written, theme.small, field, naming::FIELD_OUT, false, true, room, hits);
                     }
+                    None if read => {}
                     None => frame.text(&shown, theme.small, theme.text, x, y + plate + 5.0, place.w, Align::Start),
                 }
                 match written.and_then(|written| written.said.as_deref()) {
                     Some(said) => naming::paint_said(frame, theme, said, x, y + plate + 5.0 + LINE, place.w),
-                    None => paint_about(frame, theme, tile, x, y + plate + 5.0 + LINE, place.w),
+                    None => paint_about(frame, theme, tile, x, about_y, place.w),
                 }
                 copied_mark(frame, theme, scene.lang, ink.trace, copied, Mark::Centre(x + place.w / 2.0, y + plate / 2.0, place.w - 8.0));
                 on_face((fx, fy, fw, fh), hits);
@@ -8663,9 +8669,10 @@ fn paint_pcs(frame: &dyn Canvas, scene: &Scene, pcs: &Pcs, bar: Rect, (left, rig
     // they are as the panel turns from one PC to another, the name written after them.)
     let after_most = CHEVRON_GAP + CHEVRON + CHEVRON_GAP + PC_DOT;
     let room = (right - left - dots_w - PC_DOT_GAP * 2.0 - after_most).max(0.0).min(PC_NAME_MOST);
-    let name = fitted(frame, pcs.name(), font, room);
+    // (Cut in the middle: a PC as Windows named it is told from another by the end of its name.)
+    let name = fitted_middle(frame, pcs.name(), font, room);
     let name_w = frame.measure(&name, font);
-    let names_w = pcs.dots.iter().map(|dot| frame.measure(&fitted(frame, &dot.name, font, room), font)).fold(0.0, f32::max);
+    let names_w = pcs.dots.iter().map(|dot| frame.measure(&fitted_middle(frame, &dot.name, font, room), font)).fold(0.0, f32::max);
     let whole = dots_w + PC_DOT_GAP * 2.0 + names_w + after_most;
     // (In the middle of the bar; nearer its start where the buttons would be reached.)
     let from = (bar.x + (bar.w - whole) / 2.0).min(right - whole).max(left);

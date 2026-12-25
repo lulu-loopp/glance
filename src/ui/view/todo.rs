@@ -641,7 +641,6 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
     let on = edit.is_none() && matches!(scene.hover, Some(Hit::Todo(hit)) if hit.item() == Some((n as usize, key)));
     // (How lit it is, coming and going: as the most lit of what is on it is, its buttons fading in and out with it.)
     let row_lit = if edit.is_none() { [TodoHit::Row(n, key), TodoHit::Words(n, key), TodoHit::Tick(n, key), TodoHit::Due(n, key), TodoHit::Remove(n, key)].into_iter().map(|hit| scene.lit(Hit::Todo(hit))).fold(0.0, f32::max) } else { 0.0 };
-    let (mark, on_mark) = mark(theme);
     let alpha = |color: Color| color.alpha(fade);
     // Lit, opened from its notification: a wash of the accent behind it all.
     if row.lit > 0.0 {

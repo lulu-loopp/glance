@@ -1588,6 +1588,45 @@ mod tests {
         plate.window.destroy();
     }
 
+    /// While its last day is chosen on the month, the arrows move it, its month shown with it, no sooner than it begins,
+    /// and Page Down turns the month alone.
+    #[test]
+    fn the_arrows_move_its_last_day() {
+        let gfx = gfx::held().unwrap();
+        let wednesday = day(2026, 12, 23);
+        let mut plate = plate(&gfx, asked(wednesday, 1, Some(Repeat { ends: Ends::Until(day(2026, 12, 30)), ..Repeat::every(Unit::Week, wednesday, false) })));
+        assert!(plate.key(VK_DOWN));
+        assert_eq!((plate.chosen().unwrap().ends, plate.month), (Ends::Until(day(2027, 1, 6)), (2027, 1)));
+        assert!(plate.key(VK_LEFT) && plate.key(VK_UP) && plate.key(VK_UP));
+        assert_eq!((plate.chosen().unwrap().ends, plate.month), (Ends::Until(wednesday), (2026, 12)));
+        assert!(!plate.key(VK_LEFT), "not over before it begins");
+        assert!(!plate.key(VK_NEXT) && plate.month == (2027, 1) && plate.chosen().unwrap().ends == Ends::Until(wednesday));
+        // (A number typed in, they are the number's.)
+        plate.press(Hit::Number(Number::Every));
+        assert!(plate.key(VK_UP) && plate.chosen().unwrap().every == 2);
+        plate.window.destroy();
+    }
+
+    /// Another unit chosen, only what is that unit's gives way: how it ends stays. Not repeating, all under it goes.
+    #[test]
+    fn only_what_differs_gives_way() {
+        let gfx = gfx::held().unwrap();
+        let wednesday = day(2026, 12, 23);
+        let mut plate = plate(&gfx, asked(wednesday, 1, Some(Repeat::every(Unit::Week, wednesday, false))));
+        plate.rect = RECT { left: 0, top: 0, right: 400, bottom: 800 };
+        assert!(plate.draw());
+        assert!(plate.under.is_none() && plate.unit.is_none() && plate.end.is_none(), "there at once");
+        plate.press(Hit::Unit(Some(Unit::Month)));
+        assert!(plate.draw());
+        assert!(plate.unit.is_some_and(|swap| swap.to() == Unit::Month) && plate.end.is_none() && plate.under.is_none());
+        plate.press(Hit::Unit(None));
+        assert!(plate.draw());
+        assert!(plate.under.is_some_and(|swap| swap.to() == Under::Nothing));
+        // (Nothing of what goes is pressed.)
+        assert!(plate.hits.iter().all(|hit| matches!(hit.4, Hit::Unit(_))));
+        plate.window.destroy();
+    }
+
     /// A number is typed, a digit at a time, set where it may be that.
     #[test]
     fn a_number_is_typed() {

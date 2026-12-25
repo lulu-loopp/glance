@@ -373,6 +373,8 @@ pub struct Slide {
     from: Vec<Part>,
     /// What it drew last.
     drawn: Vec<Part>,
+    /// Whether the one fades into the other where they are (Windows' animation effects off), neither moving.
+    faded: bool,
     layer: Layer,
 }
 
@@ -380,7 +382,7 @@ impl Slide {
     /// Slides from `from` (what showed, recorded, or drawn last by a slide under way: see `under_way`), to the next PC
     /// (`ahead`) or the one before, from `now`.
     pub fn new(now: Instant, ahead: bool, from: Vec<Part>) -> Slide {
-        Slide { began: now, ahead, from, drawn: Vec::new(), layer: Layer::default() }
+        Slide { began: now, ahead, from, drawn: Vec::new(), faded: super::motion::reduced(), layer: Layer::default() }
     }
 
     /// What `slide` drew last, where it is under way as of `now` (drawn at least once): what the next slide slides on
@@ -391,8 +393,9 @@ impl Slide {
 
     /// How far it has slid as of `now` (eased); none once it is done.
     pub fn at(&self, now: Instant) -> Option<f32> {
-        let t = now.saturating_duration_since(self.began).as_secs_f32() / crate::widget::MORPH.as_secs_f32();
-        (t < 1.0).then(|| super::motion::MOVE.at(t))
+        let long = if self.faded { super::motion::REDUCED } else { crate::widget::MORPH };
+        let t = now.saturating_duration_since(self.began).as_secs_f32() / long.as_secs_f32();
+        (t < 1.0).then(|| if self.faded { t } else { super::motion::MOVE.at(t) })
     }
 
     /// Draws `picture` slid `t` of the way in: the skin's ground as it is now (in `layers`), over it what showed and what
@@ -414,8 +417,13 @@ impl Slide {
         let mut parts = super::morph::between(&bar_from, &bar_to, t);
         parts.extend(name_from.iter().map(|part| part.faded((1.0 - 2.0 * t).max(0.0))));
         parts.extend(name_to.iter().map(|part| part.faded((2.0 * t - 1.0).max(0.0))));
-        parts.extend(from.iter().map(|part| part.moved((away * t, 0.0))));
-        parts.extend(lit(to, now_lit).iter().map(|part| part.moved((-away * (1.0 - t), 0.0))));
+        if self.faded {
+            parts.extend(from.iter().map(|part| part.faded(1.0 - t)));
+            parts.extend(lit(to, now_lit).iter().map(|part| part.faded(t)));
+        } else {
+            parts.extend(from.iter().map(|part| part.moved((away * t, 0.0))));
+            parts.extend(lit(to, now_lit).iter().map(|part| part.moved((-away * (1.0 - t), 0.0))));
+        }
         let halo = (picture.scene.theme.skin == Skin::Glass).then_some(picture.scene.theme.legibility);
         let content = Matrix3x2::translation(picture.at.0, picture.at.1) * local;
         self.layer.draw(frame, t.to_bits() as u64 + 1, content, (0.0, 0.0, width, picture.layout.height()), scale, halo, |frame| {

@@ -91,7 +91,7 @@ pub(super) fn rows(ports: &[PortSample], lang: Lang) -> Vec<Row> {
 /// What the lane's head says at its end: how many ports are listened on.
 pub(super) fn counted(ports: Option<&Vec<PortSample>>, lang: Lang) -> String {
     match (ports.map(Vec::len), lang) {
-        (None, _) => String::new(),
+        (None, _) => lang.pick("正在读取", "Reading").into(),
         (Some(count), Lang::Zh) => format!("正在监听 {count} 个"),
         (Some(1), Lang::En) => "1 listening".into(),
         (Some(count), Lang::En) => format!("{count} listening"),
@@ -116,9 +116,9 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32,
             Row::Port { key, .. } => Hit::Port(*key),
             Row::Services { .. } => Hit::PortServices,
         };
-        let lit = scene.hover == Some(hit);
-        if lit {
-            frame.fill_rounded(theme.hover, left - REACH, y, width + 2.0 * REACH, ROW, plate_round(theme, GLASS_ROW_ROUND, 0.0));
+        let lit = scene.lit(hit);
+        if lit > 0.0 {
+            frame.fill_rounded(theme.hover.alpha(lit), left - REACH, y, width + 2.0 * REACH, ROW, plate_round(theme, GLASS_ROW_ROUND, 0.0));
         }
         // (Its part in view alone: the rest is under the lane's edge. Not past the words' end, where the bar is pressed.)
         let (from, till) = (y.max(top), (y + ROW).min(top + tall));
@@ -139,7 +139,7 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32,
             Row::Services { said, count, shown } => {
                 frame.key("ports.services");
                 frame.icon(if *shown { Icon::ChevronDown } else { Icon::ChevronRight }, Point { x: left + 6.0, y: y + ROW / 2.0 }, 12.0, theme.text3);
-                frame.text(said, theme.small, if lit { theme.text } else { theme.text2 }, left + 18.0, on_foot(theme.small), width - 18.0, Align::Start);
+                frame.text(said, theme.small, theme.text2.mix(theme.text, lit), left + 18.0, on_foot(theme.small), width - 18.0, Align::Start);
                 frame.text(count, tiny, theme.text3, left, on_foot(tiny), width, Align::End);
                 continue;
             }
@@ -150,7 +150,7 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32,
         frame.text(connections, tiny, theme.text2, left, on_foot(tiny), width, Align::End);
         let name_left = left + PORT_W + PROTOCOL_W;
         let room = (width - PORT_W - PROTOCOL_W - said_w).max(0.0);
-        frame.text(&fitted(frame, name, theme.small, room), theme.small, if lit { theme.text } else { theme.text2 }, name_left, on_foot(theme.small), room, Align::Start);
+        frame.text(&fitted(frame, name, theme.small, room), theme.small, theme.text2.mix(theme.text, lit), name_left, on_foot(theme.small), room, Align::Start);
     }
     frame.unclip();
     if most > 0.0 {

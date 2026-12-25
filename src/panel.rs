@@ -6490,7 +6490,7 @@ impl<'a> Panel<'a> {
     }
 
     /// Shows `pc` (none: this PC) from now, sliding to it from what it showed as to the next PC (`ahead`) or the one
-    /// before (at once, motion reduced): the helper told which PCs are viewed, and it laid out anew for what it shows;
+    /// before (fading into it where it is, motion reduced): the helper told which PCs are viewed, and it laid out anew for what it shows;
     /// a page in place of the readings as tall as they were.
     fn turn_to(&mut self, pc: Option<String>, ahead: bool) {
         let same = |a: &Option<String>, b: &Option<String>| a.as_deref().map(str::to_ascii_uppercase) == b.as_deref().map(str::to_ascii_uppercase);
@@ -6510,7 +6510,7 @@ impl<'a> Panel<'a> {
             let (left, right) = layout.lanes().iter().fold((f32::MAX, 0.0f32), |(left, right), lane| (left.min(lane.x), right.max(lane.x + lane.w)));
             self.pc_tall = (bottom - top - self.theme.pad_top - self.theme.pad_bottom).max(0.0).round() as u32;
             self.pc_wide = (right - left).max(0.0).round() as u32;
-            if !crate::ui::motion::reduced() && self.is_open() {
+            if self.is_open() {
                 let readings = self.readings(now);
                 self.slide_from = Some(SlideFrom { readings, layout, seen, ahead });
             }

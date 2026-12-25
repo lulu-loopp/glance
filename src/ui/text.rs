@@ -42,7 +42,7 @@ impl Lang {
             "vsoc" => ("SoC 供电", "SoC VRM"),
             "aux" => ("辅助传感器", "Auxiliary sensor"),
             "cpu_fan" => ("CPU 风扇", "CPU fan"),
-            "gpu_fan" => ("显卡风扇", "GPU fan"),
+            "gpu_fan" => ("GPU 风扇", "GPU fan"),
             "mid_fan" => ("中间风扇", "Middle fan"),
             "pch_fan" => ("芯片组风扇", "Chipset fan"),
             "vrm_fan" => ("VRM 风扇", "VRM fan"),
@@ -135,6 +135,13 @@ pub fn usage(used: u64, total: u64) -> String {
 /// width as it counts (00:47:12, 02:03:04).
 pub fn played(seconds: u64) -> String {
     format!("{:02}:{:02}:{:02}", seconds / 3600, seconds % 3600 / 60, seconds % 60)
+}
+
+/// A chip's name as its maker's software gives it without its marks of registration, which tell nothing of it:
+/// "AMD Radeon(TM) Graphics" is "AMD Radeon Graphics".
+pub fn chip(name: &str) -> String {
+    let bare = ["(R)", "(r)", "(TM)", "(tm)", "®", "™"].into_iter().fold(name.to_string(), |name, mark| name.replace(mark, " "));
+    bare.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn percent(value: f32) -> String {
@@ -429,5 +436,13 @@ mod tests {
         // A week ago: its day, as the date says it without its weekday.
         let week = now - 7 * 24 * 3_600_000;
         assert_eq!(since(week, now, Lang::Zh), format!("{}月{}日", Local::at(week).month, Local::at(week).day));
+    }
+
+    /// A chip's name goes without its marks of registration, its words as they are.
+    #[test]
+    fn a_chip_is_named_without_its_marks() {
+        assert_eq!(chip("Intel(R) Core(TM) Ultra 7 270K Plus"), "Intel Core Ultra 7 270K Plus");
+        assert_eq!(chip("AMD Radeon(TM) Graphics"), "AMD Radeon Graphics");
+        assert_eq!(chip("NVIDIA GeForce RTX 5080"), "NVIDIA GeForce RTX 5080");
     }
 }

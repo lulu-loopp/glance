@@ -2465,3 +2465,46 @@ END:VCALENDAR
         store::pretend(Vec::new());
     }
 }
+
+#[cfg(test)]
+mod listing {
+    use super::*;
+
+    fn row(key: u64) -> EventRow {
+        EventRow { key, title: format!("{key}"), ..lane_of_rows(1).rows.remove(0) }
+    }
+
+    /// A day's rows are there at once as it is first listed. One added after makes its room as it comes, "No events"
+    /// going, one taken away gives it back, pressed no more. From another day, all at once.
+    #[test]
+    fn days_listed_come_and_go_row_by_row() {
+        let day = Day::of(2026, 12, 25).unwrap();
+        let days = |rows: Vec<EventRow>| vec![DayRows { day, said: Default::default(), rows }];
+        let start = Instant::now();
+        let long = crate::ui::motion::LARGE;
+        let (shown, moving) = listed(0, day, days(Vec::new()), start);
+        assert!(!moving && shown[0].rows.len() == 1 && shown[0].rows[0].row.is_none() && shown[0].rows[0].way.room() == 1.0);
+        let (shown, moving) = listed(0, day, days(vec![row(1)]), start);
+        assert!(moving && shown[0].rows.len() == 2);
+        let come = shown[0].rows.iter().find(|row| row.row.is_some()).unwrap();
+        assert!(come.there && come.way.room() == 0.0 && come.way.shows() == 0.0);
+        let (shown, _) = listed(0, day, days(vec![row(1)]), start + long);
+        assert!(shown[0].rows.len() == 1 && shown[0].rows[0].way.room() == 1.0, "{shown:?}");
+        let (shown, _) = listed(0, day, days(Vec::new()), start + long);
+        assert!(shown[0].rows.iter().any(|row| !row.there && row.row.is_some()));
+        let (shown, moving) = listed(0, day.plus(1), days(vec![row(2)]), start + long);
+        assert!(!moving && shown[0].rows.len() == 1);
+    }
+
+    /// The first event of a day already listed with none comes in as the others do.
+    #[test]
+    fn the_first_of_a_day_comes_in() {
+        let day = Day::of(2026, 12, 24).unwrap();
+        let start = Instant::now();
+        assert!(!rows_placed(day, &[], start).2);
+        let (at, _, moving) = rows_placed(day, &[row(1)], start);
+        assert!(moving && f32::from_bits(at[0].1) < 0.01);
+        let (at, _, moving) = rows_placed(day.plus(1), &[row(1)], start);
+        assert!(!moving && f32::from_bits(at[0].1) == 1.0);
+    }
+}

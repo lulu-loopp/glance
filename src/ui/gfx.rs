@@ -39,7 +39,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWRITE_HIT_TEST_METRICS, IDWriteInlineObject, IDWriteInlineObject_Impl,
-    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_LINE_SPACING_METHOD_DEFAULT, IDWriteTextFormat,
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_LINE_SPACING_METHOD_DEFAULT, IDWriteTextFormat, IDWriteTypography, DWRITE_FONT_FEATURE,
+    DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
 use windows::Win32::Graphics::Dxgi::{
@@ -106,6 +107,8 @@ pub struct Gfx {
     /// words and figures are the same from one frame to the next. With when
     /// each was last drawn.
     layouts: RefCell<HashMap<LayoutKey, (IDWriteTextLayout, Instant)>>,
+    /// How an x is written whatever is beside it (see `plain_x`).
+    plain_x: std::cell::OnceCell<IDWriteTypography>,
     /// Strokes with round ends and joins, for rings and icons.
     round: ID2D1StrokeStyle,
     /// Dashes as long as the gaps between them, each twice the line's width.
@@ -726,6 +729,7 @@ impl Gfx {
             tending: Cell::new(0),
             stops: RefCell::new(HashMap::new()),
             layouts: RefCell::new(HashMap::new()),
+            plain_x: Default::default(),
             round: round.into(),
             dashed: dashed.into(),
             icon_paths: RefCell::new(HashMap::new()),
@@ -1001,8 +1005,25 @@ impl Gfx {
             let spaced: IDWriteTextLayout1 = layout.cast().unwrap();
             unsafe { spaced.SetCharacterSpacing(0.0, font.tracking * font.size, 0.0, range).unwrap() };
         }
+        // (An x between figures kept an x: Inter writes it as a times sign, and a file's "7x24" was read as another
+        // name.)
+        for (at, _) in wide.iter().enumerate().filter(|(at, unit)| matches!(**unit, 0x58 | 0x78) && *at > 0) {
+            if wide[..at].iter().any(|unit| (0x30..=0x39).contains(unit)) {
+                let range = DWRITE_TEXT_RANGE { startPosition: at as u32, length: 1 };
+                unsafe { layout.SetTypography(self.plain_x(), range).unwrap() };
+            }
+        }
         self.layouts.borrow_mut().insert(key, (layout.clone(), Instant::now()));
         layout
+    }
+
+    /// How an x is written as it is, whatever is beside it: with none of its face's alternates for its place.
+    fn plain_x(&self) -> &IDWriteTypography {
+        self.plain_x.get_or_init(|| {
+            let plain = unsafe { self.write.CreateTypography() }.expect("typography");
+            unsafe { plain.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, parameter: 0 }) }.expect("a font feature");
+            plain
+        })
     }
 
     /// Where the first line's baseline falls below the top of `font`'s

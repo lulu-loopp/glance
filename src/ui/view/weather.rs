@@ -91,8 +91,10 @@ pub(super) fn paint_chip(frame: &dyn Canvas, scene: &Scene, (right, middle): (f3
     let icon = CHIP_ICON.min(figure.size * 0.7);
     let tall = (icon + 2.0 * 6.0).max(MEDIA_ROW);
     let (left, top) = (right - wide, middle - tall / 2.0);
-    if scene.hover == Some(Hit::Weather) || crate::ui::hover_card::showing() == Some(Hit::Weather) {
-        frame.fill_rounded(theme.hover, left, top, wide, tall, theme.control_radius);
+    // (Lit while its card is up too.)
+    let lit = if crate::ui::hover_card::showing() == Some(Hit::Weather) { 1.0 } else { scene.lit(Hit::Weather) };
+    if lit > 0.0 {
+        frame.fill_rounded(theme.hover.alpha(lit), left, top, wide, tall, theme.control_radius.min(tall / 2.0));
     }
     let sky = match chip.now {
         Some((sky, day, _)) => icon_of(sky, day, theme),

@@ -848,6 +848,8 @@ struct Widget {
     /// Let go after it was sized or stuck: since when, and from what
     /// surface (DIPs), it settles onto what it shows.
     settle: Option<(Instant, (f32, f32))>,
+    /// The size it settles to: another meanwhile, it settles on to that from the size it is drawn.
+    settles_to: Option<(f32, f32)>,
     /// A note pulled off the panel, carried (see `Pulled`).
     pulled: Option<Pulled>,
     /// A note's: how far it is lifted (0 at rest, 1 in hand) and how it leans (degrees), and where (DIPs from its corner:
@@ -1044,7 +1046,7 @@ struct Widget {
     /// after: see `PILL_STAYS`), and since when its readings come in from the side of the one turned to (ahead: from
     /// the right), and whether that is.
     switched: Option<Instant>,
-    coming: Option<(Instant, bool)>,
+    coming: Option<Coming>,
     /// The wheel or a swipe turning it to another PC (see `panel::Swipe`).
     swipe: crate::panel::Swipe,
 }
@@ -1223,6 +1225,28 @@ impl InPlace {
             self.blink_from + Duration::from_millis(((past / blink + 1) * blink) as u64)
         });
         [turns, self.keep_at, self.taking.then_some(self.read_at)].into_iter().flatten().min()
+    }
+}
+
+/// What a widget shows of the PC it turned to coming in, since when, from which side (`ahead`: as the next), and where
+/// what it showed before was as it turned (DIPs across from its place) and how clear.
+#[derive(Clone, Copy, Debug)]
+struct Coming {
+    since: Instant,
+    ahead: bool,
+    left: (f32, f32),
+}
+
+impl Coming {
+    /// Where what comes in is at `now` (DIPs across from its place) and how clear, and what goes ahead of it the same.
+    fn at(&self, now: Instant) -> ((f32, f32), (f32, f32)) {
+        use crate::ui::motion::{reduced, MOVE, REDUCED, SWAP_OUT};
+        let since = now.saturating_duration_since(self.since).as_secs_f32();
+        let along = |long: Duration| (since / long.as_secs_f32()).min(1.0);
+        let way = if reduced() { 0.0 } else if self.ahead { COMING } else { -COMING };
+        let t = if reduced() { along(REDUCED) } else { MOVE.at(along(MORPH)) };
+        let out = if reduced() { 1.0 - t } else { 1.0 - MOVE.at(along(SWAP_OUT)) };
+        ((way * (1.0 - t), t), (self.left.0 + (-way - self.left.0) * t, self.left.1 * out))
     }
 }
 
@@ -4171,6 +4195,7 @@ impl Widget {
             at,
             room: None,
             settle: None,
+            settles_to: None,
             pulled: None,
             lift: Spring::of(0.0, LIFTING),
             lean: Spring::of(0.0, LEANING),
@@ -6095,7 +6120,7 @@ impl Widget {
         let wanted = if self.pill_wanted(now) { 1.0 } else { 0.0 };
         crate::panel::LitFade::toward(&mut self.pill_seen, wanted, now, !crate::ui::motion::reduced());
         moving |= self.pill_shows() != wanted || self.switched.is_some_and(|at| now.saturating_duration_since(at) < PILL_STAYS);
-        if self.coming.is_some_and(|(since, _)| now.saturating_duration_since(since) >= MORPH) {
+        if self.coming.is_some_and(|coming| now.saturating_duration_since(coming.since) >= MORPH) {
             self.coming = None;
         }
         moving |= self.coming.is_some();
@@ -6123,6 +6148,11 @@ impl Widget {
         if self.shown_once && self.room.is_none() && self.settle.is_none() && self.drag.is_none() && self.fling.is_none() && self.pulled.is_none() && self.zoom == zoom_was && fill != self.surface_size && !crate::ui::motion::reduced() {
             self.settle = Some((now, self.surface_size));
         }
+        // (Grown or shrunk again on its way, as turned on to a third PC: on from the size it is drawn.)
+        if self.settle.is_some() && self.settles_to.is_some_and(|to| to != fill) && self.pulled.is_none() && self.zoom == zoom_was {
+            self.settle = Some((now, self.surface_size));
+        }
+        self.settles_to = self.settle.is_some().then_some(fill);
         // Its surface: the room the hand gives it, past what it shows only
         // part of the way; settling from that once let go; else what it shows.
         let give = |have: f32, fill: f32| if have <= fill { fill } else { fill + (have - fill) * GIVE };
@@ -6571,17 +6601,7 @@ impl Widget {
         // What showed going ahead of them the same way, as the next page goes ahead of the one after it, faded as content
         // chosen in place of other goes (see `motion::SWAP_OUT`). With Windows' animation effects off, the one fading
         // into the other where they are.
-        let (coming, going) = match self.coming {
-            Some((since, ahead)) => {
-                let since = now.saturating_duration_since(since).as_secs_f32();
-                let reduced = crate::ui::motion::reduced();
-                let way = if reduced { 0.0 } else if ahead { COMING } else { -COMING };
-                let t = if reduced { (since / crate::ui::motion::REDUCED.as_secs_f32()).min(1.0) } else { crate::ui::motion::MOVE.at((since / MORPH.as_secs_f32()).min(1.0)) };
-                let out = if reduced { 1.0 - t } else { 1.0 - crate::ui::motion::MOVE.at((since / crate::ui::motion::SWAP_OUT.as_secs_f32()).min(1.0)) };
-                (Some((way * (1.0 - t), t)), Some((-way * t, out)))
-            }
-            None => (None, None),
-        };
+        let (coming, going) = self.coming.map(|coming| coming.at(now)).unzip();
         let frost = if self.content.skinned(music_ground) { self.frost(now, theme) } else { 0.0 };
         // What plays: as its switches say, the pointer where it is over it (letting clicks through, it is not).
         let shows = (!matches!(self.content, Content::Readings(_))).then(|| Shows::from(&crate::app().settings.lock().unwrap().view));
@@ -6923,7 +6943,9 @@ impl Widget {
         self.show_pc(pc);
         let now = Instant::now();
         self.switched = Some(now);
-        self.coming = Some((now, ahead));
+        // (Turned again on its way, what was coming in goes from where it had come, as clear as it was.)
+        let left = self.coming.filter(|coming| now.saturating_duration_since(coming.since) < MORPH).map_or((0.0, 1.0), |coming| coming.at(now).0);
+        self.coming = Some(Coming { since: now, ahead, left });
         if let Some(readings) = self.content.readings_mut() {
             readings.layers.turn();
             readings.last = None;
@@ -7347,6 +7369,22 @@ fn side_of(hit: view::Hit, by: RECT, screen: RECT) -> crate::ui::hover_card::Sid
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Turned to a third PC on its way, what was coming in goes from where it had come, as clear as it was: nothing
+    /// jumps.
+    #[test]
+    fn a_widget_turned_again_goes_on_from_where_it_is() {
+        let start = Instant::now();
+        let first = Coming { since: start, ahead: true, left: (0.0, 1.0) };
+        assert_eq!(first.at(start), ((COMING, 0.0), (0.0, 1.0)));
+        let mid = start + MORPH / 4;
+        let was = first.at(mid).0;
+        assert!(was.0 > 0.0 && was.1 < 1.0);
+        let next = Coming { since: mid, ahead: true, left: was };
+        assert_eq!(next.at(mid).1, was);
+        let ((at, clear), (gone, faint)) = next.at(mid + MORPH);
+        assert!(at == 0.0 && clear == 1.0 && (gone + COMING).abs() < 1e-3 && faint == 0.0);
+    }
 
     /// A widget is long enough on a side for its buttons' row: made smaller both ways, its longer side stops at it.
     #[test]
