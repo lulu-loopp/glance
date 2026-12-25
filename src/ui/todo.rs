@@ -619,7 +619,7 @@ pub fn place(owner: HWND, hit: Hit, gfx: &super::gfx::Gfx, font: super::canvas::
         return None;
     }
     let layout = gfx.layout(&text, font, 10_000.0, super::canvas::Align::Start);
-    Some(super::typing::place_at(&layout, (into - lane::words_at()).max(0.0), font.size / 2.0))
+    Some(super::typing::place_at(&layout, (into - lane::words_at(hit)).max(0.0), font.size / 2.0))
 }
 
 /// The pointer at `at` in what is written on a lane (see `place`), `how` it is there.
