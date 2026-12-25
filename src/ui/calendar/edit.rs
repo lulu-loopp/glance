@@ -488,20 +488,33 @@ pub fn repeated(chosen: Option<Option<Repeat>>) {
     });
 }
 
+/// What a press on the card is to the plate up beside it (see `rescoped`): on no choice of times, on one it is not to be
+/// set for, or on one it is, with what it is for then.
+pub enum Rescoped {
+    Elsewhere,
+    No,
+    To(Box<crate::ui::repeat::Asked>),
+}
+
 /// The pointer pressed at `at` (on the screen) while that plate is up: on which times the card's changes are made to,
-/// those chosen, and what the plate is to be set for then (none: elsewhere).
-pub fn rescoped(at: POINT) -> Option<crate::ui::repeat::Asked> {
+/// those chosen, and what the plate is to be set for then.
+pub fn rescoped(at: POINT) -> Rescoped {
     CARD.with_borrow_mut(|card| {
-        let card = card.as_mut().filter(|card| card.repeating.is_some())?;
-        let Some(EditHit::Scope(scope)) = card.hit_at(at) else { return None };
+        let Some(card) = card.as_mut().filter(|card| card.repeating.is_some()) else { return Rescoped::Elsewhere };
+        let Some(EditHit::Scope(scope)) = card.hit_at(at) else { return Rescoped::Elsewhere };
         // (Never one time's: see `Card::ask_repeat`.)
         if scope == Scope::One || scope == card.scope {
-            return None;
+            return Rescoped::No;
         }
+        let was = card.scope;
         card.set_repeating(None);
         card.scope = scope;
+        let asked = card.asked();
+        if asked.is_none() {
+            card.scope = was;
+        }
         card.redraw();
-        card.asked()
+        asked.map_or(Rescoped::No, |asked| Rescoped::To(Box::new(asked)))
     })
 }
 
@@ -1166,6 +1179,8 @@ impl Card {
                 let moved = key.filter(|key| *key != self.of.calendar).and_then(|key| Some((store::move_to(&self.of.calendar, &self.of.uid, &key)?, key)));
                 self.close_sub();
                 if let Some((uid, key)) = moved {
+                    // (What was done to it before is not put back where it is no more.)
+                    crate::ui::view::calendar::changed_since(&self.of.calendar, &self.of.uid);
                     self.of.calendar = key;
                     self.of.uid = uid;
                 }
@@ -1247,10 +1262,8 @@ impl Card {
         let of = &self.repeating.as_ref()?.0;
         let found = store::find(&of.calendar, &of.uid, of.slot, of.when, here.as_ref())?;
         let series = store::series(&of.calendar, &of.uid, of.slot, self.scope == Scope::Later)?;
-        let long = match found.occurrence.when {
-            When::Days { first, end } => (end.number() - first.number()).max(1),
-            When::Timed { start, end } | When::Floating { start, end } => crate::calendar::repeat::days_long(end - start),
-        };
+        // (As long as its series is, not as this time of it may be on its own.)
+        let long = series.long;
         let custom = found.repeats && series.repeat.is_none();
         let shown = slot_day(of.slot);
         // (By another app's rule: when it comes is asked of the calendar.)
@@ -1262,7 +1275,8 @@ impl Card {
                 None => break,
             }
         }
-        Some(crate::ui::repeat::Asked { first: series.first, shown, repeat: series.repeat, custom, next, long, clamped: found.calendar.kind == Kind::Outlook })
+        let on = super::add::first_day(found.occurrence.when);
+        Some(crate::ui::repeat::Asked { first: series.first, shown, on, repeat: series.repeat, custom, next, long, clamped: found.calendar.kind == Kind::Outlook })
     }
 
     /// `chosen` of how the event repeats (none: as it was), seen as it would be made of it, the card on the time of it
@@ -1794,7 +1808,7 @@ impl Card {
         if !scopes.is_empty() {
             use crate::ui::plate::{switch, Choice, Drawing, Switch, TRACK_PAD};
             let spans: Vec<Area> = scopes.iter().map(|(area, _)| *area).collect();
-            let choices: Vec<Choice<EditHit>> = scopes.iter().map(|(_, scope)| Choice::new(EditHit::Scope(*scope), self.scope_said(*scope))).collect();
+            let choices: Vec<Choice<EditHit>> = scopes.iter().map(|(_, scope)| Choice { dimmed: self.repeating.is_some() && *scope == Scope::One, ..Choice::new(EditHit::Scope(*scope), self.scope_said(*scope)) }).collect();
             let chosen = scopes.iter().position(|(_, scope)| *scope == self.scope);
             let by = Drawing { theme, font, highlight, moves: &self.moves, lights: &self.lights, hover: self.hover, now };
             switch(frame, &by, &Switch { key: "scope", track: (PAD, spans[0].1 - TRACK_PAD, WIDTH - 2.0 * PAD, SCOPE), choices: &choices, spans: &spans, chosen, inset: None }, hits);

@@ -71,13 +71,14 @@ const PAGE: f32 = INNER + 12.0;
 const FADE: (Duration, Easing) = (STANDARD, MOVE);
 
 /// What it is opened with: the first day the event comes on (of the times it is set for), the day of the time it was
-/// opened from, how it repeats now (none: not, or, `custom`, by a rule that says more than can be set here), the days it
+/// opened from as its series has it, and as it is (moved on its own, another), how it repeats now (none: not, or, `custom`, by a rule that says more than can be set here), the days it
 /// comes on next, how many days long it is (see `repeat::days_long`), and whether its calendar has a month without its
 /// date have it on its last day (see `Repeat::clamped`).
 #[derive(Clone, PartialEq, Debug)]
 pub struct Asked {
     pub first: Day,
     pub shown: Day,
+    pub on: Day,
     pub repeat: Option<Repeat>,
     pub custom: bool,
     pub next: Vec<Day>,
@@ -252,11 +253,17 @@ pub fn left() -> bool {
 pub fn handle(msg: &MSG) -> Handled {
     // (A press on which times the card's changes are made to, while it is up: those chosen, it staying up.)
     if msg.message == WM_LBUTTONDOWN && owns(msg.hwnd) && PLATE.with_borrow(|plate| plate.as_ref().is_some_and(|plate| plate.of == For::Event && !plate.inside(plate.at(msg)))) {
-        if let Some(asked) = crate::ui::calendar::edit::rescoped(msg.pt) {
-            PLATE.with_borrow_mut(|plate| plate.as_mut().expect("up").again(asked));
-            told();
-            redraw();
-            return Handled::Chosen;
+        use crate::ui::calendar::edit::Rescoped;
+        match crate::ui::calendar::edit::rescoped(msg.pt) {
+            Rescoped::To(asked) => {
+                PLATE.with_borrow_mut(|plate| plate.as_mut().expect("up").again(*asked));
+                told();
+                redraw();
+                return Handled::Chosen;
+            }
+            // (On those it is for, or on one time alone, which repeats by nothing: nothing done, it staying up.)
+            Rescoped::No => return Handled::Taken,
+            Rescoped::Elsewhere => {}
         }
     }
     let (handled, changed) = PLATE.with_borrow_mut(|plate| match plate.as_mut() {
@@ -371,11 +378,14 @@ struct Laid {
     tall: f32,
 }
 
+/// The most ways an event may come in a month (its date, the last day, which of its weekday, the last of it).
+const MOST_WAYS: usize = 4;
+
 const UNITS_Y: f32 = PAD + MAIN + UNDER + GAP;
 
-/// Where everything goes, `repeat` chosen of an event first on `first` (none: not repeating, or, `custom` the lines what
+/// Where everything goes, `repeat` chosen of an event first on `first`, which may come in a month in as many `ways` (none: not repeating, or, `custom` the lines what
 /// is said of it takes, by another app's rule), its month as many `weeks` long.
-fn laid(repeat: Option<&Repeat>, custom: Option<usize>, first: Day, weeks: u32) -> Laid {
+fn laid(repeat: Option<&Repeat>, custom: Option<usize>, first: Day, ways: usize, weeks: u32) -> Laid {
     let mut laid = Laid::default();
     let mut y = UNITS_Y + SEG;
     if let Some(lines) = custom {
@@ -392,7 +402,7 @@ fn laid(repeat: Option<&Repeat>, custom: Option<usize>, first: Day, weeks: u32) 
         laid.every = part(GAP, STEP);
         match repeat.unit {
             Unit::Week => laid.weekdays = part(NEAR, WEEKDAY),
-            Unit::Month => laid.ways = part(NEAR, ways_tall(Repeat::in_months(first).len())),
+            Unit::Month => laid.ways = part(NEAR, ways_tall(ways)),
             _ => {}
         }
         if repeat.missing_said(first, Lang::Zh).is_some() {
@@ -511,7 +521,8 @@ impl Plate {
     /// What `asked` says shown as it is, nothing chosen.
     fn load(&mut self, asked: Asked) {
         let mut repeat = asked.repeat.unwrap_or_else(|| Repeat { week_start: self.week_start, ..Repeat::every(Unit::Week, asked.first, asked.clamped) });
-        repeat.clamped = asked.clamped;
+        // (One there keeps its own way with a month without its date.)
+        repeat.clamped |= asked.clamped;
         (self.on, self.custom, self.repeat) = (asked.repeat.is_some() || asked.custom, asked.custom, repeat);
         match repeat.ends {
             Ends::Until(day) => {
@@ -528,12 +539,34 @@ impl Plate {
 
     /// Set for other times of the event (see `calendar::edit::rescoped`): what was chosen kept, told of those.
     fn again(&mut self, asked: Asked) {
-        if !self.edited {
+        if self.edited().is_none() {
             self.load(asked);
-        } else {
-            self.asked = asked;
-            self.fit();
+            return;
         }
+        // (What was not chosen of it is as it is for those times: how it ends, of the later ones alone, is not how all of
+        // them do.)
+        if let (Some(was), Some(now)) = (self.asked.repeat.filter(|_| self.on), asked.repeat) {
+            let repeat = &mut self.repeat;
+            if repeat.unit == was.unit && repeat.every == was.every {
+                (repeat.unit, repeat.every) = (now.unit, now.every);
+            }
+            if repeat.weekdays == was.weekdays {
+                (repeat.weekdays, repeat.week_start) = (now.weekdays, now.week_start);
+            }
+            if repeat.in_month == was.in_month {
+                repeat.in_month = now.in_month;
+            }
+            if repeat.ends == was.ends {
+                repeat.ends = now.ends;
+                match now.ends {
+                    Ends::Until(day) => self.until = Some(day),
+                    Ends::Count(count) => self.count = count,
+                    Ends::Never => {}
+                }
+            }
+        }
+        self.asked = asked;
+        self.fit();
     }
 
     /// What is chosen: how it repeats, or that it does not.
@@ -557,7 +590,7 @@ impl Plate {
 
     /// What is chosen made to fit the event: a way of coming in a month its day has, no end before it begins.
     fn fit(&mut self) {
-        if !Repeat::in_months(self.asked.first).contains(&self.repeat.in_month) {
+        if !self.ways().contains(&self.repeat.in_month) {
             self.repeat.in_month = InMonth::Date;
         }
         if let Ends::Until(day) = self.repeat.ends {
@@ -565,6 +598,16 @@ impl Plate {
             self.repeat.ends = Ends::Until(day);
             self.until = Some(day);
         }
+    }
+
+    /// The ways the event may come in a month: those of its day, and the one it comes by now (its fifth Friday, which
+    /// some months have not, is set by other apps alone).
+    fn ways(&self) -> Vec<InMonth> {
+        let mut ways = Repeat::in_months(self.asked.first);
+        if let Some(own) = self.asked.repeat.filter(|repeat| repeat.unit == Unit::Month && !ways.contains(&repeat.in_month)) {
+            ways.push(own.in_month);
+        }
+        ways
     }
 
     fn zh(&self) -> bool {
@@ -615,7 +658,7 @@ impl Plate {
         };
         let repeat = Repeat { unit: shape.unit, ends, ..self.repeat };
         let custom = (shape.under == Under::Custom).then(|| self.custom_lines().len());
-        laid((shape.under == Under::Rule).then_some(&repeat), custom, self.asked.first, self.weeks(self.month))
+        laid((shape.under == Under::Rule).then_some(&repeat), custom, self.asked.first, self.ways().len(), self.weeks(self.month))
     }
 
     /// Its last day, as chosen, or as last chosen.
@@ -648,9 +691,10 @@ impl Plate {
         }
     }
 
-    /// As tall as it can be, whatever is chosen on it.
+    /// As tall as it can be, whatever is chosen on it, and whichever of the event's times it is set for (each of which
+    /// may begin on another day: on one with the most ways of coming in a month, and one some months have not).
     fn most(&self) -> f32 {
-        [Unit::Day, Unit::Week, Unit::Month, Unit::Year].into_iter().map(|unit| laid(Some(&Repeat { unit, in_month: InMonth::Date, ends: Ends::Until(self.asked.first), ..self.repeat }), None, self.asked.first, 6).tall).fold(0.0, f32::max)
+        [Unit::Day, Unit::Week, Unit::Month, Unit::Year].into_iter().map(|unit| laid(Some(&Repeat { unit, in_month: InMonth::Date, ends: Ends::Until(self.asked.first), ..self.repeat }), None, Day { year: 2027, month: 1, day: 31 }, MOST_WAYS, 6).tall).fold(0.0, f32::max)
     }
 
     // What is chosen, and how it changes.
@@ -1185,7 +1229,7 @@ impl Plate {
             (self.pick("自定义规则", "Custom rule").to_string(), format!("{} {}", self.pick("接下来", "Next:"), listed(&self.asked.next)))
         } else if !self.on {
             // (That it does not repeat is said by the unit chosen under it.)
-            let day = self.asked.shown;
+            let day = self.asked.on;
             let weekday = day.weekday() as usize;
             let said = if zh { format!("{} 周{}", day_said(day, lang), ["一", "二", "三", "四", "五", "六", "日"][weekday]) } else { format!("{}, {}", ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][weekday], day_said(day, lang)) };
             (said, self.pick("仅一次", "Once").to_string())
@@ -1343,7 +1387,7 @@ impl Plate {
             }
         }
         if let Some(y) = laid.ways {
-            let ways = Repeat::in_months(self.asked.first);
+            let ways = self.ways();
             let items: Vec<(Hit, String)> = ways.iter().map(|&way| (Hit::Way(way), in_month_said(way, self.asked.first, self.lang))).collect();
             let chosen = ways.iter().position(|way| *way == self.repeat.in_month);
             self.segmented(frame, "way", (PAD, y, INNER, ways_tall(ways.len())), &items, chosen, true, highlight, now, hits);
@@ -1528,7 +1572,7 @@ fn scaled_about(scale: f32, x: f32, y: f32) -> Matrix3x2 {
 
 /// What the event `when` is, and how it repeats, asked of it on the plate: for the calendar's form.
 pub fn asked_new(first: Day, long: i64, repeat: Option<Repeat>, clamped: bool) -> Asked {
-    Asked { first, shown: first, repeat, custom: false, next: Vec::new(), long, clamped }
+    Asked { first, shown: first, on: first, repeat, custom: false, next: Vec::new(), long, clamped }
 }
 
 /// The event being added as `calendar` would have it, seen there (see `store::preview_new`).
@@ -1608,6 +1652,44 @@ mod tests {
         assert!(plate::going_on(now), "going");
         assert!(plate::going_on(now + crate::ui::appear::takes_out() / 2), "half gone");
         assert!(!plate::going_on(now + crate::ui::appear::takes_out() * 2), "gone");
+    }
+
+    /// Set for other times of the event as something is chosen, only what was chosen is carried to them: a count of the
+    /// later ones is not all of theirs. What was chosen and taken back is nothing chosen.
+    #[test]
+    fn only_what_was_chosen_goes_to_other_times() {
+        let gfx = gfx::held().unwrap();
+        let (first, ninth) = (day(2026, 12, 23), day(2027, 2, 17));
+        let weekly = |on, count| Repeat { ends: Ends::Count(count), ..Repeat::every(Unit::Week, on, false) };
+        let mut plate = plate(&gfx, asked(ninth, 1, Some(weekly(ninth, 2))));
+        plate.press(Hit::By(Number::Every, 1));
+        plate.press(Hit::By(Number::Every, -1));
+        plate.again(asked(first, 1, Some(weekly(first, 10))));
+        assert!(plate.edited().is_none() && plate.chosen() == Some(weekly(first, 10)));
+        plate.press(Hit::By(Number::Every, 1));
+        plate.again(asked(ninth, 1, Some(weekly(ninth, 2))));
+        assert_eq!(plate.chosen(), Some(Repeat { every: 2, ..weekly(ninth, 2) }));
+        plate.window.destroy();
+    }
+
+    /// How a rule comes in a month stays as it was as something else of it is chosen: the last day of a month without its
+    /// date, and a fifth Friday, which is offered as it is one.
+    #[test]
+    fn what_is_not_chosen_of_a_rule_stays() {
+        let gfx = gfx::held().unwrap();
+        let last = day(2027, 1, 31);
+        let clamped = Repeat { clamped: true, ..Repeat::every(Unit::Month, last, false) };
+        let mut held = plate(&gfx, asked(last, 1, Some(clamped)));
+        held.press(Hit::End(End::Count));
+        assert!(held.chosen().unwrap().clamped);
+        held.window.destroy();
+        let friday = day(2027, 1, 29);
+        let fifth = Repeat { in_month: InMonth::Nth, ..Repeat::every(Unit::Month, friday, false) };
+        let mut plate = plate(&gfx, asked(friday, 1, Some(fifth)));
+        plate.press(Hit::End(End::Count));
+        assert_eq!(plate.chosen().unwrap().in_month, InMonth::Nth);
+        assert!(plate.ways().contains(&InMonth::Nth) && plate.laid().tall <= plate.most());
+        plate.window.destroy();
     }
 
     /// While its last day is chosen on the month, the arrows move it, its month shown with it, no sooner than it begins,

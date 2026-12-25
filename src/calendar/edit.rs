@@ -54,7 +54,8 @@ pub fn repeats(event: &Component) -> bool {
 /// and is bound to nothing an event made anew would not have (others invited to it, a meeting made for it).
 pub fn splits(record: &Record) -> bool {
     let Some(master) = &record.master else { return false };
-    let bound = ["X-GLANCE-OTHERS", "X-GLANCE-INVITED", "X-GLANCE-MEETING", "EXRULE"].iter().any(|name| master.property(name).is_some());
+    // (Or a time of it is: one others were invited to alone.)
+    let bound = ["X-GLANCE-OTHERS", "X-GLANCE-INVITED", "X-GLANCE-MEETING", "EXRULE"].iter().any(|name| std::iter::once(master).chain(&record.exceptions).any(|event| event.property(name).is_some()));
     // (One changed from a time on by another app, an exception of times to come, is two events in one.)
     let onward = record.exceptions.iter().any(|event| event.property("RECURRENCE-ID").is_some_and(|p| p.parameter("RANGE").is_some()));
     // (By one rule alone: a date given to it besides is on no rule that the event gone on with could go by.)
@@ -69,6 +70,8 @@ pub fn splits(record: &Record) -> bool {
 pub struct Series {
     pub first: Day,
     pub repeat: Option<Repeat>,
+    /// How many days each of its times is on, as it may repeat goes (see `repeat::days_long`).
+    pub long: i64,
 }
 
 /// How the event `master` repeats, told on this PC's clock.
@@ -79,7 +82,8 @@ fn series_of(master: &Component, zones: &Zones) -> Option<Series> {
     let mut rules = master.all("RRULE");
     let one = rules.next().filter(|_| rules.next().is_none() && master.property("RDATE").is_none() && master.property("EXRULE").is_none());
     let repeat = one.and_then(|rule| Repeat::read(&rule.value, &start, zones));
-    Some(Series { first, repeat: repeat.map(|repeat| if off == 0 { repeat } else { moved_by(&repeat, first, off) }) })
+    let long = ends_at(master, &start, zones).zip(instant_of(&start, zones)).map_or(1, |(end, begins)| super::repeat::days_long(end - begins));
+    Some(Series { first, long, repeat: repeat.map(|repeat| if off == 0 { repeat } else { moved_by(&repeat, first, off) }) })
 }
 
 /// The day `moment` is on, on this PC's clock.
@@ -507,13 +511,25 @@ fn move_series(calendar: &mut Component, uid: &str, from: When, to: When, zones:
     let Some(first_day) = here_day(&start, zones) else { return false };
     let own_day = values::day_of(start.wall());
     let by = first_day.number() - own_day.number() + days;
-    let goes = own_day.plus(by);
+    let from_day = values::day_of(from_start.wall());
+    let to_day_of = values::day_of(to_start.wall());
+    let mut goes = own_day.plus(by);
     // (Outlook's, whose months without its date have it on their last day: said of a date every month has as well, for
     // the one it goes to.)
     let outlooks = was.property("X-GLANCE-SERIES").is_some();
     let mut repeats = Vec::new();
     for rule in was.all("RRULE") {
         match Repeat::read(&rule.value, &start, zones).map(|repeat| Repeat { clamped: repeat.clamped || outlooks, ..repeat }) {
+            // (By months and years, it comes as the time moved says: the 28th of February gone to the 1st of March, on
+            // the first of each month, from the month as many before as its first was.)
+            Some(repeat) if days != 0 && matches!(repeat.unit, Unit::Month | Unit::Year) && repeat.days(first_day, from_day).last() == Some(&from_day) => {
+                let mut now = moved_by(&repeat, to_day_of, days);
+                goes = now.begun(to_day_of, months_between(first_day, from_day));
+                if let super::repeat::Ends::Until(last) = now.ends {
+                    now.ends = super::repeat::Ends::Until(last.max(goes));
+                }
+                repeats.push(Some((repeat, now)));
+            }
             Some(repeat) => repeats.push(Some((repeat, moved_by(&repeat, goes, by)))),
             None if by == 0 => repeats.push(None),
             None => return false,
@@ -642,13 +658,18 @@ pub fn moved_by(repeat: &Repeat, to: Day, days: i64) -> Repeat {
             moved.week_start = (repeat.week_start + by as u32) % 7;
         }
     }
-    if repeat.unit == Unit::Month && !Repeat::in_months(to).contains(&repeat.in_month) {
+    if repeat.unit == Unit::Month && days != 0 && !Repeat::in_months(to).contains(&repeat.in_month) {
         moved.in_month = InMonth::Date;
     }
     if let Ends::Until(day) = repeat.ends {
         moved.ends = Ends::Until(day.plus(days));
     }
     moved
+}
+
+/// How many months there are from the month of `from` to that of `to`.
+fn months_between(from: Day, to: Day) -> i32 {
+    (to.year * 12 + to.month as i32) - (from.year * 12 + from.month as i32)
 }
 
 fn to_day(wall: Wall) -> i64 {
@@ -888,6 +909,45 @@ mod tests {
     }
 
     /// The days its events come on from `from` for 200 days, on this PC's clock, each with its title.
+    /// A monthly event moved by one of its times comes on the day that time goes to, whatever the days between: the 28th
+    /// of February to the 1st of March, on the first of every month from the 1st of February, and the second Tuesday to
+    /// the day after, on the second Wednesday where the first month begins on one.
+    #[test]
+    fn a_monthly_event_moved_comes_on_the_day_it_is_moved_to() {
+        let timed = |on: Day| {
+            let start = zone::instant(zone::windows_zones::this_pc().as_ref(), values::wall(on, 9 * 3600));
+            (Slot::Instant(start), When::Timed { start, end: start + 3600 })
+        };
+        let name = zone::windows_zones::this_pc_name();
+        let made = |date: &str, rule: &str| calendar(&format!("BEGIN:VEVENT\r\nUID:m\r\nSUMMARY:m\r\nDTSTART;TZID={name}:{date}T090000\r\nDTEND;TZID={name}:{date}T100000\r\nRRULE:{rule}\r\nEND:VEVENT\r\n"));
+        let moved = |calendar: &mut Component, from: Day, to: Day| {
+            let ((slot, when), (_, goes)) = (timed(from), timed(to));
+            assert!(apply(calendar, "m", slot, when, Scope::All, &Change::Set(Field::When(goes))));
+        };
+        let first = |calendar: &Component, from: Day| days(calendar, from).into_iter().map(|(day, _)| day).take(4).collect::<Vec<_>>();
+        let mut one = made("20270128", "FREQ=MONTHLY");
+        moved(&mut one, day(2027, 2, 28), day(2027, 3, 1));
+        assert_eq!(first(&one, day(2027, 1, 1)), [day(2027, 2, 1), day(2027, 3, 1), day(2027, 4, 1), day(2027, 5, 1)]);
+        // (The 14th of September 2027 is its second Tuesday, the 15th its third Wednesday.)
+        let mut two = made("20270914", "FREQ=MONTHLY;BYDAY=2TU");
+        moved(&mut two, day(2027, 10, 12), day(2027, 10, 13));
+        assert_eq!(first(&two, day(2027, 9, 1)), [day(2027, 9, 8), day(2027, 10, 13), day(2027, 11, 10), day(2027, 12, 8)]);
+        // Its hour alone changed, a fifth Friday stays one.
+        let mut fifth = made("20270129", "FREQ=MONTHLY;BYDAY=5FR");
+        let (slot, when) = timed(day(2027, 1, 29));
+        let When::Timed { start, end } = when else { unreachable!() };
+        assert!(apply(&mut fifth, "m", slot, when, Scope::All, &Change::Set(Field::When(When::Timed { start: start + 3600, end: end + 3600 }))));
+        assert_eq!(first(&fifth, day(2027, 1, 1)), [day(2027, 1, 29), day(2027, 4, 30)]);
+    }
+
+    /// An event one time of which others were invited to is not made two: they would not go with it.
+    #[test]
+    fn an_event_with_guests_at_one_time_is_not_made_two() {
+        let events = |more: &str| calendar(&format!("BEGIN:VEVENT\r\nUID:g\r\nDTSTART:20261207T090000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:g\r\nRECURRENCE-ID:20261221T090000Z\r\nDTSTART:20261221T100000Z\r\n{more}END:VEVENT\r\n"));
+        assert!(splits(&records(&events("")).remove(0)));
+        assert!(!splits(&records(&events("X-GLANCE-INVITED:TRUE\r\n")).remove(0)));
+    }
+
     fn days(calendar: &Component, from: Day) -> Vec<(Day, String)> {
         let zones = Zones::of(calendar);
         let here = zone::windows_zones::this_pc();

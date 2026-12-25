@@ -308,19 +308,52 @@ struct Own {
     shown: Component,
     waiting: Vec<Edit>,
     apart: Option<String>,
+    /// Events put back here (see `put_back`), as iCalendar has them, kept in a file of their own till the calendar's is
+    /// written with them.
+    back: Vec<String>,
 }
 
-static OWN: Mutex<Own> = Mutex::new(Own { local: None, shown: Component { name: String::new(), properties: Vec::new(), components: Vec::new() }, waiting: Vec::new(), apart: None });
+/// Where the events put back are kept meanwhile.
+fn back_file() -> (std::path::PathBuf, &'static str) {
+    (crate::settings::local_dir().join("calendars"), "back.json")
+}
+
+/// The events put back `back` kept (none: their file let go of). Whether they are.
+fn keep_back(back: &[String]) -> bool {
+    let (folder, name) = back_file();
+    if back.is_empty() {
+        let _ = std::fs::remove_file(folder.join(name));
+        return true;
+    }
+    let written = std::fs::create_dir_all(&folder).and_then(|()| crate::elevation::write_in_place(&folder, name, &serde_json::to_vec(back).unwrap_or_default()));
+    if let Err(error) = &written {
+        crate::journal::note(format!("calendar: an event put back is not kept ({error})"));
+    }
+    written.is_ok()
+}
+
+/// The event `text` holds (its series and its times) in a calendar in place of what it has of it.
+fn again(text: &str) -> Edit {
+    let events: Vec<Component> = crate::calendar::ics::read(text.as_bytes()).into_iter().flatten().filter(|c| c.name == "VEVENT").collect();
+    Arc::new(move |calendar: &mut Component| {
+        if let Some(uid) = events.first().and_then(|event| event.text("UID")) {
+            local::remove(calendar, &uid);
+            calendar.components.extend(events.iter().cloned());
+        }
+    })
+}
+
+static OWN: Mutex<Own> = Mutex::new(Own { local: None, shown: Component { name: String::new(), properties: Vec::new(), components: Vec::new() }, waiting: Vec::new(), apart: None, back: Vec::new() });
 static WRITE: Condvar = Condvar::new();
 
 fn local_name() -> &'static str {
-    crate::update::language().pick("本机日历", "This PC")
+    super::account::lang().pick("本机日历", "This PC")
 }
 
 fn publish_own(own: &Own) {
     let problem = own.local.as_ref().and_then(|l| l.problem.clone());
     let state = match problem {
-        Some(local::Problem::Unreadable(_)) => State::Problem(crate::update::language().pick("文件无法读取", "The file cannot be read").into()),
+        Some(local::Problem::Unreadable(_)) => State::Problem(super::account::lang().pick("文件无法读取", "The file cannot be read").into()),
         Some(local::Problem::Unwritten(error)) => State::Stale(error),
         None => State::Ready,
     };
@@ -647,16 +680,27 @@ pub fn move_to(from: &str, uid: &str, to: &str) -> Option<String> {
 }
 
 /// The event `events` (its series and its times) in the calendar `key` again, which it was moved from: on this PC where
-/// that calendar is no more.
-pub(super) fn put_back(key: &str, events: Vec<Component>) {
-    let Some(uid) = events.first().and_then(|event| event.text("UID")) else { return };
-    let again = move |calendar: &mut Component| {
-        local::remove(calendar, &uid);
-        calendar.components.extend(events.iter().cloned());
-    };
-    if key == LOCAL || !super::account::change(key, &again) {
-        change_local(Arc::new(again));
+/// that calendar is no more. Whether it is there for good: kept by its account, or here in a file of its own till the
+/// local calendar's is written with it (see `start`), whatever comes of that.
+pub(super) fn put_back(key: &str, events: Vec<Component>) -> bool {
+    if events.is_empty() {
+        return true;
     }
+    let text = crate::calendar::ics::written(&events);
+    let edit = again(&text);
+    if key != LOCAL && super::account::change(key, |calendar| edit(calendar)) {
+        return true;
+    }
+    let mut own = OWN.lock().unwrap();
+    if !own.back.contains(&text) {
+        own.back.push(text);
+    }
+    let kept = keep_back(&own.back);
+    edit(&mut own.shown);
+    own.waiting.push(edit);
+    publish_own(&own);
+    WRITE.notify_one();
+    kept
 }
 
 /// The events of `record` (its series first, then its times) as they are made anew by `uid`: a time Google gave as
@@ -751,13 +795,19 @@ pub fn start(told: impl Fn() + Send + 'static) {
         let local = Local::open(Folder { path: crate::settings::config_dir(), apart: crate::update::language().pick("（冲突副本）", " (conflicted copy)") });
         own.shown = local.calendar().clone();
         own.local = Some(local);
+        // (Those put back as Glance ran last, and not written with it yet.)
+        let (folder, name) = back_file();
+        own.back = std::fs::read(folder.join(name)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        for text in own.back.clone() {
+            again(&text)(&mut own.shown);
+        }
         publish_own(&own);
     }
     told();
     let _ = std::thread::Builder::new().name("glance: calendar".into()).spawn(move || loop {
         let (own, _) = WRITE.wait_timeout_while(OWN.lock().unwrap(), LOOK, |own| own.waiting.is_empty()).unwrap();
         let mut own = own;
-        if own.waiting.is_empty() {
+        if own.waiting.is_empty() && own.back.is_empty() {
             // Looked at again: read where it changed outside (and nothing waits to be written over it).
             let changed = own.local.as_mut().is_some_and(Local::refresh);
             if changed {
@@ -768,7 +818,9 @@ pub fn start(told: impl Fn() + Send + 'static) {
             }
             continue;
         }
-        let waiting = std::mem::take(&mut own.waiting);
+        // (Those put back first: what was changed here since is so of them.)
+        let back = own.back.clone();
+        let waiting: Vec<Edit> = back.iter().map(|text| again(text)).chain(std::mem::take(&mut own.waiting)).collect();
         let mut local = own.local.take().expect("opened by start");
         drop(own);
         let written = local.change(|calendar| {
@@ -783,9 +835,14 @@ pub fn start(told: impl Fn() + Send + 'static) {
         if let Err(problem) = &written {
             crate::journal::note(format!("calendar: not written ({problem:?})"));
         }
-        // Shown as written (or as the file is now), with what was changed here since.
+        if written.is_ok() && !back.is_empty() {
+            own.back.retain(|text| !back.contains(text));
+            keep_back(&own.back);
+        }
+        // Shown as written (or as the file is now, those put back tried again in a while), with what was changed here
+        // since.
         own.shown = local.calendar().clone();
-        for edit in own.waiting.clone() {
+        for edit in own.back.iter().map(|text| again(text)).chain(own.waiting.clone()).collect::<Vec<_>>() {
             edit(&mut own.shown);
         }
         own.local = Some(local);
@@ -908,6 +965,28 @@ pub fn days_of(when: &When, from: Day, to: Day, here: &dyn Zone) -> Vec<Day> {
 mod tests {
     use super::*;
     use crate::calendar::ics;
+
+    /// An event put back in the local calendar as an account is disconnected asks nothing of the settings, whose lock is
+    /// held then, and is kept in a file of its own till the calendar's is written with it.
+    #[test]
+    fn an_event_put_back_is_kept_till_it_is_written() {
+        let _one = crate::pretending();
+        // (No app here to ask its settings of: asked, it would fail.)
+        crate::calendar::account::follow_settings(&crate::settings::Settings::default());
+        OWN.lock().unwrap().back.clear();
+        let event = ics::read(b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:back-1\r\nSUMMARY:b\r\nDTSTART:20261207T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").unwrap().remove(0).components;
+        assert!(put_back(LOCAL, event));
+        let (folder, name) = back_file();
+        let kept: Vec<String> = serde_json::from_slice(&std::fs::read(folder.join(name)).unwrap()).unwrap();
+        assert!(kept.len() == 1 && kept[0].contains("back-1"));
+        let mut empty = Component { name: "VCALENDAR".into(), properties: Vec::new(), components: Vec::new() };
+        again(&kept[0])(&mut empty);
+        again(&kept[0])(&mut empty);
+        assert_eq!(empty.components.len(), 1, "once, however often");
+        let mut own = OWN.lock().unwrap();
+        (own.back, own.waiting, own.shown) = Default::default();
+        assert!(keep_back(&own.back) && !folder.join(name).exists());
+    }
 
     fn calendar(key: &str, text: &str) -> Calendar {
         let text = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{text}END:VCALENDAR\r\n");

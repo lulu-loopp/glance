@@ -615,6 +615,10 @@ fn grid_tall(lane: &CalendarLane) -> f32 {
 /// Draws the calendar alone in all of `room`, laid out as it fits (see `look_of`).
 pub(super) fn paint_shaped(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f32), shaped: &Shaped, hits: &mut Vec<HitBox>) {
     let lane = &shaped.lane;
+    // (Drawn on as its rows come and go, however it is laid out.)
+    if lane.moving != 0 {
+        GLIDING.with(|gliding| gliding.set(true));
+    }
     frame.clip(x - 4.0, y, w + 8.0, h);
     match look_of((w, h), grid_tall(lane)) {
         Look::Strip => paint_strip(frame, scene, (x, y, w, h), &shaped.next, hits),

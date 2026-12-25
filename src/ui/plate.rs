@@ -115,11 +115,13 @@ pub struct Choice<H> {
     pub strong: String,
     pub shows: f32,
     pub live: bool,
+    /// One that cannot be chosen now, dimmed (pressed, nothing comes of it).
+    pub dimmed: bool,
 }
 
 impl<H> Choice<H> {
     pub fn new(hit: H, words: impl Into<String>) -> Choice<H> {
-        Choice { hit, words: words.into(), strong: String::new(), shows: 1.0, live: true }
+        Choice { hit, words: words.into(), strong: String::new(), shows: 1.0, live: true, dimmed: false }
     }
 }
 
@@ -174,7 +176,7 @@ pub fn switch<H: Copy + PartialEq>(frame: &dyn Canvas, by: &Drawing<H>, switch: 
             continue;
         }
         let chosen = switch.chosen == Some(n);
-        let lit = by.lights.lit(&choice.hit, by.hover == Some(choice.hit));
+        let lit = if choice.dimmed { 0.0 } else { by.lights.lit(&choice.hit, by.hover == Some(choice.hit)) };
         let whole = choice.shows >= 1.0;
         if !whole {
             frame.clip(bx, top, bw, bh);
@@ -196,7 +198,7 @@ pub fn switch<H: Copy + PartialEq>(frame: &dyn Canvas, by: &Drawing<H>, switch: 
             None if whole => bx + ((bw - plain - heavy) / 2.0).max(0.0),
             None => bx + (bw - plain - heavy) / 2.0,
         };
-        let ink = if chosen { theme.text } else { theme.text2.mix(theme.text, lit) };
+        let ink = if choice.dimmed { theme.text3.alpha(0.6) } else if chosen { theme.text } else { theme.text2.mix(theme.text, lit) };
         frame.zoomed(bx + bw / 2.0, top + bh / 2.0, by.lights.pressed(&choice.hit), &mut || {
             if !choice.words.is_empty() {
                 let words = if whole { fitted(frame, &choice.words, font, bx + bw - left) } else { choice.words.as_str().into() };

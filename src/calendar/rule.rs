@@ -212,6 +212,11 @@ impl Rule {
         (0..).map_while(|k| self.period(k, start, first_day, start_time, date_only)).find_map(|(_, _, times)| times.into_iter().find(|wall| *wall >= start))
     }
 
+    /// Whether the rule itself makes the time `start` of an event begun then (which has it as its first all the same).
+    pub fn makes(&self, start: Wall, date_only: bool) -> bool {
+        self.period(0, start, values::day_of(start), values::seconds_of(start), date_only).is_some_and(|(_, _, times)| times.contains(&start))
+    }
+
     /// The `k`th period's (counted in INTERVALs from the one `start` is in) beginning, how many of its days were looked
     /// at, and the times of it the rule keeps, in order, BYSETPOS applied. None where no later period can be (beyond the
     /// calendar's days).
@@ -241,10 +246,16 @@ impl Rule {
             Weekly => {
                 let back = (first_day.weekday() + 7 - self.week_start) % 7;
                 let begins = first_day.plus(-(back as i64) + step * 7);
+                if begins.year > 9999 {
+                    return None;
+                }
                 ((values::wall(begins, 0)), (0..7).map(|n| begins.plus(n)).collect(), None)
             }
             Daily => {
                 let day = first_day.plus(step);
+                if day.year > 9999 {
+                    return None;
+                }
                 (values::wall(day, 0), vec![day], None)
             }
             Hourly | Minutely | Secondly => {
@@ -412,6 +423,20 @@ impl Rule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rule that makes no time at all ends in being asked of it: whether it makes its first by its first period alone,
+    /// its first of all with the calendar's years.
+    #[test]
+    fn a_rule_that_makes_nothing_ends() {
+        let start = at(2026, 12, 7, 9, 0);
+        for rule in ["FREQ=WEEKLY;BYDAY=MO;BYSETPOS=2", "FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30"] {
+            let rule = Rule::read(rule).unwrap();
+            assert!(!rule.makes(start, false));
+            assert_eq!(rule.first(start, false), None);
+        }
+        let weekly = Rule::read("FREQ=WEEKLY;BYDAY=MO,WE").unwrap();
+        assert!(weekly.makes(start, false) && !weekly.makes(at(2026, 12, 8, 9, 0), false));
+    }
 
     fn at(y: i32, m: u32, d: u32, h: i64, min: i64) -> Wall {
         values::wall(Day::of(y, m, d).unwrap(), h * 3600 + min * 60)

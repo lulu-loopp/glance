@@ -167,6 +167,11 @@ impl Op {
         self.to.is_none() && self.before.is_none() && self.after().is_some_and(|event| event.property("RECURRENCE-ID").is_none())
     }
 
+    /// Whether it is a change of an event whole, not of a time of its series.
+    fn of_the_whole(&self) -> bool {
+        self.to.is_none() && self.after().or_else(|| self.before()).is_some_and(|event| event.property("RECURRENCE-ID").is_none())
+    }
+
     /// The events a move carries (its series and its times).
     fn moved(&self) -> Vec<Component> {
         self.before.as_deref().map(events_in).unwrap_or_default()
@@ -258,8 +263,11 @@ enum Standing {
 /// an account says is written without the settings' lock (which is held while an account's is taken).
 static LANG: Mutex<Option<Lang>> = Mutex::new(None);
 
-fn lang() -> Lang {
-    LANG.lock().unwrap().unwrap_or(Lang::En)
+/// That language, for all the calendars say (the local one's too: an event put back in it as an account is disconnected
+/// is so with the settings' lock held). Before the settings were followed first, as they have it.
+pub(super) fn lang() -> Lang {
+    let told = *LANG.lock().unwrap();
+    told.unwrap_or_else(crate::update::language)
 }
 
 /// An account as it runs: as the settings name it, what is kept of it, its calendars as shown (each with the changes
@@ -327,9 +335,13 @@ fn told() {
 pub fn start(told: impl Fn() + Send + Sync + 'static) {
     *TOLD.lock().unwrap() = Some(Arc::new(told));
     let settings = crate::app().settings.lock().unwrap().clone();
-    let unmade = forget_others(&settings.calendar_accounts);
+    let unmade = others(&settings.calendar_accounts);
     follow_settings(&settings);
-    unmade.into_iter().for_each(tell);
+    unmade.into_iter().for_each(|(files, unmade)| {
+        if told_all(unmade) {
+            files.iter().for_each(|file| drop(std::fs::remove_file(file)));
+        }
+    });
     // What was not told before Glance ended last.
     let running = ACCOUNTS.lock().unwrap().clone();
     running.iter().for_each(tell_moves);
@@ -342,22 +354,29 @@ pub fn start(told: impl Fn() + Send + Sync + 'static) {
     }
 }
 
-/// What is kept of accounts none of `accounts` (one disconnected as Glance quit, before its files were let go of) let
-/// go of: the events moved to them and not made there.
-fn forget_others(accounts: &[CalendarAccount]) -> Vec<MoveOver> {
-    let mut unmade = Vec::new();
+/// What is kept of accounts none of `accounts` (one disconnected as Glance quit, before its files were let go of): each
+/// one's files, and the events moved to it and not made there, to be told of before those are let go of.
+fn others(accounts: &[CalendarAccount]) -> Vec<(Vec<PathBuf>, Vec<MoveOver>)> {
+    let mut found: BTreeMap<String, (Vec<PathBuf>, Vec<MoveOver>)> = BTreeMap::new();
     for entry in std::fs::read_dir(folder()).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let key = name.strip_suffix(".json").or_else(|| name.strip_suffix(".token"));
-        if key.is_some_and(|key| key.starts_with("acc-") && !accounts.iter().any(|account| file(&account.key, "json") == format!("{key}.json"))) {
-            if name.ends_with(".json") {
-                let kept: Kept = std::fs::read(entry.path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-                unmade.extend(unmade_in(&kept));
-            }
-            let _ = std::fs::remove_file(entry.path());
+        let Some(key) = name.strip_suffix(".json").or_else(|| name.strip_suffix(".token")) else { continue };
+        if !key.starts_with("acc-") || accounts.iter().any(|account| file(&account.key, "json") == format!("{key}.json")) {
+            continue;
         }
+        let (files, unmade) = found.entry(key.to_string()).or_default();
+        if name.ends_with(".json") {
+            let kept: Kept = std::fs::read(entry.path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+            unmade.extend(unmade_in(&kept));
+        }
+        files.push(entry.path());
     }
-    unmade
+    found.into_values().collect()
+}
+
+/// Each of `unmade` told of (see `tell`): whether all were, so that what was kept of them may be let go of.
+fn told_all(unmade: Vec<MoveOver>) -> bool {
+    unmade.into_iter().map(tell).fold(true, |all, told| all & told)
 }
 
 /// The events moved to the account `kept` is of, no longer to be made there for it is let go of (those made or refused
@@ -388,7 +407,10 @@ fn settle_moves(kept: &mut Kept, ties: &[Tie], made: bool) {
 fn tell_moves(account: &Arc<Account>) {
     loop {
         let Some(settled) = account.live.lock().unwrap().kept.settled.first().cloned() else { return };
-        tell(settled.clone());
+        // (Not taken back safely yet: kept, and told again next.)
+        if !tell(settled.clone()) {
+            return;
+        }
         let mut live = account.live.lock().unwrap();
         live.kept.settled.retain(|one| one.id != settled.id);
         live.keep();
@@ -396,16 +418,18 @@ fn tell_moves(account: &Arc<Account>) {
 }
 
 /// The calendar an event was moved from told what became of it: made where it went, it is taken away from its account
-/// now, else it is there again.
-fn tell(settled: MoveOver) {
+/// now, else it is there again. Whether that is so for good (written, or kept to be), so that what was kept of it here
+/// may be let go of.
+fn tell(settled: MoveOver) -> bool {
     let MoveOver { id, made, from } = settled;
     match from.events {
         Some(events) if !made => store::put_back(&from.calendar, events_in(&events)),
-        Some(_) => {}
+        Some(_) => true,
         None => {
             if let Some(account) = account_of(&from.calendar) {
                 released(&account, &id, made);
             }
+            true
         }
     }
 }
@@ -455,7 +479,7 @@ pub fn follow_settings(settings: &crate::settings::Settings) {
     }
     let mut accounts = ACCOUNTS.lock().unwrap();
     let mut gone = false;
-    let mut unmade = Vec::new();
+    let mut unmade: Vec<(String, Vec<MoveOver>)> = Vec::new();
     accounts.retain(|account| {
         let mut live = account.live.lock().unwrap();
         let stays = settings.calendar_accounts.iter().any(|a| a.key == live.account.key);
@@ -467,8 +491,7 @@ pub fn follow_settings(settings: &crate::settings::Settings) {
                 store::unpublish(&calendar_key(&live.account.key, &calendar.id));
             }
             live.revoke = token_of(&live.account.key);
-            unmade.extend(unmade_in(&live.kept));
-            forget(&live.account.key);
+            unmade.push((live.account.key.clone(), unmade_in(&live.kept)));
             account.wake.notify_one();
             gone = true;
         }
@@ -499,8 +522,13 @@ pub fn follow_settings(settings: &crate::settings::Settings) {
         accounts.push(account);
     }
     drop(accounts);
-    // (Moved to an account disconnected before they were made there: they stay where they were.)
-    unmade.into_iter().for_each(tell);
+    // (Moved to an account disconnected before they were made there: they stay where they were. What was kept of the
+    // account is let go of once they do, else the next start tells them again: see `others`.)
+    for (key, unmade) in unmade {
+        if told_all(unmade) {
+            forget(&key);
+        }
+    }
 }
 
 /// The account of the calendar `key` (one of an account's: `account:…`).
@@ -736,7 +764,7 @@ fn make(key: &str, making: Making, edit: impl FnOnce(&mut Component)) -> bool {
     }
     if !ties.is_empty() {
         let skip = usize::from(live.sending);
-        live.kept.outbox[skip..].sort_by_key(|op| !op.makes());
+        in_turn(&mut live.kept.outbox[skip..], &ties);
     }
     live.keep();
     publish(&mut live);
@@ -745,6 +773,35 @@ fn make(key: &str, making: Making, edit: impl FnOnce(&mut Component)) -> bool {
     drop(live);
     tell_moves(&account);
     true
+}
+
+/// The changes of `ops` tied by `ties` put in the order they are safe in, in the places they have among the others: what
+/// is made for them first, its times next, then the event it was made of (which gives up nothing before all of the new
+/// one is there), then that one's times.
+fn in_turn(ops: &mut [Op], ties: &[Tie]) {
+    let tied: Vec<usize> = (0..ops.len()).filter(|at| ops[*at].ties.iter().any(|tie| ties.iter().any(|one| one.id == tie.id))).collect();
+    let mut turns: Vec<Op> = tied.iter().map(|at| ops[*at].clone()).collect();
+    turns.sort_by_key(|op| match () {
+        _ if op.makes() => 0,
+        _ if op.ties.iter().any(|tie| tie.made.contains(&op.uid)) => 1,
+        _ if op.of_the_whole() => 2,
+        _ => 3,
+    });
+    for (at, op) in tied.into_iter().zip(turns) {
+        ops[at] = op;
+    }
+}
+
+/// `op` sent: where it was the event others were made of, what it was made for is done, and no change after it is let go
+/// of undoes it (the new event taken away again then, what the first gave up to it would be nowhere).
+fn done_together(kept: &mut Kept, op: &Op) {
+    if !op.of_the_whole() || op.makes() {
+        return;
+    }
+    let done: Vec<&str> = op.ties.iter().filter(|tie| tie.from.is_none() && !tie.made.contains(&op.uid)).map(|tie| tie.id.as_str()).collect();
+    for one in &mut kept.outbox {
+        one.ties.retain(|tie| !done.contains(&tie.id.as_str()));
+    }
 }
 
 /// The changes `found` to the calendar `id` of Outlook's, now `after`, as they are to be sent: of a series whose times
@@ -1014,6 +1071,7 @@ fn send_outbox(account: &Arc<Account>, token: &str) -> Result<Option<Duration>, 
             let_go_together(&mut live.kept, &op);
         } else {
             settle_moves(&mut live.kept, &op.ties, true);
+            done_together(&mut live.kept, &op);
         }
         live.keep();
         publish(&mut live);
@@ -1139,7 +1197,8 @@ fn read(account: &Account, token: &str) -> Result<(), Failure> {
                     Some(got.cursor)
                 }),
                 Provider::Microsoft => outlook::read(token, &calendar.id, calendar.cursor.as_deref(), from, to).and_then(|got| {
-                    let changed = got.events.iter().filter_map(|event| super::remote::text(event, "id")).map(str::to_string).collect();
+                    let mut changed: std::collections::BTreeSet<String> = got.events.iter().filter_map(|event| super::remote::text(event, "id")).map(str::to_string).collect();
+                    outlook::with_series(&mut changed, &calendar.events);
                     outlook::take(&mut calendar.events, got.events, got.whole);
                     outlook::read_series(token, &mut calendar.events, &changed)?;
                     Ok(got.cursor)
@@ -1529,7 +1588,7 @@ mod tests {
         // That account disconnected: it is where it was.
         let unmade = unmade_in(&third.live.lock().unwrap().kept);
         assert_eq!(unmade.len(), 1);
-        unmade.into_iter().for_each(tell);
+        unmade.into_iter().for_each(|one| drop(tell(one)));
         assert!(outbox(&from).is_empty() && titles(&was) == ["a"]);
         let_go(&third, &last);
         // Taken away there while it waits: may be undone, then it is taken away from both.
@@ -1738,6 +1797,38 @@ mod tests {
         let_go(&to, &there);
     }
 
+    /// Two events made of one from a time on, with a time after it changed on its own: the new one is sent first, that
+    /// time of it next, and only then does the first give those times up, so that whatever is refused before leaves it
+    /// whole. Once it has, nothing refused after takes the new one away.
+    #[test]
+    fn an_event_made_two_gives_up_nothing_before_the_other_is_whole() {
+        use crate::calendar::edit::{Change, Field, Scope};
+        let _one = crate::pretending();
+        let first = Day::of(2026, 12, 7).unwrap();
+        let at = |day: Day, hour: i64| super::super::remote::wall_text(values::wall(day, hour * 3600)) + "Z";
+        let series = serde_json::json!({ "id": "s1", "summary": "a", "start": { "dateTime": at(first, 2), "timeZone": "UTC" }, "end": { "dateTime": at(first, 3), "timeZone": "UTC" }, "recurrence": ["RRULE:FREQ=WEEKLY"], "organizer": { "self": true } });
+        let own = serde_json::json!({ "id": "s1_20261228T020000Z", "recurringEventId": "s1", "originalStartTime": { "dateTime": at(first.plus(21), 2) }, "summary": "own", "start": { "dateTime": at(first.plus(22), 5) }, "end": { "dateTime": at(first.plus(22), 6) }, "organizer": { "self": true } });
+        let (running, key) = running_google(vec![series, own]);
+        let start = values::wall(first.plus(14), 2 * 3600);
+        let when = |start: i64| events::When::Timed { start, end: start + 3600 };
+        let before = store::change(&key, "s1", events::Slot::Instant(start), when(start), Scope::Later, Change::Set(Field::When(when(start + 3600)))).expect("changed");
+        let fresh = before.fresh.clone().unwrap();
+        let sent = running.live.lock().unwrap().kept.outbox.clone();
+        let is_time = |op: &Op| op.after().or_else(|| op.before()).is_some_and(|event| event.property("RECURRENCE-ID").is_some());
+        assert_eq!(sent.iter().map(|op| (op.uid == fresh, is_time(op))).collect::<Vec<_>>(), [(true, false), (true, true), (false, false), (false, true)]);
+        // The time of the new one refused: it goes, and the first is not changed.
+        let mut kept = Kept { outbox: sent[2..].to_vec(), ..Kept::default() };
+        let_go_together(&mut kept, &sent[1]);
+        assert_eq!(kept.outbox.iter().map(|op| (op.uid.clone(), op.after.is_none())).collect::<Vec<_>>(), [(fresh.clone(), true)]);
+        // The first ended, then what is left of its own times refused: the new one stays.
+        let mut kept = Kept { outbox: sent[3..].to_vec(), ..Kept::default() };
+        done_together(&mut kept, &sent[2]);
+        let last = kept.outbox.remove(0);
+        let_go_together(&mut kept, &last);
+        assert!(kept.outbox.is_empty());
+        let_go(&running, &key);
+    }
+
     fn let_go(running: &Arc<Account>, key: &str) {
         ACCOUNTS.lock().unwrap().retain(|a| !Arc::ptr_eq(a, running));
         store::unpublish(key);
@@ -1890,7 +1981,10 @@ mod tests {
         for name in ["acc-keep.json", "acc-keep.token", "acc-gone.json", "acc-gone.token", "timetable.ics"] {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
-        forget_others(&[CalendarAccount { key: "acc-keep".into(), provider: Provider::Google, email: String::new(), who: String::new(), open: None }]);
+        for (files, unmade) in others(&[CalendarAccount { key: "acc-keep".into(), provider: Provider::Google, email: String::new(), who: String::new(), open: None }]) {
+            assert!(told_all(unmade));
+            files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+        }
         let left = |name: &str| dir.join(name).exists();
         assert!(left("acc-keep.json") && left("acc-keep.token") && left("timetable.ics"));
         assert!(!left("acc-gone.json") && !left("acc-gone.token"));

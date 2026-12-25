@@ -126,8 +126,8 @@ const SERIES_FIELDS: &str = "id,type,seriesMasterId,subject,start,end,isAllDay,i
 pub const OWN_TIMES: &str = "exceptionOccurrences";
 pub const CANCELLED: &str = "cancelledOccurrences";
 
-/// The series of the events `kept` read, where they are to be: those not kept yet, those a time of is among `changed`
-/// (their ids), and those changed in Glance since (`OUT`). One no time of is kept is let go of.
+/// The series of the events `kept` read, where they are to be: those not kept yet, those among `changed` or a time of
+/// which is (their ids), and those changed in Glance since (`OUT`). One no time of is kept is let go of.
 pub fn read_series(token: &str, kept: &mut BTreeMap<String, Value>, changed: &BTreeSet<String>) -> Result<(), Failure> {
     let mut series: BTreeMap<String, bool> = BTreeMap::new();
     for (id, event) in kept.iter() {
@@ -136,8 +136,8 @@ pub fn read_series(token: &str, kept: &mut BTreeMap<String, Value>, changed: &BT
         }
     }
     kept.retain(|id, event| remote::text(event, "type") != Some("seriesMaster") || series.contains_key(id));
-    for (id, changed) in series {
-        if !changed && kept.get(&id).is_some_and(|master| master.get(OUT).is_none()) {
+    for (id, of_its_times) in series {
+        if !(of_its_times || changed.contains(&id)) && kept.get(&id).is_some_and(|master| master.get(OUT).is_none()) {
             continue;
         }
         // (With what was changed or taken out of its times, those outside the window read among them.)
@@ -154,6 +154,13 @@ pub fn read_series(token: &str, kept: &mut BTreeMap<String, Value>, changed: &BT
         }
     }
     Ok(())
+}
+
+/// `changed` (ids read as changed) with the series of each time among them, as `kept` has them before they are taken in:
+/// of a time removed its id alone is told, and its series has it among its own times still, to be read anew without it.
+pub fn with_series(changed: &mut BTreeSet<String>, kept: &BTreeMap<String, Value>) {
+    let series: Vec<String> = changed.iter().filter_map(|id| remote::text(kept.get(id)?, "seriesMasterId")).map(str::to_string).collect();
+    changed.extend(series);
 }
 
 /// The events kept of a calendar, `changed` taken in: one removed (`@removed`) or cancelled taken away, the others in
@@ -480,7 +487,7 @@ pub fn recurrence(event: &Component) -> Option<Value> {
         return None;
     }
     // (Begun on a day its rule does not come on: that day is one of its times all the same, which Graph has not.)
-    if rule.first(start.wall(), start.is_date()) != Some(start.wall()) {
+    if !rule.makes(start.wall(), start.is_date()) {
         return None;
     }
     let names = |days: Vec<u32>| days.into_iter().map(|day| WEEKDAYS[day as usize].0).collect::<Vec<_>>();
@@ -558,10 +565,12 @@ pub fn as_held(event: &mut Component) {
     }
 }
 
-/// The zone Graph is told `moment` in.
+/// The zone Graph is told `moment` in (one told by no clock of its own: this PC's, which it is shown by).
 fn zone_name(moment: &Moment) -> String {
     match moment {
         Moment::Zoned(_, name) => name.clone(),
+        #[cfg(windows)]
+        Moment::Floating(_) => super::zone::windows_zones::this_pc_name(),
         _ => "UTC".to_string(),
     }
 }
@@ -746,6 +755,28 @@ pub fn send(token: &str, calendar: &str, uid: &str, before: Option<&Component>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A time of a series removed, of which its id alone is told, has its series read anew too.
+    #[test]
+    fn a_time_removed_has_its_series_read_again() {
+        let kept: BTreeMap<String, Value> = [("T1".to_string(), json!({ "id": "T1", "seriesMasterId": "S" })), ("S".to_string(), json!({ "id": "S", "type": "seriesMaster" })), ("X".to_string(), json!({ "id": "X" }))].into();
+        let mut changed: BTreeSet<String> = ["T1".to_string(), "X".to_string(), "new".to_string()].into();
+        with_series(&mut changed, &kept);
+        assert!(changed.contains("S") && changed.len() == 4);
+    }
+
+    /// A series told by no clock of its own is given Outlook by this PC's, which it is shown by, not in UTC.
+    #[cfg(windows)]
+    #[test]
+    fn a_floating_series_keeps_its_hour() {
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:f\r\nDTSTART:20270104T090000\r\nDTEND:20270104T100000\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let event = crate::calendar::ics::read(text.as_bytes()).unwrap().remove(0).components.remove(0);
+        let fields = fields(&event);
+        let here = super::super::zone::windows_zones::this_pc_name();
+        assert_eq!(fields["start"], json!({ "dateTime": "2027-01-04T09:00:00", "timeZone": here.clone() }));
+        assert_eq!(fields["end"]["timeZone"], json!(here.clone()));
+        assert_eq!(fields["recurrence"]["range"]["recurrenceTimeZone"], json!(here));
+    }
     use crate::calendar::events::{self, Range, When};
     use crate::calendar::zone::Changes;
 

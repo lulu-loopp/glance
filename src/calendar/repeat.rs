@@ -278,6 +278,30 @@ impl Repeat {
         ((long + days - 1) / days).clamp(1, i64::from(EVERY_MOST)) as u32
     }
 
+    /// The day an event begins on that comes on `day` by months or years, `months` months on: the first it comes on from
+    /// that month (one without such a day passed over, or on its last where it is `clamped`).
+    pub fn begun(&self, day: Day, months: i32) -> Day {
+        let step = if self.unit == Unit::Year { 12 } else { 1 } * self.every as i32;
+        let first = day.year * 12 + day.month as i32 - 1 - months;
+        let of = |at: i32| -> Option<Day> {
+            let (year, month) = (at.div_euclid(12), at.rem_euclid(12) as u32 + 1);
+            let last = Day::month_days(year, month);
+            let on = |n: u32| Day { year, month, day: n };
+            match self.in_month {
+                InMonth::Date | InMonth::End if self.unit == Unit::Month && self.in_month == InMonth::End => Some(on(last)),
+                InMonth::Nth | InMonth::Last if self.unit == Unit::Month => {
+                    let to_weekday = (day.weekday() + 7 - on(1).weekday()) % 7;
+                    let nth = 1 + to_weekday + 7 * (nth(day) - 1);
+                    let latest = last - (on(last).weekday() + 7 - day.weekday()) % 7;
+                    if self.in_month == InMonth::Last { Some(on(latest)) } else { (nth <= last).then(|| on(nth)) }
+                }
+                _ if day.day <= last => Some(on(day.day)),
+                _ => self.clamped.then(|| on(last)),
+            }
+        };
+        (0..).map(|n| first + n * step).take_while(|at| *at < day.year * 12 + day.month as i32 - 1).find_map(of).unwrap_or(day)
+    }
+
     /// The ways an event begun on `start` may come in a month: its date, the last day (begun on it), which of its
     /// weekday (there is a fifth only in some months: not that), the last of it.
     pub fn in_months(start: Day) -> Vec<InMonth> {
