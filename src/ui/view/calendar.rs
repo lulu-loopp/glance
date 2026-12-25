@@ -1803,8 +1803,8 @@ fn paint_undo(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f3
 
 /// The form to add at (`x`, `y`), `width` across (see `Form`): on a field's ground (ringed while it is written in),
 /// its segments (an event, a to-do: the thumb sliding to the one chosen) and its words (what to write where none are,
-/// the caret and what is chosen where it is written in) on its first row. Its time's chip (popping as the time
-/// changes), an event's calendar's chip and that of how it repeats on its second.
+/// the caret and what is chosen where it is written in) on its first row. Its time's chip, how an event
+/// repeats in it (popping as either changes), and an event's calendar's on its second.
 fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32), form: &Form, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let now = Instant::now();
@@ -1870,59 +1870,67 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     if form.writing {
         super::todo::caret_drawn((caret_x - shift, caret_top - row, caret_tall, font.size));
     }
-    // The chips: its time (popping as it changes: larger a moment, and back), and an event's calendar.
+    // The chips: when it is, and after it an event's calendar.
     let chips = row + FORM_ROW + FORM_GAP;
-    let mut chip = |at: f32, wide: f32, hit: Hit, scale: f32, inside: &dyn Fn(f32, f32)| {
-        let lit = scene.lit(hit);
-        let (cx, cy) = (at + wide / 2.0, chips + CHIP / 2.0);
-        let (w, h) = (wide * scale, CHIP * scale);
-        frame.zoomed(cx, cy, scene.pressed(hit), &mut || {
-            frame.fill_rounded(theme.track.mix(theme.hover, lit), cx - w / 2.0, cy - h / 2.0, w, h, 8.0 * scale);
-            inside(cx - w / 2.0, scale);
-        });
-        hits.push((at, chips, wide, CHIP, hit));
+    let line = |middle: f32| frame.line_top(small, middle);
+    let middle = chips + CHIP / 2.0;
+    // (Popping as it changes: larger a moment, and back.)
+    let popped = |since: Option<Instant>| {
+        let pop = since.map_or(0.0, |since| (now.saturating_duration_since(since).as_secs_f32() / POP.as_secs_f32()).min(1.0));
+        1.0 + 0.1 * (std::f32::consts::PI * pop).sin() * (1.0 - pop)
     };
-    let pop = form.timed.map_or(0.0, |since| (now.saturating_duration_since(since).as_secs_f32() / POP.as_secs_f32()).min(1.0));
-    let scale = 1.0 + 0.1 * (std::f32::consts::PI * pop).sin() * (1.0 - pop);
-    // (Its words as far as they fit beside an event's other chips at their least, the chip as wide as they are.)
+    // Its time, and how an event repeats, are one chip, a line between them (each says when it is, each pressed for its
+    // own): how it repeats by its mark alone where it does not. The time's words as far as they fit beside the others
+    // at their least, then those of how it repeats, the calendar's name giving way to both, down to its colour alone.
     const MARK: f32 = 9.0 + 13.0 + 9.0;
     const COLOUR: f32 = 9.0 + 9.0 + 9.0;
-    let beside = if form.event { 6.0 + MARK + if form.calendar.is_some() { 6.0 + COLOUR } else { 0.0 } } else { 0.0 };
-    let when = fitted(frame, &form.when, small, (width - 2.0 * FORM_PAD - 9.0 - 14.0 - 5.0 - 9.0 - beside).max(0.0));
+    const CLOCK: f32 = 9.0 + 14.0 + 5.0;
+    let all = width - 2.0 * FORM_PAD;
+    let calendar = form.calendar.as_ref().filter(|_| form.event);
+    let calendar_least = if calendar.is_some() { 6.0 + COLOUR } else { 0.0 };
+    let repeat_least = if form.event { MARK } else { 0.0 };
+    let when = fitted(frame, &form.when, small, (all - CLOCK - 9.0 - repeat_least - calendar_least).max(0.0));
     let when_words = frame.measure(&when, small);
-    let when_wide = 9.0 + 14.0 + 5.0 + when_words + 9.0;
-    chip(inner, when_wide, Hit::Calendar(CalendarHit::When), scale, &|left, scale| {
-        frame.icon(Icon::Clock, Point { x: left + (9.0 + 7.0) * scale, y: chips + CHIP / 2.0 }, 13.0 * scale, theme.text2);
-        let words_at = left + (9.0 + 14.0 + 5.0) * scale;
-        frame.text_scaled(&when, small, theme.text, words_at, frame.line_top(small, chips + CHIP / 2.0), (when_words + 2.0) * scale, Align::Start, scale);
-    });
+    let when_wide = CLOCK + when_words + 9.0;
+    let repeat = form.repeat.as_ref().filter(|_| form.event).map(|said| fitted(frame, said, small, (all - when_wide - MARK - 5.0 - calendar_least).max(0.0)));
+    let repeat_wide = repeat_least + repeat.as_ref().map_or(0.0, |said| 5.0 + frame.measure(said, small));
+    let whole = when_wide + repeat_wide;
+    let mut parts = vec![(inner, when_wide, Hit::Calendar(CalendarHit::When))];
     if form.event {
-        // How it repeats, its mark alone where it does not. Beside its calendar's, whose name gives way to it, down to
-        // its colour alone.
-        let mut at = inner + when_wide + 6.0;
-        let room = (x + width - FORM_PAD - at).max(0.0);
-        let calendar = if form.calendar.is_some() { COLOUR + 6.0 } else { 0.0 };
-        let said = form.repeat.as_ref().map(|said| fitted(frame, said, small, (room - calendar - MARK - 5.0).max(0.0)));
-        let repeat_wide = MARK + said.as_ref().map_or(0.0, |said| 5.0 + frame.measure(said, small));
-        if let Some((colour, name)) = &form.calendar {
-            let left = room - repeat_wide - 6.0 - COLOUR - 6.0;
-            // (A letter and a mark that it was cut are no name.)
-            let name = if left >= frame.measure(name, small).min(28.0) { fitted(frame, name, small, left) } else { "".into() };
-            let wide = COLOUR + if name.is_empty() { 0.0 } else { 6.0 + frame.measure(&name, small) };
-            chip(at, wide, Hit::Calendar(CalendarHit::Calendars), 1.0, &|left, _| {
-                frame.fill_circle(Color::hex(*colour, 1.0), Point { x: left + 9.0 + 4.5, y: chips + CHIP / 2.0 }, 4.5);
-                frame.text(&name, small, theme.text, left + 9.0 + 9.0 + 6.0, frame.line_top(small, chips + CHIP / 2.0), wide, Align::Start);
-            });
-            at += wide + 6.0;
+        parts.push((inner + when_wide, repeat_wide, Hit::Calendar(CalendarHit::Repeat)));
+    }
+    let scale = parts.iter().map(|(.., hit)| scene.pressed(*hit)).product::<f32>() * popped(form.timed) * popped(form.repeated);
+    frame.zoomed(inner + whole / 2.0, middle, scale, &mut || {
+        for (left, wide, hit) in &parts {
+            frame.clip(*left, chips, *wide, CHIP);
+            frame.fill_rounded(theme.track.mix(theme.hover, scene.lit(*hit)), inner, chips, whole, CHIP, 8.0);
+            frame.unclip();
         }
-        let pop = form.repeated.map_or(0.0, |since| (now.saturating_duration_since(since).as_secs_f32() / POP.as_secs_f32()).min(1.0));
-        let scale = 1.0 + 0.1 * (std::f32::consts::PI * pop).sin() * (1.0 - pop);
-        chip(at, repeat_wide, Hit::Calendar(CalendarHit::Repeat), scale, &|left, scale| {
-            frame.icon(Icon::Repeat, Point { x: left + (9.0 + 6.5) * scale, y: chips + CHIP / 2.0 }, 13.0 * scale, theme.text2);
-            if let Some(said) = &said {
-                frame.text_scaled(said, small, theme.text, left + (9.0 + 13.0 + 5.0) * scale, frame.line_top(small, chips + CHIP / 2.0), repeat_wide * scale, Align::Start, scale);
+        frame.icon(Icon::Clock, Point { x: inner + 9.0 + 7.0, y: middle }, 13.0, theme.text2);
+        frame.text(&when, small, theme.text, inner + CLOCK, line(middle), when_words + 2.0, Align::Start);
+        if form.event {
+            let left = inner + when_wide;
+            frame.fill(theme.text3.alpha(0.5), left, chips + 6.0, 1.0, CHIP - 12.0);
+            frame.icon(Icon::Repeat, Point { x: left + 9.0 + 6.5, y: middle }, 13.0, theme.text2);
+            if let Some(said) = &repeat {
+                frame.text(said, small, theme.text, left + 9.0 + 13.0 + 5.0, line(middle), repeat_wide, Align::Start);
             }
+        }
+    });
+    hits.extend(parts.iter().map(|&(left, wide, hit)| (left, chips, wide, CHIP, hit)));
+    if let Some((colour, name)) = calendar {
+        let at = inner + whole + 6.0;
+        let left = all - whole - 6.0 - COLOUR - 6.0;
+        // (A letter and a mark that it was cut are no name.)
+        let name = if left >= frame.measure(name, small).min(28.0) { fitted(frame, name, small, left) } else { "".into() };
+        let wide = COLOUR + if name.is_empty() { 0.0 } else { 6.0 + frame.measure(&name, small) };
+        let hit = Hit::Calendar(CalendarHit::Calendars);
+        frame.zoomed(at + wide / 2.0, middle, scene.pressed(hit), &mut || {
+            frame.fill_rounded(theme.track.mix(theme.hover, scene.lit(hit)), at, chips, wide, CHIP, 8.0);
+            frame.fill_circle(Color::hex(*colour, 1.0), Point { x: at + 9.0 + 4.5, y: middle }, 4.5);
+            frame.text(&name, small, theme.text, at + 9.0 + 9.0 + 6.0, line(middle), wide, Align::Start);
         });
+        hits.push((at, chips, wide, CHIP, hit));
     }
     if form.moving != 0 {
         GLIDING.with(|gliding| gliding.set(true));

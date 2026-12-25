@@ -7819,9 +7819,10 @@ END:VEVENT
                             .unwrap();
                         crate::studio::save_png(&out.join(format!("{name}-day-{named}.png")), size.0, size.1, &pixels).unwrap();
                     }
-                    // The form to add, written in: empty, with words, a to-do's, and its thumb sliding to the event.
+                    // The form to add, written in: empty, with words, a to-do's, and its thumb sliding to the event, an
+                    // event that repeats, by what is said short and long.
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-                    for (form, words, event, sliding) in [("form", "", true, false), ("form-words", "组会：讨论开题报告的修改意见和下一步的实验安排", true, false), ("form-todo", "交报告", false, false), ("form-sliding", "", true, true)] {
+                    for (form, words, event, sliding) in [("form", "", true, false), ("form-words", "组会：讨论开题报告的修改意见和下一步的实验安排", true, false), ("form-todo", "交报告", false, false), ("form-sliding", "", true, true), ("form-repeats", "健身", true, false), ("form-repeats-long", "健身", true, false)] {
                         let mut adding = crate::ui::calendar::add::Adding::new(today, now, Some(store::LOCAL.into()));
                         adding.switch(event);
                         if sliding {
@@ -7830,6 +7831,13 @@ END:VEVENT
                             adding.switched = Some((Instant::now() - Duration::from_millis(90), 1.0));
                         } else {
                             adding.switched = None;
+                        }
+                        if form.starts_with("form-repeats") {
+                            use crate::calendar::repeat::{Ends, Repeat, Unit};
+                            let weekly = Repeat::every(Unit::Week, today, false);
+                            let long = Repeat { every: 2, weekdays: [true, false, true, false, true, false, false], ends: Ends::Count(12), ..weekly };
+                            adding.set_repeat(Some(if form == "form-repeats" { weekly } else { long }));
+                            adding.repeated = None;
                         }
                         adding.typing.put(&words.encode_utf16().collect::<Vec<_>>());
                         let field = view::todo::Field { form: Some(view::calendar::Form::of(&adding, true, true, today, lang, Instant::now())), ..Default::default() };
