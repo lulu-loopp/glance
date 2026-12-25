@@ -58,8 +58,10 @@ How the calendar is built: its records, sync, writes, files, accounts, projectio
   on both sides marked as a conflict on the edit card, never a silent overwrite.
 - **Delete with undo**: hidden at once, the remote delete sent when the 5 s undo ends (or at quit/restart from the
   outbox), undo cancels it. Deleting a meeting one organises says it sends cancellations.
-- **Moving between calendars** only where the provider moves: Google `events.move` within one account, local ↔ local.
-  Elsewhere the calendar chip on the edit card lists only allowed destinations, no copy-then-delete across providers.
+- **Moving between calendars**: Google's own `events.move` within one Google account. Elsewhere the event is made anew in
+  the other calendar, and taken away from its own only once it is made there (`Op::waits`). Refused, or that account
+  disconnected first, it is where it was. One only Glance has (local, or not sent yet) is carried by the change and put
+  back from it (`Origin`). Those with guests or a meeting do not leave their account (`store::movable`).
 - **Capabilities per event**: edit time/title/place, delete, move, provider colour, local colour, from the provider's
   rights (Google accessRole, event type, Graph canEdit, isOrganizer) intersected with the owner's rule (meetings by
   others: colour only).
