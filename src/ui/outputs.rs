@@ -442,10 +442,11 @@ impl Sound {
     }
 
     /// Drawn in `frame`, `width` wide, in `theme` and `lang`, the pointer at `pointer` (DIPs on it), each part as lit as
-    /// `lit` says (by what it is, and whether the pointer is on it: see `motion::Lights`): what it shows, as now read.
+    /// `lit` says (by what it is, and whether the pointer is on it: see `motion::Lights`), as large as `press` says as it is
+    /// pressed: what it shows, as now read.
     /// Where each part is pressed. Whether a program's picture is not ready yet (drawn again soon).
     #[allow(clippy::too_many_arguments)]
-    pub fn paint(&mut self, frame: &dyn Canvas, theme: &Theme, lang: Lang, width: f32, pointer: Option<(f32, f32)>, lit: &dyn Fn(Hit, bool) -> f32, accent: super::canvas::Color, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) -> bool {
+    pub fn paint(&mut self, frame: &dyn Canvas, theme: &Theme, lang: Lang, width: f32, pointer: Option<(f32, f32)>, (lit, press): (&dyn Fn(Hit, bool) -> f32, &dyn Fn(Hit) -> f32), accent: super::canvas::Color, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) -> bool {
         // (A wireless output's charge, where its device's is read: see `devices`.)
         let crate::pcs::sound::Heard { mixer, peaks, devices, control, unread } = self.heard();
         let inner = width - 2.0 * SIDE;
@@ -489,13 +490,15 @@ impl Sound {
                 frame.fill_rounded(theme.hover.alpha(hover), place.0, place.1, place.2, place.3, round(OUTPUT_ROW));
             }
             let centre = Point { x: SIDE + MARK / 2.0, y: y + OUTPUT_ROW / 2.0 };
-            frame.fill_circle(theme.hover.mix(accent, chosen), centre, MARK / 2.0);
+            // (Pressed, its mark goes down: a row as wide as the page made smaller moves its words.)
+            let size = press(Hit::Output(at as u16));
+            frame.zoomed(centre.x, centre.y, size, &mut || frame.fill_circle(theme.hover.mix(accent, chosen), centre, MARK / 2.0));
             let charged = crate::devices::in_container(&devices, output.container.as_deref());
             if let Some(device) = charged {
                 super::view::device_charge(frame, theme, theme.ink("devices"), device, centre, CHARGE_RING);
             }
-            let on_accent = if theme.skin == Skin::Paper { theme.paper } else { super::canvas::Color::hex(0xFFFFFF, 1.0) };
-            frame.icon(icon_of(output.form), centre, 15.0, theme.text2.mix(on_accent, chosen));
+            let on_accent = if theme.skin == Skin::Paper { theme.paper } else { super::view::ink_on(accent) };
+            frame.icon(icon_of(output.form), centre, 15.0 * size, theme.text2.mix(on_accent, chosen));
             let words_x = SIDE + MARK + 10.0;
             let tick = 15.0;
             let words_w = SIDE + inner - tick - 8.0 - words_x;
@@ -640,16 +643,18 @@ impl Sound {
             // coming over as it is muted or not).
             let mute = (mute_x, row, MEDIA_ROW, MEDIA_ROW);
             let plate = muted.max(if listed.is_some() { lit(Hit::Mute(at as u16), over(mute)) } else { 0.0 });
-            if plate > 0.0 {
-                frame.fill_rounded(theme.hover.alpha(plate), mute.0, mute.1, mute.2, mute.3, round(MEDIA_ROW));
-            }
             let mark = Point { x: mute_x + MEDIA_ROW / 2.0, y: middle };
             let ink = theme.text2.mix(theme.text, plate);
-            for (icon, shown) in [(Icon::Volume, 1.0 - muted), (Icon::Muted, muted)] {
-                if shown > 0.0 {
-                    frame.icon(icon, mark, 15.0, ink.alpha(ink.a * shown));
+            frame.zoomed(mark.x, mark.y, if listed.is_some() { press(Hit::Mute(at as u16)) } else { 1.0 }, &mut || {
+                if plate > 0.0 {
+                    frame.fill_rounded(theme.hover.alpha(plate), mute.0, mute.1, mute.2, mute.3, round(MEDIA_ROW));
                 }
-            }
+                for (icon, shown) in [(Icon::Volume, 1.0 - muted), (Icon::Muted, muted)] {
+                    if shown > 0.0 {
+                        frame.icon(icon, mark, 15.0, ink.alpha(ink.a * shown));
+                    }
+                }
+            });
             pressed((mute.0, mute.1, mute.2, mute.3, Hit::Mute(at as u16)));
             rows_pressed.push(own);
             if seen < 1.0 {
@@ -964,7 +969,7 @@ mod tests {
             let mut sound = Sound::of(Some(pc));
             let mut hits = Vec::new();
             gfx.draw_offscreen((WIDTH as u32, height_of(&mixer) as u32), 1.0, |frame| {
-                sound.paint(frame, &theme, Lang::Zh, WIDTH, Some((40.0, 40.0)), &|_, over| if over { 1.0 } else { 0.0 }, theme.text, &mut hits);
+                sound.paint(frame, &theme, Lang::Zh, WIDTH, Some((40.0, 40.0)), (&|_, over| if over { 1.0 } else { 0.0 }, &|_| 1.0), theme.text, &mut hits);
             })
             .unwrap();
             let pressed: Vec<Hit> = hits.iter().map(|hit| hit.4).collect();
@@ -990,7 +995,7 @@ mod tests {
             crate::pcs::sound::pretend(&pc, crate::pcs::sound::Heard { mixer: mixer.clone(), control: true, ..Default::default() });
             let mut hits = Vec::new();
             gfx.draw_offscreen((WIDTH as u32, height(1, 3) as u32), 1.0, |frame| {
-                sound.paint(frame, &theme, Lang::Zh, WIDTH, None, &|_, over| if over { 1.0 } else { 0.0 }, theme.text, &mut hits);
+                sound.paint(frame, &theme, Lang::Zh, WIDTH, None, (&|_, over| if over { 1.0 } else { 0.0 }, &|_| 1.0), theme.text, &mut hits);
             })
             .unwrap();
             hits
