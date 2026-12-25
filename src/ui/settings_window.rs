@@ -65,11 +65,13 @@ use super::skins;
 use super::text::Lang;
 use super::theme::{self, Shadow, Skin, Theme};
 use super::view::{self, Rect, Scene};
+use controls::{Keyed, Weight};
 use super::wallpaper;
 use crate::elevation;
 use crate::metrics;
 use crate::settings::{Anchor, Edge, OverFullscreen, OverlayShown, Part, Sensitivity, Settings, Shortcut, WebSearch, EDGES};
 
+pub(crate) mod controls;
 pub(crate) mod guide;
 mod layout_page;
 mod reads;
@@ -961,6 +963,7 @@ fn tick(now: Instant) -> Option<Duration> {
         if ui.send_tick(now) {
             ui.next_frame = now;
         }
+        ui.open_page_menu();
         // The organizer's frames on its page.
         if let Some(disk) = ui.disk.as_mut() {
             if ui.page == Page::Disk {
@@ -1095,7 +1098,7 @@ enum ReportFor {
 
 /// The window's own colours: Windows 11's, whatever skin the panel wears.
 #[derive(Clone)]
-struct Palette {
+pub(crate) struct Palette {
     text: Color,
     text2: Color,
     text3: Color,
@@ -1127,7 +1130,12 @@ struct Palette {
 }
 
 impl Palette {
-    fn new(dark: bool) -> Self {
+    /// What the one thing a page asks for is filled in.
+    pub(crate) fn main(&self) -> Color {
+        self.switch_on
+    }
+
+    pub(crate) fn new(dark: bool) -> Self {
         let (on, off) = (theme::accent(false), theme::accent(dark));
         let white = |a| Color::hex(0xFFFFFF, a);
         let black = |a| Color::hex(0x000000, a);
@@ -1462,6 +1470,8 @@ enum MenuOf {
     Choice(Field),
     /// What a calendar is added from (see `ADD_FROM`).
     AddCalendar,
+    /// What a page that draws itself asked for (see `controls::MenuAsked`).
+    Drawn(Page),
 }
 
 /// A row of choices, one of which is picked.
@@ -5237,6 +5247,31 @@ impl Ui {
         self.menu_of = MenuOf::Choice(field);
     }
 
+    /// The menu a page that draws itself asks for, put up (see `controls::MenuAsked`). (One at a time, as the others.)
+    fn open_page_menu(&mut self) {
+        if self.menu.is_some() || self.choosing_kept.is_some() {
+            return;
+        }
+        let asked = match self.page {
+            Page::Disk => self.disk.as_mut().and_then(|disk| disk.take_menu()),
+            Page::History => self.history.as_mut().and_then(|history| history.take_menu()),
+            _ => None,
+        };
+        let Some(asked) = asked else { return };
+        let look = super::menu::Look { skin: None, dark: self.dark, frost: 1.0, zoom: 1.0 };
+        let from = self.on_screen(asked.from);
+        self.menu = if asked.button {
+            super::menu::Menu::open_picker(asked.items, look, from, None, false)
+        } else {
+            super::menu::Menu::open_at(asked.items, look, POINT { x: from.left, y: from.bottom }, false, false)
+        };
+        self.menu_of = MenuOf::Drawn(self.page);
+        // (Not to be put up: nothing chosen.)
+        if self.menu.is_none() {
+            self.menu_chosen(self.menu_of, None);
+        }
+    }
+
     /// Where a button's words begin from its left (physical px): its list opens with its own there (see `button`).
     fn button_words_at(&self) -> i32 {
         (BUTTON_PAD * self.scale).round() as i32
@@ -5302,6 +5337,14 @@ impl Ui {
 
     /// What was chosen (none: nothing) in the menu of `of` done: the station or a folder, or a module's choice.
     fn menu_chosen(&mut self, of: MenuOf, choice: Option<usize>) {
+        if let MenuOf::Drawn(page) = of {
+            match page {
+                Page::Disk => self.disk.iter_mut().for_each(|disk| disk.menu_done(choice)),
+                _ => self.history.iter_mut().for_each(|history| history.menu_done(choice)),
+            }
+            self.next_frame = Instant::now();
+            return;
+        }
         if of == MenuOf::AddCalendar {
             if let Some(&from) = choice.and_then(|at| ADD_FROM.get(at)) {
                 self.add_from(from);
@@ -7776,6 +7819,8 @@ impl Ui {
 
     fn press(&mut self, x: f32, y: f32) {
         self.stop_drag();
+        self.disk.iter_mut().for_each(|disk| disk.focus_out());
+        self.history.iter_mut().for_each(|history| history.focus_out());
         self.pointer = Some((x, y));
         // Pressed in the name being written, the caret goes there (with Shift, the selection to there); anywhere else,
         // the name is kept.
@@ -8513,22 +8558,46 @@ impl Ui {
                 _ => {}
             }
         }
-        // On the organizer's page: Esc closes a menu or a card it has up, else shows the folder above, and at a drive's
-        // root closes the window as anywhere; Backspace shows the folder above.
-        if let Some(history) = self.history.as_mut().filter(|_| self.page == Page::History && !alt && key == VK_ESCAPE) {
-            if history.escape() {
-                self.next_frame = Instant::now();
-                return true;
-            }
-        }
-        if let Some(disk) = self.disk.as_mut().filter(|_| self.page == Page::Disk && !alt) {
-            match key {
-                VK_ESCAPE if !disk.escape() => return true,
-                VK_BACK => {
-                    disk.up_a_folder();
+        // On a page that draws itself (the organizer's, the history's): its own first, while it has the focus or a card
+        // of it is up. Tab past its last stop goes on to the list of pages, and from the list's last onto it.
+        if !alt && self.pairing.is_none() {
+            let keyed = match self.page {
+                Page::Disk => self.disk.as_mut().map(|disk| disk.key(key, shift, repeat)),
+                Page::History => self.history.as_mut().map(|history| history.key(key, shift, repeat)),
+                _ => None,
+            };
+            match keyed {
+                Some(Keyed::Used) => {
+                    self.focus = None;
+                    self.next_frame = Instant::now();
                     return true;
                 }
-                _ => {}
+                Some(Keyed::Past { back }) => {
+                    let pages = self.stops();
+                    self.focus = if back { pages.last().cloned() } else { pages.first().cloned() };
+                    self.keyboard = true;
+                    self.next_frame = Instant::now();
+                    return true;
+                }
+                Some(Keyed::Not) | None => {}
+            }
+            if key == VK_TAB && keyed.is_some() {
+                let pages = self.stops();
+                let at = self.focus.as_ref().and_then(|focus| pages.iter().position(|page| page == focus));
+                let leaves = match at {
+                    None => shift,
+                    Some(at) => at == if shift { 0 } else { pages.len() - 1 },
+                };
+                let entered = leaves
+                    && match self.page {
+                        Page::Disk => self.disk.as_mut().is_some_and(|disk| disk.focus_in(shift)),
+                        _ => self.history.as_mut().is_some_and(|history| history.focus_in(shift)),
+                    };
+                if entered {
+                    self.focus = None;
+                    self.next_frame = Instant::now();
+                    return true;
+                }
             }
         }
         // (A focus left on what is not shown now, as its page was turned or its rows closed, is let go of: no key acts
@@ -10517,9 +10586,7 @@ impl Ui {
                     // A skin's target holds its label flush with the card's
                     // edge, so its ring keeps some room; the rest hug theirs.
                     let room = if matches!(target, Target::Skin(_)) { 8.0 } else { -1.0 };
-                    let ring = Rect { x: r.x - room, y: r.y - room, w: r.w + 2.0 * room, h: r.h + 2.0 * room };
-                    let radius = 5.0 + room.max(0.0);
-                    stroke_outside(frame, ring, radius, palette.text, 2.0);
+                    controls::ring(frame, palette, *r, room);
                 }
             }
         }
@@ -10640,21 +10707,14 @@ impl Ui {
         let said_w = frame.gfx.measure(said, font);
         let rect = Rect { x: right - w, y: cy - 16.0, w, h: 32.0 };
         let (lit, size) = if kind.quiet() { (0.0, 1.0) } else { (self.lit(&target), self.held_size(&target)) };
-        frame.scaled(rect.x + rect.w / 2.0, cy, size, |frame| {
-            let ink = match kind {
-                Button::Accent => {
-                    fill(frame, palette.switch_on.alpha(1.0 - 0.1 * lit), rect.x, rect.y, rect.w, rect.h, 6.0);
-                    Color::hex(0xFFFFFF, 1.0)
-                }
-                _ => {
-                    let lit = if kind == Button::Taking { 1.0 } else { lit };
-                    if lit > 0.0 {
-                        fill(frame, palette.hover.alpha(lit), rect.x, rect.y, rect.w, rect.h, 6.0);
-                    }
-                    stroke_inside(frame, rect, 6.0, if kind == Button::Taking { palette.selection } else { palette.rule });
-                    if kind.quiet() { palette.text2 } else { palette.text }
-                }
-            };
+        // (Taking a shortcut's keys: outlined in the accent till they come, its ground lit.)
+        let taking = kind == Button::Taking;
+        let (weight, lit) = (if kind == Button::Accent { Weight::Main } else { Weight::Plain }, if taking { 1.0 } else { lit });
+        controls::button(frame, palette, rect, weight, (lit, size), |frame, ink| {
+            if taking {
+                stroke_inside(frame, rect, controls::ROUND, palette.selection);
+            }
+            let ink = if kind.quiet() { palette.text2 } else { ink };
             text_centred(frame, said, font, ink.alpha(seen), rect.x + (w - chevron - said_w) / 2.0, cy, said_w + 1.0, Align::Start);
             if kind.menu() {
                 frame.icon(Icon::ChevronDown, Point { x: rect.x + rect.w - 16.0 - 6.0, y: cy }, 14.0, if kind.quiet() { palette.text2.alpha(0.5) } else { palette.text2 });
@@ -10711,7 +10771,7 @@ impl Ui {
         for (line, range) in lines_of(&widths, room).into_iter().enumerate() {
             let total = widths[range.clone()].iter().sum::<f32>() + 4.0;
             let (x0, line_cy) = (right - total, cy + line as f32 * CHOICE_LINE);
-            fill(frame, palette.control, x0, line_cy - 16.0, total, 32.0, 6.0);
+            controls::segments(frame, palette, x0, line_cy, total);
             let mut x = x0 + 2.0;
             for w in &widths[range] {
                 spans.push((x, *w, line_cy));
@@ -10724,16 +10784,14 @@ impl Ui {
             let tx = self.animate(format!("thumb-x:{field:?}"), to_x - right, SLIDE, now, jump);
             let tw = self.animate(format!("thumb-w:{field:?}"), to_w, SLIDE, now, jump);
             let ty = self.animate(format!("thumb-y:{field:?}"), to_cy - cy, SLIDE, now, jump);
-            let thumb = Rect { x: right + tx, y: cy + ty - 14.0, w: tw, h: 28.0 };
-            if let Some(drop) = palette.control_drop {
-                fill(frame, drop, thumb.x, thumb.y + 1.0, thumb.w, thumb.h, 4.0);
-            }
-            stroke_outside(frame, thumb, 4.0, palette.control_ring, 1.0);
-            fill(frame, palette.control_on, thumb.x, thumb.y, thumb.w, thumb.h, 4.0);
+            controls::segment_chosen(frame, palette, right + tx, cy + ty, tw);
         }
         for (i, ((sx, sw, line_cy), option)) in spans.iter().zip(options).enumerate() {
             let target = Target::Choice(field, i);
             let lit = if chosen == Some(i) { 1.0 } else { self.lit(&target) };
+            if enabled && chosen != Some(i) {
+                controls::segment_lit(frame, palette, *sx, *line_cy, *sw, lit);
+            }
             let color = if enabled { palette.text2.mix(palette.text, lit) } else { palette.text3 };
             let text_w = frame.gfx.measure(option, font);
             text_centred(frame, option, font, color, sx + (sw - text_w) / 2.0, *line_cy, *sw, Align::Start);
@@ -10753,31 +10811,10 @@ impl Ui {
     fn toggle(&mut self, frame: &Frame, palette: &Palette, key: String, on: bool, enabled: bool, x: f32, cy: f32, now: Instant, (pressed, lit): (bool, f32)) {
         let dim = 1.0 - self.animate(format!("{key}:enabled"), if enabled { 1.0 } else { 0.0 }, FLIP, now, false).clamp(0.0, 1.0);
         let t = self.animate(key.clone(), if on { 1.0 } else { 0.0 }, FLIP, now, false).clamp(0.0, 1.0);
-        let track = Rect { x, y: cy - 11.0, w: 40.0, h: 22.0 };
-        // Off: an outlined track; on: a filled one. Between, the two
-        // cross-fade. Disabled, the off track is outline alone, and both
-        // take the disabled grey.
-        if t < 1.0 {
-            fill(frame, palette.switch_off.alpha((1.0 - t) * (1.0 - dim)), track.x, track.y, track.w, track.h, 11.0);
-            stroke_inside(frame, track, 11.0, palette.switch_stroke.mix(palette.disabled, dim).alpha(1.0 - t));
-        }
-        let lit = if enabled { lit } else { 0.0 };
-        if t < 1.0 && lit > 0.0 {
-            fill(frame, palette.hover.alpha(lit * (1.0 - t)), track.x, track.y, track.w, track.h, 11.0);
-        }
-        if t > 0.0 {
-            fill(frame, palette.switch_on.mix(palette.disabled, dim).alpha(t * (1.0 - 0.1 * lit)), track.x, track.y, track.w, track.h, 11.0);
-        }
-        // The knob grows as it crosses and under the pointer, and stretches while pressed (and back as it is let go: see
-        // `motion::PRESS_IN`).
-        let size = 12.0 + 2.0 * t.max(lit) + t * lit;
         let held = pressed && enabled;
         let how = if held { crate::ui::motion::PRESS_IN } else { (crate::ui::motion::QUICK, crate::ui::motion::MOVE) };
-        let stretch = (16.0 - size) * self.animate(format!("{key}:held"), if held { 1.0 } else { 0.0 }, how, now, false);
-        let left = x + 4.0 + 17.0 * t - if on { stretch } else { 0.0 };
-        let knob_off = palette.switch_knob.mix(palette.disabled, dim);
-        let knob_on = Color::hex(0xFFFFFF, 1.0).mix(palette.disabled_knob, dim);
-        fill(frame, knob_off.mix(knob_on, t), left, cy - size / 2.0, size + stretch, size, size / 2.0);
+        let held = self.animate(format!("{key}:held"), if held { 1.0 } else { 0.0 }, how, now, false);
+        controls::switch(frame, palette, x, cy, controls::Switched { at: t, dim, lit: if enabled { lit } else { 0.0 }, held, on });
     }
 
     /// The overlay's preview: the whole screen, and the overlay where it was

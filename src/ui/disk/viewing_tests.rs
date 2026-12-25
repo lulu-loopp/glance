@@ -1,8 +1,6 @@
 //! The organizer showing a paired PC's drives (see `docs/multi-pc.md`, step 3): read-only, drawn off screen.
 
 use super::*;
-use super::paint::{menu_font, menu_size_font};
-use crate::ui::canvas::Canvas;
 use crate::disk::act::{Drive, Read};
 use crate::disk::made_up::{drive, File, Folder, FILE};
 use crate::disk::{Places, QuickSet, Survey};
@@ -188,7 +186,7 @@ fn a_paired_pcs_file_is_fetched_or_its_path_copied() {
     let index = pc_drive();
     let mut organizer = viewing(&window, &index);
     settled(&mut organizer, &gfx);
-    let menu_spots = |organizer: &Organizer| organizer.targets.iter().map(|(_, target)| target.clone()).filter(|target| matches!(target, Target::MenuFetch | Target::MenuCopyPath)).collect::<Vec<_>>();
+    let menu_spots = |organizer: &Organizer| organizer.menu_items(organizer.menu.as_ref().unwrap()).into_iter().map(|(_, target)| target).collect::<Vec<_>>();
     // A row of the largest files.
     let (x, y) = middle_of(&organizer, &Target::Row(0));
     organizer.moved(x, y);
@@ -280,14 +278,14 @@ fn a_paired_pc_not_answering_waits_and_old_answers_are_not_taken() {
     crate::pcs::pretend_paired(None);
 }
 
-/// The picker's menu is as wide as its longest name needs, with what it says beside it (未连接): none is cut short.
+/// The picker's menu names each PC, one not reached said so under its name, the one shown ticked. Asked for once, and gone
+/// as it is done with.
 #[test]
-fn the_pickers_menu_holds_each_name_whole() {
+fn the_pickers_menu_tells_each_pc() {
     let _pretending = crate::pretending();
     let _device = crate::ui::gfx::held().unwrap();
     let gfx = Gfx::new().unwrap();
-    let name = "FOLIO-WIN11-WORKSTATION";
-    crate::pcs::pretend_paired(Some(vec![crate::pcs::Paired { fingerprint: PC.into(), alias: name.into(), ..Default::default() }]));
+    crate::pcs::pretend_paired(Some(vec![crate::pcs::Paired { fingerprint: PC.into(), alias: "FOLIO-WIN11-WORKSTATION".into(), ..Default::default() }]));
     crate::pcs::hello_told(PC, crate::pcs::Hello { reached: false, view: false, ..Default::default() });
     let window = Window::new();
     let index = pc_drive();
@@ -297,13 +295,108 @@ fn the_pickers_menu_holds_each_name_whole() {
     organizer.moved(x, y);
     organizer.pressed(x, y, false);
     organizer.released(x, y);
+    let asked = organizer.take_menu().unwrap();
+    let said: Vec<(&str, Option<&str>, bool)> = asked.items.iter().map(|item| (item.label.as_ref(), item.detail.as_deref(), item.checked)).collect();
+    assert_eq!(said, [("本机", None, false), ("FOLIO-WIN11-WORKSTATION", Some("未连接"), true)]);
+    assert!(asked.button && organizer.take_menu().is_none(), "up already");
+    organizer.menu_done(None);
+    assert!(organizer.menu.is_none() && organizer.take_menu().is_none());
+    crate::pcs::pretend_paired(None);
+}
+
+/// A card up has the keys and the wheel to itself: Backspace neither closes it nor goes up a folder behind it, Tab goes
+/// round what it asks, and emptying the Recycle Bin starts on calling it off.
+#[test]
+fn a_card_has_the_keys_to_itself() {
+    use crate::ui::settings_window::controls::Keyed;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE, VK_RETURN, VK_TAB};
+    let _pretending = crate::pretending();
+    let _device = crate::ui::gfx::held().unwrap();
+    let gfx = Gfx::new().unwrap();
+    crate::pcs::pretend_paired(Some(vec![crate::pcs::Paired { fingerprint: PC.into(), alias: "Lab".into(), ..Default::default() }]));
+    let window = Window::new();
+    let index = pc_drive();
+    let mut organizer = viewing(&window, &index);
     settled(&mut organizer, &gfx);
-    // (From the menu's left: 4 to the row, 36 past the icon; to its right: 10 between, the words at the right, 16.)
-    let mut needs = 0.0;
-    gfx.draw_offscreen((10, 10), 1.0, |frame| {
-        needs = 4.0 + 36.0 + frame.measure(name, menu_font()) + 10.0 + frame.measure("未连接", menu_size_font()) + 16.0;
-    })
-    .unwrap();
-    assert!(organizer.menu_at.w >= needs, "{} for {needs}", organizer.menu_at.w);
+    let focus = organizer.focus.clone();
+    // (As this PC's, whose cards ask: a paired PC's only tell.)
+    organizer.pc = None;
+    organizer.plate = Some(Plate { of: PlateOf::Empty, at: (300.0, 300.0), above: false });
+    settled(&mut organizer, &gfx);
+    assert_eq!(organizer.stops(), [Target::PlateAct(PlateAct::Close), Target::PlateAct(PlateAct::Empty)]);
+    assert_eq!(organizer.focus_on.on(), Some(&Target::PlateAct(PlateAct::Close)));
+    let to = organizer.scroll_to;
+    organizer.pointer = Some({
+        let area = organizer.list_area();
+        (area.x + 20.0, area.y + 20.0)
+    });
+    organizer.wheel(-1200);
+    assert_eq!(organizer.scroll_to, to, "the list behind");
+    assert_eq!(organizer.key(VK_BACK, false, false), Keyed::Used);
+    assert!(organizer.plate.is_some() && organizer.focus == focus);
+    organizer.key(VK_TAB, false, false);
+    assert_eq!(organizer.focus_on.on(), Some(&Target::PlateAct(PlateAct::Empty)));
+    organizer.key(VK_TAB, false, false);
+    assert_eq!(organizer.focus_on.on(), Some(&Target::PlateAct(PlateAct::Close)));
+    organizer.key(VK_RETURN, false, false);
+    assert!(organizer.plate.is_none(), "called off");
+    organizer.plate = Some(Plate { of: PlateOf::Empty, at: (300.0, 300.0), above: false });
+    assert_eq!(organizer.key(VK_ESCAPE, false, false), Keyed::Used);
+    assert!(organizer.plate.is_none());
+    crate::pcs::pretend_paired(None);
+}
+
+/// The keyboard goes round the page and past it, along the map's blocks and into a folder and back, and along the list.
+#[test]
+fn the_page_is_used_from_the_keyboard() {
+    use crate::ui::settings_window::controls::Keyed;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_APPS, VK_BACK, VK_DOWN, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP};
+    let _pretending = crate::pretending();
+    let _device = crate::ui::gfx::held().unwrap();
+    let gfx = Gfx::new().unwrap();
+    crate::pcs::pretend_paired(Some(vec![crate::pcs::Paired { fingerprint: PC.into(), alias: "Lab".into(), ..Default::default() }]));
+    let window = Window::new();
+    let index = pc_drive();
+    let mut organizer = viewing(&window, &index);
+    settled(&mut organizer, &gfx);
+    assert!(organizer.focus_in(false));
+    let mut seen = vec![organizer.focus_on.on().cloned().unwrap()];
+    while organizer.key(VK_TAB, false, false) == Keyed::Used {
+        seen.push(organizer.focus_on.on().cloned().unwrap());
+        assert!(seen.len() < 60, "{seen:?}");
+    }
+    assert_eq!(seen[0], Target::Pcs);
+    let place = |target: &Target| seen.iter().position(|one| one == target).unwrap_or_else(|| panic!("{target:?} not come to: {seen:?}"));
+    assert!(place(&Target::FilterOld) < place(&Target::Map) && place(&Target::Map) < place(&Target::Tab(Tab::Largest)));
+    assert!(place(&Target::Tab(Tab::Ages)) < place(&Target::Row(0)));
+    // The map: each block come to, a folder gone into and out of.
+    organizer.focus_in(false);
+    organizer.focus_on.set(Target::Map, &seen);
+    organizer.hover = None;
+    let mut found = None;
+    for key in [VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, VK_RIGHT, VK_DOWN, VK_LEFT, VK_UP, VK_UP].into_iter().cycle().take(80) {
+        organizer.key(key, false, false);
+        let placed = organizer.laid[organizer.hover.unwrap()].clone();
+        let about = organizer.about(&placed.shown, &placed.block.item);
+        if about.folder && !about.shut && about.info.is_none() && about.path != organizer.focus {
+            found = Some(about.path);
+            break;
+        }
+    }
+    let folder = found.expect("a folder come to by the arrows");
+    let was = organizer.focus.clone();
+    organizer.key(VK_RETURN, false, false);
+    assert_eq!(organizer.focus, folder);
+    organizer.key(VK_BACK, false, false);
+    assert_eq!(organizer.focus, was);
+    // The list: along its rows, one chosen, its menu.
+    settled(&mut organizer, &gfx);
+    organizer.focus_on.set(Target::Row(0), &seen);
+    organizer.key(VK_DOWN, false, false);
+    assert_eq!(organizer.focus_on.on(), Some(&Target::Row(1)));
+    organizer.key(VK_RETURN, false, false);
+    assert_eq!(organizer.chosen, organizer.shown.as_ref().map(|shown| shown.detail.rows[1].path.clone()));
+    organizer.key(VK_APPS, false, false);
+    assert!(matches!(&organizer.menu, Some(Menu { of: MenuOf::Item(_), .. })));
     crate::pcs::pretend_paired(None);
 }

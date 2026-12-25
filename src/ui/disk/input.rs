@@ -13,6 +13,12 @@ const DRAG_FROM: f32 = 5.0;
 
 impl Organizer {
     pub fn moved(&mut self, x: f32, y: f32) {
+        // (Told where it was as the keyboard was used: it has not moved since.)
+        if self.pointer_was == Some((x, y)) {
+            return;
+        }
+        self.pointer_was = None;
+        self.keyboard = false;
         self.pointer = Some((x, y));
         self.next_frame = Instant::now();
         if let Some(drag) = &mut self.drag {
@@ -47,15 +53,17 @@ impl Organizer {
 
     pub fn pressed(&mut self, x: f32, y: f32, double: bool) {
         self.pointer = Some((x, y));
+        self.pointer_was = None;
+        self.keyboard = false;
+        self.focus_on.clear();
         // (The block under the press itself: a press may come with no move to it before.)
         if self.menu.is_none() && self.plate.is_none() {
             self.hover = self.block_at(x, y);
         }
         self.next_frame = Instant::now();
         let target = self.hot();
-        // A press off a menu or a card closes it (and does nothing else).
-        if (self.menu.is_some() || self.plate.is_some()) && !matches!(target, Some(Target::Over | Target::MenuSize(_) | Target::MenuCrumb(_) | Target::MenuDrive(_) | Target::MenuUngather(_) | Target::PlateAct(_) | Target::MenuPc(_) | Target::MenuFetch | Target::MenuCopyPath | Target::MenuInUse)) {
-            self.menu = None;
+        // A press off a card closes it (and does nothing else).
+        if self.plate.is_some() && !matches!(target, Some(Target::Over | Target::PlateAct(_))) {
             self.plate = None;
             return;
         }
@@ -139,7 +147,6 @@ impl Organizer {
         if self.press.is_some() || self.drag.is_some() {
             return;
         }
-        let own = !self.viewing();
         self.plate = None;
         self.menu = None;
         let about = match self.hot() {
@@ -147,7 +154,17 @@ impl Organizer {
             Some(Target::Row(at)) if self.tab == Tab::Largest => self.row_about(at),
             _ => None,
         };
-        let Some(about) = about.filter(|about| about.many_in.is_none()) else { return };
+        if let Some(about) = about {
+            self.open_item_menu(about, Rect { x, y, w: 0.0, h: 0.0 });
+        }
+    }
+
+    /// The menu of the file or folder `about`, at the box `at`'s foot.
+    pub(super) fn open_item_menu(&mut self, about: About, at: Rect) {
+        let own = !self.viewing();
+        if about.many_in.is_some() {
+            return;
+        }
         let file = match about.what {
             Some(What::File { .. }) if own => true,
             Some(What::File { system }) => !system && about.info.is_none(),
@@ -156,25 +173,21 @@ impl Organizer {
         };
         self.hover = None;
         let item = ItemMenu { path: about.path, name: about.name, file, shut: about.shut, own };
-        self.menu = Some(Menu { of: MenuOf::Item(item), under: Rect { x, y, w: 0.0, h: 0.0 }, above: false });
-        self.menu_scroll = 0.0;
+        self.menu = Some(Menu { of: MenuOf::Item(item), under: Rect { x: at.x, y: at.y + at.h, w: 0.0, h: 0.0 }, above: false });
     }
 
     pub fn wheel(&mut self, delta: i16) {
-        let Some((x, y)) = self.pointer else { return };
+        // (Nothing under a card moves.)
+        let Some((x, y)) = self.pointer.filter(|_| self.plate.is_none()) else { return };
         let area = self.list_area();
-        // (A menu open over the pointer scrolled, as far as it goes: see `paint_menu`.)
-        if self.menu.is_some() && self.menu_at.contains(x, y) {
-            self.menu_scroll = (self.menu_scroll - delta as f32 / 120.0 * 32.0 * 2.0).max(0.0);
-            self.next_frame = Instant::now();
-        } else if area.contains(x, y) {
+        if area.contains(x, y) {
             self.scroll_to = (self.scroll_to - delta as f32 / 120.0 * row_height(self.tab) * 2.0).max(0.0);
             self.next_frame = Instant::now();
         }
     }
 
     /// Where the list's rows are drawn, for the window's size now.
-    fn list_area(&self) -> Rect {
+    pub(super) fn list_area(&self) -> Rect {
         let (width, height) = self.client();
         list_area(super::paint::geo(width, height).side)
     }
@@ -226,7 +239,7 @@ impl Organizer {
     }
 
     /// `about` gathered to go: what is gathered in it (a folder) no longer apart.
-    fn gather(&mut self, about: &About) {
+    pub(super) fn gather(&mut self, about: &About) {
         if about.why_not.is_some() {
             return;
         }
@@ -237,7 +250,7 @@ impl Organizer {
 
     /// A block clicked: a folder opened, a file chosen (and found in the list) or let go of again, a system item told
     /// of (and what a paired PC does not show: not entered).
-    fn click_block(&mut self, at: usize) {
+    pub(super) fn click_block(&mut self, at: usize) {
         let Some(placed) = self.laid.get(at).cloned() else { return };
         let about = self.about(&placed.shown, &placed.block.item);
         if about.shut {
@@ -303,9 +316,13 @@ impl Organizer {
 
     /// A row of the largest files chosen (the file chosen on the map too), or let go of again.
     fn choose_row(&mut self, at: usize) {
-        if self.hot() != Some(Target::Row(at)) {
-            return;
+        if self.hot() == Some(Target::Row(at)) {
+            self.turn_row(at);
         }
+    }
+
+    /// A row of the largest files chosen, or let go of where it is.
+    pub(super) fn turn_row(&mut self, at: usize) {
         if let Some(path) = self.shown.as_ref().and_then(|shown| shown.detail.rows.get(at)).map(|row| row.path.clone()) {
             self.chosen = if self.chosen.as_ref() == Some(&path) { None } else { Some(path) };
         }
@@ -341,13 +358,12 @@ impl Organizer {
     }
 
     /// What a spot pressed does.
-    fn act(&mut self, target: Target) {
+    pub(super) fn act(&mut self, target: Target) {
         self.next_frame = Instant::now();
         match target {
             Target::DriveMore(hidden) => {
                 let under = self.target_rect(&Target::DriveMore(hidden.clone()));
                 self.menu = Some(Menu { of: MenuOf::Drives(hidden), under, above: false });
-                self.menu_scroll = 0.0;
             }
             Target::Drive(at) | Target::MenuDrive(at) => {
                 self.menu = None;
@@ -368,7 +384,6 @@ impl Organizer {
             Target::CrumbMore(hidden) => {
                 let under = self.target_rect(&Target::CrumbMore(hidden.clone()));
                 self.menu = Some(Menu { of: MenuOf::Crumbs(hidden), under, above: false });
-                self.menu_scroll = 0.0;
             }
             Target::FilterOld => {
                 self.filter.old = !self.filter.old;
@@ -380,7 +395,6 @@ impl Organizer {
             Target::FilterSize => {
                 let under = self.target_rect(&Target::FilterSize);
                 self.menu = Some(Menu { of: MenuOf::Sizes, under, above: false });
-                self.menu_scroll = 0.0;
             }
             Target::FilterPreset => {
                 let preset = self.filter.old && self.filter.least == 1 << 30;
@@ -462,7 +476,6 @@ impl Organizer {
             Target::GatheredMore(hidden) => {
                 let under = self.target_rect(&Target::GatheredMore(hidden.clone()));
                 self.menu = Some(Menu { of: MenuOf::Gathered(hidden), under, above: true });
-                self.menu_scroll = 0.0;
             }
             Target::UngatherAll => self.gathered.clear(),
             Target::Commit => self.start_commit(),
@@ -477,7 +490,6 @@ impl Organizer {
                 pcs.extend(viewable().into_iter().map(|(pc, _)| Some(pc)));
                 let under = self.target_rect(&Target::Pcs);
                 self.menu = Some(Menu { of: MenuOf::Pcs(pcs), under, above: false });
-                self.menu_scroll = 0.0;
             }
             Target::MenuPc(pc) => {
                 self.menu = None;

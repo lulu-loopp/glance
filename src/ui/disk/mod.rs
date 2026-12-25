@@ -7,8 +7,9 @@
 //! PC reads them from its own index (see `pcs::disk`, `docs/multi-pc.md` step 3).
 
 mod input;
+mod keys;
 mod paint;
-pub(crate) use paint::{button, fill, flyout};
+pub(crate) use paint::fill;
 pub(crate) mod worker;
 
 use std::collections::HashMap;
@@ -25,6 +26,7 @@ use crate::disk::map::{Block, Item, Rect};
 use crate::disk::{Filter, Kind, Light, Rank, What};
 use crate::ui::gfx::Frame;
 use crate::ui::motion::Easing;
+use crate::ui::settings_window::controls;
 use crate::ui::text::Lang;
 use worker::{Ask, Info, Shown, Told, Worker};
 
@@ -293,6 +295,8 @@ pub fn take_asked() -> Option<Asked> {
 #[derive(Clone)]
 pub(crate) struct Palette {
     pub(crate) dark: bool,
+    /// The settings window's own, which its controls are drawn in (see `settings_window::controls`).
+    pub(crate) window: crate::ui::settings_window::Palette,
     pub(crate) text: crate::ui::canvas::Color,
     pub(crate) text2: crate::ui::canvas::Color,
     pub(crate) text3: crate::ui::canvas::Color,
@@ -309,11 +313,6 @@ pub(crate) struct Palette {
     /// A flyout's fill and its hairline.
     pub(crate) fly: crate::ui::canvas::Color,
     pub(crate) fly_stroke: crate::ui::canvas::Color,
-    /// Windows 11's standard button: its fill, the layer over it under the pointer, its hairline and its lower edge.
-    pub(crate) button: crate::ui::canvas::Color,
-    pub(crate) button_hover: crate::ui::canvas::Color,
-    pub(crate) button_stroke: crate::ui::canvas::Color,
-    pub(crate) button_edge: crate::ui::canvas::Color,
     pub(crate) accent: crate::ui::canvas::Color,
     pub(crate) on_accent: crate::ui::canvas::Color,
     /// What warns (a drive nearly full).
@@ -347,9 +346,11 @@ impl Palette {
         };
         let (soft, strong) = if dark { (0.6, 0.72) } else { (0.44, 0.56) };
         let accent = crate::ui::theme::accent(dark);
+        let window = crate::ui::settings_window::Palette::new(dark);
         if dark {
             Palette {
                 dark,
+                window,
                 text: white(1.0),
                 text2: white(0.76),
                 text3: white(0.5),
@@ -363,10 +364,6 @@ impl Palette {
                 meter: white(0.14),
                 fly: Color::hex(0x2C2C2C, 1.0),
                 fly_stroke: white(0.09),
-                button: white(0.06),
-                button_hover: white(0.04),
-                button_stroke: white(0.07),
-                button_edge: white(0.07),
                 accent,
                 on_accent: black(1.0),
                 signal: Color::hex(0xFF99A4, 1.0),
@@ -380,6 +377,7 @@ impl Palette {
         } else {
             Palette {
                 dark,
+                window,
                 text: black(0.9),
                 text2: black(0.6),
                 text3: black(0.44),
@@ -393,10 +391,6 @@ impl Palette {
                 meter: black(0.1),
                 fly: Color::hex(0xF9F9F9, 1.0),
                 fly_stroke: black(0.1),
-                button: white(0.7),
-                button_hover: black(0.035),
-                button_stroke: black(0.0578),
-                button_edge: black(0.1622),
                 accent,
                 on_accent: white(1.0),
                 signal: Color::hex(0xC42B1C, 1.0),
@@ -544,7 +538,7 @@ struct Plate {
     above: bool,
 }
 
-/// A menu over the window (see `paint::menu`): of what, under (or over) which box.
+/// A menu the window puts up (see `menu_items`): of what, under (or over) which box.
 #[derive(Clone, Debug, PartialEq)]
 enum MenuOf {
     /// The sizes the files shown may be filtered by.
@@ -607,6 +601,8 @@ enum Look {
     Hot,
     On,
     Tools,
+    /// Held down by the pointer.
+    Held,
 }
 
 /// Something dragged to the foot: what it is (as it was taken up: the map or the list read anew meanwhile, it is still
@@ -764,9 +760,15 @@ pub struct Organizer {
     said: Option<Said>,
     plate: Option<Plate>,
     menu: Option<Menu>,
-    /// How far the menu's items are scrolled, where they are more than the window is tall, and where they are drawn.
-    menu_scroll: f32,
-    menu_at: Rect,
+    /// Whether the menu was put up by the window (see `take_menu`).
+    menu_up: bool,
+    /// The keyboard's focus on the page (see `keys`), whether its ring shows (the keyboard used last, not the pointer),
+    /// and where the pointer was then: it says nothing of what it is over till it moves from there.
+    focus_on: controls::Focus<Target>,
+    /// What had the focus before a card came up.
+    focus_before: Option<Target>,
+    keyboard: bool,
+    pointer_was: Option<(f32, f32)>,
     press: Option<Press>,
     /// What the last click on the map was on (a file's or folder's path): what a double-click shows in Explorer.
     clicked: Option<PathBuf>,
@@ -781,15 +783,14 @@ pub struct Organizer {
     /// The time this frame is drawn at; each spot's look under the pointer (or pressed, or shown) as it fades to it,
     /// and whether any fades still.
     now: Instant,
-    fades: Vec<(Target, Look, Tween, bool)>,
+    fades: Vec<(Target, Look, crate::ui::motion::Transition, bool)>,
     fading: bool,
     /// What is over the page as it comes and goes: the tag of the block under the pointer (its place in the layout,
-    /// where the pointer is), the tools on it, a card, a menu, what is dragged.
+    /// where the pointer is), the tools on it, a card, what is dragged.
     tag_shown: Option<Coming<(usize, (f32, f32))>>,
     drive_tag: Option<Coming<usize>>,
     tools_shown: Option<Coming<paint::BlockTools>>,
     plate_shown: Option<Coming<Plate>>,
-    menu_shown: Option<Coming<Menu>>,
     ghost: Option<Coming<Ghost>>,
     said_shown: Option<Coming<Said>>,
     /// What the foot shows (told by a sum of it), and since when: it comes up anew as that changes. And whether the
@@ -881,8 +882,11 @@ impl Organizer {
             said: None,
             plate: None,
             menu: None,
-            menu_scroll: 0.0,
-            menu_at: Rect::default(),
+            menu_up: false,
+            focus_on: Default::default(),
+            focus_before: None,
+            keyboard: false,
+            pointer_was: None,
             press: None,
             clicked: None,
             drag: None,
@@ -898,7 +902,6 @@ impl Organizer {
             drive_tag: None,
             tools_shown: None,
             plate_shown: None,
-            menu_shown: None,
             ghost: None,
             said_shown: None,
             foot_seen: (0, Instant::now()),
@@ -1413,7 +1416,7 @@ impl Organizer {
         }
         self.laid = next;
         // The block under the pointer, as laid out now (its tag and tools gone: they come again once the map is still).
-        self.hover = self.pointer.and_then(|(x, y)| self.block_at(x, y));
+        self.hover = if self.on_map() { self.first_block() } else { self.pointer.and_then(|(x, y)| self.block_at(x, y)) };
         self.tag_shown = None;
         self.tools_shown = None;
     }
