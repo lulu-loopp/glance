@@ -903,8 +903,10 @@ fn remove(path: &Path) -> std::io::Result<()> {
 
 /// The programs Glance installs that run.
 const PROGRAMS: [&str; 4] = [APP, SENSORS, CLI, "glance-remote.exe"];
-/// How long a program of Glance's that was ended is waited for to be gone.
-const ENDED_WITHIN_MS: u32 = 15_000;
+/// How long a program of Glance's that was ended is waited for to be gone. (Windows keeps it till the graphics card is
+/// done with what it asked of it: on a card kept full by another program, for longer than 27 s once, on 2026-12-25.
+/// Given up on, the install would leave the earlier Glance, ended all the same.)
+const ENDED_WITHIN_MS: u32 = 120_000;
 
 /// Ends every program of Glance's running from `folder` (every account's) but those `spared` (by the name it was
 /// started as, and the process), and waits till each is gone; whether none is left. Those looked at are only those of Glance's names (no other process is
