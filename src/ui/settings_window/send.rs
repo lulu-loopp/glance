@@ -110,6 +110,16 @@ pub(super) struct Pane {
     pub area: Option<Rect>,
     /// How far the pane's content is scrolled down, and the most it can be (DIPs: as last drawn).
     pub scroll: f32,
+    /// How far it is to be scrolled (eased to, as the page's list is).
+    pub scroll_to: f32,
+    /// What may be pressed in it and where, as last drawn, down from its content's top (scrolled out of view or not):
+    /// the keyboard's stops.
+    places: Vec<(Target, Rect)>,
+    /// The things chosen as they are listed, coming and going (see `motion::Roster`), and each as it was last drawn, by
+    /// its number, and the box words were written in, as it closes.
+    items: crate::ui::motion::Roster<u64>,
+    item_pictures: HashMap<u64, (gfx::Kept, f32)>,
+    writer_picture: Option<(gfx::Kept, f32)>,
     pub most: f32,
     /// The box a device's address is written in, while it is open; the device whose card rings (by fingerprint),
     /// and since when (a card added just now opens as it does: see `adding_heard`); and the icon the pointer rests
@@ -128,13 +138,30 @@ pub(super) struct Pane {
 
 impl Default for Pane {
     fn default() -> Self {
-        Pane { chosen: Vec::new(), over: false, jobs: Vec::new(), said: None, choosing: None, draft: String::new(), seen: None, next: 1, sizes: std::sync::mpsc::channel(), area: None, scroll: 0.0, most: 0.0, adder: None, ring: None, tip: None, adder_picture: None, listed: crate::ui::motion::Roster::new(), pictures: HashMap::new(), moving: false }
+        Pane { chosen: Vec::new(), over: false, jobs: Vec::new(), said: None, choosing: None, draft: String::new(), seen: None, next: 1, sizes: std::sync::mpsc::channel(), area: None, scroll: 0.0, scroll_to: 0.0, places: Vec::new(), items: crate::ui::motion::Roster::new(), item_pictures: HashMap::new(), writer_picture: None, most: 0.0, adder: None, ring: None, tip: None, adder_picture: None, listed: crate::ui::motion::Roster::new(), pictures: HashMap::new(), moving: false }
     }
 }
 
 impl Pane {
     /// What it kept as it was drawn (see `adder_picture`, `pictures`) let go of, with the device it was drawn on.
+    /// As if `places` were drawn in it, `tall` and scrolling as far as `most`.
+    #[cfg(test)]
+    pub fn pretend_places(&mut self, places: Vec<(Target, Rect)>, tall: f32, most: f32) {
+        self.places = places;
+        self.area = Some(Rect { x: 0.0, y: 0.0, w: 300.0, h: tall });
+        self.most = most;
+    }
+
+    /// The tip of the icon the pointer rested on said no more.
+    pub fn hide_tip(&mut self) {
+        if self.tip.take().is_some() {
+            crate::ui::tip::hide();
+        }
+    }
+
     pub fn let_go_of_pictures(&mut self) {
+        self.item_pictures.clear();
+        self.writer_picture = None;
         self.adder_picture = None;
         self.pictures.clear();
     }
@@ -592,15 +619,37 @@ impl Ui {
         }
         y += TILE + ROW_GAP;
         // The words being written, in their box, with what to do with them under it.
-        if self.writing_words() {
-            y = self.paint_writer(frame, palette, left, y, width, now) + ROW_GAP;
+        // (It opens as the address's box does, and closes as it was last drawn.)
+        let writing = self.writing_words();
+        let open = self.animate("send-writer".into(), if writing { 1.0 } else { 0.0 }, folding(writing), now, false);
+        let tall = WRITER + 44.0;
+        if open < 1.0 {
+            frame.clip(left, y, width, tall * open);
         }
+        if writing {
+            let recording = frame.record();
+            self.paint_writer(frame, palette, left, y, width, now);
+            self.send.writer_picture = recording.and_then(gfx::Recording::end).map(|kept| (kept, y));
+        } else if let Some((kept, at)) = self.send.writer_picture.as_ref().filter(|_| open > 0.0) {
+            frame.again(kept, Matrix3x2::translation(0.0, y - at), 1.0);
+        } else {
+            self.send.writer_picture = None;
+        }
+        if open < 1.0 {
+            frame.unclip();
+        }
+        y += (tall + ROW_GAP) * open;
         // What is chosen: how many and how large (else that nothing is), what was said of a press or that files may be
         // dropped here too, and what clears it; then each (as many as are listed) under a hairline, with what takes it
         // away, and how many more there are.
         let listed = self.send.chosen.len().min(LISTED);
         let more = self.send.chosen.len() - listed;
-        let tall = ROW + listed as f32 * ITEM + if more > 0 { MORE } else { 0.0 };
+        // (Each making its room as it comes and giving it back as it goes: see `motion::Roster`.)
+        let shown_now: Vec<(u64, bool)> = self.send.chosen.iter().take(listed).map(|chosen| (chosen.id, false)).collect();
+        self.send.moving = self.send.items.list(now, shown_now);
+        let items: Vec<(u64, bool, f32, f32)> = self.send.items.rows().map(|(id, there)| (*id, there, self.send.items.room(id), self.send.items.shows(id))).collect();
+        let more_open = self.animate("send-more".into(), if more > 0 { 1.0 } else { 0.0 }, folding(more > 0), now, false);
+        let tall = ROW + items.iter().map(|(_, _, room, _)| ITEM * room).sum::<f32>() + MORE * more_open;
         card(frame, palette, left, y, width, tall, palette.card);
         let cy = y + ROW / 2.0;
         let mut words_right = right - ROW_SIDE;
@@ -610,38 +659,38 @@ impl Ui {
         let bytes: u64 = self.send.chosen.iter().filter_map(|chosen| chosen.size).sum();
         let count = self.send.chosen.len();
         let summed = match (count, lang) {
-            (0, _) => pick(lang, "还没有选择内容", "Nothing selected").to_string(),
+            (0, _) => pick(lang, "没有选择内容", "Nothing selected").to_string(),
             (_, Lang::Zh) => format!("已选择 {count} 项 · {}", crate::ui::text::bytes(bytes as f64)),
             (_, Lang::En) => format!("{count} chosen · {}", crate::ui::text::bytes(bytes as f64)),
         };
-        let said = self.send.said.map_or_else(|| pick(lang, "也可以把文件从文件资源管理器拖到这里", "You can also drag files here from File Explorer"), |(said, _)| said);
-        field_label(frame, palette, &summed, Some(said), label, hint, left + ROW_SIDE, cy, words_right - 8.0 - left - ROW_SIDE);
+        // (How else to choose is said till something is chosen.)
+        let said = self.send.said.map(|(said, _)| said).or((count == 0).then(|| pick(lang, "也可以把文件从文件资源管理器拖到这里", "You can also drag files here from File Explorer")));
+        field_label(frame, palette, &summed, said, label, hint, left + ROW_SIDE, cy, words_right - 8.0 - left - ROW_SIDE);
+        // (What is listed no further than the card has grown.)
+        frame.clip(left, y, width, tall);
         let mut row = y + ROW;
-        for chosen in self.send.chosen.iter().take(LISTED).cloned().collect::<Vec<_>>() {
-            fill(frame, palette.rule, left + 1.0, row, width - 2.0, 1.0, 0.0);
-            let cy = row + ITEM / 2.0;
-            let icon = match chosen.kind {
-                Kind::File => Icon::File,
-                Kind::Folder => Icon::Folder,
-                Kind::Words => Icon::Text,
-                Kind::Picture => Icon::Image,
-            };
-            frame.icon(icon, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
-            let remove = Rect { x: right - 14.0 - 28.0, y: cy - 14.0, w: 28.0, h: 28.0 };
-            let target = Target::SendRemove(chosen.id);
-            self.lit_icon(frame, palette, remove, &target, Icon::Close, 14.0, palette.text2);
-            self.targets.push((remove, target));
-            let size = chosen.size.map_or_else(|| pick(lang, "正在计算", "Calculating").to_string(), |size| crate::ui::text::bytes(size as f64));
-            let size_w = frame.gfx.measure(&size, hint);
-            let size_x = remove.x - 12.0 - size_w;
-            text_centred(frame, &size, hint, palette.text2, size_x, cy, size_w + 1.0, Align::Start);
-            let name_x = left + ITEM_INSET;
-            let room = size_x - 16.0 - name_x;
-            // (Words sent are told from their start.)
-            let name = if matches!(chosen.content, Content::Files(_)) { fitted_middle(frame, &chosen.name, label, room) } else { chosen.name.as_str().into() };
-            text_centred(frame, &name, label, palette.text, name_x, cy, room, Align::Start);
-            row += ITEM;
+        for (id, there, room, seen) in items {
+            match self.send.chosen.iter().find(|chosen| chosen.id == id).filter(|_| there).cloned() {
+                Some(chosen) => {
+                    let recording = frame.record().map(|mut recording| {
+                        recording.seen_through(seen);
+                        recording
+                    });
+                    self.paint_chosen(frame, palette, &chosen, left, row, width);
+                    if let Some(kept) = recording.and_then(gfx::Recording::end) {
+                        self.send.item_pictures.insert(id, (kept, row));
+                    }
+                }
+                None => {
+                    if let Some((kept, at)) = self.send.item_pictures.get(&id) {
+                        frame.again(kept, Matrix3x2::translation(0.0, row - at), seen);
+                    }
+                }
+            }
+            row += ITEM * room;
         }
+        let kept: HashSet<u64> = self.send.items.rows().map(|(id, _)| *id).collect();
+        self.send.item_pictures.retain(|id, _| kept.contains(id));
         if more > 0 {
             fill(frame, palette.rule, left + 1.0, row, width - 2.0, 1.0, 0.0);
             let said = match lang {
@@ -650,6 +699,7 @@ impl Ui {
             };
             text_centred(frame, &said, hint, palette.text2, left + ITEM_INSET, row + MORE / 2.0, width - ITEM_INSET - ROW_SIDE, Align::Start);
         }
+        frame.unclip();
         y += tall;
         // The devices, under their group's name (as the list's groups are), with what looks for them again.
         y += 20.0;
@@ -679,7 +729,9 @@ impl Ui {
         if open <= 0.0 {
             self.send.adder_picture = None;
         } else if self.send.adder.is_some() {
+            // (Taller or shorter as what it says changes: there by and by.)
             let tall = self.adder_height(frame, width);
+            let tall = self.animate("send-adder-tall".into(), tall, folding(true), now, open < 1.0);
             frame.clip(left, y, width, tall * open);
             let recording = frame.record();
             self.paint_adder(frame, palette, left, y, width, now);
@@ -701,7 +753,7 @@ impl Ui {
         // Each device as the list has it: one found or added since making its room, then fading in, the rest moving
         // down as it does. One gone fading out as it was last drawn, then giving its room back (see `motion::Roster`).
         let key = |device: &SendDevice| device.fingerprint.to_ascii_lowercase();
-        self.send.moving = self.send.listed.list(now, devices.iter().map(|device| (key(device), false)));
+        self.send.moving |= self.send.listed.list(now, devices.iter().map(|device| (key(device), false)));
         let rows: Vec<(String, bool)> = self.send.listed.rows().map(|(key, there)| (key.clone(), there)).collect();
         for (listed, there) in rows {
             let (room, seen) = (self.send.listed.room(&listed), self.send.listed.shows(&listed));
@@ -726,7 +778,7 @@ impl Ui {
         }
         let listed: HashSet<String> = self.send.listed.rows().map(|(key, _)| key.clone()).collect();
         self.send.pictures.retain(|key, _| listed.contains(key));
-        // What the icon the pointer rests on does, over it, once it has rested a while.
+        // What the icon the pointer rests on does, by it, once it has rested a while.
         match tip {
             Some((rect, said, target)) => {
                 let since = match &self.send.tip {
@@ -737,24 +789,21 @@ impl Ui {
                     }
                 };
                 if now.duration_since(since) >= TIP_AFTER {
-                    let small = Font::new(Family::Segoe, 12.0, 400.0);
-                    let w = frame.gfx.measure(said, small) + 16.0;
-                    let plate = Rect { x: (rect.x + rect.w + 4.0 - w).max(left), y: rect.y - 6.0 - 24.0, w, h: 24.0 };
-                    fill(frame, palette.window, plate.x, plate.y, plate.w, plate.h, 4.0);
-                    fill(frame, palette.card, plate.x, plate.y, plate.w, plate.h, 4.0);
-                    stroke_inside(frame, plate, 4.0, palette.rule);
-                    text_centred(frame, said, small, palette.text, plate.x + 8.0, plate.y + plate.h / 2.0, w - 16.0 + 1.0, Align::Start);
+                    crate::ui::tip::show(self.hwnd, said, self.on_screen(rect), self.dark);
                 } else {
                     self.next_frame = self.next_frame.min(since + TIP_AFTER);
                 }
             }
-            None => self.send.tip = None,
+            None => self.send.hide_tip(),
         }
         frame.unclip();
         // As far as it scrolls (its content taller than where it shows), and what of it is pressed only where it shows.
         let content = y + self.send.scroll - area.y;
         self.send.most = (content - area.h).max(0.0);
+        self.send.scroll_to = self.send.scroll_to.clamp(0.0, self.send.most);
         self.send.scroll = self.send.scroll.clamp(0.0, self.send.most);
+        let off = self.send.scroll - area.y;
+        self.send.places = self.targets[targets_from..].iter().map(|(r, target)| (target.clone(), Rect { y: r.y + off, ..*r })).collect();
         let shown_in = |rect: Rect| {
             let (top, bottom) = (rect.y.max(area.y), (rect.y + rect.h).min(area.y + area.h));
             (bottom > top).then_some(Rect { y: top, h: bottom - top, ..rect })
@@ -770,12 +819,76 @@ impl Ui {
             let at = area.y + (area.h - thumb) * self.send.scroll / self.send.most;
             fill(frame, palette.text3.alpha(0.45), right + 12.0, at + 2.0, 3.0, thumb - 4.0, 1.5);
         }
-        // Something dragged over it: where it is let go.
-        if self.send.over {
-            fill(frame, palette.window.alpha(0.88), area.x, area.y, area.w, area.h, CARD_RADIUS);
-            frame.stroke_rounded_dashed(palette.selection, area.x, area.y, area.w, area.h, CARD_RADIUS, 2.0);
-            across(frame, pick(lang, "松开以添加到发送", "Release to add"), Font::new(Family::Segoe, 15.0, 600.0), palette.selection, area.x, area.y + area.h / 2.0, area.w);
+        // The ring round what has the keyboard's focus in it.
+        if let Some((r, _)) = self.targets[targets_from..].iter().find(|(_, target)| self.keyboard && self.focus.as_ref() == Some(target)) {
+            controls::ring(frame, palette, *r, -1.0);
         }
+        // Something dragged over it: where it is let go.
+        let (comes, goes) = crate::ui::motion::HOVERING;
+        let veil = self.animate("send-veil".into(), if self.send.over { 1.0 } else { 0.0 }, if self.send.over { comes } else { goes }, now, false);
+        if veil > 0.0 {
+            fill(frame, palette.window.alpha(0.88 * veil), area.x, area.y, area.w, area.h, CARD_RADIUS);
+            frame.stroke_rounded_dashed(palette.selection.alpha(veil), area.x, area.y, area.w, area.h, CARD_RADIUS, 2.0);
+            across(frame, pick(lang, "松开以添加到发送", "Release to add"), Font::new(Family::Segoe, 15.0, 600.0), palette.selection.alpha(veil), area.x, area.y + area.h / 2.0, area.w);
+        }
+    }
+
+    /// The pane's stops for the keyboard, in the order it is read: each thing that may be pressed in it, down the pane and
+    /// from its left.
+    pub(super) fn send_stops(&self) -> Vec<Target> {
+        if self.page != Page::Nearby {
+            return Vec::new();
+        }
+        let mut places: Vec<&(Target, Rect)> = self.send.places.iter().collect();
+        // (Those on one line are centred on it, whatever their heights.)
+        places.sort_by(|(_, a), (_, b)| {
+            let (a_middle, b_middle) = (a.y + a.h / 2.0, b.y + b.h / 2.0);
+            if (a_middle - b_middle).abs() < 4.0 { a.x.total_cmp(&b.x) } else { a_middle.total_cmp(&b_middle) }
+        });
+        places.into_iter().map(|(target, _)| target.clone()).collect()
+    }
+
+    /// The pane scrolled so that `focus` is in view, where it is in it: whether it is.
+    pub(super) fn reveal_send(&mut self, focus: &Target) -> bool {
+        let Some((_, r)) = self.send.places.iter().find(|(target, _)| self.page == Page::Nearby && target == focus) else { return false };
+        let tall = self.send.area.map_or(0.0, |area| area.h);
+        let (top, foot) = (r.y - 16.0, r.y + r.h + 16.0);
+        if top < self.send.scroll_to {
+            self.send.scroll_to = top.max(0.0);
+        } else if foot > self.send.scroll_to + tall {
+            self.send.scroll_to = (foot - tall).clamp(0.0, self.send.most);
+        }
+        true
+    }
+
+    /// One of the things chosen, in the card of them at `row`: its icon, its name, its size, and what takes it away.
+    fn paint_chosen(&mut self, frame: &Frame, palette: &Palette, chosen: &Chosen, left: f32, row: f32, width: f32) {
+        let lang = self.lang;
+        let right = left + width;
+        let label = Font::new(Family::Segoe, 14.0, 400.0);
+        let hint = Font::new(Family::Segoe, HINT, 400.0);
+        fill(frame, palette.rule, left + 1.0, row, width - 2.0, 1.0, 0.0);
+        let cy = row + ITEM / 2.0;
+        let icon = match chosen.kind {
+            Kind::File => Icon::File,
+            Kind::Folder => Icon::Folder,
+            Kind::Words => Icon::Text,
+            Kind::Picture => Icon::Image,
+        };
+        frame.icon(icon, Point { x: left + 22.0, y: cy }, 16.0, palette.text2);
+        let remove = Rect { x: right - 14.0 - 28.0, y: cy - 14.0, w: 28.0, h: 28.0 };
+        let target = Target::SendRemove(chosen.id);
+        self.lit_icon(frame, palette, remove, &target, Icon::Close, 14.0, palette.text2);
+        self.targets.push((remove, target));
+        let size = chosen.size.map_or_else(|| pick(lang, "正在计算", "Calculating").to_string(), |size| crate::ui::text::bytes(size as f64));
+        let size_w = frame.gfx.measure(&size, hint);
+        let size_x = remove.x - 12.0 - size_w;
+        text_centred(frame, &size, hint, palette.text2, size_x, cy, size_w + 1.0, Align::Start);
+        let name_x = left + ITEM_INSET;
+        let room = size_x - 16.0 - name_x;
+        // (Words sent are told from their start.)
+        let name = if matches!(chosen.content, Content::Files(_)) { fitted_middle(frame, &chosen.name, label, room) } else { chosen.name.as_str().into() };
+        text_centred(frame, &name, label, palette.text, name_x, cy, room, Align::Start);
     }
 
     /// A device's card in the pane at `y`: its icon where a module's grip is, its name and what it is, and at its right
@@ -834,6 +947,7 @@ impl Ui {
                 right -= 16.0;
                 // (The card's own shape, its foot alone, as far as it has gone.)
                 if let Some(part) = part {
+                    let part = self.animate(format!("send-part:{}", device.fingerprint), part, (crate::ui::motion::STANDARD, crate::ui::motion::MOVE), Instant::now(), false);
                     frame.clip(left, y + ROW - 3.0, width * part, 3.0);
                     fill(frame, palette.selection, left, y, width, ROW, CARD_RADIUS);
                     frame.unclip();
@@ -1085,7 +1199,7 @@ impl Ui {
     pub(super) fn send_wheel(&mut self, delta: i16) -> bool {
         let over = self.page == Page::Nearby && matches!((self.send.area, self.pointer), (Some(area), Some((x, y))) if x >= area.x && x < area.x + area.w && y >= area.y && y < area.y + area.h);
         if over {
-            self.send.scroll = (self.send.scroll - delta as f32 / 120.0 * WHEEL).clamp(0.0, self.send.most);
+            self.send.scroll_to = (self.send.scroll_to - delta as f32 / 120.0 * WHEEL).clamp(0.0, self.send.most);
             self.next_frame = Instant::now();
         }
         over

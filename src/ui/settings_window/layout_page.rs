@@ -123,6 +123,8 @@ impl Ui {
         let head = 22.0 + self.gfx.wrapped_height(word, hint, room) + 14.0;
         field_label(frame, palette, name, Some(word), label, hint, left + ROW_SIDE, y + head / 2.0, room);
         let wide = (room - TILE_GAP * (PARTS.len() - 1) as f32) / PARTS.len() as f32;
+        // (What each shows is said where all of them fit whole: cut short, they say nothing more than their names do.)
+        let said = PARTS.iter().all(|part| self.gfx.measure(part_word(*part, self.lang), hint) <= wide - 2.0 * TILE_PAD);
         for (index, part) in PARTS.into_iter().enumerate() {
             let r = Rect { x: left + ROW_SIDE + index as f32 * (wide + TILE_GAP), y: y + head, w: wide, h: TILE };
             let target = Target::Library(part);
@@ -175,8 +177,10 @@ impl Ui {
             }
             unsafe { frame.dc.PopAxisAlignedClip() };
             let below = picture.y + picture.h + 8.0;
-            text_centred(frame, part_name(part, self.lang), Font::new(Family::Segoe, 13.5, 600.0), palette.text, r.x + TILE_PAD + 2.0, below + 10.0, r.w - 2.0 * TILE_PAD, Align::Start);
-            text_centred(frame, part_word(part, self.lang), hint, palette.text2, r.x + TILE_PAD + 2.0, below + 30.0, r.w - 2.0 * TILE_PAD, Align::Start);
+            text_centred(frame, part_name(part, self.lang), Font::new(Family::Segoe, 13.5, 600.0), palette.text, r.x + TILE_PAD + 2.0, below + if said { 10.0 } else { 18.0 }, r.w - 2.0 * TILE_PAD, Align::Start);
+            if said {
+                text_centred(frame, part_word(part, self.lang), hint, palette.text2, r.x + TILE_PAD + 2.0, below + 30.0, r.w - 2.0 * TILE_PAD, Align::Start);
+            }
             self.targets.push((r, target));
         }
     }

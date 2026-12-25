@@ -400,3 +400,59 @@ fn the_page_is_used_from_the_keyboard() {
     assert!(matches!(&organizer.menu, Some(Menu { of: MenuOf::Item(_), .. })));
     crate::pcs::pretend_paired(None);
 }
+
+/// The page with the keyboard on a block, on a row, and on what emptying the Recycle Bin asks, light and dark (into
+/// `target/disk-keys`).
+#[cfg(feature = "studio")]
+#[test]
+#[ignore = "draws on this PC's graphics card, to pictures to be looked at"]
+fn draws_the_keyboard_on_the_page() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RIGHT};
+    let _pretending = crate::pretending();
+    let _device = crate::ui::gfx::held().unwrap();
+    let gfx = Gfx::new().unwrap();
+    crate::pcs::pretend_paired(Some(vec![crate::pcs::Paired { fingerprint: PC.into(), alias: "Lab".into(), ..Default::default() }]));
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/disk-keys");
+    std::fs::create_dir_all(&out).unwrap();
+    let window = Window::new();
+    let index = pc_drive();
+    let mut organizer = viewing(&window, &index);
+    settled(&mut organizer, &gfx);
+    organizer.focus_in(false);
+    for dark in [false, true] {
+        organizer.restyle(dark, Lang::Zh);
+        for shot in ["block", "row", "card"] {
+            match shot {
+                "block" => {
+                    organizer.focus_on.set(Target::Map, &[]);
+                    organizer.key(VK_RIGHT, false, false);
+                }
+                "row" => {
+                    organizer.filter.old = true;
+                    organizer.light = Some(Light::Kind(Kind::Video));
+                    organizer.focus_on.set(Target::Row(1), &[]);
+                    organizer.key(VK_DOWN, false, false);
+                }
+                _ => {
+                    organizer.pc = None;
+                    organizer.plate = Some(Plate { of: PlateOf::Empty, at: (400.0, 300.0), above: false });
+                }
+            }
+            settled(&mut organizer, &gfx);
+            let (w, h) = organizer.client();
+            let pixels = gfx
+                .draw_offscreen(((w * 1.5) as u32, (h * 1.5) as u32), 1.5, |frame| {
+                    fill(frame, crate::ui::canvas::Color::hex(if dark { 0x202020 } else { 0xF3F3F3 }, 1.0), 0.0, 0.0, w, h, 0.0);
+                    organizer.draw(frame, Instant::now());
+                })
+                .unwrap();
+            crate::studio::save_png(&out.join(format!("{shot}-{}.png", if dark { "dark" } else { "light" })), (w * 1.5) as u32, (h * 1.5) as u32, &pixels).unwrap();
+            organizer.plate = None;
+            organizer.pc = Some(PC.into());
+            organizer.filter.old = false;
+            organizer.light = None;
+            settled(&mut organizer, &gfx);
+        }
+    }
+    crate::pcs::pretend_paired(None);
+}
