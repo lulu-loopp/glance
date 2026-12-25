@@ -269,11 +269,15 @@ pub fn fitted<'t>(frame: &(impl Canvas + ?Sized), text: &'t str, font: Font, roo
 
 /// `text`, or as much of its start and its end as is no wider than `room` with an ellipsis between them (its start the
 /// longer by a character where they cannot be as long): a name whose end tells it from others (`DESKTOP-7K2QM`,
-/// `LAPTOP-5QH8T3N`) keeps it, as `fitted`, which keeps its start alone, would not. None of it, the ellipsis alone,
-/// however wide.
+/// `LAPTOP-5QH8T3N`) keeps it, as `fitted`, which keeps its start alone, would not. Where no more than
+/// `BOTH_ENDS` of them fit, its start alone: so little of each end says neither what it is nor which. None of it, the
+/// ellipsis alone, however wide.
 pub fn fitted_middle<'t>(frame: &(impl Canvas + ?Sized), text: &'t str, font: Font, room: f32) -> std::borrow::Cow<'t, str> {
     fitted_middle_by(text, room, |text| frame.measure(text, font))
 }
+
+/// The most characters left of a name that are its start's alone (see `fitted_middle`): "pro…df" tells less than "projec…".
+const BOTH_ENDS: usize = 6;
 
 /// As `fitted_middle`, `text` measured by `measure` (DIPs across).
 pub fn fitted_middle_by<'t>(text: &'t str, room: f32, measure: impl Fn(&str) -> f32) -> std::borrow::Cow<'t, str> {
@@ -283,7 +287,7 @@ pub fn fitted_middle_by<'t>(text: &'t str, room: f32, measure: impl Fn(&str) -> 
     let chars: Vec<char> = text.chars().collect();
     // (So many of its characters kept, its start's half the larger.)
     let cut = |kept: usize| {
-        let (start, end) = (kept.div_ceil(2), kept / 2);
+        let (start, end) = if kept <= BOTH_ENDS { (kept, 0) } else { (kept.div_ceil(2), kept / 2) };
         format!("{}…{}", chars[..start].iter().collect::<String>().trim_end(), chars[chars.len() - end..].iter().collect::<String>().trim_start())
     };
     let (mut fits, mut over) = (0, chars.len());
