@@ -370,8 +370,9 @@ pub fn shown(since: Duration, lasts: Duration, came: Duration, goes: Duration) -
 }
 
 /// Whether Windows has its animation effects turned off ("Animation effects" in its accessibility settings): things
-/// that move then fade in place over `REDUCED`, and nothing loops.
-#[cfg(windows)]
+/// that move then fade in place over `REDUCED`, and nothing loops. Never in a test, which is of what moves however this PC
+/// is set (a remote desktop turns them off).
+#[cfg(all(windows, not(test)))]
 pub fn reduced() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
     let mut animate = windows::core::BOOL(1);
@@ -379,7 +380,7 @@ pub fn reduced() -> bool {
     read.is_ok() && !animate.as_bool()
 }
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 pub fn reduced() -> bool {
     false
 }

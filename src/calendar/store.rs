@@ -621,14 +621,21 @@ pub fn move_to(from: &str, uid: &str, to: &str) -> Option<String> {
         WRITE.notify_one();
         true
     } else {
-        super::account::change(to, |calendar| {
-            for event in events {
-                edit::add(calendar, event);
-            }
-        })
+        // An account's: it may refuse it, so what it was moved from has it till it is made there, or takes it back (see
+        // `account::Origin`).
+        let was: Vec<Component> = std::iter::once(record.master.clone()?).chain(record.exceptions.iter().cloned()).collect();
+        let moving = super::account::moving(from, uid, &was);
+        let waits = moving.waited_for(from);
+        if !super::account::move_in(to, &new_uid, events, moving) {
+            return None;
+        }
+        if let Some(id) = waits {
+            super::account::move_out(from, uid, &id);
+        }
+        from == LOCAL
     };
     if !added {
-        return None;
+        return (to != LOCAL).then_some(new_uid);
     }
     let uid_taken = uid.to_string();
     if from == LOCAL {
@@ -637,6 +644,19 @@ pub fn move_to(from: &str, uid: &str, to: &str) -> Option<String> {
         super::account::change(from, move |calendar| local::remove(calendar, &uid_taken));
     }
     Some(new_uid)
+}
+
+/// The event `events` (its series and its times) in the calendar `key` again, which it was moved from: on this PC where
+/// that calendar is no more.
+pub(super) fn put_back(key: &str, events: Vec<Component>) {
+    let Some(uid) = events.first().and_then(|event| event.text("UID")) else { return };
+    let again = move |calendar: &mut Component| {
+        local::remove(calendar, &uid);
+        calendar.components.extend(events.iter().cloned());
+    };
+    if key == LOCAL || !super::account::change(key, &again) {
+        change_local(Arc::new(again));
+    }
 }
 
 /// The events of `record` (its series first, then its times) as they are made anew by `uid`: a time Google gave as
