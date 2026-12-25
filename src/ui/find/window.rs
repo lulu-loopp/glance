@@ -19,9 +19,8 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FOR
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
-    VK_LWIN, VK_MENU, VK_RWIN, VK_TAB, VK_UP, VK_V, VK_X,
-};
+    GetKeyState, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_C, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_LWIN, VK_MENU, VK_RWIN, VK_TAB, VK_UP};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -46,7 +45,7 @@ use crate::ui::look;
 use crate::ui::menu::{self, Colours, Item, Look, Mark, Menu};
 use crate::ui::text::Lang;
 use crate::ui::theme::{self, Skin, Theme};
-use crate::ui::typing::{at_point, caret_at, Typing};
+use crate::ui::typing::{caret_at, place_at, Held, Place, Typing};
 use crate::ui::view::Rect;
 
 /// Its window is shown, or hidden (see `toggle`); what was asked for was found (see `work`); the Start menu was read
@@ -393,6 +392,8 @@ enum Hit {
     ShowAll,
     /// A paired PC's 显示全部, by its heading's place among theirs.
     ShowPc(usize),
+    /// The thumb of the list's bar.
+    Thumb,
     /// The button choosing where it looks.
     Scope,
     /// A paired PC's row's fetch button, by the row's place among the names shown.
@@ -512,6 +513,64 @@ struct Slide {
     moving: Option<(Instant, Vec<Option<f32>>)>,
 }
 
+/// Another kind chosen by hand: what was listed (its lines, what it said where it had none, the name picked, how far it
+/// was scrolled, how tall it was drawn) goes from as `clear` as it was, from `start`, then what is found comes in from its
+/// `side` (1, the right), as pages of a kind give way to each other (see `motion::Swap`), once it is there (`came`), the
+/// sheet going to its height meanwhile.
+struct Turned {
+    lines: Vec<Line>,
+    said: Option<String>,
+    pick: usize,
+    list: crate::ui::scroll::Scroll,
+    tall: f32,
+    side: f32,
+    start: Instant,
+    clear: f32,
+    came: Option<Instant>,
+}
+
+/// How a list turned to shows: what was listed, as clear as that, or what is, `moved` of the way to its height.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Turning {
+    Out(f32),
+    In { opacity: f32, shift: f32, moved: f32 },
+    Done,
+}
+
+impl Turned {
+    /// On to `now`, what is found there or not (`found`).
+    fn on(&mut self, found: bool, now: Instant) -> Turning {
+        if self.came.is_none() && found && now.saturating_duration_since(self.start) >= self.out() {
+            self.came = Some(now);
+        }
+        self.at(now)
+    }
+
+    fn out(&self) -> Duration {
+        crate::ui::motion::SWAP_OUT.mul_f32(self.clear)
+    }
+
+    fn at(&self, now: Instant) -> Turning {
+        use crate::ui::motion::{reduced, ENTER, LEAVE, MOVE, REDUCED, SWAP_IN, SWAP_SHIFT};
+        let Some(came) = self.came else {
+            let t = now.saturating_duration_since(self.start).as_secs_f32() / self.out().as_secs_f32().max(f32::EPSILON);
+            return Turning::Out(self.clear * (1.0 - LEAVE.at(t.min(1.0))));
+        };
+        let reduced = reduced();
+        let t = now.saturating_duration_since(came).as_secs_f32() / if reduced { REDUCED } else { SWAP_IN }.as_secs_f32();
+        if t >= 1.0 {
+            return Turning::Done;
+        }
+        let opacity = ENTER.at(t);
+        if reduced { Turning::In { opacity, shift: 0.0, moved: 1.0 } } else { Turning::In { opacity, shift: self.side * SWAP_SHIFT * (1.0 - opacity), moved: MOVE.at(t) } }
+    }
+}
+
+/// How long it takes to go, closed: two thirds of how long it came in for, a fade's with Windows' animation effects off.
+fn going_for() -> Duration {
+    crate::ui::motion::leaving(if crate::ui::motion::reduced() { crate::ui::motion::REDUCED } else { crate::ui::motion::QUICK })
+}
+
 struct Finder {
     hwnd: HWND,
     /// Whether it is up: from `show` till `close`, shown once it can be (see `appear`). Not up, it draws nothing: what
@@ -519,6 +578,9 @@ struct Finder {
     up: bool,
     /// Since when it has been coming in, opened (none: in): faded in as a small thing comes, its glass and all.
     came: Option<std::time::Instant>,
+    /// Closed, since when it has been going, from as clear as it was then: fading, taking nothing, the front given back
+    /// already (see `close`).
+    leaving: Option<(std::time::Instant, f32)>,
     /// The device it draws with, its screen's, while it shows (none while it is hidden: see `close`).
     gfx: Option<Rc<Gfx>>,
     drawn: Option<Drawn>,
@@ -562,8 +624,13 @@ struct Finder {
     /// The name picked (by its place among those shown), and how far the list is scrolled; whether it is to scroll to
     /// show the one picked when next drawn.
     pick: usize,
-    scroll: f32,
+    list: crate::ui::scroll::Scroll,
     follow: bool,
+    /// Its bar's room as it was last drawn (DIPs from the sheet's top: from where, how tall), whether the list is on its way
+    /// still as the wheel or the keys sent it, and what was listed before another kind was chosen, while that gives way.
+    bar: (f32, f32),
+    scrolling: bool,
+    turned: Option<Turned>,
     /// Where each thing drawn is (DIPs on the sheet), and the field's words' box and its caret.
     hits: Vec<(Rect, Hit)>,
     words: Rect,
@@ -578,6 +645,8 @@ struct Finder {
     lights: crate::ui::motion::Lights<Hit>,
     over: Option<Hit>,
     selecting: bool,
+    /// The presses in the field, to tell a double one.
+    clicks: crate::ui::keys::Clicks,
     /// Where the pointer was last moved to (screen px): a name comes under a pointer that stays where it is as the
     /// list scrolls, and is not picked by that. And whether it is on the window, as Windows told it last (moved
     /// onto it, or gone off it: nothing of the sheet is under it then).
@@ -645,6 +714,7 @@ impl Finder {
             hwnd,
             up: false,
             came: None,
+            leaving: None,
             gfx: None,
             drawn: None,
             footprint: gfx::Footprint::of(hwnd),
@@ -672,7 +742,10 @@ impl Finder {
             picked_for: 0,
             asks,
             pick: 0,
-            scroll: 0.0,
+            list: Default::default(),
+            bar: (0.0, 0.0),
+            scrolling: false,
+            turned: None,
             follow: false,
             hits: Vec::new(),
             words: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
@@ -682,6 +755,7 @@ impl Finder {
             lights: Default::default(),
             over: None,
             selecting: false,
+            clicks: Default::default(),
             pointer: POINT::default(),
             pointer_on: false,
             marks: crate::ui::thumb::Dots::new(),
@@ -715,8 +789,9 @@ impl Finder {
         }
     }
 
+    /// Whether it is on the screen, not on its way off it (see `leaving`).
     fn visible(&self) -> bool {
-        unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+        self.leaving.is_none() && unsafe { IsWindowVisible(self.hwnd) }.as_bool()
     }
 
     fn toggle(&mut self) {
@@ -752,6 +827,10 @@ impl Finder {
     }
 
     fn show(&mut self) {
+        // (Asked for as it goes: gone, and shown afresh, where the pointer is now.)
+        if self.leaving.is_some() {
+            self.hidden();
+        }
         super::super::settings_window::guide::saw(super::super::settings_window::guide::Saw::Searched);
         let (skin, pref, lang) = Finder::look();
         if skin != self.skin {
@@ -848,8 +927,10 @@ impl Finder {
         self.draw();
     }
 
-    /// The window hidden; the front given back to what had it before, where it is closed by its key (`give_back`).
+    /// Closed: the front given back at once to what had it before, where it is closed by its key (`give_back`) or has it
+    /// still, the window fading after (see `leave`), hidden once it has.
     fn close(&mut self, give_back: bool) {
+        let seen = self.seen();
         self.up = false;
         if let Some((menu, ..)) = self.menu.take() {
             menu.close();
@@ -859,12 +940,6 @@ impl Finder {
         }
         self.look_found = false;
         self.act_found = None;
-        // (Nothing of the files' contents read on with the window gone: searched again as it is next shown.)
-        if let Some((_, scan)) = self.scan.take() {
-            scan.end();
-        }
-        self.gone.clear();
-        self.undo = None;
         // (A fetch asked about in its foot is not fetched, none answering it now. One to be opened once it came is only
         // kept: nothing opens long after, the window gone.)
         seek::stop_asking();
@@ -872,21 +947,73 @@ impl Finder {
         if self.tipped.take().is_some() {
             crate::ui::tip::hide();
         }
-        let held = unsafe { GetForegroundWindow() } == self.hwnd;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), CARET);
             let _ = KillTimer(Some(self.hwnd), WATCH);
             let _ = KillTimer(Some(self.hwnd), RESTING);
-            crate::ui::motion::frames::forget(self.hwnd);
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        crate::ui::motion::frames::forget(self.hwnd);
+        self.pressed = None;
+        self.selecting = false;
+        self.list.let_go();
+        self.preview_owed = false;
+        self.came = None;
+        let held = unsafe { GetForegroundWindow() } == self.hwnd;
+        // (Shown and drawn: it goes from as clear as it is, clicks through it from now.)
+        if self.drawn.is_some() && self.leaving.is_none() && unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            self.leaving = Some((std::time::Instant::now(), seen));
+            self.click_through(true);
+            crate::ui::motion::frames::every(self.hwnd, COMING);
+        } else {
+            self.hidden();
+        }
+        // (Opened something, it may have the front still, till that comes: given to what had it before, as Windows does
+        // with a window hidden.)
+        if (give_back || self.leaving.is_some()) && held && unsafe { IsWindow(Some(self.before)) }.as_bool() {
+            unsafe {
+                let _ = SetForegroundWindow(self.before);
+            }
+        }
+    }
+
+    /// Clicks let through its window as it goes, or taken again.
+    fn click_through(&self, through: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT};
+        let styles = (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0) as isize;
+        unsafe {
+            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, if through { style | styles } else { style & !styles });
+        }
+    }
+
+    /// Going, a frame on: fainter, hidden once it is gone.
+    fn leave(&mut self) {
+        let Some((since, _)) = self.leaving else { return };
+        if since.elapsed() >= going_for() {
+            self.hidden();
+        } else {
+            self.draw_now();
+        }
+    }
+
+    /// Its window hidden, and what is only held while it shows let go of.
+    fn hidden(&mut self) {
+        if self.leaving.take().is_some() {
+            self.click_through(false);
+        }
+        crate::ui::motion::frames::forget(self.hwnd);
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        // (Nothing of the files' contents read on with the window gone: searched again as it is next shown.)
+        if let Some((_, scan)) = self.scan.take() {
+            scan.end();
+        }
+        self.gone.clear();
+        self.undo = None;
+        self.turned = None;
         crate::widget::own_window_changed(self.rect);
         if let Some(app) = crate::running() {
             app.controller.search_front(None);
         }
-        self.pressed = None;
-        self.selecting = false;
-        self.preview_owed = false;
         // (What it draws with let go of while it is hidden, and its device: one that no screen would be drawn for any
         // longer (see `gfx::let_go_of_strays`) is let go of by its thread, which else kept that card awake for as long as
         // it was hidden, and so is one that none would be once the screens change as it is hidden (see `SCREENS`).)
@@ -894,11 +1021,6 @@ impl Finder {
         self.showing = None;
         self.gfx = None;
         gfx::let_go_of_strays();
-        if give_back && held && unsafe { IsWindow(Some(self.before)) }.as_bool() {
-            unsafe {
-                let _ = SetForegroundWindow(self.before);
-            }
-        }
     }
 
     /// The tallest the sheet may be (DIPs).
@@ -913,6 +1035,8 @@ impl Finder {
         if fresh {
             self.act_found = None;
         }
+        // (Typed on, or asked otherwise: what is found shows at once.)
+        self.turned = None;
         ASKED.store(self.asked, Ordering::Release);
         // (What files hold searched for what is typed now alone: a search for something else ends.)
         let query = crate::search::Query::read(&self.typing.string());
@@ -1076,7 +1200,7 @@ impl Finder {
         let again = (!fresh || chosen).then(|| picked.and_then(|what| self.shown.rows().position(|row| row.what == what))).flatten();
         self.pick = again.unwrap_or(0);
         if fresh && again.is_none() {
-            self.scroll = 0.0;
+            self.list.to(0.0);
         }
         self.follow = true;
         if let Some(from) = slide_from {
@@ -1111,7 +1235,7 @@ impl Finder {
         let again = (!fresh || self.picked_for == self.asked).then(|| picked.and_then(|what| self.shown.rows().position(|row| row.what == what))).flatten();
         self.pick = again.unwrap_or(0);
         if fresh && again.is_none() {
-            self.scroll = 0.0;
+            self.list.to(0.0);
             self.follow = true;
         }
         self.owed();
@@ -1203,7 +1327,7 @@ impl Finder {
 
     /// Where each name shown is on the sheet (DIPs, its top), as the list is scrolled now: by what it opens.
     fn row_places(&self) -> Vec<(What, f32)> {
-        let mut y = FIELD + 1.0 + CHIPS + 1.0 + LIST_PAD - self.scroll;
+        let mut y = FIELD + 1.0 + CHIPS + 1.0 + LIST_PAD - self.list.at();
         let mut places = Vec::new();
         for line in &self.shown.lines {
             if let Line::Row(row, _) = line {
@@ -1395,15 +1519,44 @@ impl Finder {
         !(matches!(self.scope, Scope::Pc(_)) && matches!(view, View::Programs | View::Glance | View::Contents))
     }
 
+    /// What it lists now, giving way to what is chosen next, `side` of it (see `Turned`): on its way in still, from as
+    /// clear as it is.
+    fn turned_from(&self, side: f32) -> Turned {
+        let now = Instant::now();
+        let clear = match self.turned.as_ref().map(|turned| turned.at(now)) {
+            Some(Turning::Out(opacity) | Turning::In { opacity, .. }) => opacity,
+            _ => 1.0,
+        };
+        let was = self.turned.as_ref().filter(|turned| matches!(turned.at(now), Turning::Out(_)));
+        let mut list = crate::ui::scroll::Scroll::default();
+        list.within(f32::MAX);
+        list.to(was.map_or(self.list.at(), |was| was.list.at()));
+        Turned {
+            lines: was.map_or_else(|| self.shown.lines.clone(), |was| was.lines.clone()),
+            said: was.map_or_else(|| self.empty_said(), |was| was.said.clone()),
+            pick: was.map_or(self.pick, |was| was.pick),
+            tall: self.list_drawn(),
+            list,
+            side,
+            start: now,
+            clear,
+            came: None,
+        }
+    }
+
     /// The view `view` chosen, looked for again.
     fn choose(&mut self, view: View) {
         if !self.takes(view) {
             return;
         }
         if view != self.view {
+            // (To the side its chip is on.)
+            let side = View::EVERY.iter().position(|one| *one == view) > View::EVERY.iter().position(|one| *one == self.view);
+            let turned = self.turned_from(if side { 1.0 } else { -1.0 });
             self.view = view;
             self.expanded = false;
             self.ask(true);
+            self.turned = Some(turned);
         }
         self.draw();
     }
@@ -1503,9 +1656,12 @@ impl Finder {
         // (Closed, it holds no device, and takes none up for what comes late: what was found for what it last asked,
         // what is told of that, the look gone. Drawn then, it held its screen's for as long as it stayed hidden, which
         // no screen changing could let go of, and kept a card awake whose screen was unplugged meanwhile.)
-        if !self.up {
-            return;
+        if self.up {
+            self.draw_now();
         }
+    }
+
+    fn draw_now(&mut self) {
         self.height = self.sheet_height();
         // On the device for the screen it is on (see `gfx::on_screen`): what it draws on made anew on it as it opens on
         // a screen another adapter drives, or its device was lost.
@@ -1567,6 +1723,9 @@ impl Finder {
         }
         self.place_ime();
         // (Where each name shows now, told to the look at one: it goes back into its row where that is.)
+        if self.leaving.is_some() {
+            return;
+        }
         look::tiles(self.hwnd, self.rows_on_screen().into_iter().filter_map(|(at, rect)| Some((key_of(&self.shown.rows().nth(at)?.what), rect))).collect());
         self.appear(held);
         // (The card under the pointer saying what its button does as it is drawn now: a fetch that came, or stopped.)
@@ -1577,6 +1736,9 @@ impl Finder {
     /// How clear it is now, coming in as it opens (see `came`): faded in over `motion::QUICK` (with Windows' animation
     /// effects off, `motion::REDUCED`), its frames asked for till it is in.
     fn seen(&mut self) -> f32 {
+        if let Some((since, had)) = self.leaving {
+            return had * (1.0 - crate::ui::motion::LEAVE.at(since.elapsed().as_secs_f32() / going_for().as_secs_f32()));
+        }
         let Some(came) = self.came else { return 1.0 };
         let reduced = crate::ui::motion::reduced();
         let long = if reduced { crate::ui::motion::REDUCED } else { crate::ui::motion::QUICK };
@@ -1590,9 +1752,20 @@ impl Finder {
         if reduced { crate::ui::motion::LINEAR.at(t) } else { crate::ui::motion::ENTER.at(t) }
     }
 
+    /// How tall the list is drawn now (DIPs): for what it lists, or on its way there from what it listed before another
+    /// kind was chosen (see `Turned`).
+    fn list_drawn(&self) -> f32 {
+        let (_, tall) = self.list_height();
+        match self.turned.as_ref().map(|turned| (turned, turned.at(Instant::now()))) {
+            Some((turned, Turning::Out(_))) => turned.tall,
+            Some((turned, Turning::In { moved, .. })) => turned.tall + (tall - turned.tall) * moved,
+            _ => tall,
+        }
+    }
+
     /// How tall the sheet is for what it shows (DIPs).
     fn sheet_height(&self) -> f32 {
-        let (_, list) = self.list_height();
+        let list = self.list_drawn();
         FIELD + 1.0 + CHIPS + if list > 0.0 { 1.0 + list } else { 0.0 } + 1.0 + FOOT
     }
 
@@ -1628,11 +1801,44 @@ impl Finder {
         frame.fill(c.rule, 0.0, FIELD, WIDTH, 1.0);
         let chips_slide = self.paint_chips(frame, &ink, FIELD + 1.0);
         let mut y = FIELD + 1.0 + CHIPS;
-        let (_, list) = self.list_height();
+        // (Another kind chosen: what was listed goes, then what is comes in from its side.)
+        let turning = self.turned.as_mut().map(|turned| turned.on(self.shown_for == self.asked, Instant::now()));
+        if matches!(turning, Some(Turning::Done)) {
+            self.turned = None;
+        }
+        let list = self.list_drawn();
         if list > 0.0 {
             frame.fill(c.rule, 0.0, y, WIDTH, 1.0);
             y += 1.0;
-            self.paint_list(frame, &ink, y, list);
+            match turning {
+                Some(Turning::Out(opacity)) => {
+                    // (Drawn as it was, pressed nowhere.)
+                    let hits = self.hits.len();
+                    if let Some(mut turned) = (opacity > 0.0).then(|| self.turned.take()).flatten() {
+                        let as_was = |finder: &mut Finder, turned: &mut Turned| {
+                            std::mem::swap(&mut finder.shown.lines, &mut turned.lines);
+                            std::mem::swap(&mut finder.list, &mut turned.list);
+                            std::mem::swap(&mut finder.pick, &mut turned.pick);
+                        };
+                        let follow = std::mem::take(&mut self.follow);
+                        as_was(self, &mut turned);
+                        let said = turned.said.clone();
+                        frame.faded(opacity, || self.paint_list(frame, &ink, y, list, said));
+                        as_was(self, &mut turned);
+                        self.follow = follow;
+                        self.turned = Some(turned);
+                    }
+                    self.hits.truncate(hits);
+                }
+                Some(Turning::In { opacity, shift, .. }) => {
+                    let said = self.empty_said();
+                    frame.within(windows_numerics::Matrix3x2::translation(shift, 0.0), |frame| frame.faded(opacity, || self.paint_list(frame, &ink, y, list, said)));
+                }
+                Some(Turning::Done) | None => {
+                    let said = self.empty_said();
+                    self.paint_list(frame, &ink, y, list, said);
+                }
+            }
             y += list;
         }
         frame.fill(c.rule, 0.0, y, WIDTH, 1.0);
@@ -1640,7 +1846,7 @@ impl Finder {
         // (Its frames drawn as the chosen kind's mark slides, or the names move, till they are there.)
         // (Each frame of the screen's: see `motion::frames`.)
         use crate::ui::motion::frames;
-        if chips_slide || self.slide.moving.is_some() {
+        if chips_slide || self.slide.moving.is_some() || self.turned.is_some() || std::mem::take(&mut self.scrolling) {
             frames::every(self.hwnd, SLIDING);
         } else {
             frames::none(self.hwnd, SLIDING);
@@ -1832,19 +2038,22 @@ impl Finder {
         r
     }
 
-    fn paint_list(&mut self, frame: &Frame, ink: &Inks, top: f32, height: f32) {
+    /// The list, `height` tall from `top`: its names, or where it holds none, what is `said`.
+    fn paint_list(&mut self, frame: &Frame, ink: &Inks, top: f32, height: f32, said: Option<String>) {
         self.waiting = false;
         self.turning = false;
         if self.shown.lines.is_empty() {
-            let said = self.empty_said().unwrap_or_default();
+            let said = said.unwrap_or_default();
             let font = self.font(13.0, 400.0);
             let wide = frame.gfx.measure(&said, font).min(WIDTH - 40.0);
             let (ascent, descent) = frame.gfx.baseline(font);
             frame.text(&said, font, ink.text3, (WIDTH - wide) / 2.0, top + (height - ascent - descent) / 2.0, wide + 1.0, Align::Start);
             return;
         }
-        let (whole, _) = self.list_height();
-        let most = (whole - height).max(0.0);
+        let (whole, tall) = self.list_height();
+        // (As tall as it comes to: on its way there, it scrolls no further than it will.)
+        self.list.within(whole - tall);
+        self.bar = (top + 2.0, height - 4.0);
         // Scrolled to show the name picked, where it moved.
         if self.follow {
             let mut y = LIST_PAD;
@@ -1855,7 +2064,7 @@ impl Finder {
                     if at == self.pick {
                         // (The first name shows its heading too.)
                         let from = if at == 0 { 0.0 } else { y };
-                        self.scroll = self.scroll.min(from).max(y + tall + LIST_PAD - height);
+                        self.list.show(from, y + tall + LIST_PAD, height);
                         break;
                     }
                     at += 1;
@@ -1864,9 +2073,9 @@ impl Finder {
             }
             self.follow = false;
         }
-        self.scroll = self.scroll.clamp(0.0, most);
+        self.scrolling |= self.list.ease(Instant::now());
         frame.clip(0.0, top, WIDTH, height);
-        let mut y = top + LIST_PAD - self.scroll;
+        let mut y = top + LIST_PAD - self.list.at();
         let mut at = 0;
         let lines = std::mem::take(&mut self.shown.lines);
         let mut pc_heads = 0;
@@ -1909,10 +2118,12 @@ impl Finder {
         self.shown.lines = lines;
         frame.unclip();
         // Its scroll bar, where it scrolls.
-        if most > 0.0 {
-            let thumb = (height * height / whole).max(24.0);
-            let at = top + (height - thumb) * self.scroll / most;
-            frame.fill_rounded(ink.text3.alpha(0.6), WIDTH - 5.0, at + 2.0, 3.0, thumb - 4.0, 1.5);
+        let (bar_top, bar_tall) = self.bar;
+        if let (Some((at, thumb)), Some(hit)) = (self.list.thumb(bar_top, bar_tall), self.list.thumb_hit(WIDTH - 4.0, bar_top, bar_tall)) {
+            let lit = if self.list.held() { 1.0 } else { self.lit(Hit::Thumb) };
+            let wide = 3.0 + lit;
+            frame.fill_rounded(ink.text3.alpha(0.6 + 0.2 * lit), WIDTH - 3.5 - wide / 2.0, at, wide, thumb, wide / 2.0);
+            self.hits.push((Rect { x: hit.0, y: hit.1, w: hit.2, h: hit.3 }, Hit::Thumb));
         }
     }
 
@@ -1992,10 +2203,11 @@ impl Finder {
                 turning = of == 0;
             }
             Some(seek::State::Listing | seek::State::Asking { .. }) => {
-                let phase = (crate::station::now_ms() % 1000) as f32 / 1000.0;
+                // (With Windows' animation effects off, standing still, as the foot's.)
+                let phase = if crate::ui::motion::reduced() { 0.0 } else { (crate::station::now_ms() % 1000) as f32 / 1000.0 };
                 frame.arc(centre, 7.0, 0.0, std::f32::consts::TAU, ink.text3.alpha(0.35), 2.0);
                 frame.arc(centre, 7.0, phase * std::f32::consts::TAU, std::f32::consts::TAU / 4.0, ink.accent, 2.0);
-                turning = true;
+                turning = !crate::ui::motion::reduced();
             }
             Some(seek::State::Failed(_)) | None => frame.icon(Icon::Download, centre, 16.0, ink.text2),
         });
@@ -2374,10 +2586,10 @@ impl Finder {
 
     /// Where in the field's words a point on the sheet (DIPs) is, as a caret put there would be (with no device to lay
     /// them out on, none having been had as it was drawn, where the caret is).
-    fn words_at(&self, x: f32) -> usize {
-        let Some(gfx) = &self.gfx else { return self.typing.caret };
+    fn words_at(&self, x: f32) -> Place {
+        let Some(gfx) = &self.gfx else { return Place { caret: self.typing.caret, on: self.typing.caret } };
         let layout = gfx.layout(&self.typing.string(), self.font(19.0, 400.0), 100_000.0, Align::Start);
-        at_point(&layout, x - self.words.x + self.shifted, 1.0)
+        place_at(&layout, x - self.words.x + self.shifted, 1.0)
     }
 
     // ----- The mouse -----
@@ -2387,9 +2599,15 @@ impl Finder {
         let moved = at.x != self.pointer.x || at.y != self.pointer.y;
         self.pointer = at;
         let (x, _) = self.on_sheet(at);
+        if self.list.held() {
+            let (_, y) = self.on_sheet(at);
+            let (top, tall) = self.bar;
+            self.list.drag(y, top, tall);
+            return self.draw();
+        }
         if self.selecting {
             let to = self.words_at(x);
-            self.typing.go(to, true);
+            self.typing.drag(to);
             self.draw();
             return;
         }
@@ -2490,11 +2708,17 @@ impl Finder {
             None => self.close(false),
             Some(Hit::Field) => {
                 let to = self.words_at(x);
-                self.typing.go(to, shift);
+                let twice = self.clicks.press(at) == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK;
+                self.typing.press(to, shift, twice);
                 self.selecting = true;
                 self.caret_on = true;
                 unsafe { SetCapture(self.hwnd) };
                 self.draw();
+            }
+            Some(Hit::Thumb) => {
+                let (top, tall) = self.bar;
+                self.list.hold(y, top, tall);
+                unsafe { SetCapture(self.hwnd) };
             }
             Some(_) => unsafe {
                 SetCapture(self.hwnd);
@@ -2505,6 +2729,7 @@ impl Finder {
     fn release(&mut self, at: POINT, ctrl: bool) {
         crate::ui::window::let_go_of_capture(self.hwnd);
         self.selecting = false;
+        self.list.let_go();
         let Some((pressed, _)) = self.pressed.take() else { return };
         let (x, y) = self.on_sheet(at);
         if self.hit_at(x, y) != Some(pressed) {
@@ -2586,12 +2811,12 @@ impl Finder {
                 self.pick_by_user(row);
                 self.act(if ctrl { Act::Show } else { Act::Open });
             }
-            Hit::Field | Hit::Sheet => {}
+            Hit::Field | Hit::Sheet | Hit::Thumb => {}
         }
     }
 
     fn wheel(&mut self, turns: f32) {
-        self.scroll -= turns * WHEEL;
+        self.list.by(-turns * WHEEL);
         self.draw();
     }
 
@@ -2772,38 +2997,8 @@ impl Finder {
     /// A key for the field's words: the caret moved, words taken away, copied or pasted.
     fn type_key(&mut self, key: VIRTUAL_KEY, shift: bool, ctrl: bool) {
         let before = self.typing.text.clone();
-        let typing = &mut self.typing;
-        match key {
-            VK_LEFT | VK_RIGHT => {
-                let forward = key == VK_RIGHT;
-                let selection = typing.selection();
-                let to = if !shift && !selection.is_empty() { if forward { selection.end } else { selection.start } } else { typing.step(typing.caret, forward) };
-                typing.go(to, shift);
-            }
-            VK_HOME => typing.go(0, shift),
-            VK_END => typing.go(typing.text.len(), shift),
-            VK_BACK | VK_DELETE => typing.erase(key == VK_DELETE),
-            VK_A if ctrl => {
-                typing.anchor = 0;
-                typing.caret = typing.text.len();
-            }
-            VK_C | VK_X if ctrl => {
-                let selection = typing.selection();
-                if !selection.is_empty() {
-                    let text = String::from_utf16_lossy(&typing.text[selection]);
-                    run::ask(Ask::CopyText(text, None));
-                    if key == VK_X {
-                        self.typing.put(&[]);
-                    }
-                }
-            }
-            VK_V if ctrl => {
-                // (One line of what was pasted: a name is looked for, not lines.)
-                let pasted = crate::clipboard::text(self.hwnd).unwrap_or_default();
-                let line: Vec<u16> = pasted.lines().next().unwrap_or_default().encode_utf16().collect();
-                self.typing.put(&line);
-            }
-            _ => return,
+        if !crate::ui::typing::key(self.hwnd, key, Held { shift, ctrl }, &mut |change| change(&mut self.typing)) {
+            return;
         }
         self.caret_on = true;
         if self.typing.text != before {
@@ -3805,6 +4000,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             });
             LRESULT(0)
         }
+        // (Going, it takes nothing: a key come before the front was given back does nothing.)
+        WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL if with(|finder| finder.leaving.is_some()).unwrap_or(false) => LRESULT(0),
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_PAINT => {
             unsafe {
@@ -3878,7 +4075,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 }),
                 SLIDING | TURNING | LIGHTING | COMING => {
                     crate::ui::motion::frames::took(hwnd);
-                    with(Finder::draw)
+                    with(|finder| if finder.leaving.is_some() { finder.leave() } else { finder.draw() })
                 }
                 RESTING => with(Finder::follow_rests),
                 _ => with(Finder::watch),
@@ -4093,6 +4290,14 @@ mod tests {
         finder.up = true;
     }
 
+    /// The search closed gone from the screen: faded, as its frames take it.
+    fn gone(finder: &mut Finder) {
+        while finder.leaving.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+            finder.leave();
+        }
+    }
+
     /// The search closed holds no device, and its thread lets go of one no screen would be drawn for any longer (a
     /// laptop's discrete card, its screen unplugged): it held the one it last drew with for as long as it was hidden,
     /// which no screen changing could let go of, and kept that card awake.
@@ -4108,6 +4313,7 @@ mod tests {
         let drew = Rc::downgrade(finder.gfx.as_ref().expect("drawn"));
         let stray = Rc::downgrade(&gfx::in_software());
         finder.close(false);
+        gone(&mut finder);
         assert!(finder.gfx.is_none(), "the search closed holds a device");
         assert_eq!(drew.strong_count(), 2, "the device it drew with held by more than its thread and this test");
         assert!(stray.upgrade().is_none(), "a device no screen needs kept as it closed");
@@ -4138,6 +4344,9 @@ mod tests {
         finder.draw();
         assert!(finder.gfx.is_some(), "not drawn as it shows");
         finder.close(false);
+        // (As it fades, too: nothing that comes shows on it.)
+        finder.draw();
+        gone(&mut finder);
         finder.draw();
         finder.looked_told(usize::MAX);
         let held = (finder.gfx.is_some(), finder.drawn.is_some(), finder.showing.is_some());
