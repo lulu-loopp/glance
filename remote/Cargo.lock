@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "glance-remote"
-version = "0.5.8-preview"
+version = "0.5.9-preview"
 dependencies = [
  "chacha20 0.9.1",
  "getrandom 0.2.17",
