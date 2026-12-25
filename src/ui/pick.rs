@@ -279,6 +279,9 @@ pub struct Picker {
     first: Value,
     /// A to-do's time changed while the hand is on it, set as it lets go.
     unset: bool,
+    /// What an event's card is to be told of (the time chosen, or none: put back), once the picker is let go of: the card,
+    /// drawn as it is told, asks whether its picker is up (see `tell`).
+    telling: Option<Option<When>>,
     focus: End,
     /// The month shown (year, month).
     month: (i32, u32),
@@ -376,6 +379,20 @@ pub fn is_up() -> bool {
     PICK.with_borrow(Option::is_some) || super::repeat::is_up()
 }
 
+/// It up for an event at `when`, opened from the window `owner`, never shown (a test's).
+#[cfg(test)]
+pub fn pretend_event(gfx: Rc<gfx::Gfx>, owner: HWND, when: When, look: Look) -> HWND {
+    let window = Window::activating().unwrap();
+    let hwnd = window.hwnd;
+    let surface = menu::Drawn::new(&gfx, hwnd, look).unwrap();
+    let (value, floating) = value_of(when);
+    let mut picker = Picker::made(gfx, window, surface, For::Event { floating }, Mode::Event, value, look, Lang::Zh, Grid::default());
+    picker.owner = owner.0 as isize;
+    picker.rect = RECT { left: 0, top: 0, right: 400, bottom: 800 };
+    PICK.with_borrow_mut(|pick| *pick = Some(picker));
+    hwnd
+}
+
 /// Whether it is up, opened from the window `owner`.
 pub fn up_for(owner: HWND) -> bool {
     PICK.with_borrow(|pick| pick.as_ref().is_some_and(|picker| picker.owner == owner.0 as isize)) || super::repeat::up_for(owner)
@@ -405,10 +422,20 @@ pub fn handle(msg: &MSG) -> Handled {
     if super::repeat::owns(msg.hwnd) {
         return super::repeat::handle(msg);
     }
-    PICK.with_borrow_mut(|pick| match pick.as_mut() {
+    let handled = PICK.with_borrow_mut(|pick| match pick.as_mut() {
         Some(picker) if picker.window.hwnd == msg.hwnd => picker.handle(msg),
         _ => Handled::Not,
-    })
+    });
+    tell();
+    handled
+}
+
+/// An event's card told what was chosen on it, the picker not held meanwhile. (Told while it was, the card's drawing asked
+/// of it and Glance ended there, whenever an event's time was changed on its card.)
+fn tell() {
+    if let Some(when) = PICK.with_borrow_mut(|pick| pick.as_mut().and_then(|picker| picker.telling.take())) {
+        crate::ui::calendar::edit::picking(when);
+    }
 }
 
 /// What it was first put back (Esc, as a shortcut has it).
@@ -421,6 +448,7 @@ pub fn revert() {
             picker.revert();
         }
     });
+    tell();
 }
 
 /// Moved on to `now`: what moves drawn where it is (the ruler flung, panned by a band held at its end): when it is due
@@ -441,6 +469,7 @@ pub fn tick(now: Instant) -> (Option<Duration>, bool) {
             (moving.then(crate::ui::motion::until_refresh), set)
         })
     };
+    tell();
     (due.or_else(|| going.then(crate::ui::motion::until_refresh)), set)
 }
 
@@ -601,6 +630,7 @@ impl Picker {
             value,
             first: value,
             unset: false,
+            telling: None,
             focus: End::Start,
             month: (shown.year, shown.month),
             raw: 0.0,
@@ -774,7 +804,7 @@ impl Picker {
             }
             (For::Todo(_), _) | (For::Form, Mode::Todo) => self.apply(),
             (For::Event { .. }, _) => {
-                crate::ui::calendar::edit::picking(self.when());
+                self.telling = Some(self.when());
                 false
             }
             (For::Form, Mode::Event) => self.when().and_then(|when| crate::ui::todo::change_form(|adding| adding.set_when(when))).is_some(),
@@ -818,7 +848,7 @@ impl Picker {
             For::Todo(_) => {
                 self.apply();
             }
-            For::Event { .. } => crate::ui::calendar::edit::picking(None),
+            For::Event { .. } => self.telling = Some(None),
             For::Form => {
                 self.told();
             }

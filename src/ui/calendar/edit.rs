@@ -2271,6 +2271,45 @@ impl Card {
     }
 }
 
+#[cfg(test)]
+mod with_its_picker {
+    use super::*;
+    use crate::calendar::{ics, values, zone};
+
+    /// Its time chosen on the picker opened from it shows on the card as it is chosen, and is put back by Esc: the card,
+    /// drawn as it is told, asks whether its picker is up, which it could not be asked while it told.
+    #[test]
+    fn a_time_chosen_shows_on_the_card() {
+        let _pretending = crate::pretending();
+        let gfx = gfx::held().unwrap();
+        let day = Day::of(2026, 12, 25).unwrap();
+        let name = zone::windows_zones::this_pc_name();
+        let here = zone::windows_zones::this_pc();
+        let own = ics::read(format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:one\r\nSUMMARY:one\r\nDTSTART;TZID={name}:20261225T160000\r\nDTEND;TZID={name}:20261225T170000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").as_bytes()).unwrap().remove(0);
+        store::pretend(vec![store::Calendar::of(store::LOCAL, "own", store::ACCENT, Kind::Local, true, &own, store::State::Ready)]);
+        let at = |hour: i64| zone::instant(here.as_ref(), values::wall(day, hour * 3600));
+        let when = When::Timed { start: at(16), end: at(17) };
+        let look = Look { skin: Some(Skin::Paper), dark: false, frost: 1.0, zoom: 1.0 };
+        let mut card = Card::pictured(Of { calendar: store::LOCAL.into(), uid: "one".into(), slot: Slot::Instant(at(16)), when }, look, Lang::Zh);
+        card.work = RECT { left: 0, top: 0, right: 1920, bottom: 1200 };
+        card.plate.rect = RECT { left: 0, top: 0, right: 800, bottom: 800 };
+        assert!(card.shown().is_some() && card.redraw());
+        let owner = card.plate.window.hwnd;
+        CARD.with_borrow_mut(|kept| *kept = Some(card));
+        let picker = crate::ui::pick::pretend_event((*gfx).clone(), owner, when, look);
+        let key = |key: VIRTUAL_KEY| crate::ui::pick::handle(&MSG { hwnd: picker, message: WM_KEYDOWN, wParam: WPARAM(key.0 as usize), ..Default::default() });
+        key(VK_RIGHT);
+        let picking = || CARD.with_borrow(|card| card.as_ref().unwrap().picking);
+        assert!(matches!(picking(), Some(When::Timed { start, .. }) if start == at(16) + 86_400), "{:?}", picking());
+        assert!(matches!(key(VK_ESCAPE), crate::ui::pick::Handled::Done { asked: true }));
+        assert_eq!(picking(), None);
+        crate::ui::pick::close(false);
+        while crate::ui::plate::going_on(Instant::now()) {}
+        CARD.with_borrow_mut(Option::take);
+        store::pretend(Vec::new());
+    }
+}
+
 #[cfg(all(test, feature = "studio"))]
 mod tests {
     use super::*;
