@@ -462,7 +462,10 @@ impl Shown {
         }
         let bass = part(0, 4, &heard.bands);
         self.swell += (bass - self.swell) * (1.0 - (-dt / 0.45).exp());
-        self.flow += dt * (0.55 + self.swell * 0.9);
+        // (With Windows' animation effects off, its smoke stands where it is, as its words do: see `draw_line`.)
+        if !crate::ui::motion::reduced() {
+            self.flow += dt * (0.55 + self.swell * 0.9);
+        }
         let heard_beat = heard.beat.clamp(0.0, 1.0);
         let pace = if heard_beat > self.beat { 0.04 } else { 0.3 };
         self.beat += (heard_beat - self.beat) * (1.0 - (-dt / pace).exp());

@@ -1812,6 +1812,10 @@ pub(crate) const LANDED_FOR: std::time::Duration = std::time::Duration::from_mil
 
 /// How large a thing put back in its room `since` then is drawn, of its size, as it springs back to it.
 pub(crate) fn landed_size(since: std::time::Instant) -> f32 {
+    // (With Windows' animation effects off, as large as it is.)
+    if crate::ui::motion::reduced() {
+        return 1.0;
+    }
     let mut spring = crate::ui::motion::Spring::of(LANDED_FROM, LANDING);
     spring.target = 1.0;
     spring.step(since.elapsed().as_secs_f32());
@@ -6834,32 +6838,27 @@ pub(crate) fn slid_box(boxes: &[(f32, f32)], chosen: usize, slid: Option<SlidAt>
     let lerp = |a: (f32, f32), b: (f32, f32), t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
     let to = boxes[chosen];
     let Some(slid) = slid else { return to };
-    let Some(&from) = boxes.get(slid.from) else { return to };
-    // (From mid-way, where it was chosen again on its way.)
-    let start = match slid.mid.and_then(|(mid, t)| Some((*boxes.get(mid)?, t))) {
-        Some((mid, t)) => lerp(from, mid, t),
-        None => from,
-    };
+    // (From between them, where it was chosen again on its way.)
+    let mut start = (0.0, 0.0);
+    for (at, part) in &slid.from {
+        let Some(from) = boxes.get(*at) else { return to };
+        start = (start.0 + from.0 * part, start.1 + from.1 * part);
+    }
     lerp(start, to, slid.done)
 }
 
 /// A choice's mark on its way (see `thumb::Dots::slid`), by the places of what it slides from among the boxes it is
-/// drawn over: from which, mid-way to which and how far, and how far it has come since.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// drawn over: how much it was of each as it set off, and how far it has come since.
+#[derive(Clone, PartialEq, Debug)]
 pub(crate) struct SlidAt {
-    pub from: usize,
-    pub mid: Option<(usize, f32)>,
+    pub from: Vec<(usize, f32)>,
     pub done: f32,
 }
 
 /// `slid` by the places of what it slides from (`at`: where each is among the boxes; none, where one no longer is).
 pub(crate) fn slid_at<K: Copy>(slid: Option<(super::thumb::Slid<K>, f32)>, at: impl Fn(K) -> Option<usize>) -> Option<SlidAt> {
     let (slid, done) = slid?;
-    let mid = match slid.mid {
-        Some((mid, t)) => Some((at(mid)?, t)),
-        None => None,
-    };
-    Some(SlidAt { from: at(slid.from)?, mid, done })
+    Some(SlidAt { from: slid.0.into_iter().map(|(of, part)| Some((at(of)?, part))).collect::<Option<_>>()?, done })
 }
 
 /// The mark under what is chosen, as Windows 11 (a short bar of its accent under its middle, `bar` long) and chart

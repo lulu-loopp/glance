@@ -558,7 +558,8 @@ impl Carry {
                     self.saying.target = 0.0;
                     self.lean.target = 0.0;
                     self.seen.target = 1.0;
-                    if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.lifted.window) }.as_bool() {
+                    // (With Windows' animation effects off, none flies: it fades where it is, their rooms as they were.)
+                    if !crate::ui::motion::reduced() && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.lifted.window) }.as_bool() {
                         self.flight.go_back();
                     } else {
                         self.given = Some(now);
@@ -569,6 +570,13 @@ impl Carry {
         }
         for spring in [&mut self.lift, &mut self.lean, &mut self.seen, &mut self.saying] {
             spring.step(seconds);
+        }
+        // (With Windows' animation effects off, held as it is held at once: not swelling, leaning nor flying into place.)
+        if crate::ui::motion::reduced() {
+            self.lean.target = 0.0;
+            for spring in [&mut self.lift, &mut self.lean].into_iter().chain(&mut self.flight.ways) {
+                (spring.value, spring.speed) = (spring.target, 0.0);
+            }
         }
         // Each back in its room: put down there, its room drawn full again as it was drawn coming (and no longer drawn
         // here).

@@ -134,12 +134,21 @@ struct Slide<K> {
 /// is to be, at the time it is to, with no spring past it).
 const SLIDE: Duration = motion::STANDARD;
 
-/// Where a choice's mark slides from: the one chosen before, or (`mid`) where it was on its way from that to another,
-/// so far.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Slid<K> {
-    pub from: K,
-    pub mid: Option<(K, f32)>,
+/// Where a choice's mark slides from: the one chosen before, or, chosen again on its way, where it was then, as how much
+/// it was of each it was between (all of them 1 together): however often it was chosen again before it was there.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Slid<K>(pub Vec<(K, f32)>);
+
+impl<K: Copy + PartialEq> Slid<K> {
+    /// On its way from here to `to`, so far as `done`.
+    fn toward(&self, to: K, done: f32) -> Slid<K> {
+        let mut between: Vec<(K, f32)> = self.0.iter().map(|(of, part)| (*of, part * (1.0 - done))).collect();
+        match between.iter_mut().find(|(of, _)| *of == to) {
+            Some((_, part)) => *part += done,
+            None => between.push((to, done)),
+        }
+        Slid(between)
+    }
 }
 
 impl<K: Copy + PartialEq> Dots<K> {
@@ -274,11 +283,11 @@ impl<K: Copy + PartialEq> Dots<K> {
     pub fn choose(&mut self, now: Instant, chosen: &[(usize, K)]) -> bool {
         for &(of, to) in chosen {
             match self.slides.iter_mut().find(|slide| slide.of == of) {
-                // (On its way still: from where it is, mid-way from where it came from to where it was going.)
+                // (On its way still: from where it is, between where it came from and where it was going.)
                 Some(slide) if slide.to != to => {
-                    let from = match slide.from.filter(|_| slide.done < 1.0) {
-                        Some(was) => Slid { from: was.from, mid: Some((slide.to, slide.done)) },
-                        None => Slid { from: slide.to, mid: None },
+                    let from = match slide.from.as_ref().filter(|_| slide.done < 1.0) {
+                        Some(was) => was.toward(slide.to, slide.done),
+                        None => Slid(vec![(slide.to, 1.0)]),
                     };
                     // (What it shows giving way, from where that was on its way.)
                     let at = self.swaps.iter().position(|(one, ..)| *one == of);
@@ -404,7 +413,7 @@ impl<K: Copy + PartialEq> Dots<K> {
     /// Where the mark of the choice `of`, `to` chosen, is on its way from where it was: from where, and how far it has
     /// come (eased); none once it is there.
     pub fn slid(&self, of: usize, to: K) -> Option<(Slid<K>, f32)> {
-        self.slides.iter().find(|slide| slide.of == of && slide.to == to && slide.done < 1.0).and_then(|slide| Some((slide.from?, slide.done)))
+        self.slides.iter().find(|slide| slide.of == of && slide.to == to && slide.done < 1.0).and_then(|slide| Some((slide.from.clone()?, slide.done)))
     }
 
     /// The size of `key`'s dot now, of its size at rest.
@@ -546,7 +555,7 @@ mod tests {
         let at = |share: u32| start + SLIDE * share / 4;
         assert!(marks.choose(at(1), &[(0, 2)]));
         let quarter = marks.slid(0, 2).unwrap();
-        assert_eq!(quarter.0, Slid { from: 1, mid: None });
+        assert_eq!(quarter.0, Slid(vec![(1, 1.0)]));
         assert!(marks.choose(at(3), &[(0, 2)]));
         let most = marks.slid(0, 2).unwrap().1;
         // (Eased: more than a quarter of the way at a quarter of the time, the last quarter the least of it.)
@@ -619,8 +628,15 @@ mod tests {
         let mid = marks.slid(0, 2).unwrap().1;
         marks.choose(at(55), &[(0, 3)]);
         let (from, done) = marks.slid(0, 3).unwrap();
-        assert_eq!(from, Slid { from: 1, mid: Some((2, mid)) });
+        assert_eq!(from, Slid(vec![(1, 1.0 - mid), (2, mid)]));
         assert_eq!(done, 0.0);
+        // (And again before it was there: from between all three, to one of them, each counted once.)
+        marks.choose(at(100), &[(0, 3)]);
+        let on = marks.slid(0, 3).unwrap().1;
+        marks.choose(at(100), &[(0, 1)]);
+        let from = marks.slid(0, 1).unwrap().0;
+        let expected = [(1, (1.0 - mid) * (1.0 - on)), (2, mid * (1.0 - on)), (3, on)];
+        assert!(from.0.len() == 3 && from.0.iter().zip(expected).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-5), "{from:?}");
     }
 
     /// The choices of an enum of no fields (quick launch's kinds), each value of another variant: one chosen after
@@ -637,7 +653,7 @@ mod tests {
         let mut marks: Dots<Kind> = Dots::new();
         marks.choose(start, &[(0, Kind::A)]);
         assert!(marks.choose(start, &[(0, Kind::B)]));
-        assert_eq!(marks.slid(0, Kind::B).map(|(from, _)| from.from), Some(Kind::A));
+        assert_eq!(marks.slid(0, Kind::B).map(|(from, _)| from), Some(Slid(vec![(Kind::A, 1.0)])));
     }
 
     /// At rest the dot is small; under the pointer it grows over several frames, fast then slowing, not at once; held,
