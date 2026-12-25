@@ -55,6 +55,13 @@ impl Viewer {
         any
     }
 
+    /// The keyboard on the recording switch, as if it were drawn (for tests).
+    #[cfg(test)]
+    pub fn pretend_focus(&mut self) {
+        self.targets = vec![(Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }, Target::Switch)];
+        self.focus.set(Target::Switch, &[Target::Switch]);
+    }
+
     /// The focus gone to the window's list of pages, by a press there.
     pub fn focus_out(&mut self) {
         self.focus.clear();
@@ -106,6 +113,13 @@ impl Viewer {
             return if self.escape() { Keyed::Used } else { Keyed::Not };
         }
         let page = self.client().1 * 0.8;
+        // (On nothing, what it was on gone: Tab goes on from there.)
+        if key == VK_TAB && self.focus.on().is_none() && self.focus.is_here() {
+            self.keyboard = true;
+            let inside = self.focus.step(&self.stops(), shift, false);
+            self.focused();
+            return if inside { Keyed::Used } else { Keyed::Past { back: shift } };
+        }
         let Some(on) = self.focus.on().copied() else {
             // (The page scrolled, the focus in the list of pages.)
             match key {
@@ -130,7 +144,7 @@ impl Viewer {
             (VK_SPACE | VK_RETURN, on) if stops.contains(&on) => self.act(on, now),
             // The charts: the range moved by a tenth of it, made shorter or longer, to the day's start or the present.
             (VK_LEFT | VK_RIGHT, Target::Chart) => {
-                let (from, till) = self.bounds(now);
+                let (from, till) = self.range_chosen().bounds(now);
                 let by = ((till - from) / 10).max(1) as i64;
                 let held = Held { grip: Grip::Whole, x: 0.0, from, till };
                 self.look(View::of(dragged(held, if key == VK_RIGHT { by } else { -by }, now), now));
@@ -138,7 +152,7 @@ impl Viewer {
             }
             (VK_UP | VK_DOWN, Target::Chart) => self.zoom(0.5, if key == VK_UP { 1.0 } else { -1.0 }),
             (VK_HOME, Target::Chart) => {
-                let (from, till) = self.bounds(now);
+                let (from, till) = self.range_chosen().bounds(now);
                 let day = now + 1 - SECONDS;
                 self.turn(View::of((day, day + (till - from)), now));
             }
@@ -176,7 +190,11 @@ impl Viewer {
     }
 
     /// The ring round what has the focus.
-    pub(super) fn paint_focus(&self, frame: &Frame, p: &Palette) {
+    pub(super) fn paint_focus(&mut self, frame: &Frame, p: &Palette) {
+        // (What it was on gone, or not to be pressed now: on nothing, till it is moved.)
+        if self.focus.on().is_some_and(|on| !self.stops().contains(on)) {
+            self.focus.lose();
+        }
         if let Some(r) = self.focus_rect().filter(|r| self.keyboard && r.h > 0.0) {
             controls::ring(frame, &p.window, r, -1.0);
         }
@@ -245,6 +263,49 @@ mod tests {
         viewer.focus.set(Target::Programs(false), &[]);
         viewer.key(VK_RIGHT, false, false);
         assert!(viewer.over_range && viewer.focus.on() == Some(&Target::Programs(true)));
+    }
+
+    /// Keys pressed one after another each go on from the range chosen, shown yet or not: Home then Right is a little
+    /// after the day's start, not back at the present.
+    #[test]
+    fn keys_go_on_from_the_range_chosen() {
+        let mut viewer = drawn();
+        viewer.focus_in(false);
+        viewer.focus.set(Target::Chart, &[]);
+        viewer.key(VK_HOME, false, false);
+        assert_eq!(viewer.view, View::LAST, "still going");
+        let start = viewer.range_chosen();
+        viewer.key(VK_RIGHT, false, false);
+        assert_eq!((viewer.view.from, viewer.view.till), (start.from + BEFORE / 10, start.till + BEFORE / 10));
+        viewer.key(VK_HOME, false, false);
+        viewer.key(VK_UP, false, false);
+        assert!(!viewer.view.live && viewer.view.from < start.from + BEFORE, "{:?}", viewer.view);
+    }
+
+    /// With nothing drawn of a chart or a list there is no stop for them, and a focus on what is gone waits where it was.
+    #[test]
+    fn nothing_is_come_to_that_is_not_drawn() {
+        let mut viewer = drawn();
+        viewer.focus_in(false);
+        viewer.focus.set(Target::Now, &viewer.stops());
+        viewer.targets.retain(|(_, target)| !matches!(target, Target::Now | Target::Row(_)));
+        (viewer.plot, viewer.list) = (Rect::default(), Rect::default());
+        assert!(!viewer.stops().iter().any(|stop| matches!(stop, Target::Chart | Target::Row(_))));
+        viewer.focus.lose();
+        assert_eq!(viewer.key(VK_TAB, false, false), Keyed::Used);
+        assert_eq!(viewer.focus.on(), Some(&Target::Programs(false)));
+    }
+
+    /// The wheel turns what is where it turned, whatever the keyboard did since the pointer moved.
+    #[test]
+    fn the_wheel_is_where_it_turns() {
+        let mut viewer = drawn();
+        viewer.focus_in(false);
+        assert!(viewer.pointer.is_none());
+        viewer.wheel(-120, (320.0, 350.0));
+        assert_eq!(viewer.scroll_to, ROW_H * 2.0);
+        viewer.wheel(120, (600.0, 400.0));
+        assert_eq!(viewer.view.till - viewer.view.from, BEFORE * 4 / 5);
     }
 
     /// A range chosen by a button or a key: the box on the day's strip goes to it, the chart shown gives way to it, and

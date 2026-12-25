@@ -127,6 +127,8 @@ pub(super) struct Pane {
     pub adder: Option<Adder>,
     ring: Option<(String, Instant)>,
     tip: Option<(Target, Instant)>,
+    /// The tip shown, or last shown and going: by what, and its words.
+    tip_said: Option<(Rect, &'static str)>,
     /// The box an address is written in as it was last drawn, where, and how tall: shown as it was as it closes.
     adder_picture: Option<(gfx::Kept, f32, f32)>,
     /// The devices listed, as they come and go (see `motion::Roster`), by their fingerprints, each as it was last drawn
@@ -138,7 +140,7 @@ pub(super) struct Pane {
 
 impl Default for Pane {
     fn default() -> Self {
-        Pane { chosen: Vec::new(), over: false, jobs: Vec::new(), said: None, choosing: None, draft: String::new(), seen: None, next: 1, sizes: std::sync::mpsc::channel(), area: None, scroll: 0.0, scroll_to: 0.0, places: Vec::new(), items: crate::ui::motion::Roster::new(), item_pictures: HashMap::new(), writer_picture: None, most: 0.0, adder: None, ring: None, tip: None, adder_picture: None, listed: crate::ui::motion::Roster::new(), pictures: HashMap::new(), moving: false }
+        Pane { chosen: Vec::new(), over: false, jobs: Vec::new(), said: None, choosing: None, draft: String::new(), seen: None, next: 1, sizes: std::sync::mpsc::channel(), area: None, scroll: 0.0, scroll_to: 0.0, places: Vec::new(), items: crate::ui::motion::Roster::new(), item_pictures: HashMap::new(), writer_picture: None, most: 0.0, adder: None, ring: None, tip: None, tip_said: None, adder_picture: None, listed: crate::ui::motion::Roster::new(), pictures: HashMap::new(), moving: false }
     }
 }
 
@@ -152,11 +154,9 @@ impl Pane {
         self.most = most;
     }
 
-    /// The tip of the icon the pointer rested on said no more.
-    pub fn hide_tip(&mut self) {
-        if self.tip.take().is_some() {
-            crate::ui::tip::hide();
-        }
+    /// The tip shown no more, at once: another page shown.
+    pub fn forget_tip(&mut self) {
+        (self.tip, self.tip_said) = (None, None);
     }
 
     pub fn let_go_of_pictures(&mut self) {
@@ -757,23 +757,40 @@ impl Ui {
         }
         let listed: HashSet<String> = self.send.listed.rows().map(|(key, _)| key.clone()).collect();
         self.send.pictures.retain(|key, _| listed.contains(key));
-        // What the icon the pointer rests on does, by it, once it has rested a while.
-        match tip {
-            Some((rect, said, target)) => {
-                let since = match &self.send.tip {
-                    Some((was, at)) if *was == target => *at,
-                    _ => {
-                        self.send.tip = Some((target, now));
-                        now
-                    }
-                };
-                if now.duration_since(since) >= TIP_AFTER {
-                    crate::ui::tip::show(self.hwnd, said, self.on_screen(rect), self.dark);
-                } else {
-                    self.next_frame = self.next_frame.min(since + TIP_AFTER);
+        // What the icon the pointer rests on does, over it, once it has rested a while: fading in as a tip does. (In this
+        // window's own frame: a window of its own cannot be drawn while this one is.)
+        let rested = tip.and_then(|(rect, said, target)| {
+            let since = match &self.send.tip {
+                Some((was, at)) if *was == target => *at,
+                _ => {
+                    self.send.tip = Some((target, now));
+                    now
                 }
+            };
+            if now.duration_since(since) < TIP_AFTER {
+                self.next_frame = self.next_frame.min(since + TIP_AFTER);
+                return None;
             }
-            None => self.send.hide_tip(),
+            Some((rect, said))
+        });
+        if hovered.as_ref().is_none_or(|hovered| self.send.tip.as_ref().is_some_and(|(target, _)| target != hovered)) {
+            self.send.tip = None;
+        }
+        if rested.is_some() {
+            self.send.tip_said = rested;
+        }
+        let (comes, goes) = crate::ui::motion::HOVERING;
+        let shown = self.animate("send-tip".into(), if rested.is_some() { 1.0 } else { 0.0 }, if rested.is_some() { comes } else { goes }, now, false);
+        if let Some((rect, said)) = self.send.tip_said.filter(|_| shown > 0.0) {
+            let small = Font::new(Family::Segoe, 12.0, 400.0);
+            let w = frame.gfx.measure(said, small) + 16.0;
+            let plate = Rect { x: (rect.x + rect.w + 4.0 - w).max(left), y: rect.y - 6.0 - 28.0, w, h: 28.0 };
+            frame.faded(shown, || {
+                fill(frame, palette.window, plate.x, plate.y, plate.w, plate.h, 4.0);
+                fill(frame, palette.card, plate.x, plate.y, plate.w, plate.h, 4.0);
+                stroke_inside(frame, plate, 4.0, palette.rule);
+                text_centred(frame, said, small, palette.text, plate.x + 8.0, plate.y + plate.h / 2.0, w - 16.0 + 1.0, Align::Start);
+            });
         }
         frame.unclip();
         // As far as it scrolls (its content taller than where it shows), and what of it is pressed only where it shows.
