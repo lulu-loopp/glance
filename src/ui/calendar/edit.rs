@@ -23,8 +23,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetCapture, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, SetForegroundWindow, MSG, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetCapture, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, SetForegroundWindow, MSG, WM_APP, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN};
 
 use crate::calendar::edit::{Change, Field, Scope};
 use crate::calendar::events::{Slot, When};
@@ -38,9 +38,12 @@ use crate::ui::icons::Icon;
 use crate::ui::menu::{self, Look};
 use crate::ui::text::Lang;
 use crate::ui::theme::{Skin, Theme};
-use crate::ui::typing::Typing;
+use crate::ui::typing::{Hand, Held, Typing};
 use crate::ui::window::{Window, CAPTURE_LOST};
 use crate::todo::Day;
+
+/// Posted to the card's window as Tab is pressed in the field written in: its other one is.
+const OTHER_FIELD: u32 = WM_APP + 61;
 
 /// Its measures (DIPs), as the agreed design has them.
 /// (As wide as the card resting on the event's row shows, its title and rows as that card's: see
@@ -274,6 +277,11 @@ struct Card {
     scope: Scope,
     /// The field written in, what is written there, since when its caret blinks.
     writing: Option<(Writes, Typing, Instant)>,
+    /// How far the words of the field written in were last drawn moved along (DIPs), and the presses on the card, to
+    /// tell a double one: whether the last was the second of one.
+    along_field: std::cell::Cell<f32>,
+    clicks: crate::ui::keys::Clicks,
+    twice: bool,
     sub: Option<Sub>,
     /// The colour under the pointer on the colours' plate (none: its calendar's), for the line naming it.
     pointed: Option<Option<u8>>,
@@ -641,6 +649,9 @@ impl Card {
             of,
             scope: Scope::One,
             writing: None,
+            along_field: Default::default(),
+            twice: false,
+            clicks: Default::default(),
             sub: None,
             pointed: None,
             hover: None,
@@ -986,6 +997,15 @@ impl Card {
             }
         }
         match msg.message {
+            // (Held down since it was pressed in the field written in.)
+            WM_MOUSEMOVE if matches!((&self.writing, self.pressed), (Some(_), Some(EditHit::Title | EditHit::Place))) => {
+                self.drag_in_field(at);
+                Handled::Taken
+            }
+            OTHER_FIELD => match self.other_field() {
+                true => Handled::Changed,
+                false => Handled::Taken,
+            },
             WM_MOUSEMOVE => {
                 let hover = self.hit_at(at);
                 let pointed = match hover {
@@ -1015,6 +1035,7 @@ impl Card {
             }
             WM_LBUTTONDOWN => {
                 self.pressed = self.hit_at(at);
+                self.twice = self.clicks.press(at) == WM_LBUTTONDBLCLK;
                 // A press in a field: the caret there, anywhere else on it, what is written kept.
                 match self.pressed {
                     Some(EditHit::Title) => self.write(Writes::Title, at),
@@ -1311,31 +1332,62 @@ impl Card {
         if self.writing.as_ref().is_some_and(|(was, ..)| *was != writes) {
             self.stop_writing(true);
         }
-        let font = if writes == Writes::Title { self.title_font() } else { self.font() };
         let into = (at.x - self.plate.rect.left) as f32 / self.scale - self.plate.room - self.field_left(writes);
-        let writing = self.writing.get_or_insert_with(|| {
+        // (Pressed as it was drawn: along as far as its words were moved for its caret to show, cut where they did not
+        // fit at rest.)
+        let along = if self.writing.is_some() { self.along_field.get() } else { 0.0 };
+        self.open_field(writes, &shown);
+        let hand = Hand::Pressed { extend: Held::now().shift, twice: self.twice };
+        self.point_in_field(into + along, hand);
+        self.redraw();
+    }
+
+    /// The pointer held down since it was pressed in the field written in, moved to `at` (on the screen).
+    fn drag_in_field(&mut self, at: POINT) {
+        let Some(writes) = self.writing.as_ref().map(|(writes, ..)| *writes) else { return };
+        let into = (at.x - self.plate.rect.left) as f32 / self.scale - self.plate.room - self.field_left(writes);
+        self.point_in_field(into + self.along_field.get(), Hand::Moved);
+        self.redraw();
+    }
+
+    /// The pointer on the words of the field written in, `into` DIPs across them, `how` it is there.
+    fn point_in_field(&mut self, into: f32, how: Hand) {
+        let font = match self.writing.as_ref() {
+            Some((Writes::Title, ..)) => self.title_font(),
+            _ => self.font(),
+        };
+        let gfx = &self.plate.gfx;
+        let Some((_, typing, since)) = self.writing.as_mut() else { return };
+        let at = typing.place_across(into, |n| gfx.measure(&String::from_utf16_lossy(&typing.text[..n]), font));
+        typing.by_hand(at, how);
+        *since = Instant::now();
+    }
+
+    /// The field `writes`, of the event as `shown`, written in, the keys its window's.
+    fn open_field(&mut self, writes: Writes, shown: &Shown) {
+        self.writing.get_or_insert_with(|| {
             let mut typing = Typing::most(MOST);
             let text = if writes == Writes::Title { &shown.title } else { &shown.place };
             typing.put(&text.encode_utf16().collect::<Vec<_>>());
             (writes, typing, Instant::now())
         });
-        // (The caret before the character the press is nearer the start of.)
-        let typing = &mut writing.1;
-        let gfx = &self.plate.gfx;
-        let mut caret = 0;
-        while caret < typing.text.len() {
-            let next = typing.step(caret, true);
-            let (to, past) = (gfx.measure(&String::from_utf16_lossy(&typing.text[..caret]), font), gfx.measure(&String::from_utf16_lossy(&typing.text[..next]), font));
-            if into < (to + past) / 2.0 {
-                break;
-            }
-            caret = next;
-        }
-        let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
-        typing.go(caret, shift);
-        writing.2 = Instant::now();
         crate::ui::keys::take(self.plate.window.hwnd, Rc::new(answer));
+    }
+
+    /// Tab in the field written in: what is written there kept, the other of the two written in, all of it chosen.
+    /// Whether the event changed.
+    fn other_field(&mut self) -> bool {
+        let Some(writes) = self.writing.as_ref().map(|(writes, ..)| *writes) else { return false };
+        let changed = self.stop_writing(true);
+        let other = if writes == Writes::Title { Writes::Place } else { Writes::Title };
+        if let Some(shown) = self.shown() {
+            self.open_field(other, &shown);
+            if let Some((_, typing, _)) = self.writing.as_mut() {
+                typing.choose_all();
+            }
+        }
         self.redraw();
+        changed
     }
 
     /// Where the field `writes` starts on its plate (DIPs across).
@@ -1929,6 +1981,7 @@ impl Card {
         // (Moved along so the caret shows, where the words are wider than the field.)
         let caret = before(typing.caret);
         let shift = (caret - w + 2.0).max(0.0);
+        self.along_field.set(shift);
         frame.clip(x, y, w, h);
         let selection = typing.selection();
         if !selection.is_empty() {
@@ -2137,27 +2190,12 @@ fn answer(hwnd: HWND, message: u32, wparam: WPARAM, _: LPARAM) -> Option<Option<
                 let _ = unsafe { PostMessageW(Some(hwnd), crate::ui::keys::LEFT, WPARAM(2), LPARAM(0)) };
                 return Some(Some(LRESULT(0)));
             }
-            let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } < 0;
-            let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
-            let pasted = (ctrl && key.0 == u16::from(b'V')).then(|| crate::clipboard::text(hwnd).unwrap_or_default());
-            typed(|typing| match key {
-                VK_LEFT => typing.go(if typing.caret != typing.anchor && !shift { typing.selection().start } else { typing.step(typing.caret, false) }, shift),
-                VK_RIGHT => typing.go(if typing.caret != typing.anchor && !shift { typing.selection().end } else { typing.step(typing.caret, true) }, shift),
-                VK_HOME => typing.go(0, shift),
-                VK_END => typing.go(typing.text.len(), shift),
-                VK_BACK => typing.erase(false),
-                VK_DELETE => typing.erase(true),
-                _ if ctrl && key.0 == u16::from(b'A') => {
-                    typing.go(0, false);
-                    typing.go(typing.text.len(), true);
-                }
-                // (One line of what was pasted: a title and a place are a line.)
-                _ if pasted.is_some() => {
-                    let line: Vec<u16> = pasted.as_deref().unwrap_or_default().lines().next().unwrap_or_default().encode_utf16().collect();
-                    typing.put(&line);
-                }
-                _ => {}
-            });
+            // (Between its title and its place.)
+            if key == VK_TAB {
+                let _ = unsafe { PostMessageW(Some(hwnd), OTHER_FIELD, WPARAM(0), LPARAM(0)) };
+                return Some(Some(LRESULT(0)));
+            }
+            crate::ui::typing::key(hwnd, key, Held::now(), &mut |change| typed(|typing| change(typing)));
             Some(Some(LRESULT(0)))
         }
         WM_CHAR => {
@@ -2204,6 +2242,9 @@ impl Card {
             of,
             scope: Scope::One,
             writing: None,
+            along_field: Default::default(),
+            twice: false,
+            clicks: Default::default(),
             sub: None,
             pointed: None,
             hover: None,

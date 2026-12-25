@@ -938,6 +938,8 @@ struct Widget {
     hit_hover: Option<view::Hit>,
     /// What the pointer pressed on it and holds down (see `Widgets::hold_down`).
     held_down: Option<view::Hit>,
+    /// The pointer on the words written on it (see `hand_on_words`).
+    on_words: crate::ui::hand::OnWords,
     /// The preview's shortcut said on what the pointer rests on (see `view::Hint`).
     preview_hint: view::Hint,
     /// What is under the pointer said under it (see `hover`): taken away as the pointer leaves it, the widget goes, or
@@ -2594,6 +2596,11 @@ impl Widgets {
         }
     }
 
+    /// The pointer on words written on the widget at `hwnd` (see `Panel::hand_on_words`). Whether it was theirs.
+    pub fn hand_on_words(&mut self, hwnd: HWND, message: u32, client: POINT) -> bool {
+        self.list.iter_mut().find(|w| w.window.hwnd == hwnd).is_some_and(|widget| widget.hand_on_words(message, client))
+    }
+
     /// A press on a widget's window at `client` (physical px in it), `keys` held.
     pub fn press(&mut self, hwnd: HWND, client: POINT, keys: crate::station::select::Keys) {
         let Some(widget) = self.list.iter_mut().find(|w| w.window.hwnd == hwnd) else { return };
@@ -3957,6 +3964,65 @@ impl Widget {
         self.next_frame = Instant::now();
     }
 
+    /// How far across what is at `hit` a point `client` (physical px in its window) is, in the DIPs it is drawn in there
+    /// (as large as the part it is in draws it, in a merged widget): from `left`, as its hits have it.
+    fn across(&self, hit: view::Hit, left: f32, client: POINT) -> f32 {
+        let px = self.contact.scale * self.zoom;
+        ((client.x - self.margin_px()) as f32 / px - self.hits_from.0 - left) / self.part_zoom(hit)
+    }
+
+    /// The pointer pressed, moved or let go at `client` where words written on it are written in (see
+    /// `Panel::hand_on_words`). Whether it was theirs.
+    fn hand_on_words(&mut self, message: u32, client: POINT) -> bool {
+        use crate::ui::hand;
+        use crate::ui::typing::{Hand, Held};
+        use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+        let owner = self.window.hwnd;
+        let how = match message {
+            WM_LBUTTONDOWN => {
+                let px = self.contact.scale * self.zoom;
+                let margin = self.margin_px();
+                let (x, y) = ((client.x - margin) as f32 / px, (client.y - margin) as f32 / px);
+                if self.button_at(x, y).is_some() || self.pill_at(x, y).is_some() {
+                    return false;
+                }
+                let (x, y) = (x - self.hits_from.0, y - self.hits_from.1);
+                let Some((left, hit)) = self.hits.iter().find(|(hx, hy, w, h, _)| x >= *hx && x < hx + w && y >= *hy && y < hy + h).map(|on| (on.0, on.4)).filter(|(_, hit)| hand::writes(*hit)) else { return false };
+                let twice = self.on_words.clicks.press(client) == WM_LBUTTONDBLCLK;
+                if !hand::writing_in(owner, hit) {
+                    return false;
+                }
+                self.on_words.held = Some((hit, left));
+                let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(owner) };
+                Hand::Pressed { extend: Held::now().shift, twice }
+            }
+            WM_MOUSEMOVE if self.on_words.held.is_some() => Hand::Moved,
+            WM_LBUTTONUP if self.on_words.held.take().is_some() => {
+                crate::ui::window::let_go_of_capture(owner);
+                return true;
+            }
+            crate::ui::window::CAPTURE_LOST => {
+                self.on_words.held = None;
+                return false;
+            }
+            _ => return false,
+        };
+        let Some((hit, left)) = self.on_words.held else { return false };
+        hand::act(owner, hit, &self.gfx, Theme::new(self.drawn_look.0, self.drawn_look.1).body, self.across(hit, left, client), how);
+        self.next_frame = Instant::now();
+        true
+    }
+
+    /// What is written on its lanes written in as `write_todo` has it, pressed on `hit` `into` DIPs across it: the caret
+    /// put where its words were pressed.
+    fn write_at(&mut self, hit: view::Hit, field: crate::ui::todo::Into, into: f32) {
+        self.write_todo(field);
+        if crate::ui::hand::writing_in(self.window.hwnd, hit) {
+            let how = crate::ui::typing::Hand::Pressed { extend: false, twice: false };
+            crate::ui::hand::act(self.window.hwnd, hit, &self.gfx, Theme::new(self.drawn_look.0, self.drawn_look.1).body, into, how);
+        }
+    }
+
     /// `naming` written in where it shows on it, it taking the keys (see `ui::naming::begin`): a to-do written on it
     /// kept first. (Not while a note on it takes them.)
     fn name(&mut self, naming: crate::ui::naming::Naming) {
@@ -4241,6 +4307,7 @@ impl Widget {
             hover: false,
             hit_hover: None,
             held_down: None,
+            on_words: Default::default(),
             preview_hint: view::Hint::default(),
             saying: false,
             said: None,
@@ -5346,6 +5413,8 @@ impl Widget {
                         None => {
                             let (lx, ly) = (x - self.hits_from.0, y - self.hits_from.1);
                             let hit = self.hits.iter().find(|(hx, hy, w, h, _)| lx >= *hx && lx < hx + w && ly >= *hy && ly < hy + h).map(|hit| hit.4);
+                            // (How far across what was pressed, in the DIPs it is drawn in.)
+                            let across = |widget: &Widget, hit: view::Hit| widget.hits.iter().find(|region| region.4 == hit).map_or(0.0, |region| (lx - region.0) / widget.part_zoom(hit));
                             // A to-do being written: a press away from where it is written gives back the keys (see
                             // `ui::todo::keeps`).
                             if !hit.is_some_and(crate::ui::todo::keeps) {
@@ -5359,7 +5428,7 @@ impl Widget {
                             match hit {
                                 Some(view::Hit::Todo(hit)) => match crate::ui::todo::pressed(hit) {
                                     crate::ui::todo::Act::Nothing => {}
-                                    crate::ui::todo::Act::Write => self.write_todo(crate::ui::todo::Into::Field),
+                                    crate::ui::todo::Act::Write => self.write_at(view::Hit::Todo(hit), crate::ui::todo::Into::Field, across(self, view::Hit::Todo(hit))),
                                     crate::ui::todo::Act::Edit(n, item) => {
                                         // (In the row's own DIPs: as large as the part it is in draws it, in a
                                         // merged widget.)
@@ -5399,7 +5468,7 @@ impl Widget {
                                             self.eventing = Some(key);
                                         }
                                     }
-                                    crate::ui::calendar::Act::Write => self.write_todo(crate::ui::todo::Into::Form),
+                                    crate::ui::calendar::Act::Write => self.write_at(view::Hit::Calendar(hit), crate::ui::todo::Into::Form, across(self, view::Hit::Calendar(hit))),
                                     crate::ui::calendar::Act::Pick => {
                                         let chip = view::Hit::Calendar(view::calendar::CalendarHit::When);
                                         if let Some(anchor) = self.hits_on_screen().into_iter().find(|(_, on)| *on == chip).map(|(rect, _)| rect) {

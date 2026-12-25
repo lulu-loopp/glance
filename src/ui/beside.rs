@@ -24,7 +24,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, InvalidateRect, MonitorFromRect, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::canvas::{Align, Canvas, Color, Point};
@@ -98,6 +98,8 @@ const SEARCH_TOP: f32 = 146.0;
 const LIST_TOP: f32 = 188.0;
 const ROW_TWO: f32 = 46.0;
 const PICK_FOOT: f32 = 74.0;
+/// How far in from the page's ends the bar of the sound's page is (its corners round).
+const BAR_IN: f32 = 10.0;
 /// How far a kept thing is moved, held, before it is dragged into another place (DIPs).
 const DRAG_FROM: f32 = 4.0;
 
@@ -356,12 +358,20 @@ struct Beside {
     kind: Kinds,
     dropping: bool,
     holding: Option<(String, (f32, f32), bool)>,
-    strip_scroll: f32,
-    strip_most: f32,
+    strip: super::scroll::Scroll,
     search: Typing,
-    /// How far its list is scrolled, and the most it can be.
-    scroll: f32,
-    scroll_most: f32,
+    /// The row Enter adds, where the arrows went to one (by its place among those listed), and whether the pointer moved
+    /// since: then the row it is on is the one, while it is on one (see `lit_row`). Whether that row is to be scrolled to.
+    row: Option<usize>,
+    by_pointer: bool,
+    follow: bool,
+    /// The search being pressed and held: chosen from there as the pointer moves.
+    selecting: bool,
+    /// Where the search's words were drawn from, as far along as they were for the caret to show (DIPs).
+    words_from: f32,
+    /// How far its list is scrolled, and where its bar goes (from where, how far, see `scroll`).
+    list: super::scroll::Scroll,
+    bar: (f32, f32),
     pointer: Option<(f32, f32)>,
     hits: Vec<(f32, f32, f32, f32, Hit)>,
     /// Where the caret was drawn (DIPs: its left, its top, its height), for the input method's words to go there.
@@ -437,6 +447,8 @@ struct PickRow {
 enum Hit {
     Close,
     Search,
+    /// The thumb of its list's bar.
+    Bar,
     /// Quick launch's adding: a kind listed; a kept thing, by its place, and its cross; the button that chooses on
     /// the PC.
     Kind(Kinds),
@@ -612,6 +624,19 @@ fn page_area(size: (u32, u32), inset: f32, scale: f32) -> (f32, f32) {
     (size.0.saturating_sub(room) as f32 / scale, size.1.saturating_sub(room) as f32 / scale)
 }
 
+/// The row the arrows go to from `lit` of `count` listed, `page` of them showing: none lit, the first (back, the last).
+fn row_after(lit: Option<usize>, key: VIRTUAL_KEY, count: usize, page: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    Some(match (key, lit) {
+        (VK_UP | VK_PRIOR, None) => last,
+        (_, None) => 0,
+        (VK_UP, Some(at)) => at.saturating_sub(1),
+        (VK_DOWN, Some(at)) => (at + 1).min(last),
+        (VK_PRIOR, Some(at)) => at.saturating_sub(page),
+        (_, Some(at)) => (at + page).min(last),
+    })
+}
+
 /// How far what is `listed` DIPs tall scrolls in a page `height` DIPs tall at `scale`: in whole pixels, as the page
 /// was made (see `sound_tall`), so a page made for all it lists scrolls not at all.
 fn listed_past(listed: f32, height: f32, scale: f32) -> f32 {
@@ -716,11 +741,15 @@ fn show(opening: Opening) {
             kind: Kinds::Programs,
             dropping: false,
             holding: None,
-            strip_scroll: 0.0,
-            strip_most: 0.0,
+            strip: Default::default(),
             search: Typing::most(SEARCH_MOST),
-            scroll: 0.0,
-            scroll_most: 0.0,
+            row: None,
+            by_pointer: false,
+            follow: false,
+            selecting: false,
+            words_from: 0.0,
+            list: Default::default(),
+            bar: (0.0, 0.0),
             pointer: None,
             hits: Vec::new(),
             caret: None,
@@ -1004,11 +1033,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 }
             });
         }
-        WM_LBUTTONDOWN => {
+        // (The second of a double press is a press too, a word chosen where it is on the search's.)
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = point();
             with(|beside| {
                 let (x, y) = beside.on_page(x, y);
-                beside.hold(x, y);
+                beside.hold(x, y, message == WM_LBUTTONDBLCLK);
                 // (Held down, drawn smaller: see `lights`.)
                 beside.redraw();
             });
@@ -1025,7 +1055,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 if beside.pointer.is_none() {
                     told_as_it_leaves(beside.hwnd);
                 }
+                beside.by_pointer |= beside.pointer != Some((x, y));
                 beside.pointer = Some((x, y));
+                if beside.selecting {
+                    let at = beside.search_place(x);
+                    beside.search.drag(at);
+                    beside.caret_on = true;
+                }
+                if beside.list.held() {
+                    let (top, tall) = beside.bar;
+                    beside.list.drag(y, top, tall);
+                }
                 if beside.sound.holding() {
                     let hits = beside.sound_hits();
                     beside.sound.drag(x, &hits);
@@ -1054,6 +1094,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     beside.pressed = None;
                     super::window::let_go_of_capture(beside.hwnd);
                     beside.redraw();
+                    false
+                } else if beside.selecting || beside.list.held() {
+                    beside.selecting = false;
+                    beside.list.let_go();
+                    beside.pressed = None;
+                    super::window::let_go_of_capture(beside.hwnd);
                     false
                 } else if beside.holding.is_some() {
                     beside.let_go(x)
@@ -1084,6 +1130,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             told_as_it_leaves(hwnd);
             with(|beside| {
                 beside.sound.let_go();
+                beside.selecting = false;
+                beside.list.let_go();
                 beside.holding = None;
                 beside.pressed = None;
                 beside.redraw();
@@ -1105,9 +1153,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 }
                 // (Over what is kept: along it; else down the list.)
                 if beside.page == Page::Picker && (STRIP_TOP..STRIP_TOP + STRIP_CELL).contains(&y) {
-                    beside.strip_scroll = (beside.strip_scroll - turns * STRIP_CELL).clamp(0.0, beside.strip_most);
+                    beside.strip.by(-turns * STRIP_CELL);
                 } else {
-                    beside.scroll = (beside.scroll - turns * 3.0 * ROW).clamp(0.0, beside.scroll_most);
+                    beside.list.by(-turns * 3.0 * ROW);
                 }
                 beside.redraw();
             });
@@ -1613,9 +1661,25 @@ impl Beside {
 
     /// A press begun at (`x`, `y`) DIPs: what it is on noted; on a kept thing, it is held (to be dragged into another
     /// place).
-    fn hold(&mut self, x: f32, y: f32) {
+    /// The search's words, pressed: the caret put there (the second of a double press, `twice`, the word there chosen), held
+    /// to choose from there. The bar's thumb: held, and dragged.
+    fn hold(&mut self, x: f32, y: f32, twice: bool) {
         let held = self.hit_at(x, y);
         self.pressed = held.clone();
+        if matches!(held, Some(Hit::Search | Hit::Bar)) {
+            if held == Some(Hit::Search) {
+                let at = self.search_place(x);
+                self.search.press(at, super::typing::Held::now().shift, twice);
+                (self.selecting, self.caret_on) = (true, true);
+            } else {
+                let (top, tall) = self.bar;
+                self.list.hold(y, top, tall);
+            }
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(self.hwnd);
+            }
+            return;
+        }
         // (A program's track on the sound's page: held, and dragged along.)
         if let Some(Hit::Sound(hit @ super::outputs::Hit::Level(_))) = held {
             let hits = self.sound_hits();
@@ -1636,7 +1700,7 @@ impl Beside {
 
     /// Where among what is kept a thing dragged at `x` goes: the gap nearest it.
     fn gap_at(&self, x: f32, count: usize) -> usize {
-        (((x - PAD + self.strip_scroll) / STRIP_CELL).round().max(0.0) as usize).min(count)
+        (((x - PAD + self.strip.at()) / STRIP_CELL).round().max(0.0) as usize).min(count)
     }
 
     /// A kept thing held let go at `x`: dragged, put in the gap it was dragged to (before the thing shown after that
@@ -1695,11 +1759,11 @@ impl Beside {
             Hit::Close => return true,
             Hit::Sound(hit) => self.sound.pressed(hit),
             // (A row's plus is pressed as its row: found after it.)
-            Hit::Search | Hit::Kept(_) | Hit::PickMark(_) => {}
+            Hit::Search | Hit::Bar | Hit::Kept(_) | Hit::PickMark(_) => {}
             Hit::Kind(kind) => {
                 self.kind = kind;
                 self.search = Typing::most(SEARCH_MOST);
-                self.scroll = 0.0;
+                self.asked_anew();
             }
             Hit::Unkeep(target) => {
                 crate::station::apps::change(move |apps| apps.retain(|kept| kept.target != target));
@@ -1743,17 +1807,19 @@ impl Beside {
         if self.page != Page::Picker {
             return;
         }
-        let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
         match key {
-            VK_LEFT => self.search.go(self.search.step(self.search.caret, false), false),
-            VK_RIGHT => self.search.go(self.search.step(self.search.caret, true), false),
-            VK_HOME => self.search.go(0, false),
-            VK_END => self.search.go(self.search.text.len(), false),
-            VK_BACK => self.search.erase(false),
-            VK_DELETE => self.search.erase(true),
-            // Enter: the first one listed added.
+            // The row lit: the arrows go from one to the next, Page Up and Page Down by as many as show.
+            VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => {
+                let rows = self.rows();
+                let tall = if self.kind == Kinds::Programs { ROW } else { ROW_TWO };
+                let page = ((self.bar.1 / tall) as usize).max(1);
+                self.row = row_after(self.lit_row(&rows), key, rows.len(), page);
+                (self.by_pointer, self.follow) = (false, true);
+            }
+            // Enter: the row lit added.
             VK_RETURN => {
-                if let Some(first) = self.rows().into_iter().next() {
+                let rows = self.rows();
+                if let Some(first) = self.lit_row(&rows).and_then(|row| rows.into_iter().nth(row)) {
                     let app = if first.on_disk { App::of_path(std::path::Path::new(&first.target)) } else { Some(App { target: first.target, name: first.name, alias: None }) };
                     if let Some(app) = app {
                         // (Kept already, as it is added: not twice, Enter pressed again before the first was kept.)
@@ -1765,13 +1831,16 @@ impl Beside {
                     }
                 }
             }
-            _ if ctrl && key.0 == u16::from(b'A') => {
-                self.search.go(0, false);
-                self.search.go(self.search.text.len(), true);
+            _ => {
+                let was = self.search.text.clone();
+                if !super::typing::key(self.hwnd, key, super::typing::Held::now(), &mut |change| change(&mut self.search)) {
+                    return;
+                }
+                if self.search.text != was {
+                    self.asked_anew();
+                }
             }
-            _ => return,
         }
-        self.scroll = 0.0;
         self.caret_on = true;
         self.redraw();
     }
@@ -1785,9 +1854,31 @@ impl Beside {
             return;
         }
         self.search.put(&[unit]);
-        self.scroll = 0.0;
+        self.asked_anew();
         self.caret_on = true;
         self.redraw();
+    }
+
+    /// Another kind listed, or another thing looked for: listed from the start, no row gone to.
+    fn asked_anew(&mut self) {
+        self.list.to(0.0);
+        (self.row, self.by_pointer) = (None, false);
+    }
+
+    /// Which of `rows` is lit, the one Enter adds: the one the pointer is on, where it moved last, else the one the
+    /// arrows went to, else, while something is looked for, the first.
+    fn lit_row(&self, rows: &[PickRow]) -> Option<usize> {
+        let over = || {
+            let over = self.over();
+            rows.iter().position(|row| over.iter().any(|hit| matches!(hit, Hit::Pick(target, name) if *target == row.target && *name == row.name)))
+        };
+        let looked_for = !self.search.string().trim().is_empty();
+        self.by_pointer.then(over).flatten().or(self.row).or(looked_for.then_some(0)).filter(|row| *row < rows.len())
+    }
+
+    /// Where in the search's words a point `x` DIPs across the page is, as they were last drawn.
+    fn search_place(&self, x: f32) -> super::typing::Place {
+        self.search.place_across(x - self.words_from, |n| self.gfx.measure(&String::from_utf16_lossy(&self.search.text[..n]), self.theme.body))
     }
 
     /// The input method's words and choices put at the caret.
@@ -1817,7 +1908,10 @@ impl Beside {
         let over = self.over();
         let held = self.pressed.clone().filter(|held| over.first() == Some(held));
         let over: Vec<&Hit> = over.iter().collect();
-        if self.lights.light_all(std::time::Instant::now(), &over, held.as_ref()) {
+        // (What is scrolled goes on its way with it.)
+        let now = std::time::Instant::now();
+        let scrolling = self.list.ease(now) | self.strip.ease(now);
+        if self.lights.light_all(now, &over, held.as_ref()) | scrolling {
             crate::ui::motion::frames::every(self.hwnd, LIGHTING);
         } else {
             crate::ui::motion::frames::none(self.hwnd, LIGHTING);
@@ -2016,22 +2110,31 @@ impl Beside {
         // wheel (see `WM_MOUSEWHEEL`), a thin thumb where the view is, as the list's; what is pressed where it is drawn.
         // (Growing or shrinking to what it lists: scrolled as it will be, as tall as it is to be.)
         let full = self.glide.map_or(height, |(_, to, _)| (to.bottom - to.top) as f32 / self.scale);
-        self.scroll_most = listed_past(super::outputs::height_of(&self.sound.heard().mixer), full, self.scale);
-        self.scroll = self.scroll.clamp(0.0, self.scroll_most);
-        let scroll = self.scroll;
+        self.list.within(listed_past(super::outputs::height_of(&self.sound.heard().mixer), full, self.scale));
+        self.bar = (BAR_IN, height - 2.0 * BAR_IN);
+        let scroll = self.list.at();
         let pointer = self.pointer.map(|(x, y)| (x, y + scroll));
         let (sound, lights, lang) = (&mut self.sound, &self.lights, self.lang);
         let lit = |hit: super::outputs::Hit, over: bool| lights.lit(&Hit::Sound(hit), over);
+        let press = |hit: super::outputs::Hit| lights.pressed(&Hit::Sound(hit));
         let (mut hits, mut waiting) = (Vec::new(), false);
         frame.clip(0.0, 0.0, width, height);
-        frame.within(windows_numerics::Matrix3x2::translation(0.0, -scroll), |frame| waiting = sound.paint(frame, &theme, lang, width, pointer, &lit, accent, &mut hits));
+        frame.within(windows_numerics::Matrix3x2::translation(0.0, -scroll), |frame| waiting = sound.paint(frame, &theme, lang, width, pointer, (&lit, &press), accent, &mut hits));
         frame.unclip();
-        if self.scroll_most > 0.0 {
-            let thumb = (height * height / (height + self.scroll_most)).max(16.0);
-            frame.fill_rounded(theme.text3.alpha(0.6), width - 6.0, (height - thumb) * scroll / self.scroll_most, 2.0, thumb, 1.0);
-        }
         self.waiting = waiting;
         self.hits = scrolled(hits, scroll, height).into_iter().map(|(x, y, w, h, hit)| (x, y, w, h, Hit::Sound(hit))).collect();
+        self.paint_bar(frame, width);
+    }
+
+    /// The thumb of its list's bar, thin, where in the list the view is: a little wider with the pointer on it, or held.
+    /// Found before what it is over wherever a press is.
+    fn paint_bar(&mut self, frame: &Frame, width: f32) {
+        let (top, tall) = self.bar;
+        let (Some((at, thumb)), Some(hit)) = (self.list.thumb(top, tall), self.list.thumb_hit(width - 5.0, top, tall)) else { return };
+        let lit = if self.list.held() { 1.0 } else { self.lit(&Hit::Bar) };
+        let wide = 2.0 + 2.0 * lit;
+        frame.fill_rounded(self.theme.text3.alpha(0.6 + 0.2 * lit), width - 5.0 - wide / 2.0, at, wide, thumb, wide / 2.0);
+        self.hits.insert(0, (hit.0, hit.1, hit.2, hit.3, Hit::Bar));
     }
 
     /// What of the sound's page is where, as it was last drawn (see `outputs`).
@@ -2168,8 +2271,7 @@ impl Beside {
         hits.push((close.0, close.1, close.2, close.3, Hit::Close));
         // What is kept, along a strip scrolled by the wheel where it is more than fits.
         let strip = (PAD - 4.0, STRIP_TOP, inner + 8.0, STRIP_CELL);
-        self.strip_most = (kept.len() as f32 * STRIP_CELL - inner).max(0.0);
-        self.strip_scroll = self.strip_scroll.clamp(0.0, self.strip_most);
+        self.strip.within(kept.len() as f32 * STRIP_CELL - inner);
         frame.clip(strip.0, strip.1, strip.2, strip.3);
         if kept.is_empty() {
             frame.text(lang.pick("尚未添加任何项目", "Nothing added yet"), theme.small, theme.text3, PAD, STRIP_TOP + (STRIP_CELL - 16.0) / 2.0, inner, Align::Start);
@@ -2177,7 +2279,7 @@ impl Beside {
         let held = self.holding.clone().filter(|(_, _, moved)| *moved);
         let mut placed = Vec::new();
         for (at, app) in kept.iter().enumerate() {
-            let x = PAD + at as f32 * STRIP_CELL - self.strip_scroll;
+            let x = PAD + at as f32 * STRIP_CELL - self.strip.at();
             if x + STRIP_CELL < strip.0 || x > strip.0 + strip.2 {
                 continue;
             }
@@ -2213,7 +2315,7 @@ impl Beside {
         // One dragged: the gap it goes to.
         if let (Some(_), Some((px, _))) = (held.as_ref(), self.pointer) {
             let gap = self.gap_at(px, kept.len());
-            frame.fill_rounded(self.accent(), PAD + gap as f32 * STRIP_CELL - self.strip_scroll - 1.0, STRIP_TOP + 6.0, 2.0, STRIP_CELL - 12.0, 1.0);
+            frame.fill_rounded(self.accent(), PAD + gap as f32 * STRIP_CELL - self.strip.at() - 1.0, STRIP_TOP + 6.0, 2.0, STRIP_CELL - 12.0, 1.0);
         }
         frame.unclip();
         hits.extend(placed);
@@ -2275,14 +2377,23 @@ impl Beside {
                 Kinds::Folders => lang.pick("搜索最近用过的文件夹", "Search recent folders"),
             };
             frame.text(asked, theme.body, theme.text3, text_x, text_y, field.2 - super::view::FIELD_WORDS - 8.0, Align::Start);
-        } else {
-            frame.text(&words, theme.body, theme.text, text_x, text_y, field.2 - super::view::FIELD_WORDS - 8.0, Align::Start);
         }
-        let before = String::from_utf16_lossy(&self.search.text[..self.search.caret]);
-        let caret_x = text_x + frame.measure(&before, theme.body);
-        // (The caret as tall as a line of its words, across the middle.)
+        // (The caret as tall as a line of its words, across the middle. Its words moved along for it to show, as every
+        // field's are, what is chosen of them marked.)
         let caret_h = theme.body.size * 1.3;
         let caret_top = middle - caret_h / 2.0;
+        let room = field.2 - super::view::FIELD_WORDS - 8.0;
+        let to = |at: usize| frame.measure(&String::from_utf16_lossy(&self.search.text[..at]), theme.body);
+        self.words_from = text_x - (to(self.search.caret) - room + 2.0).max(0.0);
+        let caret_x = self.words_from + to(self.search.caret);
+        frame.clip(text_x, field.1, room, SEARCH);
+        let selection = self.search.selection();
+        if !selection.is_empty() {
+            let (from, past) = (to(selection.start), to(selection.end));
+            frame.fill(super::view::todo::mark(&theme).0.alpha(0.3), self.words_from + from, caret_top, past - from, caret_h);
+        }
+        frame.text(&words, theme.body, theme.text, self.words_from, text_y, frame.measure(&words, theme.body) + 2.0, Align::Start);
+        frame.unclip();
         self.caret = Some((caret_x, caret_top, caret_h));
         if self.caret_on {
             frame.fill(theme.text, caret_x, caret_top, 1.2, caret_h);
@@ -2311,8 +2422,19 @@ impl Beside {
             laid.push((y, None, Some(row)));
             y += tall;
         }
-        self.scroll_most = (y - (bottom - top)).max(0.0);
-        self.scroll = self.scroll.clamp(0.0, self.scroll_most);
+        self.list.within(y - (bottom - top));
+        self.bar = (top, bottom - top);
+        // (The row the arrows went to brought into view, with the heading it is the first under.)
+        let lit_row = self.lit_row(&rows);
+        if std::mem::take(&mut self.follow) {
+            let at = lit_row.and_then(|row| laid.iter().position(|(_, _, laid)| laid.is_some_and(|laid| std::ptr::eq(laid, &rows[row]))));
+            if let Some(at) = at {
+                let from = if at > 0 && laid[at - 1].1.is_some() { laid[at - 1].0 } else { laid[at].0 };
+                self.list.show(from, laid[at].0 + tall, bottom - top);
+                self.redraw();
+            }
+        }
+        let scroll = self.list.at();
         frame.clip(0.0, top, width, bottom - top);
         let mut waiting = false;
         let none = match self.kind {
@@ -2328,7 +2450,7 @@ impl Beside {
             }
         }
         for (at, heading, row) in laid {
-            let ry = top + at - self.scroll;
+            let ry = top + at - scroll;
             if ry + tall < top || ry > bottom {
                 continue;
             }
@@ -2341,7 +2463,10 @@ impl Beside {
             // its picture's, as round as that and the room round it.)
             let place = (PAD, ry, inner, tall);
             let pick = Hit::Pick(row.target.clone(), row.name.clone());
-            let hovered = lit(&pick);
+            // (Lit one at a time: the one the arrows went to, or, once the pointer moved, the one it is on, coming and
+            // going.)
+            let is_lit = lit_row.is_some_and(|lit| std::ptr::eq(row, &rows[lit]));
+            let hovered = if is_lit { 1.0f32.min(if self.by_pointer && over_now.contains(&pick) { lit(&pick) } else { 1.0 }) } else if self.by_pointer { lit(&pick) } else { 0.0 };
             if hovered > 0.0 {
                 frame.fill_rounded(theme.hover.alpha(hovered), place.0, place.1 + 1.0, place.2, place.3 - 2.0, round(tall).min(5.0 + ROW_IN));
             }
@@ -2370,11 +2495,11 @@ impl Beside {
                 frame.text(&row.name, theme.body, ink, words_x, frame.line_in(theme.body, ry, tall), words_w, Align::Start);
             } else {
                 let name_top = ry + (tall - theme.body.size * 1.35 - 15.0) / 2.0;
-                frame.text(&row.name, theme.body, ink, words_x, name_top, words_w, Align::Start);
+                frame.text(&super::canvas::fitted_middle(frame, &row.name, theme.body, words_w), theme.body, ink, words_x, name_top, words_w + 1.0, Align::Start);
                 let when = format!(" · {}", row.when);
                 let when_w = frame.measure(&when, theme.small);
                 let about_y = name_top + theme.body.size * 1.35;
-                let place = super::view::fitted(frame, &row.about, theme.small, (words_w - when_w).max(0.0)).into_owned();
+                let place = super::canvas::fitted_middle(frame, &row.about, theme.small, (words_w - when_w).max(0.0)).into_owned();
                 let place_w = frame.measure(&place, theme.small);
                 frame.text(&place, theme.small, theme.text3, words_x, about_y, words_w - when_w, Align::Start);
                 frame.text(&when, theme.small, theme.text3, words_x + place_w, about_y, when_w + 1.0, Align::Start);
@@ -2398,15 +2523,14 @@ impl Beside {
         }
         frame.unclip();
         // A thin thumb where in the list the view is.
-        if self.scroll_most > 0.0 {
-            let tall = bottom - top;
-            let thumb = (tall * tall / (tall + self.scroll_most)).max(16.0);
-            frame.fill_rounded(theme.text3.alpha(0.6), width - 6.0, top + (tall - thumb) * self.scroll / self.scroll_most, 2.0, thumb, 1.0);
-        }
+        // (See `paint_bar`, after what is over it is known.)
         // Its foot: what is not listed, chosen on the PC.
         frame.fill(theme.rule, 0.0, bottom, width, 1.0);
         let button = (PAD, bottom + 10.0, inner, 32.0);
         // (Glass's a pill of its glass, as what is chosen is; the others' their plate, ruled round.)
+        let press = lights.pressed(&Hit::Choose);
+        let middle = (button.0 + button.2 / 2.0, button.1 + button.3 / 2.0);
+        let pressed = frame.moved(windows_numerics::Matrix3x2::translation(-middle.0, -middle.1) * windows_numerics::Matrix3x2::scale(press, press) * windows_numerics::Matrix3x2::translation(middle.0, middle.1));
         if theme.skin == Skin::Glass {
             super::view::glass_pill(frame, &theme, button, round(32.0), lit(&Hit::Choose));
         } else {
@@ -2431,6 +2555,7 @@ impl Beside {
         let start = button.0 + (button.2 - 15.0 - 8.0 - label_w) / 2.0;
         frame.icon(icon, Point { x: start + 7.5, y: button.1 + button.3 / 2.0 }, 15.0, theme.text2);
         frame.text(label, theme.body, theme.text, start + 23.0, frame.line_in(theme.body, button.1, button.3), label_w + 2.0, Align::Start);
+        drop(pressed);
         hits.push((button.0, button.1, button.2, button.3, Hit::Choose));
         if let Some(hint) = hint {
             let hint_w = frame.measure(hint, theme.small);
@@ -2452,6 +2577,7 @@ impl Beside {
         }
         self.waiting = waiting;
         self.hits = hits;
+        self.paint_bar(frame, width);
     }
 
     /// The colour its ground comes to, for what is drawn on a mark over it (a kept thing's cross).
@@ -2559,7 +2685,7 @@ otepad.exe"),
         for pass in 0..2 {
             for (skin, name) in [(Skin::Glass, "glass"), (Skin::Fluent, "fluent"), (Skin::Paper, "paper")] {
                 for dark in [false, true] {
-                    for (kind, search, dropping, label) in [(Kinds::Programs, "", false, "programs"), (Kinds::Programs, "wy", false, "wy"), (Kinds::Files, "", false, "files"), (Kinds::Folders, "", false, "folders"), (Kinds::Files, "", true, "drop")] {
+                    for (kind, search, dropping, label) in [(Kinds::Programs, "", false, "programs"), (Kinds::Programs, "wy", false, "wy"), (Kinds::Files, "", false, "files"), (Kinds::Files, "station and notes, the longest search anyone has typed", false, "long"), (Kinds::Files, "e", false, "row"), (Kinds::Folders, "", false, "folders"), (Kinds::Files, "", true, "drop")] {
                         let mut beside = Beside {
                             hwnd: HWND::default(),
                             gfx: gfx.clone(),
@@ -2577,11 +2703,15 @@ otepad.exe"),
                             kind,
                             dropping,
                             holding: None,
-                            strip_scroll: 0.0,
-                            strip_most: 0.0,
+                            strip: Default::default(),
                             search: Typing::most(SEARCH_MOST),
-                            scroll: 0.0,
-                            scroll_most: 0.0,
+                            row: None,
+                            by_pointer: false,
+                            follow: false,
+                            selecting: false,
+                            words_from: 0.0,
+                            list: Default::default(),
+                            bar: (0.0, 0.0),
                             pointer: Some((100.0, LIST_TOP + 30.0 + 26.0)),
                             hits: Vec::new(),
                             caret: None,
@@ -2599,6 +2729,15 @@ otepad.exe"),
                             handed: std::cell::Cell::new(false), held_at: None, glide: None, placing: None,
                         };
                         beside.search.put(&search.encode_utf16().collect::<Vec<_>>());
+                        beside.by_pointer = search.is_empty();
+                        beside.row = (label == "row").then_some(1);
+                        if label == "long" {
+                            // (Its last two words chosen.)
+                            let held = super::super::typing::Held { shift: true, ctrl: true };
+                            for _ in 0..2 {
+                                super::super::typing::key(HWND::default(), windows::Win32::UI::Input::KeyboardAndMouse::VK_LEFT, held, &mut |change| change(&mut beside.search));
+                            }
+                        }
                         let pixels = gfx.draw_offscreen(((w * 1.5) as u32, (h * 1.5) as u32), 1.5, |frame| beside.paint(frame, (w, h))).unwrap();
                         if pass == 1 {
                             let file = format!("{name}-{}-{label}.png", if dark { "dark" } else { "light" });
@@ -2656,11 +2795,15 @@ otepad.exe"),
                             kind: Kinds::Programs,
                             dropping: false,
                             holding: None,
-                            strip_scroll: 0.0,
-                            strip_most: 0.0,
+                            strip: Default::default(),
                             search: Typing::most(SEARCH_MOST),
-                            scroll: 0.0,
-                            scroll_most: 0.0,
+                            row: None,
+                            by_pointer: false,
+                            follow: false,
+                            selecting: false,
+                            words_from: 0.0,
+                            list: Default::default(),
+                            bar: (0.0, 0.0),
                             pointer: Some(pointer),
                             hits: Vec::new(),
                             caret: None,
@@ -2692,7 +2835,7 @@ otepad.exe"),
                         // (On a screen too short for it: scrolled part way, its thumb at the side.)
                         if pass == 1 && label == "track" {
                             let short = (h - 120.0).max(120.0);
-                            beside.scroll = 60.0;
+                            beside.list.to(60.0);
                             let pixels = gfx.draw_offscreen(((w * 1.5) as u32, (short * 1.5) as u32), 1.5, |frame| beside.paint(frame, (w, short))).unwrap();
                             let file = format!("sound-{name}-{}-scrolled.png", if dark { "dark" } else { "light" });
                             crate::studio::save_png(&out.join(file), (w * 1.5) as u32, (short * 1.5) as u32, &pixels).unwrap();
@@ -2709,7 +2852,17 @@ otepad.exe"),
 
 #[cfg(test)]
 mod tests {
-    use super::goes_now;
+    use super::{goes_now, row_after};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_NEXT, VK_PRIOR, VK_UP};
+
+    /// The arrows light the next row, and stay at either end.
+    #[test]
+    fn the_arrows_go_from_row_to_row() {
+        for (lit, key, to) in [(None, VK_DOWN, 0), (None, VK_UP, 9), (Some(0), VK_DOWN, 1), (Some(9), VK_DOWN, 9), (Some(0), VK_UP, 0), (Some(3), VK_NEXT, 7), (Some(3), VK_PRIOR, 0), (Some(8), VK_NEXT, 9)] {
+            assert_eq!(row_after(lit, key, 10, 4), Some(to), "{lit:?} {key:?}");
+        }
+        assert_eq!(row_after(None, VK_DOWN, 0, 4), None, "nothing listed");
+    }
 
     /// The sound's page scrolled: each thing pressed is where it shows, moved up by the scroll, cut at the page's edges,
     /// and what is scrolled off it is not pressed at all (a page taller than its screen had its last rows out of reach).

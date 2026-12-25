@@ -2819,18 +2819,18 @@ impl Looker {
                 return;
             }
         }
-        let (read, path, title, opens) = match self.inside {
+        let (read, path, opens) = match self.inside {
             Some(member) => {
                 let member_of = self.members().and_then(|members| members.get(member)).cloned();
                 let read = self.member_read.get(member).cloned().flatten();
-                (read, member_of.as_ref().map(|member| member.path.clone()), member_of.map(|member| member.name).unwrap_or_default(), true)
+                (read, member_of.map(|member| member.path), true)
             }
             None => {
                 let item = &self.items[self.at];
-                (self.read.get(self.at).cloned().flatten(), self.shown_path().map(Path::to_path_buf), item.title.clone(), item.open.is_some())
+                (self.read.get(self.at).cloned().flatten(), self.shown_path().map(Path::to_path_buf), item.open.is_some())
             }
         };
-        self.paint_read(frame, theme, body, read, path, &title, opens);
+        self.paint_read(frame, theme, body, read, path, opens);
     }
 
     /// The files of `listing` in `body`, as far as they are scrolled: in rows, else each its picture in its place;
@@ -3031,7 +3031,7 @@ impl Looker {
         let read = self.member_read.get(member).cloned().flatten();
         if member_of.seen.is_none() {
             let shown = if into { p } else { 1.0 - p };
-            return faded(frame, shown, || self.paint_read(frame, theme, body, read, Some(member_of.path), &member_of.name, true));
+            return faded(frame, shown, || self.paint_read(frame, theme, body, read, Some(member_of.path), true));
         }
         let rect = match from {
             Some(from) => between(from, cell, p),
@@ -3050,9 +3050,8 @@ impl Looker {
     }
 
     /// What a thing (or a file of a group) shows in `body`, as it was `read` (not yet: its picture, Explorer's, where
-    /// it has one); `title` what it is called, `opens` whether it may be opened.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_read(&mut self, frame: &Frame, theme: &Theme, body: Rect, read: Option<Read>, path: Option<PathBuf>, title: &str, opens: bool) {
+    /// it has one); `opens` whether it may be opened.
+    fn paint_read(&mut self, frame: &Frame, theme: &Theme, body: Rect, read: Option<Read>, path: Option<PathBuf>, opens: bool) {
         let radius = self.body_radius();
         let Some(read) = read else {
             // (Being read: its tile's picture, where it has one, else nothing yet.)
@@ -3107,46 +3106,37 @@ impl Looker {
             // (A video that cannot be played and has no picture: nothing of it to show, so as what has no preview.)
             Body::Played { picture: None, sound: false, .. } if self.unplayable => {
                 let said = opens.then(|| self.lang.pick(UNPLAYABLE.0, UNPLAYABLE.1));
-                self.paint_other(frame, theme, body, path.as_deref(), Icon::File, title, read.about.as_deref(), said);
+                self.paint_other(frame, theme, body, path.as_deref(), Icon::File, said);
             }
             Body::Played { picture, sound: false, .. } => self.paint_video(frame, body, picture.as_ref()),
             Body::Played { picture, sound: true, loudness } => self.paint_sound(frame, theme, body, picture.as_ref(), loudness.as_deref()),
             // (A paired PC's: its kind's icon, nothing said of opening it here.)
             Body::Other(_) if matches!(&self.items[self.at].shows, Shows::Remote(_)) => {
                 let icon = if matches!(&self.items[self.at].shows, Shows::Remote(remote) if remote.folder) { Icon::Folder } else { Icon::File };
-                self.paint_other(frame, theme, body, None, icon, title, read.about.as_deref(), None);
+                self.paint_other(frame, theme, body, None, icon, None);
             }
             Body::Other(path) => {
                 let said = opens.then(|| self.lang.pick("没有可用的预览，按 Enter 用默认程序打开", "No preview available. Press Enter to open it in its default app"));
-                self.paint_other(frame, theme, body, path.as_deref(), Icon::File, title, read.about.as_deref(), said);
+                self.paint_other(frame, theme, body, path.as_deref(), Icon::File, said);
             }
         }
     }
 
-    /// What has nothing of it to show, in `body`: its icon (the file's at `path`, else `kind`), what it is called and
-    /// what it is under it, and what may be done with it (`said`) under those.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_other(&self, frame: &Frame, theme: &Theme, body: Rect, path: Option<&Path>, kind: Icon, title: &str, about: Option<&str>, said: Option<&str>) {
-        let side = 72.0;
-        let mut y = body.y + (body.h - side - 70.0).max(0.0) / 2.0;
+    /// What has nothing of it to show, in the middle of `body`: its icon (the file's at `path`, else `kind`), and what may
+    /// be done with it (`said`) under that. (What it is called and what it is are said over it, as of whatever is shown.)
+    fn paint_other(&self, frame: &Frame, theme: &Theme, body: Rect, path: Option<&Path>, kind: Icon, said: Option<&str>) {
+        let (side, font) = (72.0, self.font(12.0, 400.0));
+        let tall = side + if said.is_some() { 14.0 + frame.gfx.wrapped_height("国", font, 1000.0) } else { 0.0 };
+        let y = body.y + (body.h - tall).max(0.0) / 2.0;
         let icon = path.and_then(|path| crate::station::thumbs::icon(path, (side * self.scale).round() as u32));
         match icon {
             Some(icon) => frame.picture(&icon, body.x + (body.w - side) / 2.0, y, side, side, 0.0, 1.0),
             None => frame.icon(kind, Point { x: body.x + body.w / 2.0, y: y + side / 2.0 }, side * 0.7, theme.text2),
         }
-        y += side + 10.0;
-        // (Each line under the middle of its icon; one wider than the body from its left, wrapped.)
-        let centred = |text: &str, font: Font, colour, top: f32| {
-            let wide = frame.measure(text, font);
-            let left = body.x + ((body.w - wide) / 2.0).max(0.0);
-            frame.text(text, font, colour, left, top, body.w - (left - body.x), Align::Start);
-        };
-        centred(title, self.font(13.0, 600.0), theme.text, y);
-        if let Some(about) = about {
-            centred(about, self.font(12.0, 400.0), theme.text2, y + 22.0);
-        }
+        // (Under the middle of its icon, one wider than the body from its left.)
         if let Some(said) = said {
-            centred(said, self.font(12.0, 400.0), theme.text3, y + 42.0);
+            let left = body.x + ((body.w - frame.measure(said, font)) / 2.0).max(0.0);
+            frame.text(said, font, theme.text3, left, y + side + 14.0, body.w - (left - body.x), Align::Start);
         }
     }
 

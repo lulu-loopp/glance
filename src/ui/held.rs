@@ -56,8 +56,12 @@ fn going() -> Duration {
         GOING
     }
 }
-/// How often it looks at the pointer, the dialog, and what moves on it.
-const TICK_MS: u32 = 16;
+/// How often it looks at the pointer and the dialog.
+const TICK_MS: u32 = 30;
+/// The timer its window is sent each frame of the screen while anything of it moves (see `motion::frames`).
+const FRAME: usize = 0x4844;
+/// How long after the dialog was last seen moved it is followed frame by frame.
+const FOLLOWED_FOR: Duration = Duration::from_millis(250);
 
 /// A message to its thread: a card asked for (see `ASKS`), what holds its file read again (see `READ`).
 const ASKED: u32 = WM_APP + 71;
@@ -132,6 +136,8 @@ pub fn start() {
 
 thread_local! {
     static CARD: RefCell<Option<Card>> = const { RefCell::new(None) };
+    /// Those put away, going back as they came (see `appear`).
+    static PUT_AWAY: RefCell<Vec<Card>> = const { RefCell::new(Vec::new()) };
 }
 
 fn run(made: Sender<u32>) {
@@ -163,6 +169,14 @@ fn run(made: Sender<u32>) {
                 let read = READ_OUT.lock().unwrap().take();
                 if let Some((reading, holders)) = read {
                     with(|card| card.read(reading, holders));
+                }
+            }
+            WM_TIMER if msg.wParam.0 == FRAME && !msg.hwnd.is_invalid() => {
+                super::motion::frames::taken(msg.hwnd, FRAME);
+                going_on();
+                if CARD.with_borrow(|card| card.as_ref().is_some_and(|card| card.window.hwnd == msg.hwnd)) && !tick() {
+                    let _ = unsafe { KillTimer(None, timer) };
+                    timer = 0;
                 }
             }
             WM_TIMER if msg.hwnd.is_invalid() => {
@@ -202,11 +216,30 @@ fn open(file: PathBuf, beside: Beside) {
     });
 }
 
+/// The one up put away: going back as it came, from as far in as it had, taking nothing.
 fn close() {
-    if let Some(card) = CARD.with_borrow_mut(Option::take) {
-        let rect = card.rect;
-        card.window.destroy();
-        crate::widget::own_window_changed(rect);
+    if let Some(mut card) = CARD.with_borrow_mut(Option::take) {
+        let now = Instant::now();
+        card.going = Some((now, card.appearing(now).opacity));
+        card.window.set_click_through(true);
+        super::motion::frames::every(card.window.hwnd, FRAME);
+        PUT_AWAY.with_borrow_mut(|away| away.push(card));
+    }
+}
+
+/// Those put away a frame on, each gone once it has gone back.
+fn going_on() {
+    let away = PUT_AWAY.with_borrow_mut(std::mem::take);
+    for mut card in away {
+        if card.going.is_some_and(|(since, _)| since.elapsed() >= super::appear::takes_out()) {
+            let rect = card.rect;
+            super::motion::frames::forget(card.window.hwnd);
+            card.window.destroy();
+            crate::widget::own_window_changed(rect);
+        } else {
+            card.draw();
+            PUT_AWAY.with_borrow_mut(|away| away.push(card));
+        }
     }
 }
 
@@ -284,7 +317,11 @@ struct Card {
     read_once: bool,
     over: Option<Spot>,
     pressed: Option<Spot>,
+    lights: super::motion::Lights<Spot>,
     shown: Instant,
+    /// Put away: since when it goes, from as far in as it had come. The dialog it is beside last seen moved.
+    going: Option<(Instant, f32)>,
+    followed: Option<Instant>,
     /// Its reading of who holds the file now (none: none going), the last asked, when it was last asked.
     reading: Option<u64>,
     readings: u64,
@@ -341,7 +378,10 @@ impl Card {
             read_once: false,
             over: None,
             pressed: None,
+            lights: Default::default(),
             shown: Instant::now(),
+            going: None,
+            followed: None,
             reading: None,
             readings: 0,
             read_at: Instant::now(),
@@ -438,6 +478,7 @@ impl Card {
                     let before = self.rect;
                     self.place(around);
                     if self.rect != before {
+                        self.followed = Some(now);
                         self.window.place(self.rect);
                     }
                 }
@@ -536,18 +577,42 @@ impl Card {
         for row in &self.rows {
             (row.holder.pid, format!("{:?}", row.state), row.going.is_some(), (row.shown(now) * 1000.0) as u32).hash(&mut hasher);
         }
-        // (Coming in, and its programs' pictures read as it opens, drawn each tick.)
+        self.lights.hash(&mut hasher);
+        self.appearing(now).opacity.to_bits().hash(&mut hasher);
+        // (Its programs' pictures read as it opens, drawn as they come.)
         let fresh = now.duration_since(self.shown);
         if fresh < Duration::from_millis(1500) {
-            (fresh.as_millis() / 16).hash(&mut hasher);
+            (fresh.as_millis() / 30).hash(&mut hasher);
         }
         // (A picture read later comes with the next reading.)
         self.readings.hash(&mut hasher);
         hasher.finish()
     }
 
+    /// How far in it is at `now`: coming, or put away, going back.
+    fn appearing(&self, now: Instant) -> Appear {
+        let along = match self.toward {
+            Toward::Left | Toward::Right => PAD + TITLE / 2.0,
+            Toward::Up | Toward::Down => WIDTH / 2.0,
+        };
+        let shown = match self.going {
+            Some((since, had)) => super::appear::going(had, now.saturating_duration_since(since)),
+            None => super::appear::coming(0.0, now.saturating_duration_since(self.shown)),
+        };
+        Appear::shown(shown, self.toward, (WIDTH, self.tall(now)), along)
+    }
+
     fn draw(&mut self) -> bool {
         let now = Instant::now();
+        let held = self.pressed.filter(|pressed| self.over == Some(*pressed));
+        let lighting = self.lights.light(now, self.over.as_ref(), held.as_ref());
+        // (Each frame of the screen's while anything of it moves.)
+        let followed = self.followed.is_some_and(|since| now.saturating_duration_since(since) < FOLLOWED_FOR);
+        if lighting || followed || self.going.is_some() || !self.appearing(now).done() || self.rows.iter().any(|row| row.going.is_some()) {
+            super::motion::frames::every(self.window.hwnd, FRAME);
+        } else {
+            super::motion::frames::none(self.window.hwnd, FRAME);
+        }
         let shows = self.shows_now(now);
         if shows == self.shows && self.drawn > 0 {
             return true;
@@ -569,12 +634,7 @@ impl Card {
         let Some(mut surface) = self.surface.take() else { return false };
         let mut words = std::mem::take(&mut self.words);
         self.drawn += 1;
-        let since = now.duration_since(self.shown);
-        let along = match self.toward {
-            Toward::Left | Toward::Right => PAD + TITLE / 2.0,
-            Toward::Up | Toward::Down => WIDTH / 2.0,
-        };
-        let appear = Appear::at(Some(since), self.toward, (WIDTH, tall), along);
+        let appear = self.appearing(now);
         let shown = Shown::of(self, now);
         let mut spots = Vec::new();
         let (theme, lang) = (&self.theme, self.lang);
@@ -596,7 +656,7 @@ struct Shown {
     read: bool,
     answered: bool,
     over: Option<Spot>,
-    pressed: Option<Spot>,
+    lights: super::motion::Lights<Spot>,
     rows: Vec<ShownRow>,
 }
 
@@ -627,7 +687,7 @@ impl Shown {
             })
             .collect();
         let name = card.file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| card.file.display().to_string());
-        let mut shown = Shown { lang: card.lang, name, read: card.read_once, answered: card.answered(), over: card.over, pressed: card.pressed, rows };
+        let mut shown = Shown { lang: card.lang, name, read: card.read_once, answered: card.answered(), over: card.over, lights: card.lights.clone(), rows };
         shown.lay(&card.gfx, &card.theme);
         shown
     }
@@ -732,14 +792,15 @@ fn paint_on(frame: &super::gfx::Frame, theme: &Theme, shown: &Shown, spots: &mut
         }
         let spot = Spot(at);
         let waiting = matches!(row.state, State::Asked(_));
-        let lit = shown.over == Some(spot) && !waiting;
-        let ground = if ends { theme.signal } else { theme.track };
-        let ground = if shown.pressed == Some(spot) && lit { ground.alpha(0.7) } else if lit { ground.alpha(0.85) } else { ground };
+        let lit = if waiting { 0.0 } else { shown.lights.lit(&spot, shown.over == Some(spot)) };
+        let ground = if ends { theme.signal.alpha(1.0 - 0.15 * lit) } else { theme.track };
         let ground = if waiting { ground.alpha(0.5) } else { ground };
-        canvas.fill_rounded(ground, x, y, w, h, theme.control_radius.max(5.0));
-        if lit && !ends {
-            canvas.fill_rounded(theme.hover, x, y, w, h, theme.control_radius.max(5.0));
-        }
+        canvas.zoomed(x + w / 2.0, y + h / 2.0, shown.lights.pressed(&spot), &mut || {
+            canvas.fill_rounded(ground, x, y, w, h, theme.plate_round(h));
+            if lit > 0.0 && !ends {
+                canvas.fill_rounded(theme.hover.alpha(lit), x, y, w, h, theme.plate_round(h));
+            }
+        });
         spots.push((x, y, w, h, spot));
     }
 }
@@ -752,7 +813,7 @@ fn paint_words(frame: &super::gfx::Frame, theme: &Theme, lang: Lang, shown: &Sho
     let title = Font { weight: 600.0, ..theme.body };
     canvas.text(&fitted_middle(canvas, &shown.name, title, inner), title, theme.text, PAD, canvas.line_in(title, PAD, TITLE), inner, Align::Start);
     canvas.text(&under_said(shown, lang), theme.small, theme.text2, PAD, canvas.line_in(theme.small, PAD + TITLE, UNDER), inner, Align::Start);
-    for row in &shown.rows {
+    for (at, row) in shown.rows.iter().enumerate() {
         if row.shown < 0.5 {
             continue;
         }
@@ -770,8 +831,8 @@ fn paint_words(frame: &super::gfx::Frame, theme: &Theme, lang: Lang, shown: &Sho
         let first = row.top + (ROW / 2.0 - 17.0);
         canvas.text(&fitted(canvas, &row.name, theme.body, room), theme.body, theme.text, left, first, room, Align::Start);
         let ink = if matches!(row.state, State::End { .. } | State::Refused) { theme.text2 } else { theme.text3 };
-        for (at, said) in row.lines.iter().enumerate() {
-            canvas.text(said, theme.small, ink, left, first + 19.0 + at as f32 * line, room + 1.0, Align::Start);
+        for (nth, said) in row.lines.iter().enumerate() {
+            canvas.text(said, theme.small, ink, left, first + 19.0 + nth as f32 * line, room + 1.0, Align::Start);
         }
         if let Some((said, ends)) = button {
             let (x, y, w, h) = button_at(canvas, theme, said, row);
@@ -779,7 +840,9 @@ fn paint_words(frame: &super::gfx::Frame, theme: &Theme, lang: Lang, shown: &Sho
             let ink = if matches!(row.state, State::Asked(_)) { ink.alpha(0.6) } else { ink };
             let font = button_font(theme);
             let wide = canvas.measure(said, font);
-            canvas.text(said, font, ink, x + (w - wide) / 2.0, canvas.line_in(font, y, h), wide + 1.0, Align::Start);
+            canvas.zoomed(x + w / 2.0, y + h / 2.0, shown.lights.pressed(&Spot(at)), &mut || {
+                canvas.text(said, font, ink, x + (w - wide) / 2.0, canvas.line_in(font, y, h), wide + 1.0, Align::Start);
+            });
         }
     }
     if shown.answered {
@@ -822,7 +885,7 @@ mod pictures {
                         read: true,
                         answered: false,
                         over: Some(Spot(1)),
-                        pressed: None,
+                        lights: Default::default(),
                         rows: vec![
                             row("EXCEL", "Microsoft Excel", State::Asked(now), Kind::Program),
                             row("OneDrive", "Microsoft OneDrive", State::Idle, Kind::Program),
@@ -833,7 +896,7 @@ mod pictures {
                         ],
                     };
                     holding.lay(&gfx, &theme);
-                    let mut none = Shown { lang, name: "季度报告.xlsx".into(), read: true, answered: true, over: None, pressed: None, rows: Vec::new() };
+                    let mut none = Shown { lang, name: "季度报告.xlsx".into(), read: true, answered: true, over: None, lights: Default::default(), rows: Vec::new() };
                     none.lay(&gfx, &theme);
                     let (w, h) = (2.0 * (WIDTH + 2.0 * room), holding.tall() + 2.0 * room);
                     let pixels = gfx

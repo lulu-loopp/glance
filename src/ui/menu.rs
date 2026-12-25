@@ -10,7 +10,8 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetCapture, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetCapture, VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP};
+use crate::station::found::initials;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, IsIconic, PostMessageW, SetForegroundWindow, MSG, SC_RESTORE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WHEEL_DELTA, WM_MOUSEWHEEL, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
@@ -280,6 +281,8 @@ const INSET: f32 = 4.0;
 /// The most values a list to pick one from shows at once (see `Menu::open_picker`): an odd count, the one ticked in the
 /// middle with as many on either side.
 pub const LIST_ROWS: usize = 9;
+/// How far in from its right edge a press takes its bar's thumb (DIPs).
+const THUMB_REACH: f32 = 12.0;
 const RADIUS: f32 = 8.0;
 /// How far under (or over) its button a list to pick from opens (DIPs).
 const PICKER_GAP: f32 = 4.0;
@@ -416,6 +419,8 @@ pub struct Menu {
     /// into by the right arrow, or the pointer).
     sub: Option<(usize, Box<Menu>)>,
     in_sub: bool,
+    /// How far down its bar's thumb it is held (DIPs), while it is.
+    held: Option<f32>,
     /// Where the pointer was last told to be (in its window's px): Windows tells it again where it has not moved, as
     /// a window under it changes, which is no move of its (the keys' choice is kept).
     pointer: Option<(i32, i32)>,
@@ -562,7 +567,7 @@ impl Menu {
         let left = left.clamp(work.left - margin, (work.right - w + margin).max(work.left - margin));
         let top = top.clamp(work.top - margin, (work.bottom - h + margin).max(work.top - margin));
         let rect = RECT { left, top, right: left + w, bottom: top + h };
-        let mut menu = Menu { gfx, window, surface, items, sheet, look, scale, room, size: (w, h), rect, lit: None, before: HWND::default(), with_the_panel, looked: false, coming: None, came_from: None, going: None, lights: super::motion::Lights::new(), looked_from: None, away_since: None, way: Default::default(), choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, _showing: showing };
+        let mut menu = Menu { gfx, window, surface, items, sheet, look, scale, room, size: (w, h), rect, lit: None, before: HWND::default(), with_the_panel, looked: false, coming: None, came_from: None, going: None, lights: super::motion::Lights::new(), looked_from: None, away_since: None, way: Default::default(), choices: gfx::Layer::default(), sub: None, in_sub: false, held: None, pointer: None, _showing: showing };
         if !menu.draw() {
             menu.window.destroy();
             return None;
@@ -652,6 +657,17 @@ impl Menu {
         match msg.message {
             WM_TIMER if msg.wParam.0 == FRAME && msg.hwnd == self.window.hwnd => self.next_frame(),
             WM_TIMER if msg.wParam.0 == FRAME && self.sub.as_ref().is_some_and(|(_, sub)| sub.owns(msg.hwnd)) => self.sub_act(Menu::next_frame),
+            // Its bar's thumb held: turned as it is dragged, wherever the pointer goes, let go as the button comes up.
+            WM_LBUTTONDOWN if in_sub.is_none() && self.on_thumb(x, y).is_some() => {
+                self.held = self.on_thumb(x, y);
+                Handled::Taken
+            }
+            WM_MOUSEMOVE if self.held.is_some() => {
+                self.pointer = Some((x, y));
+                let y = y as f32 / self.scale - self.room - self.held.unwrap_or_default();
+                self.turn(self.sheet.turned_by_thumb(y))
+            }
+            WM_LBUTTONUP if self.held.take().is_some() => Handled::Taken,
             WM_MOUSEMOVE if self.pointer == Some((x, y)) => Handled::Taken,
             WM_MOUSEMOVE => {
                 self.pointer = Some((x, y));
@@ -728,23 +744,21 @@ impl Menu {
                     }
                     Handled::Taken
                 }
-                VK_UP | VK_DOWN => self.sub_act(|sub| sub.light_in_view(sub.step(sub.lit, key == VK_UP))),
+                // (As in the menu itself.)
+                VK_TAB => Handled::Done(None),
                 VK_RETURN => match self.sub.as_ref().and_then(|(row, sub)| Some((*row, sub.lit?))) {
                     Some((row, at)) => Handled::Done(Some(Menu::sub_choice(&self.items, row, at))),
                     None => Handled::Taken,
                 },
-                _ => Handled::Taken,
+                _ => self.sub_act(|sub| match sub.led_to(key) {
+                    Some(row) => sub.light_in_view(Some(row)),
+                    None => Handled::Taken,
+                }),
             };
         }
         match key {
             // (Tab leaves it, as it leaves a list opened from a box.)
             VK_ESCAPE | VK_TAB => Handled::Done(None),
-            VK_UP | VK_DOWN => {
-                let row = self.step(self.lit, key == VK_UP);
-                let handled = self.light_in_view(row);
-                self.follow_sub(row);
-                handled
-            }
             VK_RIGHT | VK_RETURN if self.lit.is_some_and(|row| !self.items[row].more.is_empty()) => {
                 self.follow_sub(self.lit);
                 if self.sub.is_none() {
@@ -754,7 +768,39 @@ impl Menu {
                 self.sub_act(|sub| sub.light_in_view(sub.step(None, false)))
             }
             VK_RETURN if self.lit.is_some() => Handled::Done(self.lit),
-            _ => Handled::Taken,
+            _ => match self.led_to(key) {
+                Some(row) => {
+                    let handled = self.light_in_view(Some(row));
+                    self.follow_sub(Some(row));
+                    handled
+                }
+                None => Handled::Taken,
+            },
+        }
+    }
+
+    /// The choice `key` goes to from the one lit: the arrows to the next, Home and End to the first and the last, Page Up
+    /// and Page Down as many on as show, a letter or a digit to the next it begins (a Chinese one by its reading, as
+    /// what is searched for by letters is: see `found::initials`). None: a key that goes to none.
+    fn led_to(&self, key: VIRTUAL_KEY) -> Option<usize> {
+        let open = |row: &usize| self.items[*row].open();
+        let count = self.items.len();
+        match key {
+            VK_UP | VK_DOWN => self.step(self.lit, key == VK_UP),
+            VK_HOME => (0..count).find(open),
+            VK_END => (0..count).rev().find(open),
+            VK_PRIOR | VK_NEXT => {
+                let page = ((self.sheet.shown / ROW) as usize).saturating_sub(1).max(1);
+                let from = self.lit.or_else(|| self.step(None, false))?;
+                // (The furthest within a page that may be chosen: where none is, as it was.)
+                if key == VK_NEXT { (from..=(from + page).min(count - 1)).rev().find(open) } else { (from.saturating_sub(page)..=from).find(open) }
+            }
+            VIRTUAL_KEY(letter @ (0x30..=0x39 | 0x41..=0x5A)) => {
+                let letter = initials(&char::from(letter as u8).to_string())[0];
+                let from = self.lit.map_or(0, |lit| lit + 1);
+                (0..count).map(|k| (from + k) % count).filter(open).find(|row| initials(&self.items[*row].label).first().is_some_and(|first| first & letter != 0))
+            }
+            _ => None,
         }
     }
 
@@ -1054,6 +1100,13 @@ impl Menu {
         self.sheet.tops.iter().zip(&self.items).position(|(top, item)| y >= *top && y < top + item.tall())
     }
 
+    /// How far down its bar's thumb (`x`, `y`) in its window is, where it is on it (DIPs).
+    fn on_thumb(&self, x: i32, y: i32) -> Option<f32> {
+        let (x, y) = self.appear().back((x as f32 / self.scale - self.room, y as f32 / self.scale - self.room));
+        let (top, tall) = self.sheet.thumb()?;
+        (x >= self.sheet.width - THUMB_REACH && x <= self.sheet.width && y >= top && y < top + tall).then_some(y - top)
+    }
+
     /// Where the choice `row` is on the screen (physical px).
     pub fn row_on_screen(&self, row: usize) -> Option<RECT> {
         let top = *self.sheet.tops.get(row)? - self.sheet.scroll;
@@ -1177,6 +1230,20 @@ impl Sheet {
         scroll.clamp(0.0, (self.height - self.shown).max(0.0))
     }
 
+    /// Its bar's thumb, where it has more choices than it shows: how far down it, how tall.
+    fn thumb(&self) -> Option<(f32, f32)> {
+        let track = self.shown - 2.0 * INSET;
+        let tall = (track * self.shown / self.height).max(24.0);
+        (self.shown < self.height).then(|| (INSET + (track - tall) * self.scroll / (self.height - self.shown), tall))
+    }
+
+    /// How far it is turned for its bar's thumb to be `top` down it.
+    fn turned_by_thumb(&self, top: f32) -> f32 {
+        let Some((_, tall)) = self.thumb() else { return self.scroll };
+        let room = self.shown - 2.0 * INSET - tall;
+        self.turned(if room > 0.0 { (top - INSET) / room * (self.height - self.shown) } else { 0.0 })
+    }
+
     /// How far it is turned for the choice `row` to be in its middle (as near as it can be).
     fn turned_to_middle(&self, row: usize) -> f32 {
         self.turned((self.tops[row] + self.bottoms[row]) / 2.0 - self.shown / 2.0)
@@ -1214,10 +1281,7 @@ impl Sheet {
         let colours = Colours::new(look, frosted);
         let highlight_radius = colours.radius - INSET;
         let plates = self.plates(look);
-        if self.shown < self.height {
-            let track = self.shown - 2.0 * INSET;
-            let thumb = (track * self.shown / self.height).max(24.0);
-            let at = INSET + (track - thumb) * self.scroll / (self.height - self.shown);
+        if let Some((at, thumb)) = self.thumb() {
             frame.fill_rounded(colours.icon.alpha(0.45), width - 7.0, at, 3.0, thumb, 1.5);
         }
         frame.clip(0.0, 0.0, width, self.shown);
@@ -1644,6 +1708,12 @@ mod tests {
         sheet.shown = 1400.0_f32.min(sheet.height);
         sheet.show_at_most(LIST_ROWS);
         assert_eq!(sheet.shown, 9.0 * ROW + 2.0 * INSET);
+        // (Its thumb dragged: the list's ends at the bar's, and where it is put, there.)
+        let (first, tall) = (sheet.thumb().unwrap().0, sheet.thumb().unwrap().1);
+        assert_eq!((first, sheet.turned_by_thumb(-40.0)), (INSET, 0.0));
+        assert_eq!(sheet.turned_by_thumb(1e4), sheet.height - sheet.shown);
+        sheet.scroll = sheet.turned_by_thumb(80.0);
+        assert!((sheet.thumb().unwrap().0 - 80.0).abs() < 0.01 && sheet.thumb().unwrap().1 == tall);
         sheet.scroll = sheet.turned_to_middle(9);
         let middle = sheet.shown_tops().nth(9).unwrap() + ROW / 2.0;
         assert!((middle - sheet.shown / 2.0).abs() < ROW / 2.0, "{middle} of {}", sheet.shown);
@@ -1651,6 +1721,29 @@ mod tests {
         let all = short.shown;
         short.show_at_most(LIST_ROWS);
         assert_eq!(short.shown, all);
+    }
+
+    /// The keys that go to a choice: Home and End, a page, a letter to the next it begins, a Chinese one by its reading,
+    /// round from the first again. None on one that cannot be chosen.
+    #[test]
+    fn the_keys_go_to_a_choice() {
+        let mut menu = unshown(12, 5.0 * ROW, 0);
+        for (row, label) in [(0, "打开"), (1, "复制"), (2, "复制路径"), (3, "Rename"), (11, "删除")] {
+            menu.items[row].label = label.into();
+        }
+        menu.items[0].dimmed = true;
+        assert_eq!((menu.led_to(VK_HOME), menu.led_to(VK_END)), (Some(1), Some(11)));
+        assert_eq!(menu.led_to(VIRTUAL_KEY(u16::from(b'F'))), Some(1));
+        menu.lit = Some(1);
+        assert_eq!(menu.led_to(VIRTUAL_KEY(u16::from(b'F'))), Some(2));
+        assert_eq!(menu.led_to(VIRTUAL_KEY(u16::from(b'R'))), Some(3));
+        assert_eq!(menu.led_to(VIRTUAL_KEY(u16::from(b'D'))), None, "dimmed");
+        assert_eq!((menu.led_to(VK_NEXT), menu.led_to(VK_PRIOR)), (Some(5), Some(1)));
+        menu.lit = Some(2);
+        assert_eq!(menu.led_to(VIRTUAL_KEY(u16::from(b'F'))), Some(1), "round again");
+        menu.lit = Some(10);
+        assert_eq!(menu.led_to(VK_NEXT), Some(11));
+        menu.window.destroy();
     }
 
     /// A menu of `rows` choices, `tall` DIPs of it shown, at `left` on the screen, its window not shown.
@@ -1666,7 +1759,7 @@ mod tests {
         let size = ((sheet.width + 2.0 * room) as i32, (sheet.shown + 2.0 * room) as i32);
         let rect = RECT { left, top: 0, right: left + size.0, bottom: size.1 };
         let showing = super::super::life::Showing::of(&gfx);
-        Menu { gfx, window, surface, items, sheet, look, scale: 1.0, room, size, rect, lit: None, before: HWND::default(), with_the_panel: false, looked: false, coming: None, came_from: None, going: None, looked_from: None, away_since: None, way: Default::default(), choices: gfx::Layer::default(), sub: None, in_sub: false, pointer: None, lights: Default::default(), _showing: showing }
+        Menu { gfx, window, surface, items, sheet, look, scale: 1.0, room, size, rect, lit: None, before: HWND::default(), with_the_panel: false, looked: false, coming: None, came_from: None, going: None, looked_from: None, away_since: None, way: Default::default(), choices: gfx::Layer::default(), sub: None, in_sub: false, held: None, pointer: None, lights: Default::default(), _showing: showing }
     }
 
     /// The choices one opens, more than fit, are turned through as a menu's own are: by the wheel over them (the menu's

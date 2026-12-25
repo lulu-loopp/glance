@@ -16,11 +16,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{WM_APP, WM_CHAR, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP};
 
 use super::calendar::add::Adding;
-use super::typing::Typing;
+use super::typing::{Hand, Held, Place, Typing};
 use super::view::calendar::{CalendarHit, Form};
 use super::view::todo::{self as lane, key_of, Field, TodoHit};
 use super::view::Hit;
@@ -578,13 +578,10 @@ fn answer(hwnd: HWND, message: u32, wparam: WPARAM, _lparam: LPARAM) -> Option<O
     }
 }
 
-/// A key down in the field (or the item written in where it shows, or the calendar's form): the caret moved (with
-/// Shift, the selection), words erased, all chosen, pasted. Enter adds what is written (keeps what is written for the
+/// A key down in the field (or the item written in where it shows, or the calendar's form), as in every box (see
+/// `typing::key`). Enter adds what is written (keeps what is written for the
 /// item, or adds what the form is for and puts it away, its window giving the keys back: see `keys::LEFT`).
 fn key_down(hwnd: HWND, key: VIRTUAL_KEY) {
-    let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } < 0;
-    let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
-    let pasted = (ctrl && key.0 == u16::from(b'V')).then(|| crate::clipboard::text(hwnd).unwrap_or_default());
     let give_back = || unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), super::keys::LEFT, WPARAM(0), LPARAM(0)) };
     if key == VK_RETURN && WRITING.with_borrow(|writing| writing.as_ref().is_some_and(|writing| writing.edit.is_some())) {
         keep_edit();
@@ -597,30 +594,37 @@ fn key_down(hwnd: HWND, key: VIRTUAL_KEY) {
         }
         return;
     }
+    if key == VK_RETURN {
+        return written(add);
+    }
+    super::typing::key(hwnd, key, Held::now(), &mut |change| written(|writing| change(writing.typing())));
+}
+
+/// `change` made to what is written, its caret shown at once.
+fn written(change: impl FnOnce(&mut Writing)) {
     WRITING.with_borrow_mut(|writing| {
-        let Some(writing) = writing.as_mut() else { return };
-        let typing = writing.typing();
-        match key {
-            VK_LEFT => typing.go(if typing.caret != typing.anchor && !shift { typing.selection().start } else { typing.step(typing.caret, false) }, shift),
-            VK_RIGHT => typing.go(if typing.caret != typing.anchor && !shift { typing.selection().end } else { typing.step(typing.caret, true) }, shift),
-            VK_HOME => typing.go(0, shift),
-            VK_END => typing.go(typing.text.len(), shift),
-            VK_BACK => typing.erase(false),
-            VK_DELETE => typing.erase(true),
-            VK_RETURN => add(writing),
-            _ if ctrl && key.0 == u16::from(b'A') => {
-                typing.go(0, false);
-                typing.go(typing.text.len(), true);
-            }
-            // (One line of what was pasted: an item is a line.)
-            _ if pasted.is_some() => {
-                let line: Vec<u16> = pasted.as_deref().unwrap_or_default().lines().next().unwrap_or_default().encode_utf16().collect();
-                typing.put(&line);
-            }
-            _ => return,
+        if let Some(writing) = writing.as_mut() {
+            change(writing);
+            writing.blink_from = Instant::now();
         }
-        writing.blink_from = Instant::now();
     });
+}
+
+/// Where in the words written on a lane of the window `owner`, where `hit` is what is written in there (see
+/// `caret_in`), a point `into` DIPs across it is, laid out by `gfx` in `font` as they are drawn. None: other words, or
+/// none written there.
+pub fn place(owner: HWND, hit: Hit, gfx: &super::gfx::Gfx, font: super::canvas::Font, into: f32) -> Option<Place> {
+    let text = WRITING.with_borrow_mut(|writing| writing.as_mut().filter(|writing| writing.owner == owner.0 as isize).map(|writing| writing.typing().string()))?;
+    if caret_in(owner) != hit {
+        return None;
+    }
+    let layout = gfx.layout(&text, font, 10_000.0, super::canvas::Align::Start);
+    Some(super::typing::place_at(&layout, (into - lane::words_at()).max(0.0), font.size / 2.0))
+}
+
+/// The pointer at `at` in what is written on a lane (see `place`), `how` it is there.
+pub fn by_hand(at: Place, how: Hand) {
+    written(|writing| writing.typing().by_hand(at, how));
 }
 
 /// A character typed in the field (control characters are keys: see `key_down`).
@@ -628,12 +632,7 @@ fn typed(unit: u16) {
     if unit < 0x20 || unit == 0x7F {
         return;
     }
-    WRITING.with_borrow_mut(|writing| {
-        if let Some(writing) = writing.as_mut() {
-            writing.typing().put(&[unit]);
-            writing.blink_from = Instant::now();
-        }
-    });
+    written(|writing| writing.typing().put(&[unit]));
 }
 
 /// What is written in the field added as an item, first among those not done (it drops there from the field), its time

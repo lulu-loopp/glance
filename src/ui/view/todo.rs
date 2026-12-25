@@ -326,6 +326,22 @@ fn opening(now: Instant) -> (f32, bool) {
     OPENING.with_borrow(|opening| (opening.value(now), !opening.done(now)))
 }
 
+thread_local! {
+    /// Where the words written on a lane were last drawn as they are written in (DIPs from the left of where a press on
+    /// them is told from, see `HitBox`): before it where they are moved along for the caret to show.
+    static WORDS_AT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// See `WORDS_AT`.
+pub fn words_at() -> f32 {
+    WORDS_AT.with(std::cell::Cell::get)
+}
+
+/// The words written on a lane drawn at `at` (see `WORDS_AT`).
+pub(super) fn words_drawn(at: f32) {
+    WORDS_AT.with(|words| words.set(at));
+}
+
 /// Where the caret was last drawn in the field (see `CARET`).
 pub fn caret() -> (f32, f32, f32, f32) {
     CARET.with(std::cell::Cell::get)
@@ -602,6 +618,10 @@ fn paint_field(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f
     if field.writing {
         CARET.with(|caret| caret.set((words_left + caret_x - shift - left, caret_top - y, caret_tall, font.size)));
     }
+    // (Only the window its words are written in shows any: see `ui::todo::field`.)
+    if !field.text.is_empty() {
+        words_drawn(words_left - shift - left);
+    }
     hits.push((left, y, width, FIELD, Hit::Todo(TodoHit::Field)));
 }
 
@@ -745,6 +765,7 @@ fn paint_edit(frame: &dyn Canvas, scene: &Scene, (left, y, room): (f32, f32, f32
     frame.unclip();
     CARET.with(|caret| caret.set((caret_x - shift, caret_top - y, caret_tall, font.size)));
     EDIT_SHIFT.with(|kept| kept.set(shift));
+    words_drawn(-shift);
 }
 
 /// The line of those done at (`left`, `y`), `width` across: how many, folded or open (a press on it turns it), and what
