@@ -2431,7 +2431,8 @@ impl Beside {
             if let Some(at) = at {
                 let from = if at > 0 && laid[at - 1].1.is_some() { laid[at - 1].0 } else { laid[at].0 };
                 self.list.show(from, laid[at].0 + tall, bottom - top);
-                self.redraw();
+                // (Gone after from the next frame: asked for as it is painted, being painted again is not heard.)
+                crate::ui::motion::frames::every(self.hwnd, LIGHTING);
             }
         }
         let scroll = self.list.at();

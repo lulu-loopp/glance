@@ -503,7 +503,7 @@ impl Peek {
         if !self.plate.as_ref().zip(wanted.as_ref()).is_some_and(|(shown, wanted)| same_telling(shown, wanted)) {
             self.let_go_of_press();
         }
-        self.pressed = None;
+        self.unpress();
         self.copied = false;
         self.stale = true;
         // A PIN asked for: written in a box of its own (kept as more of them are turned down, which shakes it); none
@@ -637,8 +637,8 @@ impl Peek {
         self.rest();
         self.out = 0.0;
         self.over = None;
-        self.pressed = None;
-        self.held = None;
+        self.let_go_of_press();
+        self.unpress();
         self.away = false;
         self.copied = false;
         if let Some(drawn) = self.drawn.as_mut() {
@@ -729,11 +729,8 @@ impl Peek {
             }
             WM_LBUTTONUP => {
                 self.let_go_of_press();
-                let pressed = self.pressed.take();
+                let pressed = self.unpress();
                 self.stale |= pressed.is_some();
-                if let (Some(Spot::Field), Some(drawn)) = (pressed, self.drawn.as_ref()) {
-                    super::window::let_go_of_capture(drawn.window.hwnd);
-                }
                 let spot = at.and_then(|at| self.spot_at(at)).filter(|spot| Some(*spot) == pressed)?;
                 self.pressed_on(spot, now)
             }
@@ -801,6 +798,15 @@ impl Peek {
         }
     }
 
+    /// What was pressed, pressed no more: the pointer let go of, where the PIN's box held it to choose in it.
+    fn unpress(&mut self) -> Option<Spot> {
+        let pressed = self.pressed.take();
+        if let (Some(Spot::Field), Some(drawn)) = (pressed, self.drawn.as_ref()) {
+            super::window::let_go_of_capture(drawn.window.hwnd);
+        }
+        pressed
+    }
+
     /// What came no longer pressed: drawn as it was, the pointer let go of.
     fn let_go_of_press(&mut self) {
         if self.held.take().is_some() {
@@ -816,7 +822,7 @@ impl Peek {
     /// there (see `carry`), its room left empty; let go where nothing takes it, back into its room.
     fn lift(&mut self, from: POINT) {
         self.let_go_of_press();
-        self.pressed = None;
+        self.unpress();
         let (Some(Says::Came { id, .. }), Some(place), Some(drawn)) = (self.plate.clone(), self.place, self.drawn.as_ref()) else { return };
         if self.face.is_empty() {
             return;
