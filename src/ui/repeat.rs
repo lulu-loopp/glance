@@ -56,9 +56,6 @@ const NEAR: f32 = 9.0;
 /// How long a button of a number is held before it goes on by itself, and how often it does then.
 const HOLD: Duration = Duration::from_millis(420);
 const AGAIN: Duration = Duration::from_millis(70);
-/// How long the only weekday left shakes, pressed to be left out, and how far (DIPs).
-const SHAKE: Duration = Duration::from_millis(280);
-const SHAKES: f32 = 4.0;
 /// The wheel turns no more than a month in as long.
 const WHEEL_MONTHS: Duration = Duration::from_millis(280);
 
@@ -911,7 +908,7 @@ impl Plate {
             || self.moving.borrow().values().any(|value| !value.done(now))
             || self.rolls.borrow().values().any(|(_, since)| since.is_some_and(|since| within(since, ROLL.0)))
             || self.page.is_some_and(|(since, ..)| within(since, LARGE))
-            || self.shaken.is_some_and(|(_, since)| within(since, SHAKE))
+            || self.shaken.is_some_and(|(_, since)| within(since, super::motion::SHAKE))
             || within(self.opened, COME.0 + Duration::from_millis(100))
             || within(self.body_came, COME.0)
             || within(self.end_came, COME.0)
@@ -1216,10 +1213,7 @@ impl Plate {
                 let chosen = self.repeat.weekdays[weekday as usize];
                 let closed = self.closed(weekday);
                 let hit = if closed { Hit::Closed(weekday) } else { Hit::Weekday(weekday) };
-                let shake = self.shaken.filter(|(of, _)| *of == weekday && !reduced()).map_or(0.0, |(_, since)| {
-                    let t = (now.saturating_duration_since(since).as_secs_f32() / SHAKE.as_secs_f32()).min(1.0);
-                    SHAKES * (std::f32::consts::TAU * 1.5 * t).sin() * (1.0 - t)
-                });
+                let shake = self.shaken.filter(|(of, _)| *of == weekday).map_or(0.0, |(_, since)| super::motion::shaken(now.saturating_duration_since(since)));
                 let x = PAD + n as f32 * (w + gap) + shake;
                 let on = self.animate(&format!("weekday-{weekday}"), if chosen { 1.0 } else { 0.0 }, FADE, now, false);
                 let lit = if closed { 0.0 } else { self.lit(hit) };

@@ -369,6 +369,18 @@ pub fn shown(since: Duration, lasts: Duration, came: Duration, goes: Duration) -
     if since >= lasts { 0.0 } else { coming.min(going).clamp(0.0, 1.0) }
 }
 
+/// How long a thing shakes as what was asked of it is not done (a PIN turned down, the only weekday left pressed off),
+/// and how far it goes (DIPs).
+pub const SHAKE: Duration = LARGE;
+const SHAKEN: f32 = 6.0;
+
+/// How far a thing shaken `since` ago is aside (DIPs): to the left first, there and back twice, less each time. Not at
+/// all with Windows' animation effects off.
+pub fn shaken(since: Duration) -> f32 {
+    let t = (since.as_secs_f32() / SHAKE.as_secs_f32()).clamp(0.0, 1.0);
+    if reduced() { 0.0 } else { -SHAKEN * (std::f32::consts::TAU * 2.0 * t).sin() * (1.0 - t) }
+}
+
 /// Whether Windows has its animation effects turned off ("Animation effects" in its accessibility settings): things
 /// that move then fade in place over `REDUCED`, and nothing loops. Over a remote desktop, which turns them off whatever
 /// is chosen there, as the user has them set for themselves. Never in a test, which is of what moves however this PC

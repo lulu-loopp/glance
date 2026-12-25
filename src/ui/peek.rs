@@ -70,9 +70,6 @@ const FIELD_PAD: f32 = 10.0;
 const PIN_SIZE: f32 = 15.0;
 const PIN_SPACING: f32 = 3.0;
 const PIN_MOST: usize = 32;
-/// How long a box shakes as a PIN in it is turned down, and how far it goes each way (DIPs) as it does.
-const SHAKE: Duration = Duration::from_millis(360);
-const SHAKEN: [(f32, f32); 6] = [(0.0, 0.0), (0.2, -6.0), (0.4, 5.0), (0.6, -3.0), (0.8, 2.0), (1.0, 0.0)];
 /// The most files an asking lists, each on its row (the rest counted under them).
 const LISTED: usize = 3;
 
@@ -387,7 +384,7 @@ impl Peek {
         }
         // A PIN's box: its caret blinking while the keys are its, and shaking as one in it was turned down.
         if let Some(written) = self.written.as_mut().filter(|_| self.sliding.is_none()) {
-            if written.shaken.is_some_and(|shaken| now.saturating_duration_since(shaken) >= SHAKE) {
+            if written.shaken.is_some_and(|shaken| now.saturating_duration_since(shaken) >= super::motion::SHAKE) {
                 written.shaken = None;
             }
             let every = caret_blink();
@@ -931,7 +928,7 @@ impl Peek {
             typing: &written.typing,
             keys: written.keys,
             caret: written.keys && (now.saturating_duration_since(written.blink).as_millis() / caret_blink().as_millis().max(1)).is_multiple_of(2),
-            shaken: written.shaken.map_or(0.0, |shaken| shaken_by(now.saturating_duration_since(shaken))),
+            shaken: written.shaken.map_or(0.0, |shaken| super::motion::shaken(now.saturating_duration_since(shaken))),
             trying: written.trying,
         });
         let middle = (plate.0 / 2.0, plate.1 / 2.0);
@@ -1281,18 +1278,6 @@ fn tall(says: &Says) -> f32 {
         Says::Pin { .. } => PAD + HEAD + SPACE + FIELD + FIELD_LINE + SPACE + BUTTON + PAD,
         Says::Pair { tall, .. } => PAD + HEAD + SPACE + tall + SPACE + DIGITS_ROW + SPACE + BUTTON + PAD,
     }
-}
-
-/// How far a box shaken `since` ago is aside (DIPs): as `SHAKEN` goes, between its steps evenly.
-fn shaken_by(since: Duration) -> f32 {
-    // (Not with Windows' animation effects off: the ring and what it says tell it was turned down.)
-    if super::motion::reduced() {
-        return 0.0;
-    }
-    let t = (since.as_secs_f32() / SHAKE.as_secs_f32()).clamp(0.0, 1.0);
-    let after = SHAKEN.iter().position(|(at, _)| *at >= t).unwrap_or(SHAKEN.len() - 1).max(1);
-    let ((t0, x0), (t1, x1)) = (SHAKEN[after - 1], SHAKEN[after]);
-    x0 + (x1 - x0) * ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
 }
 
 /// How long the caret shows, and is hidden, as it blinks (as Windows is set).
