@@ -348,7 +348,8 @@ pub fn start(told: impl Fn() + Send + Sync + 'static) {
     // An event moved to an account no longer there, or let go of with what was kept of it: it stays where it was.
     let waits: Vec<String> = running.iter().flat_map(|account| account.live.lock().unwrap().kept.outbox.iter().filter_map(|op| op.waits.clone()).collect::<Vec<_>>()).collect();
     for id in waits {
-        if !running.iter().any(|account| account.live.lock().unwrap().kept.outbox.iter().any(|op| op.ties.iter().any(|tie| tie.id == id))) {
+        let known = |kept: &Kept| kept.outbox.iter().any(|op| op.ties.iter().any(|tie| tie.id == id)) || kept.settled.iter().any(|one| one.id == id);
+        if !running.iter().any(|account| known(&account.live.lock().unwrap().kept)) {
             running.iter().for_each(|account| released(account, &id, false));
         }
     }
@@ -405,11 +406,12 @@ fn settle_moves(kept: &mut Kept, ties: &[Tie], made: bool) {
 
 /// The calendars events were moved from to `account` told what became of them there (with no account's lock held).
 fn tell_moves(account: &Arc<Account>) {
-    loop {
-        let Some(settled) = account.live.lock().unwrap().kept.settled.first().cloned() else { return };
+    // (Each on its own: one that cannot be yet holds back none after it.)
+    let settled = account.live.lock().unwrap().kept.settled.clone();
+    for settled in settled {
         // (Not taken back safely yet: kept, and told again next.)
         if !tell(settled.clone()) {
-            return;
+            continue;
         }
         let mut live = account.live.lock().unwrap();
         live.kept.settled.retain(|one| one.id != settled.id);
@@ -775,15 +777,26 @@ fn make(key: &str, making: Making, edit: impl FnOnce(&mut Component)) -> bool {
     true
 }
 
-/// The changes of `ops` tied by `ties` put in the order they are safe in, in the places they have among the others: what
-/// is made for them first, its times next, then the event it was made of (which gives up nothing before all of the new
-/// one is there), then that one's times.
+/// The changes of `ops` tied by `ties`, and those tied to them in turn (an event made of two already), put in the order
+/// they are safe in, in the places they have among the others: what is made for them first, its times next, then the
+/// event it was made of (which gives up nothing before all of the new ones are there), then that one's times.
 fn in_turn(ops: &mut [Op], ties: &[Tie]) {
-    let tied: Vec<usize> = (0..ops.len()).filter(|at| ops[*at].ties.iter().any(|tie| ties.iter().any(|one| one.id == tie.id))).collect();
+    let mut of: Vec<String> = ties.iter().map(|tie| tie.id.clone()).collect();
+    let mut tied: Vec<usize> = Vec::new();
+    loop {
+        let more: Vec<usize> = (0..ops.len()).filter(|at| !tied.contains(at) && ops[*at].ties.iter().any(|tie| of.contains(&tie.id))).collect();
+        if more.is_empty() {
+            break;
+        }
+        of.extend(more.iter().flat_map(|at| ops[*at].ties.iter().map(|tie| tie.id.clone())));
+        tied.extend(more);
+    }
+    tied.sort_unstable();
+    let made: Vec<String> = tied.iter().flat_map(|at| &ops[*at].ties).flat_map(|tie| tie.made.iter().cloned()).collect();
     let mut turns: Vec<Op> = tied.iter().map(|at| ops[*at].clone()).collect();
     turns.sort_by_key(|op| match () {
         _ if op.makes() => 0,
-        _ if op.ties.iter().any(|tie| tie.made.contains(&op.uid)) => 1,
+        _ if made.contains(&op.uid) => 1,
         _ if op.of_the_whole() => 2,
         _ => 3,
     });
@@ -1816,6 +1829,16 @@ mod tests {
         let sent = running.live.lock().unwrap().kept.outbox.clone();
         let is_time = |op: &Op| op.after().or_else(|| op.before()).is_some_and(|event| event.property("RECURRENCE-ID").is_some());
         assert_eq!(sent.iter().map(|op| (op.uid == fresh, is_time(op))).collect::<Vec<_>>(), [(true, false), (true, true), (false, false), (false, true)]);
+        // Made two again, from a time before and from one after: all of the new ones are still before the first gives up
+        // anything, and its own times after that.
+        let at_time = |n: i64| values::wall(first.plus(7 * n), 2 * 3600);
+        store::change(&key, "s1", events::Slot::Instant(at_time(1)), when(at_time(1)), Scope::Later, Change::Set(Field::Title("b".into()))).expect("changed");
+        store::change(&key, &fresh, events::Slot::Instant(at_time(4) + 3600), when(at_time(4) + 3600), Scope::Later, Change::Set(Field::Title("c".into()))).expect("changed");
+        let again = running.live.lock().unwrap().kept.outbox.clone();
+        let kinds: Vec<(bool, bool)> = again.iter().map(|op| (op.uid == "s1", is_time(op))).collect();
+        assert_eq!(again.iter().filter(|op| op.makes()).count(), 3, "{kinds:?}");
+        let of_first = kinds.iter().position(|kind| kind.0).unwrap();
+        assert!(kinds[of_first..].iter().all(|kind| kind.0) && !kinds[of_first].1, "{kinds:?}");
         // The time of the new one refused: it goes, and the first is not changed.
         let mut kept = Kept { outbox: sent[2..].to_vec(), ..Kept::default() };
         let_go_together(&mut kept, &sent[1]);

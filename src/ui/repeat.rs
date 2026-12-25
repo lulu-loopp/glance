@@ -554,7 +554,7 @@ impl Plate {
                 (repeat.weekdays, repeat.week_start) = (now.weekdays, now.week_start);
             }
             if repeat.in_month == was.in_month {
-                repeat.in_month = now.in_month;
+                (repeat.in_month, repeat.clamped) = (now.in_month, now.clamped || asked.clamped);
             }
             if repeat.ends == was.ends {
                 repeat.ends = now.ends;
@@ -1682,6 +1682,13 @@ mod tests {
         let mut held = plate(&gfx, asked(last, 1, Some(clamped)));
         held.press(Hit::End(End::Count));
         assert!(held.chosen().unwrap().clamped);
+        held.window.destroy();
+        // (Chosen from February on, where its last day is the month's, then for all of them.)
+        let february = Repeat { in_month: InMonth::End, ..Repeat::every(Unit::Month, day(2027, 2, 28), false) };
+        let mut held = plate(&gfx, asked(day(2027, 2, 28), 1, Some(february)));
+        held.press(Hit::End(End::Count));
+        held.again(asked(last, 1, Some(clamped)));
+        assert_eq!(held.chosen(), Some(Repeat { ends: Ends::Count(10), ..clamped }));
         held.window.destroy();
         let friday = day(2027, 1, 29);
         let fifth = Repeat { in_month: InMonth::Nth, ..Repeat::every(Unit::Month, friday, false) };

@@ -525,8 +525,11 @@ fn move_series(calendar: &mut Component, uid: &str, from: When, to: When, zones:
             Some(repeat) if days != 0 && matches!(repeat.unit, Unit::Month | Unit::Year) && repeat.days(first_day, from_day).last() == Some(&from_day) => {
                 let mut now = moved_by(&repeat, to_day_of, days);
                 goes = now.begun(to_day_of, months_between(first_day, from_day));
-                if let super::repeat::Ends::Until(last) = now.ends {
-                    now.ends = super::repeat::Ends::Until(last.max(goes));
+                // (As many times as it came before, the last of them on the day that one is now.)
+                if let super::repeat::Ends::Until(_) = repeat.ends {
+                    let times = repeat.all_days(first_day).map_or(1, |days| days.len().max(1));
+                    now.ends = super::repeat::Ends::Never;
+                    now.ends = super::repeat::Ends::Until(now.day_at(goes, times - 1).unwrap_or(goes));
                 }
                 repeats.push(Some((repeat, now)));
             }
@@ -932,6 +935,10 @@ mod tests {
         let mut two = made("20270914", "FREQ=MONTHLY;BYDAY=2TU");
         moved(&mut two, day(2027, 10, 12), day(2027, 10, 13));
         assert_eq!(first(&two, day(2027, 9, 1)), [day(2027, 9, 8), day(2027, 10, 13), day(2027, 11, 10), day(2027, 12, 8)]);
+        // Ended with a day, it comes as many times as it did.
+        let mut ended = made("20270130", "FREQ=MONTHLY;BYMONTHDAY=30;UNTIL=20270630T235959Z");
+        moved(&mut ended, day(2027, 4, 30), day(2027, 5, 2));
+        assert_eq!(days(&ended, day(2027, 1, 1)).len() , 5);
         // Its hour alone changed, a fifth Friday stays one.
         let mut fifth = made("20270129", "FREQ=MONTHLY;BYDAY=5FR");
         let (slot, when) = timed(day(2027, 1, 29));

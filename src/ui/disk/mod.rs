@@ -1441,6 +1441,10 @@ impl Organizer {
             _ => self.anim = None,
         }
         self.laid = next;
+        // (The keyboard's block gone is let go of: another made by its name later is not it.)
+        if self.block_selected().is_none() {
+            self.block_on = None;
+        }
         // The block under the pointer, as laid out now (its tag and tools gone: they come again once the map is still).
         self.hover = self.pointer.and_then(|(x, y)| self.block_at(x, y));
         self.tag_shown = None;

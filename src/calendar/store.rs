@@ -321,15 +321,20 @@ fn back_file() -> (std::path::PathBuf, &'static str) {
 /// The events put back `back` kept (none: their file let go of). Whether they are.
 fn keep_back(back: &[String]) -> bool {
     let (folder, name) = back_file();
-    if back.is_empty() {
-        let _ = std::fs::remove_file(folder.join(name));
+    if back.is_empty() && matches!(std::fs::remove_file(folder.join(name)).map_err(|error| error.kind()), Ok(()) | Err(std::io::ErrorKind::NotFound)) {
         return true;
     }
+    // (None left, and the file held by another: written as none.)
     let written = std::fs::create_dir_all(&folder).and_then(|()| crate::elevation::write_in_place(&folder, name, &serde_json::to_vec(back).unwrap_or_default()));
     if let Err(error) = &written {
         crate::journal::note(format!("calendar: an event put back is not kept ({error})"));
     }
     written.is_ok()
+}
+
+/// The UID of the event `text` holds.
+fn uid_in(text: &str) -> Option<String> {
+    crate::calendar::ics::read(text.as_bytes()).into_iter().flatten().find(|c| c.name == "VEVENT")?.text("UID")
 }
 
 /// The event `text` holds (its series and its times) in a calendar in place of what it has of it.
@@ -672,6 +677,14 @@ pub fn move_to(from: &str, uid: &str, to: &str) -> Option<String> {
     }
     let uid_taken = uid.to_string();
     if from == LOCAL {
+        // (Put back here and not written yet: it goes on from where it is kept now, not back again after.)
+        let mut own = OWN.lock().unwrap();
+        let waiting = own.back.len();
+        own.back.retain(|text| uid_in(text).as_deref() != Some(uid));
+        if own.back.len() != waiting {
+            keep_back(&own.back);
+        }
+        drop(own);
         change_local(Arc::new(move |calendar: &mut Component| local::remove(calendar, &uid_taken)));
     } else {
         super::account::change(from, move |calendar| local::remove(calendar, &uid_taken));
@@ -797,7 +810,10 @@ pub fn start(told: impl Fn() + Send + 'static) {
         own.local = Some(local);
         // (Those put back as Glance ran last, and not written with it yet.)
         let (folder, name) = back_file();
-        own.back = std::fs::read(folder.join(name)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        own.back = std::fs::read(folder.join(name)).ok().and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok()).unwrap_or_default();
+        // (One in the calendar is back already, as it was then or changed since.)
+        let shown = own.shown.clone();
+        own.back.retain(|text| uid_in(text).is_some_and(|uid| of_uid(&shown, &uid).is_empty()));
         for text in own.back.clone() {
             again(&text)(&mut own.shown);
         }
