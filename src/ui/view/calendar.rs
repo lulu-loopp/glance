@@ -31,7 +31,7 @@ const ROW: f32 = 47.0;
 const TIME: f32 = 46.0;
 const BAR: f32 = 3.0;
 const BAR_GAP: f32 = 12.0;
-const BOX: f32 = 16.0;
+const BOX: f32 = todo::BOX;
 /// How many rows the day's list is laid out for, whole, the small lane's one.
 const LIST_ROWS: usize = 4;
 /// The most dots a cell shows.
@@ -120,6 +120,8 @@ pub struct CalendarLane {
     chosen: Day,
     today: Day,
     cells: Vec<MonthCell>,
+    /// How many weeks tall its cells are drawn (see `made`), as bits.
+    weeks: u32,
     weekdays: [&'static str; 7],
     day_said: (String, String),
     rows: Vec<EventRow>,
@@ -167,7 +169,7 @@ struct DayPage {
     opacity: u32,
     said: (String, String),
     rows: Vec<EventRow>,
-    listed: Vec<DayRows>,
+    listed: Vec<ListedDay>,
 }
 
 /// A month as the months slide: its year and month, and the day chosen in it.
@@ -203,9 +205,10 @@ pub struct Form {
     caret: usize,
     anchor: usize,
     caret_on: bool,
-    when: String,
+    /// Its time, said: an event's, and a to-do's.
+    when: (String, String),
     calendar: Option<(u32, String)>,
-    /// How it repeats, said (none: it does not).
+    /// How an event repeats, said (none: it does not).
     repeat: Option<String>,
     thumb: u32,
     timed: Option<Instant>,
@@ -216,7 +219,9 @@ pub struct Form {
 /// How long the form's thumb slides to what it adds (see `add::SWITCH`), and its time's chip swells and settles as the
 /// time changes (as a layout changes).
 const SWITCH: Duration = crate::ui::calendar::add::SWITCH;
-const POP: Duration = crate::ui::motion::LARGE;
+const POP: Duration = crate::ui::motion::STANDARD;
+/// How much larger its time's chip is as it swells most (of its size): as far as anything of Glance's goes past.
+const SWELLS: f32 = 0.02;
 
 impl Form {
     /// The form `adding` as it shows on `today` at `now` in `lang`: written in where `writing`, its caret shown where
@@ -233,7 +238,7 @@ impl Form {
             caret: adding.typing.caret,
             anchor: adding.typing.anchor,
             caret_on,
-            when: adding.when_said(today, lang),
+            when: (adding.when_said(true, today, lang), adding.when_said(false, today, lang)),
             calendar,
             repeat: adding.repeat_said(lang),
             thumb: adding.thumb(now).to_bits(),
@@ -287,11 +292,9 @@ fn rows_placed(day: Day, rows: &[EventRow], now: Instant) -> (Vec<(u32, u32)>, V
     let (rise, fall) = crate::ui::motion::opening();
     let reduced = crate::ui::motion::reduced();
     ROWS_PLACED.with_borrow_mut(|placed| {
-        let kept = placed.get_or_insert_with(|| (day, Vec::new()));
-        if kept.0 != day {
-            *kept = (day, Vec::new());
-        }
-        let first = kept.1.is_empty();
+        // (A day first listed is there at once, one with nothing on it too: what is added to it then comes in.)
+        let first = placed.as_ref().is_none_or(|kept| kept.0 != day);
+        let kept = if first { placed.insert((day, Vec::new())) } else { placed.as_mut().expect("kept") };
         let mut moving = false;
         for (row, _, seen) in &mut kept.1 {
             if !rows.iter().any(|now| now.key == row.key) {
@@ -493,8 +496,8 @@ const WEEK_EN: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
 pub struct Shaped {
     title: String,
     lane: CalendarLane,
-    from_today: Vec<DayRows>,
-    from_chosen: Vec<DayRows>,
+    from_today: Vec<ListedDay>,
+    from_chosen: Vec<ListedDay>,
     next: Vec<(String, EventRow)>,
 }
 
@@ -507,7 +510,7 @@ impl Shaped {
 
 /// The calendar alone in a widget (see `Shaped`).
 pub(super) fn shaped(prefs: &Prefs, lang: Lang) -> Shaped {
-    let (title, lane, lists) = made(true, prefs, lang, true);
+    let (title, mut lane, lists) = made(true, prefs, lang, true);
     let (from_today, from_chosen) = lists.unwrap_or_default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let here = crate::calendar::zone::windows_zones::this_pc();
@@ -520,6 +523,12 @@ pub(super) fn shaped(prefs: &Prefs, lang: Lang) -> Shaped {
             }
         }
     });
+    let at = Instant::now();
+    let (from_today, today_moving) = listed(0, lane.today, from_today, at);
+    let (from_chosen, chosen_moving) = listed(1, lane.chosen, from_chosen, at);
+    if today_moving || chosen_moving {
+        lane.moving = crate::station::now_ms();
+    }
     Shaped { title, lane, from_today, from_chosen, next }
 }
 
@@ -691,29 +700,32 @@ fn paint_strip(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, 
 }
 
 /// The days `days` listed down `room`, each its line (and lunar day) over its rows, as many as fit, none where they
-/// are empty but the first (the day chosen: "没有日程" under it). Where `lane` is the lane's (the days from a day chosen)
-/// and they are its own (from the day chosen, not one sliding out), under the first day's line the add form, where it
-/// is up, and at the foot the line putting back an event just taken away.
-fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f32), days: &[DayRows], lane: Option<(&CalendarLane, bool)>, hits: &mut Vec<HitBox>) {
+/// are empty but the first (the day chosen: "没有日程" under it), each line and row as it comes and goes (see `listed`).
+/// Where `lane` is the lane's (the days from a day chosen) and they are its own (from the day chosen, not one sliding
+/// out), under the first day's line the add form, where it is up, and at the foot the line putting back an event just
+/// taken away.
+fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f32), days: &[ListedDay], lane: Option<(&CalendarLane, bool)>, hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let small = theme.small;
     let bold = Font { weight: 600.0, ..small };
     let own = lane.filter(|(_, own)| *own).map(|(lane, _)| lane);
     let lane = lane.map(|(lane, _)| lane);
+    if lane.is_some_and(|lane| lane.moving != 0) {
+        GLIDING.with(|gliding| gliding.set(true));
+    }
     // (The line coming and going: see `undo_said`.)
     let undo_on = if own.is_some() { scene.on(Hit::Calendar(CalendarHit::Undo), own.is_some_and(|lane| lane.undo.is_some())) } else { 0.0 };
     let undo = if undo_on > 0.0 { undo_said(own.and_then(|lane| lane.undo.as_ref())) } else { None };
     let foot = y + h - if undo.is_some() { ROW } else { 0.0 };
     let mut top = y;
-    if days.is_empty() {
-        frame.text(scene.lang.pick("近期没有日程", "Nothing coming up"), small, theme.text3, x + 4.0, frame.line_in(small, top, ROW), w, Align::Start);
-    }
-    // (Today chosen with nothing left on it, the days after it alone, unless it is being added to.)
+    // (Today chosen with nothing left on it, the days after it alone, unless it is being added to: its line going with
+    // the last of its rows.)
     let form = own.and_then(|lane| lane.form.as_ref());
     let (opened, form_room) = form_opened(scene, form);
-    let skipped = usize::from(days.first().is_some_and(|day| day.rows.is_empty() && lane.is_some_and(|lane| day.day == lane.today) && form.is_none()));
-    let days = &days[skipped..];
-    if days.is_empty() && skipped == 1 {
+    let left_out = days.first().is_some_and(|day| lane.is_some_and(|lane| day.day == lane.today) && form_room == 0.0 && !day.rows.iter().any(|row| row.there && row.row.is_some()));
+    let going = |day: &ListedDay| day.rows.iter().filter(|row| !row.there).fold((0.0f32, 0.0f32), |most, row| (most.0.max(row.way.room()), most.1.max(row.way.shows())));
+    let head_way = |n: usize, day: &ListedDay| if n == 0 && left_out { going(day) } else { (day.way.room(), day.way.shows()) };
+    if days.iter().enumerate().all(|(n, day)| head_way(n, day).0 <= 0.0) {
         frame.text(scene.lang.pick("近期没有日程", "Nothing coming up"), small, theme.text3, x + 4.0, frame.line_in(small, top, ROW), w, Align::Start);
     }
     // In columns as many as are as wide as a row wants, each filled down before the next: a day going on into the next
@@ -721,7 +733,7 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f
     let columns = ((w + LIST_GAP) / (LIST_COLUMN + LIST_GAP)).floor().max(1.0);
     let wide = (w - (columns - 1.0) * LIST_GAP) / columns;
     let mut column = 0.0;
-    let line = |frame: &dyn Canvas, day: &DayRows, left: f32, top: f32| {
+    let line = |frame: &dyn Canvas, day: &ListedDay, left: f32, top: f32| {
         frame.text(&day.said.0, bold, theme.text, left + 4.0, frame.line_in(bold, top, DAY_HEAD), wide, Align::Start);
         if !day.said.1.is_empty() {
             let after = left + 12.0 + frame.measure(&day.said.0, bold);
@@ -729,38 +741,50 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f
         }
     };
     'days: for (n, day) in days.iter().enumerate() {
+        let (head, shows) = head_way(n, day);
+        if head <= 0.0 {
+            continue;
+        }
         // (A day's line only with room for a row after it.)
         let first = if n == 0 { form_room } else { 0.0 };
-        while top + DAY_HEAD + first + ROW > foot {
+        while top + (DAY_HEAD + ROW) * head + first > foot + 0.01 {
             column += 1.0;
             top = y;
-            if column >= columns || DAY_HEAD + first + ROW > foot - y {
+            if column >= columns || (DAY_HEAD + ROW) * head + first > foot - y + 0.01 {
                 break 'days;
             }
         }
         let left = x + column * (wide + LIST_GAP);
-        line(frame, day, left, top);
-        top += DAY_HEAD;
+        faded(frame, shows, || line(frame, day, left, top));
+        top += DAY_HEAD * head;
         if n == 0 {
             paint_form_opening(frame, scene, (left - 4.0, top, wide + 8.0), form, opened, hits);
             top += form_room;
         }
-        if day.rows.is_empty() {
-            frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), wide, Align::Start);
-            top += ROW;
-        }
-        for row in &day.rows {
-            if top + ROW > foot {
+        for ListedRow { row, there, way } in &day.rows {
+            let tall = ROW * way.room();
+            if tall <= 0.0 || (n == 0 && left_out && *there) {
+                continue;
+            }
+            if top + tall > foot + 0.01 {
                 column += 1.0;
                 top = y;
-                if column >= columns || DAY_HEAD + ROW > foot - y {
+                if column >= columns || DAY_HEAD + tall > foot - y + 0.01 {
                     break 'days;
                 }
                 line(frame, day, x + column * (wide + LIST_GAP), top);
                 top += DAY_HEAD;
             }
-            paint_row(frame, scene, (x + column * (wide + LIST_GAP), top, wide), row, hits);
-            top += ROW;
+            let left = x + column * (wide + LIST_GAP);
+            let mut drawn = Vec::new();
+            faded(frame, way.shows(), || match row {
+                Some(row) => paint_row(frame, scene, (left, top, wide), row, &mut drawn),
+                None => frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), wide, Align::Start),
+            });
+            if *there {
+                hits.extend(drawn);
+            }
+            top += tall;
         }
     }
     if let Some(title) = &undo {
@@ -768,6 +792,114 @@ fn paint_days(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32, f32, f32, f
         paint_undo(frame, scene, (x, foot, w.min(LIST_COLUMN.max(w / 2.0))), title, hits);
         frame.unfade();
     }
+}
+
+/// How far a line of a list has come (see `motion::Roster`), as bits: how much of its room it takes, and how clear it is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Way(u32, u32);
+
+impl Way {
+    fn room(self) -> f32 {
+        f32::from_bits(self.0)
+    }
+
+    fn shows(self) -> f32 {
+        f32::from_bits(self.1)
+    }
+}
+
+/// A day of the days listed as it is drawn, and a row of it (none: that it has none), each as far as it has come or gone,
+/// a row with whether it is listed still.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct ListedDay {
+    day: Day,
+    said: (String, String),
+    way: Way,
+    rows: Vec<ListedRow>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct ListedRow {
+    row: Option<EventRow>,
+    there: bool,
+    way: Way,
+}
+
+/// A line of the days listed: a day's own, or a row of it (none: that it has none).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum LineOf {
+    Day(i64),
+    Row(i64, Option<u64>),
+}
+
+/// What a line of the days listed says.
+enum Said {
+    Day(Day, (String, String)),
+    Row(Option<EventRow>),
+}
+
+/// The days `days` as they are drawn, resting (those of a day sliding out).
+fn at_rest(days: Vec<DayRows>) -> Vec<ListedDay> {
+    let mut roster = crate::ui::motion::Roster::new();
+    let mut said = std::collections::HashMap::new();
+    let (days, _) = listed_in(&mut roster, &mut said, days, Instant::now());
+    days
+}
+
+/// The days `days` of the list `list` (from today, from the day chosen), from `day` on, as they are drawn at `now`, each
+/// line making its room as it comes and giving it back as it goes: and whether any is on its way. From another day, all
+/// at once.
+fn listed(list: usize, day: Day, days: Vec<DayRows>, now: Instant) -> (Vec<ListedDay>, bool) {
+    type Kept = (Day, crate::ui::motion::Roster<LineOf>, std::collections::HashMap<LineOf, Said>);
+    thread_local! {
+        static LISTS: std::cell::RefCell<[Option<Kept>; 2]> = const { std::cell::RefCell::new([None, None]) };
+    }
+    LISTS.with_borrow_mut(|lists| {
+        let kept = &mut lists[list];
+        if kept.as_ref().is_none_or(|kept| kept.0 != day) {
+            *kept = Some((day, crate::ui::motion::Roster::new(), std::collections::HashMap::new()));
+        }
+        let (_, roster, said) = kept.as_mut().expect("kept");
+        listed_in(roster, said, days, now)
+    })
+}
+
+/// As `listed` says, by the lines kept in `roster` and what each `said` last.
+fn listed_in(roster: &mut crate::ui::motion::Roster<LineOf>, said: &mut std::collections::HashMap<LineOf, Said>, days: Vec<DayRows>, now: Instant) -> (Vec<ListedDay>, bool) {
+    let mut lines = Vec::new();
+    for DayRows { day, said: line, rows } in days {
+        let n = day.number();
+        lines.push(LineOf::Day(n));
+        said.insert(LineOf::Day(n), Said::Day(day, line));
+        if rows.is_empty() {
+            lines.push(LineOf::Row(n, None));
+            said.insert(LineOf::Row(n, None), Said::Row(None));
+        }
+        for row in rows {
+            let of = LineOf::Row(n, Some(row.key));
+            lines.push(of);
+            said.insert(of, Said::Row(Some(row)));
+        }
+    }
+    let moving = roster.list(now, lines.into_iter().map(|line| (line, false)));
+    let mut shown: Vec<ListedDay> = Vec::new();
+    for (line, there) in roster.rows() {
+        let way = Way(roster.room(line).to_bits(), roster.shows(line).to_bits());
+        match said.get(line) {
+            Some(Said::Day(day, said)) => shown.push(ListedDay { day: *day, said: said.clone(), way, rows: Vec::new() }),
+            Some(Said::Row(row)) => {
+                if let Some(day) = shown.last_mut() {
+                    day.rows.push(ListedRow { row: row.clone(), there, way });
+                }
+            }
+            None => {}
+        }
+    }
+    if !moving {
+        let kept: std::collections::HashSet<LineOf> = roster.rows().map(|(line, _)| *line).collect();
+        said.retain(|line, _| kept.contains(line));
+    }
+    (shown, moving)
 }
 
 /// How open the add form is drawn (0 to 1: the room made for it as it opens, taken back as it closes, see
@@ -778,9 +910,23 @@ fn form_opened(scene: &Scene, form: Option<&Form>) -> (f32, f32) {
 }
 
 /// The add form at (`x`, `y`), `width` across, in the room made for it as it opens (see `form_opened`): clipped to it,
-/// fading in with it. (Closed, it is no longer there to draw: its room closes up.)
+/// fading in with it, and, closed, out with it, as it was last drawn, pressed nowhere.
 fn paint_form_opening(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32), form: Option<&Form>, opened: f32, hits: &mut Vec<HitBox>) {
-    let Some(form) = form else { return };
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Form>> = const { std::cell::RefCell::new(None) };
+    }
+    let Some(form) = form else {
+        let last = LAST.with_borrow_mut(|last| if opened > 0.0 { last.clone() } else { last.take() });
+        if let Some(last) = last {
+            frame.clip(x - 4.0, y, width + 8.0, FORM * opened);
+            frame.fade(opened);
+            paint_form(frame, scene, (x, y + FORM_TOP, width), &last, &mut Vec::new());
+            frame.unfade();
+            frame.unclip();
+        }
+        return;
+    };
+    LAST.with_borrow_mut(|last| *last = Some(Form { writing: false, moving: 0, ..form.clone() }));
     if opened >= 1.0 {
         return paint_form(frame, scene, (x, y + FORM_TOP, width), form, hits);
     }
@@ -827,19 +973,31 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
         (page.off.to_bits(), page.opacity.to_bits())
     }
     let (mut month_at, mut months) = (Some(IN_PLACE), Vec::new());
+    let mut weeks = (cells.len() / 7) as f32;
     let (mut day_at, mut other_days) = (Some(IN_PLACE), Vec::new());
     let mut moving = choosing(at).is_some();
     if full {
         if let Some(pages) = MONTHS.with_borrow(|pages| pages.as_ref().map(|pages| (pages.shown(at), pages.settled(at)))) {
             moving |= !pages.1;
             month_at = None;
+            // (As many weeks tall as each month in view has, as far as it is in view: the grid growing or shrinking as
+            // they slide, what is under it with it.)
+            let (mut seen, mut tall) = (0.0, 0.0);
             for page in pages.0 {
+                let share = page.opacity * (1.0 - page.off.abs()).max(0.0);
+                seen += share;
                 if page.key.0 == (year, month) {
                     month_at = Some(place(&page));
+                    tall += share * (cells.len() / 7) as f32;
                 } else {
                     let (off, opacity) = place(&page);
-                    months.push(MonthPage { off, opacity, chosen: page.key.1, cells: made.month(page.key.0, week_start).1 });
+                    let cells = made.month(page.key.0, week_start).1;
+                    tall += share * (cells.len() / 7) as f32;
+                    months.push(MonthPage { off, opacity, chosen: page.key.1, cells });
                 }
+            }
+            if seen > 0.0 {
+                weeks = tall / seen;
             }
         }
         if let Some(pages) = DAYS.with_borrow(|pages| pages.as_ref().map(|pages| (pages.shown(at), pages.settled(at)))) {
@@ -852,7 +1010,7 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
                     let (off, opacity) = place(&page);
                     let day = page.key;
                     let said = (day_said(day, today, lang), day_noted(day, lunar_on, holidays, lang));
-                    let listed = if listed { made.days_from(day, true) } else { Vec::new() };
+                    let listed = if listed { at_rest(made.days_from(day, true)) } else { Vec::new() };
                     other_days.push(DayPage { off, opacity, said, rows: made.rows(&made.day(day), day), listed });
                 }
             }
@@ -878,6 +1036,7 @@ fn made(full: bool, prefs: &Prefs, lang: Lang, listed: bool) -> (String, Calenda
         chosen,
         today,
         cells: if full { cells } else { Vec::new() },
+        weeks: weeks.to_bits(),
         weekdays: crate::ui::calendar::weekdays_from(if zh { WEEK_ZH } else { WEEK_EN }, week_start),
         day_said: (said_day, lunar_said),
         rows: if full {
@@ -1138,7 +1297,7 @@ pub(crate) fn when_said(when: &When, here: &dyn Zone, zh: bool) -> String {
             format!("{weekday}, {} {}", &MONTHS_EN[day.month as usize - 1][..3], day.day)
         }
     };
-    let to = lang.pick(" 至 ", " to ");
+    let to = " – ";
     match *when {
         When::Days { first, end } => {
             let last = end.plus(-1);
@@ -1579,10 +1738,14 @@ fn paint_day(frame: &dyn Canvas, scene: &Scene, (left, y, width, tall): (f32, f3
     let undo = if undo_on > 0.0 { undo_said(own.and_then(|lane| lane.undo.as_ref())) } else { None };
     let list = if undo.is_some() { ((room / ROW).floor() - 1.0).max(1.0) * ROW } else { room };
     frame.clip(left - 4.0, top, width + 8.0, room);
-    // (That there are none, coming in as the last goes.)
-    if rows.is_empty() {
-        let going = own.map_or(&[][..], |lane| &lane.rows_going[..]).iter().map(|(.., clear)| f32::from_bits(*clear)).fold(0.0, f32::max);
-        faded(frame, 1.0 - going, || frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), width, Align::Start));
+    // (That there are none, coming in as the last goes and going as the first comes.)
+    let clearest = match own {
+        Some(lane) => lane.rows_at.iter().map(|(_, clear)| *clear).chain(lane.rows_going.iter().map(|(.., clear)| *clear)).map(f32::from_bits).fold(0.0, f32::max),
+        None if rows.is_empty() => 0.0,
+        None => 1.0,
+    };
+    if clearest < 1.0 {
+        faded(frame, 1.0 - clearest, || frame.text(scene.lang.pick("没有日程", "No events"), small, theme.text3, left + 4.0, frame.line_in(small, top, ROW), width, Align::Start));
     }
     // The rows, scrolled where they are more than their room holds (each taking presses only where it shows).
     let most = (rows.len() as f32 * ROW - list).max(0.0);
@@ -1634,7 +1797,7 @@ fn paint_grid(frame: &dyn Canvas, scene: &Scene, (left, mut top, width): (f32, f
         GLIDING.with(|gliding| gliding.set(true));
     }
     let cell_tall = lane.cell as f32;
-    let grid_tall = (lane.cells.len() / 7) as f32 * cell_tall;
+    let grid_tall = f32::from_bits(lane.weeks) * cell_tall;
     let page = width + PAGE_GAP;
     let sliding = !lane.months.is_empty() || lane.month_at != Some(IN_PLACE);
     if sliding {
@@ -1769,7 +1932,7 @@ fn paint_undo(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f3
     let (bx, by, bh) = (x + w - button_w - 5.0, top + 5.0, h - 10.0);
     let hit = Hit::Calendar(CalendarHit::Undo);
     frame.zoomed(bx + button_w / 2.0, by + bh / 2.0, scene.pressed(hit), &mut || {
-        frame.fill_rounded(theme.track.mix(theme.hover, scene.lit(hit)), bx, by, button_w, bh, theme.control_radius.min(8.0));
+        frame.fill_rounded(theme.track.mix(theme.hover, scene.lit(hit)), bx, by, button_w, bh, theme.plate_round(bh));
         centred(frame, label, small, theme.text, bx, frame.line_in(small, by, bh), button_w);
     });
     hits.push((bx, by, button_w, bh, hit));
@@ -1819,9 +1982,10 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     let inner = x + FORM_PAD;
     let says = [(true, scene.lang.pick("日程", "Event")), (false, scene.lang.pick("待办", "To-do"))];
     let pad = 2.0;
+    let line = FORM_ROW - 2.0 * pad;
     let wide: Vec<f32> = says.iter().map(|(_, words)| frame.measure(words, small) + 20.0).collect();
     let track = pad * 2.0 + wide.iter().sum::<f32>();
-    frame.fill_rounded(theme.track, inner, row, track, FORM_ROW, 10.0);
+    frame.fill_rounded(theme.track, inner, row, track, FORM_ROW, crate::ui::plate::track_round(theme, line, pad));
     let span = |i: usize| (inner + pad + wide[..i].iter().sum::<f32>(), wide[i]);
     let chosen = usize::from(!form.event);
     // (Where its thumb is, 0 on what adds an event, 1 on what adds a to-do: see `add::Adding::thumb`.)
@@ -1829,16 +1993,16 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     let (todo_x, todo_w) = span(1);
     let at = f32::from_bits(form.thumb);
     let (thumb_x, thumb_w) = (event_x + (todo_x - event_x) * at, event_w + (todo_w - event_w) * at);
-    crate::ui::pick::thumb(frame, theme, (thumb_x, row + pad, thumb_w, FORM_ROW - 2.0 * pad), 8.0, 0.0);
+    crate::ui::pick::thumb(frame, theme, (thumb_x, row + pad, thumb_w, line), theme.plate_round(line), 0.0);
     for (i, (event, words)) in says.iter().enumerate() {
         let (bx, bw) = span(i);
         let hit = Hit::Calendar(CalendarHit::Kind(*event));
         let lit = if i != chosen { scene.lit(hit) } else { 0.0 };
         if lit > 0.0 {
-            frame.fill_rounded(theme.hover.alpha(lit), bx, row + pad, bw, FORM_ROW - 2.0 * pad, 8.0);
+            frame.fill_rounded(theme.hover.alpha(lit), bx, row + pad, bw, line, theme.plate_round(line));
         }
         let ink = if i == chosen { theme.text } else { theme.text2.mix(theme.text, lit) };
-        centred(frame, words, small, ink, bx, frame.line_in(small, row, FORM_ROW), bw);
+        frame.zoomed(bx + bw / 2.0, row + FORM_ROW / 2.0, scene.pressed(hit), &mut || centred(frame, words, small, ink, bx, frame.line_in(small, row, FORM_ROW), bw));
         hits.push((bx, row, bw, FORM_ROW, hit));
     }
     // Its words, after the segments, scrolled so that the caret shows.
@@ -1848,9 +2012,15 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     let middle = row + FORM_ROW / 2.0;
     let line_y = frame.line_top(font, middle);
     let (caret_top, caret_tall) = (middle - font.size * 0.65, font.size * 1.3);
+    // (What is an event's alone goes with the thumb to a to-do, what is said of the one before that of the other comes.)
+    let of_event = 1.0 - at;
+    let (event_words, todo_words) = ((1.0 - 2.0 * at).clamp(0.0, 1.0), (2.0 * at - 1.0).clamp(0.0, 1.0));
     if form.text.is_empty() {
-        let says = if form.event { scene.lang.pick("添加日程，回车保存", "Add an event, Enter to save") } else { scene.lang.pick("添加待办，回车保存", "Add a to-do, Enter to save") };
-        frame.text(&fitted(frame, says, font, room), font, theme.text3, words_left, line_y, room + 1.0, Align::Start);
+        for (says, clear) in [(scene.lang.pick("添加日程，回车保存", "Add an event, Enter to save"), event_words), (scene.lang.pick("添加待办，回车保存", "Add a to-do, Enter to save"), todo_words)] {
+            if clear > 0.0 {
+                faded(frame, clear, || frame.text(&fitted(frame, says, font, room), font, theme.text3, words_left, line_y, room + 1.0, Align::Start));
+            }
+        }
     }
     let text = String::from_utf16_lossy(&form.text);
     let before = |at: usize| frame.measure(&String::from_utf16_lossy(&form.text[..at.min(form.text.len())]), font);
@@ -1874,11 +2044,10 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     let chips = row + FORM_ROW + FORM_GAP;
     let line = |middle: f32| frame.line_top(small, middle);
     let middle = chips + CHIP / 2.0;
-    // (Popping as it changes: larger a moment, and back.)
-    let popped = |since: Option<Instant>| {
-        let pop = since.map_or(0.0, |since| (now.saturating_duration_since(since).as_secs_f32() / POP.as_secs_f32()).min(1.0));
-        1.0 + 0.1 * (std::f32::consts::PI * pop).sin() * (1.0 - pop)
-    };
+    // (Swelling a little as it changes, and back.)
+    let since = form.timed.max(form.repeated);
+    let swell = since.filter(|_| !crate::ui::motion::reduced()).map_or(0.0, |since| (now.saturating_duration_since(since).as_secs_f32() / POP.as_secs_f32()).min(1.0));
+    let swell = 1.0 + SWELLS * (std::f32::consts::PI * swell).sin();
     // Its time, and how an event repeats, are one chip, a line between them (each says when it is, each pressed for its
     // own): how it repeats by its mark alone where it does not. The time's words as far as they fit beside the others
     // at their least, then those of how it repeats, the calendar's name giving way to both, down to its colour alone.
@@ -1886,51 +2055,72 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     const COLOUR: f32 = 9.0 + 9.0 + 9.0;
     const CLOCK: f32 = 9.0 + 14.0 + 5.0;
     let all = width - 2.0 * FORM_PAD;
-    let calendar = form.calendar.as_ref().filter(|_| form.event);
-    let calendar_least = if calendar.is_some() { 6.0 + COLOUR } else { 0.0 };
-    let repeat_least = if form.event { MARK } else { 0.0 };
-    let when = fitted(frame, &form.when, small, (all - CLOCK - 9.0 - repeat_least - calendar_least).max(0.0));
-    let when_words = frame.measure(&when, small);
-    let when_wide = CLOCK + when_words + 9.0;
-    let repeat = form.repeat.as_ref().filter(|_| form.event).map(|said| fitted(frame, said, small, (all - when_wide - MARK - 5.0 - calendar_least).max(0.0)));
-    let repeat_wide = repeat_least + repeat.as_ref().map_or(0.0, |said| 5.0 + frame.measure(said, small));
-    let whole = when_wide + repeat_wide;
-    let mut parts = vec![(inner, when_wide, Hit::Calendar(CalendarHit::When))];
-    if form.event {
-        parts.push((inner + when_wide, repeat_wide, Hit::Calendar(CalendarHit::Repeat)));
-    }
-    let scale = parts.iter().map(|(.., hit)| scene.pressed(*hit)).product::<f32>() * popped(form.timed) * popped(form.repeated);
+    let calendar_least = if form.calendar.is_some() { 6.0 + COLOUR } else { 0.0 };
+    let when_of = |said: &str, others: f32| {
+        let words = fitted(frame, said, small, (all - CLOCK - 9.0 - others).max(0.0)).into_owned();
+        let wide = CLOCK + frame.measure(&words, small) + 9.0;
+        (words, wide)
+    };
+    let (event_when, event_wide) = when_of(&form.when.0, MARK + calendar_least);
+    let (todo_when, todo_wide) = when_of(&form.when.1, 0.0);
+    let repeat = form.repeat.as_ref().map(|said| fitted(frame, said, small, (all - event_wide - MARK - 5.0 - calendar_least).max(0.0)));
+    let repeat_wide = MARK + repeat.as_ref().map_or(0.0, |said| 5.0 + frame.measure(said, small));
+    // (As wide as what is said on it, on its way from the one to the other.)
+    let when_wide = event_wide + (todo_wide - event_wide) * at;
+    let whole = when_wide + repeat_wide * of_event;
+    let round = theme.plate_round(CHIP);
+    let when_hit = Hit::Calendar(CalendarHit::When);
+    let repeat_hit = Hit::Calendar(CalendarHit::Repeat);
+    let scale = scene.pressed(when_hit) * scene.pressed(repeat_hit) * swell;
     frame.zoomed(inner + whole / 2.0, middle, scale, &mut || {
-        for (left, wide, hit) in &parts {
-            frame.clip(*left, chips, *wide, CHIP);
-            frame.fill_rounded(theme.track.mix(theme.hover, scene.lit(*hit)), inner, chips, whole, CHIP, 8.0);
-            frame.unclip();
-        }
-        frame.icon(Icon::Clock, Point { x: inner + 9.0 + 7.0, y: middle }, 13.0, theme.text2);
-        frame.text(&when, small, theme.text, inner + CLOCK, line(middle), when_words + 2.0, Align::Start);
-        if form.event {
-            let left = inner + when_wide;
-            frame.fill(theme.text3.alpha(0.5), left, chips + 6.0, 1.0, CHIP - 12.0);
-            frame.icon(Icon::Repeat, Point { x: left + 9.0 + 6.5, y: middle }, 13.0, theme.text2);
-            if let Some(said) = &repeat {
-                frame.text(said, small, theme.text, left + 9.0 + 13.0 + 5.0, line(middle), repeat_wide, Align::Start);
+        for (left, wide, hit) in [(inner, when_wide, when_hit), (inner + when_wide, whole - when_wide, repeat_hit)] {
+            if wide > 0.0 {
+                frame.clip(left, chips, wide, CHIP);
+                frame.fill_rounded(theme.track.mix(theme.hover, scene.lit(hit)), inner, chips, whole, CHIP, round);
+                frame.unclip();
             }
         }
+        frame.icon(Icon::Clock, Point { x: inner + 9.0 + 7.0, y: middle }, 13.0, theme.text2);
+        frame.clip(inner, chips, whole, CHIP);
+        for (words, clear) in [(&event_when, event_words), (&todo_when, todo_words)] {
+            if clear > 0.0 {
+                faded(frame, clear, || frame.text(words, small, theme.text, inner + CLOCK, line(middle), frame.measure(words, small) + 2.0, Align::Start));
+            }
+        }
+        if of_event > 0.0 {
+            faded(frame, of_event, || {
+                let left = inner + when_wide;
+                frame.fill(theme.text3.alpha(0.5), left, chips + 6.0, 1.0, CHIP - 12.0);
+                frame.icon(Icon::Repeat, Point { x: left + 9.0 + 6.5, y: middle }, 13.0, theme.text2);
+                if let Some(said) = &repeat {
+                    frame.text(said, small, theme.text, left + 9.0 + 13.0 + 5.0, line(middle), repeat_wide, Align::Start);
+                }
+            });
+        }
+        frame.unclip();
     });
-    hits.extend(parts.iter().map(|&(left, wide, hit)| (left, chips, wide, CHIP, hit)));
-    if let Some((colour, name)) = calendar {
-        let at = inner + whole + 6.0;
-        let left = all - whole - 6.0 - COLOUR - 6.0;
+    hits.push((inner, chips, when_wide, CHIP, when_hit));
+    if form.event {
+        hits.push((inner + when_wide, chips, whole - when_wide, CHIP, repeat_hit));
+    }
+    if let Some((colour, name)) = form.calendar.as_ref().filter(|_| of_event > 0.0) {
+        let left = inner + whole + 6.0;
+        let room = all - event_wide - repeat_wide - 6.0 - COLOUR - 6.0;
         // (A letter and a mark that it was cut are no name.)
-        let name = if left >= frame.measure(name, small).min(28.0) { fitted(frame, name, small, left) } else { "".into() };
+        let name = if room >= frame.measure(name, small).min(28.0) { fitted(frame, name, small, room) } else { "".into() };
         let wide = COLOUR + if name.is_empty() { 0.0 } else { 6.0 + frame.measure(&name, small) };
         let hit = Hit::Calendar(CalendarHit::Calendars);
-        frame.zoomed(at + wide / 2.0, middle, scene.pressed(hit), &mut || {
-            frame.fill_rounded(theme.track.mix(theme.hover, scene.lit(hit)), at, chips, wide, CHIP, 8.0);
-            frame.fill_circle(Color::hex(*colour, 1.0), Point { x: at + 9.0 + 4.5, y: middle }, 4.5);
-            frame.text(&name, small, theme.text, at + 9.0 + 9.0 + 6.0, line(middle), wide, Align::Start);
+        faded(frame, of_event, || {
+            frame.zoomed(left + wide / 2.0, middle, scene.pressed(hit), &mut || {
+                frame.fill_rounded(theme.track.mix(theme.hover, scene.lit(hit)), left, chips, wide, CHIP, round);
+                // (A calendar's square, as its events' card and the settings mark it.)
+                frame.fill_rounded(Color::hex(*colour, 1.0), left + 9.0, middle - 4.5, 9.0, 9.0, 3.0);
+                frame.text(&name, small, theme.text, left + 9.0 + 9.0 + 6.0, line(middle), wide, Align::Start);
+            });
         });
-        hits.push((at, chips, wide, CHIP, hit));
+        if form.event {
+            hits.push((left, chips, wide, CHIP, hit));
+        }
     }
     if form.moving != 0 {
         GLIDING.with(|gliding| gliding.set(true));
@@ -1967,16 +2157,8 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
         RowOf::Event { .. } => frame.fill_rounded(Color::hex(row.colour, fade), mark_x, y + 8.0, BAR, ROW - 16.0, BAR / 2.0),
         RowOf::Todo { n, key, done } => {
             let hit = Hit::Calendar(CalendarHit::Tick(n, key));
-            let (mark, on_mark) = super::todo::mark(theme);
             let bx = mark_x - (BOX - BAR) / 2.0;
-            let by = middle - BOX / 2.0;
-            if done {
-                frame.fill_rounded(mark.alpha(fade), bx, by, BOX, BOX, BOX / 2.0);
-                frame.icon(Icon::Check, Point { x: bx + BOX / 2.0, y: middle }, BOX * 0.72, on_mark);
-            } else {
-                let edge = theme.text2.mix(mark, scene.lit(hit));
-                frame.zoomed(bx + BOX / 2.0, middle, scene.pressed(hit), &mut || frame.stroke_rounded(Fill::Solid(edge), bx + 0.8, by + 0.8, BOX - 1.6, BOX - 1.6, BOX / 2.0, 1.6));
-            }
+            super::todo::paint_box(frame, theme, (bx, middle - BOX / 2.0), if done { 1.0 } else { 0.0 }, scene.lit(hit), scene.pressed(hit), fade);
             hits.push((bx - 6.0, y, BOX + 12.0, ROW, hit));
         }
     }

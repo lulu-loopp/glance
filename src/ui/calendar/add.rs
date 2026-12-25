@@ -123,9 +123,9 @@ impl Adding {
         }
     }
 
-    /// How it repeats, as its chip says it (none: it does not).
+    /// How an event repeats, as its chip says it (none: it does not).
     pub fn repeat_said(&self, lang: Lang) -> Option<String> {
-        self.repeat.filter(|_| self.event).map(|repeat| repeat.said_short(repeat.first_from(first_day(self.when)), lang))
+        self.repeat.map(|repeat| repeat.said_short(repeat.first_from(first_day(self.when)), lang))
     }
 
     /// Its time from the first day it comes on.
@@ -160,10 +160,11 @@ impl Adding {
         self.repeat = self.repeat.map(|repeat| Repeat { clamped, ..repeat });
     }
 
-    /// Its time, as its chip says it, on `today`, in `lang`.
-    pub fn when_said(&self, today: Day, lang: Lang) -> String {
+    /// Its time, as its chip says it, on `today`, in `lang`: an event's (`event`), or a to-do's (both told, the one
+    /// giving way to the other as what is added is switched).
+    pub fn when_said(&self, event: bool, today: Day, lang: Lang) -> String {
         let zh = lang == Lang::Zh;
-        if !self.event {
+        if !event {
             return self.due.map_or_else(|| lang.pick("不设日期", "No date").to_string(), |due| due.label(today, zh));
         }
         let day = |day: Day| Due { day, time: None }.label(today, zh);
@@ -299,20 +300,20 @@ mod tests {
         let today = Day::of(2026, 12, 1).unwrap();
         let at = |d: Day, h: i64| zone::instant(here.as_ref(), values::wall(d, h * 3600));
         let mut adding = Adding::new(today, at(today, 10), None);
-        assert_eq!(adding.when_said(today, Lang::Zh), "今天 11:00 – 12:00");
-        assert_eq!(adding.when_said(today, Lang::En), "Today 11:00 – 12:00");
+        assert_eq!(adding.when_said(adding.event, today, Lang::Zh), "今天 11:00 – 12:00");
+        assert_eq!(adding.when_said(adding.event, today, Lang::En), "Today 11:00 – 12:00");
         adding.set_when(When::Timed { start: at(today, 22), end: at(today.plus(1), 1) });
-        assert_eq!(adding.when_said(today, Lang::Zh), "今天 22:00 – 明天 01:00");
+        assert_eq!(adding.when_said(adding.event, today, Lang::Zh), "今天 22:00 – 明天 01:00");
         adding.set_when(When::Days { first: today.plus(1), end: today.plus(2) });
-        assert_eq!(adding.when_said(today, Lang::Zh), "明天 全天");
+        assert_eq!(adding.when_said(adding.event, today, Lang::Zh), "明天 全天");
         adding.set_when(When::Days { first: today.plus(1), end: today.plus(4) });
-        assert_eq!(adding.when_said(today, Lang::Zh), "明天 – 周五 全天");
+        assert_eq!(adding.when_said(adding.event, today, Lang::Zh), "明天 – 周五 全天");
         adding.switch(false);
-        assert_eq!(adding.when_said(today, Lang::Zh), "今天");
+        assert_eq!(adding.when_said(adding.event, today, Lang::Zh), "今天");
         adding.set_due(Some(Due { day: today.plus(1), time: Some((18, 30)) }));
-        assert_eq!(adding.when_said(today, Lang::Zh), "明天 18:30");
+        assert_eq!(adding.when_said(adding.event, today, Lang::Zh), "明天 18:30");
         adding.set_due(None);
-        assert_eq!(adding.when_said(today, Lang::En), "No date");
+        assert_eq!(adding.when_said(adding.event, today, Lang::En), "No date");
     }
 
     /// An event that repeats goes to another day with its weekdays, begins on the first day it comes on, and does not
@@ -325,7 +326,7 @@ mod tests {
         let at = |d: Day, h: i64| zone::instant(here.as_ref(), values::wall(d, h * 3600));
         let mut adding = Adding::new(today, at(today, 10), None);
         adding.set_repeat(Some(Repeat { weekdays: [false, false, false, false, true, false, false], ..Repeat::every(Unit::Week, today, false) }));
-        assert_eq!(adding.when_said(today, Lang::Zh), "后天 11:00 – 12:00", "from Friday");
+        assert_eq!(adding.when_said(adding.event, today, Lang::Zh), "后天 11:00 – 12:00", "from Friday");
         assert_eq!(adding.repeat_said(Lang::Zh).as_deref(), Some("每周五"));
         adding.set_when(When::Timed { start: at(today.plus(1), 11), end: at(today.plus(1), 12) });
         assert_eq!(adding.repeat_said(Lang::Zh).as_deref(), Some("每周六"), "a day on");
@@ -343,7 +344,9 @@ mod tests {
         assert_eq!(adding.repeat, None);
         adding.set_when(was);
         assert_eq!(adding.repeat, friday);
+        // (Switched to a to-do and back, it repeats as it did.)
         adding.switch(false);
-        assert_eq!(adding.repeat_said(Lang::Zh), None);
+        adding.switch(true);
+        assert_eq!(adding.repeat, friday);
     }
 }

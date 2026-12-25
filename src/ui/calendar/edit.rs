@@ -23,8 +23,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetCapture, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, SetForegroundWindow, MSG, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetCapture, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, SetForegroundWindow, MSG, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN};
 
 use crate::calendar::edit::{Change, Field, Scope};
 use crate::calendar::events::{Slot, When};
@@ -51,7 +51,9 @@ const TITLE: f32 = crate::ui::view::calendar::CARD_TITLE;
 const ROW: f32 = crate::ui::view::calendar::CARD_ROW;
 /// How far each line of a row's words after its first is below the one before.
 const LINE: f32 = 20.0;
-const SCOPE: f32 = 30.0;
+/// How far apart the lines of a title read on more than one are.
+const TITLE_LINE: f32 = 24.0;
+const SCOPE: f32 = crate::ui::plate::LINE;
 const FOOT: f32 = 40.0;
 /// How far a row's words are in from its icon's edge, and its icon from the row's.
 const INSET: f32 = 8.0;
@@ -64,7 +66,13 @@ const ABOVE: f32 = 10.0;
 /// a colour's square and the gap between them, the line naming the colour under the pointer.
 const SUB_W: f32 = 236.0;
 const SUB_PAD: f32 = 6.0;
-const SUB_ROW: f32 = 34.0;
+const SUB_ROW: f32 = 32.0;
+/// The most calendars its list shows at once, the rest scrolled to.
+const SUB_MOST: usize = crate::ui::menu::LIST_ROWS;
+/// How wide the place of the event's colour is, at the end of its calendar's row.
+const COLOUR: f32 = 34.0;
+/// The most lines a title and a place that cannot be changed are read on.
+const READ_LINES: usize = 3;
 const SWATCH: f32 = 26.0;
 const SWATCH_GAP: f32 = 6.0;
 const SWATCH_NAME: f32 = 22.0;
@@ -140,6 +148,8 @@ struct Sub {
     toward: crate::ui::appear::Toward,
     along: f32,
     area: (f32, f32),
+    /// How far down its list is scrolled (DIPs), as it goes there.
+    scroll: crate::ui::motion::Transition,
 }
 
 impl Sub {
@@ -273,8 +283,12 @@ struct Card {
     /// plate alike); whether any is on its way still (drawn each frame of the screen till they are there: see `tick`).
     lights: crate::ui::motion::Lights<EditHit>,
     lighting: bool,
+    /// The values moving on it (the thumb of which times are changed, the fields' rings).
+    moves: crate::ui::plate::Moves,
     hits: Vec<(f32, f32, f32, f32, EditHit)>,
     sub_hits: Vec<(f32, f32, f32, f32, EditHit)>,
+    /// How far down the list on the plate under a row is, as it is drawn (see `Sub::scroll`).
+    sub_scroll: std::cell::Cell<f32>,
     /// When its caret is next drawn.
     due: Option<Instant>,
     before: HWND,
@@ -528,7 +542,7 @@ pub fn tick(now: Instant) -> Option<Duration> {
     let subs = subs_going(now);
     let up = CARD.with_borrow_mut(|card| {
         let card = card.as_mut()?;
-        let coming = !card.appear(now).done() || card.sub.as_ref().is_some_and(|sub| !sub.appear(now).done());
+        let coming = !card.appear(now).done() || card.moves.moving(now) || card.sub.as_ref().is_some_and(|sub| !sub.appear(now).done() || !sub.scroll.done(now));
         let gliding = card.glide(now);
         if card.lighting || coming || gliding || card.due.is_some_and(|due| due <= now) {
             card.redraw();
@@ -634,6 +648,8 @@ impl Card {
             lights: Default::default(),
             lighting: false,
             hits: Vec::new(),
+            sub_scroll: Default::default(),
+            moves: Default::default(),
             sub_hits: Vec::new(),
             due: None,
             before: HWND::default(),
@@ -839,16 +855,14 @@ impl Card {
             // (Each as wide as its words want, the room left shared out.)
             let scopes: &[Scope] = if shown.splits { &[Scope::One, Scope::Later, Scope::All] } else { &[Scope::One, Scope::All] };
             let wide: Vec<f32> = scopes.iter().map(|scope| self.plate.gfx.measure(self.scope_said(*scope), self.font())).collect();
-            let over = (inner - wide.iter().sum::<f32>()) / scopes.len() as f32;
-            let mut x = PAD;
-            for (scope, wide) in scopes.iter().zip(wide) {
-                placed.push(((x, y, wide + over, SCOPE), EditHit::Scope(*scope)));
-                x += wide + over;
+            for (scope, span) in scopes.iter().zip(crate::ui::plate::side_by_side((PAD, y, inner, SCOPE), &wide)) {
+                placed.push((span, EditHit::Scope(*scope)));
             }
             y += SCOPE + 8.0;
         }
-        placed.push(((PAD, y, inner, TITLE), EditHit::Title));
-        y += TITLE + crate::ui::view::calendar::CARD_TITLE_GAP;
+        let title = TITLE + (self.title_lines(shown).len() as f32 - 1.0) * TITLE_LINE;
+        placed.push(((PAD, y, inner, title), EditHit::Title));
+        y += title + crate::ui::view::calendar::CARD_TITLE_GAP;
         // (Its time, on as many lines as it takes: see `when_lines`.)
         let when = ROW + (self.when_lines(shown).len() as f32 - 1.0) * LINE;
         placed.push(((PAD, y, inner, when), EditHit::When));
@@ -870,12 +884,14 @@ impl Card {
             if shown.meeting.is_some() {
                 y += ROW;
             }
-            row(EditHit::Calendars, &mut y);
-            row(EditHit::Colours, &mut y);
+            // (Its calendar, and at that row's end its colour, which is its calendar's till another is chosen.)
+            placed.push(((PAD, y, inner - COLOUR, ROW), EditHit::Calendars));
+            placed.push(((PAD + inner - COLOUR, y, COLOUR, ROW), EditHit::Colours));
+            y += ROW;
         } else {
             // (Shown, not pressed: rows of words alone, the meeting's among them.)
             if !shown.place.is_empty() {
-                y += ROW;
+                y += ROW + (self.place_lines(shown).len() as f32 - 1.0) * LINE;
             }
             if shown.meeting.is_some() {
                 y += ROW;
@@ -900,17 +916,40 @@ impl Card {
         }
     }
 
-    /// Its time in the lines it is written on: one, else broken where its end is said after its start ("至", "to"),
-    /// that word on the first.
+    /// Its title in the lines it is read on: one where it may be changed (written in, it scrolls), else as many as it
+    /// takes, `READ_LINES` at most.
+    fn title_lines(&self, shown: &Shown) -> Vec<String> {
+        if shown.fixed.is_none() || shown.title.is_empty() {
+            return vec![shown.title.clone()];
+        }
+        self.read(&shown.title, self.title_font(), WIDTH - 2.0 * PAD - 2.0 * INSET)
+    }
+
+    /// Its place, where it may not be changed, the same.
+    fn place_lines(&self, shown: &Shown) -> Vec<String> {
+        self.read(&shown.place, self.font(), WIDTH - 2.0 * PAD - WORDS - INSET)
+    }
+
+    /// `text` in lines no wider than `width`, what is past `READ_LINES` of them cut off the last.
+    fn read(&self, text: &str, font: Font, width: f32) -> Vec<String> {
+        let mut lines = wrapped(&self.plate.gfx, text, font, width);
+        if lines.len() > READ_LINES {
+            let rest = lines.split_off(READ_LINES - 1).join(" ");
+            lines.push(rest);
+        }
+        lines
+    }
+
+    /// Its time in the lines it is written on: one, else broken where its end is said after its start ("–"), that mark
+    /// on the first.
     fn when_lines(&self, shown: &Shown) -> Vec<String> {
         let room = WIDTH - 2.0 * PAD - 2.0 * INSET - ICON - 10.0;
         let font = self.font();
         if self.plate.gfx.measure(&shown.when, font) <= room {
             return vec![shown.when.clone()];
         }
-        let joint = format!(" {} ", self.pick("至", "to"));
-        match shown.when.split_once(&joint) {
-            Some((start, end)) => vec![format!("{start}{}", joint.trim_end()), end.to_string()],
+        match shown.when.split_once(" – ") {
+            Some((start, end)) => vec![format!("{start} –"), end.to_string()],
             None => vec![shown.when.clone()],
         }
     }
@@ -1005,6 +1044,16 @@ impl Card {
                 }
                 handled
             }
+            WM_MOUSEWHEEL => {
+                let turned = f32::from((msg.wParam.0 >> 16) as u16 as i16) / 120.0;
+                self.scroll_sub(-turned * 3.0 * SUB_ROW);
+                Handled::Taken
+            }
+            WM_KEYDOWN if self.sub.is_some() && self.sub_key(VIRTUAL_KEY(msg.wParam.0 as u16)) => Handled::Taken,
+            WM_KEYDOWN if self.sub.is_some() && VIRTUAL_KEY(msg.wParam.0 as u16) == VK_RETURN => match self.hover {
+                Some(hit @ (EditHit::Calendar(_) | EditHit::Colour(_))) => self.press(hit),
+                _ => Handled::Taken,
+            },
             WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONUP => Handled::Taken,
             WM_KEYDOWN if VIRTUAL_KEY(msg.wParam.0 as u16) == VK_ESCAPE => {
                 if self.sub.is_some() {
@@ -1347,7 +1396,8 @@ impl Card {
             return;
         };
         let px = |dips: f32| (dips * self.scale).round() as i32;
-        let (left, top) = (sub.plate.rect.left + px(sub.plate.room + SUB_PAD), sub.plate.rect.top + px(sub.plate.room + SUB_PAD + n as f32 * SUB_ROW));
+        let down = SUB_PAD + n as f32 * SUB_ROW - sub.scroll.value(Instant::now());
+        let (left, top) = (sub.plate.rect.left + px(sub.plate.room + SUB_PAD), sub.plate.rect.top + px(sub.plate.room + down));
         crate::ui::tip::show(sub.plate.window.hwnd, said, RECT { left, top, right: left + px(SUB_W - 2.0 * SUB_PAD), bottom: top + px(SUB_ROW) }, self.look.dark);
     }
 
@@ -1372,23 +1422,103 @@ impl Card {
         let px = |dips: f32| (dips * self.scale).round() as i32;
         let (room, card_room) = (plate.room, self.plate.room);
         let (w, hh) = (px(SUB_W + 2.0 * room), px(tall + 2.0 * room));
-        let left = self.plate.rect.left + px(card_room + x) - px(room);
+        // (Within the card's own width: the colour's place is at its row's end.)
+        let shift = (x + SUB_W - (WIDTH - PAD)).max(0.0);
+        let left_of_row = shift;
+        let left = self.plate.rect.left + px(card_room + x - shift) - px(room);
         let below = self.plate.rect.top + px(card_room + y + h + 6.0) - px(room);
         let above = self.plate.rect.top + px(card_room + y - 6.0 - tall) - px(room);
-        let top = if below + hh - px(room) <= self.work.bottom { below } else { above };
+        // (Where neither way has room for it, as low as the screen lets it be.)
+        let top = if below + hh - px(room) <= self.work.bottom {
+            below
+        } else if above + px(room) >= self.work.top {
+            above
+        } else {
+            self.work.bottom - hh + px(room)
+        };
         plate.rect = RECT { left, top, right: left + w, bottom: top + hh };
         // (Never part of what is behind a glass of Glance's, as a tip is not.)
         crate::ui::scene::leave_out(plate.window.hwnd, true);
         plate.window.set_click_through(true);
         // (Coming in from its row, over it or under it.)
-        let toward = if top == below { crate::ui::appear::Toward::Up } else { crate::ui::appear::Toward::Down };
-        self.sub = Some(Sub { of, plate, came: Instant::now(), toward, along: (row_w / 2.0).min(SUB_W), area: (SUB_W, tall) });
+        let toward = if top != above { crate::ui::appear::Toward::Up } else { crate::ui::appear::Toward::Down };
+        // (The calendar it is in among those it shows.)
+        let at = store::snapshot().calendars.iter().position(|calendar| calendar.key == self.of.calendar).unwrap_or(0) as f32;
+        let scroll = (at * SUB_ROW + SUB_ROW / 2.0 - tall / 2.0).clamp(0.0, self.sub_most(of));
+        let along = (row_w / 2.0 + left_of_row).clamp(0.0, SUB_W);
+        self.sub = Some(Sub { of, plate, came: Instant::now(), toward, along, area: (SUB_W, tall), scroll: crate::ui::motion::Transition::settled(scroll) });
         self.pointed = None;
+    }
+
+    /// How far down the list of its plate may be scrolled (DIPs).
+    fn sub_most(&self, of: SubOf) -> f32 {
+        match of {
+            SubOf::Calendars => store::snapshot().calendars.len().saturating_sub(SUB_MOST) as f32 * SUB_ROW,
+            SubOf::Colours => 0.0,
+        }
+    }
+
+    /// Its plate's list scrolled `by` DIPs on.
+    fn scroll_sub(&mut self, by: f32) {
+        let Some(most) = self.sub.as_ref().map(|sub| self.sub_most(sub.of)) else { return };
+        let Some(sub) = self.sub.as_mut() else { return };
+        let to = (sub.scroll.target() + by).clamp(0.0, most);
+        if to != sub.scroll.target() {
+            if crate::ui::motion::reduced() {
+                sub.scroll.jump(to);
+            } else {
+                sub.scroll.retarget(to, crate::ui::motion::STANDARD, crate::ui::motion::MOVE, Instant::now());
+            }
+            self.redraw();
+        }
+    }
+
+    /// `key` on the plate under a row: the arrows light the next of what may be chosen on it, scrolled to where it is
+    /// not shown. Whether it is one of those.
+    fn sub_key(&mut self, key: VIRTUAL_KEY) -> bool {
+        let Some(of) = self.sub.as_ref().map(|sub| sub.of) else { return false };
+        let by: i64 = match (key, of) {
+            (VK_UP, SubOf::Calendars) | (VK_LEFT, SubOf::Colours) => -1,
+            (VK_DOWN, SubOf::Calendars) | (VK_RIGHT, SubOf::Colours) => 1,
+            (VK_UP, SubOf::Colours) => -(ACROSS as i64),
+            (VK_DOWN, SubOf::Colours) => ACROSS as i64,
+            _ => return false,
+        };
+        let options: Vec<EditHit> = match of {
+            SubOf::Calendars => {
+                let snapshot = store::snapshot();
+                let open = |calendar: &store::Calendar| calendar.key == self.of.calendar || store::movable(&snapshot, &self.of.calendar, &self.of.uid, &calendar.key).is_ok();
+                snapshot.calendars.iter().enumerate().filter(|(_, calendar)| open(calendar)).map(|(n, _)| EditHit::Calendar(n)).collect()
+            }
+            SubOf::Colours => colour_options().into_iter().map(EditHit::Colour).collect(),
+        };
+        let now = match self.hover.and_then(|hover| options.iter().position(|option| *option == hover)) {
+            Some(at) => at as i64 + by,
+            // (None lit yet: from the one chosen.)
+            None => match of {
+                SubOf::Calendars => options.iter().position(|option| matches!(option, EditHit::Calendar(n) if store::snapshot().calendars.get(*n).is_some_and(|calendar| calendar.key == self.of.calendar))),
+                SubOf::Colours => self.shown().and_then(|shown| options.iter().position(|option| *option == EditHit::Colour(shown.colour))),
+            }
+            .map_or(0, |at| at as i64 + by),
+        };
+        let Some(option) = usize::try_from(now).ok().and_then(|now| options.get(now)).copied() else { return true };
+        self.hover = Some(option);
+        match option {
+            EditHit::Colour(colour) => self.pointed = Some(colour),
+            EditHit::Calendar(n) => {
+                let (top, room) = (n as f32 * SUB_ROW, SUB_MOST as f32 * SUB_ROW);
+                let at = self.sub.as_ref().map_or(0.0, |sub| sub.scroll.target());
+                self.scroll_sub((top - at).min(0.0) + (top + SUB_ROW - at - room).max(0.0));
+            }
+            _ => {}
+        }
+        self.redraw();
+        true
     }
 
     fn sub_height(&self, of: SubOf) -> f32 {
         match of {
-            SubOf::Calendars => 2.0 * SUB_PAD + store::snapshot().calendars.len() as f32 * SUB_ROW,
+            SubOf::Calendars => 2.0 * SUB_PAD + store::snapshot().calendars.len().min(SUB_MOST) as f32 * SUB_ROW,
             SubOf::Colours => 2.0 * SUB_PAD + 2.0 * SWATCH + SWATCH_GAP + SWATCH_NAME,
         }
     }
@@ -1577,6 +1707,7 @@ impl Card {
         let mut hits = Vec::new();
         let first = sub.plate.drawn == 0;
         let appear = sub.appear(Instant::now());
+        self.sub_scroll.set(sub.scroll.value(Instant::now()));
         let drawn = sub.plate.draw(self.scale, self.look, (SUB_W, tall), appear, |frame, frosted| self.paint_sub(frame, sub.of, shown, frosted, &mut hits));
         self.sub_hits = hits;
         if drawn && first {
@@ -1592,40 +1723,49 @@ impl Card {
         let theme = &self.theme;
         let (font, small, title_font) = (self.font(), self.small(), self.title_font());
         let highlight = menu::Colours::new(self.look, frosted).highlight;
-        let round = 10.0;
+        let round = crate::ui::plate::row_round(theme);
+        let fixed = shown.fixed.is_some();
+        // (Which times are changed, on a switch: see `plate::switch`.)
+        let scopes: Vec<(Area, Scope)> = placed.iter().filter_map(|(area, hit)| if let EditHit::Scope(scope) = hit { Some((*area, *scope)) } else { None }).collect();
+        if !scopes.is_empty() {
+            use crate::ui::plate::{switch, Choice, Drawing, Switch, TRACK_PAD};
+            let spans: Vec<Area> = scopes.iter().map(|(area, _)| *area).collect();
+            let choices: Vec<Choice<EditHit>> = scopes.iter().map(|(_, scope)| Choice::new(EditHit::Scope(*scope), self.scope_said(*scope))).collect();
+            let chosen = scopes.iter().position(|(_, scope)| *scope == self.scope);
+            let by = Drawing { theme, font, highlight, moves: &self.moves, lights: &self.lights, hover: self.hover, now };
+            switch(frame, &by, &Switch { key: "scope", track: (PAD, spans[0].1 - TRACK_PAD, WIDTH - 2.0 * PAD, SCOPE), choices: &choices, spans: &spans, chosen, inset: None }, hits);
+        }
+        // (A field: lit under the pointer, ringed as it is written in, as every field of Glance's is.)
+        let ground = |(x, y, w, h): Area, hit: EditHit, writing: bool| {
+            let key = if hit == EditHit::Title { "title" } else { "place" };
+            let ring = self.moves.each_way(key, if writing { 1.0 } else { 0.0 }, crate::ui::motion::HOVERING, now, false);
+            if ring > 0.0 {
+                frame.fade(ring);
+                crate::ui::view::paint_ground(frame, theme, (x, y, w, h), round, 0.0, 1.0);
+                frame.unfade();
+            }
+            let lit = 0.6 * self.lit(hit) * (1.0 - ring);
+            if lit > 0.0 && !fixed {
+                frame.fill_rounded(highlight.alpha(lit), x, y, w, h, round);
+            }
+        };
         let lit = |hit: EditHit| if self.sub.as_ref().is_some_and(|sub| (sub.of == SubOf::Calendars && hit == EditHit::Calendars) || (sub.of == SubOf::Colours && hit == EditHit::Colours)) { 1.0 } else { self.lit(hit) };
         let inner = WIDTH - 2.0 * PAD;
-        let fixed = shown.fixed.is_some();
         for &((x, y, w, h), hit) in placed {
             match hit {
-                EditHit::Scope(scope) => {
-                    let label = self.scope_said(scope);
-                    let chosen = self.scope == scope;
-                    // (The other under the pointer in the shape of the one chosen: glass's a pill, the rest's a plate.)
-                    let radius = if theme.skin == Skin::Glass { h / 2.0 } else { 8.0 };
-                    frame.zoomed(x + w / 2.0, y + h / 2.0, self.lights.pressed(&hit), &mut || {
-                        if chosen {
-                            if theme.skin == Skin::Glass {
-                                crate::ui::view::glass_pill(frame, theme, (x, y, w, h), radius, lit(hit));
-                            } else {
-                                frame.fill_rounded(theme.track, x, y, w, h, radius);
-                            }
-                        } else if lit(hit) > 0.0 {
-                            frame.fill_rounded(highlight.alpha(lit(hit)), x, y, w, h, radius);
-                        }
-                        let wide = frame.measure(label, font);
-                        frame.text(label, font, if chosen { theme.text } else { theme.text2.mix(theme.text, lit(hit)) }, x + (w - wide) / 2.0, frame.line_in(font, y, h), wide + 1.0, Align::Start);
-                    });
-                    hits.push((x, y, w, h, hit));
-                }
+                // (Drawn on their switch.)
+                EditHit::Scope(_) => {}
                 EditHit::Title => {
                     let writing = self.writing.as_ref().filter(|(writes, ..)| *writes == Writes::Title);
-                    if writing.is_some() {
-                        frame.fill_rounded(highlight, x, y, w, h, round);
-                    } else if lit(hit) > 0.0 && !fixed {
-                        frame.fill_rounded(highlight.alpha(0.6 * lit(hit)), x, y, w, h, round);
-                    }
+                    ground((x, y, w, h), hit, writing.is_some());
                     let untitled = self.pick("（无标题）", "(No title)");
+                    let lines = self.title_lines(shown);
+                    if lines.len() > 1 {
+                        for (n, line) in lines.iter().enumerate() {
+                            frame.text(&fitted(frame, line, title_font, w - 2.0 * INSET), title_font, theme.text, x + INSET, frame.line_in(title_font, y + n as f32 * TITLE_LINE, TITLE), w - 2.0 * INSET + 1.0, Align::Start);
+                        }
+                        continue;
+                    }
                     self.paint_field(frame, writing.map(|(_, typing, from)| (typing, *from)), &shown.title, untitled, title_font, (x + INSET, y, w - 2.0 * INSET, h), now);
                     if !fixed {
                         hits.push((x, y, w, h, hit));
@@ -1664,41 +1804,33 @@ impl Card {
                     if lit(hit) > 0.0 {
                         frame.fill_rounded(highlight.alpha(lit(hit)), x, y, w, h, round);
                     }
-                    self.paint_row(frame, (x, y, w, h), None, Some(shown.calendar_colour), &shown.calendar);
+                    self.paint_row(frame, (x, y, w, h), None, Some(colour_named(shown.colour, shown.calendar_colour, self.zh()).0), &shown.calendar);
                     hits.push((x, y, w, h, hit));
                 }
                 EditHit::Colours => {
                     if lit(hit) > 0.0 {
                         frame.fill_rounded(highlight.alpha(lit(hit)), x, y, w, h, round);
                     }
-                    let (colour, name) = colour_named(shown.colour, shown.calendar_colour, self.zh());
-                    self.paint_row(frame, (x, y, w, h), Some(Icon::Palette), Some(colour), &name);
+                    // (Its colour is the square before its calendar's name, as on the card resting on its row.)
+                    let centre = Point { x: x + w / 2.0, y: y + h / 2.0 };
+                    frame.zoomed(centre.x, centre.y, self.lights.pressed(&hit), &mut || frame.icon(Icon::Palette, centre, ICON, theme.text2.mix(theme.text, lit(hit))));
                     hits.push((x, y, w, h, hit));
                 }
                 EditHit::Place => {
                     let writing = self.writing.as_ref().filter(|(writes, ..)| *writes == Writes::Place);
-                    if writing.is_some() {
-                        frame.fill_rounded(highlight, x, y, w, h, round);
-                    } else if lit(hit) > 0.0 {
-                        frame.fill_rounded(highlight.alpha(0.6 * lit(hit)), x, y, w, h, round);
-                    }
+                    ground((x, y, w, h), hit, writing.is_some());
                     frame.icon(Icon::MapPin, Point { x: x + INSET + ICON / 2.0, y: y + h / 2.0 }, ICON, theme.text2);
                     self.paint_field(frame, writing.map(|(_, typing, from)| (typing, *from)), &shown.place, self.pick("添加地点", "Add a place"), font, (x + WORDS, y, w - WORDS - INSET, h), now);
                     hits.push((x, y, w, h, hit));
                 }
                 EditHit::Delete => {
                     frame.fill(theme.rule, x, y, w, 1.0);
-                    // (Said as it is held, what is changed being changed then.)
-                    if self.held {
-                        let saved = self.pick("修改即时保存", "Saved as you edit");
-                        frame.text(&fitted(frame, saved, small, w - 110.0), small, theme.text3, x + 4.0, frame.line_in(small, y + 4.0, h - 4.0), w - 110.0, Align::Start);
-                    }
                     let label = self.pick("删除日程", "Delete event");
                     let wide = frame.measure(label, font) + 16.0;
                     let (bx, by, bh) = (x + w - wide, y + 8.0, h - 12.0);
                     frame.zoomed(bx + wide / 2.0, by + bh / 2.0, self.lights.pressed(&hit), &mut || {
                         if lit(hit) > 0.0 {
-                            frame.fill_rounded(highlight.alpha(lit(hit)), bx, by, wide, bh, 8.0);
+                            frame.fill_rounded(highlight.alpha(lit(hit)), bx, by, wide, bh, theme.plate_round(bh));
                         }
                         frame.text(label, font, theme.signal, bx + 8.0, frame.line_in(font, by, bh), wide, Align::Start);
                     });
@@ -1732,8 +1864,11 @@ impl Card {
             let Some(&((x, mut y, w, h), _)) = placed.iter().rfind(|(_, hit)| matches!(hit, EditHit::When | EditHit::Repeat)) else { return };
             y += h;
             if !shown.place.is_empty() {
-                self.paint_row(frame, (x, y, w, ROW), Some(Icon::MapPin), None, &shown.place);
-                y += ROW;
+                for (n, line) in self.place_lines(shown).iter().enumerate() {
+                    let left = if n == 0 { 0.0 } else { ICON + 10.0 };
+                    self.paint_row(frame, (x + left, y + n as f32 * LINE, w - left, ROW), (n == 0).then_some(Icon::MapPin), None, line);
+                }
+                y += ROW + (self.place_lines(shown).len() as f32 - 1.0) * LINE;
             }
             if let Some(meeting) = &shown.meeting {
                 self.paint_row(frame, (x, y, w, ROW), Some(Icon::Video), None, meeting.service.name(self.zh()));
@@ -1798,7 +1933,7 @@ impl Card {
         let selection = typing.selection();
         if !selection.is_empty() {
             let (from_x, to_x) = (before(selection.start), before(selection.end));
-            frame.fill(theme.hover, x + from_x - shift, y + 7.0, to_x - from_x, h - 14.0);
+            frame.fill(crate::ui::view::todo::mark(theme).0.alpha(0.3), x + from_x - shift, y + 7.0, to_x - from_x, h - 14.0);
         }
         if written.is_empty() {
             frame.text(hint, font, theme.text3, x, line, w + 1.0, Align::Start);
@@ -1821,11 +1956,22 @@ impl Card {
         let font = self.font();
         let small = self.small();
         let highlight = menu::Colours::new(self.look, frosted).highlight;
+        // (Within its own corners, all round.)
+        let round = (menu::sheet_radius(self.look, true, self.sub_height(of)) - SUB_PAD).max(2.0);
         match of {
             SubOf::Calendars => {
                 let snapshot = store::snapshot();
+                let scroll = self.sub_scroll.get();
+                let room = snapshot.calendars.len().min(SUB_MOST) as f32 * SUB_ROW;
+                let most = self.sub_most(of);
+                frame.clip(0.0, SUB_PAD, SUB_W, room);
                 for (n, calendar) in snapshot.calendars.iter().enumerate() {
-                    let (x, y, w, h) = (SUB_PAD, SUB_PAD + n as f32 * SUB_ROW, SUB_W - 2.0 * SUB_PAD, SUB_ROW);
+                    let (x, y, w, h) = (SUB_PAD, SUB_PAD + n as f32 * SUB_ROW - scroll, SUB_W - 2.0 * SUB_PAD, SUB_ROW);
+                    if y + h <= SUB_PAD || y >= SUB_PAD + room {
+                        continue;
+                    }
+                    // (Pressed where it shows.)
+                    let shows = (x, y.max(SUB_PAD), w, (y + h).min(SUB_PAD + room) - y.max(SUB_PAD));
                     let current = calendar.key == self.of.calendar;
                     // (Another, where the event may be moved there: see `store::movable`.)
                     let movable = store::movable(&snapshot, &self.of.calendar, &self.of.uid, &calendar.key);
@@ -1833,7 +1979,7 @@ impl Card {
                     let why = movable.err().and_then(|why| why.said(self.lang)).filter(|_| !current);
                     let hit = EditHit::Calendar(n);
                     if open && self.lit(hit) > 0.0 {
-                        frame.fill_rounded(highlight.alpha(self.lit(hit)), x, y, w, h, 8.0);
+                        frame.fill_rounded(highlight.alpha(self.lit(hit)), x, y, w, h, round);
                     }
                     let fade = if open { 1.0 } else { 0.45 };
                     frame.fill_rounded(Color::hex(calendar.colour, fade), x + 10.0, y + h / 2.0 - 4.5, 9.0, 9.0, 3.0);
@@ -1853,15 +1999,21 @@ impl Card {
                         frame.icon(Icon::Check, Point { x: x + w - 14.0, y: y + h / 2.0 }, 14.0, theme.text);
                     }
                     if open {
-                        hits.push((x, y, w, h, hit));
+                        hits.push((shows.0, shows.1, shows.2, shows.3, hit));
                     } else if why.is_some() {
-                        hits.push((x, y, w, h, EditHit::Closed(n)));
+                        hits.push((shows.0, shows.1, shows.2, shows.3, EditHit::Closed(n)));
                     }
+                }
+                frame.unclip();
+                // (How much of it shows, and where.)
+                if most > 0.0 {
+                    let tall = (room * room / (room + most)).max(24.0);
+                    frame.fill_rounded(theme.text.alpha(0.3), SUB_W - 5.0, SUB_PAD + (room - tall) * scroll / most, 3.0, tall, 1.5);
                 }
             }
             SubOf::Colours => {
-                let options: Vec<Option<u8>> = std::iter::once(None).chain(COLOURS.iter().map(|c| Some(c.0))).collect();
-                let across = 6;
+                let options = colour_options();
+                let across = ACROSS;
                 let grid = across as f32 * SWATCH + (across - 1) as f32 * SWATCH_GAP;
                 let left = (SUB_W - grid) / 2.0;
                 for (n, option) in options.iter().enumerate() {
@@ -1891,6 +2043,13 @@ impl Card {
             }
         }
     }
+}
+
+/// The colours an event may have, as its plate lists them, `ACROSS` in a line: its calendar's (none), then its own.
+const ACROSS: usize = 6;
+
+fn colour_options() -> Vec<Option<u8>> {
+    std::iter::once(None).chain(COLOURS.iter().map(|c| Some(c.0))).collect()
 }
 
 /// A colour of an event (none: its calendar's, `calendar`) and its name.
@@ -2052,6 +2211,8 @@ impl Card {
             lights: Default::default(),
             lighting: false,
             hits: Vec::new(),
+            sub_scroll: Default::default(),
+            moves: Default::default(),
             sub_hits: Vec::new(),
             due: None,
             before: HWND::default(),

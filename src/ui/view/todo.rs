@@ -24,7 +24,7 @@ const FIELD_GAP: f32 = 6.0;
 const DONE_HEAD: f32 = 30.0;
 const MORE: f32 = 26.0;
 /// A box to tick (DIPs, square), and the gap after it.
-const BOX: f32 = 18.0;
+pub(super) const BOX: f32 = 18.0;
 const BOX_GAP: f32 = 10.0;
 /// What a press on an item's time, or its buttons as the pointer is on it, takes (DIPs).
 const ACT: f32 = 24.0;
@@ -159,6 +159,9 @@ thread_local! {
     static DRAWN: RefCell<HashMap<(Where, u64), (Row, f32)>> = RefCell::new(HashMap::new());
     /// Rows taken out, each fading where it was drawn last (in the lane or in a shape), since when.
     static LEAVING: RefCell<Vec<(Where, Row, f32, Instant)>> = const { RefCell::new(Vec::new()) };
+    /// Whether each list was drawn before, by `Where`, and since when a row new in one after that fades in.
+    static LISTED: RefCell<[bool; 2]> = const { RefCell::new([false; 2]) };
+    static CAME: RefCell<HashMap<(Where, u64), Instant>> = RefCell::new(HashMap::new());
     /// An item added here just now (its key): it drops from the field, not from nowhere.
     static ADDED: RefCell<Option<u64>> = const { RefCell::new(None) };
     /// Whether the last drawing of the lane had anything moving, and of the to-dos in a shape.
@@ -238,18 +241,32 @@ fn paint_leaving(frame: &dyn Canvas, scene: &Scene, (left, top, width): (f32, f3
     })
 }
 
+/// How clear the clearest of the rows taken out from the list `at` still is at `now` (0: none is).
+fn still_shown(at: Where, now: Instant) -> f32 {
+    let long = if crate::ui::motion::reduced() { crate::ui::motion::REDUCED } else { LEAVE };
+    LEAVING.with_borrow(|leaving| leaving.iter().filter(|(each, ..)| *each == at).map(|(.., since)| 1.0 - crate::ui::motion::LEAVE.at(now.saturating_duration_since(*since).as_secs_f32() / long.as_secs_f32())).fold(0.0, f32::max))
+}
+
 /// Each of `targets` (a row and where it goes down the list `at`) where it is drawn at `now`, moved from where it was
-/// drawn going (`added`, the one just added, dropping from over the list, fading in as it comes), and how clear: and
-/// whether any is still on its way. Each kept as drawn (see `DRAWN`).
+/// drawn going (`added`, the one just added, dropping from over the list, fading in as it comes), and how clear (one new
+/// in the list, added elsewhere or put back, fading in where it is): and whether any is still on its way. Each kept as
+/// drawn (see `DRAWN`).
 fn placed<'a>(at: Where, targets: &[(&'a Row, f32)], added: Option<u64>, now: Instant) -> (Vec<(&'a Row, f32, f32)>, bool) {
     let mut moving = false;
     // (With motion reduced, each where it goes at once.)
     let reduced = crate::ui::motion::reduced();
+    // (A list first drawn is there at once.)
+    let known = LISTED.with_borrow_mut(|listed| std::mem::replace(&mut listed[at as usize], true));
     let drawn: Vec<(&Row, f32, f32)> = PLACES.with_borrow_mut(|places| {
         targets
             .iter()
             .map(|(row, to)| {
-                let place = places.entry((at, row.key)).or_insert_with(|| if added == Some(row.key) { (-(FIELD + FIELD_GAP), *to, now) } else { (*to, *to, now) });
+                let place = places.entry((at, row.key)).or_insert_with(|| if added == Some(row.key) { (-(FIELD + FIELD_GAP), *to, now) } else {
+                    if known {
+                        CAME.with_borrow_mut(|came| came.insert((at, row.key), now));
+                    }
+                    (*to, *to, now)
+                });
                 let along = |place: &(f32, f32, Instant)| {
                     let t = if reduced { 1.0 } else { now.duration_since(place.2).as_secs_f32() / MOVE.as_secs_f32() };
                     place.0 + (place.1 - place.0) * crate::ui::motion::MOVE.at(t)
@@ -258,7 +275,16 @@ fn placed<'a>(at: Where, targets: &[(&'a Row, f32)], added: Option<u64>, now: In
                     *place = (along(place), *to, now);
                 }
                 let y = along(place);
-                let fade = if place.0 < 0.0 { ((y - place.0) / (place.1 - place.0).max(1.0)).clamp(0.0, 1.0) } else { 1.0 };
+                let came = CAME.with_borrow(|came| came.get(&(at, row.key)).map(|since| now.saturating_duration_since(*since)));
+                let long = if reduced { crate::ui::motion::REDUCED } else { MOVE };
+                let fade = match came {
+                    Some(since) if since < long => {
+                        moving = true;
+                        crate::ui::motion::ENTER.at(since.as_secs_f32() / long.as_secs_f32())
+                    }
+                    _ if place.0 < 0.0 => ((y - place.0) / (place.1 - place.0).max(1.0)).clamp(0.0, 1.0),
+                    _ => 1.0,
+                };
                 moving |= (y - to).abs() > 0.01;
                 (*row, y, fade)
             })
@@ -513,10 +539,12 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
         }
     }
     frame.unclip();
-    // Nothing to do: said where the items would be.
+    // Nothing to do: said where the items would be, as the last of them goes.
     if undone == 0 && done == 0 {
         let says = lang.pick("没有待办事项", "No to-dos");
+        frame.fade(1.0 - still_shown(Where::Lane, now));
         frame.text(says, small, theme.text3, left, frame.line_in(small, top, ROW), width, Align::Start);
+        frame.unfade();
     }
 }
 
@@ -577,6 +605,30 @@ fn paint_field(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f
     hits.push((left, y, width, FIELD, Hit::Todo(TodoHit::Field)));
 }
 
+/// A to-do's box at (`bx`, `by`), ruled round, `lit` under the pointer, `pressed` as large as it is, as clear as `fade`:
+/// ticked (`tick`, 0 to 1), filled and its tick drawn left to right as it is ticked.
+pub(super) fn paint_box(frame: &dyn Canvas, theme: &Theme, (bx, by): (f32, f32), tick: f32, lit: f32, pressed: f32, fade: f32) {
+    let (mark, on_mark) = mark(theme);
+    let radius = match theme.skin {
+        Skin::Glass => BOX / 2.0,
+        Skin::Paper => 5.0,
+        Skin::Fluent => 4.0,
+    };
+    let filled = crate::ui::motion::ENTER.at(tick * TICK.as_secs_f32() / FILL.as_secs_f32());
+    frame.zoomed(bx + BOX / 2.0, by + BOX / 2.0, pressed, &mut || {
+        if filled < 1.0 {
+            let edge = theme.text3.mix(mark, lit);
+            frame.stroke_rounded(Fill::Solid(edge.alpha(fade)), bx + 0.8, by + 0.8, BOX - 1.6, BOX - 1.6, radius, 1.6);
+        }
+        if tick > 0.0 {
+            frame.fill_rounded(mark.alpha(filled).alpha(fade), bx, by, BOX, BOX, radius);
+            frame.clip_part(bx, by, BOX, BOX, crate::ui::motion::MOVE.at(tick), false);
+            frame.icon(Icon::Check, Point { x: bx + BOX / 2.0, y: by + BOX / 2.0 }, BOX * 0.72, on_mark.alpha(fade));
+            frame.unclip();
+        }
+    });
+}
+
 /// An item's row at (`left`, `y`), `width` across, `fade` faded in (dropping from the field): its box, its words (struck
 /// through, done), its time; as the pointer is on it, the buttons that set its time (where it has none) and take it out.
 /// Where it is the one written in where it shows (`edit`), the words written there, scrolled for its caret to show, the
@@ -595,28 +647,9 @@ fn paint_row(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32
     if row.lit > 0.0 {
         frame.fill_rounded(soon(theme).alpha(0.24 * row.lit * fade), left - 6.0, y + 1.0, width + 12.0, ROW - 2.0, theme.control_radius.min((ROW - 2.0) / 2.0));
     }
-    // Its box: ruled round; ticked, filled and its tick drawn left to right as it is ticked.
     let bx = left;
-    let by = y + (ROW - BOX) / 2.0;
-    let radius = match theme.skin {
-        Skin::Glass => BOX / 2.0,
-        Skin::Paper => 5.0,
-        Skin::Fluent => 4.0,
-    };
     let tick = Hit::Todo(TodoHit::Tick(n, key));
-    let filled = crate::ui::motion::ENTER.at(row.tick * TICK.as_secs_f32() / FILL.as_secs_f32());
-    frame.zoomed(bx + BOX / 2.0, by + BOX / 2.0, scene.pressed(tick), &mut || {
-        if filled < 1.0 {
-            let edge = theme.text3.mix(mark, scene.lit(tick));
-            frame.stroke_rounded(Fill::Solid(alpha(edge)), bx + 0.8, by + 0.8, BOX - 1.6, BOX - 1.6, radius, 1.6);
-        }
-        if row.tick > 0.0 {
-            frame.fill_rounded(alpha(mark.alpha(filled)), bx, by, BOX, BOX, radius);
-            frame.clip_part(bx, by, BOX, BOX, crate::ui::motion::MOVE.at(row.tick), false);
-            frame.icon(Icon::Check, Point { x: bx + BOX / 2.0, y: by + BOX / 2.0 }, BOX * 0.72, alpha(on_mark));
-            frame.unclip();
-        }
-    });
+    paint_box(frame, theme, (bx, y + (ROW - BOX) / 2.0), row.tick, scene.lit(tick), scene.pressed(tick), fade);
     hits.push((bx - 4.0, y, BOX + 8.0, ROW, Hit::Todo(TodoHit::Tick(n, key))));
     // Its time, at the end (a button where the pointer is on it), and its buttons before it as it is.
     let small = theme.small;
@@ -747,6 +780,10 @@ pub(super) fn bench(lang: Lang) -> Bench {
     let items = list.items();
     let now = Instant::now();
     let lits: Vec<f32> = items.iter().map(|item| crate::ui::todo::lit(item, now)).collect();
+    // (One no longer listed forgotten: put back, it comes in anew.)
+    let keys: Vec<u64> = (0..items.len()).filter(|n| !items[*n].done).map(|n| key_of(&items, n)).collect();
+    PLACES.with_borrow_mut(|places| places.retain(|(at, key), _| *at != Where::Bench || keys.contains(key)));
+    CAME.with_borrow_mut(|came| came.retain(|_, since| now.saturating_duration_since(*since) < MOVE));
     let moving = if BENCH_MOVING.with(std::cell::Cell::get) || LEAVING.with_borrow(|leaving| leaving.iter().any(|(at, ..)| *at == Where::Bench)) { crate::station::now_ms() } else { 0 };
     Bench::Todo(bench_rows(&items, &lits, Day::today(), lang == Lang::Zh), None, moving)
 }
@@ -775,7 +812,8 @@ pub(super) fn paint_bench(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32,
     if rows.is_empty() {
         // (The last taken out still fading where it was.)
         frame.clip(x - 4.0, y, w + 8.0, h);
-        let fading = paint_leaving(frame, scene, (x, bench_top(y, h).1, w), Where::Bench, Instant::now());
+        let now = Instant::now();
+        let fading = paint_leaving(frame, scene, (x, bench_top(y, h).1, w), Where::Bench, now);
         frame.unclip();
         BENCH_MOVING.with(|was| was.set(fading));
         if fading {
@@ -783,7 +821,10 @@ pub(super) fn paint_bench(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32,
         }
         let says = scene.lang.pick("没有待办事项", "No to-dos");
         let font = theme.small;
+        frame.fade(1.0 - still_shown(Where::Bench, now));
         frame.text(&fitted(frame, says, font, w), font, theme.text3, x, frame.line_in(font, y, h), w + 1.0, Align::Start);
+        frame.unfade();
+        LISTED.with_borrow_mut(|listed| listed[Where::Bench as usize] = true);
         return;
     }
     let (fit, top) = bench_top(y, h);
@@ -798,8 +839,8 @@ pub(super) fn paint_bench(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32,
     if moving {
         GLIDING.with(|gliding| gliding.set(true));
     }
-    for (row, at, _) in drawn {
-        paint_row(frame, scene, (x, top + at, w), row, 1.0, edit, hits);
+    for (row, at, fade) in drawn {
+        paint_row(frame, scene, (x, top + at, w), row, fade, edit, hits);
     }
     frame.unclip();
 }

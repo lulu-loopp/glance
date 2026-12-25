@@ -1492,7 +1492,7 @@ impl Picker {
         let small = Font { size: 12.0, weight: 400.0, ..theme.body };
         let main = match v.day {
             None => self.pick("不设日期", "No date").to_string(),
-            Some(day) if self.mode == Mode::Event && v.multi() => format!("{} – {}", month_day(day, zh), month_day(v.eday, zh)),
+            Some(day) if self.mode == Mode::Event && v.multi() => days_said(day, v.eday, zh),
             Some(day) => day_said(day, zh),
         };
         let under = v.day.map_or(String::new(), |day| {
@@ -1521,7 +1521,7 @@ impl Picker {
         let main_w = INNER - 8.0 - side_w - 10.0;
         // (Smaller where it is wider than its room, as a stay of days with its hours is.)
         let wide = frame.measure(&main, main_font);
-        let main_font = if wide > main_w { Font { size: (main_font.size * main_w / wide).max(16.0), ..main_font } } else { main_font };
+        let main_font = if wide > main_w { Font { size: (main_font.size * main_w / wide).max(13.0), ..main_font } } else { main_font };
         self.rolled(frame, "main", &main, main_font, theme.text, (PAD + 4.0, MAIN_Y, main_w, MAIN_H), Align::Start, Roll::Up, now);
         self.rolled(frame, "under", &under, small, theme.text3, (PAD + 4.0, UNDER_Y, main_w, UNDER_H), Align::Start, Roll::Up, now);
         let side_y = UNDER_Y - 22.5;
@@ -2008,6 +2008,13 @@ fn month_day(day: Day, zh: bool) -> String {
     }
 }
 
+/// The days from `first` to `last`, the month said once where it is one: "12月1日 – 3日", "Dec 30 – Jan 2".
+fn days_said(first: Day, last: Day, zh: bool) -> String {
+    let same = (first.year, first.month) == (last.year, last.month);
+    let last = if !same { month_day(last, zh) } else if zh { format!("{}日", last.day) } else { last.day.to_string() };
+    format!("{} – {last}", month_day(first, zh))
+}
+
 /// "12月1日 周二", "Tue, Dec 1".
 fn day_said(day: Day, zh: bool) -> String {
     let weekday = day.weekday() as usize;
@@ -2157,6 +2164,15 @@ mod tests {
 #[cfg(test)]
 mod placing {
     use super::*;
+
+    /// A stay of days says its month once where it is one.
+    #[test]
+    fn days_of_one_month_say_it_once() {
+        let day = |m, d| Day::of(2026, m, d).unwrap();
+        assert_eq!(days_said(day(12, 1), day(12, 3), true), "12月1日 – 3日");
+        assert_eq!(days_said(day(12, 1), day(12, 3), false), "Dec 1 – 3");
+        assert_eq!(days_said(day(11, 30), day(12, 2), true), "11月30日 – 12月2日");
+    }
 
     const WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
     const TALL: f32 = 560.0;
