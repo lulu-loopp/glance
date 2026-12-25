@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetCapture, VIRTUAL_KEY, VK_0, VK_9, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_NUMPAD0, VK_NUMPAD9, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_0, VK_9, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_NUMPAD0, VK_NUMPAD9, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, SetForegroundWindow, MSG, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN};
 use windows_numerics::Matrix3x2;
 
@@ -448,7 +448,7 @@ impl Plate {
             plate.window.destroy();
             return None;
         }
-        unsafe { SetCapture(plate.window.hwnd) };
+        plate.window.hold_mouse();
         Some(plate)
     }
 
@@ -886,6 +886,8 @@ impl Plate {
         let changed = match msg.message {
             WM_MOUSEMOVE => {
                 let hover = self.hit_at(at);
+                use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, IDC_HAND};
+                self.window.point(if hover.is_some_and(|hit| !matches!(hit, Hit::Closed(_) | Hit::Least)) { IDC_HAND } else { IDC_ARROW });
                 if hover != self.hover {
                     self.hover = hover;
                     self.tell_why();

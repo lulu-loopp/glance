@@ -537,6 +537,18 @@ impl Window {
         }
     }
 
+    /// The mouse its own, its pointer in the shape it has over it (the arrow, till told another: see `point`). (Windows
+    /// asks no window for the pointer's shape while one holds the mouse: taken alone, it kept the shape it had over what
+    /// held it before, a picker's ruler's two arrows over the card it was opened from.)
+    pub fn hold_mouse(&self) {
+        let shape = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) };
+        let shape = if shape == 0 || shape == NO_POINTER { IDC_ARROW } else { PCWSTR(shape as *const u16) };
+        unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(self.hwnd);
+            SetCursor(LoadCursorW(None, shape).ok());
+        }
+    }
+
     /// Gone for good (one made for nothing: its content could not be).
     /// Destroys it (as letting go of it does: see `Drop`).
     pub fn destroy(self) {}

@@ -11,7 +11,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow, MSG, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP};
 
 use crate::ui::appear::{self, Appear, Toward};
@@ -117,9 +116,9 @@ pub fn open(owner: HWND, naming: Naming, picture: RECT, look: Look) -> bool {
         close(true);
         return false;
     }
-    unsafe { SetCapture(hwnd) };
     RENAME.with_borrow_mut(|rename| {
         if let Some(renaming) = rename.as_mut() {
+            renaming.window.hold_mouse();
             renaming.before = before;
         }
     });
@@ -155,6 +154,10 @@ pub fn handle(msg: &MSG) -> Handled {
     let (x, y) = (x as f32 / scale - room, y as f32 / scale - room);
     let in_field = (PAD..=PAD + FIELD_W).contains(&x) && (PAD..=PAD + FIELD_H).contains(&y);
     let on_plate = (0.0..=WIDTH).contains(&x) && (0.0..=height(says)).contains(&y);
+    if msg.message == WM_MOUSEMOVE {
+        use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, IDC_IBEAM};
+        RENAME.with_borrow(|rename| rename.as_ref().inspect(|renaming| renaming.window.point(if in_field || renaming.held { IDC_IBEAM } else { IDC_ARROW })).is_some());
+    }
     match msg.message {
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if !on_plate => Handled::Left,
         // Its field pressed as it takes the keys, and the pointer moved held down: as in every box.

@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetCapture, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, SetForegroundWindow, MSG, WM_APP, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN};
 
 use crate::calendar::edit::{Change, Field, Scope};
@@ -454,7 +454,8 @@ pub fn picked(chosen: Option<When>) {
             card.set_when(when);
         }
         if unsafe { GetForegroundWindow() } == card.plate.window.hwnd {
-            unsafe { SetCapture(card.plate.window.hwnd) };
+            card.plate.window.hold_mouse();
+            card.point_here();
         }
         card.redraw();
     });
@@ -480,7 +481,8 @@ pub fn repeated(chosen: Option<Option<Repeat>>) {
         };
         card.set_repeated(chosen);
         if unsafe { GetForegroundWindow() } == card.plate.window.hwnd {
-            unsafe { SetCapture(card.plate.window.hwnd) };
+            card.plate.window.hold_mouse();
+            card.point_here();
         }
         card.redraw();
     });
@@ -774,10 +776,19 @@ impl Card {
             self.plate.window.take_keys(false);
             return false;
         }
-        unsafe { SetCapture(hwnd) };
+        self.plate.window.hold_mouse();
+        self.point_here();
         self.held = true;
         self.redraw();
         true
+    }
+
+    /// The pointer in the shape it has over what it is on (the mouse the card's again, the pointer not moved since).
+    fn point_here(&self) {
+        let mut at = POINT::default();
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) }.is_ok() {
+            self.plate.window.point(shape_over(self.hit_at(at)));
+        }
     }
 
     /// Its sheet on the screen (its window less the room round it for its shadows).
@@ -1008,6 +1019,7 @@ impl Card {
             },
             WM_MOUSEMOVE => {
                 let hover = self.hit_at(at);
+                self.plate.window.point(shape_over(hover));
                 let pointed = match hover {
                     Some(EditHit::Colour(colour)) => Some(colour),
                     _ => None,
@@ -2105,6 +2117,17 @@ fn colour_options() -> Vec<Option<u8>> {
     std::iter::once(None).chain(COLOURS.iter().map(|c| Some(c.0))).collect()
 }
 
+/// The pointer's shape over `hit` on a card: a text's over what is written in, a hand over what is pressed, else the
+/// arrow (a calendar the event cannot go to among those).
+fn shape_over(hit: Option<EditHit>) -> windows::core::PCWSTR {
+    use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, IDC_HAND, IDC_IBEAM};
+    match hit {
+        Some(EditHit::Title | EditHit::Place) => IDC_IBEAM,
+        None | Some(EditHit::Closed(_)) => IDC_ARROW,
+        Some(_) => IDC_HAND,
+    }
+}
+
 /// A colour of an event (none: its calendar's, `calendar`) and its name.
 fn colour_named(colour: Option<u8>, calendar: u32, zh: bool) -> (u32, String) {
     match colour.and_then(|id| COLOURS.iter().find(|c| c.0 == id)) {
@@ -2275,6 +2298,16 @@ impl Card {
 mod with_its_picker {
     use super::*;
     use crate::calendar::{ics, values, zone};
+
+    /// Over what is written in, a text's pointer, over what is pressed, a hand, else the arrow.
+    #[test]
+    fn the_pointer_has_the_shape_of_what_it_is_on() {
+        use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, IDC_HAND, IDC_IBEAM};
+        assert_eq!(shape_over(Some(EditHit::Delete)), IDC_HAND);
+        assert_eq!(shape_over(Some(EditHit::Title)), IDC_IBEAM);
+        assert_eq!(shape_over(Some(EditHit::Closed(0))), IDC_ARROW);
+        assert_eq!(shape_over(None), IDC_ARROW);
+    }
 
     /// Its time chosen on the picker opened from it shows on the card as it is chosen, and is put back by Esc: the card,
     /// drawn as it is told, asks whether its picker is up, which it could not be asked while it told.
