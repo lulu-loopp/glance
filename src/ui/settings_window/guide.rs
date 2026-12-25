@@ -843,7 +843,6 @@ struct Grounds {
     footer: Color,
     flyout: Color,
     button: Color,
-    button_hover: Color,
     button_stroke: Color,
     done: Color,
     shadow: Color,
@@ -854,9 +853,9 @@ impl Grounds {
         let white = |a| Color::hex(0xFFFFFF, a);
         let black = |a| Color::hex(0x000000, a);
         if dark {
-            Grounds { dialog: Color::hex(0x2B2B2B, 1.0), footer: Color::hex(0x202020, 1.0), flyout: Color::hex(0x2C2C2C, 1.0), button: white(0.06), button_hover: white(0.09), button_stroke: white(0.07), done: Color::hex(0x6CCB5F, 1.0), shadow: black(0.4) }
+            Grounds { dialog: Color::hex(0x2B2B2B, 1.0), footer: Color::hex(0x202020, 1.0), flyout: Color::hex(0x2C2C2C, 1.0), button: white(0.06), button_stroke: white(0.07), done: Color::hex(0x6CCB5F, 1.0), shadow: black(0.4) }
         } else {
-            Grounds { dialog: white(1.0), footer: Color::hex(0xF3F3F3, 1.0), flyout: Color::hex(0xF9F9F9, 1.0), button: white(1.0), button_hover: Color::hex(0xF6F6F6, 1.0), button_stroke: black(0.1), done: Color::hex(0x0F7B0F, 1.0), shadow: black(0.16) }
+            Grounds { dialog: white(1.0), footer: Color::hex(0xF3F3F3, 1.0), flyout: Color::hex(0xF9F9F9, 1.0), button: white(1.0), button_stroke: black(0.1), done: Color::hex(0x0F7B0F, 1.0), shadow: black(0.16) }
         }
     }
 }
