@@ -67,6 +67,7 @@ pub mod theme;
 pub mod calendar;
 pub mod todo;
 pub mod pick;
+pub mod plate;
 pub mod repeat;
 pub mod thumb;
 #[cfg(windows)]

@@ -1152,10 +1152,13 @@ impl Controller {
                         let _ = SetWaitableTimer(refresh, &due, 0, None, None, false);
                         MsgWaitForMultipleObjects(Some(&[refresh]), false, INFINITE, QS_ALLINPUT);
                     },
+                    // (On the same timer, which ends when it says: a wait of so many milliseconds ends at the system
+                    // clock's next step, up to 15 ms late, and what moves on a plate or a menu, waited for so a frame
+                    // at a time, missed every other one.)
                     Some(wait) => unsafe {
-                        // (In whole milliseconds, rounded up: what is less than one would be none, and the loop would
-                        // go round without waiting till it is due.)
-                        MsgWaitForMultipleObjects(None, false, wait.as_micros().div_ceil(1000) as u32, QS_ALLINPUT);
+                        let due = -((wait.as_nanos() / 100) as i64).max(1);
+                        let _ = SetWaitableTimer(refresh, &due, 0, None, None, false);
+                        MsgWaitForMultipleObjects(Some(&[refresh]), false, INFINITE, QS_ALLINPUT);
                     },
                     None => unsafe {
                         let _ = WaitMessage();

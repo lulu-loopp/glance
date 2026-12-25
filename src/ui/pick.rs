@@ -30,7 +30,8 @@ use crate::ui::canvas::{fitted, Align, Canvas, Color, Fill, Font, Point};
 use crate::ui::gfx::{self, Frame};
 use crate::ui::icons::Icon;
 use crate::ui::menu::{self, Look};
-use crate::ui::motion::{reduced, Easing, Transition, ENTER, LARGE, MOVE, QUICK, REDUCED, STANDARD};
+use crate::ui::motion::{leaving, reduced, Easing, Pages, Roster, Transition, ENTER, LARGE, LEAVE, MOVE, QUICK, REDUCED, STANDARD};
+use crate::ui::plate::{self, Area, Choice, Drawing, Leaving, Moves, Opened, Switch, TRACK_GAP, TRACK_PAD};
 use crate::ui::text::Lang;
 use crate::ui::theme::{Skin, Theme};
 use crate::ui::todo::PickFor;
@@ -43,11 +44,7 @@ const WIDTH: f32 = 344.0;
 const PAD: f32 = 16.0;
 const FOOT: f32 = 14.0;
 const INNER: f32 = WIDTH - 2.0 * PAD;
-const SEG: f32 = 36.0;
-const SEG_PAD: f32 = 3.0;
-const SEG_GAP: f32 = 2.0;
-/// The least room left on each side of what a button of a row says.
-const SEG_INSET: f32 = 8.0;
+const SEG: f32 = plate::LINE;
 const ROW_GAP: f32 = 8.0;
 const CELL: f32 = 40.0;
 const COLUMN: f32 = INNER / 7.0;
@@ -85,18 +82,16 @@ const WHEEL_MONTHS: Duration = Duration::from_millis(280);
 const fn ms(lasts: Duration) -> u64 {
     lasts.as_millis() as u64
 }
-const SPRING_DISC: (u64, Easing) = (ms(STANDARD), MOVE);
-const SPRING_THUMB: (u64, Easing) = (ms(STANDARD), MOVE);
-const SLIDE: (u64, Easing) = (ms(LARGE), MOVE);
-const GROW: (u64, Easing) = (ms(LARGE), MOVE);
+const DISC: (Duration, Easing) = (STANDARD, MOVE);
+const GROW: (Duration, Easing) = (LARGE, MOVE);
 const GLIDE: (u64, Easing) = (ms(LARGE), MOVE);
 const ROLL: (u64, Easing) = (ms(STANDARD), MOVE);
 const TICK: (u64, Easing) = (ms(QUICK), MOVE);
 const RANGE_IN: (u64, Easing) = (ms(STANDARD), ENTER);
-const FADE: (u64, Easing) = (ms(STANDARD), MOVE);
-const CHIP_IN: (u64, Easing) = (ms(STANDARD), ENTER);
-const LIT_WIDER: (u64, Easing) = (ms(QUICK), MOVE);
-const BACK_IN: (u64, Easing) = (ms(STANDARD), MOVE);
+const FADE: (Duration, Easing) = (STANDARD, MOVE);
+const LIT_WIDER: (Duration, Easing) = (QUICK, MOVE);
+/// How far apart the months are as one slides after the other (DIPs from the one's left to the other's).
+const PAGE: f32 = INNER + 12.0;
 /// How long a to-do's needle stretches as an hour is reached (not with Windows' animation effects off).
 const NUDGE: Duration = Duration::from_millis(240);
 /// The rows coming in as it opens: each a little after the one above, rising as it shows (as a page opens; faded in
@@ -104,9 +99,6 @@ const NUDGE: Duration = Duration::from_millis(240);
 const ROW_IN: Duration = Duration::from_millis(25);
 const ROW_FADE: (u64, Easing) = (ms(LARGE), ENTER);
 const ROW_RISE: (u64, Easing) = ROW_FADE;
-
-/// A box on it: across, down, wide, tall (DIPs from its plate's corner).
-type Area = (f32, f32, f32, f32);
 
 /// What it picks the time of.
 #[derive(Clone, PartialEq, Debug)]
@@ -239,6 +231,16 @@ enum Roll {
     Across(i32),
 }
 
+/// A piece of an event's days on a week it crosses: its first and last day, how round its corners are at its left and
+/// at its right, since when it washes in (none: there at once), and since when it goes.
+#[derive(Clone, Copy, Debug)]
+struct Range {
+    days: (i64, i64),
+    round: (f32, f32),
+    came: Option<Instant>,
+    gone: Option<Instant>,
+}
+
 /// The picker up. (The plate how an event repeats is set on is opened, asked of and put away as it is, one of the two up
 /// at a time: what comes to this module for it goes to it, see `repeat`.)
 pub struct Picker {
@@ -295,24 +297,25 @@ pub struct Picker {
     /// its way still (drawn each frame till they are there: see `tick`).
     lights: crate::ui::motion::Lights<Hit>,
     lighting: bool,
+    kept_moving: bool,
     hits: RefCell<Vec<(f32, f32, f32, f32, Hit)>>,
     before: HWND,
-    /// How its parts move: each value moving to where it is drawn (see `animate`), the words that rolled in as they
-    /// changed and how, the month before as the month shown slides in over it, the ruler's middle as it glides, the
-    /// pieces of an event's days and since when each shows, when the needle passed an hour last, the time kept last
-    /// added, when it opened.
-    moving: RefCell<HashMap<String, Transition>>,
+    /// How its parts move: each value moving to where it is drawn, the words that rolled in as they changed and how, the
+    /// months as they slide, the ruler's middle as it glides, the pieces of an event's days, the times kept as they come
+    /// and go, when the needle passed an hour last, since when a band held at the ruler's end pans it, how it opened.
+    moves: Moves,
     rolls: RefCell<HashMap<&'static str, (String, Option<Instant>, Roll)>>,
     roll: Cell<Roll>,
     month_dir: i32,
-    page: Option<(Instant, i32, (i32, u32))>,
+    pages: Option<Pages<(i32, u32)>>,
     glide: RefCell<Transition>,
-    ranges: RefCell<Vec<(i64, i64, Option<Instant>)>>,
+    ranges: RefCell<Vec<Range>>,
+    kept_rows: Roster<u32>,
     still: Cell<bool>,
     jump_disc: Cell<bool>,
     nudged: Option<Instant>,
-    entered: Option<(u32, Instant)>,
-    opened: Instant,
+    panned: crate::ui::motion::Paced,
+    opened: Opened,
     /// The colours of the events on each day of a month shown (from its first Monday), as they were when first shown.
     dots: RefCell<HashMap<(i32, u32), Vec<Vec<u32>>>>,
     _showing: crate::ui::life::Showing,
@@ -414,18 +417,22 @@ pub fn revert() {
 /// Moved on to `now`: what moves drawn where it is (the ruler flung, panned by a band held at its end): when it is due
 /// next (none where nothing moves), and whether a to-do's time was set meanwhile (what shows it to be drawn again).
 pub fn tick(now: Instant) -> (Option<Duration>, bool) {
-    if super::repeat::is_up() {
-        return super::repeat::tick(now);
-    }
-    PICK.with_borrow_mut(|pick| {
-        let Some(picker) = pick.as_mut() else { return (None, false) };
-        let set = picker.step(now);
-        let moving = picker.is_moving(now);
-        if moving || set {
-            picker.redraw();
-        }
-        (moving.then(crate::ui::motion::until_refresh), set)
-    })
+    // (One put away goes back to what it opened from, whatever is up after it.)
+    let going = plate::going_on(now);
+    let (due, set) = if super::repeat::is_up() {
+        super::repeat::tick(now)
+    } else {
+        PICK.with_borrow_mut(|pick| {
+            let Some(picker) = pick.as_mut() else { return (None, false) };
+            let set = picker.step(now);
+            let moving = picker.is_moving(now);
+            if moving || set {
+                picker.redraw();
+            }
+            (moving.then(crate::ui::motion::until_refresh), set)
+        })
+    };
+    (due.or_else(|| going.then(crate::ui::motion::until_refresh)), set)
 }
 
 /// Put away, if it is up, what is chosen kept: the front given back to what had it, where it still has it. A to-do's
@@ -437,11 +444,9 @@ pub fn close(asked: bool) {
     picker.settle();
     let held = unsafe { GetForegroundWindow() } == picker.window.hwnd;
     crate::ui::window::let_go_of_capture(picker.window.hwnd);
-    let rect = picker.rect;
     let (owner, of, before) = (picker.owner, picker.of.clone(), picker.before);
     let chosen = (picker.value != picker.first).then(|| picker.when());
-    picker.window.destroy();
-    crate::widget::own_window_changed(rect);
+    picker.go();
     let owner = HWND(owner as *mut _);
     let resumes = matches!(of, For::Todo(PickFor::Field) | For::Form);
     if held && !before.is_invalid() && !(asked && resumes) {
@@ -502,6 +507,12 @@ pub(super) fn placed(width: f32, anchor: RECT, beside: Option<RECT>, work: RECT,
     (RECT { left, top, right: left + w, bottom: top + h }, above)
 }
 
+/// Where the sheet is on the screen of a window at `rect`, with `room` DIPs round it (`scale` px to a DIP).
+pub(super) fn sheet_of(rect: RECT, room: f32, scale: f32) -> RECT {
+    let room = (room * scale).round() as i32;
+    RECT { left: rect.left + room, top: rect.top + room, right: rect.right - room, bottom: rect.bottom - room }
+}
+
 impl Picker {
     #[allow(clippy::too_many_arguments)]
     fn new(owner: HWND, of: For, mode: Mode, value: Value, anchor: RECT, beside: Option<RECT>, look: Look, lang: Lang, grid: Grid) -> Option<Picker> {
@@ -526,6 +537,7 @@ impl Picker {
         let (rect, above) = placed(WIDTH, anchor, beside, contact.work, picker.scale, picker.room, picker.height_of(6));
         picker.rect = rect;
         picker.above = above;
+        picker.opened = Opened::from(anchor, sheet_of(rect, picker.room, picker.scale), picker.scale);
         if !picker.draw() {
             picker.window.destroy();
             return None;
@@ -591,21 +603,23 @@ impl Picker {
             ruler_hover: None,
             lights: Default::default(),
             lighting: false,
+            kept_moving: false,
             pressed: None,
             hits: RefCell::new(Vec::new()),
             before: HWND::default(),
-            moving: RefCell::new(HashMap::new()),
+            moves: Moves::default(),
             rolls: RefCell::new(HashMap::new()),
             roll: Cell::new(Roll::Up),
             month_dir: 1,
-            page: None,
+            pages: None,
             glide: RefCell::new(Transition::settled(0.0)),
             ranges: RefCell::new(Vec::new()),
+            kept_rows: Roster::new(),
             still: Cell::new(true),
             jump_disc: Cell::new(true),
             nudged: None,
-            entered: None,
-            opened: Instant::now(),
+            panned: Default::default(),
+            opened: Opened::long_ago(Instant::now()),
             dots: RefCell::new(HashMap::new()),
             _showing: showing,
         };
@@ -834,7 +848,7 @@ impl Picker {
         if month == self.month {
             return;
         }
-        self.page = Some((Instant::now(), dir, self.month));
+        self.pages = Some(Pages::after(self.pages.as_ref(), self.month, month, dir > 0, Instant::now(), LARGE, |a, b| a == b));
         self.month = month;
         self.month_dir = dir;
         self.jump_disc.set(true);
@@ -956,9 +970,19 @@ impl Picker {
 
     // Messages.
 
+    /// Where the point (`px`, `py`) of its window is on its sheet, as it is drawn as it comes in (DIPs).
+    fn on_sheet(&self, px: i32, py: i32) -> (f32, f32) {
+        self.opened.appear(Instant::now(), (WIDTH, self.sheet_tall())).back((px as f32 / self.scale - self.room, py as f32 / self.scale - self.room - self.lifted.get()))
+    }
+
+    /// How tall its sheet is, as last drawn.
+    fn sheet_tall(&self) -> f32 {
+        self.ruler_y(self.grid_drawn()) + RULER + FOOT
+    }
+
     fn handle(&mut self, msg: &MSG) -> Handled {
         let (px, py) = ((msg.lParam.0 & 0xFFFF) as i16 as i32, ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32);
-        let at = (px as f32 / self.scale - self.room, py as f32 / self.scale - self.room - self.lifted.get());
+        let at = self.on_sheet(px, py);
         match msg.message {
             WM_MOUSEMOVE => {
                 self.pointer = at;
@@ -1005,7 +1029,7 @@ impl Picker {
             }
             WM_MOUSEWHEEL => {
                 // (On the screen.)
-                let at = ((px - self.rect.left) as f32 / self.scale - self.room, (py - self.rect.top) as f32 / self.scale - self.room - self.lifted.get());
+                let at = self.on_sheet(px - self.rect.left, py - self.rect.top);
                 let down = ((msg.wParam.0 >> 16) as u16 as i16) < 0;
                 let set = self.wheel(at, down);
                 self.redraw();
@@ -1216,7 +1240,6 @@ impl Picker {
                     }
                 });
                 self.kept = kept_times();
-                self.entered = Some((time, Instant::now()));
                 self.set(Value { time: Some(time), day: Some(v.day.unwrap_or(today)), ..v }, false)
             }
             Hit::Focus(which) => {
@@ -1266,14 +1289,19 @@ impl Picker {
             let (rx, _, rw, _) = self.ruler_area();
             let x = self.pointer.0;
             let depth = if x < rx + EDGE { x - (rx + EDGE) } else if x > rx + rw - EDGE { x - (rx + rw - EDGE) } else { 0.0 };
-            let dt = 8.0;
-            if depth != 0.0 {
+            if depth == 0.0 {
+                self.panned = Default::default();
+            } else {
+                let dt = (self.panned.step(now) * 1000.0).min(32.0);
+                self.panned.moved(true);
                 let raw = (self.raw + depth.signum() * (depth.abs() / EDGE).min(1.5) * PAN_MOST * dt).clamp(0.0, 1440.0);
                 if raw != self.raw {
                     self.ruler_to(false, raw);
                     self.dragged(self.pointer);
                 }
             }
+        } else {
+            self.panned = Default::default();
         }
         false
     }
@@ -1290,40 +1318,18 @@ impl Picker {
             self.pointer.0 < rx + EDGE || self.pointer.0 > rx + rw - EDGE
         };
         let rolling = self.rolls.borrow().values().any(|(_, from, _)| from.is_some_and(|from| now.saturating_duration_since(from) < Duration::from_millis(ROLL.0)));
-        let ranges = self.ranges.borrow().iter().any(|(.., from)| from.is_some_and(|from| now.saturating_duration_since(from) < Duration::from_millis(RANGE_IN.0)));
+        let ranges = self.ranges.borrow().iter().any(|range| range.gone.is_some() || range.came.is_some_and(|came| now.saturating_duration_since(came) < Duration::from_millis(RANGE_IN.0)));
         self.fling.is_some()
             || self.lighting
             || edge
             || rolling
             || ranges
             || !self.glide.borrow().done(now)
-            || self.moving.borrow().values().any(|value| !value.done(now))
-            || self.page.is_some_and(|(from, ..)| now.saturating_duration_since(from) < Duration::from_millis(SLIDE.0))
+            || self.moves.moving(now)
+            || self.kept_moving
+            || self.pages.as_ref().is_some_and(|pages| !pages.settled(now))
             || self.nudged.is_some_and(|from| now.saturating_duration_since(from) < NUDGE)
-            || self.entered.is_some_and(|(_, from)| now.saturating_duration_since(from) < Duration::from_millis(CHIP_IN.0))
-            || now.saturating_duration_since(self.opened) < ROW_IN * 5 + Duration::from_millis(ROW_RISE.0)
-    }
-
-    /// The value `key` drawn as it moves to `to` over `(ms, easing)` (from where it is now), at `now`: at once where
-    /// it is new, or `jump`s.
-    fn animate(&self, key: &str, to: f32, (ms, easing): (u64, Easing), now: Instant, jump: bool) -> f32 {
-        let mut moving = self.moving.borrow_mut();
-        match moving.get_mut(key) {
-            None => {
-                moving.insert(key.to_string(), Transition::settled(to));
-                to
-            }
-            Some(value) if jump => {
-                value.jump(to);
-                to
-            }
-            Some(value) => {
-                if (value.target() - to).abs() > 1e-3 {
-                    value.retarget(to, Duration::from_millis(ms), easing, now);
-                }
-                value.value(now)
-            }
-        }
+            || now.saturating_duration_since(self.opened.since) < ROW_IN * 5 + Duration::from_millis(ROW_RISE.0)
     }
 
     // Where it is.
@@ -1333,36 +1339,38 @@ impl Picker {
     }
 
     fn inside(&self, (x, y): (f32, f32)) -> bool {
-        (0.0..=WIDTH).contains(&x) && (0.0..=self.ruler_y(self.grid_drawn()) + RULER + FOOT).contains(&y)
+        (0.0..=WIDTH).contains(&x) && (0.0..=self.sheet_tall()).contains(&y)
     }
 
     fn hit_at(&self, (x, y): (f32, f32)) -> Option<Hit> {
         self.hits.borrow().iter().rev().find(|(hx, hy, w, h, _)| x >= *hx && x < hx + w && y >= *hy && y < hy + h).map(|hit| hit.4)
     }
 
-    /// The day of the month shown under `at`.
-    fn day_at(&self, (x, y): (f32, f32)) -> Option<Day> {
-        let weeks = self.weeks(self.month);
-        if x < PAD || x >= PAD + INNER || y < GRID_Y || y >= GRID_Y + weeks as f32 * CELL {
-            return None;
+    /// The day of the month shown under `at`, where it is drawn.
+    fn day_at(&self, at: (f32, f32)) -> Option<Day> {
+        match self.hit_at(at) {
+            Some(Hit::Day(day)) => Some(day),
+            _ => None,
         }
-        let (column, row) = (((x - PAD) / COLUMN) as i64, ((y - GRID_Y) / CELL) as i64);
-        Some(self.first_shown(self.month).plus(row * 7 + column))
     }
 
     fn draw(&mut self) -> bool {
         let now = Instant::now();
-        let held = self.pressed.filter(|&pressed| self.hover == Some(pressed));
+        // (A day pressed and swept from is let go of: the days swept are washed.)
+        let swept = matches!(self.drag, Some(Drag::Sweep { swept: true, .. }));
+        let held = self.pressed.filter(|&pressed| self.hover == Some(pressed) && !swept);
         self.lighting = self.lights.light(now, self.hover.as_ref(), held.as_ref());
+        self.kept_moving = self.kept_rows.list(now, self.kept.iter().map(|time| (*time, false)));
         let weeks = self.weeks(self.month);
-        let grid = self.animate("grid", weeks as f32 * CELL, GROW, now, reduced());
+        let grid = self.moves.to("grid", weeks as f32 * CELL, GROW, now, reduced());
         self.grid_tall.set(Some(grid));
         let tall = self.ruler_y(grid) + RULER + FOOT;
         // (Above its button, its sheet at the bottom of its window: its top moving up as it grows, down as it shrinks,
         // its window where it is, both in one frame of the compositor's.)
         let lifted = if self.above { self.height_of(6) - tall } else { 0.0 };
         self.lifted.set(lifted);
-        let appear = super::appear::Appear { by: (0.0, lifted), ..super::appear::Appear::IN };
+        let mut appear = self.opened.appear(now, (WIDTH, tall));
+        appear.by.1 += lifted;
         let size = ((self.rect.right - self.rect.left).max(1) as u32, (self.rect.bottom - self.rect.top).max(1) as u32);
         let Some(mut surface) = self.surface.take() else { return false };
         let mut words = std::mem::take(&mut self.words);
@@ -1375,6 +1383,32 @@ impl Picker {
             gfx::failed("time picker", &self.gfx, Some(error));
         }
         drawn.is_ok()
+    }
+
+    /// Put away: going back to what it opened from, as it was last drawn.
+    fn go(self) {
+        let area = (WIDTH, self.sheet_tall());
+        let Some(surface) = self.surface else {
+            self.window.destroy();
+            crate::widget::own_window_changed(self.rect);
+            return;
+        };
+        Leaving {
+            gfx: self.gfx,
+            window: self.window,
+            surface,
+            room: self.room,
+            words: self.words,
+            drawn: self.drawn,
+            look: self.look,
+            scale: self.scale,
+            rect: self.rect,
+            area,
+            lifted: self.lifted.get(),
+            opened: self.opened,
+            _showing: self._showing,
+        }
+        .go();
     }
 
     // How it is drawn.
@@ -1395,7 +1429,7 @@ impl Picker {
 
     /// Row `row` of it (from its top, the summary 0, the ruler 5) drawn by `paint` as it comes in as it opens.
     fn coming(&self, frame: &Frame, row: u32, now: Instant, paint: impl FnOnce(&Frame)) {
-        let since = now.saturating_duration_since(self.opened).saturating_sub(ROW_IN * row).as_secs_f32() * 1000.0;
+        let since = now.saturating_duration_since(self.opened.since).saturating_sub(ROW_IN * row).as_secs_f32() * 1000.0;
         let still = reduced();
         let seen = ROW_FADE.1.at(since / if still { ms(REDUCED) } else { ROW_FADE.0 } as f32);
         let rise = if still { 0.0 } else { 8.0 * (1.0 - ROW_RISE.1.at(since / ROW_RISE.0 as f32)) };
@@ -1458,7 +1492,7 @@ impl Picker {
         let small = Font { size: 12.0, weight: 400.0, ..theme.body };
         let main = match v.day {
             None => self.pick("不设日期", "No date").to_string(),
-            Some(day) if self.mode == Mode::Event && v.multi() => format!("{} {} {}", month_day(day, zh), self.pick("至", "to"), month_day(v.eday, zh)),
+            Some(day) if self.mode == Mode::Event && v.multi() => format!("{} – {}", month_day(day, zh), month_day(v.eday, zh)),
             Some(day) => day_said(day, zh),
         };
         let under = v.day.map_or(String::new(), |day| {
@@ -1475,7 +1509,7 @@ impl Picker {
                 (Some(_), None) => self.pick("全天", "All day").to_string(),
             },
             Mode::Event if v.all => self.pick("全天", "All day").to_string(),
-            Mode::Event => format!("{} {} {}", written_time(v.start), self.pick("至", "to"), written_time(v.end)),
+            Mode::Event => format!("{} – {}", written_time(v.start), written_time(v.end)),
         };
         let length = match self.mode {
             Mode::Todo => String::new(),
@@ -1489,94 +1523,26 @@ impl Picker {
         let wide = frame.measure(&main, main_font);
         let main_font = if wide > main_w { Font { size: (main_font.size * main_w / wide).max(16.0), ..main_font } } else { main_font };
         self.rolled(frame, "main", &main, main_font, theme.text, (PAD + 4.0, MAIN_Y, main_w, MAIN_H), Align::Start, Roll::Up, now);
-        frame.text(&fitted(frame, &under, small, main_w), small, theme.text3, PAD + 4.0, frame.line_in(small, UNDER_Y, UNDER_H), main_w + 1.0, Align::Start);
+        self.rolled(frame, "under", &under, small, theme.text3, (PAD + 4.0, UNDER_Y, main_w, UNDER_H), Align::Start, Roll::Up, now);
         let side_y = UNDER_Y - 22.5;
         self.rolled(frame, "side", &side, side_font, self.accent(), (PAD + INNER - 4.0 - side_w, side_y, side_w, 22.5), Align::End, self.roll.get(), now);
-        frame.text(&length, small, theme.text3, PAD + 4.0, frame.line_in(small, UNDER_Y, UNDER_H), INNER - 8.0, Align::End);
+        self.rolled(frame, "length", &length, small, theme.text3, (PAD + 4.0, UNDER_Y, INNER - 8.0, UNDER_H), Align::End, self.roll.get(), now);
     }
 
-    /// A row of buttons on a track (`area`), each `(hit, words, bold words after them)` as wide as `widths` says (none:
-    /// as wide as each other), the one `chosen` on a thumb that slides to it, `key` naming its motion. Where each is.
+    /// A switch on its track `area` (see `plate::switch`), its choices where `spans` has them (none: each as wide as the
+    /// others).
     #[allow(clippy::too_many_arguments)]
-    fn segmented(&self, frame: &Frame, key: &str, (x, y, w, h): Area, items: &[(Hit, String, String)], widths: Option<&[f32]>, chosen: Option<usize>, highlight: Color, now: Instant, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) -> Vec<Area> {
-        let theme = &self.theme;
-        let font = self.font();
-        let bold = Font { weight: 600.0, ..font };
-        frame.fill_rounded(theme.track, x, y, w, h, 12.0);
-        let n = items.len().max(1);
-        let equal = (w - 2.0 * SEG_PAD - SEG_GAP * (n as f32 - 1.0)) / n as f32;
-        let mut spans = Vec::new();
-        let mut at = x + SEG_PAD;
-        for i in 0..items.len() {
-            let wide = widths.map_or(equal, |widths| widths[i]);
-            if wide < 0.0 {
-                // (A gap that takes what is left: what is after it at the track's end.)
-                at = x + w - SEG_PAD - widths.map_or(0.0, |widths| widths[i + 1..].iter().map(|w| w.max(0.0) + SEG_GAP).sum::<f32>()) + SEG_GAP;
-                spans.push((at, y, 0.0, h));
-                continue;
-            }
-            spans.push((at, y + SEG_PAD, wide, h - 2.0 * SEG_PAD));
-            at += wide + SEG_GAP;
-        }
-        // The thumb under the one chosen, sliding to it (fading in where none was, and out where none is).
-        let (o, ox, ow) = (format!("{key}-o"), format!("{key}-x"), format!("{key}-w"));
-        let was_seen = self.moving.borrow().get(&o).map_or(0.0, |seen| seen.value(now));
-        let seen = self.animate(&o, if chosen.is_some() { 1.0 } else { 0.0 }, FADE, now, false);
-        let at = match chosen.map(|i| spans[i]) {
-            Some((tx, _, tw, _)) => Some((self.animate(&ox, tx, SPRING_THUMB, now, was_seen < 0.01 || reduced()), self.animate(&ow, tw, SPRING_THUMB, now, was_seen < 0.01 || reduced()))),
+    fn segmented(&self, frame: &Frame, key: &str, area: Area, choices: &[Choice<Hit>], spans: Option<&[Area]>, chosen: Option<usize>, highlight: Color, now: Instant, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) {
+        let even;
+        let spans = match spans {
+            Some(spans) => spans,
             None => {
-                let moving = self.moving.borrow();
-                moving.get(&ox).zip(moving.get(&ow)).map(|(x, w)| (x.value(now), w.value(now)))
+                even = plate::side_by_side(area, &vec![0.0; choices.len()]);
+                &even
             }
         };
-        if let Some((ax, aw)) = at.filter(|_| seen > 0.0) {
-            let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
-            thumb(frame, theme, (ax, y + SEG_PAD, aw, h - 2.0 * SEG_PAD), 9.0, 0.0);
-        }
-        for (i, (hit, words, strong)) in items.iter().enumerate() {
-            let (bx, by, bw, bh) = spans[i];
-            if bw <= 0.0 {
-                continue;
-            }
-            let lit = self.lit(*hit);
-            if lit > 0.0 && chosen != Some(i) {
-                frame.fill_rounded(highlight.alpha(lit), bx, by, bw, bh, 9.0);
-            }
-            let measured = |font: Font, bold: Font| (frame.measure(words, font), if strong.is_empty() { 0.0 } else { frame.measure(strong, bold) + if words.is_empty() { 0.0 } else { 4.0 } });
-            // (Smaller where it is wider than its button, as an end on another day with its time is, down to 11 px.)
-            let (wide, strong_wide) = measured(font, bold);
-            let room = bw - 2.0 * SEG_INSET;
-            let (font, bold) = if wide + strong_wide > room {
-                let size = (font.size * room / (wide + strong_wide)).max(11.0);
-                (Font { size, ..font }, Font { size, ..bold })
-            } else {
-                (font, bold)
-            };
-            let (plain, heavy) = measured(font, bold);
-            let left = bx + (bw - plain - heavy).max(0.0) / 2.0;
-            // (Smaller while pressed, a time just kept growing in.)
-            let mut shrink = if self.pressed == Some(*hit) { 0.95 } else { 1.0 };
-            let mut fade = 1.0;
-            if let Some((time, from)) = self.entered.filter(|(time, _)| *hit == Hit::Kept(*time)) {
-                let _ = time;
-                let t = CHIP_IN.1.at(now.saturating_duration_since(from).as_secs_f32() * 1000.0 / CHIP_IN.0 as f32);
-                if !reduced() {
-                    shrink *= 0.4 + 0.6 * t;
-                }
-                fade = t;
-            }
-            let _fade = frame.seen_through(fade);
-            frame.within(scaled_about(shrink, bx + bw / 2.0, by + bh / 2.0), |frame| {
-                if !words.is_empty() {
-                    frame.text(&fitted(frame, words, font, bw), font, theme.text, left, frame.line_in(font, by, bh), plain + 1.0, Align::Start);
-                }
-                if !strong.is_empty() {
-                    frame.text(strong, bold, theme.text, left + plain + if words.is_empty() { 0.0 } else { 4.0 }, frame.line_in(bold, by, bh), heavy + 1.0, Align::Start);
-                }
-            });
-            hits.push((bx, by, bw, bh, *hit));
-        }
-        spans
+        let by = Drawing { theme: &self.theme, font: self.font(), highlight, moves: &self.moves, lights: &self.lights, hover: self.hover, now };
+        plate::switch(frame, &by, &Switch { key, track: area, choices, spans, chosen, inset: None }, hits);
     }
 
     /// The days near at hand: today, tomorrow, next Monday (a to-do's, no day).
@@ -1584,14 +1550,14 @@ impl Picker {
         let today = Day::today();
         let next_monday = today.plus(7 - i64::from(today.weekday()));
         let mut items = vec![
-            (Hit::Quick(Some(today)), self.pick("今天", "Today").to_string(), String::new()),
-            (Hit::Quick(Some(today.plus(1))), self.pick("明天", "Tomorrow").to_string(), String::new()),
-            (Hit::Quick(Some(next_monday)), self.pick("下周一", "Next Mon").to_string(), String::new()),
+            Choice::new(Hit::Quick(Some(today)), self.pick("今天", "Today")),
+            Choice::new(Hit::Quick(Some(today.plus(1))), self.pick("明天", "Tomorrow")),
+            Choice::new(Hit::Quick(Some(next_monday)), self.pick("下周一", "Next Mon")),
         ];
         if self.mode == Mode::Todo {
-            items.push((Hit::Quick(None), self.pick("不设日期", "No date").to_string(), String::new()));
+            items.push(Choice::new(Hit::Quick(None), self.pick("不设日期", "No date")));
         }
-        let chosen = items.iter().position(|(hit, ..)| *hit == Hit::Quick(self.value.day));
+        let chosen = items.iter().position(|item| item.hit == Hit::Quick(self.value.day));
         self.segmented(frame, "quick", (PAD, QUICK_Y, INNER, SEG), &items, None, chosen, highlight, now, hits);
     }
 
@@ -1608,7 +1574,7 @@ impl Picker {
         for (by, icon) in [(-1, Icon::ChevronLeft), (1, Icon::ChevronRight)] {
             let hit = Hit::Month(by);
             if self.lit(hit) > 0.0 {
-                frame.fill_rounded(highlight.alpha(self.lit(hit)), x, HEAD_Y, HEAD, HEAD, 9.0);
+                frame.fill_rounded(highlight.alpha(self.lit(hit)), x, HEAD_Y, HEAD, HEAD, theme.plate_round(HEAD));
             }
             let shrink = self.lights.pressed(&hit);
             frame.within(scaled_about(shrink, x + HEAD / 2.0, HEAD_Y + HEAD / 2.0), |frame| frame.icon(icon, Point { x: x + HEAD / 2.0, y: HEAD_Y + HEAD / 2.0 }, 16.0, theme.text));
@@ -1618,7 +1584,7 @@ impl Picker {
         // Back to the month of the day chosen (this month, with none), growing in as another is shown.
         let home = self.home();
         let away = self.month != home;
-        let seen = self.animate("back", if away { 1.0 } else { 0.0 }, BACK_IN, now, false);
+        let seen = self.moves.each_way("back", if away { 1.0 } else { 0.0 }, (crate::ui::motion::ROW_IN, crate::ui::motion::ROW_OUT), now, false);
         if seen > 0.01 {
             let font = Font { size: 12.5, weight: 400.0, ..theme.body };
             let said = match (self.value.day, zh) {
@@ -1630,8 +1596,8 @@ impl Picker {
             let (bw, bh) = (frame.measure(&said, font) + 20.0, 26.0);
             let (bx, by) = (PAD + INNER - 2.0 * HEAD - 2.0 - 6.0 - bw, HEAD_Y + (HEAD - bh) / 2.0);
             let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
-            frame.within(scaled_about(0.7 + 0.3 * seen, bx + bw / 2.0, by + bh / 2.0), |frame| {
-                frame.fill_rounded(theme.track.mix(highlight, self.lit(Hit::Back)), bx, by, bw, bh, 8.0);
+            frame.within(scaled_about(if reduced() { 1.0 } else { 0.9 + 0.1 * seen }, bx + bw / 2.0, by + bh / 2.0), |frame| {
+                frame.fill_rounded(theme.track.mix(highlight, self.lit(Hit::Back)), bx, by, bw, bh, theme.plate_round(bh));
                 frame.text(&said, font, self.accent(), bx + 10.0, frame.line_in(font, by, bh), bw, Align::Start);
             });
             if away {
@@ -1676,19 +1642,16 @@ impl Picker {
     /// The month's days (`grid` tall as it grows to its weeks), the one before sliding out as it slides in.
     fn paint_month(&self, frame: &Frame, highlight: Color, grid: f32, now: Instant, hits: &mut Vec<(f32, f32, f32, f32, Hit)>) {
         frame.clip(PAD - 4.0, GRID_Y, INNER + 8.0, grid);
-        // (With Windows' animation effects off, the months fade where they are.)
-        let (slide, moves) = if reduced() { (ms(REDUCED), 0.0) } else { (SLIDE.0, 1.0) };
-        let sliding = self.page.filter(|(from, ..)| now.saturating_duration_since(*from) < Duration::from_millis(slide));
-        match sliding {
-            Some((from, dir, before)) => {
-                let since = now.saturating_duration_since(from).as_secs_f32() * 1000.0;
-                let t = SLIDE.1.at(since / slide as f32);
-                {
-                    let _seen = frame.seen_through(1.0 - t);
-                    frame.within(Matrix3x2::translation(-(dir as f32) * 0.55 * INNER * t * moves, 0.0), |frame| self.paint_page(frame, before, highlight, now, false, &mut Vec::new()));
+        match self.pages.as_ref().filter(|pages| !pages.settled(now)).map(|pages| pages.shown(now)) {
+            // (Pressed where they are drawn as they slide, within the grid.)
+            Some(shown) => {
+                for page in shown {
+                    let front = page.key == self.month;
+                    let _seen = frame.seen_through(page.opacity);
+                    let mut drawn = Vec::new();
+                    frame.within(Matrix3x2::translation(page.off * PAGE, 0.0), |frame| self.paint_page(frame, page.key, highlight, now, front, &mut drawn));
+                    hits.extend(drawn.into_iter().map(|(x, y, w, h, hit)| (x + page.off * PAGE, y, w, h, hit)).filter(|hit| hit.0 >= PAD - 1.0 && hit.0 + hit.2 <= PAD + INNER + 1.0));
                 }
-                let _seen = frame.seen_through(t);
-                frame.within(Matrix3x2::translation(dir as f32 * INNER * (1.0 - t) * moves, 0.0), |frame| self.paint_page(frame, self.month, highlight, now, true, hits));
             }
             None => self.paint_page(frame, self.month, highlight, now, true, hits),
         }
@@ -1708,68 +1671,75 @@ impl Picker {
         let first = v.first();
         let cell_at = |n: usize| (PAD + COLUMN * (n % 7) as f32, GRID_Y + CELL * (n / 7) as f32);
         // An event's days: a piece for each week they cross, the ends that go on to another week less round.
-        if multi {
-            let (wash, edge) = self.wash();
-            let mut drawn = Vec::new();
-            for week in 0..count / 7 {
-                let (a, b) = (start.plus(week as i64 * 7), start.plus(week as i64 * 7 + 6));
-                let (from, to) = (first.max(a), v.eday.min(b));
-                if from > to {
-                    continue;
+        let round = day_round(theme);
+        let place = |days: (i64, i64)| {
+            let (x0, y0) = cell_at((days.0 - start.number()) as usize);
+            let (x1, _) = cell_at((days.1 - start.number()) as usize);
+            (x0 + 3.0, y0 + (CELL - 36.0) / 2.0, x1 + COLUMN - x0 - 6.0, 36.0)
+        };
+        let mut pieces = Vec::new();
+        for week in 0..if multi { count / 7 } else { 0 } {
+            let (a, b) = (start.plus(week as i64 * 7), start.plus(week as i64 * 7 + 6));
+            let (from, to) = (first.max(a), v.eday.min(b));
+            if from <= to {
+                let less = round.min(5.0);
+                pieces.push(Range { days: (from.number(), to.number()), round: (if from != first { less } else { round }, if to != v.eday { less } else { round }), came: None, gone: None });
+            }
+        }
+        if current {
+            // (Only a piece new or changed washes in, and one no longer there goes, one the hand is still drawing
+            // following it.)
+            let still = self.still.replace(!multi && self.still.get());
+            let mut ranges = self.ranges.borrow_mut();
+            for range in ranges.iter_mut() {
+                match pieces.iter().find(|piece| piece.days == range.days) {
+                    Some(piece) => *range = Range { came: if range.gone.is_some() { Some(now) } else { range.came }, ..*piece },
+                    None => range.gone = range.gone.or(Some(now)),
                 }
-                let (n_from, n_to) = ((from.number() - start.number()) as usize, (to.number() - start.number()) as usize);
-                let (x0, y0) = cell_at(n_from);
-                let (x1, _) = cell_at(n_to);
-                let (x, y, w, h) = (x0 + 3.0, y0 + (CELL - 36.0) / 2.0, x1 + COLUMN - x0 - 6.0, 36.0);
-                let key = (from.number(), to.number());
-                drawn.push(key);
-                // (Only a piece new or changed grows in, one the hand is still drawing follows it.)
-                let grown = if current {
-                    let mut ranges = self.ranges.borrow_mut();
-                    match ranges.iter().find(|(a, b, _)| (*a, *b) == key) {
-                        Some((.., since)) => *since,
-                        None => {
-                            let since = (!self.still.get()).then_some(now);
-                            ranges.push((key.0, key.1, since));
-                            since
-                        }
-                    }
-                } else {
-                    None
-                };
-                let t = grown.map_or(1.0, |grown| RANGE_IN.1.at(now.saturating_duration_since(grown).as_secs_f32() * 1000.0 / RANGE_IN.0 as f32));
-                let (left, right) = (if from != first { 5.0 } else { 12.0 }, if to != v.eday { 5.0 } else { 12.0 });
-                let _seen = frame.seen_through(t.clamp(0.0, 1.0));
-                // (Growing across as it is washed in, not with Windows' animation effects off.)
-                let across = if reduced() { 1.0 } else { 0.6 + 0.4 * t };
-                frame.within(Matrix3x2 { M11: across, M12: 0.0, M21: 0.0, M22: 1.0, M31: x * (1.0 - across), M32: 0.0 }, |frame| {
-                    let points = rounded(x, y, w, h, [left, right, right, left]);
-                    frame.fill_shape(&points, Fill::Solid(wash));
-                    let inner = rounded(x + 0.5, y + 0.5, w - 1.0, h - 1.0, [left - 0.5, right - 0.5, right - 0.5, left - 0.5]);
-                    let mut ring = inner.clone();
-                    ring.push(inner[0]);
-                    frame.stroke(&ring, edge, 1.0);
-                });
             }
-            if current {
-                self.ranges.borrow_mut().retain(|(a, b, _)| drawn.contains(&(*a, *b)));
-                self.still.set(false);
+            for piece in &pieces {
+                if !ranges.iter().any(|range| range.days == piece.days) {
+                    ranges.push(Range { came: (!still).then_some(now), ..*piece });
+                }
             }
-        } else if current {
-            self.ranges.borrow_mut().clear();
+            let grid = (start.number(), start.number() + count as i64);
+            ranges.retain(|range| match range.gone {
+                Some(gone) => !still && range.days.0 >= grid.0 && range.days.1 < grid.1 && now.saturating_duration_since(gone) < leaving(STANDARD),
+                None => true,
+            });
+            pieces.clone_from(&ranges);
+        }
+        let (wash, edge) = self.wash();
+        for piece in &pieces {
+            let (x, y, w, h) = place(piece.days);
+            let since = |from: Instant| now.saturating_duration_since(from).as_secs_f32();
+            let came = piece.came.map_or(1.0, |came| RANGE_IN.1.at(since(came) * 1000.0 / RANGE_IN.0 as f32));
+            let went = piece.gone.map_or(0.0, |gone| LEAVE.at(since(gone) / leaving(STANDARD).as_secs_f32()));
+            let _seen = frame.seen_through((came * (1.0 - went)).clamp(0.0, 1.0));
+            // (Growing across as it is washed in, not with Windows' animation effects off.)
+            let across = if reduced() { 1.0 } else { 0.6 + 0.4 * came };
+            let (left, right) = piece.round;
+            frame.within(Matrix3x2 { M11: across, M12: 0.0, M21: 0.0, M22: 1.0, M31: x * (1.0 - across), M32: 0.0 }, |frame| {
+                let points = rounded(x, y, w, h, [left, right, right, left]);
+                frame.fill_shape(&points, Fill::Solid(wash));
+                let inner = rounded(x + 0.5, y + 0.5, w - 1.0, h - 1.0, [left - 0.5, right - 0.5, right - 0.5, left - 0.5]);
+                let mut ring = inner.clone();
+                ring.push(inner[0]);
+                frame.stroke(&ring, edge, 1.0);
+            });
         }
         // The disc under the day chosen.
         if current {
             let chosen = v.day.filter(|_| !multi).map(|day| day.number() - start.number()).filter(|n| (0..count as i64).contains(n));
-            let seen = self.animate("disc-o", if chosen.is_some() { 1.0 } else { 0.0 }, FADE, now, false);
+            let seen = self.moves.to("disc-o", if chosen.is_some() { 1.0 } else { 0.0 }, FADE, now, false);
             if let Some(n) = chosen {
                 let (cx, cy) = cell_at(n as usize);
                 let (tx, ty) = (cx + (COLUMN - 42.0) / 2.0, cy + (CELL - 36.0) / 2.0);
                 let jump = self.jump_disc.replace(false) || seen < 0.05 || reduced();
-                let x = self.animate("disc-x", tx, SPRING_DISC, now, jump);
-                let y = self.animate("disc-y", ty, SPRING_DISC, now, jump);
+                let x = self.moves.to("disc-x", tx, DISC, now, jump);
+                let y = self.moves.to("disc-y", ty, DISC, now, jump);
                 let _seen = frame.seen_through(seen.clamp(0.0, 1.0));
-                thumb(frame, theme, (x, y, 42.0, 36.0), 12.0, 0.0);
+                thumb(frame, theme, (x, y, 42.0, 36.0), round, 0.0);
             }
         }
         let font = Font { size: 14.0, weight: 500.0, ..theme.body };
@@ -1781,7 +1751,7 @@ impl Picker {
             let ranged = multi && day >= first && day <= v.eday;
             let chosen = !multi && v.day == Some(day);
             if current && self.lit(hit) > 0.0 && !chosen && !ranged {
-                frame.fill_rounded(highlight.alpha(self.lit(hit)), x + 3.0, y + 2.0, COLUMN - 6.0, CELL - 4.0, 12.0);
+                frame.fill_rounded(highlight.alpha(self.lit(hit)), x + 3.0, y + 2.0, COLUMN - 6.0, CELL - 4.0, round);
             }
             let ink = if day == today {
                 self.accent()
@@ -1801,7 +1771,7 @@ impl Picker {
             let text = day.day.to_string();
             let wide = frame.measure(&text, face);
             let fade = if inside { 1.0 } else { 0.7 };
-            let shrink = if current && self.pressed == Some(hit) && self.drag.as_ref().is_none_or(|drag| !matches!(drag, Drag::Sweep { swept: true, .. })) { 0.88 } else { 1.0 };
+            let shrink = if current { self.lights.pressed(&hit) } else { 1.0 };
             frame.within(scaled_about(shrink, x + COLUMN / 2.0, y + CELL / 2.0), |frame| {
                 frame.text(&text, face, ink.alpha(ink.a * fade), x + (COLUMN - wide) / 2.0, frame.line_in(face, y + 9.5, 14.0), wide + 1.0, Align::Start);
                 let colours = dots.get(n).map_or(&[][..], |dots| &dots[..]);
@@ -1825,34 +1795,39 @@ impl Picker {
         let font = self.font();
         match self.mode {
             Mode::Todo => {
-                let kept = &self.kept;
-                let mut items = vec![(Hit::AllDay, self.pick("全天", "All day").to_string(), String::new())];
-                let mut widths = vec![frame.measure(&items[0].1, font) + 22.0];
-                for time in kept {
-                    let said = written_time(*time);
+                let theme = &self.theme;
+                let all = self.pick("全天", "All day");
+                let mut choices = vec![Choice::new(Hit::AllDay, all)];
+                let mut spans = vec![(PAD + TRACK_PAD, y + TRACK_PAD, frame.measure(all, font) + 22.0, SEG - 2.0 * TRACK_PAD)];
+                // (Each as it comes and goes, those after it making room.)
+                let rows: Vec<(u32, bool)> = self.kept_rows.rows().map(|(time, there)| (*time, there)).collect();
+                let mut at = spans[0].0 + spans[0].2 + TRACK_GAP;
+                for &(time, there) in &rows {
+                    let said = written_time(time);
                     // (Wider under the pointer, by the mark that takes it out.)
-                    let lit = self.hover == Some(Hit::Kept(*time)) || self.hover == Some(Hit::Remove(*time));
-                    let grown = self.animate(&format!("kept-{time}"), if lit { 16.0 } else { 0.0 }, LIT_WIDER, now, reduced());
-                    widths.push(frame.measure(&said, font) + 22.0 + grown);
-                    items.push((Hit::Kept(*time), said, String::new()));
+                    let lit = there && (self.hover == Some(Hit::Kept(time)) || self.hover == Some(Hit::Remove(time)));
+                    let grown = self.moves.to(&format!("kept-{time}"), if lit { 16.0 } else { 0.0 }, LIT_WIDER, now, reduced());
+                    let room = self.kept_rows.room(&time);
+                    let wide = (frame.measure(&said, font) + 22.0 + grown) * room;
+                    spans.push((at, y + TRACK_PAD, wide, SEG - 2.0 * TRACK_PAD));
+                    at += wide + TRACK_GAP * room;
+                    choices.push(Choice { shows: self.kept_rows.shows(&time), live: there, ..Choice::new(Hit::Kept(time), said) });
                 }
-                items.push((Hit::Ruler, String::new(), String::new()));
-                widths.push(-1.0);
-                items.push((Hit::Plus, String::new(), String::new()));
-                widths.push(32.0);
+                let plus = (PAD + INNER - TRACK_PAD - 32.0, y + TRACK_PAD, 32.0, SEG - 2.0 * TRACK_PAD);
+                spans.push(plus);
+                choices.push(Choice::new(Hit::Plus, ""));
                 let chosen = match (v.day, v.time) {
                     (Some(_), None) => Some(0),
-                    (Some(_), Some(time)) => kept.iter().position(|kept| *kept == time).map(|i| i + 1),
+                    (Some(_), Some(time)) => rows.iter().position(|(kept, there)| *there && *kept == time).map(|i| i + 1),
                     _ => None,
                 };
-                let spans = self.segmented(frame, "times", (PAD, y, INNER, SEG), &items, Some(&widths), chosen, highlight, now, hits);
-                let theme = &self.theme;
-                let (px, py, pw, ph) = spans[spans.len() - 1];
+                self.segmented(frame, "times", (PAD, y, INNER, SEG), &choices, Some(&spans), chosen, highlight, now, hits);
+                let (px, py, pw, ph) = plus;
                 frame.icon(Icon::Add, Point { x: px + pw / 2.0, y: py + ph / 2.0 }, 14.0, theme.text);
-                for (i, time) in kept.iter().enumerate() {
+                for (i, (time, there)) in rows.iter().enumerate() {
                     let (bx, by, bw, bh) = spans[i + 1];
-                    let grown = self.moving.borrow().get(&format!("kept-{time}")).map_or(0.0, |grown| grown.value(now));
-                    if grown > 0.5 {
+                    let grown = self.moves.value(&format!("kept-{time}"), now).unwrap_or(0.0);
+                    if grown > 0.5 && *there {
                         let remove = Hit::Remove(*time);
                         let centre = Point { x: bx + bw - 11.0 - 8.0 + 8.0 * (grown / 16.0), y: by + bh / 2.0 };
                         let lit = self.lit(remove);
@@ -1866,13 +1841,13 @@ impl Picker {
             }
             Mode::Event => {
                 let end_said = if v.multi() { format!("{} {}", short_day(v.eday, self.zh()), written_time(v.end)) } else { written_time(v.end) };
-                let items = [(Hit::Focus(End::Start), self.pick("开始", "Start").to_string(), written_time(v.start)), (Hit::Focus(End::End), self.pick("结束", "End").to_string(), end_said)];
+                let items = [Choice { strong: written_time(v.start), ..Choice::new(Hit::Focus(End::Start), self.pick("开始", "Start")) }, Choice { strong: end_said, ..Choice::new(Hit::Focus(End::End), self.pick("结束", "End")) }];
                 let chosen = (!v.all).then_some(if self.focus == End::Start { 0 } else { 1 });
-                let all_w = frame.measure(self.pick("全天", "All day"), font) + 16.0 + 2.0 * SEG_PAD;
+                let all_w = frame.measure(self.pick("全天", "All day"), font) + 16.0 + 2.0 * TRACK_PAD;
                 self.segmented(frame, "focus", (PAD, y, INNER - all_w - ROW_GAP, SEG), &items, None, chosen, highlight, now, hits);
-                let all = [(Hit::AllDay, self.pick("全天", "All day").to_string(), String::new())];
+                let all = [Choice::new(Hit::AllDay, self.pick("全天", "All day"))];
                 self.segmented(frame, "all", (PAD + INNER - all_w, y, all_w, SEG), &all, None, v.all.then_some(0), highlight, now, hits);
-                let lengths: Vec<(Hit, String, String)> = LENGTHS.iter().map(|minutes| (Hit::Length(*minutes), length_button(*minutes, self.zh()), String::new())).collect();
+                let lengths: Vec<Choice<Hit>> = LENGTHS.iter().map(|minutes| Choice::new(Hit::Length(*minutes), length_button(*minutes, self.zh()))).collect();
                 let length = v.end_abs() - i64::from(v.start);
                 let chosen = (!v.all).then(|| LENGTHS.iter().position(|minutes| i64::from(*minutes) == length)).flatten();
                 self.segmented(frame, "lengths", (PAD, y + SEG + ROW_GAP, INNER, SEG), &lengths, None, chosen, highlight, now, hits);
@@ -1892,20 +1867,21 @@ impl Picker {
             Mode::Todo => self.value.time.is_none(),
             Mode::Event => self.value.all,
         };
-        let seen = self.animate("idle", if idle { 0.4 } else { 1.0 }, FADE, now, false);
+        let seen = self.moves.to("idle", if idle { 0.4 } else { 1.0 }, FADE, now, false);
         frame.clip_fading(x, y, w, h, (w * 0.16, w * 0.16));
-        frame.fill_rounded(theme.track, x, y, w, h, 12.0);
+        frame.fill_rounded(theme.track, x, y, w, h, day_round(theme));
         {
             let _seen = frame.seen_through(seen);
             // The event's band, and the grips at its ends (shown as the pointer is on it, held as it is held).
             if self.mode == Mode::Event {
-                let band_seen = self.animate("band", if self.value.all { 0.0 } else { 1.0 }, FADE, now, false);
+                let band_seen = self.moves.to("band", if self.value.all { 0.0 } else { 1.0 }, FADE, now, false);
                 let (a, b) = self.band_span();
                 let (from, to) = (at(a as f32), at(b as f32));
                 let (wash, edge) = self.wash();
+                let band = day_round(theme).min(10.0);
                 let _band = frame.seen_through(band_seen);
-                frame.fill_rounded(wash, from, y + 5.0, to - from, h - 10.0, 10.0);
-                frame.stroke_rounded(Fill::Solid(edge), from, y + 5.0, to - from, h - 10.0, 10.0, 1.0);
+                frame.fill_rounded(wash, from, y + 5.0, to - from, h - 10.0, band);
+                frame.stroke_rounded(Fill::Solid(edge), from, y + 5.0, to - from, h - 10.0, band, 1.0);
                 let (multi, on_end) = (self.value.multi(), self.focus == End::End);
                 let held = match self.drag {
                     Some(Drag::Grip(which)) => Some(which),
@@ -1917,9 +1893,10 @@ impl Picker {
                         continue;
                     }
                     let strong = held == Some(which) || self.ruler_hover == Some(OnRuler::Grip(which));
-                    let seen = if strong { 1.0 } else if on_band { 0.55 } else { 0.0 };
+                    let (name, held) = if which == End::Start { ("grip-start", "grip-start-held") } else { ("grip-end", "grip-end-held") };
+                    let seen = self.moves.each_way(name, if strong { 1.0 } else if on_band { 0.55 } else { 0.0 }, crate::ui::motion::HOVERING, now, false);
                     if seen > 0.0 {
-                        let tall = if strong { 13.0 } else { 10.0 };
+                        let tall = 10.0 + 3.0 * self.moves.each_way(held, if strong { 1.0 } else { 0.0 }, crate::ui::motion::HOVERING, now, reduced());
                         let lines = if which == End::Start { [edge_x - 3.5, edge_x + 3.0] } else { [edge_x - 4.5, edge_x + 2.0] };
                         for line in lines {
                             frame.fill_rounded(self.accent().alpha(seen), line, y + h / 2.0 - tall / 2.0, 1.5, tall, 1.0);
@@ -1961,6 +1938,12 @@ impl Picker {
         frame.unclip();
         hits.push((x, y, w, h, Hit::Ruler));
     }
+}
+
+/// How round the plate under a day, an event's days and the ruler are: within the sheet's own corners on glass, else the
+/// skin's.
+fn day_round(theme: &Theme) -> f32 {
+    if theme.skin == Skin::Glass { 12.0 } else { theme.plate_round(36.0) }
 }
 
 /// The times kept for to-dos (minutes, in order).
@@ -2149,9 +2132,9 @@ mod tests {
                         let surface = menu::Drawn::new(&own, window.hwnd, look).unwrap();
                         let of = if mode == Mode::Todo { For::Todo(PickFor::Field) } else { For::Event { floating: false } };
                         let mut picker = Picker::made(own, window, surface, of, mode, value, look, lang, Grid { lunar: lang == Lang::Zh, week_start: 0 });
-                        picker.opened = Instant::now() - Duration::from_secs(5);
                         picker.ruler_hover = pointed;
                         picker.kept = vec![9 * 60, 18 * 60];
+                        picker.kept_rows.list(Instant::now(), picker.kept.iter().map(|time| (*time, false)));
                         let grid = picker.weeks(picker.month) as f32 * CELL;
                         let tall = picker.ruler_y(grid) + RULER + FOOT;
                         let scale = 2.0;
