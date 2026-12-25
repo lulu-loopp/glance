@@ -791,6 +791,9 @@ fn in_turn(ops: &mut [Op], ties: &[Tie]) {
         of.extend(more.iter().flat_map(|at| ops[*at].ties.iter().map(|tie| tie.id.clone())));
         tied.extend(more);
     }
+    // (Never over a move of one of them to another calendar: what was changed before it is told of where it was.)
+    let from = ops.iter().rposition(|op| op.to.is_some() && tied.iter().any(|at| ops[*at].uid == op.uid)).map_or(0, |at| at + 1);
+    tied.retain(|at| *at >= from);
     tied.sort_unstable();
     let made: Vec<String> = tied.iter().flat_map(|at| &ops[*at].ties).flat_map(|tie| tie.made.iter().cloned()).collect();
     let mut turns: Vec<Op> = tied.iter().map(|at| ops[*at].clone()).collect();

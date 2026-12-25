@@ -11,7 +11,7 @@
 use super::events::{self, Range, Record, Slot, When, Zones};
 use super::ics::{self, Component, Property};
 use super::local;
-use super::repeat::{InMonth, Repeat, Unit};
+use super::repeat::{month_at, InMonth, Repeat, Unit};
 use super::rule::Rule;
 use super::values::{self, Moment, Wall};
 use super::zone;
@@ -518,19 +518,23 @@ fn move_series(calendar: &mut Component, uid: &str, from: When, to: When, zones:
     // the one it goes to.)
     let outlooks = was.property("X-GLANCE-SERIES").is_some();
     let mut repeats = Vec::new();
+    let mut shifted: Option<(Repeat, Day, i32)> = None;
     for rule in was.all("RRULE") {
         match Repeat::read(&rule.value, &start, zones).map(|repeat| Repeat { clamped: repeat.clamped || outlooks, ..repeat }) {
             // (By months and years, it comes as the time moved says: the 28th of February gone to the 1st of March, on
             // the first of each month, from the month as many before as its first was.)
             Some(repeat) if days != 0 && matches!(repeat.unit, Unit::Month | Unit::Year) && repeat.days(first_day, from_day).last() == Some(&from_day) => {
                 let mut now = moved_by(&repeat, to_day_of, days);
-                goes = now.begun(to_day_of, months_between(first_day, from_day));
-                // (As many times as it came before, the last of them on the day that one is now.)
-                if let super::repeat::Ends::Until(_) = repeat.ends {
-                    let times = repeat.all_days(first_day).map_or(1, |days| days.len().max(1));
-                    now.ends = super::repeat::Ends::Never;
-                    now.ends = super::repeat::Ends::Until(now.day_at(goes, times - 1).unwrap_or(goes));
+                goes = now.begun(to_day_of, month_at(from_day) - month_at(first_day));
+                let months = month_at(to_day_of) - month_at(from_day);
+                // (Its last time in the month that one goes to, or by that month's end where it has no such day.)
+                if let super::repeat::Ends::Until(until) = repeat.ends {
+                    let last = repeat.all_days(own_day).and_then(|days| days.last().copied()).unwrap_or(until);
+                    let at = month_at(last.plus(first_day.number() - own_day.number())) + months;
+                    let (year, month) = (at.div_euclid(12), at.rem_euclid(12) as u32 + 1);
+                    now.ends = super::repeat::Ends::Until(now.in_month_of(to_day_of, at).unwrap_or(Day { year, month, day: Day::month_days(year, month) }).max(goes));
                 }
+                shifted = Some((now, to_day_of, months));
                 repeats.push(Some((repeat, now)));
             }
             Some(repeat) => repeats.push(Some((repeat, moved_by(&repeat, goes, by)))),
@@ -539,10 +543,16 @@ fn move_series(calendar: &mut Component, uid: &str, from: When, to: When, zones:
         }
     }
     // The day the series' day `own` (on its own clock) goes to: as many days on, but by months and years, whose days are
-    // not as far from each other as they were: the time it is of all of them. One its rule does not make (a date given
+    // not as far from each other as they were: the time it is in the month that one goes to (moved from a time its rule
+    // does not make: the time it is of all of them). One its rule does not make (a date given
     // to it) as many days on. None where it comes no more by then.
     let day_moved = |own: Day| -> Option<Day> {
         match repeats.first() {
+            Some(Some((was, _))) if shifted.is_some() && was.days(own_day, own).last() == Some(&own) => {
+                let (now, on, months) = shifted.as_ref()?;
+                let day = now.in_month_of(*on, month_at(own.plus(first_day.number() - own_day.number())) + months)?;
+                (!matches!(now.ends, super::repeat::Ends::Until(last) if day > last)).then_some(day)
+            }
             Some(Some((was, now))) if matches!(was.unit, Unit::Month | Unit::Year) && by != 0 => match was.days(own_day, own).iter().position(|one| *one == own) {
                 Some(n) => now.day_at(goes, n),
                 None => Some(own.plus(by)),
@@ -668,11 +678,6 @@ pub fn moved_by(repeat: &Repeat, to: Day, days: i64) -> Repeat {
         moved.ends = Ends::Until(day.plus(days));
     }
     moved
-}
-
-/// How many months there are from the month of `from` to that of `to`.
-fn months_between(from: Day, to: Day) -> i32 {
-    (to.year * 12 + to.month as i32) - (from.year * 12 + from.month as i32)
 }
 
 fn to_day(wall: Wall) -> i64 {
@@ -938,7 +943,12 @@ mod tests {
         // Ended with a day, it comes as many times as it did.
         let mut ended = made("20270130", "FREQ=MONTHLY;BYMONTHDAY=30;UNTIL=20270630T235959Z");
         moved(&mut ended, day(2027, 4, 30), day(2027, 5, 2));
-        assert_eq!(days(&ended, day(2027, 1, 1)).len() , 5);
+        assert_eq!(first(&ended, day(2027, 1, 1)), [day(2027, 2, 2), day(2027, 3, 2), day(2027, 4, 2), day(2027, 5, 2)]);
+        assert_eq!(days(&ended, day(2027, 1, 1)).last().unwrap().0, day(2027, 7, 2));
+        // (To a day February has too: the time moved is there, and the last one.)
+        let mut shorter = made("20270130", "FREQ=MONTHLY;UNTIL=20270330T235959Z");
+        moved(&mut shorter, day(2027, 3, 30), day(2027, 3, 28));
+        assert_eq!(first(&shorter, day(2027, 1, 1)), [day(2027, 1, 28), day(2027, 2, 28), day(2027, 3, 28)]);
         // Its hour alone changed, a fifth Friday stays one.
         let mut fifth = made("20270129", "FREQ=MONTHLY;BYDAY=5FR");
         let (slot, when) = timed(day(2027, 1, 29));

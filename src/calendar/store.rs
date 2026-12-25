@@ -628,6 +628,10 @@ pub fn move_to(from: &str, uid: &str, to: &str) -> Option<String> {
     let uid = &known(from, uid);
     let snapshot = snapshot();
     movable(&snapshot, from, uid, to).ok()?;
+    // (Put back here and not written yet, it is kept for that alone: it moves on once it is.)
+    if from == LOCAL && OWN.lock().unwrap().back.iter().any(|text| uid_in(text).as_deref() == Some(uid)) {
+        return None;
+    }
     let find = |key: &str| snapshot.calendars.iter().find(|c| c.key == key);
     let (source, target) = (find(from)?, find(to)?);
     if source.kind == Kind::Google && same_account(from, to) {
@@ -677,14 +681,6 @@ pub fn move_to(from: &str, uid: &str, to: &str) -> Option<String> {
     }
     let uid_taken = uid.to_string();
     if from == LOCAL {
-        // (Put back here and not written yet: it goes on from where it is kept now, not back again after.)
-        let mut own = OWN.lock().unwrap();
-        let waiting = own.back.len();
-        own.back.retain(|text| uid_in(text).as_deref() != Some(uid));
-        if own.back.len() != waiting {
-            keep_back(&own.back);
-        }
-        drop(own);
         change_local(Arc::new(move |calendar: &mut Component| local::remove(calendar, &uid_taken)));
     } else {
         super::account::change(from, move |calendar| local::remove(calendar, &uid_taken));
@@ -813,7 +809,11 @@ pub fn start(told: impl Fn() + Send + 'static) {
         own.back = std::fs::read(folder.join(name)).ok().and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok()).unwrap_or_default();
         // (One in the calendar is back already, as it was then or changed since.)
         let shown = own.shown.clone();
+        let kept = own.back.len();
         own.back.retain(|text| uid_in(text).is_some_and(|uid| of_uid(&shown, &uid).is_empty()));
+        if own.back.len() != kept {
+            keep_back(&own.back);
+        }
         for text in own.back.clone() {
             again(&text)(&mut own.shown);
         }

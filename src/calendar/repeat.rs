@@ -278,28 +278,31 @@ impl Repeat {
         ((long + days - 1) / days).clamp(1, i64::from(EVERY_MOST)) as u32
     }
 
+    /// The day an event that comes on `day` by months or years comes on in the month `at` (months counted from year 0):
+    /// none where that month has no such day (its last, where it is `clamped`).
+    pub fn in_month_of(&self, day: Day, at: i32) -> Option<Day> {
+        let (year, month) = (at.div_euclid(12), at.rem_euclid(12) as u32 + 1);
+        let last = Day::month_days(year, month);
+        let on = |n: u32| Day { year, month, day: n };
+        let by_month = self.unit == Unit::Month;
+        match self.in_month {
+            InMonth::End if by_month => Some(on(last)),
+            InMonth::Last if by_month => Some(on(last - (on(last).weekday() + 7 - day.weekday()) % 7)),
+            InMonth::Nth if by_month => {
+                let nth = 1 + (day.weekday() + 7 - on(1).weekday()) % 7 + 7 * (nth(day) - 1);
+                (nth <= last).then(|| on(nth))
+            }
+            _ if day.day <= last => Some(on(day.day)),
+            _ => self.clamped.then(|| on(last)),
+        }
+    }
+
     /// The day an event begins on that comes on `day` by months or years, `months` months on: the first it comes on from
-    /// that month (one without such a day passed over, or on its last where it is `clamped`).
+    /// that month (one without such a day passed over).
     pub fn begun(&self, day: Day, months: i32) -> Day {
         let step = if self.unit == Unit::Year { 12 } else { 1 } * self.every as i32;
-        let first = day.year * 12 + day.month as i32 - 1 - months;
-        let of = |at: i32| -> Option<Day> {
-            let (year, month) = (at.div_euclid(12), at.rem_euclid(12) as u32 + 1);
-            let last = Day::month_days(year, month);
-            let on = |n: u32| Day { year, month, day: n };
-            match self.in_month {
-                InMonth::Date | InMonth::End if self.unit == Unit::Month && self.in_month == InMonth::End => Some(on(last)),
-                InMonth::Nth | InMonth::Last if self.unit == Unit::Month => {
-                    let to_weekday = (day.weekday() + 7 - on(1).weekday()) % 7;
-                    let nth = 1 + to_weekday + 7 * (nth(day) - 1);
-                    let latest = last - (on(last).weekday() + 7 - day.weekday()) % 7;
-                    if self.in_month == InMonth::Last { Some(on(latest)) } else { (nth <= last).then(|| on(nth)) }
-                }
-                _ if day.day <= last => Some(on(day.day)),
-                _ => self.clamped.then(|| on(last)),
-            }
-        };
-        (0..).map(|n| first + n * step).take_while(|at| *at < day.year * 12 + day.month as i32 - 1).find_map(of).unwrap_or(day)
+        let here = month_at(day);
+        (0..).map(|n| here - months + n * step).take_while(|at| *at < here).find_map(|at| self.in_month_of(day, at)).unwrap_or(day)
     }
 
     /// The ways an event begun on `start` may come in a month: its date, the last day (begun on it), which of its
@@ -463,6 +466,11 @@ pub fn last_day(until: &Moment, start: &Moment, zones: &Zones) -> Option<Day> {
     let day = values::day_of(wall);
     let over = !start.is_date() && values::seconds_of(wall) < values::seconds_of(start.wall());
     Some(if over { day.plus(-1) } else { day })
+}
+
+/// The month `day` is in, months counted from year 0.
+pub fn month_at(day: Day) -> i32 {
+    day.year * 12 + day.month as i32 - 1
 }
 
 /// How many days long an event of `seconds` is, as far as it may repeat goes: the days there must be from one time of it
