@@ -85,6 +85,11 @@ thread_local! {
     static GOING: RefCell<Vec<Renaming>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The window of the box going last, while one is: what it was opened over keeps under it (see `menu::going_window`).
+pub fn going_window() -> Option<HWND> {
+    GOING.with_borrow(|going| going.last().map(|renaming| renaming.window.hwnd))
+}
+
 /// The box opened from the window `owner` (its menu) for `naming`, beside `picture` (on the screen: what it names,
 /// drawn there by its picture alone), in `look`: any up before put away first (what was written in it kept). Whether
 /// it is up.

@@ -510,6 +510,11 @@ impl Window {
         self.let_take_keys(on);
         if on {
             self.focus();
+            // (Brought to the front with the keys, it gives way still.)
+            if self.yielding() {
+                self.stand(HWND_TOPMOST);
+            }
+            super::plate::keep_over();
         }
     }
 

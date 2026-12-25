@@ -935,7 +935,7 @@ impl Controller {
                 // since they came in front (in use). Not under the page beside: over it, always (its window's room for
                 // its shadow lay over the panel's edge, taking presses meant for the panel's buttons there; placed again
                 // above all as they are drawn, a panel came over it and went under it by turns).
-                let menu_up = menu.as_ref().map(|(open, _)| open.hwnd()).or_else(crate::ui::menu::going_window);
+                let menu_up = menu.as_ref().map(|(open, _)| open.hwnd()).or_else(crate::ui::menu::going_window).or_else(crate::ui::plate::going_window).or_else(crate::ui::rename::going_window);
                 for panel in panels.iter_mut() {
                     let give_way = in_front.2.or(menu_up).or(in_front.0.filter(|_| !panel.forward));
                     if panel.window.gives_way_to() != give_way {
@@ -1220,8 +1220,30 @@ impl Controller {
                 };
                 match handled {
                     Picked::Done { asked } => {
-                        closing_press.closed_by(msg.message);
+                        // A press on another of the form's chips, or its other kind, where the plate up was opened from
+                        // the form: that one's, as it would be with none up, the press given to it. Else the press is
+                        // the plate's alone (on the chip it was opened from, it only closes).
+                        let other = (msg.message == WM_LBUTTONDOWN).then(pick::form_of).flatten().filter(|(owner, repeating)| {
+                            use view::calendar::CalendarHit as Chip;
+                            let hit = if widgets.owns(*owner) { widgets.hit_at_screen(*owner, msg.pt) } else { panels.iter().find(|panel| panel.window.hwnd == *owner).and_then(|panel| panel.hit_at_screen(msg.pt)) };
+                            match hit {
+                                Some(Hit::Calendar(Chip::When)) => *repeating,
+                                Some(Hit::Calendar(Chip::Repeat)) => !*repeating,
+                                Some(Hit::Calendar(Chip::Kind(_) | Chip::Calendars)) => true,
+                                _ => false,
+                            }
+                        });
+                        if other.is_none() {
+                            closing_press.closed_by(msg.message);
+                        }
                         end_pick(asked, &mut panels, &mut widgets);
+                        if let Some((owner, _)) = other {
+                            let mut client = msg.pt;
+                            let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(owner, &mut client) };
+                            // (Counted as the panel's own once, as it came to the plate: not again as it comes there.)
+                            OURS.fetch_sub(1, Ordering::Relaxed);
+                            let _ = unsafe { PostMessageW(Some(owner), WM_LBUTTONDOWN, msg.wParam, LPARAM(point_param(client.x, client.y))) };
+                        }
                         if !matches!(msg.message, WM_HOTKEY | TOGGLE | OPEN_FROM_TRAY) || esc {
                             continue;
                         }

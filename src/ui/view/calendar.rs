@@ -2084,12 +2084,15 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
             }
         }
         frame.icon(Icon::Clock, Point { x: inner + 9.0 + 7.0, y: middle }, 13.0, theme.text2);
-        frame.clip(inner, chips, whole, CHIP);
+        // (Each within its own part, the chip narrower than what it is to say as it grows.)
+        frame.clip(inner, chips, (when_wide - 4.0).max(0.0), CHIP);
         for (words, clear) in [(&event_when, event_words), (&todo_when, todo_words)] {
             if clear > 0.0 {
                 faded(frame, clear, || frame.text(words, small, theme.text, inner + CLOCK, line(middle), frame.measure(words, small) + 2.0, Align::Start));
             }
         }
+        frame.unclip();
+        frame.clip(inner, chips, whole, CHIP);
         if of_event > 0.0 {
             faded(frame, of_event, || {
                 let left = inner + when_wide;

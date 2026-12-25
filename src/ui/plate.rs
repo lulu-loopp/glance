@@ -295,6 +295,23 @@ impl Leaving {
     }
 }
 
+/// The window of the plate going last, while one is: what it was opened over keeps under it till it is gone, as under a
+/// menu going (see `menu::going_window`), the panel taking the keys again as the plate goes.
+pub fn going_window() -> Option<windows::Win32::Foundation::HWND> {
+    GOING.with_borrow(|going| going.last().map(|(plate, ..)| plate.window.hwnd))
+}
+
+/// Those going brought over what they were opened over again: it came to the front as they gave the front back to it, or
+/// as it took the keys, and covered them.
+pub fn keep_over() {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+    GOING.with_borrow(|going| {
+        for (plate, ..) in going {
+            let _ = unsafe { SetWindowPos(plate.window.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) };
+        }
+    });
+}
+
 /// Those put away a frame on, at `now`: each gone once it has gone back. Whether any is going still.
 pub fn going_on(now: Instant) -> bool {
     let going = GOING.with_borrow_mut(std::mem::take);

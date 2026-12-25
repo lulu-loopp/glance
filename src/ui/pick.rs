@@ -386,6 +386,15 @@ pub fn owns(hwnd: HWND) -> bool {
     PICK.with_borrow(|pick| pick.as_ref().is_some_and(|picker| picker.window.hwnd == hwnd)) || super::repeat::owns(hwnd)
 }
 
+/// The window whose calendar's form it is up for, and whether it is how that repeats that is being set (none: it is up
+/// for something else, or not).
+pub fn form_of() -> Option<(HWND, bool)> {
+    if let Some(owner) = super::repeat::form_of() {
+        return Some((owner, true));
+    }
+    PICK.with_borrow(|pick| pick.as_ref().filter(|picker| matches!(picker.of, For::Form)).map(|picker| (HWND(picker.owner as *mut _), false)))
+}
+
 /// Whether it was left by something else coming in front.
 pub fn left() -> bool {
     PICK.with_borrow(|pick| pick.as_ref().is_some_and(|picker| unsafe { GetForegroundWindow() } != picker.window.hwnd)) || super::repeat::left()
@@ -451,6 +460,7 @@ pub fn close(asked: bool) {
     let resumes = matches!(of, For::Todo(PickFor::Field) | For::Form);
     if held && !before.is_invalid() && !(asked && resumes) {
         let _ = unsafe { SetForegroundWindow(before) };
+        plate::keep_over();
     }
     match of {
         For::Todo(PickFor::Field) | For::Form if asked => {

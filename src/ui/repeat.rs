@@ -239,6 +239,11 @@ pub fn owns(hwnd: HWND) -> bool {
     PLATE.with_borrow(|plate| plate.as_ref().is_some_and(|plate| plate.window.hwnd == hwnd))
 }
 
+/// The window whose calendar's form it is up for, where it is.
+pub fn form_of() -> Option<HWND> {
+    PLATE.with_borrow(|plate| plate.as_ref().filter(|plate| plate.of == For::Form).map(|plate| HWND(plate.owner as *mut _)))
+}
+
 pub fn left() -> bool {
     PLATE.with_borrow(|plate| plate.as_ref().is_some_and(|plate| unsafe { GetForegroundWindow() } != plate.window.hwnd))
 }
@@ -338,6 +343,7 @@ pub fn close(asked: bool) {
     let resumes = of == For::Form && asked;
     if held && !before.is_invalid() && !resumes {
         let _ = unsafe { SetForegroundWindow(before) };
+        plate::keep_over();
     }
     match of {
         For::Event => crate::ui::calendar::edit::repeated(chosen),
@@ -1586,6 +1592,20 @@ mod tests {
         plate.press(Hit::Unit(Some(Unit::Week)));
         assert_eq!((0..7).filter(|&n| plate.closed(n)).collect::<Vec<_>>(), [2, 3, 5, 6]);
         plate.window.destroy();
+    }
+
+    /// Put away, it is drawn going back to what it opened from till it has gone.
+    #[test]
+    fn it_goes_as_it_came() {
+        let gfx = gfx::held().unwrap();
+        let mut plate = plate(&gfx, asked(day(2026, 12, 23), 1, None));
+        plate.rect = RECT { left: 0, top: 0, right: 400, bottom: 800 };
+        assert!(plate.draw());
+        plate.go();
+        let now = Instant::now();
+        assert!(plate::going_on(now), "going");
+        assert!(plate::going_on(now + crate::ui::appear::takes_out() / 2), "half gone");
+        assert!(!plate::going_on(now + crate::ui::appear::takes_out() * 2), "gone");
     }
 
     /// While its last day is chosen on the month, the arrows move it, its month shown with it, no sooner than it begins,
