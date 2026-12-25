@@ -334,12 +334,49 @@ impl Repeat {
                     if n == 1 { format!("每月{gap}{way}") } else { format!("每 {n} 个月的{gap}{way}") }
                 } else {
                     // (Which of its weekday in figures: said with how often, words of it are long.)
-                    let way = if self.in_month == InMonth::Nth { format!("the {} {}", ["1st", "2nd", "3rd", "4th", "5th"][nth(start) as usize - 1], WEEKDAYS_WHOLE[start.weekday() as usize]) } else { lower_first(&way) };
+                    let way = if self.in_month == InMonth::Nth { format!("the {} {}", NTH[nth(start) as usize - 1], WEEKDAYS_WHOLE[start.weekday() as usize]) } else { lower_first(&way) };
                     format!("{} on {way}", units("Every month", "months"))
                 }
             }
             Unit::Year if zh => if n == 1 { format!("每年 {}月{}日", start.month, start.day) } else { format!("每 {n} 年的 {}月{}日", start.month, start.day) },
             Unit::Year => format!("{} on {} {}", units("Every year", "years"), MONTHS[start.month as usize - 1], start.day),
+        }
+    }
+
+    /// `said` where there is little room (a chip): in English in fewer words, "Every Wed", "Every 2 weeks on Wed,
+    /// Fri". Chinese is as short as it is.
+    pub fn said_short(&self, start: Day, lang: Lang) -> String {
+        if lang == Lang::Zh {
+            return self.said(start, lang);
+        }
+        let n = self.every;
+        let units = |one: &str, many: &str| if n == 1 { one.to_string() } else { format!("Every {n} {many}") };
+        let weekday = |n: usize| &WEEKDAYS_WHOLE[n][..3];
+        let starts_on = weekday(start.weekday() as usize);
+        match self.unit {
+            Unit::Day => units("Daily", "days"),
+            Unit::Week => {
+                let on: Vec<usize> = (0..7).filter(|&n| self.weekdays[n]).collect();
+                let workdays = on == [0, 1, 2, 3, 4];
+                match on.len() {
+                    7 if n == 1 => "Daily".into(),
+                    _ if workdays && n == 1 => "Weekdays".into(),
+                    len => {
+                        let days = if len == 7 { "all days".to_string() } else if workdays { "weekdays".to_string() } else { on.iter().map(|&n| weekday(n)).collect::<Vec<_>>().join(", ") };
+                        if n == 1 { format!("Every {days}") } else { format!("Every {n} weeks on {days}") }
+                    }
+                }
+            }
+            Unit::Month => {
+                let way = match self.in_month {
+                    InMonth::Date => format!("day {}", start.day),
+                    InMonth::End => "last day".into(),
+                    InMonth::Nth => format!("{} {starts_on}", NTH[nth(start) as usize - 1]),
+                    InMonth::Last => format!("last {starts_on}"),
+                };
+                format!("{} on {way}", units("Monthly", "months"))
+            }
+            Unit::Year => format!("{} on {} {}", units("Yearly", "years"), MONTHS[start.month as usize - 1], start.day),
         }
     }
 
@@ -412,6 +449,7 @@ pub fn days_long(seconds: i64) -> i64 {
 
 const WEEKDAYS_ZH: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 const WEEKDAYS_WHOLE: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const NTH: [&str; 5] = ["1st", "2nd", "3rd", "4th", "5th"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /// `way` as a choice of an event begun on `start` says it: "31 日", "第四个周三", "The fourth Wednesday".
@@ -613,6 +651,18 @@ mod tests {
         is(month(InMonth::Nth, 1), wednesday, "每月第四个周三", "Every month on the 4th Wednesday");
         is(Repeat { every: 3, ..Repeat::every(Unit::Day, last, false) }, last, "每 3 天", "Every 3 days");
         is(Repeat::every(Unit::Year, last, false), last, "每年 12月31日", "Every year on Dec 31");
+        let short = |repeat: Repeat, start, en: &str| assert_eq!((repeat.said_short(start, Lang::En), repeat.said_short(start, Lang::Zh)), (en.to_string(), repeat.said(start, Lang::Zh)));
+        short(weekly(&[2], 1), wednesday, "Every Wed");
+        short(weekly(&[2, 4], 2), wednesday, "Every 2 weeks on Wed, Fri");
+        short(weekly(&[0, 1, 2, 3, 4], 1), wednesday, "Weekdays");
+        short(weekly(&[0, 1, 2, 3, 4], 2), wednesday, "Every 2 weeks on weekdays");
+        short(weekly(&[0, 1, 2, 3, 4, 5, 6], 1), wednesday, "Daily");
+        short(Repeat { every: 3, ..Repeat::every(Unit::Day, last, false) }, last, "Every 3 days");
+        short(month(InMonth::Date, 1), last, "Monthly on day 31");
+        short(month(InMonth::End, 2), last, "Every 2 months on last day");
+        short(month(InMonth::Last, 1), last, "Monthly on last Thu");
+        short(month(InMonth::Nth, 1), wednesday, "Monthly on 4th Wed");
+        short(Repeat::every(Unit::Year, last, false), last, "Yearly on Dec 31");
         let five = Repeat { ends: Ends::Count(5), ..weekly(&[2, 4], 1) };
         assert_eq!(five.ends_said(wednesday, Lang::Zh).unwrap(), format!("共 5 次，到 {}", day_said(day(2027, 1, 6), Lang::Zh)));
         assert_eq!(month(InMonth::End, 1).missing_said(last, Lang::Zh), None);

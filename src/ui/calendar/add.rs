@@ -125,7 +125,7 @@ impl Adding {
 
     /// How it repeats, as its chip says it (none: it does not).
     pub fn repeat_said(&self, lang: Lang) -> Option<String> {
-        self.repeat.filter(|_| self.event).map(|repeat| repeat.said(repeat.first_from(first_day(self.when)), lang))
+        self.repeat.filter(|_| self.event).map(|repeat| repeat.said_short(repeat.first_from(first_day(self.when)), lang))
     }
 
     /// Its time from the first day it comes on.
