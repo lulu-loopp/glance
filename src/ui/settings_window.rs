@@ -6903,8 +6903,8 @@ impl Ui {
                     p("未能开启。关闭后再次开启即可重试", "Couldn't turn on. Turn it off and on again to retry")
                 } else {
                     p(
-                        "本机的 AI 工具可通过 MCP 读取硬件读数、程序与设备名称、磁盘用量、文件名与路径、网络地址与 AI Token 用量，不能更改任何内容。AI 工具可能将读取的内容发送至其模型服务",
-                        "AI tools on this PC can read, through MCP, hardware readings, program and device names, disk usage, file names and paths, network addresses and AI Token usage. They can't change anything. AI tools may send what they read to their model provider",
+                        "本机的 AI 工具可通过 MCP 读取硬件读数、程序与设备名称、磁盘用量、文件名与路径、网络地址与 AI 用量，不能更改任何内容。AI 工具可能将读取的内容发送至其模型服务",
+                        "AI tools on this PC can read, through MCP, hardware readings, program and device names, disk usage, file names and paths, network addresses and AI usage. They can't change anything. AI tools may send what they read to their model provider",
                     )
                 };
                 return (p("允许 AI 工具读取本机信息", "Let AI tools read this PC's information"), Some(Cow::Borrowed(hint)), self.settings.agent_interface);

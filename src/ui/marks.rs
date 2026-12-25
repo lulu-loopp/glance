@@ -1,5 +1,5 @@
 //! The marks of the AI providers whose usage Glance shows, each as its maker draws it: from @lobehub/icons-static-svg
-//! 1.95.0 (MIT License, Copyright (c) 2023 LobeHub), as Folio collected them (Volcengine's taken from it too). Each mark is its owner's trademark,
+//! 1.95.0 (MIT License, Copyright (c) 2023 LobeHub), as Folio collected them (Volcengine's taken from it too, WorkBuddy's from its 1.107.0). Each mark is its owner's trademark,
 //! shown to say whose usage a figure is. A mark drawn in one colour takes the colour of the text it is with (so is
 //! Kimi's K, white in the original, unseen on a light ground).
 //!

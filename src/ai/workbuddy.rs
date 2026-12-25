@@ -30,11 +30,13 @@ pub(super) fn roots(home: Option<&Path>) -> Vec<PathBuf> {
 /// kept beside one).
 pub(super) fn session_of(path: &Path) -> Option<(String, bool)> {
     let named = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned());
-    if let Some(agents) = path.ancestors().skip(1).find(|folder| named(folder).as_deref() == Some(AGENTS)) {
-        return Some((named(agents.parent()?)?, true));
+    // (Where the folder is one of a project's: the records' own is over it.)
+    let of_a_project = |folder: &Path| folder.parent().and_then(named).as_deref() == Some(PROJECTS);
+    if of_a_project(path.parent()?) {
+        return path.file_stem().map(|name| (name.to_string_lossy().into_owned(), false));
     }
-    let projects = path.parent()?.parent()?;
-    (named(projects).as_deref() == Some(PROJECTS)).then(|| path.file_stem().map(|name| (name.to_string_lossy().into_owned(), false)))?
+    let session = path.ancestors().skip(2).find(|folder| folder.parent().is_some_and(of_a_project))?;
+    (named(path.ancestors().find(|folder| folder.parent() == Some(session))?).as_deref() == Some(AGENTS)).then(|| named(session)).flatten().map(|session| (session, true))
 }
 
 #[derive(Deserialize)]
@@ -120,6 +122,10 @@ pub(super) fn line(bytes: &[u8], agent: bool, read: &Read, told: &mut Vec<Told>)
             (Some("message"), Some("user")) => super::claude::title(told, session.clone(), line.content.as_ref().and_then(asked), TitleKind::Asked),
             _ => {}
         }
+    }
+    // (What the session's agents were charged, told again: their own records tell it.)
+    if line.kind.as_deref() == Some("credit-usage") {
+        return;
     }
     let Some(provided) = line.provider_data else { return };
     let (Some((tokens, credits)), Some(at)) = (spent(&provided), line.timestamp.as_ref().and_then(written)) else { return };

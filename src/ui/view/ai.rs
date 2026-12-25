@@ -989,10 +989,11 @@ fn kinds(total: crate::ai::Tokens, sessions: usize, lang: Lang) -> Vec<(String, 
         (lang.pick("输出", "Output").to_string(), short(total.output, lang)),
         (lang.pick("缓存读取", "Cache read").to_string(), short(total.cache_read, lang)),
     ];
-    // (Codex tells no cache written, and tells its reasoning apart.)
+    // (Codex tells no cache written, and tells its reasoning apart. Some of WorkBuddy's models tell both.)
     if total.cache_write > 0 || total.reasoning == 0 {
         pairs.push((lang.pick("缓存写入", "Cache write").into(), short(total.cache_write, lang)));
-    } else {
+    }
+    if total.reasoning > 0 {
         pairs.push((lang.pick("推理", "Reasoning").into(), short(total.reasoning, lang)));
     }
     pairs.push((lang.pick("缓存命中", "Cache hits").into(), format!("{:.0}%", hit * 100.0)));
@@ -1148,6 +1149,14 @@ pub(super) fn lane_of(id: &str, prefs: &Prefs, lang: Lang, usage: Option<&crate:
         let named = limit.name.as_deref().filter(|_| limits.len() > 1);
         blocks.extend(limit.balance.as_ref().and_then(|balance| balance_pairs(balance, named, usage.today, lang)));
     }
+    // (In its service's credits too, where its records tell them: of a request that spent no tokens, alone.)
+    let credits = usage.credits_today.iter().find(|(of, credits)| usage.recorded && *of == tool && *credits > 0.0).map(|(_, credits)| (lang.pick("积分", "Credits").to_string(), credits_told(*credits)));
+    if total.total() == 0 {
+        if let Some(credits) = credits {
+            blocks.push(Block::Ai(AiBlock::Pairs(vec![credits])));
+            return Some(blocks);
+        }
+    }
     // Opened, or showing all (where it spent today): what it spent, by model and by kind, and its sessions; else, with
     // no limit to show, what it spent today (a provider's, where its records on this PC tell it spent anything), and
     // in the card, where it spent nothing today, that it did not (its models, kinds and sessions are today's).
@@ -1175,10 +1184,7 @@ pub(super) fn lane_of(id: &str, prefs: &Prefs, lang: Lang, usage: Option<&crate:
         blocks.push(Block::Ai(AiBlock::Models(models)));
     }
     let mut pairs = kinds(total, sessions.len(), lang);
-    // (In its service's credits too, where its records tell them.)
-    if let Some((_, credits)) = usage.credits_today.iter().find(|(of, credits)| *of == tool && *credits > 0.0) {
-        pairs.push((lang.pick("积分", "Credits").into(), credits_told(*credits)));
-    }
+    pairs.extend(credits);
     blocks.push(Block::Ai(AiBlock::Pairs(pairs)));
     if prefs.shows(id, "sessions") && !sessions.is_empty() {
         blocks.push(Block::Ai(AiBlock::Sessions(sessions.iter().take(SESSIONS).map(|session| session_row(session, usage, now, lang, None)).collect())));
@@ -3377,6 +3383,29 @@ pub(super) mod tests {
         assert_eq!(window_name(2880, Lang::En), "2 days");
         assert_eq!(window_name(43200, Lang::Zh), "每月");
         assert_eq!(window_name(0, Lang::En), "Limit");
+    }
+
+    /// What was charged is told where no tokens were spent, and beside them where they were, the cache written and the
+    /// reasoning both told where there are both.
+    #[test]
+    #[cfg(windows)]
+    fn credits_are_told_with_tokens_and_without() {
+        use crate::ai::{Tokens, Tool};
+        let mut usage = lanes::day();
+        let pairs = |usage: &crate::ai::Usage, open| -> Vec<(String, String)> {
+            let blocks = super::lane_of("ai:workbuddy", &Prefs::default(), Lang::Zh, Some(usage), lanes::NOON, open).unwrap();
+            blocks.into_iter().filter_map(|block| if let Block::Ai(AiBlock::Pairs(pairs)) = block { Some(pairs) } else { None }).flatten().collect()
+        };
+        assert!(pairs(&usage, None).is_empty());
+        usage.credits_today.push((Tool::WorkBuddy, 2.14));
+        for open in [None, Some(true), Some(false)] {
+            assert_eq!(pairs(&usage, open), [("积分".to_string(), "2.14".to_string())]);
+        }
+        usage.spent_today.push((Tool::WorkBuddy, "claude".into(), Tokens { input: 200, output: 50, cache_read: 200, cache_write: 100, reasoning: 20 }));
+        let told = pairs(&usage, None);
+        for what in [("缓存写入", "100"), ("推理", "20"), ("积分", "2.14")] {
+            assert!(told.contains(&(what.0.to_string(), what.1.to_string())), "{what:?} in {told:?}");
+        }
     }
 
     /// Credits are told to the hundredth, the tenth or whole, by how many they are.

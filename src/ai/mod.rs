@@ -765,8 +765,11 @@ impl Ledger {
                 self.touched.spent.insert((tool, model.clone(), quarter(at)));
                 self.spent.entry((tool, model.clone(), quarter(at))).or_default().add(tokens);
                 let session = self.session(tool, &session, modified);
-                session.model = Some(model);
-                session.last = session.last.max(at);
+                // (The model it spent by last, whichever of its records is read first.)
+                if at >= session.last {
+                    session.model = Some(model);
+                    session.last = at;
+                }
                 *session.spent.entry(quarter(at)).or_default() += tokens.total();
                 true
             }
@@ -925,7 +928,7 @@ impl Ledger {
     fn forget_before(&mut self, from: u64) -> bool {
         let (first_quarter, first_day) = (quarter(from), day(from));
         let before = (self.spent.len(), self.sessions.len(), self.files.len(), self.counted.len());
-        let before_limits = self.limits.len();
+        let before_limits = (self.limits.len(), self.credits.len());
         // (Each let go of kept as gone, as what changed: see `save`.)
         let touched = &mut self.touched;
         self.spent.retain(|key, _| gone_unless(key.2 >= first_quarter, || touched.spent.insert(key.clone())));
@@ -943,7 +946,7 @@ impl Ledger {
         self.files.retain(|path, read| gone_unless(read.modified >= from, || touched.files.insert(path.clone())));
         self.counted.retain(|at, _| gone_unless(*at >= first_day, || touched.days_gone.push(*at)));
         self.limits.retain(|limit| limit.told >= from);
-        before != (self.spent.len(), self.sessions.len(), self.files.len(), self.counted.len()) || before_limits != self.limits.len()
+        before != (self.spent.len(), self.sessions.len(), self.files.len(), self.counted.len()) || before_limits != (self.limits.len(), self.credits.len())
     }
 
     /// What was spent from `from` up to `to` (ms since 1970), by tool and model, most first.

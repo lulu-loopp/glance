@@ -882,7 +882,7 @@ fn reads_workbuddys_requests_and_those_of_its_agents() {
     // (As another maker's model tells it, what it wrote to the cache too, free of charge.)
     append(&file, &format!("{{\"type\":\"message\",\"role\":\"assistant\",\"timestamp\":{at},\"sessionId\":\"s1\",\"providerData\":{{\"messageId\":\"m2\",\"model\":\"claude\",\"rawUsage\":{{\"prompt_tokens\":500,\"completion_tokens\":50,\"total_tokens\":550,\"prompt_tokens_details\":{{\"cached_tokens\":200,\"cached_creation_tokens\":100}},\"completion_tokens_details\":{{\"reasoning_tokens\":20}},\"credit\":0}}}}}}\n"));
     // (What an agent was charged, told again here, and what it spent, in its own record.)
-    append(&file, &format!("{{\"type\":\"credit-usage\",\"id\":\"c1\",\"timestamp\":{at},\"providerData\":{{\"credit\":3.3,\"source\":\"team_member\",\"messageId\":\"x\"}}}}\n"));
+    append(&file, &format!("{{\"type\":\"credit-usage\",\"id\":\"c1\",\"timestamp\":{at},\"providerData\":{{\"credit\":3.3,\"rawUsage\":{{\"credit\":3.3}},\"source\":\"team_member\",\"messageId\":\"x\"}}}}\n"));
     let agent = project.join("s1").join("subagents").join("agent-a.jsonl");
     append(&agent, "{\"type\":\"message\",\"role\":\"user\",\"timestamp\":1795000000000,\"sessionId\":\"inner\",\"cwd\":\"D:\\\\elsewhere\",\"content\":\"look for the tests\"}\n");
     append(&agent, &workbuddy("a1", at, "inner", 200, 0, 80, 0, 3.3));
@@ -908,18 +908,27 @@ fn reads_workbuddys_requests_and_those_of_its_agents() {
     assert_eq!(told(&ledger), expected);
     // (Kept, read again, and kept as a part after what was kept whole.)
     let kept = folder("workbuddy-kept");
+    // (Enough of another day's before it that what is added is a part of its own.)
+    let long: String = (0..2_000).map(|n| workbuddy(&format!("n{n}"), 1, "s0", 1, 0, 1, 0, 1.0).replacen(":1,", &format!(":{},", at - DAY_MS), 1)).collect();
+    append(&project.join("s0.jsonl"), &long);
+    assert!(ledger.refresh(&roots, NOON));
+    let today = |ledger: &Ledger| ledger.credits_between(at, NOON).into_iter().map(|(_, credits)| (credits * 100.0).round()).sum::<f64>();
     ledger.save(&kept).unwrap();
+    let whole = std::fs::read(kept.join(FILE)).unwrap();
     let mut again = Ledger::load(&kept);
-    assert_eq!(told(&again), expected);
+    assert_eq!((told(&again), today(&again)), (told(&ledger), 544.0));
     append(&file, "{\"type\":\"ai-title\",\"aiTitle\":\"The cart\",\"sessionId\":\"s1\"}\n");
     append(&file, &workbuddy("m3", at + 60_000, "s1", 10, 0, 5, 0, 0.56));
     assert!(again.refresh(&roots, NOON));
     again.save(&kept).unwrap();
-    let (_, sessions, credits) = told(&Ledger::load(&kept));
-    assert_eq!((sessions[0].2.as_deref(), sessions[0].3, credits), (Some("The cart"), 2_145, vec![(Tool::WorkBuddy, 600.0)]));
-    // (Let go of with the days before those kept.)
-    again.refresh(&roots, NOON + (KEPT_DAYS + 1) * DAY_MS);
-    assert!(again.credits.is_empty());
+    assert!(kept.join(PARTS).exists() && std::fs::read(kept.join(FILE)).unwrap() == whole, "kept as a part");
+    let loaded = Ledger::load(&kept);
+    let (_, sessions, _) = told(&loaded);
+    assert_eq!((sessions[0].2.as_deref(), sessions[0].3, today(&loaded)), (Some("The cart"), 2_145, 600.0));
+    // (Let go of with the days before those kept, there too.)
+    assert!(again.refresh(&[], NOON + (KEPT_DAYS + 1) * DAY_MS));
+    again.save(&kept).unwrap();
+    assert!(again.credits.is_empty() && Ledger::load(&kept).credits.is_empty());
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(kept);
 }
@@ -932,4 +941,19 @@ fn a_workbuddy_record_is_told_by_where_it_is() {
     assert_eq!(of("h/.codebuddy/projects/p/s1/subagents/agent-a.jsonl"), Some(("s1".into(), true)));
     assert_eq!(of("h/.workbuddy/projects/p/s1/subagents/agent-a/more.jsonl"), Some(("s1".into(), true)));
     assert_eq!(of("h/.workbuddy/projects/p/s1/files/kept.jsonl"), None);
+    assert_eq!(of("h/.workbuddy/projects/p/s1/files/subagents/kept.jsonl"), None);
+    assert_eq!(of("h/.workbuddy/projects/subagents/s1.jsonl"), Some(("s1".into(), false)));
+    assert_eq!(of("h/.workbuddy/projects/stray.jsonl"), None);
+}
+
+/// A session's model is the one it spent by last, though a record of what it spent before is read after.
+#[test]
+fn a_sessions_model_is_the_last_it_spent_by() {
+    let mut ledger = Ledger::default();
+    let spent = |id: u64, at: u64, model: &str| Told::Spent { key: id, at, session: "s".into(), model: model.into(), tokens: Tokens { input: 1, ..Tokens::default() } };
+    for (id, at, model) in [(1, NOON - 60_000, "glm"), (2, NOON - 3_600_000, "claude")] {
+        ledger.take(Tool::WorkBuddy, spent(id, at, model), 0, NOON);
+    }
+    let session = ledger.sessions_since(0)[0];
+    assert_eq!((session.model.as_deref(), session.last), (Some("glm"), NOON - 60_000));
 }

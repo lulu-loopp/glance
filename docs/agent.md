@@ -9,7 +9,7 @@ it on.
 
 Settings, General, 「AI 工具」: the switch 「允许 AI 工具读取本机信息」 (Let AI tools read this PC's information). Its note
 names what can be read (hardware readings, program and device names, disk usage, file names and paths, network
-addresses and AI Token usage) and says that an AI tool may send what it reads to its model provider.
+addresses and AI usage) and says that an AI tool may send what it reads to its model provider.
 
 While it is on, the row 「连接 AI 工具」 copies a prompt (「复制提示词」) to send to the AI tool, which then adds Glance itself: the command, the Claude Code and Codex commands that add it, `glance-cli query status` to check it, all in one command so the user allows it once, and the settings below for a tool that cannot change its own. Tried 2026-11-27: Claude Code and Codex each added it with one command, and a new conversation used it. The settings:
 
