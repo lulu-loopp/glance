@@ -1831,8 +1831,15 @@ impl Finder {
                     self.hits.truncate(hits);
                 }
                 Some(Turning::In { opacity, shift, .. }) => {
+                    // (From where the sheet is, past its shadow's room. Pressed where it is drawn on its way.)
                     let said = self.empty_said();
-                    frame.within(windows_numerics::Matrix3x2::translation(shift, 0.0), |frame| frame.faded(opacity, || self.paint_list(frame, &ink, y, list, said)));
+                    let hits = self.hits.len();
+                    let moved = frame.moved(windows_numerics::Matrix3x2::translation(shift, 0.0));
+                    frame.faded(opacity, || self.paint_list(frame, &ink, y, list, said));
+                    drop(moved);
+                    for (r, _) in &mut self.hits[hits..] {
+                        r.x += shift;
+                    }
                 }
                 Some(Turning::Done) | None => {
                     let said = self.empty_said();

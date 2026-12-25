@@ -59,7 +59,13 @@ impl Scroll {
             return false;
         }
         let since = self.eased.replace(now).map_or(super::motion::frame(), |last| now.saturating_duration_since(last));
-        self.at += left * (1.0 - (-since.as_secs_f32() / crate::panel::SCROLL_EASE).exp());
+        let to = self.at + left * (1.0 - (-since.as_secs_f32() / crate::panel::SCROLL_EASE).exp());
+        // (So far down a long list that a step so small is none, as it is counted: there.)
+        if to == self.at && !since.is_zero() {
+            (self.at, self.eased) = (self.target, None);
+            return false;
+        }
+        self.at = to;
         true
     }
 
@@ -150,6 +156,18 @@ mod tests {
         assert_eq!(scroll.at(), 120.0);
         scroll.within(40.0);
         assert_eq!(scroll.at(), 40.0);
+    }
+
+    /// Far down a very long list, where what is left is too little to be counted there, it comes to rest too.
+    #[test]
+    fn it_rests_far_down_a_long_list() {
+        let mut scroll = of(3_000_000.0);
+        scroll.to(2_231_496.0);
+        scroll.by(-60.0);
+        let from = Instant::now();
+        let rested = (0..2000u64).find(|n| !scroll.ease(from + Duration::from_millis(16 * n)));
+        assert!(rested.is_some_and(|frames| frames < 200), "{rested:?}");
+        assert_eq!(scroll.at(), 2_231_436.0);
     }
 
     /// A row is brought into view by as little as shows it whole, not at all where it does.
