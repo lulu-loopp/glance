@@ -326,11 +326,11 @@ fn a_card_has_the_keys_to_itself() {
     assert_eq!(organizer.stops(), [Target::PlateAct(PlateAct::Close), Target::PlateAct(PlateAct::Empty)]);
     assert_eq!(organizer.focus_on.on(), Some(&Target::PlateAct(PlateAct::Close)));
     let to = organizer.scroll_to;
-    organizer.pointer = Some({
+    let over = {
         let area = organizer.list_area();
         (area.x + 20.0, area.y + 20.0)
-    });
-    organizer.wheel(-1200);
+    };
+    organizer.wheel(-1200, over);
     assert_eq!(organizer.scroll_to, to, "the list behind");
     assert_eq!(organizer.key(VK_BACK, false, false), Keyed::Used);
     assert!(organizer.plate.is_some() && organizer.focus == focus);
@@ -372,11 +372,10 @@ fn the_page_is_used_from_the_keyboard() {
     // The map: each block come to, a folder gone into and out of.
     organizer.focus_in(false);
     organizer.focus_on.set(Target::Map, &seen);
-    organizer.hover = None;
     let mut found = None;
     for key in [VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, VK_RIGHT, VK_DOWN, VK_LEFT, VK_UP, VK_UP].into_iter().cycle().take(80) {
         organizer.key(key, false, false);
-        let placed = organizer.laid[organizer.hover.unwrap()].clone();
+        let placed = organizer.laid[organizer.block_selected().unwrap()].clone();
         let about = organizer.about(&placed.shown, &placed.block.item);
         if about.folder && !about.shut && about.info.is_none() && about.path != organizer.focus {
             found = Some(about.path);
@@ -391,13 +390,165 @@ fn the_page_is_used_from_the_keyboard() {
     assert_eq!(organizer.focus, was);
     // The list: along its rows, one chosen, its menu.
     settled(&mut organizer, &gfx);
-    organizer.focus_on.set(Target::Row(0), &seen);
+    on_row(&mut organizer, 0);
     organizer.key(VK_DOWN, false, false);
     assert_eq!(organizer.focus_on.on(), Some(&Target::Row(1)));
     organizer.key(VK_RETURN, false, false);
     assert_eq!(organizer.chosen, organizer.shown.as_ref().map(|shown| shown.detail.rows[1].path.clone()));
     organizer.key(VK_APPS, false, false);
     assert!(matches!(&organizer.menu, Some(Menu { of: MenuOf::Item(_), .. })));
+    crate::pcs::pretend_paired(None);
+}
+
+/// The keyboard on the row at `at` of the largest files.
+fn on_row(organizer: &mut Organizer, at: usize) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_HOME};
+    organizer.keyboard = true;
+    organizer.focus_on.set(Target::Row(0), &[]);
+    organizer.key(VK_HOME, false, false);
+    for _ in 0..at {
+        organizer.key(VK_DOWN, false, false);
+    }
+    assert_eq!(organizer.focus_on.on(), Some(&Target::Row(at)));
+}
+
+/// The page read again without the files `gone`, as the drive's index tells once they are deleted.
+fn read_without(organizer: &mut Organizer, index: &Index, gone: &[&str]) {
+    let shut: QuickSet<u32> = [index.place_of(Path::new("Users\\me\\AppData")).unwrap()].into_iter().collect();
+    let survey = Survey::take(index, "C:\\", &Places::default(), &shut, (100 * GB, 50 * GB), NOW);
+    let mut shown = worker::shown(index, &survey, &organizer.asking(organizer.serial), &shut);
+    shown.detail.rows.retain(|row| !gone.contains(&row.name.as_str()));
+    organizer.take_told(Told::Shown(Box::new(shown)));
+}
+
+/// The focus is on a file, not on a place in the list: read again, it goes with the file. Another PC's drives shown, or
+/// the file gone, it is on nothing, and no key does anything to what is listed there now.
+#[test]
+fn the_focus_is_on_a_file_not_on_its_place() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DELETE, VK_RETURN};
+    let _pretending = crate::pretending();
+    let _device = crate::ui::gfx::held().unwrap();
+    let gfx = Gfx::new().unwrap();
+    crate::pcs::pretend_paired(Some(vec![crate::pcs::Paired { fingerprint: PC.into(), alias: "Lab".into(), ..Default::default() }]));
+    let window = Window::new();
+    let index = pc_drive();
+    let mut organizer = viewing(&window, &index);
+    settled(&mut organizer, &gfx);
+    let named = |organizer: &Organizer, at: usize| organizer.shown.as_ref().unwrap().detail.rows[at].name.clone();
+    let (first, second) = (named(&organizer, 0), named(&organizer, 1));
+    on_row(&mut organizer, 1);
+    read_without(&mut organizer, &index, &[&first]);
+    assert_eq!(organizer.focus_on.on(), Some(&Target::Row(0)));
+    assert_eq!(named(&organizer, 0), second);
+    // (Its tool, not drawn on a paired PC's: never a stop, nor what a key does.)
+    organizer.focus_on.set(Target::RowRelease(0), &[]);
+    assert!(!organizer.stops().iter().any(|stop| matches!(stop, Target::RowRelease(_))));
+    read_without(&mut organizer, &index, &[&first, &second]);
+    assert!(organizer.focus_on.on().is_none() && organizer.has_focus());
+    settled(&mut organizer, &gfx);
+    organizer.pc = None;
+    organizer.key(VK_DELETE, false, false);
+    organizer.key(VK_RETURN, false, false);
+    assert!(organizer.gathered.is_empty() && organizer.chosen.is_none());
+    organizer.pc = Some(PC.into());
+    // Another PC turned to: the same path there is another file.
+    read_without(&mut organizer, &index, &[]);
+    on_row(&mut organizer, 0);
+    organizer.to_pc(None);
+    assert!(organizer.focus_on.on().is_none() && organizer.row_on.is_none());
+    crate::pcs::pretend_paired(None);
+}
+
+/// A thing taken out of what is gathered by the menu of those not shown is the one chosen as it was listed, however what
+/// is gathered changed while the menu was up.
+#[test]
+fn the_menu_takes_out_what_it_lists() {
+    let _pretending = crate::pretending();
+    let window = Window::new();
+    let mut organizer = Organizer::new(window.0, false, Lang::Zh);
+    let gathered = |name: &str| Gathered { path: PathBuf::from(format!("C:\\{name}")), name: name.into(), bytes: 1, folder: false, kind: Kind::Other };
+    organizer.gathered = ["shown", "a", "b", "c"].map(gathered).to_vec();
+    organizer.menu = Some(Menu { of: MenuOf::Gathered(vec![1, 2, 3]), under: Rect::default(), above: true });
+    assert_eq!(organizer.take_menu().unwrap().items.len(), 3);
+    organizer.gathered.remove(1);
+    organizer.menu_done(Some(1));
+    let left: Vec<&str> = organizer.gathered.iter().map(|gathered| gathered.name.as_str()).collect();
+    assert_eq!(left, ["shown", "c"], "b taken out");
+    assert!(organizer.menu.is_none());
+}
+
+/// The keyboard's block is its own, not the pointer's: the pointer moved over another, Delete does nothing to that one,
+/// first showing where the keyboard is, then queueing what it is on. The menu of it closed, it is on it still.
+#[test]
+fn the_pointer_does_not_move_the_keyboards_block() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_APPS, VK_DELETE, VK_RIGHT};
+    let _pretending = crate::pretending();
+    let _device = crate::ui::gfx::held().unwrap();
+    let gfx = Gfx::new().unwrap();
+    crate::pcs::pretend_paired(Some(vec![crate::pcs::Paired { fingerprint: PC.into(), alias: "Lab".into(), ..Default::default() }]));
+    let window = Window::new();
+    let index = pc_drive();
+    let mut organizer = viewing(&window, &index);
+    settled(&mut organizer, &gfx);
+    // (As this PC's: a paired PC's are not queued.)
+    organizer.pc = None;
+    organizer.keyboard = true;
+    organizer.focus_on.set(Target::Map, &[]);
+    organizer.key(VK_RIGHT, false, false);
+    let mut tries = 0;
+    while organizer.focused_about().is_none_or(|about| about.folder || about.why_not.is_some()) {
+        organizer.key([VK_RIGHT, windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN][tries % 2], false, false);
+        tries += 1;
+        assert!(tries < 20, "a file come to");
+    }
+    let on = organizer.focused_about().unwrap();
+    let selected = organizer.block_selected();
+    organizer.key(VK_APPS, false, false);
+    assert!(organizer.menu.is_some());
+    let _ = organizer.take_menu();
+    organizer.menu_done(None);
+    assert_eq!(organizer.block_selected(), selected);
+    let other = ["a.mp4", "old.zip"].into_iter().find(|name| *name != on.name).unwrap();
+    let (x, y) = block_named(&organizer, other);
+    organizer.moved(x, y);
+    assert!(organizer.hover.is_some() && organizer.hover != selected);
+    organizer.key(VK_DELETE, false, false);
+    assert!(organizer.gathered.is_empty(), "shown first");
+    organizer.key(VK_DELETE, false, false);
+    assert_eq!(organizer.gathered.iter().map(|gathered| gathered.path.clone()).collect::<Vec<_>>(), [on.path]);
+    // Gone from the map: on nothing, nothing queued.
+    organizer.gathered.clear();
+    organizer.block_on.as_mut().unwrap().path.push("gone");
+    organizer.key(VK_DELETE, false, false);
+    assert!(organizer.gathered.is_empty() && organizer.block_selected().is_none());
+    crate::pcs::pretend_paired(None);
+}
+
+/// One card giving way to the next (the Recycle Bin's to its emptying), then closed: the focus back where it was before
+/// the first.
+#[test]
+fn a_card_after_a_card_gives_the_focus_back() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    let _pretending = crate::pretending();
+    let _device = crate::ui::gfx::held().unwrap();
+    let gfx = Gfx::new().unwrap();
+    crate::pcs::pretend_paired(Some(vec![crate::pcs::Paired { fingerprint: PC.into(), alias: "Lab".into(), ..Default::default() }]));
+    let window = Window::new();
+    let index = pc_drive();
+    let mut organizer = viewing(&window, &index);
+    settled(&mut organizer, &gfx);
+    organizer.pc = None;
+    on_row(&mut organizer, 1);
+    let bin = PlateOf::System { info: Some(Info::Bin), name: "bin".into(), path: PathBuf::from("C:\\bin"), bytes: 1, files: 1 };
+    organizer.plate = Some(Plate { of: bin, at: (300.0, 300.0), above: false });
+    settled(&mut organizer, &gfx);
+    organizer.focus_on.set(Target::PlateAct(PlateAct::AskEmpty), &[]);
+    organizer.act(Target::PlateAct(PlateAct::AskEmpty));
+    settled(&mut organizer, &gfx);
+    assert_eq!(organizer.focus_on.on(), Some(&Target::PlateAct(PlateAct::Close)));
+    organizer.key(VK_ESCAPE, false, false);
+    settled(&mut organizer, &gfx);
+    assert_eq!(organizer.focus_on.on(), Some(&Target::Row(1)));
     crate::pcs::pretend_paired(None);
 }
 

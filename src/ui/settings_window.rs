@@ -7982,6 +7982,23 @@ impl Ui {
         }
     }
 
+    /// What was changed on the history's page kept in the settings: its recording turned on or off, the readings its
+    /// charts show.
+    fn keep_history(&mut self) {
+        let Some(history) = self.history.as_mut() else { return };
+        let (flipped, lines) = (history.take_flip(), history.take_lines());
+        let changed = flipped || lines.is_some();
+        if flipped {
+            self.settings.history ^= true;
+        }
+        if let Some(lines) = lines {
+            self.settings.history_lines = lines;
+        }
+        if changed {
+            self.save();
+        }
+    }
+
     fn release(&mut self, x: f32, y: f32) {
         self.pointer = Some((x, y));
         if std::mem::take(&mut self.on_words) {
@@ -8003,21 +8020,11 @@ impl Ui {
         }
         // (The history's: its switch pressed turns the recording on or off here, as the settings' switches do.)
         if std::mem::take(&mut self.history_pressed) {
-            let (flipped, lines) = self.history.as_mut().map_or((false, None), |history| {
+            if let Some(history) = self.history.as_mut() {
                 history.released(x, y);
-                (history.take_flip(), history.take_lines())
-            });
+            }
             super::window::let_go_of_capture(self.hwnd);
-            if flipped {
-                self.settings.history ^= true;
-            }
-            let chosen = lines.is_some();
-            if let Some(lines) = lines {
-                self.settings.history_lines = lines;
-            }
-            if flipped || chosen {
-                self.save();
-            }
+            self.keep_history();
             return;
         }
         if self.release_phone(x, y) {
@@ -8613,6 +8620,7 @@ impl Ui {
             };
             match keyed {
                 Some(Keyed::Used) => {
+                    self.keep_history();
                     self.focus = None;
                     self.next_frame = Instant::now();
                     return true;
@@ -8831,11 +8839,11 @@ impl Ui {
             return;
         }
         if let Some(disk) = self.disk.as_mut().filter(|_| self.page == Page::Disk && x >= NAV) {
-            disk.wheel(delta);
+            disk.wheel(delta, (x, y));
             return;
         }
         if let Some(history) = self.history.as_mut().filter(|_| self.page == Page::History && x >= NAV) {
-            history.wheel(delta);
+            history.wheel(delta, (x, y));
             return;
         }
         // Over the phone's screen, its page is what moves.
@@ -9047,7 +9055,7 @@ impl Ui {
             }
         }
         if self.page != Page::Nearby {
-            self.send.hide_tip();
+            self.send.forget_tip();
         }
         let scrolling = self.scroll != self.scroll_target || self.send.scroll != self.send.scroll_to;
         self.paced.moved(scrolling);
@@ -9106,7 +9114,7 @@ impl Ui {
         // (A row held still moves only as the pointer does, which asks for a frame itself.)
         let swapping = self.page_swap.is_some() || self.labels.iter().any(|(_, label)| label.before.as_ref().is_some_and(|(_, swap)| swap.at(now).is_some())) || self.surface.as_ref().is_some_and(|surface| surface.holding());
         let pills = self.pills.values().flatten().any(|(_, way)| !way.done(now));
-        let moving = self.dots_moving || self.lights_moving || self.rows_moving || self.send.moving || swapping || pills || self.motion.values().any(|t| !t.done(now)) || self.scroll != self.scroll_target || self.layers.turn.turning(now) || self.waving(now).is_some();
+        let moving = self.dots_moving || self.lights_moving || self.rows_moving || self.send.moving || swapping || pills || self.motion.values().any(|t| !t.done(now)) || scrolling || self.layers.turn.turning(now) || self.waving(now).is_some();
         self.settle_thumbs = false;
         self.next_frame = if moving {
             now
@@ -14115,6 +14123,22 @@ mod pictures {
             ui.turn_to(Page::Music);
             let swap = ui.page_swap.as_ref().unwrap();
             assert_eq!((swap.left.page, swap.swap.to()), (Page::Workbench, Page::Music));
+        })
+        .unwrap();
+    }
+
+    /// The history's switch and its readings changed with the keyboard are kept at once, as pressed with the pointer.
+    #[test]
+    fn what_a_key_changes_in_the_history_is_kept() {
+        let _gfx = pretended();
+        with_ui(|ui| {
+            ui.turn_to(Page::History);
+            let was = ui.settings.history;
+            ui.history.as_mut().unwrap().pretend_focus();
+            assert!(ui.key(VK_SPACE, false, false, false));
+            assert_eq!(ui.settings.history, !was);
+            ui.key(VK_SPACE, false, false, false);
+            assert_eq!(ui.settings.history, was);
         })
         .unwrap();
     }

@@ -829,6 +829,7 @@ impl Viewer {
             self.plot = Rect::default();
             self.strip = Rect::default();
             self.list = Rect::default();
+            self.row_tops.clear();
             let card = Rect { x: PAGE_X, y, w: page_w, h: NOTICE_H };
             self.paint_notice(frame, p, card, said);
             self.page_scrolls((card.y + card.h + scrolled + 28.0 - height).max(0.0));
@@ -1238,6 +1239,7 @@ impl Viewer {
             // (Nothing of a chart or a list to press on or scroll meanwhile.)
             self.plot = Rect::default();
             self.list = Rect::default();
+            self.row_tops.clear();
             // (A paired PC's, till it first answers.)
             if self.remote.is_some() {
                 let said = match lang {
@@ -1257,8 +1259,10 @@ impl Viewer {
         if !on && !looked.any || kept.is_empty() {
             let said = if on { lang.pick("尚无记录。Glance 运行时会每秒记录一次。", "Nothing recorded yet. Glance records every second while it runs.") } else { lang.pick("记录已关闭。", "Recording is off.") };
             frame.text(said, body(13.0, 400.0), p.text2, inner.x, frame.line_in(body(13.0, 400.0), top + 8.0, 20.0), inner.w, Align::Start);
+            // (Nothing of a chart or a list to press on, scroll or come to with the keyboard.)
+            (self.plot, self.list, self.strip) = (Rect::default(), Rect::default(), Rect::default());
+            self.row_tops.clear();
             self.moves_every = None;
-            self.strip = Rect::default();
             self.looked = Some(looked);
             return;
         }
@@ -1939,7 +1943,7 @@ impl Viewer {
             }
             Target::Stop(last) => self.turn(View::before(last)),
             Target::Now => {
-                let (from, till) = self.bounds(now);
+                let (from, till) = self.range_chosen().bounds(now);
                 self.turn(View { from: 0, till: till - from, live: true });
             }
             Target::Row(field) => self.choose(field),
@@ -1973,9 +1977,10 @@ impl Viewer {
     }
 
     /// The wheel turned `delta` over the charts: closer for each notch up, about the second under the pointer.
-    pub fn wheel(&mut self, delta: i16) {
+    /// (At (`x`, `y`): where the pointer is, though the keyboard was used since it moved.)
+    pub fn wheel(&mut self, delta: i16, (x, y): (f32, f32)) {
         // (Over the list: the list scrolled, two rows a notch, the page once the list is at its end that way.)
-        if let Some((_, _)) = self.pointer.filter(|(x, y)| *x >= self.list.x && *x < self.list.x + self.list.w && *y >= self.list.y && *y < self.list.y + self.list.h) {
+        if x >= self.list.x && x < self.list.x + self.list.w && y >= self.list.y && y < self.list.y + self.list.h {
             let scroll = (self.scroll_to - delta as f32 / 120.0 * ROW_H * 2.0).clamp(0.0, self.list_most);
             if scroll != self.scroll_to {
                 self.scroll_to = scroll;
@@ -1985,11 +1990,11 @@ impl Viewer {
             self.scroll_page(-delta as f32 / 120.0 * NOTCH);
             return;
         }
-        let Some((x, _)) = self.pointer.filter(|(x, y)| self.over_plot(*x, *y)) else {
+        if !self.over_plot(x, y) {
             // (Elsewhere: the page scrolled, where it is taller than the window.)
             self.scroll_page(-delta as f32 / 120.0 * NOTCH);
             return;
-        };
+        }
         self.zoom(((x - self.plot.x) / self.plot.w).clamp(0.0, 1.0) as f64, delta as f64 / 120.0);
     }
 
@@ -2003,13 +2008,13 @@ impl Viewer {
     /// along it.
     fn zoom(&mut self, share: f64, notches: f64) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
-        let (from, till) = self.bounds(now);
+        let (from, till) = self.range_chosen().bounds(now);
         let span = (till - from) as f64;
         let about = from as f64 + share * span;
         let to_span = (span * 0.8f64.powf(notches)).clamp(SHORTEST as f64, SECONDS as f64);
         // (A range that follows the present goes on following it, made shorter or longer up to it: what is under the
         // pointer slides on in any case. One that does not, about what is under the pointer.)
-        if self.view.live {
+        if self.range_chosen().live {
             self.look(View { from: 0, till: to_span.round() as u32, live: true });
             self.next_frame = Instant::now();
             return;
@@ -2588,14 +2593,13 @@ mod tests {
     fn the_wheel_keeps_a_range_that_follows_the_present_following_it() {
         let mut viewer = Viewer::new(HWND::default(), false, Lang::Zh, &[]);
         viewer.plot = Rect { x: 0.0, y: 0.0, w: 600.0, h: 300.0 };
-        viewer.pointer = Some((420.0, 150.0));
-        viewer.wheel(120);
+        viewer.wheel(120, (420.0, 150.0));
         assert!(viewer.view.live);
         assert_eq!(viewer.view.till - viewer.view.from, 480);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32;
         let (from, till) = (now - 3600, now - 3000);
         viewer.view = View { from, till, live: false };
-        viewer.wheel(120);
+        viewer.wheel(120, (420.0, 150.0));
         assert!(!viewer.view.live);
         assert!(viewer.view.from > from && viewer.view.till < till, "{:?}", viewer.view);
     }

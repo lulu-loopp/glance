@@ -416,6 +416,15 @@ enum Key {
     Unlisted,
 }
 
+/// A block of the map as it is known from one reading to the next: what it is, and its path (its folder's, of several
+/// small things).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct BlockId {
+    many: bool,
+    what: What,
+    path: PathBuf,
+}
+
 /// A block of the map as laid out, with the reading it was laid out from (a block moving away is drawn from the one it
 /// came from).
 #[derive(Clone)]
@@ -616,10 +625,10 @@ struct Drag {
 /// What a press on the window's spots does (see `input`).
 #[derive(Clone, Debug, PartialEq)]
 enum Target {
-    /// A drive's tab, the menu of those that do not fit, a drive in it.
+    /// A drive's tab, the menu of those that do not fit, a drive in it (by its root).
     Drive(usize),
     DriveMore(Vec<usize>),
-    MenuDrive(usize),
+    MenuDrive(String),
     Back,
     Crumb(Step),
     CrumbMore(Vec<(String, Step)>),
@@ -643,9 +652,9 @@ enum Target {
     RowRelease(usize),
     TypeRow(String),
     AgeRow(usize),
-    /// A gathered thing's way out, the menu of those not shown, all of them out, their going, its undoing, the bin
+    /// A gathered thing's way out (by its path), the menu of those not shown, all of them out, their going, its undoing, the bin
     /// emptied.
-    Ungather(usize),
+    Ungather(PathBuf),
     GatheredMore(Vec<usize>),
     UngatherAll,
     Commit,
@@ -654,7 +663,7 @@ enum Target {
     Foot,
     MenuSize(u64),
     MenuCrumb(Step),
-    MenuUngather(usize),
+    MenuUngather(PathBuf),
     PlateAct(PlateAct),
     /// A card or menu, over what is under it.
     Over,
@@ -767,6 +776,12 @@ pub struct Organizer {
     focus_on: controls::Focus<Target>,
     /// What had the focus before a card came up.
     focus_before: Option<Target>,
+    /// The file whose row the focus is on, and what block of the map the keyboard is on: known by what they are, as their
+    /// places change with every reading (see `keys::refocus`).
+    row_on: Option<PathBuf>,
+    block_on: Option<BlockId>,
+    /// What each item of the menu up does, as it was put up: what it lists may change meanwhile.
+    menu_acts: Vec<Target>,
     keyboard: bool,
     pointer_was: Option<(f32, f32)>,
     press: Option<Press>,
@@ -885,6 +900,9 @@ impl Organizer {
             menu_up: false,
             focus_on: Default::default(),
             focus_before: None,
+            row_on: None,
+            block_on: None,
+            menu_acts: Vec::new(),
             keyboard: false,
             pointer_was: None,
             press: None,
@@ -982,6 +1000,7 @@ impl Organizer {
     /// The drive at `root` shown, from its root: what was gathered on the one before goes (what waits to go, now).
     fn to_drive(&mut self, root: &str) {
         self.commit_now();
+        self.focus_elsewhere();
         self.gathered.clear();
         self.went = None;
         self.root = root.to_string();
@@ -1042,6 +1061,7 @@ impl Organizer {
         self.menu = None;
         self.listing = false;
         self.change = Some(Change::Fade);
+        self.focus_elsewhere();
         // (What was asked of the PC before: not taken as it comes.)
         self.serial += 1;
         self.next_frame = Instant::now();
@@ -1376,6 +1396,12 @@ impl Organizer {
     /// The map laid out anew for the reading shown, at the map's size, moving from the last as `change` says (none:
     /// at once).
     fn relay(&mut self, change: Option<Change>) {
+        self.lay(change);
+        self.refocus();
+    }
+
+    /// As `relay`, the focus left as it is.
+    fn lay(&mut self, change: Option<Change>) {
         // (A press on a block, a row or a tool of one, by its place: laid out anew, another may be there. Let go of.)
         let by_place = match &self.press {
             Some(Press { on: Pressed::Block(_) | Pressed::Row(_), .. }) => true,
@@ -1416,7 +1442,7 @@ impl Organizer {
         }
         self.laid = next;
         // The block under the pointer, as laid out now (its tag and tools gone: they come again once the map is still).
-        self.hover = if self.on_map() { self.first_block() } else { self.pointer.and_then(|(x, y)| self.block_at(x, y)) };
+        self.hover = self.pointer.and_then(|(x, y)| self.block_at(x, y));
         self.tag_shown = None;
         self.tools_shown = None;
     }
