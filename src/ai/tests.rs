@@ -854,3 +854,82 @@ fn reads_minimax_codes_sessions_once_across_their_compactions() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A line of WorkBuddy's: request `id` made at `at`, its prompt (`cached` of it from the cache), its answer (`thoughts`
+/// of it thought) and its credits, as a call of a tool tells it.
+fn workbuddy(id: &str, at: u64, session: &str, prompt: u64, cached: u64, answer: u64, thoughts: u64, credits: f64) -> String {
+    format!(
+        r#"{{"type":"function_call","timestamp":{at},"sessionId":"{session}","cwd":"D:\\shop","name":"Bash","providerData":{{"messageId":"{id}","traceId":"t","model":"glm-5.2","rawUsage":{{"prompt_tokens":{prompt},"completion_tokens":{answer},"total_tokens":{},"prompt_cache_hit_tokens":{cached},"prompt_cache_miss_tokens":{},"completion_thinking_tokens":{thoughts},"credit":{credits}}}}}}}"#,
+        prompt + answer,
+        prompt - cached
+    ) + "\n"
+}
+
+/// WorkBuddy's sessions: each request counted once by its id, its prompt less what came from the cache, its thoughts
+/// among its answer, its credits as told. What its agents spent told as the session's, once, and neither their titles
+/// nor their folders as its own. A file kept beside a session is none. All of it as it was once kept and read again.
+#[test]
+fn reads_workbuddys_requests_and_those_of_its_agents() {
+    let dir = folder("workbuddy");
+    let project = dir.join("projects").join("d-shop");
+    let file = project.join("s1.jsonl");
+    let at = NOON - 3_600_000;
+    append(&file, "{\"type\":\"message\",\"role\":\"user\",\"timestamp\":1795000000000,\"sessionId\":\"s1\",\"cwd\":\"D:\\\\shop\",\"content\":[{\"type\":\"input_text\",\"text\":\"<system-reminder>be brief</system-reminder>\"},{\"type\":\"input_text\",\"text\":\"fix the cart\\nplease\"}]}\n");
+    append(&file, &workbuddy("m1", at, "s1", 1_000, 400, 300, 100, 2.14));
+    // (Another call of the same answer, and the answer read again.)
+    append(&file, "{\"type\":\"function_call\",\"timestamp\":1795000000001,\"sessionId\":\"s1\",\"providerData\":{\"messageId\":\"m1\",\"model\":\"glm-5.2\"}}\n");
+    append(&file, &workbuddy("m1", at, "s1", 1_000, 400, 300, 100, 2.14));
+    // (As another maker's model tells it, what it wrote to the cache too, free of charge.)
+    append(&file, &format!("{{\"type\":\"message\",\"role\":\"assistant\",\"timestamp\":{at},\"sessionId\":\"s1\",\"providerData\":{{\"messageId\":\"m2\",\"model\":\"claude\",\"rawUsage\":{{\"prompt_tokens\":500,\"completion_tokens\":50,\"total_tokens\":550,\"prompt_tokens_details\":{{\"cached_tokens\":200,\"cached_creation_tokens\":100}},\"completion_tokens_details\":{{\"reasoning_tokens\":20}},\"credit\":0}}}}}}\n"));
+    // (What an agent was charged, told again here, and what it spent, in its own record.)
+    append(&file, &format!("{{\"type\":\"credit-usage\",\"id\":\"c1\",\"timestamp\":{at},\"providerData\":{{\"credit\":3.3,\"source\":\"team_member\",\"messageId\":\"x\"}}}}\n"));
+    let agent = project.join("s1").join("subagents").join("agent-a.jsonl");
+    append(&agent, "{\"type\":\"message\",\"role\":\"user\",\"timestamp\":1795000000000,\"sessionId\":\"inner\",\"cwd\":\"D:\\\\elsewhere\",\"content\":\"look for the tests\"}\n");
+    append(&agent, &workbuddy("a1", at, "inner", 200, 0, 80, 0, 3.3));
+    append(&project.join("s1").join("files").join("kept.jsonl"), &workbuddy("k1", at, "s1", 9_000, 0, 9_000, 0, 9.0));
+    let mut ledger = Ledger::default();
+    let roots = [(Tool::WorkBuddy, dir.join("projects"))];
+    assert!(ledger.refresh(&roots, NOON));
+    let told = |ledger: &Ledger| {
+        let mut spent = spent(ledger);
+        spent.sort_by(|a, b| a.1.cmp(&b.1));
+        let sessions: Vec<_> = ledger.sessions_since(0).into_iter().map(|session| (session.id.clone(), session.folder.clone(), session.title.clone(), session.spent_between(0, NOON))).collect();
+        let credits: Vec<_> = ledger.credits_between(0, NOON).into_iter().map(|(tool, credits)| (tool, (credits * 100.0).round())).collect();
+        (spent, sessions, credits)
+    };
+    let expected = (
+        vec![
+            (Tool::WorkBuddy, "claude".to_string(), Tokens { input: 200, output: 50, cache_read: 200, cache_write: 100, reasoning: 20 }),
+            (Tool::WorkBuddy, "glm-5.2".to_string(), Tokens { input: 600 + 200, output: 300 + 80, cache_read: 400, cache_write: 0, reasoning: 100 }),
+        ],
+        vec![("s1".to_string(), Some("D:\\shop".to_string()), Some("fix the cart".to_string()), 1_300 + 550 + 280)],
+        vec![(Tool::WorkBuddy, 544.0)],
+    );
+    assert_eq!(told(&ledger), expected);
+    // (Kept, read again, and kept as a part after what was kept whole.)
+    let kept = folder("workbuddy-kept");
+    ledger.save(&kept).unwrap();
+    let mut again = Ledger::load(&kept);
+    assert_eq!(told(&again), expected);
+    append(&file, "{\"type\":\"ai-title\",\"aiTitle\":\"The cart\",\"sessionId\":\"s1\"}\n");
+    append(&file, &workbuddy("m3", at + 60_000, "s1", 10, 0, 5, 0, 0.56));
+    assert!(again.refresh(&roots, NOON));
+    again.save(&kept).unwrap();
+    let (_, sessions, credits) = told(&Ledger::load(&kept));
+    assert_eq!((sessions[0].2.as_deref(), sessions[0].3, credits), (Some("The cart"), 2_145, vec![(Tool::WorkBuddy, 600.0)]));
+    // (Let go of with the days before those kept.)
+    again.refresh(&roots, NOON + (KEPT_DAYS + 1) * DAY_MS);
+    assert!(again.credits.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(kept);
+}
+
+/// A record is a session's own, or one of its agents', however deep, by where it is, another file is none's.
+#[test]
+fn a_workbuddy_record_is_told_by_where_it_is() {
+    let of = |path: &str| workbuddy::session_of(&PathBuf::from(path.replace('/', std::path::MAIN_SEPARATOR_STR)));
+    assert_eq!(of("h/.workbuddy/projects/p/s1.jsonl"), Some(("s1".into(), false)));
+    assert_eq!(of("h/.codebuddy/projects/p/s1/subagents/agent-a.jsonl"), Some(("s1".into(), true)));
+    assert_eq!(of("h/.workbuddy/projects/p/s1/subagents/agent-a/more.jsonl"), Some(("s1".into(), true)));
+    assert_eq!(of("h/.workbuddy/projects/p/s1/files/kept.jsonl"), None);
+}

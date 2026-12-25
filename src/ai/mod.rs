@@ -1,5 +1,6 @@
 //! What AI coding tools have spent, as their own records on this PC tell it: Claude Code's transcripts, Codex's
-//! session logs, Kimi Code's, Qwen Code's and MiniMax Code's sessions' records and ZCode's database, each read as it grows (only what was added since it was last read), every response counted once
+//! session logs, Kimi Code's, Qwen Code's, MiniMax Code's, WorkBuddy's and CodeBuddy's sessions' records and ZCode's
+//! database, each read as it grows (only what was added since it was last read), every response counted once
 //! however many of the files hold it (a resumed or forked session copies what came before into a file of its own:
 //! a third of Claude Code's responses on the owner's PC were in more than one file), in quarter hours of their own
 //! time. What was read is kept in Glance's local folder, with how far each file was read, so as not to read a
@@ -28,6 +29,7 @@ pub mod statusline;
 mod time;
 #[cfg(windows)]
 mod watch;
+mod workbuddy;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -91,6 +93,8 @@ pub enum Tool {
     Grok,
     /// Cursor: the plan the Cursor app is signed in to here.
     Cursor,
+    /// Tencent's WorkBuddy, and its CodeBuddy: what they spent on this PC, in tokens and in their credits.
+    WorkBuddy,
 }
 
 /// Tokens spent, by kind. `input` is what was read afresh (neither from nor into a cache), `output` what was written
@@ -293,6 +297,8 @@ fn next_line(lines: &mut impl BufRead, line: &mut Vec<u8>, most: usize) -> Optio
 enum Told {
     /// Tokens spent at `at` (ms) by `model` in `session`, counted once by `key` wherever it is read.
     Spent { key: u64, at: u64, session: String, model: String, tokens: Tokens },
+    /// Credits spent at `at` (ms), as the tool's service counts what a request costs, counted once by `key`.
+    Credits { key: u64, at: u64, credits: f64 },
     /// What session `session` is called.
     Title { session: String, title: String, kind: TitleKind },
     /// Session `session` is worked in `folder`.
@@ -317,6 +323,8 @@ enum TitleKind {
 pub struct Ledger {
     files: HashMap<PathBuf, Read>,
     spent: HashMap<(Tool, String, u32), Tokens>,
+    /// Credits spent, by tool and quarter hour, of the tools whose records tell them.
+    credits: HashMap<(Tool, u32), f64>,
     sessions: HashMap<(Tool, String), Session>,
     titled: HashMap<(Tool, String), TitleKind>,
     limits: Vec<Limit>,
@@ -346,6 +354,7 @@ pub struct Ledger {
 struct Touched {
     files: HashSet<PathBuf>,
     spent: HashSet<(Tool, String, u32)>,
+    credits: HashSet<(Tool, u32)>,
     sessions: HashSet<(Tool, String)>,
     titled: HashSet<(Tool, String)>,
     counted: Vec<(u32, u64)>,
@@ -359,6 +368,8 @@ struct Touched {
 struct Part {
     files: Vec<(String, Option<Read>)>,
     spent: Vec<(Tool, String, u32, Option<Tokens>)>,
+    #[serde(default)]
+    credits: Vec<(Tool, u32, Option<f64>)>,
     sessions: Vec<(Tool, String, Option<Session>)>,
     titled: Vec<(Tool, String, Option<u8>)>,
     days_gone: Vec<u32>,
@@ -392,6 +403,8 @@ pub struct Usage {
     /// When today began (ms since 1970).
     pub today: u64,
     pub spent_today: Vec<(Tool, String, Tokens)>,
+    /// The credits spent today by each tool whose records tell them.
+    pub credits_today: Vec<(Tool, f64)>,
     /// Each tool's tokens spent on each of the last seven days, today last (as this PC's clock has its days).
     pub days: Vec<(Tool, [u64; 7])>,
     /// Each tool's tokens spent in each quarter hour of today, up to now.
@@ -429,7 +442,7 @@ pub fn recorded_here() -> Vec<Tool> {
 /// Where each tool keeps its records on this PC: Claude Code's transcripts (in each of `CLAUDE_CONFIG_DIR`'s folders
 /// where it is set, else in `.claude` and `.config\claude` in the user's folder), and Codex's sessions (in
 /// `CODEX_HOME`, else `.codex`), its archived ones too, and the index of their names beside them, and those of Kimi
-/// Code, Qwen Code, ZCode and MiniMax Code, each where it keeps them.
+/// Code, Qwen Code, ZCode, MiniMax Code, WorkBuddy and CodeBuddy, each where it keeps them.
 pub fn roots() -> Vec<(Tool, PathBuf)> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
     let mut roots = Vec::new();
@@ -459,6 +472,7 @@ pub fn roots() -> Vec<(Tool, PathBuf)> {
         let data = data.join("v2");
         roots.extend([data.join("sessions"), data.join("sqlite")].map(|dir| (Tool::MiniMax, dir)));
     }
+    roots.extend(workbuddy::roots(home.as_deref()).into_iter().map(|dir| (Tool::WorkBuddy, dir)));
     // (A folder linked to another, `.mavis` to `.minimax` as it often is, read once: by the first name it has.)
     let mut seen = HashSet::new();
     roots.retain(|(_, root)| std::fs::canonicalize(root).map_or(true, |real| seen.insert(real)));
@@ -556,6 +570,7 @@ impl Ledger {
         let part = Part {
             files: touched.files.iter().map(|path| (path.to_string_lossy().into_owned(), self.files.get(path).cloned())).collect(),
             spent: touched.spent.iter().map(|key| (key.0, key.1.clone(), key.2, self.spent.get(key).copied())).collect(),
+            credits: touched.credits.iter().map(|key| (key.0, key.1, self.credits.get(key).copied())).collect(),
             sessions: touched.sessions.iter().map(|key| (key.0, key.1.clone(), self.sessions.get(key).cloned())).collect(),
             titled: touched.titled.iter().map(|key| (key.0, key.1.clone(), self.titled.get(key).map(|kind| *kind as u8))).collect(),
             days_gone: touched.days_gone.clone(),
@@ -600,6 +615,12 @@ impl Ledger {
             match tokens {
                 Some(tokens) => self.spent.insert((tool, model, at), tokens),
                 None => self.spent.remove(&(tool, model, at)),
+            };
+        }
+        for (tool, at, credits) in part.credits {
+            match credits {
+                Some(credits) => self.credits.insert((tool, at), credits),
+                None => self.credits.remove(&(tool, at)),
             };
         }
         for (tool, id, session) in part.sessions {
@@ -676,6 +697,16 @@ impl Ledger {
         if len < read.at || read.head.is_some_and(|head| head_of(&mut file, read.at) != Some(head)) || read.tail.is_some_and(|tail| tail_of(&mut file, read.at) != Some(tail)) {
             read = Read::default();
         }
+        // (WorkBuddy names a record's session by where it is, one of its agents' too.)
+        let agent = match tool {
+            Tool::WorkBuddy => {
+                let of = workbuddy::session_of(path);
+                let agent = of.as_ref().is_some_and(|(_, agent)| *agent);
+                read.session = of.map(|(session, _)| session);
+                agent
+            }
+            _ => false,
+        };
         // (Kimi Code names a record's session by its folder alone, MiniMax Code by its folder's manifest.)
         if read.session.is_none() {
             read.session = match tool {
@@ -703,6 +734,7 @@ impl Ledger {
                 Tool::Kimi => kimi::line(&line, &mut read, &mut told),
                 Tool::Qwen => qwen::line(&line, &mut read, &mut told),
                 Tool::MiniMax => minimax::line(&line, &mut read, &mut told),
+                Tool::WorkBuddy => workbuddy::line(&line, agent, &read, &mut told),
                 // (The providers keep no records here: see `providers`.)
                 _ => {}
             }
@@ -736,6 +768,16 @@ impl Ledger {
                 session.model = Some(model);
                 session.last = session.last.max(at);
                 *session.spent.entry(quarter(at)).or_default() += tokens.total();
+                true
+            }
+            Told::Credits { key, at, credits } => {
+                if at < from || self.counted.values().any(|keys| keys.contains(&key)) {
+                    return false;
+                }
+                self.counted.entry(day(at)).or_default().insert(key);
+                self.touched.counted.push((day(at), key));
+                self.touched.credits.insert((tool, quarter(at)));
+                *self.credits.entry((tool, quarter(at))).or_default() += credits;
                 true
             }
             Told::Title { session, title, kind } => {
@@ -887,6 +929,7 @@ impl Ledger {
         // (Each let go of kept as gone, as what changed: see `save`.)
         let touched = &mut self.touched;
         self.spent.retain(|key, _| gone_unless(key.2 >= first_quarter, || touched.spent.insert(key.clone())));
+        self.credits.retain(|key, _| gone_unless(key.1 >= first_quarter, || touched.credits.insert(*key)));
         self.sessions.retain(|key, session| gone_unless(session.seen >= from || session.last >= from, || touched.sessions.insert(key.clone())));
         for (key, session) in self.sessions.iter_mut() {
             let had = session.spent.len();
@@ -915,6 +958,18 @@ impl Ledger {
         let mut spent: Vec<_> = by.into_iter().map(|((tool, model), tokens)| (tool, model.to_string(), tokens)).collect();
         spent.sort_by(|a, b| b.2.total().cmp(&a.2.total()).then_with(|| a.1.cmp(&b.1)));
         spent
+    }
+
+    /// Credits spent from `from` up to `to` (ms since 1970), by each tool whose records tell them.
+    fn credits_between(&self, from: u64, to: u64) -> Vec<(Tool, f64)> {
+        let within = quarter(from)..quarter(to.saturating_add(QUARTER_MS - 1));
+        let mut by: BTreeMap<Tool, f64> = BTreeMap::new();
+        for ((tool, at), credits) in &self.credits {
+            if within.contains(at) {
+                *by.entry(*tool).or_default() += credits;
+            }
+        }
+        by.into_iter().collect()
     }
 
     /// Tokens spent by `tool` (any, where none) in each quarter hour from `from` up to `to`.
@@ -968,7 +1023,7 @@ impl Ledger {
         let sessions = self.sessions_since(now.saturating_sub(DAY_MS)).into_iter().take(SESSIONS).cloned().collect();
         let failed = self.failed.iter().map(|(tool, failed)| (*tool, *failed)).collect();
         let unkeyed = self.unkeyed.iter().copied().collect();
-        Usage { now, today, spent_today: self.spent_between(today, now), days, quarters, sessions, limits: self.limits.clone(), failed, unkeyed, recorded: self.recorded }
+        Usage { now, today, spent_today: self.spent_between(today, now), credits_today: self.credits_between(today, now), days, quarters, sessions, limits: self.limits.clone(), failed, unkeyed, recorded: self.recorded }
     }
 
     /// The records at `paths` of `tool` (each a file, or a folder of them) read as far as they have grown, at `now`
@@ -1011,6 +1066,7 @@ impl Ledger {
             read_as: READ_AS,
             files: self.files.iter().map(|(path, read)| (path.to_string_lossy().into_owned(), read.clone())).collect(),
             spent: self.spent.iter().map(|((tool, model, at), tokens)| (*tool, model.clone(), *at, *tokens)).collect(),
+            credits: self.credits.iter().map(|((tool, at), credits)| (*tool, *at, *credits)).collect(),
             sessions: self.sessions.values().cloned().collect(),
             titled: self.titled.iter().map(|((tool, id), kind)| (*tool, id.clone(), *kind as u8)).collect(),
             limits: self.limits.clone(),
@@ -1047,6 +1103,7 @@ impl Ledger {
         Some(Ledger {
             files: kept.files.into_iter().map(|(path, read)| (PathBuf::from(path), read)).collect(),
             spent: kept.spent.into_iter().map(|(tool, model, at, tokens)| ((tool, model, at), tokens)).collect(),
+            credits: kept.credits.into_iter().map(|(tool, at, credits)| ((tool, at), credits)).collect(),
             sessions: kept.sessions.into_iter().map(|session| ((session.tool, session.id.clone()), session)).collect(),
             titled: kept.titled.into_iter().filter_map(|(tool, id, kind_of)| Some(((tool, id), title_kind(kind_of)?))).collect(),
             limits: kept.limits,
@@ -1070,6 +1127,8 @@ struct Kept {
     read_as: u32,
     files: Vec<(String, Read)>,
     spent: Vec<(Tool, String, u32, Tokens)>,
+    #[serde(default)]
+    credits: Vec<(Tool, u32, f64)>,
     sessions: Vec<Session>,
     titled: Vec<(Tool, String, u8)>,
     limits: Vec<Limit>,

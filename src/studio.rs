@@ -919,6 +919,7 @@ fn made_up_usage(now: u64, lang: Lang) -> crate::ai::Usage {
             (Tool::Codex, [80_000_000, 122_000_000, 41_000_000, 0, 150_000_000, 133_000_000, total(Tool::Codex)]),
         ],
         quarters: vec![(Tool::Claude, quarters(Tool::Claude, 0.0)), (Tool::Codex, quarters(Tool::Codex, 1.7))],
+        credits_today: Vec::new(),
         spent_today,
         sessions: vec![
             session(Tool::Claude, "s1", say("整理发布说明", "Tidy the release notes"), "notes-app", "claude-opus-4-6", 2 * MINUTE, 38_000_000),

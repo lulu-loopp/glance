@@ -7293,6 +7293,7 @@ impl Ui {
             "ai:claude" => return ("Claude".into(), Some(self.claude_said())),
             "ai:codex" => return ("ChatGPT".into(), Some(p("来自 Codex", "From Codex"))),
             "ai:qwen" => return ("Qwen".into(), Some(p("来自 Qwen Code", "From Qwen Code"))),
+            "ai:workbuddy" => return ("WorkBuddy".into(), Some(p("来自 WorkBuddy 与 CodeBuddy", "From WorkBuddy and CodeBuddy"))),
             "ai:deepseek" => return ("DeepSeek".into(), Some(p("来自 DeepSeek 开放平台", "From the DeepSeek platform"))),
             "ai:kimi" => return ("Kimi".into(), Some(p("来自 Kimi Code", "From Kimi Code"))),
             "ai:moonshot" => return ("Moonshot".into(), Some(p("来自 Moonshot AI 开放平台", "From the Moonshot AI platform"))),

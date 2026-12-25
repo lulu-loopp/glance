@@ -418,15 +418,15 @@ impl Default for ProcessPrefs {
 pub const WORKBENCH: [&str; 7] = ["search", "time", "station", "notes", "calendar", "todo", "apps"];
 
 /// The AI component's modules, in default order: what all its sources spent today, then each source's lane (Claude
-/// Code's, Codex's: ChatGPT's, Qwen Code's), then each provider's whose account is read by the user's key.
-pub const AI: [&str; 14] = ["ai:today", "ai:claude", "ai:codex", "ai:qwen", "ai:deepseek", "ai:kimi", "ai:moonshot", "ai:glm", "ai:minimax", "ai:volcengine", "ai:openrouter", "ai:google", "ai:grok", "ai:cursor"];
+/// Code's, Codex's: ChatGPT's, Qwen Code's, WorkBuddy's), then each provider's whose account is read by the user's key.
+pub const AI: [&str; 15] = ["ai:today", "ai:claude", "ai:codex", "ai:qwen", "ai:workbuddy", "ai:deepseek", "ai:kimi", "ai:moonshot", "ai:glm", "ai:minimax", "ai:volcengine", "ai:openrouter", "ai:google", "ai:grok", "ai:cursor"];
 /// Those of them that were on until chosen otherwise before each was turned on only as it is found here (see
 /// `App::follow_ai_found`): kept on in preferences from then (see `ai_as_before`).
 const AI_ON_BEFORE: [&str; 3] = ["ai:today", "ai:claude", "ai:codex"];
 /// The sum of what the AI sources spent today: shown with the first of them found.
 pub const AI_TODAY: &str = "ai:today";
 /// The sources whose own records on this PC tell what they spent, by model and by session.
-const AI_RECORDED: [&str; 6] = ["ai:claude", "ai:codex", "ai:qwen", "ai:kimi", "ai:glm", "ai:minimax"];
+const AI_RECORDED: [&str; 7] = ["ai:claude", "ai:codex", "ai:qwen", "ai:workbuddy", "ai:kimi", "ai:glm", "ai:minimax"];
 
 /// Whether module `id` among `entries` shows its item `name` (whether or not the module itself is on).
 pub fn shows_in(entries: &[ModuleEntry], id: &str, name: &str) -> bool {

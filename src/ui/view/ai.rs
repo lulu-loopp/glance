@@ -21,6 +21,8 @@ pub enum Source {
     Codex,
     /// Qwen Code.
     Qwen,
+    /// WorkBuddy, and CodeBuddy.
+    WorkBuddy,
     DeepSeek,
     /// Kimi Code's plan.
     Kimi,
@@ -41,10 +43,11 @@ pub enum Source {
 }
 
 /// Every source, as the AI component lists them.
-pub(super) const SOURCES: [Source; 13] = [
+pub(super) const SOURCES: [Source; 14] = [
     Source::Claude,
     Source::Codex,
     Source::Qwen,
+    Source::WorkBuddy,
     Source::DeepSeek,
     Source::Kimi,
     Source::Moonshot,
@@ -68,6 +71,7 @@ impl Source {
             Source::Claude => Mark::Claude,
             Source::Codex => Mark::OpenAi,
             Source::Qwen => Mark::Qwen,
+            Source::WorkBuddy => Mark::WorkBuddy,
             Source::DeepSeek => Mark::DeepSeek,
             Source::Kimi => Mark::Kimi,
             Source::Moonshot => Mark::Moonshot,
@@ -87,6 +91,7 @@ impl Source {
             Source::Claude => "ai:claude",
             Source::Codex => "ai:codex",
             Source::Qwen => "ai:qwen",
+            Source::WorkBuddy => "ai:workbuddy",
             Source::DeepSeek => "ai:deepseek",
             Source::Kimi => "ai:kimi",
             Source::Moonshot => "ai:moonshot",
@@ -106,6 +111,7 @@ impl Source {
             Source::Claude => "Claude",
             Source::Codex => "ChatGPT",
             Source::Qwen => "Qwen",
+            Source::WorkBuddy => "WorkBuddy",
             Source::DeepSeek => "DeepSeek",
             Source::Kimi => "Kimi",
             Source::Moonshot => "Moonshot",
@@ -125,6 +131,7 @@ impl Source {
             Source::Claude => "Claude Code",
             Source::Codex => "Codex",
             Source::Qwen => "Qwen Code",
+            Source::WorkBuddy => "WorkBuddy",
             Source::Kimi => "Kimi Code",
             Source::Glm | Source::Volcengine => "Coding Plan",
             Source::DeepSeek | Source::Moonshot | Source::MiniMax | Source::OpenRouter => "API",
@@ -152,7 +159,7 @@ impl Source {
     /// Whether it is a provider whose account is read by the user's key (or by its tool's sign-in here, see
     /// `providers`).
     pub fn keyed(self) -> bool {
-        !matches!(self, Source::Claude | Source::Codex | Source::Qwen)
+        !matches!(self, Source::Claude | Source::Codex | Source::Qwen | Source::WorkBuddy)
     }
 
     fn bit(self) -> u16 {
@@ -591,6 +598,7 @@ fn tool_of(source: Source) -> crate::ai::Tool {
         Source::Claude => Tool::Claude,
         Source::Codex => Tool::Codex,
         Source::Qwen => Tool::Qwen,
+        Source::WorkBuddy => Tool::WorkBuddy,
         Source::DeepSeek => Tool::DeepSeek,
         Source::Kimi => Tool::Kimi,
         Source::Moonshot => Tool::Moonshot,
@@ -961,6 +969,17 @@ fn mounted(usage: &crate::ai::Usage) -> Vec<f32> {
     mounted
 }
 
+/// Credits as a figure: to the hundredth below ten, to the tenth below a thousand, else whole and grouped.
+fn credits_told(credits: f64) -> String {
+    if credits < 9.995 {
+        format!("{credits:.2}")
+    } else if credits < 999.95 {
+        format!("{credits:.1}")
+    } else {
+        grouped(credits.round() as u64)
+    }
+}
+
 /// What `total` was spent on by kind, and how many `sessions` spent it.
 fn kinds(total: crate::ai::Tokens, sessions: usize, lang: Lang) -> Vec<(String, String)> {
     let read_from = total.input + total.cache_read + total.cache_write;
@@ -1155,7 +1174,12 @@ pub(super) fn lane_of(id: &str, prefs: &Prefs, lang: Lang, usage: Option<&crate:
     if prefs.shows(id, "models") {
         blocks.push(Block::Ai(AiBlock::Models(models)));
     }
-    blocks.push(Block::Ai(AiBlock::Pairs(kinds(total, sessions.len(), lang))));
+    let mut pairs = kinds(total, sessions.len(), lang);
+    // (In its service's credits too, where its records tell them.)
+    if let Some((_, credits)) = usage.credits_today.iter().find(|(of, credits)| *of == tool && *credits > 0.0) {
+        pairs.push((lang.pick("积分", "Credits").into(), credits_told(*credits)));
+    }
+    blocks.push(Block::Ai(AiBlock::Pairs(pairs)));
     if prefs.shows(id, "sessions") && !sessions.is_empty() {
         blocks.push(Block::Ai(AiBlock::Sessions(sessions.iter().take(SESSIONS).map(|session| session_row(session, usage, now, lang, None)).collect())));
     }
@@ -2884,6 +2908,7 @@ pub(super) mod tests {
                     (Tool::Codex, "gpt-5.5-codex".into(), spent(30_000, 9_000, 60_000, 0, 4_000)),
                     (Tool::Codex, "gpt-5.5".into(), spent(1_000, 0, 0, 0, 0)),
                 ],
+                credits_today: Vec::new(),
                 days: vec![(Tool::Claude, [0, 0, 0, 0, 0, 0, 100_000]), (Tool::Codex, [0, 0, 0, 0, 0, 0, 100_000])],
                 quarters: vec![(Tool::Claude, vec![0, 50_000, 50_000]), (Tool::Codex, vec![100_000])],
                 sessions: vec![
@@ -3130,6 +3155,11 @@ pub(super) mod tests {
             // (Qwen Code spent too, in a session of its own.)
             usage.spent_today.push((Tool::Qwen, "qwen3-coder-plus".into(), spent(20_000, 3_000, 40_000, 0, 1_000)));
             usage.sessions.push(session(Tool::Qwen, "q", Some("Add the lunar date"), NOON - 30 * 60_000, 63_000));
+            // (WorkBuddy too, in its credits as well.)
+            usage.spent_today.push((Tool::WorkBuddy, "glm-5.2".into(), spent(420_000, 38_000, 3_900_000, 0, 12_000)));
+            usage.spent_today.push((Tool::WorkBuddy, "deepseek-v4.1-flash".into(), spent(60_000, 9_000, 210_000, 0, 0)));
+            usage.credits_today.push((Tool::WorkBuddy, 126.34));
+            usage.sessions.push(session(Tool::WorkBuddy, "w", Some("Sort the weekly report"), NOON - 20 * 60_000, 4_637_000));
             usage
         }
 
@@ -3347,6 +3377,14 @@ pub(super) mod tests {
         assert_eq!(window_name(2880, Lang::En), "2 days");
         assert_eq!(window_name(43200, Lang::Zh), "每月");
         assert_eq!(window_name(0, Lang::En), "Limit");
+    }
+
+    /// Credits are told to the hundredth, the tenth or whole, by how many they are.
+    #[test]
+    fn credits_are_told_to_as_much_as_they_come_to() {
+        for (credits, told) in [(0.046, "0.05"), (2.14, "2.14"), (9.994, "9.99"), (9.996, "10.0"), (126.34, "126.3"), (999.94, "999.9"), (999.96, "1,000"), (12_345.6, "12,346")] {
+            assert_eq!(super::credits_told(credits), told);
+        }
     }
 
     /// Every source's lane is off till it is turned on (as it is found here, or by hand: see `App::follow_ai_found`).

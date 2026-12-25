@@ -10597,7 +10597,7 @@ otepad.exe", "Notepad"),
             usage.limits.push(Limit { tool: Tool::Grok, id: "xai-api".into(), name: Some("API".into()), plan: None, windows: Vec::new(), balance: Some(usd), told: now });
             usage.unkeyed.push(Tool::Cursor);
         }
-        let providers = ["ai:today", "ai:claude", "ai:codex", "ai:qwen", "ai:deepseek", "ai:glm", "ai:kimi", "ai:minimax", "ai:google", "ai:grok", "ai:cursor"].map(|id| serde_json::json!({ "id": id, "on": true }));
+        let providers = ["ai:today", "ai:claude", "ai:codex", "ai:qwen", "ai:workbuddy", "ai:deepseek", "ai:glm", "ai:kimi", "ai:minimax", "ai:google", "ai:grok", "ai:cursor"].map(|id| serde_json::json!({ "id": id, "on": true }));
         let stored = serde_json::json!({ "ai": providers });
         for skin in [Skin::Paper, Skin::Fluent, Skin::Glass] {
             for dark in [false, true] {
@@ -10606,7 +10606,7 @@ otepad.exe", "Notepad"),
                 let history: &'static [Arc<Sample>] = Box::leak(Box::new([Arc::new(sample(None, None, None))]));
                 let seen = Seen::of(history);
                 let scene = Scene { music_apart: false, hint: None, info: &info, prefs: &prefs, theme: &theme, lang: Lang::Zh, history, seen: &seen, pen_ms: 0.0, scrolls: Scrolls::default(), tab: Tab::default(), hover: None, thumbs: &RESTING, pinned: false, overlay: false, buttons: true, newer: false, settings_lit: None, sound_open: false, naming: None, pcs: None };
-                let lanes: Vec<Lane> = [("ai:today", false), ("ai:claude", false), ("ai:codex", false), ("ai:codex", true), ("ai:qwen", true), ("ai:deepseek", false), ("ai:glm", false), ("ai:kimi", false), ("ai:minimax", false), ("ai:google", false), ("ai:grok", false), ("ai:cursor", false)]
+                let lanes: Vec<Lane> = [("ai:today", false), ("ai:claude", false), ("ai:codex", false), ("ai:codex", true), ("ai:qwen", true), ("ai:workbuddy", true), ("ai:deepseek", false), ("ai:glm", false), ("ai:kimi", false), ("ai:minimax", false), ("ai:google", false), ("ai:grok", false), ("ai:cursor", false)]
                     .into_iter()
                     .map(|(id, open)| Lane { id: id.into(), blocks: ai::lane_of(id, &prefs, Lang::Zh, Some(&usage), now, Some(open)).unwrap(), ink: theme.ink(id) })
                     .collect();
@@ -10777,6 +10777,7 @@ otepad.exe", "Notepad"),
                 (Tool::Codex, "gpt-5.5".into(), tokens(300_000, 40_000, 1_200_000, 0, 20_000)),
                 (Tool::Glm, "glm-5".into(), tokens(900_000, 120_000, 4_100_000, 0, 30_000)),
             ],
+            credits_today: Vec::new(),
             days: vec![
                 (Tool::Claude, [31_000_000, 44_000_000, 12_000_000, 8_000_000, 39_000_000, 47_000_000, 52_600_000]),
                 (Tool::Codex, [9_000_000, 14_000_000, 3_000_000, 2_000_000, 11_000_000, 16_000_000, 15_800_000]),

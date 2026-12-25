@@ -638,6 +638,7 @@ fn usage_of(usage: &crate::ai::Usage, days: usize) -> Value {
         "now_ms": usage.now,
         "today_from_ms": usage.today,
         "today": usage.spent_today.iter().map(|(tool, model, spent)| json!({ "tool": tool_name(*tool), "model": model, "tokens": tokens(spent) })).collect::<Vec<_>>(),
+        "credits_today": usage.credits_today.iter().map(|(tool, credits)| json!({ "tool": tool_name(*tool), "credits": (credits * 100.0).round() / 100.0 })).collect::<Vec<_>>(),
         "dates": dates,
         "days": usage.days.iter().map(|(tool, each)| json!({ "tool": tool_name(*tool), "tokens": each[each.len() - days..].to_vec() })).collect::<Vec<_>>(),
         "limits": usage.limits.iter().map(|limit| json!({
@@ -689,7 +690,7 @@ mod tests {
             let noon = crate::ui::text::Local::at(1_795_780_800_000);
             1_795_780_800_000 - u64::from(noon.hour) * 3_600_000 - u64::from(noon.minute) * 60_000
         };
-        let usage = crate::ai::Usage { now: today + 3_600_000, today, spent_today: Vec::new(), days: vec![(crate::ai::Tool::Claude, [1, 2, 3, 4, 5, 6, 7])], quarters: Vec::new(), sessions: Vec::new(), limits: Vec::new(), failed: Vec::new(), unkeyed: Vec::new(), recorded: true };
+        let usage = crate::ai::Usage { now: today + 3_600_000, today, spent_today: Vec::new(), credits_today: Vec::new(), days: vec![(crate::ai::Tool::Claude, [1, 2, 3, 4, 5, 6, 7])], quarters: Vec::new(), sessions: Vec::new(), limits: Vec::new(), failed: Vec::new(), unkeyed: Vec::new(), recorded: true };
         let told = usage_of(&usage, 3);
         let at = |ms: u64| {
             let day = crate::ui::text::Local::at(ms);

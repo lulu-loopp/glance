@@ -266,9 +266,9 @@ pub fn all() -> Vec<Tool> {
         Tool {
             name: "ai_usage",
             title: "AI tools' token usage",
-            description: "What AI coding tools spent on this PC, as Glance's AI component reads it: tokens today by tool and model, tokens on each of the last days by tool (in the order of dates, today last), plan limits (window, percent used, reset time) and account balances. No conversation titles or folders.",
+            description: "What AI coding tools spent on this PC, as Glance's AI component reads it: tokens today by tool and model, credits today by the tools that count them, tokens on each of the last days by tool (in the order of dates, today last), plan limits (window, percent used, reset time) and account balances. No conversation titles or folders.",
             input: arguments(json!({ "days": int("How many days, today last.", 1, 7, Some(7)) }), &[]),
-            output: answer(json!({ "now_ms": { "type": "integer" }, "today": { "type": "array" }, "dates": { "type": "array", "items": { "type": "string" } }, "days": { "type": "array" }, "limits": { "type": "array" }, "failed": { "type": "array" }, "unkeyed": { "type": "array" } })),
+            output: answer(json!({ "now_ms": { "type": "integer" }, "today": { "type": "array" }, "credits_today": { "type": "array" }, "dates": { "type": "array", "items": { "type": "string" } }, "days": { "type": "array" }, "limits": { "type": "array" }, "failed": { "type": "array" }, "unkeyed": { "type": "array" } })),
             weight: Weight::Light,
         },
     ]

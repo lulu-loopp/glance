@@ -34,6 +34,8 @@ pub enum Mark {
     Grok,
     /// Cursor's.
     Cursor,
+    /// WorkBuddy's.
+    WorkBuddy,
     /// Microsoft's four squares (Outlook's calendars are read through it).
     Microsoft,
 }
@@ -102,6 +104,10 @@ impl Mark {
             Mark::Cursor => &[
                 Layer { data: "M22.106 5.68L12.5.135a.998.998 0 00-.998 0L1.893 5.68a.84.84 0 00-.419.726v11.186c0 .3.16.577.42.727l9.607 5.547a.999.999 0 00.998 0l9.608-5.547a.84.84 0 00.42-.727V6.407a.84.84 0 00-.42-.726zm-.603 1.176L12.228 22.92c-.063.108-.228.064-.228-.061V12.34a.59.59 0 00-.295-.51l-9.11-5.26c-.107-.062-.063-.228.062-.228h18.55c.264 0 .428.286.296.514z", paint: Paint::Text, even_odd: true },
             ],
+            Mark::WorkBuddy => &[
+                Layer { data: "M18.777 1.647c.28-.02.536.114.972.51 1.018.926 2.437 2.828 3.318 4.452l.34.631.482.24.11.06v3.638a5.206 5.206 0 00-5.32-1.23c-.491.166-1.021.471-2.08 1.082l-6.09 3.516c-1.057.61-1.586.916-1.975 1.259a5.208 5.208 0 00-1.493 5.572c.165.49.471 1.02 1.082 2.08l.315.543h-3.26c-.685 0-1.34-.135-1.939-.377-.169-.956-.009-1.789.469-2.335.158-.18.164-.189.13-.493a11.846 11.846 0 01-.057-1.711l.02-.444-.667-1.18C2.1 15.622 1.445 14.078 1.192 12.9c-.133-.647-.125-.934.04-1.146.1-.128.427-.261.822-.334.994-.175 3.162-.017 5.575.41l.25.043.551-.487c.915-.81 1.522-1.264 2.641-1.962 1.167-.73 2.484-1.331 3.967-1.807l.476-.152.261-.688c.937-2.471 1.896-4.293 2.58-4.9.235-.21.25-.22.422-.23z", paint: Paint::Own(0x0DC8A6), even_odd: true },
+                Layer { data: "M12.139 18.2a1.203 1.203 0 011.642.44l1.296 2.243a1.204 1.204 0 01-2.083 1.203l-1.296-2.243a1.203 1.203 0 01.44-1.644zM18.629 14.452a1.203 1.203 0 011.642.44l1.295 2.244a1.203 1.203 0 11-2.083 1.203l-1.295-2.243a1.203 1.203 0 01.44-1.644z", paint: Paint::Own(0x0DC8A6), even_odd: true },
+            ],
             Mark::Microsoft => &[
                 Layer { data: "M1 1h10.5v10.5H1z", paint: Paint::Own(0xF25022), even_odd: false },
                 Layer { data: "M12.5 1H23v10.5H12.5z", paint: Paint::Own(0x7FBA00), even_odd: false },
@@ -124,7 +130,7 @@ mod tests {
 
     #[test]
     fn every_mark_reads_whole_on_its_grid() {
-        for mark in [Mark::Claude, Mark::OpenAi, Mark::Kimi, Mark::Zai, Mark::MiniMax, Mark::DeepSeek, Mark::OpenRouter, Mark::Qwen, Mark::Moonshot, Mark::Volcengine, Mark::Google, Mark::Grok, Mark::Cursor, Mark::Microsoft] {
+        for mark in [Mark::Claude, Mark::OpenAi, Mark::Kimi, Mark::Zai, Mark::MiniMax, Mark::DeepSeek, Mark::OpenRouter, Mark::Qwen, Mark::Moonshot, Mark::Volcengine, Mark::Google, Mark::Grok, Mark::Cursor, Mark::WorkBuddy, Mark::Microsoft] {
             for layer in mark.layers() {
                 let figures = super::super::icons::parse(layer.data);
                 assert!(!figures.is_empty(), "{mark:?}");

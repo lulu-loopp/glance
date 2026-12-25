@@ -63,7 +63,7 @@ is a result with `isError` and `{ error: { code, message } }`.
 | `largest_files` | The largest, oldest or newest files under a folder, filtered by size, age, kind, extension |
 | `disk_breakdown` | What a folder or drive is made of: by kind, extension, age. For a root also free space, Recycle Bin and unaccounted space |
 | `search_files` | Files and folders by name, with the search window's syntax, optionally under a folder |
-| `ai_usage` | Tokens AI tools spent today and on the last days, plan limits, balances |
+| `ai_usage` | Tokens AI tools spent today and on the last days, credits spent today where a tool counts them, plan limits, balances |
 
 Units: bytes, `bytes_per_s`, percent 0 to 100, celsius, watts, ms since 1970 for sample times, ISO 8601 UTC for
 file times. A value not read is null.
