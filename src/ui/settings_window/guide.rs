@@ -843,7 +843,6 @@ struct Grounds {
     footer: Color,
     flyout: Color,
     button: Color,
-    button_hover: Color,
     button_stroke: Color,
     done: Color,
     shadow: Color,
@@ -854,9 +853,9 @@ impl Grounds {
         let white = |a| Color::hex(0xFFFFFF, a);
         let black = |a| Color::hex(0x000000, a);
         if dark {
-            Grounds { dialog: Color::hex(0x2B2B2B, 1.0), footer: Color::hex(0x202020, 1.0), flyout: Color::hex(0x2C2C2C, 1.0), button: white(0.06), button_hover: white(0.09), button_stroke: white(0.07), done: Color::hex(0x6CCB5F, 1.0), shadow: black(0.4) }
+            Grounds { dialog: Color::hex(0x2B2B2B, 1.0), footer: Color::hex(0x202020, 1.0), flyout: Color::hex(0x2C2C2C, 1.0), button: white(0.06), button_stroke: white(0.07), done: Color::hex(0x6CCB5F, 1.0), shadow: black(0.4) }
         } else {
-            Grounds { dialog: white(1.0), footer: Color::hex(0xF3F3F3, 1.0), flyout: Color::hex(0xF9F9F9, 1.0), button: white(1.0), button_hover: Color::hex(0xF6F6F6, 1.0), button_stroke: black(0.1), done: Color::hex(0x0F7B0F, 1.0), shadow: black(0.16) }
+            Grounds { dialog: white(1.0), footer: Color::hex(0xF3F3F3, 1.0), flyout: Color::hex(0xF9F9F9, 1.0), button: white(1.0), button_stroke: black(0.1), done: Color::hex(0x0F7B0F, 1.0), shadow: black(0.16) }
         }
     }
 }
@@ -1144,22 +1143,11 @@ fn centred(frame: &Frame, text: &str, font: Font, color: Color, r: Rect) {
     text_centred(frame, text, font, color, r.x + (r.w - wide) / 2.0, r.y + r.h / 2.0, wide + 1.0, Align::Start);
 }
 
-/// A button of its windows in `r`, as Windows 11 draws one: outlined, or the one that goes on in the accent; lit under
-/// the pointer, darker held down.
-#[allow(clippy::too_many_arguments)]
-fn button(frame: &Frame, palette: &Palette, grounds: &Grounds, popup: &mut Popup, r: Rect, text: &str, hit: Hit, accent: bool) {
-    let lit = popup.lit(hit);
-    let down = popup.hovered() == Some(hit) && popup.pressed == Some(hit);
-    frame.scaled(r.x + r.w / 2.0, r.y + r.h / 2.0, popup.lights.pressed(&hit), |frame| {
-        if accent {
-            fill(frame, palette.switch_on.alpha(if down { 0.8 } else { 1.0 - 0.1 * lit }), r.x, r.y, r.w, r.h, 4.0);
-            centred(frame, text, BODY, Color::hex(0xFFFFFF, 1.0), r);
-        } else {
-            fill(frame, grounds.button.mix(grounds.button_hover, lit), r.x, r.y, r.w, r.h, 4.0);
-            stroke_inside(frame, r, 4.0, grounds.button_stroke);
-            centred(frame, text, BODY, if down { palette.text2 } else { palette.text }, r);
-        }
-    });
+/// A button of its windows in `r`, as the settings' own are (see `controls::button`): plain, or the one that goes on in
+/// the accent.
+fn button(frame: &Frame, palette: &Palette, popup: &mut Popup, r: Rect, text: &str, hit: Hit, accent: bool) {
+    let weight = if accent { Weight::Main } else { Weight::Plain };
+    controls::button(frame, palette, r, weight, (popup.lit(hit), popup.lights.pressed(&hit)), |frame, ink| centred(frame, text, BODY, ink, r));
     popup.hits.push((r, hit));
 }
 
@@ -1180,12 +1168,12 @@ fn buttons(step: Step, lang: Lang) -> Vec<(&'static str, Hit, bool)> {
 }
 
 /// `buttons` side by side, the last at `right`, their middles on `cy`.
-fn paint_buttons(frame: &Frame, palette: &Palette, grounds: &Grounds, popup: &mut Popup, buttons: &[(&str, Hit, bool)], right: f32, cy: f32, least: f32) {
+fn paint_buttons(frame: &Frame, palette: &Palette, popup: &mut Popup, buttons: &[(&str, Hit, bool)], right: f32, cy: f32, least: f32) {
     let mut x = right;
     for &(text, hit, accent) in buttons.iter().rev() {
-        let w = (frame.gfx.measure(text, BODY) + 40.0).max(least);
+        let w = (frame.gfx.measure(text, BODY) + 32.0).max(least);
         x -= w;
-        button(frame, palette, grounds, popup, Rect { x, y: cy - BUTTON / 2.0, w, h: BUTTON }, text, hit, accent);
+        button(frame, palette, popup, Rect { x, y: cy - BUTTON / 2.0, w, h: BUTTON }, text, hit, accent);
         x -= 8.0;
     }
 }
@@ -1744,7 +1732,7 @@ impl Ui {
                 if look.buttons > 0.0 {
                     faded(frame, p, look.buttons, || {
                         frame.within(Matrix3x2::translation(p.x, p.y), |frame| {
-                            paint_buttons(frame, &palette, &grounds, dialog, &buttons(step, lang), WIDE - PAD, p.h - FOOTER / 2.0, BUTTON_LEAST);
+                            paint_buttons(frame, &palette, dialog, &buttons(step, lang), WIDE - PAD, p.h - FOOTER / 2.0, BUTTON_LEAST);
                         });
                     });
                 }
@@ -2060,7 +2048,7 @@ impl Ui {
         y += frame.gfx.wrapped_height(&words.body, BODY, inner) + 10.0;
         paint_state(frame, &palette, &grounds, &words, guide.done[Step::Layout as usize], x, y + 10.0, inner);
         y += 20.0 + 14.0;
-        paint_buttons(frame, &palette, &grounds, tip, &buttons(Step::Layout, lang), x + inner, y + BUTTON / 2.0, 72.0);
+        paint_buttons(frame, &palette, tip, &buttons(Step::Layout, lang), x + inner, y + BUTTON / 2.0, 72.0);
     }
 
     /// Whether a press at `x`, `y` (physical px) on the guide's window `hwnd` moves it (and the window with it): on the

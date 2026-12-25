@@ -15,6 +15,7 @@ use crate::disk::{Role, AGES};
 use crate::ui::canvas::{fitted_middle, Align, Canvas, Color, Family, Fill, Font, Point};
 use crate::ui::gfx::{rect, Frame};
 use crate::ui::icons::Icon;
+use crate::ui::settings_window::controls::{self, Weight};
 
 /// Where the page begins, as the settings' pages do (their list's width and the page's margin), and its rows from the
 /// top: the title (the drive's use at its right), the drives' tabs, the way to the folder shown with the filters, the
@@ -297,35 +298,43 @@ impl Organizer {
         self.targets.push((at, target));
     }
 
-    /// How far the look `look` of `target` has faded to `on` (0 to 1), over `lasts` seconds on CSS's own ease, as the
-    /// mockup's transitions do: kept from frame to frame while the spot is drawn. A spot's look under the pointer comes
+    /// How far the look `look` of `target` has faded to `on` (0 to 1): a hover and a press as they do everywhere (see
+    /// `motion`), whether it is on over `lasts` seconds. Kept from frame to frame while the spot is drawn. A spot's look under the pointer comes
     /// up from none; whether it is on is as it is where the spot is first drawn.
     fn fade(&mut self, target: &Target, look: Look, on: bool, lasts: f32) -> f32 {
+        use crate::ui::motion::{reduced, Transition, HOVERING, PRESS_IN, PRESS_OUT};
         let to = if on { 1.0 } else { 0.0 };
-        if crate::ui::motion::reduced() {
-            return to as f32;
+        // (With motion reduced a hover fades still, as everywhere: nothing of it moves.)
+        if reduced() && look != Look::Hot {
+            return if look == Look::Held { 0.0 } else { to };
         }
         let now = self.now;
-        match self.fades.iter_mut().find(|(spot, of, _, _)| spot == target && *of == look) {
-            Some((_, _, tween, seen)) => {
-                *seen = true;
-                tween.go(to, now);
-                self.fading |= tween.moving(now);
-                tween.at(now) as f32
+        let (rising, falling) = match look {
+            Look::Hot | Look::Tools => HOVERING,
+            Look::Held => (PRESS_IN, PRESS_OUT),
+            Look::On => ((Duration::from_secs_f32(lasts), MOVE), (Duration::from_secs_f32(lasts), MOVE)),
+        };
+        let at = match self.fades.iter().position(|(spot, of, _, _)| spot == target && *of == look) {
+            Some(at) => at,
+            None if !on && look != Look::On => return 0.0,
+            None => {
+                self.fades.push((target.clone(), look, Transition::settled(if look == Look::On { to } else { 0.0 }), true));
+                self.fades.len() - 1
             }
-            None if look == Look::On => {
-                self.fades.push((target.clone(), look, Tween::new(to, lasts, MOVE), true));
-                to as f32
-            }
-            None if on => {
-                let mut tween = Tween::new(0.0, lasts, MOVE);
-                tween.go(1.0, now);
-                self.fades.push((target.clone(), look, tween, true));
-                self.fading = true;
-                0.0
-            }
-            None => 0.0,
-        }
+        };
+        let (_, _, way, seen) = &mut self.fades[at];
+        *seen = true;
+        self.fading |= way.toward(to, now, rising, falling);
+        way.value(now)
+    }
+
+    /// How lit the button `target` is, and how large it is drawn of its size as it is held down.
+    fn button_look(&mut self, target: &Target, hot: &Option<Target>) -> (f32, f32) {
+        let over = *hot == Some(target.clone());
+        let lit = self.fade(target, Look::Hot, over, HOVER);
+        let held = over && matches!(&self.press, Some(Press { on: Pressed::Spot(on), .. }) if on == target);
+        let held = self.fade(target, Look::Held, held, HOVER);
+        (lit, 1.0 - (1.0 - crate::ui::motion::PRESSED) * held)
     }
 
     /// Everything drawn; whether anything moves still.
@@ -367,6 +376,7 @@ impl Organizer {
             moving |= self.paint_foot(frame, &palette, g, now, &hot);
             moving |= self.paint_over(frame, &palette, g, now, &hot);
         }
+        self.paint_focus(frame, &palette);
         // (The looks of spots no longer drawn let go of.)
         self.fades.retain(|fade| fade.3);
         moving || self.fading
@@ -412,11 +422,12 @@ impl Organizer {
             let name_w = frame.measure(&name, font).min(180.0);
             let r = Rect { x: PAGE_X + frame.measure(title, title_font) + 16.0, y: TITLE_Y + 6.0, w: 12.0 + 16.0 + 8.0 + name_w + 8.0 + 12.0 + 10.0, h: BUTTON_H };
             let target = Target::Pcs;
-            let lit = self.fade(&target, Look::Hot, hot == Some(target.clone()), HOVER);
-            button(frame, p, r, 6.0, 0.0, 1.08, lit);
-            frame.icon(Icon::Monitor, Point { x: r.x + 12.0 + 8.0, y: r.y + r.h / 2.0 }, 16.0, p.text2);
-            frame.text(&name, font, p.text, r.x + 12.0 + 16.0 + 8.0, frame.line_in(font, r.y, r.h), name_w + 2.0, Align::Start);
-            frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 10.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, p.text2);
+            let look = self.button_look(&target, &hot);
+            controls::button(frame, &p.window, r, Weight::Plain, look, |frame, ink| {
+                frame.icon(Icon::Monitor, Point { x: r.x + 12.0 + 8.0, y: r.y + r.h / 2.0 }, 16.0, p.text2);
+                frame.text(&fitted_middle(frame, &name, font, name_w + 2.0), font, ink, r.x + 12.0 + 16.0 + 8.0, frame.line_in(font, r.y, r.h), name_w + 2.0, Align::Start);
+                frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 10.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, p.text2);
+            });
             self.spot(r, target);
         }
         // (A drive whose size is not read yet: its use is told as it is.)
@@ -587,16 +598,16 @@ impl Organizer {
         let tools_left = x;
         for (r, target, icon, label, on, menu) in placed.into_iter().rev() {
             let usable = !(not_read && matches!(target, Target::FilterOld | Target::FilterSize | Target::FilterPreset));
-            let lit = self.fade(&target, Look::Hot, usable && *hot == Some(target.clone()), HOVER);
+            let look = if usable { self.button_look(&target, hot) } else { (0.0, 1.0) };
             let pressed = self.fade(&target, Look::On, on, QUICK);
             let _faint = if usable { None } else { faint(frame, 0.4) };
-            button(frame, p, r, 6.0, pressed, 1.06, lit);
-            let ink = p.text.mix(p.on_accent, pressed);
-            frame.icon(icon, Point { x: r.x + 11.0 + 7.0, y: r.y + r.h / 2.0 }, 14.0, ink);
-            frame.text(&label, font, ink, r.x + 11.0 + 14.0 + 8.0, frame.line_in(font, r.y, r.h), r.w, Align::Start);
-            if menu {
-                frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 11.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, p.text2.mix(p.on_accent, pressed));
-            }
+            controls::chosen(frame, &p.window, r, pressed, look, |frame, ink| {
+                frame.icon(icon, Point { x: r.x + 11.0 + 7.0, y: r.y + r.h / 2.0 }, 14.0, ink);
+                frame.text(&label, font, ink, r.x + 11.0 + 14.0 + 8.0, frame.line_in(font, r.y, r.h), r.w, Align::Start);
+                if menu {
+                    frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 11.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, p.text2);
+                }
+            });
             if usable {
                 self.spot(r, target);
             }
@@ -783,9 +794,8 @@ impl Organizer {
         let mut x = middle - (widths.iter().sum::<f32>() + 8.0) / 2.0;
         for ((label, target, primary), w) in buttons.into_iter().zip(widths) {
             let r = Rect { x, y, w, h: BUTTON_H };
-            let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
-            button(frame, p, r, 6.0, if primary { 1.0 } else { 0.0 }, 1.08, lit);
-            centred(frame, label, font, if primary { p.on_accent } else { p.text }, r.x, frame.line_in(font, r.y, r.h), r.w);
+            let look = self.button_look(&target, hot);
+            controls::button(frame, &p.window, r, if primary { Weight::Main } else { Weight::Plain }, look, |frame, ink| centred(frame, label, font, ink, r.x, frame.line_in(font, r.y, r.h), r.w));
             self.spot(r, target);
             x += w + 8.0;
         }
@@ -850,9 +860,8 @@ impl Organizer {
         }
         y += 16.0;
         let r = Rect { x: middle - button_w / 2.0, y, w: button_w, h: BUTTON_H };
-        let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
-        button(frame, p, r, 6.0, 1.0, 1.08, lit);
-        centred(frame, label, words_font, p.on_accent, r.x, frame.line_in(words_font, r.y, r.h), r.w);
+        let look = self.button_look(&target, hot);
+        controls::button(frame, &p.window, r, Weight::Main, look, |frame, ink| centred(frame, label, words_font, ink, r.x, frame.line_in(words_font, r.y, r.h), r.w));
         self.spot(r, target);
     }
 
@@ -889,21 +898,17 @@ impl Organizer {
             for (kind, name, value, w) in line {
                 let r = Rect { x, y, w, h: CHIP_H };
                 let target = Target::Legend(kind);
-                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
+                let look = self.button_look(&target, hot);
                 let pressed = self.fade(&target, Look::On, self.light == Some(Light::Kind(kind)), QUICK);
-                button(frame, p, r, 4.0, pressed, 1.0, lit);
-                let swatch = Rect { x: r.x + 8.0, y: r.y + 7.0, w: 10.0, h: 10.0 };
-                fill(frame, p.fill[kind.at()], swatch.x, swatch.y, swatch.w, swatch.h, 3.0);
-                if pressed < 1.0 {
-                    stroke_inside(frame, swatch, 3.0, Color::hex(0, 0.1 * (1.0 - pressed)));
-                }
-                if pressed > 0.0 {
-                    Canvas::stroke_rounded(frame, Fill::Solid(p.on_accent.alpha(pressed)), swatch.x - 1.0, swatch.y - 1.0, swatch.w + 2.0, swatch.h + 2.0, 4.0, 1.0);
-                }
-                let name_w = frame.measure(&name, chip_font);
-                let line_y = frame.line_in(chip_font, r.y, r.h);
-                frame.text(&name, chip_font, p.text.mix(p.on_accent, pressed), r.x + 24.0, line_y, name_w + 2.0, Align::Start);
-                frame.text(&value, chip_font, p.text2.mix(p.on_accent, pressed), r.x + 24.0 + name_w + 6.0, line_y, r.w, Align::Start);
+                controls::chosen(frame, &p.window, r, pressed, look, |frame, ink| {
+                    let swatch = Rect { x: r.x + 8.0, y: r.y + 7.0, w: 10.0, h: 10.0 };
+                    fill(frame, p.fill[kind.at()], swatch.x, swatch.y, swatch.w, swatch.h, 3.0);
+                    stroke_inside(frame, swatch, 3.0, Color::hex(0, 0.1));
+                    let name_w = frame.measure(&name, chip_font);
+                    let line_y = frame.line_in(chip_font, r.y, r.h);
+                    frame.text(&name, chip_font, ink, r.x + 24.0, line_y, name_w + 2.0, Align::Start);
+                    frame.text(&value, chip_font, p.text2, r.x + 24.0 + name_w + 6.0, line_y, r.w, Align::Start);
+                });
                 self.spot(r, target);
                 x += w + 2.0;
             }
@@ -1206,14 +1211,14 @@ impl Organizer {
     /// times as large, pressable where `live`.
     #[allow(clippy::too_many_arguments)]
     fn paint_tool(&mut self, frame: &Frame, p: &Palette, r: Rect, icon: Icon, label: Option<&str>, target: Target, (opacity, scale, live): (f32, f32, bool), hot: &Option<Target>) {
-        let lit = live && *hot == Some(target.clone());
+        let (lit, size) = if live { self.button_look(&target, hot) } else { (0.0, 1.0) };
         {
             let _faint = faint(frame, opacity);
-            let _moved = shifted(frame, 0.0, 0.0, Some((r.x + r.w / 2.0, r.y + r.h / 2.0, scale)));
+            let _moved = shifted(frame, 0.0, 0.0, Some((r.x + r.w / 2.0, r.y + r.h / 2.0, scale * size)));
             frame.shadow(Color::hex(0, 0.16), r.x, r.y, r.w, r.h, 4.0, 3.0, 2.0);
-            fill(frame, if lit { p.accent } else { p.fly }, r.x, r.y, r.w, r.h, 4.0);
+            fill(frame, p.fly.mix(p.accent, lit), r.x, r.y, r.w, r.h, 4.0);
             Canvas::stroke_rounded(frame, Fill::Solid(p.fly_stroke), r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0, 5.0, 1.0);
-            let ink = if lit { p.on_accent } else { p.text };
+            let ink = p.text.mix(p.on_accent, lit);
             match label {
                 None => frame.icon(icon, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 14.0, ink),
                 Some(label) => {
@@ -1423,7 +1428,7 @@ impl Organizer {
                     (Target::AgeRow(at), Icon::Clock, p.text2, age_name(at, lang).to_string(), sub, bytes, self.light == Some(Light::Age(at)), files == 0, false, false)
                 }
             };
-            let row_hot = *hot == Some(target.clone()) || matches!(hot, Some(Target::RowAdd(n) | Target::RowRelease(n)) if *n == at && self.tab == Tab::Largest);
+            let row_hot = self.focused_row() == Some(at) || *hot == Some(target.clone()) || matches!(hot, Some(Target::RowAdd(n) | Target::RowRelease(n)) if *n == at && self.tab == Tab::Largest);
             let lit = self.fade(&target, Look::Hot, row_hot || from_map == Some(at), HOVER);
             let has_tools = add || release;
             let tools = if has_tools { self.fade(&target, Look::Tools, row_hot, HOVER) } else { 0.0 };
@@ -1459,10 +1464,12 @@ impl Organizer {
                 if tools > 0.0 {
                     let _faint = faint(frame, tools);
                     if release {
-                        row_button(frame, p, release_r, Icon::Cloud, *hot == Some(Target::RowRelease(at)));
+                        let look = self.button_look(&Target::RowRelease(at), hot);
+                        row_button(frame, p, release_r, Icon::Cloud, look);
                     }
                     if add {
-                        row_button(frame, p, add_r, Icon::Add, *hot == Some(Target::RowAdd(at)));
+                        let look = self.button_look(&Target::RowAdd(at), hot);
+                        row_button(frame, p, add_r, Icon::Add, look);
                     }
                 }
             }
@@ -1682,15 +1689,15 @@ impl Organizer {
         let content = icon.map_or(0.0, |_| 14.0 + 8.0) + frame.measure(label, font);
         let w = (content + 24.0).max(96.0);
         let r = Rect { x: right - w, y, w, h: BUTTON_H };
-        let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
-        button(frame, p, r, 6.0, if primary { 1.0 } else { 0.0 }, 1.08, lit);
-        let ink = if primary { p.on_accent } else { p.text };
-        let mut x = r.x + (w - content) / 2.0;
-        if let Some(icon) = icon {
-            frame.icon(icon, Point { x: x + 7.0, y: r.y + r.h / 2.0 }, 14.0, ink);
-            x += 14.0 + 8.0;
-        }
-        frame.text(label, font, ink, x, frame.line_in(font, r.y, r.h), content + 2.0, Align::Start);
+        let look = self.button_look(&target, hot);
+        controls::button(frame, &p.window, r, if primary { Weight::Main } else { Weight::Plain }, look, |frame, ink| {
+            let mut x = r.x + (w - content) / 2.0;
+            if let Some(icon) = icon {
+                frame.icon(icon, Point { x: x + 7.0, y: r.y + r.h / 2.0 }, 14.0, ink);
+                x += 14.0 + 8.0;
+            }
+            frame.text(label, font, ink, x, frame.line_in(font, r.y, r.h), content + 2.0, Align::Start);
+        });
         self.spot(r, target);
         r
     }
@@ -1796,7 +1803,7 @@ impl Organizer {
         }
         // A block's tag, while the map is still, nothing is held, and no card or menu is up.
         let quiet = self.drag.is_none() && self.plate.is_none() && self.menu.is_none() && self.press.is_none() && self.anim.is_none();
-        let tag = self.hover.filter(|_| quiet && matches!(hot, Some(Target::Map | Target::AddTool(_) | Target::ReleaseTool(_)))).zip(self.pointer);
+        let tag = self.hover.filter(|_| quiet && matches!(hot, Some(Target::Map | Target::AddTool(_) | Target::ReleaseTool(_)))).zip(self.pointer).or_else(|| self.focused_block().filter(|_| quiet));
         moving |= keep(&mut self.tag_shown, tag.as_ref(), |_, _| true, now, QUICK);
         if let Some(shown) = self.tag_shown.clone() {
             let _faint = faint(frame, shown.shown(now, QUICK, MOVE));
@@ -1817,13 +1824,6 @@ impl Organizer {
             let _faint = faint(frame, shown.shown(now, STANDARD, ENTER));
             let _moved = shifted(frame, 0.0, 6.0 * (1.0 - shown.shown(now, STANDARD, ENTER)), None);
             self.paint_plate(frame, p, g, &shown.what, shown.went.is_none(), hot);
-        }
-        moving |= keep(&mut self.menu_shown, self.menu.as_ref(), |_, _| true, now, STANDARD);
-        if let Some(shown) = self.menu_shown.clone() {
-            let came = shown.shown(now, STANDARD, ENTER);
-            let _faint = faint(frame, came);
-            let _moved = shifted(frame, 0.0, -6.0 * (1.0 - came), None);
-            self.paint_menu(frame, p, g, &shown.what, shown.went.is_none(), hot);
         }
         moving |= keep(&mut self.said_shown, self.said.as_ref(), |_, _| true, now, STANDARD);
         if let Some(shown) = self.said_shown.clone() {
@@ -2067,10 +2067,11 @@ impl Organizer {
         frame.text(&title, body(16.0, 600.0), p.text, r.x + 16.0, y, inner - 28.0, Align::Start);
         let close = Rect { x: r.x + r.w - 12.0 - 24.0, y: r.y + 12.0, w: 24.0, h: 24.0 };
         let close_target = Target::PlateAct(PlateAct::Close);
-        if *hot == Some(close_target.clone()) {
-            fill(frame, p.hover, close.x, close.y, close.w, close.h, 4.0);
-        }
-        frame.icon(Icon::Close, Point { x: close.x + 12.0, y: close.y + 12.0 }, 14.0, p.text2);
+        let (lit, size) = self.button_look(&close_target, hot);
+        frame.scaled(close.x + 12.0, close.y + 12.0, size, |frame| {
+            fill(frame, p.hover.alpha(lit), close.x, close.y, close.w, close.h, 4.0);
+            frame.icon(Icon::Close, Point { x: close.x + 12.0, y: close.y + 12.0 }, 14.0, p.text2);
+        });
         if live {
             self.spot(close, close_target);
         }
@@ -2091,7 +2092,7 @@ impl Organizer {
             let target = Target::PlateAct(act);
             let w = frame.measure(&label, body_font) + 20.0;
             let lr = Rect { x: r.x + 16.0, y, w, h: 28.0 };
-            let ink = if *hot == Some(target.clone()) { p.accent.alpha(0.8) } else { p.accent };
+            let ink = p.accent.alpha(1.0 - 0.2 * self.button_look(&target, hot).0);
             frame.text(&label, body_font, ink, lr.x, frame.line_in(body_font, lr.y, lr.h), w, Align::Start);
             // (A page of Windows' opens; hibernation's turning off is told of in a card of its own.)
             let icon = if act == PlateAct::Hibernation { Icon::ChevronRight } else { Icon::ExternalLink };
@@ -2109,9 +2110,14 @@ impl Organizer {
                 x -= w;
                 let br = Rect { x, y, w, h: BUTTON_H };
                 let target = Target::PlateAct(act);
-                let lit = self.fade(&target, Look::Hot, *hot == Some(target.clone()), HOVER);
-                button(frame, p, br, 6.0, if primary { 1.0 } else { 0.0 }, 1.08, lit);
-                centred(frame, &label, body_font, if primary { p.on_accent } else { p.text }, br.x, frame.line_in(body_font, br.y, br.h), br.w);
+                let look = self.button_look(&target, hot);
+                // (Emptied, what was in it is gone for good.)
+                let weight = match act {
+                    PlateAct::Empty => Weight::Warns,
+                    _ if primary => Weight::Main,
+                    _ => Weight::Plain,
+                };
+                controls::button(frame, &p.window, br, weight, look, |frame, ink| centred(frame, &label, body_font, ink, br.x, frame.line_in(body_font, br.y, br.h), br.w));
                 if live {
                     self.spot(br, target);
                 }
@@ -2120,29 +2126,23 @@ impl Organizer {
         }
     }
 
-    /// A menu over the window (its items pressable where `live`: not as it goes).
-    fn paint_menu(&mut self, frame: &Frame, p: &Palette, g: Geo, menu: &Menu, live: bool, hot: &Option<Target>) {
+    /// The items of the menu `menu` (see `settings_window::controls::MenuAsked`), each with what choosing it does.
+    pub(super) fn menu_items(&self, menu: &Menu) -> Vec<(MenuItem, Target)> {
         let lang = self.lang;
-        let none = None;
-        let hot = if live { hot } else { &none };
-        let font = menu_font();
-        let items: Vec<MenuItem> = match &menu.of {
-            MenuOf::Sizes => [0u64, 100 << 20, 1 << 30, 10 << 30]
-                .into_iter()
-                .map(|least| {
-                    let label = least_text(least, lang);
-                    (None, label, None, Target::MenuSize(least), self.filter.least == least)
-                })
-                .collect(),
-            MenuOf::Crumbs(crumbs) => crumbs.iter().map(|(name, step)| (Some(if step.within > 0 { Icon::LayoutGrid } else { Icon::Folder }), name.clone(), None, Target::MenuCrumb(step.clone()), false)).collect(),
+        let item = |icon: Option<Icon>, label: String, detail: Option<String>, target: Target, on: bool| {
+            let mut item = MenuItem::new(label, icon.map(crate::ui::menu::Mark::Icon), on, false);
+            item.detail = detail.map(Into::into);
+            (item, target)
+        };
+        match &menu.of {
+            MenuOf::Sizes => [0u64, 100 << 20, 1 << 30, 10 << 30].into_iter().map(|least| item(None, least_text(least, lang), None, Target::MenuSize(least), self.filter.least == least)).collect(),
+            MenuOf::Crumbs(crumbs) => crumbs.iter().map(|(name, step)| item(Some(if step.within > 0 { Icon::LayoutGrid } else { Icon::Folder }), name.clone(), None, Target::MenuCrumb(step.clone()), false)).collect(),
             MenuOf::Drives(hidden) => hidden
                 .iter()
-                .filter_map(|&at| self.drives.get(at).map(|drive| (Some(Icon::Disk), format!("{} ({}:)", drive.label, drive.letter()), drive.low().then(|| lang.pick("空间不足", "Low on space").to_string()), Target::MenuDrive(at), false)))
+                .filter_map(|&at| self.drives.get(at).map(|drive| item(Some(Icon::Disk), format!("{} ({}:)", drive.label, drive.letter()), drive.low().then(|| lang.pick("空间不足", "Low on space").to_string()), Target::MenuDrive(at), false)))
                 .collect(),
-            MenuOf::Gathered(hidden) => hidden
-                .iter()
-                .filter_map(|&at| self.gathered.get(at).map(|item| (Some(if item.folder { Icon::Folder } else { kind_icon(item.kind) }), item.name.clone(), Some(size_text(item.bytes, lang)), Target::MenuUngather(at), false)))
-                .collect(),
+            // (Each taken out of what is gathered as it is chosen: marked so.)
+            MenuOf::Gathered(hidden) => hidden.iter().filter_map(|&at| self.gathered.get(at).map(|gathered| item(Some(Icon::Close), gathered.name.clone(), Some(size_text(gathered.bytes, lang)), Target::MenuUngather(at), false))).collect(),
             MenuOf::Pcs(pcs) => {
                 let named = viewable();
                 pcs.iter()
@@ -2154,121 +2154,25 @@ impl Organizer {
                         // (One not reached at its last hello said so, as search's scope says it.)
                         let reached = pc.as_deref().is_none_or(|pc| crate::pcs::machine(pc, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true));
                         let detail = (!reached).then(|| lang.pick("未连接", "Not connected").to_string());
-                        (Some(Icon::Monitor), name, detail, Target::MenuPc(pc.clone()), *pc == self.pc)
+                        item(Some(Icon::Monitor), name, detail, Target::MenuPc(pc.clone()), *pc == self.pc)
                     })
                     .collect()
             }
-            MenuOf::Item(item) => {
+            MenuOf::Item(of) => {
                 let mut items = Vec::new();
-                if item.file && item.own {
-                    items.push((Some(Icon::Lock), lang.pick("查看占用", "What's using this file").to_string(), None, Target::MenuInUse, false));
-                } else if item.file && !item.shut {
-                    items.push((Some(Icon::Download), lang.pick("取回到中转站", "Fetch to Station").to_string(), None, Target::MenuFetch, false));
+                if of.file && of.own {
+                    items.push(item(Some(Icon::Lock), lang.pick("查看占用", "What's using this file").to_string(), None, Target::MenuInUse, false));
+                } else if of.file && !of.shut {
+                    items.push(item(Some(Icon::Download), lang.pick("取回到中转站", "Fetch to Station").to_string(), None, Target::MenuFetch, false));
                 }
-                items.push((Some(Icon::Clipboard), lang.pick("复制路径", "Copy path").to_string(), None, Target::MenuCopyPath, false));
+                items.push(item(Some(Icon::Clipboard), lang.pick("复制路径", "Copy path").to_string(), None, Target::MenuCopyPath, false));
                 items
-            }
-        };
-        let gathered = matches!(menu.of, MenuOf::Gathered(_));
-        let laid = menu_laid(frame, &items, gathered, menu.under.w);
-        let w = laid.w;
-        // (No taller than the window, nor than the room on its side of what it opens from, but a few rows: more than
-        // that are scrolled to.)
-        let all = items.len() as f32 * 32.0;
-        let room = if menu.above { menu.under.y - 4.0 - 8.0 } else { g.height - 8.0 - (menu.under.y + menu.under.h + 4.0) };
-        let tall = (all + 8.0).min(room.max(5.0 * 32.0 + 8.0)).min(g.height - 16.0);
-        let most = (all - (tall - 8.0)).max(0.0);
-        self.menu_scroll = self.menu_scroll.min(most);
-        let scroll = self.menu_scroll;
-        let mut r = Rect { x: menu.under.x, y: if menu.above { menu.under.y - 4.0 - tall } else { menu.under.y + menu.under.h + 4.0 }, w, h: tall };
-        r.x = r.x.clamp(8.0, g.width - 8.0 - r.w);
-        r.y = r.y.clamp(8.0, (g.height - 8.0 - r.h).max(8.0));
-        flyout(frame, p, r);
-        if live {
-            self.spot(r, Target::Over);
-            self.menu_at = r;
-        }
-        let inside = Rect { x: r.x, y: r.y + 4.0, w: r.w, h: r.h - 8.0 };
-        if most > 0.0 {
-            let h = (inside.h * inside.h / all).max(24.0);
-            let y = inside.y + (inside.h - h) * scroll / most;
-            fill(frame, p.rule.mix(p.text3, 0.5), r.x + r.w - 5.0, y, 2.0, h, 1.0);
-        }
-        let _clip = frame.clipped(inside.x, inside.y, inside.w, inside.h);
-        for (n, ((icon, label, size, target, on), (label_x, label_w))) in items.into_iter().zip(laid.labels).enumerate() {
-            let ir = Rect { x: r.x + 4.0, y: inside.y + n as f32 * 32.0 - scroll, w: r.w - 8.0, h: 32.0 };
-            if ir.y + ir.h <= inside.y || ir.y >= inside.y + inside.h {
-                continue;
-            }
-            if *hot == Some(target.clone()) {
-                fill(frame, p.hover, ir.x, ir.y, ir.w, ir.h, 4.0);
-            }
-            if on {
-                fill(frame, p.accent, ir.x, ir.y + 9.0, 3.0, 14.0, 1.5);
-            }
-            // (The one chosen marked by the accent's bar alone, as a drop-down list marks it.)
-            if let Some(icon) = icon {
-                frame.icon(icon, Point { x: ir.x + 18.0, y: ir.y + 16.0 }, 14.0, p.text2);
-            }
-            if let Some(size) = &size {
-                let size_w = frame.measure(size, menu_size_font()) + 2.0;
-                let right = r.x + r.w - menu_trail(gathered);
-                frame.text(size, menu_size_font(), p.text3, right - size_w, frame.line_in(menu_size_font(), ir.y, ir.h), size_w, Align::End);
-            }
-            frame.text(&label, font, p.text, r.x + label_x, frame.line_in(font, ir.y, ir.h), label_w, Align::Start);
-            if gathered {
-                frame.icon(Icon::Close, Point { x: ir.x + ir.w - 16.0, y: ir.y + 16.0 }, 12.0, p.text2);
-            }
-            if live {
-                // (Its spot as much of it as is seen.)
-                let top = ir.y.max(inside.y);
-                let bottom = (ir.y + ir.h).min(inside.y + inside.h);
-                self.spot(Rect { y: top, h: bottom - top, ..ir }, target);
             }
         }
     }
 }
 
-/// A menu item's words: its icon (none: none), its label, what it says at the right (a size, a state), what it is, and
-/// whether it is the one chosen.
-type MenuItem = (Option<Icon>, String, Option<String>, Target, bool);
-
-/// A menu's labels' font, and what it says at the right's.
-pub(super) fn menu_font() -> Font {
-    body(13.0, 400.0)
-}
-
-pub(super) fn menu_size_font() -> Font {
-    body(12.0, 400.0)
-}
-
-/// How far in from a menu's left its items' labels start: past the icon where there is one.
-fn menu_lead(icon: bool) -> f32 {
-    4.0 + if icon { 36.0 } else { 12.0 }
-}
-
-/// How far in from a menu's right its items' words end: before the cross that takes a gathered thing back.
-fn menu_trail(gathered: bool) -> f32 {
-    4.0 + if gathered { 30.0 } else { 12.0 }
-}
-
-/// A menu laid: its width, and for each item where its label starts (from the menu's left) and how wide it may be.
-struct MenuLaid {
-    w: f32,
-    labels: Vec<(f32, f32)>,
-}
-
-/// `items` laid in a menu (`gathered`: the gathered things', each with its cross) at least `least` wide: as wide as
-/// the widest item needs (a label at most 260 DIPs, what it says at the right beside it), each label given what is
-/// left of the menu's width.
-fn menu_laid(frame: &Frame, items: &[MenuItem], gathered: bool, least: f32) -> MenuLaid {
-    let font = menu_font();
-    let at_right = |size: &Option<String>| size.as_ref().map_or(0.0, |size| frame.measure(size, menu_size_font()) + 2.0 + 10.0);
-    let widest = items.iter().map(|(icon, label, size, _, _)| menu_lead(icon.is_some()) + (frame.measure(label, font) + 2.0).min(260.0) + at_right(size) + menu_trail(gathered)).fold(0.0, f32::max);
-    let w = widest.max(least).max(160.0);
-    let labels = items.iter().map(|(icon, _, size, _, _)| (menu_lead(icon.is_some()), w - menu_lead(icon.is_some()) - at_right(size) - menu_trail(gathered))).collect();
-    MenuLaid { w, labels }
-}
+type MenuItem = crate::ui::menu::Item<'static>;
 
 /// Why the paired PC called `name` did not answer, as a PC's page in the panel says it (and that what it told could
 /// not be read).
@@ -2337,35 +2241,17 @@ pub(crate) fn flyout(frame: &Frame, p: &Palette, r: Rect) {
     stroke_inside(frame, r, 8.0, p.fly_stroke);
 }
 
-/// Windows 11's button, its corners rounded by `radius`: standard, or as much the accent's as `pressed` says (0 to 1),
-/// as much under the pointer as `hover` says (the accent's then lifted `lift` times as bright).
-pub(crate) fn button(frame: &Frame, p: &Palette, r: Rect, radius: f32, pressed: f32, lift: f32, hover: f32) {
-    let accent = bright(p.accent, 1.0 + (lift - 1.0) * hover);
-    fill(frame, p.button.mix(accent, pressed), r.x, r.y, r.w, r.h, radius);
-    // (Under the pointer, a layer over it: a colour of its own would come out as the card under it does.)
-    if pressed < 1.0 && hover > 0.0 {
-        fill(frame, p.button_hover.alpha(hover * (1.0 - pressed)), r.x, r.y, r.w, r.h, radius);
-    }
-    if pressed < 1.0 {
-        stroke_inside(frame, r, radius, p.button_stroke.alpha(1.0 - pressed));
-        within(frame, r, radius, 1.0 - pressed, || fill(frame, p.button_edge, r.x, r.y + r.h - 1.0, r.w, 1.0, 0.0));
-    }
-}
-
-/// A row's tool: a standard button, the accent's under the pointer.
-fn row_button(frame: &Frame, p: &Palette, r: Rect, icon: Icon, hot: bool) {
-    button(frame, p, r, 4.0, if hot { 1.0 } else { 0.0 }, 1.0, 0.0);
-    frame.icon(icon, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 14.0, if hot { p.on_accent } else { p.text });
+/// A row's tool: a standard button, the accent's as lit as it is.
+fn row_button(frame: &Frame, p: &Palette, r: Rect, icon: Icon, (lit, size): (f32, f32)) {
+    controls::button(frame, &p.window, r, Weight::Plain, (0.0, size), |frame, ink| {
+        fill(frame, p.window.main().alpha(lit), r.x, r.y, r.w, r.h, controls::ROUND);
+        frame.icon(icon, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, 14.0, ink.mix(Color::hex(0xFFFFFF, 1.0), lit));
+    });
 }
 
 /// How wide a block's button freeing it to the cloud is: its icon and words.
 fn release_width(frame: &Frame, lang: Lang) -> f32 {
     6.0 + 14.0 + 6.0 + frame.measure(lang.pick("释放空间", "Free up space"), body(12.0, 400.0)) + 8.0
-}
-
-/// `c` `k` times as bright, as CSS's brightness() makes it.
-fn bright(c: Color, k: f32) -> Color {
-    Color { r: (c.r * k).min(1.0), g: (c.g * k).min(1.0), b: (c.b * k).min(1.0), a: c.a }
 }
 
 /// What is drawn while it is held seen through as much as its opacity says (see `faint`).

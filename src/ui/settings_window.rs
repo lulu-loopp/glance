@@ -64,11 +64,13 @@ use super::skins;
 use super::text::Lang;
 use super::theme::{self, Shadow, Skin, Theme};
 use super::view::{self, Rect, Scene};
+use controls::{Keyed, Weight};
 use super::wallpaper;
 use crate::elevation;
 use crate::metrics;
 use crate::settings::{Anchor, Edge, OverFullscreen, OverlayShown, Part, Sensitivity, Settings, Shortcut, WebSearch, EDGES};
 
+pub(crate) mod controls;
 pub(crate) mod guide;
 mod layout_page;
 mod reads;
@@ -960,6 +962,7 @@ fn tick(now: Instant) -> Option<Duration> {
         if ui.send_tick(now) {
             ui.next_frame = now;
         }
+        ui.open_page_menu();
         // The organizer's frames on its page.
         if let Some(disk) = ui.disk.as_mut() {
             if ui.page == Page::Disk {
@@ -1094,7 +1097,7 @@ enum ReportFor {
 
 /// The window's own colours: Windows 11's, whatever skin the panel wears.
 #[derive(Clone)]
-struct Palette {
+pub(crate) struct Palette {
     text: Color,
     text2: Color,
     text3: Color,
@@ -1126,7 +1129,12 @@ struct Palette {
 }
 
 impl Palette {
-    fn new(dark: bool) -> Self {
+    /// What the one thing a page asks for is filled in.
+    pub(crate) fn main(&self) -> Color {
+        self.switch_on
+    }
+
+    pub(crate) fn new(dark: bool) -> Self {
         let (on, off) = (theme::accent(false), theme::accent(dark));
         let white = |a| Color::hex(0xFFFFFF, a);
         let black = |a| Color::hex(0x000000, a);
@@ -1247,6 +1255,25 @@ struct PageSwap {
     swap: crate::ui::motion::Swap<Page>,
     left: Left,
     kept: Option<gfx::Kept>,
+    /// Whether only what is under the page's tabs is swapped (another of them shown), its title and the tabs staying.
+    under: bool,
+}
+
+/// Which of a page's rows are drawn: all, its title and its tabs alone, or those under them (see `PageSwap`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Drawn {
+    Whole,
+    Head,
+    Under,
+}
+
+impl Drawn {
+    fn has(self, row: &Row) -> bool {
+        match self {
+            Drawn::Whole => true,
+            part => (part == Drawn::Head) == matches!(row, Row::Title | Row::Tabs),
+        }
+    }
 }
 
 /// A page as it was left: which, which tab of it, how far it was scrolled, and which of `MORE` were listed with the
@@ -1461,6 +1488,8 @@ enum MenuOf {
     Choice(Field),
     /// What a calendar is added from (see `ADD_FROM`).
     AddCalendar,
+    /// What a page that draws itself asked for (see `controls::MenuAsked`).
+    Drawn(Page),
 }
 
 /// A row of choices, one of which is picked.
@@ -2909,6 +2938,10 @@ struct Ui {
     /// How the page shown comes in (see `Turn`), and the page left giving way to it, while it does.
     turned: Turn,
     page_swap: Option<PageSwap>,
+    /// Where the list's scroll thumb may be taken hold of, as last drawn, and how far it goes (none: it all shows), and
+    /// how far down it was taken while it is held.
+    list_thumb: Option<(Rect, f32)>,
+    thumb_held: Option<f32>,
     /// Whether a row of the page was coming or going as it was last drawn.
     rows_moving: bool,
     /// The page's rows as they come and go (see `motion::Roster`), by what each is known by (see `row_key`): how much
@@ -3265,6 +3298,8 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             waved: None,
             turned: Turn::Rise,
             page_swap: None,
+            list_thumb: None,
+            thumb_held: None,
             rows_moving: false,
             listed: crate::ui::motion::Roster::new(),
             row_sizes: HashMap::new(),
@@ -3365,7 +3400,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
 fn paired_said(phones: usize, pcs: usize, lang: Lang) -> String {
     let en = |count: usize, one: &str, many: &str| format!("{count} {}", if count == 1 { one } else { many });
     match (lang, phones, pcs) {
-        (Lang::Zh, 0, 0) => "还没有配对的设备".into(),
+        (Lang::Zh, 0, 0) => "没有配对的设备".into(),
         (Lang::Zh, phones, 0) => format!("已配对 {phones} 部手机"),
         (Lang::Zh, 0, pcs) => format!("已配对 {pcs} 台电脑"),
         (Lang::Zh, phones, pcs) => format!("已配对 {phones} 部手机和 {pcs} 台电脑"),
@@ -4358,18 +4393,29 @@ impl Ui {
         (0..self.weather_search.found.len()).map(Choice::Found).collect()
     }
 
-    /// How far the list of `choices` under the city's box has faded in (0 to 1), at `now`: from nothing as another
-    /// list comes (another place found for what is written, or automatic offered).
-    fn weather_list_shown(&mut self, choices: &[Choice], now: Instant) -> f32 {
-        let key = format!("weather:list:{}:{choices:?}", self.weather_search.asked);
-        if !self.motion.contains_key(&key) {
-            // (The lists before let go of: one fades in at a time.)
-            self.motion.retain(|kept, _| !kept.starts_with("weather:list:"));
+    /// How a choice under the city's box is known from one list to the next: the place it is, wherever it is listed.
+    fn weather_choice_key(&self, choice: Choice) -> String {
+        match choice {
+            Choice::Automatic => "weather:list:".into(),
+            Choice::Found(at) => self.weather_search.found.get(at).map_or("weather:list:".into(), |found| format!("weather:list:{},{}", found.latitude, found.longitude)),
+        }
+    }
+
+    /// How far the choice at `at` of `choices`, under the city's box, has faded in (0 to 1), at `now`: from nothing as
+    /// it comes to be listed, and as it is while it is (another letter written finds most of the same places).
+    fn weather_choice_shown(&mut self, choices: &[Choice], at: usize, now: Instant) -> f32 {
+        if at == 0 {
+            // (Those listed no more let go of.)
+            let listed: Vec<String> = choices.iter().map(|choice| self.weather_choice_key(*choice)).collect();
+            self.motion.retain(|kept, _| !kept.starts_with("weather:list:") || listed.contains(kept));
+        }
+        let key = self.weather_choice_key(choices[at]);
+        let fade = self.motion.entry(key).or_insert_with(|| {
             let mut fade = Transition::settled(0.0);
             fade.retarget(1.0, FLIP.0, FLIP.1, now);
-            self.motion.insert(key.clone(), fade);
-        }
-        self.motion[&key].value(now)
+            fade
+        });
+        fade.value(now)
     }
 
     /// The choice at `at` (see `weather_choices`) kept as where the weather is shown for (its city written no more):
@@ -4752,7 +4798,7 @@ impl Ui {
         rows.push(Row::PcName);
         rows.push(Row::Group(pick(lang, "已配对的设备", "Paired devices")));
         if self.phones.is_empty() && self.paired_pcs().is_empty() {
-            rows.push(Row::Note(pick(lang, "还没有配对的设备", "No paired devices")));
+            rows.push(Row::Note(pick(lang, "没有配对的设备", "No paired devices")));
         }
         for phone in &self.phones {
             rows.push(Row::Device(Known::Phone(phone.id.clone())));
@@ -4858,6 +4904,16 @@ impl Ui {
     /// Shows the monitor's tab `tab`, from its top.
     fn turn_tab(&mut self, tab: Tab) {
         if tab != self.tab {
+            // (What the tab left shows goes, then this one's comes in, as a page does: under the tabs alone, which stay.)
+            let now = Instant::now();
+            let was = self.page_swap.take();
+            let going_still = was.as_ref().is_some_and(|was| was.under && matches!(was.swap.at(now), Some(crate::ui::motion::Swapping::Out { .. })));
+            let swap = crate::ui::motion::Swap::after(was.as_ref().map(|was| &was.swap), self.page, self.page, now);
+            self.page_swap = Some(match was.filter(|_| going_still) {
+                Some(was) => PageSwap { swap, ..was },
+                None => PageSwap { swap, left: self.as_left(), kept: None, under: true },
+            });
+            self.turned = Turn::Rise;
             self.listed.forget();
             self.tab = tab;
             self.scroll = 0.0;
@@ -4866,6 +4922,11 @@ impl Ui {
             self.raise_more();
         }
         self.next_frame = Instant::now();
+    }
+
+    /// The page shown as it is now, to be drawn going (see `PageSwap`).
+    fn as_left(&self) -> Left {
+        Left { page: self.page, tab: self.tab, scroll: self.scroll, raised: self.raised.clone(), more_open: self.more_open }
     }
 
     /// Shows page `page`, from its top.
@@ -4935,11 +4996,11 @@ impl Ui {
             // goes from as clear as it came.)
             let now = Instant::now();
             let was = self.page_swap.take();
-            let going_still = was.as_ref().is_some_and(|was| matches!(was.swap.at(now), Some(crate::ui::motion::Swapping::Out { .. })));
+            let going_still = was.as_ref().is_some_and(|was| !was.under && matches!(was.swap.at(now), Some(crate::ui::motion::Swapping::Out { .. })));
             let swap = crate::ui::motion::Swap::after(was.as_ref().map(|was| &was.swap), self.page, page, now);
             self.page_swap = Some(match was.filter(|_| going_still) {
                 Some(was) => PageSwap { swap, ..was },
-                None => PageSwap { swap, left: Left { page: self.page, tab: self.tab, scroll: self.scroll, raised: self.raised.clone(), more_open: self.more_open }, kept: None },
+                None => PageSwap { swap, left: self.as_left(), kept: None, under: false },
             });
             self.turned = Turn::to(page, self.page);
             self.listed.forget();
@@ -5017,16 +5078,14 @@ impl Ui {
     /// What `row` takes as it is listed: whether it comes and goes at once (see `motion::Roster`). Those of a list come
     /// and go as rows do (the folders, drives, devices, calendars and reports listed, the words said where a list is
     /// empty, the names of groups that come with their rows), and so do those in a card while it is open (a card taken
-    /// away with them). One in a card opening or closing comes and goes with it, and the rest of the page's rows are as
-    /// they are (another page's, another choice's).
+    /// away with them), and so do those a switch or a choice brings (the rest making room for them). One in a card
+    /// opening or closing comes and goes with it, and what a page always has is as it is (another page's rows, another
+    /// tab's, come with it: see `PageSwap`).
     fn row_quiet(&self, row: &Row) -> bool {
         if let Some((card, false)) = row.card() {
             return self.opened(&card) < 1.0;
         }
-        !matches!(
-            row,
-            Row::Calendar(_) | Row::Account(_) | Row::Drive(_) | Row::RecentFolder(_) | Row::Note(_) | Row::Group(_) | Row::Device(_) | Row::Found(_) | Row::Report(_) | Row::Module(_) | Row::NetEase
-        )
+        matches!(row, Row::Title | Row::Tabs | Row::Skins | Row::Library)
     }
 
     /// Each row with its top and height, from the top of the list (DIPs), and the room it would take whole (above it,
@@ -5239,6 +5298,31 @@ impl Ui {
         self.menu_of = MenuOf::Choice(field);
     }
 
+    /// The menu a page that draws itself asks for, put up (see `controls::MenuAsked`). (One at a time, as the others.)
+    fn open_page_menu(&mut self) {
+        if self.menu.is_some() || self.choosing_kept.is_some() {
+            return;
+        }
+        let asked = match self.page {
+            Page::Disk => self.disk.as_mut().and_then(|disk| disk.take_menu()),
+            Page::History => self.history.as_mut().and_then(|history| history.take_menu()),
+            _ => None,
+        };
+        let Some(asked) = asked else { return };
+        let look = super::menu::Look { skin: None, dark: self.dark, frost: 1.0, zoom: 1.0 };
+        let from = self.on_screen(asked.from);
+        self.menu = if asked.button {
+            super::menu::Menu::open_picker(asked.items, look, from, None, false)
+        } else {
+            super::menu::Menu::open_at(asked.items, look, POINT { x: from.left, y: from.bottom }, false, false)
+        };
+        self.menu_of = MenuOf::Drawn(self.page);
+        // (Not to be put up: nothing chosen.)
+        if self.menu.is_none() {
+            self.menu_chosen(self.menu_of, None);
+        }
+    }
+
     /// Where a button's words begin from its left (physical px): its list opens with its own there (see `button`).
     fn button_words_at(&self) -> i32 {
         (BUTTON_PAD * self.scale).round() as i32
@@ -5304,6 +5388,14 @@ impl Ui {
 
     /// What was chosen (none: nothing) in the menu of `of` done: the station or a folder, or a module's choice.
     fn menu_chosen(&mut self, of: MenuOf, choice: Option<usize>) {
+        if let MenuOf::Drawn(page) = of {
+            match page {
+                Page::Disk => self.disk.iter_mut().for_each(|disk| disk.menu_done(choice)),
+                _ => self.history.iter_mut().for_each(|history| history.menu_done(choice)),
+            }
+            self.next_frame = Instant::now();
+            return;
+        }
         if of == MenuOf::AddCalendar {
             if let Some(&from) = choice.and_then(|at| ADD_FROM.get(at)) {
                 self.add_from(from);
@@ -6134,7 +6226,7 @@ impl Ui {
             // (Shown only while there are any: see `rows`.)
             Field::StationHidden => {
                 let n = settings.recent_hidden.len();
-                (pick(lang, "不列出的文件夹", "Folders not listed"), vec![if lang == Lang::Zh { format!("{n} 个") } else { format!("{n}") }, s("全部恢复", "Restore all")], Some(0))
+                (pick(lang, "不列出的文件夹", "Folders not listed"), vec![if lang == Lang::Zh { format!("{n} 个") } else { format!("{n}") }, s("全部恢复", "Restore all")], Some(1))
             }
             Field::StationKeep => (
                 pick(lang, "未固定项目保留", "Keep unpinned items"),
@@ -7207,10 +7299,10 @@ impl Ui {
             "ai:glm" => return ("GLM".into(), Some(p("来自智谱 GLM Coding Plan 与 ZCode", "From Zhipu GLM Coding Plan and ZCode"))),
             "ai:minimax" => return ("MiniMax".into(), Some(p("来自 MiniMax Token Plan、开放平台与 MiniMax Code", "From MiniMax Token Plan, its platform and MiniMax Code"))),
             "ai:volcengine" => return (p("火山方舟", "Volcengine Ark"), Some(p("来自火山方舟 Coding Plan", "From Volcengine Ark Coding Plan"))),
-            "ai:openrouter" => return ("OpenRouter".into(), Some(p("来自 OpenRouter", "From OpenRouter"))),
+            "ai:openrouter" => return ("OpenRouter".into(), None),
             "ai:google" => return ("Google".into(), Some(p("来自 Antigravity，运行时读取", "From Antigravity, read while it runs"))),
             "ai:grok" => return ("Grok".into(), Some(p("来自 Grok CLI 与 xAI API", "From Grok CLI and the xAI API"))),
-            "ai:cursor" => return ("Cursor".into(), Some(p("来自 Cursor", "From Cursor"))),
+            "ai:cursor" => return ("Cursor".into(), None),
             _ => {}
         }
         if let Some(group) = id.strip_prefix(OVERLAY) {
@@ -7637,7 +7729,7 @@ impl Ui {
             ("game", "frametimes") => (p("帧时间图表", "Frame time chart"), Some(p("每秒最长一帧的走势，卡顿显示为尖峰", "Longest frame of each second. Stutters show as spikes"))),
             ("game", "usage") => (p("游戏占用", "Game's use"), Some(p("游戏进程自身的 CPU 与 GPU 占用", "CPU and GPU used by the game itself"))),
             ("game", "memory") => (p("游戏内存", "Game's memory"), Some(p("游戏进程自身占用的内存与显存", "Memory and video memory held by the game itself"))),
-            ("game", "limit") => (p("显卡限制", "GPU limit"), Some(p("NVIDIA 显卡的频率是否受功耗或温度限制", "Whether an NVIDIA GPU's clock is limited by power or temperature"))),
+            ("game", "limit") => (p("GPU 限制", "GPU limit"), Some(p("NVIDIA 显卡的频率是否受功耗或温度限制", "Whether an NVIDIA GPU's clock is limited by power or temperature"))),
             ("game", "mic") => (p("麦克风", "Microphone"), Some(p("默认麦克风是否静音", "Whether the default microphone is muted"))),
             ("game", "time") => (p("游玩时长", "Time played"), Some(p("本次游戏的时长，中断不足 5 分钟时继续计时", "This session's length. Breaks under 5 minutes don't reset it"))),
             ("devices", "notice") => (p("低电量通知", "Low charge notification"), Some(p("设备电量降至 20% 与 10% 时，通过 Windows 通知提醒", "A Windows notification when a device drops to 20%, and again at 10%"))),
@@ -7691,6 +7783,13 @@ impl Ui {
         self.pointer = Some((x, y));
         if self.on_words {
             return self.hand_on_words(x, y, super::typing::Hand::Moved);
+        }
+        if let (Some(held), Some((_, room))) = (self.thumb_held, self.list_thumb) {
+            let most = (self.content_height() - self.client().1).max(0.0);
+            self.scroll = ((y - held - PAD_TOP) / room.max(1.0)).clamp(0.0, 1.0) * most;
+            self.scroll_target = self.scroll;
+            self.next_frame = Instant::now();
+            return;
         }
         if let Some(disk) = self.disk.as_mut().filter(|_| self.page == Page::Disk) {
             disk.moved(x, y);
@@ -7749,6 +7848,8 @@ impl Ui {
     /// A press at `(x, y)` (the window's DIPs), the second of a double press where `twice`.
     fn press(&mut self, x: f32, y: f32, twice: bool) {
         self.stop_drag();
+        self.disk.iter_mut().for_each(|disk| disk.focus_out());
+        self.history.iter_mut().for_each(|history| history.focus_out());
         self.pointer = Some((x, y));
         // Pressed in the name being written, the caret goes there (with Shift, the selection to there); anywhere else,
         // the name is kept.
@@ -7764,6 +7865,13 @@ impl Ui {
             if !self.naming_held() && !matches!(self.hovered(), Some(Target::WeatherFound(_))) {
                 self.end_rename(true);
             }
+        }
+        // (The list's thumb held: the list scrolled as far as it is dragged, till it is let go.)
+        if let Some((grip, _)) = self.list_thumb.filter(|(grip, _)| x >= grip.x && x < grip.x + grip.w && y >= grip.y && y < grip.y + grip.h) {
+            self.thumb_held = Some(y - grip.y);
+            unsafe { SetCapture(self.hwnd) };
+            self.next_frame = Instant::now();
+            return;
         }
         if self.page == Page::Phone && self.press_phone(x, y) {
             return;
@@ -7833,6 +7941,7 @@ impl Ui {
     }
 
     fn let_go(&mut self) {
+        self.thumb_held = None;
         // (What was held down springing back: see `lights`.)
         self.next_frame = Instant::now();
         self.on_words = false;
@@ -7877,6 +7986,11 @@ impl Ui {
         self.pointer = Some((x, y));
         if std::mem::take(&mut self.on_words) {
             super::window::let_go_of_capture(self.hwnd);
+            return;
+        }
+        if self.thumb_held.take().is_some() {
+            super::window::let_go_of_capture(self.hwnd);
+            self.next_frame = Instant::now();
             return;
         }
         // A press on the organizer's page let go: its own, wherever the pointer is now.
@@ -8449,6 +8563,7 @@ impl Ui {
                 Row::Title | Row::Note(_) => vec![],
             }))
             .chain(editor)
+            .chain(self.send_stops())
             .collect()
     }
 
@@ -8488,22 +8603,46 @@ impl Ui {
                 _ => {}
             }
         }
-        // On the organizer's page: Esc closes a menu or a card it has up, else shows the folder above, and at a drive's
-        // root closes the window as anywhere; Backspace shows the folder above.
-        if let Some(history) = self.history.as_mut().filter(|_| self.page == Page::History && !alt && key == VK_ESCAPE) {
-            if history.escape() {
-                self.next_frame = Instant::now();
-                return true;
-            }
-        }
-        if let Some(disk) = self.disk.as_mut().filter(|_| self.page == Page::Disk && !alt) {
-            match key {
-                VK_ESCAPE if !disk.escape() => return true,
-                VK_BACK => {
-                    disk.up_a_folder();
+        // On a page that draws itself (the organizer's, the history's): its own first, while it has the focus or a card
+        // of it is up. Tab past its last stop goes on to the list of pages, and from the list's last onto it.
+        if !alt && self.pairing.is_none() {
+            let keyed = match self.page {
+                Page::Disk => self.disk.as_mut().map(|disk| disk.key(key, shift, repeat)),
+                Page::History => self.history.as_mut().map(|history| history.key(key, shift, repeat)),
+                _ => None,
+            };
+            match keyed {
+                Some(Keyed::Used) => {
+                    self.focus = None;
+                    self.next_frame = Instant::now();
                     return true;
                 }
-                _ => {}
+                Some(Keyed::Past { back }) => {
+                    let pages = self.stops();
+                    self.focus = if back { pages.last().cloned() } else { pages.first().cloned() };
+                    self.keyboard = true;
+                    self.next_frame = Instant::now();
+                    return true;
+                }
+                Some(Keyed::Not) | None => {}
+            }
+            if key == VK_TAB && keyed.is_some() {
+                let pages = self.stops();
+                let at = self.focus.as_ref().and_then(|focus| pages.iter().position(|page| page == focus));
+                let leaves = match at {
+                    None => shift,
+                    Some(at) => at == if shift { 0 } else { pages.len() - 1 },
+                };
+                let entered = leaves
+                    && match self.page {
+                        Page::Disk => self.disk.as_mut().is_some_and(|disk| disk.focus_in(shift)),
+                        _ => self.history.as_mut().is_some_and(|history| history.focus_in(shift)),
+                    };
+                if entered {
+                    self.focus = None;
+                    self.next_frame = Instant::now();
+                    return true;
+                }
             }
         }
         // (A focus left on what is not shown now, as its page was turned or its rows closed, is let go of: no key acts
@@ -8630,6 +8769,9 @@ impl Ui {
 
     /// Scrolls the list so control `focus` is in view.
     fn reveal(&mut self, focus: &Target) {
+        if self.reveal_send(focus) {
+            return;
+        }
         let row = self.layout().into_iter().find(|(row, ..)| match (row, focus) {
             (Row::Skins, Target::Skin(_)) | (Row::Update, Target::Update | Target::Download) | (Row::Notice, Target::NoticeRead | Target::NoticeLink) | (Row::Diagnostics, Target::Diagnostics | Target::SendReport) | (Row::Uninstall, Target::Uninstall) | (Row::Quit, Target::Quit) | (Row::Guide, Target::Guide) | (Row::AgentConfig, Target::AgentConfig) => true,
             (Row::Version, Target::CheckNow) => true,
@@ -8896,11 +9038,19 @@ impl Ui {
             self.sources.push((chosen.id.clone(), chosen.name.clone()));
         }
         let dt = self.paced.step(now);
-        self.scroll += (self.scroll_target - self.scroll) * (1.0 - E.powf(-dt / SCROLL_EASE));
-        if (self.scroll_target - self.scroll).abs() < 0.05 {
-            self.scroll = self.scroll_target;
+        // (With motion reduced, there at once.)
+        let k = if super::motion::reduced() { 1.0 } else { 1.0 - E.powf(-dt / SCROLL_EASE) };
+        for (at, to) in [(&mut self.scroll, self.scroll_target), (&mut self.send.scroll, self.send.scroll_to)] {
+            *at += (to - *at) * k;
+            if (to - *at).abs() < 0.05 {
+                *at = to;
+            }
         }
-        self.paced.moved(self.scroll != self.scroll_target);
+        if self.page != Page::Nearby {
+            self.send.hide_tip();
+        }
+        let scrolling = self.scroll != self.scroll_target || self.send.scroll != self.send.scroll_to;
+        self.paced.moved(scrolling);
         let mut rect = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rect);
@@ -9386,6 +9536,7 @@ impl Ui {
         if swapping.is_none() {
             self.page_swap = None;
         }
+        let under = self.page_swap.as_ref().is_some_and(|swap| swap.under);
         let ((dx, dy), shows) = match swapping {
             Some(crate::ui::motion::Swapping::Out { opacity, .. }) => {
                 self.paint_left(frame, &palette, now, height, opacity);
@@ -9429,12 +9580,16 @@ impl Ui {
             self.paint_preview(frame, &palette, width, height)
         };
         self.tell_send_area();
+        if under {
+            let _clipped = frame.clipped(NAV, 0.0, self.pane(), height);
+            self.paint_list(frame, &palette, now, height, Drawn::Head);
+        }
         if shows > 0.0 {
             unsafe { frame.dc.PushAxisAlignedClip(&rect(NAV, 0.0, self.pane(), height), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
             {
                 let _timed = crate::perf::Timed::start("settings list", String::new);
                 let _moved = frame.moved(Matrix3x2::translation(dx, dy));
-                frame.faded(shows, || self.paint_list(frame, &palette, now, height));
+                frame.faded(shows, || self.paint_list(frame, &palette, now, height, if under { Drawn::Under } else { Drawn::Whole }));
             }
             unsafe { frame.dc.PopAxisAlignedClip() };
         }
@@ -9448,7 +9603,7 @@ impl Ui {
     fn paint_left(&mut self, frame: &Frame, palette: &Palette, now: Instant, height: f32, opacity: f32) {
         let Some(swap) = self.page_swap.as_ref() else { return };
         if swap.kept.is_none() {
-            let left = swap.left.clone();
+            let (left, part) = (swap.left.clone(), if swap.under { Drawn::Under } else { Drawn::Whole });
             let shown = Left { page: self.page, tab: self.tab, scroll: self.scroll, raised: std::mem::take(&mut self.raised), more_open: self.more_open };
             let (scroll_target, drag, targets) = (self.scroll_target, self.drag.take(), self.targets.len());
             (self.page, self.tab, self.scroll, self.scroll_target, self.raised, self.more_open) = (left.page, left.tab, left.scroll, left.scroll, left.raised, left.more_open);
@@ -9459,7 +9614,7 @@ impl Ui {
                     }
                 } else {
                     let _clipped = frame.clipped(NAV, 0.0, self.pane(), height);
-                    self.paint_list(frame, palette, now, height);
+                    self.paint_list(frame, palette, now, height, part);
                 }
                 recording.keep()
             });
@@ -9588,7 +9743,8 @@ impl Ui {
         (gone < crate::ui::icons::AI_WAVE).then_some(gone.as_secs_f32() * 1000.0)
     }
 
-    fn paint_list(&mut self, frame: &Frame, palette: &Palette, now: Instant, height: f32) {
+    /// The page's rows as `part` says, as far as they are scrolled, the focus's ring and the list's thumb over them.
+    fn paint_list(&mut self, frame: &Frame, palette: &Palette, now: Instant, height: f32, part: Drawn) {
         let lang = self.lang;
         let left = NAV + PAD_SIDE;
         let width = self.cards();
@@ -9634,7 +9790,7 @@ impl Ui {
             // (Closed, as tall as the module's own row, its words in as many lines as they take.)
             *extent = own[id] + (*extent - own[id]) * open[id];
         }
-        for (row, top, row_height) in placed {
+        for (row, top, row_height) in placed.into_iter().filter(|(row, ..)| part.has(row)) {
             let y = top - scroll;
             let extent = match row.card() {
                 Some((id, true)) => reach[&id],
@@ -9953,6 +10109,14 @@ impl Ui {
                     let (name, options, chosen) = self.choices(field);
                     let right = left + width - ROW_SIDE;
                     match self.choice_hint(field) {
+                        // (How many there are, and a button listing them all again: not one of two.)
+                        _ if field == Field::StationHidden => {
+                            let cy = y + row_height / 2.0;
+                            let restore = self.button(frame, palette, &options[1], right, cy, Target::Choice(field, 1), Button::Plain);
+                            let said = frame.gfx.measure(&options[0], label);
+                            text_centred(frame, &options[0], label, palette.text2, restore - 12.0 - said, cy, said + 1.0, Align::Start);
+                            text_centred(frame, name, label, palette.text, left + ROW_SIDE, cy, restore - 24.0 - said - left - ROW_SIDE, Align::Start);
+                        }
                         // (In a list under its button, its word beside it.)
                         hint_word if Self::in_menu(field) => {
                             let enabled = !self.dimmed(&row);
@@ -10306,8 +10470,9 @@ impl Ui {
                         }
                     } else {
                         let target = Target::WeatherField(id.clone());
-                        let lit = active && hovered.as_ref() == Some(&target);
-                        fill(frame, if lit { palette.hover } else { palette.control }, boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
+                        let lit = if active { self.lit(&target) } else { 0.0 };
+                        fill(frame, palette.control, boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
+                        fill(frame, palette.hover.alpha(lit), boxed.x, boxed.y, boxed.w, boxed.h, 6.0);
                         stroke_inside(frame, boxed, 6.0, palette.rule);
                         let (shown, color) = match &self.settings.weather_place {
                             Some(place) => (place.name.as_str(), if active { palette.text } else { palette.text3 }),
@@ -10341,9 +10506,9 @@ impl Ui {
                     if fresh && hovered.as_ref() == Some(&target) && self.weather_search.pointed != Some(at) {
                         (self.weather_search.lit, self.weather_search.pointed) = (at, Some(at));
                     }
-                    // The list fades in as it comes (each list anew: another written, another found), and what is lit
-                    // in it is marked by one plate gliding from choice to choice, drawn under the first.
-                    let shown = self.weather_list_shown(&choices, now);
+                    // Each fades in as it comes to be listed, and what is lit is marked by one plate gliding from choice
+                    // to choice, drawn under the first.
+                    let shown = self.weather_choice_shown(&choices, at, now);
                     if at == 0 && fresh {
                         let lit = self.weather_search.lit.min(choices.len() - 1) as f32;
                         let along = self.animate("weather:lit".into(), lit, FLIP, now, shown < 1.0);
@@ -10479,6 +10644,9 @@ impl Ui {
         for (key, kept, at) in pictures.into_inner() {
             self.row_pictures.insert(key, (kept, at));
         }
+        if part == Drawn::Head {
+            return;
+        }
         // The dragged row passes over the others.
         if let Some((id, row_height)) = dragged {
             let drag = self.drag.as_ref().unwrap();
@@ -10492,9 +10660,7 @@ impl Ui {
                     // A skin's target holds its label flush with the card's
                     // edge, so its ring keeps some room; the rest hug theirs.
                     let room = if matches!(target, Target::Skin(_)) { 8.0 } else { -1.0 };
-                    let ring = Rect { x: r.x - room, y: r.y - room, w: r.w + 2.0 * room, h: r.h + 2.0 * room };
-                    let radius = 5.0 + room.max(0.0);
-                    stroke_outside(frame, ring, radius, palette.text, 2.0);
+                    controls::ring(frame, palette, *r, room);
                 }
             }
         }
@@ -10505,10 +10671,17 @@ impl Ui {
             let (top, room) = (PAD_TOP, height - 2.0 * PAD_TOP);
             let thumb = (room * height / content).max(24.0);
             let at = top + (room - thumb) * self.scroll / (content - height);
-            let over = self.pointer.is_some_and(|(x, _)| (NAV..NAV + self.pane()).contains(&x));
+            let middle = NAV + PAD_SIDE + self.cards() + LIST_GAP / 3.0;
+            let grip = Rect { x: middle - 6.0, y: at, w: 12.0, h: thumb };
+            self.list_thumb = Some((grip, room - thumb));
+            let over = self.thumb_held.is_some() || self.pointer.is_some_and(|(x, _)| (NAV..NAV + self.pane()).contains(&x));
+            let on = self.thumb_held.is_some() || self.pointer.is_some_and(|(x, y)| x >= grip.x && x < grip.x + grip.w && y >= grip.y && y < grip.y + grip.h);
             let over = self.animate("list:thumb".into(), if over { 1.0 } else { 0.0 }, if over { super::motion::HOVER_IN } else { super::motion::HOVER_OUT }, now, false);
-            let w = 2.0 + 2.0 * over;
-            fill(frame, palette.text3.alpha(0.45 + 0.25 * over), NAV + PAD_SIDE + self.cards() + LIST_GAP / 3.0 - w / 2.0, at, w, thumb, w / 2.0);
+            let on = self.animate("list:thumb on".into(), if on { 1.0 } else { 0.0 }, if on { super::motion::HOVER_IN } else { super::motion::HOVER_OUT }, now, false);
+            let w = 2.0 + 2.0 * over + 2.0 * on;
+            fill(frame, palette.text3.alpha(0.45 + 0.25 * over), middle - w / 2.0, at, w, thumb, w / 2.0);
+        } else {
+            self.list_thumb = None;
         }
     }
 
@@ -10615,21 +10788,14 @@ impl Ui {
         let said_w = frame.gfx.measure(said, font);
         let rect = Rect { x: right - w, y: cy - 16.0, w, h: 32.0 };
         let (lit, size) = if kind.quiet() { (0.0, 1.0) } else { (self.lit(&target), self.held_size(&target)) };
-        frame.scaled(rect.x + rect.w / 2.0, cy, size, |frame| {
-            let ink = match kind {
-                Button::Accent => {
-                    fill(frame, palette.switch_on.alpha(1.0 - 0.1 * lit), rect.x, rect.y, rect.w, rect.h, 6.0);
-                    Color::hex(0xFFFFFF, 1.0)
-                }
-                _ => {
-                    let lit = if kind == Button::Taking { 1.0 } else { lit };
-                    if lit > 0.0 {
-                        fill(frame, palette.hover.alpha(lit), rect.x, rect.y, rect.w, rect.h, 6.0);
-                    }
-                    stroke_inside(frame, rect, 6.0, if kind == Button::Taking { palette.selection } else { palette.rule });
-                    if kind.quiet() { palette.text2 } else { palette.text }
-                }
-            };
+        // (Taking a shortcut's keys: outlined in the accent till they come, its ground lit.)
+        let taking = kind == Button::Taking;
+        let (weight, lit) = (if kind == Button::Accent { Weight::Main } else { Weight::Plain }, if taking { 1.0 } else { lit });
+        controls::button(frame, palette, rect, weight, (lit, size), |frame, ink| {
+            if taking {
+                stroke_inside(frame, rect, controls::ROUND, palette.selection);
+            }
+            let ink = if kind.quiet() { palette.text2 } else { ink };
             text_centred(frame, said, font, ink.alpha(seen), rect.x + (w - chevron - said_w) / 2.0, cy, said_w + 1.0, Align::Start);
             if kind.menu() {
                 frame.icon(Icon::ChevronDown, Point { x: rect.x + rect.w - 16.0 - 6.0, y: cy }, 14.0, if kind.quiet() { palette.text2.alpha(0.5) } else { palette.text2 });
@@ -10686,7 +10852,7 @@ impl Ui {
         for (line, range) in lines_of(&widths, room).into_iter().enumerate() {
             let total = widths[range.clone()].iter().sum::<f32>() + 4.0;
             let (x0, line_cy) = (right - total, cy + line as f32 * CHOICE_LINE);
-            fill(frame, palette.control, x0, line_cy - 16.0, total, 32.0, 6.0);
+            controls::segments(frame, palette, x0, line_cy, total);
             let mut x = x0 + 2.0;
             for w in &widths[range] {
                 spans.push((x, *w, line_cy));
@@ -10699,16 +10865,14 @@ impl Ui {
             let tx = self.animate(format!("thumb-x:{field:?}"), to_x - right, SLIDE, now, jump);
             let tw = self.animate(format!("thumb-w:{field:?}"), to_w, SLIDE, now, jump);
             let ty = self.animate(format!("thumb-y:{field:?}"), to_cy - cy, SLIDE, now, jump);
-            let thumb = Rect { x: right + tx, y: cy + ty - 14.0, w: tw, h: 28.0 };
-            if let Some(drop) = palette.control_drop {
-                fill(frame, drop, thumb.x, thumb.y + 1.0, thumb.w, thumb.h, 4.0);
-            }
-            stroke_outside(frame, thumb, 4.0, palette.control_ring, 1.0);
-            fill(frame, palette.control_on, thumb.x, thumb.y, thumb.w, thumb.h, 4.0);
+            controls::segment_chosen(frame, palette, right + tx, cy + ty, tw);
         }
         for (i, ((sx, sw, line_cy), option)) in spans.iter().zip(options).enumerate() {
             let target = Target::Choice(field, i);
             let lit = if chosen == Some(i) { 1.0 } else { self.lit(&target) };
+            if enabled && chosen != Some(i) {
+                controls::segment_lit(frame, palette, *sx, *line_cy, *sw, lit);
+            }
             let color = if enabled { palette.text2.mix(palette.text, lit) } else { palette.text3 };
             let text_w = frame.gfx.measure(option, font);
             text_centred(frame, option, font, color, sx + (sw - text_w) / 2.0, *line_cy, *sw, Align::Start);
@@ -10728,31 +10892,10 @@ impl Ui {
     fn toggle(&mut self, frame: &Frame, palette: &Palette, key: String, on: bool, enabled: bool, x: f32, cy: f32, now: Instant, (pressed, lit): (bool, f32)) {
         let dim = 1.0 - self.animate(format!("{key}:enabled"), if enabled { 1.0 } else { 0.0 }, FLIP, now, false).clamp(0.0, 1.0);
         let t = self.animate(key.clone(), if on { 1.0 } else { 0.0 }, FLIP, now, false).clamp(0.0, 1.0);
-        let track = Rect { x, y: cy - 11.0, w: 40.0, h: 22.0 };
-        // Off: an outlined track; on: a filled one. Between, the two
-        // cross-fade. Disabled, the off track is outline alone, and both
-        // take the disabled grey.
-        if t < 1.0 {
-            fill(frame, palette.switch_off.alpha((1.0 - t) * (1.0 - dim)), track.x, track.y, track.w, track.h, 11.0);
-            stroke_inside(frame, track, 11.0, palette.switch_stroke.mix(palette.disabled, dim).alpha(1.0 - t));
-        }
-        let lit = if enabled { lit } else { 0.0 };
-        if t < 1.0 && lit > 0.0 {
-            fill(frame, palette.hover.alpha(lit * (1.0 - t)), track.x, track.y, track.w, track.h, 11.0);
-        }
-        if t > 0.0 {
-            fill(frame, palette.switch_on.mix(palette.disabled, dim).alpha(t * (1.0 - 0.1 * lit)), track.x, track.y, track.w, track.h, 11.0);
-        }
-        // The knob grows as it crosses and under the pointer, and stretches while pressed (and back as it is let go: see
-        // `motion::PRESS_IN`).
-        let size = 12.0 + 2.0 * t.max(lit) + t * lit;
         let held = pressed && enabled;
         let how = if held { crate::ui::motion::PRESS_IN } else { (crate::ui::motion::QUICK, crate::ui::motion::MOVE) };
-        let stretch = (16.0 - size) * self.animate(format!("{key}:held"), if held { 1.0 } else { 0.0 }, how, now, false);
-        let left = x + 4.0 + 17.0 * t - if on { stretch } else { 0.0 };
-        let knob_off = palette.switch_knob.mix(palette.disabled, dim);
-        let knob_on = Color::hex(0xFFFFFF, 1.0).mix(palette.disabled_knob, dim);
-        fill(frame, knob_off.mix(knob_on, t), left, cy - size / 2.0, size + stretch, size, size / 2.0);
+        let held = self.animate(format!("{key}:held"), if held { 1.0 } else { 0.0 }, how, now, false);
+        controls::switch(frame, palette, x, cy, controls::Switched { at: t, dim, lit: if enabled { lit } else { 0.0 }, held, on });
     }
 
     /// The overlay's preview: the whole screen, and the overlay where it was
@@ -10884,7 +11027,9 @@ impl Ui {
         };
         let raised = raised_pc.and_then(|raised| self.paired_pcs().iter().position(|pc| pc.fingerprint.eq_ignore_ascii_case(&raised))).map(|at| (at + 1, up));
         let row = super::phone_art::Row { own: &own, others: &others, chosen, shift: self.phone.row_shift, lifted, offsets: &offsets, raised };
-        let painted = super::phone_art::paint(frame, Rect { x, y, w, h }, self.lang, &name, Some(&row), &reads, state, unanswered, self.phone_from.elapsed().as_secs_f32(), self.phone.scroll, held, self.phone.making.as_ref(), self.phone.removing);
+        // (With motion reduced, its fans still and its lights as bright as they get.)
+        let seconds = if super::motion::reduced() { super::phone_art::STILL } else { self.phone_from.elapsed().as_secs_f32() };
+        let painted = super::phone_art::paint(frame, Rect { x, y, w, h }, self.lang, &name, Some(&row), &reads, state, unanswered, seconds, self.phone.scroll, held, self.phone.making.as_ref(), self.phone.removing);
         self.phone.at = Some((Rect { x, y, w, h }, k));
         self.phone.most = (painted.tall - tall).max(0.0);
         self.phone.scroll = self.phone.scroll.min(self.phone.most);
@@ -11491,7 +11636,7 @@ impl Ui {
                     let w = 14.0 + 6.0 + frame.gfx.measure(&said, font);
                     frame.icon(Icon::Update, Point { x: cx - w / 2.0 + 7.0, y: y + 10.0 }, 14.0, palette.text2);
                     text_centred(frame, &said, font, palette.text, cx - w / 2.0 + 20.0, y + 10.0, w, Align::Start);
-                    centred(frame, pick(lang, "一部手机配对后立即刷新，离开此页后失效", "Refreshes after each pairing and expires when you leave this page"), hint, palette.text2, y + 32.0);
+                    centred(frame, pick(lang, "一部手机配对后立即刷新，离开此页后失效", "Works once, while this page is open"), hint, palette.text2, y + 32.0);
                     y += 42.0;
                 }
             }
@@ -13364,13 +13509,18 @@ mod pictures {
                 }
                 let (cw, ch) = with_ui(|ui| ui.client()).unwrap();
                 let size = ((cw * scale).round() as u32, (ch * scale).round() as u32);
-                let pixels = gfx.draw_offscreen(size, scale, |frame| {
+                let paint = |frame: &Frame| {
                     with_ui(|ui| {
                         fill(frame, ui.palette.window, 0.0, 0.0, cw, ch, 0.0);
                         ui.paint(frame, Instant::now())
                     });
-                })
-                .unwrap();
+                };
+                // (Drawn a few times: what opened or came since is on its way as it is first drawn.)
+                for _ in 0..4 {
+                    gfx.draw_offscreen(size, scale, paint).unwrap();
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                let pixels = gfx.draw_offscreen(size, scale, paint).unwrap();
                 crate::studio::save_png(&out.join(format!("{name}-{}.png", w as u32)), size.0, size.1, &pixels).unwrap();
                 with_ui(|ui| {
                     ui.end_rename(false);
@@ -13961,6 +14111,63 @@ mod pictures {
             ui.turn_to(Page::Music);
             let swap = ui.page_swap.as_ref().unwrap();
             assert_eq!((swap.left.page, swap.swap.to()), (Page::Workbench, Page::Music));
+        })
+        .unwrap();
+    }
+
+    /// Another of the monitor's tabs shown: what is under the tabs goes and the other's comes, the title and the tabs
+    /// staying. A page turned to meanwhile takes all of it.
+    #[test]
+    fn a_tab_swaps_what_is_under_the_tabs_alone() {
+        let _gfx = pretended();
+        with_ui(|ui| {
+            ui.turn_to(Page::Monitor);
+            ui.page_swap = None;
+            ui.turn_tab(Tab::Shown);
+            ui.page_swap = None;
+            ui.turn_tab(Tab::Data);
+            let swap = ui.page_swap.as_ref().expect("the tab left going");
+            assert!(swap.under && swap.left.tab == Tab::Shown && swap.left.page == Page::Monitor);
+            assert!(Drawn::Head.has(&Row::Title) && Drawn::Head.has(&Row::Tabs) && !Drawn::Head.has(&Row::Quit));
+            assert!(!Drawn::Under.has(&Row::Tabs) && Drawn::Under.has(&Row::Quit) && Drawn::Whole.has(&Row::Tabs));
+            ui.turn_to(Page::Music);
+            let swap = ui.page_swap.as_ref().unwrap();
+            assert!(!swap.under && swap.left.tab == Tab::Data);
+        })
+        .unwrap();
+    }
+
+    /// Rows a switch or a choice brings make their room and give it back, as a list's do. What a page always has does not
+    /// (its title, its tabs).
+    #[test]
+    fn rows_a_switch_brings_come_and_go() {
+        let _gfx = pretended();
+        with_ui(|ui| {
+            for row in [Row::Subscribe, Row::AddButtons, Row::Choice(Field::CalendarHome), Row::Guide] {
+                assert!(!ui.row_quiet(&row), "{}", row_key(&row));
+            }
+            assert!(ui.row_quiet(&Row::Title) && ui.row_quiet(&Row::Tabs));
+        })
+        .unwrap();
+    }
+
+    /// The pane that sends is in the keyboard's reach: its stops down it and from its left, one scrolled out of view
+    /// brought into it.
+    #[test]
+    fn the_pane_that_sends_has_stops() {
+        let _gfx = pretended();
+        with_ui(|ui| {
+            ui.turn_to(Page::Nearby);
+            let at = |x: f32, y: f32, h: f32| Rect { x, y, w: 40.0, h };
+            ui.send.pretend_places(vec![(Target::SendKind(1), at(50.0, 0.0, 80.0)), (Target::SendKind(0), at(0.0, 0.0, 80.0)), (Target::SendTo("AA".into()), at(200.0, 900.0, 32.0)), (Target::SendAddress, at(180.0, 300.0, 28.0)), (Target::SendRefresh, at(220.0, 300.0, 28.0))], 400.0, 700.0);
+            let stops = ui.stops();
+            assert_eq!(stops[stops.len() - 5..], [Target::SendKind(0), Target::SendKind(1), Target::SendAddress, Target::SendRefresh, Target::SendTo("AA".into())]);
+            ui.reveal(&Target::SendTo("AA".into()));
+            assert_eq!(ui.send.scroll_to, 948.0 - 400.0);
+            ui.reveal(&Target::SendKind(0));
+            assert_eq!(ui.send.scroll_to, 0.0);
+            ui.turn_to(Page::Music);
+            assert!(!ui.stops().contains(&Target::SendRefresh));
         })
         .unwrap();
     }
@@ -14796,7 +15003,7 @@ mod tests {
         assert_eq!(paired_said(3, 1, Lang::Zh), "已配对 3 部手机和 1 台电脑");
         assert_eq!(paired_said(3, 0, Lang::Zh), "已配对 3 部手机");
         assert_eq!(paired_said(0, 2, Lang::Zh), "已配对 2 台电脑");
-        assert_eq!(paired_said(0, 0, Lang::Zh), "还没有配对的设备");
+        assert_eq!(paired_said(0, 0, Lang::Zh), "没有配对的设备");
         assert_eq!(paired_said(1, 1, Lang::En), "1 phone and 1 PC paired");
         assert_eq!(paired_said(2, 0, Lang::En), "2 phones paired");
     }

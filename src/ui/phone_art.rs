@@ -570,6 +570,8 @@ fn hued(hue: f32, depth: f32) -> Color {
 /// One turn of a rainbow round its hues, and one breath of lights breathing, in the picture (seconds).
 const RAINBOW_TURN: f32 = 6.0;
 const BREATH: f32 = 4.0;
+/// How far into them the picture is shown where nothing of it moves: a breath at its fullest.
+pub const STILL: f32 = BREATH / 2.0;
 
 /// The colour lights set as `light` says (a remote's `light`: its colour, what they do, and the colour they are
 /// shown in now where that is not their own, as lights following the heat are) show `seconds` in: a rainbow round

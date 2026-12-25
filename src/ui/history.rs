@@ -17,18 +17,20 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+mod keys;
 pub(crate) mod looked;
 
 pub(crate) use looked::{look, LookAsk, Looked};
 use crate::busiest::{Moment, Program, PERIOD};
 use crate::disk::map::Rect;
 use crate::history::{stops_of, Field, HardwareError, Limit, Part, Restart, Second, Stop, SECONDS};
-use crate::ui::canvas::{Align, Canvas, Color, Family, Fill, Font, Point};
+use crate::ui::canvas::{fitted_middle, Align, Canvas, Color, Family, Fill, Font, Point};
 use crate::pcs::disk::Unread;
-use crate::ui::disk::{button, fill, flyout, Palette};
+use crate::ui::disk::{fill, Palette};
 use crate::ui::gfx::Frame;
 use crate::ui::icons::Icon;
-use crate::ui::motion::{Swap, Swapping, SWAP_SHIFT};
+use crate::ui::motion::{self, Easing, Lights, Swap, Swapping, Transition, SWAP_SHIFT};
+use crate::ui::settings_window::controls::{self, Focus, MenuAsked, Weight};
 use crate::ui::text::Lang;
 use crate::ui::theme::Theme;
 
@@ -91,7 +93,7 @@ fn body(size: f32, weight: f32) -> Font {
 /// The readings as the list groups them, each group named.
 const GROUPS: [(&str, &str, &[Field]); 3] = [
     ("CPU", "CPU", &[Field::CpuTemp, Field::CpuPower, Field::CpuGhz, Field::CpuLoad, Field::CpuFan]),
-    ("显卡", "GPU", &[Field::GpuTemp, Field::GpuHotSpot, Field::GpuMemoryTemp, Field::GpuPower, Field::GpuMhz, Field::GpuLoad, Field::GpuFan]),
+    ("GPU", "GPU", &[Field::GpuTemp, Field::GpuHotSpot, Field::GpuMemoryTemp, Field::GpuPower, Field::GpuMhz, Field::GpuLoad, Field::GpuFan]),
     ("其他", "Other", &[Field::MemoryLoad, Field::BoardTemp, Field::DriveTemp, Field::NetDown, Field::NetUp, Field::DiskRead, Field::DiskWrite]),
 ];
 
@@ -141,13 +143,13 @@ fn named(field: Field, lang: Lang) -> (&'static str, &'static str, usize) {
         Field::CpuPower => (lang.pick("CPU 功耗", "CPU power"), "W", 0),
         Field::CpuGhz => (lang.pick("CPU 频率", "CPU clock"), "GHz", 2),
         Field::CpuLoad => (lang.pick("CPU 占用", "CPU load"), "%", 0),
-        Field::GpuTemp => (lang.pick("显卡温度", "GPU temperature"), "°C", 0),
-        Field::GpuHotSpot => (lang.pick("显卡热点", "GPU hot spot"), "°C", 0),
+        Field::GpuTemp => (lang.pick("GPU 温度", "GPU temperature"), "°C", 0),
+        Field::GpuHotSpot => (lang.pick("GPU 热点", "GPU hot spot"), "°C", 0),
         Field::GpuMemoryTemp => (lang.pick("显存温度", "GPU memory"), "°C", 0),
-        Field::GpuPower => (lang.pick("显卡功耗", "GPU power"), "W", 0),
-        Field::GpuMhz => (lang.pick("显卡频率", "GPU clock"), "MHz", 0),
-        Field::GpuLoad => (lang.pick("显卡占用", "GPU load"), "%", 0),
-        Field::GpuFan => (lang.pick("显卡风扇", "GPU fan"), "RPM", 0),
+        Field::GpuPower => (lang.pick("GPU 功耗", "GPU power"), "W", 0),
+        Field::GpuMhz => (lang.pick("GPU 频率", "GPU clock"), "MHz", 0),
+        Field::GpuLoad => (lang.pick("GPU 占用", "GPU load"), "%", 0),
+        Field::GpuFan => (lang.pick("GPU 风扇", "GPU fan"), "RPM", 0),
         Field::CpuFan => (lang.pick("CPU 风扇", "CPU fan"), "RPM", 0),
         Field::MemoryLoad => (lang.pick("内存占用", "Memory"), "%", 0),
         Field::BoardTemp => (lang.pick("主板温度", "Board temperature"), "°C", 0),
@@ -188,10 +190,10 @@ enum Target {
     Row(Field),
     /// The list's scroll thumb.
     Thumb,
-    /// The PC picker, a PC in its menu (by its place there), the menu itself.
+    /// The PC picker.
     Pcs,
-    MenuPc(usize),
-    Over,
+    /// The charts, as the keyboard moves the range on them (see `keys`).
+    Chart,
     /// A paired PC that did not answer asked again, or this PC shown.
     Retry,
     ViewLocal,
@@ -436,12 +438,31 @@ pub struct Viewer {
     pc: Option<String>,
     remote: Option<Remote>,
     menu: Option<Vec<Option<String>>>,
-    /// How far the menu is scrolled, how far it can be, and where it is, as last drawn.
-    menu_scroll: f32,
-    menu_most: f32,
-    menu_at: Rect,
+    /// Whether the menu was put up by the window (see `take_menu`).
+    menu_up: bool,
     swap: Option<(Swap<u64>, Option<Option<String>>)>,
     swaps: u64,
+    /// The range chosen shown in place of the one shown (see `turn`): the one to show from once the chart shown has
+    /// gone, and where the box on the day's strip goes from, and since when.
+    turning: Option<(Swap<u64>, Option<View>)>,
+    glide: Option<((u32, u32), Instant)>,
+    /// How far the page and the list are to be scrolled (eased to: see `scrolls`), and the time their motions are
+    /// stepped by.
+    page_to: f32,
+    scroll_to: f32,
+    paced: motion::Paced,
+    /// What is lit under the pointer and held down, the values going to others by name (see `way`), the time this frame
+    /// is drawn at, and whether anything moves still.
+    lights: Lights<Target>,
+    ways: Vec<(&'static str, Transition)>,
+    now: Instant,
+    moving: bool,
+    /// The keyboard's focus on the page (see `keys`), whether its ring shows (the keyboard used last), where the pointer
+    /// was then, and how far down the list each reading's row is.
+    focus: Focus<Target>,
+    keyboard: bool,
+    pointer_was: Option<(f32, f32)>,
+    row_tops: Vec<(Field, f32)>,
 }
 
 impl Viewer {
@@ -486,11 +507,22 @@ impl Viewer {
             pc: None,
             remote: None,
             menu: None,
-            menu_scroll: 0.0,
-            menu_most: 0.0,
-            menu_at: Rect::default(),
+            menu_up: false,
             swap: None,
             swaps: 0,
+            turning: None,
+            glide: None,
+            page_to: 0.0,
+            scroll_to: 0.0,
+            paced: Default::default(),
+            lights: Lights::new(),
+            ways: Vec::new(),
+            now: Instant::now(),
+            moving: false,
+            focus: Default::default(),
+            keyboard: false,
+            pointer_was: None,
+            row_tops: Vec::new(),
         };
         viewer.opened();
         viewer
@@ -514,8 +546,7 @@ impl Viewer {
             self.menu = None;
             self.show_pc(None);
         }
-        self.view = View::before(last);
-        self.chosen = true;
+        self.look(View::before(last));
         self.next_frame = Instant::now();
     }
 
@@ -610,6 +641,72 @@ impl Viewer {
     fn look(&mut self, view: View) {
         self.view = view;
         self.chosen = true;
+        self.turning = None;
+        self.glide = None;
+    }
+
+    /// The range `view` chosen by a press or a key, not dragged to: the chart shown gives way to its own (see `Swap`),
+    /// the box on the day's strip going there meanwhile, so that where it lies of the one before is seen.
+    fn turn(&mut self, view: View) {
+        if self.range_chosen() == view {
+            return;
+        }
+        let now = Instant::now();
+        let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
+        self.glide = Some((self.boxed(at, now), now));
+        let from = self.swaps;
+        self.swaps += 1;
+        self.turning = Some((Swap::after(self.turning.as_ref().map(|(swap, _)| swap), from, self.swaps, now), Some(view)));
+        self.chosen = true;
+        self.next_frame = now;
+    }
+
+    /// The range chosen last, shown yet or not.
+    fn range_chosen(&self) -> View {
+        self.turning.as_ref().and_then(|(_, to)| *to).unwrap_or(self.view)
+    }
+
+    /// The range the box on the day's strip is over, it being `at`: the one chosen, or on its way there (see `turn`).
+    fn boxed(&self, at: u32, now: Instant) -> (u32, u32) {
+        let (from, till) = self.range_chosen().bounds(at);
+        let Some(((was_from, was_till), since)) = self.glide.filter(|_| !motion::reduced()) else { return (from, till) };
+        let t = motion::MOVE.at(now.saturating_duration_since(since).as_secs_f32() / motion::LARGE.as_secs_f32());
+        let way = |was: u32, to: u32| (was as f64 + (to as f64 - was as f64) * t as f64).round() as u32;
+        (way(was_from, from), way(was_till, till))
+    }
+
+    /// The value known as `key` going to `to` as `how` says, from where it is (there at once as it is first asked for,
+    /// or with motion reduced).
+    fn way(&mut self, key: &'static str, to: f32, how: (Duration, Easing)) -> f32 {
+        let at = self.ways.iter().position(|(of, _)| *of == key).unwrap_or_else(|| {
+            self.ways.push((key, Transition::settled(to)));
+            self.ways.len() - 1
+        });
+        let way = &mut self.ways[at].1;
+        if motion::reduced() {
+            way.jump(to);
+        }
+        self.moving |= way.toward(to, self.now, how, how);
+        way.value(self.now)
+    }
+
+    /// The page and the list scrolled on to where they are to be, as every list scrolls (see `panel::SCROLL_EASE`).
+    fn scrolls(&mut self) {
+        let dt = self.paced.step(self.now);
+        let k = if motion::reduced() { 1.0 } else { 1.0 - (-dt / crate::panel::SCROLL_EASE).exp() };
+        for (at, to) in [(&mut self.page_scroll, self.page_to), (&mut self.scroll, self.scroll_to)] {
+            *at += (to - *at) * k;
+            if (to - *at).abs() > 0.3 {
+                self.moving = true;
+            } else {
+                *at = to;
+            }
+        }
+    }
+
+    /// How lit the button `target` is, and how large it is drawn of its size as it is held down.
+    fn button_look(&self, target: Target) -> (f32, f32) {
+        (self.lights.lit(&target, false), self.lights.pressed(&target))
     }
 
     /// Drawn on `frame` as it is now, the recording `on` or not, in the colours of `theme` (the skin chosen): whether
@@ -619,6 +716,23 @@ impl Viewer {
         let at = since.as_secs() as u32;
         // (How far into this second it is: a chart that follows the present slides on by as much.)
         let part = since.subsec_nanos() as f32 / 1e9;
+        self.now = now;
+        self.moving = self.swap.is_some() || self.turning.is_some();
+        // (The range chosen shown in place of the one shown, as its chart has gone: see `turn`.)
+        let turned = self.turning.as_ref().and_then(|(swap, _)| swap.at(now));
+        if !matches!(turned, Some(Swapping::Out { .. })) {
+            if let Some(view) = self.turning.as_mut().and_then(|(_, to)| to.take()) {
+                self.view = view;
+            }
+        }
+        if turned.is_none() {
+            self.turning = None;
+        }
+        if self.glide.is_some_and(|(_, since)| now >= since + motion::LARGE) {
+            self.glide = None;
+        }
+        self.moving |= self.glide.is_some();
+        self.scrolls();
         // The PC chosen shown in place of the one shown, as the one shown has gone (see `Swap`).
         let swapping = self.swap.as_ref().and_then(|(swap, _)| swap.at(now));
         if !matches!(swapping, Some(Swapping::Out { .. })) {
@@ -637,6 +751,8 @@ impl Viewer {
         }
         // (What is under the pointer as the page was last drawn, before what is drawn now is spotted.)
         let hot = self.hot();
+        let held = self.pressed.filter(|pressed| hot == Some(*pressed));
+        self.moving |= self.lights.light(now, hot.as_ref(), held.as_ref());
         self.targets.clear();
         let p = self.palette.clone();
         let lang = self.lang;
@@ -648,23 +764,22 @@ impl Viewer {
         frame.text(title, title_font, p.text, PAGE_X, frame.line_in(title_font, TITLE_Y - scrolled, 44.0), page_w, Align::Start);
         // The PC picker beside it, while a paired PC may be shown, as the disk organizer has it: the PC shown, its menu
         // the PCs.
-        let picker = (self.pc.is_some() || !crate::ui::disk::viewable().is_empty()).then(|| {
+        if self.pc.is_some() || !crate::ui::disk::viewable().is_empty() {
             let font = body(14.0, 400.0);
             let name = self.pc_name();
             let name_w = frame.measure(&name, font).min(180.0);
             let r = Rect { x: PAGE_X + frame.measure(title, title_font) + 16.0, y: TITLE_Y + 6.0 - scrolled, w: 12.0 + 16.0 + 8.0 + name_w + 8.0 + 12.0 + 10.0, h: 32.0 };
-            let lit = if hot == Some(Target::Pcs) || self.menu.is_some() { 1.0 } else { 0.0 };
-            button(frame, &p, r, 6.0, 0.0, 1.08, lit);
-            frame.icon(Icon::Monitor, Point { x: r.x + 12.0 + 8.0, y: r.y + r.h / 2.0 }, 16.0, p.text2);
-            frame.text(&name, font, p.text, r.x + 12.0 + 16.0 + 8.0, frame.line_in(font, r.y, r.h), name_w + 2.0, Align::Start);
-            frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 10.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, p.text2);
+            controls::button(frame, &p.window, r, Weight::Plain, self.button_look(Target::Pcs), |frame, ink| {
+                frame.icon(Icon::Monitor, Point { x: r.x + 12.0 + 8.0, y: r.y + r.h / 2.0 }, 16.0, p.text2);
+                frame.text(&fitted_middle(frame, &name, font, name_w + 2.0), font, ink, r.x + 12.0 + 16.0 + 8.0, frame.line_in(font, r.y, r.h), name_w + 2.0, Align::Start);
+                frame.icon(Icon::ChevronDown, Point { x: r.x + r.w - 10.0 - 6.0, y: r.y + r.h / 2.0 }, 12.0, p.text2);
+            });
             // (Its red dot, where the PC shown did not answer.)
             if self.remote.as_ref().is_some_and(|remote| remote.unread.is_some()) {
                 frame.fill_circle(theme.signal, Point { x: r.x + r.w - 4.0, y: r.y + 4.0 }, 3.5);
             }
             self.spot(r, Target::Pcs);
-            r
-        });
+        }
         // The page under it: faded and moved aside as the PC shown is swapped for another (see `Swap`).
         let (opacity, shift) = match swapping {
             Some(Swapping::Out { opacity, .. }) => (opacity, 0.0),
@@ -675,13 +790,12 @@ impl Viewer {
             let _moved = (shift != 0.0).then(|| frame.moved(windows_numerics::Matrix3x2::translation(shift, 0.0)));
             self.paint_page(frame, &p, theme, now, at, part, on, hot, (width, height, page_w));
         });
-        if let (Some(menu), Some(under)) = (self.menu.clone(), picker) {
-            self.paint_menu(frame, &p, &menu, under, hot);
-        }
+        self.paint_focus(frame, &p);
         // (Next as what was kept is read again, or as the chart following the present has moved by a quarter of a pixel,
         // sooner as the pointer moves: see `moved`; at once while the PCs swap, or what a paired PC is asked is waited.)
         let read = if self.reading_log.is_some() || self.remote.as_ref().is_some_and(|remote| remote.waiting) { Duration::from_millis(100) } else { READ_EVERY };
-        let read = if self.swap.is_some() { crate::ui::motion::frame() } else { read };
+        self.paced.moved(self.moving);
+        let read = if self.moving { motion::frame() } else { read };
         self.next_frame = now + self.moves_every.map_or(read, |every| every.min(read));
         false
     }
@@ -716,15 +830,14 @@ impl Viewer {
             self.strip = Rect::default();
             self.list = Rect::default();
             let card = Rect { x: PAGE_X, y, w: page_w, h: NOTICE_H };
-            self.paint_notice(frame, p, card, said, hot);
-            self.page_most = (card.y + card.h + scrolled + 28.0 - height).max(0.0);
-            self.page_scroll = self.page_scroll.min(self.page_most);
+            self.paint_notice(frame, p, card, said);
+            self.page_scrolls((card.y + card.h + scrolled + 28.0 - height).max(0.0));
             self.moves_every = None;
             return;
         }
         let stops: Vec<(Stop, Option<Second>, looked::ErrorsTold)> = self.looked.as_ref().map_or_else(Vec::new, |looked| looked.stops.clone());
         for (stop, last, errors) in stops.iter().rev().take(STOPS_SHOWN) {
-            self.paint_stop(frame, p, theme, Rect { x: PAGE_X, y, w: page_w, h: STOP_H }, stop, last.as_ref(), errors, hot);
+            self.paint_stop(frame, p, theme, Rect { x: PAGE_X, y, w: page_w, h: STOP_H }, stop, last.as_ref(), errors);
             y += STOP_H + GAP;
         }
         // The chart's card down to the window's foot, the busiest programs' under it: the chart kept at least so tall,
@@ -738,15 +851,15 @@ impl Viewer {
         // it tells is of the range, or the programs, asked before.)
         let stale = self.remote.is_some() && self.looked.as_ref().is_some_and(|looked| !slid(&looked.ask, &ask) && looked.ask != ask);
         let mut bottom = card.y + card.h;
-        frame.faded(if stale { 0.45 } else { 1.0 }, || {
-            self.paint_charts(frame, p, theme, card, at, part, on, hot);
+        let clear = self.way("stale", if stale { 0.45 } else { 1.0 }, (motion::QUICK, motion::MOVE));
+        frame.faded(clear, || {
+            self.paint_charts(frame, p, theme, card, at, part, on);
             if on {
-                self.paint_programs(frame, p, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN, hot);
+                self.paint_programs(frame, p, Rect { x: PAGE_X, y: bottom + GAP, w: page_w, h: programs_h }, at, PROGRAMS_SHOWN);
                 bottom += GAP + programs_h;
             }
         });
-        self.page_most = (bottom + scrolled + 28.0 - height).max(0.0);
-        self.page_scroll = self.page_scroll.min(self.page_most);
+        self.page_scrolls((bottom + scrolled + 28.0 - height).max(0.0));
         // A thin bar along the window's edge where the page scrolls, as far down as it is.
         if self.page_most > 0.5 {
             let whole = height + self.page_most;
@@ -754,6 +867,13 @@ impl Viewer {
             let y = 4.0 + (self.page_scroll / self.page_most) * (height - 8.0 - h);
             fill(frame, p.rule, width - 8.0, y, 4.0, h, 2.0);
         }
+    }
+
+    /// The page as far as it can be scrolled now: `most`.
+    fn page_scrolls(&mut self, most: f32) {
+        self.page_most = most;
+        self.page_to = self.page_to.min(most);
+        self.page_scroll = self.page_scroll.min(most);
     }
 
     /// What is asked of what was kept, it being `at`, the chart `plot_w` wide (DIPs): the range in columns of as many
@@ -870,8 +990,9 @@ impl Viewer {
         self.over_range = false;
         self.pick = None;
         self.held = None;
-        self.scroll = 0.0;
-        self.page_scroll = 0.0;
+        (self.scroll, self.scroll_to) = (0.0, 0.0);
+        (self.page_scroll, self.page_to) = (0.0, 0.0);
+        (self.turning, self.glide) = (None, None);
         // (This PC's read again whole as it is shown again: nothing of it was read meanwhile.)
         self.read_at = None;
         self.turn += 1;
@@ -947,17 +1068,11 @@ impl Viewer {
             r.w - 120.0,
             Align::Start,
         );
-        // Windows 11's switch: 40 by 20, its knob 12 (14 under the pointer).
-        let s = Rect { x: r.x + r.w - 18.0 - 40.0, y: r.y + (r.h - 20.0) / 2.0, w: 40.0, h: 20.0 };
-        let lit = hot == Some(Target::Switch);
-        let knob = if lit { 7.0 } else { 6.0 };
-        if on {
-            fill(frame, p.accent, s.x, s.y, s.w, s.h, 10.0);
-            frame.fill_circle(p.on_accent, Point { x: s.x + s.w - 10.0, y: s.y + 10.0 }, knob);
-        } else {
-            frame.stroke_rounded(Fill::Solid(p.text2), s.x + 0.5, s.y + 0.5, s.w - 1.0, s.h - 1.0, 9.5, 1.0);
-            frame.fill_circle(p.text2, Point { x: s.x + 10.0, y: s.y + 10.0 }, knob);
-        }
+        let s = Rect { x: r.x + r.w - 18.0 - 40.0, y: r.y + (r.h - 22.0) / 2.0, w: 40.0, h: 22.0 };
+        let held = self.pressed == Some(Target::Switch) && hot == Some(Target::Switch);
+        let at = self.way("switch", if on { 1.0 } else { 0.0 }, (motion::STANDARD, motion::MOVE)).clamp(0.0, 1.0);
+        let held = self.way("switch held", if held { 1.0 } else { 0.0 }, if held { motion::PRESS_IN } else { (motion::QUICK, motion::MOVE) });
+        controls::switch(frame, &p.window, s.x, s.y + 11.0, controls::Switched { at, dim: 0.0, lit: self.button_look(Target::Switch).0, held, on });
         self.spot(Rect { x: s.x - 8.0, y: r.y, w: s.w + 16.0, h: r.h }, Target::Switch);
     }
 
@@ -997,7 +1112,7 @@ impl Viewer {
 
     /// Why a paired PC's history is not shown (`said`), in the card `r`: its picture, what is said and more, and the ways
     /// on, asking it again (where that may help) and this PC's shown.
-    fn paint_notice(&mut self, frame: &Frame, p: &Palette, r: Rect, said: Said, hot: Option<Target>) {
+    fn paint_notice(&mut self, frame: &Frame, p: &Palette, r: Rect, said: Said) {
         let lang = self.lang;
         Self::card(frame, p, r);
         let middle = r.x + r.w / 2.0;
@@ -1013,22 +1128,20 @@ impl Viewer {
         for (at, ((label, target), w)) in buttons.into_iter().zip(widths).enumerate() {
             let b = Rect { x, y: r.y + 156.0, w, h: 32.0 };
             // (The first the way on: in the accent.)
-            let accent = if at == 0 { 1.0 } else { 0.0 };
-            button(frame, p, b, 4.0, accent, 1.0, if hot == Some(target) { 1.0 } else { 0.0 });
-            centred(frame, label, font, if at == 0 { p.on_accent } else { p.text }, b.x, frame.line_in(font, b.y, b.h), b.w);
+            let weight = if at == 0 { Weight::Main } else { Weight::Plain };
+            controls::button(frame, &p.window, b, weight, self.button_look(target), |frame, ink| centred(frame, label, font, ink, b.x, frame.line_in(font, b.y, b.h), b.w));
             self.spot(b, target);
             x += w + 8.0;
         }
     }
 
-    /// The picker's menu `pcs` (none: this PC) under the picker `under`: each PC with whether it was reached at its last
-    /// hello, the one shown marked.
-    fn paint_menu(&mut self, frame: &Frame, p: &Palette, pcs: &[Option<String>], under: Rect, hot: Option<Target>) {
+    /// The menu asked for since this was last asked (the PCs, each with whether it was reached at its last hello, the one
+    /// shown marked): the window puts it up (see `controls::MenuAsked`), and tells what was chosen (`menu_done`).
+    pub fn take_menu(&mut self) -> Option<MenuAsked> {
         let lang = self.lang;
-        let font = body(13.0, 400.0);
-        let small = body(12.0, 400.0);
+        let pcs = self.menu.as_ref().filter(|_| !self.menu_up)?;
         let named = crate::ui::disk::viewable();
-        let rows: Vec<(String, Option<String>, bool)> = pcs
+        let items = pcs
             .iter()
             .map(|pc| {
                 let name = match pc {
@@ -1036,50 +1149,27 @@ impl Viewer {
                     Some(pc) => named.iter().find(|(of, _)| of == pc).map_or_else(|| pc.clone(), |(_, name)| name.clone()),
                 };
                 let reached = pc.as_deref().is_none_or(|pc| crate::pcs::machine(pc, |machine| crate::pcs::reached(Some(machine))).unwrap_or(true));
-                (name, (!reached).then(|| lang.pick("未连接", "Not connected").to_string()), *pc == self.pc)
+                let mut item = crate::ui::menu::Item::new(name, Some(crate::ui::menu::Mark::Icon(Icon::Monitor)), *pc == self.pc, false);
+                item.detail = (!reached).then(|| lang.pick("未连接", "Not connected").into());
+                item
             })
             .collect();
-        let w = rows.iter().map(|(name, detail, _)| 40.0 + (frame.measure(name, font) + 2.0).min(260.0) + detail.as_ref().map_or(0.0, |detail| frame.measure(detail, small) + 12.0) + 12.0).fold(under.w, f32::max).max(200.0);
-        // (No taller than the window below the picker, but a few rows: more than fit are scrolled to.)
-        let (_, height) = self.client();
-        let all = rows.len() as f32 * 32.0;
-        let tall = (all + 8.0).min((height - 8.0 - (under.y + under.h + 4.0)).max(4.0 * 32.0 + 8.0));
-        self.menu_most = (all - (tall - 8.0)).max(0.0);
-        self.menu_scroll = self.menu_scroll.clamp(0.0, self.menu_most);
-        let r = Rect { x: under.x, y: under.y + under.h + 4.0, w, h: tall };
-        self.menu_at = r;
-        flyout(frame, p, r);
-        self.spot(r, Target::Over);
-        let inside = Rect { x: r.x, y: r.y + 4.0, w: r.w, h: r.h - 8.0 };
-        frame.clip(inside.x, inside.y, inside.w, inside.h);
-        for (at, (name, detail, shown)) in rows.into_iter().enumerate() {
-            let row = Rect { x: r.x + 4.0, y: inside.y + at as f32 * 32.0 - self.menu_scroll, w: r.w - 8.0, h: 32.0 };
-            if row.y + row.h <= inside.y || row.y >= inside.y + inside.h {
-                continue;
-            }
-            if hot == Some(Target::MenuPc(at)) {
-                fill(frame, p.hover, row.x, row.y, row.w, row.h, 4.0);
-            }
-            if shown {
-                fill(frame, p.accent, row.x, row.y + 9.0, 3.0, 14.0, 1.5);
-            }
-            frame.icon(Icon::Monitor, Point { x: row.x + 18.0, y: row.y + 16.0 }, 14.0, p.text2);
-            let right = r.x + r.w - 12.0;
-            let detail_w = detail.as_ref().map_or(0.0, |detail| frame.measure(detail, small) + 2.0);
-            if let Some(detail) = &detail {
-                frame.text(detail, small, p.text3, right - detail_w, frame.line_in(small, row.y, row.h), detail_w, Align::End);
-            }
-            frame.text(&name, font, p.text, r.x + 40.0, frame.line_in(font, row.y, row.h), right - detail_w - 12.0 - (r.x + 40.0), Align::Start);
-            // (Its spot as much of it as is seen.)
-            let top = row.y.max(inside.y);
-            let bottom = (row.y + row.h).min(inside.y + inside.h);
-            self.spot(Rect { y: top, h: bottom - top, ..row }, Target::MenuPc(at));
+        let from = self.targets.iter().find(|(_, target)| *target == Target::Pcs).map(|(r, _)| *r)?;
+        self.menu_up = true;
+        Some(MenuAsked { items, from: from.into(), button: true })
+    }
+
+    /// The menu put up done with: the PC at `choice` chosen (none: left).
+    pub fn menu_done(&mut self, choice: Option<usize>) {
+        self.menu_up = false;
+        self.next_frame = Instant::now();
+        if let Some(pc) = self.menu.take().zip(choice).and_then(|(pcs, at)| pcs.into_iter().nth(at)) {
+            self.choose_pc(pc);
         }
-        frame.unclip();
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_stop(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, stop: &Stop, last: Option<&Second>, errors: &looked::ErrorsTold, hot: Option<Target>) {
+    fn paint_stop(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, stop: &Stop, last: Option<&Second>, errors: &looked::ErrorsTold) {
         let lang = self.lang;
         Self::card(frame, p, r);
         frame.fill_circle(theme.signal, Point { x: r.x + 22.0, y: r.y + 23.0 }, 4.0);
@@ -1096,17 +1186,16 @@ impl Viewer {
             let label_font = body(13.0, 400.0);
             let w = frame.measure(label, label_font) + 28.0;
             let b = Rect { x: r.x + r.w - 18.0 - w, y: r.y + (r.h - 32.0) / 2.0, w, h: 32.0 };
-            let shown = self.view == View::before(last);
-            let lit = if hot == Some(Target::Stop(last)) { 1.0 } else { 0.0 };
-            button(frame, p, b, 4.0, if shown { 1.0 } else { 0.0 }, 1.0, lit);
-            centred(frame, label, label_font, if shown { p.on_accent } else { p.text }, b.x, frame.line_in(label_font, b.y, b.h), b.w);
+            // (The range before it shown now: on, as a filter is.)
+            let shown = self.range_chosen() == View::before(last);
+            controls::chosen(frame, &p.window, b, if shown { 1.0 } else { 0.0 }, self.button_look(Target::Stop(last)), |frame, ink| centred(frame, label, label_font, ink, b.x, frame.line_in(label_font, b.y, b.h), b.w));
             self.spot(b, Target::Stop(last));
         }
     }
 
     /// The chart's card, it being `at` and `part` of the next second.
     #[allow(clippy::too_many_arguments)]
-    fn paint_charts(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, at: u32, part: f32, on: bool, hot: Option<Target>) {
+    fn paint_charts(&mut self, frame: &Frame, p: &Palette, theme: &Theme, r: Rect, at: u32, part: f32, on: bool) {
         let lang = self.lang;
         Self::card(frame, p, r);
         let inner = Rect { x: r.x + 18.0, y: r.y + 14.0, w: r.w - 36.0, h: r.h - 26.0 };
@@ -1120,16 +1209,17 @@ impl Viewer {
         let lasts = span_said(span, lang);
         let lasts_w = frame.measure(&lasts, long) + 2.0;
         frame.text(&lasts, long, p.text, bar.x, frame.line_in(long, bar.y, bar.h), lasts_w, Align::Start);
-        let place = if live { lang.pick("截至现在", "Up to now").to_string() } else { format!("{} {} {}", moment(from, from, till, lang), lang.pick("至", "to"), moment(till, from, till, lang)) };
+        let place = if live { lang.pick("截至现在", "Up to now").to_string() } else { format!("{} – {}", moment(from, from, till, lang), moment(till, from, till, lang)) };
         frame.text(&place, font, p.text2, bar.x + lasts_w + 10.0, frame.line_in(font, bar.y, bar.h), (bar.w / 2.0 - lasts_w).max(0.0), Align::Start);
         let label = lang.pick("现在", "Now");
         let now_w = frame.measure(label, font) + 24.0 + 20.0;
         let b = Rect { x: bar.x + bar.w - now_w, y: bar.y, w: now_w, h: bar.h };
         // (Where the range ends now already, there to be seen and not to be pressed.)
-        button(frame, p, b, 4.0, 0.0, 1.0, if !live && hot == Some(Target::Now) { 1.0 } else { 0.0 });
-        let ink = if live { p.text3 } else { p.text };
-        frame.text(label, font, ink, b.x + 12.0, frame.line_in(font, b.y, b.h), now_w, Align::Start);
-        frame.icon(Icon::ArrowRightToLine, Point { x: b.x + b.w - 12.0 - 7.0, y: b.y + b.h / 2.0 }, 14.0, ink);
+        controls::button(frame, &p.window, b, Weight::Plain, if live { (0.0, 1.0) } else { self.button_look(Target::Now) }, |frame, ink| {
+            let ink = if live { p.text3 } else { ink };
+            frame.text(label, font, ink, b.x + 12.0, frame.line_in(font, b.y, b.h), now_w, Align::Start);
+            frame.icon(Icon::ArrowRightToLine, Point { x: b.x + b.w - 12.0 - 7.0, y: b.y + b.h / 2.0 }, 14.0, ink);
+        });
         if !live {
             self.spot(b, Target::Now);
         }
@@ -1239,7 +1329,16 @@ impl Viewer {
         }
         let whole: f32 = rows.iter().map(Row::height).sum();
         self.list_most = (whole - list.h).max(0.0);
+        self.scroll_to = self.scroll_to.clamp(0.0, self.list_most);
         self.scroll = self.scroll.clamp(0.0, self.list_most);
+        self.row_tops.clear();
+        let mut down = 0.0;
+        for row in &rows {
+            if let Row::Reading(field) = row {
+                self.row_tops.push((*field, down));
+            }
+            down += row.height();
+        }
         frame.clip(list.x, list.y, list.w, list.h);
         let mut y = list.y - self.scroll;
         let value_font = body(12.5, 600.0);
@@ -1252,9 +1351,7 @@ impl Viewer {
                         let b = Rect { x: table.x, y, w: table.w - 10.0, h: h - 2.0 };
                         let colour = colour_of(field);
                         // (Its mark tells it is on the chart: the row is lit under the pointer alone.)
-                        if hot == Some(Target::Row(field)) {
-                            fill(frame, p.hover, b.x, b.y, b.w, b.h, 4.0);
-                        }
+                        fill(frame, p.hover.alpha(self.button_look(Target::Row(field)).0), b.x, b.y, b.w, b.h, 4.0);
                         // Its mark: filled in its line's colour where it is on the chart, an empty box where not.
                         let m = Rect { x: table.x + 8.0, y: y + (h - 12.0) / 2.0 - 1.0, w: 12.0, h: 12.0 };
                         match colour {
@@ -1280,7 +1377,7 @@ impl Viewer {
                     }
                     Row::Limit(cpu) => {
                         // (No box to tick before it: from where its group's name begins, not after a box's room.)
-                        frame.text(if cpu { "CPU" } else { lang.pick("显卡", "GPU") }, small, p.text, cols.name - 22.0, frame.line_in(small, y, h - 2.0), 120.0, Align::Start);
+                        frame.text(if cpu { "CPU" } else { "GPU" }, small, p.text, cols.name - 22.0, frame.line_in(small, y, h - 2.0), 120.0, Align::Start);
                         let now_limit = told.and_then(|second| if cpu { second.cpu_limit } else { second.gpu_limit });
                         let (now_x, now_w) = cols.numbers[0];
                         frame.text(limit_said(now_limit, lang), value_font, now_limit.and_then(|limit| limit_colours(p, limit).map(|(hue, _)| hue)).unwrap_or(p.text2), now_x, frame.line_in(value_font, y, h - 2.0), now_w - UNIT_W, Align::End);
@@ -1292,8 +1389,8 @@ impl Viewer {
         frame.unclip();
         // A thin scroll thumb, as the disk organizer's list has (held and dragged to scroll).
         if let Some(thumb) = self.thumb() {
-            let lit = self.thumb_held.is_some() || hot == Some(Target::Thumb);
-            fill(frame, if lit { p.text3 } else { p.rule }, thumb.x, thumb.y, thumb.w, thumb.h, 2.0);
+            let lit = if self.thumb_held.is_some() { 1.0 } else { self.button_look(Target::Thumb).0 };
+            fill(frame, p.rule.mix(p.text3, lit), thumb.x, thumb.y, thumb.w, thumb.h, 2.0);
             self.spot(Rect { x: thumb.x - 3.0, w: thumb.w + 6.0, ..thumb }, Target::Thumb);
         }
 
@@ -1302,6 +1399,12 @@ impl Viewer {
         // over the range of them all, see `shared_ranges`), its first washed under; each named where there are more.
         let panes = panes(&lines, lang);
         let rooms = pane_rooms(top, chart_h, panes.len().max(1));
+        // (Another range chosen: the chart shown goes, and its own comes in its place. See `turn`.)
+        let clear = match self.turning.as_ref().and_then(|(swap, _)| swap.at(self.now)) {
+            Some(Swapping::Out { opacity, .. } | Swapping::In { opacity, .. }) => opacity,
+            None => 1.0,
+        };
+        frame.faded(clear, || {
         let named_panes = panes.len() > 1;
         // (Seconds told from the range's first: as many since 1970 are more than an `f32` holds to the second. What slid
         // past the chart's left is cut off.)
@@ -1370,7 +1473,7 @@ impl Viewer {
         for (row, cpu) in lanes.iter().enumerate() {
             let lane = *cpu as usize ^ 1;
             let y = top + chart_h + LANE_ROOM + row as f32 * LANE_H;
-            frame.text(if *cpu { lang.pick("CPU 限制", "CPU limit") } else { lang.pick("显卡限制", "GPU limit") }, small_bold, p.text2, plot_x, frame.line_in(small_bold, y, LANE_LABEL), 120.0, Align::Start);
+            frame.text(if *cpu { lang.pick("CPU 限制", "CPU limit") } else { lang.pick("GPU 限制", "GPU limit") }, small_bold, p.text2, plot_x, frame.line_in(small_bold, y, LANE_LABEL), 120.0, Align::Start);
             let held: Vec<(Color, String)> = summary.held[lane].iter().filter_map(|(limit, seconds)| limit_colours(p, *limit).map(|(_, area)| (area, format!("{} {}", limit_said(Some(*limit), lang), lasted(*seconds, lang))))).collect();
             let said_x = plot_x + plot_w;
             if held.is_empty() {
@@ -1464,7 +1567,8 @@ impl Viewer {
         frame.text(&clock(from, fine), small, p.text2, plot_x, frame.line_in(small, axis_y, 16.0), plot_w / 3.0, Align::Start);
         centred(frame, &clock(from + span / 2, fine), small, p.text2, plot_x + plot_w / 3.0, frame.line_in(small, axis_y, 16.0), plot_w / 3.0);
         frame.text(&end, small, p.text2, plot_x + plot_w * 2.0 / 3.0, frame.line_in(small, axis_y, 16.0), plot_w / 3.0, Align::End);
-        let strip_y = axis_y + 16.0 + 6.0;
+        });
+        let strip_y = top + area_h + 4.0 + 16.0 + 6.0;
         // (Under the list, beside the day's strip.)
         let hints = [
             lang.pick("单击曲线查看当时最忙的程序，拖动可放大，双击回到最近 10 分钟", "Click the chart for the busiest programs, drag to zoom in"),
@@ -1475,7 +1579,7 @@ impl Viewer {
         }
         // (On the day's strip the lines laid over the chart, each in its colour, else the processor's use, faint.)
         let colours: Vec<Color> = looked.strip.iter().map(|line| colour_of(line.field).unwrap_or(p.text3)).collect();
-        self.paint_strip(frame, p, theme, Rect { x: plot_x, y: strip_y, w: plot_w, h: STRIP_H }, &looked, &colours, at, part, (from, till));
+        self.paint_strip(frame, p, theme, Rect { x: plot_x, y: strip_y, w: plot_w, h: STRIP_H }, &looked, &colours, at, part, self.boxed(at, self.now));
         self.looked = Some(looked);
     }
 
@@ -1546,7 +1650,7 @@ impl Viewer {
     /// in the range shown), or over the range shown, as its switch chooses, each with what it used of the processor,
     /// memory, disk and graphics, it being `at`.
     #[allow(clippy::too_many_arguments)]
-    fn paint_programs(&mut self, frame: &Frame, p: &Palette, r: Rect, at: u32, rows: usize, hot: Option<Target>) {
+    fn paint_programs(&mut self, frame: &Frame, p: &Palette, r: Rect, at: u32, rows: usize) {
         let lang = self.lang;
         Self::card(frame, p, r);
         let inner = Rect { x: r.x + 18.0, y: r.y, w: r.w - 36.0, h: r.h };
@@ -1556,15 +1660,14 @@ impl Viewer {
         let (told, mut programs, any) = self.looked.as_ref().map_or((None, Vec::new(), false), |looked| (looked.moment, looked.programs.clone(), looked.moments));
         let title_font = body(14.0, 600.0);
         let font = body(13.0, 400.0);
-        let small = body(12.0, 400.0);
         let tiny = body(11.0, 400.0);
         let title = lang.pick("最忙的程序", "Busiest programs");
         let title_w = frame.measure(title, title_font) + 2.0;
         frame.text(title, title_font, p.text, inner.x, frame.line_in(title_font, r.y + 12.0, 24.0), title_w, Align::Start);
         let when = if self.over_range {
             match lang {
-                Lang::Zh => format!("{} 至 {} 的平均", moment(from, from, till, lang), moment(till, from, till, lang)),
-                Lang::En => format!("Average from {} to {}", moment(from, from, till, lang), moment(till, from, till, lang)),
+                Lang::Zh => format!("{} – {} 的平均", moment(from, from, till, lang), moment(till, from, till, lang)),
+                Lang::En => format!("Average, {} – {}", moment(from, from, till, lang), moment(till, from, till, lang)),
             }
         } else {
             match (told, self.picked.filter(|picked| (from..till).contains(picked))) {
@@ -1582,28 +1685,28 @@ impl Viewer {
         frame.text(&when, font, p.text2, inner.x + title_w + 12.0, frame.line_in(font, r.y + 12.0, 24.0), inner.w / 2.0, Align::Start);
         // The switch between the moment and the range, as two segments.
         let labels = [(false, lang.pick("此刻", "Moment")), (true, lang.pick("所显示的范围", "Range shown"))];
-        let widths: Vec<f32> = labels.iter().map(|(_, label)| frame.measure(label, small) + 20.0).collect();
-        let whole = Rect { x: inner.x + inner.w - widths.iter().sum::<f32>() - 4.0, y: r.y + 12.0, w: widths.iter().sum::<f32>() + 4.0, h: 26.0 };
-        fill(frame, p.ground, whole.x, whole.y, whole.w, whole.h, 6.0);
-        let mut x = whole.x + 2.0;
+        let widths: Vec<f32> = labels.iter().map(|(_, label)| frame.measure(label, font) + 24.0).collect();
+        let whole = widths.iter().sum::<f32>() + 4.0;
+        let (left, cy) = (inner.x + inner.w - whole, r.y + 24.0);
+        controls::segments(frame, &p.window, left, cy, whole);
+        let (to_x, to_w) = if self.over_range { (2.0 + widths[0], widths[1]) } else { (2.0, widths[0]) };
+        let slide = (motion::STANDARD, motion::MOVE);
+        let (thumb_x, thumb_w) = (self.way("programs x", to_x, slide), self.way("programs w", to_w, slide));
+        controls::segment_chosen(frame, &p.window, left + thumb_x, cy, thumb_w);
+        let mut x = left + 2.0;
         for ((over, label), w) in labels.iter().zip(&widths) {
-            let b = Rect { x, y: whole.y + 2.0, w: *w, h: whole.h - 4.0 };
+            let b = Rect { x, y: cy - 14.0, w: *w, h: 28.0 };
             let chosen = self.over_range == *over;
-            if chosen {
-                fill(frame, p.card, b.x, b.y, b.w, b.h, 5.0);
-            } else if hot == Some(Target::Programs(*over)) {
-                fill(frame, p.hover, b.x, b.y, b.w, b.h, 5.0);
-            }
-            centred(frame, label, small, if chosen { p.text } else { p.text2 }, b.x, frame.line_in(small, b.y, b.h), b.w);
-            if !chosen {
-                self.spot(b, Target::Programs(*over));
-            }
+            let lit = if chosen { 0.0 } else { self.button_look(Target::Programs(*over)).0 };
+            controls::segment_lit(frame, &p.window, b.x, cy, b.w, lit);
+            centred(frame, label, font, if chosen { p.text } else { p.text2.mix(p.text, lit) }, b.x, frame.line_in(font, b.y, b.h), b.w);
+            self.spot(b, Target::Programs(*over));
             x += w;
         }
         // The table: each program's name, then what it used, right-aligned.
         let head_y = r.y + PROGRAMS_TOP;
         let right = inner.x + inner.w;
-        let columns: [(&str, f32); 4] = [("CPU", 70.0), (lang.pick("内存", "Memory"), 90.0), (lang.pick("读写", "Disk"), 100.0), (lang.pick("显卡", "GPU"), 70.0)];
+        let columns: [(&str, f32); 4] = [("CPU", 70.0), (lang.pick("内存", "Memory"), 90.0), (lang.pick("读写", "Disk"), 100.0), ("GPU", 70.0)];
         let mut column_x = Vec::new();
         let mut x = right;
         for (_, w) in columns.iter().rev() {
@@ -1620,9 +1723,7 @@ impl Viewer {
             let mark = if chosen { 12.0 } else { 0.0 };
             let (text_x, mark_x) = if right { (x + w - said_w, x + w - said_w - mark) } else { (x, x + said_w + 2.0) };
             let spot = Rect { x: text_x.min(mark_x) - 6.0, y: head_y, w: said_w + mark + 12.0, h: PROGRAMS_HEAD };
-            if hot == Some(Target::ProgramsBy(column)) {
-                fill(frame, p.hover, spot.x, spot.y, spot.w, spot.h, 4.0);
-            }
+            fill(frame, p.hover.alpha(self.button_look(Target::ProgramsBy(column)).0), spot.x, spot.y, spot.w, spot.h, 4.0);
             frame.text(said, tiny, if chosen { p.text } else { p.text3 }, text_x, frame.line_in(tiny, head_y, PROGRAMS_HEAD), said_w + 1.0, Align::Start);
             if chosen {
                 frame.icon(if rising { Icon::ChevronUp } else { Icon::ChevronDown }, Point { x: mark_x + mark / 2.0, y: head_y + PROGRAMS_HEAD / 2.0 }, 10.0, p.text2);
@@ -1721,6 +1822,12 @@ impl Viewer {
     }
 
     pub fn moved(&mut self, x: f32, y: f32) {
+        // (Told where it was as the keyboard was used: it has not moved since.)
+        if self.pointer_was == Some((x, y)) {
+            return;
+        }
+        self.pointer_was = None;
+        self.keyboard = false;
         self.pointer = Some((x, y));
         // The strip's box held: moved, or an end of it, as far as the pointer went (within the day, and at least the
         // shortest range long).
@@ -1732,6 +1839,7 @@ impl Viewer {
         // The list's thumb held: the list scrolled as far as it is dragged.
         if let (Some(held), Some(thumb)) = (self.thumb_held, self.thumb()) {
             self.scroll = ((y - held - self.list.y) / (self.list.h - thumb.h).max(1.0)).clamp(0.0, 1.0) * self.list_most;
+            self.scroll_to = self.scroll;
         }
         if let Some(pick) = &mut self.pick {
             pick.to = ((x - self.plot.x) / self.plot.w).clamp(0.0, 1.0);
@@ -1751,15 +1859,9 @@ impl Viewer {
     pub fn pressed(&mut self, x: f32, y: f32, double: bool) {
         self.pointer = Some((x, y));
         self.next_frame = Instant::now();
-        // The picker's menu open: a press on it is its own, one elsewhere closes it.
-        if self.menu.is_some() {
-            self.pressed = self.hot();
-            if !matches!(self.pressed, Some(Target::MenuPc(_) | Target::Over | Target::Pcs)) {
-                self.menu = None;
-                self.pressed = None;
-            }
-            return;
-        }
+        self.pointer_was = None;
+        self.keyboard = false;
+        self.focus.clear();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
         if let Some(grip) = self.grip_at(x, y, now) {
             // (Pressed on the day beside the box: the box brought there, its middle under the pointer, and held.)
@@ -1778,7 +1880,7 @@ impl Viewer {
         }
         if self.over_plot(x, y) {
             if double {
-                self.look(View::LAST);
+                self.turn(View::LAST);
                 self.pick = None;
             } else {
                 let at = ((x - self.plot.x) / self.plot.w).clamp(0.0, 1.0);
@@ -1811,7 +1913,7 @@ impl Viewer {
                 let span = (till - from) as f32;
                 let a = from + (pick.from.min(pick.to) * span).floor() as u32;
                 let b = from + (pick.from.max(pick.to) * span).ceil() as u32;
-                self.look(View::of(widened(a, b, now), now));
+                self.turn(View::of(widened(a, b, now), now));
             }
             return;
         }
@@ -1822,32 +1924,33 @@ impl Viewer {
         if pressed.is_none() || pressed != self.hot() {
             return;
         }
-        match pressed.unwrap() {
+        self.act(pressed.unwrap(), now);
+    }
+
+    /// What `target` does as it is pressed, it being `now`.
+    fn act(&mut self, target: Target, now: u32) {
+        self.next_frame = Instant::now();
+        match target {
             Target::Switch => self.flip = true,
             Target::Programs(over) => self.over_range = over,
             Target::ProgramsBy(by) => {
                 let (was, rising) = self.programs_by;
                 self.programs_by = (by, if was == by { !rising } else { by.rising_first() });
             }
-            Target::Stop(last) => self.look(View::before(last)),
+            Target::Stop(last) => self.turn(View::before(last)),
             Target::Now => {
                 let (from, till) = self.bounds(now);
-                self.look(View { from: 0, till: till - from, live: true });
+                self.turn(View { from: 0, till: till - from, live: true });
             }
             Target::Row(field) => self.choose(field),
-            Target::Thumb | Target::Over => {}
-            Target::Pcs => {
-                self.menu_scroll = 0.0;
-                self.menu = match self.menu {
-                    Some(_) => None,
-                    None => Some(std::iter::once(None).chain(crate::ui::disk::viewable().into_iter().map(|(pc, _)| Some(pc))).collect()),
-                };
+            Target::Thumb => {}
+            // (The busiest programs of the middle of the range told, as a click there tells of them.)
+            Target::Chart => {
+                let (from, till) = self.bounds(now);
+                self.picked = Some(from + (till - from) / 2);
+                self.over_range = false;
             }
-            Target::MenuPc(at) => {
-                if let Some(pc) = self.menu.take().and_then(|pcs| pcs.into_iter().nth(at)) {
-                    self.choose_pc(pc);
-                }
-            }
+            Target::Pcs => self.menu = Some(std::iter::once(None).chain(crate::ui::disk::viewable().into_iter().map(|(pc, _)| Some(pc))).collect()),
             Target::Retry => {
                 if let Some(remote) = self.remote.as_mut() {
                     remote.unread = None;
@@ -1871,39 +1974,39 @@ impl Viewer {
 
     /// The wheel turned `delta` over the charts: closer for each notch up, about the second under the pointer.
     pub fn wheel(&mut self, delta: i16) {
-        // (The picker's menu open: the wheel is its own, scrolling it where it holds more than shows.)
-        if self.menu.is_some() {
-            let r = self.menu_at;
-            if self.pointer.is_some_and(|(x, y)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
-                self.menu_scroll = (self.menu_scroll - delta as f32 / 120.0 * 32.0 * 2.0).clamp(0.0, self.menu_most);
-                self.next_frame = Instant::now();
-            }
-            return;
-        }
         // (Over the list: the list scrolled, two rows a notch, the page once the list is at its end that way.)
         if let Some((_, _)) = self.pointer.filter(|(x, y)| *x >= self.list.x && *x < self.list.x + self.list.w && *y >= self.list.y && *y < self.list.y + self.list.h) {
-            let scroll = (self.scroll - delta as f32 / 120.0 * ROW_H * 2.0).clamp(0.0, self.list_most);
-            if scroll != self.scroll {
-                self.scroll = scroll;
+            let scroll = (self.scroll_to - delta as f32 / 120.0 * ROW_H * 2.0).clamp(0.0, self.list_most);
+            if scroll != self.scroll_to {
+                self.scroll_to = scroll;
                 self.next_frame = Instant::now();
                 return;
             }
-            self.page_scroll = (self.page_scroll - delta as f32 / 120.0 * NOTCH).clamp(0.0, self.page_most);
-            self.next_frame = Instant::now();
+            self.scroll_page(-delta as f32 / 120.0 * NOTCH);
             return;
         }
         let Some((x, _)) = self.pointer.filter(|(x, y)| self.over_plot(*x, *y)) else {
             // (Elsewhere: the page scrolled, where it is taller than the window.)
-            self.page_scroll = (self.page_scroll - delta as f32 / 120.0 * NOTCH).clamp(0.0, self.page_most);
-            self.next_frame = Instant::now();
+            self.scroll_page(-delta as f32 / 120.0 * NOTCH);
             return;
         };
+        self.zoom(((x - self.plot.x) / self.plot.w).clamp(0.0, 1.0) as f64, delta as f64 / 120.0);
+    }
+
+    /// The page scrolled `by` as many DIPs down.
+    fn scroll_page(&mut self, by: f32) {
+        self.page_to = (self.page_to + by).clamp(0.0, self.page_most);
+        self.next_frame = Instant::now();
+    }
+
+    /// The range made shorter by `notches` of the wheel (longer, less than none), about what is `share` of the way
+    /// along it.
+    fn zoom(&mut self, share: f64, notches: f64) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as u32);
         let (from, till) = self.bounds(now);
         let span = (till - from) as f64;
-        let share = ((x - self.plot.x) / self.plot.w).clamp(0.0, 1.0) as f64;
         let about = from as f64 + share * span;
-        let to_span = (span * 0.8f64.powf(delta as f64 / 120.0)).clamp(SHORTEST as f64, SECONDS as f64);
+        let to_span = (span * 0.8f64.powf(notches)).clamp(SHORTEST as f64, SECONDS as f64);
         // (A range that follows the present goes on following it, made shorter or longer up to it: what is under the
         // pointer slides on in any case. One that does not, about what is under the pointer.)
         if self.view.live {
@@ -1918,16 +2021,12 @@ impl Viewer {
 
     /// Esc: back to the last ten minutes, where another range is shown (whether it was).
     pub fn escape(&mut self) -> bool {
-        if self.menu.take().is_some() {
-            self.next_frame = Instant::now();
-            return true;
-        }
         self.pick = None;
         self.held = None;
-        if self.view == View::LAST {
+        if self.range_chosen() == View::LAST {
             return false;
         }
-        self.look(View::LAST);
+        self.turn(View::LAST);
         true
     }
 
@@ -1982,7 +2081,8 @@ impl Viewer {
     /// Scrolled to the page's foot, or its top (for pictures).
     #[cfg(test)]
     pub fn pretend_scrolled(&mut self, to_foot: bool) {
-        self.page_scroll = if to_foot { 1e6 } else { 0.0 };
+        self.page_to = if to_foot { 1e6 } else { 0.0 };
+        self.page_scroll = self.page_to;
     }
 
     /// Zoomed to `view`, the pointer at (`x`, `y`) (for pictures).
@@ -2327,7 +2427,7 @@ fn last_parts(second: &Second, lang: Lang) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     parts.extend(part("CPU", second.get(Field::CpuTemp), second.get(Field::CpuPower)));
     // (The card's hot spot where it is read, named so: its warmest point, not its temperature.)
-    let gpu = if second.get(Field::GpuHotSpot).is_some() { lang.pick("显卡热点", "GPU hot spot") } else { lang.pick("显卡", "GPU") };
+    let gpu = if second.get(Field::GpuHotSpot).is_some() { lang.pick("GPU 热点", "GPU hot spot") } else { "GPU" };
     parts.extend(part(gpu, second.get(Field::GpuHotSpot).or(second.get(Field::GpuTemp)), second.get(Field::GpuPower)));
     parts
 }
@@ -2510,7 +2610,7 @@ mod tests {
             viewer.choose(field);
         }
         let panes = panes(&viewer.lines, Lang::Zh);
-        assert_eq!(panes, [("CPU", vec![Field::CpuTemp, Field::CpuPower]), ("显卡", vec![Field::GpuTemp]), ("其他", vec![Field::NetUp])]);
+        assert_eq!(panes, [("CPU", vec![Field::CpuTemp, Field::CpuPower]), ("GPU", vec![Field::GpuTemp]), ("其他", vec![Field::NetUp])]);
         assert_eq!([Field::CpuTemp, Field::GpuTemp, Field::MemoryLoad].map(place_in_group), [0; 3]);
         assert_eq!([Field::CpuPower, Field::NetUp, Field::GpuFan].map(place_in_group), [1, 4, 6]);
         assert!(GROUPS.iter().all(|(.., fields)| fields.len() <= COLOURS), "no colour twice on a chart");
