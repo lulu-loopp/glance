@@ -159,6 +159,9 @@ thread_local! {
     static DRAWN: RefCell<HashMap<(Where, u64), (Row, f32)>> = RefCell::new(HashMap::new());
     /// Rows taken out, each fading where it was drawn last (in the lane or in a shape), since when.
     static LEAVING: RefCell<Vec<(Where, Row, f32, Instant)>> = const { RefCell::new(Vec::new()) };
+    /// How far the line of those done has come, and how many it last counted: it comes as the first is done, once the
+    /// items it takes the place of have moved off it, and goes as the last is taken out (none: not drawn yet).
+    static DONE_LINE: RefCell<Option<(crate::ui::motion::Transition, usize)>> = const { RefCell::new(None) };
     /// Whether each list was drawn before, by `Where`, and since when a row new in one after that fades in.
     static LISTED: RefCell<[bool; 2]> = const { RefCell::new([false; 2]) };
     static CAME: RefCell<HashMap<(Where, u64), Instant>> = RefCell::new(HashMap::new());
@@ -319,6 +322,25 @@ pub fn toggle_open() {
         let keys: Vec<u64> = DRAWN.with_borrow(|drawn| drawn.iter().filter(|((at, _), (row, _))| *at == Where::Lane && row.done).map(|((_, key), _)| *key).collect());
         removed_from(Where::Lane, &keys);
     }
+}
+
+/// How clear the line of those done is at `now` with `done` of them, whether it is on its way, and how many it says (see
+/// `DONE_LINE`).
+fn done_line(done: usize, now: Instant) -> (f32, bool, usize) {
+    use crate::ui::motion::{leaving, Transition, LEAVE, LINEAR, REDUCED};
+    let to = if done > 0 { 1.0 } else { 0.0 };
+    DONE_LINE.with_borrow_mut(|line| {
+        let (way, counted) = line.get_or_insert_with(|| (Transition::settled(to), done));
+        if done > 0 {
+            *counted = done;
+        }
+        let ways = if crate::ui::motion::reduced() { ((REDUCED, LINEAR), (REDUCED, LINEAR)) } else { ((MOVE, LINEAR), (leaving(MOVE), LEAVE)) };
+        let moving = way.toward(to, now, ways.0, ways.1);
+        // (Coming, in the second half of the time the items take to move off its place.)
+        let at = way.value(now);
+        let seen = if done > 0 { (2.0 * at - 1.0).clamp(0.0, 1.0) } else { at };
+        (seen, moving, *counted)
+    })
 }
 
 /// How open those done are drawn at `now` (see `OPENING`), and whether it is still on its way.
@@ -530,6 +552,8 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
     // (Those done fading in as they open.)
     let (opened, opening) = opening(now);
     moving |= opening;
+    let (line, line_moving, counted) = done_line(done, now);
+    moving |= line_moving;
     frame.clip(left - 4.0, top, width + 8.0, tall);
     moving |= paint_leaving(frame, scene, (left, top, width), Where::Lane, now);
     MOVING.with(|was| was.set(moving));
@@ -548,8 +572,14 @@ pub(super) fn paint(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f
     if more > 0 {
         said_more(frame, more, top + fit_undone as f32 * ROW);
     }
-    if done > 0 {
-        paint_done_head(frame, scene, (left, top + done_head, width), done, opened, hits);
+    if line > 0.0 {
+        let mut pressed = Vec::new();
+        frame.fade(line);
+        paint_done_head(frame, scene, (left, top + done_head, width), counted, opened, &mut pressed);
+        frame.unfade();
+        if done > 0 {
+            hits.extend(pressed);
+        }
         if done_more > 0 {
             said_more(frame, done_more, top + tall - MORE);
         }
@@ -863,6 +893,27 @@ pub(super) fn paint_bench(frame: &dyn Canvas, scene: &Scene, (x, y, w, h): (f32,
         paint_row(frame, scene, (x, top + at, w), row, fade, edit, hits);
     }
     frame.unclip();
+}
+
+#[cfg(test)]
+mod done {
+    use super::*;
+
+    /// The line of those done comes once what it takes the place of has moved off it, and goes with the last of them,
+    /// saying how many there were.
+    #[test]
+    fn the_line_of_those_done_comes_after_the_items_move() {
+        let start = Instant::now();
+        assert_eq!(done_line(0, start), (0.0, false, 0));
+        assert_eq!(done_line(1, start), (0.0, true, 1));
+        assert_eq!(done_line(1, start + MOVE / 4).0, 0.0);
+        let near = done_line(2, start + MOVE * 3 / 4);
+        assert!(near.0 > 0.3 && near.0 < 0.7 && near.2 == 2, "{near:?}");
+        assert_eq!(done_line(2, start + MOVE), (1.0, false, 2));
+        let going = done_line(0, start + MOVE);
+        assert!(going.0 > 0.99 && going.1 && going.2 == 2);
+        assert_eq!(done_line(0, start + MOVE * 2).0, 0.0);
+    }
 }
 
 #[cfg(test)]

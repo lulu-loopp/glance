@@ -9698,6 +9698,10 @@ impl Ui {
             if page == Page::General && self.general_has_news() {
                 fill(frame, palette.selection, r.x + r.w - 20.0, cy - 3.0, 6.0, 6.0, 3.0);
             }
+            // (Its focus drawn here, whatever page is shown: the disk's and the history's have no list to draw it over.)
+            if self.keyboard && self.focus.as_ref() == Some(&target) {
+                controls::ring(frame, palette, r, -1.0);
+            }
             self.targets.push((r, target));
         }
         // The mark on the page shown going to it from the one shown before as Windows' own does (as the monitor's tabs'
@@ -10655,7 +10659,7 @@ impl Ui {
         }
         // The focus, shown once the keyboard is in use.
         if self.keyboard {
-            if let Some(focus) = &self.focus {
+            if let Some(focus) = self.focus.as_ref().filter(|focus| !matches!(focus, Target::Nav(_))) {
                 if let Some((r, target)) = self.targets.iter().find(|(_, target)| target == focus) {
                     // A skin's target holds its label flush with the card's
                     // edge, so its ring keeps some room; the rest hug theirs.
