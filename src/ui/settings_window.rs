@@ -7321,8 +7321,8 @@ impl Ui {
             };
         }
         match id {
-            "cpu" => ("CPU".into(), Some(info.cpu_name.clone())),
-            _ if id.starts_with("gpu:") => ("GPU".into(), info.gpu_of(id).map(|i| info.gpus[i].name.clone())),
+            "cpu" => ("CPU".into(), Some(super::text::chip(&info.cpu_name))),
+            _ if id.starts_with("gpu:") => ("GPU".into(), info.gpu_of(id).map(|i| super::text::chip(&info.gpus[i].name))),
             "memory" => (p("内存", "Memory"), info.memory_modules.clone()),
             "network" => (p("网络", "Network"), Some(info.network_adapter.clone().unwrap_or_else(|| p("所有物理网卡的上传与下载速度", "Upload and download across all physical adapters")))),
             "disk" => (p("磁盘", "Disk"), (!info.drives.is_empty()).then(|| info.drives.join(pick(lang, "、", ", ")))),
