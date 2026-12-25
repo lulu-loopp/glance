@@ -68,6 +68,7 @@ features = [
     "Devices_Power",
     "Gaming_Input",
     "System_Power",
+    "Data_Text",
     "Data_Xml_Dom",
     "Media_Control",
     "Storage_Streams",

@@ -11,20 +11,19 @@ pub mod thread;
 
 use std::cell::RefCell;
 
-use super::typing::{at_point, caret_at, height_of, line_of, Typing};
+use super::typing::{at_point, caret_at, height_of, line_of, place_at, Edit, Held, Lines, Typing};
 use std::rc::Rc;
 
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT};
 use windows::Win32::Graphics::DirectWrite::{IDWriteTextLayout, DWRITE_HIT_TEST_METRICS};
 use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, InvalidateRect, ScreenToClient, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::System::DataExchange::{AddClipboardFormatListener, EmptyClipboard, RemoveClipboardFormatListener, SetClipboardData};
+use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -32,9 +31,8 @@ use windows::Win32::UI::Input::Ime::{
     ImmAssociateContextEx, HIMC, IACE_DEFAULT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_X,
-};
+    EnableWindow, GetKeyState, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCaretBlinkTime, GetClientRect, GetMessageW, GetWindowRect, IsWindow, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HTCAPTION, HTCLIENT, IDC_ARROW, IDC_IBEAM, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
@@ -286,30 +284,6 @@ impl Colours {
     }
 }
 
-/// The text on the clipboard, its lines broken by `\n` alone, its tabs as spaces and nothing else unprintable.
-fn clipboard_text(owner: HWND) -> Vec<u16> {
-    let text = crate::clipboard::text(owner).unwrap_or_default().replace('\t', " ");
-    text.chars().filter(|&c| c == '\n' || !c.is_control()).collect::<String>().encode_utf16().collect()
-}
-
-/// `text` put on the clipboard.
-fn copy_text(owner: HWND, text: &[u16]) {
-    let Some(_opened) = crate::clipboard::open(owner) else { return };
-    unsafe {
-        let _ = EmptyClipboard();
-        if let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, (text.len() + 1) * 2) {
-            let units = GlobalLock(memory) as *mut u16;
-            if !units.is_null() {
-                std::ptr::copy_nonoverlapping(text.as_ptr(), units, text.len());
-                *units.add(text.len()) = 0;
-                let _ = GlobalUnlock(memory);
-                // (The clipboard owns it from here.)
-                let _ = SetClipboardData(TEXT, Some(HANDLE(memory.0)));
-            }
-        }
-    }
-}
-
 /// The window while it is up.
 struct Dialog {
     hwnd: HWND,
@@ -341,6 +315,7 @@ struct Dialog {
     lights: super::motion::Lights<Hit>,
     /// Words being selected with the pointer, or the scroll bar held (this far down its thumb).
     selecting: bool,
+    clicks: super::keys::Clicks,
     held: Option<f32>,
     focus: Hit,
     /// The focus shown, as it is once the keyboard has moved it.
@@ -409,6 +384,7 @@ impl Dialog {
             pressed: None,
             lights: Default::default(),
             selecting: false,
+            clicks: Default::default(),
             held: None,
             keyboard: false,
             caret_on: true,
@@ -584,8 +560,8 @@ impl Dialog {
         self.pointer = Some((x, y));
         if self.selecting {
             let inside = self.words_inside;
-            let at = at_point(&self.words_layout(), x - inside.x, y - inside.y + self.typing.top);
-            self.typing.go(at, true);
+            let at = place_at(&self.words_layout(), x - inside.x, y - inside.y + self.typing.top);
+            self.typing.drag(at);
             self.redraw();
         } else if let Some(grab) = self.held {
             let (start, length, thumb) = self.track;
@@ -606,8 +582,9 @@ impl Dialog {
             Some(Hit::Words) => {
                 self.focus_on(Hit::Words);
                 let inside = self.words_inside;
-                let at = at_point(&self.words_layout(), x - inside.x, y - inside.y + self.typing.top);
-                self.typing.go(at, shift);
+                let at = place_at(&self.words_layout(), x - inside.x, y - inside.y + self.typing.top);
+                let twice = self.clicks.press(POINT { x: (x * self.scale) as i32, y: (y * self.scale) as i32 }) == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK;
+                self.typing.press(at, shift, twice);
                 self.selecting = true;
             }
             Some(Hit::Thumb) => {
@@ -684,12 +661,6 @@ impl Dialog {
         let fixed = self.written_fixed();
         let typing = &mut self.typing;
         match key {
-            VK_LEFT | VK_RIGHT => {
-                let forward = key == VK_RIGHT;
-                let selection = typing.selection();
-                let to = if !shift && !selection.is_empty() { if forward { selection.end } else { selection.start } } else { typing.step(typing.caret, forward) };
-                typing.go(to, shift);
-            }
             VK_UP | VK_DOWN => {
                 let layout = self.words_layout();
                 let typing = &mut self.typing;
@@ -698,33 +669,22 @@ impl Dialog {
                 let to = if y < 0.0 { 0 } else if y > height_of(&layout) { typing.text.len() } else { at_point(&layout, x, y) };
                 typing.go(to, shift);
             }
-            VK_HOME | VK_END if ctrl => typing.go(if key == VK_HOME { 0 } else { typing.text.len() }, shift),
-            VK_HOME | VK_END => {
+            VK_HOME | VK_END if !ctrl => {
                 let (start, end) = line_of(&self.words_layout(), self.typing.caret);
                 self.typing.go(if key == VK_HOME { start } else { end }, shift);
             }
-            VK_BACK | VK_DELETE | VK_RETURN if fixed => return,
-            VK_BACK | VK_DELETE => typing.erase(key == VK_DELETE),
+            VK_RETURN if fixed => return,
             VK_RETURN => typing.put(&[u16::from(b'\n')]),
-            VK_A if ctrl => {
-                typing.anchor = 0;
-                typing.caret = typing.text.len();
+            // (As in every box: see `typing::Edit`. Sent, it is read alone: what would be cut, copied.)
+            _ => {
+                let held = Held { shift, ctrl };
+                let edit = match Edit::of(key, held) {
+                    Some(Edit::Cut) if fixed => Edit::Copy,
+                    Some(edit) if !(fixed && edit.writes()) => edit,
+                    _ => return,
+                };
+                super::typing::edit(self.hwnd, edit, held, Lines::Many, &mut |change| change(&mut self.typing));
             }
-            VK_C | VK_X if ctrl => {
-                let selection = typing.selection();
-                if !selection.is_empty() {
-                    copy_text(self.hwnd, &self.typing.text[selection]);
-                    if key == VK_X && !fixed {
-                        self.typing.put(&[]);
-                    }
-                }
-            }
-            VK_V if ctrl && fixed => return,
-            VK_V if ctrl => {
-                let pasted = clipboard_text(self.hwnd);
-                self.typing.put(&pasted);
-            }
-            _ => return,
         }
         self.caret_on = true;
         self.redraw();
@@ -1136,7 +1096,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            with(hwnd, |dialog| dialog.key(VIRTUAL_KEY(wparam.0 as u16), held(VK_SHIFT), held(VK_CONTROL)));
+            with(hwnd, |dialog| dialog.key(VIRTUAL_KEY(wparam.0 as u16), Held::now().shift, Held::now().ctrl));
             LRESULT(0)
         }
         WM_CHAR => {

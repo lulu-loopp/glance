@@ -1464,6 +1464,16 @@ impl Controller {
                     _ => {}
                 }
             }
+            // Words written on a panel or a widget: the pointer's in them as in every box.
+            if matches!(msg.message, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | crate::ui::window::CAPTURE_LOST) {
+                let theirs = match owner {
+                    Some(at) => panels[at].hand_on_words(msg.message, lparam_point(msg.lParam)),
+                    None => widgets.hand_on_words(msg.hwnd, msg.message, lparam_point(msg.lParam)),
+                };
+                if theirs {
+                    continue;
+                }
+            }
             // A button of a panel pressed, as the pointer holds it (drawn smaller), or let go (springing back): whatever
             // the press or the letting go then does.
             if let Some(at) = owner {
@@ -3344,6 +3354,8 @@ struct Panel<'a> {
     badge_last: Option<(f32, Option<Limit>)>,
     /// The presses on its edges, to tell a double click on them: the panel back to its own size (see `restore`).
     edge_clicks: crate::ui::keys::Clicks,
+    /// The pointer on the words written on it (see `hand_on_words`).
+    on_words: crate::ui::hand::OnWords,
     /// Going back to its own size, an edge double-clicked: since when, from what size to what, the edges pressed (the
     /// corner across from them stays where the panel was moved away from its edge), and where it was then.
     restoring: Option<(Instant, f32, f32, Edges, RECT)>,
@@ -3500,6 +3512,7 @@ impl<'a> Panel<'a> {
             largest: SIZES.1,
             sizing: None,
             edge_clicks: crate::ui::keys::Clicks::default(),
+            on_words: Default::default(),
             restoring: None,
             rack_seen: crate::ui::motion::Transition::settled(0.0),
             badge_seen: crate::ui::motion::Transition::settled(0.0),
@@ -3887,6 +3900,17 @@ impl<'a> Panel<'a> {
             self.stop_naming(false);
             crate::ui::todo::begin(&self.window, into);
             self.next_frame = Instant::now();
+        }
+    }
+
+    /// What is written on its lanes written in as `write_todo` has it, pressed on `hit` at `client`: the caret put where
+    /// its words were pressed.
+    fn write_at(&mut self, hit: Hit, into: crate::ui::todo::Into, client: POINT) {
+        self.write_todo(into);
+        let left = self.hits.iter().find(|region| region.4 == hit).map(|region| region.0);
+        if let Some(left) = left.filter(|_| crate::ui::hand::writing_in(self.window.hwnd, hit)) {
+            let how = crate::ui::typing::Hand::Pressed { extend: false, twice: false };
+            crate::ui::hand::act(self.window.hwnd, hit, &self.gfx, self.theme.body, self.dips(client).0 - left, how);
         }
     }
 
@@ -4546,6 +4570,46 @@ impl<'a> Panel<'a> {
     /// `grip_at`) to move it.
     /// The pointer's button gone down at `client`: what it went down on held down, drawn smaller as long as it is (see
     /// `thumb::Dots::light`).
+    /// The pointer pressed (`WM_LBUTTONDOWN`), moved or let go at `client` where words written on the panel are written
+    /// in: the caret put there, a word chosen by a double press, more chosen as it moves held down (see
+    /// `typing::Hand`). Whether it was theirs.
+    fn hand_on_words(&mut self, message: u32, client: POINT) -> bool {
+        use crate::ui::hand;
+        use crate::ui::typing::{Hand, Held};
+        let owner = self.window.hwnd;
+        let over = |panel: &Panel| {
+            let hit = panel.hit_at(client).filter(|hit| panel.on_panel(client) && hand::writes(*hit))?;
+            Some((hit, panel.hits.iter().find(|region| region.4 == hit)?.0))
+        };
+        let how = match message {
+            WM_LBUTTONDOWN => {
+                let Some((hit, left)) = over(self) else { return false };
+                let twice = self.on_words.clicks.press(client) == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK;
+                if !hand::writing_in(owner, hit) {
+                    return false;
+                }
+                self.on_words.held = Some((hit, left));
+                let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(owner) };
+                Hand::Pressed { extend: Held::now().shift, twice }
+            }
+            WM_MOUSEMOVE if self.on_words.held.is_some() => Hand::Moved,
+            WM_LBUTTONUP if self.on_words.held.take().is_some() => {
+                crate::ui::window::let_go_of_capture(owner);
+                return true;
+            }
+            crate::ui::window::CAPTURE_LOST => {
+                self.on_words.held = None;
+                return false;
+            }
+            _ => return false,
+        };
+        let Some((hit, left)) = self.on_words.held else { return false };
+        let into = self.dips(client).0 - left;
+        hand::act(owner, hit, &self.gfx, self.theme.body, into, how);
+        self.next_frame = Instant::now();
+        true
+    }
+
     fn hold_down(&mut self, client: POINT, now: Instant) {
         self.held_down = self.on_panel(client).then(|| self.hit_at(client)).flatten();
         self.next_frame = now;
@@ -6292,7 +6356,7 @@ impl<'a> Panel<'a> {
         match hit {
             Some(Hit::Todo(hit)) => match crate::ui::todo::pressed(hit) {
                 crate::ui::todo::Act::Nothing => {}
-                crate::ui::todo::Act::Write => self.write_todo(crate::ui::todo::Into::Field),
+                crate::ui::todo::Act::Write => self.write_at(Hit::Todo(hit), crate::ui::todo::Into::Field, client),
                 crate::ui::todo::Act::Edit(n, item) => self.edit_todo(hit, n, item, client),
                 crate::ui::todo::Act::Pick(of) => {
                     if let Some(anchor) = self.on_screen(Hit::Todo(hit)) {
@@ -6309,7 +6373,7 @@ impl<'a> Panel<'a> {
                         self.eventing = Some(key);
                     }
                 }
-                crate::ui::calendar::Act::Write => self.write_todo(crate::ui::todo::Into::Form),
+                crate::ui::calendar::Act::Write => self.write_at(Hit::Calendar(hit), crate::ui::todo::Into::Form, client),
                 crate::ui::calendar::Act::Pick => {
                     if let (Some(anchor), Some(placement)) = (self.on_screen(Hit::Calendar(view::calendar::CalendarHit::When)), self.placement.as_ref()) {
                         crate::ui::pick::open_form(self.window.hwnd, anchor, placement.panel, self.menu_look(), self.lang, crate::ui::calendar::grid(&self.drawn, self.lang));

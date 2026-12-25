@@ -16,10 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, PostMessageW, SetForegroundWindow, WM_APP, WM_CHAR, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP};
 
-use super::typing::Typing;
+use super::typing::{Hand, Held, Place, Typing};
 use super::view::naming::{NameWritten, Named};
 use super::window::Window;
 use crate::station::apps::App;
@@ -321,16 +321,28 @@ fn heard(owner: HWND) -> Option<bool> {
     done
 }
 
+/// Where in the name written in where it shows in the window `owner` a point `into` DIPs across its field is.
+fn place(owner: HWND, gfx: &super::gfx::Gfx, into: f32) -> Option<Place> {
+    let drawn = super::view::naming::drawn()?;
+    let text = WRITING.with_borrow(|writing| writing.as_ref().filter(|writing| writing.owner == owner.0 as isize).map(|writing| writing.typing.string()))?;
+    let layout = gfx.layout(&text, drawn.font, 10_000.0, super::canvas::Align::Start);
+    Some(super::typing::place_at(&layout, (into - drawn.words).max(0.0), drawn.font.size / 2.0))
+}
+
+/// The pointer on the name written in in the window `owner`, which takes the keys for it, `into` DIPs across its field:
+/// `how` it is there (see `typing::Hand`).
+pub fn by_hand(owner: HWND, gfx: &super::gfx::Gfx, into: f32, how: Hand) {
+    if let Some(at) = place(owner, gfx, into) {
+        written(|typing| typing.by_hand(at, how));
+    }
+}
+
 /// A press on the name written in where it shows in `window`, `into` DIPs across its field (with Shift, the selection
 /// to there): the caret put there, the keys taken again where they were given back.
 pub fn press(window: &Window, gfx: &super::gfx::Gfx, into: f32) {
     let owner = window.hwnd;
-    let Some(drawn) = super::view::naming::drawn() else { return };
-    let Some(text) = WRITING.with_borrow(|writing| writing.as_ref().filter(|writing| writing.owner == owner.0 as isize).map(|writing| writing.typing.string())) else { return };
-    let layout = gfx.layout(&text, drawn.font, 10_000.0, super::canvas::Align::Start);
-    let at = super::typing::at_point(&layout, (into - drawn.words).max(0.0), drawn.font.size / 2.0);
-    let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
-    if put_caret(owner, at, shift, unsafe { GetForegroundWindow() }) {
+    let Some(at) = place(owner, gfx, into) else { return };
+    if put_caret(owner, at.caret, Held::now().shift, unsafe { GetForegroundWindow() }) {
         super::keys::take(owner, Rc::new(answer));
         window.take_keys(true);
     }
@@ -422,8 +434,8 @@ pub fn placed(owner: HWND, field: RECT, scale: f32) {
 
 /// A message for the window a name is written in while it takes the keys (see `ui::keys::Answer`): Enter keeps what is
 /// written (told as `keys::LEFT` with `KEEP`; one to be tried, tried while the keys stay), Esc is not its (the keys
-/// given back leave it), the rest write in it: the caret moved (with Shift, the selection), words erased, all chosen,
-/// a line pasted, what is typed put in. Nothing is written while what was is tried.
+/// given back leave it), the rest write in it, as in every box (see `typing::key`). Nothing is written while what was
+/// is tried.
 fn answer(hwnd: HWND, message: u32, wparam: WPARAM, _lparam: LPARAM) -> Option<Option<LRESULT>> {
     match message {
         WM_KEYDOWN => {
@@ -435,27 +447,7 @@ fn answer(hwnd: HWND, message: u32, wparam: WPARAM, _lparam: LPARAM) -> Option<O
                 enter(hwnd);
                 return Some(Some(LRESULT(0)));
             }
-            let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } < 0;
-            let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
-            let pasted = (ctrl && key.0 == u16::from(b'V')).then(|| crate::clipboard::text(hwnd).unwrap_or_default());
-            written(|typing| match key {
-                VK_LEFT => typing.go(if typing.caret != typing.anchor && !shift { typing.selection().start } else { typing.step(typing.caret, false) }, shift),
-                VK_RIGHT => typing.go(if typing.caret != typing.anchor && !shift { typing.selection().end } else { typing.step(typing.caret, true) }, shift),
-                VK_HOME => typing.go(0, shift),
-                VK_END => typing.go(typing.text.len(), shift),
-                VK_BACK => typing.erase(false),
-                VK_DELETE => typing.erase(true),
-                _ if ctrl && key.0 == u16::from(b'A') => {
-                    typing.go(0, false);
-                    typing.go(typing.text.len(), true);
-                }
-                // (One line of what was pasted: a name is a line.)
-                _ if pasted.is_some() => {
-                    let line: Vec<u16> = pasted.as_deref().unwrap_or_default().lines().next().unwrap_or_default().encode_utf16().collect();
-                    typing.put(&line);
-                }
-                _ => {}
-            });
+            super::typing::key(hwnd, key, Held::now(), &mut |change| written(|typing| change(typing)));
             Some(Some(LRESULT(0)))
         }
         WM_CHAR => {

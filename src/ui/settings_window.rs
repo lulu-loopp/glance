@@ -34,10 +34,9 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::Input::Ime::{ImmAssociateContextEx, ImmGetVirtualKey, HIMC, IACE_DEFAULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_A, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_C, VK_V, VK_X, VK_PROCESSKEY, VK_LEFT, VK_MENU,
+    GetKeyState, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_PROCESSKEY, VK_LEFT, VK_MENU,
     VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
-};
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, LoadCursorW, LoadImageW,
     EVENT_SYSTEM_FOREGROUND, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, IsWindowVisible, MessageBoxW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, MB_ICONINFORMATION, MB_OK, WM_CLOSE,
@@ -2890,6 +2889,8 @@ struct Ui {
     needs_modifier: bool,
     /// A board's sensor being named, in its row.
     renaming: Option<Renaming>,
+    /// The words being written pressed and held (see `hand_on_words`).
+    on_words: bool,
     subscribing: Subscribing,
     dav: Dav,
     weather_search: WeatherSearch,
@@ -3251,6 +3252,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             recording: None,
             needs_modifier: false,
             renaming: None,
+            on_words: false,
             subscribing: Subscribing::default(),
             dav: Dav::default(),
             weather_search: WeatherSearch::default(),
@@ -3664,7 +3666,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             with_ui(|ui| {
                 let (x, y) = (x as f32 / ui.scale, y as f32 / ui.scale);
                 if !ui.press_disk(x, y, message == WM_LBUTTONDBLCLK) && !ui.press_history(x, y, message == WM_LBUTTONDBLCLK) {
-                    ui.press(x, y);
+                    ui.press(x, y, message == WM_LBUTTONDBLCLK);
                 }
             });
             LRESULT(0)
@@ -6292,7 +6294,9 @@ impl Ui {
     /// input method let in for the words (the window takes none otherwise: see `create`). A key that began it (Space)
     /// types nothing there.
     fn begin_naming(&mut self, of: Named, called: &str, most: usize) {
-        let mut typing = super::typing::Typing::most(most);
+        // (A key's and a password's are not to be read out of their box.)
+        let secret = matches!(of, Named::Key(..) | Named::Dav(DavField::Password));
+        let mut typing = if secret { super::typing::Typing::secret(most) } else { super::typing::Typing::most(most) };
         typing.put(&called.encode_utf16().collect::<Vec<u16>>());
         typing.go(0, false);
         typing.go(typing.text.len(), true);
@@ -6424,42 +6428,8 @@ impl Ui {
                 return false;
             }
             _ => {
-                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-                let hwnd = self.hwnd;
-                let pasted = (ctrl && key == VK_V).then(|| crate::clipboard::text(hwnd).unwrap_or_default());
                 let Some(renaming) = self.renaming.as_mut() else { return false };
-                let masked = renaming.masked();
-                let typing = &mut renaming.typing;
-                match key {
-                    VK_LEFT | VK_RIGHT => {
-                        let forward = key == VK_RIGHT;
-                        let selection = typing.selection();
-                        let to = if !shift && !selection.is_empty() { if forward { selection.end } else { selection.start } } else { typing.step(typing.caret, forward) };
-                        typing.go(to, shift);
-                    }
-                    VK_HOME => typing.go(0, shift),
-                    VK_END => typing.go(typing.text.len(), shift),
-                    VK_BACK | VK_DELETE => typing.erase(key == VK_DELETE),
-                    VK_A if ctrl => {
-                        typing.go(0, false);
-                        typing.go(typing.text.len(), true);
-                    }
-                    // (A key written is not copied out.)
-                    VK_C | VK_X if ctrl && !masked => {
-                        let selection = typing.selection();
-                        if !selection.is_empty() {
-                            let text = String::from_utf16_lossy(&typing.text[selection]);
-                            if crate::clipboard::put(hwnd, &[(crate::clipboard::TEXT, crate::clipboard::utf16_z(&text))]) && key == VK_X {
-                                typing.put(&[]);
-                            }
-                        }
-                    }
-                    VK_V if ctrl => {
-                        let line: Vec<u16> = pasted.as_deref().unwrap_or_default().lines().next().unwrap_or_default().encode_utf16().collect();
-                        typing.put(&line);
-                    }
-                    _ => {}
-                }
+                super::typing::key(self.hwnd, key, super::typing::Held { shift, ..super::typing::Held::now() }, &mut |change| change(&mut renaming.typing));
                 renaming.blink_from = Instant::now();
             }
         }
@@ -6501,23 +6471,22 @@ impl Ui {
         matches!((field, self.pointer), (Some(field), Some((x, y))) if x >= field.x && x < field.x + field.w && y >= field.y && y < field.y + field.h)
     }
 
-    /// Where in the name being written a caret put at `x` (the window's DIPs) goes: between the characters nearest it.
-    fn rename_caret_at(&self, x: f32) -> usize {
-        let Some(renaming) = self.renaming.as_ref() else { return 0 };
-        let Some(field) = renaming.field else { return 0 };
-        let typing = &renaming.typing;
+    /// Where in the name being written a point at `x` (the window's DIPs) is.
+    fn rename_place(&self, x: f32) -> super::typing::Place {
+        let Some(renaming) = self.renaming.as_ref() else { return Default::default() };
+        let Some(field) = renaming.field else { return Default::default() };
         let font = Font::new(Family::Segoe, 14.0, 400.0);
-        let at = x - field.x + renaming.along;
-        let mut best = (0, at.abs());
-        let mut i = 0;
-        while i < typing.text.len() {
-            i = typing.step(i, true);
-            let off = (renaming.width_to(&self.gfx, font, i) - at).abs();
-            if off < best.1 {
-                best = (i, off);
-            }
+        renaming.typing.place_across(x - field.x + renaming.along, |n| renaming.width_to(&self.gfx, font, n))
+    }
+
+    /// The pointer at `(x, y)` in what is being written, `how` it is there.
+    fn hand_on_words(&mut self, x: f32, y: f32, how: super::typing::Hand) {
+        let at = if self.writing_words() { self.words_place(x, y) } else { self.rename_place(x) };
+        if let Some(renaming) = self.renaming.as_mut() {
+            renaming.typing.by_hand(at, how);
+            renaming.blink_from = Instant::now();
         }
-        best.0
+        self.next_frame = Instant::now();
     }
 
     /// The name of the sensor being named, written in its row: from `x`, `room` across, centred on `cy`, in `font`; in a
@@ -7720,6 +7689,9 @@ impl Ui {
     fn moved(&mut self, x: f32, y: f32) {
         let was = (self.hovered(), self.over_followed());
         self.pointer = Some((x, y));
+        if self.on_words {
+            return self.hand_on_words(x, y, super::typing::Hand::Moved);
+        }
         if let Some(disk) = self.disk.as_mut().filter(|_| self.page == Page::Disk) {
             disk.moved(x, y);
         }
@@ -7774,20 +7746,18 @@ impl Ui {
         self.pointer.is_some_and(|(x, y)| self.follows_pointer.iter().any(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h))
     }
 
-    fn press(&mut self, x: f32, y: f32) {
+    /// A press at `(x, y)` (the window's DIPs), the second of a double press where `twice`.
+    fn press(&mut self, x: f32, y: f32, twice: bool) {
         self.stop_drag();
         self.pointer = Some((x, y));
         // Pressed in the name being written, the caret goes there (with Shift, the selection to there); anywhere else,
         // the name is kept.
         if self.renaming.is_some() {
             if self.over_rename() {
-                let at = if self.writing_words() { self.words_caret_at(x, y) } else { self.rename_caret_at(x) };
-                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                if let Some(renaming) = self.renaming.as_mut() {
-                    renaming.typing.go(at, shift);
-                    renaming.blink_from = Instant::now();
-                }
-                self.next_frame = Instant::now();
+                // (Held, chosen from there as it moves: see `moved`.)
+                self.on_words = true;
+                unsafe { SetCapture(self.hwnd) };
+                self.hand_on_words(x, y, super::typing::Hand::Pressed { extend: super::typing::Held::now().shift, twice });
                 return;
             }
             // (A place found for the city written pressed: chosen as it is let go, the list there till then.)
@@ -7865,6 +7835,7 @@ impl Ui {
     fn let_go(&mut self) {
         // (What was held down springing back: see `lights`.)
         self.next_frame = Instant::now();
+        self.on_words = false;
         // A component in hand is put down nowhere: where it came from, it stays. (Taken up and not yet moved too:
         // left, it went on following the pointer with no button held, and the next press put it down.)
         if self.carry.take().is_some() {
@@ -7904,6 +7875,10 @@ impl Ui {
 
     fn release(&mut self, x: f32, y: f32) {
         self.pointer = Some((x, y));
+        if std::mem::take(&mut self.on_words) {
+            super::window::let_go_of_capture(self.hwnd);
+            return;
+        }
         // A press on the organizer's page let go: its own, wherever the pointer is now.
         if std::mem::take(&mut self.disk_pressed) {
             if let Some(disk) = self.disk.as_mut() {

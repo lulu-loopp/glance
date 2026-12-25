@@ -474,10 +474,10 @@ impl Ui {
         Some((self.gfx.wrapped(&renaming.typing.string(), WORDS_FONT, field.w), field, renaming.along))
     }
 
-    /// Where in the words being written a caret put at `(x, y)` (the window's DIPs) goes.
-    pub(super) fn words_caret_at(&self, x: f32, y: f32) -> usize {
-        let Some((layout, field, along)) = self.words_layout() else { return 0 };
-        crate::ui::typing::at_point(&layout, x - field.x, y - field.y + along)
+    /// Where in the words being written a point at `(x, y)` (the window's DIPs) is.
+    pub(super) fn words_place(&self, x: f32, y: f32) -> crate::ui::typing::Place {
+        let Some((layout, field, along)) = self.words_layout() else { return Default::default() };
+        crate::ui::typing::place_at(&layout, x - field.x, y - field.y + along)
     }
 
     /// A key down while words to send are written: Ctrl+Enter adds them, Escape leaves them; Enter begins a new line;
@@ -497,19 +497,11 @@ impl Ui {
             }
             _ => {}
         }
-        let hwnd = self.hwnd;
-        let pasted = (ctrl && key == VK_V).then(|| crate::clipboard::text(hwnd).unwrap_or_default());
-        let layout = if matches!(key, VK_UP | VK_DOWN | VK_HOME | VK_END) { self.words_layout() } else { None };
+        let layout = if !ctrl && matches!(key, VK_UP | VK_DOWN | VK_HOME | VK_END) { self.words_layout() } else { None };
         let Some(renaming) = self.renaming.as_mut() else { return false };
         let typing = &mut renaming.typing;
         match key {
             VK_RETURN => typing.put(&[u16::from(b'\n')]),
-            VK_LEFT | VK_RIGHT => {
-                let forward = key == VK_RIGHT;
-                let selection = typing.selection();
-                let to = if !shift && !selection.is_empty() { if forward { selection.end } else { selection.start } } else { typing.step(typing.caret, forward) };
-                typing.go(to, shift);
-            }
             // (Up from the first line, to the start; down from the last, to the end.)
             VK_UP | VK_DOWN => {
                 if let Some((layout, ..)) = &layout {
@@ -524,31 +516,18 @@ impl Ui {
                     typing.go(to, shift);
                 }
             }
-            VK_HOME | VK_END => {
+            VK_HOME | VK_END if !ctrl => {
                 if let Some((layout, ..)) = &layout {
                     let (start, end) = crate::ui::typing::line_of(layout, typing.caret);
                     typing.go(if key == VK_HOME { start } else { end }, shift);
                 }
             }
-            VK_BACK | VK_DELETE => typing.erase(key == VK_DELETE),
-            VK_A if ctrl => {
-                typing.go(0, false);
-                typing.go(typing.text.len(), true);
-            }
-            VK_C | VK_X if ctrl => {
-                let selection = typing.selection();
-                if !selection.is_empty() {
-                    let text = String::from_utf16_lossy(&typing.text[selection]);
-                    if crate::clipboard::put(hwnd, &[(crate::clipboard::TEXT, crate::clipboard::utf16_z(&text))]) && key == VK_X {
-                        typing.put(&[]);
-                    }
+            _ => {
+                let held = crate::ui::typing::Held { shift, ctrl };
+                if let Some(edit) = crate::ui::typing::Edit::of(key, held) {
+                    crate::ui::typing::edit(self.hwnd, edit, held, crate::ui::typing::Lines::Many, &mut |change| change(typing));
                 }
             }
-            VK_V if ctrl => {
-                let units: Vec<u16> = pasted.unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n").encode_utf16().collect();
-                typing.put(&units);
-            }
-            _ => {}
         }
         renaming.blink_from = Instant::now();
         self.next_frame = Instant::now();

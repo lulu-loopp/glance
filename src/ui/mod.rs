@@ -39,6 +39,7 @@ pub mod keys;
 pub mod menu;
 #[cfg(windows)]
 pub mod peek;
+pub mod hand;
 pub mod held;
 pub mod morph;
 pub mod motion;
@@ -58,6 +59,7 @@ pub(crate) mod picture;
 #[cfg(windows)]
 pub mod music;
 #[cfg(windows)]
+pub mod scroll;
 pub mod settings_window;
 #[cfg(windows)]
 pub mod skins;

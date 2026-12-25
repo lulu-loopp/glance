@@ -1870,6 +1870,9 @@ fn paint_form(frame: &dyn Canvas, scene: &Scene, (x, y, width): (f32, f32, f32),
     if form.writing {
         super::todo::caret_drawn((caret_x - shift, caret_top - row, caret_tall, font.size));
     }
+    if !form.text.is_empty() {
+        super::todo::words_drawn(-shift);
+    }
     // The chips: when it is, and after it an event's calendar.
     let chips = row + FORM_ROW + FORM_GAP;
     let line = |middle: f32| frame.line_top(small, middle);
