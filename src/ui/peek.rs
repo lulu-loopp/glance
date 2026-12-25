@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_V};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_RETURN};
 use windows::Win32::System::SystemServices::MK_LBUTTON;
-use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
 use windows_numerics::Matrix3x2;
 
 use super::canvas::{Align, Canvas, Font, Point};
@@ -29,7 +29,7 @@ use super::icons::Icon;
 use super::life::{Lives, Showing};
 use super::text::Lang;
 use super::theme::{Skin, Theme};
-use super::typing::Typing;
+use super::typing::{Edit, Held, Lines, Typing};
 use super::window::Window;
 use crate::mouse::Contact;
 use crate::nearby::{Asking, Offered, Receiving};
@@ -129,6 +129,23 @@ enum Got {
 }
 
 /// A part of it a press does something on.
+/// What of it the pointer is on, and how lit each part is as it comes and goes, how large as it is pressed.
+#[derive(Clone, Copy)]
+struct Under<'a> {
+    over: Option<Spot>,
+    lights: &'a super::motion::Lights<Spot>,
+}
+
+impl Under<'_> {
+    fn lit(&self, spot: Spot) -> f32 {
+        self.lights.lit(&spot, self.over == Some(spot))
+    }
+
+    fn pressed(&self, spot: Spot) -> f32 {
+        self.lights.pressed(&spot)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Spot {
     /// The whole of it (what comes, what came): the panel opened there.
@@ -285,6 +302,12 @@ pub struct Peek {
     trust: (u64, bool),
     pressed: Option<Spot>,
     over: Option<Spot>,
+    /// How lit what the pointer is over, or just left, is, and how large what it holds down is drawn (see
+    /// `motion::Lights`): whether any was on its way still as it was last drawn.
+    lights: super::motion::Lights<Spot>,
+    lighting: bool,
+    /// The presses in the PIN's box, to tell a double one.
+    clicks: super::keys::Clicks,
     /// Where what came was pressed (physical px), while it is: moved far enough, its picture is dragged off it into
     /// another program as the station's things are (see `lift`).
     held: Option<POINT>,
@@ -417,9 +440,16 @@ impl Peek {
             }
             self.stale = true;
         }
+        if self.lighting {
+            self.stale = true;
+        }
         if self.stale && self.plate.is_some() {
             self.stale = false;
-            if !self.draw() {
+            let whole = self.draw();
+            if self.lighting {
+                due = Some(Duration::ZERO);
+            }
+            if !whole {
                 // (Its picture still being made: told as it is, and looked at again meanwhile.)
                 self.stale = true;
                 due = Some(due.map_or(LOOK_EVERY, |due: Duration| due.min(LOOK_EVERY)));
@@ -492,7 +522,7 @@ impl Peek {
                 }
                 None => {
                     self.let_go_of_keys();
-                    self.written = Some(Written { job: *job, typing: Typing::most(PIN_MOST), tried: *tried, trying: false, blink: now, shaken: None, keys: false });
+                    self.written = Some(Written { job: *job, typing: Typing::secret(PIN_MOST), tried: *tried, trying: false, blink: now, shaken: None, keys: false });
                 }
             },
             _ => self.let_go_of_keys(),
@@ -643,6 +673,15 @@ impl Peek {
         let at = self.on_plate(msg.lParam);
         match msg.message {
             WM_MOUSEMOVE => {
+                if let (Some(Spot::Field), Some((x, _)), true) = (self.pressed, at, msg.wParam.0 & MK_LBUTTON.0 as usize != 0) {
+                    let place = self.pin_place(x);
+                    if let Some(written) = self.written.as_mut() {
+                        written.typing.drag(place);
+                        written.blink = now;
+                    }
+                    self.stale = true;
+                    return None;
+                }
                 let over = at.and_then(|at| self.spot_at(at));
                 if over != self.over {
                     self.over = over;
@@ -661,6 +700,7 @@ impl Peek {
             }
             WM_LBUTTONDOWN => {
                 self.pressed = at.and_then(|at| self.spot_at(at));
+                self.stale = true;
                 // What came, pressed: drawn in a little, the pointer kept as it moves off it (its picture may be
                 // dragged off).
                 if self.pressed == Some(Spot::Body) && matches!(self.plate, Some(Says::Came { .. })) && self.lifting.is_none() {
@@ -672,12 +712,17 @@ impl Peek {
                 }
                 // In the PIN's box: the caret where it was pressed, the keys taken again where they were given away.
                 if let (Some(Spot::Field), Some((x, _))) = (self.pressed, at) {
-                    let place = self.places.iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map(|place| place.0);
+                    let place = self.pin_place(x);
+                    let twice = self.clicks.press(windows::Win32::Foundation::POINT { x: msg.lParam.0 as i16 as i32, y: (msg.lParam.0 >> 16) as i16 as i32 }) == WM_LBUTTONDBLCLK;
                     if let Some(written) = self.written.as_mut() {
-                        written.typing.go(place.unwrap_or(written.typing.text.len()), false);
+                        written.typing.press(place, Held::now().shift, twice);
                         written.blink = now;
                     }
                     self.take_keys();
+                    // (Held, chosen from there as it moves, wherever it goes.)
+                    if let Some(drawn) = self.drawn.as_ref() {
+                        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(drawn.window.hwnd) };
+                    }
                     self.stale = true;
                 }
                 None
@@ -685,11 +730,22 @@ impl Peek {
             WM_LBUTTONUP => {
                 self.let_go_of_press();
                 let pressed = self.pressed.take();
+                self.stale |= pressed.is_some();
+                if let (Some(Spot::Field), Some(drawn)) = (pressed, self.drawn.as_ref()) {
+                    super::window::let_go_of_capture(drawn.window.hwnd);
+                }
                 let spot = at.and_then(|at| self.spot_at(at)).filter(|spot| Some(*spot) == pressed)?;
                 self.pressed_on(spot, now)
             }
             _ => None,
         }
+    }
+
+    /// Where in the PIN being written a point `x` DIPs across its plate is, by where its characters were drawn.
+    fn pin_place(&self, x: f32) -> super::typing::Place {
+        let Some(written) = self.written.as_ref() else { return Default::default() };
+        let last = self.places.last().map_or(0.0, |place| place.1);
+        written.typing.place_across(x, |n| self.places.iter().find(|place| place.0 == n).map_or(last, |place| place.1))
     }
 
     /// A press on `spot` let go on it.
@@ -811,40 +867,26 @@ impl Peek {
     /// is on the clipboard written; Enter gives the PIN, Escape cancels the sending.
     fn key(&mut self, key: VIRTUAL_KEY, now: Instant) {
         let Some(job) = self.written.as_ref().map(|written| written.job) else { return };
-        let held = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } < 0;
-        let (shift, ctrl) = (held(VK_SHIFT), held(VK_CONTROL));
+        let hwnd = self.drawn.as_ref().map(|drawn| drawn.window.hwnd).unwrap_or_default();
         match key {
             VK_RETURN => return self.give_pin(),
             VK_ESCAPE => {
                 crate::nearby::cancel(job);
                 return;
             }
-            VK_V if ctrl => {
-                let hwnd = self.drawn.as_ref().map(|drawn| drawn.window.hwnd).unwrap_or_default();
-                let text = crate::clipboard::text(hwnd).unwrap_or_default();
-                let plain: Vec<u16> = text.trim().chars().filter(|c| !c.is_control()).collect::<String>().encode_utf16().collect();
-                return self.write(&plain, now);
-            }
             _ => {}
         }
-        let Some(written) = self.written.as_mut() else { return };
-        let typing = &mut written.typing;
-        match key {
-            VK_BACK | VK_DELETE => typing.erase(key == VK_DELETE),
-            VK_LEFT | VK_RIGHT => {
-                let forward = key == VK_RIGHT;
-                let selection = typing.selection();
-                let to = if !shift && !selection.is_empty() { if forward { selection.end } else { selection.start } } else { typing.step(typing.caret, forward) };
-                typing.go(to, shift);
-            }
-            VK_HOME => typing.go(0, shift),
-            VK_END => typing.go(typing.text.len(), shift),
-            VK_A if ctrl => {
-                typing.go(0, false);
-                typing.go(typing.text.len(), true);
-            }
-            _ => return,
+        let held = Held::now();
+        let Some(edit) = Edit::of(key, held) else { return };
+        // (A PIN pasted is written without the spaces and breaks copied round it.)
+        if edit == Edit::Paste {
+            let text = crate::clipboard::text(hwnd).unwrap_or_default();
+            let plain: Vec<u16> = text.trim().chars().filter(|c| !c.is_control()).collect::<String>().encode_utf16().collect();
+            return self.write(&plain, now);
         }
+        // (Tried, it stays as it was given.)
+        let Some(written) = self.written.as_mut().filter(|written| !(written.trying && edit.writes())) else { return };
+        super::typing::edit(hwnd, edit, held, Lines::One, &mut |change| change(&mut written.typing));
         written.blink = now;
         self.stale = true;
     }
@@ -911,7 +953,9 @@ impl Peek {
         let mut whole = true;
         let mut spots = Vec::new();
         let mut places = Vec::new();
-        let (over, trust, away, copied) = (self.over, self.trust.1, self.away, self.copied);
+        let pressed = self.pressed.filter(|pressed| self.over == Some(*pressed));
+        self.lighting = self.lights.light(now, self.over.as_ref(), pressed.as_ref());
+        let (over, trust, away, copied) = (Under { over: self.over, lights: &self.lights }, self.trust.1, self.away, self.copied);
         // (Pressed to be dragged off: drawn in a little round its middle.)
         let held = if self.held.is_some() { super::view::PRESSED_IN } else { 1.0 };
         let plate = (WIDE, high);
@@ -1375,7 +1419,9 @@ fn words(says: &Says, lang: Lang) -> (String, String) {
 /// between its characters is in `places`. Whether all of it was drawn (its picture made).
 #[allow(clippy::too_many_arguments)]
 fn paint(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, state: (Option<Spot>, bool, bool, bool), frosted: bool, field: Option<&Field>, spots: &mut Vec<(f32, f32, f32, f32, Spot)>, places: &mut Vec<(usize, f32)>) -> bool {
-    paint_shown(frame, theme, lang, tall(says), &[Shown { says, opacity: 1.0, shift: 0.0, now: true }], state, frosted, field, spots, places)
+    let (over, trust, away, copied) = state;
+    let lights = super::motion::Lights::new();
+    paint_shown(frame, theme, lang, tall(says), &[Shown { says, opacity: 1.0, shift: 0.0, now: true }], (Under { over, lights: &lights }, trust, away, copied), frosted, field, spots, places)
 }
 
 /// What a plate shows as what it says gives way to what it says now (see `motion::Swap`): one of them, as clear as
@@ -1391,7 +1437,7 @@ struct Shown<'a> {
 /// `shown` drawn on it as it shows, cut at its plate. What it says now alone takes the pointer, the press and the keys:
 /// its parts put in `spots` and `places` where they are drawn (none while what it said goes).
 #[allow(clippy::too_many_arguments)]
-fn paint_shown(frame: &Frame, theme: &Theme, lang: Lang, height: f32, shown: &[Shown], state: (Option<Spot>, bool, bool, bool), frosted: bool, field: Option<&Field>, spots: &mut Vec<(f32, f32, f32, f32, Spot)>, places: &mut Vec<(usize, f32)>) -> bool {
+fn paint_shown(frame: &Frame, theme: &Theme, lang: Lang, height: f32, shown: &[Shown], state: (Under, bool, bool, bool), frosted: bool, field: Option<&Field>, spots: &mut Vec<(f32, f32, f32, f32, Spot)>, places: &mut Vec<(usize, f32)>) -> bool {
     let canvas: &dyn Canvas = frame;
     let plate = match super::menu::sheet(frame, super::menu::Look::of(theme.skin, theme.dark), (0.0, 0.0, WIDE, height), frosted) {
         Ok(plate) => plate,
@@ -1425,15 +1471,16 @@ fn paint_shown(frame: &Frame, theme: &Theme, lang: Lang, height: f32, shown: &[S
     }
     canvas.unclip();
     // (Lit as the pointer is on it, where all of it is pressed.)
-    if state.0 == Some(Spot::Body) {
-        canvas.fill_rounded(plate.highlight, 0.0, 0.0, WIDE, height, plate.radius);
+    let lit = state.0.lit(Spot::Body);
+    if lit > 0.0 {
+        canvas.fill_rounded(plate.highlight.alpha(lit), 0.0, 0.0, WIDE, height, plate.radius);
     }
     whole
 }
 
 /// What `says` says, drawn on its plate (`plate`) from the frame's origin: as `paint` draws it.
 #[allow(clippy::too_many_arguments)]
-fn paint_says(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, plate: &super::menu::Plate, (over, trust, away, copied): (Option<Spot>, bool, bool, bool), field: Option<&Field>, spots: &mut Vec<(f32, f32, f32, f32, Spot)>, places: &mut Vec<(usize, f32)>) -> bool {
+fn paint_says(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, plate: &super::menu::Plate, (over, trust, away, copied): (Under, bool, bool, bool), field: Option<&Field>, spots: &mut Vec<(f32, f32, f32, f32, Spot)>, places: &mut Vec<(usize, f32)>) -> bool {
     let canvas: &dyn Canvas = frame;
     let accent = match theme.skin {
         Skin::Paper => theme.text,
@@ -1493,14 +1540,17 @@ fn paint_says(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, plate: &sup
             // (one that did not is not known to be itself the next time).
             if asking.from.verified {
                 let (bx, by, side) = (PAD + 1.0, y + (TRUST_ROW - 15.0) / 2.0, 15.0);
-                if trust {
-                    canvas.fill_rounded(accent, bx, by, side, side, 4.0);
-                    canvas.icon(Icon::Check, Point { x: bx + side / 2.0, y: by + side / 2.0 }, 11.0, super::view::ink_on(accent));
-                } else {
-                    canvas.stroke_rounded(super::canvas::Fill::Solid(theme.text3), bx, by, side, side, 4.0, 1.5);
-                }
+                let lit = over.lit(Spot::Trust);
+                canvas.zoomed(bx + side / 2.0, by + side / 2.0, over.pressed(Spot::Trust), &mut || {
+                    if trust {
+                        canvas.fill_rounded(accent, bx, by, side, side, 4.0);
+                        canvas.icon(Icon::Check, Point { x: bx + side / 2.0, y: by + side / 2.0 }, 11.0, super::view::ink_on(accent));
+                    } else {
+                        canvas.stroke_rounded(super::canvas::Fill::Solid(theme.text3.mix(theme.text, lit)), bx, by, side, side, 4.0, 1.5);
+                    }
+                });
                 let said = lang.pick("以后直接接收这台设备的文件", "Always accept files from this device");
-                canvas.text(said, theme.small, if over == Some(Spot::Trust) { theme.text } else { theme.text2 }, bx + side + 8.0, canvas.line_in(theme.small, y, TRUST_ROW), inner - side - 9.0, Align::Start);
+                canvas.text(said, theme.small, theme.text2.mix(theme.text, lit), bx + side + 8.0, canvas.line_in(theme.small, y, TRUST_ROW), inner - side - 9.0, Align::Start);
                 spots.push((PAD, y, inner, TRUST_ROW, Spot::Trust));
                 y += TRUST_ROW + SPACE;
             }
@@ -1539,7 +1589,7 @@ fn paint_says(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, plate: &sup
             let typing = field.map(|field| field.typing);
             let (keys, caret, shaken, trying) = field.map_or((false, false, 0.0, false), |field| (field.keys, field.caret, field.shaken, field.trying));
             let x = PAD + shaken;
-            let radius = theme.control_radius.max(6.0);
+            let radius = theme.plate_round(FIELD);
             canvas.fill_rounded(theme.track, x, y, inner, FIELD, radius);
             let (ring, width) = if keys { (accent, 1.5) } else { (theme.text3.alpha(0.6), 1.0) };
             canvas.stroke_rounded(super::canvas::Fill::Solid(ring), x, y, inner, FIELD, radius, width);
@@ -1606,12 +1656,15 @@ fn paint_says(frame: &Frame, theme: &Theme, lang: Lang, says: &Says, plate: &sup
             let said_w = canvas.measure(said, theme.small);
             let wide = (COPY_PAD + 14.0 + 5.0 + said_w + COPY_PAD).ceil();
             let x = WIDE - PAD - wide;
-            canvas.fill_rounded(theme.track, x, y, wide, COPY_ROW, COPY_ROW / 2.0);
-            if over == Some(Spot::Copy) {
-                canvas.fill_rounded(plate.highlight, x, y, wide, COPY_ROW, COPY_ROW / 2.0);
-            }
-            canvas.icon(mark, Point { x: x + COPY_PAD + 7.0, y: y + COPY_ROW / 2.0 }, 14.0, ink);
-            canvas.text(said, theme.small, ink, x + COPY_PAD + 14.0 + 5.0, canvas.line_in(theme.small, y, COPY_ROW), said_w + 1.0, Align::Start);
+            canvas.zoomed(x + wide / 2.0, y + COPY_ROW / 2.0, over.pressed(Spot::Copy), &mut || {
+                canvas.fill_rounded(theme.track, x, y, wide, COPY_ROW, COPY_ROW / 2.0);
+                let lit = over.lit(Spot::Copy);
+                if lit > 0.0 {
+                    canvas.fill_rounded(plate.highlight.alpha(lit), x, y, wide, COPY_ROW, COPY_ROW / 2.0);
+                }
+                canvas.icon(mark, Point { x: x + COPY_PAD + 7.0, y: y + COPY_ROW / 2.0 }, 14.0, ink);
+                canvas.text(said, theme.small, ink, x + COPY_PAD + 14.0 + 5.0, canvas.line_in(theme.small, y, COPY_ROW), said_w + 1.0, Align::Start);
+            });
             spots.push((x, y, wide, COPY_ROW, Spot::Copy));
             let room = x - 8.0 - left;
             canvas.text(&fitted(canvas, theme.small, room, &under, from), theme.small, theme.text2, left, canvas.line_in(theme.small, y, COPY_ROW), room, Align::Start);
@@ -1647,19 +1700,21 @@ fn paint_thumb(canvas: &dyn Canvas, theme: &Theme, id: u64, got: &Got, (x, y, w,
 /// Its two buttons at `y`, side by side, named `said`: the one that turns it down (`Spot::Decline`, on the track) and the
 /// one that goes on (`Spot::Accept`, in the accent), lit as the pointer is on one (`over`); put in `spots`.
 #[allow(clippy::too_many_arguments)]
-fn buttons(canvas: &dyn Canvas, theme: &Theme, (accent, highlight): (super::canvas::Color, super::canvas::Color), font: Font, y: f32, said: [&str; 2], over: Option<Spot>, spots: &mut Vec<(f32, f32, f32, f32, Spot)>) {
+fn buttons(canvas: &dyn Canvas, theme: &Theme, (accent, highlight): (super::canvas::Color, super::canvas::Color), font: Font, y: f32, said: [&str; 2], over: Under, spots: &mut Vec<(f32, f32, f32, f32, Spot)>) {
     let inner = WIDE - 2.0 * PAD;
     let wide = (inner - 8.0) / 2.0;
     for (at, spot, said) in [(PAD, Spot::Decline, said[0]), (PAD + wide + 8.0, Spot::Accept, said[1])] {
-        let lit = over == Some(spot);
+        let lit = over.lit(spot);
         let (ground, words) = if spot == Spot::Accept { (accent, super::view::ink_on(accent)) } else { (theme.track, theme.text) };
-        let ground = if lit { ground.alpha(0.82) } else { ground };
-        canvas.fill_rounded(ground, at, y, wide, BUTTON, theme.control_radius.max(6.0));
-        if lit && spot == Spot::Decline {
-            canvas.fill_rounded(highlight, at, y, wide, BUTTON, theme.control_radius.max(6.0));
-        }
-        let said_w = canvas.measure(said, font);
-        canvas.text(said, font, words, at + (wide - said_w) / 2.0, canvas.line_in(font, y, BUTTON), said_w + 1.0, Align::Start);
+        let (ground, round) = (ground.alpha(1.0 - 0.18 * lit), theme.plate_round(BUTTON));
+        canvas.zoomed(at + wide / 2.0, y + BUTTON / 2.0, over.pressed(spot), &mut || {
+            canvas.fill_rounded(ground, at, y, wide, BUTTON, round);
+            if lit > 0.0 && spot == Spot::Decline {
+                canvas.fill_rounded(highlight.alpha(lit), at, y, wide, BUTTON, round);
+            }
+            let said_w = canvas.measure(said, font);
+            canvas.text(said, font, words, at + (wide - said_w) / 2.0, canvas.line_in(font, y, BUTTON), said_w + 1.0, Align::Start);
+        });
         spots.push((at, y, wide, BUTTON, spot));
     }
 }
