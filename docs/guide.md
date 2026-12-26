@@ -242,7 +242,8 @@ Turn on "Let AI tools read this PC's information" on the settings' General page 
   the panel. For its frame rate over the game itself, set "Show the overlay"
   to "While gaming" under Overlay on the settings' Monitor page. Over a fullscreen game, borderless
   or exclusive, the settings choose what may open the panel (the shortcut
-  only, by default: a push into the edge may be an accident mid-game). A game
+  only, by default: a push into the edge may be an accident mid-game). With
+  several screens, a borderless game holds back only the edges of its own. A game
   set to exclusive "Fullscreen" steps out while anything shows over it, as
   Windows works, and comes back when the panel closes. Windowed games are
   covered as anything else is.

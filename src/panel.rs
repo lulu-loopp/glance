@@ -1402,14 +1402,16 @@ impl Controller {
             };
             // Over a fullscreen game (one in exclusive fullscreen the panel
             // sends to the background; a push into the edge may be an
-            // accident in either) it opens only as the settings allow.
+            // accident in either) it opens only as the settings allow: by
+            // the edge of a screen, as the game holds that one (see
+            // `edge_held`).
             let may_open = |allowed: bool| allowed || !fullscreen_game();
             // A push into the edge, seen here or by the sensors' process: the
             // panel opens, unless over a game the settings keep it from (and
             // then not again till the pointer has left the edge).
             // (That edge's panel: the one up there already, which stays as it is, else one opened there.)
             let open_pushed = |(cursor, contact, edge): crate::push::Pushed, panels: &mut Vec<Panel<'s>>, last_place: &mut Option<(POINT, Edge)>| {
-                if may_open(fullscreen_edge) && self.opens_at(contact.monitor, edge) {
+                if (fullscreen_edge || !edge_held(contact.monitor)) && self.opens_at(contact.monitor, edge) {
                     let at = panel_for(panels, self, contact.monitor, edge);
                     if !panels[at].is_open() {
                         panels[at].open(cursor, contact, edge, None, true, now);
@@ -1455,7 +1457,7 @@ impl Controller {
                 };
                 if now.duration_since(since) >= SEAM_DWELL {
                     seam_rest = None;
-                    if may_open(fullscreen_edge) && self.opens_at(contact.monitor, edge) {
+                    if (fullscreen_edge || !edge_held(contact.monitor)) && self.opens_at(contact.monitor, edge) {
                         let at = panel_for(panels, self, contact.monitor, edge);
                         panels[at].open(cursor, contact, edge, None, true, now);
                         *last_place = Some((cursor, edge));
@@ -7314,6 +7316,19 @@ fn fullscreen_game() -> bool {
     exclusive_fullscreen() || crate::presents::presenting().iter().any(|game| game.in_front && game.fills_screen)
 }
 
+/// Whether a game keeps the edges of `screen` (physical px) from opening the panel: any screen's, in exclusive
+/// fullscreen (a window shown may send it to the background, whichever screen it shows on), else those of the screen
+/// its window covers alone. On another, the pointer is off the game, and the panel does not come over it: a remote
+/// desktop or a film filling one screen, taken for a game by the frames it presents, kept every screen's edges shut.
+fn edge_held(screen: RECT) -> bool {
+    exclusive_fullscreen() || held_by(&crate::presents::presenting(), screen)
+}
+
+/// Whether one of `programs` in front covers `screen` (or a screen not known).
+fn held_by(programs: &[crate::presents::Presenting], screen: RECT) -> bool {
+    programs.iter().any(|game| game.in_front && game.fills_screen && game.screen.is_none_or(|at| at == [screen.left, screen.top, screen.right, screen.bottom]))
+}
+
 /// The screens a game in front holds (physical px): its screen in exclusive fullscreen, or a borderless window's in
 /// front covering it as it presents frames. What would show over it steps out of its way there, but for what is meant
 /// to show over a game (a game's widget, the overlay): a window over it, the system composes the game with it, which
@@ -7555,6 +7570,30 @@ fn let_go(message: &MSG) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A program covering one screen as it presents frames keeps that screen's edges from opening the panel, no other's:
+    /// not one behind another window, nor one in a window.
+    #[test]
+    fn a_game_keeps_the_edges_of_its_own_screen_alone() {
+        use windows::Win32::Foundation::RECT;
+        let (wide, laptop) = (RECT { left: -3840, top: -222, right: 0, bottom: 1938 }, RECT { left: 0, top: 0, right: 2880, bottom: 1800 });
+        let game = crate::presents::Presenting {
+            pid: 7,
+            stats: crate::frames::FrameStats { fps: 60.0, low: None, longest_ms: 17.0 },
+            title: "Game".into(),
+            fills_screen: true,
+            under_pointer: false,
+            in_front: true,
+            refresh_hz: Some(60),
+            screen: Some([-3840, -222, 0, 1938]),
+        };
+        let held = |game: &crate::presents::Presenting, screen| super::held_by(std::slice::from_ref(game), screen);
+        assert!(held(&game, wide) && !held(&game, laptop));
+        assert!(held(&crate::presents::Presenting { screen: None, ..game.clone() }, laptop));
+        for no in [crate::presents::Presenting { in_front: false, ..game.clone() }, crate::presents::Presenting { fills_screen: false, ..game.clone() }] {
+            assert!(!held(&no, wide));
+        }
+    }
+
     /// The wheel and a touchpad turning a panel or a widget to another PC (see `Swipe::turns`): a wheel's notch one PC
     /// each, down to the next; a touchpad's small steps one as they add up to a notch, across to the right the next, and
     /// no more till it rests however far it goes on; after a rest, one again.
