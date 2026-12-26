@@ -735,9 +735,11 @@ fn netease_search(track: &Track) -> Answer<u64> {
     Ok(known["result"]["artists"].as_array().into_iter().flatten().filter(|artist| named(artist)).filter_map(|artist| artist["name"].as_str()).find_map(found))
 }
 
-/// QQ Music's timed lyrics of `track`, with their translation: of the tracks it finds by title and artist, by its
-/// artist and of its length (to two seconds), the first of its title (see `titled`). (Its API answers only as from
-/// its own site.)
+/// QQ Music's timed lyrics of `track`, with their translation: of the tracks it finds by title and artist, or else by
+/// title alone, by its artist and of its length (to two seconds), the first of its title (see `titled`). (Its API
+/// answers only as from its own site. What it finds is what its search box suggests as one types: its search proper
+/// is for those signed in. The box says no lengths, and finds nothing asked for with several artists' names, so the
+/// lengths are asked for of those found, and the title is asked for alone.)
 fn qq_music(track: &Track) -> Answer<Vec<Line>> {
     const SITE: &str = "https://y.qq.com/";
     let asked = |url: &str, ok: &str| -> Answer<serde_json::Value> {
@@ -747,20 +749,48 @@ fn qq_music(track: &Track) -> Answer<Vec<Line>> {
             _ => Err(Unreached),
         }
     };
-    let searched = format!("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={}&p=1&n=10&format=json", escaped(&format!("{} {}", track.title, track.artist)));
-    let Some(said) = asked(&searched, "code")? else { return Ok(None) };
-    let songs = said["data"]["song"]["list"].as_array().into_iter().flatten().filter_map(|song| {
-        let artists = song["singer"].as_array().into_iter().flatten().filter_map(|singer| singer["name"].as_str());
-        let length = song["interval"].as_f64()?;
-        (by_artist(artists, &track.artist) && (length - track.seconds as f64).abs() <= 2.0).then_some(())?;
-        Some((titled(song["songname"].as_str()?, &track.title)?, song["songmid"].as_str()?))
-    });
-    let found = songs.min_by_key(|(title, _)| *title).map(|(_, mid)| mid);
-    let Some(mid) = found else { return Ok(None) };
-    let lyric = format!("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1&g_tk=5381", escaped(mid));
+    let found = |words: &str| -> Answer<String> {
+        let Some(said) = asked(&format!("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key={}&format=json", escaped(words)), "code")? else { return Ok(None) };
+        let mids = qq_suggested(&said, track);
+        if mids.is_empty() {
+            return Ok(None);
+        }
+        let Some(said) = asked(&format!("https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?songmid={}&format=json", escaped(&mids.join(","))), "code")? else { return Ok(None) };
+        Ok(qq_chosen(&said, track))
+    };
+    let mid = match found(&format!("{} {}", track.title, track.artist))? {
+        Some(mid) => mid,
+        None => match found(&track.title)? {
+            Some(mid) => mid,
+            None => return Ok(None),
+        },
+    };
+    let lyric = format!("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1&g_tk=5381", escaped(&mid));
     let Some(said) = asked(&lyric, "retcode")? else { return Ok(None) };
     let translation = said["trans"].as_str().filter(|trans| !trans.is_empty());
     Ok(said["lyric"].as_str().map(|lrc| merged(lrc, translation)).filter(|lines| lines.iter().any(|line| !line.text.is_empty())))
+}
+
+/// The numbers of the songs QQ Music's search box suggests (`said`) that may be `track`: of its title, by its artist.
+fn qq_suggested<'a>(said: &'a serde_json::Value, track: &Track) -> Vec<&'a str> {
+    let songs = said["data"]["song"]["itemlist"].as_array().into_iter().flatten();
+    let may_be = |song: &&serde_json::Value| {
+        let singers = song["singer"].as_str().unwrap_or_default();
+        by_artist(artists_in(singers), &track.artist) && song["name"].as_str().is_some_and(|name| titled(name, &track.title).is_some())
+    };
+    songs.filter(may_be).filter_map(|song| song["mid"].as_str()).collect()
+}
+
+/// The number of the song that is `track`, of those QQ Music tells of (`said`): by its artist and of its length (to
+/// two seconds), the first of its title (see `titled`).
+fn qq_chosen(said: &serde_json::Value, track: &Track) -> Option<String> {
+    let songs = said["data"].as_array().into_iter().flatten().filter_map(|song| {
+        let singers: Vec<&str> = song["singer"].as_array().into_iter().flatten().filter_map(|singer| singer["name"].as_str()).collect();
+        let length = song["interval"].as_f64()?;
+        (by_artist(artists_in(&singers.join("/")), &track.artist) && (length - track.seconds as f64).abs() <= 2.0).then_some(())?;
+        Some((titled(song["name"].as_str()?, &track.title)?, song["mid"].as_str()?))
+    });
+    songs.min_by_key(|(title, _)| *title).map(|(_, mid)| mid.to_string())
 }
 
 /// Kugou's lyrics of `track`, timed word by word (its KRC), with their translation where they have one: of the songs
@@ -1802,6 +1832,39 @@ mod tests {
         assert_eq!(lines[0].text, "whole");
         let Some(Has::Sung(lines)) = lrclib_chosen(&Track { title: "Song (Remastered)".into(), ..track }, records[..1].iter()) else { panic!("none chosen") };
         assert_eq!(lines[0].text, "bare");
+    }
+
+    /// Of what QQ Music's search box suggests, the songs of the track's title by its artist are asked about, and of
+    /// those the one of its length is taken: another's of that title, or a take of another length, is not.
+    #[test]
+    fn qq_musics_song_is_the_tracks() {
+        let track = |artist: &str, seconds| Track { netease: None, title: "Yellow".into(), artist: artist.into(), album: String::new(), seconds, qq_music: true };
+        let suggested = serde_json::json!({ "data": { "song": { "itemlist": [
+            { "mid": "live", "name": "Yellow", "singer": "Coldplay/Camila Cabello" },
+            { "mid": "own", "name": "Yellow", "singer": "Coldplay" },
+            { "mid": "others", "name": "Yellow", "singer": "TREASURE" },
+            { "mid": "another", "name": "Sparks", "singer": "Coldplay" },
+        ] } } });
+        assert_eq!(qq_suggested(&suggested, &track("Coldplay", 267)), ["live", "own"]);
+        assert!(qq_suggested(&serde_json::json!({ "data": { "song": { "itemlist": [] } } }), &track("Coldplay", 267)).is_empty());
+        let told = serde_json::json!({ "data": [
+            { "mid": "live", "name": "Yellow", "interval": 301, "singer": [{ "name": "Coldplay" }, { "name": "Camila Cabello" }] },
+            { "mid": "own", "name": "Yellow", "interval": 266, "singer": [{ "name": "Coldplay" }] },
+        ] });
+        assert_eq!(qq_chosen(&told, &track("Coldplay", 267)).as_deref(), Some("own"));
+        assert_eq!(qq_chosen(&told, &track("Coldplay", 200)), None);
+        // (Its player names all of a song's artists in one.)
+        assert_eq!(qq_chosen(&told, &track("Coldplay/Camila Cabello", 301)).as_deref(), Some("live"));
+    }
+
+    /// QQ Music finds a song by two artists, which its search box suggests by its title alone (network):
+    /// `cargo test -- --ignored finds_two_artists_song --nocapture`.
+    #[test]
+    #[ignore = "asks QQ Music over the network"]
+    fn finds_two_artists_song_on_qq_music() {
+        let track = Track { netease: None, title: "APT.".into(), artist: "ROSÉ/Bruno Mars".into(), album: String::new(), seconds: 169, qq_music: true };
+        let lines = qq_music(&track).ok().flatten().expect("its lyrics");
+        println!("{} lines, {:?}", lines.len(), lines.iter().take(4).map(|line| &line.text).collect::<Vec<_>>());
     }
 
     /// Asks the sources for two tracks (network): `cargo test -- --ignored finds_lyrics --nocapture`.
