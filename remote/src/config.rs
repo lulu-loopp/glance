@@ -263,7 +263,7 @@ impl Config {
     /// The configuration as it is kept: a new one where none is kept yet;
     /// not one at all where what is kept cannot be read (it is not to be
     /// written over as if there had been nothing).
-    fn read() -> std::io::Result<Config> {
+    pub fn read() -> std::io::Result<Config> {
         let mut config: Config = match std::fs::read_to_string(path()) {
             Ok(text) => serde_json::from_str(&text).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),

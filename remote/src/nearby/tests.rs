@@ -454,7 +454,7 @@ fn a_sending_cancelled_while_its_user_is_asked_is_taken_back() {
 #[test]
 fn a_sending_cancelled_as_its_device_is_reached_is_not_offered() {
     let both = both("cancelled-early", Some(Answer { take: true, trust: true }), Kept { on: true, ..Kept::default() });
-    let words = [command::Outgoing::Words { words: "a password".into(), name: "a password.txt".into() }];
+    let words = [link::Outgoing::Words { words: "a password".into(), name: "a password.txt".into() }];
     let (_, upload) = three_offered(&both);
     // (Reached through a way that takes a while to open.)
     let slow = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -508,7 +508,7 @@ fn a_sending_taken_before_it_was_cancelled_was_sent() {
     let me = Info { alias: "Glance PC".into(), fingerprint: own.fingerprint.clone(), port: Some(1), ..Info::default() };
     let states = Arc::new(Heard::default());
     let told: Arc<dyn Told> = states.clone();
-    assert!(send::send(&own, &me, &device, &[command::Outgoing::Words { words: "hello".into(), name: "hello.txt".into() }], 1, &told, &job));
+    assert!(send::send(&own, &me, &device, &[link::Outgoing::Words { words: "hello".into(), name: "hello.txt".into() }], 1, &told, &job));
     let last = states.events.lock().unwrap().last().cloned();
     assert!(matches!(last, Some(Event::Sending { state: send::State::Sent, .. })), "{last:?}");
 }

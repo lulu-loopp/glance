@@ -90,7 +90,7 @@ pub fn start(name: &str, own: tls::Own, across: Arc<super::across::Across>) -> s
         let _ = Config::change(|config| change_kept(config, change));
     })?);
     // (Kept so by versions to 0.5.10, which trusted each paired PC that sent, and let go of the certificate it has alone.)
-    if receiver.kept_now().trust_none_paired() {
+    if (receiver.kept)().trust_none_paired() {
         (receiver.keep)(&|kept| _ = kept.trust_none_paired());
     }
     let discovery = Discovery::start(receiver.clone())?;
@@ -121,6 +121,10 @@ pub fn start(name: &str, own: tls::Own, across: Arc<super::across::Across>) -> s
     let greeting = RUNNING.get().expect("nearby transfer is running").clone();
     std::thread::spawn(move || loop {
         greeting.receiver.hello_all();
+        // (A phone unpaired since, by it or here, is no longer met.)
+        if let Ok(config) = Config::read() {
+            greeting.receiver.across.meet_phones(&apps_of(&config), app_trusted);
+        }
         std::thread::sleep(pcs::HELLO_EVERY);
     });
     Ok(())

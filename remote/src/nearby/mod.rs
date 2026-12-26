@@ -862,16 +862,20 @@ fn named_by_receipts(receipts: &Path) -> Option<std::collections::HashSet<String
 
 /// The sendings a helper that ended was receiving, over: each written down in `receipts` as they came (see `SoFar`)
 /// given the receipt of what came whole of it and is still in `inbox`. (One whose receipt was written, and taken in
-/// since, has nothing there.) One whose receipt cannot be written now is left for the next time.
-fn ended_with_the_helper(receipts: &Path, inbox: &Path) {
+/// since, has nothing there.) One whose receipt cannot be written now is left for the next time. Glance is `told` of each:
+/// it may have looked for what came before its receipt was there.
+fn ended_with_the_helper(receipts: &Path, inbox: &Path, told: &dyn Told) {
     let Ok(entries) = std::fs::read_dir(receipts) else { return };
     for path in entries.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|extension| extension == SoFar::KIND)) {
         let Ok(read) = std::fs::read(&path) else { continue };
         if let Some(mut receipt) = SoFar::read(&read) {
             receipt.files.retain(|came| inbox.join(&came.file).is_file());
             crate::journal::note(format!("nearby: the helper ended before the sending of {} did: {} files came", receipt.from.alias, receipt.files.len()));
-            if !receipt.files.is_empty() && receipt.write(receipts).is_err() {
-                continue;
+            if !receipt.files.is_empty() {
+                if receipt.write(receipts).is_err() {
+                    continue;
+                }
+                told.tell(Event::Came { session: receipt.session, from: receipt.from, files: receipt.files, short: Some("the helper ended".into()) });
             }
         }
         let _ = std::fs::remove_file(&path);
@@ -893,7 +897,7 @@ impl Receiver {
         info.fingerprint = own.fingerprint.clone();
         info.version = VERSION.into();
         let receipts = Receipt::folder(&inbox);
-        ended_with_the_helper(&receipts, &inbox);
+        ended_with_the_helper(&receipts, &inbox, &*told);
         // What a helper that ended was writing will not come whole, and what it wrote with no receipt written for it
         // (a receiving or a fetch cut off before it was) is no one's: gone. Only where every receipt could be read:
         // one that could not (held open meanwhile) may name what would be taken for no one's.

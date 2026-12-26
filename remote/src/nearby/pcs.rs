@@ -728,6 +728,7 @@ impl Receiver {
             ("POST", "/pair/forget") => {
                 let fingerprint = paired.fingerprint.clone();
                 (self.keep)(&|kept| kept.unpair(&fingerprint));
+                self.across.let_go(&fingerprint);
                 crate::journal::note(format!("nearby: {} removed the pairing", paired.alias));
                 self.tell_devices();
                 Ok(None)

@@ -60,11 +60,11 @@ struct Wanted {
     answers: Box<dyn FnMut(Knock) -> Answer + Send>,
 }
 
-/// The rooms in `kept` made those `wanted`: each new one kept from now on, on a thread of its own, those no longer among
-/// them let go of.
-fn keep(kept: &Mutex<Kept>, wanted: Vec<Wanted>) {
+/// The rooms `of` this PC's made those `wanted`: each new one kept from now on, on a thread of its own, those no longer
+/// among them let go of. One whose keeping ended otherwise (its place taken) is kept anew the next time it is wanted.
+fn keep(across: &Arc<Across>, of: fn(&Across) -> &Mutex<Kept>, wanted: Vec<Wanted>) {
     let mut wanted: HashMap<String, Wanted> = wanted.into_iter().map(|wanted| (wanted.secret.room().room, wanted)).collect();
-    let mut kept = kept.lock().unwrap();
+    let mut kept = of(across).lock().unwrap();
     kept.retain(|room, stop| {
         // (Kept already.)
         let still = wanted.remove(room).is_some();
@@ -75,9 +75,11 @@ fn keep(kept: &Mutex<Kept>, wanted: Vec<Wanted>) {
     });
     for (room, Wanted { secret, whose, answers }) in wanted {
         let stop = Arc::new(AtomicBool::new(false));
-        kept.insert(room, stop.clone());
+        kept.insert(room.clone(), stop.clone());
+        let across = across.clone();
         std::thread::spawn(move || {
             let owned = meet::own(INTRODUCER, &secret, &stop, answers);
+            of(&across).lock().unwrap().retain(|kept, its| *kept != room || !Arc::ptr_eq(its, &stop));
             crate::journal::note(format!("across: the room for {whose} is no longer kept ({owned:?})"));
         });
     }
@@ -200,7 +202,7 @@ impl Across {
             };
             Wanted { secret, whose, answers: Box::new(answers) }
         });
-        keep(&self.between, wanted.collect());
+        keep(self, |across| &across.between, wanted.collect());
     }
 
     /// Beside this PC's own room (once it is kept, see `own`), one kept for each paired phone's app, by the key it is
@@ -222,7 +224,7 @@ impl Across {
             };
             Wanted { secret: Secret::phone(key), whose, answers: Box::new(answers) }
         });
-        keep(&self.phones, wanted.collect());
+        keep(self, |across| &across.phones, wanted.collect());
     }
 
     /// What `knock`, made at `room`, is answered: refused where its knocker may reach none of the services, else where

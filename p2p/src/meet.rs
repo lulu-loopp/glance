@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,8 @@ pub const VERSION: u32 = 1;
 pub const KNOCK_FRESH: Duration = Duration::from_secs(60);
 /// How often the owner says `ping` (also keeping the NAT mappings on the way open).
 const PING_EVERY: Duration = Duration::from_secs(45);
+/// How long each step of making the room's socket (the connection, each answer waited for) may take.
+const CONNECT_WITHIN: Duration = Duration::from_secs(10);
 /// How long the owner waits at most before connecting again.
 const RECONNECT_MOST: Duration = Duration::from_secs(60);
 /// How long a knock waits for its answer: the introducer gives the owner 10 s.
@@ -233,7 +235,7 @@ pub fn own(base: &str, secret: &Secret, stop: &AtomicBool, mut answer: impl FnMu
     let mut wait = Duration::from_secs(1);
     while !stop.load(Ordering::Relaxed) {
         match connect(base, secret, &room) {
-            Ok(mut socket) => {
+            Some(mut socket) => {
                 wait = Duration::from_secs(1);
                 match serve(&mut socket, &key, &room, stop, &mut seen, &mut answer) {
                     Served::Replaced => return Owned::Replaced,
@@ -241,8 +243,8 @@ pub fn own(base: &str, secret: &Secret, stop: &AtomicBool, mut answer: impl FnMu
                     Served::Lost => {}
                 }
             }
-            Err(Refused::NotOwner) => return Owned::NotOwner,
-            Err(Refused::Unreached) => {}
+            // (Turned away too: the introducer never turns the room's own token away, what stands before it may.)
+            None => {}
         }
         let until = Instant::now() + wait;
         while Instant::now() < until && !stop.load(Ordering::Relaxed) {
@@ -259,13 +261,6 @@ pub enum Owned {
     Stopped,
     /// Another socket took the room: this device again (two of its helpers, or a restart racing the old socket).
     Replaced,
-    /// The introducer said the token is not the room's (never, but for an introducer that changed how rooms are made).
-    NotOwner,
-}
-
-enum Refused {
-    NotOwner,
-    Unreached,
 }
 
 enum Served {
@@ -274,25 +269,28 @@ enum Served {
     Lost,
 }
 
-fn connect(base: &str, secret: &Secret, room: &Room) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, Refused> {
+/// The room's socket made, none where it is not within `CONNECT_WITHIN` for each step: a path that goes silent on the way
+/// leaves nothing waited for.
+fn connect(base: &str, secret: &Secret, room: &Room) -> Option<WebSocket<MaybeTlsStream<TcpStream>>> {
     use tungstenite::client::IntoClientRequest;
     let url = format!("{}/meet/v1/room/{}", base.replacen("http", "ws", 1), room.room);
-    let mut request = url.into_client_request().map_err(|_| Refused::Unreached)?;
+    let mut request = url.into_client_request().ok()?;
     request.headers_mut().insert("X-Glance-Owner", secret.owner_token().parse().expect("hex is a header value"));
-    match tungstenite::connect(request) {
-        Ok((socket, _)) => {
-            let timeout = Some(Duration::from_millis(500));
-            match socket.get_ref() {
-                MaybeTlsStream::Plain(stream) => stream.set_read_timeout(timeout),
-                MaybeTlsStream::Rustls(stream) => stream.get_ref().set_read_timeout(timeout),
-                _ => Ok(()),
-            }
-            .map_err(|_| Refused::Unreached)?;
-            Ok(socket)
-        }
-        Err(tungstenite::Error::Http(answer)) if answer.status() == 403 => Err(Refused::NotOwner),
-        Err(_) => Err(Refused::Unreached),
+    let host = request.uri().host()?.trim_matches(['[', ']']).to_string();
+    let port = request.uri().port_u16().unwrap_or(if request.uri().scheme_str() == Some("wss") { 443 } else { 80 });
+    let stream = (host.as_str(), port).to_socket_addrs().ok()?.find_map(|at| TcpStream::connect_timeout(&at, CONNECT_WITHIN).ok())?;
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(CONNECT_WITHIN)).ok()?;
+    stream.set_write_timeout(Some(CONNECT_WITHIN)).ok()?;
+    let (socket, _) = tungstenite::client_tls(request, stream).ok()?;
+    let read_within = Some(Duration::from_millis(500));
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => stream.set_read_timeout(read_within),
+        MaybeTlsStream::Rustls(stream) => stream.get_ref().set_read_timeout(read_within),
+        _ => Ok(()),
     }
+    .ok()?;
+    Some(socket)
 }
 
 fn serve(
