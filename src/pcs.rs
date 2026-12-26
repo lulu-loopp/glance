@@ -349,9 +349,11 @@ pub fn sampled(sample: &Sample, info: &StaticInfo, interval_ms: u64) {
 }
 
 /// The helper gone: no PC views this one through it, and what it asked of paired PCs' files and drives ends (see
-/// `seek::gone`, `disk::gone`, `history::gone`).
+/// `seek::gone`, `disk::gone`, `history::gone`). How each paired PC answered its hello holds no longer: none is said
+/// till it is back.
 pub fn helper_gone() {
     *WATCHED.lock().unwrap() = None;
+    MACHINES.lock().unwrap().values_mut().for_each(|machine| machine.hello = None);
     seek::gone();
     disk::gone();
     history::gone();
@@ -470,6 +472,11 @@ pub fn reached(machine: Option<&Machine>) -> bool {
     })
 }
 
+/// Whether the paired PC `pc` is taken for reached now (see `reached`).
+pub fn reached_now(pc: &str) -> bool {
+    machine(pc, |machine| reached(Some(machine))).unwrap_or(true)
+}
+
 /// The paired PCs this PC knows, each by its fingerprint (as the helper names it): first, as they were known as Glance
 /// last ran (see `kept`), kept as they change from then on. (Those no longer paired go as the PCs paired are read.)
 static MACHINES: std::sync::LazyLock<Mutex<HashMap<String, Machine>>> = std::sync::LazyLock::new(|| {
@@ -552,11 +559,11 @@ pub fn viewing_told(pc: &str, state: Viewing) {
         crate::nearby::told();
         return;
     }
-    // (Not reached as viewing it last went: what its hello said before is older.)
+    // (Not reached as viewing it last went: what its hello said before is older, but for why it is not reached.)
     let failed = matches!(state, Viewing::Lost | Viewing::Unreached | Viewing::Refused { .. } | Viewing::NotRunning);
     changing(pc, |machine| {
         if failed {
-            machine.hello = None;
+            machine.hello = machine.hello.filter(|hello| state == Viewing::Unreached && !hello.reached && (hello.blocked || hello.unmet));
         }
         machine.viewing = state;
     });
@@ -731,6 +738,29 @@ mod tests {
         assert!(lines.iter().all(|line| line.to_string().len() <= MOST_LINE));
         let told: Vec<u64> = lines.iter().flat_map(|line| line["samples"].as_array().unwrap().iter().map(|sample| sample["t"].as_u64().unwrap())).collect();
         assert_eq!(told, (0..many.len() as u64).collect::<Vec<_>>());
+    }
+
+    /// Why a PC is not reached, as its hello said, is said still once viewing it failed. The helper gone, what a hello
+    /// said holds no longer.
+    #[test]
+    fn why_a_pc_is_not_reached_outlasts_viewing_it() {
+        use crate::ui::view::PcStatus;
+        let (pc, long) = ("why-not-reached", Instant::now() - ANSWER_WITHIN);
+        let said = || machine(pc, |machine| status(Some(machine), long, Instant::now())).unwrap();
+        hello_told(pc, Hello { unmet: true, ..Hello::default() });
+        viewing_told(pc, Viewing::Unreached);
+        assert_eq!(said(), PcStatus::Unmet);
+        // (One that answered, and then is not reached: that it did is older.)
+        hello_told(pc, Hello { reached: true, view: true, ..Hello::default() });
+        viewing_told(pc, Viewing::Unreached);
+        assert_eq!(said(), PcStatus::Unreached);
+        // (The helper gone: no hello holds, so the page does not wait on one for good.)
+        viewing_told(pc, Viewing::Reaching);
+        hello_told(pc, Hello { reached: true, view: true, ..Hello::default() });
+        assert_eq!(said(), PcStatus::Connecting);
+        helper_gone();
+        assert_eq!(said(), PcStatus::Unreached);
+        MACHINES.lock().unwrap().remove(pc);
     }
 
     /// The PC a panel shows: being reached till it answers (`ANSWER_WITHIN`), unreached after; its readings coming,

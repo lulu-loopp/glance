@@ -290,6 +290,8 @@ pub struct Presenting {
     pub refresh_hz: Option<u32>,
     /// Its screen, in physical pixels: left, top, right, bottom.
     pub screen: Option<[i32; 4]>,
+    /// Its window, likewise: it may cover other screens too.
+    pub window: Option<[i32; 4]>,
 }
 
 /// Whether a game shows, as a widget's game button sets it.
@@ -467,6 +469,7 @@ pub fn presenting() -> Vec<Presenting> {
             in_front: window == front,
             refresh_hz,
             screen: monitor.map(|(_, r)| [r.left, r.top, r.right, r.bottom]),
+            window: rect_of(window),
         });
     }
     found
@@ -496,6 +499,7 @@ pub fn in_front() -> Option<Presenting> {
         in_front: true,
         refresh_hz,
         screen: monitor.map(|(_, r)| [r.left, r.top, r.right, r.bottom]),
+        window: rect_of(front),
     })
 }
 
@@ -505,6 +509,12 @@ pub fn in_front() -> Option<Presenting> {
 fn fills(rect: RECT, screen: RECT, maximized: bool, captioned: bool) -> bool {
     let covers = rect.left <= screen.left && rect.top <= screen.top && rect.right >= screen.right && rect.bottom >= screen.bottom;
     covers && !(maximized && captioned)
+}
+
+/// Where `window` is (left, top, right, bottom), in physical pixels.
+fn rect_of(window: HWND) -> Option<[i32; 4]> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(window, &mut rect) }.ok().map(|()| [rect.left, rect.top, rect.right, rect.bottom])
 }
 
 /// Whether `window` covers its monitor as a game's does (see `fills`).

@@ -5503,7 +5503,7 @@ impl<'a> Panel<'a> {
         let readings = self.readings(now);
         let read = began.elapsed();
         // (A PC's page due to say it does not answer; readings from before, to be taken for not coming.)
-        let pc_due = readings.pcs.as_ref().filter(|pcs| matches!(pcs.status, view::PcStatus::Connecting | view::PcStatus::Stale)).map(|_| self.pc_since + crate::pcs::ANSWER_WITHIN);
+        let pc_due = readings.pcs.as_ref().filter(|pcs| matches!(pcs.status, view::PcStatus::Connecting | view::PcStatus::Stale)).map(|_| self.pc_since + crate::pcs::ANSWER_WITHIN).filter(|due| *due > now);
         self.pcs_shown = readings.pcs.clone();
         let (lanes, layout) = self.arrange_lanes(&readings);
         let laid_out = began.elapsed();
@@ -7324,9 +7324,9 @@ fn edge_held(screen: RECT) -> bool {
     exclusive_fullscreen() || held_by(&crate::presents::presenting(), screen)
 }
 
-/// Whether one of `programs` in front covers `screen` (or a screen not known).
+/// Whether one of `programs` in front covers `screen`, alone or among others (or where its window is, is not known).
 fn held_by(programs: &[crate::presents::Presenting], screen: RECT) -> bool {
-    programs.iter().any(|game| game.in_front && game.fills_screen && game.screen.is_none_or(|at| at == [screen.left, screen.top, screen.right, screen.bottom]))
+    programs.iter().any(|game| game.in_front && game.fills_screen && game.window.is_none_or(|[left, top, right, bottom]| left <= screen.left && top <= screen.top && right >= screen.right && bottom >= screen.bottom))
 }
 
 /// The screens a game in front holds (physical px): its screen in exclusive fullscreen, or a borderless window's in
@@ -7585,10 +7585,14 @@ mod tests {
             in_front: true,
             refresh_hz: Some(60),
             screen: Some([-3840, -222, 0, 1938]),
+            window: Some([-3840, -222, 0, 1938]),
         };
         let held = |game: &crate::presents::Presenting, screen| super::held_by(std::slice::from_ref(game), screen);
         assert!(held(&game, wide) && !held(&game, laptop));
-        assert!(held(&crate::presents::Presenting { screen: None, ..game.clone() }, laptop));
+        // (Across both screens, both.)
+        let across = crate::presents::Presenting { window: Some([-3840, -222, 2880, 1938]), ..game.clone() };
+        assert!(held(&across, wide) && held(&across, laptop));
+        assert!(held(&crate::presents::Presenting { window: None, ..game.clone() }, laptop));
         for no in [crate::presents::Presenting { in_front: false, ..game.clone() }, crate::presents::Presenting { fills_screen: false, ..game.clone() }] {
             assert!(!held(&no, wide));
         }

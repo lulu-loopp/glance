@@ -278,12 +278,15 @@ pub fn tick(now: Instant) -> (bool, Option<Duration>) {
     if open {
         strip.stays_here = stays_here;
     }
-    // Its devices: those seen nearby, in the order they were first seen; one gone kept while it is sent to.
-    strip.chips.retain(|chip| chip.job.is_some() || nearby.devices.iter().any(|device| device.fingerprint == chip.device.fingerprint));
-    for device in &nearby.devices {
-        match strip.chips.iter_mut().find(|chip| chip.device.fingerprint == device.fingerprint) {
-            Some(chip) => chip.device = device.clone(),
-            None => strip.chips.push(Chip { device: device.clone(), job: None }),
+    // Its devices: those seen nearby and the paired PCs reached without that (see `nearby::droppable`), in the order they
+    // were first seen; one gone kept while it is sent to.
+    let devices = crate::nearby::droppable(&nearby);
+    strip.chips.retain(|chip| chip.job.is_some() || devices.iter().any(|device| device.fingerprint.eq_ignore_ascii_case(&chip.device.fingerprint)));
+    for device in devices {
+        match strip.chips.iter_mut().find(|chip| chip.device.fingerprint.eq_ignore_ascii_case(&device.fingerprint)) {
+            // (Named as the strip first had it: its key is made from that.)
+            Some(chip) => chip.device = crate::nearby::Device { fingerprint: chip.device.fingerprint.clone(), ..device },
+            None => strip.chips.push(Chip { device, job: None }),
         }
     }
     // Each sending's end, as it is told: shown so a while.
@@ -433,13 +436,13 @@ fn dropped_from_elsewhere(key: u64, given: Vec<Content>) -> bool {
 /// risen for it (from as far up as it is), and going down a moment after it is over, as one let go there.
 pub fn sent_from_menu(job: u64, to: &str) {
     let now = Instant::now();
-    let Some(device) = crate::nearby::shown().devices.into_iter().find(|device| device.fingerprint.eq_ignore_ascii_case(to)) else { return };
+    let Some(device) = crate::nearby::sendable(to) else { return };
     let mut held = STRIP.lock().unwrap();
     let strip = held.get_or_insert_with(|| Strip::new(FROM_MENU, now));
     if strip.falls.is_some() {
         strip.rise_again(now);
     }
-    let at = match strip.chips.iter().position(|chip| chip.device.fingerprint == device.fingerprint) {
+    let at = match strip.chips.iter().position(|chip| chip.device.fingerprint.eq_ignore_ascii_case(&device.fingerprint)) {
         Some(at) => at,
         None => {
             strip.chips.push(Chip { device, job: None });

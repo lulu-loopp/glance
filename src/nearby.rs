@@ -463,7 +463,7 @@ pub fn targets(devices: &[Device], phones: &[crate::phone::Phone], trusted: &[cr
     for pc in paired {
         let found = found_of(&pc.fingerprint);
         let name = found.map(|device| device.alias.clone()).filter(|alias| !alias.trim().is_empty()).unwrap_or_else(|| pc.alias.clone());
-        targets.push(Target { fingerprint: pc.fingerprint.clone(), name, kind: Some("desktop".into()), model: model(found), paired: true, glance: true, found: found.is_some(), added: None });
+        targets.push(Target { fingerprint: pc.fingerprint.clone(), name, kind: Some("desktop".into()), model: model(found), paired: true, glance: true, found: found.is_some(), added: added_at(&pc.fingerprint) });
     }
     let mut others: Vec<&Device> = devices.iter().filter(|device| !targets.iter().any(|target| target.fingerprint.eq_ignore_ascii_case(&device.fingerprint))).collect();
     others.sort_by_key(|device| (!device.glance, device.alias.to_lowercase()));
@@ -492,6 +492,29 @@ pub fn web_page(fingerprint: &str) -> bool {
 pub fn targets_now() -> Vec<Target> {
     let shown = shown();
     targets(&shown.devices, &crate::phone::phones(), &crate::phone::trusted_kept(), &crate::pcs::listed(), &shown.added)
+}
+
+/// What is offered to drop onto (see `station::send::tick`): the devices found nearby, then the PCs paired that are not
+/// found and are reached all the same (at an address kept, or across networks: see `pcs::reached`).
+pub fn droppable(shown: &Shown) -> Vec<Device> {
+    droppable_of(&shown.devices, &crate::pcs::listed(), |pc| crate::pcs::reached_now(pc))
+}
+
+fn droppable_of(devices: &[Device], paired: &[crate::pcs::Paired], reached: impl Fn(&str) -> bool) -> Vec<Device> {
+    let away = paired.iter().filter(|pc| !devices.iter().any(|device| device.fingerprint.eq_ignore_ascii_case(&pc.fingerprint)) && reached(&pc.fingerprint));
+    devices.iter().cloned().chain(away.map(Device::from)).collect()
+}
+
+/// The device of `fingerprint`, found nearby or a PC paired, to say how a sending to it goes.
+pub fn sendable(fingerprint: &str) -> Option<Device> {
+    let found = shown().devices.into_iter().find(|device| device.fingerprint.eq_ignore_ascii_case(fingerprint));
+    found.or_else(|| crate::pcs::listed().iter().find(|pc| pc.fingerprint.eq_ignore_ascii_case(fingerprint)).map(Device::from))
+}
+
+impl From<&crate::pcs::Paired> for Device {
+    fn from(pc: &crate::pcs::Paired) -> Device {
+        Device { fingerprint: pc.fingerprint.clone(), alias: pc.alias.clone(), model: None, kind: Some("desktop".into()), glance: true, pairs: true }
+    }
 }
 
 /// The devices a sending of this PC's goes to now, by their fingerprints (as `shown` says).
@@ -1154,6 +1177,15 @@ mod tests {
         let targets = targets(&[device("CD", "Desk"), device("ab", "Study now")], &[], &[], &[paired("AB", "Study"), paired("EF", "Lab")], &[]);
         let listed: Vec<(&str, bool, bool, bool)> = targets.iter().map(|target| (target.name.as_str(), target.paired_pc(), target.found, target.reachable())).collect();
         assert_eq!(listed, [("Study now", true, true, true), ("Lab", true, false, true), ("Desk", false, true, true)]);
+    }
+
+    /// Dropped onto: those found, then each PC paired that is reached without being found, once. One not reached is not.
+    #[test]
+    fn a_paired_pc_reached_is_dropped_onto_though_not_found() {
+        let found = [Device { fingerprint: "ab".into(), alias: "Study".into(), model: None, kind: Some("desktop".into()), glance: true, pairs: true }];
+        let paired = ["AB", "CD", "EF"].map(|fingerprint| crate::pcs::Paired { fingerprint: fingerprint.into(), alias: fingerprint.into(), ..Default::default() });
+        let listed: Vec<String> = super::droppable_of(&found, &paired, |pc| pc != "EF").into_iter().map(|device| device.fingerprint).collect();
+        assert_eq!(listed, ["ab", "CD"]);
     }
 
     /// A phone paired by its browser is listed among the paired phones while its page is open (the helper lists the

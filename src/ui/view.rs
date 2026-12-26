@@ -8878,6 +8878,31 @@ pub fn paint_pc_mark(frame: &dyn Canvas, scene: &Scene, centre: Point, hits: &mu
     hits.push((plate.x, plate.y, plate.w, plate.h, Hit::PcNamed));
 }
 
+/// `said` broken into lines at most `width` wide as `measure` has them: between words, and between Chinese characters but
+/// not before what closes them. A word wider than a line has a line of its own.
+fn broken_in(said: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
+    let wide = |c: char| ('\u{2E80}'..='\u{9FFF}').contains(&c) || ('\u{FF00}'..='\u{FFEF}').contains(&c);
+    let closes = |c: char| "，。、：！？）」”".contains(c);
+    let (mut lines, mut line, mut last) = (Vec::new(), String::new(), None::<char>);
+    let mut rest = said;
+    while !rest.is_empty() {
+        // (What holds together: up to a space, or up to where a Chinese character begins or ends.)
+        let end = rest.char_indices().skip(1).find(|&(at, c)| {
+            let before = rest[..at].chars().next_back().unwrap();
+            before == ' ' || !closes(c) && c != ' ' && (wide(before) || wide(c))
+        });
+        let (part, after) = rest.split_at(end.map_or(rest.len(), |(at, _)| at));
+        if last.is_some() && measure(format!("{line}{part}").trim_end()) > width {
+            lines.push(std::mem::take(&mut line).trim_end().to_string());
+        }
+        line.push_str(part);
+        last = line.chars().next_back();
+        rest = after;
+    }
+    lines.push(line.trim_end().to_string());
+    lines
+}
+
 /// A PC's page, in `area` (a lane, or a small widget's whole face): its mark, what keeps it from showing its readings (or
 /// that it is being reached), and (but while it is being reached) Retry and View this PC. One over another where `area` is
 /// tall enough, else in a row across its middle (a strip, a rail: they keep their size while it shows, owner 2026-12-04),
@@ -8888,8 +8913,12 @@ pub fn paint_pc_page(frame: &dyn Canvas, scene: &Scene, area: Rect, name: &str, 
     let answers = status != PcStatus::Connecting;
     let (mark, gap) = (32.0, 14.0);
     let line = theme.body.size * 1.5;
-    let whole = mark + gap + line + if answers { gap + 4.0 + PC_BUTTON } else { 0.0 };
     let (inner_x, inner_w) = (area.x + theme.pad_x.min(area.w / 8.0), area.w - 2.0 * theme.pad_x.min(area.w / 8.0));
+    // (On as many lines as it takes, where they fit: what to do about it is said last.)
+    let whole_of = |lines: usize| mark + gap + line * lines as f32 + if answers { gap + 4.0 + PC_BUTTON } else { 0.0 };
+    let broken = broken_in(&said, inner_w, |words| frame.measure(words, theme.body));
+    let lines = if whole_of(broken.len()) <= area.h { broken } else { vec![said.clone()] };
+    let whole = whole_of(lines.len());
     let centre = inner_x + inner_w / 2.0;
     let font = theme.small;
     let buttons = [(Hit::PcRetry, lang.pick("重试", "Retry")), (Hit::PcHome, lang.pick("查看本机", "View this PC"))];
@@ -8898,10 +8927,13 @@ pub fn paint_pc_page(frame: &dyn Canvas, scene: &Scene, area: Rect, name: &str, 
         let mut y = area.y + (area.h - whole) / 2.0;
         frame.icon(Icon::Monitor, Point { x: centre, y: y + mark / 2.0 }, mark, theme.text3);
         y += mark + gap;
-        let said = fitted(frame, &said, theme.body, inner_w);
-        let said_w = frame.measure(&said, theme.body);
-        frame.text(&said, theme.body, theme.text, centre - said_w / 2.0, frame.line_in(theme.body, y, line), said_w + 1.0, Align::Start);
-        (centre - (widths[0] + widths[1] + 8.0) / 2.0, y + line + gap + 4.0)
+        for said in &lines {
+            let said = fitted(frame, said, theme.body, inner_w);
+            let said_w = frame.measure(&said, theme.body);
+            frame.text(&said, theme.body, theme.text, centre - said_w / 2.0, frame.line_in(theme.body, y, line), said_w + 1.0, Align::Start);
+            y += line;
+        }
+        (centre - (widths[0] + widths[1] + 8.0) / 2.0, y + gap + 4.0)
     } else {
         // (In a row: its monitor as a name's, what it says, its buttons.)
         let (icon, between) = (NAME_ICON + 2.0, 10.0);
@@ -15351,6 +15383,21 @@ seven".into()));
         assert_eq!(pc_said(PcStatus::Refused, "LAB", Lang::Zh).as_deref(), Some("LAB 不允许本机查看"));
         assert_eq!(pc_said(PcStatus::Blocked, "LAB", Lang::Zh).as_deref(), Some("无法连接 LAB，两台电脑所在的网络不允许直接连接"));
         assert_eq!(pc_said(PcStatus::Current, "LAB", Lang::Zh), None);
+    }
+
+    /// What a PC's page says goes on lines between its words, none lost, what closes a clause never at a line's start.
+    #[test]
+    fn a_pcs_page_breaks_what_it_says_between_words() {
+        let measure = |words: &str| words.chars().map(|c| if c.is_ascii() { 1.0 } else { 2.0 }).sum::<f32>();
+        assert_eq!(broken_in("Can't reach LAB. Make sure it's on.", 18.0, measure), ["Can't reach LAB.", "Make sure it's on."].map(String::from));
+        assert_eq!(broken_in("无法连接 LAB，请确认该电脑已开机", 14.0, measure), ["无法连接 LAB，", "请确认该电脑已", "开机"].map(String::from));
+        assert_eq!(broken_in("Lab", 1.0, measure), ["Lab"]);
+        for (lang, width) in [(Lang::Zh, 30.0), (Lang::En, 26.0)] {
+            let said = pc_said(PcStatus::Unmet, "DESKTOP-7K2QM", lang).unwrap();
+            let lines = broken_in(&said, width, measure);
+            assert!(lines.iter().all(|line| measure(line) <= width), "{lines:?}");
+            assert_eq!(lines.concat().replace(' ', ""), said.replace(' ', ""));
+        }
     }
 
     /// A PC's page on a strip's face (it keeps its size while the page shows, owner 2026-12-04): in a row across its
