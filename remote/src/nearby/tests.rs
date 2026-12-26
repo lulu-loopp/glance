@@ -449,21 +449,91 @@ fn a_sending_cancelled_while_its_user_is_asked_is_taken_back() {
     assert!(came(&both.heard).is_none());
 }
 
+/// Cancelled before the device is reached, or while it is being reached, nothing of a sending goes to it (words would be
+/// in its offer), and no other sending of this PC's to it is taken back.
+#[test]
+fn a_sending_cancelled_as_its_device_is_reached_is_not_offered() {
+    let both = both("cancelled-early", Some(Answer { take: true, trust: true }), Kept { on: true, ..Kept::default() });
+    let words = [command::Outgoing::Words { words: "a password".into(), name: "a password.txt".into() }];
+    let (_, upload) = three_offered(&both);
+    // (Reached through a way that takes a while to open.)
+    let slow = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut device = both.device.clone();
+    device.port = slow.local_addr().unwrap().port();
+    let to = SocketAddr::new(both.device.address, both.device.port);
+    std::thread::spawn(move || {
+        let (came, _) = slow.accept().unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        let there = TcpStream::connect(to).unwrap();
+        for (mut from, mut into) in [(came.try_clone().unwrap(), there.try_clone().unwrap()), (there, came)] {
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from, &mut into);
+                let _ = into.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    for (device, cancelled_after) in [(&both.device, None), (&device, Some(Duration::from_millis(200)))] {
+        let job = Arc::new(send::Job::default());
+        match cancelled_after {
+            None => job.cancel(),
+            Some(after) => {
+                let job = job.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(after);
+                    job.cancel();
+                });
+            }
+        }
+        let states = Arc::new(Heard::default());
+        let told: Arc<dyn Told> = states.clone();
+        assert!(send::send(&both.sender, &both.me, device, &words, 1, &told, &job));
+        assert!(matches!(states.events.lock().unwrap().last(), Some(Event::Sending { state: send::State::Cancelled, .. })));
+    }
+    assert_eq!(both.heard.asked.lock().unwrap().len(), 1, "asked about the files alone");
+    assert!(receipts(&both).is_empty(), "no words came");
+    assert_eq!(without_certificate(&both, &upload("a"), b"hello").0, 200, "the files' sending goes on");
+}
+
+/// A sending the device took before it was cancelled was sent, and is said to be: words are there once they are answered.
+#[test]
+fn a_sending_taken_before_it_was_cancelled_was_sent() {
+    let dir = folder("cancelled-late");
+    let job = Arc::new(send::Job::default());
+    let cancelling = job.clone();
+    let device = answering(&tls::Own::in_folder(&dir.join("device")).unwrap(), move |_| {
+        cancelling.cancel();
+        204
+    });
+    let own = tls::Own::in_folder(&dir.join("sender")).unwrap();
+    let me = Info { alias: "Glance PC".into(), fingerprint: own.fingerprint.clone(), port: Some(1), ..Info::default() };
+    let states = Arc::new(Heard::default());
+    let told: Arc<dyn Told> = states.clone();
+    assert!(send::send(&own, &me, &device, &[command::Outgoing::Words { words: "hello".into(), name: "hello.txt".into() }], 1, &told, &job));
+    let last = states.events.lock().unwrap().last().cloned();
+    assert!(matches!(last, Some(Event::Sending { state: send::State::Sent, .. })), "{last:?}");
+}
+
 /// A device (on the loopback, by `own`'s certificate) that asks for the PIN "1234": an offer without it, or with
 /// another, turned down at once (401); with it, nothing wanted (204).
 fn asking_for_a_pin(own: &tls::Own) -> Device {
+    answering(own, |head| if head.query("pin") == Some("1234") { 204 } else { 401 })
+}
+
+/// A device (on the loopback, by `own`'s certificate) that answers each request, come whole, with the status `answer`
+/// gives by its head.
+fn answering(own: &tls::Own, answer: impl Fn(&http::Head) -> u16 + Send + Sync + 'static) -> Device {
+    let answer = Arc::new(answer);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let config = own.server().unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let config = config.clone();
+            let (config, answer) = (config.clone(), answer.clone());
             std::thread::spawn(move || {
                 let mut stream = rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), stream);
                 let Ok(Some(mut head)) = http::head(&mut stream, false) else { return };
                 let _ = http::Body::of(&mut head, &mut stream, false).and_then(|body| body.whole(1 << 20));
-                let status = if head.query("pin") == Some("1234") { 204 } else { 401 };
-                let _ = http::answer(&mut stream, status, None);
+                let _ = http::answer(&mut stream, answer(&head), None);
             });
         }
     });

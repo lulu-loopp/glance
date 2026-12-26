@@ -128,18 +128,35 @@ fn connected(own: &tls::Own, address: IpAddr, port: u16, https: bool, fingerprin
 
 type RawSocket = std::os::windows::io::RawSocket;
 
+/// What waits on the connection `socket` given up. (Shutting a socket down wakes no wait on Windows: what waits on it is
+/// cancelled.)
+fn give_up(socket: RawSocket) {
+    unsafe {
+        let _ = windows::Win32::System::IO::CancelIoEx(windows::Win32::Foundation::HANDLE(socket as *mut std::ffi::c_void), None);
+    }
+}
+
 /// How offering a sending to a device went wrong: the device was not reached (nothing answered at its address, or
-/// not as the device of its fingerprint: nothing was offered there), or the offer was broken off on the way.
+/// not as the device of its fingerprint: nothing was offered there), the sending was cancelled before anything of it
+/// was offered, or the offer was broken off on the way.
 enum Unoffered {
     Unreached(std::io::Error),
+    Cancelled,
     Broken(std::io::Error),
 }
 
-/// Offers `body` to `device` at `path` (`prepare-upload`), waiting on its user up to `OFFER`: its answer. The
-/// connection is ended where `job` is cancelled meanwhile (what the answer then is, it was cancelled); `held` told once
+/// Offers `body` to `device` at `path` (`prepare-upload`), waiting on its user up to `OFFER`: its answer. Nothing of it
+/// goes where `job` was cancelled by the time the device is reached (words are in the offer itself), and the
+/// connection is ended where it is cancelled while the answer is waited for; `held` told once
 /// the device has held it `HELD` unanswered (its user is asked).
 fn offered(own: &tls::Own, device: &Device, path: &str, body: &[u8], job: &Job, held: Option<&(dyn Fn() + Sync)>) -> Result<(u16, Vec<u8>), Unoffered> {
-    let (stream, socket) = connected(own, device.address, device.port, device.https, &device.fingerprint, OFFER).map_err(Unoffered::Unreached)?;
+    if job.cancelled() {
+        return Err(Unoffered::Cancelled);
+    }
+    let (mut stream, socket) = connected(own, device.address, device.port, device.https, &device.fingerprint, OFFER).map_err(Unoffered::Unreached)?;
+    if job.cancelled() {
+        return Err(Unoffered::Cancelled);
+    }
     // (Whether it was answered, held while `held` is told: told first, or not at all.)
     let answered = Mutex::new(false);
     std::thread::scope(|scope| {
@@ -151,14 +168,10 @@ fn offered(own: &tls::Own, device: &Device, path: &str, body: &[u8], job: &Job, 
                     if *answered {
                         return;
                     }
+                    // (Each time it looks: what was not waiting yet is given up at the next.)
                     if job.cancelled() {
-                        // (What its own thread waits on in it given up: shutting it down wakes no wait on Windows.)
-                        unsafe {
-                            let _ = windows::Win32::System::IO::CancelIoEx(windows::Win32::Foundation::HANDLE(socket as *mut std::ffi::c_void), None);
-                        }
-                        return;
-                    }
-                    if since.elapsed() >= HELD {
+                        give_up(socket);
+                    } else if since.elapsed() >= HELD {
                         if let Some(held) = held.take() {
                             held();
                         }
@@ -167,7 +180,8 @@ fn offered(own: &tls::Own, device: &Device, path: &str, body: &[u8], job: &Job, 
                 std::thread::sleep(LOOK_EVERY);
             }
         });
-        let answer = asked(stream, "POST", path, &http::host_of(device.address), body);
+        // (Its connection closed only after, its socket being what is given up.)
+        let answer = asked(&mut stream, "POST", path, &http::host_of(device.address), body);
         *answered.lock().unwrap() = true;
         answer.map_err(Unoffered::Broken)
     })
@@ -549,25 +563,32 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
     // offered with one, it is waiting on its user only once the device holds it).
     let (mut pin, mut tried) = (None::<String>, 0u32);
     let waiting = || tell(State::Waiting);
+    let taken_back = |path: &str| {
+        let _ = connect(own, device.address, device.port, device.https, &device.fingerprint, ANSWER).and_then(|stream| asked(stream, "POST", path, &host, b""));
+    };
     let (status, body) = loop {
         let path = match &pin {
             Some(pin) => format!("/prepare-upload?pin={}", http::escaped(pin)),
             None => "/prepare-upload".to_string(),
         };
         let answer = offered(own, device, &path, offer.as_bytes(), job, pin.is_some().then_some(&waiting as &(dyn Fn() + Sync)));
-        if job.cancelled() {
-            // (The device told, so that it stops asking its user: no session of it is known yet.)
-            let _ = connect(own, device.address, device.port, device.https, &device.fingerprint, ANSWER).and_then(|stream| asked(stream, "POST", "/cancel", &host, b""));
-            return Ok(Some(State::Cancelled));
-        }
         let (status, body) = match answer {
             Ok(answer) => answer,
+            Err(Unoffered::Cancelled) => return Ok(Some(State::Cancelled)),
+            // (Cancelled while it was asked: told, so that it stops asking its user. No session of it is known.)
+            Err(Unoffered::Broken(_)) if job.cancelled() => {
+                taken_back("/cancel");
+                return Ok(Some(State::Cancelled));
+            }
             // (Not reached at first: nothing of it is there. Reached once, with a PIN asked for, it is what broke.)
             Err(Unoffered::Unreached(_)) if pin.is_none() => return Ok(None),
             Err(Unoffered::Unreached(error) | Unoffered::Broken(error)) => return Err(error),
         };
         if status != 401 {
             break (status, body);
+        }
+        if job.cancelled() {
+            return Ok(Some(State::Cancelled));
         }
         if pin.is_some() {
             tried += 1;
@@ -608,7 +629,7 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
         loop {
             if job.cancelled() {
                 drop(stream);
-                let _ = connect(own, device.address, device.port, device.https, &device.fingerprint, ANSWER).and_then(|stream| asked(stream, "POST", &format!("/cancel?sessionId={}", http::escaped(&session)), &host, b""));
+                taken_back(&format!("/cancel?sessionId={}", http::escaped(&session)));
                 return Ok(Some(State::Cancelled));
             }
             let read = from.read(&mut chunk)?;
