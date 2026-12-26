@@ -124,7 +124,8 @@ PC behind a TP-Link router and a provider's modem in China knocking at the 9950X
 other way. So the owner's punches first go 5 hops alone (`punch::Opening`), for 3 s at most or till the knocker is heard:
 they open its own NATs (a home router, a modem, the provider's NAT stood within 4) and end short of the knocker's (more
 than 8 away). The knocker's are then the first to arrive, through what was opened. So, 18 of 18 went through, at each of
-2, 3, 4, 5, 6 and 8 hops. An owner of an earlier version still begins with whole punches.
+2, 3, 4, 5, 6 and 8 hops. A phone on China Mobile data knocking at that PC: 0 of 5 before, 5 of 5
+since. An owner of an earlier version still begins with whole punches.
 
 Where a side's STUN servers see its socket at different IPv4 ports (its NAT gives a new outside port for each
 destination), it tells the ports they saw (`ports` in its knock or answer), and the other side sends to 32 more ports

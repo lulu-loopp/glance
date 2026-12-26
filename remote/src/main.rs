@@ -405,8 +405,7 @@ impl Helper {
     /// `nearby::run::across_allowed`).
     fn keep_room(&self) {
         if let Some(across) = &self.across {
-            let port = self.config.port;
-            across.own(move |fingerprint, service| nearby::run::across_allowed(fingerprint, service, port));
+            keep_room(across, self.config.port);
         }
     }
 
@@ -971,6 +970,11 @@ fn sealing(key: &str) -> Result<[u8; 32], (u16, String)> {
     sign::key(key).map(|key| seal::key(&key)).ok_or((403, "not a paired phone".to_string()))
 }
 
+/// This PC's room kept through `across` (see `Helper::keep_room`), the phone channel on `port`.
+fn keep_room(across: &Arc<nearby::across::Across>, port: u16) {
+    across.own(move |fingerprint, service| nearby::run::across_allowed(fingerprint, service, port));
+}
+
 /// The room of `across` and the certificate this PC presents there, sealed for the app of the phone paired by `key`
 /// among `phones` (see `Helper::meet_for`): none where `key` pairs no phone's app (a phone's browser does not knock).
 fn sealed_meet(across: &nearby::across::Across, phones: &[Phone], key: &str) -> Option<String> {
@@ -1475,6 +1479,13 @@ fn main() -> std::io::Result<()> {
     // This PC across networks (see `nearby::across`), as its nearby certificate.
     let own = nearby::tls::Own::in_folder(&config::folder());
     let across = own.as_ref().ok().map(|own| Arc::new(nearby::across::Across::in_folder(&config::folder(), own.identity())));
+    // (The room kept from the start where a paired PC or a phone's app may knock at it: see `Helper::keep_room`. Before
+    // nearby transfer starts: its first hellos keep the rooms between paired PCs, once this one is.)
+    if config.nearby.runs() || config.phones.iter().any(|phone| phone.device.is_some() && !phone.web) {
+        if let Some(across) = &across {
+            keep_room(across, config.port);
+        }
+    }
     // (Receiving, wanted to send alone, or PCs paired: see `Kept::runs`.)
     if config.nearby.runs() {
         if let Err(error) = own.and_then(|own| nearby::run::start(&config.name, own, across.clone().expect("this PC across networks, as its certificate is had"))) {
@@ -1483,10 +1494,6 @@ fn main() -> std::io::Result<()> {
     }
     let state = State { lights: lit_at_start(config.lights_raised, config.lit, lights::lit), ..State::default() };
     let helper = Arc::new(Helper { light: Mutex::new(config.light.clone()), colours: Mutex::new(config.colours.clone()), keys: Mutex::new(config.keys), phones: Mutex::new((None, Vec::new())), config, state: Mutex::new(state), lighting: Mutex::new(()), stale: std::sync::atomic::AtomicBool::new(false), nighting: Mutex::new(()), session, callers: Mutex::default(), across });
-    // (The room kept from the start where a paired PC or a phone's app may knock at it: see `keep_room`.)
-    if helper.config.nearby.runs() || helper.config.phones.iter().any(|phone| phone.device.is_some() && !phone.web) {
-        helper.keep_room();
-    }
     // (A media key pressed for a paired PC's control: as for a phone's.)
     let pressing = helper.clone();
     let _ = nearby::pcs::KEY_PRESSED.set(Box::new(move || pressing.key_pressed()));
