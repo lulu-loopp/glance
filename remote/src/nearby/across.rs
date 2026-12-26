@@ -131,6 +131,10 @@ impl Across {
     pub fn reach(&self, fingerprint: &str, told: Option<&Room>, machine: Option<&str>, mine: Option<&str>) -> Result<SocketAddr, Why> {
         let between = machine.zip(mine).map(|(machine, mine)| Secret::between((fingerprint, machine), (&self.fingerprint(), mine)).room());
         let rooms: Vec<Room> = told.cloned().into_iter().chain(between).collect();
+        // (Paired before PCs told either, and not said hello since: nowhere to knock.)
+        if rooms.is_empty() {
+            return Err(Why::Absent);
+        }
         self.ways.reach(fingerprint, &rooms).map(|ports| SocketAddr::from((Ipv4Addr::LOCALHOST, ports[0])))
     }
 

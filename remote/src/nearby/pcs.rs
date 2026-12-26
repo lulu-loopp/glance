@@ -1029,24 +1029,25 @@ impl Receiver {
     /// is, see `hello_all`).
     pub fn unpair(&self, fingerprint: &str) {
         let Some(paired) = (self.kept)().paired_with(fingerprint).cloned() else { return };
-        let at = self.reached_at(fingerprint);
+        let at = self.addresses_of(fingerprint);
         (self.keep)(&|kept| {
             kept.unpair(fingerprint);
             kept.unpaired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(fingerprint));
-            kept.unpaired.push(super::Unpaired { fingerprint: paired.fingerprint.clone(), addresses: at.clone(), at: super::seconds(), later: Default::default() });
+            kept.unpaired.push(super::Unpaired { fingerprint: paired.fingerprint.clone(), addresses: at.clone(), at: super::seconds(), meet: paired.meet.clone(), machine: paired.machine.clone(), later: Default::default() });
         });
-        self.across.let_go(fingerprint);
         crate::journal::note(format!("nearby: {} removed", paired.alias));
         self.tell_devices();
         self.tell_unpaired();
     }
 
-    /// The PCs removed here told so, each at the first of its addresses that answers: let go of once it is (answered
-    /// at all), or once it was removed `TOLD_FOR` ago, Glance told (what the helper runs for changed: see `pcs::kept_in`).
+    /// The PCs removed here told so, each where it is reached (see `forgotten_by`): let go of once it is, or once it was
+    /// removed `TOLD_FOR` ago, Glance told (what the helper runs for changed: see `pcs::kept_in`).
     fn tell_unpaired(&self) {
         let mut let_go = false;
         for gone in (self.kept)().unpaired {
-            let told = super::seconds().saturating_sub(gone.at) > TOLD_FOR || gone.addresses.iter().any(|at| send::ask_pinned(&self.own, *at, &gone.fingerprint, "POST", &format!("{API}/pair/forget"), b"{}", QUIET, QUIET, 1 << 16).is_ok());
+            let told = super::seconds().saturating_sub(gone.at) > TOLD_FOR || self.forgotten_by(&gone);
+            // (Nothing more is asked of it: a tunnel to it goes.)
+            self.across.let_go(&gone.fingerprint);
             if told {
                 (self.keep)(&|kept| kept.unpaired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(&gone.fingerprint)));
                 let_go = true;
@@ -1055,6 +1056,14 @@ impl Receiver {
         if let_go {
             self.tell_devices();
         }
+    }
+
+    /// The PC `gone`, removed here, told to forget this one: through the tunnel made to it, where one is open, at each of
+    /// its addresses, then across networks, till it answers (at all). Whether it did.
+    fn forgotten_by(&self, gone: &super::Unpaired) -> bool {
+        let told = |at: SocketAddr| send::ask_pinned(&self.own, at, &gone.fingerprint, "POST", &format!("{API}/pair/forget"), b"{}", QUIET, QUIET, 1 << 16).is_ok();
+        self.across.way_to(&gone.fingerprint).into_iter().chain(gone.addresses.iter().copied()).any(told)
+            || self.across.reach(&gone.fingerprint, gone.meet.as_ref(), gone.machine.as_deref(), self.info.machine.as_deref()).is_ok_and(told)
     }
 
     /// Each paired PC said hello (Glance told how each answered, see `Event::Hello`), and those removed told so. A PC

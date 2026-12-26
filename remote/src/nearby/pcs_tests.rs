@@ -471,7 +471,7 @@ fn a_removal_not_yet_told_leaves_a_pairing_made_since() {
     let b_at = SocketAddr::new(b.device.address, b.device.port);
     let a_at = SocketAddr::new(a.device.address, a.device.port);
     let pc = b.receiver.own.fingerprint.clone();
-    a.kept.lock().unwrap().unpaired.push(Unpaired { fingerprint: pc.clone(), addresses: vec![b_at], at: seconds(), later: Default::default() });
+    a.kept.lock().unwrap().unpaired.push(Unpaired { fingerprint: pc.clone(), addresses: vec![b_at], at: seconds(), ..Unpaired::default() });
     a.kept.lock().unwrap().pair(&pc, "Lab", &[b_at], None);
     b.kept.lock().unwrap().pair(&a.receiver.own.fingerprint, "Study", &[a_at], None);
     a.receiver.hello_all();
@@ -1437,6 +1437,51 @@ fn a_paired_pc_reached_at_none_of_its_addresses_is_reached_across_networks() {
     a.receiver.hello_all();
     assert_eq!(hello(&a.heard), Some((true, true, false, None)));
     assert!(a.receiver.across.way_to(&pc).is_none());
+}
+
+/// A PC removed while it is not reached is kept to be told so by what finds it later: its addresses and its room, and the
+/// machine it is, never the port of a tunnel on this PC. One kept by an earlier version, without them, is read still.
+#[test]
+fn a_removal_not_told_keeps_where_the_pc_is_found() {
+    let (a, b) = paired_pair("removal-kept");
+    let pc = b.receiver.own.fingerprint.clone();
+    let gone = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+    // (Neither its room nor its machine told yet: nothing is knocked at.)
+    a.kept.lock().unwrap().paired[0].addresses = vec![gone];
+    let unpaired = Unpaired { fingerprint: pc.clone(), addresses: vec![gone], at: seconds(), meet: Some(b.receiver.across.room.clone()), machine: b.receiver.info.machine.clone(), later: Default::default() };
+    let written = serde_json::to_value(&unpaired).unwrap();
+    assert_eq!(serde_json::from_value::<Unpaired>(written.clone()).unwrap(), unpaired);
+    let mut before = written;
+    for new in ["meet", "machine"] {
+        before.as_object_mut().unwrap().remove(new).expect("written where it is known");
+    }
+    assert_eq!(serde_json::from_value::<Unpaired>(before.clone()).unwrap(), Unpaired { meet: None, machine: None, ..unpaired });
+    a.receiver.unpair(&pc);
+    let kept = a.kept.lock().unwrap().unpaired.clone();
+    assert_eq!((kept.len(), kept[0].addresses.as_slice(), kept[0].meet.is_some(), kept[0].machine.is_some()), (1, [gone].as_slice(), false, false));
+}
+
+/// Across networks, through the introducer that is live (`cargo test -- --ignored across`): a PC paired that is reached
+/// at none of its addresses is told of its removal all the same, whether a tunnel to it is open or none is.
+#[test]
+#[ignore]
+fn a_removal_reaches_a_pc_across_networks() {
+    for open in [true, false] {
+        let (a, b) = paired_pair("across-removal");
+        let (pc, port, kept) = (b.receiver.own.fingerprint.clone(), b.device.port, b.kept.clone());
+        b.receiver.across.own(move |fingerprint, service| (service == across::NEARBY && kept.lock().unwrap().paired_with(fingerprint).is_some()).then_some(port));
+        a.receiver.hello_all();
+        let gone = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+        a.kept.lock().unwrap().paired[0].addresses = vec![gone];
+        std::thread::sleep(Duration::from_secs(2));
+        if open {
+            a.receiver.hello_all();
+            assert!(a.receiver.across.way_to(&pc).is_some());
+        }
+        a.receiver.unpair(&pc);
+        assert!(b.kept.lock().unwrap().paired.is_empty(), "told, a tunnel open: {open}");
+        assert!(a.kept.lock().unwrap().unpaired.is_empty() && a.receiver.across.way_to(&pc).is_none());
+    }
 }
 
 /// Two paired PCs neither of which told the other its room (paired before PCs did, and on two networks since) meet in the

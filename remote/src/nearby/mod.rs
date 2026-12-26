@@ -347,13 +347,18 @@ pub struct Kept {
 }
 
 /// A PC removed from those paired here, still to be told so: its certificate's fingerprint, where it was reached,
-/// when it was removed (seconds since 1970).
+/// when it was removed (seconds since 1970), and what finds it across networks (see `Paired::meet` and
+/// `Paired::machine`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Unpaired {
     pub fingerprint: String,
     pub addresses: Vec<SocketAddr>,
     pub at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meet: Option<glance_p2p::meet::Room>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     /// What a newer helper kept here that this one does not know of, written back as it was read (see `Kept::later`).
     #[serde(flatten)]
     pub later: serde_json::Map<String, serde_json::Value>,
