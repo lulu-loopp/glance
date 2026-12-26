@@ -972,10 +972,19 @@ fn sealing(key: &str) -> Result<[u8; 32], (u16, String)> {
 }
 
 /// This PC's room kept through `across` (see `Helper::keep_room`), the phone channel on `port`, and one for each phone's
-/// app paired in `config` to ask for it at.
+/// app paired in `config` to ask for it at. A phone unpaired since, by it or here, is let go of soon after.
 fn keep_room(across: &Arc<nearby::across::Across>, port: u16, config: &Config) {
-    across.own(move |fingerprint, service| nearby::run::across_allowed(fingerprint, service, port));
+    let begun = across.own(move |fingerprint, service| nearby::run::across_allowed(fingerprint, service, port));
     across.meet_phones(&nearby::run::apps_of(config), nearby::run::app_trusted);
+    if begun {
+        let across = across.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(nearby::pcs::HELLO_EVERY);
+            if let Ok(config) = Config::read() {
+                across.meet_phones(&nearby::run::apps_of(&config), nearby::run::app_trusted);
+            }
+        });
+    }
 }
 
 /// The room of `across` and the certificate this PC presents there, sealed for the app of the phone paired by `key`

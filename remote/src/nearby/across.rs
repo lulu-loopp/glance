@@ -168,10 +168,10 @@ impl Across {
     /// The room kept on the introducer from now on (where it is not already), on a thread of its own, each knock
     /// answered where `allowed` says its knocker (by its fingerprint) may reach one of the services: what comes through
     /// each tunnel goes to the port `allowed` gives its service, asked again for each stream (a device removed meanwhile
-    /// reaches nothing).
-    pub fn own(self: &Arc<Self>, allowed: impl Fn(&str, u8) -> Option<u16> + Send + Sync + 'static) {
+    /// reaches nothing). Whether it is from this time on.
+    pub fn own(self: &Arc<Self>, allowed: impl Fn(&str, u8) -> Option<u16> + Send + Sync + 'static) -> bool {
         if self.owned.swap(true, Ordering::SeqCst) {
-            return;
+            return false;
         }
         let across = self.clone();
         let allowed: Allowed = self.allowed.get_or_init(|| Arc::new(allowed)).clone();
@@ -180,6 +180,7 @@ impl Across {
             let owned = meet::own(INTRODUCER, &across.secret, &stop, |knock| across.knocked(knock, &across.room, &allowed));
             crate::journal::note(format!("across: the room is no longer kept ({owned:?})"));
         });
+        true
     }
 
     /// Beside this PC's own room (once it is kept, see `own`), one kept for each of the paired PCs `paired` (its

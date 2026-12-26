@@ -70,9 +70,7 @@ pub fn start(name: &str, own: tls::Own, across: Arc<super::across::Across>) -> s
     let linking = made.clone();
     let link = Link::start(
         move |command| {
-            if let Some(running) = commanded.get() {
-                running.commanded(command);
-            }
+            commanded.wait().commanded(command);
         },
         // (Glance gone: what it told of its readings let go of, and the PCs it viewed no longer viewed: it says which
         // again as it comes.)
@@ -121,10 +119,6 @@ pub fn start(name: &str, own: tls::Own, across: Arc<super::across::Across>) -> s
     let greeting = RUNNING.get().expect("nearby transfer is running").clone();
     std::thread::spawn(move || loop {
         greeting.receiver.hello_all();
-        // (A phone unpaired since, by it or here, is no longer met.)
-        if let Ok(config) = Config::read() {
-            greeting.receiver.across.meet_phones(&apps_of(&config), app_trusted);
-        }
         std::thread::sleep(pcs::HELLO_EVERY);
     });
     Ok(())
