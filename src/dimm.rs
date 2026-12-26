@@ -224,7 +224,7 @@ impl Dimms {
         if jc42.is_empty() {
             return Err(match heard.get() {
                 false => Missing::Silent,
-                true if looked.hubs > 0 && !hubs.is_empty() && configured.iter().all(|(_, config)| config.is_some_and(|config| config & 1 == 1)) => Missing::Off,
+                true if looked.hubs > 0 && hubs.len() >= looked.hubs && configured.iter().all(|(_, config)| config.is_some_and(|config| config & 1 == 1)) => Missing::Off,
                 true if looked.hubs > 0 => Missing::Unanswered,
                 true => Missing::None,
             });

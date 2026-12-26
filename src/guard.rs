@@ -171,23 +171,26 @@ impl<K: Kept> Guard<K> {
     /// What is kept read, and the steps left begun settled: those the PC went down in done without from now on, by
     /// what `since` tells was logged after an entry (none: the log cannot be read now). Also those found so.
     fn open(mut kept: K, last: Option<u64>, since: impl Fn(u64) -> Option<Vec<Logged>>) -> (Self, BTreeSet<Step>) {
-        let mut stopped = kept.stopped();
-        let mut untold = !stopped.is_empty() && kept.untold();
-        let (mut found, mut over) = (BTreeSet::new(), Vec::new());
+        // (By when they were begun: each time the PC went down is of its own.)
+        let mut found = std::collections::BTreeMap::<u64, BTreeSet<Step>>::new();
+        let mut over = Vec::new();
         for begun in kept.begun() {
             let Some(events) = since(begun.at) else { continue };
             if events.contains(&Logged::Started) {
                 if went_down(&events) {
-                    found.insert(begun.step);
+                    found.entry(begun.at).or_default().insert(begun.step);
                 }
             } else if begun.running {
                 continue;
             }
             over.push(begun.name);
         }
+        // (Read after what is begun: another Glance starting now strikes out only what it has kept as stopped.)
+        let mut stopped = kept.stopped();
+        let mut untold = !stopped.is_empty() && kept.untold();
         let mut settled = true;
         if !found.is_empty() {
-            stopped.extend(stopped_by(&found));
+            found.values().for_each(|steps| stopped.extend(stopped_by(steps)));
             untold = true;
             settled = kept.stop(&stopped, true);
         }
@@ -195,7 +198,7 @@ impl<K: Kept> Guard<K> {
         if settled {
             kept.strike_all(&over);
         }
-        (Guard { kept, last, stopped, untold, ours: BTreeSet::new() }, found)
+        (Guard { kept, last, stopped, untold, ours: BTreeSet::new() }, found.into_values().flatten().collect())
     }
 
     fn may(&self, step: Step) -> bool {
@@ -591,6 +594,17 @@ mod tests {
         assert!(start(&disk, &[]).begin(Step::Board));
         assert!(start(&disk, &[]).begin(Step::Board));
         assert!(start(&disk, &[Started]).begin(Step::Board));
+    }
+
+    /// The PC gone down twice before either could be settled (the log not read between): each time is taken by itself,
+    /// the readings' not for the part's.
+    #[test]
+    fn each_time_the_pc_went_down_is_taken_by_itself() {
+        let disk = Disks::default();
+        let written = |step, at| Begun { name: format!("{at}"), step, at, running: false };
+        disk.lock().unwrap().begun = vec![written(Step::Memory, 7), written(Step::Readings, 9)];
+        let (guard, _) = Guard::open(As("one", disk.clone()), Some(11), |_| Some(vec![Started, NotShutDown]));
+        assert!(PARTS.iter().all(|part| !guard.may(*part)));
     }
 
     /// Another Glance begun while one looks at a part leaves what that one wrote down: the PC gone down in it, the

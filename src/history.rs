@@ -601,13 +601,13 @@ pub fn last_logged() -> Option<u64> {
 pub fn starts_since(last: u64) -> Option<Vec<crate::guard::Logged>> {
     use crate::guard::Logged;
     let query = format!("*[System[((Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41) or (Provider[@Name='Microsoft-Windows-Kernel-General'] and EventID=12)) and EventRecordID > {last}]]");
-    Some(all_logged(&query)?.into_iter().map(|(power, ..)| if power { Logged::NotShutDown } else { Logged::Started }).collect())
+    Some(all_logged(&query, true)?.into_iter().map(|(power, ..)| if power { Logged::NotShutDown } else { Logged::Started }).collect())
 }
 
 /// The System log's events `query` finds: whether each is Kernel-Power's, its ID, when it was logged (milliseconds
 /// since the Unix epoch), and its bug check code, where it has one.
 fn logged_events(query: &str) -> Vec<LoggedEvent> {
-    all_logged(query).unwrap_or_default()
+    all_logged(query, false).unwrap_or_default()
 }
 
 type LoggedEvent = (bool, u32, u64, Option<u32>);
@@ -615,8 +615,8 @@ type LoggedEvent = (bool, u32, u64, Option<u32>);
 /// How long the log is waited on for its next entries.
 const ANSWERED_WITHIN_MS: u32 = 5000;
 
-/// The same, none where the log could not be read to its end.
-fn all_logged(query: &str) -> Option<Vec<LoggedEvent>> {
+/// The same, none where the log could not be read to its end, or (`whole`) one of them could not be.
+fn all_logged(query: &str, whole: bool) -> Option<Vec<LoggedEvent>> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::System::EventLog::{
         EvtClose, EvtCreateRenderContext, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryForwardDirection, EvtRender, EvtRenderContextValues, EvtRenderEventValues,
@@ -655,6 +655,9 @@ fn all_logged(query: &str) -> Option<Vec<LoggedEvent>> {
             let mut buffer = vec![0u64; 512];
             let (mut used, mut count) = (0u32, 0u32);
             if unsafe { EvtRender(Some(context.0), event.0, EvtRenderEventValues.0, (buffer.len() * 8) as u32, Some(buffer.as_mut_ptr().cast()), &mut used, &mut count) }.is_err() || count < 4 {
+                if whole {
+                    return None;
+                }
                 continue;
             }
             let values = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<EVT_VARIANT>(), 4) };
@@ -664,8 +667,16 @@ fn all_logged(query: &str) -> Option<Vec<LoggedEvent>> {
                 t if t == EvtVarTypeUInt32.0 as u32 => Some(unsafe { value.Anonymous.UInt32Val }),
                 _ => None,
             };
-            let (Some(provider), Some(id)) = (provider, number(&values[1])) else { continue };
+            let (Some(provider), Some(id)) = (provider, number(&values[1])) else {
+                if whole {
+                    return None;
+                }
+                continue;
+            };
             if values[2].Type != EvtVarTypeFileTime.0 as u32 {
+                if whole {
+                    return None;
+                }
                 continue;
             }
             // FILETIME: 100 ns since 1601.

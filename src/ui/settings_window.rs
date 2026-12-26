@@ -6847,7 +6847,10 @@ impl Ui {
             ),
             Switch::Hardware => {
                 let named = crate::guard::named(&crate::source::stopped(), self.lang);
+                let may = crate::source::may_try_again();
                 let hint = match self.lang {
+                    Lang::Zh if !may => format!("上次运行时电脑停止响应，已停用：{named}。传感器程序未运行，暂时无法重新开启"),
+                    Lang::En if !may => format!("Your PC stopped responding last time, so these are off: {named}. They can't be turned on while the sensors program isn't running"),
                     Lang::Zh => format!("上次运行时电脑停止响应，已停用：{named}。开启后重新读取，如再次停止响应，将自动停用"),
                     Lang::En => format!("Your PC stopped responding last time, so these are off: {named}. Turn on to read them again. If it stops responding again, they turn off automatically"),
                 };
@@ -7004,7 +7007,9 @@ impl Ui {
             }
             Switch::Hardware => {
                 // (Its row goes as the sensors say they are looked at again.)
-                crate::source::try_again();
+                if crate::source::may_try_again() {
+                    crate::source::try_again();
+                }
                 self.next_frame = Instant::now();
                 return;
             }

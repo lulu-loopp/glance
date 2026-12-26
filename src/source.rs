@@ -378,6 +378,11 @@ fn stopped_said(parts: &[crate::guard::Step], lang: crate::ui::text::Lang) -> St
     }
 }
 
+/// Whether what is done without can be tried again now: with an administrator's rights alone, by which it is kept.
+pub fn may_try_again() -> bool {
+    linked() || crate::elevation::is_elevated()
+}
+
 /// What is done without tried again: by the sensors' process, or here.
 pub fn try_again() {
     if linked() {
@@ -541,7 +546,12 @@ impl Source {
                         Some(Told::Hello { .. }) => {}
                         Some(Told::Found(found)) => *FOUND.lock().unwrap() = Some(found),
                         Some(Told::MemoryBus { silent }) => MEMORY_BUS_SILENT.store(silent, Ordering::Relaxed),
-                        Some(Told::Stopped { parts, now }) => stopped_told(parts, now),
+                        Some(Told::Stopped { parts, now }) => {
+                            stopped_told(parts, now);
+                            if now {
+                                ask(&Asked::HeardStopped);
+                            }
+                        }
                         None => {
                             LINKED.store(false, Ordering::Relaxed);
                             *ASKING.lock().unwrap() = None;

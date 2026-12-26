@@ -120,6 +120,8 @@ pub enum Asked {
     Switch { switch: Switch, on: bool },
     /// What is done without tried again (see `Told::Stopped`).
     TryAgain,
+    /// The user has been told of what was found just now to be done without.
+    HeardStopped,
     /// The helper settled as what it runs for is kept now (see `phone::settle`).
     Settle,
     /// The release found newer, downloaded and installed.

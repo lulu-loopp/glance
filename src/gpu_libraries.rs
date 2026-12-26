@@ -179,7 +179,7 @@ impl Readings {
 
 /// What the cards' looking up came to: each card's line for a report (see `StaticInfo::found`), and whether each is
 /// Intel's graphics built into the CPU, by their places among the cards.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Found {
     pub lines: Vec<String>,
     pub integrated: Vec<bool>,
@@ -455,6 +455,8 @@ impl GpuLibraries {
                             crate::journal::note(format!("GPU power, {}, looked for as it and its maker's other cards were awake: {} ({} ms)", card.name, card.lookup.describe(), took.as_millis()));
                         }
                         if !looked.is_empty() {
+                            // (Read for the first time next, before the sampler hears of it: see `Sampler::prove`.)
+                            crate::guard::begin(Step::Readings);
                             work.describe_intel(&power, &mut calling);
                             told(work.found());
                         }

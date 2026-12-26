@@ -296,10 +296,11 @@ impl Sampler {
         let cpu_key = w!(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
         let mut found = Vec::new();
         let cards = || adapters.iter().zip(&gpus).map(|(adapter, gpu)| gpu_libraries::Card::new(gpu.name.clone(), adapter.vendor, adapter.address, adapter.device)).collect::<Vec<_>>();
-        let gpus_found = gpu_libraries::found_before(&cards());
+        // (Looked at not at all where that stopped the PC.)
+        let looks_at_gpus = hardware && guard::may(Step::Gpus);
+        let gpus_found = if hardware && !looks_at_gpus { gpu_libraries::Found::default() } else { gpu_libraries::found_before(&cards()) };
         // Each GPU looked up through its maker's library, and read through it, on the libraries' own thread, from now:
         // nothing here waits for it (see `gpu_libraries`).
-        let looks_at_gpus = hardware && guard::may(Step::Gpus);
         let libraries = gpu_libraries_of(looks_at_gpus, cards, GpuLibraries::start);
         // (Each none for a sampler of the meanwhile.)
         let (mut cpu_sensors, mut super_io, mut dimms, mut laptop_fans) = (None, None, None, None);
@@ -318,6 +319,9 @@ impl Sampler {
                 format!("Memory sensors: {}", found_dimms.as_ref().map_or_else(|why| why.describe().to_string(), Dimms::describe)),
                 format!("Laptop fans: {}", found_fans.as_ref().map_or_else(Clone::clone, LaptopFans::describe)),
             ];
+            if !looks_at_gpus {
+                found.push(format!("GPU libraries: {}", guard::STOPPED));
+            }
             if let Some(failed) = crate::pawnio::last_failure() {
                 found.push(format!("PawnIO, the last that failed: {failed}"));
             }
@@ -330,10 +334,8 @@ impl Sampler {
         // (Told the lights' program before it starts: started while the bus does not answer, it finds no module.)
         let memory_bus_silent = dimms.as_ref().and_then(|found| found.as_ref().err()) == Some(&crate::dimm::Missing::Silent);
         crate::openrgb::bus_silent(memory_bus_silent);
-        if looks_at_gpus {
+        if hardware {
             found.extend(gpus_found.lines.iter().cloned());
-        } else if hardware {
-            found.push(format!("GPU libraries: {}", guard::STOPPED));
         }
         let modules = crate::smbios::memory_modules();
         timed.ended("memory modules");

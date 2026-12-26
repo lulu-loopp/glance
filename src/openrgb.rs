@@ -490,7 +490,7 @@ fn afresh(of: Option<u64>) -> bool {
     }
     // (Whether the bus answers as it starts: what it finds is of then.)
     let blind = bus_is_silent();
-    let program = match run_from(&was.from, &was.folder) {
+    let program = match run_guarded(&was.from, &was.folder) {
         Ok(program) => Some(program),
         Err(error) => {
             // (Noted once, not each time it is tried again.)
@@ -556,6 +556,30 @@ fn start_in(running: &mut Option<Running>, noted: bool) -> bool {
     }
 }
 
+/// `run_from`, written down for a while from now, as the readings are (see `guard`): it looks at the memory's bus itself
+/// as it starts, each time it does.
+fn run_guarded(from: &Path, folder: &crate::elevation::Private) -> Result<Child, String> {
+    use crate::guard::{self, Step};
+    /// When it was last run, in time awake, while that is written down.
+    static LAST: Mutex<Option<Duration>> = Mutex::new(None);
+    if !guard::begin(Step::Lights) {
+        return Err(guard::STOPPED.into());
+    }
+    let first = LAST.lock().unwrap().replace(crate::sensing::awake()).is_none();
+    if first {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let mut last = LAST.lock().unwrap();
+            if last.is_none_or(|last| crate::sensing::awake().saturating_sub(last) >= guard::PROVEN_AFTER) {
+                *last = None;
+                guard::end(Step::Lights);
+                break;
+            }
+        });
+    }
+    run_from(from, folder)
+}
+
 fn started() -> Result<Running, String> {
     if !runs_on(&crate::smbios::table(), crate::laptop::role()) {
         return Err("not run on a laptop, whose SMBus is its embedded controller's too".into());
@@ -579,24 +603,7 @@ fn started() -> Result<Running, String> {
     };
     // (Whether the bus answers as it starts: what it finds is of then.)
     let blind = bus_is_silent();
-    // (It looks at the memory's bus itself as it starts: written down for a while, as the readings are, see `guard`.)
-    if !crate::guard::begin(crate::guard::Step::Lights) {
-        return Err(crate::guard::STOPPED.into());
-    }
-    let program = match run_from(&from, &folder) {
-        Ok(program) => program,
-        Err(error) => {
-            crate::guard::end(crate::guard::Step::Lights);
-            return Err(error);
-        }
-    };
-    std::thread::spawn(|| {
-        let began = crate::sensing::awake();
-        while crate::sensing::awake() - began < crate::guard::PROVEN_AFTER {
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        crate::guard::end(crate::guard::Step::Lights);
-    });
+    let program = run_guarded(&from, &folder)?;
     Ok(Running { program: Some(program), start: next_start(), since: std::time::Instant::now(), blind, from, folder })
 }
 

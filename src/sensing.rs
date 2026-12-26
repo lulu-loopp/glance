@@ -155,12 +155,9 @@ pub fn run() {
             && tell(&Told::Switched { switch: Switch::NearbySend, on: crate::phone::sending_on() })
             && tell(&Told::Switched { switch: Switch::RaisedLights, on: crate::openrgb::on() })
             && tell(&Told::MemoryBus { silent: sampler.memory_bus_now() });
-        // (Said to be found just now till it is heard: see `guard::told`.)
+        // (Said to be found just now till it is heard: see `Asked::HeardStopped`.)
         let (mut stopped, untold) = crate::guard::stopped();
         let greeted = greeted && tell(&Told::Stopped { parts: stopped.clone(), now: untold });
-        if greeted && untold {
-            crate::guard::told();
-        }
         // What it is asked, heard on a thread of its own; a report is said by the reading loop, the rest done here.
         let (report_wanted, report_asked) = mpsc::channel::<()>();
         let listener = std::thread::Builder::new().name("glance sensors: asked".into()).spawn({
@@ -203,6 +200,7 @@ pub fn run() {
                             });
                         }
                         Asked::Edges(edges) => *WATCHED.lock().unwrap() = edges.checked(),
+                        Asked::HeardStopped => crate::guard::told(),
                         // (Opened at the next reading: see `Sampler::driver_arrived`. Its driver, not put in while it was
                         // done without, put in now.)
                         Asked::TryAgain => {
