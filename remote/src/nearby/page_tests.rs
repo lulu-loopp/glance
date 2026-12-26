@@ -54,6 +54,20 @@ fn a_page_sends_in_pieces() {
     assert_eq!(both.receiver.piece("other", &ids[1], &from, 0, b"words").unwrap_err().0, 403, "no such receiving");
 }
 
+/// A file a page was told came whole is found by the helper started again, as one a device sent.
+#[test]
+fn a_page_s_file_outlives_the_helper() {
+    let both = both("page-outlives", None, Kept { on: true, ..Kept::default() });
+    let files = [("a.txt".to_string(), 5, "text/plain".to_string()), ("b.txt".to_string(), 5, "text/plain".to_string())];
+    let (session, ids) = both.receiver.offered_by_page("o1", page_sender("p1"), &files, None, true).unwrap().expect("a receiving begun");
+    both.receiver.piece(&session, &ids[0], &page::fingerprint("p1"), 0, b"words").unwrap();
+    both.receiver.piece(&session, &ids[1], &page::fingerprint("p1"), 0, b"wo").unwrap();
+    let _again = started_again(&both);
+    let came = receipts(&both);
+    assert_eq!((came.len(), came[0].files.len(), came[0].files[0].name.as_str()), (1, 1, "a.txt"));
+    assert_eq!(std::fs::read(both.receiver.inbox().join(&came[0].files[0].file)).unwrap(), b"words");
+}
+
 /// An offer sent again (its answer lost) is answered as it was: the same receiving, not asked about twice, words not
 /// given twice. Another offer is an offer of its own.
 #[test]

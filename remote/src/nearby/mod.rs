@@ -691,6 +691,8 @@ struct Session {
     told: Instant,
     /// The room it takes for what is still to come (let go of as it ends).
     room: Taken,
+    /// What came whole of it so far, written down as each file does (none before the first).
+    so_far: Option<SoFar>,
 }
 
 impl Session {
@@ -710,6 +712,26 @@ impl Session {
 
     fn whole(&self) -> bool {
         self.files.values().all(|file| file.came.is_some())
+    }
+
+    /// Its file `id` come whole, as `name` in `inbox`: written down in `receipts` before its sender is told so (it may
+    /// delete its own then, and this helper may end before the sending does). Not written down, the file is gone and
+    /// has not come.
+    fn came(&mut self, id: &str, name: String, inbox: &Path, receipts: &Path) -> Result<(), Refused> {
+        let file = self.files.get_mut(id).expect("the file is the session's");
+        let came = Came { file: name, name: file.offered.name.clone(), size: file.offered.size, kind: file.offered.kind.clone() };
+        let written = match &mut self.so_far {
+            Some(so_far) => so_far.add(&came),
+            None => SoFar::begin(receipts, &self.id, &self.from).and_then(|begun| self.so_far.insert(begun).add(&came)),
+        };
+        if let Err(error) = written {
+            crate::journal::note(format!("nearby: what came of {} cannot be written down ({error})", self.id));
+            let _ = std::fs::remove_file(inbox.join(&came.file));
+            file.done = 0;
+            return Err((500, "the file cannot be written down"));
+        }
+        file.came = Some(came.file);
+        Ok(())
     }
 }
 
@@ -794,8 +816,9 @@ impl Taken {
     }
 }
 
-/// The inbox's files (their names, folded) that the receipts in `receipts` name: none where any receipt could not be
-/// read, or the folder listed (a receipt that is not one, written wrong, names none).
+/// The inbox's files (their names, folded) that the receipts in `receipts` name, and what was written down of a sending
+/// not over (see `SoFar`): none where any of these could not be read, or the folder listed (one that is not a receipt,
+/// written wrong, names none).
 fn named_by_receipts(receipts: &Path) -> Option<std::collections::HashSet<String>> {
     let mut named = std::collections::HashSet::new();
     let entries = match std::fs::read_dir(receipts) {
@@ -805,14 +828,34 @@ fn named_by_receipts(receipts: &Path) -> Option<std::collections::HashSet<String
     };
     for entry in entries {
         let path = entry.ok()?.path();
-        if !path.extension().is_some_and(|extension| extension == "json") {
-            continue;
-        }
-        if let Ok(receipt) = serde_json::from_slice::<Receipt>(&std::fs::read(&path).ok()?) {
-            named.extend(receipt.files.into_iter().map(|came| came.file.to_lowercase()));
-        }
+        let receipt = if path.extension().is_some_and(|extension| extension == "json") {
+            serde_json::from_slice::<Receipt>(&std::fs::read(&path).ok()?).ok()
+        } else if path.extension().is_some_and(|extension| extension == SoFar::KIND) {
+            SoFar::read(&std::fs::read(&path).ok()?)
+        } else {
+            None
+        };
+        named.extend(receipt.into_iter().flat_map(|receipt| receipt.files).map(|came| came.file.to_lowercase()));
     }
     Some(named)
+}
+
+/// The sendings a helper that ended was receiving, over: each written down in `receipts` as they came (see `SoFar`)
+/// given the receipt of what came whole of it and is still in `inbox`. (One whose receipt was written, and taken in
+/// since, has nothing there.) One whose receipt cannot be written now is left for the next time.
+fn ended_with_the_helper(receipts: &Path, inbox: &Path) {
+    let Ok(entries) = std::fs::read_dir(receipts) else { return };
+    for path in entries.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|extension| extension == SoFar::KIND)) {
+        let Ok(read) = std::fs::read(&path) else { continue };
+        if let Some(mut receipt) = SoFar::read(&read) {
+            receipt.files.retain(|came| inbox.join(&came.file).is_file());
+            crate::journal::note(format!("nearby: the helper ended before the sending of {} did: {} files came", receipt.from.alias, receipt.files.len()));
+            if !receipt.files.is_empty() && receipt.write(receipts).is_err() {
+                continue;
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 impl Drop for Taken {
@@ -830,6 +873,7 @@ impl Receiver {
         info.fingerprint = own.fingerprint.clone();
         info.version = VERSION.into();
         let receipts = Receipt::folder(&inbox);
+        ended_with_the_helper(&receipts, &inbox);
         // What a helper that ended was writing will not come whole, and what it wrote with no receipt written for it
         // (a receiving or a fetch cut off before it was) is no one's: gone. Only where every receipt could be read:
         // one that could not (held open meanwhile) may name what would be taken for no one's.
@@ -1209,7 +1253,7 @@ impl Receiver {
             (self.keep)(&|kept: &mut Kept| kept.sent(&sender));
         }
         if let Some(words) = message {
-            self.message(sender, words);
+            self.message(sender, words)?;
             return Ok((204, String::new()));
         }
         let (id, tokens) = self.begin(sender, files)?;
@@ -1265,7 +1309,7 @@ impl Receiver {
         }
         let total = incoming.values().map(|file: &Incoming| file.offered.size).sum();
         let room = self.room.take(&self.inbox, total).ok_or((403, "no room for them"))?;
-        let session = Session { id: id.clone(), from: sender.clone(), files: incoming, touched: Instant::now(), told: Instant::now(), room };
+        let session = Session { id: id.clone(), from: sender.clone(), files: incoming, touched: Instant::now(), told: Instant::now(), room, so_far: None };
         let offered: Vec<Offered> = session.files.values().map(|file| file.offered.clone()).collect();
         {
             let mut going = self.session.lock().unwrap();
@@ -1309,7 +1353,7 @@ impl Receiver {
         file.writing = false;
         match written {
             Ok(name) => {
-                file.came = Some(name);
+                going.came(file_id, name, &self.inbox, &self.receipts)?;
                 going.touched = Instant::now();
                 going.came_so_far();
                 if going.whole() {
@@ -1388,26 +1432,30 @@ impl Receiver {
         came.sort_by(|a, b| a.name.cmp(&b.name));
         crate::journal::note(format!("nearby: from {} ({}): {} files came{}", session.from.alias, session.from.address, came.len(), short.as_deref().map(|why| format!(", then {why}")).unwrap_or_default()));
         // Written down before Glance is told: what came is Glance's to take in, told or not (it may not be there, or
-        // go before it has kept it).
+        // go before it has kept it). What was written down as they came goes only after, so that one of the two always
+        // names them.
         if !came.is_empty() {
             let receipt = Receipt { session: session.id.clone(), from: session.from.clone(), files: came.clone(), words: Vec::new(), at: seconds(), fetched: None };
-            if let Err(error) = receipt.write(&self.receipts) {
-                crate::journal::note(format!("nearby: the receipt of {} cannot be written ({error})", session.id));
+            match receipt.write(&self.receipts) {
+                Ok(()) => session.so_far.into_iter().for_each(SoFar::over),
+                Err(error) => crate::journal::note(format!("nearby: the receipt of {} cannot be written ({error})", session.id)),
             }
         }
         self.told.tell(Event::Came { session: session.id, from: session.from, files: came, short });
     }
 
     /// The words `from` sent as a message, taken: written down for Glance as a receiving of their own (with no files),
-    /// and Glance told so.
-    fn message(&self, from: Sender, words: String) {
+    /// and Glance told so. Not written down, they have not come.
+    fn message(&self, from: Sender, words: String) -> Result<(), Refused> {
         let id = random(16);
         crate::journal::note(format!("nearby: from {} ({}): words came", from.alias, from.address));
         let receipt = Receipt { session: id.clone(), from: from.clone(), files: Vec::new(), words: vec![words], at: seconds(), fetched: None };
         if let Err(error) = receipt.write(&self.receipts) {
             crate::journal::note(format!("nearby: the receipt of {id} cannot be written ({error})"));
+            return Err((500, "the words cannot be written down"));
         }
         self.told.tell(Event::Came { session: id, from, files: Vec::new(), short: None });
+        Ok(())
     }
 
     /// A receiving nothing has come for in `IDLE`, given up (what came of it is told): looked at now and then.
@@ -1533,6 +1581,57 @@ impl Receipt {
     /// The folder receipts are written into, beside `inbox`.
     pub fn folder(inbox: &Path) -> PathBuf {
         inbox.with_file_name("receipts")
+    }
+}
+
+/// What came whole of a sending not over, written down as it comes (`<session>.coming`, beside the receipts, which are
+/// Glance's to take in): its receipt with no files, then each file on a line of its own, added after those before it.
+/// Its receipt takes its place as the sending ends, or, where the helper ended first, as one starts again.
+struct SoFar {
+    path: PathBuf,
+    out: std::fs::File,
+}
+
+impl SoFar {
+    const KIND: &'static str = "coming";
+
+    fn begin(receipts: &Path, session: &str, from: &Sender) -> std::io::Result<SoFar> {
+        std::fs::create_dir_all(receipts)?;
+        let path = receipts.join(format!("{session}.{}", SoFar::KIND));
+        let out = std::fs::File::create_new(&path)?;
+        let mut begun = SoFar { path, out };
+        let receipt = Receipt { session: session.into(), from: from.clone(), files: Vec::new(), words: Vec::new(), at: seconds(), fetched: None };
+        match begun.line(&receipt) {
+            Ok(()) => Ok(begun),
+            Err(error) => {
+                begun.over();
+                Err(error)
+            }
+        }
+    }
+
+    fn add(&mut self, came: &Came) -> std::io::Result<()> {
+        self.line(came)
+    }
+
+    /// `written` on a line of its own, begun before it: one that was cut off spoils none but itself.
+    fn line(&mut self, written: &impl Serialize) -> std::io::Result<()> {
+        let mut line = vec![b'\n'];
+        serde_json::to_writer(&mut line, written).expect("a receipt is written");
+        self.out.write_all(&line)
+    }
+
+    /// The receipt of what `read` was written down of, none where it was cut off before it said whose.
+    fn read(read: &[u8]) -> Option<Receipt> {
+        let mut lines = read.split(|byte| *byte == b'\n').skip(1);
+        let mut receipt: Receipt = serde_json::from_slice(lines.next()?).ok()?;
+        receipt.files = lines.filter_map(|line| serde_json::from_slice(line).ok()).collect();
+        Some(receipt)
+    }
+
+    fn over(self) {
+        drop(self.out);
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

@@ -423,6 +423,8 @@ Taken:
 - **Arrivals are journalled.**
   - Every receiving that ends writes a receipt (`receipts/<session>.json`) beside the inbox, in the helper's
     local folder, before Glance is told.
+  - Each file is written down as it comes whole (`receipts/<session>.coming`), before its sender is told so. Where the
+    helper ends before the sending does, the next one writes the receipt of what came from it.
   - Glance imports a receipt idempotently, by session and file. It deletes the receipt only after the shelf (and
     recent files) are saved.
   - The pipe message is only a nudge to import now.

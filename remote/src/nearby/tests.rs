@@ -803,3 +803,88 @@ fn the_inbox_is_cleared_only_by_receipts_all_read() {
     assert_eq!(named_by_receipts(&receipts), None);
     std::fs::remove_dir_all(&receipts).unwrap();
 }
+
+/// Another receiver on the inbox of `both`, as a helper started again after that one ended where it was.
+fn started_again(both: &Both) -> Receiver {
+    let own = tls::Own::in_folder(&both.sender_folder).unwrap();
+    let across = Arc::new(across::Across::in_folder(&both.sender_folder, own.identity()));
+    Receiver::new(own, across, both.receiver.info.clone(), both.receiver.inbox.clone(), both.heard.clone(), Kept::default, |_| {}).unwrap()
+}
+
+/// The receipts written, as Glance finds them.
+fn receipts(both: &Both) -> Vec<Receipt> {
+    let entries = std::fs::read_dir(&both.receiver.receipts).into_iter().flatten().flatten().map(|entry| entry.path());
+    entries.filter(|path| path.extension().is_some_and(|extension| extension == "json")).map(|path| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()).collect()
+}
+
+/// Files `a`, `b` and `c` of five bytes offered and taken: the receiving's id and each one's token.
+fn three_offered(both: &Both) -> (String, impl Fn(&str) -> String) {
+    let file = |id: &str| json!({ "id": id, "fileName": format!("{id}.jpg"), "size": 5, "fileType": "image/jpeg" });
+    let offer = json!({ "info": { "alias": "Fold", "fingerprint": both.sender.fingerprint }, "files": { "a": file("a"), "b": file("b"), "c": file("c") } }).to_string();
+    let (status, body) = without_certificate(both, "/prepare-upload", offer.as_bytes());
+    assert_eq!(status, 200);
+    let answer: Value = serde_json::from_slice(&body).unwrap();
+    let session = answer["sessionId"].as_str().unwrap().to_string();
+    let path = session.clone();
+    (session, move |id: &str| format!("/upload?sessionId={path}&fileId={id}&token={}", answer["files"][id].as_str().unwrap()))
+}
+
+/// A file answered as received is Glance's to take in, however the helper ends: gone before its sending is over, it is
+/// found by the helper started again, which writes the receipt of what came whole, and no more of it.
+#[test]
+fn a_file_answered_as_received_outlives_the_helper() {
+    let both = both("outlives", Some(Answer { take: true, trust: false }), Kept { on: true, ..Kept::default() });
+    let (session, upload) = three_offered(&both);
+    assert_eq!(without_certificate(&both, &upload("a"), b"hello").0, 200);
+    assert_eq!(without_certificate(&both, &upload("b"), b"world").0, 200);
+    assert!(receipts(&both).is_empty(), "Glance takes in a sending once it is over");
+    // (Ended as it wrote a third down.)
+    std::fs::OpenOptions::new().append(true).open(both.receiver.receipts.join(format!("{session}.coming"))).unwrap().write_all(b"\n{\"file\":\"c0").unwrap();
+    let _again = started_again(&both);
+    let came = receipts(&both);
+    assert_eq!(came.len(), 1, "one receipt, of that sending");
+    assert_eq!((came[0].session.as_str(), came[0].from.alias.as_str(), came[0].files.len()), (session.as_str(), "Fold", 2));
+    for (file, (name, bytes)) in came[0].files.iter().zip([("a.jpg", "hello"), ("b.jpg", "world")]) {
+        assert_eq!((file.name.as_str(), std::fs::read_to_string(both.receiver.inbox.join(&file.file)).unwrap().as_str()), (name, bytes));
+    }
+    // Started once more, there is nothing else to find, and what the receipt names stays.
+    let _once_more = started_again(&both);
+    assert_eq!((receipts(&both).len(), std::fs::read_dir(both.receiver.inbox()).unwrap().count(), std::fs::read_dir(&both.receiver.receipts).unwrap().count()), (1, 2, 1));
+}
+
+/// A sending over leaves its receipt alone, whether all of it came or its sender gave it up.
+#[test]
+fn a_sending_over_leaves_its_receipt_alone() {
+    let both = both("over", Some(Answer { take: true, trust: false }), Kept { on: true, ..Kept::default() });
+    for (whole, came) in [(true, 3), (false, 1)] {
+        let (session, upload) = three_offered(&both);
+        for id in ["a", "b", "c"].iter().take(came) {
+            assert_eq!(without_certificate(&both, &upload(id), b"hello").0, 200);
+        }
+        if !whole {
+            assert_eq!(without_certificate(&both, &format!("/cancel?sessionId={session}"), b"").0, 200);
+        }
+        assert!(receipts(&both).iter().any(|receipt| receipt.session == session && receipt.files.len() == came));
+    }
+    assert_eq!(std::fs::read_dir(&both.receiver.receipts).unwrap().count(), 2);
+}
+
+/// What cannot be written down for Glance is not answered as received: a file (its bytes gone again) nor words.
+#[test]
+fn what_cannot_be_written_down_is_not_answered_as_received() {
+    let both = both("not-written-down", Some(Answer { take: true, trust: false }), Kept { on: true, ..Kept::default() });
+    std::fs::create_dir_all(both.receiver.receipts.parent().unwrap()).unwrap();
+    std::fs::write(&both.receiver.receipts, b"a file where the folder is to be").unwrap();
+    let (session, upload) = three_offered(&both);
+    assert_eq!(without_certificate(&both, &upload("a"), b"hello").0, 500);
+    assert_eq!(std::fs::read_dir(both.receiver.inbox()).unwrap().count(), 0);
+    // (Written down the next time it is sent, once that can be.)
+    std::fs::remove_file(&both.receiver.receipts).unwrap();
+    assert_eq!(without_certificate(&both, &upload("a"), b"hello").0, 200);
+    assert_eq!(without_certificate(&both, &format!("/cancel?sessionId={session}"), b"").0, 200);
+    assert_eq!(receipts(&both)[0].files.len(), 1);
+    std::fs::remove_dir_all(&both.receiver.receipts).unwrap();
+    std::fs::write(&both.receiver.receipts, b"again").unwrap();
+    assert!(matches!(sent(&both, &[command::Outgoing::Words { words: "hello".into(), name: "a.txt".into() }]).last(), Some(send::State::Failed { .. })));
+    assert!(both.receiver.session.lock().unwrap().is_none());
+}

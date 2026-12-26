@@ -162,7 +162,7 @@ impl Receiver {
         }
         withdrawn()?;
         if let Some(words) = words {
-            self.message(sender, words);
+            self.message(sender, words)?;
             return Ok(None);
         }
         let ids = offered.iter().map(|file| file.id.clone()).collect();
@@ -207,7 +207,7 @@ impl Receiver {
         if incoming.done == size {
             let writing = incoming.pieces.take().expect("written in pieces");
             match writing.whole(size, None, &extension(&incoming.offered.name), &self.inbox) {
-                Ok(name) => incoming.came = Some(name),
+                Ok(name) => receiving.came(file, name, &self.inbox, &self.receipts)?,
                 Err(refused) => {
                     incoming.done = 0;
                     return Err(refused);
