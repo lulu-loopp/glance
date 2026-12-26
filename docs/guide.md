@@ -125,6 +125,7 @@ With Glance on two PCs, pair them to view one from the other. On the settings' D
 - **Widgets**: choose PC shown in a widget's menu. A widget showing another PC carries its name and switches by the wheel or a sideways swipe.
 - **Search**: every PC is searched by default, each other PC's results in a group of their own, or pick one PC in the scope. Click the download button beside a result to fetch it into the station, or press Enter to fetch and open it. AppData and folders whose names begin with a dot are not offered to other PCs.
 - **Disk Organizer**: the drive picker lists other PCs' drives too. Another PC's drives can only be viewed: you can fetch files and copy paths, not move or delete them.
+- **Files**: paired PCs are always among the devices to send to, on the same network or not.
 - **Permissions**: open a PC under Paired devices to turn off Can view this PC, Can control playback and volume, or Accept files automatically. These decide what that PC may do on this one. Removing the pairing on either PC unpairs both.
 
 ## Devices and sound
