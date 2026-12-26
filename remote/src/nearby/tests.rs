@@ -885,6 +885,6 @@ fn what_cannot_be_written_down_is_not_answered_as_received() {
     assert_eq!(receipts(&both)[0].files.len(), 1);
     std::fs::remove_dir_all(&both.receiver.receipts).unwrap();
     std::fs::write(&both.receiver.receipts, b"again").unwrap();
-    assert!(matches!(sent(&both, &[command::Outgoing::Words { words: "hello".into(), name: "a.txt".into() }]).last(), Some(send::State::Failed { .. })));
+    assert!(matches!(sent(&both, &[link::Outgoing::Words { words: "hello".into(), name: "a.txt".into() }]).last(), Some(send::State::Failed { .. })));
     assert!(both.receiver.session.lock().unwrap().is_none());
 }

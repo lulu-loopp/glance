@@ -441,6 +441,55 @@ fn a_pc_views_another_and_a_removal_reaches_both() {
     assert_eq!(devices_told(&a.heard) - before, 2);
 }
 
+/// A PC removed is being told so (one of its addresses takes the connection and says nothing) as it is paired with
+/// anew: the telling ends there, and both keep the pairing, whichever of the two began it.
+#[test]
+fn a_pairing_made_anew_stops_a_removal_being_told() {
+    for asked_by_the_remover in [true, false] {
+        let (a, b) = paired_pair(&format!("anew-{asked_by_the_remover}"));
+        let (a, b) = (Arc::new(a), Arc::new(b));
+        let (a_id, b_id) = (a.receiver.own.fingerprint.clone(), b.receiver.own.fingerprint.clone());
+        let silent = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let b_at = SocketAddr::new(b.device.address, b.device.port);
+        a.kept.lock().unwrap().paired[0].addresses = vec![silent.local_addr().unwrap(), b_at];
+        let removing = std::thread::spawn({
+            let (a, b_id) = (a.clone(), b_id.clone());
+            move || a.receiver.unpair(&b_id)
+        });
+        let (held, _) = silent.accept().unwrap();
+        // (Found nearby by the one that asks.)
+        let (asker, other, other_id) = if asked_by_the_remover { (&a, &b, &b_id) } else { (&b, &a, &a_id) };
+        asker.receiver.heard(&Info { port: Some(other.device.port), ..other.receiver.me() }, other.device.address, Some(other_id));
+        let going = Arc::new(pair::Going::default());
+        let asking = std::thread::spawn({
+            let (asker, going, other_id) = (asker.clone(), going.clone(), other_id.clone());
+            move || asker.receiver.pair_with(&other_id, &going, &|_| {})
+        });
+        let (id, ..) = asked_to_pair(&other.heard).expect("asked");
+        other.receiver.pairings.answered(&id, true);
+        going.confirm();
+        assert!(asking.join().unwrap(), "paired");
+        removing.join().unwrap();
+        drop(held);
+        a.receiver.hello_all();
+        let (kept, others) = (a.kept.lock().unwrap().clone(), b.kept.lock().unwrap().clone());
+        assert_eq!((kept.paired_with(&b_id).is_some(), others.paired_with(&a_id).is_some(), kept.unpaired.len()), (true, true, 0), "asked by the remover: {asked_by_the_remover}");
+    }
+}
+
+/// A pairing that comes to nothing leaves the removal before it to be told.
+#[test]
+fn a_pairing_declined_leaves_the_removal_to_be_told() {
+    let (a, b) = paired_pair("anew-declined");
+    let pc = b.receiver.own.fingerprint.clone();
+    let turn = a.receiver.pairings.turns.pairing(&pc);
+    a.receiver.unpair(&pc);
+    assert_eq!((a.kept.lock().unwrap().unpaired.len(), b.kept.lock().unwrap().paired.len()), (1, 1), "not told while they pair");
+    drop(turn);
+    a.receiver.hello_all();
+    assert_eq!((a.kept.lock().unwrap().unpaired.len(), b.kept.lock().unwrap().paired.len()), (0, 0));
+}
+
 /// A pairing kept on one side alone (the other removed it while it was away, and it was never told) goes once the
 /// other answers its hello that it is not paired, but not within 90 s of pairing (the other may not have kept it yet).
 /// A viewing stopped while its PC is being asked tells Glance nothing more as the answer comes (here, a connection

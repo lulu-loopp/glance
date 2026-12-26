@@ -235,15 +235,7 @@ impl Running {
                 self.pairings.lock().unwrap().insert(job, going.clone());
                 let running = self.clone();
                 std::thread::spawn(move || {
-                    let receiver = &running.receiver;
-                    let tell = |state: pair::State| running.told.tell(Event::Pairing { job, state });
-                    if let Some((there, alias, machine)) = pair::pair(&receiver.own, &receiver.me(), &fingerprint, &receiver.reached_at(&fingerprint), &going, &tell) {
-                        let alias = super::shown_name(&alias);
-                        let _ = Config::change(|config| config.nearby.pair(&fingerprint, &alias, &[there], machine.as_deref()));
-                        crate::journal::note(format!("nearby: paired with {alias} ({there})"));
-                        receiver.tell_devices();
-                        tell(pair::State::Paired);
-                    }
+                    running.receiver.pair_with(&fingerprint, &going, &|state| running.told.tell(Event::Pairing { job, state }));
                     running.pairings.lock().unwrap().remove(&job);
                 });
             }

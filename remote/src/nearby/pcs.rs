@@ -696,6 +696,8 @@ impl Receiver {
                 self.pairings.reveal(verified, said(&body, "id"), said(&body, "nonce"), &self.own.fingerprint, told).map(|answer| Some((200, answer.to_string())))
             }
             ("POST", "/pair/confirm") => {
+                // (Still going till it is kept.)
+                let _turn = verified.map(|fingerprint| self.pairings.turns.pairing(fingerprint));
                 let allowed = self.pairings.confirm(verified, said(&json()?, "id"), told)?;
                 if let Some(asker) = &allowed {
                     // (Where it is reached: where it is found nearby, then where it asked from and told it is. Its hellos
@@ -1040,12 +1042,29 @@ impl Receiver {
         self.tell_unpaired();
     }
 
+    /// This PC paired with the PC of `fingerprint` (see `pair::pair`), and the PC kept as paired. Whether they are.
+    pub fn pair_with(&self, fingerprint: &str, going: &pair::Going, tell: &dyn Fn(pair::State)) -> bool {
+        let _turn = self.pairings.turns.pairing(fingerprint);
+        let Some((there, alias, machine)) = pair::pair(&self.own, &self.me(), fingerprint, &self.reached_at(fingerprint), going, tell) else { return false };
+        let alias = super::shown_name(&alias);
+        (self.keep)(&|kept| kept.pair(fingerprint, &alias, &[there], machine.as_deref()));
+        crate::journal::note(format!("nearby: paired with {alias} ({there})"));
+        self.tell_devices();
+        tell(pair::State::Paired);
+        true
+    }
+
     /// The PCs removed here told so, each where it is reached (see `forgotten_by`): let go of once it is, or once it was
     /// removed `TOLD_FOR` ago, Glance told (what the helper runs for changed: see `pcs::kept_in`).
     fn tell_unpaired(&self) {
         let mut let_go = false;
         for gone in (self.kept)().unpaired {
-            let told = super::seconds().saturating_sub(gone.at) > TOLD_FOR || self.forgotten_by(&gone);
+            // (In turn with a pairing with it, which leaves nothing to tell where it is kept: see `pair::Turns`.)
+            let Some(telling) = self.pairings.turns.telling(&gone.fingerprint) else { continue };
+            if !(self.kept)().unpaired.contains(&gone) {
+                continue;
+            }
+            let told = super::seconds().saturating_sub(gone.at) > TOLD_FOR || self.forgotten_by(&gone, telling.breakable());
             // (Nothing more is asked of it: a tunnel to it goes.)
             self.across.let_go(&gone.fingerprint);
             if told {
@@ -1059,11 +1078,12 @@ impl Receiver {
     }
 
     /// The PC `gone`, removed here, told to forget this one: through the tunnel made to it, where one is open, at each of
-    /// its addresses, then across networks, till it answers (at all). Whether it did.
-    fn forgotten_by(&self, gone: &super::Unpaired) -> bool {
-        let told = |at: SocketAddr| send::ask_pinned(&self.own, at, &gone.fingerprint, "POST", &format!("{API}/pair/forget"), b"{}", QUIET, QUIET, 1 << 16).is_ok();
+    /// its addresses, then across networks, till it answers (at all) or `breakable` is broken off. Whether it answered.
+    fn forgotten_by(&self, gone: &super::Unpaired, breakable: &send::Breakable) -> bool {
+        let told = |at: SocketAddr| matches!(send::ask_until(&self.own, at, &gone.fingerprint, "POST", &format!("{API}/pair/forget"), b"{}", 1 << 16, Instant::now() + QUIET, breakable), Ok(Ok(_)));
         self.across.way_to(&gone.fingerprint).into_iter().chain(gone.addresses.iter().copied()).any(told)
-            || self.across.reach(&gone.fingerprint, gone.meet.as_ref(), gone.machine.as_deref(), self.info.machine.as_deref()).is_ok_and(told)
+            || !breakable.broken()
+                && self.across.reach(&gone.fingerprint, gone.meet.as_ref(), gone.machine.as_deref(), self.info.machine.as_deref()).is_ok_and(told)
     }
 
     /// Each paired PC said hello (Glance told how each answered, see `Event::Hello`), and those removed told so. A PC

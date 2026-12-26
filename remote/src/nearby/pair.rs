@@ -7,14 +7,16 @@
 //! only from the certificate that began it, in order. This PC asking (`pair`): the steps, the digits told to Glance,
 //! and the user's confirming waited for (`Going`).
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::send::Breakable;
 use super::{send, tls, Event, Refused, Told};
 
 /// The version of pairing this PC speaks (see `Info::pair`).
@@ -95,6 +97,83 @@ pub fn told_machine(said: Option<&Value>) -> Option<String> {
     (said.len() == 32 && said.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| said.to_ascii_uppercase())
 }
 
+// ---- In turn ----
+
+/// The pairings with each PC and the telling of it that it was removed, in turn: a removal still being told as the two
+/// pair anew would undo the pairing on the other. A pairing begun, by either, breaks that telling off, and none begins
+/// till the pairing is over (kept, there is no more to tell).
+#[derive(Clone, Default)]
+pub struct Turns(Arc<Mutex<HashMap<String, Turn>>>);
+
+/// What goes with one PC (by its fingerprint, in capitals): how many pairings, and what breaks the telling off.
+#[derive(Default)]
+struct Turn {
+    pairings: usize,
+    telling: Option<Arc<Breakable>>,
+}
+
+/// A pairing going with a PC, till it is let go of.
+pub struct Pairing(Turns, String);
+
+/// A PC being told that it was removed, till it is let go of.
+pub struct Telling(Turns, String, Arc<Breakable>);
+
+impl Turns {
+    /// A pairing with the PC of `fingerprint` going from now on, what it was being told broken off.
+    pub fn pairing(&self, fingerprint: &str) -> Pairing {
+        let fingerprint = fingerprint.to_ascii_uppercase();
+        let mut turns = self.0.lock().unwrap();
+        let turn = turns.entry(fingerprint.clone()).or_default();
+        turn.pairings += 1;
+        if let Some(telling) = &turn.telling {
+            telling.break_off();
+        }
+        Pairing(self.clone(), fingerprint)
+    }
+
+    /// The PC of `fingerprint` being told of its removal from now on: none where a pairing with it goes, or it is being
+    /// told already.
+    pub fn telling(&self, fingerprint: &str) -> Option<Telling> {
+        let fingerprint = fingerprint.to_ascii_uppercase();
+        let mut turns = self.0.lock().unwrap();
+        let turn = turns.entry(fingerprint.clone()).or_default();
+        if turn.pairings > 0 || turn.telling.is_some() {
+            return None;
+        }
+        let breakable = Arc::new(Breakable::default());
+        turn.telling = Some(breakable.clone());
+        Some(Telling(self.clone(), fingerprint, breakable))
+    }
+
+    fn over(&self, fingerprint: &str, over: impl FnOnce(&mut Turn)) {
+        let mut turns = self.0.lock().unwrap();
+        let turn = turns.get_mut(fingerprint).expect("held till it is over");
+        over(turn);
+        if turn.pairings == 0 && turn.telling.is_none() {
+            turns.remove(fingerprint);
+        }
+    }
+}
+
+impl Telling {
+    /// What breaks it off as a pairing begins.
+    pub fn breakable(&self) -> &Breakable {
+        &self.2
+    }
+}
+
+impl Drop for Pairing {
+    fn drop(&mut self) {
+        self.0.over(&self.1, |turn| turn.pairings -= 1);
+    }
+}
+
+impl Drop for Telling {
+    fn drop(&mut self) {
+        self.0.over(&self.1, |turn| turn.telling = None);
+    }
+}
+
 // ---- This PC asked ----
 
 /// The PC asking to pair with this one: the certificate it presented (its fingerprint), what it calls itself, where
@@ -122,6 +201,7 @@ struct Asked {
     shown: Option<(Instant, String)>,
     allowed: Option<bool>,
     confirmed: bool,
+    _turn: Pairing,
 }
 
 impl Asked {
@@ -141,6 +221,8 @@ impl Asked {
 pub struct Pairings {
     asked: Mutex<Option<Asked>>,
     settled: Condvar,
+    /// The pairings going, this PC's own among them.
+    pub turns: Turns,
 }
 
 impl Pairings {
@@ -181,7 +263,7 @@ impl Pairings {
         if asked.is_some() {
             return Err((409, "busy"));
         }
-        let going = Asked { id: super::random(16), from: Asker { fingerprint: fingerprint.to_ascii_uppercase(), alias: super::shown_name(alias), address, at, machine }, nonce: nonce(), began: Instant::now(), shown: None, allowed: None, confirmed: false };
+        let going = Asked { id: super::random(16), from: Asker { fingerprint: fingerprint.to_ascii_uppercase(), alias: super::shown_name(alias), address, at, machine }, nonce: nonce(), began: Instant::now(), shown: None, allowed: None, confirmed: false, _turn: self.turns.pairing(fingerprint) };
         let answer = json!({ "id": going.id, "commit": hex(&hashed(&going.nonce)), "alias": me.alias, "machine": me.machine });
         crate::journal::note(format!("nearby: {} ({address}) asks to pair", going.from.alias));
         *asked = Some(going);
