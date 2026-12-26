@@ -322,6 +322,10 @@ pub struct Kept {
     /// `run::kept_of`: not kept here).
     #[serde(skip)]
     pub remote_off: bool,
+    /// The paired phones (by their ids) whose files the user just said to take without asking (see `trust_proven`):
+    /// each one's switch is turned on as this is written (`Phone::files`, by `run::change_kept`: not kept here).
+    #[serde(skip)]
+    pub phones_direct: Vec<String>,
     pub trusted: Vec<Trusted>,
     /// Devices not trusted are turned away, not asked about.
     pub others_refused: bool,
@@ -476,10 +480,23 @@ impl Added {
 }
 
 impl Kept {
-    /// Whether what `sender` sends is taken without asking: it presented the certificate of a device trusted, or of a
-    /// PC paired whose files are taken so.
+    /// Whether what `sender` sends is taken without asking: it presented the certificate of a PC paired whose files are
+    /// taken so, or of a device trusted. A paired PC's switch alone decides for it: one kept among the devices trusted
+    /// too (as versions to 0.5.10 kept each paired PC that sent) is not taken for that.
     pub fn trusts(&self, sender: &Sender) -> bool {
-        sender.verified && (self.trusted.iter().any(|trusted| trusted.fingerprint.eq_ignore_ascii_case(&sender.fingerprint)) || self.paired_with(&sender.fingerprint).is_some_and(|paired| paired.files))
+        sender.verified
+            && match self.paired_with(&sender.fingerprint) {
+                Some(paired) => paired.files,
+                None => self.trusted.iter().any(|trusted| trusted.fingerprint.eq_ignore_ascii_case(&sender.fingerprint)),
+            }
+    }
+
+    /// The PC of `fingerprint` paired no longer, and nothing of what it was paired by trusted either (see `trusts`): it
+    /// is asked about from now on as any device is.
+    pub fn unpair(&mut self, fingerprint: &str) {
+        let Some(at) = self.paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint)) else { return };
+        let gone = self.paired.remove(at);
+        self.trusted.retain(|trusted| !std::iter::once(&gone.fingerprint).chain(&gone.was).any(|was| was.eq_ignore_ascii_case(&trusted.fingerprint)));
     }
 
     /// Whether nearby transfer runs: receiving, wanted to send alone (see `send`), or for the PCs paired (and those
@@ -563,10 +580,25 @@ impl Kept {
         }
     }
 
+    /// `sender`, taken without asking, sent: a device trusted's name and when it last did kept. It is trusted no more
+    /// for that than it was (a paired PC is taken by its switch, see `trusts`).
+    pub fn sent(&mut self, sender: &Sender) {
+        if let Some(trusted) = self.trusted.iter_mut().find(|trusted| trusted.fingerprint.eq_ignore_ascii_case(&sender.fingerprint)) {
+            trusted.alias = sender.alias.clone();
+            trusted.glance |= sender.glance;
+            trusted.last = seconds();
+        }
+    }
+
     /// The device that proved it holds the certificate of `fingerprint` (it presented it as it sent, or as this PC
     /// reached it pinned to it), called `alias`, of `kind`, Glance's or not (`glance`), trusted from now on. Trusted
-    /// already, its name kept, and, where it `sent`, when it last did.
+    /// already, its name kept, and, where it `sent`, when it last did. A paired PC's or phone's switch says whether its
+    /// files are taken without asking, and is turned on instead.
     pub fn trust_proven(&mut self, fingerprint: &str, alias: &str, kind: Option<String>, glance: bool, sent: bool) {
+        if let Some(paired) = self.paired.iter_mut().find(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint)) {
+            paired.files = true;
+            return;
+        }
         let now = seconds();
         match self.trusted.iter_mut().find(|trusted| trusted.fingerprint.eq_ignore_ascii_case(fingerprint)) {
             Some(trusted) => {
@@ -575,6 +607,7 @@ impl Kept {
                 if sent {
                     trusted.last = now;
                 }
+                self.phones_direct.extend(trusted.phone.clone());
             }
             None => self.trusted.push(Trusted { fingerprint: fingerprint.to_ascii_uppercase(), alias: alias.to_string(), kind, last: if sent { now } else { 0 }, since: now, phone: None, glance, later: Default::default() }),
         }
@@ -1173,7 +1206,7 @@ impl Receiver {
                 (self.keep)(&|kept: &mut Kept| kept.trust(&sender));
             }
         } else {
-            (self.keep)(&|kept: &mut Kept| kept.trust(&sender));
+            (self.keep)(&|kept: &mut Kept| kept.sent(&sender));
         }
         if let Some(words) = message {
             self.message(sender, words);

@@ -87,7 +87,7 @@ pub fn start(name: &str, own: tls::Own, across: Arc<super::across::Across>) -> s
     );
     let told: Arc<dyn Told> = link.clone();
     let receiver = Arc::new(Receiver::new(own, across, info, local_folder().join("inbox"), told, || kept_of(&Config::load()), |change| {
-        let _ = Config::change(|config| change(&mut config.nearby));
+        let _ = Config::change(|config| change_kept(config, change));
     })?);
     let discovery = Discovery::start(receiver.clone())?;
     let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default(), pairings: Mutex::default(), views: pcs::Views::default(), searches: Arc::default(), looks: seek::Looks::default(), fetches: Arc::default(), asks: Arc::default(), controls: Arc::default() });
@@ -335,7 +335,7 @@ impl Running {
         let device = self.receiver.devices_now().into_iter().find(|device| device.fingerprint.eq_ignore_ascii_case(fingerprint)).ok_or("the device is not nearby")?;
         let info = send::proven(&self.receiver.own, &device).map_err(|error| error.to_string())?;
         let alias = super::shown_name(&info.alias);
-        Config::change(|config| config.nearby.trust_proven(&device.fingerprint, &alias, info.device_type.clone().or(device.kind.clone()), info.glance || device.glance, false)).map_err(|error| error.to_string())?;
+        Config::change(|config| change_kept(config, &|kept| kept.trust_proven(&device.fingerprint, &alias, info.device_type.clone().or(device.kind.clone()), info.glance || device.glance, false))).map_err(|error| error.to_string())?;
         crate::journal::note(format!("nearby: {alias} ({}) trusted, as found", device.address));
         Ok(())
     }
@@ -417,6 +417,17 @@ pub fn kept_of(config: &Config) -> Kept {
     kept.remote_off = !config.remote;
     kept.trusted.retain(|trusted| trusted.phone.as_ref().is_none_or(|id| config.phones.iter().any(|phone| &phone.id == id && phone.device.is_some() && phone.files)));
     kept
+}
+
+/// What `config` keeps for nearby transfer changed by `change`, and the switch of each phone it said to take the files
+/// of turned on (see `Kept::phones_direct`).
+fn change_kept(config: &mut Config, change: &dyn Fn(&mut Kept)) {
+    change(&mut config.nearby);
+    for id in std::mem::take(&mut config.nearby.phones_direct) {
+        if let Some(phone) = config.phones.iter_mut().find(|phone| phone.id == id) {
+            phone.files = true;
+        }
+    }
 }
 
 /// Where a device knocking across networks by the certificate of `fingerprint` may reach `service` on this PC (see
@@ -656,6 +667,22 @@ mod tests {
         ];
         let kept: Vec<String> = kept_of(&config).trusted.into_iter().map(|trusted| trusted.fingerprint).collect();
         assert_eq!(kept, ["AA", "BB"]);
+    }
+
+    /// A paired phone whose files are asked about, its box ticked as it is: its own switch is turned on, so that it is
+    /// trusted from then on. Sending alone turns nothing on.
+    #[test]
+    fn a_phone_trusted_as_it_is_asked_about_has_its_switch_turned_on() {
+        let mut config = Config::default();
+        config.nearby.trusted = vec![super::super::Trusted { fingerprint: "AA".into(), phone: Some("one".into()), ..Default::default() }];
+        config.phones = vec![Phone { id: "one".into(), device: Some("phone".into()), files: false, ..Default::default() }, Phone { id: "two".into(), device: Some("other".into()), files: false, ..Default::default() }];
+        let sender = super::super::Sender { alias: "Fold".into(), model: None, kind: None, fingerprint: "AA".into(), verified: true, address: Ipv4Addr::LOCALHOST.into(), glance: true };
+        assert!(!kept_of(&config).trusts(&sender));
+        change_kept(&mut config, &|kept| kept.sent(&sender));
+        assert!(!kept_of(&config).trusts(&sender));
+        change_kept(&mut config, &|kept| kept.trust(&sender));
+        assert!(kept_of(&config).trusts(&sender));
+        assert_eq!(config.phones.iter().map(|phone| phone.files).collect::<Vec<_>>(), [true, false]);
     }
 
     /// Across networks, a paired PC reaches the nearby channel alone, and that while nearby transfer runs. A paired

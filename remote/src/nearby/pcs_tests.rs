@@ -210,6 +210,45 @@ fn a_pairing_is_one_at_a_time_and_in_order() {
     assert_eq!(asked_as(&both, "POST", "/pair/begin", br#"{"alias":"x","port":47000}"#, true).0, 200);
 }
 
+/// Whether a paired PC's files are taken without asking is its switch's to say alone: sent once with it on, it is asked
+/// about once it is off, as is one an earlier version kept among the devices trusted. The box ticked as it is asked about
+/// turns the switch on. Removed, it is asked about as any device is, however it was kept before.
+#[test]
+fn a_paired_pcs_files_are_taken_by_its_switch_alone() {
+    let both = both("pcs-files-switch", Some(Answer { take: true, trust: false }), Kept { on: true, ..Kept::default() });
+    let paths = files("pcs-files-switch", &[("a.txt", b"a")]);
+    let asked = || {
+        let before = both.heard.asked.lock().unwrap().len();
+        assert_eq!(sent(&both, &paths).last(), Some(&send::State::Sent));
+        both.heard.asked.lock().unwrap().len() > before
+    };
+    let switch = |on: bool| both.kept.lock().unwrap().paired[0].files = on;
+    let pc = &both.sender.fingerprint;
+    both.kept.lock().unwrap().pair(pc, "Study", &[], None);
+    assert!(!asked(), "its switch is on");
+    assert!(both.kept.lock().unwrap().trusted.is_empty(), "taken by its switch, not trusted beside it");
+    switch(false);
+    assert!(asked(), "its switch is off");
+    // As a released version kept it: among the devices trusted too.
+    both.kept.lock().unwrap().trusted.push(super::Trusted { fingerprint: pc.clone(), ..Default::default() });
+    assert!(asked(), "its switch is off still");
+    // The box ticked, as `prepare` keeps it.
+    let sender = both.heard.asked.lock().unwrap()[0].from.clone();
+    (both.receiver.keep)(&|kept: &mut Kept| kept.trust(&sender));
+    assert!(both.kept.lock().unwrap().paired[0].files, "the box is its switch");
+    assert!(!asked());
+    // Removed by it (`/pair/forget`): nothing of its trust is left.
+    assert_eq!(asked_as(&both, "POST", "/pair/forget", b"{}", true).0, 200);
+    assert!(both.kept.lock().unwrap().trusted.is_empty());
+    assert!(asked(), "no longer paired");
+    // Removed here.
+    both.kept.lock().unwrap().pair(pc, "Study", &[], None);
+    both.kept.lock().unwrap().trusted.push(super::Trusted { fingerprint: pc.clone(), ..Default::default() });
+    both.receiver.unpair(pc);
+    assert!(both.kept.lock().unwrap().trusted.is_empty());
+    assert!(asked(), "removed here");
+}
+
 /// The readings are for paired PCs alone: a certificate not paired is told so, one paired that may not view this PC
 /// is told its hello (that it may not, and no loads) but none of the readings.
 #[test]

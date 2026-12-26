@@ -725,7 +725,7 @@ impl Receiver {
         match (method, path) {
             ("POST", "/pair/forget") => {
                 let fingerprint = paired.fingerprint.clone();
-                (self.keep)(&|kept| kept.paired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(&fingerprint)));
+                (self.keep)(&|kept| kept.unpair(&fingerprint));
                 crate::journal::note(format!("nearby: {} removed the pairing", paired.alias));
                 self.tell_devices();
                 Ok(None)
@@ -1018,7 +1018,7 @@ impl Receiver {
         if super::seconds().saturating_sub(paired.since) < pair::HELD_FOR.as_secs() {
             return false;
         }
-        (self.keep)(&|kept| kept.paired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(fingerprint)));
+        (self.keep)(&|kept| kept.unpair(fingerprint));
         self.across.let_go(fingerprint);
         crate::journal::note(format!("nearby: {} no longer has this PC paired; removed", paired.alias));
         self.tell_devices();
@@ -1031,7 +1031,7 @@ impl Receiver {
         let Some(paired) = (self.kept)().paired_with(fingerprint).cloned() else { return };
         let at = self.reached_at(fingerprint);
         (self.keep)(&|kept| {
-            kept.paired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(fingerprint));
+            kept.unpair(fingerprint);
             kept.unpaired.retain(|kept| !kept.fingerprint.eq_ignore_ascii_case(fingerprint));
             kept.unpaired.push(super::Unpaired { fingerprint: paired.fingerprint.clone(), addresses: at.clone(), at: super::seconds(), later: Default::default() });
         });
