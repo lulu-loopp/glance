@@ -147,6 +147,30 @@ fn a_pc_paired_again_after_glance_is_installed_anew_takes_its_pairings_place() {
     assert!(kept.unpaired.is_empty());
 }
 
+/// A PC trusted as a device before it was paired, by the certificate it had then: paired anew by another, neither is
+/// trusted, and so for one kept so by an earlier version. A device that is no paired PC's stays trusted.
+#[test]
+fn no_certificate_a_paired_pc_had_is_trusted() {
+    let machine = pair::machine_of("study");
+    let (old, new, fold) = ("A".repeat(64), "B".repeat(64), "F".repeat(64));
+    let from = |fingerprint: &str| Sender { alias: "Study".into(), model: None, kind: None, fingerprint: fingerprint.into(), verified: true, address: IpAddr::from([127, 0, 0, 1]), glance: true };
+    let trusted = |kept: &Kept| kept.trusted.iter().map(|trusted| trusted.fingerprint.clone()).collect::<Vec<_>>();
+    let mut kept = Kept::default();
+    kept.trust(&from(&fold));
+    kept.pair(&old, "Study", &[], Some(&machine));
+    // (As versions to 0.5.10 kept it as it sent.)
+    kept.trusted.push(Trusted { fingerprint: old.to_ascii_lowercase(), ..Trusted::default() });
+    let earlier = kept.clone();
+    kept.pair(&new, "Study", &[], Some(&machine));
+    assert_eq!((trusted(&kept), kept.trusts(&from(&old)), kept.trusts(&from(&new))), (vec![fold.clone()], false, true));
+    // Paired anew by an earlier version, what it left is let go of too.
+    let mut left = kept;
+    left.trusted = earlier.trusted;
+    assert!(left.trusts(&from(&old)));
+    assert!(left.trust_none_paired() && !left.trust_none_paired());
+    assert_eq!((trusted(&left), left.trusts(&from(&old))), (vec![fold], false));
+}
+
 /// Declined on the PC asked, or cancelled by the asker (before or after confirming), nothing is kept on either side,
 /// and the notice is taken back where it was not answered.
 #[test]

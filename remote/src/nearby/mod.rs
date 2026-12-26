@@ -501,7 +501,17 @@ impl Kept {
     pub fn unpair(&mut self, fingerprint: &str) {
         let Some(at) = self.paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint)) else { return };
         let gone = self.paired.remove(at);
-        self.trusted.retain(|trusted| !std::iter::once(&gone.fingerprint).chain(&gone.was).any(|was| was.eq_ignore_ascii_case(&trusted.fingerprint)));
+        self.trusted.retain(|trusted| !gone.certificates().any(|was| was.eq_ignore_ascii_case(&trusted.fingerprint)));
+    }
+
+    /// No certificate a paired PC has, or was paired by before, trusted as a device's: the PC's switch alone says whether
+    /// what it sends is taken without asking, and one it no longer has is asked about as any device is.
+    /// Whether any was.
+    pub fn trust_none_paired(&mut self) -> bool {
+        let Kept { trusted, paired, .. } = self;
+        let before = trusted.len();
+        trusted.retain(|trusted| !paired.iter().flat_map(Paired::certificates).any(|known| known.eq_ignore_ascii_case(&trusted.fingerprint)));
+        trusted.len() != before
     }
 
     /// Whether nearby transfer runs: receiving, wanted to send alone (see `send`), or for the PCs paired (and those
@@ -523,11 +533,10 @@ impl Kept {
 
     /// The PC of `fingerprint`, called `alias`, reached at `at` (the first where it answered, the others where it is
     /// told to be), the same PC as it stays across Glance installed anew on it as `machine` says (where it told it),
-    /// paired from now on: trusted no longer (being paired holds that), paired before, its switches and when it last
+    /// paired from now on: trusted no longer (being paired holds that), by this certificate nor by one it had, paired before, its switches and when it last
     /// viewed this PC kept. Paired before by another certificate as the same PC (Glance installed anew there), that
     /// pairing is this one now: its switches kept, and the certificate it was paired by kept among those it `was`.
     pub fn pair(&mut self, fingerprint: &str, alias: &str, at: &[SocketAddr], machine: Option<&str>) {
-        self.trusted.retain(|trusted| !trusted.fingerprint.eq_ignore_ascii_case(fingerprint));
         // (Removed before and not yet told so: told now, the removal would undo this pairing on the other PC.)
         self.unpaired.retain(|unpaired| !unpaired.fingerprint.eq_ignore_ascii_case(fingerprint));
         let was = self.paired.iter().position(|paired| paired.fingerprint.eq_ignore_ascii_case(fingerprint)).map(|at| self.paired.remove(at));
@@ -563,10 +572,16 @@ impl Kept {
             paired.reached_at(Some(*first), others);
         }
         self.paired.push(paired);
+        self.trust_none_paired();
     }
 }
 
 impl Paired {
+    /// The certificates it is known by (their fingerprints): its own, then those it was paired by before.
+    fn certificates(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.fingerprint).chain(&self.was)
+    }
+
     /// Reached at `first`, and told of `others`: kept as a device added by its address keeps them (see
     /// `Added::reached_at`). Reached through a tunnel across networks (no `first`: none of its addresses answered),
     /// those it told are kept after those known. Whether that changed what is kept.

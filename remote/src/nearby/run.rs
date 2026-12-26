@@ -89,6 +89,10 @@ pub fn start(name: &str, own: tls::Own, across: Arc<super::across::Across>) -> s
     let receiver = Arc::new(Receiver::new(own, across, info, local_folder().join("inbox"), told, || kept_of(&Config::load()), |change| {
         let _ = Config::change(|config| change_kept(config, change));
     })?);
+    // (Kept so by versions to 0.5.10, which trusted each paired PC that sent, and let go of the certificate it has alone.)
+    if receiver.kept_now().trust_none_paired() {
+        (receiver.keep)(&|kept| _ = kept.trust_none_paired());
+    }
     let discovery = Discovery::start(receiver.clone())?;
     let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default(), pairings: Mutex::default(), views: pcs::Views::default(), searches: Arc::default(), looks: seek::Looks::default(), fetches: Arc::default(), asks: Arc::default(), controls: Arc::default() });
     let _ = made.set(running.clone());
