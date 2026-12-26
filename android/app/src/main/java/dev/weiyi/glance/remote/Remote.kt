@@ -55,7 +55,7 @@ object Pcs {
             val one = list.optJSONObject(at) ?: return@mapNotNull null
             val addresses = one.optJSONArray("addresses")?.let { list -> (0 until list.length()).map { list.optString(it) }.filter(Lan::isAddress) }.orEmpty()
             Pc(one.optString("host"), one.optInt("port"), one.optString("key"), one.optString("name"), addresses, Meet.from(one.optJSONObject("meet"))).takeIf { it.host.isNotBlank() && it.key.length == 64 }
-                ?.also { pc -> pc.meet?.let { Across.know(pc.key, it) } }
+                ?.also { pc -> pc.meet?.let { Across.read(pc.key, it) } }
         }
     }
 
@@ -142,9 +142,13 @@ object Pcs {
         if (controls(context, key) != control) kept(context).edit().putBoolean("control_${key.take(16)}", control).apply()
     }
 
-    /** The PC with that key said it receives and sends by the certificate of [fingerprint]. */
+    /**
+     * The PC with that key said it receives and sends by the certificate of [fingerprint]. One removed as it was being
+     * reached is not kept: what it sends would be taken without asking.
+     */
     @Synchronized
     fun know(context: Context, key: String, fingerprint: String) {
+        if (all(context).none { it.key == key }) return
         val all = fingerprints(context)
         if (all[key] == fingerprint) return
         all[key] = fingerprint

@@ -59,13 +59,21 @@ object Across {
     /** How long after a PC was asked where it is met it may be asked again, as the crate has it for a knock. */
     private const val ASKED_AGAIN = 50_000L
 
-    /** The PC with that key told [meet] (see [Pcs.knowMeet]), or it was read so. */
+    /** The PC with that key told [meet] (see [Pcs.knowMeet]). */
     fun know(key: String, meet: Meet) {
         meets[key] = meet
     }
 
+    /** The PC with that key is kept with [meet]: what it told since the app started, if anything, is newer. */
+    fun read(key: String, meet: Meet) {
+        meets.putIfAbsent(key, meet)
+    }
+
     /** When each PC, by its key, was last asked where it is met (see [introduced]). */
     private val asked = ConcurrentHashMap<String, Long>()
+
+    /** What each PC, by its key, is asked that under. */
+    private val asking = ConcurrentHashMap<String, Any>()
 
     private fun meetOf(pc: Pc): Meet? = meets[pc.key] ?: pc.meet
 
@@ -105,24 +113,27 @@ object Across {
         val known = meetOf(pc)
         known?.let { met(pc, it) }?.let { return it }
         if (known != null && why[pc.key] != "absent") return null
-        val told = introduced(pc, known == null) ?: return null
-        return if (told == known) null else met(pc, told)
+        val told = introduced(pc, known) ?: return null
+        if (told == known) return null
+        // (Not found in the room it told before: that it was not does not keep it from being knocked at in this one.)
+        if (known != null) letGo(known.fingerprint)
+        return met(pc, told)
     }
 
     /**
      * Where [pc] is met, asked at the room it keeps for this phone alone, made from the key they are paired by (see the
-     * helper's `docs/p2p.md`): no sooner than [ASKED_AGAIN] after it last was. [unmet]: it never told it before.
+     * helper's `docs/p2p.md`): no sooner than [ASKED_AGAIN] after it last was. [known]: what it told before,
+     * if anything. Asked by one at a time: another waits, and takes what the first was told.
      */
-    private fun introduced(pc: Pc, unmet: Boolean): Meet? {
-        synchronized(asked) {
-            val now = SystemClock.elapsedRealtime()
-            if (asked[pc.key]?.let { now - it < ASKED_AGAIN } == true) return null
-            asked[pc.key] = now
-        }
+    private fun introduced(pc: Pc, known: Meet?): Meet? = synchronized(asking.computeIfAbsent(pc.key) { Any() }) {
+        meetOf(pc)?.takeIf { it != known }?.let { return it }
+        val now = SystemClock.elapsedRealtime()
+        if (asked[pc.key]?.let { now - it < ASKED_AGAIN } == true) return null
+        asked[pc.key] = now
         val said = runCatching { JSONObject(introduce(pc.key, Own.fingerprint())) }.getOrNull()
         val told = Meet.from(said)
-        if (told != null) know(pc.key, told) else if (unmet) why[pc.key] = said?.optString("why").orEmpty().let { if (it == "offline") it else "unmet" }
-        return told
+        if (told != null) know(pc.key, told) else if (known == null) why[pc.key] = said?.optString("why").orEmpty().let { if (it == "offline") it else "unmet" }
+        told
     }
 
     /** [pc] reached in the room [meet] says, or none (see [why]). */
