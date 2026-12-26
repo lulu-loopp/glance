@@ -444,6 +444,19 @@ pub fn app_of(config: &Config, fingerprint: &str) -> Option<String> {
     config.phones.iter().any(|paired| &paired.id == phone && paired.device.is_some() && !paired.web).then(|| phone.clone())
 }
 
+/// The paired phones whose apps this PC may be asked by where it is met (see `across::Across::meet_phones`), each by its
+/// id and key: those that took their pairing, a phone's browser aside (it does not knock).
+pub fn apps_of(config: &Config) -> Vec<(String, [u8; 32])> {
+    config.phones.iter().filter(|phone| phone.device.is_some() && !phone.web).filter_map(|phone| Some((phone.id.clone(), crate::sign::key(&phone.key)?))).collect()
+}
+
+/// The app of the paired phone `phone` (by its id), as it asked where this PC is met, trusted by the certificate of
+/// `fingerprint` it said (see `phone_trusted`): whether it is, a phone no longer paired not.
+pub fn app_trusted(phone: &str, fingerprint: &str) -> bool {
+    let Some(name) = Config::load().phones.into_iter().find(|paired| paired.id == phone && paired.device.is_some() && !paired.web).map(|paired| paired.name) else { return false };
+    phone_trusted(phone, fingerprint, &name).unwrap_or(false)
+}
+
 /// The certificate the paired phone `phone` (by its id) presents when it sends, as it told it over what it is paired
 /// by, trusted for as long as it is paired, as it calls itself (`alias`): whether it is (see `trust_phone`).
 pub fn phone_trusted(phone: &str, fingerprint: &str, alias: &str) -> std::io::Result<bool> {

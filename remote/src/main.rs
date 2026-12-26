@@ -403,9 +403,9 @@ impl Helper {
     /// This PC's room kept on the introducer (see `nearby::across`), where it is not already: a paired PC knocking at it
     /// reaches the nearby channel, a paired phone's app the nearby channel and the phone channel (see
     /// `nearby::run::across_allowed`).
-    fn keep_room(&self) {
+    fn keep_room(&self, config: &Config) {
         if let Some(across) = &self.across {
-            keep_room(across, self.config.port);
+            keep_room(across, self.config.port, config);
         }
     }
 
@@ -413,8 +413,9 @@ impl Helper {
     /// there, sealed by its key (see `seal`) as hex: none for a phone's browser, which does not knock. The room is kept
     /// from then on.
     fn meet_for(&self, key: &str) -> Option<String> {
-        let sealed = sealed_meet(self.across.as_ref()?, &Config::load().phones, key)?;
-        self.keep_room();
+        let config = Config::load();
+        let sealed = sealed_meet(self.across.as_ref()?, &config.phones, key)?;
+        self.keep_room(&config);
         Some(sealed)
     }
 
@@ -970,9 +971,11 @@ fn sealing(key: &str) -> Result<[u8; 32], (u16, String)> {
     sign::key(key).map(|key| seal::key(&key)).ok_or((403, "not a paired phone".to_string()))
 }
 
-/// This PC's room kept through `across` (see `Helper::keep_room`), the phone channel on `port`.
-fn keep_room(across: &Arc<nearby::across::Across>, port: u16) {
+/// This PC's room kept through `across` (see `Helper::keep_room`), the phone channel on `port`, and one for each phone's
+/// app paired in `config` to ask for it at.
+fn keep_room(across: &Arc<nearby::across::Across>, port: u16, config: &Config) {
     across.own(move |fingerprint, service| nearby::run::across_allowed(fingerprint, service, port));
+    across.meet_phones(&nearby::run::apps_of(config), nearby::run::app_trusted);
 }
 
 /// The room of `across` and the certificate this PC presents there, sealed for the app of the phone paired by `key`
@@ -1483,7 +1486,7 @@ fn main() -> std::io::Result<()> {
     // nearby transfer starts: its first hellos keep the rooms between paired PCs, once this one is.)
     if config.nearby.runs() || config.phones.iter().any(|phone| phone.device.is_some() && !phone.web) {
         if let Some(across) = &across {
-            keep_room(across, config.port);
+            keep_room(across, config.port, &config);
         }
     }
     // (Receiving, wanted to send alone, or PCs paired: see `Kept::runs`.)

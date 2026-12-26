@@ -1,6 +1,7 @@
 package dev.weiyi.glance.remote
 
 import android.content.Context
+import android.os.SystemClock
 import org.json.JSONObject
 import java.security.Signature
 import java.util.concurrent.ConcurrentHashMap
@@ -43,7 +44,10 @@ object Across {
     /** Where a tunnel to a PC is asked: the nearby channel's port and the phone channel's, on 127.0.0.1. */
     class Way(val nearby: Int, val phone: Int)
 
-    /** Why a PC was last not reached across networks, by its key: `offline`, `absent`, `refused` or `blocked`. */
+    /**
+     * Why a PC was last not reached across networks, by its key: `offline`, `absent`, `refused` or `blocked`, or `unmet`
+     * (it never told its room, and was not found where it would tell it: it is off, or its Glance too old to).
+     */
     private val why = ConcurrentHashMap<String, String>()
 
     /**
@@ -52,10 +56,16 @@ object Across {
      */
     private val meets = ConcurrentHashMap<String, Meet>()
 
+    /** How long after a PC was asked where it is met it may be asked again, as the crate has it for a knock. */
+    private const val ASKED_AGAIN = 50_000L
+
     /** The PC with that key told [meet] (see [Pcs.knowMeet]), or it was read so. */
     fun know(key: String, meet: Meet) {
         meets[key] = meet
     }
+
+    /** When each PC, by its key, was last asked where it is met (see [introduced]). */
+    private val asked = ConcurrentHashMap<String, Long>()
 
     private fun meetOf(pc: Pc): Meet? = meets[pc.key] ?: pc.meet
 
@@ -67,6 +77,8 @@ object Across {
     }
 
     @JvmStatic private external fun reach(room: String, key: String, pin: String, certificate: ByteArray, signs: Signs): String
+
+    @JvmStatic private external fun introduce(paired: String, me: String): String
 
     @JvmStatic private external fun wayTo(pin: String): String
 
@@ -84,10 +96,37 @@ object Across {
         return way(wayTo(meet.fingerprint))
     }
 
-    /** [pc] reached across networks, where it told its room: the tunnel to it, or none (see [why]). Blocks. */
+    /**
+     * [pc] reached across networks: the tunnel to it, or none (see [why]). One that never told this phone its room (the
+     * app updated away from it, say), or is no longer in the one it told, is asked for it first. Blocks.
+     */
     fun reach(pc: Pc): Way? {
-        val meet = meetOf(pc) ?: return null
         if (!loaded) return null
+        val known = meetOf(pc)
+        known?.let { met(pc, it) }?.let { return it }
+        if (known != null && why[pc.key] != "absent") return null
+        val told = introduced(pc, known == null) ?: return null
+        return if (told == known) null else met(pc, told)
+    }
+
+    /**
+     * Where [pc] is met, asked at the room it keeps for this phone alone, made from the key they are paired by (see the
+     * helper's `docs/p2p.md`): no sooner than [ASKED_AGAIN] after it last was. [unmet]: it never told it before.
+     */
+    private fun introduced(pc: Pc, unmet: Boolean): Meet? {
+        synchronized(asked) {
+            val now = SystemClock.elapsedRealtime()
+            if (asked[pc.key]?.let { now - it < ASKED_AGAIN } == true) return null
+            asked[pc.key] = now
+        }
+        val said = runCatching { JSONObject(introduce(pc.key, Own.fingerprint())) }.getOrNull()
+        val told = Meet.from(said)
+        if (told != null) know(pc.key, told) else if (unmet) why[pc.key] = said?.optString("why").orEmpty().let { if (it == "offline") it else "unmet" }
+        return told
+    }
+
+    /** [pc] reached in the room [meet] says, or none (see [why]). */
+    private fun met(pc: Pc, meet: Meet): Way? {
         val signs = Signs { message -> runCatching { Signature.getInstance("SHA256withECDSA").run { initSign(Own.key()); update(message); sign() } }.getOrNull() }
         val said = reach(meet.room, meet.key, meet.fingerprint, Own.certificate().encoded, signs)
         val way = way(said)

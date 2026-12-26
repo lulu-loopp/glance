@@ -1390,6 +1390,34 @@ fn paired_pcs_that_never_told_their_rooms_meet() {
     assert_eq!(met(&a), Some(b.receiver.across.room.clone()));
 }
 
+/// A phone that never learnt this PC's room asks for it at the one made from the key they are paired by, saying the
+/// certificate it knocks by: told the room and the certificate this PC presents, that certificate trusted. One no longer
+/// paired is refused, and another key finds no room.
+#[test]
+#[ignore]
+fn a_phone_never_told_the_room_asks_for_it() {
+    use glance_p2p::meet::{introduce, Knocked, INTRODUCER};
+    let b = both("phone-unmet", None, Kept::default());
+    let across = b.receiver.across.clone();
+    across.own(|_, _| None);
+    let (key, gone) = ([5u8; 32].map(|byte| byte ^ super::super::random(16).as_bytes()[0]), [9u8; 32]);
+    let heard: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let trusts = heard.clone();
+    across.meet_phones(&[("fold".into(), key), ("gone".into(), gone)], move |phone, by| {
+        trusts.lock().unwrap().push((phone.to_string(), by.to_string()));
+        phone == "fold"
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    let me = "AB".repeat(32);
+    let told = introduce(INTRODUCER, &key, &me).unwrap();
+    assert_eq!((told.room, told.key, told.fingerprint), (across.room.room.clone(), across.room.key.clone(), across.fingerprint()));
+    assert_eq!(*heard.lock().unwrap(), [("fold".to_string(), me.clone())]);
+    assert!(matches!(introduce(INTRODUCER, &gone, &me), Err(Knocked::Answered(answer)) if answer.refused.is_some()));
+    let mut other = key;
+    other[31] ^= 1;
+    assert_eq!(introduce(INTRODUCER, &other, &me), Err(Knocked::Absent));
+}
+
 /// The same between two machines, each half run on its own (`cargo test -- --ignored across_between`): the owner
 /// (`GLANCE_ACROSS_KNOCKER` the knocker's fingerprint, which it pairs) prints `OWNER fingerprint room key` and keeps its
 /// room for 120 s. The knocker prints `KNOCKER fingerprint`, waits for that line in the file `GLANCE_ACROSS`, then is

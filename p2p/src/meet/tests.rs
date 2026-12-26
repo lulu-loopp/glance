@@ -74,7 +74,7 @@ fn knocked_at_through_the_introducer() {
     let owner = {
         let (base, secret, stop) = (base.clone(), secret.clone(), stop.clone());
         std::thread::spawn(move || {
-            own(&base, &secret, &stop, |knock| Answer { v: VERSION, id: knock.id, candidates: vec![format!("answered {}", knock.candidates[0])], refused: None, varies: false, ports: Vec::new() })
+            own(&base, &secret, &stop, |knock| Answer { v: VERSION, id: knock.id, candidates: vec![format!("answered {}", knock.candidates[0])], refused: None, varies: false, ports: Vec::new(), meet: None })
         })
     };
     std::thread::sleep(Duration::from_secs(2));
@@ -89,7 +89,7 @@ fn knocked_at_through_the_introducer() {
     let second_stop = Arc::new(AtomicBool::new(false));
     let second = {
         let (base, secret, stop) = (base.clone(), secret.clone(), second_stop.clone());
-        std::thread::spawn(move || own(&base, &secret, &stop, |knock| Answer { v: VERSION, id: knock.id, candidates: vec!["second".into()], refused: None, varies: false, ports: Vec::new() }))
+        std::thread::spawn(move || own(&base, &secret, &stop, |knock| Answer { v: VERSION, id: knock.id, candidates: vec!["second".into()], refused: None, varies: false, ports: Vec::new(), meet: None }))
     };
     assert_eq!(owner.join().unwrap(), Owned::Replaced);
     match knock(&base, &room, &Knock::new("AB", vec![], vec![])) {

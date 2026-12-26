@@ -253,7 +253,7 @@ pub fn take(knock: &Knock, room: &Room, me: &Identity) -> io::Result<(Answer, Ta
     let key = room.key_bytes().ok_or_else(|| io::Error::other("not a room's key"))?;
     let socket = socket()?;
     let gathered = gather(&socket);
-    let answer = Answer { v: meet::VERSION, id: knock.id.clone(), candidates: gathered.candidates.iter().map(ToString::to_string).collect(), refused: None, varies: gathered.varies, ports: gathered.ports };
+    let answer = Answer { v: meet::VERSION, id: knock.id.clone(), candidates: gathered.candidates.iter().map(ToString::to_string).collect(), refused: None, varies: gathered.varies, ports: gathered.ports, meet: None };
     let taking = Taking { socket, token: token(&key, &knock.id), peers: with_guesses(parsed(&knock.candidates), &knock.ports), me: me.clone(), pin: knock.from.clone(), varies: answer.varies as u8 + !knock.ports.is_empty() as u8 };
     Ok((answer, taking))
 }

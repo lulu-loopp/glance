@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use glance_p2p::meet::{self, Answer, Knock, Room, Secret, INTRODUCER};
+use glance_p2p::meet::{self, Answer, Knock, Room, Secret, Told, INTRODUCER};
 use glance_p2p::tunnel::{fingerprint, Identity, Tunnel};
 use glance_p2p::way::{self, Ways};
 
@@ -42,8 +42,42 @@ pub struct Across {
     owned: AtomicBool,
     /// Who may reach what through a room kept, as `own` was told it.
     allowed: OnceLock<Allowed>,
-    /// The rooms kept for one paired PC each (see `meet_paired`), by the room's number, and what stops each.
-    between: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// The rooms kept for one paired PC each (see `meet_paired`), and for one paired phone each (see `meet_phones`).
+    between: Mutex<Kept>,
+    phones: Mutex<Kept>,
+}
+
+/// Rooms kept beside this PC's own, by their numbers, and what stops each.
+type Kept = HashMap<String, Arc<AtomicBool>>;
+
+/// A room to keep for one device: its secret, whose it is (as the log says), and what answers each knock at it.
+struct Wanted {
+    secret: Secret,
+    whose: String,
+    answers: Box<dyn FnMut(Knock) -> Answer + Send>,
+}
+
+/// The rooms in `kept` made those `wanted`: each new one kept from now on, on a thread of its own, those no longer among
+/// them let go of.
+fn keep(kept: &Mutex<Kept>, wanted: Vec<Wanted>) {
+    let mut wanted: HashMap<String, Wanted> = wanted.into_iter().map(|wanted| (wanted.secret.room().room, wanted)).collect();
+    let mut kept = kept.lock().unwrap();
+    kept.retain(|room, stop| {
+        // (Kept already.)
+        let still = wanted.remove(room).is_some();
+        if !still {
+            stop.store(true, Ordering::Relaxed);
+        }
+        still
+    });
+    for (room, Wanted { secret, whose, answers }) in wanted {
+        let stop = Arc::new(AtomicBool::new(false));
+        kept.insert(room, stop.clone());
+        std::thread::spawn(move || {
+            let owned = meet::own(INTRODUCER, &secret, &stop, answers);
+            crate::journal::note(format!("across: the room for {whose} is no longer kept ({owned:?})"));
+        });
+    }
 }
 
 impl Across {
@@ -60,7 +94,7 @@ impl Across {
             drawn
         });
         let ways = Ways::new(INTRODUCER, me.clone(), &[NEARBY], |said| crate::journal::note(format!("across: {said}")));
-        Across { room: secret.room(), secret, me, ways, taken: Mutex::default(), taking: AtomicUsize::new(0), owned: AtomicBool::new(false), allowed: OnceLock::new(), between: Mutex::default() }
+        Across { room: secret.room(), secret, me, ways, taken: Mutex::default(), taking: AtomicUsize::new(0), owned: AtomicBool::new(false), allowed: OnceLock::new(), between: Mutex::default(), phones: Mutex::default() }
     }
 
     /// The fingerprint of the certificate this PC presents across networks (its nearby certificate), for a paired
@@ -111,40 +145,42 @@ impl Across {
     pub fn meet_paired(self: &Arc<Self>, mine: &str, paired: &[(String, String)]) {
         let Some(allowed) = self.allowed.get() else { return };
         let me = self.fingerprint();
-        let wanted: HashMap<String, (Secret, &String)> = paired
-            .iter()
-            .map(|(fingerprint, machine)| {
-                let secret = Secret::between((&me, mine), (fingerprint, machine));
-                (secret.room().room, (secret, fingerprint))
-            })
-            .collect();
-        let mut between = self.between.lock().unwrap();
-        between.retain(|room, stop| {
-            let kept = wanted.contains_key(room);
-            if !kept {
-                stop.store(true, Ordering::Relaxed);
-            }
-            kept
+        let wanted = paired.iter().map(|(fingerprint, machine)| {
+            let secret = Secret::between((&me, mine), (fingerprint, machine));
+            let (across, allowed, room, only) = (self.clone(), allowed.clone(), secret.room(), fingerprint.to_ascii_uppercase());
+            let whose = only[..only.len().min(8)].to_string();
+            let answers = move |knock: Knock| {
+                if knock.from.eq_ignore_ascii_case(&only) {
+                    across.knocked(knock, &room, &allowed)
+                } else {
+                    Answer::refusing(&knock, "not paired")
+                }
+            };
+            Wanted { secret, whose, answers: Box::new(answers) }
         });
-        for (number, (secret, fingerprint)) in wanted {
-            if between.contains_key(&number) {
-                continue;
-            }
-            let stop = Arc::new(AtomicBool::new(false));
-            between.insert(number, stop.clone());
-            let (across, allowed, only) = (self.clone(), allowed.clone(), fingerprint.to_ascii_uppercase());
-            std::thread::spawn(move || {
-                let room = secret.room();
-                let owned = meet::own(INTRODUCER, &secret, &stop, |knock| {
-                    if knock.from.eq_ignore_ascii_case(&only) {
-                        across.knocked(knock, &room, &allowed)
-                    } else {
-                        Answer::refusing(&knock, "not paired")
-                    }
-                });
-                crate::journal::note(format!("across: the room for {} is no longer kept ({owned:?})", &only[..only.len().min(8)]));
-            });
+        keep(&self.between, wanted.collect());
+    }
+
+    /// Beside this PC's own room (once it is kept, see `own`), one kept for each paired phone's app, by the key it is
+    /// paired by (`phones`, each with the phone's id): one that never learnt this PC's room asks for it there (see
+    /// `meet::introduce`). What it says is sealed by what only the two of them can make: `trusts` (the phone's id, the
+    /// certificate it knocks by) says whether it is still paired, its knocks at this PC's room taken by that
+    /// certificate from then on. Those kept for a phone no longer among `phones` are let go of.
+    pub fn meet_phones(self: &Arc<Self>, phones: &[(String, [u8; 32])], trusts: impl Fn(&str, &str) -> bool + Clone + Send + 'static) {
+        if self.allowed.get().is_none() {
+            return;
         }
+        let wanted = phones.iter().map(|(phone, key)| {
+            let (meet, trusts, phone) = (Told { room: self.room.room.clone(), key: self.room.key.clone(), fingerprint: self.fingerprint() }, trusts.clone(), phone.clone());
+            let whose = format!("phone {}", &phone[..phone.len().min(8)]);
+            let answers = move |knock: Knock| {
+                let trusted = trusts(&phone, &knock.from);
+                crate::journal::note(format!("across: phone {} {}", &phone[..phone.len().min(8)], if trusted { "told where this PC is met" } else { "asked where this PC is met, and is not paired" }));
+                if trusted { Answer::telling(&knock, meet.clone()) } else { Answer::refusing(&knock, "not paired") }
+            };
+            Wanted { secret: Secret::phone(key), whose, answers: Box::new(answers) }
+        });
+        keep(&self.phones, wanted.collect());
     }
 
     /// What `knock`, made at `room`, is answered: refused where its knocker may reach none of the services, else where

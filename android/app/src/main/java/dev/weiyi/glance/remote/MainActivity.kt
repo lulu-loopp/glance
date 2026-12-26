@@ -840,7 +840,8 @@ private fun Brightness(monitor: Monitor, enabled: Boolean, dim: (Int) -> Unit) {
 
 /**
  * What may keep a PC from answering: knocked at across networks ([why], see `Across`), that the two networks let no
- * direct connection through, or that the PC is not connected to Glance's server. Else, with the phone on its network,
+ * direct connection through, or that the PC is not connected to Glance's server (one that never told where it is met,
+ * that its Glance may be too old to be). Else, with the phone on its network,
  * it is off or asleep, or the network keeps its devices apart (as campus, hotel and guest networks do), which the PC's
  * own hotspot gets round; with the phone on another, that; and where that cannot be told, either.
  */
@@ -849,6 +850,7 @@ private fun unreachable(near: Boolean?, why: String?) = stringResource(
     when {
         why == "blocked" -> R.string.unreachable_blocked
         why == "absent" -> R.string.unreachable_absent
+        why == "unmet" -> R.string.unreachable_unmet
         near == true -> R.string.unreachable_near
         near == false -> R.string.unreachable_far
         else -> R.string.unreachable

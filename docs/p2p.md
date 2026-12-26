@@ -97,6 +97,15 @@ there, and still not make a tunnel, which takes the paired certificates alone.
 
 A PC whose own room was never learnt, absent, is said `unmet`: it is off, or its Glance too old to keep the room between.
 
+### The room for a phone
+
+A phone paired before its app knocked, or updated away from the PC, never learnt the PC's room either. The PC keeps one
+for each paired phone's app, its secret made from the key they are paired by (`S = HMAC(key, "glance-meet-1 phone")`,
+`Secret::phone`). The phone knocks there with no candidates (`meet::introduce`), and is answered the PC's room, its key
+and the certificate it presents (`meet` in the answer). What the knock says is sealed by what only the two can make, as
+the phone channel's requests are signed: the certificate it is `from` is trusted as one told by `/v1/nearby/trust`. The
+phone then knocks at the PC's room as ever. It asks there again where the PC is absent in the room it knows.
+
 ### What the introducer keeps
 
 Nothing written. A room's object holds its owner's socket and the knocks in flight in memory, and is gone once both

@@ -63,6 +63,12 @@ impl Secret {
         Secret(hmac(&key, format!("glance-meet-1 between {} {}", owner.0, knocker.0).as_bytes()))
     }
 
+    /// The secret of the room a PC keeps for the phone paired with it by `key` (the key they share, see the helper's
+    /// `Phone::key`): the phone, which it never told its own room, asks for it there (see `introduce`).
+    pub fn phone(key: &[u8; 32]) -> Secret {
+        Secret(hmac(key, b"glance-meet-1 phone"))
+    }
+
     pub fn from_hex(text: &str) -> Option<Secret> {
         unhex(text)?.try_into().ok().map(Secret)
     }
@@ -87,6 +93,15 @@ impl std::fmt::Debug for Secret {
     fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         formatter.write_str("Secret(..)")
     }
+}
+
+/// Where a PC is met across networks, as it tells a phone paired with it: its room, and the certificate it presents
+/// there, by its fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Told {
+    pub room: String,
+    pub key: String,
+    pub fingerprint: String,
 }
 
 /// What a knock says, sealed.
@@ -124,6 +139,9 @@ pub struct Answer {
     /// Where it varies, the IPv4 ports the owner's STUN servers saw it at: the knocker guesses from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<u16>,
+    /// Asked at the room kept for a phone alone (see `Secret::phone`): where the PC is met.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meet: Option<Told>,
 }
 
 impl Room {
@@ -136,7 +154,12 @@ impl Room {
 impl Answer {
     /// `knock` refused, saying `why`.
     pub fn refusing(knock: &Knock, why: &str) -> Answer {
-        Answer { v: VERSION, id: knock.id.clone(), candidates: Vec::new(), refused: Some(why.to_string()), varies: false, ports: Vec::new() }
+        Answer { v: VERSION, id: knock.id.clone(), candidates: Vec::new(), refused: Some(why.to_string()), varies: false, ports: Vec::new(), meet: None }
+    }
+
+    /// `knock` told where this PC is met.
+    pub fn telling(knock: &Knock, meet: Told) -> Answer {
+        Answer { v: VERSION, id: knock.id.clone(), candidates: Vec::new(), refused: None, varies: false, ports: Vec::new(), meet: Some(meet) }
     }
 }
 
@@ -178,6 +201,16 @@ pub fn knock(base: &str, room: &Room, knock: &Knock) -> Knocked {
     match unseal(&key, &room.room, text.trim()).and_then(|plain| serde_json::from_slice::<Answer>(&plain).ok()) {
         Some(answer) if answer.v == VERSION && answer.id == knock.id => Knocked::Answered(answer),
         _ => Knocked::Unreadable,
+    }
+}
+
+/// Where the PC paired by `key` is met, asked at the room it keeps for this phone (see `Secret::phone`), the phone
+/// presenting the certificate of fingerprint `me` from then on: sealed by what the key makes, as only the two can. How
+/// the knock went, where it was not told.
+pub fn introduce(base: &str, key: &[u8; 32], me: &str) -> Result<Told, Knocked> {
+    match knock(base, &Secret::phone(key).room(), &Knock::new(me, Vec::new(), Vec::new())) {
+        Knocked::Answered(Answer { meet: Some(meet), .. }) => Ok(meet),
+        other => Err(other),
     }
 }
 
@@ -364,7 +397,8 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
+/// The bytes `text` says in hex, where it does.
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }

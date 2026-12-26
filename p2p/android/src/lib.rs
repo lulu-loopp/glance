@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use glance_p2p::meet::{Room, INTRODUCER};
+use glance_p2p::meet::{self, Knocked, Room, INTRODUCER};
 use glance_p2p::tunnel::{Identity, Key};
 use glance_p2p::way::Ways;
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
@@ -81,6 +81,28 @@ pub extern "system" fn Java_dev_weiyi_glance_remote_Across_reach<'local>(mut env
     let said = match ways.reach(&pin, &[room]) {
         Ok(ports) => serde_json::json!({ "ports": ports }),
         Err(why) => serde_json::json!({ "why": why.said() }),
+    };
+    answer(&mut env, said)
+}
+
+/// `Across.introduce(paired, me)`: where the PC paired by `paired` (its key, as hex) is met across networks, asked at the
+/// room it keeps for this phone, whose certificate is that of fingerprint `me`. Blocks. Answers `{"room", "key",
+/// "fingerprint"}`, or `{"why": "offline" | "absent" | "refused"}`.
+#[no_mangle]
+pub extern "system" fn Java_dev_weiyi_glance_remote_Across_introduce<'local>(mut env: JNIEnv<'local>, _: JClass<'local>, paired: JString<'local>, me: JString<'local>) -> jstring {
+    let (paired, me) = (text(&mut env, &paired), text(&mut env, &me));
+    let Some(key) = meet::unhex(&paired).and_then(|key| <[u8; 32]>::try_from(key).ok()) else { return answer(&mut env, serde_json::json!({ "why": "refused" })) };
+    let said = match meet::introduce(INTRODUCER, &key, &me) {
+        Ok(told) => serde_json::json!(told),
+        Err(not) => {
+            note(format!("not introduced ({not:?})"));
+            let why = match not {
+                Knocked::Unreached(_) => "offline",
+                Knocked::Answered(_) => "refused",
+                Knocked::Absent | Knocked::NotAnswered | Knocked::Unreadable => "absent",
+            };
+            serde_json::json!({ "why": why })
+        }
     };
     answer(&mut env, said)
 }
