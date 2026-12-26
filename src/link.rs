@@ -39,6 +39,9 @@ pub enum Told {
     /// Whether the SMBus the memory modules are on does not answer (see `dimm::Missing::Silent`): as they start, and
     /// as it changes.
     MemoryBus { silent: bool },
+    /// The parts of the hardware done without, the PC having stopped responding as they were looked at (see `guard`),
+    /// and whether that was found just now: as they start, and as it changes.
+    Stopped { parts: Vec<crate::guard::Step>, now: bool },
     /// The games presenting frames, as they are seen now, and whether a game shows (as set by hand, or as it
     /// came back to by itself).
     Presenting { games: Vec<crate::presents::Presenting>, mode: GameModeSent },
@@ -115,6 +118,8 @@ pub enum Asked {
     Report,
     /// A switch turned on or off.
     Switch { switch: Switch, on: bool },
+    /// What is done without tried again (see `Told::Stopped`).
+    TryAgain,
     /// The helper settled as what it runs for is kept now (see `phone::settle`).
     Settle,
     /// The release found newer, downloaded and installed.

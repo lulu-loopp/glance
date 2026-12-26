@@ -237,6 +237,7 @@ fn readings(sample: &Sample, info: &StaticInfo) -> Vec<String> {
         ),
         None => "Battery: none".to_string(),
     });
+    lines.push(format!("Input devices: {}", crate::wireless::joined().join(", ")));
     lines
 }
 

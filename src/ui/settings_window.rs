@@ -1723,6 +1723,9 @@ enum Switch {
     TrayHidden,
     Updates,
     HeatAlert,
+    /// The hardware sensors done without, the PC having stopped responding as they were read (see `guard`): there while
+    /// any is, turned on to try them again.
+    Hardware,
     /// The overlay's words outlined as its glass is made clear (see `OverlaySettings::outline`).
     OverlayOutline,
     /// The phone remote.
@@ -4691,7 +4694,12 @@ impl Ui {
                     }
                 }
             }
-            Tab::Data => rows.extend([Row::Choice(Field::Interval), Row::Choice(Field::Span), Row::Choice(Field::TempAlert), Row::Switch(Switch::HeatAlert)]),
+            Tab::Data => {
+                if !crate::source::stopped().is_empty() {
+                    rows.push(Row::Switch(Switch::Hardware));
+                }
+                rows.extend([Row::Choice(Field::Interval), Row::Choice(Field::Span), Row::Choice(Field::TempAlert), Row::Switch(Switch::HeatAlert)]);
+            }
         }
     }
 
@@ -6837,6 +6845,14 @@ impl Ui {
                 )),
                 self.settings.overlay.outline,
             ),
+            Switch::Hardware => {
+                let named = crate::guard::named(&crate::source::stopped(), self.lang);
+                let hint = match self.lang {
+                    Lang::Zh => format!("上次运行时电脑停止响应，已停用：{named}。开启后重新读取，如再次停止响应，将自动停用"),
+                    Lang::En => format!("Your PC stopped responding last time, so these are off: {named}. Turn on to read them again. If it stops responding again, they turn off automatically"),
+                };
+                return (p("硬件传感器", "Hardware sensors"), Some(Cow::Owned(hint)), false);
+            }
             Switch::HeatAlert => (
                 p("过热提醒", "Heat alert"),
                 Some(p("CPU 或 GPU 温度持续 30 秒达到警示值时，通过托盘通知", "Notifies you when the CPU or GPU stays at the alert temperature for 30 seconds")),
@@ -6983,6 +6999,12 @@ impl Ui {
                         crate::phone::set_lights(wanted) == wanted
                     }));
                 }
+                self.next_frame = Instant::now();
+                return;
+            }
+            Switch::Hardware => {
+                // (Its row goes as the sensors say they are looked at again.)
+                crate::source::try_again();
                 self.next_frame = Instant::now();
                 return;
             }
@@ -9396,6 +9418,10 @@ impl Ui {
             }
             self.nearby_at = Some(now);
             self.next_frame = self.next_frame.min(now + Duration::from_secs(1));
+        }
+        // (What is done without of the hardware's readings: its row goes once they are read again.)
+        if self.page == Page::Monitor && self.tab == Tab::Data && !crate::source::stopped().is_empty() {
+            self.next_frame = self.next_frame.min(now + Duration::from_millis(500));
         }
         if self.switching.is_some() || self.reading_switches.is_some() || self.reporting.is_some() || self.remote_asked.is_some() || self.nearby_waiting > 0 || self.offering.is_some() || self.app_asked.is_some() {
             self.next_frame = self.next_frame.min(now + Duration::from_millis(100));
@@ -13384,6 +13410,8 @@ mod pictures {
                     if page == Page::Ai {
                         ui.claude_limits = crate::ai::statusline::Standing::In;
                     }
+                    // (Two parts of the hardware done without, see `guard`.)
+                    crate::source::pretend_stopped(if name == "monitor-data" { vec![crate::guard::Step::Cpu, crate::guard::Step::Memory] } else { Vec::new() });
                     if page == Page::Calendar {
                         ui.settings.calendars_hidden = vec!["google:birthdays".into()];
                         ui.settings.calendar_subscriptions = vec![crate::settings::CalendarSubscription { key: "timetable".into(), name: "课程表".into(), colour: 0x79d7a6, site: "jw.example.edu.cn".into() }];

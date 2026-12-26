@@ -53,6 +53,8 @@ const DDR5: u8 = 0x22;
 struct LookedFor {
     spd5118: bool,
     jc42: bool,
+    /// How many modules carry a hub: every DDR5 one in a slot does (a DDR4 one need not have a sensor).
+    hubs: usize,
 }
 
 /// Which modules' sensors are looked for on the machine whose firmware's table is `table` and whose power role is
@@ -65,8 +67,9 @@ fn looked_for(table: &[u8], role: POWER_PLATFORM_ROLE) -> Result<LookedFor, Miss
         return Err(Missing::Laptop);
     }
     let modules = crate::smbios::modules(table);
-    let in_a_slot = |memory_type| modules.iter().any(|module| matches!(module.form_factor, DIMM | SO_DIMM | CAMM) && module.memory_type == memory_type);
-    let looked = LookedFor { spd5118: in_a_slot(DDR5), jc42: in_a_slot(DDR4) };
+    let in_slots = |memory_type| modules.iter().filter(|module| matches!(module.form_factor, DIMM | SO_DIMM | CAMM) && module.memory_type == memory_type).count();
+    let hubs = in_slots(DDR5);
+    let looked = LookedFor { spd5118: hubs > 0, jc42: in_slots(DDR4) > 0, hubs };
     if !looked.spd5118 && !looked.jc42 {
         return Err(Missing::NoModules);
     }
@@ -84,6 +87,9 @@ pub struct Dimms {
     kind: Kind,
     /// The bus address of each module's sensor, by slot.
     sensors: Vec<u64>,
+    /// The modules whose hub did not answer, and those whose hub has its sensor switched off.
+    missing: usize,
+    off: usize,
     /// The latest readings and when they were read, kept while another program holds the bus or a module does not
     /// answer (no longer than `STALE_AFTER`).
     last: (Vec<f32>, std::time::Instant),
@@ -112,6 +118,8 @@ pub enum Missing {
     Silent,
     /// Not looked for: a laptop (see `looked_for`).
     Laptop,
+    /// Not looked for: the PC froze as they last were (see `guard`).
+    Stopped,
     /// Not looked for: no DDR4 or DDR5 module in a slot, as the firmware lists them.
     NoModules,
 }
@@ -129,6 +137,7 @@ impl Missing {
             Missing::None => "not found",
             Missing::Silent => "not found yet (the SMBus does not answer: its transfers time out; looked for again)",
             Missing::Laptop => "not looked for on a laptop (its SMBus is its embedded controller's too)",
+            Missing::Stopped => crate::guard::STOPPED,
             Missing::NoModules => "not looked for (no DDR4 or DDR5 module in a slot)",
         }
     }
@@ -141,7 +150,23 @@ impl Dimms {
             Kind::Spd5118 => "DDR5 SPD5118",
             Kind::Jc42 => "DDR4 JC-42.4",
         };
-        format!("{} {kind} sensor(s)", self.sensors.len())
+        let mut said = format!("{} {kind} sensor(s)", self.sensors.len());
+        if self.off > 0 {
+            said += &format!(", {} switched off", self.off);
+        }
+        if self.missing > 0 {
+            said += &format!(", {} module(s) did not answer", self.missing);
+        }
+        said
+    }
+
+    /// How many modules are read, and how many there are whose hub did not answer.
+    pub fn count(&self) -> usize {
+        self.sensors.len()
+    }
+
+    pub fn missing(&self) -> usize {
+        self.missing
     }
 
     /// Finds the modules' sensors, if the chipset's SMBus can be reached and there are any to look for (see
@@ -165,13 +190,16 @@ impl Dimms {
         let byte = |address, register| read(address, register, BYTE_DATA);
         // A DDR5 hub names its type in its first two registers, and its
         // sensor is in use only when not switched off.
-        let spd5118: Vec<u64> = SPD5118_ADDRESSES
+        let hubs: Vec<u64> = SPD5118_ADDRESSES
             .filter(|_| looked.spd5118)
             .filter(|&address| byte(address, SPD5118_TYPE.0) == Some(0x51) && byte(address, SPD5118_TYPE.1) == Some(0x18))
-            .filter(|&address| byte(address, SPD5118_TEMP_CONFIG).is_some_and(|config| config & 1 == 0))
             .collect();
+        let configured: Vec<(u64, Option<u64>)> = hubs.iter().map(|&address| (address, byte(address, SPD5118_TEMP_CONFIG))).collect();
+        let spd5118: Vec<u64> = configured.iter().filter(|(_, config)| config.is_some_and(|config| config & 1 == 0)).map(|(address, _)| *address).collect();
         if !spd5118.is_empty() {
-            return Ok(Dimms { module, kind: Kind::Spd5118, last: (Vec::new(), std::time::Instant::now()), silent: false, sensors: spd5118 });
+            let off = configured.iter().filter(|(_, config)| config.is_some_and(|config| config & 1 == 1)).count();
+            let missing = looked.hubs.saturating_sub(spd5118.len() + off);
+            return Ok(Dimms { module, kind: Kind::Spd5118, missing, off, last: (Vec::new(), std::time::Instant::now()), silent: false, sensors: spd5118 });
         }
         // A DDR4 sensor: as Linux's jc42 checks, reserved bits clear and a
         // manufacturer set.
@@ -190,7 +218,7 @@ impl Dimms {
         if jc42.is_empty() {
             return Err(if heard.get() { Missing::None } else { Missing::Silent });
         }
-        Ok(Dimms { module, kind: Kind::Jc42, last: (Vec::new(), std::time::Instant::now()), silent: false, sensors: jc42 })
+        Ok(Dimms { module, kind: Kind::Jc42, missing: 0, off: 0, last: (Vec::new(), std::time::Instant::now()), silent: false, sensors: jc42 })
     }
 
     /// Each module's temperature (°C), in slot order. While another program
@@ -307,8 +335,8 @@ mod tests {
     fn looks_for_the_sensors_of_the_modules_there_are() {
         use crate::smbios::examples;
         use windows::Win32::System::Power::{PlatformRoleDesktop, PlatformRoleMobile, PlatformRoleWorkstation};
-        assert_eq!(looked_for(&examples::desktop(), PlatformRoleDesktop), Ok(LookedFor { spd5118: true, jc42: false }));
-        assert_eq!(looked_for(&examples::ddr4_desktop(), PlatformRoleWorkstation), Ok(LookedFor { spd5118: false, jc42: true }));
+        assert_eq!(looked_for(&examples::desktop(), PlatformRoleDesktop), Ok(LookedFor { spd5118: true, jc42: false, hubs: 2 }));
+        assert_eq!(looked_for(&examples::ddr4_desktop(), PlatformRoleWorkstation), Ok(LookedFor { spd5118: false, jc42: true, hubs: 0 }));
         assert_eq!(looked_for(&examples::g14(), PlatformRoleMobile), Err(Missing::Laptop));
         assert_eq!(looked_for(&examples::so_dimm_laptop(), PlatformRoleDesktop), Err(Missing::Laptop));
         // A desktop's enclosure, but a mobile role: a laptop all the same.

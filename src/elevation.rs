@@ -1919,9 +1919,14 @@ pub fn ensure_pawnio(setup: &Path) {
     }
     // Run from exactly the place that was checked.
     let Some(setup) = checked(setup) else { return };
+    // (Written down while it goes in: see `guard`.)
+    if !crate::guard::begin(crate::guard::Step::Driver) {
+        return;
+    }
     let child = match Command::new(setup).args(["-install", "-silent"]).creation_flags(NO_WINDOW).spawn() {
         Ok(child) => child,
         Err(_) => {
+            crate::guard::end(crate::guard::Step::Driver);
             crate::journal::note("the PawnIO driver's installer could not be started; temperatures, power and fans will be missing");
             return;
         }
@@ -1933,6 +1938,7 @@ pub fn ensure_pawnio(setup: &Path) {
     std::thread::spawn(move || {
         let mut child = child;
         let installed = child.wait().is_ok_and(|status| status.success()) && pawnio_installed();
+        crate::guard::end(crate::guard::Step::Driver);
         if installed {
             mark_pawnio_ours();
             crate::journal::note("the PawnIO driver is installed; the readings that need it are opened again");

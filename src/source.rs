@@ -71,6 +71,8 @@ static EDGES: Mutex<Option<Edges>> = Mutex::new(None);
 static FOUND: Mutex<Option<Vec<String>>> = Mutex::new(None);
 /// Whether the SMBus the memory modules are on does not answer, as what the readings come from last told.
 static MEMORY_BUS_SILENT: AtomicBool = AtomicBool::new(false);
+/// The parts of the hardware done without (see `guard`), as what the readings come from last told.
+static STOPPED: Mutex<Vec<crate::guard::Step>> = Mutex::new(Vec::new());
 /// How the switches that need their rights are, as they last told (none: not told yet), and the turn of each
 /// told (for one waiting on an answer).
 static SWITCHES: Mutex<[(Option<bool>, u64); 5]> = Mutex::new([(None, 0); 5]);
@@ -311,7 +313,10 @@ fn reads_the_hardware(coming: bool) -> bool {
 /// Glance's own sampler, the sensors' process being on its way (`coming`) or not (see `reads_the_hardware`).
 fn own_sampler(coming: bool) -> Sampler {
     if reads_the_hardware(coming) {
-        Sampler::new()
+        let sampler = Sampler::new();
+        let (parts, now) = crate::guard::stopped();
+        stopped_told(parts, now);
+        sampler
     } else {
         Sampler::meanwhile()
     }
@@ -341,6 +346,46 @@ pub fn open() -> (StaticInfo, Source) {
 /// their lights are out of reach then, whatever reads them.
 pub fn memory_bus_silent() -> bool {
     MEMORY_BUS_SILENT.load(Ordering::Relaxed)
+}
+
+/// The parts of the hardware done without, the PC having stopped responding as they were last looked at.
+pub fn stopped() -> Vec<crate::guard::Step> {
+    STOPPED.lock().unwrap().clone()
+}
+
+/// For a picture: `parts` done without.
+#[cfg(all(test, feature = "studio"))]
+pub fn pretend_stopped(parts: Vec<crate::guard::Step>) {
+    *STOPPED.lock().unwrap() = parts;
+}
+
+/// What is done without told, and the user of it where it was found just `now`.
+fn stopped_told(parts: Vec<crate::guard::Step>, now: bool) {
+    if now && !parts.is_empty() {
+        let lang = crate::update::language();
+        crate::tray::notify(lang.pick("已停用部分硬件读取", "Some hardware readings are off"), &stopped_said(&parts, lang));
+    }
+    *STOPPED.lock().unwrap() = parts;
+}
+
+/// What the notification says of `parts` done without.
+fn stopped_said(parts: &[crate::guard::Step], lang: crate::ui::text::Lang) -> String {
+    let named = crate::guard::named(parts, lang);
+    match lang {
+        crate::ui::text::Lang::Zh => format!("上次运行时电脑停止响应，已停用：{named}。可在设置的“监控”页重新开启。"),
+        crate::ui::text::Lang::En => format!("Your PC stopped responding last time, so these are off: {named}. Turn them back on in settings, on the Monitor page."),
+    }
+}
+
+/// What is done without tried again: by the sensors' process, or here.
+pub fn try_again() {
+    if linked() {
+        ask(&Asked::TryAgain);
+        return;
+    }
+    crate::guard::try_again();
+    crate::pawnio::installed();
+    stopped_told(crate::guard::stopped().0, false);
 }
 
 /// What was found of the hardware by what the readings now come from, where it is not what Glance started with.
@@ -491,6 +536,7 @@ impl Source {
                         Some(Told::Hello { .. }) => {}
                         Some(Told::Found(found)) => *FOUND.lock().unwrap() = Some(found),
                         Some(Told::MemoryBus { silent }) => MEMORY_BUS_SILENT.store(silent, Ordering::Relaxed),
+                        Some(Told::Stopped { parts, now }) => stopped_told(parts, now),
                         None => {
                             LINKED.store(false, Ordering::Relaxed);
                             *ASKING.lock().unwrap() = None;

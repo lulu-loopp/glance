@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::dimm::Dimms;
 use crate::gpu_libraries::{self, GpuLibraries};
+use crate::guard::{self, Step};
 use crate::gpu_power;
 use crate::reading::{BatterySample, GameSample, GpuInfo, GpuSample, MemorySample, NetworkInfo, ProcessSample, Sample, StaticInfo, SystemSample, VolumeSample};
 use crate::sensors::CpuReader;
@@ -139,6 +140,10 @@ pub struct Sampler {
     /// The GPU makers' libraries, on a thread of their own (none for a sampler of the meanwhile), what they read of
     /// each adapter, as last taken (see `sample_gpus`), and what the adapters' looking up through them has come to.
     libraries: Option<GpuLibraries>,
+    /// When the cards' looking up through them came to its end (none: it has not), and since when the readings are
+    /// written down as begun, not yet taken to do the PC no harm (see `guard`).
+    looked_at_gpus: Option<Instant>,
+    proving: Option<Instant>,
     from_libraries: Vec<Option<gpu_libraries::Read>>,
     gpus_found: gpu_libraries::Found,
     /// What was found of the rest of the hardware, for a report (`info.found` is these, then `gpus_found`'s), and
@@ -161,6 +166,8 @@ pub struct Sampler {
     /// The modules' sensors were not looked at as Glance started, another program having the bus: looked for again
     /// every so often, since when.
     dimms_awaited: Option<Instant>,
+    /// How many times they were looked for again, fewer having answered than there are modules (see `MODULES_AGAIN`).
+    dimms_looked: u32,
     /// Whether the SMBus the modules are on does not answer (see `dimm::Missing::Silent`), as last read, and as last
     /// told (see `memory_bus_anew`).
     memory_bus_silent: bool,
@@ -199,6 +206,12 @@ impl Drop for Sampler {
     fn drop(&mut self) {
         unsafe {
             windows::Win32::System::Performance::PdhCloseQuery(self.query);
+        }
+        if self.proving.is_some() {
+            guard::end(Step::Readings);
+        }
+        if self.libraries.is_some() && self.looked_at_gpus.is_none() {
+            guard::end(Step::Gpus);
         }
     }
 }
@@ -290,20 +303,21 @@ impl Sampler {
         let gpus_found = gpu_libraries::found_before(&cards());
         // Each GPU looked up through its maker's library, and read through it, on the libraries' own thread, from now:
         // nothing here waits for it (see `gpu_libraries`).
-        let libraries = gpu_libraries_of(hardware, cards, GpuLibraries::start);
+        let looks_at_gpus = hardware && guard::begin(Step::Gpus);
+        let libraries = gpu_libraries_of(looks_at_gpus, cards, GpuLibraries::start);
         // (Each none for a sampler of the meanwhile.)
         let (mut cpu_sensors, mut super_io, mut dimms, mut laptop_fans) = (None, None, None, None);
         if hardware {
-            cpu_sensors = CpuReader::open();
+            cpu_sensors = look_at_cpu();
             timed.ended("CPU sensors");
-            let found_super_io = SuperIo::open(&reg_string(w!(r"HARDWARE\DESCRIPTION\System\BIOS"), w!("BaseBoardManufacturer")), &reg_string(w!(r"HARDWARE\DESCRIPTION\System\BIOS"), w!("BaseBoardProduct")));
+            let found_super_io = look_at_board();
             timed.ended("board chip");
-            let found_dimms = Dimms::open();
+            let found_dimms = look_at_memory();
             timed.ended("memory sensors");
-            let found_fans = LaptopFans::open();
+            let found_fans = look_at_fans();
             timed.ended("laptop fans");
             found = vec![
-                format!("CPU sensors: {}", cpu_sensors.as_ref().map_or("not found", CpuReader::describe)),
+                format!("CPU sensors: {}", cpu_said(&cpu_sensors)),
                 format!("Motherboard chip: {}", found_super_io.as_ref().map_or_else(|why| format!("not found ({why})"), SuperIo::describe)),
                 format!("Memory sensors: {}", found_dimms.as_ref().map_or_else(|why| why.describe().to_string(), Dimms::describe)),
                 format!("Laptop fans: {}", found_fans.as_ref().map_or_else(Clone::clone, LaptopFans::describe)),
@@ -320,8 +334,10 @@ impl Sampler {
         // (Told the lights' program before it starts: started while the bus does not answer, it finds no module.)
         let memory_bus_silent = dimms.as_ref().and_then(|found| found.as_ref().err()) == Some(&crate::dimm::Missing::Silent);
         crate::openrgb::bus_silent(memory_bus_silent);
-        if hardware {
+        if looks_at_gpus {
             found.extend(gpus_found.lines.iter().cloned());
+        } else if hardware {
+            found.push(format!("GPU libraries: {}", guard::STOPPED));
         }
         let modules = crate::smbios::memory_modules();
         timed.ended("memory modules");
@@ -368,6 +384,9 @@ impl Sampler {
             slow: Slow::default(),
             from_libraries: Vec::new(),
             adapters,
+            looked_at_gpus: None,
+            // (Read again and again from now: see `prove`.)
+            proving: (hardware && guard::begin(Step::Readings)).then(Instant::now),
             libraries,
             gpus_found,
             hardware_found,
@@ -376,7 +395,8 @@ impl Sampler {
             cpu_sensors,
             graphics_power: None,
             super_io_awaited: super_io.as_ref().and_then(|found| found.as_ref().err()).filter(|why| crate::superio::waits_for_the_bus(why)).map(|_| Instant::now()),
-            dimms_awaited: dimms.as_ref().and_then(|found| found.as_ref().err()).is_some_and(|why| why.looked_for_again()).then(Instant::now),
+            dimms_awaited: dimms.as_ref().is_some_and(|found| found.as_ref().map_or_else(|why| why.looked_for_again(), |found| found.missing() > 0)).then(Instant::now),
+            dimms_looked: 0,
             super_io: super_io.and_then(Result::ok).map(crate::superio::Watched::new),
             laptop_fans: laptop_fans.and_then(Result::ok),
             memory_bus_silent,
@@ -549,6 +569,10 @@ impl Sampler {
         if self.hardware && crate::pawnio::arrived() {
             self.driver_arrived();
         }
+        if self.proving.is_some_and(|since| since.elapsed() >= guard::PROVEN_AFTER) {
+            self.proving = None;
+            guard::end(Step::Readings);
+        }
         // (Read before the GPUs: Intel's graphics built into the CPU take their power from it.)
         let cpu_sensors = self.cpu_sensors.as_mut().map(|cpu| cpu.read(limits));
         self.graphics_power = cpu_sensors.as_ref().and_then(|sensors| sensors.graphics_power);
@@ -677,6 +701,9 @@ impl Sampler {
         self.from_libraries = self.libraries.as_ref().map_or_else(Vec::new, |libraries| libraries.take(interval * FROM_LIBRARIES_FOR));
         if let Some(libraries) = &self.libraries {
             if let Some(found) = libraries.found() {
+                if self.looked_at_gpus.replace(Instant::now()).is_none() {
+                    guard::end(Step::Gpus);
+                }
                 self.gpus_found = found;
                 self.info.found = self.hardware_found.iter().chain(&self.gpus_found.lines).cloned().collect();
                 self.found_changed = true;
@@ -2128,9 +2155,37 @@ impl LaptopFans {
 /// How often the board's chip is looked for again while another program has the bus.
 const SUPER_IO_AGAIN: Duration = Duration::from_secs(30);
 
+/// How many times the modules that did not answer are looked for again, those that did being read meanwhile: one whose
+/// sensor never does is let be after 5 minutes.
+const MODULES_AGAIN: u32 = 10;
+
+/// Each part of the hardware looked at, written down meanwhile (see `guard`), or not at all where it is to be done
+/// without.
+fn look_at_cpu() -> Option<CpuReader> {
+    guard::look(Step::Cpu, CpuReader::open).flatten()
+}
+
+fn look_at_board() -> Result<SuperIo, String> {
+    guard::look(Step::Board, || SuperIo::open(&reg_string(w!(r"HARDWARE\DESCRIPTION\System\BIOS"), w!("BaseBoardManufacturer")), &reg_string(w!(r"HARDWARE\DESCRIPTION\System\BIOS"), w!("BaseBoardProduct")))).unwrap_or_else(|| Err(guard::STOPPED.into()))
+}
+
+fn look_at_memory() -> Result<Dimms, crate::dimm::Missing> {
+    guard::look(Step::Memory, Dimms::open).unwrap_or(Err(crate::dimm::Missing::Stopped))
+}
+
+fn look_at_fans() -> Result<LaptopFans, String> {
+    guard::look(Step::Fans, LaptopFans::open).unwrap_or_else(|| Err(guard::STOPPED.into()))
+}
+
+fn cpu_said(cpu: &Option<CpuReader>) -> &'static str {
+    let without = || if guard::stopped().0.contains(&Step::Cpu) { guard::STOPPED } else { "not found" };
+    cpu.as_ref().map_or_else(without, CpuReader::describe)
+}
+
 impl Sampler {
     /// The modules' sensors; looked for again, every half minute, while another program had the bus as Glance
-    /// started or the bus did not answer (and till it is free and answers).
+    /// started or the bus did not answer (and till it is free and answers), and a while where fewer answered than there
+    /// are modules.
     fn dimms(&mut self) -> Option<&mut Dimms> {
         if self.dimms_awaited.is_some_and(|since| since.elapsed() >= SUPER_IO_AGAIN) {
             self.open_dimms();
@@ -2178,12 +2233,18 @@ impl Sampler {
 
     /// The modules' sensors looked for again (and again later, while another program has the bus).
     fn open_dimms(&mut self) {
-        match Dimms::open() {
+        match look_at_memory() {
+            // (No more than are read already: those go on.)
+            Ok(found) if self.dimms.as_ref().is_some_and(|had| found.count() <= had.count()) => {
+                self.dimms_looked += 1;
+                self.dimms_awaited = (self.dimms_looked < MODULES_AGAIN).then(Instant::now);
+            }
             Ok(found) => {
                 crate::journal::note(format!("memory sensors, looked for again: {}", found.describe()));
                 self.memory_sensors_found(found.describe());
+                self.dimms_looked += 1;
+                self.dimms_awaited = (found.missing() > 0 && self.dimms_looked < MODULES_AGAIN).then(Instant::now);
                 self.dimms = Some(found);
-                self.dimms_awaited = None;
                 self.bus_answers(true);
             }
             Err(why) if why.looked_for_again() => {
@@ -2207,8 +2268,12 @@ impl Sampler {
     /// What was found of the modules' sensors, looked for again, in place of what was found before in what is
     /// reported.
     fn memory_sensors_found(&mut self, found: String) {
-        let line = format!("Memory sensors: {found}");
-        match self.hardware_found.iter_mut().find(|was| was.starts_with("Memory sensors: ")) {
+        self.found_now("Memory sensors", found);
+    }
+
+    fn found_now(&mut self, what: &str, found: String) {
+        let line = format!("{what}: {found}");
+        match self.hardware_found.iter_mut().find(|was| was.starts_with(&format!("{what}: "))) {
             Some(was) => *was = line,
             None => self.hardware_found.push(line),
         }
@@ -2216,11 +2281,28 @@ impl Sampler {
         self.found_changed = true;
     }
 
-    /// The PawnIO driver installed since Glance started: each reader that needs it, not had without it, opened.
+    /// The PawnIO driver installed since Glance started, or what was done without to be tried again (see `guard`): each
+    /// reader not had without either, opened.
     fn driver_arrived(&mut self) {
+        if self.proving.is_none() && guard::begin(Step::Readings) {
+            self.proving = Some(Instant::now());
+        }
         if self.cpu_sensors.is_none() {
-            self.cpu_sensors = CpuReader::open();
-            crate::journal::note(format!("CPU sensors, with the driver: {}", self.cpu_sensors.as_ref().map_or("not found", |cpu| cpu.describe())));
+            self.cpu_sensors = look_at_cpu();
+            let said = cpu_said(&self.cpu_sensors);
+            self.found_now("CPU sensors", said.into());
+            crate::journal::note(format!("CPU sensors, with the driver: {said}"));
+        }
+        if self.laptop_fans.is_none() {
+            let fans = look_at_fans();
+            self.found_now("Laptop fans", fans.as_ref().map_or_else(Clone::clone, LaptopFans::describe));
+            self.laptop_fans = fans.ok();
+        }
+        if self.libraries.is_none() && guard::begin(Step::Gpus) {
+            let cards = self.adapters.iter().zip(&self.info.gpus).map(|(adapter, gpu)| gpu_libraries::Card::new(gpu.name.clone(), adapter.vendor, adapter.address, adapter.device)).collect();
+            self.hardware_found.retain(|line| !line.starts_with("GPU libraries: "));
+            self.looked_at_gpus = None;
+            self.libraries = Some(GpuLibraries::start(cards));
         }
         if self.super_io.is_none() {
             self.open_board();
@@ -2232,7 +2314,7 @@ impl Sampler {
 
     /// The board's chip looked for again (and again later, while another program has the bus).
     fn open_board(&mut self) {
-        let found = SuperIo::open(&reg_string(w!(r"HARDWARE\DESCRIPTION\System\BIOS"), w!("BaseBoardManufacturer")), &reg_string(w!(r"HARDWARE\DESCRIPTION\System\BIOS"), w!("BaseBoardProduct")));
+        let found = look_at_board();
         crate::superio::say_later(found.as_ref().map_or_else(|why| format!("not found ({why})"), SuperIo::describe));
         self.super_io_awaited = found.as_ref().err().filter(|why| crate::superio::waits_for_the_bus(why)).map(|_| Instant::now());
         self.super_io = found.ok().map(crate::superio::Watched::new);

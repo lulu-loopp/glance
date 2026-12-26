@@ -36,6 +36,8 @@ mod diagnostics;
 #[cfg(windows)]
 mod dimm;
 #[cfg(windows)]
+mod guard;
+#[cfg(windows)]
 mod drives;
 #[cfg(windows)]
 mod elevation;

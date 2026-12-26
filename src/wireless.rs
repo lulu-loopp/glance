@@ -681,8 +681,41 @@ fn multi_string(list: Vec<u16>) -> Vec<String> {
 
 /// HID collections spoken to directly (a receiver's, a keyboard's own channel): found by their vendor, opened shared
 /// for overlapped reading and writing, so that the makers' own software goes on speaking to them too.
+/// The input devices and receivers joined by USB, for a report (which of a maker's keyboards or mice it is of, where
+/// its battery is not read): each by its vendor and product, and what it calls itself, once.
+pub fn joined() -> Vec<String> {
+    let mut found = std::collections::BTreeMap::<(String, u16), String>::new();
+    for path in hid::paths("") {
+        let lower = path.to_ascii_lowercase();
+        let vendor = lower.find("vid_").and_then(|at| lower.get(at + 4..at + 8)).map(str::to_string);
+        let Some((vendor, product)) = vendor.zip(hid::product(&path)) else { continue };
+        let name = found.entry((vendor, product)).or_default();
+        if name.is_empty() {
+            *name = hid::called(&path).unwrap_or_default();
+        }
+    }
+    found.into_iter().map(|((vendor, product), name)| format!("{vendor}:{product:04x} {name}").trim_end().to_string()).collect()
+}
+
 mod hid {
     use super::*;
+
+    /// What the device of the collection at `path` calls itself (asked of it opened for nothing else: a keyboard's or a
+    /// mouse's collection, which Windows holds, is opened so too).
+    pub(super) fn called(path: &str) -> Option<String> {
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let handle = unsafe { CreateFileW(PCWSTR(wide.as_ptr()), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0), None) }.ok()?;
+        let name = named(handle);
+        let _ = unsafe { CloseHandle(handle) };
+        name
+    }
+
+    /// The product's name as its maker gave it (its USB product string), of the collection open as `handle`: none where
+    /// it gave none.
+    fn named(handle: HANDLE) -> Option<String> {
+        let mut name = [0u16; 127];
+        unsafe { HidD_GetProductString(handle, name.as_mut_ptr().cast(), (name.len() * 2) as u32) }.then(|| until_zero(&name)).map(|name| name.trim().to_string()).filter(|name| !name.is_empty())
+    }
 
     /// The paths of the HID collections there are now of the vendor `vendor` (its USB vendor id, four hex digits).
     pub(super) fn paths(vendor: &str) -> Vec<String> {
@@ -864,8 +897,7 @@ mod hid {
 
         /// The product's name as its maker gave it (its USB product string): none where it gave none.
         pub fn product_name(&self) -> Option<String> {
-            let mut name = [0u16; 127];
-            unsafe { HidD_GetProductString(self.handle, name.as_mut_ptr().cast(), (name.len() * 2) as u32) }.then(|| until_zero(&name)).map(|name| name.trim().to_string()).filter(|name| !name.is_empty())
+            named(self.handle)
         }
 
         fn control(&mut self, code: u32, input: &[u8], output: &mut [u8], waited: Duration) -> bool {

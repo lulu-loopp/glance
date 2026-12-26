@@ -568,6 +568,39 @@ pub fn told_by_windows(within: Duration) -> (Vec<Restart>, Vec<HardwareError>) {
     (restarts, errors)
 }
 
+/// The number of the System log's last entry (none: it cannot be read).
+pub fn last_logged() -> Option<u64> {
+    use windows::Win32::System::EventLog::{
+        EvtClose, EvtCreateRenderContext, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection, EvtRender, EvtRenderContextValues, EvtRenderEventValues, EvtVarTypeUInt64, EVT_HANDLE, EVT_VARIANT,
+    };
+    unsafe {
+        let results = EvtQuery(None, windows::core::w!("System"), windows::core::w!("*"), EvtQueryChannelPath.0 | EvtQueryReverseDirection.0).ok()?;
+        let (mut event, mut returned) = ([0isize; 1], 0u32);
+        let next = EvtNext(results, &mut event, 0, 0, &mut returned);
+        let _ = EvtClose(results);
+        next.ok().filter(|()| returned == 1)?;
+        let event = EVT_HANDLE(event[0]);
+        let number = EvtCreateRenderContext(Some(&[windows::core::w!("Event/System/EventRecordID")]), EvtRenderContextValues.0).ok().and_then(|context| {
+            let mut buffer = [0u64; 16];
+            let (mut used, mut count) = (0u32, 0u32);
+            let rendered = EvtRender(Some(context), event, EvtRenderEventValues.0, size_of_val(&buffer) as u32, Some(buffer.as_mut_ptr().cast()), &mut used, &mut count);
+            let _ = EvtClose(context);
+            let value = &*buffer.as_ptr().cast::<EVT_VARIANT>();
+            (rendered.is_ok() && count == 1 && value.Type == EvtVarTypeUInt64.0 as u32).then(|| value.Anonymous.UInt64Val)
+        });
+        let _ = EvtClose(event);
+        number
+    }
+}
+
+/// The system's starts logged after the entry `last`, oldest first, and whether each followed a stop that was no
+/// shutting down (see `guard`).
+pub fn starts_since(last: u64) -> Vec<crate::guard::Logged> {
+    use crate::guard::Logged;
+    let query = format!("*[System[((Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41) or (Provider[@Name='Microsoft-Windows-Kernel-General'] and EventID=12)) and EventRecordID > {last}]]");
+    logged_events(&query).into_iter().map(|(power, ..)| if power { Logged::NotShutDown } else { Logged::Started }).collect()
+}
+
 /// The System log's events `query` finds: whether each is Kernel-Power's, its ID, when it was logged (milliseconds
 /// since the Unix epoch), and its bug check code, where it has one.
 fn logged_events(query: &str) -> Vec<(bool, u32, u64, Option<u32>)> {
@@ -703,6 +736,14 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         assert!(restarts.iter().map(|r| r.logged).chain(errors.iter().map(|e| e.logged)).all(|logged| logged <= now && logged + 8 * 86_400_000 > now));
         println!("{restarts:?} {errors:?}");
+    }
+
+    /// The log's last entry has a number, and no start of the system comes after it, though some do in all of the log.
+    #[test]
+    fn the_logs_last_entry_is_numbered() {
+        let last = last_logged().expect("the System log is read");
+        assert!(last > 0 && starts_since(last).is_empty());
+        assert!(starts_since(0).contains(&crate::guard::Logged::Started));
     }
 
     #[test]

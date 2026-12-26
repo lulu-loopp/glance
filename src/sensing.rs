@@ -33,6 +33,13 @@ const NOTED_AFTER: Duration = Duration::from_secs(5);
 /// part of it: they are looked up on a thread of their own, which notes its own time, see `gpu_libraries`.)
 const PART_NAMED_FROM: Duration = Duration::from_millis(100);
 
+/// The driver installed where it is not there.
+fn ensure_driver() {
+    if let Ok(exe) = std::env::current_exe() {
+        crate::elevation::ensure_pawnio(&exe.with_file_name("resources").join("PawnIO_setup.exe"));
+    }
+}
+
 /// Whether this account's tasks are in order yet (see `keep_tasks`).
 static TASKS_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -94,9 +101,7 @@ pub fn run() {
     std::thread::Builder::new().name("glance sensors: tasks kept".into()).spawn(keep_tasks).expect("a thread started");
     std::thread::Builder::new().name("glance sensors: firewall kept".into()).spawn(crate::phone::keep_firewall).expect("a thread started");
     // The driver in place (its installer not waited for: see `ensure_pawnio`).
-    if let Ok(exe) = std::env::current_exe() {
-        crate::elevation::ensure_pawnio(&exe.with_file_name("resources").join("PawnIO_setup.exe"));
-    }
+    ensure_driver();
     // Watched from now: the first look at the hardware as each reading is, with the time it has.
     std::thread::Builder::new().name("glance sensors: readings watched".into()).spawn(watch_readings).expect("a thread started");
     let began = Instant::now();
@@ -111,6 +116,7 @@ pub fn run() {
     std::thread::Builder::new().name("glance sensors: edges".into()).spawn(watch_edges).expect("a thread started");
     let want = Arc::new(Mutex::new(Want { interval_ms: 1000, refresh_slow: true, wsl: false, docker: false, limits: false, ports: false }));
     let pipes = Arc::new(pipes);
+    let mut stopped_told = false;
     loop {
         // The rest, come (or back): waited for no longer than it may be gone.
         let (sender, came) = mpsc::channel();
@@ -157,6 +163,9 @@ pub fn run() {
             && tell(&Told::Switched { switch: Switch::NearbySend, on: crate::phone::sending_on() })
             && tell(&Told::Switched { switch: Switch::RaisedLights, on: crate::openrgb::on() })
             && tell(&Told::MemoryBus { silent: sampler.memory_bus_now() });
+        // (Said to be found just now once, to the first that comes.)
+        let (mut stopped, found) = crate::guard::stopped();
+        let greeted = greeted && tell(&Told::Stopped { parts: stopped.clone(), now: found && !std::mem::replace(&mut stopped_told, true) });
         // What it is asked, heard on a thread of its own; a report is said by the reading loop, the rest done here.
         let (report_wanted, report_asked) = mpsc::channel::<()>();
         let listener = std::thread::Builder::new().name("glance sensors: asked".into()).spawn({
@@ -199,6 +208,13 @@ pub fn run() {
                             });
                         }
                         Asked::Edges(edges) => *WATCHED.lock().unwrap() = edges.checked(),
+                        // (Opened at the next reading: see `Sampler::driver_arrived`. Its driver, not put in while it was
+                        // done without, put in now.)
+                        Asked::TryAgain => {
+                            crate::guard::try_again();
+                            ensure_driver();
+                            crate::pawnio::installed();
+                        }
                         // (The helper let go of, where it ran for nothing: the switches that run it told as they are.)
                         Asked::Settle => {
                             crate::phone::settle();
@@ -246,6 +262,13 @@ pub fn run() {
             }
             if let Some(found) = sampler.found_anew() {
                 if !tell(&Told::Found(found)) {
+                    break;
+                }
+            }
+            let without = crate::guard::stopped().0;
+            if without != stopped {
+                stopped = without;
+                if !tell(&Told::Stopped { parts: stopped.clone(), now: false }) {
                     break;
                 }
             }
