@@ -5,10 +5,11 @@
 //! every start froze the PC the same way, and no report could be sent from it.
 //!
 //! A step left written down is not yet a frozen PC: the sensors may have been ended in it, or Windows shut down. It is
-//! one where Windows says so itself: its log, after the last entry there was as the step began, has the system's next
-//! start (Kernel-General's event 12) followed by Kernel-Power's event 41, "the system has rebooted without cleanly
-//! shutting down first". Entries are followed by their numbers, not their times: a PC's clock may be set anew as it
-//! starts. Where the log cannot be read, what is written down stays till it can.
+//! one where Windows says so itself: its log, after the system's start (Kernel-General's event 12) the step was begun
+//! in, has the next one followed by Kernel-Power's event 41, "the system has rebooted without cleanly shutting down
+//! first". The start is known by when it was logged, and what follows by its place in the log: the last entries before
+//! the power went are lost, their numbers given again to those of the next start (seen on a VM whose power was cut),
+//! and the clock may be set anew as a PC starts. Where the log cannot be read, what is written down stays till it can.
 //!
 //! Kept in `HKLM\SOFTWARE\Glance`, which only an administrator writes (it says what the elevated sensors do), each
 //! change on the disk before the hardware is touched. Each process writes its steps under names of its own: another
@@ -111,17 +112,34 @@ fn stopped_by(steps: &BTreeSet<Step>) -> BTreeSet<Step> {
     stopped
 }
 
-/// Whether the start after what was logged before `events` (Windows' log since, oldest first: each a start of the
-/// system, or its word that the one before ended without shutting down) followed a PC that went down.
-fn went_down(events: &[Logged]) -> bool {
-    let mut after = events.iter().skip_while(|event| **event != Logged::Started);
-    after.next().is_some() && after.next() == Some(&Logged::NotShutDown)
+/// What became of the PC since its start logged at `start`, by its `log` (oldest first): whether it went down before
+/// its next one, none where there is none since.
+fn went_down(log: &[Logged], start: u64) -> Option<bool> {
+    let starts = |event: &Logged| match event {
+        Logged::Started(at) => Some(*at),
+        Logged::NotShutDown => None,
+    };
+    // (That start gone from the log, or not in it as it was: the next is the first logged later.)
+    let next = match log.iter().position(|event| starts(event) == Some(start)) {
+        Some(its) => its + 1 + log[its + 1..].iter().position(|event| starts(event).is_some())?,
+        None => log.iter().position(|event| starts(event).is_some_and(|at| at > start))?,
+    };
+    Some(log.get(next + 1) == Some(&Logged::NotShutDown))
 }
 
+/// The system's start this is, by its `log`: 0 where it is no longer in it (every start since is then after it).
+fn this_start(log: &[Logged]) -> u64 {
+    log.iter().rev().find_map(|event| match event {
+        Logged::Started(at) => Some(*at),
+        Logged::NotShutDown => None,
+    }).unwrap_or(0)
+}
+
+/// What Windows' log says of the system's starts.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Logged {
-    /// Kernel-General's event 12: the system started.
-    Started,
+    /// Kernel-General's event 12: the system started, and when that was logged.
+    Started(u64),
     /// Kernel-Power's event 41: it had not been shut down.
     NotShutDown,
 }
@@ -132,7 +150,7 @@ struct Begun {
     /// The name it is written under: the step's, and whose it is.
     name: String,
     step: Step,
-    /// The number of the log's last entry as it was.
+    /// The system's start it was begun in (see `this_start`).
     at: u64,
     /// Whether the process that wrote it runs still (of this start of the system).
     running: bool,
@@ -141,8 +159,8 @@ struct Begun {
 /// Where the steps are kept.
 trait Kept: Send {
     fn begun(&self) -> Vec<Begun>;
-    /// `step` of this process written down as begun after the log's entry `last`, on the disk as this returns.
-    fn write(&mut self, step: Step, last: u64);
+    /// `step` of this process written down as begun in the system's start `start`, on the disk as this returns.
+    fn write(&mut self, step: Step, start: u64);
     /// `step` of this process struck out.
     fn strike(&mut self, step: Step);
     /// Those written under `names` struck out.
@@ -157,9 +175,9 @@ trait Kept: Send {
 /// The steps, as kept, and those done without.
 struct Guard<K> {
     kept: K,
-    /// The number of the log's last entry as this process began (none: the log cannot be read, or nothing can be
-    /// written, and nothing is written down).
-    last: Option<u64>,
+    /// The system's start this is (none: the log cannot be read, and nothing is written down, as nothing could be told
+    /// from it).
+    start: Option<u64>,
     stopped: BTreeSet<Step>,
     /// Whether the user is yet to be told of them.
     untold: bool,
@@ -169,19 +187,17 @@ struct Guard<K> {
 
 impl<K: Kept> Guard<K> {
     /// What is kept read, and the steps left begun settled: those the PC went down in done without from now on, by
-    /// what `since` tells was logged after an entry (none: the log cannot be read now). Also those found so.
-    fn open(mut kept: K, last: Option<u64>, since: impl Fn(u64) -> Option<Vec<Logged>>) -> (Self, BTreeSet<Step>) {
-        // (By when they were begun: each time the PC went down is of its own.)
+    /// Windows' `log` (none: it cannot be read now). Also those found so.
+    fn open(mut kept: K, log: Option<Vec<Logged>>) -> (Self, BTreeSet<Step>) {
+        // (By the start they were begun in: each time the PC went down is of its own.)
         let mut found = std::collections::BTreeMap::<u64, BTreeSet<Step>>::new();
         let mut over = Vec::new();
         for begun in kept.begun() {
-            let Some(events) = since(begun.at) else { continue };
-            if events.contains(&Logged::Started) {
-                if went_down(&events) {
-                    found.entry(begun.at).or_default().insert(begun.step);
-                }
-            } else if begun.running {
-                continue;
+            let Some(log) = &log else { break };
+            match went_down(log, begun.at) {
+                Some(true) => _ = found.entry(begun.at).or_default().insert(begun.step),
+                None if begun.running => continue,
+                Some(false) | None => {}
             }
             over.push(begun.name);
         }
@@ -198,7 +214,7 @@ impl<K: Kept> Guard<K> {
         if settled {
             kept.strike_all(&over);
         }
-        (Guard { kept, last, stopped, untold, ours: BTreeSet::new() }, found.into_values().flatten().collect())
+        (Guard { kept, start: log.as_deref().map(this_start), stopped, untold, ours: BTreeSet::new() }, found.into_values().flatten().collect())
     }
 
     fn may(&self, step: Step) -> bool {
@@ -212,14 +228,14 @@ impl<K: Kept> Guard<K> {
         if !self.may(step) {
             return false;
         }
-        if let Some(last) = self.last.filter(|_| self.ours.insert(step)) {
-            self.kept.write(step, last);
+        if let Some(start) = self.start.filter(|_| self.ours.insert(step)) {
+            self.kept.write(step, start);
         }
         true
     }
 
     fn end(&mut self, step: Step) {
-        if self.ours.remove(&step) && self.last.is_some() {
+        if self.ours.remove(&step) && self.start.is_some() {
             self.kept.strike(step);
         }
     }
@@ -279,8 +295,8 @@ impl Kept for Registry {
         self.begun.as_ref().map(registry::Key::numbers).unwrap_or_default().into_iter().filter_map(read).collect()
     }
 
-    fn write(&mut self, step: Step, last: u64) {
-        self.put(&format!("{}{}", step.key(), self.own), Some(last));
+    fn write(&mut self, step: Step, start: u64) {
+        self.put(&format!("{}{}", step.key(), self.own), Some(start));
     }
 
     fn strike(&mut self, step: Step) {
@@ -399,8 +415,7 @@ fn guard() -> Option<&'static Mutex<Guard<Registry>>> {
     }
     Some(GUARD.get_or_init(|| {
         let kept = Registry::open(crate::elevation::is_elevated());
-        let last = crate::elevation::is_elevated().then(crate::history::last_logged).flatten();
-        let (guard, found) = Guard::open(kept, last, crate::history::starts_since);
+        let (guard, found) = Guard::open(kept, crate::history::starts_logged());
         if !found.is_empty() {
             let keys = |steps: &BTreeSet<Step>| steps.iter().map(|step| step.key()).collect::<Vec<_>>().join(", ");
             crate::journal::note(format!("sensors: the PC went down without shutting down in {}; done without from now on: {}", keys(&found), keys(&guard.stopped)));
@@ -475,6 +490,11 @@ mod tests {
     use std::sync::Arc;
     use Logged::{NotShutDown, Started};
 
+    /// The first start, and it with the PC gone down before the next, or shut down.
+    const FIRST: &[Logged] = &[Started(1)];
+    const WENT_DOWN: &[Logged] = &[Started(1), Started(2), NotShutDown];
+    const SHUT_DOWN: &[Logged] = &[Started(1), Started(2)];
+
     #[derive(Default)]
     struct Disk {
         begun: Vec<Begun>,
@@ -492,8 +512,8 @@ mod tests {
         fn begun(&self) -> Vec<Begun> {
             self.1.lock().unwrap().begun.clone()
         }
-        fn write(&mut self, step: Step, last: u64) {
-            self.1.lock().unwrap().begun.push(Begun { name: format!("{}:{}", step.key(), self.0), step, at: last, running: true });
+        fn write(&mut self, step: Step, start: u64) {
+            self.1.lock().unwrap().begun.push(Begun { name: format!("{}:{}", step.key(), self.0), step, at: start, running: true });
         }
         fn strike(&mut self, step: Step) {
             self.strike_all(&[format!("{}:{}", step.key(), self.0)]);
@@ -519,17 +539,16 @@ mod tests {
 
     type Disks = Arc<Mutex<Disk>>;
 
-    /// A process `name` begun on `disk`, `events` logged since the last (none: the log cannot be read), and what it
-    /// found.
-    fn begun(name: &'static str, disk: &Disks, events: Option<&'static [Logged]>) -> (Guard<As>, Vec<Step>) {
-        let (guard, found) = Guard::open(As(name, disk.clone()), Some(7), |_| events.map(<[Logged]>::to_vec));
+    /// A process `name` begun on `disk`, the log being `log` (none: it cannot be read), and what it found.
+    fn begun(name: &'static str, disk: &Disks, log: Option<&[Logged]>) -> (Guard<As>, Vec<Step>) {
+        let (guard, found) = Guard::open(As(name, disk.clone()), log.map(<[Logged]>::to_vec));
         (guard, found.into_iter().collect())
     }
 
     /// The one before ended, whatever it had under way.
-    fn start(disk: &Disks, events: &'static [Logged]) -> Guard<As> {
+    fn start(disk: &Disks, log: &[Logged]) -> Guard<As> {
         disk.lock().unwrap().begun.iter_mut().for_each(|begun| begun.running = false);
-        begun("one", disk, Some(events)).0
+        begun("one", disk, Some(log)).0
     }
 
     /// The PC frozen in a step and held off: the next start does without that step alone, and the ones after it too,
@@ -537,23 +556,23 @@ mod tests {
     #[test]
     fn a_step_the_pc_froze_in_is_done_without_till_tried_again() {
         let disk = Disks::default();
-        let mut first = start(&disk, &[]);
+        let mut first = start(&disk, FIRST);
         assert!(first.begin(Step::Cpu));
         first.end(Step::Cpu);
         assert!(first.begin(Step::Memory));
-        let mut second = start(&disk, &[Started, NotShutDown]);
+        let mut second = start(&disk, WENT_DOWN);
         assert_eq!((second.begin(Step::Memory), second.begin(Step::Cpu), second.untold), (false, true, true));
         second.end(Step::Cpu);
         // (Ended before it told anyone: the next does.)
-        let mut third = start(&disk, &[]);
+        let mut third = start(&disk, FIRST);
         assert!(third.untold);
         third.told();
-        let mut fourth = start(&disk, &[Started]);
+        let mut fourth = start(&disk, &[Started(1), Started(2), NotShutDown, Started(3)]);
         assert_eq!((fourth.untold, fourth.begin(Step::Memory)), (false, false));
         fourth.try_again();
         assert!(fourth.begin(Step::Memory));
         fourth.end(Step::Memory);
-        assert!(start(&disk, &[]).begin(Step::Memory));
+        assert!(start(&disk, FIRST).begin(Step::Memory));
     }
 
     /// Frozen in the readings alone, or with the driver: every part is done without, and the driver not installed.
@@ -563,9 +582,9 @@ mod tests {
     fn what_is_done_without_is_what_was_under_way() {
         let stopped = |steps: &[Step]| {
             let disk = Disks::default();
-            let mut first = start(&disk, &[]);
+            let mut first = start(&disk, FIRST);
             steps.iter().for_each(|step| _ = first.begin(*step));
-            let next = start(&disk, &[Started, NotShutDown]);
+            let next = start(&disk, WENT_DOWN);
             let driver = next.may(Step::Driver);
             (next.stopped.into_iter().collect::<Vec<_>>(), driver)
         };
@@ -581,19 +600,25 @@ mod tests {
     /// first start since, whatever later ones did.
     #[test]
     fn only_a_pc_that_went_down_stops_a_step() {
-        for (events, down) in [
-            (&[][..], false),
-            (&[Started], false),
-            (&[Started, NotShutDown], true),
-            (&[Started, NotShutDown, Started], true),
-            (&[Started, Started, NotShutDown], false),
+        for (log, down) in [
+            (FIRST, None),
+            (SHUT_DOWN, Some(false)),
+            (WENT_DOWN, Some(true)),
+            (&[Started(1), Started(2), NotShutDown, Started(3)], Some(true)),
+            (&[Started(1), Started(2), Started(3), NotShutDown], Some(false)),
+            // (The first itself after one that went down, its clock set back since, or gone from the log.)
+            (&[Started(9), Started(1), NotShutDown], None),
+            (&[Started(1), NotShutDown, Started(0), NotShutDown], Some(true)),
+            (&[Started(2), NotShutDown], Some(true)),
+            (&[], None),
         ] {
-            assert_eq!(went_down(events), down, "{events:?}");
+            assert_eq!(went_down(log, 1), down, "{log:?}");
         }
+        assert_eq!((this_start(WENT_DOWN), this_start(&[])), (2, 0));
         let disk = Disks::default();
-        assert!(start(&disk, &[]).begin(Step::Board));
-        assert!(start(&disk, &[]).begin(Step::Board));
-        assert!(start(&disk, &[Started]).begin(Step::Board));
+        assert!(start(&disk, FIRST).begin(Step::Board));
+        assert!(start(&disk, FIRST).begin(Step::Board));
+        assert!(start(&disk, SHUT_DOWN).begin(Step::Board));
     }
 
     /// The PC gone down twice before either could be settled (the log not read between): each time is taken by itself,
@@ -603,7 +628,7 @@ mod tests {
         let disk = Disks::default();
         let written = |step, at| Begun { name: format!("{at}"), step, at, running: false };
         disk.lock().unwrap().begun = vec![written(Step::Memory, 7), written(Step::Readings, 9)];
-        let (guard, _) = Guard::open(As("one", disk.clone()), Some(11), |_| Some(vec![Started, NotShutDown]));
+        let (guard, _) = Guard::open(As("one", disk.clone()), Some(vec![Started(7), Started(9), NotShutDown, Started(11), NotShutDown]));
         assert!(PARTS.iter().all(|part| !guard.may(*part)));
     }
 
@@ -612,11 +637,11 @@ mod tests {
     #[test]
     fn another_glance_leaves_what_one_running_wrote_down() {
         let disk = Disks::default();
-        assert!(start(&disk, &[]).begin(Step::Memory));
-        let (mut other, found) = begun("other", &disk, Some(&[]));
+        assert!(start(&disk, FIRST).begin(Step::Memory));
+        let (mut other, found) = begun("other", &disk, Some(FIRST));
         assert!(found.is_empty() && other.begin(Step::Cpu));
         other.end(Step::Cpu);
-        assert!(!start(&disk, &[Started, NotShutDown]).begin(Step::Memory));
+        assert!(!start(&disk, WENT_DOWN).begin(Step::Memory));
     }
 
     /// What was left written down is kept while the log cannot be read, or what it stops cannot be kept: the next
@@ -624,13 +649,13 @@ mod tests {
     #[test]
     fn what_cannot_be_settled_is_left_for_the_next_start() {
         let disk = Disks::default();
-        assert!(start(&disk, &[]).begin(Step::Board));
+        assert!(start(&disk, FIRST).begin(Step::Board));
         assert_eq!(begun("two", &disk, None).1, []);
         disk.lock().unwrap().full = true;
-        let (two, found) = begun("two", &disk, Some(&[Started, NotShutDown]));
+        let (two, found) = begun("two", &disk, Some(WENT_DOWN));
         assert!(found == [Step::Board] && !two.may(Step::Board));
         disk.lock().unwrap().full = false;
-        assert!(!start(&disk, &[Started, NotShutDown, Started]).may(Step::Board));
+        assert!(!start(&disk, &[Started(1), Started(2), NotShutDown, Started(3)]).may(Step::Board));
         assert!(disk.lock().unwrap().begun.is_empty());
     }
 
@@ -638,7 +663,7 @@ mod tests {
     #[test]
     fn nothing_is_written_down_without_the_log() {
         let disk = Disks::default();
-        assert!(Guard::open(As("one", disk.clone()), None, |_| None).0.begin(Step::Board));
+        assert!(Guard::open(As("one", disk.clone()), None).0.begin(Step::Board));
         assert!(disk.lock().unwrap().begun.is_empty());
     }
 

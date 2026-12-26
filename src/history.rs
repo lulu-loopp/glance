@@ -568,40 +568,12 @@ pub fn told_by_windows(within: Duration) -> (Vec<Restart>, Vec<HardwareError>) {
     (restarts, errors)
 }
 
-/// The number of the System log's last entry (none: it cannot be read).
-pub fn last_logged() -> Option<u64> {
-    use windows::Win32::System::EventLog::{
-        EvtClose, EvtCreateRenderContext, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection, EvtRender, EvtRenderContextValues, EvtRenderEventValues, EvtVarTypeUInt64, EVT_HANDLE, EVT_VARIANT,
-    };
-    unsafe {
-        let results = EvtQuery(None, windows::core::w!("System"), windows::core::w!("*"), EvtQueryChannelPath.0 | EvtQueryReverseDirection.0).ok()?;
-        let (mut event, mut returned) = ([0isize; 1], 0u32);
-        if EvtNext(results, &mut event, ANSWERED_WITHIN_MS, 0, &mut returned).is_err() || returned != 1 {
-            let _ = EvtClose(results);
-            return None;
-        }
-        let event = EVT_HANDLE(event[0]);
-        let number = EvtCreateRenderContext(Some(&[windows::core::w!("Event/System/EventRecordID")]), EvtRenderContextValues.0).ok().and_then(|context| {
-            let mut buffer = [0u64; 16];
-            let (mut used, mut count) = (0u32, 0u32);
-            let rendered = EvtRender(Some(context), event, EvtRenderEventValues.0, size_of_val(&buffer) as u32, Some(buffer.as_mut_ptr().cast()), &mut used, &mut count);
-            let _ = EvtClose(context);
-            let value = &*buffer.as_ptr().cast::<EVT_VARIANT>();
-            (rendered.is_ok() && count == 1 && value.Type == EvtVarTypeUInt64.0 as u32).then(|| value.Anonymous.UInt64Val)
-        });
-        let _ = EvtClose(event);
-        // (After it: closing what was asked closes what it gave.)
-        let _ = EvtClose(results);
-        number
-    }
-}
-
-/// The system's starts logged after the entry `last`, oldest first, and whether each followed a stop that was no
+/// The system's starts the log has, oldest first, each by when it was logged, and whether it followed a stop that was no
 /// shutting down (see `guard`). None where the log cannot be read.
-pub fn starts_since(last: u64) -> Option<Vec<crate::guard::Logged>> {
+pub fn starts_logged() -> Option<Vec<crate::guard::Logged>> {
     use crate::guard::Logged;
-    let query = format!("*[System[((Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41) or (Provider[@Name='Microsoft-Windows-Kernel-General'] and EventID=12)) and EventRecordID > {last}]]");
-    Some(all_logged(&query, true)?.into_iter().map(|(power, ..)| if power { Logged::NotShutDown } else { Logged::Started }).collect())
+    let query = "*[System[(Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41) or (Provider[@Name='Microsoft-Windows-Kernel-General'] and EventID=12)]]";
+    Some(all_logged(query, true)?.into_iter().map(|(power, _, logged, _)| if power { Logged::NotShutDown } else { Logged::Started(logged) }).collect())
 }
 
 /// The System log's events `query` finds: whether each is Kernel-Power's, its ID, when it was logged (milliseconds
@@ -765,12 +737,14 @@ mod tests {
         println!("{restarts:?} {errors:?}");
     }
 
-    /// The log's last entry has a number, and no start of the system comes after it, though some do in all of the log.
+    /// The log tells of this start of the system, not later than now.
     #[test]
-    fn the_logs_last_entry_is_numbered() {
-        let last = last_logged().expect("the System log is read");
-        assert!(last > 0 && starts_since(last).is_some_and(|starts| starts.is_empty()));
-        assert!(starts_since(0).is_some_and(|starts| starts.contains(&crate::guard::Logged::Started)));
+    fn the_log_tells_of_the_systems_starts() {
+        let began = std::time::Instant::now();
+        let starts = starts_logged().expect("the System log is read");
+        println!("{} in {} ms", starts.len(), began.elapsed().as_millis());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert!(starts.iter().any(|event| matches!(event, crate::guard::Logged::Started(at) if *at > 0 && *at <= now)));
     }
 
     #[test]
