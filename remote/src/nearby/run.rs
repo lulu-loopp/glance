@@ -49,6 +49,16 @@ pub struct Running {
 /// The nearby transfer this helper runs, once started.
 pub static RUNNING: OnceLock<Arc<Running>> = OnceLock::new();
 
+/// What Glance's commands wait on, told as it goes that nothing is made, where nothing was: a start that failed keeps none
+/// of them waiting (the pipe is read on, and Glance's going noticed).
+struct Unmade(Arc<OnceLock<Option<Arc<Running>>>>);
+
+impl Drop for Unmade {
+    fn drop(&mut self) {
+        let _ = self.0.set(None);
+    }
+}
+
 /// Starts nearby transfer, as this PC called `name` unless its configuration says otherwise (as it says each time: see
 /// `Receiver::me`): its receiver on the first of its own ports free (another, where all of them are taken: reached
 /// then from the local network alone, as the firewall lets it), finding devices, and Glance told and asked.
@@ -64,18 +74,21 @@ pub fn start(name: &str, own: tls::Own, across: Arc<super::across::Across>) -> s
         machine: pair::machine(),
         ..Info::default()
     };
-    // (Glance's commands reach what is made after the link: handed over once it is.)
-    let made: Arc<OnceLock<Arc<Running>>> = Arc::new(OnceLock::new());
+    // (Glance's commands reach what is made after the link, and wait for it: handed over once it is, or that it is not.)
+    let made: Arc<OnceLock<Option<Arc<Running>>>> = Arc::new(OnceLock::new());
+    let unmade = Unmade(made.clone());
     let commanded = made.clone();
     let linking = made.clone();
     let link = Link::start(
         move |command| {
-            commanded.wait().commanded(command);
+            if let Some(running) = commanded.wait() {
+                running.commanded(command);
+            }
         },
         // (Glance gone: what it told of its readings let go of, and the PCs it viewed no longer viewed: it says which
         // again as it comes.)
         move |there| {
-            if let Some(running) = linking.get().filter(|_| !there) {
+            if let Some(running) = linking.get().and_then(Option::as_ref).filter(|_| !there) {
                 running.receiver.mirror.gone();
                 running.views.view(&running.receiver, &[]);
                 running.fetches.stop_all();
@@ -93,7 +106,8 @@ pub fn start(name: &str, own: tls::Own, across: Arc<super::across::Across>) -> s
     }
     let discovery = Discovery::start(receiver.clone())?;
     let running = Arc::new(Running { receiver: receiver.clone(), discovery: discovery.clone(), told: link, jobs: Mutex::default(), pairings: Mutex::default(), views: pcs::Views::default(), searches: Arc::default(), looks: seek::Looks::default(), fetches: Arc::default(), asks: Arc::default(), controls: Arc::default() });
-    let _ = made.set(running.clone());
+    let _ = made.set(Some(running.clone()));
+    drop(unmade);
     let _ = RUNNING.set(running);
     crate::journal::note(format!("nearby: on, as \"{}\" on port {port}, fingerprint {}", receiver.me().alias, receiver.info.fingerprint));
     let serving = receiver.clone();
@@ -707,6 +721,16 @@ mod tests {
         ];
         let kept: Vec<String> = kept_of(&config).trusted.into_iter().map(|trusted| trusted.fingerprint).collect();
         assert_eq!(kept, ["AA", "BB"]);
+    }
+
+    /// A start that failed lets go of what waits for it.
+    #[test]
+    fn what_waits_for_a_start_that_failed_is_let_go() {
+        let made = Arc::new(OnceLock::new());
+        let unmade = Unmade(made.clone());
+        let waiting = std::thread::spawn(move || made.wait().is_none());
+        drop(unmade);
+        assert!(waiting.join().unwrap());
     }
 
     /// A paired phone whose files are asked about, its box ticked as it is: its own switch is turned on, so that it is
