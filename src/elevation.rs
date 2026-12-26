@@ -1919,34 +1919,46 @@ pub fn ensure_pawnio(setup: &Path) {
     }
     // Run from exactly the place that was checked.
     let Some(setup) = checked(setup) else { return };
-    // (Written down while it goes in: see `guard`.)
-    if !crate::guard::begin(crate::guard::Step::Driver) {
+    // (Once at a time, however often it is asked for.)
+    static GOING_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if GOING_IN.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
-    let child = match Command::new(setup).args(["-install", "-silent"]).creation_flags(NO_WINDOW).spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            crate::guard::end(crate::guard::Step::Driver);
-            crate::journal::note("the PawnIO driver's installer could not be started; temperatures, power and fans will be missing");
-            return;
-        }
-    };
     // Its end waited for on a thread of its own, which marks the driver as Glance's once it is in, and tells what
     // reads through it to open again (whenever that is: an installer is not ended part way, which could leave the
     // driver half in). Nothing else waits for it: the readings start without it (waited for, the sensors greeted the
     // rest of Glance only once it was in, and a slow install had Glance give up on them and read without rights).
     std::thread::spawn(move || {
-        let mut child = child;
-        let installed = child.wait().is_ok_and(|status| status.success()) && pawnio_installed();
-        crate::guard::end(crate::guard::Step::Driver);
+        let installed = put_driver_in(&setup);
+        GOING_IN.store(false, std::sync::atomic::Ordering::Release);
+        let Some(installed) = installed else { return };
         if installed {
-            mark_pawnio_ours();
             crate::journal::note("the PawnIO driver is installed; the readings that need it are opened again");
             crate::pawnio::installed();
         } else {
             crate::journal::note("the PawnIO driver could not be installed; temperatures, power and fans will be missing");
         }
     });
+}
+
+/// The PawnIO driver's installer `setup` run and waited for, written down meanwhile (see `guard`), and the driver marked
+/// as Glance's: whether it is in. None where it is to be done without.
+pub fn put_driver_in(setup: &Path) -> Option<bool> {
+    crate::guard::look(crate::guard::Step::Driver, || {
+        let ran = Command::new(setup).args(["-install", "-silent"]).creation_flags(NO_WINDOW).status();
+        let installed = ran.is_ok_and(|status| status.success()) && pawnio_installed();
+        if installed {
+            mark_pawnio_ours();
+        }
+        installed
+    })
+}
+
+/// The driver installed where it is not there, from Glance's own folder.
+pub fn ensure_driver() {
+    if let Ok(exe) = std::env::current_exe() {
+        ensure_pawnio(&exe.with_file_name("resources").join("PawnIO_setup.exe"));
+    }
 }
 
 fn mark_pawnio_ours() {

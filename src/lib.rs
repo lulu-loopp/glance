@@ -582,6 +582,13 @@ pub fn run() {
             agent::mcp::serve();
             std::process::exit(0)
         }
+        // The installer, PawnIO not there yet: put in from its own copy, wherever Glance goes, guarded as Glance itself
+        // puts it in (see `guard`).
+        [_, flag, setup] if flag == "--put-driver-in" => std::process::exit(match elevation::put_driver_in(std::path::Path::new(setup)) {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => 2,
+        }),
         [_, flag, folder] if flag == "--uninstall-from" => done(elevation::uninstall_from(std::path::Path::new(folder))),
         // The last of an uninstall, not waited for: the uninstaller that ran, once nothing holds it any more.
         [_, flag, folder, uninstaller] if flag == elevation::FINISH_UNINSTALL => done(
@@ -914,6 +921,7 @@ pub fn run() {
     saved_all();
     presents::stop_started();
     journal::written();
+    guard::leave();
     // The other threads end with the process.
     std::process::exit(0);
 }

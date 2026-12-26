@@ -281,11 +281,8 @@ Section "Glance"
   ; offers to remove it.
   ReadRegStr $1 HKLM "${PAWNIO_KEY}" "DisplayVersion"
   ${If} $1 == ""
-    ExecWait '"$PLUGINSDIR\payload\resources\PawnIO_setup.exe" -install -silent'
-    ReadRegStr $1 HKLM "${PAWNIO_KEY}" "DisplayVersion"
-    ${If} $1 != ""
-      WriteRegDWORD HKLM "SOFTWARE\Glance" "InstalledPawnIO" 1
-    ${EndIf}
+    ; (By the helper: one that stops the PC as it goes in is not run again.)
+    !insertmacro Ask '--put-driver-in "$PLUGINSDIR\payload\resources\PawnIO_setup.exe"'
   ${EndIf}
 
   SetShellVarContext all

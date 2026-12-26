@@ -116,6 +116,10 @@ pub enum Missing {
     /// then, the modules' lights either, till a program that takes no notice of the flag clears it (CPU-Z, reading
     /// the modules, does): looked for again (see `metrics::Sampler::dimms`).
     Silent,
+    /// The bus answers, and no hub on it did, though there are DDR5 modules in the slots, each with one.
+    Unanswered,
+    /// The modules' hubs answered, and the sensor of each is switched off.
+    Off,
     /// Not looked for: a laptop (see `looked_for`).
     Laptop,
     /// Not looked for: the PC froze as they last were (see `guard`).
@@ -127,7 +131,7 @@ pub enum Missing {
 impl Missing {
     /// Whether the sensors are looked for again a while later: the bus may be free by then, or answer.
     pub fn looked_for_again(self) -> bool {
-        matches!(self, Missing::BusHeld | Missing::Silent)
+        matches!(self, Missing::BusHeld | Missing::Silent | Missing::Unanswered)
     }
 
     pub fn describe(self) -> &'static str {
@@ -135,6 +139,8 @@ impl Missing {
             Missing::NoDriver => "not found (the SMBus driver not available)",
             Missing::BusHeld => "not found yet (another program had the SMBus; looked for again)",
             Missing::None => "not found",
+            Missing::Unanswered => "not found yet (no module's hub answered; looked for again)",
+            Missing::Off => "found, each switched off",
             Missing::Silent => "not found yet (the SMBus does not answer: its transfers time out; looked for again)",
             Missing::Laptop => "not looked for on a laptop (its SMBus is its embedded controller's too)",
             Missing::Stopped => crate::guard::STOPPED,
@@ -216,7 +222,12 @@ impl Dimms {
             })
             .collect();
         if jc42.is_empty() {
-            return Err(if heard.get() { Missing::None } else { Missing::Silent });
+            return Err(match heard.get() {
+                false => Missing::Silent,
+                true if looked.hubs > 0 && !hubs.is_empty() && configured.iter().all(|(_, config)| config.is_some_and(|config| config & 1 == 1)) => Missing::Off,
+                true if looked.hubs > 0 => Missing::Unanswered,
+                true => Missing::None,
+            });
         }
         Ok(Dimms { module, kind: Kind::Jc42, missing: 0, off: 0, last: (Vec::new(), std::time::Instant::now()), silent: false, sensors: jc42 })
     }

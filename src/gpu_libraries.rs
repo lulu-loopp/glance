@@ -17,6 +17,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::guard::Step;
 use crate::gpu_power::{GpuPower, More, PciAddress, Reader};
 use crate::metrics::PowerNow;
 use crate::reading::GpuLimit;
@@ -235,7 +236,9 @@ impl<L: Libraries> Work<L> {
                 calling(Some(format!("looking up {} through its maker's library", card.name)));
                 let began = Instant::now();
                 let vendor = card.vendor;
-                let lookup = self.libraries.reader(vendor, address, &mut || power.makers_awake(vendor)).map_or(Lookup::PutOff, Lookup::Done);
+                // (Written down meanwhile: see `guard`.)
+                let looked = crate::guard::look(Step::Gpus, || self.libraries.reader(vendor, address, &mut || power.makers_awake(vendor)));
+                let lookup = looked.map_or(Lookup::Done(None), |looked| looked.map_or(Lookup::PutOff, Lookup::Done));
                 asked.push((at, began.elapsed()));
                 lookup
             } else {
@@ -282,7 +285,7 @@ impl<L: Libraries> Work<L> {
     fn describe_intel(&mut self, power: &impl PowerNow, calling: &mut dyn FnMut(Option<String>)) {
         let awake = |at: PciAddress| self.cards.iter().find(|card| card.address == Some(at)).is_some_and(|card| !power.sleeps(card.device));
         calling(Some("asking Intel's library what it reads of its graphics".into()));
-        let intel = self.libraries.describe_intel(&awake);
+        let intel = crate::guard::look(Step::Gpus, || self.libraries.describe_intel(&awake)).flatten();
         calling(None);
         if let Some(intel) = intel {
             self.intel = Some(format!("Intel's graphics library: {}", if intel.is_empty() { "no graphics of Intel's".to_string() } else { intel }));
@@ -432,7 +435,8 @@ impl GpuLibraries {
                     };
                     let mut told = |found: Found| shared.lock().unwrap().found = Some(found);
                     let mut put = |at: usize, reading: Reading| shared.lock().unwrap().read[at].put(reading);
-                    let mut work = Work::new(open(), cards);
+                    let Some(libraries) = crate::guard::look(Step::Gpus, open) else { return };
+                    let mut work = Work::new(libraries, cards);
                     let began = Instant::now();
                     let asked_of = work.look_up(&power, &mut calling, &wanted, &mut told);
                     if began.elapsed() >= NOTED_FROM {

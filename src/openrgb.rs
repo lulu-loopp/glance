@@ -579,7 +579,24 @@ fn started() -> Result<Running, String> {
     };
     // (Whether the bus answers as it starts: what it finds is of then.)
     let blind = bus_is_silent();
-    let program = run_from(&from, &folder)?;
+    // (It looks at the memory's bus itself as it starts: written down for a while, as the readings are, see `guard`.)
+    if !crate::guard::begin(crate::guard::Step::Lights) {
+        return Err(crate::guard::STOPPED.into());
+    }
+    let program = match run_from(&from, &folder) {
+        Ok(program) => program,
+        Err(error) => {
+            crate::guard::end(crate::guard::Step::Lights);
+            return Err(error);
+        }
+    };
+    std::thread::spawn(|| {
+        let began = crate::sensing::awake();
+        while crate::sensing::awake() - began < crate::guard::PROVEN_AFTER {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        crate::guard::end(crate::guard::Step::Lights);
+    });
     Ok(Running { program: Some(program), start: next_start(), since: std::time::Instant::now(), blind, from, folder })
 }
 

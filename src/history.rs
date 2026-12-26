@@ -576,9 +576,10 @@ pub fn last_logged() -> Option<u64> {
     unsafe {
         let results = EvtQuery(None, windows::core::w!("System"), windows::core::w!("*"), EvtQueryChannelPath.0 | EvtQueryReverseDirection.0).ok()?;
         let (mut event, mut returned) = ([0isize; 1], 0u32);
-        let next = EvtNext(results, &mut event, 0, 0, &mut returned);
-        let _ = EvtClose(results);
-        next.ok().filter(|()| returned == 1)?;
+        if EvtNext(results, &mut event, ANSWERED_WITHIN_MS, 0, &mut returned).is_err() || returned != 1 {
+            let _ = EvtClose(results);
+            return None;
+        }
         let event = EVT_HANDLE(event[0]);
         let number = EvtCreateRenderContext(Some(&[windows::core::w!("Event/System/EventRecordID")]), EvtRenderContextValues.0).ok().and_then(|context| {
             let mut buffer = [0u64; 16];
@@ -589,21 +590,33 @@ pub fn last_logged() -> Option<u64> {
             (rendered.is_ok() && count == 1 && value.Type == EvtVarTypeUInt64.0 as u32).then(|| value.Anonymous.UInt64Val)
         });
         let _ = EvtClose(event);
+        // (After it: closing what was asked closes what it gave.)
+        let _ = EvtClose(results);
         number
     }
 }
 
 /// The system's starts logged after the entry `last`, oldest first, and whether each followed a stop that was no
-/// shutting down (see `guard`).
-pub fn starts_since(last: u64) -> Vec<crate::guard::Logged> {
+/// shutting down (see `guard`). None where the log cannot be read.
+pub fn starts_since(last: u64) -> Option<Vec<crate::guard::Logged>> {
     use crate::guard::Logged;
     let query = format!("*[System[((Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41) or (Provider[@Name='Microsoft-Windows-Kernel-General'] and EventID=12)) and EventRecordID > {last}]]");
-    logged_events(&query).into_iter().map(|(power, ..)| if power { Logged::NotShutDown } else { Logged::Started }).collect()
+    Some(all_logged(&query)?.into_iter().map(|(power, ..)| if power { Logged::NotShutDown } else { Logged::Started }).collect())
 }
 
 /// The System log's events `query` finds: whether each is Kernel-Power's, its ID, when it was logged (milliseconds
 /// since the Unix epoch), and its bug check code, where it has one.
-fn logged_events(query: &str) -> Vec<(bool, u32, u64, Option<u32>)> {
+fn logged_events(query: &str) -> Vec<LoggedEvent> {
+    all_logged(query).unwrap_or_default()
+}
+
+type LoggedEvent = (bool, u32, u64, Option<u32>);
+
+/// How long the log is waited on for its next entries.
+const ANSWERED_WITHIN_MS: u32 = 5000;
+
+/// The same, none where the log could not be read to its end.
+fn all_logged(query: &str) -> Option<Vec<LoggedEvent>> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::System::EventLog::{
         EvtClose, EvtCreateRenderContext, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryForwardDirection, EvtRender, EvtRenderContextValues, EvtRenderEventValues,
@@ -616,7 +629,7 @@ fn logged_events(query: &str) -> Vec<(bool, u32, u64, Option<u32>)> {
         }
     }
     let query = HSTRING::from(query);
-    let Ok(results) = (unsafe { EvtQuery(None, windows::core::w!("System"), &query, EvtQueryChannelPath.0 | EvtQueryForwardDirection.0) }) else { return Vec::new() };
+    let Ok(results) = (unsafe { EvtQuery(None, windows::core::w!("System"), &query, EvtQueryChannelPath.0 | EvtQueryForwardDirection.0) }) else { return None };
     let results = Handle(results);
     let paths = [
         windows::core::w!("Event/System/Provider/@Name"),
@@ -624,14 +637,17 @@ fn logged_events(query: &str) -> Vec<(bool, u32, u64, Option<u32>)> {
         windows::core::w!("Event/System/TimeCreated/@SystemTime"),
         windows::core::w!("Event/EventData/Data[@Name='BugcheckCode']"),
     ];
-    let Ok(context) = (unsafe { EvtCreateRenderContext(Some(&paths), EvtRenderContextValues.0) }) else { return Vec::new() };
+    let Ok(context) = (unsafe { EvtCreateRenderContext(Some(&paths), EvtRenderContextValues.0) }) else { return None };
     let context = Handle(context);
     let mut found = Vec::new();
     loop {
         let mut events = [0isize; 16];
         let mut returned = 0u32;
-        if unsafe { EvtNext(results.0, &mut events, 0, 0, &mut returned) }.is_err() || returned == 0 {
-            break;
+        if let Err(error) = unsafe { EvtNext(results.0, &mut events, ANSWERED_WITHIN_MS, 0, &mut returned) } {
+            if error.code() == windows::Win32::Foundation::ERROR_NO_MORE_ITEMS.to_hresult() {
+                break;
+            }
+            return None;
         }
         for event in &events[..returned as usize] {
             let event = Handle(EVT_HANDLE(*event));
@@ -657,7 +673,7 @@ fn logged_events(query: &str) -> Vec<(bool, u32, u64, Option<u32>)> {
             found.push((provider == "Microsoft-Windows-Kernel-Power", id, logged, number(&values[3])));
         }
     }
-    found
+    Some(found)
 }
 
 #[cfg(test)]
@@ -742,8 +758,8 @@ mod tests {
     #[test]
     fn the_logs_last_entry_is_numbered() {
         let last = last_logged().expect("the System log is read");
-        assert!(last > 0 && starts_since(last).is_empty());
-        assert!(starts_since(0).contains(&crate::guard::Logged::Started));
+        assert!(last > 0 && starts_since(last).is_some_and(|starts| starts.is_empty()));
+        assert!(starts_since(0).is_some_and(|starts| starts.contains(&crate::guard::Logged::Started)));
     }
 
     #[test]

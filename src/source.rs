@@ -314,8 +314,9 @@ fn reads_the_hardware(coming: bool) -> bool {
 fn own_sampler(coming: bool) -> Sampler {
     if reads_the_hardware(coming) {
         let sampler = Sampler::new();
-        let (parts, now) = crate::guard::stopped();
-        stopped_told(parts, now);
+        let (parts, untold) = crate::guard::stopped();
+        stopped_told(parts, untold);
+        crate::guard::told();
         sampler
     } else {
         Sampler::meanwhile()
@@ -383,9 +384,13 @@ pub fn try_again() {
         ask(&Asked::TryAgain);
         return;
     }
-    crate::guard::try_again();
-    crate::pawnio::installed();
-    stopped_told(crate::guard::stopped().0, false);
+    // (On a thread of its own: each change is waited for till it is on the disk.)
+    std::thread::spawn(|| {
+        crate::guard::try_again();
+        crate::elevation::ensure_driver();
+        crate::pawnio::installed();
+        stopped_told(crate::guard::stopped().0, false);
+    });
 }
 
 /// What was found of the hardware by what the readings now come from, where it is not what Glance started with.
