@@ -175,17 +175,21 @@ fn offered(own: &tls::Own, device: &Device, path: &str, body: &[u8], job: &Job, 
 
 /// Asks `stream` `method` `path` (the API's) of `host`, with `body` (JSON): the answer's status and body.
 fn asked(stream: impl Read + Write, method: &str, path: &str, host: &str, body: &[u8]) -> std::io::Result<(u16, Vec<u8>)> {
-    asked_whole(stream, method, &format!("{API}{path}"), host, body, 1 << 20)
+    asked_whole(stream, method, &format!("{API}{path}"), host, body, 1 << 20, false)
 }
 
 /// Asks `stream` `method` `path` (whole, with its query) of `host`, with `body` (JSON): the answer's status and body,
-/// `most` bytes of it at most (more is an error).
-fn asked_whole(mut stream: impl Read + Write, method: &str, path: &str, host: &str, body: &[u8], most: usize) -> std::io::Result<(u16, Vec<u8>)> {
-    http::ask(&mut stream, method, path, host, body.len() as u64, true)?;
+/// `most` bytes of it at most (more is an error). `packed`: it may come packed (a paired PC's).
+fn asked_whole(mut stream: impl Read + Write, method: &str, path: &str, host: &str, body: &[u8], most: usize, packed: bool) -> std::io::Result<(u16, Vec<u8>)> {
+    match packed {
+        true => http::ask_packed(&mut stream, method, path, host, body.len() as u64)?,
+        false => http::ask(&mut stream, method, path, host, body.len() as u64, true)?,
+    }
     stream.write_all(body)?;
     stream.flush()?;
     let mut head = http::head(&mut stream, true)?.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no answer"))?;
-    let answer = http::Body::of(&mut head, &mut stream, true)?.whole(most)?;
+    let came = http::Body::of(&mut head, &mut stream, true)?.whole(most)?;
+    let answer = http::unpacked(&head, came, most)?;
     Ok((head.status, answer))
 }
 
@@ -196,7 +200,7 @@ fn asked_whole(mut stream: impl Read + Write, method: &str, path: &str, host: &s
 pub fn ask_pinned(own: &tls::Own, at: SocketAddr, fingerprint: &str, method: &str, path: &str, body: &[u8], quiet: Duration, whole: Duration, most: usize) -> std::io::Result<(u16, Vec<u8>)> {
     let until = Instant::now() + whole;
     let stream = connect(own, at.ip(), at.port(), true, fingerprint, quiet)?;
-    asked_whole(Until { stream, until }, method, path, &http::host_of(at.ip()), body, most)
+    asked_whole(Until { stream, until }, method, path, &http::host_of(at.ip()), body, most, true)
 }
 
 /// A connection each read and write on which begins by `until` (one after it fails): a request on it is over that soon,
@@ -347,7 +351,7 @@ fn connected_until<'a>(own: &tls::Own, at: SocketAddr, fingerprint: &str, until:
 /// (Not connected: the outer error, nothing was asked. Connected: the answer, or how asking failed after it may have
 /// been heard.)
 pub fn ask_until(own: &tls::Own, at: SocketAddr, fingerprint: &str, method: &str, path: &str, body: &[u8], most: usize, until: Instant, breakable: &Breakable) -> std::io::Result<std::io::Result<(u16, Vec<u8>)>> {
-    connected_until(own, at, fingerprint, until, breakable).map(|stream| asked_whole(Until { stream, until }, method, path, &http::host_of(at.ip()), body, most))
+    connected_until(own, at, fingerprint, until, breakable).map(|stream| asked_whole(Until { stream, until }, method, path, &http::host_of(at.ip()), body, most, true))
 }
 
 /// What a file fetched said of itself in its answer's head: how long it is and when it was written (ms since 1970).

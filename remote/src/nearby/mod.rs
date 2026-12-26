@@ -893,6 +893,7 @@ impl Receiver {
                 };
             }
             return match self.pcs_asked(&method, &path, &head, &body, from, verified.as_deref()) {
+                Ok(Some((200, json))) => http::answer_packed(stream, &head, &json),
                 Ok(Some((status, json))) => http::answer(stream, status, Some(&json)),
                 Ok(None) => http::answer(stream, 200, None),
                 Err((status, said)) => http::answer(stream, status, Some(&json!({ "message": said }).to_string())),

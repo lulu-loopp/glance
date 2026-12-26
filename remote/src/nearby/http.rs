@@ -298,8 +298,44 @@ pub fn host_of(address: std::net::IpAddr) -> String {
 /// A request's head: `method` at `path` (with its query) of `host`, with a body of `length` bytes as JSON where
 /// `json`, else as bytes.
 pub fn ask(stream: &mut impl Write, method: &str, path: &str, host: &str, length: u64, json: bool) -> io::Result<()> {
+    asking(stream, method, path, host, length, json, "")
+}
+
+/// `ask`, of a paired PC with JSON: its answer may come packed (see `answer_packed`, `unpacked`).
+pub fn ask_packed(stream: &mut impl Write, method: &str, path: &str, host: &str, length: u64) -> io::Result<()> {
+    asking(stream, method, path, host, length, true, "Accept-Encoding: deflate\r\n")
+}
+
+fn asking(stream: &mut impl Write, method: &str, path: &str, host: &str, length: u64, json: bool, more: &str) -> io::Result<()> {
     let kind = if json { "application/json" } else { "application/octet-stream" };
-    write!(stream, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n")
+    write!(stream, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\n{more}Connection: close\r\n\r\n")
+}
+
+/// An answer shorter than this is not packed: it goes in a packet as it is.
+const PACKED_FROM: usize = 1200;
+/// How hard an answer is packed (of 10): five minutes of readings, 3.4 MB, to a tenth.
+const PACKED_AT: u8 = 5;
+
+/// `json` answered with 200 to a request whose head is `asked`: packed (as HTTP's `deflate`, in zlib's wrapping) where
+/// it takes it so (an earlier Glance does not) and it is long enough to gain.
+pub fn answer_packed(stream: &mut impl Write, asked: &Head, json: &str) -> io::Result<()> {
+    let takes = asked.header("accept-encoding").is_some_and(|takes| takes.split(',').any(|kind| kind.trim().eq_ignore_ascii_case("deflate")));
+    if !takes || json.len() < PACKED_FROM {
+        return answer(stream, 200, Some(json));
+    }
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(json.as_bytes(), PACKED_AT);
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", packed.len())?;
+    stream.write_all(&packed)?;
+    stream.flush()
+}
+
+/// The body `came` of the answer whose head is `head`, as it was before it was packed, `most` bytes of it at most.
+pub fn unpacked(head: &Head, came: Vec<u8>, most: usize) -> io::Result<Vec<u8>> {
+    match head.header("content-encoding") {
+        None => Ok(came),
+        Some(kind) if kind.eq_ignore_ascii_case("deflate") => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&came, most).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string())),
+        Some(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "packed in a way not asked for")),
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +358,35 @@ mod tests {
         assert_eq!(head.query("fileId"), Some("x y"));
         assert_eq!(head.header("host"), Some("h"));
         assert_eq!(body, b"hello");
+    }
+
+    /// A long answer to a request that takes it packed is packed, and read back as it was, no more of it than allowed.
+    /// One to a request that says nothing of it (an earlier Glance's), or a short one, comes as it is.
+    #[test]
+    fn a_long_answer_is_packed_where_it_is_taken_so() {
+        let long = serde_json::json!({ "samples": vec![serde_json::json!({ "cpu": 12.5, "name": "glance" }); 500] }).to_string();
+        let asked = |packed: bool| {
+            let mut said = Vec::new();
+            if packed { ask_packed(&mut said, "GET", "/panel", "h", 0).unwrap() } else { ask(&mut said, "GET", "/panel", "h", 0, true).unwrap() }
+            head(&mut said.as_slice(), false).unwrap().unwrap()
+        };
+        let answered = |asked: &Head, json: &str| {
+            let mut said = Vec::new();
+            answer_packed(&mut said, asked, json).unwrap();
+            let mut stream = said.as_slice();
+            let mut head = head(&mut stream, true).unwrap().unwrap();
+            let came = Body::of(&mut head, &mut stream, true).unwrap().whole(1 << 20).unwrap();
+            (said.len(), head, came)
+        };
+        let (sent, head, came) = answered(&asked(true), &long);
+        assert!(sent < long.len() / 10, "{sent} of {}", long.len());
+        assert_eq!(unpacked(&head, came.clone(), 1 << 20).unwrap(), long.as_bytes());
+        assert!(unpacked(&head, came, long.len() - 1).is_err());
+        for (asked, json) in [(asked(false), long.as_str()), (asked(true), "{}")] {
+            let (_, head, came) = answered(&asked, json);
+            assert_eq!(head.header("content-encoding"), None);
+            assert_eq!(unpacked(&head, came, 1 << 20).unwrap(), json.as_bytes());
+        }
     }
 
     /// A body in chunks, with extensions and a trailer, read whole; one longer than allowed, refused.

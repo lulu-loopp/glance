@@ -428,7 +428,9 @@ pub const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 /// How the PC a panel shows is, as `machine` knows it (none: nothing known of it yet), shown since `since`, at `now`:
 /// one that lets this PC view it, or answers it, said so on its page (with its readings or not); its readings coming,
 /// current; its readings come since it was shown and stopped, lost; else with readings of it from before, those, dimmed,
-/// till new ones come; with none, being reached. Not answered within `ANSWER_WITHIN`, or not reached, unreached.
+/// till new ones come; with none, being reached. Not answered within `ANSWER_WITHIN`, or not reached, unreached: one
+/// that answers its hellos is being reached till viewing it fails, however long its readings take to come (across the
+/// Pacific the first took 3 s and it was said not to be reached as they came).
 pub fn status(machine: Option<&Machine>, since: Instant, now: Instant) -> crate::ui::view::PcStatus {
     use crate::ui::view::PcStatus;
     let waited = now.saturating_duration_since(since) >= ANSWER_WITHIN;
@@ -441,6 +443,7 @@ pub fn status(machine: Option<&Machine>, since: Instant, now: Instant) -> crate:
     if machine.current() {
         return PcStatus::Current;
     }
+    let waited = waited && !machine.hello.is_some_and(|hello| hello.reached);
     let readings = machine.info.is_some() && machine.history.latest().is_some();
     if readings && machine.came.is_some_and(|came| came >= since) {
         return PcStatus::Lost;
@@ -748,6 +751,13 @@ mod tests {
         // (Not reached because the two networks let no direct connection through, as its hello said: its page says so.)
         machine.hello = Some(Hello { blocked: true, ..Hello::default() });
         assert_eq!(status(Some(&machine), shown, shown), PcStatus::Blocked);
+        // (It answers its hellos, and its readings are on their way: being reached, however long shown.)
+        let (viewing, long) = (std::mem::replace(&mut machine.viewing, Viewing::Reaching), shown + ANSWER_WITHIN * 5);
+        machine.hello = Some(Hello { reached: true, view: true, ..Hello::default() });
+        assert_eq!(status(Some(&machine), shown, long), PcStatus::Connecting);
+        machine.hello = None;
+        assert_eq!(status(Some(&machine), shown, long), PcStatus::Unreached);
+        machine.viewing = viewing;
         machine.hello = Some(Hello { unmet: true, ..Hello::default() });
         assert_eq!(status(Some(&machine), shown, shown), PcStatus::Unmet);
         machine.hello = None;

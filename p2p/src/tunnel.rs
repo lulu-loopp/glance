@@ -209,6 +209,9 @@ async fn within(connecting: quinn::Connecting) -> io::Result<quinn::Connection> 
 
 fn transport() -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
+    // (BBR, by the rate the path delivers: a path across the Pacific that loses packets however little is sent on it
+    // was left at 5 KB/s by CUBIC, which slows at each loss, and carried 0.7 MB/s by this, measured 2026-12-26.)
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     transport.keep_alive_interval(Some(KEEP_ALIVE));
     transport.max_idle_timeout(Some(IDLE.try_into().expect("an idle timeout QUIC takes")));
     Arc::new(transport)
