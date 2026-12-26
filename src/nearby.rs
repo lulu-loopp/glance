@@ -7,7 +7,7 @@
 //! that ended is written down by the helper (a receipt beside its inbox) before Glance is told, and Glance takes in
 //! each receipt once, what it took kept before the receipt goes (what the pipe says is only a nudge).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -495,9 +495,9 @@ pub fn targets_now() -> Vec<Target> {
 }
 
 /// What is offered to drop onto (see `station::send::tick`): the devices found nearby, then the PCs paired that are not
-/// found and are reached all the same (at an address kept, or across networks: see `pcs::reached`).
+/// found and are reached all the same (at an address kept, or across networks: see `pcs::answers`).
 pub fn droppable(shown: &Shown) -> Vec<Device> {
-    droppable_of(&shown.devices, &crate::pcs::listed(), |pc| crate::pcs::reached_now(pc))
+    droppable_of(&shown.devices, &crate::pcs::listed(), |pc| crate::pcs::answers(pc))
 }
 
 fn droppable_of(devices: &[Device], paired: &[crate::pcs::Paired], reached: impl Fn(&str) -> bool) -> Vec<Device> {
@@ -553,6 +553,13 @@ pub fn send(job: u64, to: &str, files: &[Part]) {
     // (What it is called and what it is, as it is listed: a paired phone not found, as it was paired.)
     let target = targets_now().into_iter().find(|target| target.fingerprint.eq_ignore_ascii_case(to));
     let (alias, kind) = target.map_or_else(|| (String::new(), None), |target| (target.name, target.kind));
+    // (Cancelled while its files were told apart: the helper is told nothing of it.)
+    let mut unsent = UNSENT.lock().unwrap();
+    if unsent.remove(&job) {
+        // (What was written for it meanwhile goes.)
+        crate::station::run::ask(crate::station::run::Ask::Sent(job));
+        return;
+    }
     change(|shown| {
         shown.outgoing.insert(job, Outgoing { fingerprint: to.to_string(), to: alias, kind, first, files: files.len(), bytes });
         shown.sendings.insert(job, Sending::Waiting);
@@ -561,6 +568,10 @@ pub fn send(job: u64, to: &str, files: &[Part]) {
         sending(job, Sending::Failed { why: "the helper is not there".into() });
     }
 }
+
+/// The sendings cancelled before the helper was told of them, not to be. Held while it is told of a sending, or to cancel
+/// one: which of the two came first is the same to both.
+static UNSENT: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 /// What the helper is told to send `files` to `to` as sending `job` (see `send`).
 fn send_line(job: u64, to: &str, files: &[Part]) -> serde_json::Value {
@@ -595,6 +606,12 @@ fn sending(job: u64, state: Sending) {
 
 /// Sending `job` cancelled (the helper tells it is, as it ends).
 pub fn cancel(job: u64) -> bool {
+    let mut unsent = UNSENT.lock().unwrap();
+    if !shown().sendings.contains_key(&job) {
+        unsent.insert(job);
+        sending(job, Sending::Cancelled);
+        return true;
+    }
     command(&json!({ "kind": "cancel", "job": job }))
 }
 
@@ -1177,6 +1194,18 @@ mod tests {
         let targets = targets(&[device("CD", "Desk"), device("ab", "Study now")], &[], &[], &[paired("AB", "Study"), paired("EF", "Lab")], &[]);
         let listed: Vec<(&str, bool, bool, bool)> = targets.iter().map(|target| (target.name.as_str(), target.paired_pc(), target.found, target.reachable())).collect();
         assert_eq!(listed, [("Study now", true, true, true), ("Lab", true, false, true), ("Desk", false, true, true)]);
+    }
+
+    /// A sending cancelled while its files are still told apart is not begun as they are.
+    #[test]
+    fn a_sending_cancelled_before_it_is_told_of_is_not_sent() {
+        let job = super::job();
+        assert!(super::cancel(job));
+        super::send(job, "nobody", &[Part::Words("a".into(), "a.txt".into())]);
+        let shown = super::shown();
+        assert_eq!(shown.sendings.get(&job), Some(&Sending::Cancelled));
+        assert!(!shown.outgoing.contains_key(&job));
+        super::forget(job);
     }
 
     /// Dropped onto: those found, then each PC paired that is reached without being found, once. One not reached is not.

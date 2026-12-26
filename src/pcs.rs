@@ -472,9 +472,10 @@ pub fn reached(machine: Option<&Machine>) -> bool {
     })
 }
 
-/// Whether the paired PC `pc` is taken for reached now (see `reached`).
-pub fn reached_now(pc: &str) -> bool {
-    machine(pc, |machine| reached(Some(machine))).unwrap_or(true)
+/// Whether the paired PC `pc` is taken for one that answers now, whether or not it lets this PC view it (see `reached`):
+/// what it may be sent does not wait on that.
+pub fn answers(pc: &str) -> bool {
+    machine(pc, |machine| machine.hello.map_or_else(|| reached(Some(machine)) || matches!(machine.viewing, Viewing::Refused { .. }), |hello| hello.reached || machine.current())).unwrap_or(true)
 }
 
 /// The paired PCs this PC knows, each by its fingerprint (as the helper names it): first, as they were known as Glance
