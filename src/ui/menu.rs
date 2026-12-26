@@ -654,6 +654,11 @@ impl Menu {
         let (x, y) = ((msg.lParam.0 & 0xFFFF) as i16 as i32, ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as i32);
         // Where the pointer is in the choices up beside it, where it is on their sheet.
         let in_sub = self.sub.as_ref().map(|(_, sub)| (x + self.rect.left - sub.rect.left, y + self.rect.top - sub.rect.top)).filter(|(sx, sy)| self.sub.as_ref().is_some_and(|(_, sub)| sub.inside(*sx, *sy)));
+        // (The arrow at every move: Windows asks for no shape while the mouse is held, and another program's window
+        // passed over leaves its own, a border's two arrows.)
+        if msg.message == WM_MOUSEMOVE {
+            self.window.point(windows::Win32::UI::WindowsAndMessaging::IDC_ARROW);
+        }
         match msg.message {
             WM_TIMER if msg.wParam.0 == FRAME && msg.hwnd == self.window.hwnd => self.next_frame(),
             WM_TIMER if msg.wParam.0 == FRAME && self.sub.as_ref().is_some_and(|(_, sub)| sub.owns(msg.hwnd)) => self.sub_act(Menu::next_frame),

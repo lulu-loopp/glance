@@ -482,8 +482,6 @@ impl Window {
         }
     }
 
-    /// The pointer's shape over the window from here on: `shape`, one of
-    /// the system's (IDC_*).
     /// Shows no pointer over it (`none`), or the arrow, from the pointer's next move over it on, and at once where
     /// it is over it (`over`): told elsewhere, the pointer over another window would come and go.
     pub fn point_none(&self, none: bool, over: bool) {
@@ -530,10 +528,16 @@ impl Window {
         }
     }
 
+    /// The pointer's shape over the window from here on: `shape`, one of the system's (IDC_*). Shown at once, but where
+    /// another window of its thread holds the mouse (a menu opened over it): the pointer is that one's, whose shape
+    /// Windows would not ask for again.
     pub fn point(&self, shape: PCWSTR) {
+        let holds = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() };
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, shape.0 as isize);
-            SetCursor(LoadCursorW(None, shape).ok());
+            if holds.is_invalid() || holds == self.hwnd {
+                SetCursor(LoadCursorW(None, shape).ok());
+            }
         }
     }
 
@@ -736,6 +740,24 @@ mod tests {
         panel.destroy();
         assert!(kept, "the capture another window took since let go of");
         assert!(gone, "a window's own capture kept");
+    }
+
+    /// The pointer over a menu that holds the mouse keeps the menu's shape, whatever a window under it is told to show,
+    /// and has that window's once the mouse is let go of.
+    #[test]
+    fn a_window_leaves_the_pointer_to_the_one_that_holds_the_mouse() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursor, IDC_SIZEWE};
+        let shape = |shape| unsafe { LoadCursorW(None, shape) }.unwrap();
+        let (panel, menu) = (Window::new().unwrap(), Window::new().unwrap());
+        menu.hold_mouse();
+        panel.point(IDC_SIZEWE);
+        let held = unsafe { GetCursor() };
+        let_go_of_capture(menu.hwnd);
+        panel.point(IDC_SIZEWE);
+        let after = unsafe { GetCursor() };
+        menu.destroy();
+        panel.destroy();
+        assert_eq!((held, after), (shape(IDC_ARROW), shape(IDC_SIZEWE)));
     }
 
     /// A window taking the keys takes the focus as it is clicked (its style no longer asks never to), and once it gives
