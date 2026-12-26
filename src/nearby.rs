@@ -234,7 +234,8 @@ enum Told {
         #[serde(default)]
         loads: Option<crate::pcs::Loads>,
         /// Where it was not reached across networks, why (`blocked`: the two networks let no direct connection
-        /// through; else it is off, or a network is down).
+        /// through; `unmet`: never met there, it is off or its Glance is too old; else it is off, or a network is
+        /// down).
         #[serde(default)]
         why: Option<String>,
     },
@@ -779,7 +780,7 @@ fn heard(told: Told) {
         Told::Folders { pc, folders } => crate::pcs::folders_told(&pc, folders),
         Told::Paged { job, pc, answer, why } => crate::pcs::page::answered(job, &pc, answer.ok_or_else(|| crate::pcs::page::Why::said(why.as_deref()))),
         Told::Viewing { pc, state } => crate::pcs::viewing_told(&pc, state),
-        Told::Hello { pc, reached, view, loads, why } => crate::pcs::hello_told(&pc, crate::pcs::Hello { reached, view, loads, blocked: !reached && why.as_deref() == Some("blocked") }),
+        Told::Hello { pc, reached, view, loads, why } => crate::pcs::hello_told(&pc, crate::pcs::Hello { reached, view, loads, blocked: !reached && why.as_deref() == Some("blocked"), unmet: !reached && why.as_deref() == Some("unmet") }),
         Told::Question { id, question, until_ms } => crate::pcs::served::asked(id, question, std::time::Duration::from_millis(until_ms.saturating_sub(crate::pcs::served::now_ms()))),
         Told::Found { job, pc, hits, total, folders } => crate::pcs::seek::answered(job, &pc, crate::pcs::seek::Answer::Found { hits, total, folders }),
         Told::Unsearched { job, pc, why } => crate::pcs::seek::answered(job, &pc, crate::pcs::seek::Answer::Unsearched(why)),

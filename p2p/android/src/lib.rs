@@ -78,7 +78,7 @@ pub extern "system" fn Java_dev_weiyi_glance_remote_Across_reach<'local>(mut env
         }
     }
     let ways = WAYS.get().expect("made above");
-    let said = match ways.reach(&pin, &room) {
+    let said = match ways.reach(&pin, &[room]) {
         Ok(ports) => serde_json::json!({ "ports": ports }),
         Err(why) => serde_json::json!({ "why": why.said() }),
     };

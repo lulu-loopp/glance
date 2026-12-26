@@ -957,11 +957,12 @@ impl Receiver {
         self.across.way_to(fingerprint).into_iter().chain(self.addresses_of(fingerprint)).collect()
     }
 
-    /// Where the paired PC of `fingerprint` is asked across networks (see `across::Across::reach`), where it told its
-    /// room: why not, where it is not.
+    /// Where the paired PC of `fingerprint` is asked across networks (see `across::Across::reach`): why not, where it is
+    /// not.
     pub fn reached_across(&self, fingerprint: &str) -> Result<SocketAddr, super::across::Why> {
-        let room = (self.kept)().paired_with(fingerprint).and_then(|paired| paired.meet.clone()).ok_or(super::across::Why::Absent)?;
-        self.across.reach(fingerprint, &room)
+        let kept = (self.kept)();
+        let paired = kept.paired_with(fingerprint).ok_or(super::across::Why::Absent)?;
+        self.across.reach(fingerprint, paired.meet.as_ref(), paired.machine.as_deref(), self.info.machine.as_deref())
     }
 
     /// The addresses of the Glance PC of `fingerprint`: those it was last reached at as paired (the one that last
@@ -1061,7 +1062,12 @@ impl Receiver {
     /// none is open). One that answers at its addresses again has its tunnel let go of.
     pub fn hello_all(&self) {
         let hello = |at: SocketAddr, fingerprint: &str| send::ask_pinned(&self.own, at, fingerprint, "GET", &format!("{API}/hello"), b"", QUIET, QUIET, 1 << 16).ok().map(|answer| (at, answer));
-        for paired in (self.kept)().paired {
+        let paired_now = (self.kept)().paired;
+        if let Some(mine) = &self.info.machine {
+            let told: Vec<(String, String)> = paired_now.iter().filter_map(|paired| Some((paired.fingerprint.clone(), paired.machine.clone()?))).collect();
+            self.across.meet_paired(mine, &told);
+        }
+        for paired in paired_now {
             let fingerprint = &paired.fingerprint;
             let mut why = None;
             let direct = self.addresses_of(fingerprint).into_iter().find_map(|at| hello(at, fingerprint));
@@ -1074,7 +1080,8 @@ impl Receiver {
                 None => match self.reached_across(fingerprint) {
                     Ok(at) => hello(at, fingerprint).map(|(_, answer)| (None, answer)),
                     Err(not) => {
-                        why = Some(not.said());
+                        // (It never told its room: it may be off, or its Glance too old to meet this PC.)
+                        why = Some(if not == super::across::Why::Absent && paired.meet.is_none() { "unmet" } else { not.said() });
                         None
                     }
                 },

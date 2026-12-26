@@ -69,12 +69,12 @@ fn own(secret: &str, dir: &str, knocker: &str, base: &str) {
         };
         println!("  gathered {:?} varies {} in {} ms", answer.candidates, answer.varies, began.elapsed().as_millis());
         std::thread::spawn(move || match taking.tunnel() {
-            Some(tunnel) => {
+            Ok(tunnel) => {
                 println!("  tunnel from {} in {} ms", tunnel.peer(), began.elapsed().as_millis());
                 tunnel.serve(move |service| (service == 1).then_some(http));
                 println!("  tunnel closed");
             }
-            None => println!("  not through"),
+            Err(not) => println!("  {not:?}"),
         });
         answer
     });
@@ -84,7 +84,7 @@ fn own(secret: &str, dir: &str, knocker: &str, base: &str) {
 fn knock(room: Room, dir: &str, owner: &str, base: &str) {
     let me = identity(dir);
     let began = Instant::now();
-    let reached = match reach(base, &room, &me, owner) {
+    let reached = match reach(base, &[room], &me, owner) {
         Ok(reached) => reached,
         Err(why) => {
             println!("not reached in {} ms: {why:?}", began.elapsed().as_millis());

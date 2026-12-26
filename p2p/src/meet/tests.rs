@@ -46,6 +46,19 @@ fn a_knock_is_taken_once_while_fresh() {
     assert_eq!(taken(&key, &room, &seal(&key, &room.room, &serde_json::to_vec(&later).unwrap()), &mut seen), None, "another version");
 }
 
+/// The room one paired PC keeps for another is the one the other knocks at, whatever case the two are told in, and no
+/// other pair's, nor the one the other keeps for it.
+#[test]
+fn two_paired_pcs_draw_the_same_room_between_them() {
+    let (lab, study, else_) = (("AB12", "11FF"), ("CD34", "22EE"), ("EF56", "33DD"));
+    let kept = Secret::between(lab, study).room();
+    assert_eq!(kept, Secret::between(("ab12", "11ff"), ("cd34", "22ee")).room());
+    for other in [Secret::between(study, lab), Secret::between(lab, else_), Secret::between(else_, study), Secret::between(("AB12", "11FE"), study), Secret::between(lab, ("CD34", "22EF"))] {
+        assert_ne!(kept.room, other.room().room);
+        assert_ne!(kept.key, other.room().key);
+    }
+}
+
 /// Against an introducer running locally (`npx wrangler@4 dev` in glance-private/meet, `GLANCE_MEET` its base):
 /// knocked at, the owner is given the knock and the knocker its answer, a room nobody owns is absent, and a second
 /// owner takes the room from the first.

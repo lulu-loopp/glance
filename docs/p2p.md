@@ -80,6 +80,23 @@ knock says `{v: 1, id, at, from, candidates}`: a random id, the time (ms since 1
 fingerprint and where it may be reached. The answer says `{v: 1, id, candidates}` or `{v: 1, id, refused}`. An owner
 takes a knock only from a fingerprint paired with it, said less than 60 s ago, an id not seen in that time.
 
+### The room between two paired PCs
+
+A room told in a hello is learnt only by a PC that reaches the other once, both told of rooms by then. Two PCs paired
+before that, or updated once they were on two networks, never do. So each PC keeps, beside its own room, one for each PC
+paired with it, whose secret both draw with nothing said between them (`Secret::between`):
+
+`S = HMAC(HMAC("glance-meet-1 machines", Mo ‖ " " ‖ Mk), "glance-meet-1 between " ‖ Fo ‖ " " ‖ Fk)`
+
+`Fo`, `Fk` are the owner's and the knocker's certificate fingerprints, `Mo`, `Mk` their machines (128 bits, told over
+pinned TLS to a PC pairing or paired alone, and kept with a pairing, see `pair::machine`). It takes that PC's knocks
+alone. A PC knocks at the room it was told first and, absent there, at the one between them: so a PC that drew its
+secret anew is found too. The hello through the tunnel then tells the room as ever. The fingerprints are announced on a
+network and are no secret, the machines are: who knew both of both could keep a room empty or see the addresses said
+there, and still not make a tunnel, which takes the paired certificates alone.
+
+A PC whose own room was never learnt, absent, is said `unmet`: it is off, or its Glance too old to keep the room between.
+
 ### What the introducer keeps
 
 Nothing written. A room's object holds its owner's socket and the knocks in flight in memory, and is gone once both
@@ -99,6 +116,15 @@ begin with it is not taken), a byte saying whether the sender has heard the peer
 for this punch (a packet with a side's own is its own come back to it, and is not taken). A side that receives a punch sends one back to where it came from. The first candidate pair a punch
 comes back through is the path, IPv6 first where both went through at once. The STUN servers asked are Cloudflare's,
 Google's, Xiaomi's and Bilibili's, the first to answer taken.
+
+The two do not begin together: the owner punches as it answers, 0.3 to 2 s before the knocker has its answer. Its
+punches would so reach the knocker's NAT before anything was sent out there, which some NATs keep against the path: what
+is then sent out to the owner leaves by another port than the one told, and nothing goes through. Measured 2026-12-26, a
+PC behind a TP-Link router and a provider's modem in China knocking at the 9950X: 0 of 8 went through, and 4 of 4 the
+other way. So the owner's punches first go 5 hops alone (`punch::Opening`), for 3 s at most or till the knocker is heard:
+they open its own NATs (a home router, a modem, the provider's NAT stood within 4) and end short of the knocker's (more
+than 8 away). The knocker's are then the first to arrive, through what was opened. So, 18 of 18 went through, at each of
+2, 3, 4, 5, 6 and 8 hops. An owner of an earlier version still begins with whole punches.
 
 Where a side's STUN servers see its socket at different IPv4 ports (its NAT gives a new outside port for each
 destination), it tells the ports they saw (`ports` in its knock or answer), and the other side sends to 32 more ports
@@ -136,7 +162,7 @@ longer paired nothing.
   reaches it at an address again. Viewing a PC not reached at its addresses knocks too. One knock at a time for each
   PC, and one not reached is knocked at again no sooner than 50 s after. The tunnel's port is never kept among the
   PC's addresses. Glance is told why a PC was not reached across networks: `blocked` (no punch went through, or the
-  tunnel was not made), `absent`, `refused` or `offline`. Blocked, its page says the two networks do not allow a
+  tunnel was not made), `absent`, `unmet`, `refused` or `offline`. Blocked, its page says the two networks do not allow a
   direct connection, and the list of PCs says so under its name.
 - **The phone app** (`android/.../Across.kt`, the crate's JNI side in `p2p/android`). The helper keeps its room from
   its start where nearby transfer runs or a phone's app is paired, and from the first request of a phone's app

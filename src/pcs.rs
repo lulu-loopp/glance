@@ -381,13 +381,15 @@ pub struct Loads {
 }
 
 /// How a paired PC last answered its hello: reached or not, whether it lets this PC view it, how busy it is, and, not
-/// reached, whether that is because the two networks let no direct connection through (see `docs/p2p.md`).
+/// reached, whether that is because the two networks let no direct connection through (see `docs/p2p.md`), or because it
+/// was never met across networks: it is off, or its Glance is too old to be met there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Hello {
     pub reached: bool,
     pub view: bool,
     pub loads: Option<Loads>,
     pub blocked: bool,
+    pub unmet: bool,
 }
 
 /// A paired PC as this PC knows it: its hardware and interval (once it told them), its samples of the longest chart
@@ -445,6 +447,7 @@ pub fn status(machine: Option<&Machine>, since: Instant, now: Instant) -> crate:
     }
     match (waited || machine.viewing == Viewing::Unreached, readings) {
         (true, _) if machine.hello.is_some_and(|hello| hello.blocked) => PcStatus::Blocked,
+        (true, _) if machine.hello.is_some_and(|hello| hello.unmet) => PcStatus::Unmet,
         (true, _) => PcStatus::Unreached,
         (false, true) => PcStatus::Stale,
         (false, false) => PcStatus::Connecting,
@@ -745,6 +748,8 @@ mod tests {
         // (Not reached because the two networks let no direct connection through, as its hello said: its page says so.)
         machine.hello = Some(Hello { blocked: true, ..Hello::default() });
         assert_eq!(status(Some(&machine), shown, shown), PcStatus::Blocked);
+        machine.hello = Some(Hello { unmet: true, ..Hello::default() });
+        assert_eq!(status(Some(&machine), shown, shown), PcStatus::Unmet);
         machine.hello = None;
         // (Its readings come: current, and reached.)
         machine.info = Some(Arc::new(crate::ui::view::tests::info()));

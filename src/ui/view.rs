@@ -1298,6 +1298,8 @@ pub enum PcStatus {
     Unreached,
     /// Another not reached because its network and this PC's let no direct connection through: its page says so.
     Blocked,
+    /// Another never met across networks (see `docs/p2p.md`), nor answering here: it is off, or its Glance is too old.
+    Unmet,
     /// Another that answers but does not let this PC view it.
     Refused,
     /// Another where Glance does not run.
@@ -1307,7 +1309,7 @@ pub enum PcStatus {
 impl PcStatus {
     /// Whether a page saying how it is shows in place of its readings.
     pub fn page(self) -> bool {
-        matches!(self, PcStatus::Connecting | PcStatus::Unreached | PcStatus::Blocked | PcStatus::Refused | PcStatus::NotRunning)
+        matches!(self, PcStatus::Connecting | PcStatus::Unreached | PcStatus::Blocked | PcStatus::Unmet | PcStatus::Refused | PcStatus::NotRunning)
     }
 
     /// Whether its readings are dimmed: not current (see `Pcs::lit`).
@@ -8718,6 +8720,8 @@ pub fn pc_said(status: PcStatus, name: &str, lang: Lang) -> Option<String> {
         (PcStatus::Unreached, Lang::En) => format!("Can't reach {name}"),
         (PcStatus::Blocked, Lang::Zh) => format!("无法连接 {name}，两台电脑所在的网络不允许直接连接"),
         (PcStatus::Blocked, Lang::En) => format!("Can't reach {name}. The two networks don't allow a direct connection."),
+        (PcStatus::Unmet, Lang::Zh) => format!("无法连接 {name}，请确认该电脑已开机，且 Glance 已更新至最新版本"),
+        (PcStatus::Unmet, Lang::En) => format!("Can't reach {name}. Make sure it's on and its Glance is up to date."),
         (PcStatus::Refused, Lang::Zh) => format!("{name} 不允许本机查看"),
         (PcStatus::Refused, Lang::En) => format!("{name} doesn't allow this PC to view it"),
         (PcStatus::NotRunning, Lang::Zh) => format!("{name} 上的 Glance 未运行"),
@@ -15334,7 +15338,7 @@ seven".into()));
             }
         }
         // (Not over a PC's page, which names the PC itself: its readings stopped coming, named still.)
-        for status in [PcStatus::Connecting, PcStatus::Unreached, PcStatus::Blocked, PcStatus::Refused, PcStatus::NotRunning] {
+        for status in [PcStatus::Connecting, PcStatus::Unreached, PcStatus::Blocked, PcStatus::Unmet, PcStatus::Refused, PcStatus::NotRunning] {
             assert_eq!(named_width(status, 50.0), 0.0, "{status:?}");
         }
         for status in [PcStatus::Current, PcStatus::Stale, PcStatus::Lost] {

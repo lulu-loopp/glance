@@ -4,7 +4,14 @@
 //! A punch is the knock's token (16 bytes, `token`), one byte (0 while the sender has heard nothing of the peer, 1
 //! once it has), then 4 random bytes the sender drew for this punch. A packet that does not begin with the token is not
 //! taken, nor one with this side's own 4 bytes: its own punch come back to it (to a port guessed for the peer that is
-//! its own, both behind one NAT). A side is done once it has heard the peer
+//! its own, both behind one NAT).
+//!
+//! A NAT that a packet reaches before anything was sent out to where it came from may keep that against the path: what
+//! is then sent out there leaves by another port than the one told, and no punch goes through, however long it is tried
+//! (a home router in China, measured 2026-12-26: 6 of 6 failed so). So the owner, which begins as it answers and so
+//! before the knocker, first sends punches of a few hops alone (`Opening`): they open its own NATs, and end on the way
+//! before they reach the peer's. The knocker's punch, come to it through what was opened, is the first to arrive
+//! anywhere, and is answered by whole ones. A side is done once it has heard the peer
 //! and the peer has said it heard: it then says so a few times more on the path, so the peer is done too.
 
 use std::net::{SocketAddr, UdpSocket};
@@ -24,6 +31,32 @@ const SIX_WITHIN: Duration = Duration::from_millis(150);
 /// How many times "heard" is said on the path once done.
 const LAST_WORDS: usize = 4;
 
+/// Punches that open this side's own NATs and go no further, sent till the peer is heard (see above).
+#[derive(Clone, Copy, Debug)]
+pub struct Opening {
+    /// How many hops they go: past a home's routers and its provider's NAT, short of another network's.
+    pub hops: u32,
+    /// How long they are sent for at most: the peer not heard by then, whole ones are (its own punches may not reach
+    /// this side, its NATs further away than these go).
+    pub within: Duration,
+}
+
+impl Opening {
+    /// The owner's: a home router, its provider's modem and the provider's own NAT stand within 4 hops, another
+    /// network's NATs beyond 8 (measured 2026-12-26), and an answer reaches its knocker in 0.3 to 2 s.
+    pub const OWNER: Opening = Opening { hops: 5, within: Duration::from_secs(3) };
+}
+
+/// How many hops what `socket` sends goes, over IPv4 and IPv6 alike.
+fn reaching(socket: &UdpSocket, hops: u32) {
+    let socket = socket2::SockRef::from(socket);
+    let _ = socket.set_ttl(hops);
+    let _ = socket.set_unicast_hops_v6(hops);
+}
+
+/// How many hops a packet goes otherwise.
+const WHOLE: u32 = 128;
+
 /// The punch's token for a knock: HMAC-SHA256(room key, "glance-punch" ‖ knock id), its first 16 bytes.
 pub fn token(key: &[u8; 32], knock: &str) -> [u8; 16] {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("any key length");
@@ -33,8 +66,8 @@ pub fn token(key: &[u8; 32], knock: &str) -> [u8; 16] {
 }
 
 /// The path to the peer once each side heard the other, None where `within` passed first. The socket's read timeout
-/// is left changed.
-pub fn punch(socket: &UdpSocket, token: &[u8; 16], peers: &[SocketAddr], within: Duration) -> Option<SocketAddr> {
+/// is left changed. `opening`: what this side sends first, where it begins before the peer.
+pub fn punch(socket: &UdpSocket, token: &[u8; 16], peers: &[SocketAddr], within: Duration, opening: Option<Opening>) -> Option<SocketAddr> {
     let began = Instant::now();
     let mut heard: Vec<(SocketAddr, Instant)> = Vec::new();
     let mut told_heard = false;
@@ -56,9 +89,15 @@ pub fn punch(socket: &UdpSocket, token: &[u8; 16], peers: &[SocketAddr], within:
         }
         if sent.is_none_or(|at| at.elapsed() >= EVERY) {
             let said = said(token, !heard.is_empty(), me);
-            for peer in peers {
+            // (Once the peer is heard, whole punches go where it was heard alone, till the opening is over.)
+            let opening = opening.filter(|opening| began.elapsed() < opening.within);
+            if let Some(opening) = opening.filter(|_| heard.is_empty()) {
+                reaching(socket, opening.hops);
+            }
+            for peer in peers.iter().filter(|peer| opening.is_none() || heard.is_empty() || heard.iter().any(|(path, _)| path == *peer)) {
                 let _ = socket.send_to(&said, toward(socket, *peer));
             }
+            reaching(socket, WHOLE);
             for (path, _) in &heard {
                 if !peers.contains(path) {
                     let _ = socket.send_to(&said, toward(socket, *path));
@@ -114,9 +153,29 @@ mod tests {
         let at = |socket: &UdpSocket| SocketAddr::new("127.0.0.1".parse().unwrap(), socket.local_addr().unwrap().port());
         let (to_a, to_b) = (at(&a), at(&b));
         let token = token(&[7; 32], "knock");
-        let other = std::thread::spawn(move || punch(&b, &token, &[to_a, "192.0.2.1:9".parse().unwrap()], PUNCH_FOR));
-        assert_eq!(punch(&a, &token, &[to_b], PUNCH_FOR), Some(to_b));
+        let other = std::thread::spawn(move || punch(&b, &token, &[to_a, "192.0.2.1:9".parse().unwrap()], PUNCH_FOR, None));
+        assert_eq!(punch(&a, &token, &[to_b], PUNCH_FOR, None), Some(to_b));
         assert_eq!(other.join().unwrap(), Some(to_a));
+    }
+
+    /// The side that begins with an opening finds the peer as well, one that begins after it or only once it is over, and
+    /// its socket sends whole ones again.
+    #[test]
+    fn a_side_that_opens_first_finds_the_peer() {
+        for (late, within) in [(300, 3000), (500, 200)] {
+            let (a, b) = (socket().unwrap(), socket().unwrap());
+            let at = |socket: &UdpSocket| SocketAddr::new("127.0.0.1".parse().unwrap(), socket.local_addr().unwrap().port());
+            let (to_a, to_b) = (at(&a), at(&b));
+            let token = token(&[7; 32], "opening");
+            let other = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(late));
+                punch(&b, &token, &[to_a], PUNCH_FOR, None)
+            });
+            let opening = Opening { within: Duration::from_millis(within), ..Opening::OWNER };
+            assert_eq!(punch(&a, &token, &[to_b], PUNCH_FOR, Some(opening)), Some(to_b));
+            assert_eq!(other.join().unwrap(), Some(to_a));
+            assert_eq!(socket2::SockRef::from(&a).ttl().unwrap(), WHOLE);
+        }
     }
 
     /// A peer whose NAT gives a new port for each destination is reached at a port guessed after those its STUN
@@ -133,8 +192,8 @@ mod tests {
         assert!(!told.contains(&to_b) && peers.contains(&to_b));
         // (A token of its own: the other tests' sockets punching at once may be at the ports near.)
         let token = token(&[7; 32], "guessed");
-        let other = std::thread::spawn(move || punch(&b, &token, &[to_a], PUNCH_FOR));
-        assert_eq!(punch(&a, &token, &peers, PUNCH_FOR), Some(to_b));
+        let other = std::thread::spawn(move || punch(&b, &token, &[to_a], PUNCH_FOR, None));
+        assert_eq!(punch(&a, &token, &peers, PUNCH_FOR, None), Some(to_b));
         assert_eq!(other.join().unwrap(), Some(to_a));
     }
 
@@ -146,12 +205,12 @@ mod tests {
         let at = |socket: &UdpSocket| SocketAddr::new("127.0.0.1".parse().unwrap(), socket.local_addr().unwrap().port());
         let (to_a, to_b) = (at(&a), at(&b));
         let token = token(&[7; 32], "itself");
-        let other = std::thread::spawn(move || punch(&b, &token, &[to_a], PUNCH_FOR));
-        assert_eq!(punch(&a, &token, &[to_a, to_b], PUNCH_FOR), Some(to_b));
+        let other = std::thread::spawn(move || punch(&b, &token, &[to_a], PUNCH_FOR, None));
+        assert_eq!(punch(&a, &token, &[to_a, to_b], PUNCH_FOR, None), Some(to_b));
         assert_eq!(other.join().unwrap(), Some(to_a));
         let alone = socket().unwrap();
         let itself = at(&alone);
-        assert_eq!(punch(&alone, &token, &[itself], Duration::from_millis(600)), None);
+        assert_eq!(punch(&alone, &token, &[itself], Duration::from_millis(600), None), None);
     }
 
     /// A peer punching with another knock's token is never heard.
@@ -160,8 +219,8 @@ mod tests {
         let (a, b) = (socket().unwrap(), socket().unwrap());
         let at = |socket: &UdpSocket| SocketAddr::new("127.0.0.1".parse().unwrap(), socket.local_addr().unwrap().port());
         let (to_a, to_b) = (at(&a), at(&b));
-        let other = std::thread::spawn(move || punch(&b, &token(&[7; 32], "other"), &[to_a], Duration::from_millis(600)));
-        assert_eq!(punch(&a, &token(&[7; 32], "knock"), &[to_b], Duration::from_millis(600)), None);
+        let other = std::thread::spawn(move || punch(&b, &token(&[7; 32], "other"), &[to_a], Duration::from_millis(600), None));
+        assert_eq!(punch(&a, &token(&[7; 32], "knock"), &[to_b], Duration::from_millis(600), None), None);
         assert_eq!(other.join().unwrap(), None);
     }
 }

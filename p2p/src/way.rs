@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::candidates::{gather, guessed, socket};
 use crate::meet::{self, Answer, Knock, Knocked, Room};
-use crate::punch::{punch, token, PUNCH_FOR};
+use crate::punch::{punch, token, Opening, PUNCH_FOR};
 use crate::tunnel::{fingerprint, Identity, Tunnel};
 
 /// How much longer than the knocker the owner punches: its answer reaches the knocker through the introducer, and
@@ -137,9 +137,9 @@ impl Ways {
         }
     }
 
-    /// The ports the device of `pin`, whose room is `room`, is asked at across networks (see `way_to`): through the
-    /// tunnel made to it, or one made now. Not reached within `AGAIN_AFTER`: why it was not.
-    pub fn reach(&self, pin: &str, room: &Room) -> Result<Vec<u16>, Why> {
+    /// The ports the device of `pin`, met in one of `rooms` (see `reach`), is asked at across networks (see `way_to`):
+    /// through the tunnel made to it, or one made now. Not reached within `AGAIN_AFTER`: why it was not.
+    pub fn reach(&self, pin: &str, rooms: &[Room]) -> Result<Vec<u16>, Why> {
         let pin = pin.to_ascii_uppercase();
         let mut reaching = self.reaching.lock().unwrap();
         loop {
@@ -155,7 +155,7 @@ impl Ways {
         reaching.insert(pin.clone(), Reaching::Going);
         drop(reaching);
         let began = Instant::now();
-        let made = reach(&self.base, room, &self.me, &pin).and_then(|reached| {
+        let made = reach(&self.base, rooms, &self.me, &pin).and_then(|reached| {
             let ports = self.services.iter().map(|service| reached.tunnel.forward(*service)).collect::<io::Result<Vec<u16>>>().map_err(|error| NotReached::Tunnel(error.to_string()))?;
             Ok((reached, ports))
         });
@@ -204,25 +204,34 @@ impl Ways {
     }
 }
 
-/// Reach the owner of `room` on the introducer at `base`: presenting `me`, taking only the certificate of `pin`.
-pub fn reach(base: &str, room: &Room, me: &Identity, pin: &str) -> Result<Reached, NotReached> {
-    let key = room.key_bytes().ok_or(NotReached::Unreadable)?;
+/// Reach the device that keeps `rooms` on the introducer at `base`, knocked at in the first of them it is found in:
+/// presenting `me`, taking only the certificate of `pin`.
+pub fn reach(base: &str, rooms: &[Room], me: &Identity, pin: &str) -> Result<Reached, NotReached> {
     let socket = socket().map_err(|error| NotReached::Unreached(error.to_string()))?;
     let gathered = gather(&socket);
-    let knock = Knock::new(&fingerprint(&me.certificate), gathered.candidates.iter().map(ToString::to_string).collect(), gathered.ports.clone());
-    let answer = match meet::knock(base, room, &knock) {
-        Knocked::Answered(answer) => answer,
-        Knocked::Absent => return Err(NotReached::Absent),
-        Knocked::NotAnswered => return Err(NotReached::NotAnswered),
-        Knocked::Unreadable => return Err(NotReached::Unreadable),
-        Knocked::Unreached(why) => return Err(NotReached::Unreached(why)),
-    };
+    let mut answered = None;
+    for room in rooms {
+        let key = room.key_bytes().ok_or(NotReached::Unreadable)?;
+        let knock = Knock::new(&fingerprint(&me.certificate), gathered.candidates.iter().map(ToString::to_string).collect(), gathered.ports.clone());
+        match meet::knock(base, room, &knock) {
+            Knocked::Answered(answer) => {
+                answered = Some((token(&key, &knock.id), answer));
+                break;
+            }
+            // (Not in this room: it may have drawn another since it told it.)
+            Knocked::Absent => {}
+            Knocked::NotAnswered => return Err(NotReached::NotAnswered),
+            Knocked::Unreadable => return Err(NotReached::Unreadable),
+            Knocked::Unreached(why) => return Err(NotReached::Unreached(why)),
+        }
+    }
+    let (token, answer) = answered.ok_or(NotReached::Absent)?;
     if let Some(why) = answer.refused {
         return Err(NotReached::Refused(why));
     }
     let peers = with_guesses(parsed(&answer.candidates), &answer.ports);
     let varies = gathered.varies as u8 + answer.varies as u8;
-    let path = punch(&socket, &token(&key, &knock.id), &peers, PUNCH_FOR).ok_or(NotReached::NotThrough { varies })?;
+    let path = punch(&socket, &token, &peers, PUNCH_FOR, None).ok_or(NotReached::NotThrough { varies })?;
     let tunnel = Tunnel::connect(socket, path, me, pin).map_err(|error| NotReached::Tunnel(error.to_string()))?;
     Ok(Reached { tunnel, through: if path.is_ipv6() { Through::V6 } else { Through::V4 }, varies })
 }
@@ -234,6 +243,8 @@ pub struct Taking {
     peers: Vec<SocketAddr>,
     me: Identity,
     pin: String,
+    /// How many of the two NATs give a new port for each destination.
+    varies: u8,
 }
 
 /// The owner's answer to `knock` at `room` (the caller took it as from a device paired by `knock.from`), presenting
@@ -243,15 +254,15 @@ pub fn take(knock: &Knock, room: &Room, me: &Identity) -> io::Result<(Answer, Ta
     let socket = socket()?;
     let gathered = gather(&socket);
     let answer = Answer { v: meet::VERSION, id: knock.id.clone(), candidates: gathered.candidates.iter().map(ToString::to_string).collect(), refused: None, varies: gathered.varies, ports: gathered.ports };
-    let taking = Taking { socket, token: token(&key, &knock.id), peers: with_guesses(parsed(&knock.candidates), &knock.ports), me: me.clone(), pin: knock.from.clone() };
+    let taking = Taking { socket, token: token(&key, &knock.id), peers: with_guesses(parsed(&knock.candidates), &knock.ports), me: me.clone(), pin: knock.from.clone(), varies: answer.varies as u8 + !knock.ports.is_empty() as u8 };
     Ok((answer, taking))
 }
 
 impl Taking {
-    /// The punch made and the knocker's connection taken: its tunnel, where both went through.
-    pub fn tunnel(self) -> Option<Tunnel> {
-        punch(&self.socket, &self.token, &self.peers, PUNCH_FOR + OWNER_LATER)?;
-        Tunnel::accept(self.socket, &self.me, &self.pin).ok()
+    /// The punch made and the knocker's connection taken: its tunnel, or which of the two did not go through.
+    pub fn tunnel(self) -> Result<Tunnel, NotReached> {
+        punch(&self.socket, &self.token, &self.peers, PUNCH_FOR + OWNER_LATER, Some(Opening::OWNER)).ok_or(NotReached::NotThrough { varies: self.varies })?;
+        Tunnel::accept(self.socket, &self.me, &self.pin).map_err(|error| NotReached::Tunnel(error.to_string()))
     }
 }
 

@@ -1355,6 +1355,41 @@ fn a_paired_pc_reached_at_none_of_its_addresses_is_reached_across_networks() {
     assert!(a.receiver.across.way_to(&pc).is_none());
 }
 
+/// Two paired PCs neither of which told the other its room (paired before PCs did, and on two networks since) meet in the
+/// room each keeps for the other: said hello through the tunnel made there, each learns the other's room by it, and one
+/// that drew its room anew is still found.
+#[test]
+#[ignore]
+fn paired_pcs_that_never_told_their_rooms_meet() {
+    let (a, b) = paired_pair("unmet");
+    let gone = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+    for (one, other) in [(&a, &b), (&b, &a)] {
+        let (port, kept) = (one.device.port, one.kept.clone());
+        one.receiver.across.own(move |fingerprint, service| (service == across::NEARBY && kept.lock().unwrap().paired_with(fingerprint).is_some()).then_some(port));
+        for paired in &mut one.kept.lock().unwrap().paired {
+            (paired.addresses, paired.meet, paired.machine) = (vec![gone], None, other.receiver.info.machine.clone());
+        }
+    }
+    let hello = |heard: &Heard| told_that(heard, |event| match event { Event::Hello { reached, across, why, .. } => Some((*reached, *across, why.clone())), _ => None });
+    // B has not come to its rooms yet: not met.
+    a.receiver.hello_all();
+    assert_eq!(hello(&a.heard), Some((false, false, Some("unmet".to_string()))));
+    // B says hello: A keeps its room for B since its own hello.
+    std::thread::sleep(Duration::from_secs(3));
+    b.heard.events.lock().unwrap().clear();
+    b.receiver.hello_all();
+    assert_eq!(hello(&b.heard), Some((true, true, None)));
+    let met = |one: &Both| one.kept.lock().unwrap().paired[0].meet.clone();
+    assert_eq!(met(&b), Some(a.receiver.across.room.clone()));
+    // A knows a room of B that is no longer B's: found in the one between them, B's room of now learnt.
+    a.kept.lock().unwrap().paired[0].meet = Some(glance_p2p::meet::Secret::draw().room());
+    a.receiver.across.let_go(&b.receiver.own.fingerprint);
+    a.heard.events.lock().unwrap().clear();
+    a.receiver.hello_all();
+    assert_eq!(hello(&a.heard), Some((true, true, None)));
+    assert_eq!(met(&a), Some(b.receiver.across.room.clone()));
+}
+
 /// The same between two machines, each half run on its own (`cargo test -- --ignored across_between`): the owner
 /// (`GLANCE_ACROSS_KNOCKER` the knocker's fingerprint, which it pairs) prints `OWNER fingerprint room key` and keeps its
 /// room for 120 s. The knocker prints `KNOCKER fingerprint`, waits for that line in the file `GLANCE_ACROSS`, then is

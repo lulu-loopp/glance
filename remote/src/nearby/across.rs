@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use glance_p2p::meet::{self, Answer, Knock, Room, Secret, INTRODUCER};
 use glance_p2p::tunnel::{fingerprint, Identity, Tunnel};
@@ -40,6 +40,10 @@ pub struct Across {
     taking: AtomicUsize,
     /// Whether the room is kept already (see `own`).
     owned: AtomicBool,
+    /// Who may reach what through a room kept, as `own` was told it.
+    allowed: OnceLock<Allowed>,
+    /// The rooms kept for one paired PC each (see `meet_paired`), by the room's number, and what stops each.
+    between: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 impl Across {
@@ -56,7 +60,7 @@ impl Across {
             drawn
         });
         let ways = Ways::new(INTRODUCER, me.clone(), &[NEARBY], |said| crate::journal::note(format!("across: {said}")));
-        Across { room: secret.room(), secret, me, ways, taken: Mutex::default(), taking: AtomicUsize::new(0), owned: AtomicBool::new(false) }
+        Across { room: secret.room(), secret, me, ways, taken: Mutex::default(), taking: AtomicUsize::new(0), owned: AtomicBool::new(false), allowed: OnceLock::new(), between: Mutex::default() }
     }
 
     /// The fingerprint of the certificate this PC presents across networks (its nearby certificate), for a paired
@@ -70,9 +74,12 @@ impl Across {
         self.ways.way_to(fingerprint).map(|ports| SocketAddr::from((Ipv4Addr::LOCALHOST, ports[0])))
     }
 
-    /// Where the paired PC of `fingerprint`, whose room is `room`, is asked across networks (see `Ways::reach`).
-    pub fn reach(&self, fingerprint: &str, room: &Room) -> Result<SocketAddr, Why> {
-        self.ways.reach(fingerprint, room).map(|ports| SocketAddr::from((Ipv4Addr::LOCALHOST, ports[0])))
+    /// Where the paired PC of `fingerprint` is asked across networks (see `Ways::reach`): met in the room it `told`,
+    /// else in the one it keeps for this PC alone, `machine` and `mine` being its machine and this PC's.
+    pub fn reach(&self, fingerprint: &str, told: Option<&Room>, machine: Option<&str>, mine: Option<&str>) -> Result<SocketAddr, Why> {
+        let between = machine.zip(mine).map(|(machine, mine)| Secret::between((fingerprint, machine), (&self.fingerprint(), mine)).room());
+        let rooms: Vec<Room> = told.cloned().into_iter().chain(between).collect();
+        self.ways.reach(fingerprint, &rooms).map(|ports| SocketAddr::from((Ipv4Addr::LOCALHOST, ports[0])))
     }
 
     /// The tunnel made to the paired PC of `fingerprint` closed (it is reached directly again, or no longer paired).
@@ -89,17 +96,60 @@ impl Across {
             return;
         }
         let across = self.clone();
-        let allowed: Allowed = Arc::new(allowed);
+        let allowed: Allowed = self.allowed.get_or_init(|| Arc::new(allowed)).clone();
         std::thread::spawn(move || {
             let stop = AtomicBool::new(false);
-            let owned = meet::own(INTRODUCER, &across.secret, &stop, |knock| across.knocked(knock, &allowed));
+            let owned = meet::own(INTRODUCER, &across.secret, &stop, |knock| across.knocked(knock, &across.room, &allowed));
             crate::journal::note(format!("across: the room is no longer kept ({owned:?})"));
         });
     }
 
-    /// What `knock` is answered: refused where its knocker may reach none of the services, else where this PC is
-    /// reached, the punch and the tunnel then made on a thread of their own.
-    fn knocked(self: &Arc<Self>, knock: Knock, allowed: &Allowed) -> Answer {
+    /// Beside this PC's own room (once it is kept, see `own`), one kept for each of the paired PCs `paired` (its
+    /// fingerprint and machine), this PC's machine being `mine`: one that never learnt this PC's room, or knows an
+    /// earlier one, finds it there (see `Secret::between`). Each takes that PC's knocks alone. Those kept for a PC no
+    /// longer among `paired` are let go of.
+    pub fn meet_paired(self: &Arc<Self>, mine: &str, paired: &[(String, String)]) {
+        let Some(allowed) = self.allowed.get() else { return };
+        let me = self.fingerprint();
+        let wanted: HashMap<String, (Secret, &String)> = paired
+            .iter()
+            .map(|(fingerprint, machine)| {
+                let secret = Secret::between((&me, mine), (fingerprint, machine));
+                (secret.room().room, (secret, fingerprint))
+            })
+            .collect();
+        let mut between = self.between.lock().unwrap();
+        between.retain(|room, stop| {
+            let kept = wanted.contains_key(room);
+            if !kept {
+                stop.store(true, Ordering::Relaxed);
+            }
+            kept
+        });
+        for (number, (secret, fingerprint)) in wanted {
+            if between.contains_key(&number) {
+                continue;
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            between.insert(number, stop.clone());
+            let (across, allowed, only) = (self.clone(), allowed.clone(), fingerprint.to_ascii_uppercase());
+            std::thread::spawn(move || {
+                let room = secret.room();
+                let owned = meet::own(INTRODUCER, &secret, &stop, |knock| {
+                    if knock.from.eq_ignore_ascii_case(&only) {
+                        across.knocked(knock, &room, &allowed)
+                    } else {
+                        Answer::refusing(&knock, "not paired")
+                    }
+                });
+                crate::journal::note(format!("across: the room for {} is no longer kept ({owned:?})", &only[..only.len().min(8)]));
+            });
+        }
+    }
+
+    /// What `knock`, made at `room`, is answered: refused where its knocker may reach none of the services, else where
+    /// this PC is reached, the punch and the tunnel then made on a thread of their own.
+    fn knocked(self: &Arc<Self>, knock: Knock, room: &Room, allowed: &Allowed) -> Answer {
         let from = knock.from.to_ascii_uppercase();
         if [NEARBY, PHONE].iter().all(|service| allowed(&from, *service).is_none()) {
             return Answer::refusing(&knock, "not paired");
@@ -108,7 +158,7 @@ impl Across {
             self.taking.fetch_sub(1, Ordering::SeqCst);
             return Answer::refusing(&knock, "busy");
         }
-        let (answer, taking) = match way::take(&knock, &self.room, &self.me) {
+        let (answer, taking) = match way::take(&knock, room, &self.me) {
             Ok(taken) => taken,
             Err(error) => {
                 self.taking.fetch_sub(1, Ordering::SeqCst);
@@ -120,9 +170,12 @@ impl Across {
             let tunnel = taking.tunnel();
             across.taking.fetch_sub(1, Ordering::SeqCst);
             let short = from[..from.len().min(8)].to_string();
-            let Some(tunnel) = tunnel.map(Arc::new) else {
-                crate::journal::note(format!("across: {short} knocked, not through"));
-                return;
+            let tunnel = match tunnel {
+                Ok(tunnel) => Arc::new(tunnel),
+                Err(not) => {
+                    crate::journal::note(format!("across: {short} knocked, not reached ({not:?})"));
+                    return;
+                }
             };
             crate::journal::note(format!("across: {short} came through from {}", tunnel.peer()));
             // (A device's newer tunnel takes its older one's place: it knocked again, the older one lost to it.)

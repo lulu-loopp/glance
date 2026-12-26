@@ -52,6 +52,17 @@ impl Secret {
         Secret(drawn)
     }
 
+    /// The secret of the room the paired PC `owner` keeps for the paired PC `knocker` alone, each given by its
+    /// certificate's fingerprint and its machine (see the helper's `pair::machine`, told only over the channel two PCs
+    /// pair and speak by): both draw the same one with nothing said between them, so that two PCs paired before either
+    /// told its room, and on two networks since, still meet.
+    pub fn between(owner: (&str, &str), knocker: (&str, &str)) -> Secret {
+        let said = |(fingerprint, machine): (&str, &str)| (fingerprint.to_ascii_uppercase(), machine.to_ascii_uppercase());
+        let (owner, knocker) = (said(owner), said(knocker));
+        let key = hmac(b"glance-meet-1 machines", format!("{} {}", owner.1, knocker.1).as_bytes());
+        Secret(hmac(&key, format!("glance-meet-1 between {} {}", owner.0, knocker.0).as_bytes()))
+    }
+
     pub fn from_hex(text: &str) -> Option<Secret> {
         unhex(text)?.try_into().ok().map(Secret)
     }
