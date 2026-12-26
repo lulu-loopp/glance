@@ -45,6 +45,9 @@ pub struct Across {
     /// The rooms kept for one paired PC each (see `meet_paired`), and for one paired phone each (see `meet_phones`).
     between: Mutex<Kept>,
     phones: Mutex<Kept>,
+    /// The sendings and fetches going to or from each paired PC (by its fingerprint, in capitals): while any is, the
+    /// tunnel it may go through is not closed for the PC being reached directly again (see `spared`).
+    using: Mutex<HashMap<String, usize>>,
 }
 
 /// Rooms kept beside this PC's own, by their numbers, and what stops each.
@@ -80,6 +83,21 @@ fn keep(kept: &Mutex<Kept>, wanted: Vec<Wanted>) {
     }
 }
 
+/// A sending or a fetch going to or from a paired PC (see `Across::used_for`), till it is let go of.
+pub struct Used<'a>(&'a Across, String);
+
+impl Drop for Used<'_> {
+    fn drop(&mut self) {
+        let mut using = self.0.using.lock().unwrap();
+        if let Some(count) = using.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                using.remove(&self.1);
+            }
+        }
+    }
+}
+
 impl Across {
     /// This PC across networks, as `me` (its nearby certificate), its meet secret kept in `folder` (drawn now where none
     /// is kept: the paired devices learn its room as they next ask).
@@ -94,7 +112,7 @@ impl Across {
             drawn
         });
         let ways = Ways::new(INTRODUCER, me.clone(), &[NEARBY], |said| crate::journal::note(format!("across: {said}")));
-        Across { room: secret.room(), secret, me, ways, taken: Mutex::default(), taking: AtomicUsize::new(0), owned: AtomicBool::new(false), allowed: OnceLock::new(), between: Mutex::default(), phones: Mutex::default() }
+        Across { room: secret.room(), secret, me, ways, taken: Mutex::default(), taking: AtomicUsize::new(0), owned: AtomicBool::new(false), allowed: OnceLock::new(), between: Mutex::default(), phones: Mutex::default(), using: Mutex::default() }
     }
 
     /// The fingerprint of the certificate this PC presents across networks (its nearby certificate), for a paired
@@ -119,6 +137,26 @@ impl Across {
     /// The tunnel made to the paired PC of `fingerprint` closed (it is reached directly again, or no longer paired).
     pub fn let_go(&self, fingerprint: &str) {
         self.ways.let_go(fingerprint);
+    }
+
+    /// The tunnel made to the paired PC of `fingerprint`, which is reached directly again, closed, unless something goes
+    /// through it still (see `used_for`): then at a later hello.
+    pub fn spared(&self, fingerprint: &str) {
+        if !self.in_use(fingerprint) {
+            self.let_go(fingerprint);
+        }
+    }
+
+    /// Whether a sending or a fetch goes to or from the paired PC of `fingerprint` (see `used_for`).
+    pub fn in_use(&self, fingerprint: &str) -> bool {
+        self.using.lock().unwrap().contains_key(&fingerprint.to_ascii_uppercase())
+    }
+
+    /// A sending or a fetch going to or from the paired PC of `fingerprint`, for as long as what this gives is held.
+    pub fn used_for(&self, fingerprint: &str) -> Used<'_> {
+        let fingerprint = fingerprint.to_ascii_uppercase();
+        *self.using.lock().unwrap().entry(fingerprint.clone()).or_default() += 1;
+        Used(self, fingerprint)
     }
 
     /// The room kept on the introducer from now on (where it is not already), on a thread of its own, each knock

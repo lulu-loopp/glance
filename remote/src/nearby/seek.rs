@@ -660,6 +660,7 @@ fn refused_for(status: u16, answer: &Value) -> Unfetched {
 /// it kept).
 fn fetched(receiver: &Receiver, fetch: &Fetch, job: u64, pc: &str, path: &Path) -> Result<String, Unfetched> {
     let told = &receiver.told;
+    let _used = receiver.across.used_for(pc);
     // The listing (another listing of this PC's going there: asked again a moment after, as long as it is waited for).
     let until = Instant::now() + LISTED_FOR;
     let listing = loop {

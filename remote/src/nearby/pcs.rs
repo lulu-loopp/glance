@@ -1074,7 +1074,7 @@ impl Receiver {
             let across = direct.is_none();
             let answer = match direct {
                 Some((at, answer)) => {
-                    self.across.let_go(fingerprint);
+                    self.across.spared(fingerprint);
                     Some((Some(at), answer))
                 }
                 None => match self.reached_across(fingerprint) {

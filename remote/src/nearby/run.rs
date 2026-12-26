@@ -183,6 +183,18 @@ impl Running {
                 self.jobs.lock().unwrap().insert(job, going.clone());
                 self.receiver.pages.offer(page::phone_of(&to).expect("a page's"), job, &files, going, self.told.clone());
             }
+            // To a paired PC, sent wherever it is reached, found nearby or not (see `Receiver::send_paired`).
+            Command::Send { job, to, files } if kept_of(&Config::load()).paired_with(&to).is_some() => {
+                let going = Arc::new(send::Job::default());
+                self.jobs.lock().unwrap().insert(job, going.clone());
+                let running = self.clone();
+                std::thread::spawn(move || {
+                    let told: Arc<dyn Told> = running.told.clone();
+                    if !running.receiver.send_paired(&to, &files, job, &told, &going) {
+                        told.tell(Event::Sending { job, state: send::State::Failed { why: "the device was not reached".into() } });
+                    }
+                });
+            }
             // To a device found, sent to it. To a paired phone's app this PC does not reach (not found, or found where
             // it answers nothing), held for it to take over what it is paired by (see `page::hold`).
             Command::Send { job, to, files } => {
@@ -338,6 +350,40 @@ impl Running {
         Config::change(|config| change_kept(config, &|kept| kept.trust_proven(&device.fingerprint, &alias, info.device_type.clone().or(device.kind.clone()), info.glance || device.glance, false))).map_err(|error| error.to_string())?;
         crate::journal::note(format!("nearby: {alias} ({}) trusted, as found", device.address));
         Ok(())
+    }
+}
+
+impl Receiver {
+    /// `files` sent to the paired PC of `fingerprint` as sending `job` (told and given up as `send::send` has it), at the
+    /// first it is reached at: the way it is reached now or last was (see `reached_at`), each other address it is known
+    /// at, then across networks. Reached nowhere, false: nothing is told of how it ended.
+    pub fn send_paired(&self, fingerprint: &str, files: &[super::link::Outgoing], job: u64, told: &Arc<dyn Told>, going: &send::Job) -> bool {
+        let alias = (self.kept)().paired_with(fingerprint).map(|paired| paired.alias.clone()).unwrap_or_default();
+        let _used = self.across.used_for(fingerprint);
+        let me = self.me();
+        // (Asked across networks only once none of the others answered.)
+        let across = std::iter::once_with(|| if going.cancelled() { None } else { self.reached_across(fingerprint).ok() }).flatten();
+        let mut reached = self.reached_at(fingerprint).into_iter().chain(across).map(|at| super::Device {
+            fingerprint: fingerprint.to_string(),
+            alias: alias.clone(),
+            model: None,
+            kind: Some("desktop".into()),
+            address: at.ip(),
+            port: at.port(),
+            https: true,
+            glance: true,
+            pairs: true,
+            heard: std::time::Instant::now(),
+            proven: false,
+        });
+        if reached.any(|device| send::send(&self.own, &me, &device, files, job, told, going)) {
+            return true;
+        }
+        // (Given up while it was looked for across networks.)
+        if going.cancelled() {
+            told.tell(Event::Sending { job, state: send::State::Cancelled });
+        }
+        going.cancelled()
     }
 }
 

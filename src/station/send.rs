@@ -493,7 +493,7 @@ pub fn menu_row(stays_here: bool) -> (Item<'static>, Vec<u64>) {
     crate::nearby::announce();
     let (phones, trusted) = (crate::phone::phones(), crate::phone::trusted_kept());
     let shown = crate::nearby::shown();
-    let targets = crate::nearby::targets(&shown.devices, &phones, &trusted, &shown.added);
+    let targets = crate::nearby::targets(&shown.devices, &phones, &trusted, &crate::pcs::listed(), &shown.added);
     let busy = busy_now(&shown);
     let keys;
     (row.more, keys) = device_rows(&targets, &busy, lang);
@@ -507,7 +507,7 @@ pub fn menu_row_again() -> Option<(Vec<Item<'static>>, Vec<u64>)> {
     let mut held = LISTED.lock().unwrap();
     let listed = held.as_mut()?;
     let shown = crate::nearby::shown();
-    let targets = crate::nearby::targets(&shown.devices, &listed.phones, &listed.trusted, &shown.added);
+    let targets = crate::nearby::targets(&shown.devices, &listed.phones, &listed.trusted, &crate::pcs::listed(), &shown.added);
     let busy = busy_now(&shown);
     if targets == listed.targets && busy == listed.busy {
         return None;
@@ -536,6 +536,8 @@ fn device_rows(targets: &[Target], busy: &[String], lang: Lang) -> (Vec<Item<'st
                 (lang.pick("正在发送", "Sending").to_string(), true)
             } else if !target.reachable() {
                 (lang.pick("未连接", "Not connected").to_string(), true)
+            } else if target.paired_pc() {
+                (lang.pick("已配对的电脑", "Paired PC").to_string(), false)
             } else if target.paired {
                 (lang.pick("已配对的手机", "Paired phone").to_string(), false)
             } else {

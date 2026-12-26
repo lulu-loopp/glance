@@ -318,10 +318,12 @@ impl Ui {
     fn send_devices(&self, shown: &crate::nearby::Shown) -> Vec<SendDevice> {
         let lang = self.lang;
         let trusted = self.nearby.as_ref().map_or(&[][..], |nearby| &nearby.trusted[..]);
-        crate::nearby::targets(&shown.devices, &self.phones, trusted, &shown.added)
+        crate::nearby::targets(&shown.devices, &self.phones, trusted, self.paired_pcs(), &shown.added)
             .into_iter()
             .map(|target| {
-                let maker = if target.paired {
+                let maker = if target.paired_pc() {
+                    pick(lang, "已配对的电脑", "PC paired")
+                } else if target.paired {
                     pick(lang, "已配对的手机", "Phone paired")
                 } else if target.glance {
                     "Glance"

@@ -1357,6 +1357,37 @@ fn an_ask_not_answered_in_time_is_told_late() {
     drop(silent);
 }
 
+/// A paired PC is sent to though it is not found nearby: at the first of the addresses it is kept with that answers.
+#[test]
+fn a_paired_pc_not_found_nearby_is_sent_to() {
+    let (a, b) = paired_pair("send-paired");
+    b.kept.lock().unwrap().on = true;
+    let (pc, b_at) = (b.receiver.own.fingerprint.clone(), SocketAddr::new(b.device.address, b.device.port));
+    let gone = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+    a.kept.lock().unwrap().paired.iter_mut().for_each(|paired| paired.addresses = vec![gone, b_at]);
+    assert!(a.receiver.devices_now().is_empty(), "not found nearby");
+    let told: Arc<dyn Told> = a.heard.clone();
+    assert!(a.receiver.send_paired(&pc, &files("send-paired", &[("a.txt", b"across the campus")]), 5, &told, &send::Job::default()));
+    let last = a.heard.events.lock().unwrap().iter().rev().find_map(|event| match event { Event::Sending { job: 5, state } => Some(state.clone()), _ => None });
+    assert_eq!(last, Some(send::State::Sent));
+    let (from, came, short) = came(&b.heard).expect("told what came");
+    assert_eq!((from.fingerprint, came.len(), short), (a.receiver.own.fingerprint.clone(), 1, None));
+}
+
+/// A PC is in use while any sending or fetch goes to or from it, till the last of them is over (its tunnel is spared
+/// by this: see the test across networks below).
+#[test]
+fn a_pc_is_in_use_till_the_last_that_goes_is_over() {
+    let both = both("tunnel-used", None, Kept::default());
+    let across = &both.receiver.across;
+    let (one, other) = (across.used_for("ab"), across.used_for("AB"));
+    assert!(across.in_use("Ab"));
+    drop(one);
+    assert!(across.in_use("ab"));
+    drop(other);
+    assert!(!across.in_use("ab"));
+}
+
 /// Across networks, through the introducer that is live (`cargo test -- --ignored across`): a paired PC's room is learnt
 /// from its hello. Reached at none of its addresses, it is knocked at and said hello through the tunnel made to it, the
 /// tunnel's port not kept among its addresses. Reached at an address again, its tunnel is let go of.
@@ -1386,8 +1417,22 @@ fn a_paired_pc_reached_at_none_of_its_addresses_is_reached_across_networks() {
     assert!(!kept.contains(&way), "{kept:?}");
     // What else is asked of B goes through the tunnel too.
     assert_eq!(a.receiver.reached_at(&pc).first(), Some(&way));
-    // At its address again: said hello there, the tunnel let go of.
+    // Files too, whether the tunnel is open already or is made for them.
+    b.kept.lock().unwrap().on = true;
+    let told: Arc<dyn Told> = a.heard.clone();
+    for open in [true, false] {
+        if !open {
+            a.receiver.across.let_go(&pc);
+        }
+        assert!(a.receiver.send_paired(&pc, &files("across", &[("a.txt", b"a")]), 5, &told, &send::Job::default()), "open: {open}");
+        assert!(matches!(a.heard.events.lock().unwrap().last(), Some(Event::Sending { state: send::State::Sent, .. })));
+    }
+    // At its address again: said hello there, the tunnel kept while something goes through it, and let go of after.
     moved(vec![b_at]);
+    let used = a.receiver.across.used_for(&pc);
+    a.receiver.hello_all();
+    assert!(a.receiver.across.way_to(&pc).is_some());
+    drop(used);
     a.heard.events.lock().unwrap().clear();
     a.receiver.hello_all();
     assert_eq!(hello(&a.heard), Some((true, true, false, None)));

@@ -401,7 +401,8 @@ pub fn forget_adding(job: u64) {
 }
 
 /// A device this PC may send to: its fingerprint, what it calls itself (a paired phone not found, what it was paired
-/// as; nothing said, empty), its kind and model (as LocalSend says them), whether it is a phone paired with this PC,
+/// as; nothing said, empty), its kind and model (as LocalSend says them), whether it is paired with this PC (a phone,
+/// or a PC: see `paired_pc`),
 /// whether it is Glance's, whether it is found nearby now (see `reachable`), and where it was added by its address,
 /// the address it last answered at.
 #[derive(Clone, Debug, PartialEq)]
@@ -417,19 +418,26 @@ pub struct Target {
 }
 
 impl Target {
-    /// Whether it may be sent to now: found nearby, or a phone paired (what this PC does not reach it with is held
-    /// for its app to take, over what it is paired by). A device added by its address not found is not answering.
+    /// Whether it may be sent to now: found nearby, a phone paired (what this PC does not reach it with is held for its
+    /// app to take, over what it is paired by), or a PC paired (reached at the addresses it is kept with, or across
+    /// networks). A device added by its address not found is not answering.
     pub fn reachable(&self) -> bool {
         self.found || self.paired
+    }
+
+    /// Whether it is a PC paired with this one, not a phone.
+    pub fn paired_pc(&self) -> bool {
+        self.paired && self.kind.as_deref() != Some("mobile")
     }
 }
 
 /// The devices this PC may send to, as `devices` are found nearby: the phones paired (`phones`), each by the
 /// certificate it told (`trusted`), found or not, a browser paired by the remote's page while it is open (the helper
-/// lists it among the devices, see `web_page`); then the others found, Glance's first, by name; then the devices added
+/// lists it among the devices, see `web_page`); then the PCs paired (`paired`), found or not, in their order; then the
+/// others found, Glance's first, by name; then the devices added
 /// by their addresses (`added`) not found, as they were added. A device added that is found is listed where it is
 /// found, its address said.
-pub fn targets(devices: &[Device], phones: &[crate::phone::Phone], trusted: &[crate::phone::Trusted], added: &[crate::phone::Added]) -> Vec<Target> {
+pub fn targets(devices: &[Device], phones: &[crate::phone::Phone], trusted: &[crate::phone::Trusted], paired: &[crate::pcs::Paired], added: &[crate::phone::Added]) -> Vec<Target> {
     let added_at = |fingerprint: &str| added.iter().find(|added| added.fingerprint.eq_ignore_ascii_case(fingerprint)).and_then(|added| added.addresses.first().copied());
     let found_of = |fingerprint: &str| devices.iter().find(|device| device.fingerprint.eq_ignore_ascii_case(fingerprint));
     let model = |device: Option<&Device>| device.and_then(|device| device.model.clone()).filter(|model| !model.trim().is_empty());
@@ -451,6 +459,11 @@ pub fn targets(devices: &[Device], phones: &[crate::phone::Phone], trusted: &[cr
         let name = [found.map(|device| device.alias.clone()).unwrap_or_default(), said].into_iter().find(|alias| !alias.trim().is_empty()).unwrap_or_else(|| phone.name.clone());
         let added = added_at(&fingerprint);
         targets.push(Target { fingerprint, name, kind: Some("mobile".into()), model: model(found), paired: true, glance: true, found: found.is_some(), added });
+    }
+    for pc in paired {
+        let found = found_of(&pc.fingerprint);
+        let name = found.map(|device| device.alias.clone()).filter(|alias| !alias.trim().is_empty()).unwrap_or_else(|| pc.alias.clone());
+        targets.push(Target { fingerprint: pc.fingerprint.clone(), name, kind: Some("desktop".into()), model: model(found), paired: true, glance: true, found: found.is_some(), added: None });
     }
     let mut others: Vec<&Device> = devices.iter().filter(|device| !targets.iter().any(|target| target.fingerprint.eq_ignore_ascii_case(&device.fingerprint))).collect();
     others.sort_by_key(|device| (!device.glance, device.alias.to_lowercase()));
@@ -474,11 +487,11 @@ pub fn web_page(fingerprint: &str) -> bool {
     fingerprint.starts_with(WEB_PAGE)
 }
 
-/// The devices this PC may send to now (see `targets`): the phones paired and the certificates trusted as the helper
+/// The devices this PC may send to now (see `targets`): the phones and PCs paired and the certificates trusted as the helper
 /// keeps them, the devices as they are found.
 pub fn targets_now() -> Vec<Target> {
     let shown = shown();
-    targets(&shown.devices, &crate::phone::phones(), &crate::phone::trusted_kept(), &shown.added)
+    targets(&shown.devices, &crate::phone::phones(), &crate::phone::trusted_kept(), &crate::pcs::listed(), &shown.added)
 }
 
 /// The devices a sending of this PC's goes to now, by their fingerprints (as `shown` says).
@@ -1127,9 +1140,20 @@ mod tests {
         let added = |fingerprint: &str, alias: &str, at: &str| crate::phone::Added { fingerprint: fingerprint.into(), alias: alias.into(), glance: true, addresses: vec![at.parse().unwrap()], ..Default::default() };
         let found = [device("AB", "实验室电脑"), device("CD", "Desk")];
         let kept = [added("ab", "实验室电脑", "10.21.140.12:53320"), added("EF", "图书馆电脑", "[2001:da8::9]:53320")];
-        let targets = targets(&found, &[], &[], &kept);
+        let targets = targets(&found, &[], &[], &[], &kept);
         let listed: Vec<(&str, bool, Option<SocketAddr>)> = targets.iter().map(|target| (target.name.as_str(), target.found, target.added)).collect();
         assert_eq!(listed, [("Desk", true, None), ("实验室电脑", true, Some("10.21.140.12:53320".parse().unwrap())), ("图书馆电脑", false, Some("[2001:da8::9]:53320".parse().unwrap()))]);
+    }
+
+    /// A PC paired is listed, and may be sent to, found nearby or not, once, by the name it says as it is found and else
+    /// the one it is kept by: before the others found.
+    #[test]
+    fn a_paired_pc_is_listed_found_or_not() {
+        let device = |fingerprint: &str, alias: &str| Device { fingerprint: fingerprint.into(), alias: alias.into(), model: Some("Windows".into()), kind: Some("desktop".into()), glance: true, pairs: true };
+        let paired = |fingerprint: &str, alias: &str| crate::pcs::Paired { fingerprint: fingerprint.into(), alias: alias.into(), ..Default::default() };
+        let targets = targets(&[device("CD", "Desk"), device("ab", "Study now")], &[], &[], &[paired("AB", "Study"), paired("EF", "Lab")], &[]);
+        let listed: Vec<(&str, bool, bool, bool)> = targets.iter().map(|target| (target.name.as_str(), target.paired_pc(), target.found, target.reachable())).collect();
+        assert_eq!(listed, [("Study now", true, true, true), ("Lab", true, false, true), ("Desk", false, true, true)]);
     }
 
     /// A phone paired by its browser is listed among the paired phones while its page is open (the helper lists the
@@ -1142,12 +1166,12 @@ mod tests {
         let trusted = [crate::phone::Trusted { fingerprint: "AB".into(), alias: "Fold".into(), kind: Some("mobile".into()), since: 0, phone: Some("a".into()), glance: true }];
         let page = Device { fingerprint: "web:b".into(), alias: "iPhone (web)".into(), model: None, kind: Some("mobile".into()), glance: true, pairs: false };
         let desk = Device { fingerprint: "CD".into(), alias: "Desk".into(), model: None, kind: Some("desktop".into()), glance: true, pairs: false };
-        let listed = |devices: &[Device]| -> Vec<(String, bool, bool)> { targets(devices, &phones, &trusted, &[]).into_iter().map(|target| (target.fingerprint, target.paired, target.found)).collect() };
+        let listed = |devices: &[Device]| -> Vec<(String, bool, bool)> { targets(devices, &phones, &trusted, &[], &[]).into_iter().map(|target| (target.fingerprint, target.paired, target.found)).collect() };
         assert_eq!(listed(&[desk.clone(), page]), [("AB".into(), true, false), ("web:b".into(), true, true), ("CD".into(), false, true)]);
         assert_eq!(listed(&[desk]), [("AB".into(), true, false), ("CD".into(), false, true)]);
         assert!(web_page("web:b") && !web_page("AB"));
         // (The app's phone not found is sent to all the same: what is not reached is held for it to take.)
-        assert!(targets(&[], &phones, &trusted, &[])[0].reachable());
+        assert!(targets(&[], &phones, &trusted, &[], &[])[0].reachable());
     }
 
     /// A paired phone keeps the name it goes by nearby while it is not found (the name it last said, as it is
@@ -1158,7 +1182,7 @@ mod tests {
         let phones = [crate::phone::Phone { id: "a".into(), name: "samsung SM-F971U1".into(), control: true, files: true, web: false }];
         let trusted = |alias: &str| [crate::phone::Trusted { fingerprint: "AB".into(), alias: alias.into(), kind: Some("mobile".into()), since: 0, phone: Some("a".into()), glance: true }];
         let found = [Device { fingerprint: "ab".into(), alias: "Lin 的 Z Fold8".into(), model: None, kind: Some("mobile".into()), glance: true, pairs: false }];
-        let named = |devices: &[Device], alias: &str| targets(devices, &phones, &trusted(alias), &[])[0].name.clone();
+        let named = |devices: &[Device], alias: &str| targets(devices, &phones, &trusted(alias), &[], &[])[0].name.clone();
         assert_eq!(named(&found, "Lin 的 Z Fold8"), "Lin 的 Z Fold8");
         assert_eq!(named(&[], "Lin 的 Z Fold8"), "Lin 的 Z Fold8");
         assert_eq!(named(&[], ""), "samsung SM-F971U1");
