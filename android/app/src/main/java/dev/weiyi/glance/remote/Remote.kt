@@ -127,11 +127,13 @@ object Pcs {
 
     /**
      * The fingerprint of the certificate each paired PC receives and sends by (by its key), as it last said over what
-     * they are paired by (`/v1/nearby`): what it sends is taken by that certificate without asking.
+     * they are paired by (`/v1/nearby`): what it sends is taken by that certificate without asking. (One kept for a PC no
+     * longer paired, as versions to 0.5.5 might, counts for nothing.)
      */
     fun fingerprints(context: Context): MutableMap<String, String> {
         val kept = runCatching { JSONObject(kept(context).getString("nearby", "{}")!!) }.getOrElse { JSONObject() }
-        return kept.keys().asSequence().associateWith { kept.optString(it) }.filterValues { it.length == 64 }.toMutableMap()
+        val paired = all(context).map { it.key }.toSet()
+        return kept.keys().asSequence().filter { it in paired }.associateWith { kept.optString(it) }.filterValues { it.length == 64 }.toMutableMap()
     }
 
     /** Whether the PC with that key let this phone control it, as it last said (see [PcState.control]). */

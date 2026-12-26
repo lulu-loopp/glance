@@ -115,8 +115,6 @@ object Across {
         if (known != null && why[pc.key] != "absent") return null
         val told = introduced(pc, known) ?: return null
         if (told == known) return null
-        // (Not found in the room it told before: that it was not does not keep it from being knocked at in this one.)
-        if (known != null) letGo(known.fingerprint)
         return met(pc, told)
     }
 
@@ -132,7 +130,12 @@ object Across {
         asked[pc.key] = now
         val said = runCatching { JSONObject(introduce(pc.key, Own.fingerprint())) }.getOrNull()
         val told = Meet.from(said)
-        if (told != null) know(pc.key, told) else if (known == null) why[pc.key] = said?.optString("why").orEmpty().let { if (it == "offline") it else "unmet" }
+        if (told != null) {
+            // (Not found in the room it told before: that it was not does not keep it from being knocked at in this one.
+            // Here, once for all that wait on this: the tunnel one of them then makes is not closed by another.)
+            if (known != null && told != known) letGo(known.fingerprint)
+            know(pc.key, told)
+        } else if (known == null) why[pc.key] = said?.optString("why").orEmpty().let { if (it == "offline") it else "unmet" }
         told
     }
 
