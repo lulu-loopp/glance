@@ -143,6 +143,15 @@ pub enum Sending {
     },
     Cancelled,
     Failed { why: String },
+    /// Not begun: the file or folder `name` of what was to be sent could not be read (see `station::send::outgoing`).
+    #[serde(skip)]
+    Unread { name: String },
+}
+
+impl From<crate::station::send::Unread> for Sending {
+    fn from(unread: crate::station::send::Unread) -> Sending {
+        Sending::Unread { name: unread.0 }
+    }
 }
 
 impl Sending {
@@ -576,6 +585,16 @@ pub fn send(job: u64, to: &str, files: &[Part]) {
     });
     if !command(&send_line(job, to, files)) {
         sending(job, Sending::Failed { why: "the helper is not there".into() });
+    }
+}
+
+/// What `given` is sent to the device `to` as sending `job` (see `send`), told apart first (a folder's files are listed one
+/// by one, on a drive slow to answer perhaps: called on a thread of its own). Not begun, where something of it could not be
+/// read.
+pub fn send_given(job: u64, to: &str, given: &[crate::station::clipboard::Content]) {
+    match crate::station::send::outgoing(given, &crate::station::send::folder_of(job)) {
+        Ok(files) => send(job, to, &files),
+        Err(unread) => sending(job, unread.into()),
     }
 }
 

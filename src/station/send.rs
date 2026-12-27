@@ -428,7 +428,7 @@ fn dropped_from_elsewhere(key: u64, given: Vec<Content>) -> bool {
     shows_job(chip, job);
     let to = chip.device.fingerprint.clone();
     drop(held);
-    std::thread::spawn(move || crate::nearby::send(job, &to, &outgoing(&given, &folder_of(job))));
+    std::thread::spawn(move || crate::nearby::send_given(job, &to, &given));
     true
 }
 
@@ -590,46 +590,53 @@ pub fn folder_of(job: u64) -> PathBuf {
     folder().join(job.to_string())
 }
 
+/// What could not be read of what was to be sent: the file or folder of this name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unread(pub String);
+
 /// What `given` sends (see `nearby::Part`): each file where it is, and the name the device is told; a folder as each
 /// file in it (named by its place there, "folder/inner/file", as LocalSend names them; what in it only points elsewhere
 /// left out: a link may point back up into it); words and links as words (named as they would be kept as a file, see
 /// `drag::text_name`), after the files; a picture or what came with no path yet written as a file in `folder` first
-/// (as it is dragged off, see `drag::as_paths`). None of it where something of it could not be written.
-pub fn outgoing(given: &[Content], folder: &Path) -> Vec<Part> {
+/// (see `drag::as_paths`). None of it where something of it could not be written. Where a file or folder of it is not there, or
+/// what a folder holds cannot be told, all of it is not to be sent: the rest would be taken for all there is.
+pub fn outgoing(given: &[Content], folder: &Path) -> std::result::Result<Vec<Part>, Unread> {
     let not_words: Vec<Content> = given.iter().filter(|content| !matches!(content, Content::Text(_))).cloned().collect();
-    let Some(paths) = super::drag::as_paths(&not_words, folder) else { return Vec::new() };
+    let Some(paths) = super::drag::as_paths(&not_words, folder) else { return Ok(Vec::new()) };
     let mut files = Vec::new();
     for path in paths {
         let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_dir() => within(&path, &name, &mut files),
+            Ok(meta) if meta.is_dir() => within(&path, &name, &mut files)?,
             Ok(_) => files.push(Part::File(path, name)),
-            Err(_) => {}
+            Err(_) => return Err(Unread(name)),
         }
     }
     files.extend(given.iter().filter_map(|content| match content {
         Content::Text(words) => Some(Part::Words(words.clone(), super::drag::text_name(words))),
         _ => None,
     }));
-    files
+    Ok(files)
 }
 
-/// Each file within the folder `folder` (named `named`) added to `files`, named by its place there.
-fn within(folder: &Path, named: &str, files: &mut Vec<Part>) {
-    let Ok(entries) = std::fs::read_dir(folder) else { return };
-    let mut entries: Vec<std::fs::DirEntry> = entries.flatten().collect();
+/// Each file within the folder `folder` (named `named`) added to `files`, named by its place there. That folder
+/// (or one in it), where what it holds cannot be told.
+fn within(folder: &Path, named: &str, files: &mut Vec<Part>) -> std::result::Result<(), Unread> {
+    let unread = |_| Unread(named.rsplit('/').next().unwrap_or(named).to_string());
+    let mut entries = std::fs::read_dir(folder).and_then(Iterator::collect::<std::io::Result<Vec<std::fs::DirEntry>>>).map_err(unread)?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
-        let Ok(kind) = entry.file_type() else { continue };
+        let kind = entry.file_type().map_err(unread)?;
         let name = format!("{named}/{}", entry.file_name().to_string_lossy());
         if kind.is_symlink() {
             continue;
         } else if kind.is_dir() {
-            within(&entry.path(), &name, files);
+            within(&entry.path(), &name, files)?;
         } else if kind.is_file() {
             files.push(Part::File(entry.path(), name));
         }
     }
+    Ok(())
 }
 
 /// A device on the strip as a place to drop on, by its key (see `key_of`), its mark's middle on the screen at `at`:
@@ -770,13 +777,18 @@ mod tests {
         let alone = root.join("alone.pdf");
         std::fs::write(&alone, b"c").unwrap();
         let given = [Content::Text("见面地点\n东门".into()), Content::Files(vec![trip.clone(), alone.clone()]), Content::Text("https://glancepc.com".into())];
-        let files = outgoing(&given, &root.join("written"));
+        let files = outgoing(&given, &root.join("written")).unwrap();
         let names: Vec<&str> = files.iter().map(Part::name).collect();
         assert_eq!(names, ["trip/a.jpg", "trip/day 2/b.jpg", "alone.pdf", "见面地点.txt", "httpsglancepc.com.txt"]);
         assert_eq!(files[1], Part::File(trip.join("day 2").join("b.jpg"), "trip/day 2/b.jpg".into()));
         assert_eq!(files[3], Part::Words("见面地点\n东门".into(), "见面地点.txt".into()));
         assert!(matches!(&files[4], Part::Words(words, _) if words == "https://glancepc.com"));
         assert!(!root.join("written").exists(), "nothing written for words");
+        // One of them gone, or a folder in one of them not to be read: none is sent, as if the rest were all.
+        std::fs::remove_file(&alone).unwrap();
+        assert_eq!(outgoing(&given, &root.join("written")), Err(Unread("alone.pdf".into())));
+        // (A folder gone as it is come to stands for one that cannot be read.)
+        assert_eq!(within(&trip.join("day 3"), "trip/day 3", &mut Vec::new()), Err(Unread("day 3".into())));
         let _ = std::fs::remove_dir_all(&root);
     }
 

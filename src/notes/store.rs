@@ -13,8 +13,10 @@
 //! - Taken away to the Recycle Bin, not deleted (where a folder has none, Windows asks first).
 
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// A note's colour, as its card shows it.
@@ -157,15 +159,14 @@ impl Folder {
     /// note never put over a file that took its name).
     fn put(&self, name: &str, text: &str, was: Option<Stamp>) -> std::io::Result<Written> {
         let path = self.path.join(name);
-        let beside = self.path.join(format!(".{name}.glance-writing"));
         let bytes = text.as_bytes();
-        std::fs::write(&beside, bytes)?;
+        let beside = self.beside(name, "writing", bytes)?;
         let placed = match was {
             None => crate::os::move_new(&beside, &path),
             Some(was) => {
                 // (Kept under a name of its own each time: one left by a save cut short, never looked at, is never
                 // written over or taken away by the next.)
-                let displaced = self.free_hidden(&format!(".{name}.glance-was"));
+                let displaced = self.hidden(name, "was");
                 match put_over(&beside, &path, &displaced) {
                     Ok(()) => {
                         let as_read = std::fs::read(&displaced).is_ok_and(|displaced| was.same(&Stamp::of(&displaced, 0)));
@@ -175,12 +176,19 @@ impl Folder {
                         let _ = std::fs::remove_file(&displaced);
                         Ok(())
                     }
-                    // (Its file moved to where it is kept, and this not put in its place: put back where it was.)
-                    Err(error) if error.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) => {
-                        let _ = crate::os::move_new(&displaced, &path);
+                    // (Its file moved to where it is kept, and this not put in its place: put back where it was. Another put
+                    // there meanwhile stays, and it goes to a conflict's copy unless it is the one read, which both follow.)
+                    Err(error) => {
+                        if let Ok(kept) = std::fs::read(&displaced) {
+                            let back = crate::os::move_new(&displaced, &path).is_ok();
+                            if !back && was.same(&Stamp::of(&kept, 0)) {
+                                std::fs::remove_file(&displaced)?;
+                            } else if !back {
+                                self.put_new_named(&self.apart_name(name), &displaced)?;
+                            }
+                        }
                         Err(error)
                     }
-                    Err(error) => Err(error),
                 }
             }
         };
@@ -189,13 +197,30 @@ impl Folder {
             // have written meanwhile.)
             Ok(()) => Ok(Written::Done(Stamp::of(bytes, written_ms(&path).unwrap_or_default()))),
             Err(error) => {
-                let _ = std::fs::remove_file(&beside);
+                self.not_placed(name, &beside, bytes)?;
                 match error.kind() {
                     std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound => self.apart(name, text),
                     _ => Err(error),
                 }
             }
         }
+    }
+
+    /// The file at `beside`, written as `bytes` for the note `name` and not put in its place, gone again. Another there in
+    /// its stead is the one that was in the note's place (see `put_over`), and is put back there, or, that place
+    /// taken, in a conflict's copy.
+    fn not_placed(&self, name: &str, beside: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        match std::fs::read(beside) {
+            Ok(now) if now == bytes => _ = std::fs::remove_file(beside),
+            Ok(_) => {
+                if crate::os::move_new(beside, &self.path.join(name)).is_err() {
+                    self.put_new_named(&self.apart_name(name), beside)?;
+                }
+            }
+            // (Gone, or not to be read now, when it is not known whose it is: left.)
+            Err(_) => {}
+        }
+        Ok(())
     }
 
     /// `text` put in the place of the note `name` just now, and the file it took the place of (kept at `displaced`)
@@ -207,7 +232,7 @@ impl Folder {
         // In its place still what was written here, kept apart now: taken away; anything else there is another's, and
         // stays. Moved aside first, in one move, and looked at where no one else writes: looked at in its place and
         // then taken away by its name, a file written there in between was taken away in its stead.
-        let taken = self.free_hidden(&format!(".{name}.glance-taken"));
+        let taken = self.hidden(name, "taken");
         if crate::os::move_new(&path, &taken).is_ok() {
             if std::fs::read(&taken).is_ok_and(|now| now == text.as_bytes()) {
                 std::fs::remove_file(&taken)?;
@@ -224,17 +249,17 @@ impl Folder {
 
     /// What was written here as the note `name` put in a conflict's copy beside it (never over another file).
     fn apart(&self, name: &str, text: &str) -> std::io::Result<Written> {
-        let beside = self.path.join(format!(".{name}.glance-apart"));
-        std::fs::write(&beside, text.as_bytes())?;
+        let beside = self.beside(name, "apart", text.as_bytes())?;
         let apart = self.put_new_named(&self.apart_name(name), &beside).inspect_err(|_| {
             let _ = std::fs::remove_file(&beside);
         })?;
         let written = written_ms(&self.path.join(&apart)).unwrap_or_default();
         // (In the colour of the note it is kept apart from.)
-        let mut kept = self.kept();
-        if let Some(colour) = kept.colours.get(name).copied() {
-            kept.colours.insert(apart.clone(), colour);
-            let _ = self.keep(&kept);
+        if let Ok(mut kept) = self.to_change() {
+            if let Some(colour) = kept.colours.get(name).copied() {
+                kept.colours.insert(apart.clone(), colour);
+                let _ = self.keep(&kept);
+            }
         }
         Ok(Written::Apart(apart, Stamp::of(text.as_bytes(), written)))
     }
@@ -262,22 +287,32 @@ impl Folder {
         }
     }
 
-    /// `name` (a file of Glance's own, hidden by its dot), or with a number after it, a name no file has.
-    fn free_hidden(&self, name: &str) -> PathBuf {
-        let mut candidate = self.path.join(name);
-        let mut more = 2;
-        while candidate.exists() {
-            candidate = self.path.join(format!("{name}.{more}"));
-            more += 1;
-        }
-        candidate
+    /// A file of Glance's own beside the note `name`, for `what`: hidden by its dot, and by a name no other has, whoever
+    /// writes in the folder at the same time (Glance on another PC that shares or syncs it among them).
+    fn hidden(&self, name: &str, what: &str) -> PathBuf {
+        let own = RandomState::new().build_hasher().finish();
+        // (Of a long name its beginning, that the whole is no longer than a name may be.)
+        let name: String = name.chars().take(100).collect();
+        self.path.join(format!(".{name}.{own:016x}.glance-{what}"))
+    }
+
+    /// `bytes` written beside the note `name` in a new file, to be given a name of the folder's (see `hidden`). Where it is.
+    fn beside(&self, name: &str, what: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        let path = self.hidden(name, what);
+        // (On the disk before it takes the note's place, which a power cut would else leave with neither's words.)
+        let mut file = std::fs::File::create_new(&path)?;
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        written.inspect_err(|_| {
+            let _ = std::fs::remove_file(&path);
+        })?;
+        Ok(path)
     }
 
     /// `text` in the file `name`: written beside it first, then put in its place.
     fn replace(&self, name: &str, text: &str) -> std::io::Result<()> {
         let path = self.path.join(name);
-        let beside = self.path.join(format!(".{name}.glance-writing"));
-        std::fs::write(&beside, text.as_bytes())?;
+        let beside = self.beside(name, "writing", text.as_bytes())?;
         std::fs::rename(&beside, &path).inspect_err(|_| {
             let _ = std::fs::remove_file(&beside);
         })
@@ -305,9 +340,10 @@ impl Folder {
         candidate
     }
 
-    /// The note `name`'s colour kept as `colour`.
+    /// The note `name`'s colour kept as `colour`. An error too where the colours kept cannot be read now: the others' would
+    /// be lost.
     pub fn colour(&self, name: &str, colour: Colour) -> std::io::Result<()> {
-        let mut kept = self.kept();
+        let mut kept = self.to_change()?;
         kept.colours.insert(name.to_string(), colour);
         self.keep(&kept)
     }
@@ -316,14 +352,21 @@ impl Folder {
     pub fn take_away(&self, name: &str) -> bool {
         let taken = recycle(&self.path.join(name));
         if taken {
-            let mut kept = self.kept();
-            if kept.colours.remove(name).is_some() {
-                let _ = self.keep(&kept);
+            if let Ok(mut kept) = self.to_change() {
+                if kept.colours.remove(name).is_some() {
+                    let _ = self.keep(&kept);
+                }
             }
         }
         taken
     }
 
+    /// What is kept, to be written again with a change to it.
+    fn to_change(&self) -> std::io::Result<Kept> {
+        Ok(crate::kept::json(&self.path.join(KEPT))?.unwrap_or_default())
+    }
+
+    /// What is kept, to be shown.
     fn kept(&self) -> Kept {
         std::fs::read(self.path.join(KEPT)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
     }
@@ -405,22 +448,21 @@ fn system_code_page(_: &[u8]) -> Option<String> {
     None
 }
 
-/// What `ReplaceFileW` says when the file replaced was moved to where it is kept and the new one could not be put in
-/// its place (winerror.h's `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`): the file is then only where it is kept.
-const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
-
-/// The file at `from` put in the place of the one at `to`, which is kept as `kept` (gone: `NotFound`).
-#[cfg(windows)]
+/// The file at `from` put in the place of the one at `to`, which is kept as `kept`, a name no file has (gone: `NotFound`).
+/// Where it could not be, what was at `to` is there still, or is as `kept`. In two moves, each done in one step and over
+/// no file: of many doing it at once one alone moves what is there, and none puts its own over another's. (`ReplaceFileW`
+/// goes by the file it opened, wherever that is by then: two at once, one's words went under the other's.)
 fn put_over(from: &Path, to: &Path, kept: &Path) -> std::io::Result<()> {
-    use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
-    let name = |path: &Path| windows::core::HSTRING::from(path.as_os_str());
-    unsafe { ReplaceFileW(&name(to), &name(from), &name(kept), REPLACE_FILE_FLAGS(0), None, None) }.map_err(|error| std::io::Error::from_raw_os_error(error.code().0 & 0xFFFF))
-}
-
-#[cfg(not(windows))]
-fn put_over(from: &Path, to: &Path, kept: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(to, kept)?;
-    std::fs::rename(from, to)
+    #[cfg(windows)]
+    {
+        // (Made when the one before it was, as its folder shows.)
+        use std::os::windows::fs::FileTimesExt;
+        if let Ok(created) = std::fs::metadata(to).and_then(|meta| meta.created()) {
+            let _ = std::fs::File::options().write(true).open(from).and_then(|file| file.set_times(std::fs::FileTimes::new().set_created(created)));
+        }
+    }
+    crate::os::move_new(to, kept)?;
+    crate::os::move_new(from, to)
 }
 
 /// When the file at `path` was last written (ms since 1970).
@@ -462,6 +504,50 @@ mod tests {
         let path = crate::test_path(&format!("notes-{test}"));
         let _ = std::fs::remove_dir_all(&path);
         Folder { path, apart: "（冲突副本）" }
+    }
+
+    /// The file at `path` there and not to be read as `work` is done: held by another program on Windows, the user not let
+    /// to read it elsewhere.
+    fn unread<T>(path: &Path, work: impl FnOnce() -> T) -> T {
+        let file = std::fs::File::open(path).unwrap();
+        #[cfg(windows)]
+        file.lock().unwrap();
+        #[cfg(unix)]
+        let may = |mode| file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        #[cfg(unix)]
+        may(0);
+        assert!(std::fs::read(path).is_err());
+        let done = work();
+        #[cfg(windows)]
+        file.unlock().unwrap();
+        #[cfg(unix)]
+        may(0o600);
+        done
+    }
+
+    /// The colours kept, there and not to be read as one is changed or a conflict's copy made: what is
+    /// kept is not written over, and the others' colours are there after.
+    #[test]
+    fn colours_that_cannot_be_read_are_not_written_over() {
+        let folder = folder("colours-unread");
+        std::fs::create_dir_all(&folder.path).unwrap();
+        folder.write("a.md", "a", None).unwrap();
+        folder.colour("a.md", Colour::Green).unwrap();
+        folder.colour("b.md", Colour::Pink).unwrap();
+        let kept = folder.path.join(KEPT);
+        let changed = unread(&kept, || {
+            let changed = folder.colour("c.md", Colour::Grey);
+            assert!(matches!(folder.write("a.md", "another", None).unwrap(), Written::Apart(..)));
+            changed
+        });
+        assert_eq!(folder.kept().colours.get("b.md"), Some(&Colour::Pink));
+        assert!(changed.is_err());
+        folder.colour("c.md", Colour::Grey).unwrap();
+        assert_eq!(folder.kept().colours.len(), 3);
+        // Kept as nothing Glance understands: put aside as it is, not written over.
+        std::fs::write(&kept, "{").unwrap();
+        folder.colour("c.md", Colour::Grey).unwrap();
+        assert_eq!((folder.kept().colours.len(), std::fs::read(folder.path.join(format!("{KEPT}.unread"))).unwrap()), (1, b"{".to_vec()));
     }
 
     /// A note written, read back as written, its title its first line with words; a new note named by its title, a
@@ -533,11 +619,38 @@ mod tests {
     fn keeps_what_a_save_cut_short_left() {
         let folder = folder("cut-short");
         let Written::Done(stamp) = folder.write("a.md", "one", None).unwrap() else { panic!("written") };
+        // (By the name it was left under before each had one of its own.)
         std::fs::write(folder.path.join(".a.md.glance-was"), "left by a save cut short").unwrap();
         assert!(matches!(folder.write("a.md", "two", Some(stamp)).unwrap(), Written::Done(_)));
         assert_eq!(std::fs::read_to_string(folder.path.join(".a.md.glance-was")).unwrap(), "left by a save cut short");
-        assert!(!folder.path.join(".a.md.glance-was.2").exists());
+        assert_eq!(std::fs::read_dir(&folder.path).unwrap().count(), 2, "its own taken away");
         assert_eq!(folder.read("a.md").unwrap().0, "two");
+        let _ = std::fs::remove_dir_all(&folder.path);
+    }
+
+    /// Many writing one note at once, each having read it as it was (as Glance on several PCs does in a folder they
+    /// share): the words of each are in a note after, its own or a conflict's copy, and nothing is left of the writing.
+    #[test]
+    fn what_each_of_many_writes_at_once_is_there_after() {
+        let folder = folder("many");
+        for round in 0..20 {
+            let _ = std::fs::remove_dir_all(&folder.path);
+            let Written::Done(stamp) = folder.write("a.md", "as it was", None).unwrap() else { panic!("written") };
+            let texts: Vec<String> = (0..6).map(|n| format!("words of {n}, round {round}")).collect();
+            std::thread::scope(|scope| {
+                for text in &texts {
+                    // (Windows may refuse one that comes as another is in the midst of it: what is not written is held by whoever
+                    // writes it, and written again.)
+                    scope.spawn(|| (0..100).any(|_| folder.write("a.md", text, Some(stamp)).is_ok() || { std::thread::sleep(std::time::Duration::from_millis(2)); false }));
+                }
+            });
+            let mut there: Vec<String> = folder.notes().into_iter().map(|note| note.text).filter(|text| text != "as it was").collect();
+            there.sort();
+            there.dedup();
+            assert_eq!(there, texts);
+            let left: Vec<_> = std::fs::read_dir(&folder.path).unwrap().flatten().map(|entry| entry.file_name()).filter(|name| name.to_string_lossy().starts_with('.')).collect();
+            assert!(left.is_empty(), "{left:?}");
+        }
         let _ = std::fs::remove_dir_all(&folder.path);
     }
 

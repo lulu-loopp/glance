@@ -11,7 +11,7 @@ use super::drop::Dragged;
 use super::folder::Folder;
 use super::keep::{Keep, Refused};
 use super::shelf::Item;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::w;
@@ -427,6 +427,7 @@ pub fn caught(dragged: Dragged, edge: Option<crate::settings::Edge>, lands: Land
         // thread of their own: a path on a drive slow to answer would else hold the station's thread, and the
         // clipboard with it.)
         if let Dragged::Dropped(given) = dragged {
+            KEPT_AT_HAND.store(super::drag::under_way(), Ordering::Relaxed);
             let paths: Vec<std::path::PathBuf> = given.iter().flat_map(|content| if let Content::Files(paths) = content { paths.clone() } else { Vec::new() }).collect();
             let urls: Vec<String> = given.iter().filter_map(|content| if let Content::Text(text) = content { Some(text.trim().to_string()) } else { None }).collect();
             std::thread::spawn(move || {
@@ -786,6 +787,9 @@ fn run(asks: Receiver<Ask>) {
     }
 }
 
+/// Whether what is dragged off the station was let go of in quick launch.
+static KEPT_AT_HAND: AtomicBool = AtomicBool::new(false);
+
 /// What was asked to be dragged off the station, dragged as one (outside `with_station`: the drag's own loop passes the
 /// station's messages on meanwhile, which find it free), its own files held meanwhile, and what of it is on it taken
 /// off after, where the settings say so. Called after each of the station's messages (those the drag's own loop passes
@@ -801,6 +805,7 @@ fn drag_off() {
         return;
     }
     let contents: Vec<Content> = leaving.iter().map(|one| one.content.clone()).collect();
+    KEPT_AT_HAND.store(false, Ordering::Relaxed);
     let dragged = super::drag::drag(&contents, leaving.iter().any(|one| one.stays_here), thread);
     // Let go on a device nearby: sent to it, its own files held till the sending is over, and left on it.
     let sent = if dragged == Some(super::drag::Dragged::Taken) { super::send::taken() } else { None };
@@ -813,7 +818,9 @@ fn drag_off() {
             None => held.for_each(|name| station.keep.folder.let_go(&name)),
         }
         let remove = crate::app().settings.lock().unwrap().station.remove_after_drag;
-        if remove && dragged == Some(super::drag::Dragged::Taken) && sent.is_none() {
+        // (Let go of in quick launch, it stays: that keeps where it is, which may be on the station itself, and words not at all.)
+        let stays = sent.is_some() || KEPT_AT_HAND.load(Ordering::Relaxed);
+        if remove && dragged == Some(super::drag::Dragged::Taken) && !stays {
             // (Parts of one, the last first: each taken off leaves those before it where they were.)
             let mut parts: Vec<(u64, usize)> = leaving.iter().filter_map(|one| one.id).filter_map(|(id, part)| Some((id, part?))).collect();
             parts.sort_by(|one, other| other.cmp(one));
@@ -829,7 +836,7 @@ fn drag_off() {
     // (Its files told apart on a thread of their own: a folder's are listed one by one, on a drive slow to answer
     // perhaps.)
     if let Some((job, to)) = sent {
-        std::thread::spawn(move || crate::nearby::send(job, &to, &super::send::outgoing(&contents, &super::send::folder_of(job))));
+        std::thread::spawn(move || crate::nearby::send_given(job, &to, &contents));
     }
     // (Said once it is shown as it is after: taken off it, it is gone as it is put down, see `carry`.)
     super::drag::ended(dragged.unwrap_or(super::drag::Dragged::Not));
@@ -1245,7 +1252,7 @@ impl Station {
         let job = crate::nearby::job();
         self.sending.insert(job, held);
         super::send::sent_from_menu(job, &to);
-        std::thread::spawn(move || crate::nearby::send(job, &to, &super::send::outgoing(&contents, &super::send::folder_of(job))));
+        std::thread::spawn(move || crate::nearby::send_given(job, &to, &contents));
     }
 
     /// What `given` dragged off it gives (see `drag_off`), its own files held meanwhile: none where it is no longer

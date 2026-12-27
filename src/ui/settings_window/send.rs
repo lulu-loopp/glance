@@ -919,6 +919,7 @@ impl Ui {
                 Sending::Pin { .. } => (Cow::Borrowed(pick(lang, "需要 PIN 码", "PIN required")), false, Some(*job), None),
                 Sending::Cancelled => (Cow::Borrowed(pick(lang, "已取消", "Canceled")), false, None, None),
                 Sending::Failed { .. } => (Cow::Borrowed(pick(lang, "发送失败", "Couldn't send")), false, None, None),
+                Sending::Unread { name } => (Cow::Owned(if lang == Lang::Zh { format!("无法读取“{name}”，未发送") } else { format!("Couldn't read \"{name}\". Nothing was sent") }), false, None, None),
             }),
         };
         match state {
@@ -1172,10 +1173,7 @@ impl Ui {
         let job = crate::nearby::job();
         let contents: Vec<Content> = self.send.chosen.iter().map(|chosen| chosen.content.clone()).collect();
         let to = fingerprint.clone();
-        std::thread::spawn(move || {
-            let files = crate::station::send::outgoing(&contents, &crate::station::send::folder_of(job));
-            crate::nearby::send(job, &to, &files);
-        });
+        std::thread::spawn(move || crate::nearby::send_given(job, &to, &contents));
         self.send.jobs.push(Job { to: fingerprint, job, over_at: None });
     }
 

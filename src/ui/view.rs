@@ -6554,6 +6554,8 @@ fn sending_said(sending: &crate::nearby::Sending, lang: Lang) -> String {
         Sending::Pin { .. } => lang.pick("需要 PIN 码", "PIN required").into(),
         Sending::Cancelled => lang.pick("已取消", "Canceled").into(),
         Sending::Failed { .. } => lang.pick("发送失败", "Couldn't send").into(),
+        // (Which one, the page of sendings says.)
+        Sending::Unread { .. } => lang.pick("无法读取文件", "Couldn't read a file").into(),
     }
 }
 
