@@ -418,6 +418,17 @@ impl Machine {
         self.viewing == Viewing::Reached && self.came.is_some_and(|came| came.elapsed() < within)
     }
 
+    /// This PC's clock set back to `now` since its last sample came: its samples, told by this PC's clock, are ahead of it,
+    /// and those that come would all be older than them. They are moved back with it, the last to as long ago as it came.
+    /// Where that is not known (read back as Glance started), those ahead are let go of.
+    fn follow_clock(&mut self, now: u64) {
+        let Some(last) = self.history.latest().map(|last| last.t).filter(|last| *last > now) else { return };
+        match self.came {
+            Some(came) => self.history.earlier(last - now.saturating_sub(came.elapsed().as_millis() as u64)),
+            None => self.history.until(now),
+        }
+    }
+
     /// How many samples of it are kept: its longest chart span's, and some.
     fn keep(&self) -> usize {
         (LONGEST_SPAN_MS / self.interval_ms.max(100)) as usize + 16
@@ -517,13 +528,16 @@ pub fn machine_told(pc: &str, info: Value, interval_ms: u64) {
 }
 
 /// The helper told samples of a PC viewed, oldest first: kept (none older than the last kept), what they show taken in.
+/// Its readings are current by those kept alone: any other tells nothing of how it is now.
 pub fn samples_told(pc: &str, samples: Vec<Value>) {
     let samples: Vec<Sample> = samples.into_iter().filter_map(|sample| serde_json::from_value(sample).map_err(|error| crate::journal::note(format!("pcs: a sample {pc} told is not understood ({error})"))).ok()).collect();
     if samples.is_empty() {
         return;
     }
     changing(pc, |machine| {
+        machine.follow_clock(crate::station::now_ms());
         let keep = machine.keep();
+        let known = machine.history.latest().map(|last| last.t);
         for sample in samples {
             if machine.history.latest().is_some_and(|last| last.t >= sample.t) {
                 continue;
@@ -531,7 +545,9 @@ pub fn samples_told(pc: &str, samples: Vec<Value>) {
             machine.seen.note(&sample);
             machine.history.push(sample, keep);
         }
-        machine.came = Some(Instant::now());
+        if machine.history.latest().map(|last| last.t) != known {
+            machine.came = Some(Instant::now());
+        }
     });
     kept::changed();
 }
@@ -816,6 +832,42 @@ mod tests {
         machine.hello = Some(Hello { reached: true, view: true, ..Hello::default() });
         assert!(reached(Some(&machine)));
         assert!(reached(None));
+    }
+
+    /// This PC's clock set back while a PC is viewed: its samples go on coming, those kept moved back with the clock, as
+    /// far apart as they were. Those of a run before, ahead of the clock now, are let go of. Samples that tell nothing
+    /// new do not make its readings current.
+    #[test]
+    fn a_clock_set_back_does_not_stop_the_readings() {
+        let _pretending = crate::pretending();
+        let base = crate::ui::view::tests::sample(Some(3.2), None, None);
+        let value = |t: u64| serde_json::to_value(Sample { t, ..base.clone() }).unwrap();
+        let now = crate::station::now_ms();
+        let times = |pc: &str| machine(pc, |machine| machine.history.samples().iter().map(|sample| sample.t).collect::<Vec<_>>()).unwrap();
+        let pc = "TEST-CLOCK-BACK";
+        changing(pc, |machine| (machine.interval_ms, machine.viewing) = (1000, Viewing::Reached));
+        let ahead = now + 600_000;
+        samples_told(pc, vec![value(ahead - 2_000), value(ahead - 1_000)]);
+        // (Two seconds go by.)
+        changing(pc, |machine| machine.came = machine.came.map(|came| came - Duration::from_secs(2)));
+        samples_told(pc, vec![value(now - 1_000), value(now)]);
+        let kept = times(pc);
+        assert_eq!(kept.len(), 4, "{kept:?}");
+        assert_eq!((kept[1] - kept[0], &kept[2..]), (1_000, [now - 1_000, now].as_slice()));
+        assert!((now - 2_000..now - 1_000).contains(&kept[1]), "as long ago as it came");
+        // (None of these are new: they say nothing of how it is now.)
+        changing(pc, |machine| machine.came = None);
+        samples_told(pc, vec![value(now - 1_000)]);
+        assert!(!machine(pc, Machine::current).unwrap());
+        // (Known from before Glance started: when they came is not known.)
+        let pc = "TEST-CLOCK-BACK-KEPT";
+        changing(pc, |machine| {
+            machine.interval_ms = 1000;
+            [now - 5_000, now + 600_000].into_iter().for_each(|t| machine.history.push(Sample { t, ..base.clone() }, 10));
+        });
+        samples_told(pc, vec![value(now)]);
+        assert_eq!(times(pc), [now - 5_000, now]);
+        ["TEST-CLOCK-BACK", pc].iter().for_each(|pc| drop(MACHINES.lock().unwrap().remove(*pc)));
     }
 
     /// A PC viewed keeps its samples in order (none older than the last), its longest chart span's, and what they

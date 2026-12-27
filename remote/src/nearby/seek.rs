@@ -75,7 +75,8 @@ pub(super) fn ask(receiver: &Receiver, pc: &str, method: &str, path: &str, body:
                     asked = Asked::Answered(status, serde_json::from_slice(&answer).unwrap_or_default());
                     break;
                 }
-                Ok(Err(_)) | Err(_) if breakable.broken() => {
+                // (Its time over, what waits on the connection may say so a moment before it is broken off for that.)
+                Ok(Err(_)) | Err(_) if breakable.broken() || Instant::now() >= until => {
                     asked = Asked::Broken;
                     break;
                 }

@@ -386,6 +386,20 @@ fn a_pc_viewed_tells_its_folders_where_they_changed() {
     assert_eq!(next("")["folders"], changed);
 }
 
+/// This PC's clock set back while it is viewed, or within the history Glance tells: its samples go on being told, those
+/// before them moved back with the clock.
+#[test]
+fn the_mirror_goes_on_as_the_clock_is_set_back() {
+    let mirror = pcs::Mirror::default();
+    mirror.testing_watch();
+    mirror.machine(json!({ "cpu_name": "Ryzen" }), 1000);
+    let now = pcs::now_ms();
+    mirror.samples(vec![sample(now + 599_000), sample(now + 600_000), sample(now - 2_000)]);
+    assert_eq!(mirror.testing_span(), (now - 4_000, now - 2_000, 3));
+    mirror.samples(vec![sample(now - 1_000), sample(now - 1_000)]);
+    assert_eq!(mirror.testing_span(), (now - 4_000, now - 1_000, 4));
+}
+
 /// The mirror keeps the last 300 s of samples by their times, numbered as they came, none older than the last.
 #[test]
 fn the_mirror_keeps_the_longest_chart() {

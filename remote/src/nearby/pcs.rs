@@ -96,6 +96,18 @@ impl Mirrored {
     fn last_time(&self) -> Option<u64> {
         self.samples.back().map(|(_, t, _)| *t)
     }
+
+    /// This PC's clock set back to `now` since the last sample was read, and one read at `t` by it now: those kept are
+    /// ahead of the clock, and it would be older than them. They are moved back with it, the last to an interval before
+    /// `t`.
+    fn follow_clock(&mut self, t: u64, now: u64) {
+        let Some(last) = self.last_time().filter(|last| t < *last && *last > now) else { return };
+        let by = last - t.saturating_sub(self.interval_ms.max(1));
+        for (_, t, sample) in &mut self.samples {
+            *t = t.saturating_sub(by);
+            sample["t"] = json!(*t);
+        }
+    }
 }
 
 /// The readings of this PC as its Glance tells them, kept while someone views it.
@@ -142,6 +154,7 @@ impl Mirror {
         }
         for sample in samples {
             let Some(t) = sample.get("t").and_then(Value::as_u64) else { continue };
+            kept.follow_clock(t, now_ms());
             if kept.last_time().is_some_and(|last| t <= last) {
                 continue;
             }

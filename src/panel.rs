@@ -6805,6 +6805,19 @@ impl History {
         let from = (now.len() + 1).saturating_sub(keep);
         *now = now[from..].iter().cloned().chain(std::iter::once(sample)).collect();
     }
+
+    /// The clock was set back, and those read ahead of it now are moved to it: all `by` ms earlier, as far apart as they
+    /// were.
+    pub fn earlier(&self, by: u64) {
+        let mut now = self.now.lock().unwrap();
+        *now = now.iter().map(|sample| Arc::new(Sample { t: sample.t.saturating_sub(by), ..Sample::clone(sample) })).collect();
+    }
+
+    /// Those read after `t` let go of.
+    pub fn until(&self, t: u64) {
+        let mut now = self.now.lock().unwrap();
+        *now = now.iter().filter(|sample| sample.t <= t).cloned().collect();
+    }
 }
 
 /// What the readings are drawn with at this moment.
