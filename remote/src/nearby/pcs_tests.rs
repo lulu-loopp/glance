@@ -920,7 +920,15 @@ fn a_look_is_asked_by_where_its_path_really_leads() {
     let junction = |link: &Path, to: &Path| assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(to).output().unwrap().status.success());
     junction(&folder.join("link"), &folder.join("real"));
     let app_data = PathBuf::from(std::env::var("APPDATA").unwrap());
-    junction(&folder.join("secret"), &app_data);
+    // (Taken away however the test ends: left behind, whatever clears the folder may go through it into the user's own.)
+    struct Unlinked(std::path::PathBuf);
+    impl Drop for Unlinked {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let secret = Unlinked(folder.join("secret"));
+    junction(&secret.0, &app_data);
     *both.heard.reply.lock().unwrap() = Some(Ok(json!({ "name": "a.txt", "size": 1, "picture": null })));
     let look = |path: PathBuf| asked_as(&both, "POST", "/look", json!({ "path": path, "side": 400 }).to_string().as_bytes(), true);
     assert_eq!(look(folder.join("link").join("a.txt")).0, 200);
@@ -930,7 +938,7 @@ fn a_look_is_asked_by_where_its_path_really_leads() {
     assert_eq!(look(folder.join("secret")), (403, json!({ "message": "cannot be read" })));
     assert_eq!(both.heard.questions.lock().unwrap().len(), 1);
     std::fs::remove_dir(folder.join("link")).unwrap();
-    std::fs::remove_dir(folder.join("secret")).unwrap();
+    drop(secret);
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
