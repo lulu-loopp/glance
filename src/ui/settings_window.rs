@@ -9550,7 +9550,8 @@ impl Ui {
             // (no receiving, no PC paired): a PC is paired from here, both PCs running it, see `nearby::want_to_send`.)
             crate::nearby::want_to_send();
             self.next_frame = self.next_frame.min(now + Duration::from_millis(500));
-        } else {
+        } else if self.page != Page::Nearby {
+            // (That page asks them itself, see `send_tick`.)
             self.announced_at = None;
         }
     }

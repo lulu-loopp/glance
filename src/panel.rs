@@ -2226,8 +2226,10 @@ impl Controller {
                 let under = unsafe { windows::Win32::UI::WindowsAndMessaging::GetAncestor(windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(at), windows::Win32::UI::WindowsAndMessaging::GA_ROOT) };
                 crate::station::run::areas().iter().filter(|(window, _, lands)| *lands == crate::station::run::Lands::Station && *window == under).any(|(_, area, _)| at.x >= area.left && at.x < area.right && at.y >= area.top && at.y < area.bottom)
             });
-            // (Not while a note is written in where it is: Ctrl+V is its own.)
-            let over_station = over_station && !widgets.writing();
+            // (Not while something of Glance's that is written in has the keys, a note where it is, a to-do, a name, a
+            // window of its own in front: Ctrl+V is its own.)
+            let writing = widgets.writing() || panels.iter().any(|panel| crate::ui::todo::writing(panel.window.hwnd) || crate::ui::naming::writing(panel.window.hwnd)) || own_window_in_front(&panels, &widgets);
+            let over_station = over_station && !writing;
             if over_station != paste {
                 paste = over_station;
                 unsafe {
@@ -2239,9 +2241,7 @@ impl Controller {
                 }
             }
             // Ctrl+A taken while the pointer is over a list of things that may be chosen together, and only then, nothing
-            // of Glance's that is written in having the keys (a note written in where it is, a to-do, a window of its
-            // own in front): else it is every program's, and that one's own select-all.
-            let writing = widgets.writing() || panels.iter().any(|panel| crate::ui::todo::writing(panel.window.hwnd) || crate::ui::naming::writing(panel.window.hwnd)) || own_window_in_front(&panels, &widgets);
+            // of Glance's that is written in having the keys: else it is every program's, and that one's own select-all.
             let all_wanted = !writing && !crate::station::catch::dragging() && list_under(&panels, &widgets).is_some();
             if all_wanted != choose_all {
                 choose_all = all_wanted;

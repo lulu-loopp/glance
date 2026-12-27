@@ -380,8 +380,9 @@ impl Ui {
             changed = true;
         }
         changed |= self.adding_heard(&shown, now);
-        // (Where other devices reach this PC, asked of the helper while the page shows and it has not told.)
-        if self.page == Page::Nearby && shown.there && shown.me.is_none() && self.announced_at.is_none_or(|at| now.duration_since(at) >= ANNOUNCE_EVERY) {
+        // (The devices nearby asked to say themselves while the page lists them, each forgotten where it is not heard for three
+        // minutes, there or not. Where they reach this PC is told by it too.)
+        if self.page == Page::Nearby && shown.there && self.announced_at.is_none_or(|at| now.duration_since(at) >= ANNOUNCE_EVERY) {
             crate::nearby::announce();
             self.announced_at = Some(now);
         }
@@ -1134,6 +1135,7 @@ impl Ui {
             Target::SendRemove(id) => self.send.chosen.retain(|chosen| chosen.id != id),
             Target::SendRefresh => {
                 crate::nearby::announce();
+                self.announced_at = Some(Instant::now());
             }
             Target::SendCancel(job) => {
                 crate::nearby::cancel(job);

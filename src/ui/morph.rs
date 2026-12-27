@@ -18,8 +18,9 @@ pub enum Op {
     /// A note's words in Markdown, written in lines in their box (see `Canvas::markdown`).
     Markdown { text: String, font: Font, inks: Inks, x: f32, y: f32, w: f32, h: f32, scrolled: f32 },
     /// To a box, or (`part`) the part of it a fraction fills, from its bottom or its left (see `Canvas::clip_part`), what
-    /// is drawn fading out over its last `fades` at its left and its right (see `Canvas::clip_fading`).
-    Clip { x: f32, y: f32, w: f32, h: f32, part: Option<(f32, bool)>, fades: (f32, f32) },
+    /// is drawn fading out over its last `fades` at its left and its right (see `Canvas::clip_fading`). `own`: begun by
+    /// the thing drawn itself (what is filled of a bar), not by what it is drawn in: it goes where the thing goes.
+    Clip { x: f32, y: f32, w: f32, h: f32, part: Option<(f32, bool)>, fades: (f32, f32), own: bool },
     Unclip,
     Fill { color: Color, x: f32, y: f32, w: f32, h: f32 },
     Rounded { color: Color, x: f32, y: f32, w: f32, h: f32, radius: f32 },
@@ -61,6 +62,13 @@ impl Bounds {
     fn union(self, other: Bounds) -> Bounds {
         let (x, y) = (self.x.min(other.x), self.y.min(other.y));
         Bounds { x, y, w: (self.x + self.w).max(other.x + other.w) - x, h: (self.y + self.h).max(other.y + other.h) - y }
+    }
+
+    /// What of it is in `room`: none where they are apart.
+    fn within(self, room: Bounds) -> Option<Bounds> {
+        let (x, y) = (self.x.max(room.x), self.y.max(room.y));
+        let (w, h) = ((self.x + self.w).min(room.x + room.w) - x, (self.y + self.h).min(room.y + room.h) - y);
+        (w >= 0.0 && h >= 0.0).then_some(Bounds { x, y, w, h })
     }
 }
 
@@ -192,9 +200,9 @@ impl Op {
                 let x = if align == Align::End { start.x + inked - width } else { start.x };
                 Op::Text { text, font, color, x, y: start.y, width, align, inked, scale: map.length(scale) }
             }
-            Op::Clip { x, y, w, h, part, fades } => {
+            Op::Clip { x, y, w, h, part, fades, own } => {
                 let (x, y, w, h) = rect(x, y, w, h);
-                Op::Clip { x, y, w, h, part, fades: (map.length(fades.0), map.length(fades.1)) }
+                Op::Clip { x, y, w, h, part, fades: (map.length(fades.0), map.length(fades.1)), own }
             }
             Op::Markdown { text, font, inks, x, y, w, h, scrolled } => {
                 let (x, y, w, h) = rect(x, y, w, h);
@@ -268,13 +276,13 @@ impl Op {
                     vec![old.faded(1.0 - t), new.faded(t)]
                 }
             }
-            (Op::Clip { x: ax, y: ay, w: aw, h: ah, part: ap, fades: af }, Op::Clip { x: bx, y: by, w: bw, h: bh, part: bp, fades: bf }) => {
+            (Op::Clip { x: ax, y: ay, w: aw, h: ah, part: ap, fades: af, .. }, Op::Clip { x: bx, y: by, w: bw, h: bh, part: bp, fades: bf, own }) => {
                 // (A part of the same kind each way, filled between; else as it comes to be.)
                 let part = match (ap, bp) {
                     (Some((from, aup)), Some((to, bup))) if aup == bup => Some((lerp(*from, *to, t), *bup)),
                     _ => *bp,
                 };
-                vec![Op::Clip { x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), w: lerp(*aw, *bw, t), h: lerp(*ah, *bh, t), part, fades: (lerp(af.0, bf.0, t), lerp(af.1, bf.1, t)) }]
+                vec![Op::Clip { x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), w: lerp(*aw, *bw, t), h: lerp(*ah, *bh, t), part, fades: (lerp(af.0, bf.0, t), lerp(af.1, bf.1, t)), own: *own }]
             }
             (Op::Unclip, Op::Unclip) => vec![Op::Unclip],
             // (The same words in the same inks: their box and size between; other words, each faded on its own way.)
@@ -373,7 +381,7 @@ impl Op {
             Op::Text { text, font, color, x, y, width, align, scale, .. } if (scale - 1.0).abs() < 1e-3 => canvas.text(text, *font, *color, *x, *y, *width, *align),
             Op::Text { text, font, color, x, y, width, align, scale, .. } => canvas.text_scaled(text, *font, *color, *x, *y, *width, *align, *scale),
             Op::Markdown { text, font, inks, x, y, w, h, scrolled } => canvas.markdown(text, *font, *inks, *x, *y, *w, *h, *scrolled),
-            Op::Clip { x, y, w, h, part: None, fades } => canvas.clip_fading(*x, *y, *w, *h, *fades),
+            Op::Clip { x, y, w, h, part: None, fades, .. } => canvas.clip_fading(*x, *y, *w, *h, *fades),
             Op::Clip { x, y, w, h, part: Some((fraction, up)), .. } => canvas.clip_part(*x, *y, *w, *h, *fraction, *up),
             Op::Unclip => canvas.unclip(),
             Op::Fill { color, x, y, w, h } => canvas.fill(*color, *x, *y, *w, *h),
@@ -404,9 +412,10 @@ impl Part {
         Part { key: self.key.clone(), ops: self.ops.iter().filter(|op| !matches!(op, Op::Clip { .. } | Op::Unclip)).cloned().collect() }
     }
 
-    /// It moved by `map`, the rooms it is cut to where they are (what it draws moves, not the room it is drawn in).
+    /// It moved by `map`, the rooms it is drawn in where they are, what it is cut to itself with it. (Left where that was,
+    /// what is filled of a bar was cut away till the bar had come there: the cores' bars stood empty.)
     fn mapped_within(&self, map: &Map) -> Part {
-        Part { key: self.key.clone(), ops: self.ops.iter().map(|op| if matches!(op, Op::Clip { .. }) { op.clone() } else { op.mapped(map) }).collect() }
+        Part { key: self.key.clone(), ops: self.ops.iter().map(|op| if matches!(op, Op::Clip { own: false, .. }) { op.clone() } else { op.mapped(map) }).collect() }
     }
 
     /// Where it draws: left, top, width, height (for tests of where things are).
@@ -536,10 +545,10 @@ pub struct Recorder<'a> {
     /// The scopes it is drawn in, each named whole (within those it is in).
     scopes: RefCell<Vec<String>>,
     parts: RefCell<Vec<Part>>,
-    /// The clips drawn within now, outermost first.
-    clips: RefCell<Vec<Op>>,
+    /// The clips drawn within now, outermost first, each with the name it was begun under.
+    clips: RefCell<Vec<(Option<String>, Op)>>,
     /// The clips each part (by its place in `parts`) has begun and not ended.
-    begun: RefCell<Vec<Vec<Op>>>,
+    begun: RefCell<Vec<Vec<(Option<String>, Op)>>>,
 }
 
 impl<'a> Recorder<'a> {
@@ -562,11 +571,22 @@ impl<'a> Recorder<'a> {
         op.mapped(&map)
     }
 
+    /// The name drawn under now.
+    fn name(&self) -> Option<String> {
+        self.key.borrow().clone().or_else(|| self.scopes.borrow().last().cloned())
+    }
+
+    /// `op` (a clip) drawn within from here on.
+    fn begin(&self, op: Op) {
+        let clip = (self.name(), self.mapped(op));
+        self.clips.borrow_mut().push(clip);
+    }
+
     /// `op` (drawn, not a clip) recorded in the part of the name drawn under, within the clips drawn within now: those
     /// that part has begun that are not ended there first, and those it has not begun there.
     fn push(&self, op: Op) {
         let op = self.mapped(op);
-        let key = self.key.borrow().clone().or_else(|| self.scopes.borrow().last().cloned());
+        let key = self.name();
         let mut parts = self.parts.borrow_mut();
         let mut begun = self.begun.borrow_mut();
         let at = match key.as_ref().and_then(|key| parts.iter().position(|part| part.key.as_ref() == Some(key))) {
@@ -581,7 +601,10 @@ impl<'a> Recorder<'a> {
         let kept = begun[at].iter().zip(clips.iter()).take_while(|(a, b)| a == b).count();
         let part = &mut parts[at];
         part.ops.extend((kept..begun[at].len()).map(|_| Op::Unclip));
-        part.ops.extend(clips[kept..].iter().cloned());
+        part.ops.extend(clips[kept..].iter().map(|(by, clip)| match clip {
+            Op::Clip { x, y, w, h, part: filled, fades, .. } => Op::Clip { x: *x, y: *y, w: *w, h: *h, part: *filled, fades: *fades, own: *by == part.key },
+            other => other.clone(),
+        }));
         begun[at] = clips.clone();
         part.ops.push(op);
     }
@@ -620,18 +643,15 @@ impl Canvas for Recorder<'_> {
 
     // (A clip is begun in each part as that part draws within it: see `push`.)
     fn clip(&self, x: f32, y: f32, w: f32, h: f32) {
-        let clip = self.mapped(Op::Clip { x, y, w, h, part: None, fades: (0.0, 0.0) });
-        self.clips.borrow_mut().push(clip);
+        self.begin(Op::Clip { x, y, w, h, part: None, fades: (0.0, 0.0), own: false });
     }
 
     fn clip_part(&self, x: f32, y: f32, w: f32, h: f32, fraction: f32, up: bool) {
-        let clip = self.mapped(Op::Clip { x, y, w, h, part: Some((fraction, up)), fades: (0.0, 0.0) });
-        self.clips.borrow_mut().push(clip);
+        self.begin(Op::Clip { x, y, w, h, part: Some((fraction, up)), fades: (0.0, 0.0), own: false });
     }
 
     fn clip_fading(&self, x: f32, y: f32, w: f32, h: f32, fades: (f32, f32)) {
-        let clip = self.mapped(Op::Clip { x, y, w, h, part: None, fades });
-        self.clips.borrow_mut().push(clip);
+        self.begin(Op::Clip { x, y, w, h, part: None, fades, own: false });
     }
 
     fn unclip(&self) {
@@ -817,7 +837,7 @@ mod tests {
         let ops = [
             Op::Text { text: "18".into(), font, color: INK, x: 1.0, y: 2.0, width: 40.0, align: Align::Start, inked: 10.0, scale: 1.0 },
             Op::Markdown { text: "**18**".into(), font, inks: Inks { words: INK, faint: INK, accent: INK }, x: 1.0, y: 2.0, w: 40.0, h: 20.0, scrolled: 0.0 },
-            Op::Clip { x: 0.0, y: 0.0, w: 40.0, h: 20.0, part: Some((0.5, false)), fades: (0.0, 4.0) },
+            Op::Clip { x: 0.0, y: 0.0, w: 40.0, h: 20.0, part: Some((0.5, false)), fades: (0.0, 4.0), own: false },
             Op::Fill { color: INK, x: 0.0, y: 0.0, w: 4.0, h: 4.0 },
             Op::Rounded { color: INK, x: 0.0, y: 0.0, w: 4.0, h: 4.0, radius: 2.0 },
             Op::Circle { color: INK, centre: at, radius: 3.0 },
@@ -940,8 +960,8 @@ mod tests {
     #[test]
     fn each_part_is_cut_to_the_clips_it_is_drawn_within() {
         let recorder = Recorder::new(&Measure, 1.0, (0.0, 0.0));
-        let room = Op::Clip { x: 0.0, y: 10.0, w: 100.0, h: 50.0, part: None, fades: (0.0, 0.0) };
-        let other = Op::Clip { x: 0.0, y: 80.0, w: 100.0, h: 20.0, part: None, fades: (0.0, 0.0) };
+        let room = Op::Clip { x: 0.0, y: 10.0, w: 100.0, h: 50.0, part: None, fades: (0.0, 0.0), own: false };
+        let its_own = Op::Clip { x: 0.0, y: 80.0, w: 100.0, h: 20.0, part: None, fades: (0.0, 0.0), own: true };
         let fill = |y: f32| Op::Fill { color: INK, x: 0.0, y, w: 10.0, h: 10.0 };
         recorder.key("lane");
         recorder.fill(INK, 0.0, 0.0, 10.0, 10.0);
@@ -960,7 +980,7 @@ mod tests {
         let parts = recorder.parts();
         let of = |key: &str| parts.iter().find(|part| part.key.as_deref() == Some(key)).unwrap().ops.clone();
         assert_eq!(of("lane"), vec![fill(0.0), fill(70.0)]);
-        assert_eq!(of("tile.1"), vec![room.clone(), fill(5.0), Op::Unclip, other, fill(85.0), Op::Unclip]);
+        assert_eq!(of("tile.1"), vec![room.clone(), fill(5.0), Op::Unclip, its_own, fill(85.0), Op::Unclip]);
         assert_eq!(of("tile.2"), vec![room, fill(30.0), Op::Unclip]);
         // (Drawn one part after another, each is cut to its own room: the clips begun are ended.)
         let mut open = 0i32;
@@ -977,7 +997,7 @@ mod tests {
     /// with it; where it is is where it draws, not its room.
     #[test]
     fn a_part_moving_whole_stays_cut_to_its_room() {
-        let room = Op::Clip { x: 0.0, y: 0.0, w: 100.0, h: 100.0, part: None, fades: (0.0, 0.0) };
+        let room = Op::Clip { x: 0.0, y: 0.0, w: 100.0, h: 100.0, part: None, fades: (0.0, 0.0), own: false };
         let from = Part { key: Some("t".into()), ops: vec![room.clone(), Op::Fill { color: INK, x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, Op::Unclip] };
         let to = Part { key: Some("t".into()), ops: vec![room.clone(), Op::Rounded { color: INK, x: 50.0, y: 50.0, w: 10.0, h: 10.0, radius: 2.0 }, Op::Unclip] };
         let mid = between(&[from], &[to], 0.5);
@@ -985,5 +1005,42 @@ mod tests {
         assert_eq!(mid[0].ops.iter().filter(|op| **op == room).count(), 2, "{:?}", mid[0].ops);
         let drawn: Vec<Bounds> = mid[0].ops.iter().filter(|op| !matches!(op, Op::Clip { .. } | Op::Unclip)).filter_map(Op::bounds).collect();
         assert!(drawn.iter().all(|b| (b.x - 25.0).abs() < 1e-3 && (b.y - 25.0).abs() < 1e-3), "{drawn:?}");
+    }
+
+    /// What is filled of a bar goes with the bar, drawn otherwise at either end (one more of the bars is filled there, as a
+    /// reading came while the panel turned): all through the way, it shows as much of the bar as at rest.
+    #[test]
+    fn what_is_filled_of_a_bar_goes_with_it_as_another_fills() {
+        let bars = |left: f32, loads: [f32; 2]| {
+            let recorder = Recorder::new(&Measure, 1.0, (0.0, 0.0));
+            recorder.clip(0.0, 0.0, 300.0, 100.0);
+            recorder.key("cpu.cells");
+            for (n, load) in loads.into_iter().enumerate() {
+                let x = left + 30.0 * n as f32;
+                recorder.fill_rounded(INK.alpha(0.1), x, 0.0, 12.0, 15.0, 2.0);
+                if load > 0.0 {
+                    recorder.clip_part(x, 0.0, 12.0, 15.0, load, true);
+                    recorder.fill_rounded(INK, x, 0.0, 12.0, 15.0, 2.0);
+                    recorder.unclip();
+                }
+            }
+            recorder.unclip();
+            recorder.parts()
+        };
+        for t in [0.0, 0.2, 0.5, 0.9, 1.0] {
+            let mid = between(&bars(0.0, [0.4, 0.0]), &bars(150.0, [0.6, 0.2]), t);
+            let ops: Vec<&Op> = mid.iter().flat_map(|part| &part.ops).collect();
+            let mut filled = 0;
+            for pair in ops.windows(2) {
+                if let [Op::Clip { x, y, w, h, part: Some(_), .. }, bar @ Op::Rounded { .. }] = pair {
+                    let bar = bar.bounds().unwrap();
+                    assert!((bar.x - x).abs() < 1e-3 && (bar.y - y).abs() < 1e-3 && (bar.w - w).abs() < 1e-3 && (bar.h - h).abs() < 1e-3, "at {t}: {pair:?}");
+                    filled += 1;
+                }
+            }
+            assert_eq!(filled, match t { 0.0 => 1, 1.0 => 2, _ => 3 }, "at {t}");
+            // (And the room they are drawn in stays.)
+            assert!(ops.iter().filter(|op| matches!(op, Op::Clip { part: None, .. })).all(|op| matches!(op, Op::Clip { x: 0.0, w: 300.0, .. })));
+        }
     }
 }
