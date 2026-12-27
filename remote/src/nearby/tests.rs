@@ -4,6 +4,8 @@
 use super::*;
 use std::sync::Condvar;
 
+#[path = "cloud_tests.rs"]
+mod cloud_tests;
 #[path = "page_tests.rs"]
 mod page_tests;
 #[path = "pcs_tests.rs"]
@@ -95,6 +97,15 @@ fn thinking_on(name: &str, answer: Option<Answer>, thinks: Duration, kept: Kept,
     let me = Info { alias: "Galaxy Z Fold6".into(), device_model: Some("Samsung".into()), device_type: Some("mobile".into()), fingerprint: sender.fingerprint.clone(), port: Some(1), ..Info::default() };
     let device = Device { fingerprint: receiver.own.fingerprint.clone(), alias: "Glance PC".into(), model: None, kind: None, address: IpAddr::from([127, 0, 0, 1]), port, https: true, glance: true, pairs: true, heard: Instant::now(), proven: false };
     Both { receiver, heard, kept, sender, sender_folder, me, device }
+}
+
+/// Waits for `so`, 10 s at most.
+fn till(so: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !so() {
+        assert!(Instant::now() < until, "it never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Files named `names`, each of its own bytes, in a folder of the test's.

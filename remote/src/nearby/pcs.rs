@@ -953,17 +953,25 @@ impl Receiver {
         }
     }
 
-    /// `paired` views this PC now: kept so (when it last did, written at most once a minute).
-    fn viewed_by(&self, paired: &super::Paired) {
+    /// `paired` views this PC now: kept so (when it last did, written at most once a minute). On a thread of its own: it is
+    /// answered meanwhile, however long the disk takes.
+    pub(super) fn viewed_by(&self, paired: &super::Paired) {
         let now = super::seconds();
         if now.saturating_sub(paired.viewed) < 60 {
             return;
         }
         let fingerprint = paired.fingerprint.clone();
-        (self.keep)(&|kept| {
-            if let Some(paired) = kept.paired.iter_mut().find(|kept| kept.fingerprint.eq_ignore_ascii_case(&fingerprint)) {
-                paired.viewed = now;
-            }
+        if !self.viewing.lock().unwrap().insert(fingerprint.clone()) {
+            return;
+        }
+        let (keep, viewing) = (self.keep.clone(), self.viewing.clone());
+        std::thread::spawn(move || {
+            keep(&|kept| {
+                if let Some(paired) = kept.paired.iter_mut().find(|kept| kept.fingerprint.eq_ignore_ascii_case(&fingerprint)) {
+                    paired.viewed = now;
+                }
+            });
+            viewing.lock().unwrap().remove(&fingerprint);
         });
     }
 

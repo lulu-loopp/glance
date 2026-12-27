@@ -908,8 +908,9 @@ impl Ui {
             Some((job, Some(state))) => Some(match state {
                 Sending::Waiting => (Cow::Borrowed(pick(lang, "等待对方接受", "Waiting for them to accept")), false, Some(*job), None),
                 Sending::Held => (Cow::Borrowed(pick(lang, "等待手机接收", "Waiting for the phone")), false, Some(*job), None),
+                Sending::Going { of: 0, .. } => (Cow::Borrowed(pick(lang, "正在准备", "Getting ready")), false, Some(*job), None),
                 Sending::Going { done, of } => {
-                    let part = if *of == 0 { 0.0 } else { (*done as f32 / *of as f32).clamp(0.0, 1.0) };
+                    let part = (*done as f32 / *of as f32).clamp(0.0, 1.0);
                     (Cow::Owned(format!("{}%", (part * 100.0).round() as u32)), false, Some(*job), Some(part))
                 }
                 Sending::Sent => (Cow::Borrowed(pick(lang, "已发送", "Sent")), true, None, None),

@@ -345,6 +345,37 @@ fn a_pc_viewed_answers_from_what_its_glance_tells() {
     assert!(!both.heard.events.lock().unwrap().iter().any(|event| matches!(event, Event::Watched { on: false })), "asked lately");
 }
 
+/// A PC viewing is answered while that it views is being written, which is done once at a time however long the disk takes.
+#[test]
+fn a_pc_viewing_does_not_wait_for_what_is_written_of_it() {
+    let both = both("viewed-slowly", None, Kept::default());
+    let own = tls::Own::in_folder(&both.sender_folder).unwrap();
+    let across = Arc::new(across::Across::in_folder(&both.sender_folder, own.identity()));
+    let kept = Arc::new(Mutex::new(Kept::default()));
+    kept.lock().unwrap().pair(&both.sender.fingerprint, "Study", &[], None);
+    let paired = kept.lock().unwrap().paired[0].clone();
+    let (writes, writing) = std::sync::mpsc::channel();
+    let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+    let (waits, keeping) = (Mutex::new(waits), kept.clone());
+    let receiver = Receiver::new(own, across, both.receiver.info.clone(), both.receiver.inbox.clone(), both.heard.clone(), Kept::default, move |change| {
+        writes.send(()).unwrap();
+        waits.lock().unwrap().recv().unwrap();
+        change(&mut keeping.lock().unwrap());
+    })
+    .unwrap();
+    receiver.viewed_by(&paired);
+    receiver.viewed_by(&paired);
+    writing.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(kept.lock().unwrap().paired[0].viewed, 0);
+    goes_on.send(()).unwrap();
+    till(|| kept.lock().unwrap().paired[0].viewed > 0 && receiver.viewing.lock().unwrap().is_empty());
+    assert!(writing.try_recv().is_err(), "written once");
+    // Once it is written, a later one is again.
+    receiver.viewed_by(&paired);
+    writing.recv_timeout(Duration::from_secs(10)).unwrap();
+    goes_on.send(()).unwrap();
+}
+
 /// A PC viewed tells the folders its Glance told with its first answer, and again with a later one only where they
 /// changed since the revision the viewer has.
 #[test]

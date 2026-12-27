@@ -21,7 +21,7 @@ pub mod seek;
 pub mod send;
 pub mod tls;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -814,7 +814,7 @@ impl Session {
 }
 
 /// How what is kept for nearby transfer is changed (written to the helper's configuration).
-type Keeping = Box<dyn Fn(&dyn Fn(&mut Kept)) + Send + Sync>;
+type Keeping = Arc<dyn Fn(&dyn Fn(&mut Kept)) + Send + Sync>;
 
 /// This PC as a receiver: its certificate, what it says of itself (called as its computer is, but where what it keeps
 /// names it otherwise: see `me`), what it keeps, where what comes is written, whom it tells.
@@ -828,6 +828,8 @@ pub struct Receiver {
     told: Arc<dyn Told>,
     kept: Box<dyn Fn() -> Kept + Send + Sync>,
     keep: Keeping,
+    /// The paired PCs whose viewing of this one is being written (see `Receiver::viewed_by`).
+    viewing: Arc<Mutex<HashSet<String>>>,
     /// The receiving going on, and whether a device is being asked about (another meanwhile is turned away).
     session: Mutex<Option<Session>>,
     /// The device whose sending the user is being asked about (one at a time).
@@ -1038,7 +1040,7 @@ impl Receiver {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), player: pcs::Player::default(), listings: pcs::Listings::default(), room: Room::default(), unwritten: Mutex::new(unwritten), unread: AtomicBool::new(unread), across })
+        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Arc::new(keep), viewing: Arc::default(), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), player: pcs::Player::default(), listings: pcs::Listings::default(), room: Room::default(), unwritten: Mutex::new(unwritten), unread: AtomicBool::new(unread), across })
     }
 
     /// Serves what comes to `listener`, a thread to each, for as long as it listens.

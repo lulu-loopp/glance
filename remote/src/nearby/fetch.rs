@@ -173,7 +173,7 @@ fn a_cloud_tag(tag: u32) -> bool {
 
 /// Whether what `meta` says of is only in the cloud: read, it would be downloaded (recalled as it is opened or read),
 /// or it is offline.
-fn in_the_cloud(meta: &std::fs::Metadata) -> bool {
+pub(super) fn in_the_cloud(meta: &std::fs::Metadata) -> bool {
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;

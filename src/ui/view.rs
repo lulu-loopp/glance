@@ -6543,10 +6543,8 @@ fn sending_said(sending: &crate::nearby::Sending, lang: Lang) -> String {
     match sending {
         Sending::Waiting => lang.pick("等待对方接受", "Waiting for them to accept").into(),
         Sending::Held => lang.pick("等待手机接收", "Waiting for the phone").into(),
-        Sending::Going { done, of } => {
-            let per_cent = if *of == 0 { 0 } else { (done.saturating_mul(100) / of).min(100) };
-            format!("{} {per_cent}%", lang.pick("正在发送", "Sending"))
-        }
+        Sending::Going { of: 0, .. } => lang.pick("正在准备", "Getting ready").into(),
+        Sending::Going { done, of } => format!("{} {}%", lang.pick("正在发送", "Sending"), (done.saturating_mul(100) / of).min(100)),
         Sending::Sent => lang.pick("已发送", "Sent").into(),
         Sending::SentPart { sent, of } => crate::nearby::sent_part(lang, *sent, *of).into(),
         Sending::Refused => lang.pick("对方已拒绝", "Declined").into(),

@@ -838,7 +838,8 @@ impl Drop for PretendedDown {
 pub(crate) fn command(line: &serde_json::Value) -> bool {
     let mut down = DOWN.lock().unwrap();
     let Some(pipe) = down.as_mut() else { return false };
-    let written = writeln!(pipe, "{line}").and_then(|()| pipe.flush());
+    // (In one write: written as it is put into words, each word and number of it would be a write to the pipe of its own.)
+    let written = pipe.write_all(format!("{line}\n").as_bytes());
     if written.is_err() {
         *down = None;
     }

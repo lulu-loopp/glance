@@ -197,7 +197,8 @@ impl Running {
             Command::Send { job, to, files } if page::phone_of(&to).is_some() => {
                 let going = Arc::new(send::Job::default());
                 self.jobs.lock().unwrap().insert(job, going.clone());
-                self.receiver.pages.offer(page::phone_of(&to).expect("a page's"), job, &files, going, self.told.clone());
+                let running = self.clone();
+                std::thread::spawn(move || running.receiver.pages.offer(page::phone_of(&to).expect("a page's"), job, &files, going, running.told.clone()));
             }
             // To a paired PC, sent wherever it is reached, found nearby or not (see `Receiver::send_paired`).
             Command::Send { job, to, files } if kept_of(&Config::load()).paired_with(&to).is_some() => {
@@ -220,7 +221,10 @@ impl Running {
                 self.jobs.lock().unwrap().insert(job, going.clone());
                 let Some(device) = device else {
                     match phone {
-                        Some(phone) => self.receiver.pages.hold(&phone, job, &files, going, self.told.clone()),
+                        Some(phone) => {
+                            let running = self.clone();
+                            std::thread::spawn(move || running.receiver.pages.hold(&phone, job, &files, going, running.told.clone()));
+                        }
                         None => self.told.tell(Event::Sending { job, state: send::State::Failed { why: "the device is not nearby".into() } }),
                     }
                     return;

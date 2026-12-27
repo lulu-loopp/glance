@@ -256,12 +256,18 @@ impl Link {
     fn write(&self, line: &serde_json::Value) -> bool {
         let mut up = self.up.lock().unwrap();
         let Some(pipe) = up.as_mut() else { return false };
-        let written = writeln!(pipe, "{line}").and_then(|()| pipe.flush());
+        let written = write_line(pipe, line);
         if written.is_err() {
             *up = None;
         }
         written.is_ok()
     }
+}
+
+/// `line` in one write. (Written as it is put into words, each word and number of it would be a write to the pipe of its
+/// own: a PC's readings of the last minutes are over a hundred thousand, everything else there is to tell waiting.)
+fn write_line(pipe: &mut impl Write, line: &serde_json::Value) -> std::io::Result<()> {
+    pipe.write_all(format!("{line}\n").as_bytes())
 }
 
 impl Told for Link {
@@ -318,6 +324,26 @@ impl Told for Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line is one write, however much is in it.
+    #[test]
+    fn a_line_is_written_at_once() {
+        struct Writes(Vec<Vec<u8>>);
+        impl Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writes = Writes(Vec::new());
+        let line = json!({ "kind": "samples", "samples": vec![json!({ "cpu": [1.5, null], "t": 7 }); 1000] });
+        write_line(&mut writes, &line).unwrap();
+        assert_eq!(writes.0, [format!("{line}\n").into_bytes()]);
+    }
 
     /// What Glance tells it to send (as Glance's `nearby::send_line` writes it) is read: each file where it is, and
     /// the name the device is told, and words as they are.

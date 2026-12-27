@@ -34,6 +34,7 @@ pub enum State {
     Waiting,
     /// Held for a paired phone this PC did not reach to take, over what it is paired by (see `page::Pages::hold`).
     Held,
+    /// `done` bytes gone `of` all. (Of none: being got ready, its files looked at and brought here from a cloud.)
     Sending { done: u64, of: u64 },
     Sent,
     /// Over, `sent` of the `of` things offered taken there: its user did not take the others.
@@ -545,15 +546,77 @@ pub fn send(own: &tls::Own, me: &Info, device: &Device, files: &[Outgoing], numb
     true
 }
 
+/// How long the file `path` is, brought here first where Windows has it in a cloud alone (OneDrive's files on demand): read
+/// through, as long as that takes, given up as `job` is cancelled. Done before anything is asked of the device, which gives
+/// up a sending nothing comes of for a minute (LocalSend's, and Glance's): nothing of it waits for a cloud. `waits` told all
+/// the while.
+pub(super) fn here(path: &std::path::Path, job: &Job, waits: &mut dyn FnMut()) -> std::io::Result<u64> {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    let meta = std::fs::metadata(path)?;
+    if !super::fetch::in_the_cloud(&meta) {
+        return Ok(meta.len());
+    }
+    // (Read on a thread of its own, a read waiting for the cloud as long as that takes: given up, it ends with its next
+    // piece, nobody there to hear of it.)
+    let (gives, brought) = sync_channel(0);
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let read = (|| {
+            let mut file = std::fs::File::open(&path)?;
+            let mut piece = vec![0u8; 256 << 10];
+            let mut long = 0;
+            loop {
+                match file.read(&mut piece)? {
+                    0 => return Ok(long),
+                    read => long += read as u64,
+                }
+                if gives.send(None).is_err() {
+                    return Err(broken_off());
+                }
+            }
+        })();
+        let _ = gives.send(Some(read));
+    });
+    loop {
+        let came = brought.recv_timeout(LOOK_EVERY);
+        if job.cancelled() {
+            return Err(broken_off());
+        }
+        match came {
+            Ok(Some(read)) => return read,
+            Err(RecvTimeoutError::Disconnected) => return Err(broken_off()),
+            Ok(None) | Err(RecvTimeoutError::Timeout) => waits(),
+        }
+    }
+}
+
+/// What tells `tell` that a sending is being got ready, nothing of it asked or gone yet: now and then, however often called.
+pub(super) fn getting_ready(tell: impl Fn(State)) -> impl FnMut() {
+    let mut told = Instant::now();
+    move || {
+        if told.elapsed() >= PROGRESS_EVERY {
+            told = Instant::now();
+            tell(State::Sending { done: 0, of: 0 });
+        }
+    }
+}
+
 /// How a sending to `device` ended (see `send`): none where the device was not reached.
 fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], job: &Job, tell: &(dyn Fn(State) + Sync)) -> std::io::Result<Option<State>> {
     let host = http::host_of(device.address);
     // What each is: its id (its place), its name, how large it is, what it is; words their own preview, as LocalSend
     // tells text (alone, a message the device shows, answering 204: nothing to upload).
     let mut files = Vec::new();
+    // (Many on a slow drive take long to look at, and one in the cloud to bring: that it goes on is told, and it ends as it
+    // is cancelled.)
+    let mut readies = getting_ready(tell);
     for (at, thing) in outgoing.iter().enumerate() {
+        if job.cancelled() {
+            return Ok(Some(State::Cancelled));
+        }
+        readies();
         let (name, size, kind, words) = match thing {
-            Outgoing::File { path, name } => (name, std::fs::metadata(path)?.len(), kind_of(name), None),
+            Outgoing::File { path, name } => (name, here(path, job, &mut readies)?, kind_of(name), None),
             Outgoing::Words { words, name } => (name, words.len() as u64, "text/plain", Some(words.as_str())),
         };
         files.push((format!("f{at}"), name.clone(), size, kind, words, thing));

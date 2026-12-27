@@ -359,10 +359,16 @@ impl Pages {
     /// `waits`: told so as `first`.
     fn put(&self, phone: &str, job: u64, files: &[Outgoing], going: Arc<Job>, told: Arc<dyn Told>, waits: Duration, first: State) {
         let tell = |state: State| told.tell(Event::Sending { job, state });
+        if self.offered.lock().unwrap().contains_key(phone) {
+            return tell(State::Busy);
+        }
+        // (Brought here first where they are in a cloud alone: every page waits while a piece is read, see `piece_of`.)
+        let mut readies = super::send::getting_ready(&tell);
         let mut sent = Vec::new();
         for file in files {
             match file {
-                Outgoing::File { path, name } => match std::fs::metadata(path) {
+                Outgoing::File { path, name } => match super::send::here(path, &going, &mut readies).and_then(|_| std::fs::metadata(path)) {
+                    Err(_) if going.cancelled() => return tell(State::Cancelled),
                     Ok(metadata) if metadata.is_file() => sent.push(Sent { path: Some(path.clone()), words: None, name: name.clone(), size: metadata.len(), kind: kind_of(name) }),
                     _ => {
                         tell(State::Failed { why: format!("{} cannot be read", path.display()) });
@@ -382,6 +388,10 @@ impl Pages {
         if offered.contains_key(phone) {
             tell(State::Busy);
             return;
+        }
+        // (Cancelled before there was anything of it here to give up.)
+        if offer.going.cancelled() {
+            return tell(State::Cancelled);
         }
         self.outcomes.lock().unwrap().remove(&(phone.to_string(), job));
         crate::journal::note(format!("nearby: {} things offered to the {} of {phone}", offer.sent.len(), if first == State::Held { "app" } else { "page" }));
