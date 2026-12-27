@@ -406,6 +406,21 @@ fn rgb(hex: &str) -> Option<(u8, u8, u8)> {
 /// names as OpenRGB's drivers have them, the likeliest first.
 const RAINBOWS: [&str; 6] = ["Rainbow Wave", "Rainbow", "Spectrum Cycle", "Color Cycle", "Wave", "Wave 2"];
 
+/// The devices lit in one colour by their own "Static", by their names as OpenRGB's drivers have them, not by the
+/// colours of their LEDs sent ("Direct"). NZXT's Kraken Elite of 2024 (1E71:3012) drops all it is sent within half a
+/// second once that is more than about four packets, and "Direct" takes ten: the mode sends the LEDs' colours and so
+/// does their sending, each three packets for the ring and two for the fans. "Static" is one for each. (Measured on
+/// its firmware 1.2.12 in OpenRGB's issue 5950.)
+const LIT_BY_STATIC: [&str; 1] = ["NZXT Kraken 2024 ELITE Series RGB"];
+
+/// The mode a device is lit in one `colour` (0x00BBGGRR) by, where it has one: "Direct", else its own "Static" in that
+/// colour, and that first for one in `LIT_BY_STATIC`.
+fn painted(device: &Device, colour: u32) -> Option<(usize, Mode)> {
+    let names = if LIT_BY_STATIC.contains(&device.name.as_str()) { ["Static", "Direct"] } else { ["Direct", "Static"] };
+    let at = names.iter().find_map(|name| device.modes.iter().position(|mode| mode.name.eq_ignore_ascii_case(name)))?;
+    Some((at, device.modes[at].in_color(colour)))
+}
+
 /// The lights put out, or lit as `light` has them: every device in that
 /// colour and doing that, as nearly as it can (one with no such mode of
 /// its own, steady in the colour). Returns how many devices there are.
@@ -464,7 +479,7 @@ fn set_those_there(config: &Config, on: bool, light: &Light) -> std::io::Result<
         .iter()
         .map(|device| {
             let named = |name: &str| device.modes.iter().position(|mode| mode.name.eq_ignore_ascii_case(name)).map(|at| (at, device.modes[at].clone()));
-            let paint = |colour: u32| (named("Direct").or_else(|| named("Static")), Some(vec![colour; device.leds]));
+            let paint = |colour: u32| (painted(device, colour), Some(vec![colour; device.leds]));
             if !on {
                 // Out: the device's own "off", where it has one.
                 return named("Off").map_or_else(|| paint(0), |off| (Some(off), None));
@@ -511,16 +526,15 @@ fn set_those_there(config: &Config, on: bool, light: &Light) -> std::io::Result<
     // Put out, a device that would not go to its own "off" (some take a
     // colour but not a change of mode) is painted with no light instead.
     if !on {
-        let mut painted = false;
+        let mut darkened = false;
         for (at, device) in devices.iter().enumerate().filter(|(_, device)| device.lit()) {
-            let paintable = ["Direct", "Static"].iter().find_map(|name| device.modes.iter().position(|mode| mode.name.eq_ignore_ascii_case(name)));
-            if let Some(mode) = paintable {
-                client.set_mode(at as u32, mode, &device.modes[mode])?;
+            if let Some((index, mode)) = painted(device, 0) {
+                client.set_mode(at as u32, index, &mode)?;
                 client.set_colors(at as u32, &vec![0; device.leds])?;
-                painted = true;
+                darkened = true;
             }
         }
-        if painted {
+        if darkened {
             std::thread::sleep(SETTLING);
         }
     }
@@ -635,6 +649,27 @@ mod tests {
     }
 
     /// Its slowest may be the larger number (the memory's and the board's are, the card's is not).
+    /// One colour is a device's "Direct", its LEDs sent it, or its own "Static" in that colour where it has no other,
+    /// or where it drops what "Direct" sends.
+    #[test]
+    fn one_colour_is_shown_by_the_mode_a_device_takes() {
+        let mode = |name: &str, per_led: bool, colours: u16| {
+            let mut raw = colours.to_le_bytes().to_vec();
+            raw.extend(std::iter::repeat_n(0u8, colours as usize * 4));
+            Mode { name: name.into(), raw, colors_at: 0, speed_at: 0, slowest: 0, fastest: 0, per_led }
+        };
+        let with = |name: &str, modes: Vec<Mode>| Device { name: name.into(), modes, active: 0, zones: Vec::new(), leds: 24, colors: vec![0; 24] };
+        let both = || vec![mode("Direct", true, 0), mode("Static", false, 1)];
+        let (at, shown) = painted(&with("A strip", both()), 0x00FF_46A3).unwrap();
+        assert_eq!((at, shown), (0, mode("Direct", true, 0)));
+        let (at, shown) = painted(&with(LIT_BY_STATIC[0], both()), 0x00FF_46A3).unwrap();
+        assert_eq!((at, shown.raw), (1, vec![1, 0, 0xA3, 0x46, 0xFF, 0]));
+        // One with a "Static" alone is in the colour too, not in the one it had.
+        let (at, shown) = painted(&with("A fan", vec![mode("Rainbow", false, 0), mode("Static", false, 1)]), 0xFF).unwrap();
+        assert_eq!((at, shown.raw), (1, vec![1, 0, 0xFF, 0, 0, 0]));
+        assert_eq!(painted(&with("A lamp", vec![mode("Rainbow", false, 0)]), 0xFF), None);
+    }
+
     #[test]
     fn a_mode_goes_at_a_share_of_its_speeds_whichever_way_they_run() {
         assert_eq!(speed(&breathing((4, 0), 2, 1).at_pace(1.0)), 0);
